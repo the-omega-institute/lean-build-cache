@@ -36,7 +36,7 @@ fn plan_publisher(resolved: Result<String, i32>) -> (result: Result<String, i32>
     },
 {
     let path = resolved?;
-    if path.as_bytes().len() == 0 || path.as_bytes()[0] != b'/' {
+    if path.as_str().as_bytes().len() == 0 || path.as_str().as_bytes()[0] != b'/' {
         return Err(1);
     }
     Ok(path)
