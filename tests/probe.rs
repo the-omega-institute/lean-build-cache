@@ -68,3 +68,30 @@ fn reject_invalid_input_before_invoking_lake() {
         assert_eq!(report.observation, None);
     }
 }
+
+#[test]
+fn cli_does_not_escape_valid_apostrophes_or_split_invalid_names_across_lines() {
+    for (target, expected) in [
+        ("Foo.Bar'", "ready\tFoo.Bar'\n"),
+        ("bad\nname", "invalid\tbad\\nname\n"),
+    ] {
+        let report = lean_build_cache::Report {
+            target,
+            observation: if target == "Foo.Bar'" {
+                Some(Observation::Exited(
+                    Some(0),
+                    b"out".to_vec(),
+                    b"err".to_vec(),
+                ))
+            } else {
+                None
+            },
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        report.write_to(&mut out, &mut err).unwrap();
+        assert_eq!(out, expected.as_bytes());
+        if target == "Foo.Bar'" {
+            assert_eq!(err, b"outerrlake exit Some(0)\n");
+        }
+    }
+}

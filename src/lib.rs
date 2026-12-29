@@ -129,3 +129,8 @@ impl<'a> Report<'a> {
 }
 
 }
+
+#[cfg(not(verus_keep_ghost))]
+mod local;
+#[cfg(not(verus_keep_ghost))]
+pub use local::LocalLake;

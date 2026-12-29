@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "repository": "chrono-harness/chrono-harness-template",
+  "repository": "the-omega-institute/lean-build-cache",
   "requirements": [
     {
       "id": "template/install-new-template-host",
@@ -79,6 +79,23 @@
       ],
       "evidence": [
         "https://github.com/chrono-harness/chrono-harness-template/issues/155"
+      ]
+    },
+    {
+      "id": "cache/inspect",
+      "title": "Inspect one Lake target without rebuilding",
+      "behavior": "Rust and CLI callers make the same decision on one local Lake observation. A project may have zero dependencies.",
+      "acceptance": [
+        "Reject invalid or ambiguous input without starting Lake.",
+        "Request --no-cache and --no-build. Distinguish ready, rebuild required, failure and timeout. Preserve the target and command evidence.",
+        "Check the registered production proof and the external Rust consumer with a command substitute."
+      ],
+      "requires": [
+        "template/default-rust-proofs",
+        "template/default-file-registration"
+      ],
+      "evidence": [
+        "https://github.com/the-omega-institute/lean-build-cache/issues/8"
       ]
     }
   ],
