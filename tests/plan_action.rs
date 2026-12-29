@@ -28,6 +28,7 @@ const ENV: PublisherEnv<'static> = PublisherEnv {
 const TOOL: &str = "/workspace/bin/plan-reader";
 const PLAN: &str = "module-plan.json";
 const PARTIAL: &str = "module-plan.json.partial";
+const ACTIVE: &[u8] = b"{\"lanes\":[[\"a\"]], \"shards\":{\"a\":{}}} ";
 const SAVED: &[u8] = b"{\"shards\":{},\"lanes\":[]}";
 
 #[test]
@@ -152,7 +153,7 @@ impl PlanPublisher for Mock {
         if self.case == "wrong-command" {
             args[0] = "finish".into();
         }
-        Ok((args.into(), self.case != "legacy"))
+        Ok((args.into(), !matches!(self.case, "legacy" | "fail-plan")))
     }
 
     fn replay_compiler_plan(
@@ -168,10 +169,11 @@ impl PlanPublisher for Mock {
         );
         match self.case {
             "broken" => Err(2),
-            "missing" | "legacy" | "fail-checkout" => Err(3),
+            "missing" | "legacy" | "fail-checkout" | "fail-plan" => Err(3),
             "corrupt" => Ok(b"{".to_vec()),
             "crlf" => Ok([SAVED, b"\r\n\n\r"].concat()),
             "bare" => Ok(SAVED.to_vec()),
+            "work" => Ok([ACTIVE, b"\r\n"].concat()),
             _ => Ok([SAVED, b"\n"].concat()),
         }
     }
@@ -179,6 +181,10 @@ impl PlanPublisher for Mock {
         self.calls.push("parse");
         if bytes == b"{" {
             return Err(1);
+        }
+        if self.case == "work" {
+            assert_eq!(bytes, [ACTIVE, b"\r\n"].concat());
+            return Ok((1, 1));
         }
         assert!(bytes.starts_with(SAVED));
         Ok((0, 0))
@@ -235,6 +241,9 @@ impl PlanPublisher for Mock {
                 "500"
             ]
         );
+        if self.case == "fail-plan" {
+            return Err(3);
+        }
         self.plan = Some(b"compiler".to_vec());
         Ok(())
     }
@@ -242,17 +251,22 @@ impl PlanPublisher for Mock {
 
 #[test]
 fn replay_normalizes_only_the_final_line_ending_before_rename() {
-    for case in ["hit", "crlf", "bare"] {
+    for (case, bytes, counts) in [
+        ("hit", SAVED, (0, 0)),
+        ("crlf", SAVED, (0, 0)),
+        ("bare", SAVED, (0, 0)),
+        ("work", ACTIVE, (1, 1)),
+    ] {
         let mut io = Mock {
             case,
             ..Mock::default()
         };
-        assert_eq!(run_module_cache(&mut io, "compiler"), Ok(Some((0, 0))));
+        assert_eq!(run_module_cache(&mut io, "compiler"), Ok(Some(counts)));
         assert_eq!(
             io.calls,
             ["which", "request", "replay", "parse", "write", "rename"]
         );
-        assert_eq!(io.plan.unwrap(), [SAVED, b"\n"].concat());
+        assert_eq!(io.plan.unwrap(), [bytes, b"\n"].concat());
         assert!(io.partial.is_none());
     }
 }
@@ -286,6 +300,7 @@ fn failure_never_publishes_a_partial_or_falls_back_to_a_different_planner() {
         ("write-error", 3, "write"),
         ("rename-error", 3, "rename"),
         ("fail-checkout", 3, "checkout"),
+        ("fail-plan", 3, "plan"),
     ] {
         let mut io = Mock {
             case,
@@ -293,7 +308,8 @@ fn failure_never_publishes_a_partial_or_falls_back_to_a_different_planner() {
         };
         assert_eq!(run_module_cache(&mut io, "compiler"), Err(code), "{case}");
         assert_eq!(io.calls.last(), Some(&last));
-        assert!(!io.calls.contains(&"plan"));
+        assert_eq!(io.calls.contains(&"plan"), case == "fail-plan");
+        assert_eq!(io.calls.contains(&"checkout"), case == "fail-checkout");
         assert!(io.plan.is_none());
     }
     let mut io = Mock::default();
