@@ -22,6 +22,136 @@ fn fits_lake_batch(count: usize, used: usize, bytes: usize) -> bool {
     count < 512 && used <= 49152 && bytes <= 49152 - used
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(command => ensures
+    bound ==> command.0@ == "lake"@ && command.1 is None,
+    !bound ==> command.0@ == "bash"@ && command.1 is Some
+        && command.1->Some_0@[0]@ == "tools/scripts/worktree/lean-cache-run.sh"@
+        && command.1->Some_0@[1]@ == "lake"@
+        && command.1->Some_0@[2]@ == "-d"@
+        && command.1->Some_0@[3]@ == "tools/lean-inspector-reg"@,
+))]
+fn lake_launcher(bound: bool) -> (&'static str, Option<[&'static str; 4]>) {
+    if bound {
+        ("lake", None)
+    } else {
+        (
+            "bash",
+            Some([
+                "tools/scripts/worktree/lean-cache-run.sh",
+                "lake",
+                "-d",
+                "tools/lean-inspector-reg",
+            ]),
+        )
+    }
+}
+
+// Observations for the original build_roots loop. Formatting one target
+// reads its package from the plan. A command either builds the given slice
+// in order or returns an error. The loop must not dispatch past a failure.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn argument_bytes(batch: Seq<String>) -> nat
+    decreases batch.len()
+{
+    if batch.len() == 0 { 0 } else {
+        argument_bytes(batch.drop_last()) + vstd::utf8::encode_utf8(batch.last()@).len() + 1
+    }
+}
+
+trait Lake {
+    type Error;
+    spec fn targets(&self) -> spec_fn(String) -> Result<String,Self::Error>;
+    spec fn completed(&self) -> Seq<String>;
+    spec fn errors(&self) -> Seq<Self::Error>;
+    spec fn last_error(&self) -> Option<Self::Error>;
+
+    fn target(&self, root: &String) -> (r: Result<String,Self::Error>)
+        ensures r == (self.targets())(*root),
+            r is Ok ==> vstd::utf8::encode_utf8(r->Ok_0@).len() < usize::MAX;
+    fn empty(&self) -> Self::Error;
+    fn build(&mut self, batch: &[String]) -> (r: Result<(),Self::Error>)
+        requires
+            0 < batch.len() <= 512,
+            batch.len() == 1 || argument_bytes(batch@) <= 49152,
+        ensures
+            final(self).targets() == old(self).targets(),
+            match r {
+                Ok(()) => final(self).completed() == old(self).completed() + batch@
+                    && final(self).errors() == old(self).errors() && final(self).last_error() is None,
+                Err(e) => final(self).completed() == old(self).completed()
+                    && final(self).errors() == old(self).errors().push(e) && final(self).last_error() == Some(e),
+            };
+}
+
+spec fn processed<L: Lake>(start: &L, roots: Seq<String>, built: Seq<String>, n: int) -> bool {
+    built.len() == start.completed().len() + n &&
+    forall|j:int| 0 <= j < n ==> (start.targets())(#[trigger] roots[j]) ==
+        Ok(built[start.completed().len()+j])
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Lake {
+    type Error;
+    fn target(&self, root: &String) -> Result<String, Self::Error>;
+    fn empty(&self) -> Self::Error;
+    fn build(&mut self, batch: &[String]) -> Result<(), Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    roots.len() == 0 ==> result is Err && final(io).completed() == old(io).completed()
+        && final(io).errors() == old(io).errors(),
+    result is Ok ==> roots.len() > 0 && final(io).errors() == old(io).errors()
+        && processed(old(io),roots@,final(io).completed(),roots.len() as int),
+    result is Err ==> (final(io).errors() == old(io).errors().push(result->Err_0)
+        && final(io).last_error() == Some(result->Err_0))
+        || (final(io).errors() == old(io).errors() && (roots.len() == 0 ||
+            exists|i:int| 0 <= i < roots.len() && (old(io).targets())(#[trigger] roots@[i]) == Err(result->Err_0))),
+))]
+fn build_roots<L: Lake>(io: &mut L, roots: &[String]) -> Result<(), L::Error> {
+    let mut batch: Vec<String> = Vec::new();
+    let mut used = 0;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= roots.len(),
+            batch.len() <= 512,
+            (i == 0) == (batch.len() == 0),
+            i == 0 ==> io.completed() == old(io).completed(),
+            used == argument_bytes(batch@),
+            batch.len() == 1 || used <= 49152,
+            io.targets() == old(io).targets(),
+            io.errors() == old(io).errors(),
+            processed(old(io),roots@,io.completed() + batch@,i as int),
+        decreases roots.len() - i,
+    ))]
+    while i < roots.len() {
+        let target = io.target(&roots[i])?;
+        let bytes = target.as_str().as_bytes().len() + 1;
+        if !fits_lake_batch(batch.len(), used, bytes) && !batch.is_empty() {
+            io.build(batch.as_slice())?;
+            used = 0;
+            batch.clear();
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(batch@.len() == 0 ==> argument_bytes(batch@) == 0);
+            assert(argument_bytes(batch@.push(target)) == used + bytes) by {
+                vstd::assert_seqs_equal!(batch@.push(target).drop_last(),batch@);
+            }
+            assert(processed(old(io),roots@,io.completed() + batch@.push(target),i+1));
+        }
+        used += bytes;
+        batch.push(target);
+        i += 1;
+    }
+    if batch.is_empty() {
+        return Err(io.empty());
+    }
+    io.build(batch.as_slice())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -216,53 +346,79 @@ pub mod runtime {
         );
         assert!(fits_lake_batch(1, 49151, 1));
         assert!(!fits_lake_batch(1, 49151, 2));
+
+        // Account for the argument separator, UTF-8 bytes and an oversized
+        // singleton just as in the original loop. No target is truncated.
+        let overhead = "@sample/+:olean".len() + 1;
+        let first = "界".repeat(8_000);
+        let next = "a".repeat(49_152 - first.len() - 2 * overhead);
+        let huge = "x".repeat(49_152);
+        for name in [&first, &next, &huge] {
+            modules[name] = json!({"package":"sample"});
+        }
+        let mut sizes = Vec::new();
+        build_roots(&modules, &[first, next, huge, roots[0].clone()], |cmd| {
+            sizes.push(
+                cmd.get_args()
+                    .filter_map(|s| s.to_str().filter(|arg| arg.starts_with('@')))
+                    .map(|s| s.len() + 1)
+                    .sum::<usize>(),
+            );
+            Ok(ExitStatus::from_raw(0))
+        })
+        .unwrap();
+        assert_eq!(
+            sizes,
+            [49_152, 49_152 + overhead, roots[0].len() + overhead]
+        );
     }
 
-    fn build_roots(
-        modules: &Value,
-        roots: &[String],
-        mut run: impl FnMut(&mut Command) -> std::io::Result<std::process::ExitStatus>,
-    ) -> Result<()> {
-        let mut build = |targets: &[String]| -> Result<()> {
-            let mut command = if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
-                // The bound worker runs in its own prepared Lake checkout.
-                Command::new("lake")
-            } else {
-                let mut launcher = Command::new("bash");
-                launcher.args([
-                    "tools/scripts/worktree/lean-cache-run.sh",
-                    "lake",
-                    "-d",
-                    "tools/lean-inspector-reg",
-                ]);
-                launcher
-            };
-            let status = run(command
-                .arg("build")
-                .args(targets)
-                .stdout(Stdio::from(std::io::stderr())))?;
+    struct Builder<'a, F> {
+        modules: &'a Value,
+        run: F,
+    }
+
+    impl<F: FnMut(&mut Command) -> std::io::Result<std::process::ExitStatus>> Lake for Builder<'_, F> {
+        type Error = Box<dyn std::error::Error>;
+
+        // verus-boundary 5091bd5c1f7429acf09b5c594ec0c7bd6f51d2c699de3a5a8d0744821a67093e Read the package field from the original plan and format one owned @package/+module:olean argument. A Rust String fits below usize::MAX bytes.
+        fn target(&self, name: &String) -> Result<String> {
+            let package = field(&self.modules[name], "package")?;
+            Ok(format!("@{package}/+{name}:olean"))
+        }
+
+        // verus-boundary 0c451b3de79175a254c1a04e5ef09f2630b9b133699ee87c32d4671d50fc78d1 Convert the empty-root diagnostic into the command error type.
+        fn empty(&self) -> Self::Error {
+            "empty compiler roots".into()
+        }
+
+        // verus-boundary 09ff0a27a9546223361144822b4c25c7dd0c8075f5f396e2cb9ceee558cf7853 Invoke the verified Lake launcher with the supplied batch and forward process I/O errors or its unsuccessful status.
+        fn build(&mut self, targets: &[String]) -> Result<()> {
+            let (program, args) = lake_launcher(option_env!("LEAN_CACHE_REPOSITORY").is_some());
+            let mut command = Command::new(program);
+            if let Some(args) = args {
+                command.args(args);
+            }
+            let status = (self.run)(
+                command
+                    .arg("build")
+                    .args(targets)
+                    .stdout(Stdio::from(std::io::stderr())),
+            )?;
             if !status.success() {
                 return Err(format!("assigned Lake build failed: {status}").into());
             }
             Ok(())
-        };
-        let mut batch = Vec::new();
-        let mut used = 0;
-        for name in roots {
-            let package = field(&modules[name], "package")?;
-            let target = format!("@{package}/+{name}:olean");
-            if !fits_lake_batch(batch.len(), used, target.len() + 1) && !batch.is_empty() {
-                build(&batch)?;
-                used = 0;
-                batch.clear();
-            }
-            used += target.len() + 1;
-            batch.push(target);
         }
-        if batch.is_empty() {
-            return Err("empty compiler roots".into());
-        }
-        build(&batch)
+    }
+
+    // verus-boundary de4a57c261bbed62d371dd2e2e882f7638facbfd0fadab9b86adb997864123eb Bind the module JSON and process callback to the verified build_roots loop.
+    fn build_roots(
+        modules: &Value,
+        roots: &[String],
+        run: impl FnMut(&mut Command) -> std::io::Result<std::process::ExitStatus>,
+    ) -> Result<()> {
+        super::build_roots(&mut Builder { modules, run }, roots)
     }
 
     fn late_address(mut row: Value, enabled: &mut bool, dir: &Scratch) -> Result<Option<Value>> {
