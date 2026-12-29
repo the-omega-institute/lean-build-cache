@@ -2544,3 +2544,144 @@ fn waves_preserve_assignment_order_and_the_first_transport_failure() {
         assert_eq!(io.log, calls[..(i + 1).min(calls.len())]);
     }
 }
+
+#[derive(Default)]
+struct RoundMock {
+    events: Vec<&'static str>,
+    requests: Vec<(u64, u64)>,
+    fail: Option<usize>,
+    reply: controller::Planned,
+    completed: bool,
+    failed: bool,
+}
+impl RoundMock {
+    fn record(&mut self, name: &'static str) -> std::result::Result<(), &'static str> {
+        self.events.push(name);
+        if self.fail == Some(self.events.len()) {
+            Err(name)
+        } else {
+            Ok(())
+        }
+    }
+}
+impl controller::RoundIo for RoundMock {
+    type Error = &'static str;
+    fn plan(&mut self, n: u64, k: u64) -> std::result::Result<controller::Planned, Self::Error> {
+        self.requests.push((n, k));
+        self.record("plan")?;
+        Ok(self.reply)
+    }
+    fn progress(&mut self, changed: bool) -> std::result::Result<(), Self::Error> {
+        self.record(if changed { "progress" } else { "unchanged" })
+    }
+    fn poll(&mut self) -> std::result::Result<(bool, bool), Self::Error> {
+        self.record("poll")?;
+        Ok((self.completed, self.failed))
+    }
+    fn recover(&mut self) -> std::result::Result<(), Self::Error> {
+        self.record("recover")
+    }
+    fn pause(&mut self, seconds: u64) {
+        assert_eq!(seconds, 30);
+        self.events.push("pause");
+    }
+}
+
+#[test]
+fn again_appends_batches_before_polling_then_resets_only_the_wave_count() {
+    use controller::{Cursor::*, dispatch_step};
+    let mut io = RoundMock {
+        reply: (Some((256, 256)), true, true),
+        ..Default::default()
+    };
+    assert_eq!(dispatch_step(&mut io, Round(0), 0, 0, 0), Ok(None));
+    assert_eq!(
+        dispatch_step(&mut io, Round(0), 500, 0, 0),
+        Ok(Some(Again(256, 256)))
+    );
+    assert_eq!(io.events, ["plan"]);
+    io.reply = (Some((500, 500)), false, true);
+    assert_eq!(
+        dispatch_step(&mut io, Again(256, 256), 244, 0, 256),
+        Ok(Some(Round(500)))
+    );
+    assert_eq!(
+        io.events,
+        ["plan", "plan", "progress", "poll", "unchanged", "pause"]
+    );
+    io.events.clear();
+    io.reply = (None, true, true);
+    io.completed = true;
+    assert_eq!(
+        dispatch_step(&mut io, Round(500), 0, 0, 500),
+        Ok(Some(Round(500)))
+    );
+    assert_eq!(io.events, ["plan", "poll", "progress"]);
+    assert_eq!(io.requests, [(0, 0), (256, 256), (500, 0)]);
+}
+
+#[test]
+fn only_unfinished_quiet_waves_pause_and_failures_refresh_before_progress() {
+    use controller::{Cursor::*, dispatch_step};
+    for wait in [true, false] {
+        for (completed, failed) in [(true, true), (true, false), (false, false)] {
+            let mut io = RoundMock {
+                reply: (Some((101, 1)), false, wait),
+                completed,
+                failed,
+                ..Default::default()
+            };
+            assert_eq!(
+                dispatch_step(&mut io, Round(100), 0, 1, 0),
+                Ok(Some(Round(101)))
+            );
+            assert_eq!(io.requests, [(100, 0)]);
+            let mut events = vec!["plan", "poll"];
+            if failed {
+                events.push("recover");
+            }
+            events.push(if completed { "progress" } else { "unchanged" });
+            if wait && !completed {
+                events.push("pause");
+            }
+            assert_eq!(io.events, events);
+        }
+    }
+}
+
+#[test]
+fn any_wave_error_stops_before_the_next_round() {
+    use controller::{Cursor::*, dispatch_step};
+    let expected = ["plan", "progress", "poll", "recover", "progress"];
+    for i in 0..expected.len() {
+        let mut io = RoundMock {
+            fail: Some(i + 1),
+            reply: (Some((2, 2)), false, true),
+            failed: true,
+            completed: true,
+            ..Default::default()
+        };
+        assert_eq!(dispatch_step(&mut io, Round(0), 7, 0, 0), Err(expected[i]));
+        assert_eq!(io.events, expected[..=i]);
+        assert_eq!(io.requests, [(0, 0)]);
+    }
+}
+
+#[test]
+fn partial_wave_retains_only_the_failed_job_for_refresh() {
+    let mut failures = vec![];
+    let mut completed = false;
+    controller::record_outcome(
+        &mut failures,
+        &mut completed,
+        52,
+        7,
+        "failure",
+        Some(("units", vec![11, 12])),
+    );
+    assert!(completed);
+    completed = false;
+    controller::record_outcome(&mut failures, &mut completed, 52, 8, "success", None);
+    assert!(completed);
+    assert_eq!(failures, [(52, 7, "units", vec![11, 12], "failure")]);
+}

@@ -2893,6 +2893,169 @@ fn dispatch_phase(matrix: bool, phase: &str) -> &str {
     if matrix { "matrix" } else { phase }
 }
 
+// One iteration per publisher response. GitHub may take arbitrarily long
+// to finish a job, so the host drives the loop. No time bound is assumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cursor {
+    Round(u64),
+    Again(u64, u64),
+}
+pub(crate) type Planned = (Option<(u64, u64)>, bool, bool);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+enum RoundEvent<E>{
+    Plan(u64,u64,Result<Planned,E>),
+    Progress(bool,Result<(),E>),
+    Poll(Result<(bool,bool),E>),
+    Recover(Result<(),E>),
+    Pause(u64),
+}
+trait RoundIo {
+    type Error;
+    spec fn events(&self)->Seq<RoundEvent<Self::Error>>;
+    fn plan(&mut self,serial:u64,sent:u64)->(r:Result<Planned,Self::Error>)
+        ensures final(self).events()==old(self).events().push(RoundEvent::Plan(serial,sent,r));
+    fn progress(&mut self,changed:bool)->(r:Result<(),Self::Error>)
+        ensures final(self).events()==old(self).events().push(RoundEvent::Progress(changed,r));
+    fn poll(&mut self)->(r:Result<(bool,bool),Self::Error>)
+        ensures final(self).events()==old(self).events().push(RoundEvent::Poll(r));
+    fn recover(&mut self)->(r:Result<(),Self::Error>)
+        ensures final(self).events()==old(self).events().push(RoundEvent::Recover(r));
+    fn pause(&mut self,seconds:u64)
+        ensures final(self).events()==old(self).events().push(RoundEvent::Pause(seconds));
+}
+spec fn after_results<E>(s:Seq<RoundEvent<E>>,i:int,serial:u64,completed:bool,wait:bool,out:Result<Option<Cursor>,E>)->bool{
+    0<=i<s.len() && match s[i]{
+        RoundEvent::Progress(c,Err(e))=>c==completed && i+1==s.len() && out==Err(e),
+        RoundEvent::Progress(c,Ok(()))=>c==completed && out==Ok(Some(Cursor::Round(serial)))
+            && if !completed && wait {i+2==s.len() && s[i+1]==RoundEvent::<E>::Pause(30)}
+                else {i+1==s.len()},
+        _=>false,
+    }
+}
+spec fn poll_log<E>(s:Seq<RoundEvent<E>>,i:int,serial:u64,wait:bool,out:Result<Option<Cursor>,E>)->bool{
+    0<=i<s.len() && match s[i]{
+        RoundEvent::Poll(Err(e))=>i+1==s.len() && out==Err(e),
+        RoundEvent::Poll(Ok((c,false)))=>after_results(s,i+1,serial,c,wait,out),
+        RoundEvent::Poll(Ok((c,true)))=>i+1<s.len() && match s[i+1] {
+            RoundEvent::Recover(Err(e))=>i+2==s.len() && out==Err(e),
+            RoundEvent::Recover(Ok(()))=>after_results(s,i+2,serial,c,wait,out),
+            _=>false,
+        },
+        _=>false,
+    }
+}
+spec fn before_poll<E>(s:Seq<RoundEvent<E>>,i:int,serial:u64,sent:u64,wait:bool,out:Result<Option<Cursor>,E>)->bool{
+    if sent>0 && serial==sent {
+        0<=i<s.len() && match s[i] {
+            RoundEvent::Progress(true,Err(e))=>i+1==s.len() && out==Err(e),
+            RoundEvent::Progress(true,Ok(()))=>poll_log(s,i+1,serial,wait,out),
+            _=>false,
+        }
+    }else{poll_log(s,i,serial,wait,out)}
+}
+spec fn dispatch_log<E>(s:Seq<RoundEvent<E>>,i:int,serial:u64,sent:u64,out:Result<Option<Cursor>,E>)->bool{
+    0<=i<s.len() && match s[i] {
+        RoundEvent::Plan(n,k,result)=>n==serial && k==sent && match result {
+            Err(e)=>i+1==s.len() && out==Err(e),
+            Ok((Some((a,b)),true,_))=>i+1==s.len() && out==Ok(Some(Cursor::Again(a,b))),
+            Ok((Some((a,b)),false,wait))=>before_poll(s,i+1,a,b,wait,out),
+            Ok((None,_,wait))=>before_poll(s,i+1,serial,sent,wait,out),
+        },
+        _=>false,
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+pub(crate) trait RoundIo {
+    type Error;
+    fn plan(&mut self, serial: u64, sent: u64) -> Result<Planned, Self::Error>;
+    fn progress(&mut self, changed: bool) -> Result<(), Self::Error>;
+    fn poll(&mut self) -> Result<(bool, bool), Self::Error>;
+    fn recover(&mut self) -> Result<(), Self::Error>;
+    fn pause(&mut self, seconds: u64);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    final(io).events().take(old(io).events().len() as int)==old(io).events(),
+    match cursor{
+        Cursor::Round(n)=>if waiting==0 && lanes==0 && active==0 {
+            final(io).events()==old(io).events() && out==Ok(None)
+        }else{dispatch_log(final(io).events(),old(io).events().len() as int,n,0,out)},
+        Cursor::Again(n,k)=>dispatch_log(final(io).events(),old(io).events().len() as int,n,k,out),
+    },
+))]
+pub(crate) fn dispatch_step<T: RoundIo>(
+    io: &mut T,
+    cursor: Cursor,
+    waiting: usize,
+    lanes: usize,
+    active: usize,
+) -> Result<Option<Cursor>, T::Error> {
+    let (serial, sent) = match cursor {
+        Cursor::Round(n) => {
+            if !work_left(waiting, lanes, active) {
+                return Ok(None);
+            }
+            (n, 0)
+        }
+        Cursor::Again(n, k) => (n, k),
+    };
+    let (new, again, wait) = io.plan(serial, sent)?;
+    let (serial, sent) = match new {
+        Some((a, b)) => {
+            if again {
+                return Ok(Some(Cursor::Again(a, b)));
+            }
+            (a, b)
+        }
+        None => (serial, sent),
+    };
+    if first_wave(sent, serial) {
+        io.progress(true)?;
+    }
+    let (completed, failed) = io.poll()?;
+    if failed {
+        io.recover()?;
+    }
+    io.progress(completed)?;
+    if wave_pause(completed, wait) {
+        io.pause(30);
+    }
+    Ok(Some(Cursor::Round(serial)))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==if matrix {Some("matrix")}else{phase},
+))]
+fn observed_phase(matrix: bool, phase: Option<&str>) -> Option<&str> {
+    if matrix { Some("matrix") } else { phase }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(
+    ensures final(failed)@==match retry {Some((phase,values))=>old(failed)@.push((id,batch,phase,values,conclusion)),None=>old(failed)@},
+        *final(completed),
+))]
+pub(crate) fn record_outcome<P, V, C>(
+    failed: &mut Vec<(u64, u64, P, V, C)>,
+    completed: &mut bool,
+    id: u64,
+    batch: u64,
+    conclusion: C,
+    retry: Option<(P, V)>,
+) {
+    if let Some((phase, values)) = retry {
+        failed.push((id, batch, phase, values, conclusion));
+    }
+    *completed = true;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==(batches!=0)))]
+fn still_active(batches: usize) -> bool {
+    batches != 0
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -4507,69 +4670,73 @@ pub mod runtime {
         }
     }
 
-    fn dispatch_ready(
-        opts: &Options,
-        root: &Path,
-        schedule: &mut Schedule<'_>,
-        active: &mut Active,
-        query: &mut Query<'_>,
-        refresh: &mut Refresh<'_>,
-        progress: &Progress,
-    ) -> Result<()> {
-        let mut client = github(root)?;
-        // The workflow installs the same pinned chrono-ci classifier as the
-        // original publisher-dispatch profile. Fail before the first POST.
-        let classifier = env::current_exe()?.with_file_name("chrono-ci");
-        if !classifier.is_file() {
-            return Err("invalid workflow dispatch classifier".into());
-        }
-        let classifier = classifier.to_str().ok_or("invalid classifier path")?;
-        let mut runs = BTreeMap::<u64, Run>::new();
-        let mut attempts = json!({});
-        let mut serial = 0;
-        let matrix = opts.matrix;
-        while work_left(schedule.waiting.len(), schedule.lanes.len(), active.len()) {
-            let mut sent = 0;
-            let wait = loop {
-                let mut wave = publisher(
-                    "plan-compiler-dispatch",
-                    &schedule.request(opts, active.len(), serial, sent),
-                    None,
-                    root,
-                )?;
-                let groups: Vec<Group> = serde_json::from_value(wave["groups"].take())?;
-                let wait = wave["wait"].as_bool().ok_or("missing dispatch wait")?;
-                let mut io = Submission {
-                    schedule,
-                    query,
-                    client: &mut client,
-                    root,
-                    classifier,
-                    progress,
-                    runs: &mut runs,
-                    active,
-                    wave: &wave,
-                    start: String::new(),
-                };
-                let Some(next) =
-                    send_wave(&mut io, serial, groups, matrix).map_err(|e| match e {
+    struct Round<'a, 'p, 'q, 'r> {
+        opts: &'a Options,
+        root: &'a Path,
+        schedule: &'a mut Schedule<'p>,
+        active: &'a mut Active,
+        query: &'a mut Query<'q>,
+        refresh: &'a mut Refresh<'r>,
+        progress: &'a Progress,
+        client: GitHub<Process>,
+        classifier: &'a str,
+        runs: BTreeMap<u64, Run>,
+        attempts: Value,
+        failed: Vec<Failed>,
+    }
+    impl RoundIo for Round<'_, '_, '_, '_> {
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary f7b63c3931955f6289bccff10f5c7faf9ce901680302120b732e14bffa0162a8 Serialize the dispatch graph for plan-compiler-dispatch, extract the wait and again fields through serde, bind send_wave to the submission adapter and translate its diagnostics.
+        fn plan(&mut self, serial: u64, sent: u64) -> Result<Planned> {
+            let mut wave = publisher(
+                "plan-compiler-dispatch",
+                &self
+                    .schedule
+                    .request(self.opts, self.active.len(), serial, sent),
+                None,
+                self.root,
+            )?;
+            let groups: Vec<Group> = serde_json::from_value(wave["groups"].take())?;
+            let wait = wave["wait"].as_bool().ok_or("missing dispatch wait")?;
+            let mut io = Submission {
+                schedule: self.schedule,
+                query: self.query,
+                client: &mut self.client,
+                root: self.root,
+                classifier: self.classifier,
+                progress: self.progress,
+                runs: &mut self.runs,
+                active: self.active,
+                wave: &wave,
+                start: String::new(),
+            };
+            let next = send_wave(&mut io, serial, groups, self.opts.matrix).map_err(
+                |e| -> Self::Error {
+                    match e {
                         WaveFault::NotSingle => "unexpected dispatch wave".into(),
                         WaveFault::Duplicate => {
                             "multiple assignments resolved to the same workflow run".into()
                         }
                         WaveFault::Io(err) => err,
-                    })?
-                else {
-                    break wait;
-                };
-                (serial, sent) = next;
-                if wave["again"] != true {
-                    break wait;
-                }
-            };
-            if first_wave(sent, serial) {
-                progress.report(schedule, active, true, None)?;
-            }
+                    }
+                },
+            )?;
+            Ok((next, wave["again"] == true, wait))
+        }
+        // verus-boundary 48cbb61f964fb1140469cf31a904cf3c669cea5bd5c4f8fdc608f9be1b5fd9f7 Forward the verified change flag and live job bindings to the locked progress reporter.
+        fn progress(&mut self, changed: bool) -> Result<()> {
+            self.progress
+                .report(self.schedule, self.active, changed, None)
+        }
+        // verus-boundary f37046bacd6a663187164f2038162d7c716cfa058a7c38fd9bc17e58af047697 Iterate the GitHub page and active BTreeMap, binding observed_phase, process_job and record_outcome to publisher results, artifact I/O and run membership. Retain only still_active batch sets and return the two observed change flags.
+        fn poll(&mut self) -> Result<(bool, bool)> {
+            let matrix = self.opts.matrix;
+            let runs = &mut self.runs;
+            let client = &mut self.client;
+            let active = &mut *self.active;
+            let query = &mut *self.query;
+            let schedule = &mut *self.schedule;
+            let root = self.root;
             let start = runs
                 .values()
                 .map(|r| r.start.as_str())
@@ -4581,17 +4748,11 @@ pub mod runtime {
             }
             let mut failed = Vec::new();
             let mut completed = false;
-            for (&id, run) in &mut runs {
+            for (&id, run) in runs.iter_mut() {
+                let phase = active.get(&run.first).map(|entry| entry.0.as_str());
                 let title = client.title(
                     run.first,
-                    if matrix {
-                        "matrix"
-                    } else {
-                        &active
-                            .get(&run.first)
-                            .ok_or("missing active compiler job")?
-                            .0
-                    },
+                    observed_phase(matrix, phase).ok_or("missing active compiler job")?,
                 );
                 let results =
                     client.results(id, &title, &run.batches, recent.get(&id), matrix, query)?;
@@ -4608,21 +4769,73 @@ pub mod runtime {
                         JobFault::Unassigned => "unassigned batch".into(),
                         JobFault::Artifact(err) => err,
                     })?;
-                    if let Some((phase, values)) = retry {
-                        failed.push((id, batch, phase, values, conclusion));
-                    }
-                    completed = true;
+                    record_outcome(&mut failed, &mut completed, id, batch, conclusion, retry);
                 }
             }
-            runs.retain(|_, r| !r.batches.is_empty());
-            if !failed.is_empty() {
-                attempts =
-                    recover_dispatch(schedule, &failed, active, attempts, matrix, refresh, query)?;
-            }
-            progress.report(schedule, active, completed, None)?;
-            if wave_pause(completed, wait) {
-                client.api.exec.pause(30);
-            }
+            runs.retain(|_, r| still_active(r.batches.len()));
+            self.failed = failed;
+            Ok((completed, !self.failed.is_empty()))
+        }
+        // verus-boundary c34bac1dd3060711ff0663719f45de4ad79dcece23e2171215a3bc6577cdfc54 Move the failed assignments and saved JSON attempt counters to recover_dispatch, retaining the returned counters for the next publisher query.
+        fn recover(&mut self) -> Result<()> {
+            let failed = std::mem::take(&mut self.failed);
+            self.attempts = recover_dispatch(
+                self.schedule,
+                &failed,
+                self.active,
+                self.attempts.take(),
+                self.opts.matrix,
+                self.refresh,
+                self.query,
+            )?;
+            Ok(())
+        }
+        // verus-boundary 6232f92083ede9897b91cefbfbf023f08aa8ba96e8db860f9431cf450c9d3a3c Forward the delay chosen by dispatch_step to the host clock.
+        fn pause(&mut self, seconds: u64) {
+            self.client.api.exec.pause(seconds)
+        }
+    }
+
+    // verus-boundary db9bb817d830209d37b5bb7d422295f7001ddecba7777b00232b4d0344d77fd1 Open the GitHub process client and sibling classifier, then drive dispatch_step with live collection sizes until the verified cursor stops. The host controls external response time and loop liveness.
+    fn dispatch_ready(
+        opts: &Options,
+        root: &Path,
+        schedule: &mut Schedule<'_>,
+        active: &mut Active,
+        query: &mut Query<'_>,
+        refresh: &mut Refresh<'_>,
+        progress: &Progress,
+    ) -> Result<()> {
+        let client = github(root)?;
+        // The workflow installs the same pinned chrono-ci classifier as the
+        // original publisher-dispatch profile. Fail before the first POST.
+        let classifier = env::current_exe()?.with_file_name("chrono-ci");
+        if !classifier.is_file() {
+            return Err("invalid workflow dispatch classifier".into());
+        }
+        let classifier = classifier.to_str().ok_or("invalid classifier path")?;
+        let mut io = Round {
+            opts,
+            root,
+            schedule,
+            active,
+            query,
+            refresh,
+            progress,
+            client,
+            classifier,
+            runs: BTreeMap::new(),
+            attempts: json!({}),
+            failed: Vec::new(),
+        };
+        let mut cursor = Some(Cursor::Round(0));
+        while let Some(step) = cursor {
+            let counts = (
+                io.schedule.waiting.len(),
+                io.schedule.lanes.len(),
+                io.active.len(),
+            );
+            cursor = dispatch_step(&mut io, step, counts.0, counts.1, counts.2)?;
         }
         Ok(())
     }
