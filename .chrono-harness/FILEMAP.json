@@ -3012,6 +3012,10 @@
         {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/dispatch_action.rs"
         }
       ],
       "verification": {
@@ -3664,6 +3668,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/dispatch_action.rs"
         }
       ],
       "verification": {
@@ -4743,6 +4751,10 @@
         {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/dispatch_action.rs"
         }
       ],
       "verification": {
@@ -4768,6 +4780,10 @@
         {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/dispatch_action.rs"
         }
       ],
       "verification": {
@@ -4793,6 +4809,10 @@
         {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/dispatch_action.rs"
         }
       ],
       "verification": {
@@ -4838,6 +4858,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/staged_compiler.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/dispatch_action.rs"
         }
       ],
       "verification": {
@@ -4867,6 +4891,31 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/release_catalog.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/src/dispatch_action.rs",
+      "owner": "compiler-cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
         }
       ],
       "verification": {

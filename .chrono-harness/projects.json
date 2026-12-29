@@ -394,7 +394,8 @@
             "catalog_transport::",
             "staged_asset::",
             "release_catalog::",
-            "staged_compiler::runtime::"
+            "staged_compiler::runtime::",
+            "dispatch_action::"
           ]
         }
       },
