@@ -1968,6 +1968,187 @@ fn unit_phase(s: &str) -> bool {
     s == "units"
 }
 
+#[derive(Clone, Copy)]
+struct Limits {
+    active: Option<u64>,
+    units: u64,
+    shards: u64,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out.active is None, out.units==3,out.shards==1,
+))]
+fn initial_limits() -> Limits {
+    Limits {
+        active: None,
+        units: 3,
+        shards: 1,
+    }
+}
+
+// Only a positive CLI number can override its own budget.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out is Some <==> n>0 && (flag@=="--max-active"@ || flag@=="--units-per-batch"@ || flag@=="--shards-per-batch"@),
+    out is Some ==> ({
+        let r=out->Some_0;
+        r.active==(if flag@=="--max-active"@ {Some(n)}else{before.active}) &&
+        r.units==(if flag@=="--units-per-batch"@ {n}else{before.units}) &&
+        r.shards==(if flag@=="--shards-per-batch"@ {n}else{before.shards})
+    }),
+))]
+fn override_limit(before: Limits, flag: &str, n: u64) -> Option<Limits> {
+    if !positive(n) {
+        return None;
+    }
+    if flag == "--max-active" {
+        Some(Limits {
+            active: Some(n),
+            ..before
+        })
+    } else if flag == "--units-per-batch" {
+        Some(Limits { units: n, ..before })
+    } else if flag == "--shards-per-batch" {
+        Some(Limits {
+            shards: n,
+            ..before
+        })
+    } else {
+        None
+    }
+}
+
+enum Destination<P> {
+    Prepare(P),
+    Dispatch(P),
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out is Ok <==> plan is Some && directory.is_some()==prepare && pending.is_some()!=prepare,
+    match out {
+        Ok((p,Destination::Prepare(d)))=> prepare && plan==Some(p) && directory==Some(d) && pending is None,
+        Ok((p,Destination::Dispatch(q)))=> !prepare && plan==Some(p) && pending==Some(q) && directory is None,
+        Err(e)=>e@==if plan is None {"expected --plan"@}else if prepare {"--prepare-only requires --directory"@}
+            else {"dispatch requires --pending"@},
+    }
+))]
+fn destination<P>(
+    plan: Option<P>,
+    prepare: bool,
+    directory: Option<P>,
+    pending: Option<P>,
+) -> Result<(P, Destination<P>), &'static str> {
+    if !valid_inputs(
+        plan.is_some(),
+        prepare,
+        directory.is_some(),
+        pending.is_some(),
+    ) {
+        return Err(if plan.is_none() {
+            "expected --plan"
+        } else if prepare {
+            "--prepare-only requires --directory"
+        } else {
+            "dispatch requires --pending"
+        });
+    }
+    Ok((
+        plan.unwrap(),
+        if prepare {
+            Destination::Prepare(directory.unwrap())
+        } else {
+            Destination::Dispatch(pending.unwrap())
+        },
+    ))
+}
+
+enum ArgName {
+    Plan,
+    Directory,
+    Pending,
+    Limit,
+    Unknown,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (out is Plan)==(s@=="--plan"@),
+    (out is Directory)==(s@=="--directory"@),
+    (out is Pending)==(s@=="--pending"@),
+    (out is Limit)==(s@=="--max-active"@ || s@=="--units-per-batch"@ || s@=="--shards-per-batch"@),
+))]
+fn argument_name(s: &str) -> ArgName {
+    if s == "--plan" {
+        ArgName::Plan
+    } else if s == "--directory" {
+        ArgName::Directory
+    } else if s == "--pending" {
+        ArgName::Pending
+    } else if s == "--max-active" || s == "--units-per-batch" || s == "--shards-per-batch" {
+        ArgName::Limit
+    } else {
+        ArgName::Unknown
+    }
+}
+
+enum Switch {
+    Prepare,
+    Matrix,
+    Other,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (out is Prepare)==(raw@=="--prepare-only"@),
+    (out is Matrix)==(raw@=="--matrix"@),
+))]
+fn mode_option(raw: &str) -> Switch {
+    if raw == "--prepare-only" {
+        Switch::Prepare
+    } else if raw == "--matrix" {
+        Switch::Matrix
+    } else {
+        Switch::Other
+    }
+}
+
+// Only preparation creates a directory. A failed creation cannot start a
+// publisher, and a dispatch invocation does not perform a preparation read.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires
+        match directory {
+            Some(path)=> create.requires((&path,)) && prepare.requires((opts,&path)),
+            None=>dispatch.requires((opts,)),
+        },
+    ensures
+        match directory {
+            Some(path)=> (create.ensures((&path,),Ok(())) && prepare.ensures((opts,&path),out))
+                || (out is Err && create.ensures((&path,),out)),
+            None=>dispatch.ensures((opts,),out),
+        },
+))]
+pub(crate) fn execute_mode<T, P, E, C, H, D>(
+    opts: T,
+    directory: Option<P>,
+    create: C,
+    prepare: H,
+    dispatch: D,
+) -> Result<(), E>
+where
+    C: FnOnce(&P) -> Result<(), E>,
+    H: FnOnce(T, &P) -> Result<(), E>,
+    D: FnOnce(T) -> Result<(), E>,
+{
+    if let Some(path) = directory {
+        create(&path)?;
+        prepare(opts, &path)
+    } else {
+        dispatch(opts)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==(parent>0 && attempt>0)))]
+pub(crate) fn valid_parent(parent: u64, attempt: u64) -> bool {
+    positive(parent) && positive(attempt)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1991,23 +2172,24 @@ pub mod runtime {
         pub shards_per_batch: u64,
     }
 
+    // verus-boundary bad0476c923ec33d9de607369370db48ad9d9b9091e5dc4f7345c94595c19ef8 Read CLI tokens, split attached or separate values and convert paths and unsigned numbers through std. Bind mode_option, argument_name, initial_limits, override_limit and destination to the coordinator options.
     pub fn parse(args: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Options> {
         let mut args = args.into_iter();
         let (mut plan, mut directory, mut pending) = (None, None, None);
         let (mut prepare_only, mut matrix) = (false, false);
-        let (mut max_active, mut units_per_batch, mut shards_per_batch) = (None, 3, 1);
+        let mut limits = initial_limits();
         while let Some(arg) = args.next() {
             let raw = arg.as_ref();
-            match raw {
-                "--prepare-only" => {
+            match mode_option(raw) {
+                Switch::Prepare => {
                     prepare_only = true;
                     continue;
                 }
-                "--matrix" => {
+                Switch::Matrix => {
                     matrix = true;
                     continue;
                 }
-                _ => {}
+                Switch::Other => {}
             }
             let separate;
             let (flag, value) = if let Some(pair) = raw.split_once('=') {
@@ -2022,48 +2204,32 @@ pub mod runtime {
                 }
                 (raw, next)
             };
-            match flag {
-                "--plan" => plan = Some(PathBuf::from(value)),
-                "--directory" => directory = Some(PathBuf::from(value)),
-                "--pending" => pending = Some(PathBuf::from(value)),
-                "--max-active" | "--units-per-batch" | "--shards-per-batch" => {
+            match argument_name(flag) {
+                ArgName::Plan => plan = Some(PathBuf::from(value)),
+                ArgName::Directory => directory = Some(PathBuf::from(value)),
+                ArgName::Pending => pending = Some(PathBuf::from(value)),
+                ArgName::Limit => {
                     let n = value.trim().parse::<u64>()?;
-                    if !positive(n) {
-                        return Err("expected a positive integer".into());
-                    }
-                    match flag {
-                        "--max-active" => max_active = Some(n),
-                        "--units-per-batch" => units_per_batch = n,
-                        _ => shards_per_batch = n,
-                    }
+                    limits =
+                        override_limit(limits, flag, n).ok_or("expected a positive integer")?;
                 }
-                _ => return Err(format!("unrecognized argument {flag}").into()),
+                ArgName::Unknown => return Err(format!("unrecognized argument {flag}").into()),
             }
         }
-        if !valid_inputs(
-            plan.is_some(),
-            prepare_only,
-            directory.is_some(),
-            pending.is_some(),
-        ) {
-            return Err(if plan.is_none() {
-                "expected --plan"
-            } else if prepare_only {
-                "--prepare-only requires --directory"
-            } else {
-                "dispatch requires --pending"
-            }
-            .into());
-        }
+        let (plan, target) = destination(plan, prepare_only, directory, pending)?;
+        let (directory, pending) = match target {
+            Destination::Prepare(dir) => (Some(dir), None),
+            Destination::Dispatch(file) => (None, Some(file)),
+        };
         Ok(Options {
-            plan: plan.unwrap(),
+            plan,
             prepare_only,
             matrix,
             directory,
             pending,
-            max_active,
-            units_per_batch,
-            shards_per_batch,
+            max_active: limits.active,
+            units_per_batch: limits.units,
+            shards_per_batch: limits.shards,
         })
     }
 
@@ -2144,18 +2310,24 @@ pub mod runtime {
         Ok(result.stdout)
     }
 
-    fn execute(opts: Options) -> Result<()> {
-        if let Some(directory) = &opts.directory {
-            fs::create_dir_all(directory)?;
-            return cache(
-                "compiler-pending-shards",
-                &opts.plan,
-                &directory.join("pending.json"),
-                Some(&directory.join("module-plan.json")),
-                reader,
-            );
-        }
-        dispatch(opts)
+    // verus-boundary a39bf2e3c3a10d8c0cc94a6972f8d20e9a9b45e7272fb10c3b5e449995ad1c96 Supply the filesystem mkdir, installed reader and dispatcher closures to execute_mode and propagate the selected operation's error.
+    fn execute(mut opts: Options) -> Result<()> {
+        let directory = opts.directory.take();
+        execute_mode(
+            opts,
+            directory,
+            |directory| Ok(fs::create_dir_all(directory)?),
+            |opts, directory| {
+                cache(
+                    "compiler-pending-shards",
+                    &opts.plan,
+                    &directory.join("pending.json"),
+                    Some(&directory.join("module-plan.json")),
+                    reader,
+                )
+            },
+            dispatch,
+        )
     }
 
     // verus-boundary 58a9d0ef8f924013d10f480cb0826605cd6dab5aecdc80feb970ea9b02906db3 Read the process arguments and emit the CLI error and exit status for the parser or executor.
@@ -3508,10 +3680,11 @@ pub mod runtime {
         batches: BTreeSet<u64>,
     }
 
+    // verus-boundary 8bc2d25891a8709bc2d294d2e2e9c538e9345944c50e548efbfce7443234d2a6 Read GitHub identifiers and repository from the environment, check the parent using valid_parent, fetch the child workflow via the original API and decode its JSON id.
     fn github(root: &Path) -> Result<GitHub<Process>> {
         let parent = env::var("GITHUB_RUN_ID")?.parse::<u64>()?;
         let attempt = env::var("GITHUB_RUN_ATTEMPT")?.parse::<u64>()?;
-        if !positive(parent) || !positive(attempt) {
+        if !valid_parent(parent, attempt) {
             return Err("expected a positive integer".into());
         }
         let mut api = Api::new(env::var("GITHUB_REPOSITORY")?, Process(root.to_owned()));

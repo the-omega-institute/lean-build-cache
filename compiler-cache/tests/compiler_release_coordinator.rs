@@ -2051,3 +2051,110 @@ fn validation_and_scope_faults_stop_before_recovery_selection() {
         assert!(schedule.waiting.is_empty());
     }
 }
+
+#[test]
+fn compiler_cli_preserves_positive_limits_and_mode_exclusivity() {
+    let flags = parse([
+        "--matrix",
+        "--plan=first",
+        "--units-per-batch=64",
+        "--max-active",
+        "4",
+        "--shards-per-batch",
+        "4",
+        "--pending=work",
+        "--plan",
+        "last",
+        "--max-active=17",
+    ])
+    .unwrap();
+    assert_eq!(flags.plan, Path::new("last"));
+    assert_eq!(flags.pending.as_deref(), Some(Path::new("work")));
+    assert_eq!(
+        (
+            flags.matrix,
+            flags.prepare_only,
+            flags.max_active,
+            flags.units_per_batch,
+            flags.shards_per_batch
+        ),
+        (true, false, Some(17), 64, 4)
+    );
+    for flag in ["--max-active", "--units-per-batch", "--shards-per-batch"] {
+        for invalid in ["-1", "0", "18446744073709551616", "", "abc", "--matrix"] {
+            assert!(
+                parse(["--plan", "p", "--pending", "q", flag, invalid]).is_err(),
+                "{flag} {invalid}"
+            );
+        }
+    }
+    for mask in 0..16 {
+        let mut args = Vec::new();
+        if mask & 1 != 0 {
+            args.push("--prepare-only");
+        }
+        if mask & 2 != 0 {
+            args.push("--plan=p");
+        }
+        if mask & 4 != 0 {
+            args.push("--directory=h");
+        }
+        if mask & 8 != 0 {
+            args.push("--pending=q");
+        }
+        let parsed = parse(args);
+        assert_eq!(parsed.is_ok(), matches!(mask, 7 | 10), "{mask}");
+    }
+    assert!(parse(["--plan", "p", "--pending", "q", "--matrix=false"]).is_err());
+    assert!(parse(["--plan", "p", "--pending", "q", "--unknown", "1"]).is_err());
+}
+
+#[test]
+fn coordinator_preparation_and_dispatch_use_disjoint_commands() {
+    use controller::execute_mode;
+    use std::cell::RefCell;
+    let calls = RefCell::new(Vec::new());
+    for (path, fail, expected) in [
+        (None, false, vec!["dispatch"]),
+        (Some("scratch"), true, vec!["mkdir"]),
+        (Some("scratch"), false, vec!["mkdir", "prepare"]),
+    ] {
+        calls.borrow_mut().clear();
+        let result = execute_mode(
+            "plan",
+            path,
+            |p| {
+                assert_eq!(*p, "scratch");
+                calls.borrow_mut().push("mkdir");
+                if fail { Err("full") } else { Ok(()) }
+            },
+            |source, p| {
+                assert_eq!((source, *p), ("plan", "scratch"));
+                calls.borrow_mut().push("prepare");
+                Err("pending failed")
+            },
+            |source| {
+                assert_eq!(source, "plan");
+                calls.borrow_mut().push("dispatch");
+                Ok(())
+            },
+        );
+        assert_eq!(*calls.borrow(), expected);
+        assert_eq!(
+            result,
+            if fail {
+                Err("full")
+            } else if path.is_some() {
+                Err("pending failed")
+            } else {
+                Ok(())
+            }
+        );
+    }
+    for (parent, attempt) in [(0, 1), (1, 0), (0, 0), (1, 1), (u64::MAX, 4)] {
+        assert_eq!(
+            controller::valid_parent(parent, attempt),
+            parent != 0 && attempt != 0
+        );
+    }
+}
