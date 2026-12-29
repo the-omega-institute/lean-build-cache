@@ -19,3 +19,7 @@ sha2 = "0.10"
 tar = { version = "0.4", default-features = false }
 toml = "0.8"
 unicode-general-category = "1"
+
+[[test]]
+name = "compiler_checkout"
+harness = false
