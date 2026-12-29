@@ -1318,3 +1318,54 @@ fn completed_jobs_update_only_the_validated_phase() {
     assert_eq!(schedule.receipts, before);
     assert_eq!(schedule.finished, [1].into());
 }
+
+// A conditional read may start a fresh four-attempt GET only after discarding
+// its validator. The second sequence cannot validate against the old page.
+#[test]
+fn mismatched_validator_allows_only_one_unconditional_restart() {
+    for last in [
+        response(false, "HTTP/2 304\nETag: \"old\"\n\n", ""),
+        None,
+        response(true, "HTTP/2 200\n\n[3]", ""),
+    ] {
+        let fresh = last.as_ref().is_some_and(|v| v.success);
+        let mut c = api(vec![
+            response(true, "HTTP/2 200\nETag: \"old\"\n\n[1]", ""),
+            None,
+            None,
+            None,
+            response(false, "HTTP/2 304\nETag: \"different\"\n\n", ""),
+            None,
+            None,
+            None,
+            last,
+        ]);
+        assert_eq!(c.get("runs", false, true).unwrap().0, json!([1]));
+        let observed = c.get("runs", false, true);
+        if fresh {
+            assert_eq!(observed.unwrap().0, json!([3]));
+        } else {
+            assert!(observed.is_err());
+        }
+        assert_eq!(c.exec.delays, [1, 2, 4, 1, 2, 4]);
+        assert_eq!(c.exec.calls.len(), 9);
+        for (n, (_cmd, args, body, timeout)) in c.exec.calls.iter().enumerate() {
+            assert_eq!(
+                args.iter().any(|v| v == "If-None-Match: \"old\""),
+                (1..=4).contains(&n)
+            );
+            assert!(body.is_none());
+            assert_eq!(*timeout, 120);
+        }
+    }
+}
+
+#[test]
+fn transport_failure_and_page_decoding_do_not_turn_into_rate_retries() {
+    let mut c = api(vec![response(true, "HTTP/2 200\ntruncated", "")]);
+    assert!(c.read("runs", true, true).is_err());
+    assert!(c.exec.calls.is_empty());
+    assert!(c.read("runs", false, false).is_err());
+    assert_eq!(c.exec.calls.len(), 1);
+    assert!(c.exec.delays.is_empty());
+}

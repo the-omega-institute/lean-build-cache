@@ -735,6 +735,250 @@ fn accept_batch<T: BatchIo>(io: &mut T, phase: &str) -> Result<(), T::Error> {
     }
 }
 
+enum PageAction {
+    Body(Vec<u8>),
+    Clear,
+    Reject,
+    Failure,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code => ensures
+    code == if status==0 { reported } else { status },
+))]
+fn response_code(status: u16, reported: u16) -> u16 {
+    if status == 0 { reported } else { status }
+}
+enum GetReply<D, E> {
+    Complete(D),
+    Changed(E),
+    Failure {
+        status: u16,
+        limited: bool,
+        interrupted: bool,
+        seconds: u64,
+        error: E,
+    },
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+enum GetEvent<D,E> {
+    Request(u8,Result<GetReply<D,E>,E>),
+    Discard,
+    Pause(u64,bool),
+}
+trait GetIo {
+    type Data;
+    type Error;
+    spec fn trace(&self)->Seq<GetEvent<Self::Data,Self::Error>>;
+    fn request(&mut self,n:u8)->(r:Result<GetReply<Self::Data,Self::Error>,Self::Error>)
+        requires n<=3,
+        ensures final(self).trace()==old(self).trace().push(GetEvent::Request(n,r));
+    fn clear(&mut self)
+        ensures final(self).trace()==old(self).trace().push(GetEvent::Discard);
+    fn wait(&mut self,seconds:u64,limited:bool)
+        ensures final(self).trace()==old(self).trace().push(GetEvent::Pause(seconds,limited));
+}
+
+// A changed validator spends the only reset. Otherwise only a rate rejection
+// or transient read failure can advance the attempt number.
+spec fn get_history<D,E>(log:Seq<GetEvent<D,E>>, i:int, n:int, saved:bool, out:Result<D,E>) -> bool
+    decreases (if saved {8int} else {4int})-n
+{
+    0<=i<log.len() && 0<=n<=3 && match log[i] {
+        GetEvent::Request(a,r) => a==n && match r {
+            Err(e)=>i+1==log.len() && out==Err(e),
+            Ok(GetReply::Complete(d))=>i+1==log.len() && out==Ok(d),
+            Ok(GetReply::Changed(e))=>if saved {
+                i+1<log.len() && log[i+1]==GetEvent::Discard && get_history(log,i+2,0,false,out)
+            }else {i+1==log.len() && out==Err(e)},
+            Ok(GetReply::Failure{status,limited,interrupted,seconds,error}) => {
+                if n<3 && (limited || (status==0 && interrupted) || status==404 ||
+                    status==408 || status==500 || status==502 || status==503 || status==504) {
+                    i+1<log.len() && log[i+1]==GetEvent::Pause(seconds,limited) && get_history(log,i+2,n+1,saved,out)
+                }else {i+1==log.len() && out==Err(error)}
+            },
+        },
+        _=>false,
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait GetIo {
+    type Data;
+    type Error;
+    fn request(&mut self, n: u8) -> Result<GetReply<Self::Data, Self::Error>, Self::Error>;
+    fn clear(&mut self);
+    fn wait(&mut self, seconds: u64, limited: bool);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires attempt<=3,
+    ensures
+        final(io).trace().take(old(io).trace().len() as int)==old(io).trace(),
+        old(io).trace().len()<final(io).trace().len()<=old(io).trace().len()+2*((if saved {8int}else{4int})-attempt)-1,
+        get_history(final(io).trace(),old(io).trace().len() as int,attempt as int,saved,out),
+    decreases (if saved {8int}else{4int})-attempt,
+))]
+fn get_attempt<T: GetIo>(io: &mut T, attempt: u8, saved: bool) -> Result<T::Data, T::Error> {
+    let (next, keep) = match io.request(attempt)? {
+        GetReply::Complete(data) => return Ok(data),
+        GetReply::Changed(error) => {
+            if !saved {
+                return Err(error);
+            }
+            io.clear();
+            (0, false)
+        }
+        GetReply::Failure {
+            status,
+            limited,
+            interrupted,
+            seconds,
+            error,
+        } => {
+            if !retry_read(attempt, status, limited, interrupted) {
+                return Err(error);
+            }
+            io.wait(seconds, limited);
+            (attempt + 1, saved)
+        }
+    };
+    let out = get_attempt(io, next, keep);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let i=old(io).trace().len() as int;
+        let before=io.trace().take(i+2);
+        assert(io.trace()[i]==before[i]);
+        assert(io.trace()[i+1]==before[i+1]);
+        assert(get_history(io.trace(),i+2,next as int,keep,out));
+        assert(get_history(io.trace(),i,attempt as int,saved,out));
+    }
+    out
+}
+
+struct Saved {
+    endpoint: String,
+    etag: String,
+    body: Vec<u8>,
+}
+pub struct Api<E> {
+    pub exec: E,
+    repo: String,
+    page: Option<Saved>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<E> Api<E> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        out.repo==repo, out.exec==exec, out.page is None,
+    ))]
+    pub(crate) fn new(repo: String, exec: E) -> Self {
+        Self {
+            repo,
+            exec,
+            page: None,
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+        ok == (conditional && self.page is Some && self.page->Some_0.endpoint@ == endpoint@),
+    ))]
+    fn has_validator(&self, endpoint: &str, conditional: bool) -> bool {
+        match &self.page {
+            Some(page) => conditional && page.endpoint.as_str() == endpoint,
+            None => false,
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        ensures
+            final(self).repo==old(self).repo,final(self).exec==old(self).exec,
+            !conditional ==> final(self).page==old(self).page,
+            conditional ==> (final(self).page is Some) ==
+                (status==200 && valid && body.len()<=4194304),
+            conditional && final(self).page is Some ==>
+                final(self).page->Some_0.endpoint@==endpoint@ &&
+                final(self).page->Some_0.etag@==etag@ &&
+                final(self).page->Some_0.body@==body@,
+    ))]
+    fn remember(
+        &mut self,
+        conditional: bool,
+        status: u16,
+        valid: bool,
+        endpoint: &str,
+        etag: &str,
+        body: &Vec<u8>,
+    ) {
+        if conditional {
+            self.page = if cache_page(status, valid, body.len()) {
+                Some(Saved {
+                    endpoint: endpoint.to_string(),
+                    etag: etag.to_string(),
+                    body: body.clone(),
+                })
+            } else {
+                None
+            };
+        }
+    }
+
+    // gh may return nonzero for a valid 304. Reuse belongs to the same
+    // endpoint and page only. A mismatch must never release the stale body.
+    #[cfg_attr(verus_keep_ghost,verus_spec(action => ensures
+        final(self).repo==old(self).repo, final(self).exec==old(self).exec,
+        status==304 || !success || !conditional ==> final(self).page==old(self).page,
+        status!=304 && success && conditional ==> {
+            (final(self).page is Some) == (status==200 && valid && body.len()<=4194304)
+                && (final(self).page is Some ==> final(self).page->Some_0.endpoint@==endpoint@
+                    && final(self).page->Some_0.etag@==etag@
+                    && final(self).page->Some_0.body@==body@)
+        },
+        status!=304 && success ==> action==PageAction::Body(body),
+        (action is Failure) == (status!=304 && !success),
+        status==304 ==> {
+            let hit=conditional && old(self).page is Some && old(self).page->Some_0.endpoint@==endpoint@;
+            (action is Reject) == !hit &&
+            (action is Clear) == (hit && etag@.len()!=0 && !same) &&
+            (hit && (etag@.len()==0 || same) ==> (match action { PageAction::Body(d)=>d@==old(self).page->Some_0.body@,_=>false, }))
+        },
+    ))]
+    fn select_page(
+        &mut self,
+        endpoint: &str,
+        conditional: bool,
+        status: u16,
+        success: bool,
+        etag: &str,
+        valid: bool,
+        same: bool,
+        body: Vec<u8>,
+    ) -> PageAction {
+        if status == 304 {
+            if !self.has_validator(endpoint, conditional) {
+                return PageAction::Reject;
+            }
+            if !etag.is_empty() && !same {
+                return PageAction::Clear;
+            }
+            return PageAction::Body(self.page.as_ref().unwrap().body.clone());
+        }
+        if !success {
+            return PageAction::Failure;
+        }
+        self.remember(conditional, status, valid, endpoint, etag, &body);
+        PageAction::Body(body)
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        ensures final(self).page is None, final(self).repo==old(self).repo,
+                final(self).exec==old(self).exec,
+    ))]
+    fn invalidate(&mut self) {
+        self.page = None;
+    }
+}
+
 struct Reply<T> {
     run: bool,
     jobs: bool,
@@ -1324,17 +1568,7 @@ pub mod runtime {
     }
 
     type Headers = BTreeMap<String, String>;
-    struct Saved {
-        endpoint: String,
-        etag: String,
-        body: Vec<u8>,
-    }
-    pub struct Api<E> {
-        pub exec: E,
-        repo: String,
-        page: Option<Saved>,
-    }
-
+    pub use super::Api;
     // verus-boundary e4249240996a43fbe05140ca98874bd64dd5d1a71cbc00f3927a235e9934b8ee Decode the gh wire status and response headers from its stdout using Rust's lossy UTF-8 and numeric codecs. included_headers and first_empty_line select the header and preserve the artifact body.
     fn parse_response(bytes: Vec<u8>, pages: bool) -> Result<(u16, Headers, Vec<u8>)> {
         let mut headers = Headers::new();
@@ -1415,14 +1649,124 @@ pub mod runtime {
             now,
         )
     }
-    impl<E: Exec> Api<E> {
-        pub fn new(repo: String, exec: E) -> Self {
-            Self {
-                repo,
-                exec,
-                page: None,
+
+    struct GetRequest<'a, E> {
+        api: &'a mut Api<E>,
+        endpoint: &'a str,
+        pages: bool,
+        conditional: bool,
+        reason: String,
+    }
+    impl<E: Exec> GetIo for GetRequest<'_, E> {
+        type Data = (Vec<u8>, Headers);
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary e115dcfddf0d957833bdfde1709d2dfa42aeb9d715db1e3509657c31600d788e Issue one gh GET with the endpoint's validator, then decode status, headers and stderr. The verified select_page, response_code, is_limited and read_delay supply the response and timing facts to get_attempt. This adapter performs no retry.
+        fn request(&mut self, attempt: u8) -> Result<GetReply<Self::Data, Self::Error>> {
+            let endpoint = self.endpoint;
+            let pages = self.pages;
+            let conditional = self.conditional;
+            let saved = self
+                .api
+                .page
+                .as_ref()
+                .filter(|_| self.api.has_validator(endpoint, conditional));
+            let mut args = vec!["api".into(), "--allow-escape-sequences".into()];
+            if let Some(p) = saved {
+                args.extend(["-H".into(), format!("If-None-Match: {}", p.etag)]);
             }
+            if pages {
+                args.extend(["--paginate".into(), "--slurp".into()]);
+            } else {
+                args.push("--include".into());
+            }
+            args.push(format!("repos/{}/{endpoint}", self.api.repo));
+
+            let Some(output) = self.api.exec.command("gh", &args, None, 120)? else {
+                return Ok(GetReply::Failure {
+                    status: 0,
+                    limited: false,
+                    interrupted: true,
+                    seconds: read_backoff(attempt, false),
+                    error: format!("GitHub {endpoint} timed out").into(),
+                });
+            };
+            let (status, headers, body) = parse_response(output.stdout, pages)?;
+            let etag = headers.get("etag").map_or("", String::as_str);
+            let same = saved.is_some_and(|p| same_validator(etag.as_bytes(), p.etag.as_bytes()));
+            match self.api.select_page(
+                endpoint,
+                conditional,
+                status,
+                output.success,
+                etag,
+                validator(etag.as_bytes()),
+                same,
+                body,
+            ) {
+                PageAction::Body(data) => return Ok(GetReply::Complete((data, headers))),
+                PageAction::Reject => {
+                    return Err(format!("unexpected HTTP 304 for GitHub {endpoint}").into());
+                }
+                PageAction::Clear => {
+                    return Ok(GetReply::Changed(
+                        format!("unexpected HTTP 304 for GitHub {endpoint}").into(),
+                    ));
+                }
+                PageAction::Failure => {}
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let message = stderr.trim();
+            let status = response_code(status, status_in_message(message));
+            let lower = message.to_lowercase();
+            let limited = is_limited(
+                status,
+                headers.contains_key("retry-after"),
+                headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|v| v == "0"),
+                lower.contains("rate limit"),
+            );
+            let interrupted = [
+                "timed out",
+                "i/o timeout",
+                "connection reset",
+                "unexpected eof",
+                "tls handshake",
+            ]
+            .iter()
+            .any(|s| lower.contains(s));
+
+            self.reason = diagnostic(status, &headers, message);
+            Ok(GetReply::Failure {
+                status,
+                limited,
+                interrupted,
+                seconds: if retry_read(attempt, status, limited, interrupted) {
+                    delay(&headers, attempt, limited, self.api.exec.now())
+                } else {
+                    0
+                },
+                error: format!("GitHub {endpoint}: {}", self.reason).into(),
+            })
         }
+        // verus-boundary b9b80f1aaefba43e16c97c8883fde9b81ff2ce2593104005ca95ddc98b1e4456 Forward the verified discard event to Api::invalidate on the live client borrowed by this request.
+        fn clear(&mut self) {
+            self.api.invalidate();
+        }
+        // verus-boundary 795f95fcd2dc5bd58ffff29357dd5fdd2c4c1dbeb781e4421d18a8aecae74ea3 Print the upstream rate diagnostic to stderr if requested and invoke the host timer with the verified delay.
+        fn wait(&mut self, seconds: u64, limited: bool) {
+            if limited {
+                eprintln!(
+                    "GitHub rate limit for {}; retry in {seconds}s ({})",
+                    self.endpoint, self.reason
+                );
+            }
+            self.api.exec.pause(seconds);
+        }
+    }
+
+    impl<E: Exec> Api<E> {
+        // verus-boundary 78a57363a571d592ebbd83f0af7ab03619c674746137054ae8de4ed50cae41f0 Bind the gh process and endpoint to get_attempt, carrying the allow_conditional admission and the has_validator result. Errors and binary data cross the CLI boundary unchanged.
         pub fn read(
             &mut self,
             endpoint: &str,
@@ -1432,89 +1776,15 @@ pub mod runtime {
             if !allow_conditional(pages, conditional) {
                 return Err("only single-page GETs can use conditional requests".into());
             }
-            let mut attempt = 0;
-            loop {
-                let saved = self
-                    .page
-                    .as_ref()
-                    .filter(|p| conditional && p.endpoint == endpoint);
-                let mut args = vec!["api".into(), "--allow-escape-sequences".into()];
-                if let Some(p) = saved {
-                    args.extend(["-H".into(), format!("If-None-Match: {}", p.etag)]);
-                }
-                if pages {
-                    args.extend(["--paginate".into(), "--slurp".into()]);
-                } else {
-                    args.push("--include".into());
-                }
-                args.push(format!("repos/{}/{endpoint}", self.repo));
-                let Some(output) = self.exec.command("gh", &args, None, 120)? else {
-                    if !retry_read(attempt, 0, false, true) {
-                        return Err(format!("GitHub {endpoint} timed out").into());
-                    }
-                    self.exec.pause(read_backoff(attempt, false));
-                    attempt += 1;
-                    continue;
-                };
-                let (mut status, headers, body) = parse_response(output.stdout, pages)?;
-                let etag = headers.get("etag").map_or("", String::as_str);
-                if status == 304 {
-                    let previous = saved
-                        .ok_or_else(|| format!("unexpected HTTP 304 for GitHub {endpoint}"))?;
-                    if !etag.is_empty()
-                        && !same_validator(etag.as_bytes(), previous.etag.as_bytes())
-                    {
-                        self.page = None;
-                        attempt = 0;
-                        continue;
-                    }
-                    return Ok((previous.body.clone(), headers));
-                }
-                if output.success {
-                    if conditional {
-                        self.page = cache_page(status, validator(etag.as_bytes()), body.len())
-                            .then(|| Saved {
-                                endpoint: endpoint.into(),
-                                etag: etag.into(),
-                                body: body.clone(),
-                            });
-                    }
-                    return Ok((body, headers));
-                }
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let message = stderr.trim();
-                if status == 0 {
-                    status = status_in_message(message);
-                }
-                let lower = message.to_lowercase();
-                let limited = is_limited(
-                    status,
-                    headers.contains_key("retry-after"),
-                    headers
-                        .get("x-ratelimit-remaining")
-                        .is_some_and(|v| v == "0"),
-                    lower.contains("rate limit"),
-                );
-                let interrupted = [
-                    "timed out",
-                    "i/o timeout",
-                    "connection reset",
-                    "unexpected eof",
-                    "tls handshake",
-                ]
-                .iter()
-                .any(|s| lower.contains(s));
-                let reason = diagnostic(status, &headers, message);
-                if !retry_read(attempt, status, limited, interrupted) {
-                    return Err(format!("GitHub {endpoint}: {reason}").into());
-                }
-                let seconds = delay(&headers, attempt, limited, self.exec.now());
-                if limited {
-                    eprintln!("GitHub rate limit for {endpoint}; retry in {seconds}s ({reason})");
-                }
-                self.exec.pause(seconds);
-                attempt += 1;
-            }
+            let saved = self.has_validator(endpoint, conditional);
+            let mut request = GetRequest {
+                api: self,
+                endpoint,
+                pages,
+                conditional,
+                reason: String::new(),
+            };
+            get_attempt(&mut request, 0, saved)
         }
         // verus-boundary 98e1320859113357fd7b04796e78a52d6a3665de138cd94f76afc107dd2428ba Deserialize the observed GitHub GET payload using serde_json, preserving empty bodies as JSON null and all response headers.
         pub fn get(
