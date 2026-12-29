@@ -241,6 +241,411 @@ fn authorized_source(canonical: bool, lean: bool, declared_here: bool, matches: 
     canonical && lean && declared_here && matches
 }
 
+type PathResult<P, T> = std::result::Result<T, <P as LakePath>::Fault>;
+
+struct Layout<P> {
+    base: P,
+    workspace: P,
+    // Each prefix is normalized against the checkout. Equal prefixes
+    // share one set of library and executable selectors.
+    patterns: Vec<(P, Vec<String>)>,
+}
+
+#[derive(Default)]
+pub(crate) struct SourceCache<P>(Option<Layout<P>>);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub(crate) trait LakePath:Sized {
+    type Fault;
+    spec fn stem_of(&self,file:&Self)->Option<String>;
+    spec fn collision(&self)->Self::Fault;
+    spec fn relative_to(&self,path:&Self)->Self;
+    spec fn outside(&self)->bool;
+    spec fn pattern(&self)->Option<String>;
+    spec fn text(&self)->Option<&str>;
+    spec fn parts_of(&self)->Option<Seq<&str>>;
+    spec fn segments<'a>(raw:Seq<char>)->Seq<&'a str>;
+    spec fn joined(parts:Seq<&str>)->Self;
+    spec fn extension_lean(&self)->bool;
+    spec fn not_lakefile(&self)->bool;
+    spec fn diagnostic(s:Seq<char>)->Self::Fault;
+    spec fn wrong(name:Seq<char>)->Self::Fault;
+    spec fn clean_result(&self)->Result<(),Self::Fault>;
+    spec fn regular(&self,p:&Self)->bool;
+    spec fn canonical(&self,p:&Self)->Result<bool,Self::Fault>;
+    spec fn missing(&self)->Self::Fault;
+        fn stem(&self,file:&Self) -> (r: Option<String>) ensures r==self.stem_of(file);
+        fn ambiguous(&self) -> (r: Self::Fault) ensures r==self.collision();
+        fn relative(&self,path:&Self) -> (r: Self) ensures r==self.relative_to(path);
+        fn outer(&self) -> (r: bool) ensures r==self.outside();
+        fn pathspec(&self) -> (r: Option<String>) ensures r==self.pattern();
+        fn raw(&self) -> (r: Option<&str>) ensures r==self.text();
+        fn parts(&self) -> (r: Option<Vec<&str>>) ensures self.parts_of()==match r {Some(v)=>Some(v@),None=>None};
+        fn split(raw:&str) -> (r: Vec<&str>) ensures r@==Self::segments(raw@);
+        fn join(parts:Vec<&str>) -> (r: Self) ensures r==Self::joined(parts@);
+        fn lean_extension(&self) -> (r: bool) ensures r==self.extension_lean();
+        fn source_name(&self) -> (r: bool) ensures r==self.not_lakefile();
+        fn problem(s:&'static str) -> (r: Self::Fault) ensures r==Self::diagnostic(s@);
+        fn wrong_source(name:&str) -> (r: Self::Fault) ensures r==Self::wrong(name@);
+        fn clean(&self) -> (r: std::result::Result<(),Self::Fault>) ensures r==self.clean_result();
+        fn file(&self,p:&Self) -> (r:bool) ensures r==self.regular(p);
+        fn same_file(&self,p:&Self) -> (r:std::result::Result<bool,Self::Fault>) ensures r==self.canonical(p);
+        fn missing_source(&self) -> (r:Self::Fault) ensures r==self.missing();
+}
+}
+#[cfg(not(verus_keep_ghost))]
+pub(crate) trait LakePath: Sized {
+    type Fault;
+    fn stem(&self, file: &Self) -> Option<String>;
+    fn ambiguous(&self) -> Self::Fault;
+    fn relative(&self, path: &Self) -> Self;
+    fn outer(&self) -> bool;
+    fn pathspec(&self) -> Option<String>;
+    fn raw(&self) -> Option<&str>;
+    fn parts(&self) -> Option<Vec<&str>>;
+    fn split(raw: &str) -> Vec<&str>;
+    fn join(parts: Vec<&str>) -> Self;
+    fn lean_extension(&self) -> bool;
+    fn source_name(&self) -> bool;
+    fn problem(s: &'static str) -> Self::Fault;
+    fn wrong_source(name: &str) -> Self::Fault;
+    fn clean(&self) -> std::result::Result<(), Self::Fault>;
+    fn file(&self, p: &Self) -> bool;
+    fn same_file(&self, p: &Self) -> std::result::Result<bool, Self::Fault>;
+    fn missing_source(&self) -> Self::Fault;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn matches_any(patterns:Seq<String>,name:Seq<char>)->bool {
+    exists|i:int| 0<=i<patterns.len() &&
+        selected(#[trigger] vstd::utf8::encode_utf8(patterns[i]@),vstd::utf8::encode_utf8(name))
+}
+
+spec fn resolve_module<P:LakePath>(dirs:Seq<(P,Vec<String>)>,file:&P,prior:Option<String>)->PathResult<P,Option<String>>
+    decreases dirs.len()
+{
+    if dirs.len()==0 {Ok(prior)}
+    else {
+        match dirs[0].0.stem_of(file) {
+            Some(name) if matches_any(dirs[0].1@,name@)=>if prior.is_some() {Err(file.collision())}
+                else {resolve_module(dirs.drop_first(),file,Some(name))},
+            _=>resolve_module(dirs.drop_first(),file,prior),
+        }
+    }
+}
+}
+
+impl<P: LakePath> Layout<P> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        out==resolve_module(self.patterns@,p,None),
+    ))]
+    fn module(&self, p: &P) -> PathResult<P, Option<String>> {
+        let mut found = None;
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(self.patterns@.skip(0)==self.patterns@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=self.patterns.len(),
+                resolve_module(self.patterns@.skip(i as int),p,found)==resolve_module(self.patterns@,p,None),
+            decreases self.patterns.len()-i,
+        ))]
+        while i < self.patterns.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(self.patterns@.skip(i as int)[0]==self.patterns@[i as int]);
+                assert(self.patterns@.skip(i as int).drop_first()==self.patterns@.skip(i+1));
+            }
+            let (dir, patterns) = &self.patterns[i];
+            if let Some(name) = dir.stem(p) {
+                if declared(patterns, &name) {
+                    if found.is_some() {
+                        return Err(p.ambiguous());
+                    }
+                    found = Some(name);
+                }
+            }
+            i += 1;
+        }
+        Ok(found)
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn safe_pattern(s:Seq<u8>)->bool {
+    (s.len()==0 || s[0]!=58) && forall|i:int| 0<=i<s.len() ==> !(
+        (#[trigger] s[i])==42 || s[i]==63 || s[i]==91 || s[i]==92 || s[i]==10 || s[i]==13)
+}
+
+spec fn patterns<P:LakePath>(workspace:&P,dirs:Seq<(P,Vec<String>)>,outer:bool,done:Seq<String>)->PathResult<P,Seq<String>>
+    decreases dirs.len()
+{
+    if dirs.len()==0 {Ok(done)}
+    else {
+        let rel=workspace.relative_to(&dirs[0].0);
+        if outer && !rel.outside() {patterns(workspace,dirs.drop_first(),outer,done)}
+        else {
+            let path=if outer {rel} else {dirs[0].0};
+            match path.text() {
+                None=>Err(P::diagnostic("invalid Lake source directory"@)),
+                Some(name)=>match path.pattern() {
+                    Some(p) if safe_pattern(name.spec_bytes())=>patterns(workspace,dirs.drop_first(),outer,done.push(p)),
+                    _=>Err(P::diagnostic("invalid Lake source pathspec"@)),
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures ok==safe_pattern(bytes@)))]
+fn literal_prefix(bytes: &[u8]) -> bool {
+    if bytes.len() > 0 && bytes[0] == b':' {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=bytes.len(),forall|j:int| 0<=j<i ==> !(
+            (#[trigger] bytes@[j])==42 || bytes@[j]==63 || bytes@[j]==91 || bytes@[j]==92 || bytes@[j]==10 || bytes@[j]==13),
+        decreases bytes.len()-i,
+    ))]
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'*' || b == b'?' || b == b'[' || b == b'\\' || b == b'\n' || b == b'\r' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+impl<P: LakePath> Layout<P> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        patterns(&self.workspace,self.patterns@,outer_only,Seq::empty())==match out {Ok(paths)=>Ok(paths@),Err(e)=>Err(e)},
+    ))]
+    fn paths(&self, outer_only: bool) -> PathResult<P, Vec<String>> {
+        let mut paths = Vec::new();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(self.patterns@.skip(0)==self.patterns@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=self.patterns.len(),
+                patterns(&self.workspace,self.patterns@.skip(i as int),outer_only,paths@)==
+                    patterns(&self.workspace,self.patterns@,outer_only,Seq::empty()),
+            decreases self.patterns.len()-i,
+        ))]
+        while i < self.patterns.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(self.patterns@.skip(i as int)[0]==self.patterns@[i as int]);
+                assert(self.patterns@.skip(i as int).drop_first()==self.patterns@.skip(i+1));
+            }
+            let dir = &self.patterns[i].0;
+            let rel = self.workspace.relative(dir);
+            if !outer_only || rel.outer() {
+                let base = if outer_only { &rel } else { dir };
+                let Some(name) = base.raw() else {
+                    return Err(P::problem("invalid Lake source directory"));
+                };
+                if !literal_prefix(name.as_bytes()) {
+                    return Err(P::problem("invalid Lake source pathspec"));
+                }
+                let Some(pattern) = base.pathspec() else {
+                    return Err(P::problem("invalid Lake source pathspec"));
+                };
+                paths.push(pattern);
+            }
+            i += 1;
+        }
+        Ok(paths)
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn checked_file<P:LakePath>(root:&P,path:&P)->PathResult<P,()> {
+    match path.clean_result() {
+        Err(e)=>Err(e),
+        Ok(())=>if !root.regular(path) {Err(path.missing())}
+            else {match root.canonical(path) {
+                Err(e)=>Err(e),
+                Ok(true)=>Ok(()),
+                Ok(false)=>Err(path.missing()),
+            }},
+    }
+}
+
+spec fn worker_path<P:LakePath>(layout:&Layout<P>,name:Seq<char>,raw:Seq<char>)->PathResult<P,()> {
+    match layout.workspace.parts_of() {
+        None=>Err(P::diagnostic("invalid Lake directory"@)),
+        Some(prefix)=>match normalized(prefix,P::segments(raw)) {
+            None=>Err(P::diagnostic("Lake source outside checkout"@)),
+            Some(parts)=>{
+                let path=P::joined(parts);
+                match resolve_module(layout.patterns@,&path,None) {
+                    Err(e)=>Err(e),
+                    Ok(found)=>if layout.workspace.relative_to(&path).text().is_some()
+                        && layout.workspace.relative_to(&path).text()->Some_0@==raw && path.extension_lean() && path.not_lakefile()
+                        && found.is_some() && found->Some_0@==name { checked_file(&layout.base,&path) }
+                        else { Err(P::wrong(name)) },
+                }
+            }
+        }
+    }
+}
+}
+
+impl<P: LakePath> Layout<P> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==worker_path(self,name@,raw@)))]
+    fn check(&self, name: &str, raw: &str) -> PathResult<P, ()> {
+        let Some(prefix) = self.workspace.parts() else {
+            return Err(P::problem("invalid Lake directory"));
+        };
+        let pieces = P::split(raw);
+        let Some(parts) = normalize_source(prefix, &pieces) else {
+            return Err(P::problem("Lake source outside checkout"));
+        };
+        let path = P::join(parts);
+        let found = self.module(&path)?;
+        let rel = self.workspace.relative(&path);
+        let canonical = match rel.raw() {
+            Some(path) => path == raw,
+            None => false,
+        };
+        let matches = match &found {
+            Some(expected) => expected.as_str() == name,
+            None => false,
+        };
+        if !authorized_source(
+            canonical,
+            path.lean_extension() && path.source_name(),
+            found.is_some(),
+            matches,
+        ) {
+            return Err(P::wrong_source(name));
+        }
+        path.clean()?;
+        if !self.base.file(&path) || !self.base.same_file(&path)? {
+            return Err(path.missing_source());
+        }
+        Ok(())
+    }
+}
+
+impl<P: LakePath> SourceCache<P> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires clean.requires(()),load.requires(()),
+        ensures
+            !outer ==> clean.ensures((),out) && final(self).0==old(self).0,
+            outer && old(self).0.is_some() ==> final(self).0==old(self).0,
+            outer && old(self).0.is_none() ==> (out.is_err() && load.ensures((),Err(out->Err_0)) && final(self).0.is_none())
+                || load.ensures((),Ok(final(self).0)),
+            outer && final(self).0.is_some() ==> out==worker_path(&(final(self).0->Some_0),name@,raw@),
+            outer && final(self).0.is_none() ==> out.is_err(),
+    ))]
+    fn validate<C, L>(
+        &mut self,
+        name: &str,
+        raw: &str,
+        outer: bool,
+        clean: C,
+        load: L,
+    ) -> PathResult<P, ()>
+    where
+        C: FnOnce() -> PathResult<P, ()>,
+        L: FnOnce() -> PathResult<P, Option<Layout<P>>>,
+    {
+        if !outer {
+            return clean();
+        }
+        if self.0.is_none() {
+            self.0 = load()?;
+        }
+        let Some(scope) = self.0.as_ref() else {
+            return Err(P::problem("undeclared external compiler source"));
+        };
+        scope.check(name, raw)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires bad.requires(()),
+    ensures (out.is_ok()==(!empty && ordinary && one_line)),
+        out matches Err(e) ==> bad.ensures((),e),
+))]
+fn acceptable_path<E, F: FnOnce() -> E>(
+    empty: bool,
+    ordinary: bool,
+    one_line: bool,
+    bad: F,
+) -> Result<(), E> {
+    if empty || !ordinary || !one_line {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==(ext && not_config)))]
+fn lean_source(ext: bool, not_config: bool) -> bool {
+    ext && not_config
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires file.requires(()),canonical.requires(()),bad.requires(()),
+    ensures
+        clean.is_err() ==> out==clean,
+        out.is_ok() ==> clean.is_ok() && file.ensures((),true) && canonical.ensures((),Ok(true)),
+        out matches Err(e) ==> clean==Err::<(),E>(e)
+            || (clean.is_ok() && ((file.ensures((),false) && bad.ensures((),e))
+                || (file.ensures((),true) && (canonical.ensures((),Err(e)) || (canonical.ensures((),Ok(false)) && bad.ensures((),e)))))),
+))]
+fn real_file<E, F, C, B>(clean: Result<(), E>, file: F, canonical: C, bad: B) -> Result<(), E>
+where
+    F: FnOnce() -> bool,
+    C: FnOnce() -> Result<bool, E>,
+    B: FnOnce() -> E,
+{
+    clean?;
+    if !file() || !canonical()? {
+        return Err(bad());
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures (match out {Ok(paths)=>Ok(paths@),Err(e)=>Err(e)})==match workspace {
+        Err(e)=>Err(e),
+        Ok(None)=>Ok(Seq::<String>::empty()),
+        Ok(Some(layout))=>patterns(&layout.workspace,layout.patterns@,true,Seq::empty()),
+    },
+))]
+fn outer_patterns<P: LakePath>(
+    workspace: PathResult<P, Option<Layout<P>>>,
+) -> PathResult<P, Vec<String>> {
+    match workspace? {
+        None => Ok(Vec::new()),
+        Some(layout) => layout.paths(true),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires failed.requires(()),decode.requires(()),
+    ensures
+        success ==> decode.ensures((),out),
+        !success ==> out.is_err() && failed.ensures((),out->Err_0),
+))]
+fn git_output<E, F, D>(success: bool, failed: F, decode: D) -> Result<String, E>
+where
+    F: FnOnce() -> E,
+    D: FnOnce() -> Result<String, E>,
+{
+    if !success {
+        return Err(failed());
+    }
+    decode()
+}
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -480,19 +885,22 @@ pub mod runtime {
         );
     }
 
+    // verus-boundary be18a7c653994e938f3410e07c743c168c739ff85f30b4eab730182edbf7e8f4 Supply native component kind, empty path and UTF-8 line observations to acceptable_path.
     pub(crate) fn clean_path(p: &Path) -> Result<()> {
-        if p.as_os_str().is_empty()
-            || !p.components().all(|c| matches!(c, Component::Normal(_)))
-            || p.to_str().is_none_or(|s| s.contains(['\r', '\n']))
-        {
-            return Err(format!("invalid source path {}", p.display()).into());
-        }
-        Ok(())
+        acceptable_path(
+            p.as_os_str().is_empty(),
+            p.components().all(|c| matches!(c, Component::Normal(_))),
+            p.to_str().is_some_and(|s| !s.contains(['\r', '\n'])),
+            || format!("invalid source path {}", p.display()).into(),
+        )
     }
 
+    // verus-boundary 319792454a52f4a3a7cbfcc254bdb9663579b97e958def0401f0e631f062f3e4 Project the native extension and file name observations for lean_source.
     fn lean_file(path: &Path) -> bool {
-        path.extension().is_some_and(|v| v == "lean")
-            && path.file_name().is_some_and(|v| v != "lakefile.lean")
+        lean_source(
+            path.extension().is_some_and(|v| v == "lean"),
+            path.file_name().is_some_and(|v| v != "lakefile.lean"),
+        )
     }
 
     pub(crate) fn digest(mut reader: impl io::Read) -> Result<String> {
@@ -501,12 +909,14 @@ pub mod runtime {
         Ok(format!("{:x}", hash.finalize()))
     }
 
+    // verus-boundary d5191ccba316d3d2e4f952be4f792716632899d85554a69203f9d42a834df1d4 Supply clean_path, filesystem regular file and canonical path observations to real_file.
     pub(crate) fn installed(root: &Path, p: &Path) -> Result<()> {
-        clean_path(p)?;
-        if !root.join(p).is_file() || root.join(p).canonicalize()? != root.join(p) {
-            return Err(format!("missing or redirected source {}", p.display()).into());
-        }
-        Ok(())
+        real_file(
+            clean_path(p),
+            || root.join(p).is_file(),
+            || Ok(root.join(p).canonicalize()? == root.join(p)),
+            || format!("missing or redirected source {}", p.display()).into(),
+        )
     }
 
     #[derive(Deserialize)]
@@ -710,11 +1120,86 @@ pub mod runtime {
         Ok(true)
     }
 
-    struct SourceRoots {
-        // All map keys are normalized relative to the enclosing checkout.
-        base: PathBuf,
-        workspace: PathBuf,
-        patterns: BTreeMap<PathBuf, Vec<String>>,
+    type SourceRoots = Layout<PathBuf>;
+    impl LakePath for PathBuf {
+        type Fault = Box<dyn Error>;
+        // verus-boundary bf397ab8b0d389c4ac0b7b45a5675d4b853a2eeb46f5605fc2be0cb79a06d332 Use std Path strip_prefix and extension removal to project a relative Lean filename as dotted UTF-8 text.
+        fn stem(&self, file: &Self) -> Option<String> {
+            file.strip_prefix(self)
+                .ok()?
+                .with_extension("")
+                .to_str()
+                .map(|s| s.replace('/', "."))
+        }
+        // verus-boundary 2bba0e91f041d5cc929312106d3590beb59de12c39319fe1f6494fcfebd25acb Format the colliding std path in the original diagnostic.
+        fn ambiguous(&self) -> Self::Fault {
+            format!("ambiguous module source: {}", self.display()).into()
+        }
+        // verus-boundary 45775c9619a47d4cbb1b6d8e1cb026ed6b1681f489191c7be4c9faaeb4c57b1e Project two component paths sharing one checkout into a workspace-relative PathBuf using their common OsStr prefix.
+        fn relative(&self, path: &Self) -> Self {
+            let common = self.iter().zip(path).take_while(|(a, b)| a == b).count();
+            let mut out = PathBuf::new();
+            out.extend(self.iter().skip(common).map(|_| ".."));
+            out.extend(path.iter().skip(common));
+            out
+        }
+        // verus-boundary b497eea21991b7b41d29faf705cc88828405f33b3dae342a0b3d8d62e78bc2ea Observe the leading std ParentDir component.
+        fn outer(&self) -> bool {
+            self.starts_with("..")
+        }
+        // verus-boundary 6eaa3964b1fa982e1ef06d1eeaf366c9400e932b011bcd0361af2449f2da21be Append the original Lean wildcard and convert the std path to UTF-8.
+        fn pathspec(&self) -> Option<String> {
+            self.join("*.lean").to_str().map(str::to_owned)
+        }
+        // verus-boundary b0892a6f7b2a6720b87f93a6dbbba444fa2050127648a0a6b8a2830e375f46b4 Borrow UTF-8 from a native std path.
+        fn raw(&self) -> Option<&str> {
+            self.to_str()
+        }
+        // verus-boundary b6764061257c46da0c9d70c278c901653a6085d907fba5831269e2fdf1408cc3 Project the component iterator of a normalized std prefix to borrowed UTF-8.
+        fn parts(&self) -> Option<Vec<&str>> {
+            self.iter().map(|p| p.to_str()).collect()
+        }
+        // verus-boundary a5a78e37cd5bf54b5695c94f12f8696b5efda9d44c6415e1a9468766123e0756 Split a UTF-8 relative source path on slash without removing empty components.
+        fn split(raw: &str) -> Vec<&str> {
+            raw.split('/').collect()
+        }
+        // verus-boundary f9860c1168d1798ba1ff038b85af4d984e3bc01591724f46271476ba256bce66 Collect normalized path components into a native PathBuf.
+        fn join(parts: Vec<&str>) -> Self {
+            parts.into_iter().collect()
+        }
+        // verus-boundary 8057da509c970cf485c05abf8ff33ee485479a5816b326b1581d092bdded68c2 Observe std Path extension equality with lean.
+        fn lean_extension(&self) -> bool {
+            self.as_path().extension().is_some_and(|v| v == "lean")
+        }
+        // verus-boundary 64c7749e607e2cb1dc9985617409965ff4e8383650867d9f40b68a277fdeb871 Observe the std file name and distinguish the Lake configuration.
+        fn source_name(&self) -> bool {
+            self.file_name().is_some_and(|v| v != "lakefile.lean")
+        }
+        // verus-boundary b62550828d084f34f8547328807129162de8ce0932274179bbb9da0d148c71cd Convert the supplied static diagnostic to a boxed std error.
+        fn problem(s: &'static str) -> Self::Fault {
+            s.into()
+        }
+        // verus-boundary 20248f65e401b17e536b35e02ce642089ed416dbe02643dbc2a904fb28d41984 Format the module name in the source diagnostic.
+        fn wrong_source(name: &str) -> Self::Fault {
+            format!("invalid compiler source for {name}").into()
+        }
+        // verus-boundary 94a537b6d11e3db585ed7aaed2723ffe64250c8f8077cd04b489656824c19013 Supply std path component and UTF-8 observations through clean_path to acceptable_path.
+        fn clean(&self) -> std::result::Result<(), Self::Fault> {
+            clean_path(self)
+        }
+        // verus-boundary 22f2e4540bc3e1b58b9a99196963002382f8861f65076bf4bac5f110c90eabcb Observe std is_file under the authorized base.
+        fn file(&self, p: &Self) -> bool {
+            self.join(p).is_file()
+        }
+        // verus-boundary 150e7d7d59c1fe457359e256b181b357d98841016470f0a926d12d4d788b2b7b Compare the filesystem canonical path with the requested absolute path and propagate IO errors.
+        fn same_file(&self, p: &Self) -> std::result::Result<bool, Self::Fault> {
+            let expected = self.join(p);
+            Ok(expected.canonicalize()? == expected)
+        }
+        // verus-boundary 53700cd493aeae2f3ca75ecb076e4940f2ae9bbca123c4c2b9fb7565cc312385 Format the source path for a missing or redirected file.
+        fn missing_source(&self) -> Self::Fault {
+            format!("missing or redirected source {}", self.display()).into()
+        }
     }
 
     impl SourceRoots {
@@ -805,89 +1290,8 @@ pub mod runtime {
             Ok(Some(Self {
                 base,
                 workspace,
-                patterns,
+                patterns: patterns.into_iter().collect(),
             }))
-        }
-
-        fn relative(&self, path: &Path) -> PathBuf {
-            let common = self
-                .workspace
-                .iter()
-                .zip(path)
-                .take_while(|(a, b)| a == b)
-                .count();
-            let mut out = PathBuf::new();
-            for _ in self.workspace.iter().skip(common) {
-                out.push("..");
-            }
-            out.extend(path.iter().skip(common));
-            out
-        }
-
-        fn paths(&self, outer_only: bool) -> Result<Vec<String>> {
-            let mut paths = Vec::new();
-            for dir in self.patterns.keys() {
-                let relative = self.relative(dir);
-                if outer_only && !relative.starts_with("..") {
-                    continue;
-                }
-                let base = if outer_only { &relative } else { dir };
-                let name = base.to_str().ok_or("invalid Lake source directory")?;
-                if name.starts_with(':') || name.contains(['*', '?', '[', '\\', '\n', '\r']) {
-                    return Err("invalid Lake source pathspec".into());
-                }
-                paths.push(
-                    base.join("*.lean")
-                        .to_str()
-                        .ok_or("invalid Lake source pathspec")?
-                        .to_owned(),
-                );
-            }
-            Ok(paths)
-        }
-
-        fn module(&self, p: &Path) -> Result<Option<String>> {
-            let mut found = None;
-            for (dir, patterns) in &self.patterns {
-                let Ok(file) = p.strip_prefix(dir) else {
-                    continue;
-                };
-                let name = file
-                    .with_extension("")
-                    .to_str()
-                    .ok_or("non-UTF8 source")?
-                    .replace('/', ".");
-                if declared(patterns, &name) {
-                    if found.replace(name).is_some() {
-                        return Err(format!("ambiguous module source: {}", p.display()).into());
-                    }
-                }
-            }
-            Ok(found)
-        }
-
-        fn check(&self, name: &str, path: &Path) -> Result<()> {
-            let raw = path.to_str().ok_or("non-UTF8 source")?;
-            let prefix = self
-                .workspace
-                .iter()
-                .map(|s| s.to_str().ok_or("invalid Lake directory"))
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let parts = raw.split('/').collect::<Vec<_>>();
-            let p: PathBuf = normalize_source(prefix, &parts)
-                .ok_or("Lake source outside checkout")?
-                .into_iter()
-                .collect();
-            let found = self.module(&p)?;
-            if !authorized_source(
-                self.relative(&p).as_os_str() == path.as_os_str(),
-                lean_file(&p),
-                found.is_some(),
-                found.as_deref() == Some(name),
-            ) {
-                return Err(format!("invalid compiler source for {name}").into());
-            }
-            installed(&self.base, &p)
         }
     }
 
@@ -909,29 +1313,24 @@ pub mod runtime {
     }
 
     // git status already covers *.lean below the current Lake workspace.
+    // verus-boundary f9a9099047a0720c82daed414e5a7a99729de7f0ce746832c0119dac7a6be5ca Pass the workspace lookup result to outer_patterns, retaining its original IO error.
     pub(crate) fn outer_lean_paths(root: &Path) -> Result<Vec<String>> {
-        match workspace_sources(root)? {
-            None => Ok(Vec::new()),
-            Some(sources) => sources.paths(true),
-        }
+        outer_patterns(workspace_sources(root))
     }
 
     // Resolve the checkout once per capture or read, never once per module.
-    #[derive(Default)]
-    pub(crate) struct ModuleSources(Option<SourceRoots>);
+    pub(crate) type ModuleSources = SourceCache<PathBuf>;
 
     impl ModuleSources {
+        // verus-boundary e7152f9a85f958657e4740385a4db64f70233eff4008fb235669bd162eed1d34 Project the native path to UTF-8 and its initial component, supplying filesystem readers to SourceCache::validate.
         pub(crate) fn check(&mut self, name: &str, path: &Path) -> Result<()> {
-            if !path.starts_with("..") {
-                return clean_path(path);
-            }
-            if self.0.is_none() {
-                self.0 = workspace_sources(Path::new("."))?;
-            }
-            self.0
-                .as_ref()
-                .ok_or("undeclared external compiler source")?
-                .check(name, path)
+            self.validate(
+                name,
+                path.to_str().ok_or("non-UTF8 source")?,
+                path.starts_with(".."),
+                || clean_path(path),
+                || workspace_sources(Path::new(".")),
+            )
         }
     }
 
@@ -993,12 +1392,14 @@ pub mod runtime {
         )
     }
 
+    // verus-boundary 60ae687a1cd8e75e0f085c9bcfdfa4b9104cc54ae8b8b572d9891aef04c084f3 Run Git with the supplied argument list, passing its actual status and UTF-8 conversion to git_output.
     fn git_sources(args: &[&str]) -> Result<String> {
         let git = Command::new("git").args(args).output()?;
-        if !git.status.success() {
-            return Err("failed to read workspace sources".into());
-        }
-        Ok(String::from_utf8(git.stdout)?)
+        git_output(
+            git.status.success(),
+            || "failed to read workspace sources".into(),
+            || Ok(String::from_utf8(git.stdout)?),
+        )
     }
 
     fn collect(
@@ -1077,7 +1478,7 @@ pub mod runtime {
                     continue;
                 };
                 installed(&scope.base, &p)?;
-                (scope.relative(&p), name)
+                (scope.workspace.relative(&p), name)
             } else {
                 installed(root, &p)?;
                 let relative = if single {
@@ -1224,7 +1625,7 @@ pub mod runtime {
             };
             let scope = resolve("../../src").unwrap().unwrap();
             assert_eq!(scope.paths(true).unwrap(), ["../../src/*.lean"]);
-            let mut sources = ModuleSources(Some(scope));
+            let mut sources = SourceCache(Some(scope));
             sources.check("A", Path::new("../../src/A.lean")).unwrap();
             for (name, p) in [
                 ("A", "../../../src/A.lean"),
