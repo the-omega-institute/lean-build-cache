@@ -145,6 +145,9 @@ mod local;
 #[cfg(not(verus_keep_ghost))]
 pub use local::LocalLake;
 
+#[path = "transport.rs"]
+pub mod transport;
+
 #[path = "compiler_archive.rs"]
 pub mod compiler_archive;
 #[path = "compiler_checkout.rs"]
