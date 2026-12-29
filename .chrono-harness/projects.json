@@ -421,6 +421,7 @@
             "catalog_rate::",
             "sparse_manifest::",
             "plan_action::",
+            "compiler_writer::compiler_plan_limit_does_not_expand_layout_or_catalog",
             "publication_action::",
             "compiler_matrix::",
             "compiler_receipts::runtime::",

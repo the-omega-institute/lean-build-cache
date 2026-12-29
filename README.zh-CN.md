@@ -37,7 +37,13 @@ PUBLISHER="$RUNNER_TEMP/target/release/trureturing-compiler-publication"
 | `module-shard-recovery restore compiler STAGED TAG targets-file FILE` | 在干净的检出中恢复。暂存索引用 `true`，正式索引用 `false`。缺少索引退出 3，恢复不全退出 1。 |
 | `module-promote` | 提供 `INPUT_VERSION` 和独立验证得到的 `LEAN_COMPILER_VERIFIED_INDEX_SHA256`（64 位小写十六进制）。发布程序核对索引与分片，读回正式索引后确认验收标签。 |
 
-序列化的计划上限为 128 MiB。`LEAN_COMPILER_WORKERS` 影响计划和物理分片分组，
+Release 中的 `compiler-plan-v2.json` 最多为 1 GiB（1,073,741,824 字节）。
+本地 `module-plan.json` 末尾可额外附加一个换行符（LF）。
+v1 计划、索引、布局、目录和分片清单仍受原有的 128 MiB 限制。
+发布超过 128 MiB 的计划前须先升级所有读取端，旧版会拒绝这类计划。
+长度或摘要出错时，重放失败，不会转为冷规划。
+
+`LEAN_COMPILER_WORKERS` 影响新计划和物理分片分组，重放时沿用已保存的分组。
 `COMPILER_MAX_ACTIVE` 单独限制同时派发的任务数。按[固定版本说明](SOURCES.md#compiler-publication-package)
 准备外部工具。首次暂存可能没有摘要输出。恢复会跳过空文件，只统计图中存在的根及其传递依赖。
 晋升前须复查暂存资产，在禁止补编的条件下用 Lake 核对全部预期目标，再采信独立验证的索引摘要。
