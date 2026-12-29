@@ -923,9 +923,8 @@ pub(crate) mod runtime {
     }
 
     // Used by matrixAssignment and the direct compiler-assigned receipt branch.
-    pub(crate) fn assigned_receipts(digest: &str, file: &Path) -> Result<()> {
-        generation("compiler-assigned", digest, file)?
-            .map_err(|e| format!("compiler assignment receipt restore failed: {e:?}").into())
+    pub(crate) fn assigned_receipts(digest: &str, file: &Path) -> Result<Effect<()>> {
+        generation("compiler-assigned", digest, file)
     }
 
     pub(crate) fn generation_command(args: &[OsString]) -> ExitCode {
