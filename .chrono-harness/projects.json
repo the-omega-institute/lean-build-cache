@@ -426,6 +426,7 @@
             "compiler_ready::runtime::tests::",
             "compiler_schedule::runtime::tests::",
             "compiler_pending::runtime::tests::",
+            "compiler_dispatch::runtime::tests::",
             "publication_action::",
             "compiler_matrix::",
             "compiler_receipts::runtime::",
