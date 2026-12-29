@@ -2,6 +2,14 @@
 pub mod module_promotion;
 pub mod module_publication;
 pub mod admission;
+#[path = "compiler_pin.rs"]
+pub mod compiler_pin;
+#[path = "pin_selection.rs"]
+pub mod pin_selection;
+#[path = "policy.rs"]
+pub mod policy;
+#[path = "publication_policy.rs"]
+pub mod publication_policy;
 
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;

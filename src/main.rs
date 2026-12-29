@@ -1,3 +1,5 @@
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+
 #[cfg(verus_keep_ghost)]
 #[path = "lib.rs"]
 mod lean_build_cache;
@@ -8,7 +10,7 @@ use lean_build_cache::{LocalLake, inspect};
 use std::{io, process::ExitCode};
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary b85bc73a789796305c2487917b0b214cf4bebc4f4c0699f5cb927303083828bf Read OS arguments and forward the library result to the console and exit status.
+// verus-boundary 852aa2833f6316666fedb4fd42baad27ef5233371d26c84822fcfc13a1511f80 Read OS arguments and forward the library result to the console and exit status.
 fn main() -> io::Result<ExitCode> {
     let args = std::env::args_os()
         .skip(1)

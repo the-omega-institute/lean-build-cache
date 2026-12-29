@@ -798,6 +798,17 @@
       }
     },
     {
+      "path": "SOURCES.md",
+      "owner": "host",
+      "surface": "documentation",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": "README.zh-CN.md",
       "owner": "host",
       "surface": "documentation",
@@ -984,6 +995,90 @@
       }
     },
     {
+      "path": "src/compiler_pin.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/publication_policy.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/policy.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/pin_selection.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
       "path": "src/main.rs",
       "owner": "cache",
       "surface": "product",
@@ -1038,6 +1133,22 @@
     },
     {
       "path": "tests/probe.rs",
+      "owner": "cache-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tests/compiler.rs",
       "owner": "cache-tests",
       "surface": "test",
       "cost": "unmeasured",
