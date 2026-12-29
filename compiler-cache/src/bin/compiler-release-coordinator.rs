@@ -2703,6 +2703,196 @@ pub(crate) fn run_session<T: SessionIo>(
     work
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum JobFault<E> {
+    Unexpected,
+    Unassigned,
+    Artifact(E),
+}
+
+// The enclosing GitHub run must still own the batch. Only successful jobs
+// can supply a result artifact. All other conclusions keep the full original
+// assignment for the publisher's recovery request.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires
+        owned ==> remove.requires(()),
+        (owned && success) ==> fetch.requires(()),
+        forall|a:A,row:R| remove.ensures((),Some(a)) && fetch.ensures((),Ok(row)) ==> accept.requires((a,row)),
+    ensures
+        if !owned {out==Err(JobFault::Unexpected)} else {
+            (remove.ensures((),None) && out==Err(JobFault::Unassigned)) ||
+            (exists|a:A| #[trigger] remove.ensures((),Some(a)) &&
+                if !success {out==Ok(Some(a))}
+                else {
+                    (exists|e:E| #[trigger] fetch.ensures((),Err(e)) && out==Err(JobFault::Artifact(e))) ||
+                    (exists|row:R,done:Result<(),E>|fetch.ensures((),Ok(row)) && accept.ensures((a,row),done)
+                        && match done {Ok(())=>out==Ok(None),Err(e)=>out==Err(JobFault::Artifact(e))})
+                })
+        },
+))]
+pub(crate) fn process_job<A, R, E, Remove, Fetch, Accept>(
+    owned: bool,
+    success: bool,
+    remove: Remove,
+    fetch: Fetch,
+    accept: Accept,
+) -> Result<Option<A>, JobFault<E>>
+where
+    Remove: FnOnce() -> Option<A>,
+    Fetch: FnOnce() -> Result<R, E>,
+    Accept: FnOnce(A, R) -> Result<(), E>,
+{
+    if !owned {
+        return Err(JobFault::Unexpected);
+    }
+    let Some(assignment) = remove() else {
+        return Err(JobFault::Unassigned);
+    };
+    if !success {
+        return Ok(Some(assignment));
+    }
+    let row = match fetch() {
+        Ok(r) => r,
+        Err(e) => return Err(JobFault::Artifact(e)),
+    };
+    if let Err(e) = accept(assignment, row) {
+        return Err(JobFault::Artifact(e));
+    }
+    Ok(None)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==(text@=="success"@)))]
+pub(crate) fn job_success(text: &str) -> bool {
+    text == "success"
+}
+
+// A wave may contain many jobs, but only one submission. Never attach a
+// second set of jobs to an already active child, even after a lost reply.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WaveFault<E> {
+    NotSingle,
+    Duplicate,
+    Io(E),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+enum WaveEvent<G,S,A,E>{
+    Project(Seq<G>,Result<S,E>),
+    Assign(u64,Seq<G>,S,Result<A,E>),
+    Submit(A,bool,Result<(u64,bool),E>),
+    Remember(A,u64,Result<(u64,u64),E>),
+}
+trait WaveIo {
+    type Group;
+    type Scopes;
+    type Jobs;
+    type Error;
+    spec fn log(&self)->Seq<WaveEvent<Self::Group,Self::Scopes,Self::Jobs,Self::Error>>;
+    fn scopes(&mut self,g:&[Self::Group])->(r:Result<Self::Scopes,Self::Error>)
+        ensures final(self).log()==old(self).log().push(WaveEvent::Project(g@,r));
+    fn assign(&mut self,n:u64,g:Vec<Self::Group>,s:Self::Scopes)->(r:Result<Self::Jobs,Self::Error>)
+        ensures final(self).log()==old(self).log().push(WaveEvent::Assign(n,g@,s,r));
+    fn submit(&mut self,a:&Self::Jobs,m:bool)->(r:Result<(u64,bool),Self::Error>)
+        ensures final(self).log()==old(self).log().push(WaveEvent::Submit(*a,m,r));
+    fn remember(&mut self,a:Self::Jobs,id:u64)->(r:Result<(u64,u64),Self::Error>)
+        ensures final(self).log()==old(self).log().push(WaveEvent::Remember(a,id,r));
+}
+spec fn sent_wave<G,S,A,E>(s:Seq<WaveEvent<G,S,A,E>>,i:int,a:A,m:bool,out:Result<Option<(u64,u64)>,WaveFault<E>>)->bool{
+    0<=i<s.len() && match s[i] {
+        WaveEvent::Submit(jobs,mode,r)=> jobs==a && mode==m && match r {
+            Err(e)=>i+1==s.len() && out==Err(WaveFault::Io(e)),
+            Ok((_,true))=>i+1==s.len() && out==Err(WaveFault::Duplicate),
+            Ok((id,false))=>i+2==s.len() && match s[i+1] {
+                WaveEvent::Remember(added,k,next)=>added==a && k==id &&
+                    out==match next {Err(e)=>Err(WaveFault::Io(e)),Ok(p)=>Ok(Some(p))},
+                _=>false,
+            },
+        },
+        _=>false,
+    }
+}
+spec fn wave_log<G,S,A,E>(s:Seq<WaveEvent<G,S,A,E>>,i:int,serial:u64,g:Seq<G>,m:bool,out:Result<Option<(u64,u64)>,WaveFault<E>>)->bool{
+    0<=i<=s.len() && if g.len()==0 {s.len()==i && out==Ok(None)}
+    else if !m && g.len()!=1 {s.len()==i && out==Err(WaveFault::NotSingle)}
+    else {i<s.len() && match s[i] {
+        WaveEvent::Project(groups,r)=>groups==g && match r {
+            Err(e)=>i+1==s.len() && out==Err(WaveFault::Io(e)),
+            Ok(scopes)=>i+1<s.len() && match s[i+1]{
+                WaveEvent::Assign(n,items,used,jobs)=>n==serial && items==g && used==scopes && match jobs {
+                    Err(e)=>i+2==s.len() && out==Err(WaveFault::Io(e)),
+                    Ok(a)=>sent_wave(s,i+2,a,m,out),
+                },
+                _=>false,
+            },
+        },
+        _=>false,
+    }}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+pub(crate) trait WaveIo {
+    type Group;
+    type Scopes;
+    type Jobs;
+    type Error;
+    fn scopes(&mut self, g: &[Self::Group]) -> Result<Self::Scopes, Self::Error>;
+    fn assign(
+        &mut self,
+        n: u64,
+        g: Vec<Self::Group>,
+        s: Self::Scopes,
+    ) -> Result<Self::Jobs, Self::Error>;
+    fn submit(&mut self, a: &Self::Jobs, m: bool) -> Result<(u64, bool), Self::Error>;
+    fn remember(&mut self, a: Self::Jobs, id: u64) -> Result<(u64, u64), Self::Error>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    final(io).log().take(old(io).log().len() as int)==old(io).log(),
+    wave_log(final(io).log(),old(io).log().len() as int,serial,groups@,matrix,out),
+))]
+pub(crate) fn send_wave<T: WaveIo>(
+    io: &mut T,
+    serial: u64,
+    groups: Vec<T::Group>,
+    matrix: bool,
+) -> Result<Option<(u64, u64)>, WaveFault<T::Error>> {
+    if groups.is_empty() {
+        return Ok(None);
+    }
+    if !group_count(groups.len(), matrix) {
+        return Err(WaveFault::NotSingle);
+    }
+    let scopes = match io.scopes(&groups) {
+        Ok(s) => s,
+        Err(e) => return Err(WaveFault::Io(e)),
+    };
+    let jobs = match io.assign(serial, groups, scopes) {
+        Ok(a) => a,
+        Err(e) => return Err(WaveFault::Io(e)),
+    };
+    let (id, duplicate) = match io.submit(&jobs, matrix) {
+        Ok(r) => r,
+        Err(e) => return Err(WaveFault::Io(e)),
+    };
+    if duplicate {
+        return Err(WaveFault::Duplicate);
+    }
+    match io.remember(jobs, id) {
+        Ok(p) => Ok(Some(p)),
+        Err(e) => Err(WaveFault::Io(e)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==(sent>0 && serial==sent)))]
+fn first_wave(sent: u64, serial: u64) -> bool {
+    sent > 0 && serial == sent
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==if matrix {"matrix"@}else{phase@}))]
+fn dispatch_phase(matrix: bool, phase: &str) -> &str {
+    if matrix { "matrix" } else { phase }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -4251,6 +4441,72 @@ pub mod runtime {
         ))
     }
 
+    struct Submission<'a, 'p, 'q> {
+        schedule: &'a mut Schedule<'p>,
+        query: &'a mut Query<'q>,
+        client: &'a mut GitHub<Process>,
+        root: &'a Path,
+        classifier: &'a str,
+        progress: &'a Progress,
+        runs: &'a mut BTreeMap<u64, Run>,
+        active: &'a mut Active,
+        wave: &'a Value,
+        start: String,
+    }
+    impl WaveIo for Submission<'_, '_, '_> {
+        type Group = Group;
+        type Scopes = Vec<Value>;
+        type Jobs = Vec<Assignment>;
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary 603e6fcc74e880eb8833294c72b16b3d6765cb7a0614b84fee688663a80b4c60 Forward the publisher query and borrowed groups to receipt_groups without duplicating the DAG.
+        fn scopes(&mut self, groups: &[Group]) -> Result<Vec<Value>> {
+            self.schedule.receipt_groups(groups, self.query)
+        }
+        // verus-boundary 1413a552f34d53d9bd4e6c2c39f6683c26c20c8e36e800a01ad3c5a30b1b3767 Move the publisher groups and projected scopes into the checked batch numbering and assignment adapter.
+        fn assign(&mut self, n: u64, g: Vec<Group>, s: Vec<Value>) -> Result<Vec<Assignment>> {
+            self.schedule.assign(n, g, s)
+        }
+        // verus-boundary 0491103f2e51f8829deddab4040c4b81d6f33c7796fc93dfc88a739f30fe052c Sample the host clock, encode the title and assignment payload, submit through the installed classifier and look up the returned child ID in the active map.
+        fn submit(&mut self, jobs: &Vec<Assignment>, matrix: bool) -> Result<(u64, bool)> {
+            self.start = since(self.client.api.exec.now())?;
+            let first = jobs.first().ok_or("empty assignments")?;
+            let title = self.client.title(first.0, dispatch_phase(matrix, &first.1));
+            let payload = self.client.encode(
+                &self.schedule.plan["source"],
+                jobs,
+                matrix,
+                self.root,
+                &mut publisher,
+                &mut put_dispatch,
+            )?;
+            let id = self
+                .client
+                .submit(&payload, &title, self.classifier, self.query)?;
+            Ok((id, self.runs.contains_key(&id)))
+        }
+        // verus-boundary 62b6e540ea0a8ef4d04bb0c4ec452e0ab726182d4db40c4c2cb2d6cf014304d0 Store the child and batch bindings in the standard maps, decode the publisher counters and emit the initial progress and run message.
+        fn remember(&mut self, jobs: Vec<Assignment>, id: u64) -> Result<(u64, u64)> {
+            let first = jobs.first().ok_or("empty assignments")?.0;
+            self.runs.insert(
+                id,
+                Run {
+                    start: std::mem::take(&mut self.start),
+                    first,
+                    batches: jobs.iter().map(|a| a.0).collect(),
+                },
+            );
+            for (batch, phase, values, _) in jobs {
+                self.active.insert(batch, (phase, values));
+            }
+            let serial = lane(&self.wave["serial"])?;
+            let sent = lane(&self.wave["sent"])?;
+            self.progress
+                .report(self.schedule, self.active, false, None)?;
+            println!("Dispatched compiler batches {first}–{serial} in run {id}");
+            Ok((serial, sent))
+        }
+    }
+
     fn dispatch_ready(
         opts: &Options,
         root: &Path,
@@ -4283,49 +4539,35 @@ pub mod runtime {
                 )?;
                 let groups: Vec<Group> = serde_json::from_value(wave["groups"].take())?;
                 let wait = wave["wait"].as_bool().ok_or("missing dispatch wait")?;
-                if groups.is_empty() {
-                    break wait;
-                }
-                if !group_count(groups.len(), matrix) {
-                    return Err("unexpected dispatch wave".into());
-                }
-                let scopes = schedule.receipt_groups(&groups, query)?;
-                let assignments = schedule.assign(serial, groups, scopes)?;
-                let start = since(client.api.exec.now())?;
-                let first = assignments[0].0;
-                let title = client.title(first, if matrix { "matrix" } else { &assignments[0].1 });
-                let payload = client.encode(
-                    &schedule.plan["source"],
-                    &assignments,
-                    matrix,
+                let mut io = Submission {
+                    schedule,
+                    query,
+                    client: &mut client,
                     root,
-                    &mut publisher,
-                    &mut put_dispatch,
-                )?;
-                let id = client.submit(&payload, &title, classifier, query)?;
-                if runs.contains_key(&id) {
-                    return Err("multiple assignments resolved to the same workflow run".into());
-                }
-                runs.insert(
-                    id,
-                    Run {
-                        start,
-                        first,
-                        batches: assignments.iter().map(|a| a.0).collect(),
-                    },
-                );
-                for (batch, phase, values, _) in assignments {
-                    active.insert(batch, (phase, values));
-                }
-                serial = lane(&wave["serial"])?;
-                sent = lane(&wave["sent"])?;
-                progress.report(schedule, active, false, None)?;
-                println!("Dispatched compiler batches {first}–{serial} in run {id}");
+                    classifier,
+                    progress,
+                    runs: &mut runs,
+                    active,
+                    wave: &wave,
+                    start: String::new(),
+                };
+                let Some(next) =
+                    send_wave(&mut io, serial, groups, matrix).map_err(|e| match e {
+                        WaveFault::NotSingle => "unexpected dispatch wave".into(),
+                        WaveFault::Duplicate => {
+                            "multiple assignments resolved to the same workflow run".into()
+                        }
+                        WaveFault::Io(err) => err,
+                    })?
+                else {
+                    break wait;
+                };
+                (serial, sent) = next;
                 if wave["again"] != true {
                     break wait;
                 }
             };
-            if sent > 0 && serial == sent {
+            if first_wave(sent, serial) {
                 progress.report(schedule, active, true, None)?;
             }
             let start = runs
@@ -4354,18 +4596,19 @@ pub mod runtime {
                 let results =
                     client.results(id, &title, &run.batches, recent.get(&id), matrix, query)?;
                 for (batch, conclusion) in results {
-                    if !run.batches.remove(&batch) {
-                        return Err("unexpected compiler result".into());
-                    }
-                    let (phase, values) = active.remove(&batch).ok_or("unassigned batch")?;
-                    if conclusion == "success" {
-                        schedule.accept(
-                            &phase,
-                            &values,
-                            client.result(id, batch, root, publisher)?,
-                            query,
-                        )?;
-                    } else {
+                    let retry = process_job(
+                        run.batches.remove(&batch),
+                        job_success(&conclusion),
+                        || active.remove(&batch),
+                        || client.result(id, batch, root, publisher),
+                        |(phase, values), row| schedule.accept(&phase, &values, row, query),
+                    )
+                    .map_err(|e| match e {
+                        JobFault::Unexpected => "unexpected compiler result".into(),
+                        JobFault::Unassigned => "unassigned batch".into(),
+                        JobFault::Artifact(err) => err,
+                    })?;
+                    if let Some((phase, values)) = retry {
                         failed.push((id, batch, phase, values, conclusion));
                     }
                     completed = true;

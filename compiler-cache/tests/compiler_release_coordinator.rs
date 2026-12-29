@@ -2411,3 +2411,136 @@ fn failed_dispatch_is_joined_and_cannot_report_success() {
         assert_eq!(session.events, events);
     }
 }
+
+#[test]
+fn only_owned_successful_jobs_fetch_and_accept_artifacts() {
+    use controller::{JobFault::*, job_success, process_job};
+    use std::cell::RefCell;
+    for (owned, assigned, label, fault, expected, events) in [
+        (false, true, "success", "", Err(Unexpected), vec![]),
+        (true, false, "success", "", Err(Unassigned), vec!["remove"]),
+        (true, true, "cancelled", "", Ok(Some(42)), vec!["remove"]),
+        (true, true, "failure", "", Ok(Some(42)), vec!["remove"]),
+        (
+            true,
+            true,
+            "success",
+            "read",
+            Err(Artifact("read")),
+            vec!["remove", "read"],
+        ),
+        (
+            true,
+            true,
+            "success",
+            "accept",
+            Err(Artifact("accept")),
+            vec!["remove", "read", "accept"],
+        ),
+        (
+            true,
+            true,
+            "success",
+            "",
+            Ok(None),
+            vec!["remove", "read", "accept"],
+        ),
+    ] {
+        let log = RefCell::new(vec![]);
+        let out = process_job(
+            owned,
+            job_success(label),
+            || {
+                log.borrow_mut().push("remove");
+                assigned.then_some(42)
+            },
+            || {
+                log.borrow_mut().push("read");
+                if fault == "read" { Err("read") } else { Ok(77) }
+            },
+            |assignment, row| {
+                log.borrow_mut().push("accept");
+                assert_eq!((assignment, row), (42, 77));
+                if fault == "accept" {
+                    Err("accept")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(out, expected);
+        assert_eq!(log.into_inner(), events);
+    }
+}
+
+struct WaveMock {
+    log: Vec<&'static str>,
+    fail: Option<&'static str>,
+    duplicate: bool,
+}
+impl WaveMock {
+    fn visit(&mut self, op: &'static str) -> std::result::Result<(), &'static str> {
+        self.log.push(op);
+        if self.fail == Some(op) {
+            Err(op)
+        } else {
+            Ok(())
+        }
+    }
+}
+impl controller::WaveIo for WaveMock {
+    type Group = u8;
+    type Scopes = u8;
+    type Jobs = u64;
+    type Error = &'static str;
+    fn scopes(&mut self, g: &[u8]) -> std::result::Result<u8, Self::Error> {
+        self.visit("scopes")?;
+        assert_eq!(g, [1, 3]);
+        Ok(7)
+    }
+    fn assign(&mut self, serial: u64, g: Vec<u8>, s: u8) -> std::result::Result<u64, Self::Error> {
+        self.visit("assign")?;
+        assert_eq!((serial, g, s), (80, vec![1, 3], 7));
+        Ok(81)
+    }
+    fn submit(&mut self, a: &u64, m: bool) -> std::result::Result<(u64, bool), Self::Error> {
+        self.visit("submit")?;
+        assert_eq!((*a, m), (81, true));
+        Ok((991, self.duplicate))
+    }
+    fn remember(&mut self, a: u64, id: u64) -> std::result::Result<(u64, u64), Self::Error> {
+        self.visit("remember")?;
+        assert_eq!((a, id), (81, 991));
+        Ok((82, 2))
+    }
+}
+#[test]
+fn duplicate_child_never_replaces_active_jobs_or_reposts() {
+    use controller::{WaveFault::*, send_wave};
+    let mut io = WaveMock {
+        log: vec![],
+        fail: None,
+        duplicate: true,
+    };
+    assert_eq!(send_wave(&mut io, 80, vec![], true), Ok(None));
+    assert_eq!(send_wave(&mut io, 80, vec![1, 3], false), Err(NotSingle));
+    assert!(io.log.is_empty());
+    assert_eq!(send_wave(&mut io, 80, vec![1, 3], true), Err(Duplicate));
+    assert_eq!(io.log, ["scopes", "assign", "submit"]);
+}
+
+#[test]
+fn waves_preserve_assignment_order_and_the_first_transport_failure() {
+    use controller::{WaveFault::*, send_wave};
+    let calls = ["scopes", "assign", "submit", "remember"];
+    for i in 0..=calls.len() {
+        let mut io = WaveMock {
+            log: vec![],
+            fail: calls.get(i).copied(),
+            duplicate: false,
+        };
+        let r = send_wave(&mut io, 80, vec![1, 3], true);
+        assert_eq!(r, io.fail.map_or(Ok(Some((82, 2))), |why| Err(Io(why))));
+        assert_eq!(io.log, calls[..(i + 1).min(calls.len())]);
+    }
+}
