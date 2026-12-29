@@ -97,6 +97,25 @@
       "evidence": [
         "https://github.com/the-omega-institute/lean-build-cache/issues/8"
       ]
+    },
+    {
+      "id": "cache/compiler-source",
+      "title": "Select the compiler publication source and compare decoded cache facts",
+      "behavior": "The compiler writer selects a source from protected history. Retries restore the recorded source. The cache reader compares the decoded module, input, environment, unique membership and archive observation.",
+      "acceptance": [
+        "Skip a superseded unpinned workflow. Reject missing required, expired and repeated pin artifacts. Restore only the recorded source.",
+        "Use the original publication boundary and resume order. Recheck a preferred candidate, fail on conflicting metadata and propagate read errors.",
+        "Separate direct release identity, verified compiler labels, physical assets and input equality. Reject changed archives, duplicate members and changed input observations.",
+        "Prove the production decisions on the registered root. Supply decoded observations in Rust tests. The caller remains responsible for authenticating and validating inputs."
+      ],
+      "requires": [
+        "template/default-rust-proofs",
+        "template/default-file-registration"
+      ],
+      "evidence": [
+        "https://github.com/the-omega-institute/lean-build-cache/issues/9",
+        "https://github.com/the-omega-institute/trureturing/actions/runs/52521946171"
+      ]
     }
   ],
   "deliveries": [

@@ -1,5 +1,13 @@
 //! Ask Lake whether a single target can be used without a build or cache fetch.
 pub mod admission;
+#[path = "compiler_pin.rs"]
+pub mod compiler_pin;
+#[path = "pin_selection.rs"]
+pub mod pin_selection;
+#[path = "policy.rs"]
+pub mod policy;
+#[path = "publication_policy.rs"]
+pub mod publication_policy;
 
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
