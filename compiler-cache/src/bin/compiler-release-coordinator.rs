@@ -640,6 +640,87 @@ fn http_digits(text: &[u8], before: bool, after: bool) -> Option<u16> {
     Some(u16::from(text[0] - 48) * 100 + u16::from(text[1] - 48) * 10 + u16::from(text[2] - 48))
 }
 
+struct Reply<T> {
+    run: bool,
+    jobs: bool,
+    value: T,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+enum PollEvent<T,E>{
+    Inspect(Result<Reply<T>, E>),
+    Exact(Result<(), E>),
+    Jobs(Result<(), E>),
+}
+trait JobIo {
+    type Data;
+    type Error;
+    spec fn log(&self) -> Seq<PollEvent<Self::Data,Self::Error>>;
+    fn inspect(&mut self) -> (r:Result<Reply<Self::Data>, Self::Error>)
+        ensures final(self).log()==old(self).log().push(PollEvent::Inspect(r));
+    fn exact(&mut self) -> (r:Result<(), Self::Error>)
+        ensures final(self).log()==old(self).log().push(PollEvent::Exact(r));
+    fn jobs(&mut self) -> (r:Result<(), Self::Error>)
+        ensures final(self).log()==old(self).log().push(PollEvent::Jobs(r));
+}
+spec fn job_trace<T,E>(log:Seq<PollEvent<T,E>>,i:int,stage:int,out:Result<T,E>)->bool
+    decreases 3-stage
+{
+    0<=i<log.len() && 0<=stage<=2 &&
+    match log[i] {
+        PollEvent::Inspect(Err(e)) => i+1==log.len() && out==Err(e),
+        PollEvent::Inspect(Ok(r)) => {
+            if stage==0 && r.run {
+                i+1<log.len() && match log[i+1] {
+                    PollEvent::Exact(Ok(())) => job_trace(log,i+2,1,out),
+                    PollEvent::Exact(Err(e)) => i+2==log.len() && out==Err(e),
+                    _=>false,
+                }
+            } else if stage<2 && r.jobs {
+                i+1<log.len() && match log[i+1] {
+                    PollEvent::Jobs(Ok(())) => job_trace(log,i+2,2,out),
+                    PollEvent::Jobs(Err(e)) => i+2==log.len() && out==Err(e),
+                    _=>false,
+                }
+            } else {i+1==log.len() && out==Ok(r.value)}
+        },
+        _=>false,
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait JobIo {
+    type Data;
+    type Error;
+    fn inspect(&mut self) -> Result<Reply<Self::Data>, Self::Error>;
+    fn exact(&mut self) -> Result<(), Self::Error>;
+    fn jobs(&mut self) -> Result<(), Self::Error>;
+}
+
+// compiler_results checks the listing first. Only the publisher can request an
+// exact run, then a job listing. Each additional GET requires a fresh verdict.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures
+        final(io).log().take(old(io).log().len() as int)==old(io).log(),
+        old(io).log().len()<final(io).log().len()<=old(io).log().len()+5,
+        job_trace(final(io).log(),old(io).log().len() as int,0,out),
+))]
+fn poll_results<T: JobIo>(io: &mut T) -> Result<T::Data, T::Error> {
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_with_fuel(job_trace, 3); }
+    let mut reply = io.inspect()?;
+    if reply.run {
+        io.exact()?;
+        reply = io.inspect()?;
+    }
+    if reply.jobs {
+        io.jobs()?;
+        reply = io.inspect()?;
+    }
+    Ok(reply.value)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1645,7 +1726,8 @@ pub mod runtime {
             Ok(dispatch["payload"].clone())
         }
 
-        fn results(
+        // verus-boundary 5aa63e263c29dc0f625d662365a69a3d76fa2585851ed741553ed88d0d6df67a Encode this child's identity, batches and listing as the installed publisher's JSON request and decode poll_results output into batch and conclusion pairs.
+        pub fn results(
             &mut self,
             id: u64,
             title: &str,
@@ -1654,18 +1736,14 @@ pub mod runtime {
             matrix: bool,
             query: &mut Query<'_>,
         ) -> Result<Vec<(u64, String)>> {
-            let mut request = json!({"dispatch":self.identity(title),"identifier":id,"batches":batches,"row":row,"matrix":matrix});
-            let mut reply = query("compiler-job-results", &request)?;
-            if reply["fetch"] == "run" {
-                request["row"] = self.api.get(&format!("actions/runs/{id}"), false, false)?.0;
-                request["exact"] = json!(true);
-                reply = query("compiler-job-results", &request)?;
-            }
-            if reply["fetch"] == "jobs" {
-                request["jobs"] = self.jobs(id)?;
-                reply = query("compiler-job-results", &request)?;
-            }
-            Ok(serde_json::from_value(reply["results"].take())?)
+            let request = json!({"dispatch":self.identity(title),"identifier":id,"batches":batches,"row":row,"matrix":matrix});
+            let mut poll = JobPoll {
+                github: self,
+                id,
+                request,
+                query,
+            };
+            Ok(serde_json::from_value(poll_results(&mut poll)?)?)
         }
 
         // verus-boundary a3ad74467d6f07541ef42d06aa9ea6e41460114515e9f8e5bb08cbe29bbaa927 Bind the concrete API, child id, batch, directory and publisher to fetch_result, mapping absence after exhaustion to the original CLI error.
@@ -1685,6 +1763,41 @@ pub mod runtime {
             };
             fetch_result(&mut task, 0)?
                 .ok_or_else(|| format!("child {id} has no unique live result artifact").into())
+        }
+    }
+
+    struct JobPoll<'a, 'q, E> {
+        github: &'a mut GitHub<E>,
+        id: u64,
+        request: Value,
+        query: &'a mut Query<'q>,
+    }
+    impl<E: Exec> JobIo for JobPoll<'_, '_, E> {
+        type Data = Value;
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary 828d9a4e80d2a33cdd154a8566029688a1e2fed03dfead1e027e91e986fa858f Call the installed compiler-job-results with this request and decode its fetch tag and results from the serde_json response. The verified poll_results chooses any subsequent reads.
+        fn inspect(&mut self) -> Result<Reply<Value>> {
+            let mut reply = (self.query)("compiler-job-results", &self.request)?;
+            Ok(Reply {
+                run: reply["fetch"] == "run",
+                jobs: reply["fetch"] == "jobs",
+                value: reply["results"].take(),
+            })
+        }
+        // verus-boundary abec9b546a744268da1a2ba6cb4d0380bc8f71df4b3b36915b72c4dfc6435b07 GET this run from GitHub and write the exact row and API provenance flag into the compiler-job-results request.
+        fn exact(&mut self) -> Result<()> {
+            self.request["row"] = self
+                .github
+                .api
+                .get(&format!("actions/runs/{}", self.id), false, false)?
+                .0;
+            self.request["exact"] = json!(true);
+            Ok(())
+        }
+        // verus-boundary adb3df1dd6ebee7fd6509d32f581ed6fca4048c929af38b653303bd7964dd1e5 Populate the publisher request with the GitHub job list for this child attempt, preserving transport failures.
+        fn jobs(&mut self) -> Result<()> {
+            self.request["jobs"] = self.github.jobs(self.id)?;
+            Ok(())
         }
     }
 

@@ -1124,3 +1124,112 @@ fn paginated_read_extracts_only_a_complete_http_status() {
     assert_eq!(client.get("pages", true, false).unwrap().0, json!([[1]]));
     assert_eq!(client.exec.delays, [1]);
 }
+
+#[test]
+fn pending_run_metadata_can_arrive_after_dispatch() {
+    let mut github = GitHub::from_api(
+        api(vec![
+            response(
+                true,
+                "HTTP/2 200\n\n{\"id\":71,\"status\":\"in_progress\"}",
+                "",
+            ),
+            response(
+                true,
+                "HTTP/2 200\n\n{\"jobs\":[{\"name\":\"compiler batch 7\"}]}",
+                "",
+            ),
+        ]),
+        1,
+        1,
+        74,
+    );
+    let mut steps = 0;
+    let title = "Compiler release 1/1/7 matrix";
+    let done = github
+        .results(
+            71,
+            title,
+            &[7, 8].into(),
+            Some(&json!({"display_title":null})),
+            true,
+            &mut |cmd, input| {
+                steps += 1;
+                assert_eq!(cmd, "compiler-job-results");
+                assert_eq!(input["identifier"], 71);
+                assert_eq!(
+                    input["dispatch"],
+                    json!({"repo":"owner/repo","workflow_id":74,"title":title})
+                );
+                assert_eq!(input["matrix"], true);
+                assert_eq!(input["batches"], json!([7, 8]));
+                if steps == 1 {
+                    assert_eq!(input["row"], json!({"display_title":null}));
+                    assert!(input.get("exact").is_none());
+                    return Ok(json!({"fetch":"run"}));
+                }
+                assert_eq!(input["row"], json!({"id":71,"status":"in_progress"}));
+                assert_eq!(input["exact"], true);
+                if steps == 2 {
+                    assert!(input.get("jobs").is_none());
+                    return Ok(json!({"fetch":"jobs"}));
+                }
+                assert_eq!(input["jobs"], json!([{"name":"compiler batch 7"}]));
+                Ok(json!({"results":[[7,"success"]]}))
+            },
+        )
+        .unwrap();
+    assert_eq!(done, vec![(7, "success".to_owned())]);
+    assert_eq!(steps, 3);
+    let calls = &github.api.exec.calls;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[0].1.last().unwrap(),
+        "repos/owner/repo/actions/runs/71"
+    );
+    assert_eq!(
+        calls[1].1.last().unwrap(),
+        "repos/owner/repo/actions/runs/71/attempts/1/jobs?per_page=100"
+    );
+}
+
+#[test]
+fn jobs_resolution_stops_on_untrusted_metadata_and_never_guesses_completion() {
+    for fetch in ["run", "jobs", ""] {
+        let mut github = GitHub::from_api(
+            api(match fetch {
+                "run" => vec![response(true, "HTTP/2 200\n\n{\"id\":99}", "")],
+                "jobs" => vec![response(true, "HTTP/2 200\n\n{\"jobs\":[]}", "")],
+                _ => vec![],
+            }),
+            1,
+            1,
+            74,
+        );
+        let mut calls = 0;
+        let result = github.results(71, "title", &[7].into(), None, true, &mut |_, input| {
+            calls += 1;
+            if fetch.is_empty() {
+                return Ok(json!({"results":[]}));
+            }
+            if calls == 1 {
+                return Ok(json!({"fetch":fetch}));
+            }
+            assert_eq!(input["identifier"], 71);
+            if fetch == "run" {
+                assert_eq!(input["row"]["id"], 99);
+                return Err("untrusted compiler workflow run 71".into());
+            }
+            assert!(input.get("exact").is_none());
+            assert_eq!(input["jobs"], json!([]));
+            Ok(json!({"fetch":"jobs"}))
+        });
+        if fetch.is_empty() {
+            assert!(result.unwrap().is_empty());
+        } else {
+            assert!(result.is_err());
+        }
+        assert_eq!(calls, 1 + usize::from(!fetch.is_empty()));
+        assert!(github.api.exec.replies.is_empty());
+    }
+}
