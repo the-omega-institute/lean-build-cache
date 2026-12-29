@@ -2145,7 +2145,7 @@
       "cost": "unmeasured",
       "edges": [
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
@@ -3376,7 +3376,7 @@
           "to": "test:compiler-cache-tests"
         },
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/main.rs"
         }
       ],
@@ -3401,7 +3401,7 @@
           "to": "test:compiler-cache-tests"
         },
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/main.rs"
         },
         {
@@ -3467,11 +3467,11 @@
       "cost": "unmeasured",
       "edges": [
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/main.rs"
         },
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
@@ -3504,7 +3504,7 @@
           "to": "test:compiler-cache-tests"
         },
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/main.rs"
         }
       ],
@@ -3830,7 +3830,7 @@
           "to": "test:compiler-cache-tests"
         },
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         }
       ],
@@ -3946,7 +3946,7 @@
           "to": "test:compiler-cache-tests"
         },
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-report-admission.rs"
         }
       ],
@@ -3971,11 +3971,11 @@
           "to": "test:compiler-cache-tests"
         },
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-lean-cache-fetch.rs"
         },
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         }
       ],
@@ -4004,7 +4004,7 @@
           "to": "test:compiler-cache-tests"
         },
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-lean-cache-fetch.rs"
         }
       ],
@@ -4029,7 +4029,7 @@
           "to": "test:compiler-cache-tests"
         },
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/main.rs"
         }
       ],
@@ -4586,7 +4586,7 @@
           "to": "test:compiler-cache-tests"
         },
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-report-admission.rs"
         }
       ],
@@ -4751,7 +4751,7 @@
       "cost": "unmeasured",
       "edges": [
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
@@ -4776,7 +4776,7 @@
       "cost": "unmeasured",
       "edges": [
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
@@ -4801,7 +4801,7 @@
       "cost": "unmeasured",
       "edges": [
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
@@ -4826,7 +4826,7 @@
       "cost": "unmeasured",
       "edges": [
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
@@ -4851,7 +4851,7 @@
       "cost": "unmeasured",
       "edges": [
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
@@ -4876,7 +4876,7 @@
       "cost": "unmeasured",
       "edges": [
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
@@ -4901,7 +4901,7 @@
       "cost": "unmeasured",
       "edges": [
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
@@ -4926,7 +4926,7 @@
       "cost": "unmeasured",
       "edges": [
         {
-          "kind": "compile",
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/module_promotion.rs"
         },
         {
