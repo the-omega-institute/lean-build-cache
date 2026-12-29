@@ -2490,6 +2490,137 @@ fn update_counts(state: &mut Snapshot, next: Option<Counts>, flying: Counts, run
     state.runs = runs;
 }
 
+// Admission precedes any pending or receipt I/O. Prepared snapshots carry
+// their own receipts, including the empty object. An unprepared shard retry
+// refreshes both files, but a unit retry must never rebuild the lane graph.
+#[cfg(verus_keep_ghost)]
+verus! {
+enum InventoryEvent<V,E>{
+    Check(Result<(),E>),
+    Pending(Result<(V,Option<V>),E>),
+    Save(Result<(),E>),
+    Read(Result<V,E>),
+    Resume(Result<(V,V),E>),
+    Lanes(Result<V,E>),
+}
+trait InventoryIo {
+    type Row;
+    type Error;
+    spec fn log(&self)->Seq<InventoryEvent<Self::Row,Self::Error>>;
+    fn check(&mut self)->(r:Result<(),Self::Error>)
+        ensures final(self).log()==old(self).log().push(InventoryEvent::Check(r));
+    fn pending(&mut self)->(r:Result<(Self::Row,Option<Self::Row>),Self::Error>)
+        ensures final(self).log()==old(self).log().push(InventoryEvent::Pending(r));
+    fn save_receipts(&mut self)->(r:Result<(),Self::Error>)
+        ensures final(self).log()==old(self).log().push(InventoryEvent::Save(r));
+    fn read_receipts(&mut self)->(r:Result<Self::Row,Self::Error>)
+        ensures final(self).log()==old(self).log().push(InventoryEvent::Read(r));
+    fn resumed(&mut self)->(r:Result<(Self::Row,Self::Row),Self::Error>)
+        ensures final(self).log()==old(self).log().push(InventoryEvent::Resume(r));
+    fn lanes(&mut self)->(r:Result<Self::Row,Self::Error>)
+        ensures final(self).log()==old(self).log().push(InventoryEvent::Lanes(r));
+}
+spec fn initial_inventory<V,E>(log:Seq<InventoryEvent<V,E>>,i:int,out:Result<(V,V,bool),E>)->bool {
+    0<=i<log.len() && match log[i] {
+        InventoryEvent::Check(Err(e))=>i+1==log.len() && out==Err(e),
+        InventoryEvent::Check(Ok(()))=> i+1<log.len() && match log[i+1] {
+            InventoryEvent::Pending(Err(e))=>i+2==log.len() && out==Err(e),
+            InventoryEvent::Pending(Ok((p,Some(r))))=>i+2==log.len() && out==Ok((p,r,true)),
+            InventoryEvent::Pending(Ok((p,None)))=>i+2<log.len() && match log[i+2] {
+                InventoryEvent::Save(Err(e))=>i+3==log.len() && out==Err(e),
+                InventoryEvent::Save(Ok(()))=>i+4==log.len() && match log[i+3] {
+                    InventoryEvent::Read(Err(e))=>out==Err(e),
+                    InventoryEvent::Read(Ok(r))=>out==Ok((p,r,false)),
+                    _=>false,
+                },
+                _=>false,
+            },
+            _=>false,
+        },
+        _=>false,
+    }
+}
+spec fn final_read<V,E>(log:Seq<InventoryEvent<V,E>>,i:int,p:Option<V>,out:Result<(V,Option<V>),E>)->bool {
+    0<=i && i+1==log.len() && match log[i] {
+        InventoryEvent::Read(Err(e))=>out==Err(e),
+        InventoryEvent::Read(Ok(r))=>out==Ok((r,p)),
+        _=>false,
+    }
+}
+spec fn refreshed_inventory<V,E>(log:Seq<InventoryEvent<V,E>>,i:int,phase:Seq<char>,prepared:bool,out:Result<(V,Option<V>),E>)->bool {
+    0<=i<log.len() && if prepared && phase=="shards"@ {
+        i+1==log.len() && match log[i] {
+            InventoryEvent::Resume(Err(e))=>out==Err(e),
+            InventoryEvent::Resume(Ok((r,p)))=>out==Ok((r,Some(p))),
+            _=>false,
+        }
+    } else {
+        match log[i] {
+            InventoryEvent::Save(Err(e))=>i+1==log.len() && out==Err(e),
+            InventoryEvent::Save(Ok(()))=>if phase=="units"@ {
+                final_read(log,i+1,None,out)
+            } else {
+                i+1<log.len() && match log[i+1] {
+                    InventoryEvent::Lanes(Err(e))=>i+2==log.len() && out==Err(e),
+                    InventoryEvent::Lanes(Ok(p))=>final_read(log,i+2,Some(p),out),
+                    _=>false,
+                }
+            },
+            _=>false,
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+pub(crate) trait InventoryIo {
+    type Row;
+    type Error;
+    fn check(&mut self) -> Result<(), Self::Error>;
+    fn pending(&mut self) -> Result<(Self::Row, Option<Self::Row>), Self::Error>;
+    fn save_receipts(&mut self) -> Result<(), Self::Error>;
+    fn read_receipts(&mut self) -> Result<Self::Row, Self::Error>;
+    fn resumed(&mut self) -> Result<(Self::Row, Self::Row), Self::Error>;
+    fn lanes(&mut self) -> Result<Self::Row, Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    final(io).log().take(old(io).log().len() as int)==old(io).log(),
+    initial_inventory(final(io).log(),old(io).log().len() as int,out),
+))]
+pub(crate) fn dispatch_inputs<T: InventoryIo>(
+    io: &mut T,
+) -> Result<(T::Row, T::Row, bool), T::Error> {
+    io.check()?;
+    let (pending, embedded) = io.pending()?;
+    if let Some(receipts) = embedded {
+        return Ok((pending, receipts, true));
+    }
+    io.save_receipts()?;
+    Ok((pending, io.read_receipts()?, false))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    final(io).log().take(old(io).log().len() as int)==old(io).log(),
+    refreshed_inventory(final(io).log(),old(io).log().len() as int,phase@,prepared,out),
+))]
+pub(crate) fn refresh_inventory<T: InventoryIo>(
+    io: &mut T,
+    phase: &str,
+    prepared: bool,
+) -> Result<(T::Row, Option<T::Row>), T::Error> {
+    if refresh_resume(phase == "shards", prepared) {
+        let (receipts, snapshot) = io.resumed()?;
+        return Ok((receipts, Some(snapshot)));
+    }
+    io.save_receipts()?;
+    let pending = if unit_phase(phase) {
+        None
+    } else {
+        Some(io.lanes()?)
+    };
+    Ok((io.read_receipts()?, pending))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -4171,74 +4302,91 @@ pub mod runtime {
         Ok(())
     }
 
+    struct Inventory<'a> {
+        opts: &'a Options,
+        plan: &'a Value,
+        root: &'a Path,
+    }
+    impl InventoryIo for Inventory<'_> {
+        type Row = Value;
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary 947981ad8131f02712d88dd3bc5cdee6f4bde465fe7e1c437ff9a38f08a5966a Send the installed publisher the plan identity through admission and propagate its process status.
+        fn check(&mut self) -> Result<()> {
+            admission(self.plan, &mut |cmd, request| {
+                publisher(cmd, request, None, self.root)
+            })
+        }
+        // verus-boundary 9f300f6665046cc2bce40c4e7fcf698061c0cbf0eec6786a687b5bef7ed75784 Read the selected pending path and remove the optional receipts field through serde_json without cloning the lane graph.
+        fn pending(&mut self) -> Result<(Value, Option<Value>)> {
+            let mut pending = read(
+                self.opts
+                    .pending
+                    .as_deref()
+                    .ok_or("dispatch requires --pending")?,
+            )?;
+            let receipts = pending
+                .as_object_mut()
+                .and_then(|obj| obj.remove("receipts"));
+            Ok((pending, receipts))
+        }
+        // verus-boundary 5f1202c531aa51fae21d2856ae7e831bdd8996d9e7d73a802e4e53f37e1b5b2f Bind compiler-receipts to the plan file and scratch output path via the installed reader.
+        fn save_receipts(&mut self) -> Result<()> {
+            cache(
+                "compiler-receipts",
+                &self.opts.plan,
+                &self.root.join("receipts.json"),
+                None,
+                reader,
+            )
+        }
+        // verus-boundary 23494286eb437ab0347e2a8d172255edc063577adc23d20d2983e557c5041dfc Decode the JSON at the scratch receipts path.
+        fn read_receipts(&mut self) -> Result<Value> {
+            read(&self.root.join("receipts.json"))
+        }
+        // verus-boundary 4c0bf7acef6f2ee552b9eb9c3f0a598a646fba3534e8129e40aa1441f07f485b Run the installed pending reader with both output paths, extracting the mandatory receipts field from its JSON snapshot.
+        fn resumed(&mut self) -> Result<(Value, Value)> {
+            let path = self.root.join("pending.json");
+            cache(
+                "compiler-pending-shards",
+                &self.opts.plan,
+                &path,
+                Some(&self.root.join("module-plan.json")),
+                reader,
+            )?;
+            let mut snapshot = read(&path)?;
+            let receipts = snapshot
+                .as_object_mut()
+                .and_then(|rows| rows.remove("receipts"))
+                .ok_or("missing refreshed receipts")?;
+            Ok((receipts, snapshot))
+        }
+        // verus-boundary f8bd75103596660412deda36cfbd1c114fa8707fb9997878bfaf66b6191a43da Read pending lanes through the non-resume compiler-pending-shards command and decode its output file.
+        fn lanes(&mut self) -> Result<Value> {
+            let path = self.root.join("pending.json");
+            cache(
+                "compiler-pending-shards",
+                &self.opts.plan,
+                &path,
+                None,
+                reader,
+            )?;
+            read(&path)
+        }
+    }
+    // verus-boundary 614779588fec05a1fff3ddb38ca2a73736b7d37fb97dbfdc46c850ebfa0e50f6 Bind the plan file, scratch paths and installed publisher to dispatch_inputs, Schedule::new and coordinate, passing the prepared flag to refresh_inventory.
     fn dispatch(opts: Options) -> Result<()> {
         let plan = read(&opts.plan)?;
         let dir = Scratch::new()?;
         let root = &dir.0;
+        let mut io = Inventory {
+            opts: &opts,
+            plan: &plan,
+            root,
+        };
+        let (pending, receipts, prepared) = dispatch_inputs(&mut io)?;
         let mut query = |cmd: &str, request: &Value| publisher(cmd, request, None, root);
-        admission(&plan, &mut query)?;
-        let mut pending = read(
-            opts.pending
-                .as_deref()
-                .ok_or("dispatch requires --pending")?,
-        )?;
-        let receipts_path = root.join("receipts.json");
-        let prepared = pending.get("receipts").is_some();
-        let receipts = if prepared {
-            pending
-                .as_object_mut()
-                .ok_or("expected a compiler pending object")?
-                .remove("receipts")
-                .ok_or("missing prepared receipts")?
-        } else {
-            cache(
-                "compiler-receipts",
-                &opts.plan,
-                &receipts_path,
-                None,
-                reader,
-            )?;
-            read(&receipts_path)?
-        };
         let mut schedule = Schedule::new(&plan, pending, receipts, &mut query)?;
-        let mut refresh = |phase: &str| -> Result<(Value, Option<Value>)> {
-            let pending_path = root.join("pending.json");
-            if refresh_resume(phase == "shards", prepared) {
-                cache(
-                    "compiler-pending-shards",
-                    &opts.plan,
-                    &pending_path,
-                    Some(&root.join("module-plan.json")),
-                    reader,
-                )?;
-                let mut snapshot = read(&pending_path)?;
-                let receipts = snapshot
-                    .as_object_mut()
-                    .and_then(|rows| rows.remove("receipts"))
-                    .ok_or("missing refreshed receipts")?;
-                return Ok((receipts, Some(snapshot)));
-            }
-            cache(
-                "compiler-receipts",
-                &opts.plan,
-                &receipts_path,
-                None,
-                reader,
-            )?;
-            let pending = if phase == "units" {
-                None
-            } else {
-                cache(
-                    "compiler-pending-shards",
-                    &opts.plan,
-                    &pending_path,
-                    None,
-                    reader,
-                )?;
-                Some(read(&pending_path)?)
-            };
-            Ok((read(&receipts_path)?, pending))
-        };
+        let mut refresh = |phase: &str| refresh_inventory(&mut io, phase, prepared);
         coordinate(&opts, root, &mut schedule, &mut query, &mut refresh)
     }
 

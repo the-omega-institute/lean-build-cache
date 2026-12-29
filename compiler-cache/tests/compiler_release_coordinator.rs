@@ -2223,3 +2223,98 @@ fn heartbeat_does_not_infer_completions_or_hide_immediate_changes() {
         assert_eq!(count_matches(hits, false), active);
     }
 }
+
+struct InventoryMock {
+    events: Vec<&'static str>,
+    embedded: Option<u8>,
+    fail: Option<&'static str>,
+}
+impl InventoryMock {
+    fn observe(&mut self, name: &'static str) -> std::result::Result<(), &'static str> {
+        self.events.push(name);
+        if self.fail == Some(name) {
+            Err(name)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl controller::InventoryIo for InventoryMock {
+    type Row = u8;
+    type Error = &'static str;
+    fn check(&mut self) -> std::result::Result<(), Self::Error> {
+        self.observe("check")
+    }
+    fn pending(&mut self) -> std::result::Result<(u8, Option<u8>), Self::Error> {
+        self.observe("pending")?;
+        Ok((11, self.embedded))
+    }
+    fn save_receipts(&mut self) -> std::result::Result<(), Self::Error> {
+        self.observe("save")
+    }
+    fn read_receipts(&mut self) -> std::result::Result<u8, Self::Error> {
+        self.observe("read")?;
+        Ok(22)
+    }
+    fn lanes(&mut self) -> std::result::Result<u8, Self::Error> {
+        self.observe("lanes")?;
+        Ok(33)
+    }
+    fn resumed(&mut self) -> std::result::Result<(u8, u8), Self::Error> {
+        self.observe("resume")?;
+        Ok((44, 55))
+    }
+}
+
+#[test]
+fn dispatch_checks_source_before_pending_and_keeps_embedded_empty_receipts() {
+    use controller::dispatch_inputs;
+    for (embedded, expected, events) in [
+        (Some(0), (11, 0, true), vec!["check", "pending"]),
+        (Some(77), (11, 77, true), vec!["check", "pending"]),
+        (
+            None,
+            (11, 22, false),
+            vec!["check", "pending", "save", "read"],
+        ),
+    ] {
+        for i in 0..=events.len() {
+            let mut io = InventoryMock {
+                events: vec![],
+                embedded,
+                fail: events.get(i).copied(),
+            };
+            let out = dispatch_inputs(&mut io);
+            assert_eq!(out, io.fail.map_or(Ok(expected), Err));
+            assert_eq!(io.events, events[..(i + 1).min(events.len())]);
+        }
+    }
+}
+
+#[test]
+fn refresh_pins_the_prepared_shard_snapshot_but_unit_failures_only_read_receipts() {
+    use controller::refresh_inventory;
+    for (phase, prepared, expected, events) in [
+        ("units", true, (22, None), vec!["save", "read"]),
+        ("units", false, (22, None), vec!["save", "read"]),
+        ("shards", true, (44, Some(55)), vec!["resume"]),
+        (
+            "shards",
+            false,
+            (22, Some(33)),
+            vec!["save", "lanes", "read"],
+        ),
+    ] {
+        for i in 0..=events.len() {
+            let mut io = InventoryMock {
+                events: vec![],
+                embedded: None,
+                fail: events.get(i).copied(),
+            };
+            let out = refresh_inventory(&mut io, phase, prepared);
+            assert_eq!(out, io.fail.map_or(Ok(expected), Err));
+            assert_eq!(io.events, events[..(i + 1).min(events.len())]);
+        }
+    }
+}
