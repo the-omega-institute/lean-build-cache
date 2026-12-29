@@ -47,7 +47,7 @@ pub mod runtime {
 
     #[cfg(not(verus_keep_ghost))]
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    #[cfg(not(verus_keep_ghost))]
+    #[cfg(test)]
     type Rows = BTreeMap<String, Value>;
     use std::collections::{BTreeMap, BTreeSet};
     type Names = BTreeSet<String>;
@@ -55,7 +55,7 @@ pub mod runtime {
 
     #[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
     #[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
-    struct Selection<V> {
+    pub(crate) struct Selection<V> {
         plan: V,
         graph: Graph,
         cold: Names,
@@ -63,12 +63,11 @@ pub mod runtime {
         foundation: Names,
         basis: Names,
     }
-    #[cfg(not(verus_keep_ghost))]
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Request {
-        selection: Selection<Value>,
-        modules: Rows,
+    #[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+    #[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+    struct Request<V> {
+        selection: Selection<V>,
+        modules: BTreeMap<String, V>,
         workers: usize,
     }
 
@@ -87,7 +86,7 @@ pub mod runtime {
     type Links = Map<Name,Seq<Name>>;
     type RowList<'a> = Seq<(&'a String,&'a Names)>;
 
-    spec fn rows_of(rows:RowList) -> Edges
+    pub(crate) closed spec fn rows_of(rows:RowList) -> Edges
         decreases rows.len()
     {
         if rows.len()==0 {Map::empty()} else {
@@ -95,25 +94,25 @@ pub mod runtime {
         }
     }
 
-    spec fn distinct_rows(rows:RowList) -> bool
+    pub(crate) closed spec fn distinct_rows(rows:RowList) -> bool
         decreases rows.len()
     {
         rows.len()==0 || (!rows_of(rows.drop_first()).contains_key(rows[0].0@) && distinct_rows(rows.drop_first()))
     }
 
-    spec fn names_of(items:Seq<&String>)->Set<Name>
+    pub(crate) closed spec fn names_of(items:Seq<&String>)->Set<Name>
         decreases items.len()
     {
         if items.len()==0 {Set::empty()} else {names_of(items.drop_first()).insert(items[0]@)}
     }
 
-    spec fn unique(items:Seq<&String>)->bool
+    pub(crate) closed spec fn unique(items:Seq<&String>)->bool
         decreases items.len()
     {
         items.len()==0 || (!names_of(items.drop_first()).contains(items[0]@) && unique(items.drop_first()))
     }
 
-    spec fn kids(children:Links,p:Name)->Seq<Name> {
+    pub(crate) closed spec fn kids(children:Links,p:Name)->Seq<Name> {
         if children.contains_key(p) {children[p]} else {Seq::empty()}
     }
 
@@ -610,7 +609,8 @@ pub mod runtime {
     verus! {
     // Standard collections expose their values by String content. The verified
     // callers perform the edge checks, decrements and grouping decisions.
-    trait ScheduleOps: Sized {
+    pub(crate) trait ScheduleOps: Sized {
+
         spec fn positions_of(ids:Set<usize>)->Seq<usize>;
         spec fn graph_names(graph:&Graph)->Seq<&String>;
         type Sorted;
@@ -692,11 +692,15 @@ pub mod runtime {
             ensures final(ids)@==old(ids)@.insert(index);
         fn positions(ids:&Candidates) -> (r: std::collections::btree_set::Iter<'_,usize>)
             ensures r.remaining().unref().to_set()==ids@, r.remaining().unref()==Self::positions_of(ids@);
+        fn disjoint(a:&Names,b:&Names) -> (r: bool)
+            ensures r==a.deep_view().disjoint(b.deep_view());
+        fn successors(count:usize) -> (r: Vec<Names>)
+            ensures r.len()==count, forall |j:int| 0<=j<count ==> (#[trigger] r@[j]).deep_view()==Set::<Name>::empty();
     }
     }
 
     #[cfg(not(verus_keep_ghost))]
-    trait ScheduleOps: Sized {
+    pub(crate) trait ScheduleOps: Sized {
         type Sorted;
         fn ceil(n: usize, d: usize) -> usize;
         fn keys(set: &Names) -> std::collections::btree_set::Iter<'_, String>;
@@ -735,6 +739,8 @@ pub mod runtime {
         fn owner_index(owners: &Counts, n: &String) -> Option<usize>;
         fn candidate(ids: &mut Candidates, index: usize) -> ();
         fn positions(ids: &Candidates) -> std::collections::btree_set::Iter<'_, usize>;
+        fn disjoint(a: &Names, b: &Names) -> bool;
+        fn successors(count: usize) -> Vec<Names>;
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -888,6 +894,14 @@ pub mod runtime {
         fn positions(ids: &Candidates) -> std::collections::btree_set::Iter<'_, usize> {
             ids.iter()
         }
+        // verus-boundary 89209f23617de64249437d40240ee23b0af005a9a518d26cfcd72f3386dcc539 Observe std BTreeSet disjointness by String content for the checked basis and members.
+        fn disjoint(a: &Names, b: &Names) -> bool {
+            a.is_disjoint(b)
+        }
+        // verus-boundary a2e91666e8b298788523aa0c7c766ea6c2f1be70e17c243a5b6138ac0a74fb50 Allocate a std Vec with the requested number of empty BTreeSets.
+        fn successors(count: usize) -> Vec<Names> {
+            vec![Names::new(); count]
+        }
     }
 
     #[cfg(verus_keep_ghost)]
@@ -941,11 +955,11 @@ pub mod runtime {
 
     #[cfg(verus_keep_ghost)]
     verus! {
-    spec fn anchor_name(anchor:Option<&String>) -> Option<Name> {
+    pub(crate) closed spec fn anchor_name(anchor:Option<&String>) -> Option<Name> {
         match anchor {Some(n)=>Some(n@), None=>None}
     }
 
-    spec fn anchored(f:Set<Name>,anchor:Option<&String>)->bool {
+    pub(crate) closed spec fn anchored(f:Set<Name>,anchor:Option<&String>)->bool {
         match anchor {Some(n)=>f.contains(n@), None=>f.is_empty()}
     }
 
@@ -953,7 +967,7 @@ pub mod runtime {
         if f.contains(key) { anchor->Some_0 } else {key}
     }
 
-    spec fn prior(g:Edges,k:Name)->Set<Name> {
+    pub(crate) closed spec fn prior(g:Edges,k:Name)->Set<Name> {
         if g.contains_key(k) {g[k]} else {Set::empty()}
     }
 
@@ -1531,7 +1545,7 @@ pub mod runtime {
     }
 
     #[derive(Default)]
-    struct Mask(Vec<u8>);
+    pub(crate) struct Mask(pub(crate) Vec<u8>);
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     impl Mask {
         #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
@@ -1614,19 +1628,25 @@ pub mod runtime {
             }
         }
 
-        #[cfg(not(verus_keep_ghost))]
-        // verus-boundary 42e352e766ea0124171efdeff88e6caef3d624e84c06859d7d3a8c8d881a2b4a After verified trailing-zero removal, apply flate2 zlib fast and standard base64, propagating I/O errors.
-        fn encode(mut self) -> Result<String> {
+        #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+            exists |bytes:Seq<u8>| bytes.len()<=self.0.len() && bytes==self.0@.take(bytes.len() as int)
+                && (bytes.len()>0 ==> bytes.last()!=0)
+                && (forall|j:int| bytes.len()<=j<self.0.len() ==> self.0@[j]==0)
+                && #[trigger] V::compressed(bytes)==out,
+        ))]
+        fn encode<V: PlanValue>(mut self) -> std::result::Result<String, V::Fault> {
             self.trim();
-            let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
-            z.write_all(&self.0)?;
-            Ok(STANDARD.encode(z.finish()?))
+            let value = V::compress(self.0.as_slice());
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(V::compressed(self.0@)==value);}
+            value
         }
     }
 
     #[cfg(verus_keep_ghost)]
     verus! {
-    trait PlanValue: Sized {
+    pub(crate) trait PlanValue: Sized {
+        type Ops: ScheduleOps;
         type Fault;
         type Fields;
         spec fn basis_digest(names:Set<Name>,ids:Map<Name,Name>)->Result<String,Self::Fault>;
@@ -1672,11 +1692,46 @@ pub mod runtime {
             ensures match r {Some(v) => records(old(units)).contains_key(key@) && *v==records(old(units))[key@] && records(final(units))==records(old(units)).insert(key@,*final(v)), None => !records(old(units)).contains_key(key@) && records(final(units))==records(old(units))};
         fn assign_rank(&mut self,rank:u64,next:Names) -> (r: ())
             ensures *final(self)==old(self).with_rank(rank,next.deep_view()), final(self).rank()==Some(rank);
+        spec fn selection_result(&self)->Result<Selection<Self>,Self::Fault>;
+        spec fn modules_result(&self)->Result<BTreeMap<String,Self>,Self::Fault>;
+        spec fn input_map<'a>(members:Set<Name>,targets:&'a Self::Fields)->BTreeMap<&'a String,&'a Self>;
+        spec fn context_of(members:Set<Name>,ids:Map<Name,Name>,basis:Option<&String>)->Result<String,Self::Fault>;
+        spec fn address(mathlib:Name,inputs:BTreeMap<&String,&Self>,context:Name)->Result<String,Self::Fault>;
+        spec fn compressed(bytes:Seq<u8>)->Result<String,Self::Fault>;
+        spec fn unit_data(key:Name,members:Set<Name>,context:Name,restore:Name,deps:Set<Name>,roots:Set<Name>)->Self;
+        spec fn catalog_data(inputs:BTreeMap<&String,&Self>,context:Name,deps:Set<Name>)->Self;
+        spec fn checkpoint_data(mathlib:Name,rows:Map<Name,Self>)->Self;
+        spec fn plan_output(names:Seq<&String>,units:Map<Name,Self>,seeds:Self,catalog:Option<Self>)->Self;
+        fn decode_selection(self) -> (r: std::result::Result<Selection<Self>,Self::Fault>)
+            ensures r==self.selection_result();
+        fn decode_modules(&self) -> (r: std::result::Result<BTreeMap<String,Self>,Self::Fault>)
+            ensures r==self.modules_result();
+        fn input_keys<'a>(members:&'a Names,targets:&'a Self::Fields) -> (r: BTreeMap<&'a String,&'a Self>)
+            requires members.deep_view().subset_of(Self::field_names(targets)), ensures r==Self::input_map(members.deep_view(),targets);
+        fn context_digest(members:&Names,identities:&Identities,basis:Option<&String>) -> (r: std::result::Result<String,Self::Fault>)
+            requires members.deep_view().subset_of(identities.deep_view().dom()), ensures r==Self::context_of(members.deep_view(),identities.deep_view(),basis);
+        fn unit_digest(mathlib:&str,inputs:&BTreeMap<&String,&Self>,context:&String) -> (r: std::result::Result<String,Self::Fault>)
+            ensures r==Self::address(mathlib@,*inputs,context@);
+        fn compress(bytes:&[u8]) -> (r: std::result::Result<String,Self::Fault>)
+            ensures r==Self::compressed(bytes@);
+        fn unit_row(key:&String,members:&Names,context:&String,restore:String,deps:&Names,roots:Names) -> (r: Self)
+            ensures r.rank() is None, r==Self::unit_data(key@,members.deep_view(),context@,restore@,deps.deep_view(),roots.deep_view());
+        fn catalog_row(inputs:BTreeMap<&String,&Self>,context:String,deps:Names) -> (r: Self)
+            ensures r==Self::catalog_data(inputs,context@,deps.deep_view());
+        fn store(rows:&mut BTreeMap<String,Self>,key:&String,row:Self) -> (r: ())
+            ensures records(final(rows))==records(old(rows)).insert(key@,row);
+        fn checkpoint(mathlib:&str,catalog:BTreeMap<String,Self>) -> (r: Self)
+            ensures r==Self::checkpoint_data(mathlib@,records(&catalog));
+        fn output(names:Vec<&String>,units:BTreeMap<String,Self>,seeds:&Self,catalog:Option<Self>) -> (r: Self)
+            ensures r==Self::plan_output(names@,records(&units),*seeds,catalog);
+        fn empty(rows:&BTreeMap<String,Self>) -> (r: bool)
+            ensures r==records(rows).dom().is_empty();
     }
     }
 
     #[cfg(not(verus_keep_ghost))]
-    trait PlanValue: Sized {
+    pub(crate) trait PlanValue: Sized {
+        type Ops: ScheduleOps;
         type Fault;
         type Fields;
         fn basis_fingerprint(
@@ -1705,10 +1760,46 @@ pub mod runtime {
             key: &String,
         ) -> Option<&'a mut Self>;
         fn assign_rank(&mut self, rank: u64, next: Names) -> ();
+        fn decode_selection(self) -> std::result::Result<Selection<Self>, Self::Fault>;
+        fn decode_modules(&self) -> std::result::Result<BTreeMap<String, Self>, Self::Fault>;
+        fn input_keys<'a>(
+            members: &'a Names,
+            targets: &'a Self::Fields,
+        ) -> BTreeMap<&'a String, &'a Self>;
+        fn context_digest(
+            members: &Names,
+            identities: &Identities,
+            basis: Option<&String>,
+        ) -> std::result::Result<String, Self::Fault>;
+        fn unit_digest(
+            mathlib: &str,
+            inputs: &BTreeMap<&String, &Self>,
+            context: &String,
+        ) -> std::result::Result<String, Self::Fault>;
+        fn compress(bytes: &[u8]) -> std::result::Result<String, Self::Fault>;
+        fn unit_row(
+            key: &String,
+            members: &Names,
+            context: &String,
+            restore: String,
+            deps: &Names,
+            roots: Names,
+        ) -> Self;
+        fn catalog_row(inputs: BTreeMap<&String, &Self>, context: String, deps: Names) -> Self;
+        fn store(rows: &mut BTreeMap<String, Self>, key: &String, row: Self) -> ();
+        fn checkpoint(mathlib: &str, catalog: BTreeMap<String, Self>) -> Self;
+        fn output(
+            names: Vec<&String>,
+            units: BTreeMap<String, Self>,
+            seeds: &Self,
+            catalog: Option<Self>,
+        ) -> Self;
+        fn empty(rows: &BTreeMap<String, Self>) -> bool;
     }
 
     #[cfg(not(verus_keep_ghost))]
     impl PlanValue for Value {
+        type Ops = Graph;
         type Fields = serde_json::Map<String, Value>;
         type Fault = Box<dyn Error>;
         // verus-boundary 71e8d762ac8715cd47028e08ca5c7f11e3696b3fcca9aa3b44b6e0ff2cfe67c3 Serialize the original ordered name and identity pairs with serde_json and invoke the existing fingerprint codec.
@@ -1779,6 +1870,91 @@ pub mod runtime {
         fn assign_rank(&mut self, rank: u64, next: Names) -> () {
             self["rank"] = json!(rank);
             self["next"] = json!(next);
+        }
+        // verus-boundary 4b9f18756c5d921156bfe757815936856b81189c52c78fa5158db14f455c1e5f Deserialize the original selection object with serde_json and box any decoding error.
+        fn decode_selection(self) -> std::result::Result<Selection<Self>, Self::Fault> {
+            Ok(serde_json::from_value(self)?)
+        }
+        // verus-boundary c1488e91089f56d45a289c4349e6106fce8a163fcf76f7182751fc3a1b126176 Clone and decode the original serde_json object into the std module map, retaining decoding errors.
+        fn decode_modules(&self) -> std::result::Result<BTreeMap<String, Self>, Self::Fault> {
+            Ok(serde_json::from_value(self.clone())?)
+        }
+        // verus-boundary 33e4add778d192780ad96f48033b36f352a3eeb78a381c119df0face80b2662d Collect the already checked target key projections as an ordered std BTreeMap of borrowed values.
+        fn input_keys<'a>(
+            members: &'a Names,
+            targets: &'a Self::Fields,
+        ) -> BTreeMap<&'a String, &'a Self> {
+            members.iter().map(|n| (n, &targets[n]["key"])).collect()
+        }
+        // verus-boundary 5fc8434fe35661cbd6dca1d78fef35874b75472d998df3df3061bb3e6da5ea7f Encode the ordered member identities and caller-selected optional basis with serde_json and the existing fingerprint codec.
+        fn context_digest(
+            members: &Names,
+            identities: &Identities,
+            basis: Option<&String>,
+        ) -> std::result::Result<String, Self::Fault> {
+            fingerprint(&json!([
+                members
+                    .iter()
+                    .map(|n| (n, &identities[n]))
+                    .collect::<Vec<_>>(),
+                basis
+            ]))
+        }
+        // verus-boundary 5a93ea1fcadbbc806172b89896a7a0d53f6cec244ab003a021164be029831a2b Encode the v3 unit tuple using serde_json and the existing fingerprint codec.
+        fn unit_digest(
+            mathlib: &str,
+            inputs: &BTreeMap<&String, &Self>,
+            context: &String,
+        ) -> std::result::Result<String, Self::Fault> {
+            fingerprint(&json!([
+                "lean-compiler-unit-v3",
+                mathlib,
+                inputs.iter().collect::<Vec<_>>(),
+                context
+            ]))
+        }
+        // verus-boundary 4603c86d8762547ff42b2b5dd7e2620d66626a26b79d3ed73d9edec93d47e5b5 Compress already trimmed bytes with flate2 fast zlib and standard base64, retaining I/O errors.
+        fn compress(bytes: &[u8]) -> std::result::Result<String, Self::Fault> {
+            let mut z = ZlibEncoder::new(Vec::new(), Compression::fast());
+            z.write_all(bytes)?;
+            Ok(STANDARD.encode(z.finish()?))
+        }
+        // verus-boundary 7573fca371b80f38d1924c7649b9b0e3b16726f1b7d35227748933aee82aa6d3 Format the archive name and encode the supplied unranked unit fields in the original serde_json shape.
+        fn unit_row(
+            key: &String,
+            members: &Names,
+            context: &String,
+            restore: String,
+            deps: &Names,
+            roots: Names,
+        ) -> Self {
+            let asset = format!("compiler-unit-{key}.tar.gz");
+            json!({"key":asset,"asset":asset,"fingerprint":key,"members":members,"artifact_kind":"compiler","context":context,"restore":restore,"deps":deps,"roots":roots})
+        }
+        // verus-boundary a41169d5783ff4ddddd692ce7576d43ceaa0896a0d412a97acbcca73b7e1a31b Encode the supplied inputs, context and direct dependencies as the original serde_json catalog row.
+        fn catalog_row(inputs: BTreeMap<&String, &Self>, context: String, deps: Names) -> Self {
+            json!({"inputs":inputs,"context":context,"deps":deps})
+        }
+        // verus-boundary 1302e0963dfa450c8c47c6c4cd1eacb989387954572c559ed8e2621070f2129f Insert one supplied value under a cloned String key in the std BTreeMap.
+        fn store(rows: &mut BTreeMap<String, Self>, key: &String, row: Self) -> () {
+            rows.insert(key.clone(), row);
+        }
+        // verus-boundary af74675d3a43a30e8197da0bf93fc91f6b45f30f1c1a646b35e142b9ed600974 Serialize the nonempty v3 checkpoint and the supplied mathlib and catalog with serde_json.
+        fn checkpoint(mathlib: &str, catalog: BTreeMap<String, Self>) -> Self {
+            json!({"format":"compiler-checkpoints-v3","mathlib":mathlib,"units":catalog})
+        }
+        // verus-boundary c2ed6c83a71875a645b28cc986ada89df2a008850bc10b2f84fd844972d9f306 Serialize the coherent schedule and caller-selected optional checkpoint using the original serde_json fields.
+        fn output(
+            names: Vec<&String>,
+            units: BTreeMap<String, Self>,
+            seeds: &Self,
+            catalog: Option<Self>,
+        ) -> Self {
+            json!({"coherent":true,"names":names,"units":units,"seeds":seeds,"catalog":catalog})
+        }
+        // verus-boundary 175833ce18732f1c6be54a1476ed5705c661a59c6857bb97272231866cb4bd55 Observe std BTreeMap emptiness before choosing the optional checkpoint.
+        fn empty(rows: &BTreeMap<String, Self>) -> bool {
+            rows.is_empty()
         }
     }
 
@@ -2856,6 +3032,7 @@ pub mod runtime {
     #[cfg_attr(verus_keep_ghost,verus_spec(out =>
         requires numbers_in(ids@,i),keys.len()==i,old(successors).len()>=i,
         ensures final(successors).len()==old(successors).len(),
+            forall |j:int| 0<=j<final(successors).len() ==> #[trigger] final(successors).deep_view()[j].subset_of(old(successors).deep_view()[j].insert(key@)),
             (out.deep_view(),final(successors).deep_view())==
                 connected(T::positions_of(ids@),i,indirect.0@,keys.deep_view(),key@,Set::empty(),old(successors).deep_view()),
     ))]
@@ -2874,6 +3051,7 @@ pub mod runtime {
         #[cfg_attr(verus_keep_ghost,verus_spec(
             invariant numbers_in(it.remaining().unref().to_set(),i),keys.len()==i,
                 successors.len()==old(successors).len()>=i,
+                forall |j:int| 0<=j<successors.len() ==> #[trigger] successors.deep_view()[j].subset_of(old(successors).deep_view()[j].insert(key@)),
                 connected(it.remaining().unref(),i,indirect.0@,keys.deep_view(),key@,deps.deep_view(),successors.deep_view())
                   ==connected(T::positions_of(ids@),i,indirect.0@,keys.deep_view(),key@,Set::empty(),old(successors).deep_view()),
             decreases it.remaining().len(),
@@ -2891,6 +3069,9 @@ pub mod runtime {
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     vstd::assert_seqs_equal!(successors.deep_view(),prev@.1.update(d as int,prev@.1[d as int].insert(key@)));
+                    assert forall |j:int| 0<=j<successors.len() implies #[trigger] successors.deep_view()[j].subset_of(old(successors).deep_view()[j].insert(key@)) by {
+                        assert(prev@.1[j].subset_of(old(successors).deep_view()[j].insert(key@)));
+                    }
                 }
             }
         }
@@ -2926,7 +3107,7 @@ pub mod runtime {
     #[cfg(verus_keep_ghost)]
     verus! {
     // As for compiler_matrix::indexed, use the content of each std String as its map key.
-    spec fn records<V>(rows:&BTreeMap<String,V>)->Map<Name,V> {
+    pub(crate) closed spec fn records<V>(rows:&BTreeMap<String,V>)->Map<Name,V> {
         Map::new(rows@.dom().map(|k:String| k@), |n:Name| {
             let k=choose|k:String| rows@.contains_key(k) && #[trigger] k@==n;
             rows@[k]
@@ -3006,7 +3187,7 @@ pub mod runtime {
         ensures match out {
             Ok(())=>ranked::<T,V>(keys.deep_view(),successors@,records(old(units)))==Ok::<Map<Name,V>,&str>(records(final(units))) &&
                 records(final(units)).dom()==records(old(units)).dom() && ranked_below(records(final(units)),keys.len() as int),
-            Err(e)=>e=="missing compiler unit" && ranked::<T,V>(keys.deep_view(),successors@,records(old(units)))==Err::<Map<Name,V>,&str>(e),
+            Err(e)=>!keys.deep_view().to_set().subset_of(records(old(units)).dom()) && e=="missing compiler unit" && ranked::<T,V>(keys.deep_view(),successors@,records(old(units)))==Err::<Map<Name,V>,&str>(e),
         },
     ))]
     fn rank_units<T: ScheduleOps, V: PlanValue>(
@@ -3022,6 +3203,8 @@ pub mod runtime {
                 successors_known(rest@,records(units).dom()),
                 records(units).dom()==records(old(units)).dom(),
                 ranked_below(records(units),keys.len()-remaining.len()),
+                keys.deep_view().to_set().subset_of(records(old(units)).dom()) ==>
+                    remaining.deep_view().to_set().subset_of(records(units).dom()),
                 ranked::<T,V>(remaining.deep_view(),rest@,records(units))==ranked::<T,V>(keys.deep_view(),successors@,records(old(units))),
             decreases remaining.len(),
         ))]
@@ -3034,6 +3217,12 @@ pub mod runtime {
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert(before@.0.last()==key@);
+                assert(before@.0[before@.0.len()-1]==key@);
+                assert(before@.0.to_set().contains(key@));
+                assert forall |k:Name| #[trigger] before@.0.drop_last().to_set().contains(k) implies before@.0.to_set().contains(k) by {
+                    let j=choose|j:int| 0<=j<before@.0.drop_last().len() && before@.0.drop_last()[j]==k;
+                    assert(before@.0[j]==k);
+                }
                 vstd::assert_seqs_equal!(remaining.deep_view(),before@.0.drop_last());
                 assert(next.deep_view().subset_of(records(units).dom()));
                 assert(successors_known(rest@,records(units).dom()));
@@ -3062,95 +3251,266 @@ pub mod runtime {
         Ok(())
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    pub(crate) fn scheduled(selection: Value, modules: &Value, workers: usize) -> Result<Value> {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    proof fn group_included(xs:Layers,j:int)
+        requires 0<=j<xs.len(), ensures xs[j].subset_of(done(xs)),
+        decreases xs.len(),
+    {
+        if j+1<xs.len() { group_included(xs.drop_last(),j); }
+    }
+    // Digest collisions must still follow BTreeMap replacement, so do not
+    // assume that distinct positions have distinct addresses.
+    spec fn keyed<V:PlanValue>(s:&Selection<V>,p:&Prepared<V>,i:int,key:Name,ctx:Name)->bool {
+        let members=p.groups.deep_view()[i];
+        let basis=if s.basis.deep_view().disjoint(members) {None} else {Some(&p.basis_context)};
+        let context=V::context_of(members,p.state.identities.deep_view(),basis);
+        let address=V::address(p.mathlib@,V::input_map(members,p.targets),ctx);
+        &&& context is Ok && context->Ok_0@==ctx
+        &&& address is Ok && address->Ok_0@==key
+    }
+
+    spec fn row_matches<V:PlanValue>(s:&Selection<V>,p:&Prepared<V>,i:int,key:Name,unit:V,entry:V)->bool {
+        let members=p.groups.deep_view()[i];
+        exists |ctx:Name,restore:Name,deps:Set<Name>,roots:Set<Name>|
+            keyed(s,p,i,key,ctx) &&
+            unit==#[trigger] V::unit_data(key,members,ctx,restore,deps,roots) &&
+            entry==V::catalog_data(V::input_map(members,p.targets),ctx,deps)
+    }
+
+    spec fn paired<V:PlanValue>(s:&Selection<V>,p:&Prepared<V>,keys:Seq<Name>,rows:Map<Name,V>,catalog:Map<Name,V>)->bool {
+        &&& keys.len()<=p.groups.len()
+        &&& keys.to_set()==rows.dom()
+        &&& rows.dom()==catalog.dom()
+        &&& forall|i:int| 0<=i<keys.len() && !(exists|j:int| i<j<keys.len() && #[trigger] keys[j]==keys[i])
+            ==> #[trigger] row_matches(s,p,i,keys[i],rows[keys[i]],catalog[keys[i]])
+    }
+
+    proof fn paired_push<V:PlanValue>(s:&Selection<V>,p:&Prepared<V>,keys:Seq<Name>,rows:Map<Name,V>,catalog:Map<Name,V>,key:Name,row:V,entry:V)
+        requires paired(s,p,keys,rows,catalog),keys.len()<p.groups.len(),
+            row_matches(s,p,keys.len() as int,key,row,entry),
+        ensures paired(s,p,keys.push(key),rows.insert(key,row),catalog.insert(key,entry)),
+    {
+        let later=keys.push(key);
+        let added=rows.insert(key,row);
+        let updated=catalog.insert(key,entry);
+        vstd::assert_sets_equal!(later.to_set(),added.dom(),n=>{
+            vstd::seq_lib::lemma_seq_contains_after_push(keys,key,n);
+        });
+        assert forall|i:int| 0<=i<later.len() && !(exists|j:int| i<j<later.len() && #[trigger] later[j]==later[i])
+            implies #[trigger] row_matches(s,p,i,later[i],added[later[i]],updated[later[i]]) by {
+            if i<keys.len() {
+                assert(later[keys.len() as int]==key);
+                assert(key!=later[i]);
+                assert forall|j:int| i<j<keys.len() implies #[trigger] keys[j]!=keys[i] by {assert(later[j]==keys[j]);}
+                assert(row_matches(s,p,i,keys[i],rows[keys[i]],catalog[keys[i]]));
+            }
+        }
+    }
+
+    spec fn assembled<V:PlanValue>(req:&Request<V>,p:&Prepared<V>,result:V)->bool {
+        exists |keys:Seq<Name>,next:Seq<Names>,before:Map<Name,V>,after:Map<Name,V>,catalog:Map<Name,V>|
+            keys.len()==p.groups.len() && next.len()==keys.len() &&
+            paired(&req.selection,p,keys,before,catalog) &&
+            before.dom()==#[trigger] catalog.dom() && before.dom()==#[trigger] after.dom() &&
+            (catalog.dom().is_empty()==(keys.len()==0)) && successors_known(next,before.dom()) &&
+            ranked_below(before,0) && ranked_below(after,keys.len() as int) &&
+            #[trigger] ranked::<V::Ops,V>(keys,next,before)==Ok::<Map<Name,V>,&str>(after) &&
+            result==V::plan_output(p.names@,after,req.selection.seeds,
+                if keys.len()==0 {None} else {Some(V::checkpoint_data(p.mathlib@,catalog))})
+    }
+    spec fn schedule_result<V:PlanValue>(req:&Request<V>,out:Result<V,V::Fault>)->bool {
+        let s=&req.selection;
+        let m=&req.modules;
+        let w=req.workers;
+        &&& forall |e:&'static str| #[trigger] input_result::<V::Ops,V>(s,m,w,Err::<Inputs<V>,&str>(e)) ==>
+            out==Err::<V,V::Fault>(V::message(e@))
+        &&& match out {
+            Ok(result)=>exists|p:Prepared<V>| #[trigger] expected_shape::<V::Ops,V>(s,m,w,&p) && assembled(req,&p,result),
+            Err(error)=>prepared_result::<V::Ops,V>(s,m,w,Err::<Prepared<V>,V::Fault>(error))
+                || (exists|p:Prepared<V>| #[trigger] expected_shape::<V::Ops,V>(s,m,w,&p) && (
+                    error==V::message("compiler prerequisite scheduled too late"@) ||
+                    (exists|b:Seq<u8>| #[trigger] V::compressed(b)==Err::<String,V::Fault>(error)) ||
+                    (exists|j:int,basis:Option<&String>| 0<=j<p.groups.len() &&
+                        #[trigger] V::context_of(p.groups.deep_view()[j],p.state.identities.deep_view(),basis)==Err::<String,V::Fault>(error)) ||
+                    (exists|inputs:BTreeMap<&String,&V>,context:Name|
+                        #[trigger] V::address(p.mathlib@,inputs,context)==Err::<String,V::Fault>(error)))),
+        }
+    }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    pub(crate) closed spec fn decoded<E,V:PlanValue<Fault=E>>(selection:V,modules:&V,workers:usize,out:Result<V,E>)->bool {
+        match selection.selection_result() {
+            Err(e)=>out==Err::<V,E>(e),
+            Ok(sel)=>match modules.modules_result() {
+                Err(e)=>out==Err::<V,E>(e),
+                Ok(rows)=>schedule_result(&Request{selection:sel,modules:rows,workers},out),
+            },
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures decoded(selection,modules,workers,out)))]
+    pub(crate) fn scheduled<E, V: PlanValue<Fault = E>>(
+        selection: V,
+        modules: &V,
+        workers: usize,
+    ) -> std::result::Result<V, E> {
         schedule(Request {
-            selection: serde_json::from_value(selection)?,
-            modules: serde_json::from_value(modules.clone())?,
+            selection: selection.decode_selection()?,
+            modules: modules.decode_modules()?,
             workers,
         })
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn schedule(req: Request) -> Result<Value> {
-        let Request {
-            selection: sel,
-            modules,
-            workers,
-        } = req;
-        let Prepared {
-            targets,
-            mathlib,
-            names,
-            ordinal,
-            state:
-                Resolved {
-                    closure,
-                    parents,
-                    identities,
-                    scope,
-                },
-            basis_context,
-            groups,
-        } = prepare::<Graph, _>(&sel, &modules, workers)?;
-        let mut units = Rows::new();
-        let mut catalog = Rows::new();
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures schedule_result(&req,out)))]
+    fn schedule<V: PlanValue>(req: Request<V>) -> std::result::Result<V, V::Fault> {
+        let sel = &req.selection;
+        let modules = &req.modules;
+        let p = prepare::<V::Ops, V>(sel, modules, req.workers)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(expected_shape::<V::Ops,V>(sel,modules,req.workers,&p));
+            assert(accepted::<V>(sel,modules,req.workers,p.targets));
+            assert forall|e:&'static str| !#[trigger] input_result::<V::Ops,V>(sel,modules,req.workers,Err::<Inputs<V>,&str>(e)) by {}
+        }
+        let mut units = BTreeMap::<String, V>::new();
+        let mut catalog = BTreeMap::<String, V>::new();
         let mut keys = Vec::<String>::new();
         let mut owners = BTreeMap::<&String, usize>::new();
         let mut ancestors = Vec::<Mask>::new();
-        let mut successors = vec![Names::new(); groups.len()];
-        for (i, members) in groups.iter().enumerate() {
-            let include_basis = !sel.basis.is_disjoint(members);
-            let inputs: BTreeMap<_, _> = members.iter().map(|n| (n, &targets[n]["key"])).collect();
-            let context = fingerprint(&json!([
-                members
-                    .iter()
-                    .map(|n| (n, &identities[n]))
-                    .collect::<Vec<_>>(),
-                include_basis.then_some(&basis_context)
-            ]))?;
-            let key = fingerprint(&json!([
-                "lean-compiler-unit-v3",
-                mathlib,
-                inputs.iter().collect::<Vec<_>>(),
-                context
-            ]))?;
-            let asset = format!("compiler-unit-{key}.tar.gz");
-            let mut restore = Mask::default();
-            if include_basis {
-                restore.merge(&scope);
+        let mut successors = V::Ops::successors(p.groups.len());
+        let mut i = 0usize;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            broadcast use Set::lemma_map_contains;
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(owners);
+            vstd::assert_sets_equal!(records(&units).dom(),Set::<Name>::empty());
+            vstd::assert_sets_equal!(keys.deep_view().to_set(),Set::<Name>::empty());
+            vstd::assert_sets_equal!(records(&catalog).dom(),Set::<Name>::empty());
+            assert(successors_known(successors@,records(&units).dom()));
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant
+                sel==&req.selection,modules==&req.modules,
+                expected_shape::<V::Ops,V>(sel,modules,req.workers,&p),
+                accepted::<V>(sel,modules,req.workers,p.targets),
+                forall|e:&'static str| !#[trigger] input_result::<V::Ops,V>(sel,modules,req.workers,Err::<Inputs<V>,&str>(e)),
+                i<=p.groups.len()==successors.len(),
+                keys.len()==i, ancestors.len()==i,
+                paired(sel,&p,keys.deep_view(),records(&units),records(&catalog)),
+                records(&catalog).dom().is_empty()==(i==0),
+                ranked_below(records(&units),0),
+                successors_known(successors@,records(&units).dom()),
+                bounded_owners(owners.deep_view(),i),
+            decreases p.groups.len()-i,
+        ))]
+        while i < p.groups.len() {
+            let members = &p.groups[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                group_included(p.groups.deep_view(),i as int);
+                assert(members.deep_view().subset_of(sel.graph.deep_view().dom()));
+                assert forall|n:Name| #[trigger] members.deep_view().contains(n) implies V::module_at(modules,n) is Some by {
+                    assert(sel.graph.deep_view().contains_key(n));
+                    assert(module_ok::<V>(p.targets,modules,n));
+                }
             }
-            let extra = extra_builds::<Graph, _>(members, &modules);
-            let roots = roots_for::<Graph>(
+            let include_basis = !V::Ops::disjoint(&sel.basis, members);
+            let inputs = V::input_keys(members, p.targets);
+            let basis = if include_basis {
+                Some(&p.basis_context)
+            } else {
+                None
+            };
+            let context = V::context_digest(members, &p.state.identities, basis)?;
+            let key = V::unit_digest(p.mathlib, &inputs, &context)?;
+            let mut restore = Mask(Vec::new());
+            if include_basis {
+                restore.merge(&p.state.scope);
+            }
+            let extra = extra_builds::<V::Ops, _>(members, modules);
+            let roots = roots_for::<V::Ops>(
                 members,
                 &sel.graph,
-                &closure,
+                &p.state.closure,
                 extra,
                 i,
                 &mut owners,
                 &mut restore,
             );
-            let candidates =
-                candidates::<Graph>(members, &ordinal, &parents, &owners, i, &mut restore)?;
-            let mut indirect = inherited::<Graph>(&candidates, i, &ancestors);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|n:Name| #[trigger] members.deep_view().contains(n) implies
+                  p.ordinal.deep_view().contains_key(n) && p.ordinal.deep_view()[n]/8<restore.0.len() by {
+                    assert(p.state.closure.deep_view().contains_key(n));
+                }
+            }
+            let candidates = match candidates::<V::Ops>(
+                members,
+                &p.ordinal,
+                &p.state.parents,
+                &owners,
+                i,
+                &mut restore,
+            ) {
+                Ok(ids) => ids,
+                Err(e) => return Err(V::fault(e)),
+            };
+            let mut indirect = inherited::<V::Ops>(&candidates, i, &ancestors);
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<(Layers, Set<Name>)> =
+                verus_exec_expr!(Ghost((successors.deep_view(), records(&units).dom())));
             let deps =
-                connect_units::<Graph>(&candidates, i, &indirect, &keys, &key, &mut successors);
-            record_parents::<Graph>(&candidates, i, &mut indirect);
+                connect_units::<V::Ops>(&candidates, i, &indirect, &keys, &key, &mut successors);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall |j:int| 0<=j<successors.len() implies #[trigger] successors@[j].deep_view().subset_of(prev@.1.insert(key@)) by {
+                    assert(prev@.0[j].subset_of(prev@.1));
+                    assert(successors.deep_view()[j].subset_of(prev@.0[j].insert(key@)));
+                }
+            }
+            record_parents::<V::Ops>(&candidates, i, &mut indirect);
             ancestors.push(indirect);
-            units.insert(key.clone(),json!({"key":asset,"asset":asset,"fingerprint":key,"members":members,
-                "artifact_kind":"compiler","context":context,"restore":restore.encode()?,"deps":deps,"roots":roots}));
-            catalog.insert(
-                key.clone(),
-                json!({"inputs":inputs,"context":context,"deps":deps}),
-            );
+            let encoded = restore.encode::<V>()?;
+            let row = V::unit_row(&key, members, &context, encoded, &deps, roots);
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<Map<Name, V>> = verus_exec_expr!(Ghost(records(&units)));
+            V::store(&mut units, &key, row);
+            let entry = V::catalog_row(inputs, context, deps);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(keyed(sel,&p,i as int,key@,context@));
+                assert(row_matches(sel,&p,i as int,key@,row,entry));
+                paired_push(sel,&p,keys.deep_view(),before@,records(&catalog),key@,row,entry);
+            }
+            V::store(&mut catalog, &key, entry);
+            #[cfg(verus_keep_ghost)]
+            let prior_keys: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(keys.deep_view()));
             keys.push(key);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_seqs_equal!(keys.deep_view(),prior_keys@.push(key@));
+                assert(records(&catalog).contains_key(key@));
+                assert(!records(&catalog).dom().is_empty());
+                vstd::assert_sets_equal!(records(&units).dom(),prev@.1.insert(key@));
+                assert(successors_known(successors@,records(&units).dom()));
+            }
+            i += 1;
         }
-        rank_units::<Graph, _>(&mut units, keys, successors)?;
-        let checkpoint = (!catalog.is_empty())
-            .then(|| json!({"format":"compiler-checkpoints-v3","mathlib":mathlib,"units":catalog}));
-        Ok(
-            json!({"coherent":true,"names":names,"units":units,"seeds":sel.seeds,"catalog":checkpoint}),
-        )
+        if let Err(e) = rank_units::<V::Ops, _>(&mut units, keys, successors) {
+            return Err(V::fault(e));
+        }
+        let checkpoint = if V::empty(&catalog) {
+            None
+        } else {
+            Some(V::checkpoint(p.mathlib, catalog))
+        };
+        let result = V::output(p.names, units, &req.selection.seeds, checkpoint);
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(assembled(&req,&p,result));}
+        Ok(result)
     }
 
     #[cfg(verus_keep_ghost)]
@@ -3200,8 +3560,8 @@ pub mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary d9cb30e9cc4389b48df6a212f5da154410a87e475137effc99a56c78b62e3ce5 Read the request file and decode the original serde_json Request, retaining OS and decoding errors.
-    fn read(path: &OsStr) -> Result<Request> {
+    // verus-boundary 2abe795c2359cf247d32421ca0f6a80c62480f0d8ee56418e33892e27b6e381d Read the request file and decode the original serde_json Request, retaining OS and decoding errors.
+    fn read(path: &OsStr) -> Result<Request<Value>> {
         Ok(serde_json::from_slice(&fs::read(path)?)?)
     }
 
@@ -3368,6 +3728,64 @@ pub mod runtime {
                 }),
                 json!({"A":{},"B":{"extra_builds":[]}}),
             )
+        }
+
+        #[test]
+        fn catalog_and_unit_share_the_v3_address_context_and_basis_choice() {
+            use sha2::{Digest, Sha256};
+            let digest = |v: Value| format!("{:x}", Sha256::digest(v.to_string()));
+            let (mut sel, modules) = fixture();
+            let a = digest(json!(["A", null, []]));
+            let b = digest(json!(["B", null, [["A", a]]]));
+            let identities = json!([["A", a], ["B", b]]);
+            for include in [false, true] {
+                let basis = if include {
+                    sel["basis"] = json!(["B"]);
+                    sel["foundation"] = json!(["A", "B"]);
+                    Some(digest(identities.clone()))
+                } else {
+                    None
+                };
+                let context = digest(json!([identities, basis]));
+                let key = digest(json!([
+                    "lean-compiler-unit-v3",
+                    "m",
+                    [["A", "A"], ["B", "B"]],
+                    context
+                ]));
+                let plan = scheduled(sel.clone(), &modules, 1).unwrap();
+                assert_eq!(
+                    plan["catalog"],
+                    json!({"format":"compiler-checkpoints-v3","mathlib":"m","units":{
+                        key.clone():{"inputs":{"A":"A","B":"B"},"context":context,"deps":[]}
+                    }})
+                );
+                let asset = format!("compiler-unit-{key}.tar.gz");
+                let restore = &plan["units"][&key]["restore"];
+                let wire = STANDARD.decode(restore.as_str().unwrap()).unwrap();
+                let mut mask = Vec::new();
+                flate2::read::ZlibDecoder::new(wire.as_slice())
+                    .read_to_end(&mut mask)
+                    .unwrap();
+                assert!(mask.is_empty());
+                assert_eq!(
+                    plan["units"],
+                    json!({key.clone():{"key":asset,"asset":asset,"fingerprint":key,
+                    "members":["A","B"],"artifact_kind":"compiler","context":context,"restore":restore,
+                    "deps":[],"roots":["B"],"rank":1,"next":[]}})
+                );
+            }
+            sel["cold"] = json!([]);
+            assert_eq!(
+                scheduled(sel.clone(), &modules, 1).unwrap(),
+                json!({"coherent":true,"names":["A","B"],"units":{},"seeds":sel["seeds"],"catalog":null})
+            );
+            assert!(
+                scheduled(sel, &Value::Null, 0)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid type: null")
+            );
         }
 
         #[test]
@@ -3631,15 +4049,15 @@ pub mod runtime {
             assert_eq!(mask.0, [131, 5, 0, 128, 1, 0, 0, 0, 1]);
             assert_eq!(mask.0, other.0);
             mask.0.extend([0, 0]);
-            let wire = STANDARD.decode(mask.encode().unwrap()).unwrap();
+            let wire = STANDARD.decode(mask.encode::<Value>().unwrap()).unwrap();
             let mut restored = Vec::new();
             flate2::read::ZlibDecoder::new(wire.as_slice())
                 .read_to_end(&mut restored)
                 .unwrap();
             assert_eq!(restored, other.0);
             assert_eq!(
-                Mask(vec![0; 8]).encode().unwrap(),
-                Mask::default().encode().unwrap()
+                Mask(vec![0; 8]).encode::<Value>().unwrap(),
+                Mask::default().encode::<Value>().unwrap()
             );
         }
     }
