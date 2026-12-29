@@ -1,6 +1,6 @@
 //! Source inventory and scoped import readings for the publication planner.
 #[cfg(verus_keep_ghost)]
-use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+use vstd::{prelude::*, std_specs::iter::IteratorSpec, string::StringSliceAdditionalSpecFns};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(size => ensures
     size == if remaining <= 512 { remaining } else { 512 },
@@ -259,6 +259,19 @@ verus! {
 pub(crate) trait LakePath:Sized {
     type Fault;
     spec fn stem_of(&self,file:&Self)->Option<String>;
+    spec fn here(&self)->bool;
+    spec fn has_parent(&self)->bool;
+    spec fn rooted(&self)->bool;
+    spec fn real_directory(&self)->Result<bool,Self::Fault>;
+    spec fn under(&self,base:&Self)->bool;
+    spec fn stripped(&self,base:&Self)->Result<Self,Self::Fault>;
+    spec fn pushed(&self,part:Seq<char>)->Self;
+    spec fn is_link(&self)->bool;
+    spec fn is_directory(&self,dir:&Self)->bool;
+    spec fn resolves_to(&self,dir:&Self,base:&Self,normalized:&Self)->Result<bool,Self::Fault>;
+    spec fn ordered(entries:Seq<(Self,Vec<String>)>)->Seq<(Self,Vec<String>)>;
+    spec fn current()->Self;
+    spec fn with_dir(&self,dir:&Self)->Self;
     spec fn collision(&self)->Self::Fault;
     spec fn relative_to(&self,path:&Self)->Self;
     spec fn outside(&self)->bool;
@@ -275,6 +288,20 @@ pub(crate) trait LakePath:Sized {
     spec fn regular(&self,p:&Self)->bool;
     spec fn canonical(&self,p:&Self)->Result<bool,Self::Fault>;
     spec fn missing(&self)->Self::Fault;
+        fn dot()->(r:Self) ensures r==Self::current();
+        fn target_dir(&self,dir:&Self)->(r:Self) ensures r==self.with_dir(dir);
+        fn local_default(&self)->(r:bool) ensures r==self.here();
+        fn parent_component(&self)->(r:bool) ensures r==self.has_parent();
+        fn absolute(&self)->(r:bool) ensures r==self.rooted();
+        fn canonical_directory(&self)->(r:std::result::Result<bool,Self::Fault>) ensures r==self.real_directory();
+        fn descends_from(&self,base:&Self)->(r:bool) ensures r==self.under(base);
+        fn strip_base(&self,base:&Self)->(r:std::result::Result<Self,Self::Fault>) ensures r==self.stripped(base);
+        fn copy_path(&self)->(r:Self) ensures r==*self;
+        fn append_component(&mut self,part:&str) ensures *final(self)==old(self).pushed(part@);
+        fn link(&self)->(r:bool) ensures r==self.is_link();
+        fn directory(&self,dir:&Self)->(r:bool) ensures r==self.is_directory(dir);
+        fn same_directory(&self,dir:&Self,base:&Self,normalized:&Self)->(r:std::result::Result<bool,Self::Fault>) ensures r==self.resolves_to(dir,base,normalized);
+        fn grouped(entries:Vec<(Self,Vec<String>)>)->(r:Vec<(Self,Vec<String>)>) ensures r@==Self::ordered(entries@);
         fn stem(&self,file:&Self) -> (r: Option<String>) ensures r==self.stem_of(file);
         fn ambiguous(&self) -> (r: Self::Fault) ensures r==self.collision();
         fn relative(&self,path:&Self) -> (r: Self) ensures r==self.relative_to(path);
@@ -298,6 +325,25 @@ pub(crate) trait LakePath:Sized {
 pub(crate) trait LakePath: Sized {
     type Fault;
     fn stem(&self, file: &Self) -> Option<String>;
+    fn local_default(&self) -> bool;
+    fn parent_component(&self) -> bool;
+    fn absolute(&self) -> bool;
+    fn canonical_directory(&self) -> std::result::Result<bool, Self::Fault>;
+    fn descends_from(&self, base: &Self) -> bool;
+    fn strip_base(&self, base: &Self) -> std::result::Result<Self, Self::Fault>;
+    fn copy_path(&self) -> Self;
+    fn append_component(&mut self, part: &str);
+    fn link(&self) -> bool;
+    fn directory(&self, dir: &Self) -> bool;
+    fn same_directory(
+        &self,
+        dir: &Self,
+        base: &Self,
+        normalized: &Self,
+    ) -> std::result::Result<bool, Self::Fault>;
+    fn grouped(entries: Vec<(Self, Vec<String>)>) -> Vec<(Self, Vec<String>)>;
+    fn dot() -> Self;
+    fn target_dir(&self, dir: &Self) -> Self;
     fn ambiguous(&self) -> Self::Fault;
     fn relative(&self, path: &Self) -> Self;
     fn outer(&self) -> bool;
@@ -646,6 +692,481 @@ where
     }
     decode()
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn through_link<P:LakePath>(step:P,parts:Seq<&str>)->bool
+    decreases parts.len()
+{
+    parts.len()>0 && {
+        let next=step.pushed(parts[0]@);
+        next.is_link() || through_link(next,parts.drop_first())
+    }
+}
+
+spec fn one_line(bytes:Seq<u8>)->bool {
+    forall|i:int| 0<=i<bytes.len() ==> (#[trigger] bytes[i])!=10 && bytes[i]!=13
+}
+
+spec fn checked_dir<P:LakePath>(root:&P,base:&P,workspace:&P,dir:&P)->PathResult<P,P> {
+    match dir.text() {
+        None=>Err(P::diagnostic("non-UTF8 Lake source directory"@)),
+        Some(raw)=>if dir.rooted() || !one_line(raw.spec_bytes()) {
+            Err(P::diagnostic("invalid Lake source directory"@))
+        } else {match workspace.parts_of() {
+            None=>Err(P::diagnostic("invalid Lake directory"@)),
+            Some(prefix)=>match normalized(prefix,P::segments(raw@)) {
+                None=>Err(P::diagnostic("Lake source outside checkout"@)),
+                Some(parts)=>match dir.parts_of() {
+                    None=>Err(P::diagnostic("non-UTF8 Lake source directory"@)),
+                    Some(steps)=>if through_link(*root,steps) {
+                        Err(P::diagnostic("redirected Lake source directory"@))
+                    } else {
+                        let dest=P::joined(parts);
+                        let missing=P::diagnostic("missing or redirected Lake source directory"@);
+                        if !base.is_directory(&dest) {Err(missing)} else {
+                            match root.resolves_to(dir,base,&dest) {
+                                Err(e)=>Err(e), Ok(false)=>Err(missing), Ok(true)=>Ok(dest),
+                            }
+                        }
+                    }
+                }
+            }
+        }}
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==one_line(bytes@)))]
+fn single_line(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=bytes.len(),forall|j:int| 0<=j<i ==> (#[trigger] bytes@[j])!=10 && bytes@[j]!=13,
+        decreases bytes.len()-i,
+    ))]
+    while i < bytes.len() {
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Check each original component before accepting the final canonical path.
+// A link followed by ".." can disappear from a normalized spelling.
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==through_link(*root,parts@)))]
+fn crosses_link<P: LakePath>(root: &P, parts: &[&str]) -> bool {
+    let mut step = root.copy_path();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(parts@.skip(0)==parts@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=parts.len(),through_link(step,parts@.skip(i as int))==through_link(*root,parts@),
+        decreases parts.len()-i,
+    ))]
+    while i < parts.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(parts@.skip(i as int)[0]==parts@[i as int]);
+            assert(parts@.skip(i as int).drop_first()==parts@.skip(i+1));
+        }
+        step.append_component(parts[i]);
+        if step.link() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==checked_dir(root,base,workspace,dir)))]
+fn source_directory<P: LakePath>(root: &P, base: &P, workspace: &P, dir: &P) -> PathResult<P, P> {
+    let Some(raw) = dir.raw() else {
+        return Err(P::problem("non-UTF8 Lake source directory"));
+    };
+    if dir.absolute() || !single_line(raw.as_bytes()) {
+        return Err(P::problem("invalid Lake source directory"));
+    }
+    let Some(prefix) = workspace.parts() else {
+        return Err(P::problem("invalid Lake directory"));
+    };
+    let pieces = P::split(raw);
+    let Some(parts) = normalize_source(prefix, &pieces) else {
+        return Err(P::problem("Lake source outside checkout"));
+    };
+    let normalized = P::join(parts);
+    let Some(steps) = dir.parts() else {
+        return Err(P::problem("non-UTF8 Lake source directory"));
+    };
+    if crosses_link(root, &steps) {
+        return Err(P::problem("redirected Lake source directory"));
+    }
+    if !base.directory(&normalized) || !root.same_directory(dir, base, &normalized)? {
+        return Err(P::problem("missing or redirected Lake source directory"));
+    }
+    Ok(normalized)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn validated_top<P:LakePath>(root:&P,top:PathResult<P,P>)->PathResult<P,P> {
+    let invalid=P::diagnostic("invalid compiler checkout root"@);
+    match top {
+        Err(e)=>Err(e),
+        Ok(path)=>if !path.rooted() {Err(invalid)}
+            else {match path.real_directory() {
+                Err(e)=>Err(e),
+                Ok(yes)=>if yes && root.under(&path) {Ok(path)} else {Err(invalid)},
+            }}
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==validated_top(root,top)))]
+fn checkout_base<P: LakePath>(root: &P, top: PathResult<P, P>) -> PathResult<P, P> {
+    let path = top?;
+    if !path.absolute() || !path.canonical_directory()? || !root.descends_from(&path) {
+        return Err(P::problem("invalid compiler checkout root"));
+    }
+    Ok(path)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires mode.requires(()), read.requires(()),
+    ensures
+        exists matches Err(e) ==> out==Err::<Option<L>,E>(e),
+        exists==Ok::<bool,E>(false) ==> out==Ok::<Option<L>,E>(None),
+        exists==Ok::<bool,E>(true) ==> (
+            (out==Ok::<Option<L>,E>(None) && mode.ensures((),Ok(false)))
+            || (out matches Err(e) && mode.ensures((),Err(e)))
+            || (mode.ensures((),Ok(true)) && read.ensures((),out))),
+))]
+fn load_workspace<L, E, M: FnOnce() -> Result<bool, E>, R: FnOnce() -> Result<Option<L>, E>>(
+    exists: Result<bool, E>,
+    mode: M,
+    read: R,
+) -> Result<Option<L>, E> {
+    if !exists? || !mode()? {
+        return Ok(None);
+    }
+    read()
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn all_here<P:LakePath>(dirs:Seq<(P,Vec<String>)>)->bool {
+    forall|i:int| 0<=i<dirs.len() ==> (#[trigger] dirs[i]).0.here()
+}
+
+spec fn needs_checkout<P:LakePath>(dirs:Seq<(P,Vec<String>)>)->bool {
+    exists|i:int| 0<=i<dirs.len() && (#[trigger] dirs[i]).0.has_parent()
+}
+
+spec fn normalized_dirs<P:LakePath>(root:&P,base:&P,workspace:&P,dirs:Seq<(P,Vec<String>)>,done:Seq<(P,Vec<String>)>)
+    ->PathResult<P,Seq<(P,Vec<String>)>>
+    decreases dirs.len()
+{
+    if dirs.len()==0 { Ok(P::ordered(done)) }
+    else { match checked_dir(root,base,workspace,&dirs[0].0) {
+        Err(e)=>Err(e),
+        Ok(p)=>normalized_dirs(root,base,workspace,dirs.drop_first(),done.push((p,dirs[0].1))),
+    }}
+}
+
+spec fn checked_layout<P:LakePath>(root:&P,dirs:Seq<(P,Vec<String>)>,base:PathResult<P,P>,
+    out:PathResult<P,Option<Layout<P>>>)->bool {
+    match base {
+        Err(e)=>out==Err::<Option<Layout<P>>,P::Fault>(e),
+        Ok(b)=>match root.stripped(&b) {
+            Err(e)=>out==Err::<Option<Layout<P>>,P::Fault>(e),
+            Ok(work)=>match normalized_dirs(root,&b,&work,dirs,Seq::empty()) {
+                Err(e)=>out==Err::<Option<Layout<P>>,P::Fault>(e),
+                Ok(groups)=>out matches Ok(Some(layout)) && layout.base==b && layout.workspace==work && layout.patterns@==groups,
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(mode => ensures
+    mode.0==all_here(dirs@),mode.1==needs_checkout(dirs@),
+))]
+fn directory_scope<P: LakePath>(dirs: &[(P, Vec<String>)]) -> (bool, bool) {
+    let mut here = true;
+    let mut nested = false;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=dirs.len(),
+        here==(forall|j:int| 0<=j<i ==> (#[trigger] dirs@[j]).0.here()),
+        nested==(exists|j:int| 0<=j<i && (#[trigger] dirs@[j]).0.has_parent()),
+        decreases dirs.len()-i,
+    ))]
+    while i < dirs.len() {
+        let path = &dirs[i].0;
+        here = here && path.local_default();
+        nested = nested || path.parent_component();
+        i += 1;
+    }
+    (here, nested)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        ensures checked_layout(root,dirs@,selected,out),
+    ))]
+fn from_base<P: LakePath>(
+    root: &P,
+    dirs: Vec<(P, Vec<String>)>,
+    selected: PathResult<P, P>,
+) -> PathResult<P, Option<Layout<P>>> {
+    let base = selected?;
+    let workspace = root.strip_base(&base)?;
+    let mut it = dirs.into_iter();
+    let mut patterns = Vec::new();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant selected==Ok::<P,P::Fault>(base), root.stripped(&base)==Ok::<P,P::Fault>(workspace),
+                normalized_dirs(root,&base,&workspace,it.remaining(),patterns@)==
+                normalized_dirs(root,&base,&workspace,dirs@,Seq::empty()),
+            decreases it.remaining().len(),
+        ))]
+    loop {
+        let Some((dir, selectors)) = it.next() else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(normalized_dirs(root,&base,&workspace,dirs@,Seq::empty())==
+                    Ok::<Seq<(P,Vec<String>)>,P::Fault>(P::ordered(patterns@)));
+            }
+            return Ok(Some(Layout {
+                base,
+                workspace,
+                patterns: P::grouped(patterns),
+            }));
+        };
+        let normalized = source_directory(root, &base, &workspace, &dir)?;
+        patterns.push((normalized, selectors));
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires forall|s:&str| #[trigger] top.requires((s,)),
+        ensures
+            all_here(dirs@) ==> out==Ok::<Option<Layout<P>>,P::Fault>(None),
+            !all_here(dirs@) && !needs_checkout(dirs@) ==> checked_layout(&root,dirs@,Ok(root),out),
+            !all_here(dirs@) && needs_checkout(dirs@) ==> match root.text() {
+                None=>out==Err::<Option<Layout<P>>,P::Fault>(P::diagnostic("invalid Lake directory"@)),
+                Some(s)=>exists|r:PathResult<P,P>| #[trigger] top.ensures((s,),r)
+                    && checked_layout(&root,dirs@,validated_top(&root,r),out),
+            },
+    ))]
+fn resolve_dirs<P: LakePath, T: FnOnce(&str) -> PathResult<P, P>>(
+    root: P,
+    dirs: Vec<(P, Vec<String>)>,
+    top: T,
+) -> PathResult<P, Option<Layout<P>>> {
+    let (here, nested) = directory_scope(&dirs);
+    if here {
+        return Ok(None);
+    }
+    let selected = if nested {
+        let Some(name) = root.raw() else {
+            return Err(P::problem("invalid Lake directory"));
+        };
+        checkout_base(&root, top(name))
+    } else {
+        Ok(root.copy_path())
+    };
+    from_base(&root, dirs, selected)
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct Library<P> {
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "srcDir"))]
+    src_dir: Option<P>,
+    name: String,
+    roots: Option<Vec<String>>,
+    globs: Option<Vec<String>>,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct Executable<P> {
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "srcDir"))]
+    src_dir: Option<P>,
+    name: String,
+    root: Option<String>,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct LakePackage<P> {
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "srcDir"))]
+    src_dir: Option<P>,
+    name: String,
+    #[cfg_attr(not(verus_keep_ghost), serde(default, rename = "defaultTargets"))]
+    defaults: Vec<String>,
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "buildDir"))]
+    build: Option<P>,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    lean_lib: Vec<Library<P>>,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    lean_exe: Vec<Executable<P>>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn lib_roots<P>(lib:&Library<P>)->Seq<Seq<char>> {
+    match lib.roots {
+        None=>seq![lib.name@],
+        Some(roots)=>roots.deep_view(),
+    }
+}
+spec fn lib_globs<P>(lib:&Library<P>)->Seq<Seq<char>> {
+    match lib.globs {
+        None=>Seq::empty(),
+        Some(globs)=>globs.deep_view(),
+    }
+}
+spec fn root_patterns(roots:Seq<Seq<char>>)->Seq<Seq<char>> {
+    roots.map_values(|r:Seq<char>|r+".*"@)
+}
+spec fn exe_root<P>(exe:&Executable<P>)->Seq<char> {
+    match exe.root {Some(name)=>name@,None=>exe.name@}
+}
+spec fn configured_dir<P:LakePath>(dir:Option<P>)->P {
+    match dir {Some(p)=>p,None=>P::current()}
+}
+spec fn library_row<P:LakePath>(row:(P,Vec<String>),package:P,lib:&Library<P>)->bool {
+    row.0==package.with_dir(&configured_dir(lib.src_dir))
+        && row.1.deep_view()==root_patterns(lib_roots(lib))+lib_globs(lib)
+}
+spec fn exe_row<P:LakePath>(row:(P,Vec<String>),package:P,exe:&Executable<P>)->bool {
+    row.0==package.with_dir(&configured_dir(exe.src_dir)) && row.1.deep_view()==seq![exe_root(exe)]
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out@==root@+".*"@))]
+fn descendants(root: &String) -> String {
+    let mut pattern = root.clone();
+    pattern.push_str(".*");
+    pattern
+}
+
+impl<P> Library<P> {
+    // Ownership uses both root prefixes and explicit globs. Only the
+    // separate release filter gives explicit globs precedence over roots.
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        out.deep_view()==root_patterns(lib_roots(self))+lib_globs(self),
+    ))]
+    fn selectors(&self) -> Vec<String> {
+        let mut patterns = Vec::new();
+        if let Some(roots) = &self.roots {
+            let mut i = 0;
+            #[cfg_attr(verus_keep_ghost,verus_spec(
+                invariant i<=roots.len(),patterns.len()==i,
+                    forall|j:int| 0<=j<i ==> (#[trigger] patterns@[j])@==roots@[j]@+".*"@,
+                decreases roots.len()-i,
+            ))]
+            while i < roots.len() {
+                patterns.push(descendants(&roots[i]));
+                i += 1;
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {vstd::assert_seqs_equal!(patterns.deep_view(),root_patterns(roots.deep_view()));}
+        } else {
+            patterns.push(descendants(&self.name));
+            #[cfg(verus_keep_ghost)]
+            proof! {vstd::assert_seqs_equal!(patterns.deep_view(),root_patterns(seq![self.name@]));}
+        }
+        if let Some(globs) = &self.globs {
+            let mut i = 0;
+            #[cfg_attr(verus_keep_ghost,verus_spec(
+                invariant i<=globs.len(),
+                    patterns.len()==lib_roots(self).len()+i,
+                    forall|k:int| 0<=k<lib_roots(self).len() ==> (#[trigger] patterns@[k])@==lib_roots(self)[k]+".*"@,
+                    forall|k:int| 0<=k<i ==> (#[trigger] patterns@[lib_roots(self).len()+k])@==globs@[k]@,
+                decreases globs.len()-i,
+            ))]
+            while i < globs.len() {
+                patterns.push(globs[i].clone());
+                i += 1;
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_seqs_equal!(patterns.deep_view(),root_patterns(lib_roots(self))+globs.deep_view(), k => {
+                    if k>=lib_roots(self).len() {
+                        let offset = k-lib_roots(self).len();
+                        assert(0<=offset<i);
+                        assert(patterns@[lib_roots(self).len()+offset]@==globs@[offset]@);
+                    }
+                });
+            }
+        }
+        patterns
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==configured_dir(*dir)))]
+fn configured<P: LakePath>(dir: &Option<P>) -> P {
+    match dir {
+        Some(path) => path.copy_path(),
+        None => P::dot(),
+    }
+}
+
+impl<P: LakePath> LakePackage<P> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(rows => ensures
+        if self.lean_lib.len()+self.lean_exe.len()==0 {
+            rows.len()==1 && rows@[0].0==configured_dir(self.src_dir) && rows@[0].1.len()==0
+        } else {
+            rows.len()==self.lean_lib.len()+self.lean_exe.len()
+            && (forall|i:int| 0<=i<self.lean_lib.len() ==> library_row(#[trigger] rows@[i],configured_dir(self.src_dir),&self.lean_lib@[i]))
+            && (forall|i:int| 0<=i<self.lean_exe.len() ==> exe_row(#[trigger] rows@[self.lean_lib.len()+i],configured_dir(self.src_dir),&self.lean_exe@[i]))
+        },
+    ))]
+    fn source_dirs(&self) -> Vec<(P, Vec<String>)> {
+        let package = configured(&self.src_dir);
+        let mut dirs = Vec::new();
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=self.lean_lib.len(),dirs.len()==i,
+                forall|j:int| 0<=j<i ==> library_row(#[trigger] dirs@[j],package,&self.lean_lib@[j]),
+            decreases self.lean_lib.len()-i,
+        ))]
+        while i < self.lean_lib.len() {
+            let lib = &self.lean_lib[i];
+            dirs.push((
+                package.target_dir(&configured(&lib.src_dir)),
+                lib.selectors(),
+            ));
+            i += 1;
+        }
+        let mut j = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant j<=self.lean_exe.len(),dirs.len()==self.lean_lib.len()+j,
+                forall|k:int| 0<=k<self.lean_lib.len() ==> library_row(#[trigger] dirs@[k],package,&self.lean_lib@[k]),
+                forall|k:int| 0<=k<j ==> exe_row(#[trigger] dirs@[self.lean_lib.len()+k],package,&self.lean_exe@[k]),
+            decreases self.lean_exe.len()-j,
+        ))]
+        while j < self.lean_exe.len() {
+            let exe = &self.lean_exe[j];
+            let name = match &exe.root {
+                Some(name) => name,
+                None => &exe.name,
+            };
+            let mut patterns = Vec::new();
+            patterns.push(name.clone());
+            #[cfg(verus_keep_ghost)]
+            proof! {vstd::assert_seqs_equal!(patterns.deep_view(),seq![exe_root(exe)]);}
+            dirs.push((package.target_dir(&configured(&exe.src_dir)), patterns));
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(exe_row(dirs@[self.lean_lib.len()+j],package,exe));}
+            j += 1;
+        }
+        if dirs.len() == 0 {
+            dirs.push((package, Vec::new()));
+        }
+        dirs
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -671,38 +1192,7 @@ pub mod runtime {
     pub(crate) const REG: &str = "tools/lean-inspector-reg";
     const TEMPLATE: &str = "LeanInformationAudit.TemplateEnrollment";
 
-    #[derive(Deserialize)]
-    struct Library {
-        #[serde(rename = "srcDir")]
-        src_dir: Option<PathBuf>,
-        name: String,
-        roots: Option<Vec<String>>,
-        globs: Option<Vec<String>>,
-    }
-
-    #[derive(Deserialize)]
-    struct Executable {
-        #[serde(rename = "srcDir")]
-        src_dir: Option<PathBuf>,
-        name: String,
-        root: Option<String>,
-    }
-
-    #[derive(Deserialize)]
-    struct Package {
-        #[serde(rename = "srcDir")]
-        src_dir: Option<PathBuf>,
-        name: String,
-        #[serde(default, rename = "defaultTargets")]
-        defaults: Vec<String>,
-        #[serde(rename = "buildDir")]
-        build: Option<PathBuf>,
-        #[serde(default)]
-        lean_lib: Vec<Library>,
-        #[serde(default)]
-        lean_exe: Vec<Executable>,
-    }
-
+    type Package = LakePackage<PathBuf>;
     impl Package {
         // verus-boundary de8019470c59ea932f91f0d253327b8348ebb7558ca7ce71dae834e9bfc2b0fc Read and decode the selected directory's lakefile.toml through serde.
         fn load(dir: &str) -> Result<Self> {
@@ -1123,6 +1613,71 @@ pub mod runtime {
     type SourceRoots = Layout<PathBuf>;
     impl LakePath for PathBuf {
         type Fault = Box<dyn Error>;
+        // verus-boundary 8c7ce6b136b3738308cfae89d773e2cb78e11aa3d46f913be7c8597cb543c3bf Represent the current directory by the standard dot path.
+        fn dot() -> Self {
+            PathBuf::from(".")
+        }
+        // verus-boundary 35fe0e3ddc9083e0fec4d3be181dd307908b0a37e529bf3780c921921fd7a46c Join two native paths with std PathBuf semantics.
+        fn target_dir(&self, dir: &Self) -> Self {
+            self.join(dir)
+        }
+        // verus-boundary 22f63a2e9eb15e211bd575842399ed4d863ac01dae944eeca94ab5792114657f Report std Path equality with the current directory or empty spelling.
+        fn local_default(&self) -> bool {
+            self == Path::new(".") || self.as_os_str().is_empty()
+        }
+        // verus-boundary a8c58710b6b61a66b8fc186aaa56979197f248d01e332292033437a72000c1b0 Observe std ParentDir component presence.
+        fn parent_component(&self) -> bool {
+            self.components().any(|c| c == Component::ParentDir)
+        }
+        // verus-boundary 2ea4b8c46df9ea718a442498bddfb47e047e8b0e64fef9f4ee6c28d77ef24e29 Observe std Path absoluteness.
+        fn absolute(&self) -> bool {
+            self.is_absolute()
+        }
+        // verus-boundary c7917a740d1261045adb41fc4cdcd9e826b2afb427c8d32e995c84a99c65bb2a Compare the native canonical path with its spelling and propagate filesystem errors.
+        fn canonical_directory(&self) -> std::result::Result<bool, Self::Fault> {
+            Ok(self.canonicalize()? == *self)
+        }
+        // verus-boundary 9b1a3586532cbb82a3974a05eb455ce2a4faf029421cfdd71ec4bff3c02531d8 Observe component-wise prefix membership using std Path.
+        fn descends_from(&self, base: &Self) -> bool {
+            self.starts_with(base)
+        }
+        // verus-boundary 7b159587f61fe21b1de00887d253293ef42b37cb85e8494554ae0495ace7f4b3 Project the native prefix removal result including its std error.
+        fn strip_base(&self, base: &Self) -> std::result::Result<Self, Self::Fault> {
+            Ok(self.strip_prefix(base)?.to_owned())
+        }
+        // verus-boundary eb0d3d86d60c3ef4352856fcdcc4901506eb29cea0266845f9adf9796b702037 Clone the native path.
+        fn copy_path(&self) -> Self {
+            self.clone()
+        }
+        // verus-boundary 83c7d9959f1d7e514b7367c91c3bc3699d9e2592f9ab422ea872b634741fd511 Append one std path component to the current path.
+        fn append_component(&mut self, part: &str) {
+            self.push(part);
+        }
+        // verus-boundary 7c70d55352e2a5496669df2262faa6564aeca0b998bbe9c857e68f67f160a778 Query std symlink metadata for one path component.
+        fn link(&self) -> bool {
+            self.is_symlink()
+        }
+        // verus-boundary 8be90b736be4d14ff6aa1c0d98bbe17b4737f3df20d71b0b90fdcd16189d3661 Query directory metadata under the native checkout.
+        fn directory(&self, dir: &Self) -> bool {
+            self.join(dir).is_dir()
+        }
+        // verus-boundary d63715da00c6e9a09602cdf6bcee2abadaf8f4db0f866fef8e194afbde96f7c2 Compare the filesystem canonical directory to the normalized checkout path, retaining IO errors.
+        fn same_directory(
+            &self,
+            dir: &Self,
+            base: &Self,
+            normalized: &Self,
+        ) -> std::result::Result<bool, Self::Fault> {
+            Ok(self.join(dir).canonicalize()? == base.join(normalized))
+        }
+        // verus-boundary aed713a19fd8b4fd9818cc8d5577bf467be34eb449d742008ce836aa8acfd5cd Collect native path keys and their concatenated values in std BTreeMap order.
+        fn grouped(entries: Vec<(Self, Vec<String>)>) -> Vec<(Self, Vec<String>)> {
+            let mut dirs = BTreeMap::<PathBuf, Vec<String>>::new();
+            for (dir, selectors) in entries {
+                dirs.entry(dir).or_default().extend(selectors);
+            }
+            dirs.into_iter().collect()
+        }
         // verus-boundary bf397ab8b0d389c4ac0b7b45a5675d4b853a2eeb46f5605fc2be0cb79a06d332 Use std Path strip_prefix and extension removal to project a relative Lean filename as dotted UTF-8 text.
         fn stem(&self, file: &Self) -> Option<String> {
             file.strip_prefix(self)
@@ -1203,113 +1758,42 @@ pub mod runtime {
     }
 
     impl SourceRoots {
+        // verus-boundary 823f81616947e602e060cbe98e60b1188e7f8e5778ee8949690bd25ef1f67bec Supply native paths, BTreeMap grouping and git rev-parse output to source_dirs and resolve_dirs, preserving the original Git error.
         fn resolve(
             root: &Path,
             pkg: &Package,
             git: &impl Fn(&[&str]) -> Result<String>,
         ) -> Result<Option<Self>> {
-            // Lake resolves each target below the package source directory.
-            // Roots own their descendants, even if only the root is a default
-            // release target. Globs also claim modules outside that prefix.
-            let mut dirs = BTreeMap::<PathBuf, Vec<String>>::new();
-            let package = pkg.src_dir.as_deref().unwrap_or(Path::new("."));
-            for lib in &pkg.lean_lib {
-                let dir = package.join(lib.src_dir.as_deref().unwrap_or(Path::new(".")));
-                let patterns = dirs.entry(dir).or_default();
-                for prefix in lib
-                    .roots
-                    .as_deref()
-                    .unwrap_or(std::slice::from_ref(&lib.name))
-                {
-                    patterns.push(format!("{prefix}.*"));
-                }
-                patterns.extend(lib.globs.iter().flatten().cloned());
-            }
-            for exe in &pkg.lean_exe {
-                let dir = package.join(exe.src_dir.as_deref().unwrap_or(Path::new(".")));
-                dirs.entry(dir)
-                    .or_default()
-                    .push(exe.root.as_ref().unwrap_or(&exe.name).clone());
-            }
-            if dirs.is_empty() {
-                dirs.insert(package.to_owned(), Vec::new());
-            }
-            if dirs
-                .keys()
-                .all(|p| p == Path::new(".") || p.as_os_str().is_empty())
-            {
-                return Ok(None);
-            }
-            let nested = dirs
-                .keys()
-                .any(|p| p.components().any(|c| c == Component::ParentDir));
-            let base = if nested {
-                let top = git(&[
-                    "-C",
-                    root.to_str().ok_or("invalid Lake directory")?,
-                    "rev-parse",
-                    "--show-toplevel",
-                ])?;
-                let path = PathBuf::from(top.trim_end_matches('\n'));
-                if !path.is_absolute() || path.canonicalize()? != path || !root.starts_with(&path) {
-                    return Err("invalid compiler checkout root".into());
-                }
-                path
-            } else {
-                root.to_owned()
-            };
-            let workspace = root.strip_prefix(&base)?.to_owned();
-            let mut patterns = BTreeMap::<PathBuf, Vec<String>>::new();
-            for (dir, selectors) in dirs {
-                let raw = dir.to_str().ok_or("non-UTF8 Lake source directory")?;
-                if dir.is_absolute() || raw.contains(['\n', '\r']) {
-                    return Err("invalid Lake source directory".into());
-                }
-                let prefix = workspace
-                    .iter()
-                    .map(|part| part.to_str().ok_or("invalid Lake directory"))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let pieces = raw.split('/').collect::<Vec<_>>();
-                let normalized: PathBuf = normalize_source(prefix, &pieces)
-                    .ok_or("Lake source outside checkout")?
-                    .into_iter()
-                    .collect();
-                let expected = base.join(&normalized);
-                let mut step = root.to_owned();
-                for part in dir.components() {
-                    step.push(part);
-                    if step.is_symlink() {
-                        return Err("redirected Lake source directory".into());
-                    }
-                }
-                if !expected.is_dir() || root.join(&dir).canonicalize()? != expected {
-                    return Err("missing or redirected Lake source directory".into());
-                }
-                patterns.entry(normalized).or_default().extend(selectors);
-            }
-            Ok(Some(Self {
-                base,
-                workspace,
-                patterns: patterns.into_iter().collect(),
-            }))
+            resolve_dirs(
+                root.to_owned(),
+                PathBuf::grouped(pkg.source_dirs()),
+                |name| {
+                    let top = git(&["-C", name, "rev-parse", "--show-toplevel"])?;
+                    Ok(PathBuf::from(top.trim_end_matches('\n')))
+                },
+            )
         }
     }
 
+    // verus-boundary 9882e014e45fdfa27398c650e698f3de0d6a8082b98671eeb8df1c185c1b9afc Pass try_exists, overlay metadata, TOML IO and canonical cwd observations to load_workspace, single_package and SourceRoots::resolve.
     fn workspace_sources(root: &Path) -> Result<Option<SourceRoots>> {
         let file = root.join("lakefile.toml");
-        if !file.try_exists()?
-            || !single_package(
-                root.join("Meta/tools-release.json").try_exists()?,
-                false,
-                false,
-                &|pin| root.join(pin).try_exists(),
-                &|| root.join("src/D5Checks/host_lake.py").is_file(),
-            )?
-        {
-            return Ok(None);
-        }
-        let package: Package = toml::from_str(&fs::read_to_string(file)?)?;
-        SourceRoots::resolve(&root.canonicalize()?, &package, &git_sources)
+        load_workspace(
+            file.try_exists().map_err(Into::into),
+            || {
+                Ok(single_package(
+                    root.join("Meta/tools-release.json").try_exists()?,
+                    false,
+                    false,
+                    &|pin| root.join(pin).try_exists(),
+                    &|| root.join("src/D5Checks/host_lake.py").is_file(),
+                )?)
+            },
+            || {
+                let package: Package = toml::from_str(&fs::read_to_string(file)?)?;
+                SourceRoots::resolve(&root.canonicalize()?, &package, &git_sources)
+            },
+        )
     }
 
     // git status already covers *.lean below the current Lake workspace.
@@ -1623,6 +2107,23 @@ pub mod runtime {
                     &git,
                 )
             };
+            // Git must name the canonical enclosing checkout. A readable
+            // sibling, a relative spelling, or an unsuccessful lookup cannot
+            // authorize the cross-workspace root.
+            let pkg = toml::from_str(config).unwrap();
+            for bad in [".".to_string(), top.join("src").display().to_string()] {
+                let err = SourceRoots::resolve(&root, &pkg, &|_| Ok(bad.clone()))
+                    .err()
+                    .unwrap();
+                assert_eq!(err.to_string(), "invalid compiler checkout root");
+            }
+            assert_eq!(
+                SourceRoots::resolve(&root, &pkg, &|_| Err("lookup failed".into()))
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "lookup failed",
+            );
             let scope = resolve("../../src").unwrap().unwrap();
             assert_eq!(scope.paths(true).unwrap(), ["../../src/*.lean"]);
             let mut sources = SourceCache(Some(scope));
@@ -1655,7 +2156,22 @@ pub mod runtime {
             assert_eq!(err.to_string(), "ambiguous module ownership: A");
             symlink(top.join("src"), top.join("redirect")).unwrap();
             assert!(resolve("../../redirect").is_err());
-            assert!(resolve("../../redirect/../src").is_err());
+            assert_eq!(
+                resolve("../../redirect/../src")
+                    .err()
+                    .expect("intermediate symlink accepted")
+                    .to_string(),
+                "redirected Lake source directory"
+            );
+            let alias = top.join("linked-checkout");
+            symlink(&top, &alias).unwrap();
+            assert_eq!(
+                SourceRoots::resolve(&root, &pkg, &|_| Ok(alias.display().to_string()))
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "invalid compiler checkout root",
+            );
             symlink(top.join("src/A.lean"), top.join("src/A.Link.lean")).unwrap();
             assert!(
                 sources
@@ -1666,6 +2182,9 @@ pub mod runtime {
             assert!(outer_lean_paths(&root).unwrap().is_empty());
             fs::write(root.join("lakefile.toml"), "broken = [").unwrap();
             assert!(outer_lean_paths(&root).is_err());
+            // Multi-package pins take precedence over parsing this workspace.
+            file(&root, "Reg/lakefile.toml");
+            assert!(outer_lean_paths(&root).unwrap().is_empty());
         }
 
         #[test]
@@ -1773,6 +2292,17 @@ pub mod runtime {
             assert_eq!(found.modules["Core"]["source"], "../../src/Core.lean");
             assert_eq!(found.modules["Other"]["source"], "src/Other.lean");
             assert_eq!(found.modules["Core"]["build"], ".");
+            // A homonymous file in the shared directory cannot satisfy the
+            // required local module when the local source is absent.
+            let err = scan(&root, config, |args| {
+                if args[2] == "rev-parse" {
+                    return Ok(format!("{}\n", top.display()));
+                }
+                Ok("src/Core.lean\0src/Other.lean\0".into())
+            })
+            .err()
+            .unwrap();
+            assert_eq!(err.to_string(), "unknown Lean module: Other");
             assert_eq!(found.modules.len(), 2);
         }
     }
