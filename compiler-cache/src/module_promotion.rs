@@ -231,6 +231,50 @@ fn same_asset(named: bool, uploaded: bool, same_size: bool, same_digest: bool) -
     named && uploaded && same_size && same_digest
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (same_tag && draft == Some(false) && prerelease == Some(false))
+))]
+fn regular_release(same_tag: bool, draft: Option<bool>, prerelease: Option<bool>) -> bool {
+    same_tag && draft == Some(false) && prerelease == Some(false)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == if id == 0 { None } else { Some(id) }
+))]
+fn github_id(id: u64) -> Option<u64> {
+    if id == 0 { None } else { Some(id) }
+}
+
+// An upload can lose its response or race another publisher. The refreshed
+// catalog is authoritative. Only an absent asset exposes the upload error.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires lookup.requires(()), status.requires(()),
+        forall|message: &str| #[trigger] error.requires((message,)),
+    ensures
+        !regular ==> out is Err,
+        out matches Ok(item) ==> regular && lookup.ensures((), Ok(Some(item))),
+        out matches Err(e) ==> if regular {
+            lookup.ensures((), Err(e)) ||
+            (lookup.ensures((), Ok(None)) && (status.ensures((), Err(e)) ||
+                (status.ensures((), Ok(())) && error.ensures(("missing uploaded index",), e))))
+        } else { error.ensures(("module release changed during upload",), e) },
+))]
+fn uploaded_index<T, E, L, S, F>(regular: bool, lookup: L, status: S, error: F) -> Result<T, E>
+where
+    L: FnOnce() -> Result<Option<T>, E>,
+    S: FnOnce() -> Result<(), E>,
+    F: FnOnce(&'static str) -> E,
+{
+    if !regular {
+        return Err(error("module release changed during upload"));
+    }
+    if let Some(item) = lookup()? {
+        return Ok(item);
+    }
+    status()?;
+    Err(error("missing uploaded index"))
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 trait IndexStore {
@@ -387,6 +431,79 @@ fn accepted(
     verified_label: bool,
 ) -> bool {
     !read_back.is_empty() && equal_bytes(read_back, verified) && metadata_matches && verified_label
+}
+
+// #334 and #631 use the same readback, optional PATCH and final identity
+// check. Record the PATCH request and the response used for acceptance.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait FinalIndex {
+    type Asset;
+    type Error;
+    spec fn patches(&self) -> Seq<(u64, Seq<char>, Result<Self::Asset, Self::Error>)>;
+    spec fn identity(&self, asset: &Self::Asset, label: Seq<char>) -> Result<(u64, bool), Self::Error>;
+    spec fn metadata(&self, asset: &Self::Asset, report: bool) -> Result<(u64, bool, bool), Self::Error>;
+    fn current(&self, asset: &Self::Asset, label: &str) -> (r: Result<(u64, bool), Self::Error>)
+        ensures r == self.identity(asset, label@);
+    fn patch(&mut self, id: u64, label: &str) -> (r: Result<Self::Asset, Self::Error>)
+        ensures final(self).patches() == old(self).patches().push((id, label@, r));
+    fn inspect(&self, asset: &Self::Asset, report: bool) -> (r: Result<(u64, bool, bool), Self::Error>)
+        ensures r == self.metadata(asset, report);
+    fn error(&self, message: &'static str) -> Self::Error;
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait FinalIndex {
+    type Asset;
+    type Error;
+    fn current(&self, asset: &Self::Asset, label: &str) -> Result<(u64, bool), Self::Error>;
+    fn patch(&mut self, id: u64, label: &str) -> Result<Self::Asset, Self::Error>;
+    fn inspect(&self, asset: &Self::Asset, report: bool) -> Result<(u64, bool, bool), Self::Error>;
+    fn error(&self, message: &'static str) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    final(io).patches().len() <= old(io).patches().len() + 1,
+    readback@ != data@ ==> out.is_err() && final(io).patches() == old(io).patches(),
+    match old(io).identity(&asset, if report { "verified-report-index"@ } else { "verified-compiler-index"@ }) {
+        Err(_) => out.is_err() && final(io).patches() == old(io).patches(),
+        Ok((id, marked)) => if marked || readback@ != data@ {
+            final(io).patches() == old(io).patches() &&
+            (out.is_ok() ==> final(io).metadata(&asset, report) == Ok((id, true, true)))
+        } else {
+            let last = final(io).patches().last();
+            final(io).patches() == old(io).patches().push(last) &&
+            last.0 == id &&
+            last.1 == (if report { "verified-report-index"@ } else { "verified-compiler-index"@ }) &&
+            (out.is_ok() ==> last.2 is Ok &&
+                final(io).metadata(&(last.2->Ok_0), report) == Ok((id, true, true)))
+        },
+    },
+    out.is_ok() ==> readback@ == data@ && data@.len() > 0,
+))]
+fn finalize<I: FinalIndex>(
+    io: &mut I,
+    asset: I::Asset,
+    report: bool,
+    data: &[u8],
+    readback: &[u8],
+) -> Result<(), I::Error> {
+    if !equal_bytes(readback, data) {
+        return Err(io.error("final index differs from verified input"));
+    }
+    let label = if report {
+        "verified-report-index"
+    } else {
+        "verified-compiler-index"
+    };
+    let (id, marked) = io.current(&asset, label)?;
+    let final_asset = if marked { asset } else { io.patch(id, label)? };
+    let (actual_id, matching, verified) = io.inspect(&final_asset, report)?;
+    if !accepted(readback, data, actual_id == id && matching, verified) {
+        return Err(io.error("acceptance label update did not persist"));
+    }
+    Ok(())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -1065,10 +1182,9 @@ pub mod runtime {
             .ok_or_else(|| format!("invalid {key}").into())
     }
 
+    // verus-boundary 85820f9e58116709ddf661f1fd5c701d9d0a6f7aada4af2e6b2d48cc07bfbad4 Decode the unsigned GitHub JSON id for github_id and convert None to the original error.
     fn identifier(row: &Value) -> Result<u64> {
-        row["id"]
-            .as_u64()
-            .filter(|n| *n != 0)
+        github_id(row["id"].as_u64().unwrap_or(0))
             .ok_or_else(|| "invalid GitHub id".into())
     }
 
@@ -1120,8 +1236,13 @@ pub mod runtime {
         )
     }
 
+    // verus-boundary 0618b543fd61c0b35c2645b0efa7dc60e01663d457e166fd419f12a7fd7183a3 Project the tag match and optional draft and prerelease booleans for regular_release.
     fn regular(release: &Value, tag: &str) -> bool {
-        release["tag_name"] == tag && release["draft"] == false && release["prerelease"] == false
+        regular_release(
+            release["tag_name"] == tag,
+            release["draft"].as_bool(),
+            release["prerelease"].as_bool(),
+        )
     }
 
     fn shard_owner(tag: &str, report: bool) -> bool {
@@ -2356,6 +2477,7 @@ pub mod runtime {
         )
     }
 
+    // verus-boundary 5bbcb77d1dc8332bd6725dfe53e4bfa1f9c6496a4773e4091970f2b17081f01a Write the scratch payload, invoke gh and supply its status and refreshed Release catalog to uploaded_index.
     fn upload(tag: &str, name: &str, data: &[u8]) -> Result<Value> {
         let dir = Scratch::new()?;
         let file = dir.0.join(name);
@@ -2366,14 +2488,12 @@ pub mod runtime {
             .output()?;
         // Another finalizer can win the same write. Always check the stored bytes.
         let refreshed = get(&format!("releases/tags/{tag}"))?;
-        if !regular(&refreshed, tag) {
-            return Err("module release changed during upload".into());
-        }
-        if let Some(item) = assets(&refreshed)?.get(name) {
-            return Ok((*item).clone());
-        }
-        checked(out)?;
-        Err("missing uploaded index".into())
+        uploaded_index(
+            regular(&refreshed, tag),
+            || Ok(assets(&refreshed)?.get(name).copied().cloned()),
+            || checked(out).map(|_| ()),
+            |message| message.into(),
+        )
     }
 
     struct ReleaseIndex<'a> {
@@ -2436,38 +2556,49 @@ pub mod runtime {
         Ok(super::store_index(&mut io, stored)?.item)
     }
 
-    fn finalize(release: &Value, tag: &str, report: bool, data: &[u8], digest: &str) -> Result<()> {
-        let mut final_asset = store_index(release, tag, FINAL, data, digest)?;
-        let readback = read_bytes(&final_asset)?;
-        if !equal_bytes(&readback, data) {
-            return Err("final index differs from verified input".into());
+    impl FinalIndex for ReleaseIndex<'_> {
+        type Asset = Value;
+        type Error = Box<dyn Error>;
+
+        // verus-boundary f050cccc2069410a99d60369a79534925305ac6cf1bbc02f90d325932419dc32 Decode the stored id and compare the JSON label with the supplied acceptance label.
+        fn current(&self, asset: &Value, label: &str) -> Result<(u64, bool)> {
+            Ok((identifier(asset)?, asset["label"] == label))
         }
-        let id = identifier(&final_asset)?;
-        let label = if report {
-            "verified-report-index"
-        } else {
-            "verified-compiler-index"
-        };
-        if final_asset["label"] != label {
-            final_asset = serde_json::from_slice(&checked(
+
+        // verus-boundary af814778db91bd8a8eb929ac951b0a2191f11ee1213e36202663cc04d8f361b4 Run gh PATCH on the selected id and decode its response without retrying a failed write.
+        fn patch(&mut self, id: u64, label: &str) -> Result<Value> {
+            Ok(serde_json::from_slice(&checked(
                 api(&format!("releases/assets/{id}"))
                     .args(["-X", "PATCH", "-f", &format!("label={label}")])
                     .output()?,
-            )?)?;
+            )?)?)
         }
-        if !accepted(
-            &readback,
-            data,
-            identifier(&final_asset)? == id && matches(&final_asset, data, digest),
-            verified_index(
-                field(&final_asset, "name")?.as_bytes(),
-                field(&final_asset, "label")?.as_bytes(),
-                report,
-            ),
-        ) {
-            return Err("acceptance label update did not persist".into());
+
+        // verus-boundary 01269af35d0492db05341043e8f0e987ca90f5f9fb92454a3917bb12bc4fed89 Adapt the returned JSON id, metadata, filename and label to matches and verified_index.
+        fn inspect(&self, asset: &Value, report: bool) -> Result<(u64, bool, bool)> {
+            Ok((
+                identifier(asset)?,
+                matches(asset, self.data, self.digest),
+                verified_index(
+                    field(asset, "name")?.as_bytes(),
+                    field(asset, "label")?.as_bytes(),
+                    report,
+                ),
+            ))
         }
-        Ok(())
+
+        // verus-boundary b024095c53276ff83830ce79771091f3a5f47337d8eb89122dc9436a127f9b3b Box the original CLI diagnostic for std::error::Error.
+        fn error(&self, message: &'static str) -> Self::Error {
+            message.into()
+        }
+    }
+
+    // verus-boundary f12263499054813c1264c3c2736bd5822483553620d3b1df9d5c5ee1146b2b84 Supply the stored index and its Release readback to finalize, propagating any transport failure.
+    fn finalize(release: &Value, tag: &str, report: bool, data: &[u8], digest: &str) -> Result<()> {
+        let final_asset = store_index(release, tag, FINAL, data, digest)?;
+        let readback = read_bytes(&final_asset)?;
+        let mut io = ReleaseIndex { tag, name: FINAL, data, digest };
+        super::finalize(&mut io, final_asset, report, data, &readback)
     }
 
     fn create_release(tag: &str, source: &str, report: bool) -> Result<Value> {
