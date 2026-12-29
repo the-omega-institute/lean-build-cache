@@ -12,18 +12,6 @@ fn report_wire_reader() -> &'static str {
     )
 }
 
-#[cfg(verus_keep_ghost)]
-macro_rules! verus_exec {
-    ($($tokens:tt)*) => { verus! { $($tokens)* } };
-}
-#[cfg(not(verus_keep_ghost))]
-macro_rules! verus_exec {
-    ($( $(#[$attr:meta])* fn $name:ident($($arg:ident : $ty:ty),* $(,)?) -> ($res:ident : $ret:ty)
-        ensures $spec:expr, $body:block )*) => {
-        $( $(#[$attr])* fn $name($($arg: $ty),*) -> $ret $body )*
-    };
-}
-
 #[cfg_attr(verus_keep_ghost, verus_spec(canonical => ensures
     canonical.is_some() == (success && stdout@.len() > 0),
     canonical.is_some() ==> canonical.unwrap()@ == stdout@,
@@ -36,75 +24,63 @@ fn report_wire_bytes(success: bool, stdout: &[u8]) -> Option<&[u8]> {
     }
 }
 
-verus_exec! {
-    fn same_index_asset(
-        selected_id: u64, current_id: u64, selected_size: u64, current_size: u64,
-        same_digest: bool, both_uploaded: bool,
-    ) -> (accepted: bool)
-        ensures accepted == (0 < selected_id && selected_id == current_id
-            && 0 < selected_size && selected_size <= 134217728 && selected_size == current_size
-            && same_digest && both_uploaded),
-    {
-        selected_id > 0 && selected_id == current_id
-            && selected_size > 0 && selected_size <= 134217728 && selected_size == current_size
-            && same_digest && both_uploaded
-    }
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures accepted == (0 < selected_id && selected_id == current_id
+        && 0 < selected_size && selected_size <= 134217728 && selected_size == current_size
+        && same_digest && both_uploaded)))]
+fn same_index_asset(
+    selected_id: u64, current_id: u64, selected_size: u64, current_size: u64,
+    same_digest: bool, both_uploaded: bool,
+) -> bool {
+    selected_id > 0 && selected_id == current_id
+        && selected_size > 0 && selected_size <= 134217728 && selected_size == current_size
+        && same_digest && both_uploaded
+}
 
-    fn index_matches(actual: u64, expected: u64, digest_matches: bool) -> (accepted: bool)
-        ensures accepted == (0 < expected && expected <= 134217728 && actual == expected && digest_matches),
-    {
-        expected > 0 && expected <= 134217728 && actual == expected && digest_matches
-    }
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures accepted == (0 < expected && expected <= 134217728 && actual == expected && digest_matches)))]
+fn index_matches(actual: u64, expected: u64, digest_matches: bool) -> bool {
+    expected > 0 && expected <= 134217728 && actual == expected && digest_matches
+}
 
-    fn needs_ascii_escape(codepoint: u32) -> (escape: bool)
-        ensures escape == (codepoint >= 0x7f),
-    {
-        codepoint >= 0x7f
-    }
+#[cfg_attr(verus_keep_ghost, verus_spec(escape => ensures escape == (codepoint >= 0x7f)))]
+fn needs_ascii_escape(codepoint: u32) -> bool {
+    codepoint >= 0x7f
+}
 
-    fn candidate(candidate_uploaded: bool, index_uploaded: bool) -> (selected: u8)
-        ensures
-            ((selected == 1) == candidate_uploaded)
-                && ((selected == 2) == (!candidate_uploaded && index_uploaded))
-                && ((selected == 0) == (!candidate_uploaded && !index_uploaded)),
-    {
-        if candidate_uploaded { 1 } else if index_uploaded { 2 } else { 0 }
-    }
+#[cfg_attr(verus_keep_ghost, verus_spec(selected => ensures
+        ((selected == 1) == candidate_uploaded)
+            && ((selected == 2) == (!candidate_uploaded && index_uploaded))
+            && ((selected == 0) == (!candidate_uploaded && !index_uploaded))))]
+fn candidate(candidate_uploaded: bool, index_uploaded: bool) -> u8 {
+    if candidate_uploaded { 1 } else if index_uploaded { 2 } else { 0 }
+}
 
-    fn plan_gate(kind: bool, versions: bool, headers: bool) -> (failure: u8)
-        ensures
-            ((failure == 1) == !kind)
-                && ((failure == 2) == (kind && !versions))
-                && ((failure == 3) == (kind && versions && !headers))
-                && ((failure == 0) == (kind && versions && headers)),
-    {
-        if !kind { 1 } else if !versions { 2 } else if !headers { 3 } else { 0 }
-    }
+#[cfg_attr(verus_keep_ghost, verus_spec(failure => ensures
+        ((failure == 1) == !kind)
+            && ((failure == 2) == (kind && !versions))
+            && ((failure == 3) == (kind && versions && !headers))
+            && ((failure == 0) == (kind && versions && headers))))]
+fn plan_gate(kind: bool, versions: bool, headers: bool) -> u8 {
+    if !kind { 1 } else if !versions { 2 } else if !headers { 3 } else { 0 }
+}
 
-    fn imports_admitted(coherent: bool, verified: bool) -> (accepted: bool)
-        ensures accepted == (!coherent || verified),
-    {
-        !coherent || verified
-    }
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures accepted == (!coherent || verified)))]
+fn imports_admitted(coherent: bool, verified: bool) -> bool {
+    !coherent || verified
+}
 
-    fn group_matches(members_match: bool, fingerprint_matches: bool) -> (accepted: bool)
-        ensures accepted == (members_match && fingerprint_matches),
-    {
-        members_match && fingerprint_matches
-    }
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures accepted == (members_match && fingerprint_matches)))]
+fn group_matches(members_match: bool, fingerprint_matches: bool) -> bool {
+    members_match && fingerprint_matches
+}
 
-    fn receipt_matches(group: bool, assembly: bool, report: bool, key: bool) -> (accepted: bool)
-        ensures accepted == (group && assembly && (!report || key)),
-    {
-        group && assembly && (!report || key)
-    }
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures accepted == (group && assembly && (!report || key))))]
+fn receipt_matches(group: bool, assembly: bool, report: bool, key: bool) -> bool {
+    group && assembly && (!report || key)
+}
 
-    fn reusable_layout(compiler: bool, report: bool, historical: bool, addressed: bool, schema: bool) -> (accepted: bool)
-        ensures accepted == (schema && addressed && (compiler || (report && !historical))),
-    {
-        schema && addressed && (compiler || (report && !historical))
-    }
-
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures accepted == (schema && addressed && (compiler || (report && !historical)))))]
+fn reusable_layout(compiler: bool, report: bool, historical: bool, addressed: bool, schema: bool) -> bool {
+    schema && addressed && (compiler || (report && !historical))
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(status => ensures

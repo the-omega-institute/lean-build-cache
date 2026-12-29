@@ -41,6 +41,35 @@ fn save_observed(success: bool, denied: bool, saved: bool, finalized: bool) -> b
     success && !denied && saved && finalized
 }
 
+// run.mjs:441,548. Only module-put passes preserveFailedReceipt. A refused
+// upload can be followed by verification of a competing entry, never a retry
+// of the refused write or an assertion that this writer finalized it.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (save && preserve && completed && !saved && !finalized)
+))]
+fn verify_after_failure(
+    save: bool,
+    preserve: bool,
+    completed: bool,
+    saved: bool,
+    finalized: bool,
+) -> bool {
+    save && preserve && completed && !saved && !finalized
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (!(lookup && prefix) && in_budget && !(retried && terminal))
+))]
+fn retry_diagnostic(
+    lookup: bool,
+    prefix: bool,
+    in_budget: bool,
+    retried: bool,
+    terminal: bool,
+) -> bool {
+    !(lookup && prefix) && in_budget && !(retried && terminal)
+}
+
 // The paired save requires a v2 finalization signal and permission to read it back.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (readable && (!save || (writable && v2 && results && token)))
@@ -532,7 +561,12 @@ pub(crate) mod runtime {
                     terminal = Some(msg);
                 }
             }
+            let can_restore =
+                verify_after_failure(self.save, self.preserve, success, saved, finalized);
             if denied {
+                if can_restore {
+                    return Ok(Response::Unconfirmed);
+                }
                 return Err("Actions Cache access denied".into());
             }
             let values = outputs(output)?;
@@ -576,19 +610,22 @@ pub(crate) mod runtime {
             if let Some(secs) = rate {
                 let wait = Duration::from_secs(backoff(attempt, secs))
                     .saturating_add(Duration::from_millis(random()? % 2000));
-                if !(self.lookup && self.prefix.is_some())
-                    && wait < deadline.saturating_duration_since(Instant::now())
-                    && !(retried && terminal.is_some())
-                {
+                if retry_diagnostic(
+                    self.lookup,
+                    self.prefix.is_some(),
+                    wait < deadline.saturating_duration_since(Instant::now()),
+                    retried,
+                    terminal.is_some(),
+                ) {
                     return Ok(Response::Retry(wait, false));
                 }
-                if self.preserve && success {
+                if can_restore {
                     return Ok(Response::Unconfirmed);
                 }
                 return Err("Actions Cache retry budget exhausted".into());
             }
             if let Some(msg) = terminal {
-                if self.preserve && success {
+                if can_restore {
                     return Ok(Response::Unconfirmed);
                 }
                 if !self.save
@@ -1029,7 +1066,11 @@ pub(crate) mod runtime {
         match generation(operation, digest, Path::new(file)) {
             Ok(Ok(())) => ExitCode::SUCCESS,
             Ok(Err(error)) => {
-                eprintln!("Actions generation index {operation}: {error:?}");
+                match error {
+                    CacheError::Miss => eprintln!("missing Actions generation index {digest}"),
+                    CacheError::Corrupt => eprintln!("corrupt Actions generation index {digest}"),
+                    _ => eprintln!("Actions generation index {operation}: {error:?}"),
+                }
                 ExitCode::from(error.exit_code())
             }
             Err(error) => {

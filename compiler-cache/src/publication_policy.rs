@@ -43,7 +43,7 @@ pub fn equal_bytes(left: &[u8], right: &[u8]) -> bool {
         i += 1;
     }
     #[cfg(verus_keep_ghost)]
-    proof! { assert(left@ =~= right@); }
+    proof! { vstd::assert_seqs_equal!(left@, right@); }
     true
 }
 
