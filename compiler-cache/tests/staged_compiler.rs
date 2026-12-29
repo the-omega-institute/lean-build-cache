@@ -15,6 +15,12 @@ use std::path::PathBuf;
 use std::process::Command;
 
 #[cfg(not(verus_keep_ghost))]
+const BRANCH: &str = match option_env!("LEAN_CACHE_BRANCH") {
+    Some(branch) => branch,
+    None => "dev",
+};
+
+#[cfg(not(verus_keep_ghost))]
 fn response(status: u16, body: &[u8]) -> Value {
     json!([status, std::str::from_utf8(body).unwrap()])
 }
@@ -308,6 +314,7 @@ fn compiler_dispatch() {
         json!([a]).to_string()
     );
     assert!(inline["payload"]["inputs"]["receipts"].is_string());
+    assert_eq!(inline["payload"]["ref"], BRANCH);
     req["inline_limit"] = json!(1);
     let digest = format!("{:x}", Sha256::digest(b"{}"));
     let external = encode(&req).unwrap();
@@ -374,10 +381,13 @@ fn compiler_job_outcomes() {
     let dispatch =
         json!({"workflow_id":74,"title":"Compiler release 1/1/2 matrix","repo":"owner/project"});
     let mut row = json!({"id":91,"workflow_id":74,"display_title":dispatch["title"],
-        "actor":{"login":"github-actions[bot]"},"event":"workflow_dispatch","head_branch":"dev",
+        "actor":{"login":"github-actions[bot]"},"event":"workflow_dispatch","head_branch":BRANCH,
         "repository":{"full_name":"owner/project"},"head_repository":{"full_name":"owner/project"},
         "status":"in_progress"});
     let mut rows = vec![row.clone()];
+    let mut other_branch = row.clone();
+    other_branch["head_branch"] = json!(if BRANCH == "dev" { "main" } else { "dev" });
+    rows.push(other_branch);
     for key in [
         "workflow_id",
         "display_title",
