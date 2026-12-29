@@ -35,7 +35,7 @@ pub(crate) mod runtime {
     use super::*;
     use crate::compiler_keys::runtime::current_environment;
     use crate::source_graph::runtime::{
-        INSPECTOR, REG, clean_path, digest, installed, interface_config,
+        INSPECTOR, ModuleSources, REG, clean_path, digest, installed, interface_config,
     };
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
@@ -62,8 +62,8 @@ pub(crate) mod runtime {
     }
 
     impl Module {
-        fn check(&self) -> Result<()> {
-            clean_path(&self.source)?;
+        fn check(&self, name: &str, sources: &mut ModuleSources) -> Result<()> {
+            sources.check(name, &self.source)?;
             for build in std::iter::once(&self.build)
                 .chain(&self.extra_builds)
                 .chain(&self.shared_builds)
@@ -106,13 +106,14 @@ pub(crate) mod runtime {
         let pinned = pin.is_file();
         let mut modules = BTreeMap::new();
         let mut paths = BTreeSet::new();
+        let mut sources = ModuleSources::default();
         for name in plan["targets"]
             .as_object()
             .ok_or("missing compiler targets")?
             .keys()
         {
             let module: Module = serde_json::from_value(request["modules"][name].clone())?;
-            module.check()?;
+            module.check(name, &mut sources)?;
             modules.insert(name.clone(), module.tuple());
             if bind_source(
                 pinned,
@@ -196,12 +197,13 @@ pub(crate) mod runtime {
             }
         }
         let mut modules = BTreeMap::new();
+        let mut sources = ModuleSources::default();
         for (name, row) in snapshot.modules {
             if !row.is_array() {
                 return Err("expected compiler module tuple".into());
             }
             let module: Module = serde_json::from_value(row)?;
-            module.check()?;
+            module.check(&name, &mut sources)?;
             modules.insert(name, module);
         }
         Ok(json!(modules))

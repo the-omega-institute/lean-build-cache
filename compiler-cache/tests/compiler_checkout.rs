@@ -353,6 +353,267 @@ fn replay_saved_compiler_plan(program: &str, op: &str) -> usize {
     passed
 }
 
+fn standalone_compiler() {
+    let d = fixture("standalone");
+    symlink(env::current_exe().unwrap(), d.0.join("lean")).unwrap();
+    d.file("lean-toolchain", "leanprover/lean4:v4.35.0\n");
+    const CONFIG: &str = "name='reader'\ndefaultTargets=['Reader']\n[[lean_lib]]\nname='Reader'\n";
+    d.file("lakefile.toml", CONFIG);
+    d.file("Reader.lean", "import Std\n");
+    let lock = d.0.join("lake-manifest.json");
+    let outputs = d.file("outputs", "");
+    let writes = d.file("writes", "");
+    let key = || {
+        command(&d, "compiler-source-keys")
+            .env("SAMPLE_PACKAGE", "1")
+            .output()
+            .unwrap()
+    };
+    let bound = option_env!("LEAN_CACHE_REPOSITORY").is_some();
+    let plan = || {
+        command(
+            &d,
+            if bound {
+                PLAN_ACTION
+            } else {
+                "plan-compiler-checkout"
+            },
+        )
+        .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+        .env("INPUT_KIND", "compiler")
+        .env("GITHUB_OUTPUT", &outputs)
+        .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+        .env("COLD_PLAN", "1")
+        .env("SAMPLE_PACKAGE", "1")
+        .output()
+        .unwrap()
+    };
+    let refused = || {
+        for result in [key(), plan()] {
+            assert_eq!(result.status.code(), Some(1), "{result:?}");
+            assert!(result.stdout.is_empty());
+        }
+        assert_eq!(fs::read(&writes).unwrap(), b"");
+        assert_eq!(fs::read(&outputs).unwrap(), b"");
+        assert!(!d.0.join("module-plan.json").exists());
+    };
+    refused();
+    let rev = "b".repeat(40);
+    let package = json!({"name":"mathlib","rev":rev,"inputRev":"v4.35.0"});
+    for malformed in [
+        json!({}),
+        json!({"packages":null}),
+        json!({"packages":[{}]}),
+        json!({"packages":[{"name":"other","rev":rev}]}),
+        json!({"packages":[{"name":"mathlib","rev":"no-packages"}]}),
+        json!({"packages":[package,package]}),
+    ] {
+        fs::write(&lock, malformed.to_string()).unwrap();
+        refused();
+    }
+    fs::write(&lock, r#"{"packages":[]}"#).unwrap();
+    let keys = key();
+    let cold = plan();
+    assert!(
+        keys.status.success() && cold.status.success(),
+        "keys {keys:?}, cold {cold:?}"
+    );
+    let decoded = |out: process::Output| {
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let plain = decoded(keys);
+    let saved = fs::read(d.0.join(PLAN)).unwrap();
+    let snapshot: Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(snapshot["mathlib"], "no-packages");
+    assert_eq!(snapshot["mathlib_version"], "no-packages");
+    assert_eq!(
+        snapshot["compiler_dag"]["environment"],
+        plain["environment"]
+    );
+    assert_eq!(
+        snapshot["targets"]["Reader"]["key"],
+        plain["targets"]["Reader"]["key"]
+    );
+    assert_eq!(
+        plain["targets"]["Reader"]["key"].as_str().unwrap().len(),
+        64
+    );
+    assert!(
+        plain["environment"][1]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s.as_str().unwrap().starts_with("no-packages/"))
+    );
+    let frozen = d.file("dag", snapshot["compiler_dag"].to_string());
+    let worker = || {
+        command(&d, "read-compiler-workers")
+            .arg(&frozen)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(decoded(worker())["Reader"]["source"], "Reader.lean");
+    if bound {
+        let before = fs::read(&writes).unwrap();
+        assert_eq!(decoded(plan()), decoded(cold));
+        assert_eq!(fs::read(&writes).unwrap(), before);
+        assert_eq!(
+            fs::read(d.0.join("module-plan.json")).unwrap(),
+            [saved.as_slice(), b"\n"].concat()
+        );
+    }
+    assert_eq!(decoded(key()), plain);
+    d.file(
+        "lakefile.toml",
+        format!("{CONFIG}\n[[require]]\nname='external'\n"),
+    );
+    let unresolved = key();
+    assert_eq!(unresolved.status.code(), Some(1), "{unresolved:?}");
+    assert!(unresolved.stdout.is_empty());
+    assert_eq!(worker().status.code(), Some(1));
+    d.file("lakefile.toml", CONFIG);
+    fs::write(&lock, json!({"packages":[package]}).to_string()).unwrap();
+    let locked = decoded(key());
+    assert_ne!(
+        locked["targets"]["Reader"]["key"],
+        plain["targets"]["Reader"]["key"]
+    );
+    assert!(
+        locked["environment"][1][0]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{rev}/"))
+    );
+    let mismatch = worker();
+    assert_eq!(mismatch.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&mismatch.stderr)
+            .contains("compiler environment differs from plan")
+    );
+    println!("Standalone compiler keys, cold plan, worker and lock isolation passed");
+}
+
+fn nested_compiler_sources() {
+    let d = fixture("nested-lake");
+    symlink(env::current_exe().unwrap(), d.0.join("lean")).unwrap();
+    let top = d.0.canonicalize().unwrap();
+    let other = top.join("work/check");
+    for (root, shared, packages) in [
+        (&top, "src", json!([])),
+        (
+            &other,
+            "../../src",
+            json!([{"name":"mathlib","rev":"b".repeat(40),"inputRev":"v4.35.0"}]),
+        ),
+    ] {
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+        fs::write(
+            root.join("lake-manifest.json"),
+            json!({"packages":packages}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("lakefile.toml"),
+            format!(
+                "name='reader'\ndefaultTargets=['Core','Entry','Side']\n\
+             [[lean_lib]]\nname='Core'\nsrcDir='{shared}'\n\
+             [[lean_lib]]\nname='Entry'\nsrcDir='src'\n\
+             [[lean_lib]]\nname='Side'\nsrcDir='src'\n"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("src/Entry.lean"), "import Core\n").unwrap();
+        fs::write(root.join("src/Side.lean"), "").unwrap();
+    }
+    d.file("src/Core.lean", "def x := 0\n");
+    let run = |root: &Path, op: &str| {
+        let mut cmd = command(&d, op);
+        cmd.current_dir(root)
+            .env("TWO_WORKSPACES", &top)
+            .env("RUNNER_TEMP", root);
+        cmd
+    };
+    let success = |output: process::Output| {
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let keys = |root: &Path| success(run(root, "compiler-source-keys").output().unwrap());
+    for (root, source) in [(&top, "src/Core.lean"), (&other, "../../src/Core.lean")] {
+        let graph = success(run(root, "compiler-source-graph").output().unwrap());
+        assert_eq!(
+            graph["graph"],
+            json!({"Core":[],"Entry":["Core"],"Side":[]})
+        );
+        assert_eq!(graph["modules"]["Core"]["source"], source);
+        assert_eq!(graph["modules"]["Entry"]["source"], "src/Entry.lean");
+        assert_eq!(graph["modules"]["Core"]["build"], ".");
+    }
+    let initial = keys(&top);
+    let nested = keys(&other);
+    assert_ne!(initial["environment"], nested["environment"]);
+    assert_ne!(
+        initial["targets"]["Side"]["key"],
+        nested["targets"]["Side"]["key"]
+    );
+    d.file("src/Core.lean", "def x := 1\n");
+    for (root, before) in [(&top, &initial), (&other, &nested)] {
+        let after = keys(root);
+        for name in ["Core", "Entry"] {
+            assert_ne!(
+                before["targets"][name]["key"],
+                after["targets"][name]["key"]
+            );
+        }
+        assert_eq!(before["targets"]["Side"], after["targets"]["Side"]);
+    }
+    d.file("src/Core.lean", "def x := 0\n");
+    assert_eq!(keys(&other), nested);
+    let plan = || {
+        let mut cmd = run(&other, "plan-compiler-checkout");
+        cmd.env("INPUT_KIND", "compiler")
+            .env("GITHUB_OUTPUT", other.join("outputs"))
+            .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+            .env("COLD_PLAN", "1");
+        cmd
+    };
+    let dirty = plan().env("DIRTY_OUTER", "1").output().unwrap();
+    assert_eq!(dirty.status.code(), Some(1), "{dirty:?}");
+    assert!(
+        String::from_utf8_lossy(&dirty.stderr)
+            .contains("compiler inputs differ from the checked-out commit"),
+        "{dirty:?}"
+    );
+    assert!(!other.join(PLAN).exists());
+    success(plan().output().unwrap());
+    let saved: Value = serde_json::from_slice(&fs::read(other.join(PLAN)).unwrap()).unwrap();
+    let mut dag = saved["compiler_dag"].clone();
+    let worker = |dag: &Value| {
+        fs::write(other.join("dag"), dag.to_string()).unwrap();
+        run(&other, "read-compiler-workers")
+            .arg("dag")
+            .output()
+            .unwrap()
+    };
+    assert_eq!(
+        success(worker(&dag))["Core"]["source"],
+        "../../src/Core.lean"
+    );
+    for (field, path) in [
+        (1, "../../src/Side.lean"),
+        (1, "../../../outside.lean"),
+        (2, "../../src"),
+    ] {
+        dag["modules"]["Core"][field] = json!(path);
+        let err = worker(&dag);
+        assert_eq!(err.status.code(), Some(1), "{err:?}");
+        assert!(err.stdout.is_empty());
+        dag = saved["compiler_dag"].clone();
+    }
+    println!("Nested Lake graph, keys, reverse dependencies, checkout and worker paths passed");
+}
+
 fn cold_plan_action(program: &str) {
     for miss in ["absent", "no-asset", "starter"] {
         let d = fixture(&format!("cold-{miss}"));
@@ -1377,6 +1638,65 @@ fn send(file: &str) {
 }
 
 fn git(args: &[&str]) {
+    if let Ok(top) = env::var("TWO_WORKSPACES") {
+        let current = env::current_dir().unwrap().canonicalize().unwrap();
+        let nested = Path::new(&top).join("work/check");
+        match args {
+            ["-C", dir, "rev-parse", "--show-toplevel"] => {
+                assert_eq!(Path::new(*dir), nested);
+                return println!("{top}");
+            }
+            [
+                "-C",
+                dir,
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                "src/*.lean",
+                "work/check/src/*.lean",
+            ] => {
+                assert_eq!(*dir, top);
+                return print!(
+                    "src/Core.lean\0src/Entry.lean\0src/Side.lean\0work/check/src/Entry.lean\0work/check/src/Side.lean\0"
+                );
+            }
+            [
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                "*.lean",
+            ] => {
+                assert_eq!(current, Path::new(&top));
+                return print!(
+                    "src/Core.lean\0src/Entry.lean\0src/Side.lean\0work/check/src/Entry.lean\0work/check/src/Side.lean\0"
+                );
+            }
+            [
+                "--no-optional-locks",
+                "-C",
+                ".",
+                "status",
+                "--porcelain=v1",
+                "--untracked-files=all",
+                "--",
+                paths @ ..,
+            ] => {
+                assert_eq!(current, nested);
+                assert!(paths.contains(&"*.lean"));
+                if paths.contains(&"../../src/*.lean") && env::var_os("DIRTY_OUTER").is_some() {
+                    println!(" M src/Core.lean");
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
     let replay = fs::read_to_string("replay-case").ok();
     let source = if env::var_os("MOVE_AFTER_MISS").is_some() && !Path::new("first-lookup").exists()
     {
@@ -1395,6 +1715,15 @@ fn git(args: &[&str]) {
         ] if env::var_os("COLD_PLAN").is_some() => {
             assert_eq!(*endpoint, format!("https://github.com/{REPO}.git"));
         }
+        [
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "*.lean",
+        ] if env::var_os("SAMPLE_PACKAGE").is_some() => print!("Reader.lean\0"),
         [
             "ls-files",
             "-z",
@@ -1482,6 +1811,8 @@ fn git(args: &[&str]) {
                 if case == "dirty" || (case == "during-download" && Path::new("calls").exists()) {
                     println!("?? Extra.lean");
                 }
+            } else if env::var_os("SAMPLE_PACKAGE").is_some() {
+                assert!(Path::new("Reader.lean").is_file());
             } else if !fs::read("Trureturing.lean").unwrap().is_empty() {
                 println!(" M Trureturing.lean");
             }
@@ -1806,7 +2137,24 @@ fn lake(args: &[&str]) {
 fn lean(args: &[&str]) {
     if args == ["--deps-json", "--stdin"] {
         let name = io::read_to_string(io::stdin()).unwrap();
+        if let Ok(top) = env::var("TWO_WORKSPACES") {
+            let prefix = if env::current_dir().unwrap().canonicalize().unwrap() == Path::new(&top) {
+                ""
+            } else {
+                "../../"
+            };
+            assert_eq!(
+                name,
+                format!("{prefix}src/Core.lean\nsrc/Entry.lean\nsrc/Side.lean\n")
+            );
+            let record = |imports: Value| json!({"errors":[],"result":{"imports":imports}});
+            return print!(
+                "{}",
+                json!({"imports":[record(json!([])),record(json!([{"module":"Core"}])),record(json!([]))]})
+            );
+        }
         let dep = match name.as_str() {
+            "Reader.lean\n" if env::var_os("SAMPLE_PACKAGE").is_some() => "Std",
             "Trureturing.lean\n" if env::var_os("COLD_PLAN").is_some() => {
                 return print!(
                     "{}",
@@ -3017,6 +3365,8 @@ fn main() {
             }
         }
         name if name.starts_with("compiler_checkout-") => {
+            standalone_compiler();
+            nested_compiler_sources();
             cold_plan_action(PUBLISHER);
             let replayed = replay_saved_compiler_plan(PUBLISHER, "replay-compiler-plan");
             let actions = replay_saved_compiler_plan(PUBLISHER, PLAN_ACTION);

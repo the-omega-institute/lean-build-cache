@@ -46,7 +46,7 @@ spec fn release(v: &Version) -> bool {
     && forall|j:int| 0 <= j < 3 ==> component((#[trigger] v.components@[j])@,false)
 }
 
-spec fn revision(bytes: Seq<u8>) -> bool {
+pub(crate) open spec fn revision(bytes: Seq<u8>) -> bool {
     bytes.len() == 40 && forall|j:int| 0 <= j < 40 ==>
         (48 <= (#[trigger] bytes[j]) <= 57 || 97 <= bytes[j] <= 102)
 }
@@ -131,6 +131,91 @@ fn validate_mathlib(rev: &[u8], input: &[u8], parts: &Version) -> Result<(), &'s
     Ok(())
 }
 
+// This is a partition and shard filename prefix, never a revision or a release.
+// It cannot collide with a validated commit or a v-prefixed Mathlib release.
+const NO_PACKAGES: &str = "no-packages";
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires observe.requires(()),
+    ensures
+        !compiler || count != Some(0usize) ==> out == Ok::<Option<&str>,E>(None),
+        compiler && count == Some(0usize) ==> match out {
+            Ok(Some(key)) => key@ == "no-packages"@ && observe.ensures((),Ok((false,0usize))),
+            Ok(None) => false,
+            Err(e) => observe.ensures((),Err(e)) || (e == invalid &&
+                exists |facts:(bool,usize)| #[trigger] observe.ensures((),Ok(facts))
+                    && (facts.0 || facts.1 != 0)),
+        },
+))]
+fn standalone<E, F: FnOnce() -> Result<(bool, usize), E>>(
+    compiler: bool,
+    count: Option<usize>,
+    observe: F,
+    invalid: E,
+) -> Result<Option<&'static str>, E> {
+    if !compiler || !matches!(count, Some(0)) {
+        return Ok(None);
+    }
+    let (executable_config, requirements) = observe()?;
+    if executable_config || requirements != 0 {
+        return Err(invalid);
+    }
+    Ok(Some(NO_PACKAGES))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    match standalone {
+        Some(id) => out == Ok::<&str,&str>(id),
+        None => match resolved {
+            Some(rev) => if revision(rev.spec_bytes()) { out == Ok::<&str,&str>(rev) }
+                else { out == Err::<&str,&str>("invalid resolved mathlib revision") },
+            None => out == Err::<&str,&str>("invalid resolved mathlib revision"),
+        },
+    },
+))]
+pub(crate) fn compiler_revision<'a>(
+    standalone: Option<&'a str>,
+    resolved: Option<&'a str>,
+) -> Result<&'a str, &'static str> {
+    if let Some(key) = standalone {
+        return Ok(key);
+    }
+    if let Some(rev) = resolved {
+        if crate::publication_policy::commit_id(rev.as_bytes()) {
+            return Ok(rev);
+        }
+    }
+    Err("invalid resolved mathlib revision")
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires locked.requires(()),
+    ensures match standalone {
+        Some(id) => out matches Ok((rev, prefix)) && rev@ == id@ && prefix@ == id@,
+        None => locked.ensures((),out),
+    },
+))]
+fn publication_pair<E, F: FnOnce() -> Result<(String, String), E>>(
+    standalone: Option<&str>,
+    locked: F,
+) -> Result<(String, String), E> {
+    match standalone {
+        Some(key) => Ok((key.to_string(), key.to_string())),
+        None => locked(),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == if same && rev@ != "no-packages"@ { Some(input) } else { None },
+))]
+fn release_label(rev: &str, input: String, same: bool) -> Option<String> {
+    if same && rev != NO_PACKAGES {
+        Some(input)
+    } else {
+        None
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -155,14 +240,48 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary 3e093fd8f86fe6f6981a089edace7a37b77849e178ea6e908ceefb81d6f30e3c Observe lake-manifest.json presence and read its JSON bytes for the locked package check.
+    #[derive(serde::Deserialize)]
+    struct Requirements {
+        #[serde(default)]
+        require: Vec<toml::Value>,
+    }
+
+    // verus-boundary 097891dcb80e0624932a2522d5a6eef7e2f255d742132ed489fbed36fc51a39a Read the TOML requirement count and executable Lake configuration presence for standalone.
+    pub(crate) fn standalone_partition(
+        root: &Path,
+        compiler: bool,
+        count: Option<usize>,
+    ) -> Result<Option<&'static str>> {
+        standalone(
+            compiler,
+            count,
+            || {
+                let config: Requirements =
+                    toml::from_str(&fs::read_to_string(root.join("lakefile.toml"))?)?;
+                Ok((
+                    root.join("lakefile.lean").try_exists()?,
+                    config.require.len(),
+                ))
+            },
+            "empty manifest cannot resolve Lake dependencies".into(),
+        )
+    }
+
+    // verus-boundary 8b2d5222a03b978b009848c60ec001be9676cc00b0b7d03c7493107f708d2412 Forward the original report reader to the Mathlib-only form of publication_lock.
     pub(crate) fn mathlib() -> Result<Option<(String, String)>> {
+        publication_lock(false)
+    }
+
+    // verus-boundary adf2665bae8f570bab6150a7697623ef80483b072e39dafec343883818848d36 Observe the manifest file and JSON array length, then supply the original lock reader to publication_pair.
+    pub(crate) fn publication_lock(compiler: bool) -> Result<Option<(String, String)>> {
         let path = Path::new("lake-manifest.json");
         if !path.is_file() {
             return Ok(None);
         }
         let manifest: Value = serde_json::from_slice(&fs::read(path)?)?;
-        locked_mathlib(&manifest).map(Some)
+        let count = manifest["packages"].as_array().map(Vec::len);
+        let standalone = standalone_partition(Path::new("."), compiler, count)?;
+        publication_pair(standalone, || locked_mathlib(&manifest)).map(Some)
     }
 
     // verus-boundary 86230cb8a608439eb2123b7d689f431c817b24bc5097c46a68b900f1710d86ca Decode package objects, names, rev and inputRev with serde_json. lock_index and validate_mathlib decide acceptance.
@@ -222,8 +341,28 @@ pub mod runtime {
         assert!(locked_mathlib(&json!({"packages":[]})).is_err());
     }
 
+    #[cfg(test)]
+    #[test]
+    fn no_packages_requires_an_explicit_empty_compiler_lock() {
+        for (compiler, count) in [(false, Some(0)), (true, None), (true, Some(1))] {
+            assert_eq!(standalone(compiler, count, || panic!(), "bad"), Ok(None));
+        }
+        for facts in [(true, 0), (false, 1)] {
+            assert_eq!(standalone(true, Some(0), || Ok(facts), "bad"), Err("bad"));
+        }
+        let id = standalone(true, Some(0), || Ok((false, 0)), "bad").unwrap();
+        let (rev, prefix) = publication_pair::<(), _>(id, || panic!()).unwrap();
+        assert_eq!(rev, "no-packages");
+        assert_eq!(compiler_revision(id, None), Ok(rev.as_str()));
+        assert!(compiler_revision(None, Some(&rev)).is_err());
+        assert_eq!(release_label(&rev, prefix, true), None);
+        assert_eq!(publication_pair(None, || Err("invalid")), Err("invalid"));
+    }
+
+    // verus-boundary 79e25a126832f09ac8584468322f8f53fed5c23134aa0341485f34a177b66b27 Read the local lock and project the compiler kind and revision equality from the index for release_label.
     fn checkout(index: &Value) -> Result<Option<String>> {
-        Ok(mathlib()?.and_then(|(rev, input)| (index["mathlib"] == rev).then_some(input)))
+        let lock = publication_lock(index["kind"] == "compiler")?;
+        Ok(lock.and_then(|(rev, input)| release_label(&rev, input, index["mathlib"] == rev)))
     }
 
     fn grouped(value: usize) -> String {

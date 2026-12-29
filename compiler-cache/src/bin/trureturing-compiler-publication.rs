@@ -289,10 +289,10 @@ fn environment(root: &Path, platform: Platform) -> Result<Environment> {
         .iter()
         .map(|p| p.name.as_bytes())
         .collect();
-    let revision = policy::resolved_mathlib(&names)
-        .and_then(|i| manifest.packages[i].rev.as_deref())
-        .filter(|rev| policy::commit_id(rev.as_bytes()))
-        .ok_or("invalid resolved mathlib revision")?;
+    let standalone = module_page::runtime::standalone_partition(root, true, Some(names.len()))?;
+    let resolved =
+        policy::resolved_mathlib(&names).and_then(|i| manifest.packages[i].rev.as_deref());
+    let revision = module_page::compiler_revision(standalone, resolved)?;
     let machine = platform.machine.to_lowercase();
     let machine = match machine.as_str() {
         "aarch64" => "arm64",
@@ -338,14 +338,18 @@ fn git(root: &Path, command: &[&str], paths: &[&str]) -> Result<String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f1e8561fcff721b11e63d5623835a3175ad0729696f49f415bbaf5f556a2de20 Supply Git status with the fixed checkout inputs and declared outer Lean paths, propagating both readers' errors.
 fn input_status(
     root: &Path,
     observe_git: impl FnOnce(&Path, &[&str], &[&str]) -> Result<String>,
 ) -> Result<String> {
+    let outer = source_graph::runtime::outer_lean_paths(root)?;
+    let mut paths = INPUT_PATHS.to_vec();
+    paths.extend(outer.iter().map(String::as_str));
     observe_git(
         root,
         &["status", "--porcelain=v1", "--untracked-files=all", "--"],
-        INPUT_PATHS,
+        &paths,
     )
 }
 
