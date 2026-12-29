@@ -35,6 +35,17 @@ fn usable_origin(expected: &[u8], actual: &[u8], complete: bool, members: usize)
     complete && members > 0 && equal_bytes(expected, actual)
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(chosen => ensures
+    physical.is_some() ==> chosen == physical,
+    physical.is_none() ==> chosen == cached
+))]
+fn prefer_physical<T>(physical: Option<T>, cached: Option<T>) -> Option<T> {
+    match physical {
+        Some(output) => Some(output),
+        None => cached,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
     ok == (known && !duplicate && selected==required)
 ))]
@@ -82,6 +93,203 @@ fn valid_index(index: usize, count: usize) -> bool {
     index < count
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires identity.requires(()), available.requires(()),
+    ensures
+        out == Ok::<bool, E>(true) ==> !complete && available.ensures((), Ok(true))
+            && exists|id: String| #[trigger] identity.ensures((), Ok(id)) && id@ == key@,
+        complete ==> out == Ok::<bool, E>(false),
+        out matches Err(e) ==> identity.ensures((), Err(e)) || available.ensures((), Err(e)),
+))]
+fn pending<E, I, A>(complete: bool, key: &str, identity: I, available: A) -> Result<bool, E>
+where
+    I: FnOnce() -> Result<String, E>,
+    A: FnOnce() -> Result<bool, E>,
+{
+    Ok(!complete && identity()?.as_str() == key && available()?)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires forall|key: &str| #[trigger] contains.requires((key,)),
+    ensures
+        ok ==> forall|i: int| 0 <= i < keys.len() ==>
+            #[trigger] contains.ensures((keys@[i],), true),
+        !ok ==> exists|i: int| 0 <= i < keys.len()
+            && #[trigger] contains.ensures((keys@[i],), false),
+))]
+fn contains_all<F: Fn(&str) -> bool>(keys: &[&str], contains: F) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= keys.len(),
+            forall|key: &str| #[trigger] contains.requires((key,)),
+            forall|j: int| 0 <= j < i ==> #[trigger] contains.ensures((keys@[j],), true),
+        decreases keys.len() - i,
+    ))]
+    while i < keys.len() {
+        if !contains(keys[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Keep the five original comparisons short-circuiting and in wire order.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires forall|name: &str| #[trigger] matches.requires((name,)),
+    ensures ok ==> matches.ensures(("key",), true)
+        && matches.ensures(("asset",), true)
+        && matches.ensures(("fingerprint",), true)
+        && matches.ensures(("members",), true)
+        && matches.ensures(("artifact_kind",), true),
+    !ok ==> matches.ensures(("key",), false)
+        || matches.ensures(("asset",), false)
+        || matches.ensures(("fingerprint",), false)
+        || matches.ensures(("members",), false)
+        || matches.ensures(("artifact_kind",), false),
+))]
+fn planned_fields<F: Fn(&str) -> bool>(matches: F) -> bool {
+    matches("key")
+        && matches("asset")
+        && matches("fingerprint")
+        && matches("members")
+        && matches("artifact_kind")
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires units.requires(()), shards.requires(()),
+        forall|msg: &str| #[trigger] error.requires((msg,)),
+    ensures
+        out is Ok ==> assigned > 0 && (
+            (phase@ == "units"@ && units.ensures((), Ok((assigned, assigned, true))))
+            || (phase@ == "shards"@ && shards.ensures((), Ok((assigned, assigned, 1usize, true))))),
+        out matches Err(e) ==>
+            (phase@ == "units"@ && units.ensures((), Err(e)))
+            || (phase@ == "shards"@ && shards.ensures((), Err(e)))
+            || error.ensures(("unknown compiler phase",), e)
+            || error.ensures(("compiler result differs from assigned batch",), e),
+))]
+fn assigned_batch<E, U, S, F>(
+    phase: &str,
+    assigned: usize,
+    units: U,
+    shards: S,
+    error: F,
+) -> Result<(), E>
+where
+    U: FnOnce() -> Result<(usize, usize, bool), E>,
+    S: FnOnce() -> Result<(usize, usize, usize, bool), E>,
+    F: FnOnce(&'static str) -> E,
+{
+    let valid = if phase == "units" {
+        let (distinct, returned, matched) = units()?;
+        exact_batch(assigned, distinct, returned, matched)
+    } else if phase == "shards" {
+        let (distinct, returned, fields, ordered) = shards()?;
+        exact_batch(assigned, distinct, returned, fields == 1 && ordered)
+    } else {
+        return Err(error("unknown compiler phase"));
+    };
+    if !valid {
+        return Err(error("compiler result differs from assigned batch"));
+    }
+    Ok(())
+}
+
+// For v2 receipts the tag is consulted only outside Actions Cache. In
+// particular, missing part metadata never changes a cache hit into a failure.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires part.requires(()), forall|msg: &str| #[trigger] error.requires((msg,)),
+    ensures
+        out is Ok ==> actual@ == key@ && (version@ == "actions-cache"@
+            || exists|pair: (u64,u64)| #[trigger] part.ensures((), Ok(pair))
+                && pair.0 <= pair.1 < pair.0 as int + 8),
+        actual@ == key@ && version@ == "actions-cache"@ ==> out is Ok,
+))]
+fn receipt_source<E, P, F>(
+    actual: &str,
+    key: &str,
+    version: &str,
+    part: P,
+    error: F,
+) -> Result<(), E>
+where
+    P: FnOnce() -> Result<(u64, u64), E>,
+    F: FnOnce(&'static str) -> E,
+{
+    if actual != key {
+        return Err(error("compiler receipt differs from planned inputs"));
+    }
+    if version != "actions-cache" {
+        let (first, n) = part()?;
+        if !reserved(first, n) {
+            return Err(error("compiler receipt outside reserved range"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (version@ == "actions-cache"@ && id@.len() == 64 &&
+        forall|i: int| 0 <= i < 64 ==>
+            (('0' as u8) <= (#[trigger] id@[i]) <= ('9' as u8)
+             || ('a' as u8) <= id@[i] <= ('f' as u8))),
+))]
+fn worker_address(version: &str, id: &[u8]) -> bool {
+    version == "actions-cache" && lowercase_hex(id, 64)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    #[verifier::prophetic]
+    spec fn parent_matches<T, E, C: Fn(&T) -> Result<String, E>>(
+        rows: Seq<(T, &str)>, checkpoint: C, i: int,
+    ) -> bool {
+        exists|id: String| #[trigger] checkpoint.ensures((&rows[i].0,), Ok(id))
+            && id@ == rows[i].1@
+    }
+}
+
+// Run only after all rows are available. Every v3 receipt must bind the
+// recomputed parent checkpoint, regardless of the incoming JSON key order.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall|item: &T| #[trigger] checkpoint.requires((item,)),
+        mismatch.requires(()),
+    ensures
+        out is Ok ==> forall|i: int| 0 <= i < rows.len() ==>
+            #[trigger] parent_matches::<T,E,C>(rows@,checkpoint,i),
+        out matches Err(e) ==> mismatch.ensures((), e)
+            || exists|i: int| 0 <= i < rows.len() && #[trigger] checkpoint.ensures((&rows@[i].0,), Err(e)),
+))]
+fn bind_parents<T, E, C, F>(rows: &[(T, &str)], checkpoint: C, mismatch: F) -> Result<(), E>
+where
+    C: Fn(&T) -> Result<String, E>,
+    F: FnOnce() -> E,
+{
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= rows.len(),
+            forall|item: &T| #[trigger] checkpoint.requires((item,)),
+            mismatch.requires(()),
+            forall|j: int| 0 <= j < i ==>
+                #[trigger] parent_matches::<T,E,C>(rows@,checkpoint,j),
+        decreases rows.len() - i,
+    ))]
+    while i < rows.len() {
+        let computed = checkpoint(&rows[i].0)?;
+        if rows[i].1 != computed.as_str() {
+            return Err(mismatch());
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(checkpoint.ensures((&rows@[i as int].0,), Ok(computed)));
+            assert(parent_matches::<T,E,C>(rows@, checkpoint, i as int));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -95,11 +303,13 @@ pub(crate) mod runtime {
     pub(crate) type Selected = BTreeMap<String, (String, String)>;
     type Inventory = BTreeMap<String, String>;
 
+    // verus-boundary fc98dc82f0bb3dc2ce987349354ccc7d1ef79a751a8502bfc02b24ac34233c5b Borrow a named string from a serde JSON receipt or report its decoding error.
     fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
         row[key]
             .as_str()
             .ok_or_else(|| format!("invalid compiler {key}").into())
     }
+    // verus-boundary e92ca71e8e377d9b46bdc7d6d6d31a136c57bb76c54139b0481c5956db2cb8a3 Decode the serde member array into borrowed string slices, preserving order and decoding errors.
     fn strings(v: &Value) -> Result<Vec<&str>> {
         v.as_array()
             .ok_or("missing compiler members")?
@@ -107,6 +317,7 @@ pub(crate) mod runtime {
             .map(|s| s.as_str().ok_or_else(|| "invalid compiler member".into()))
             .collect()
     }
+    // verus-boundary 86a752aca26a9318ede7fa9acf2e021cd635feef6a0e3a1c073185c0a6a4d885 Borrow the compiler DAG unit map from the serde JSON plan.
     fn units(plan: &Value) -> Result<&Rows> {
         plan["compiler_dag"]["units"]
             .as_object()
@@ -141,13 +352,31 @@ pub(crate) mod runtime {
         BTreeMap<String, BTreeMap<String, BTreeMap<(String, u64), BTreeSet<String>>>>,
     );
     impl Physical {
+        // verus-boundary 3bfbb104dc72fc460298f8de0fb247f8aad26a64857061a199c2a1c742481ef2 Extend the native nested BTreeMap and BTreeSet for the supplied unit, cache ID, digest and length.
+        pub(crate) fn record(
+            &mut self,
+            key: &str,
+            id: &str,
+            sha: &str,
+            size: u64,
+            members: impl IntoIterator<Item = String>,
+        ) {
+            self.0
+                .entry(key.to_owned())
+                .or_default()
+                .entry(id.to_owned())
+                .or_default()
+                .entry((sha.to_owned(), size))
+                .or_default()
+                .extend(members);
+        }
         fn select<'a>(&'a self, key: &str, id: &str, members: &[&str]) -> Option<&'a String> {
             let (actual, outputs) = self.0.get(key)?.get_key_value(id)?;
             outputs.iter().find_map(|((digest, _), present)| {
                 usable_origin(
                     id.as_bytes(),
                     actual.as_bytes(),
-                    members.iter().all(|m| present.contains(*m)),
+                    contains_all(members, |m| present.contains(m)),
                     members.len(),
                 )
                 .then_some(digest)
@@ -196,9 +425,8 @@ pub(crate) mod runtime {
                     key.to_owned()
                 };
                 let members = strings(&unit["members"])?;
-                if let Some(sha) = physical
-                    .select(key, &id, &members)
-                    .or_else(|| cache.get(&id))
+                if let Some(sha) =
+                    prefer_physical(physical.select(key, &id, &members), cache.get(&id))
                 {
                     selected.insert(key.to_owned(), (id, sha.clone()));
                 }
@@ -226,6 +454,7 @@ pub(crate) mod runtime {
         }
         Ok(sha)
     }
+    // verus-boundary 77c988f68f18746ab91de03e3f4909072277b74fb590a0de8e4dda84ac8eb4e8 Serialize the ordered input map and both fingerprints into the serde assembly descriptor.
     fn bind(row: &mut Value, outputs: &BTreeMap<&str, &str>) -> Result<()> {
         let inputs: Vec<_> = outputs.iter().collect();
         let assembly = fingerprint(&json!([field(row, "fingerprint")?, inputs]))?;
@@ -374,14 +603,7 @@ pub(crate) mod runtime {
                 return Err("physical checkpoint differs from selected outputs".into());
             }
             for (key, id, sha, size, seen) in claims {
-                self.0
-                    .entry(key.clone())
-                    .or_default()
-                    .entry(id.clone())
-                    .or_default()
-                    .entry((sha.clone(), size))
-                    .or_default()
-                    .extend(seen);
+                self.record(key, id, sha, size, seen);
             }
             descriptor["group"] = json!(group);
             descriptor["origins"] = origin["origins"].clone();
@@ -389,6 +611,7 @@ pub(crate) mod runtime {
         }
     }
 
+    // verus-boundary 97849348049c4f89e62b027b3b227ea3d7b5c8bec24291f36b9880cdfabcef46 Materialize a serde descriptor with the sorted unit members and original asset filename.
     pub(crate) fn unit_row(key: &str, unit: &Value) -> Result<Value> {
         let asset = format!("compiler-unit-{key}.tar.gz");
         let mut members = strings(&unit["members"])?;
@@ -495,12 +718,16 @@ pub(crate) mod runtime {
         let checked = checked(plan, receipts)?;
         let entries = checked.as_object().ok_or("invalid compiler receipts")?;
         let unit = units(plan)?.get(key).ok_or("unknown compiler unit")?;
-        if entries.contains_key(key)
-            || unit_identity(plan, unit)? != key
-            || strings(&unit["deps"])?
-                .iter()
-                .any(|name| !entries.contains_key(*name))
-        {
+        if !pending(
+            entries.contains_key(key),
+            key,
+            || unit_identity(plan, unit),
+            || {
+                Ok(contains_all(&strings(&unit["deps"])?, |name| {
+                    entries.contains_key(name)
+                }))
+            },
+        )? {
             return Err("unit is complete or differs from the assignment".into());
         }
         let mut row = unit_row(key, unit)?;
@@ -510,6 +737,7 @@ pub(crate) mod runtime {
         Ok(row)
     }
 
+    // verus-boundary ae37064b76d1bde6341c9bd2171c5bc02c7cfb9eff4f5220f6cd40d45fcd628c Supply serde field equality, address bytes and version length to planned_fields, address and valid_result.
     fn result_identity<'a>(
         key: &str,
         expected: &Value,
@@ -518,13 +746,11 @@ pub(crate) mod runtime {
         let sha = field(receipt, "sha256")?;
         let size = receipt["bytes"].as_u64().unwrap_or(0);
         let version = field(receipt, "version")?;
-        let matches_plan = ["key", "asset", "fingerprint", "members", "artifact_kind"]
-            .iter()
-            .all(|&name| {
-                expected
-                    .get(name)
-                    .is_some_and(|v| !v.is_null() && receipt.get(name) == Some(v))
-            });
+        let matches_plan = planned_fields(|name| {
+            expected
+                .get(name)
+                .is_some_and(|v| !v.is_null() && receipt.get(name) == Some(v))
+        });
         if !valid_result(
             matches_plan,
             address(key.as_bytes(), sha.as_bytes(), size),
@@ -550,23 +776,25 @@ pub(crate) mod runtime {
         Ok((units, entries))
     }
 
+    // verus-boundary 2686dacae9bae8cef41071f57dfc9e1b6e7bb280a865f6a8ae8f41a6c600f753 Decode the serde unit or lane batch and supply map cardinalities, set sizes and sequence equality to assigned_batch.
     fn assigned_results(request: &Value) -> Result<()> {
         let assigned = request["assignment"]
             .as_array()
             .ok_or("invalid assignment")?;
-        let valid = match field(request, "phase")? {
-            "units" => {
+        assigned_batch(
+            field(request, "phase")?,
+            assigned.len(),
+            || {
                 let (_, receipts) = checked_results(request)?;
                 let keys = strings(&request["assignment"])?;
                 let distinct = keys.iter().collect::<BTreeSet<_>>();
-                exact_batch(
-                    assigned.len(),
+                Ok((
                     distinct.len(),
                     receipts.len(),
-                    keys.iter().all(|key| receipts.contains_key(*key)),
-                )
-            }
-            "shards" => {
+                    contains_all(&keys, |key| receipts.contains_key(key)),
+                ))
+            },
+            || {
                 let result = request["receipts"]
                     .as_object()
                     .ok_or("invalid shard result")?;
@@ -579,19 +807,10 @@ pub(crate) mod runtime {
                     .map(Value::as_u64)
                     .collect::<Option<BTreeSet<_>>>()
                     .ok_or("invalid lane assignment")?;
-                exact_batch(
-                    assigned.len(),
-                    ids.len(),
-                    lanes.len(),
-                    result.len() == 1 && lanes == assigned,
-                )
-            }
-            _ => return Err("unknown compiler phase".into()),
-        };
-        if !valid {
-            return Err("compiler result differs from assigned batch".into());
-        }
-        Ok(())
+                Ok((ids.len(), lanes.len(), result.len(), lanes == assigned))
+            },
+            |message| message.into(),
+        )
     }
 
     pub fn results_command(path: &std::ffi::OsStr, assigned: bool) -> std::process::ExitCode {
@@ -615,30 +834,33 @@ pub(crate) mod runtime {
         let units = units(plan)?;
         let entries = receipts.as_object().ok_or("missing compiler receipts")?;
         let mut rows = Rows::new();
+        let mut checkpoints = Vec::new();
         for (key, r) in entries {
             let unit = units.get(key).ok_or("unknown compiler receipt")?;
             let mut row = unit_row(key, unit)?;
             let (sha, size, version) = result_identity(key, &row, r)?;
-            if unit_identity(plan, unit)? != *key {
-                return Err("compiler receipt differs from planned inputs".into());
-            }
-            if version != "actions-cache"
-                && !reserved(
-                    unit["part"].as_u64().ok_or("missing compiler part")?,
-                    part(plan, version)?,
-                )
-            {
-                return Err("compiler receipt outside reserved range".into());
-            }
+            receipt_source(
+                &unit_identity(plan, unit)?,
+                key,
+                version,
+                || -> Result<_> {
+                    Ok((
+                        unit["part"].as_u64().ok_or("missing compiler part")?,
+                        part(plan, version)?,
+                    ))
+                },
+                |message| message.into(),
+            )?;
             row["version"] = json!(version);
             row["sha256"] = json!(sha);
             row["bytes"] = json!(size);
             if unit.get("context").is_some() {
                 let id = field(r, "cache_id")?;
-                if version != "actions-cache" || !lowercase_hex(id.as_bytes(), 64) {
+                if !worker_address(version, id.as_bytes()) {
                     return Err("invalid compiler worker cache address".into());
                 }
                 row["cache_id"] = json!(id);
+                checkpoints.push((key, id));
                 if let Some(parts) = r.get("physical") {
                     validate_physical(plan, key, &row, parts)?;
                     row["physical"] = parts.clone();
@@ -647,13 +869,11 @@ pub(crate) mod runtime {
             rows.insert(key.clone(), row);
         }
         // Bind the selected bytes of every parent, independent of receipt order.
-        for (key, row) in &rows {
-            if let Some(id) = row.get("cache_id") {
-                if *id != checkpoint_id(&units[key], key, &rows)? {
-                    return Err("compiler checkpoint differs from selected prerequisites".into());
-                }
-            }
-        }
+        bind_parents(
+            &checkpoints,
+            |&key| checkpoint_id(&units[key], key, &rows),
+            || "compiler checkpoint differs from selected prerequisites".into(),
+        )?;
         Ok(Value::Object(rows))
     }
 
@@ -821,6 +1041,7 @@ pub(crate) mod runtime {
                 for (size, candidates) in alternatives {
                     let mut remaining: BTreeSet<_> =
                         strings(&row["members"])?.into_iter().collect();
+                    // verus-boundary 8d7c86c626ecc5c99965b0f54f6622daef983ce50ba9712f4352492ecf79bb43 Borrow asset and version string keys from serde for deterministic physical candidate sorting.
                     fn order<'a>(r: &&'a Value) -> (Option<&'a str>, Option<&'a str>) {
                         (r["asset"].as_str(), r["version"].as_str())
                     }
@@ -852,5 +1073,169 @@ pub(crate) mod runtime {
             receipts.insert(key.to_owned(), row);
         }
         Ok(Value::Object(receipts))
+    }
+
+    #[test]
+    fn assigned_results_bind_the_exact_batch() {
+        let key = "a".repeat(64);
+        let row = unit_row(&key, &json!({"members":["A"]})).unwrap();
+        let mut receipt = row.clone();
+        receipt["bytes"] = json!(5);
+        receipt["version"] = json!("actions-cache");
+        receipt["sha256"] = json!("b".repeat(64));
+        let request = json!({
+            "phase":"units", "assignment":[key],
+            "units":{(&key):row}, "receipts":{(&key):receipt},
+        });
+        assigned_results(&request).unwrap();
+        for assignment in [json!([]), json!([key, key]), json!(["other"])] {
+            let mut invalid = request.clone();
+            invalid["assignment"] = assignment;
+            assert!(assigned_results(&invalid).is_err());
+        }
+        for name in [
+            "key",
+            "asset",
+            "fingerprint",
+            "members",
+            "artifact_kind",
+            "sha256",
+            "bytes",
+        ] {
+            let mut invalid = request.clone();
+            invalid["receipts"][&key][name] = Value::Null;
+            assert!(assigned_results(&invalid).is_err(), "{name}");
+        }
+        let shards = |assignment: Value, receipts: Value| {
+            assigned_results(&json!({"phase":"shards","assignment":assignment,"receipts":receipts}))
+        };
+        shards(json!([2, 1]), json!({"lanes":[2,1]})).unwrap();
+        for receipts in [
+            json!({"lanes":[1,2]}),
+            json!({"lanes":[2,1],"extra":true}),
+            json!({"lanes":[2]}),
+        ] {
+            assert!(shards(json!([2, 1]), receipts).is_err());
+        }
+        for lanes in [json!([]), json!([2, 2]), json!([-1])] {
+            assert!(shards(lanes.clone(), json!({"lanes":lanes})).is_err());
+        }
+    }
+
+    #[test]
+    fn physical_precedence_requires_a_single_complete_output() {
+        let plan = json!({"compiler_dag":{"units":{"k":{"members":["A","B"],"deps":[]}}}});
+        let cache = Inventory::from([("k".to_string(), "cached".to_string())]);
+        let mut physical = Physical::default();
+        physical.record("k", "k", "physical", 5, ["A".to_string()]);
+        physical.record("k", "k", "other", 5, ["B".to_string()]);
+        physical.record("k", "k", "physical", 6, ["B".to_string()]);
+        physical.record("k", "other", "physical", 5, ["B".to_string()]);
+        assert_eq!(select(&plan, &cache, &physical).unwrap()["k"].1, "cached");
+        physical.record("k", "k", "physical", 5, ["B".to_string()]);
+        assert_eq!(select(&plan, &cache, &physical).unwrap()["k"].1, "physical");
+    }
+
+    #[test]
+    fn worker_receipts_and_prerequisites() {
+        use sha2::{Digest, Sha256};
+        let source = "b".repeat(40);
+        let version = format!("lean-modules-{source}");
+        let check = |plan: &Value, receipts: &Value, ok: bool| {
+            let result = checked(plan, receipts);
+            assert_eq!(result.is_ok(), ok, "{result:?}");
+            if ok {
+                assert_eq!(result.unwrap(), *receipts);
+            }
+        };
+        let hash = |v: Value| format!("{:x}", Sha256::digest(serde_json::to_vec(&v).unwrap()));
+        let mut plan = json!({"kind":"compiler","version":version,"source":source,"mathlib":"mathlib","mathlib_version":"v4.29.0","schema":"lean-module-shards-v1","targets":{"A":{"key":"a"},"B":{"key":"b"}},"compiler_dag":{"units":{}}});
+        let mut receipts = json!({});
+        let mut deps = json!([]);
+        let mut parents = json!([]);
+        let mut keys = vec![];
+        for (name, input) in [("A", "a"), ("B", "b")] {
+            let key = hash(json!([
+                "lean-compiler-unit-v3",
+                "mathlib",
+                [[name, input]],
+                true
+            ]));
+            let id = hash(json!(["lean-compiler-checkpoint-v3", key, parents]));
+            let asset = format!("compiler-unit-{key}.tar.gz");
+            plan["compiler_dag"]["units"][&key] =
+                json!({"context":true,"members":[name],"deps":deps});
+            receipts[&key] = json!({"key":asset,"asset":asset,"fingerprint":key,"members":[name],"artifact_kind":"compiler","cache_id":id,"version":"actions-cache","sha256":"c".repeat(64),"bytes":45});
+            deps = json!([key]);
+            parents = json!([[key, id, "c".repeat(64)]]);
+            keys.push(key);
+        }
+        check(&plan, &receipts, true);
+        let first = &keys[0];
+        let second = &keys[1];
+        let restore = |plan: &Value, order: Value, received: Value, ok: bool| {
+            let result =
+                checked(plan, &received).and_then(|rows| restore_inputs(plan, &order, rows));
+            assert_eq!(result.is_ok(), ok, "{result:?}");
+            result.unwrap_or(Value::Null)
+        };
+        let mut worker = plan.clone();
+        worker["compiler_dag"]["names"] = json!(["A", "B"]);
+        worker["compiler_dag"]["seeds"] =
+            json!({"rows":{"old":{"asset":"old"}},"owners":{"A":"old"},"fallbacks":{"B":"old"}});
+        // zlib-compressed little-endian masks for the empty set and bit zero.
+        worker["compiler_dag"]["units"][first]["restore"] = json!("eAEDAAAAAAE=");
+        worker["compiler_dag"]["units"][second]["restore"] = json!("eAFjBAAAAgAC");
+        let parent = json!({(first):receipts[first]});
+        let task = restore(&worker, json!([second]), parent.clone(), true);
+        assert_eq!(task["owners"]["A"], *first);
+        assert_eq!(task["rows"][first], receipts[first]);
+        assert_eq!(task["fallbacks"]["B"], "old");
+        assert_eq!(task["steps"], json!([{"unit":second,"restore":["A"]}]));
+        let batch = restore(&worker, json!(keys), json!({}), true);
+        assert_eq!(batch["steps"][0]["restore"], json!([]));
+        assert_eq!(batch["steps"][1]["restore"], json!(["A"]));
+        assert_eq!(
+            restore(&worker, json!([]), receipts.clone(), true)["steps"],
+            json!([])
+        );
+        for invalid in [
+            json!([second]),
+            json!([second, first]),
+            json!([first, first]),
+            json!(["unknown"]),
+        ] {
+            restore(&worker, invalid, json!({}), false);
+        }
+        let mut changed = worker.clone();
+        changed["targets"]["B"]["key"] = json!("different");
+        restore(&changed, json!([second]), parent.clone(), false);
+        let mut truncated = worker.clone();
+        truncated["compiler_dag"]["units"][second]["restore"] = json!("eAFjBAA=");
+        restore(&truncated, json!([second]), parent.clone(), false);
+        worker["compiler_dag"]["names"] = json!([]);
+        restore(&worker, json!([second]), parent, false);
+        let mut missing = receipts.clone();
+        missing.as_object_mut().unwrap().remove(first);
+        check(&plan, &missing, false);
+        for (k, v) in [
+            ("bytes", json!(0)),
+            ("sha256", json!("4".repeat(64))),
+            ("cache_id", json!("e".repeat(64))),
+            ("physical", json!([])),
+            ("physical", json!([{}])),
+            ("members", json!(["B"])),
+        ] {
+            let mut altered = receipts.clone();
+            altered[first][k] = v;
+            check(&plan, &altered, false);
+        }
+        let key = hash(json!(["lean-compiler-unit-v2", "mathlib", [["A", "a"]]]));
+        let asset = format!("compiler-unit-{key}.tar.gz");
+        plan["compiler_dag"]["units"] = json!({(key.clone()):{"members":["A"],"part":20}});
+        for part in [19, 20, 27, 28] {
+            let old = json!({(key.clone()):{"key":asset,"asset":asset,"fingerprint":key,"members":["A"],"artifact_kind":"compiler","version":format!("{version}-part-{part}"),"sha256":"1".repeat(64),"bytes":1}});
+            check(&plan, &old, (20..28).contains(&part));
+        }
     }
 }

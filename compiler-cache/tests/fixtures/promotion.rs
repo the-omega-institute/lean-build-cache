@@ -45,7 +45,8 @@ pub fn gh(args: &[&str]) {
         assert_eq!(Path::new(file).file_name().unwrap(), "index.json");
         assert_eq!(fs::read(file).unwrap(), fs::read("data").unwrap());
         append("writes", "upload");
-        if case == "lost-upload" {
+        if matches!(case.as_str(), "lost-upload" | "missing-after-error") {
+            eprintln!("interrupted upload");
             std::process::exit(1);
         }
         return;
@@ -105,11 +106,18 @@ pub fn gh(args: &[&str]) {
         ("releases/assets/12", ["-X", "PATCH", "-f", label]) => {
             assert_eq!(*label, format!("label={}", env::var("LABEL").unwrap()));
             append("writes", "label");
+            if case == "lost-response" {
+                std::process::exit(1);
+            }
             send("ready");
         }
         ("releases/assets/12", ["-H", "Accept: application/octet-stream"]) => {
             if case == "corrupt" {
                 println!("bad")
+            } else if case == "corrupt-same-size" {
+                let mut bytes = fs::read("data").unwrap();
+                bytes[0] ^= 1;
+                std::io::Write::write_all(&mut std::io::stdout(), &bytes).unwrap();
             } else {
                 send("data")
             }
@@ -162,6 +170,11 @@ pub fn promote_verified_indexes_without_live_writes() {
         // Existing finalizer cases from #18, now running through the original
         // Release transport and action, with no network access.
         ("lost-upload", "compiler", "upload\nlabel\n", true),
+        ("missing-after-error", "compiler", "upload\n", false),
+        ("missing-after-success", "compiler", "upload\n", false),
+        ("changed-after-upload", "compiler", "upload\n", false),
+        ("draft-after-upload", "compiler", "upload\n", false),
+        ("no-prerelease-flag", "compiler", "upload\n", false),
         ("second-starter", "compiler", "delete\nupload\n", false),
         ("delete-failure", "compiler", "delete\n", false),
         ("nonempty-starter", "compiler", "", false),
@@ -174,7 +187,18 @@ pub fn promote_verified_indexes_without_live_writes() {
         ("unprotected", "compiler", "", false),
         ("wrong-ref", "compiler", "", false),
         ("corrupt", "compiler", "upload\n", false),
+        ("corrupt-same-size", "compiler", "upload\n", false),
         ("lost-label", "compiler", "upload\nlabel\n", false),
+        ("lost-response", "compiler", "upload\nlabel\n", false),
+        ("patch-id", "compiler", "upload\nlabel\n", false),
+        ("patch-name", "compiler", "upload\nlabel\n", false),
+        ("patch-state", "compiler", "upload\nlabel\n", false),
+        ("patch-digest", "compiler", "upload\nlabel\n", false),
+        ("patch-length", "compiler", "upload\nlabel\n", false),
+        ("published", "compiler", "", true),
+        ("published-unmarked", "compiler", "", false),
+        ("published-report-label", "compiler", "", false),
+        ("published-missing", "compiler", "", false),
         ("report-pair", "report", "", false),
         ("unrelated", "report", "", false),
         ("report", "report", "page\nupload\nlabel\n", true),
@@ -182,10 +206,12 @@ pub fn promote_verified_indexes_without_live_writes() {
     ]
     .into_iter()
     .flat_map(|row| {
-        std::iter::once((row, false)).chain((row.1 == "compiler").then_some((row, true)))
+        let through_action = row.1 == "compiler" && !row.0.starts_with("published");
+        std::iter::once((row, false)).chain(through_action.then_some((row, true)))
     }) {
         let dir = fixture(case);
         let report = kind == "report";
+        let audit = case == "audit" || case.starts_with("published");
         let version = if report {
             format!("{tag}-report")
         } else {
@@ -280,12 +306,24 @@ pub fn promote_verified_indexes_without_live_writes() {
         } else {
             final_item.clone()
         });
-        dir.file("after", catalog(&complete).to_string());
-        if case == "repair" {
+        let mut after = catalog(&complete);
+        match case {
+            "changed-after-upload" => after["tag_name"] = json!("another"),
+            "draft-after-upload" => after["draft"] = json!(true),
+            "no-prerelease-flag" => after["prerelease"] = Value::Null,
+            "missing-after-error" | "missing-after-success" => after = catalog(&rows),
+            _ => {}
+        }
+        dir.file("after", after.to_string());
+        if matches!(case, "repair" | "published-unmarked") {
             rows.push(final_item.clone());
         }
         final_item["label"] = json!(label);
-        if matches!(case, "retry" | "audit") {
+        if matches!(case, "retry" | "audit" | "published") {
+            rows.push(final_item.clone());
+        }
+        if case == "published-report-label" {
+            final_item["label"] = json!("verified-report-index");
             rows.push(final_item.clone());
         }
         if matches!(case, "recover" | "second-starter" | "delete-failure") {
@@ -298,8 +336,14 @@ pub fn promote_verified_indexes_without_live_writes() {
         if case == "conflict" {
             rows.push(json!({"name":"index.json","id":12,"state":"uploaded","size":1}));
         }
-        if case == "lost-label" {
-            final_item["label"] = json!("");
+        match case {
+            "lost-label" => final_item["label"] = json!(""),
+            "patch-id" => final_item["id"] = json!(43),
+            "patch-name" => final_item["name"] = json!("candidate-index.json"),
+            "patch-state" => final_item["state"] = json!("starter"),
+            "patch-digest" => final_item["digest"] = json!(format!("sha256:{hash}")),
+            "patch-length" => final_item["size"] = json!(bytes.len() + 1),
+            _ => {}
         }
         dir.file("ready", final_item.to_string());
         dir.file("before", catalog(&rows).to_string());
@@ -323,7 +367,7 @@ pub fn promote_verified_indexes_without_live_writes() {
                 .env("GITHUB_STEP_SUMMARY", &summary);
         } else {
             cmd.arg("promote-module-index");
-            if case == "audit" {
+            if audit {
                 cmd.arg("--check-published");
             }
             cmd.args([kind, &version]);
@@ -363,7 +407,10 @@ pub fn promote_verified_indexes_without_live_writes() {
                     "{repo}/.github/workflows/{workflow}-release-publish.yml@refs/heads/{BRANCH}"
                 ),
             )
-            .env("STRATALINT_CACHE_WRITES", "true")
+            .env(
+                "STRATALINT_CACHE_WRITES",
+                if audit { "false" } else { "true" },
+            )
             .env(
                 format!("LEAN_{}_VERIFIED_INDEX_SHA256", kind.to_uppercase()),
                 if case == "digest" { &hash } else { &digest },
@@ -381,11 +428,7 @@ pub fn promote_verified_indexes_without_live_writes() {
             "{case}: {result:?}"
         );
         if success {
-            let status = if case == "audit" {
-                "verified"
-            } else {
-                "published"
-            };
+            let status = if audit { "verified" } else { "published" };
             let record = json!({"version":version,"status":status});
             if action {
                 let line = "Compiler cache release published and verified (100%).\n";
@@ -399,6 +442,26 @@ pub fn promote_verified_indexes_without_live_writes() {
             }
         } else {
             assert!(!summary.exists());
+            let reason = match case {
+                "missing-after-error" => "interrupted upload",
+                "missing-after-success" => "missing uploaded index",
+                "changed-after-upload" | "draft-after-upload" | "no-prerelease-flag" => {
+                    "module release changed during upload"
+                }
+                "corrupt-same-size" => "Release asset readback differs from metadata",
+                "lost-label" | "patch-id" | "patch-name" | "patch-state" | "patch-digest"
+                | "patch-length" => "acceptance label update did not persist",
+                "published-unmarked" => "invalid label",
+                "published-report-label" => {
+                    "published index does not match verified bytes and label"
+                }
+                "published-missing" => "missing final index",
+                _ => "",
+            };
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains(reason),
+                "{case}: {result:?}"
+            );
             assert!(
                 result.stdout.is_empty() && !result.stderr.is_empty(),
                 "{case}: {result:?}"

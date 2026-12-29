@@ -231,6 +231,50 @@ fn same_asset(named: bool, uploaded: bool, same_size: bool, same_digest: bool) -
     named && uploaded && same_size && same_digest
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (same_tag && draft == Some(false) && prerelease == Some(false))
+))]
+fn regular_release(same_tag: bool, draft: Option<bool>, prerelease: Option<bool>) -> bool {
+    same_tag && draft == Some(false) && prerelease == Some(false)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == if id == 0 { None } else { Some(id) }
+))]
+fn github_id(id: u64) -> Option<u64> {
+    if id == 0 { None } else { Some(id) }
+}
+
+// An upload can lose its response or race another publisher. The refreshed
+// catalog is authoritative. Only an absent asset exposes the upload error.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires lookup.requires(()), status.requires(()),
+        forall|message: &str| #[trigger] error.requires((message,)),
+    ensures
+        !regular ==> out is Err,
+        out matches Ok(item) ==> regular && lookup.ensures((), Ok(Some(item))),
+        out matches Err(e) ==> if regular {
+            lookup.ensures((), Err(e)) ||
+            (lookup.ensures((), Ok(None)) && (status.ensures((), Err(e)) ||
+                (status.ensures((), Ok(())) && error.ensures(("missing uploaded index",), e))))
+        } else { error.ensures(("module release changed during upload",), e) },
+))]
+fn uploaded_index<T, E, L, S, F>(regular: bool, lookup: L, status: S, error: F) -> Result<T, E>
+where
+    L: FnOnce() -> Result<Option<T>, E>,
+    S: FnOnce() -> Result<(), E>,
+    F: FnOnce(&'static str) -> E,
+{
+    if !regular {
+        return Err(error("module release changed during upload"));
+    }
+    if let Some(item) = lookup()? {
+        return Ok(item);
+    }
+    status()?;
+    Err(error("missing uploaded index"))
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 trait IndexStore {
@@ -389,6 +433,79 @@ fn accepted(
     !read_back.is_empty() && equal_bytes(read_back, verified) && metadata_matches && verified_label
 }
 
+// #334 and #631 use the same readback, optional PATCH and final identity
+// check. Record the PATCH request and the response used for acceptance.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait FinalIndex {
+    type Asset;
+    type Error;
+    spec fn patches(&self) -> Seq<(u64, Seq<char>, Result<Self::Asset, Self::Error>)>;
+    spec fn identity(&self, asset: &Self::Asset, label: Seq<char>) -> Result<(u64, bool), Self::Error>;
+    spec fn metadata(&self, asset: &Self::Asset, report: bool) -> Result<(u64, bool, bool), Self::Error>;
+    fn current(&self, asset: &Self::Asset, label: &str) -> (r: Result<(u64, bool), Self::Error>)
+        ensures r == self.identity(asset, label@);
+    fn patch(&mut self, id: u64, label: &str) -> (r: Result<Self::Asset, Self::Error>)
+        ensures final(self).patches() == old(self).patches().push((id, label@, r));
+    fn inspect(&self, asset: &Self::Asset, report: bool) -> (r: Result<(u64, bool, bool), Self::Error>)
+        ensures r == self.metadata(asset, report);
+    fn error(&self, message: &'static str) -> Self::Error;
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait FinalIndex {
+    type Asset;
+    type Error;
+    fn current(&self, asset: &Self::Asset, label: &str) -> Result<(u64, bool), Self::Error>;
+    fn patch(&mut self, id: u64, label: &str) -> Result<Self::Asset, Self::Error>;
+    fn inspect(&self, asset: &Self::Asset, report: bool) -> Result<(u64, bool, bool), Self::Error>;
+    fn error(&self, message: &'static str) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    final(io).patches().len() <= old(io).patches().len() + 1,
+    readback@ != data@ ==> out.is_err() && final(io).patches() == old(io).patches(),
+    match old(io).identity(&asset, if report { "verified-report-index"@ } else { "verified-compiler-index"@ }) {
+        Err(_) => out.is_err() && final(io).patches() == old(io).patches(),
+        Ok((id, marked)) => if marked || readback@ != data@ {
+            final(io).patches() == old(io).patches() &&
+            (out.is_ok() ==> final(io).metadata(&asset, report) == Ok((id, true, true)))
+        } else {
+            let last = final(io).patches().last();
+            final(io).patches() == old(io).patches().push(last) &&
+            last.0 == id &&
+            last.1 == (if report { "verified-report-index"@ } else { "verified-compiler-index"@ }) &&
+            (out.is_ok() ==> last.2 is Ok &&
+                final(io).metadata(&(last.2->Ok_0), report) == Ok((id, true, true)))
+        },
+    },
+    out.is_ok() ==> readback@ == data@ && data@.len() > 0,
+))]
+fn finalize<I: FinalIndex>(
+    io: &mut I,
+    asset: I::Asset,
+    report: bool,
+    data: &[u8],
+    readback: &[u8],
+) -> Result<(), I::Error> {
+    if !equal_bytes(readback, data) {
+        return Err(io.error("final index differs from verified input"));
+    }
+    let label = if report {
+        "verified-report-index"
+    } else {
+        "verified-compiler-index"
+    };
+    let (id, marked) = io.current(&asset, label)?;
+    let final_asset = if marked { asset } else { io.patch(id, label)? };
+    let (actual_id, matching, verified) = io.inspect(&final_asset, report)?;
+    if !accepted(readback, data, actual_id == id && matching, verified) {
+        return Err(io.error("acceptance label update did not persist"));
+    }
+    Ok(())
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (uploaded && exact_metadata && fingerprint@.len() == 64 && label@ == fingerprint@
         && forall|i:int| 0 <= i < 64 ==>
@@ -433,6 +550,215 @@ fn unit_header(magic: u32, end: u8, name: &[u8], fingerprint: &[u8]) -> bool {
     magic == 0x1f8b0808 && end == 0 && name.len() == 64 && equal_bytes(name, fingerprint)
 }
 
+// A duplicate name is an error even when the two GitHub rows are identical.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait AssetTable<'a, T: 'a> {
+    type Error;
+    spec fn inserted(&self) -> Seq<T>;
+    fn insert(&mut self, item: &'a T) -> (r: Result<bool, Self::Error>)
+        ensures r == Ok::<bool, Self::Error>(false) ==>
+            final(self).inserted() == old(self).inserted().push(*item);
+    fn duplicate(&self) -> Self::Error;
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait AssetTable<'a, T: 'a> {
+    type Error;
+    fn insert(&mut self, item: &'a T) -> Result<bool, Self::Error>;
+    fn duplicate(&self) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r is Ok ==> final(output).inserted() == old(output).inserted() + items@,
+))]
+fn index_assets<'a, T, M: AssetTable<'a, T>>(
+    items: &'a [T],
+    output: &mut M,
+) -> Result<(), M::Error> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= items.len(),
+            output.inserted() == old(output).inserted() + items@.take(i as int),
+        decreases items.len() - i,
+    ))]
+    while i < items.len() {
+        if output.insert(&items[i])? {
+            return Err(output.duplicate());
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { vstd::assert_seqs_equal!(output.inserted(), old(output).inserted() + items@.take(i as int + 1)); }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(items@.take(i as int) == items@); }
+    Ok(())
+}
+
+// The read callback performs the original gh request. No request is made
+// until size, state and the numeric GitHub ID have passed in that order.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        forall|n: u64| #[trigger] read.requires((n,)),
+        forall|bytes: &Vec<u8>| #[trigger] digest.requires((bytes,)),
+        forall|msg: &str| #[trigger] error.requires((msg,)),
+    ensures
+        out matches Ok(data) ==> 0 < size <= 134217728 && uploaded && id != 0
+            && read.ensures((id,), Ok(data)) && data@.len() == size
+            && exists|actual: String| #[trigger] digest.ensures((&data,), actual)
+                && actual@ == expected@,
+        size == 0 || size > 134217728 || !uploaded || id == 0 ==> out is Err,
+))]
+fn release_bytes<E, R, H, F>(
+    size: u64,
+    uploaded: bool,
+    id: u64,
+    expected: &str,
+    read: R,
+    digest: H,
+    error: F,
+) -> Result<Vec<u8>, E>
+where
+    R: FnOnce(u64) -> Result<Vec<u8>, E>,
+    H: FnOnce(&Vec<u8>) -> String,
+    F: FnOnce(&'static str) -> E,
+{
+    if size == 0 || size > LIMIT {
+        return Err(error("invalid index size"));
+    }
+    if !uploaded {
+        return Err(error("incomplete release asset"));
+    }
+    if id == 0 {
+        return Err(error("invalid GitHub id"));
+    }
+    let data = read(id)?;
+    if data.len() as u64 != size || digest(&data).as_str() != expected {
+        return Err(error("Release asset readback differs from metadata"));
+    }
+    Ok(data)
+}
+
+const LIMIT: u64 = 128 * 1024 * 1024;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires get.requires(()), length.requires(()), read.requires(()),
+        forall|bytes: &Vec<u8>| #[trigger] digest.requires((bytes,)),
+        forall|msg: &str| #[trigger] error.requires((msg,)),
+    ensures
+        out matches Ok(None) ==> get.ensures((), Ok(false)),
+        out matches Ok(Some(data)) ==> get.ensures((), Ok(true))
+            && length.ensures((), Ok(size)) && read.ensures((), Ok(data))
+            && data@.len() == size
+            && exists|actual: String| #[trigger] digest.ensures((&data,), actual) && actual@ == id@,
+))]
+fn catalog_bytes<E, G, L, R, H, F>(
+    id: &str,
+    size: u64,
+    get: G,
+    length: L,
+    read: R,
+    digest: H,
+    error: F,
+) -> Result<Option<Vec<u8>>, E>
+where
+    G: FnOnce() -> Result<bool, E>,
+    L: FnOnce() -> Result<u64, E>,
+    R: FnOnce() -> Result<Vec<u8>, E>,
+    H: FnOnce(&Vec<u8>) -> String,
+    F: FnOnce(&'static str) -> E,
+{
+    if !get()? {
+        return Ok(None);
+    }
+    if length()? != size {
+        return Err(error("compiler catalog length mismatch"));
+    }
+    let bytes = read()?;
+    if bytes.len() as u64 != size || digest(&bytes).as_str() != id {
+        return Err(error("compiler catalog digest mismatch"));
+    }
+    Ok(Some(bytes))
+}
+
+// The binding is fixed at compilation. A cache failure never invokes the
+// other implementation, including on a failed put or inventory request.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires sdk.requires(()), original.requires(()),
+    ensures bound ==> sdk.ensures((), out), !bound ==> original.ensures((), out),
+))]
+fn cache_call<T, S: FnOnce() -> T, O: FnOnce() -> T>(bound: bool, sdk: S, original: O) -> T {
+    if bound { sdk() } else { original() }
+}
+
+// Original GET: only an absent status is a timeout. Signal termination and
+// exit 5 must propagate even if the invocation left a payload.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires failed.requires(()),
+    ensures
+        (out == Ok::<bool, E>(false)) == (code == Some(4i32)),
+        (out == Ok::<bool, E>(true)) == (code == Some(0i32)),
+        out matches Err(e) ==> failed.ensures((), e),
+))]
+fn get_exit<E, F: FnOnce() -> E>(code: Option<i32>, failed: F) -> Result<bool, E> {
+    match code {
+        Some(4) => Ok(false),
+        Some(0) => Ok(true),
+        _ => Err(failed()),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires hash.requires(()),
+    ensures
+        out == Ok::<bool, E>(true) ==> regular && len == size && size > 0
+            && exists|pair: (u64, Vec<u8>)| #[trigger] hash.ensures((), Ok(pair))
+                && pair.0 == size && pair.1@ == digest@,
+        !regular || len != size ==> out == Ok::<bool, E>(false),
+        out matches Err(e) ==> hash.ensures((), Err(e)),
+))]
+fn check_payload<E, H: FnOnce() -> Result<(u64, Vec<u8>), E>>(
+    regular: bool,
+    len: u64,
+    size: u64,
+    digest: &[u8],
+    hash: H,
+) -> Result<bool, E> {
+    if !regular || len != size {
+        return Ok(false);
+    }
+    let (actual, computed) = hash()?;
+    Ok(payload_matches(size, actual, digest, &computed))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(warn =>
+    requires put.requires(()),
+    ensures
+        warn ==> flag is Some && flag->Some_0@ == "1"@ && put.ensures((), false),
+        !warn && flag is Some && flag->Some_0@ == "1"@ ==> put.ensures((), true),
+))]
+fn module_put_failed<P: FnOnce() -> bool>(flag: Option<&str>, put: P) -> bool {
+    match flag {
+        Some(value) => value == "1" && !put(),
+        None => false,
+    }
+}
+
+// The optional module cache cannot supply a trusted archive on its own.
+#[cfg_attr(verus_keep_ghost, verus_spec(hit =>
+    requires fetch.requires(()), verify.requires(()),
+    ensures hit ==> enabled && fetch.ensures((), true) && verify.ensures((), true),
+        !hit ==> !enabled || fetch.ensures((), false) || verify.ensures((), false),
+))]
+fn module_hit<G: FnOnce() -> bool, V: FnOnce() -> bool>(
+    enabled: bool,
+    fetch: G,
+    verify: V,
+) -> bool {
+    enabled && fetch() && verify()
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(seconds => ensures
     120 <= seconds <= 1800,
     seconds == if size / 524288 >= 1680 { 1800 } else { 120 + size / 524288 }
@@ -447,6 +773,80 @@ fn cache_get_seconds(size: u64) -> u64 {
 ))]
 fn retry_cache_timeout(attempt: u8, time_left: bool) -> bool {
     attempt == 0 && time_left
+}
+
+// #589 GET: a fresh staging directory belongs to each attempt. A timeout
+// is the only result that can consume the second attempt. The executor owns
+// the clock and the path handles, including cleanup when a stage is dropped.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        forall|c: C, n: u8| #[trigger] run.requires((c,n)),
+        forall|p: &P| #[trigger] regular.requires((p,)),
+        forall|p: &P| #[trigger] rename.requires((p,)),
+        forall|msg: &str| #[trigger] error.requires((msg,)),
+        time_left.requires(()), warn.requires(()),
+    ensures
+        out matches Ok(found) ==> exists|c: C, n: u8, result: (C,P,Option<bool>)|
+            #[trigger] run.ensures((c,n), Ok(result)) && result.2 == Some(found)
+            && ((n == 0 && c == command) || (n == 1 && time_left.ensures((), true) && warn.ensures((), ())
+                && exists|prior: (C,P,Option<bool>)| #[trigger] run.ensures((command,0u8), Ok(prior))
+                    && prior.0 == c && prior.2 is None))
+            && (found ==> regular.ensures((&result.1,), Ok(true))
+                && rename.ensures((&result.1,), Ok(()))),
+))]
+fn run_get<C, P, E, R, T, W, I, M, F>(
+    command: C,
+    run: R,
+    time_left: T,
+    warn: W,
+    regular: I,
+    rename: M,
+    error: F,
+) -> Result<bool, E>
+where
+    R: Fn(C, u8) -> Result<(C, P, Option<bool>), E>,
+    T: Fn() -> bool,
+    W: Fn(),
+    I: FnOnce(&P) -> Result<bool, E>,
+    M: FnOnce(&P) -> Result<(), E>,
+    F: FnOnce(&'static str) -> E,
+{
+    let mut attempt = 0u8;
+    let mut next = command;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            attempt <= 1,
+            attempt == 0 ==> next == command,
+            attempt == 1 ==> time_left.ensures((), true) && warn.ensures((), ())
+                && exists|prior: (C,P,Option<bool>)| #[trigger] run.ensures((command,0u8), Ok(prior))
+                    && prior.0 == next && prior.2 is None,
+            forall|c: C, n: u8| #[trigger] run.requires((c,n)),
+            forall|p: &P| #[trigger] regular.requires((p,)),
+            forall|p: &P| #[trigger] rename.requires((p,)),
+            forall|msg: &str| #[trigger] error.requires((msg,)),
+            time_left.requires(()), warn.requires(()),
+        decreases 1 - attempt,
+    ))]
+    loop {
+        let (returned, payload, status) = run(next, attempt)?;
+        let Some(found) = status else {
+            if retry_cache_timeout(attempt, time_left()) {
+                warn();
+                next = returned;
+                attempt += 1;
+                continue;
+            }
+            return Err(error("compiler cache GET timed out"));
+        };
+        if !found {
+            return Ok(false);
+        }
+        if !regular(&payload)? {
+            return Err(error("invalid compiler cache payload"));
+        }
+        rename(&payload)?;
+        return Ok(true);
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -729,7 +1129,6 @@ pub mod runtime {
     use crate::publication_policy::{BRANCH, REPO};
     const FINAL: &str = "index.json";
     const CANDIDATE: &str = "candidate-index.json";
-    const LIMIT: u64 = 128 * 1024 * 1024;
 
     // verus-boundary 63b2ca7f07f72bfec0b95370a2649819beac6ab21522c0f4866b1ad2cd20c53d Return the child stdout for a successful process or expose its OS exit and stderr.
     fn checked(out: Output) -> Result<Vec<u8>> {
@@ -783,23 +1182,33 @@ pub mod runtime {
             .ok_or_else(|| format!("invalid {key}").into())
     }
 
+    // verus-boundary 85820f9e58116709ddf661f1fd5c701d9d0a6f7aada4af2e6b2d48cc07bfbad4 Decode the unsigned GitHub JSON id for github_id and convert None to the original error.
     fn identifier(row: &Value) -> Result<u64> {
-        row["id"]
-            .as_u64()
-            .filter(|n| *n != 0)
+        github_id(row["id"].as_u64().unwrap_or(0))
             .ok_or_else(|| "invalid GitHub id".into())
     }
 
+    impl<'a> AssetTable<'a, Value> for BTreeMap<&'a str, &'a Value> {
+        type Error = Box<dyn Error>;
+
+        // verus-boundary 72d55af130ee0926f2e7ec65529431ea613ad37bd679b1a97f0549960c18b560 Read the serde asset name and expose the native BTreeMap insertion collision to index_assets.
+        fn insert(&mut self, item: &'a Value) -> Result<bool> {
+            Ok(BTreeMap::insert(self, field(item, "name")?, item).is_some())
+        }
+
+        // verus-boundary 3b5750d7b6f5de8f99fac42248ef35ed919d0604f8cfc291966a01de210e0cef Convert the rejected asset name collision into the original boxed CLI error.
+        fn duplicate(&self) -> Self::Error {
+            "duplicate release asset".into()
+        }
+    }
+
+    // verus-boundary ce5e87bed2222decb8f4e7c9b26ce0dba364c7aa033c2d51752cfc06eb1bd739 Borrow the serde assets array and supply its output BTreeMap to index_assets for ordered insertion and duplicate rejection.
     pub(crate) fn assets(release: &Value) -> Result<BTreeMap<&str, &Value>> {
         let mut output = BTreeMap::new();
-        for item in release["assets"]
+        let items = release["assets"]
             .as_array()
-            .ok_or("missing release assets")?
-        {
-            if output.insert(field(item, "name")?, item).is_some() {
-                return Err("duplicate release asset".into());
-            }
-        }
+            .ok_or("missing release assets")?;
+        index_assets(items, &mut output)?;
         Ok(output)
     }
 
@@ -808,27 +1217,32 @@ pub mod runtime {
         format!("{:x}", Sha256::digest(data))
     }
 
+    // verus-boundary b3872bc40d943972465d28b8bccd9e85b360860d647b41e971ee5af70b14be70 Adapt GitHub JSON metadata, gh binary output, and sha2 to release_bytes, which checks admission and readback.
     pub(crate) fn read_bytes(asset: &Value) -> Result<Vec<u8>> {
-        let size = asset["size"]
-            .as_u64()
-            .filter(|n| (1..=LIMIT).contains(n))
-            .ok_or("invalid index size")?;
-        if asset["state"] != "uploaded" {
-            return Err("incomplete release asset".into());
-        }
-        let data = checked(
-            api(&format!("releases/assets/{}", identifier(asset)?))
-                .args(["-H", "Accept: application/octet-stream"])
-                .output()?,
-        )?;
-        if data.len() as u64 != size || asset["digest"] != format!("sha256:{}", sha(&data)) {
-            return Err("Release asset readback differs from metadata".into());
-        }
-        Ok(data)
+        release_bytes(
+            asset["size"].as_u64().unwrap_or(0),
+            asset["state"] == "uploaded",
+            asset["id"].as_u64().unwrap_or(0),
+            asset["digest"].as_str().unwrap_or_default(),
+            |id| {
+                checked(
+                    api(&format!("releases/assets/{id}"))
+                        .args(["-H", "Accept: application/octet-stream"])
+                        .output()?,
+                )
+            },
+            |bytes| format!("sha256:{}", sha(bytes)),
+            |message| message.into(),
+        )
     }
 
+    // verus-boundary 0618b543fd61c0b35c2645b0efa7dc60e01663d457e166fd419f12a7fd7183a3 Project the tag match and optional draft and prerelease booleans for regular_release.
     fn regular(release: &Value, tag: &str) -> bool {
-        release["tag_name"] == tag && release["draft"] == false && release["prerelease"] == false
+        regular_release(
+            release["tag_name"] == tag,
+            release["draft"].as_bool(),
+            release["prerelease"].as_bool(),
+        )
     }
 
     fn shard_owner(tag: &str, report: bool) -> bool {
@@ -2063,6 +2477,7 @@ pub mod runtime {
         )
     }
 
+    // verus-boundary 5bbcb77d1dc8332bd6725dfe53e4bfa1f9c6496a4773e4091970f2b17081f01a Write the scratch payload, invoke gh and supply its status and refreshed Release catalog to uploaded_index.
     fn upload(tag: &str, name: &str, data: &[u8]) -> Result<Value> {
         let dir = Scratch::new()?;
         let file = dir.0.join(name);
@@ -2073,14 +2488,12 @@ pub mod runtime {
             .output()?;
         // Another finalizer can win the same write. Always check the stored bytes.
         let refreshed = get(&format!("releases/tags/{tag}"))?;
-        if !regular(&refreshed, tag) {
-            return Err("module release changed during upload".into());
-        }
-        if let Some(item) = assets(&refreshed)?.get(name) {
-            return Ok((*item).clone());
-        }
-        checked(out)?;
-        Err("missing uploaded index".into())
+        uploaded_index(
+            regular(&refreshed, tag),
+            || Ok(assets(&refreshed)?.get(name).copied().cloned()),
+            || checked(out).map(|_| ()),
+            |message| message.into(),
+        )
     }
 
     struct ReleaseIndex<'a> {
@@ -2143,38 +2556,49 @@ pub mod runtime {
         Ok(super::store_index(&mut io, stored)?.item)
     }
 
-    fn finalize(release: &Value, tag: &str, report: bool, data: &[u8], digest: &str) -> Result<()> {
-        let mut final_asset = store_index(release, tag, FINAL, data, digest)?;
-        let readback = read_bytes(&final_asset)?;
-        if !equal_bytes(&readback, data) {
-            return Err("final index differs from verified input".into());
+    impl FinalIndex for ReleaseIndex<'_> {
+        type Asset = Value;
+        type Error = Box<dyn Error>;
+
+        // verus-boundary f050cccc2069410a99d60369a79534925305ac6cf1bbc02f90d325932419dc32 Decode the stored id and compare the JSON label with the supplied acceptance label.
+        fn current(&self, asset: &Value, label: &str) -> Result<(u64, bool)> {
+            Ok((identifier(asset)?, asset["label"] == label))
         }
-        let id = identifier(&final_asset)?;
-        let label = if report {
-            "verified-report-index"
-        } else {
-            "verified-compiler-index"
-        };
-        if final_asset["label"] != label {
-            final_asset = serde_json::from_slice(&checked(
+
+        // verus-boundary af814778db91bd8a8eb929ac951b0a2191f11ee1213e36202663cc04d8f361b4 Run gh PATCH on the selected id and decode its response without retrying a failed write.
+        fn patch(&mut self, id: u64, label: &str) -> Result<Value> {
+            Ok(serde_json::from_slice(&checked(
                 api(&format!("releases/assets/{id}"))
                     .args(["-X", "PATCH", "-f", &format!("label={label}")])
                     .output()?,
-            )?)?;
+            )?)?)
         }
-        if !accepted(
-            &readback,
-            data,
-            identifier(&final_asset)? == id && matches(&final_asset, data, digest),
-            verified_index(
-                field(&final_asset, "name")?.as_bytes(),
-                field(&final_asset, "label")?.as_bytes(),
-                report,
-            ),
-        ) {
-            return Err("acceptance label update did not persist".into());
+
+        // verus-boundary 01269af35d0492db05341043e8f0e987ca90f5f9fb92454a3917bb12bc4fed89 Adapt the returned JSON id, metadata, filename and label to matches and verified_index.
+        fn inspect(&self, asset: &Value, report: bool) -> Result<(u64, bool, bool)> {
+            Ok((
+                identifier(asset)?,
+                matches(asset, self.data, self.digest),
+                verified_index(
+                    field(asset, "name")?.as_bytes(),
+                    field(asset, "label")?.as_bytes(),
+                    report,
+                ),
+            ))
         }
-        Ok(())
+
+        // verus-boundary b024095c53276ff83830ce79771091f3a5f47337d8eb89122dc9436a127f9b3b Box the original CLI diagnostic for std::error::Error.
+        fn error(&self, message: &'static str) -> Self::Error {
+            message.into()
+        }
+    }
+
+    // verus-boundary f12263499054813c1264c3c2736bd5822483553620d3b1df9d5c5ee1146b2b84 Supply the stored index and its Release readback to finalize, propagating any transport failure.
+    fn finalize(release: &Value, tag: &str, report: bool, data: &[u8], digest: &str) -> Result<()> {
+        let final_asset = store_index(release, tag, FINAL, data, digest)?;
+        let readback = read_bytes(&final_asset)?;
+        let mut io = ReleaseIndex { tag, name: FINAL, data, digest };
+        super::finalize(&mut io, final_asset, report, data, &readback)
     }
 
     fn create_release(tag: &str, source: &str, report: bool) -> Result<Value> {
@@ -2236,27 +2660,28 @@ pub mod runtime {
         Ok(())
     }
 
+    // verus-boundary f816c1414353754bc89ef82d5bcc82f72d2bb02f7ce215aba42bab1c263a437a Connect the job flag, SDK or process output and stderr warning to module_put_failed and cache_call.
     fn cache_module(key: &str, digest: &str, file: &std::path::Path) {
-        if env::var("LEAN_MODULE_ACTIONS_CACHE").as_deref() != Ok("1") {
-            return;
-        }
-        if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
-            if checkpoint_sdk::runtime::module_put(key, digest, file).is_err() {
-                eprintln!("Actions cache put unavailable for {key}");
-            }
-            return;
-        }
-        let saved = Command::new("node")
-            .args([
-                ".github/actions/lean-cache-shards/run.mjs",
-                "module-put",
-                key,
-                digest,
-            ])
-            .arg(file)
-            .stdout(std::process::Stdio::null())
-            .status();
-        if !saved.is_ok_and(|s| s.success()) {
+        let flag = env::var("LEAN_MODULE_ACTIONS_CACHE");
+        if module_put_failed(flag.as_deref().ok(), || {
+            cache_call(
+                BOUND_CACHE,
+                || checkpoint_sdk::runtime::module_put(key, digest, file).is_ok(),
+                || {
+                    Command::new("node")
+                        .args([
+                            ".github/actions/lean-cache-shards/run.mjs",
+                            "module-put",
+                            key,
+                            digest,
+                        ])
+                        .arg(file)
+                        .stdout(std::process::Stdio::null())
+                        .status()
+                        .is_ok_and(|s| s.success())
+                },
+            )
+        }) {
             eprintln!("Actions cache put unavailable for {key}");
         }
     }
@@ -2804,51 +3229,73 @@ pub mod runtime {
         }
     }
 
+    const BOUND_CACHE: bool = option_env!("LEAN_CACHE_REPOSITORY").is_some();
+
+    // verus-boundary ec6db0dff7d65625c87fca175636078cd6352abba477ae93ea15205b31fa1782 Connect cache_call to the Rust inventory reader and the original process, scratch JSON, and diagnostic streams.
     pub(crate) fn compiler_inventory(kind: &str) -> Result<Value> {
-        if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
-            return compiler_checkpoint::runtime::compiler_entries(kind);
-        }
-        let scratch = Scratch::new()?;
-        let file = scratch.0.canonicalize()?.join("entries.json");
-        let output = Command::new("node")
-            .args([
-                ".github/actions/lean-cache-shards/run.mjs",
-                "compiler-cache-list",
-                kind,
-            ])
-            .arg(&file)
-            .output()?;
-        if !output.stdout.is_empty() {
-            eprint!("{}", String::from_utf8_lossy(&output.stdout));
-        }
-        checked(output)?;
-        Ok(serde_json::from_slice(&fs::read(file)?)?)
+        cache_call(
+            BOUND_CACHE,
+            || compiler_checkpoint::runtime::compiler_entries(kind),
+            || {
+                let scratch = Scratch::new()?;
+                let file = scratch.0.canonicalize()?.join("entries.json");
+                let output = Command::new("node")
+                    .args([
+                        ".github/actions/lean-cache-shards/run.mjs",
+                        "compiler-cache-list",
+                        kind,
+                    ])
+                    .arg(&file)
+                    .output()?;
+                if !output.stdout.is_empty() {
+                    eprint!("{}", String::from_utf8_lossy(&output.stdout));
+                }
+                checked(output)?;
+                Ok(serde_json::from_slice(&fs::read(file)?)?)
+            },
+        )
     }
 
+    // verus-boundary 2b00af0f51ab5adea170fd26d27908c705aed53b6533a1591a92cf3fe824fcc0 Supply the pinned SDK and original process transports to cache_call with the same key, digest, length and path.
+    fn cache_put(
+        kind: &str,
+        id: &str,
+        digest: &str,
+        size: u64,
+        file: &std::path::Path,
+    ) -> Result<()> {
+        cache_call(
+            BOUND_CACHE,
+            || checkpoint_sdk::runtime::put(kind, id, digest, size, file),
+            || {
+                checked(
+                    Command::new("node")
+                        .args([
+                            ".github/actions/lean-cache-shards/run.mjs",
+                            "compiler-cache-put",
+                            kind,
+                            id,
+                            digest,
+                            &size.to_string(),
+                        ])
+                        .arg(file)
+                        .output()?,
+                )?;
+                Ok(())
+            },
+        )
+    }
+
+    // verus-boundary feca500f4c6f8a444a154b819491b53ca944824a6e8da74d748a892d74ab2185 Write the catalog bytes to the scratch file and pass their sha2 digest as both ID and expected digest.
     pub(crate) fn put_catalog(data: &[u8]) -> Result<()> {
         let scratch = Scratch::new()?;
         let file = scratch.0.canonicalize()?.join("catalog.json");
         fs::write(&file, data)?;
         let id = sha(data);
-        if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
-            return checkpoint_sdk::runtime::put("catalog", &id, &id, data.len() as u64, &file);
-        }
-        checked(
-            Command::new("node")
-                .args([
-                    ".github/actions/lean-cache-shards/run.mjs",
-                    "compiler-cache-put",
-                    "catalog",
-                    &id,
-                    &id,
-                    &data.len().to_string(),
-                ])
-                .arg(file)
-                .output()?,
-        )?;
-        Ok(())
+        cache_put("catalog", &id, &id, data.len() as u64, &file)
     }
 
+    // verus-boundary 2171f9cedad7834c7f62049a69205593faad7b7bc62c42692a384e242b8eb65f Poll the OS child against the monotonic deadline, terminating and reaping it on expiration or wait error.
     fn wait_get(cmd: &mut Command, deadline: Instant) -> Result<Option<ExitStatus>> {
         if Instant::now() >= deadline {
             return Ok(None);
@@ -2876,36 +3323,31 @@ pub mod runtime {
         }
     }
 
+    // verus-boundary f6a6807f0f720e778178bc50d60467acafe73fbc8da276de9279a41b2c240c2d Supply per-attempt scratch paths, clock, child command and filesystem callbacks to run_get.
     fn get_with_retry(
-        mut command: impl FnMut(&Scratch, &std::path::Path, Instant) -> Result<Option<bool>>,
+        command: impl FnMut(&Scratch, &std::path::Path, Instant) -> Result<Option<bool>>,
         scratch: &Scratch,
         file: &std::path::Path,
         deadline: Instant,
         per_attempt: Duration,
     ) -> Result<bool> {
-        for attempt in 0..=1 {
-            let dir = scratch.0.join(format!("get-{attempt}"));
-            fs::create_dir(&dir)?;
-            let stage = Scratch(dir);
-            let payload = stage.0.canonicalize()?.join("payload");
-            let until = deadline.min(Instant::now() + per_attempt);
-            let Some(found) = command(&stage, &payload, until)? else {
-                if retry_cache_timeout(attempt, Instant::now() < deadline) {
-                    eprintln!("Compiler cache GET timed out, retrying once");
-                    continue;
-                }
-                return Err("compiler cache GET timed out".into());
-            };
-            if !found {
-                return Ok(false);
-            }
-            if !fs::symlink_metadata(&payload)?.is_file() {
-                return Err("invalid compiler cache payload".into());
-            }
-            fs::rename(payload, file)?;
-            return Ok(true);
-        }
-        Err("compiler cache GET timed out".into())
+        run_get(
+            command,
+            |mut command, attempt| {
+                let dir = scratch.0.join(format!("get-{attempt}"));
+                fs::create_dir(&dir)?;
+                let stage = Scratch(dir);
+                let payload = stage.0.canonicalize()?.join("payload");
+                let until = deadline.min(Instant::now() + per_attempt);
+                let status = command(&stage, &payload, until)?;
+                Ok((command, (stage, payload), status))
+            },
+            || Instant::now() < deadline,
+            || eprintln!("Compiler cache GET timed out, retrying once"),
+            |(_, path)| Ok(fs::symlink_metadata(path)?.is_file()),
+            |(_, path)| Ok(fs::rename(path, file)?),
+            |message| message.into(),
+        )
     }
 
     #[cfg(test)]
@@ -2953,6 +3395,120 @@ pub mod runtime {
         }
     }
 
+    #[test]
+    fn release_and_catalog_readback() {
+        let one = json!({"name":"index.json","id":9});
+        let other = json!({"name":"candidate-index.json","id":7});
+        let release = json!({"assets":[one,other]});
+        let indexed = assets(&release).unwrap();
+        assert_eq!(indexed["index.json"], &one);
+        assert_eq!(indexed["candidate-index.json"], &other);
+        for bad in [
+            json!({}),
+            json!({"assets":[one,one]}),
+            json!({"assets":[{}]}),
+        ] {
+            assert!(assets(&bad).is_err());
+        }
+        let hash = |b: &Vec<u8>| format!("sha256:{}", sha(b));
+        let bytes = b"index".to_vec();
+        let expected = hash(&bytes);
+        for (size, uploaded, id, msg) in [
+            (0, false, 0, "invalid index size"),
+            (LIMIT + 1, true, 1, "invalid index size"),
+            (1, false, 0, "incomplete release asset"),
+            (LIMIT, true, 0, "invalid GitHub id"),
+        ] {
+            assert_eq!(
+                release_bytes(size, uploaded, id, &expected, |_| panic!(), hash, |m| m),
+                Err(msg)
+            );
+        }
+        let fetch = |id| {
+            assert_eq!(id, 9);
+            Ok(bytes.clone())
+        };
+        assert_eq!(
+            release_bytes(5, true, 9, &expected, fetch, hash, |m| m),
+            Ok(bytes.clone())
+        );
+        assert_eq!(
+            release_bytes(5, true, 9, &expected, |_| Err("denied"), hash, |m| m),
+            Err("denied")
+        );
+        for (size, digest) in [(4, expected.as_str()), (5, "wrong")] {
+            assert_eq!(
+                release_bytes(size, true, 9, digest, fetch, hash, |m| m),
+                Err("Release asset readback differs from metadata")
+            );
+        }
+
+        let id = sha(&bytes);
+        let catalog = |get, size, data: &[u8]| {
+            catalog_bytes(
+                &id,
+                5,
+                || get,
+                || Ok(size),
+                || Ok(data.to_vec()),
+                |v| sha(v),
+                |m| m,
+            )
+        };
+        assert_eq!(catalog(Ok(true), 5, &bytes), Ok(Some(bytes.clone())));
+        assert_eq!(catalog(Ok(false), 0, b""), Ok(None));
+        assert_eq!(catalog(Err("denied"), 0, b""), Err("denied"));
+        assert_eq!(
+            catalog(Ok(true), 4, &bytes),
+            Err("compiler catalog length mismatch")
+        );
+        for altered in [b"index!".as_slice(), b"wrong"] {
+            assert_eq!(
+                catalog(Ok(true), 5, altered),
+                Err("compiler catalog digest mismatch")
+            );
+        }
+        assert_eq!(
+            cache_call(true, || Err::<(), _>("sdk"), || panic!()),
+            Err("sdk")
+        );
+        assert_eq!(cache_call(false, || panic!(), || 4), 4);
+        assert_eq!(get_exit(Some(0), || "error"), Ok(true));
+        assert_eq!(get_exit(Some(4), || "error"), Ok(false));
+        for code in [Some(5), Some(1), None] {
+            assert_eq!(get_exit(code, || "error"), Err("error"));
+        }
+        assert!(!module_hit(false, || panic!(), || panic!()));
+        assert!(!module_hit(true, || false, || panic!()));
+        assert!(!module_hit(true, || true, || false));
+        assert!(module_hit(true, || true, || true));
+        assert!(!module_put_failed(None, || panic!()));
+        assert!(!module_put_failed(Some("true"), || panic!()));
+        assert!(!module_put_failed(Some("1"), || true));
+        assert!(module_put_failed(Some("1"), || false));
+        for status in [Ok(Some(false)), Err("denied"), Ok(None), Ok(Some(true))] {
+            let result = run_get(
+                (),
+                |(), attempt| {
+                    assert_eq!(attempt, 0);
+                    Ok(((), (), status?))
+                },
+                || false,
+                || panic!("retry without budget"),
+                |_| Ok(false),
+                |_| panic!("unverified payload"),
+                |message| message,
+            );
+            match status {
+                Ok(Some(false)) => assert_eq!(result, Ok(false)),
+                Err(e) => assert_eq!(result, Err(e)),
+                Ok(None) => assert_eq!(result, Err("compiler cache GET timed out")),
+                Ok(Some(true)) => assert_eq!(result, Err("invalid compiler cache payload")),
+            }
+        }
+    }
+
+    // verus-boundary 7a82859b1ba4519419fce977b3f6a51f8019424bcb83d7df301e6d9067dfc341 Adapt the configured deadline, SDK and original child status to cache_call, get_exit and run_get.
     fn cache_get(
         kind: &str,
         id: &str,
@@ -2968,34 +3524,38 @@ pub mod runtime {
             .ok_or_else(|| format!("{TIMEOUT} must be 1..21600"))?;
         get_with_retry(
             |stage, payload, until| {
-                if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
-                    return checkpoint_sdk::runtime::get(kind, id, digest, size, payload, until);
-                }
-                let mut cmd = Command::new("node");
-                cmd.args([
-                    ".github/actions/lean-cache-shards/run.mjs",
-                    "compiler-cache-get",
-                    kind,
-                    id,
-                    digest,
-                    &size.to_string(),
-                ]);
-                cmd.arg(payload);
-                if let Some(temp) = env::var_os("RUNNER_TEMP") {
-                    let sdk = PathBuf::from(temp).join("lean-actions-sdk");
-                    fs::create_dir_all(&sdk)?;
-                    std::os::unix::fs::symlink(
-                        sdk.canonicalize()?,
-                        stage.0.join("lean-actions-sdk"),
-                    )?;
-                    cmd.env("RUNNER_TEMP", &stage.0).env("TMPDIR", &stage.0);
-                }
-                match wait_get(&mut cmd, until)? {
-                    None => Ok(None),
-                    Some(status) if status.code() == Some(4) => Ok(Some(false)),
-                    Some(status) if status.success() => Ok(Some(true)),
-                    Some(status) => Err(format!("compiler cache GET failed: {status}").into()),
-                }
+                cache_call(
+                    BOUND_CACHE,
+                    || checkpoint_sdk::runtime::get(kind, id, digest, size, payload, until),
+                    || {
+                        let mut cmd = Command::new("node");
+                        cmd.args([
+                            ".github/actions/lean-cache-shards/run.mjs",
+                            "compiler-cache-get",
+                            kind,
+                            id,
+                            digest,
+                            &size.to_string(),
+                        ]);
+                        cmd.arg(payload);
+                        if let Some(temp) = env::var_os("RUNNER_TEMP") {
+                            let sdk = PathBuf::from(temp).join("lean-actions-sdk");
+                            fs::create_dir_all(&sdk)?;
+                            std::os::unix::fs::symlink(
+                                sdk.canonicalize()?,
+                                stage.0.join("lean-actions-sdk"),
+                            )?;
+                            cmd.env("RUNNER_TEMP", &stage.0).env("TMPDIR", &stage.0);
+                        }
+                        wait_get(&mut cmd, until)?
+                            .map(|s| {
+                                get_exit(s.code(), || {
+                                    format!("compiler cache GET failed: {s}").into()
+                                })
+                            })
+                            .transpose()
+                    },
+                )
             },
             scratch,
             file,
@@ -3004,36 +3564,29 @@ pub mod runtime {
         )
     }
 
+    // verus-boundary b48634dc312c2e6cf6daae28daf2abfca96e9cf07a211810949acf39e1e10f25 Supply the GET transport, file length, byte read and sha2 callbacks to catalog_bytes.
     pub(crate) fn cache_catalog(id: &str, size: u64) -> Result<Option<Vec<u8>>> {
         let scratch = Scratch::new()?;
         let file = scratch.0.canonicalize()?.join("catalog.json");
-        if !cache_get("catalog", id, id, size, &scratch, &file)? {
-            return Ok(None);
-        }
-        if fs::metadata(&file)?.len() != size {
-            return Err("compiler catalog length mismatch".into());
-        }
-        let bytes = fs::read(file)?;
-        if bytes.len() as u64 != size || sha(&bytes) != id {
-            return Err("compiler catalog digest mismatch".into());
-        }
-        Ok(Some(bytes))
+        catalog_bytes(
+            id,
+            size,
+            || cache_get("catalog", id, id, size, &scratch, &file),
+            || Ok(fs::metadata(&file)?.len()),
+            || Ok(fs::read(&file)?),
+            |bytes| sha(bytes),
+            |message| message.into(),
+        )
     }
 
+    // verus-boundary 61b662b02ddd6062d9b0d68d30227c831f63a402efcaf31665998db4801c85c8 Supply symlink metadata and stream the file through sha2 for the check_payload length and digest check.
     fn verified_payload(path: &std::path::Path, size: u64, digest: &str) -> Result<bool> {
         let info = fs::symlink_metadata(path)?;
-        if !info.is_file() || info.len() != size {
-            return Ok(false);
-        }
-        let mut hasher = Sha256::new();
-        let actual = std::io::copy(&mut fs::File::open(path)?, &mut hasher)?;
-        let computed = format!("{:x}", hasher.finalize());
-        Ok(payload_matches(
-            size,
-            actual,
-            digest.as_bytes(),
-            computed.as_bytes(),
-        ))
+        check_payload(info.is_file(), info.len(), size, digest.as_bytes(), || {
+            let mut hasher = Sha256::new();
+            let actual = std::io::copy(&mut fs::File::open(path)?, &mut hasher)?;
+            Ok((actual, format!("{:x}", hasher.finalize()).into_bytes()))
+        })
     }
 
     fn check_unit_header(path: &std::path::Path, fp: &str) -> Result<()> {
@@ -3115,22 +3668,28 @@ pub mod runtime {
             }
         } else {
             let key = field(row, "key")?;
-            let cached = env::var("LEAN_MODULE_ACTIONS_CACHE").as_deref() == Ok("1")
-                && (if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
-                    checkpoint_sdk::runtime::module_get(key, digest, &file).is_ok()
-                } else {
-                    Command::new("node")
-                        .args([
-                            ".github/actions/lean-cache-shards/run.mjs",
-                            "module-get",
-                            key,
-                            digest,
-                        ])
-                        .arg(&file)
-                        .output()
-                        .is_ok_and(|out| out.status.success())
-                })
-                && verified_payload(&file, size, digest).unwrap_or(false);
+            let cached = module_hit(
+                env::var("LEAN_MODULE_ACTIONS_CACHE").as_deref() == Ok("1"),
+                || {
+                    cache_call(
+                        BOUND_CACHE,
+                        || checkpoint_sdk::runtime::module_get(key, digest, &file).is_ok(),
+                        || {
+                            Command::new("node")
+                                .args([
+                                    ".github/actions/lean-cache-shards/run.mjs",
+                                    "module-get",
+                                    key,
+                                    digest,
+                                ])
+                                .arg(&file)
+                                .output()
+                                .is_ok_and(|out| out.status.success())
+                        },
+                    )
+                },
+                || verified_payload(&file, size, digest).unwrap_or(false),
+            );
             if !cached {
                 // A failed optional cache read may leave a partial archive.
                 payload = scratch.0.join("release");
@@ -4560,23 +5119,7 @@ pub mod runtime {
             fs::hard_link(archive, dest)?;
         } else {
             let id = row["cache_id"].as_str().unwrap_or(key);
-            if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
-                checkpoint_sdk::runtime::put("unit", id, field(&row, "sha256")?, bytes, &archive)?;
-            } else {
-                checked(
-                    Command::new("node")
-                        .args([
-                            ".github/actions/lean-cache-shards/run.mjs",
-                            "compiler-cache-put",
-                            "unit",
-                            id,
-                            field(&row, "sha256")?,
-                            &bytes.to_string(),
-                        ])
-                        .arg(archive)
-                        .output()?,
-                )?;
-            }
+            cache_put("unit", id, field(&row, "sha256")?, bytes, &archive)?;
             row["version"] = json!("actions-cache");
         }
         Ok(row)
@@ -5401,6 +5944,7 @@ pub mod runtime {
         ))
     }
 
+    // verus-boundary 3e67c057ddef39e85d8e1a152cbaf0621edd39d469e9904e822164fab87d96d5 Append the original matrix and nonempty lane flag to the optional Actions output file.
     pub(crate) fn compiler_outputs(lanes: usize) -> Result<()> {
         use std::io::Write;
         if let Some(output) = env::var_os("GITHUB_OUTPUT").filter(|s| !s.is_empty()) {
