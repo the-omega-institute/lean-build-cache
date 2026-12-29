@@ -1,4 +1,6 @@
 //! Ask Lake whether a single target can be used without a build or cache fetch.
+pub mod module_promotion;
+pub mod module_publication;
 pub mod admission;
 #[path = "compiler_pin.rs"]
 pub mod compiler_pin;
