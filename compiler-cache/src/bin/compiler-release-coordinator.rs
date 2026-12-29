@@ -28,10 +28,82 @@ fn reader_options(pending: bool, resume: bool) -> bool {
     !resume || pending
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (expected == supplied)))]
+fn complete_scopes(expected: usize, supplied: usize) -> bool {
+    expected == supplied
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (known && distinct)))]
+fn valid_scope(known: bool, distinct: bool) -> bool {
+    known && distinct
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (needs_shard && prepared)))]
+fn refresh_resume(needs_shard: bool, prepared: bool) -> bool {
+    needs_shard && prepared
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (waiting > 0 || lanes > 0 || running > 0)))]
+fn work_left(waiting: usize, lanes: usize, running: usize) -> bool {
+    waiting != 0 || lanes != 0 || running != 0
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+  ok == (status == 429 || (status == 403 && (after || exhausted || message)))
+))]
+fn is_limited(status: u16, after: bool, exhausted: bool, message: bool) -> bool {
+    status == 429 || status == 403 && (exhausted || after || message)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (attempt < 3 && (limited || (status==0 && interrupted) ||
+        status==404 || status==408 || status==500 || status==502 || status==503 || status==504))
+))]
+fn retry_read(attempt: u8, status: u16, limited: bool, interrupted: bool) -> bool {
+    attempt < 3
+        && (limited
+            || (status == 0 && interrupted)
+            || status == 404
+            || status == 408
+            || status == 500
+            || status == 502
+            || status == 503
+            || status == 504)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+   ok == (explicit_retry && attempt < 4 && seconds > 0)
+))]
+fn retry_post(explicit_retry: bool, attempt: u8, seconds: u64) -> bool {
+    explicit_retry && attempt < 4 && seconds > 0
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+   ok == (status==200 && validator && size<=4194304)
+))]
+fn cache_page(status: u16, validator: bool, size: usize) -> bool {
+    status == 200 && validator && size <= 4 * 1024 * 1024
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(all => ensures all == (runs > 80)))]
+fn all_pages(runs: usize) -> bool {
+    runs > 80
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(pause => ensures pause == (!completed && wait)))]
+fn wave_pause(completed: bool, wait: bool) -> bool {
+    !completed && wait
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(valid => ensures valid == (count>0 && (matrix || count==1))))]
+fn group_count(count: usize, matrix: bool) -> bool {
+    count != 0 && (matrix || count == 1)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::env;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -178,7 +250,7 @@ pub mod runtime {
                 reader,
             );
         }
-        Err("dispatch requires the coordinator transport".into())
+        dispatch(opts)
     }
 
     pub fn entry() -> ExitCode {
@@ -196,6 +268,1319 @@ pub mod runtime {
                 ExitCode::FAILURE
             }
         }
+    }
+
+    use serde_json::Map;
+    use std::collections::{BTreeMap, BTreeSet};
+    type Rows = Map<String, Value>;
+    type Keys = BTreeSet<String>;
+    type Lanes = BTreeSet<u64>;
+    pub type Group = (String, Vec<Value>);
+    type Assignment = (u64, String, Vec<Value>, Value);
+    type Query<'a> = dyn FnMut(&str, &Value) -> Result<Value> + 'a;
+
+    fn object(v: &Value) -> Result<&Rows> {
+        v.as_object()
+            .ok_or_else(|| "expected a compiler object".into())
+    }
+    fn array(v: &Value) -> Result<&Vec<Value>> {
+        v.as_array()
+            .ok_or_else(|| "expected a compiler list".into())
+    }
+    fn unit(v: &Value) -> Result<&str> {
+        v.as_str().ok_or_else(|| "invalid compiler unit".into())
+    }
+    fn lane(v: &Value) -> Result<u64> {
+        v.as_u64().ok_or_else(|| "invalid compiler lane".into())
+    }
+
+    pub fn admission(plan: &Value, query: &mut Query<'_>) -> Result<()> {
+        query(
+            "check-compiler-release",
+            &json!({"kind":plan["kind"],"version":plan["version"],"source":plan["source"]}),
+        )?;
+        Ok(())
+    }
+
+    pub struct Schedule<'a> {
+        pub plan: &'a Value,
+        units: &'a Rows,
+        required: Keys,
+        pub receipts: Rows,
+        pub waiting: Keys,
+        pub lanes: Lanes,
+        pub finished: Lanes,
+        lane_units: Rows,
+        graph: Rows,
+    }
+
+    impl<'a> Schedule<'a> {
+        pub fn new(
+            plan: &'a Value,
+            mut pending: Value,
+            receipts: Value,
+            query: &mut Query<'_>,
+        ) -> Result<Self> {
+            let units = object(&plan["compiler_dag"]["units"])?;
+            let count = array(&plan["lanes"])?.len() as u64;
+            query(
+                "check-compiler-schedule",
+                &json!({"units":units,"lane_count":count,"pending":pending,"receipts":receipts}),
+            )?;
+            let required: Keys = serde_json::from_value(pending["units"].take())?;
+            let lanes: Lanes = serde_json::from_value(pending["lanes"].take())?;
+            let lane_units = serde_json::from_value(pending["lane_units"].take())?;
+            let receipts: Rows = serde_json::from_value(receipts)?;
+            let waiting = required
+                .iter()
+                .filter(|k| !receipts.contains_key(*k))
+                .cloned()
+                .collect();
+            let finished = (0..count).filter(|i| !lanes.contains(i)).collect();
+            let mut graph = Rows::new();
+            for k in &required {
+                let u = units.get(k).ok_or("unknown pending unit")?;
+                graph.insert(k.clone(), json!({"rank":u["rank"],"deps":u["deps"]}));
+            }
+            Ok(Self {
+                plan,
+                units,
+                required,
+                receipts,
+                waiting,
+                lanes,
+                finished,
+                lane_units,
+                graph,
+            })
+        }
+
+        fn request(&self) -> Value {
+            let lanes: Rows = self
+                .lanes
+                .iter()
+                .map(|i| i.to_string())
+                .map(|s| (s.clone(), self.lane_units[&s].clone()))
+                .collect();
+            json!({"units":self.graph,"waiting":self.waiting,"received":self.receipts.keys().collect::<Vec<_>>(),"lanes":lanes})
+        }
+
+        pub fn receipt_groups(
+            &self,
+            groups: &[Group],
+            query: &mut Query<'_>,
+        ) -> Result<Vec<Value>> {
+            if groups.is_empty() {
+                return Ok(Vec::new());
+            }
+            let units: Rows = self
+                .units
+                .iter()
+                .map(|(k, u)| (k.clone(), json!({"deps":u["deps"],"members":u["members"]})))
+                .collect();
+            let mut request =
+                json!({"units":units,"received":self.receipts.keys().collect::<Vec<_>>()});
+            if groups.iter().any(|g| g.0 == "shards") {
+                request["lanes"] = self.plan["lanes"].clone();
+                request["shards"] = Value::Object(
+                    object(&self.plan["shards"])?
+                        .iter()
+                        .map(|(k, s)| (k.clone(), json!({"members":s["members"]})))
+                        .collect(),
+                );
+            }
+            let mut projected = Vec::with_capacity(groups.len());
+            for chunk in groups.chunks(256) {
+                request["groups"] = json!(chunk);
+                let scopes = query("compiler-receipt-scopes", &request)?;
+                let scopes = array(&scopes)?;
+                if !complete_scopes(chunk.len(), scopes.len()) {
+                    return Err("incomplete compiler receipt scopes".into());
+                }
+                for keys in scopes {
+                    let mut scope = Rows::new();
+                    for value in array(keys)? {
+                        let k = unit(value)?;
+                        if !valid_scope(self.receipts.contains_key(k), !scope.contains_key(k)) {
+                            return Err("invalid compiler receipt scope".into());
+                        }
+                        scope.insert(k.to_string(), self.receipts[k].clone());
+                    }
+                    projected.push(Value::Object(scope));
+                }
+            }
+            Ok(projected)
+        }
+
+        pub fn assign(
+            &mut self,
+            serial: u64,
+            groups: Vec<Group>,
+            scopes: Vec<Value>,
+        ) -> Result<Vec<Assignment>> {
+            if !complete_scopes(groups.len(), scopes.len()) {
+                return Err("incomplete compiler receipt scopes".into());
+            }
+            let mut assignments = Vec::new();
+            for (idx, ((phase, values), scope)) in groups.into_iter().zip(scopes).enumerate() {
+                for v in &values {
+                    if phase == "shards" {
+                        self.lanes.remove(&lane(v)?);
+                    } else {
+                        self.waiting.remove(unit(v)?);
+                    }
+                }
+                assignments.push((
+                    serial
+                        .checked_add(idx as u64 + 1)
+                        .ok_or("batch id overflow")?,
+                    phase,
+                    values,
+                    scope,
+                ));
+            }
+            Ok(assignments)
+        }
+
+        pub fn accept(
+            &mut self,
+            phase: &str,
+            assignment: &[Value],
+            result: Value,
+            query: &mut Query<'_>,
+        ) -> Result<()> {
+            let units: Rows = assignment
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|k| self.units.get(k).map(|row| (k.to_owned(), row.clone())))
+                .collect();
+            query(
+                "check-compiler-batch",
+                &json!({"phase":phase,"assignment":assignment,"units":units,"receipts":result}),
+            )?;
+            if phase == "shards" {
+                self.finished
+                    .extend(assignment.iter().map(lane).collect::<Result<Vec<_>>>()?);
+            } else {
+                self.receipts.extend(object(&result)?.clone());
+            }
+            Ok(())
+        }
+    }
+
+    use process_control::{ChildExt, Control};
+    use std::time::{Duration, Instant};
+    use time::OffsetDateTime;
+
+    pub struct Output {
+        pub success: bool,
+        pub stdout: Vec<u8>,
+        pub stderr: Vec<u8>,
+    }
+    pub trait Exec {
+        fn command(
+            &mut self,
+            program: &str,
+            args: &[String],
+            input: Option<&[u8]>,
+            seconds: u64,
+        ) -> Result<Option<Output>>;
+        fn pause(&mut self, seconds: u64);
+        fn now(&self) -> i64;
+    }
+
+    // The original process boundary captures both streams while enforcing the
+    // timeout. A file on stdin also avoids blocking on a full pipe before wait().
+    struct Process(PathBuf);
+    impl Exec for Process {
+        fn command(
+            &mut self,
+            name: &str,
+            args: &[String],
+            input: Option<&[u8]>,
+            seconds: u64,
+        ) -> Result<Option<Output>> {
+            let stdin = match input {
+                Some(data) => {
+                    let file = self.0.join("stdin.json");
+                    fs::write(&file, data)?;
+                    Stdio::from(fs::File::open(file)?)
+                }
+                None => Stdio::null(),
+            };
+            let out = Command::new(name)
+                .args(args)
+                .stdin(stdin)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?
+                .controlled_with_output()
+                .time_limit(Duration::from_secs(seconds))
+                .terminate_for_timeout()
+                .wait()?;
+            Ok(out.map(|o| Output {
+                success: o.status.success(),
+                stdout: o.stdout,
+                stderr: o.stderr,
+            }))
+        }
+        fn pause(&mut self, seconds: u64) {
+            std::thread::sleep(Duration::from_secs(seconds))
+        }
+        fn now(&self) -> i64 {
+            OffsetDateTime::now_utc().unix_timestamp()
+        }
+    }
+
+    type Headers = BTreeMap<String, String>;
+    struct Saved {
+        endpoint: String,
+        etag: String,
+        body: Vec<u8>,
+    }
+    pub struct Api<E> {
+        pub exec: E,
+        repo: String,
+        page: Option<Saved>,
+    }
+
+    fn etag_value(s: &str) -> &str {
+        s.strip_prefix("W/").unwrap_or(s)
+    }
+    fn validator(s: &str) -> bool {
+        etag_value(s)
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .is_some_and(|v| v.bytes().all(|b| b == b'!' || (b'#'..=b'~').contains(&b)))
+    }
+    fn parse_response(bytes: Vec<u8>, pages: bool) -> Result<(u16, Headers, Vec<u8>)> {
+        let mut headers = Headers::new();
+        if pages || !bytes.starts_with(b"HTTP/") {
+            return Ok((0, headers, bytes));
+        }
+        let (n, skip) = bytes
+            .windows(4)
+            .position(|s| s == b"\r\n\r\n")
+            .map(|i| (i, 4))
+            .or_else(|| bytes.windows(2).position(|s| s == b"\n\n").map(|i| (i, 2)))
+            .ok_or("missing GitHub response body")?;
+        let head = String::from_utf8_lossy(&bytes[..n]);
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .ok_or("missing GitHub status")?
+            .parse()?;
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+            }
+        }
+        Ok((status, headers, bytes[n + skip..].to_vec()))
+    }
+    fn diagnostic(code: u16, headers: &Headers, message: &str) -> String {
+        let mut parts = Vec::new();
+        if code != 0 {
+            parts.push(format!("HTTP {code}"));
+        }
+        for name in ["Retry-After", "X-GitHub-Request-Id"] {
+            if let Some(value) = headers.get(&name.to_lowercase()).filter(|v| !v.is_empty()) {
+                parts.push(format!("{name}: {value}"));
+            }
+        }
+        [parts.join(", "), message.to_owned()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(": ")
+    }
+    fn status_in_message(m: &str) -> u16 {
+        for (i, _) in m.match_indices("HTTP ") {
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            let rest = &m[i + 5..];
+            if m[..i].chars().next_back().is_some_and(word) || rest.chars().nth(3).is_some_and(word)
+            {
+                continue;
+            }
+            if let Some(code) = rest
+                .get(..3)
+                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|s| s.parse().ok())
+            {
+                return code;
+            }
+        }
+        0
+    }
+    fn delay(headers: &Headers, attempt: u8, limited: bool, now: i64) -> u64 {
+        let mut seconds = 1u64 << attempt;
+        if !limited {
+            return seconds;
+        }
+        seconds *= 60;
+        if let Some(after) = headers.get("retry-after") {
+            use time::format_description::well_known::Rfc2822;
+            if let Ok(n) = after.parse::<u64>() {
+                seconds = n.max(1);
+            } else if let Ok(d) = OffsetDateTime::parse(after, &Rfc2822) {
+                seconds = d.unix_timestamp().saturating_sub(now).max(1) as u64;
+            }
+        }
+        if headers
+            .get("x-ratelimit-remaining")
+            .is_some_and(|v| v == "0")
+        {
+            if let Some(reset) = headers
+                .get("x-ratelimit-reset")
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                seconds = seconds.max(reset.saturating_add(1).saturating_sub(now.max(0) as u64));
+            }
+        }
+        seconds
+    }
+
+    impl<E: Exec> Api<E> {
+        pub fn new(repo: String, exec: E) -> Self {
+            Self {
+                repo,
+                exec,
+                page: None,
+            }
+        }
+        pub fn read(
+            &mut self,
+            endpoint: &str,
+            pages: bool,
+            conditional: bool,
+        ) -> Result<(Vec<u8>, Headers)> {
+            if pages && conditional {
+                return Err("only single-page GETs can use conditional requests".into());
+            }
+            let mut attempt = 0;
+            loop {
+                let saved = self
+                    .page
+                    .as_ref()
+                    .filter(|p| conditional && p.endpoint == endpoint);
+                let mut args = vec!["api".into(), "--allow-escape-sequences".into()];
+                if let Some(p) = saved {
+                    args.extend(["-H".into(), format!("If-None-Match: {}", p.etag)]);
+                }
+                if pages {
+                    args.extend(["--paginate".into(), "--slurp".into()]);
+                } else {
+                    args.push("--include".into());
+                }
+                args.push(format!("repos/{}/{endpoint}", self.repo));
+                let Some(output) = self.exec.command("gh", &args, None, 120)? else {
+                    if !retry_read(attempt, 0, false, true) {
+                        return Err(format!("GitHub {endpoint} timed out").into());
+                    }
+                    self.exec.pause(1 << attempt);
+                    attempt += 1;
+                    continue;
+                };
+                let (mut status, headers, body) = parse_response(output.stdout, pages)?;
+                let etag = headers.get("etag").map_or("", String::as_str);
+                if status == 304 {
+                    let previous = saved
+                        .ok_or_else(|| format!("unexpected HTTP 304 for GitHub {endpoint}"))?;
+                    if !etag.is_empty() && etag_value(etag) != etag_value(&previous.etag) {
+                        self.page = None;
+                        attempt = 0;
+                        continue;
+                    }
+                    return Ok((previous.body.clone(), headers));
+                }
+                if output.success {
+                    if conditional {
+                        self.page =
+                            cache_page(status, validator(etag), body.len()).then(|| Saved {
+                                endpoint: endpoint.into(),
+                                etag: etag.into(),
+                                body: body.clone(),
+                            });
+                    }
+                    return Ok((body, headers));
+                }
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let message = stderr.trim();
+                if status == 0 {
+                    status = status_in_message(message);
+                }
+                let lower = message.to_lowercase();
+                let limited = is_limited(
+                    status,
+                    headers.contains_key("retry-after"),
+                    headers
+                        .get("x-ratelimit-remaining")
+                        .is_some_and(|v| v == "0"),
+                    lower.contains("rate limit"),
+                );
+                let interrupted = [
+                    "timed out",
+                    "i/o timeout",
+                    "connection reset",
+                    "unexpected eof",
+                    "tls handshake",
+                ]
+                .iter()
+                .any(|s| lower.contains(s));
+                let reason = diagnostic(status, &headers, message);
+                if !retry_read(attempt, status, limited, interrupted) {
+                    return Err(format!("GitHub {endpoint}: {reason}").into());
+                }
+                let seconds = delay(&headers, attempt, limited, self.exec.now());
+                if limited {
+                    eprintln!("GitHub rate limit for {endpoint}; retry in {seconds}s ({reason})");
+                }
+                self.exec.pause(seconds);
+                attempt += 1;
+            }
+        }
+        pub fn get(
+            &mut self,
+            path: &str,
+            pages: bool,
+            conditional: bool,
+        ) -> Result<(Value, Headers)> {
+            let (raw, headers) = self.read(path, pages, conditional)?;
+            Ok((
+                if raw.trim_ascii().is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&raw)?
+                },
+                headers,
+            ))
+        }
+
+        // Only a confirmed, rate-limited rejection is safe to resubmit. An
+        // uncertain POST, including a lost classifier response, goes to resolve.
+        pub fn post(
+            &mut self,
+            endpoint: &str,
+            payload: &Value,
+            classifier: &str,
+        ) -> Result<Option<u64>> {
+            let args = [
+                "api",
+                "--allow-escape-sequences",
+                "--include",
+                "--method",
+                "POST",
+                "--input",
+                "-",
+                &format!("repos/{}/{endpoint}", self.repo),
+            ]
+            .map(str::to_owned);
+            let data = serde_json::to_vec(payload)?;
+            for attempt in 1..=4 {
+                let Some(out) = self.exec.command("gh", &args, Some(&data), 120)? else {
+                    return Ok(None);
+                };
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let observation = json!({"success":out.success,"attempt":attempt,"now":self.exec.now(),
+                    "stdout":String::from_utf8_lossy(&out.stdout),"stderr":stderr.trim()});
+                let classified = self.exec.command(
+                    classifier,
+                    &["classify-workflow-dispatch".into()],
+                    Some(&serde_json::to_vec(&observation)?),
+                    30,
+                );
+                let reply = match classified {
+                    Ok(Some(r)) if r.success => serde_json::from_slice::<Value>(&r.stdout).ok(),
+                    _ => None,
+                };
+                let Some(reply) = reply.filter(Value::is_object) else {
+                    eprintln!("unconfirmed GitHub {endpoint} after classifier failure");
+                    return Ok(None);
+                };
+                let action = &reply["action"];
+                if action == "run" {
+                    return Ok(reply["id"].as_u64().filter(|&i| positive(i)));
+                }
+                let reason = [
+                    reply["diagnostic"].as_str().unwrap_or_default(),
+                    stderr.trim(),
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(": ");
+                if action == "reject" {
+                    return Err(format!("GitHub {endpoint}: {reason}").into());
+                }
+                let seconds = reply["seconds"].as_u64().unwrap_or(0);
+                if !retry_post(action == "retry", attempt, seconds) {
+                    eprintln!("unconfirmed GitHub {endpoint}: {reason}");
+                    return Ok(None);
+                }
+                eprintln!("GitHub rate limit for {endpoint}; retry in {seconds}s ({reason})");
+                self.exec.pause(seconds);
+            }
+            Ok(None)
+        }
+    }
+
+    use std::os::unix::fs::DirBuilderExt;
+
+    struct Scratch(PathBuf);
+    impl Scratch {
+        fn new() -> Result<Self> {
+            let root = env::temp_dir().join(format!("compiler-coordinator-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&root)?;
+            Ok(Self(root))
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn read(path: &Path) -> Result<Value> {
+        Ok(serde_json::from_reader(std::io::BufReader::new(
+            fs::File::open(path)?,
+        ))?)
+    }
+
+    fn publisher(cmd: &str, request: &Value, data: Option<&Path>, root: &Path) -> Result<Value> {
+        let path = root.join("request.json");
+        fs::write(&path, serde_json::to_vec(request)?)?;
+        let mut command = publication()?;
+        command.arg(cmd).arg(path);
+        if let Some(file) = data {
+            command.arg(file);
+        }
+        let out = command.output()?;
+        if !out.status.success() {
+            let error = String::from_utf8_lossy(&out.stderr);
+            if error.trim().is_empty() {
+                return Err(format!("{cmd} rejected the request").into());
+            }
+            return Err(error.trim().to_string().into());
+        }
+        if out.stdout.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&out.stdout)?)
+    }
+    fn since(now: i64) -> Result<String> {
+        let time = OffsetDateTime::from_unix_timestamp(now - 60)?;
+        Ok(format!(
+            "{:04}-{:02}-{:02}T{:02}%3A{:02}%3A{:02}Z",
+            time.year(),
+            time.month() as u8,
+            time.day(),
+            time.hour(),
+            time.minute(),
+            time.second()
+        ))
+    }
+    const WORKFLOW: &str = "actions/workflows/ci-lean-generation-compile.yml";
+    pub struct GitHub<E> {
+        pub api: Api<E>,
+        parent: u64,
+        attempt: u64,
+        workflow_id: u64,
+        branch: String,
+        last_dispatch: Option<Instant>,
+    }
+    impl<E: Exec> GitHub<E> {
+        pub fn from_api(api: Api<E>, parent: u64, attempt: u64, workflow_id: u64) -> Self {
+            Self {
+                api,
+                parent,
+                attempt,
+                workflow_id,
+                branch: String::new(),
+                last_dispatch: None,
+            }
+        }
+        fn title(&self, batch: u64, phase: &str) -> String {
+            format!(
+                "Compiler release {}/{}/{batch} {phase}",
+                self.parent, self.attempt
+            )
+        }
+        fn identity(&self, title: &str) -> Value {
+            json!({"repo":self.api.repo,"workflow_id":self.workflow_id,"title":title})
+        }
+        fn runs(&mut self, created: &str, pages: bool) -> Result<Vec<Value>> {
+            let path = format!(
+                "{WORKFLOW}/runs?event=workflow_dispatch&branch={}&per_page=100&created=%3E%3D{created}",
+                self.branch
+            );
+            let (result, _) = self.api.get(&path, pages, !pages)?;
+            let pages = if pages {
+                array(&result)?.as_slice()
+            } else {
+                std::slice::from_ref(&result)
+            };
+            let mut runs = Vec::new();
+            for page in pages {
+                runs.extend_from_slice(array(&page["workflow_runs"])?);
+            }
+            Ok(runs)
+        }
+        pub fn jobs(&mut self, id: u64) -> Result<Value> {
+            let path = format!("actions/runs/{id}/attempts/1/jobs?per_page=100");
+            let mut jobs = Vec::new();
+            for page in 1.. {
+                let target = if page == 1 {
+                    path.clone()
+                } else {
+                    format!("{path}&page={page}")
+                };
+                let (v, h) = self.api.get(&target, false, false)?;
+                jobs.extend_from_slice(array(&v["jobs"])?);
+                if !h.get("link").is_some_and(|s| s.contains("rel=\"next\"")) {
+                    return Ok(Value::Array(jobs));
+                }
+            }
+            unreachable!()
+        }
+        pub fn submit(
+            &mut self,
+            payload: &Value,
+            title: &str,
+            classifier: &str,
+            query: &mut Query<'_>,
+        ) -> Result<u64> {
+            self.branch = unit(&payload["ref"])?.to_owned();
+            if let Some(last) = self.last_dispatch {
+                std::thread::sleep(Duration::from_secs(1).saturating_sub(last.elapsed()));
+            }
+            self.last_dispatch = Some(Instant::now());
+            let start = since(self.api.exec.now())?;
+            if let Some(id) =
+                self.api
+                    .post(&format!("{WORKFLOW}/dispatches"), payload, classifier)?
+            {
+                return Ok(id);
+            }
+            eprintln!("Recovering dispatch {title} after an unconfirmed response");
+            let mut request = json!({"dispatch":self.identity(title),"poll":0,"rows":[]});
+            loop {
+                let decision = query("resolve-compiler-dispatch", &request)?;
+                if let Some(id) = decision["identifier"].as_u64() {
+                    return Ok(id);
+                }
+                if let Some(message) = decision["error"].as_str() {
+                    return Err(message.to_owned().into());
+                }
+                self.api.exec.pause(lane(&decision["delay"])?);
+                request["poll"] = decision["poll"].clone();
+                request["rows"] = Value::Array(self.runs(&start, true)?);
+            }
+        }
+
+        fn encode(
+            &mut self,
+            source: &Value,
+            assignments: &[Assignment],
+            matrix: bool,
+            root: &Path,
+        ) -> Result<Value> {
+            let (batch, phase, values, scope) = assignments.first().ok_or("empty assignments")?;
+            let (phase, assignment, file) = if matrix {
+                let path = root.join("compiler-matrix.json");
+                let jobs = publisher(
+                    "compose-compiler-matrix",
+                    &json!(assignments),
+                    Some(&path),
+                    root,
+                )?;
+                ("matrix", jobs, path)
+            } else {
+                let path = root.join("receipts.json");
+                fs::write(&path, serde_json::to_vec(scope)?)?;
+                (phase.as_str(), json!(values), path)
+            };
+            let request = json!({"parent_run":self.parent.to_string(),"parent_attempt":self.attempt.to_string(),
+                "source":source,"batch":batch,"phase":phase,"assignment":assignment,
+                "inline_limit":64*1024*1024,"dispatch_limit":65_535});
+            let dispatch = publisher("encode-compiler-dispatch", &request, Some(&file), root)?;
+            if !dispatch["digest"].is_null() {
+                let status = publication()?
+                    .arg("compiler-receipts-put")
+                    .arg(unit(&dispatch["digest"])?)
+                    .arg(&file)
+                    .status()?;
+                if !status.success() {
+                    return Err(format!("compiler-receipts-put failed: {status}").into());
+                }
+            }
+            Ok(dispatch["payload"].clone())
+        }
+
+        fn results(
+            &mut self,
+            id: u64,
+            title: &str,
+            batches: &BTreeSet<u64>,
+            row: Option<&Value>,
+            matrix: bool,
+            query: &mut Query<'_>,
+        ) -> Result<Vec<(u64, String)>> {
+            let mut request = json!({"dispatch":self.identity(title),"identifier":id,"batches":batches,"row":row,"matrix":matrix});
+            let mut reply = query("compiler-job-results", &request)?;
+            if reply["fetch"] == "run" {
+                request["row"] = self.api.get(&format!("actions/runs/{id}"), false, false)?.0;
+                request["exact"] = json!(true);
+                reply = query("compiler-job-results", &request)?;
+            }
+            if reply["fetch"] == "jobs" {
+                request["jobs"] = self.jobs(id)?;
+                reply = query("compiler-job-results", &request)?;
+            }
+            Ok(serde_json::from_value(reply["results"].take())?)
+        }
+        fn result(&mut self, id: u64, batch: u64, root: &Path) -> Result<Value> {
+            let path = format!(
+                "actions/runs/{id}/artifacts?name=compiler-result-{}-{batch}",
+                self.attempt
+            );
+            for delay in [0, 2, 4, 8] {
+                if delay > 0 {
+                    self.api.exec.pause(delay);
+                }
+                let metadata = self.api.get(&path, false, false)?.0;
+                let request = json!({"identifier":id,"attempt":self.attempt,"batch":batch,"artifacts":metadata["artifacts"]});
+                let item = publisher("compiler-result-artifact", &request, None, root)?;
+                if let Some(artifact) = item.as_u64() {
+                    let bytes = self
+                        .api
+                        .read(&format!("actions/artifacts/{artifact}/zip"), false, false)?
+                        .0;
+                    let archive = root.join("result.zip");
+                    fs::write(&archive, bytes)?;
+                    return publisher("compiler-result-artifact", &request, Some(&archive), root);
+                }
+            }
+            Err(format!("child {id} has no unique live result artifact").into())
+        }
+    }
+
+    pub type Active = BTreeMap<u64, Group>;
+    type Failed = (u64, u64, String, Vec<Value>, String);
+    type Refresh<'a> = dyn FnMut(&str) -> Result<(Value, Option<Value>)> + 'a;
+
+    pub fn recover_dispatch(
+        schedule: &mut Schedule<'_>,
+        failed: &[Failed],
+        active: &Active,
+        attempts: Value,
+        matrix: bool,
+        refresh: &mut Refresh<'_>,
+        query: &mut Query<'_>,
+    ) -> Result<Value> {
+        let phase = if failed.iter().any(|f| f.2 == "shards") {
+            "shards"
+        } else {
+            "units"
+        };
+        let (receipts, pending) = refresh(phase)?;
+        let fresh = object(&receipts)?;
+        if !fresh.is_empty() {
+            let selected: Rows = fresh
+                .keys()
+                .filter_map(|k| schedule.units.get(k).map(|v| (k.clone(), v.clone())))
+                .collect();
+            query(
+                "check-compiler-results",
+                &json!({"units":selected,"receipts":fresh}),
+            )?;
+        }
+        let mut affected = Keys::new();
+        if matrix {
+            let groups: Vec<_> = failed.iter().map(|f| (f.2.clone(), f.3.clone())).collect();
+            for scope in schedule.receipt_groups(&groups, query)? {
+                affected.extend(object(&scope)?.keys().cloned());
+            }
+        }
+        let running = active
+            .values()
+            .filter(|g| g.0 == "units")
+            .flat_map(|g| g.1.iter())
+            .map(unit)
+            .collect::<Result<BTreeSet<_>>>()?;
+        let mut state = query(
+            "recover-compiler-dispatch",
+            &json!({
+                "matrix":matrix,"required":schedule.required,"received":schedule.receipts.keys().collect::<Vec<_>>(),
+                "waiting":schedule.waiting,"running":running,"lanes":schedule.lanes,"finished":schedule.finished,"affected":affected,
+                "fresh":fresh.keys().collect::<Vec<_>>(),"pending":pending.as_ref().map(|p|&p["lanes"]),
+                "failed":failed,"attempts":attempts
+            }),
+        )?;
+        let mut updated = Rows::new();
+        for k in array(&state["received"])? {
+            let key = unit(k)?;
+            let r = fresh
+                .get(key)
+                .or_else(|| schedule.receipts.get(key))
+                .ok_or("unknown recovered receipt")?;
+            updated.insert(key.to_owned(), r.clone());
+        }
+        schedule.receipts = updated;
+        schedule.waiting = serde_json::from_value(state["waiting"].take())?;
+        schedule.lanes = serde_json::from_value(state["lanes"].take())?;
+        schedule.finished = serde_json::from_value(state["finished"].take())?;
+        if let Some(error) = state["error"].as_str() {
+            return Err(error.to_owned().into());
+        }
+        let counts = array(&state["counts"])?;
+        if !complete_scopes(failed.len(), counts.len()) {
+            return Err("missing compiler failure counts".into());
+        }
+        for ((id, _, _, values, conclusion), count) in failed.iter().zip(counts) {
+            eprintln!(
+                "Compiler run {id} ended {conclusion}; {count} of {} inputs remain",
+                values.len()
+            );
+        }
+        Ok(state["attempts"].take())
+    }
+
+    struct Run {
+        start: String,
+        first: u64,
+        batches: BTreeSet<u64>,
+    }
+
+    fn github(root: &Path) -> Result<GitHub<Process>> {
+        let parent = env::var("GITHUB_RUN_ID")?.parse::<u64>()?;
+        let attempt = env::var("GITHUB_RUN_ATTEMPT")?.parse::<u64>()?;
+        if !positive(parent) || !positive(attempt) {
+            return Err("expected a positive integer".into());
+        }
+        let mut api = Api::new(env::var("GITHUB_REPOSITORY")?, Process(root.to_owned()));
+        let workflow = api.get(WORKFLOW, false, false)?.0;
+        Ok(GitHub::from_api(
+            api,
+            parent,
+            attempt,
+            lane(&workflow["id"])?,
+        ))
+    }
+
+    fn dispatch_ready(
+        opts: &Options,
+        root: &Path,
+        schedule: &mut Schedule<'_>,
+        active: &mut Active,
+        query: &mut Query<'_>,
+        refresh: &mut Refresh<'_>,
+        progress: &Progress,
+    ) -> Result<()> {
+        let mut client = github(root)?;
+        // The workflow installs the same pinned chrono-ci classifier as the
+        // original publisher-dispatch profile. Fail before the first POST.
+        let classifier = env::current_exe()?.with_file_name("chrono-ci");
+        if !classifier.is_file() {
+            return Err("invalid workflow dispatch classifier".into());
+        }
+        let classifier = classifier.to_str().ok_or("invalid classifier path")?;
+        let mut runs = BTreeMap::<u64, Run>::new();
+        let mut attempts = json!({});
+        let mut serial = 0;
+        let matrix = opts.matrix;
+        while work_left(schedule.waiting.len(), schedule.lanes.len(), active.len()) {
+            let mut sent = 0;
+            let wait = loop {
+                let mut wave = query(
+                    "plan-compiler-dispatch",
+                    &json!({
+                        "graph":schedule.request(),"matrix":matrix,"maximum":opts.max_active,
+                        "active":active.len(),"serial":serial,"sent":sent,
+                        "unit_size":opts.units_per_batch,"shard_size":opts.shards_per_batch
+                    }),
+                )?;
+                let groups: Vec<Group> = serde_json::from_value(wave["groups"].take())?;
+                let wait = wave["wait"].as_bool().ok_or("missing dispatch wait")?;
+                if groups.is_empty() {
+                    break wait;
+                }
+                if !group_count(groups.len(), matrix) {
+                    return Err("unexpected dispatch wave".into());
+                }
+                let scopes = schedule.receipt_groups(&groups, query)?;
+                let assignments = schedule.assign(serial, groups, scopes)?;
+                let start = since(client.api.exec.now())?;
+                let first = assignments[0].0;
+                let title = client.title(first, if matrix { "matrix" } else { &assignments[0].1 });
+                let payload =
+                    client.encode(&schedule.plan["source"], &assignments, matrix, root)?;
+                let id = client.submit(&payload, &title, classifier, query)?;
+                if runs.contains_key(&id) {
+                    return Err("multiple assignments resolved to the same workflow run".into());
+                }
+                runs.insert(
+                    id,
+                    Run {
+                        start,
+                        first,
+                        batches: assignments.iter().map(|a| a.0).collect(),
+                    },
+                );
+                for (batch, phase, values, _) in assignments {
+                    active.insert(batch, (phase, values));
+                }
+                serial = lane(&wave["serial"])?;
+                sent = lane(&wave["sent"])?;
+                progress.report(schedule, active, false, None)?;
+                println!("Dispatched compiler batches {first}–{serial} in run {id}");
+                if wave["again"] != true {
+                    break wait;
+                }
+            };
+            if sent > 0 && serial == sent {
+                progress.report(schedule, active, true, None)?;
+            }
+            let start = runs
+                .values()
+                .map(|r| r.start.as_str())
+                .min()
+                .ok_or("missing active compiler run")?;
+            let mut recent = BTreeMap::new();
+            for row in client.runs(start, all_pages(runs.len()))? {
+                recent.insert(lane(&row["id"])?, row);
+            }
+            let mut failed = Vec::new();
+            let mut completed = false;
+            for (&id, run) in &mut runs {
+                let title = client.title(
+                    run.first,
+                    if matrix {
+                        "matrix"
+                    } else {
+                        &active
+                            .get(&run.first)
+                            .ok_or("missing active compiler job")?
+                            .0
+                    },
+                );
+                let results =
+                    client.results(id, &title, &run.batches, recent.get(&id), matrix, query)?;
+                for (batch, conclusion) in results {
+                    if !run.batches.remove(&batch) {
+                        return Err("unexpected compiler result".into());
+                    }
+                    let (phase, values) = active.remove(&batch).ok_or("unassigned batch")?;
+                    if conclusion == "success" {
+                        schedule.accept(&phase, &values, client.result(id, batch, root)?, query)?;
+                    } else {
+                        failed.push((id, batch, phase, values, conclusion));
+                    }
+                    completed = true;
+                }
+            }
+            runs.retain(|_, r| !r.batches.is_empty());
+            if !failed.is_empty() {
+                attempts =
+                    recover_dispatch(schedule, &failed, active, attempts, matrix, refresh, query)?;
+            }
+            progress.report(schedule, active, completed, None)?;
+            if wave_pause(completed, wait) {
+                client.api.exec.pause(30);
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch(opts: Options) -> Result<()> {
+        let plan = read(&opts.plan)?;
+        let dir = Scratch::new()?;
+        let root = &dir.0;
+        let mut query = |cmd: &str, request: &Value| publisher(cmd, request, None, root);
+        admission(&plan, &mut query)?;
+        let mut pending = read(
+            opts.pending
+                .as_deref()
+                .ok_or("dispatch requires --pending")?,
+        )?;
+        let receipts_path = root.join("receipts.json");
+        let prepared = pending.get("receipts").is_some();
+        let receipts = if prepared {
+            pending
+                .as_object_mut()
+                .ok_or("expected a compiler pending object")?
+                .remove("receipts")
+                .ok_or("missing prepared receipts")?
+        } else {
+            cache(
+                "compiler-receipts",
+                &opts.plan,
+                &receipts_path,
+                None,
+                reader,
+            )?;
+            read(&receipts_path)?
+        };
+        let mut schedule = Schedule::new(&plan, pending, receipts, &mut query)?;
+        let mut refresh = |phase: &str| -> Result<(Value, Option<Value>)> {
+            let pending_path = root.join("pending.json");
+            if refresh_resume(phase == "shards", prepared) {
+                cache(
+                    "compiler-pending-shards",
+                    &opts.plan,
+                    &pending_path,
+                    Some(&root.join("module-plan.json")),
+                    reader,
+                )?;
+                let mut snapshot = read(&pending_path)?;
+                let receipts = snapshot
+                    .as_object_mut()
+                    .and_then(|rows| rows.remove("receipts"))
+                    .ok_or("missing refreshed receipts")?;
+                return Ok((receipts, Some(snapshot)));
+            }
+            cache(
+                "compiler-receipts",
+                &opts.plan,
+                &receipts_path,
+                None,
+                reader,
+            )?;
+            let pending = if phase == "units" {
+                None
+            } else {
+                cache(
+                    "compiler-pending-shards",
+                    &opts.plan,
+                    &pending_path,
+                    None,
+                    reader,
+                )?;
+                Some(read(&pending_path)?)
+            };
+            Ok((read(&receipts_path)?, pending))
+        };
+        coordinate(&opts, root, &mut schedule, &mut query, &mut refresh)
+    }
+
+    use std::collections::VecDeque;
+    use std::io::Write;
+    use std::sync::{Mutex, mpsc};
+    type Counts = [usize; 2];
+    pub struct Snapshot {
+        totals: Counts,
+        recovered: Counts,
+        counts: Counts,
+        pub flying: Counts,
+        runs: usize,
+        units: usize,
+        last: f64,
+        samples: VecDeque<(f64, Counts)>,
+    }
+
+    impl Snapshot {
+        pub fn new(totals: Counts, recovered: Counts, units: usize) -> Self {
+            Self {
+                totals,
+                recovered,
+                counts: recovered,
+                flying: [0, 0],
+                runs: 0,
+                units,
+                last: f64::NEG_INFINITY,
+                samples: VecDeque::new(),
+            }
+        }
+        pub fn eta(&mut self, now: f64, counts: Counts) -> String {
+            if self
+                .samples
+                .back()
+                .is_some_and(|(_, p)| counts[0] < p[0] || counts[1] < p[1])
+            {
+                self.samples.clear();
+            }
+            while self
+                .samples
+                .front()
+                .is_some_and(|(start, _)| now - start > 600.)
+            {
+                self.samples.pop_front();
+            }
+            if self
+                .samples
+                .back()
+                .is_none_or(|(last, _)| now - last >= 30.)
+            {
+                self.samples.push_back((now, counts));
+            }
+            if counts == self.totals {
+                return "0m".into();
+            }
+            let (start, base) = self.samples[0];
+            let mut estimate = 0f64;
+            for i in 0..2 {
+                if counts[i] == self.totals[i] {
+                    continue;
+                }
+                let recent = self
+                    .samples
+                    .iter()
+                    .any(|(t, v)| now - t <= 300. && v[i] < counts[i]);
+                if now - start < 60. || counts[i] <= base[i] || !recent {
+                    return "sampling".into();
+                }
+                estimate = estimate.max(
+                    (self.totals[i] - counts[i]) as f64 * (now - start)
+                        / (counts[i] - base[i]) as f64,
+                );
+            }
+            format!("~{}m at recent unit/lane rates", (estimate / 60.).ceil())
+        }
+        pub fn lines(&mut self, now: f64, final_state: Option<&str>) -> String {
+            let eta = if final_state == Some("failed") {
+                "stopped".to_owned()
+            } else {
+                self.eta(now, self.counts)
+            };
+            let t = now as u64;
+            let elapsed = format!("{}:{:02}:{:02}", t / 3600, (t / 60) % 60, t % 60);
+            let mut message = format!(
+                "Compiler scheduling {} | elapsed {elapsed} | scheduling ETA {eta} | active batches {} | pinned DAG units {}",
+                final_state.unwrap_or("progress"),
+                self.runs,
+                self.units
+            );
+            for (i, label) in ["Required units", "Physical lanes"].iter().enumerate() {
+                let (total, done) = (self.totals[i], self.counts[i]);
+                let fraction = if total == 0 {
+                    1000
+                } else {
+                    done * 1000 / total
+                };
+                let filled = fraction * 20 / 1000;
+                let bar = format!("{}{}", "#".repeat(filled), "-".repeat(20 - filled));
+                message.push_str(&format!("\n{label} [{bar}] {done}/{total} ({:.1}%) | recovered at start {} | in flight {} | waiting {}",
+                    fraction as f64/10.,self.recovered[i],self.flying[i],total as i128-done as i128-self.flying[i] as i128));
+            }
+            message
+        }
+        fn emit(&mut self, now: f64, changed: bool, final_state: Option<&str>) -> Result<()> {
+            if !changed && final_state.is_none() && now - self.last < 60. {
+                return Ok(());
+            }
+            self.last = now;
+            let text = self.lines(now, final_state);
+            println!("{text}");
+            if final_state.is_some() {
+                if let Some(path) = env::var_os("GITHUB_STEP_SUMMARY").filter(|p| !p.is_empty()) {
+                    writeln!(
+                        fs::OpenOptions::new()
+                            .append(true)
+                            .create(true)
+                            .open(path)?,
+                        "### Compiler scheduling\n\n```text\n{text}\n```"
+                    )?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn counts(schedule: &Schedule<'_>) -> Counts {
+        [
+            schedule
+                .required
+                .iter()
+                .filter(|k| schedule.receipts.contains_key(*k))
+                .count(),
+            schedule.finished.len(),
+        ]
+    }
+    struct Progress {
+        start: Instant,
+        snapshot: Mutex<Snapshot>,
+    }
+    impl Progress {
+        fn report(
+            &self,
+            schedule: &Schedule<'_>,
+            active: &Active,
+            changed: bool,
+            status: Option<&str>,
+        ) -> Result<()> {
+            let mut flying = [0, 0];
+            for (phase, values) in active.values() {
+                for v in values {
+                    if phase == "units" {
+                        flying[0] += usize::from(!schedule.receipts.contains_key(unit(v)?));
+                    } else {
+                        flying[1] += usize::from(!schedule.finished.contains(&lane(v)?));
+                    }
+                }
+            }
+            let mut snapshot = self
+                .snapshot
+                .lock()
+                .map_err(|_| "compiler progress unavailable")?;
+            if changed || status.is_some() {
+                let n = counts(schedule);
+                if n[0] < snapshot.counts[0] || n[1] < snapshot.counts[1] {
+                    snapshot.samples.clear();
+                }
+                snapshot.counts = n;
+            }
+            snapshot.flying = flying;
+            snapshot.runs = active.len();
+            snapshot.emit(self.start.elapsed().as_secs_f64(), changed, status)
+        }
+    }
+
+    fn coordinate(
+        opts: &Options,
+        root: &Path,
+        schedule: &mut Schedule<'_>,
+        query: &mut Query<'_>,
+        refresh: &mut Refresh<'_>,
+    ) -> Result<()> {
+        let mut active = Active::new();
+        let totals = [
+            schedule.required.len(),
+            array(&schedule.plan["lanes"])?.len(),
+        ];
+        let progress = Progress {
+            start: Instant::now(),
+            snapshot: Mutex::new(Snapshot::new(
+                totals,
+                counts(schedule),
+                schedule.units.len(),
+            )),
+        };
+        progress.report(schedule, &active, false, None)?;
+        let (stop, listener) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let observed = &progress;
+            let heartbeat = scope.spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    listener.recv_timeout(Duration::from_secs(60))
+                {
+                    let Ok(mut s) = observed.snapshot.lock() else {
+                        break;
+                    };
+                    if let Err(e) = s.emit(observed.start.elapsed().as_secs_f64(), false, None) {
+                        eprintln!("compiler progress: {e}");
+                    }
+                }
+            });
+            let result = if work_left(schedule.waiting.len(), schedule.lanes.len(), 0) {
+                dispatch_ready(opts, root, schedule, &mut active, query, refresh, &progress)
+            } else {
+                Ok(())
+            };
+            drop(stop);
+            heartbeat.join().map_err(|_| "compiler heartbeat failed")?;
+            let final_state = if result.is_ok() { "complete" } else { "failed" };
+            progress.report(schedule, &active, false, Some(final_state))?;
+            result
+        })
     }
 }
 #[cfg(not(verus_keep_ghost))]

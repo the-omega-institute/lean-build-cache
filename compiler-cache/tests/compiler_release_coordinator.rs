@@ -169,3 +169,422 @@ fn prepared_inputs_cross_the_first_attempt_job_boundary() {
         (None, 3, 1)
     );
 }
+
+use controller::runtime::{Group, Result, Schedule, admission};
+use serde_json::Value;
+
+fn key(n: usize) -> String {
+    format!("{n:064x}")
+}
+fn example(dependencies: &[&[usize]], lanes: &[&[usize]]) -> (Value, Value) {
+    let mut units = json!({});
+    for (n, deps) in dependencies.iter().enumerate() {
+        let name = format!("compiler-unit-{}.tar.gz", key(n));
+        units[key(n)] = json!({"key":name,"asset":name,"fingerprint":key(n),"members":[format!("M{n}")],
+            "artifact_kind":"compiler","rank":deps.len(),"deps":deps.iter().copied().map(key).collect::<Vec<_>>()});
+    }
+    let mut shards = json!({});
+    let mut lane_units = json!({});
+    for (i, deps) in lanes.iter().enumerate() {
+        shards[i.to_string()] =
+            json!({"members":deps.iter().map(|n|format!("M{n}")).collect::<Vec<_>>()});
+        lane_units[i.to_string()] = json!(deps.iter().copied().map(key).collect::<Vec<_>>());
+    }
+    let source = "a".repeat(40);
+    let plan = json!({"kind":"compiler","source":source,"version":format!("lean-modules-{source}"),"shards":shards,
+        "lanes":(0..lanes.len()).map(|i|[i.to_string()]).collect::<Vec<_>>(),"compiler_dag":{"units":units}});
+    let pending = json!({"units":(0..dependencies.len()).map(key).collect::<Vec<_>>(),"lanes":(0..lanes.len()).collect::<Vec<_>>(),"lane_units":lane_units});
+    (plan, pending)
+}
+
+fn admit(cmd: &str, _: &Value) -> Result<Value> {
+    assert_eq!(cmd, "check-compiler-schedule");
+    Ok(Value::Null)
+}
+
+#[test]
+fn dispatch_rejects_mismatched_source_before_loading_receipts() {
+    let (mut plan, _) = example(&[&[]], &[&[0]]);
+    plan["version"] = json!(format!("lean-modules-{}", "b".repeat(40)));
+    let err = admission(&plan, &mut |cmd, req| {
+        assert_eq!(cmd, "check-compiler-release");
+        assert_eq!(
+            req,
+            &json!({"kind":"compiler","version":plan["version"],"source":plan["source"]})
+        );
+        Err("invalid pinned compiler release".into())
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "invalid pinned compiler release");
+}
+
+#[test]
+fn whole_wave_does_not_claim_receipts() {
+    let (plan, pending) = example(&[&[], &[], &[0, 1]], &[&[], &[2]]);
+    let mut schedule = Schedule::new(&plan, pending, json!({}), &mut admit).unwrap();
+    let groups: Vec<Group> = serde_json::from_value(json!([
+        ["shards", [0]],
+        ["units", [key(0)]],
+        ["units", [key(1)]]
+    ]))
+    .unwrap();
+    let scopes = schedule
+        .receipt_groups(&groups, &mut |cmd, request| {
+            assert_eq!(cmd, "compiler-receipt-scopes");
+            assert_eq!(request["groups"], json!(groups));
+            assert_eq!(request["lanes"], plan["lanes"]);
+            assert_eq!(request["units"][key(2)]["deps"], json!([key(0), key(1)]));
+            Ok(json!([[], [], []]))
+        })
+        .unwrap();
+    let assigned = schedule.assign(0, groups, scopes).unwrap();
+    assert_eq!(assigned.len(), 3);
+    assert_eq!(assigned[2].0, 3);
+    assert_eq!(schedule.waiting, [key(2)].into());
+    assert_eq!(schedule.lanes, [1].into());
+    assert!(schedule.receipts.is_empty());
+    assert!(schedule.finished.is_empty());
+}
+
+#[test]
+fn rejected_batch_preserves_accepted_state() {
+    let (plan, pending) = example(&[&[]], &[&[0]]);
+    let mut schedule = Schedule::new(&plan, pending, json!({}), &mut admit).unwrap();
+    let mut reject = |cmd: &str, request: &Value| -> Result<Value> {
+        assert_eq!(cmd, "check-compiler-batch");
+        assert_eq!(request["assignment"].as_array().unwrap().len(), 1);
+        Err("rejected".into())
+    };
+    assert!(
+        schedule
+            .accept("units", &[json!(key(0))], json!({key(0):{}}), &mut reject)
+            .is_err()
+    );
+    assert!(
+        schedule
+            .accept("shards", &[json!(0)], json!({"lanes":[0]}), &mut reject)
+            .is_err()
+    );
+    assert!(schedule.receipts.is_empty() && schedule.finished.is_empty());
+}
+
+#[test]
+fn retry_scopes_keep_order_and_reject_missing_or_duplicate_ids() {
+    let (plan, pending) = example(&[&[], &[0]], &[&[1]]);
+    let schedule = Schedule::new(&plan, pending, json!({key(0):{"anchor":1}}), &mut admit).unwrap();
+    let groups = vec![("units".to_owned(), vec![json!(key(1))]); 257];
+    let mut sizes = Vec::new();
+    let scopes = schedule
+        .receipt_groups(&groups, &mut |_, req| {
+            assert!(req.get("shards").is_none());
+            let n = req["groups"].as_array().unwrap().len();
+            sizes.push(n);
+            Ok(json!(vec![vec![key(0)]; n]))
+        })
+        .unwrap();
+    assert_eq!(sizes, [256, 1]);
+    assert_eq!(scopes.len(), 257);
+    assert_eq!(scopes[256], json!({key(0):{"anchor":1}}));
+    for invalid in [
+        json!([]),
+        json!([[key(0), key(0)]]),
+        json!([[key(1)]]),
+        json!([[1]]),
+    ] {
+        assert!(
+            schedule
+                .receipt_groups(&groups[..1], &mut |_, _| Ok(invalid.clone()))
+                .is_err()
+        );
+    }
+}
+
+use controller::runtime::{Api, Exec, Output};
+use std::collections::VecDeque;
+
+#[derive(Default)]
+struct Fake {
+    calls: Vec<(String, Vec<String>, Option<Vec<u8>>, u64)>,
+    replies: VecDeque<Option<Output>>,
+    delays: Vec<u64>,
+}
+fn response(success: bool, out: &str, err: &str) -> Option<Output> {
+    Some(Output {
+        success,
+        stdout: out.as_bytes().to_owned(),
+        stderr: err.as_bytes().to_owned(),
+    })
+}
+impl Exec for Fake {
+    fn command(
+        &mut self,
+        name: &str,
+        args: &[String],
+        input: Option<&[u8]>,
+        timeout: u64,
+    ) -> Result<Option<Output>> {
+        self.calls.push((
+            name.to_string(),
+            args.to_vec(),
+            input.map(<[u8]>::to_vec),
+            timeout,
+        ));
+        Ok(self
+            .replies
+            .pop_front()
+            .expect("unexpected external invocation"))
+    }
+    fn pause(&mut self, seconds: u64) {
+        self.delays.push(seconds)
+    }
+    fn now(&self) -> i64 {
+        100
+    }
+}
+fn api(replies: Vec<Option<Output>>) -> Api<Fake> {
+    Api::new(
+        "owner/repo".into(),
+        Fake {
+            replies: replies.into(),
+            ..Fake::default()
+        },
+    )
+}
+#[test]
+fn revalidate_only_the_same_run_page() -> Result<()> {
+    let mut client = api(vec![
+        response(true, "HTTP/2.0 200 OK\r\nETag: W/\"alpha\"\r\n\r\n[1]", ""),
+        response(
+            false,
+            "HTTP/2.0 304 Not Modified\r\nETag: \"alpha\"\r\n\r\n",
+            "gh: HTTP 304",
+        ),
+        response(
+            false,
+            "HTTP/2.0 304 Not Modified\r\nETag: \"other\"\r\n\r\n",
+            "",
+        ),
+        response(true, "HTTP/2.0 200 OK\r\nETag: \"new\"\r\n\r\n[2]", ""),
+        response(true, "HTTP/2.0 200 OK\n\n[3]", ""),
+    ]);
+    for (path, expected) in [("runs", 1), ("runs", 1), ("runs", 2), ("other", 3)] {
+        assert_eq!(client.get(path, false, true)?.0, json!([expected]));
+    }
+    for (i, (name, args, data, timeout)) in client.exec.calls.iter().enumerate() {
+        assert_eq!(name, "gh");
+        assert_eq!(*timeout, 120);
+        assert!(data.is_none());
+        assert_eq!(
+            args.contains(&"If-None-Match: W/\"alpha\"".into()),
+            i == 1 || i == 2
+        );
+    }
+    Ok::<(), Box<dyn std::error::Error>>(())
+}
+#[test]
+fn unsolicited_304_and_permission_denial_never_become_success() {
+    for line in ["304 Not Modified", "403 Forbidden"] {
+        let mut client = api(vec![response(
+            false,
+            &format!("HTTP/2 {line}\nX-RateLimit-Remaining: 900\n\n{{}}"),
+            "denied",
+        )]);
+        assert!(client.get("runs", false, true).is_err());
+        assert!(client.exec.delays.is_empty());
+        assert_eq!(client.exec.calls.len(), 1);
+    }
+}
+#[test]
+fn rate_reset_and_transient_read_timeout_preserve_binary_body() {
+    let mut client = api(vec![
+        response(
+            false,
+            "HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 701\r\n\r\n{}",
+            "denied",
+        ),
+        None,
+        response(false, "HTTP/2 404 Not Found\n\n{}", "not found"),
+        response(true, "HTTP/2.0 200 OK\n\nPK\0\n", ""),
+    ]);
+    assert_eq!(client.read("artifact", false, false).unwrap().0, b"PK\0\n");
+    assert_eq!(client.exec.delays, [602, 2, 4]);
+}
+
+#[test]
+fn timed_out_submission_or_classifier_does_not_repost() {
+    for responses in [vec![None], vec![response(true, "HTTP/2 204\n\n", ""), None]] {
+        let mut client = api(responses);
+        assert_eq!(
+            client
+                .post("dispatches", &json!({}), "/pin/chrono-ci")
+                .unwrap(),
+            None
+        );
+        assert_eq!(client.exec.calls.iter().filter(|v| v.0 == "gh").count(), 1);
+        assert!(client.exec.delays.is_empty());
+    }
+}
+
+#[test]
+fn only_confirmed_rate_rejection_can_retry_post() {
+    let mut client = api(vec![
+        response(false, "HTTP/2 429\n\n", "rate limit"),
+        response(true, r#"{"action":"retry","seconds":8}"#, ""),
+        response(true, "HTTP/2 200\n\n{}", ""),
+        response(true, r#"{"action":"run","id":74}"#, ""),
+    ]);
+    assert_eq!(
+        Some(74),
+        client
+            .post("dispatches", &json!({"ref":"dev"}), "/pin/chrono-ci")
+            .unwrap()
+    );
+    assert_eq!(client.exec.delays, [8]);
+    assert_eq!(client.exec.calls[0], client.exec.calls[2]);
+    for i in [1, 3] {
+        let (name, args, input, timeout) = &client.exec.calls[i];
+        assert_eq!(name, "/pin/chrono-ci");
+        assert_eq!(args, &["classify-workflow-dispatch"]);
+        assert_eq!(*timeout, 30);
+        let v: Value = serde_json::from_slice(input.as_deref().unwrap()).unwrap();
+        assert_eq!(v["attempt"], (i + 1) / 2);
+        assert_eq!(v["now"], 100);
+    }
+}
+
+use controller::runtime::{Active, GitHub, recover_dispatch};
+
+#[test]
+fn failed_physical_worker_can_have_completed_a_lane() {
+    let (plan, pending) = example(&[&[]], &[&[0]]);
+    let mut schedule = Schedule::new(&plan, pending, json!({}), &mut admit).unwrap();
+    schedule.lanes.clear();
+    let failed = vec![(2000, 1, "shards".into(), vec![json!(0)], "failure".into())];
+    let mut refreshed = 0;
+    let state=recover_dispatch(&mut schedule,&failed,&Active::new(),json!({}),false,&mut |phase|{
+        refreshed+=1;
+        assert_eq!(phase,"shards");
+        Ok((json!({}),Some(json!({"lanes":[]}))))
+    },&mut |cmd,req|{
+        assert_eq!(cmd,"recover-compiler-dispatch");
+        assert_eq!(req["pending"],json!([]));
+        assert_eq!(req["failed"],json!(failed));
+        Ok(json!({"received":[],"waiting":[],"lanes":[],"finished":[0],"error":null,"counts":[0],"attempts":{}}))
+    }).unwrap();
+    assert_eq!(state, json!({}));
+    assert_eq!(refreshed, 1);
+    assert_eq!(schedule.finished, [0].into());
+    assert!(schedule.lanes.is_empty());
+}
+
+#[test]
+fn lost_dispatch_recovers_only_by_observation() {
+    let mut github = GitHub::from_api(
+        api(vec![
+            None,
+            response(true, r#"[{"workflow_runs":[{"id":71}]}]"#, ""),
+        ]),
+        1,
+        1,
+        74,
+    );
+    let mut polls = Vec::new();
+    let child = github
+        .submit(
+            &json!({"ref":"dev"}),
+            "title",
+            "/pin/chrono-ci",
+            &mut |cmd, req| {
+                assert_eq!(cmd, "resolve-compiler-dispatch");
+                polls.push(req["poll"].clone());
+                if req["poll"] == 0 {
+                    return Ok(json!({"delay":2,"poll":1}));
+                }
+                assert_eq!(req["rows"], json!([{"id":71}]));
+                Ok(json!({"identifier":71}))
+            },
+        )
+        .unwrap();
+    assert_eq!(child, 71);
+    assert_eq!(polls, [json!(0), json!(1)]);
+    assert_eq!(github.api.exec.calls.len(), 2);
+    assert_eq!(
+        github
+            .api
+            .exec
+            .calls
+            .iter()
+            .filter(|v| v.1.iter().any(|a| a == "POST"))
+            .count(),
+        1
+    );
+    assert!(
+        github.api.exec.calls[1]
+            .1
+            .last()
+            .unwrap()
+            .contains("branch=dev")
+    );
+}
+
+#[test]
+fn jobs_retry_a_later_page_without_repeating_the_first() {
+    let mut github = GitHub::from_api(
+        api(vec![
+            response(
+                true,
+                "HTTP/2 200\nLink: <a>; rel=\"next\"\n\n{\"jobs\":[1]}",
+                "",
+            ),
+            response(false, "HTTP/2 429\nRetry-After: 8\n\n{}", "limited"),
+            response(true, "HTTP/2 200\n\n{\"jobs\":[2]}", ""),
+        ]),
+        1,
+        1,
+        74,
+    );
+    assert_eq!(github.jobs(71).unwrap(), json!([1, 2]));
+    assert_eq!(github.api.exec.delays, [8]);
+    assert_eq!(github.api.exec.calls[1], github.api.exec.calls[2]);
+    assert!(
+        github.api.exec.calls[2]
+            .1
+            .last()
+            .unwrap()
+            .ends_with("&page=2")
+    );
+}
+
+use controller::runtime::Snapshot;
+#[test]
+fn progress_eta_samples_recent_completions_and_stops_extrapolating() {
+    let mut report = Snapshot::new([10, 10], [0, 0], 10);
+    for (t, counts, expected) in [
+        (0, [0, 0], "sampling"),
+        (30, [1, 1], "sampling"),
+        (60, [2, 2], "~4m at recent unit/lane rates"),
+        (400, [2, 2], "sampling"),
+        (401, [1, 2], "sampling"),
+        (402, [10, 10], "0m"),
+    ] {
+        assert_eq!(report.eta(t as f64, counts), expected);
+    }
+}
+
+#[test]
+fn empty_and_hot_schedules_and_failed_dispatch_report_only_confirmed_work() {
+    for total in [0, 1] {
+        let mut report = Snapshot::new([0, total], [0, total], 1);
+        let message = report.lines(0.0, Some("complete"));
+        assert!(message.contains("scheduling complete"));
+        assert!(message.contains(&format!("{total}/{total} (100.0%)")));
+    }
+    let mut outstanding = Snapshot::new([1, 0], [0, 0], 1);
+    let text = outstanding.lines(1.0, Some("failed"));
+    assert!(text.contains("scheduling failed") && text.contains("scheduling ETA stopped"));
+    assert!(text.contains("0/1 (0.0%) | recovered at start 0 | in flight 0 | waiting 1"));
+    outstanding.flying = [1, 0];
+    let text = outstanding.lines(60.0, None);
+    assert!(text.contains("elapsed 0:01:00"));
+    assert!(text.contains("0/1 (0.0%) | recovered at start 0 | in flight 1 | waiting 0"));
+}
