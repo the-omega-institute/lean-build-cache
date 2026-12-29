@@ -116,6 +116,25 @@
         "https://github.com/the-omega-institute/lean-build-cache/issues/9",
         "https://github.com/the-omega-institute/trureturing/actions/runs/52521946171"
       ]
+    },
+    {
+      "id": "cache/compiler-promotion",
+      "title": "Check the publisher and the verified compiler index",
+      "behavior": "Use the pinned action and publisher rules for compiler writes. The host supplies trusted workflow names and branch, verifies the parent and serializes publication. The caller supplies decoded asset observations and the independent verifier's digest.",
+      "acceptance": [
+        "Require the exact workflow, protected ref, write flag and permitted event. Only a dispatched compiler child can execute assigned work.",
+        "Require the expected repository and the publisher check before a formal write. Reject unavailable shards, mismatched digests and conflicting index assets.",
+        "Recover an empty starter at most once. Read back an existing identical index. Require the verified bytes, metadata and acceptance label before accepting the final index.",
+        "Distinguish published, superseded and unrecognized status. Retain read-only verification for an existing release."
+      ],
+      "requires": [
+        "cache/compiler-source"
+      ],
+      "evidence": [
+        "https://github.com/the-omega-institute/lean-build-cache/issues/17",
+        "https://github.com/the-omega-institute/lean-build-cache/issues/18",
+        "https://github.com/the-omega-institute/trureturing-harness-lean/blob/59438b06dd7779568a9fbdfe5bb41d8554d8fa51/compiler-cache/src/module_promotion.rs#L626-L829"
+      ]
     }
   ],
   "deliveries": [
