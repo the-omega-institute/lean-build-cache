@@ -2158,3 +2158,68 @@ fn coordinator_preparation_and_dispatch_use_disjoint_commands() {
         );
     }
 }
+
+#[test]
+fn progress_fraction_uses_the_full_integer_range_and_never_rounds_up() {
+    let mut report = Snapshot::new([usize::MAX, 3], [usize::MAX - 1, 1], usize::MAX);
+    let message = report.lines(30.0, None);
+    assert!(message.contains("[###################-]") && message.contains("(99.9%)"));
+    assert!(message.contains("[######--------------] 1/3 (33.3%)"));
+    let mut early = Snapshot::new([4, 4], [1, 2], 4);
+    early.flying = [2, 1];
+    let message = early.lines(7323.999, Some("failed"));
+    assert!(message.contains("elapsed 2:02:03 | scheduling ETA stopped"));
+    assert!(message.contains("1/4 (25.0%) | recovered at start 1 | in flight 2 | waiting 1"));
+    assert!(message.contains("2/4 (50.0%) | recovered at start 2 | in flight 1 | waiting 1"));
+}
+
+#[test]
+fn scheduler_estimate_needs_recent_progress_for_each_unfinished_counter() {
+    let mut s = Snapshot::new([6, 3], [0, 0], 6);
+    for (now, counts, expected) in [
+        (0.0, [0, 0], "sampling"),
+        (29.999, [1, 1], "sampling"),
+        (30., [1, 1], "sampling"),
+        (59.999, [2, 1], "sampling"),
+        (60., [2, 1], "~2m at recent unit/lane rates"),
+        (300., [2, 1], "~10m at recent unit/lane rates"),
+        (300.001, [2, 1], "sampling"),
+        (331., [3, 2], "~6m at recent unit/lane rates"),
+        (361., [3, 1], "sampling"),
+        (421., [4, 3], "~2m at recent unit/lane rates"),
+        (1021.1, [5, 3], "sampling"),
+        (1022., [6, 3], "0m"),
+    ] {
+        assert_eq!(s.eta(now, counts), expected, "at {now}");
+    }
+    let mut t = Snapshot::new([10, 0], [2, 0], 10);
+    assert_eq!(t.eta(0., [2, 0]), "sampling");
+    assert_eq!(t.eta(300., [3, 0]), "~35m at recent unit/lane rates");
+    assert_eq!(t.eta(600., [7, 0]), "~6m at recent unit/lane rates");
+    assert_eq!(t.eta(601., [8, 0]), "~3m at recent unit/lane rates");
+}
+
+#[test]
+fn heartbeat_does_not_infer_completions_or_hide_immediate_changes() {
+    use controller::{begin_report, count_matches};
+    let mut last = None;
+    for (ns, changed, end, want) in [
+        (0, false, false, true),
+        (59_999_999_999, false, false, false),
+        (60_000_000_000, false, false, true),
+        (60_000_000_001, true, false, true),
+        (60_000_000_002, false, true, true),
+    ] {
+        let before = last;
+        assert_eq!(begin_report(&mut last, ns, changed, end), want);
+        assert_eq!(last, if want { Some(ns) } else { before });
+    }
+    for (hits, done, active) in [
+        (&[][..], 0, 0),
+        (&[true, false, true, false, true][..], 3, 2),
+        (&[true, true][..], 2, 0),
+    ] {
+        assert_eq!(count_matches(hits, true), done);
+        assert_eq!(count_matches(hits, false), active);
+    }
+}

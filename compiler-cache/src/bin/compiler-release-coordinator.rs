@@ -2149,6 +2149,347 @@ pub(crate) fn valid_parent(parent: u64, attempt: u64) -> bool {
     positive(parent) && positive(attempt)
 }
 
+type Counts = [usize; 2];
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out.0==if total==0 {1000int} else {done*1000/(total as int)},
+    out.1<=20,
+    out.1==if out.0>=1000 {20int} else {(out.0 as int)/50},
+    out.2==total as int-done-flying,
+))]
+fn bar_values(total: usize, done: usize, flying: usize) -> (u128, usize, i128) {
+    let fraction = if total == 0 {
+        1000u128
+    } else {
+        (done as u128) * 1000 / (total as u128)
+    };
+    let filled = if fraction >= 1000 {
+        20
+    } else {
+        (fraction / 50) as usize
+    };
+    (
+        fraction,
+        filled,
+        total as i128 - done as i128 - flying as i128,
+    )
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out.0==seconds/3600, out.1==seconds/60%60,out.2==seconds%60,
+    out.1<60,out.2<60,
+))]
+fn elapsed_hms(seconds: u64) -> (u64, u64, u64) {
+    (seconds / 3600, seconds / 60 % 60, seconds % 60)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(yes=>ensures
+    yes==(previous[0]>next[0] || previous[1]>next[1]),
+))]
+fn regressed(previous: Counts, next: Counts) -> bool {
+    next[0] < previous[0] || next[1] < previous[1]
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==(changed||terminal)))]
+fn recount(changed: bool, terminal: bool) -> bool {
+    changed || terminal
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==(changed||terminal||!recent),
+))]
+fn emit_due(changed: bool, terminal: bool, recent: bool) -> bool {
+    changed || terminal || !recent
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==match state{Some(name)=>name@=="failed"@,None=>false},
+))]
+fn stopped(state: Option<&str>) -> bool {
+    match state {
+        Some(name) => name == "failed",
+        None => false,
+    }
+}
+
+type Sample = (u128, Counts);
+const SAMPLE_PERIOD: u128 = 30_000_000_000;
+const MINUTE: u128 = 60_000_000_000;
+const RECENT: u128 = 300_000_000_000;
+const WINDOW: u128 = 600_000_000_000;
+
+pub struct Snapshot {
+    totals: Counts,
+    recovered: Counts,
+    counts: Counts,
+    pub flying: Counts,
+    runs: usize,
+    units: usize,
+    last: Option<u128>,
+    samples: Vec<Sample>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Snapshot {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out.totals==totals, out.recovered==recovered, out.counts==recovered,
+        out.flying==[0usize,0usize],out.runs==0,out.units==units,
+        out.last is None,out.samples.len()==0,
+    ))]
+    pub(crate) fn new(totals: Counts, recovered: Counts, units: usize) -> Self {
+        Self {
+            totals,
+            recovered,
+            counts: recovered,
+            flying: [0, 0],
+            runs: 0,
+            units,
+            last: None,
+            samples: Vec::new(),
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn keep_samples(log:Seq<Sample>,now:u128)->Seq<Sample>
+    decreases log.len()
+{
+    if log.len()==0 || log[0].0 + WINDOW >= now {log}
+    else {keep_samples(log.drop_first(),now)}
+}
+spec fn appended(log:Seq<Sample>,now:u128,counts:Counts)->Seq<Sample>{
+    if log.len()==0 || log.last().0 + SAMPLE_PERIOD <= now {log.push((now,counts))}
+    else{log}
+}
+spec fn sampled(log:Seq<Sample>,now:u128,counts:Counts)->Seq<Sample>{
+    if log.len()>0 && (log.last().1[0]>counts[0] || log.last().1[1]>counts[1]) {
+        seq![(now,counts)]
+    } else {appended(keep_samples(log,now),now,counts)}
+}
+}
+
+// At most 21 samples survive the original ten-minute window. Keep integer
+// timestamps here so age boundaries are independent of display rounding.
+#[cfg_attr(verus_keep_ghost,verus_spec(
+    ensures final(samples)@==sampled(old(samples)@,now,counts),
+        final(samples).len()>0,final(samples)@[0].0 + WINDOW >= now,
+))]
+fn sample_progress(samples: &mut Vec<Sample>, now: u128, counts: Counts) {
+    if !samples.is_empty() && regressed(samples[samples.len() - 1].1, counts) {
+        samples.clear();
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            appended(keep_samples(samples@,now),now,counts)==sampled(old(samples)@,now,counts),
+        decreases samples.len(),
+    ))]
+    while !samples.is_empty() && now.saturating_sub(samples[0].0) > WINDOW {
+        samples.remove(0);
+    }
+    if samples.is_empty() || now.saturating_sub(samples[samples.len() - 1].0) >= SAMPLE_PERIOD {
+        samples.push((now, counts));
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires axis<2,
+    ensures out==(exists|j:int|0<=j<samples.len() &&
+        (#[trigger] samples@[j]).0 + RECENT >= now && samples@[j].1[axis as int]<count),
+))]
+fn recent_progress(samples: &[Sample], now: u128, axis: usize, count: usize) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=samples.len(),axis<2,
+            forall|j:int| 0<=j<i ==> (#[trigger] samples@[j]).0 + RECENT < now || samples@[j].1[axis as int]>=count,
+        decreases samples.len()-i,
+    ))]
+    while i < samples.len() {
+        if now.saturating_sub(samples[i].0) <= RECENT && samples[i].1[axis] < count {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires age<=WINDOW,
+    ensures
+        total==done ==> out==Some(0u128),
+        total!=done ==> (out is Some)==(total>done && age>=MINUTE && done>base && recent),
+        total>done && out is Some ==> {
+            let denom=(done-base)*(MINUTE as int);
+            let numer=(total-done)*(age as int);
+            denom>0 && out->Some_0==(numer+denom-1)/denom
+        },
+))]
+fn minutes(total: usize, done: usize, base: usize, age: u128, recent: bool) -> Option<u128> {
+    if total == done {
+        return Some(0);
+    }
+    if total < done || age < MINUTE || done <= base || !recent {
+        return None;
+    }
+    let remaining = (total - done) as u128;
+    let delta = (done - base) as u128;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+       assert(remaining*age<=18446744073709551615int * 600000000000int) by(nonlinear_arith)
+         requires remaining<=18446744073709551615int,age<=600000000000int;
+    }
+    let denom = delta * MINUTE;
+    let numer = remaining * age;
+    Some((numer + denom - 1) / denom)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match (units,lanes){
+        (Some(u),Some(l))=>out==Some(if u>=l{u}else{l}),
+        _=> out is None,
+    }
+))]
+fn slower(units: Option<u128>, lanes: Option<u128>) -> Option<u128> {
+    let u = units?;
+    let l = lanes?;
+    Some(if u >= l { u } else { l })
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn predicted(log:Seq<Sample>,now:u128,axis:int,total:usize,done:usize)->Option<int>{
+    let age=if now>=log[0].0 {now-log[0].0}else{0};
+    let base=log[0].1[axis];
+    let recent=exists|j:int|0<=j<log.len() && (#[trigger] log[j]).0 + RECENT>=now && log[j].1[axis]<done;
+    if total==done {Some(0)}
+    else if total<done || age<MINUTE || done<=base || !recent{None}
+    else {
+        let denominator=(done-base)*(MINUTE as int);
+        Some(((total-done)*age+denominator-1)/denominator)
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires samples@.len()>0, samples@[0].0+WINDOW>=now, axis<2,
+    ensures match out{
+        Some(n)=>predicted(samples@,now,axis as int,total,count)==Some(n as int),
+        None=>predicted(samples@,now,axis as int,total,count) is None,
+    },
+))]
+fn axis_minutes(
+    samples: &[Sample],
+    now: u128,
+    axis: usize,
+    total: usize,
+    count: usize,
+) -> Option<u128> {
+    let (start, base) = samples[0];
+    minutes(
+        total,
+        count,
+        base[axis],
+        now.saturating_sub(start),
+        recent_progress(samples, now, axis, count),
+    )
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    final(samples)@==sampled(old(samples)@,now,counts),
+    final(samples).len()>0,
+    ({
+        let a=predicted(final(samples)@,now,0,totals[0],counts[0]);
+        let b=predicted(final(samples)@,now,1,totals[1],counts[1]);
+        match (a,b){
+            (Some(u),Some(l))=>out is Some && out->Some_0==if u>=l{u}else{l},
+            _=>out is None,
+        }
+    })
+))]
+fn estimate_minutes(
+    samples: &mut Vec<Sample>,
+    now: u128,
+    totals: Counts,
+    counts: Counts,
+) -> Option<u128> {
+    sample_progress(samples, now, counts);
+    let units = axis_minutes(samples, now, 0, totals[0], counts[0]);
+    let lanes = axis_minutes(samples, now, 1, totals[1], counts[1]);
+    slower(units, lanes)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==(changed || terminal || match *old(last) {Some(t)=>t+MINUTE<=now,None=>true}),
+    *final(last)==if out{Some(now)}else{*old(last)},
+))]
+pub(crate) fn begin_report(
+    last: &mut Option<u128>,
+    now: u128,
+    changed: bool,
+    terminal: bool,
+) -> bool {
+    let recent = match *last {
+        Some(t) => now.saturating_sub(t) < MINUTE,
+        None => false,
+    };
+    if !emit_due(changed, terminal, recent) {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn matching(row:Seq<bool>,n:int,present:bool)->nat
+    decreases n
+{
+    if 0<n<=row.len(){
+        matching(row,n-1,present)+if row[n-1]==present{1nat}else{0nat}
+    }else{0}
+}
+}
+
+// Required inventory counts hits. Active assignments count only misses,
+// because a refresh can have already confirmed a still-running sibling.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out<=row.len(),out==matching(row@,row.len() as int,present),
+))]
+pub(crate) fn count_matches(row: &[bool], present: bool) -> usize {
+    let mut n = 0;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant n<=i<=row.len(), n==matching(row@,i as int,present),
+        decreases row.len()-i,
+    ))]
+    while i < row.len() {
+        if row[i] == present {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(
+    ensures final(state).counts==next.unwrap_or(old(state).counts),
+        final(state).flying==flying,final(state).runs==runs,
+        final(state).totals==old(state).totals,final(state).units==old(state).units,
+        final(state).last==old(state).last,final(state).recovered==old(state).recovered,
+        final(state).samples@==if final(state).counts[0]<old(state).counts[0] ||
+            final(state).counts[1]<old(state).counts[1]{Seq::empty()}else{old(state).samples@},
+))]
+fn update_counts(state: &mut Snapshot, next: Option<Counts>, flying: Counts, runs: usize) {
+    if let Some(n) = next {
+        if regressed(state.counts, n) {
+            state.samples.clear();
+        }
+        state.counts = n;
+    }
+    state.flying = flying;
+    state.runs = runs;
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -3901,87 +4242,28 @@ pub mod runtime {
         coordinate(&opts, root, &mut schedule, &mut query, &mut refresh)
     }
 
-    use std::collections::VecDeque;
+    pub use super::Snapshot;
     use std::io::Write;
     use std::sync::{Mutex, mpsc};
-    type Counts = [usize; 2];
-    pub struct Snapshot {
-        totals: Counts,
-        recovered: Counts,
-        counts: Counts,
-        pub flying: Counts,
-        runs: usize,
-        units: usize,
-        last: f64,
-        samples: VecDeque<(f64, Counts)>,
-    }
-
     impl Snapshot {
-        pub fn new(totals: Counts, recovered: Counts, units: usize) -> Self {
-            Self {
-                totals,
-                recovered,
-                counts: recovered,
-                flying: [0, 0],
-                runs: 0,
-                units,
-                last: f64::NEG_INFINITY,
-                samples: VecDeque::new(),
-            }
-        }
+        // verus-boundary 5a29298e2d513adc54221ad5f4dfa817f17b2f9dd12a933e8c32654016746ce6 Convert the elapsed host clock to nanoseconds, then format the result of estimate_minutes as the original scheduling label.
         pub fn eta(&mut self, now: f64, counts: Counts) -> String {
-            if self
-                .samples
-                .back()
-                .is_some_and(|(_, p)| counts[0] < p[0] || counts[1] < p[1])
-            {
-                self.samples.clear();
+            let now = Duration::from_secs_f64(now).as_nanos();
+            match estimate_minutes(&mut self.samples, now, self.totals, counts) {
+                None => "sampling".into(),
+                Some(0) => "0m".into(),
+                Some(m) => format!("~{m}m at recent unit/lane rates"),
             }
-            while self
-                .samples
-                .front()
-                .is_some_and(|(start, _)| now - start > 600.)
-            {
-                self.samples.pop_front();
-            }
-            if self
-                .samples
-                .back()
-                .is_none_or(|(last, _)| now - last >= 30.)
-            {
-                self.samples.push_back((now, counts));
-            }
-            if counts == self.totals {
-                return "0m".into();
-            }
-            let (start, base) = self.samples[0];
-            let mut estimate = 0f64;
-            for i in 0..2 {
-                if counts[i] == self.totals[i] {
-                    continue;
-                }
-                let recent = self
-                    .samples
-                    .iter()
-                    .any(|(t, v)| now - t <= 300. && v[i] < counts[i]);
-                if now - start < 60. || counts[i] <= base[i] || !recent {
-                    return "sampling".into();
-                }
-                estimate = estimate.max(
-                    (self.totals[i] - counts[i]) as f64 * (now - start)
-                        / (counts[i] - base[i]) as f64,
-                );
-            }
-            format!("~{}m at recent unit/lane rates", (estimate / 60.).ceil())
         }
+        // verus-boundary 78f4dfd6140da0c87c04c9d406b6e9cf7b0c4eba9832ef95b843790cfff32278 Format the two original progress rows using stopped, elapsed_hms, bar_values and the sampled ETA, preserving unit and lane order.
         pub fn lines(&mut self, now: f64, final_state: Option<&str>) -> String {
-            let eta = if final_state == Some("failed") {
+            let eta = if stopped(final_state) {
                 "stopped".to_owned()
             } else {
                 self.eta(now, self.counts)
             };
-            let t = now as u64;
-            let elapsed = format!("{}:{:02}:{:02}", t / 3600, (t / 60) % 60, t % 60);
+            let (hours, minutes, seconds) = elapsed_hms(now as u64);
+            let elapsed = format!("{hours}:{minutes:02}:{seconds:02}");
             let mut message = format!(
                 "Compiler scheduling {} | elapsed {elapsed} | scheduling ETA {eta} | active batches {} | pinned DAG units {}",
                 final_state.unwrap_or("progress"),
@@ -3990,23 +4272,19 @@ pub mod runtime {
             );
             for (i, label) in ["Required units", "Physical lanes"].iter().enumerate() {
                 let (total, done) = (self.totals[i], self.counts[i]);
-                let fraction = if total == 0 {
-                    1000
-                } else {
-                    done * 1000 / total
-                };
-                let filled = fraction * 20 / 1000;
+                let (fraction, filled, waiting) = bar_values(total, done, self.flying[i]);
                 let bar = format!("{}{}", "#".repeat(filled), "-".repeat(20 - filled));
                 message.push_str(&format!("\n{label} [{bar}] {done}/{total} ({:.1}%) | recovered at start {} | in flight {} | waiting {}",
-                    fraction as f64/10.,self.recovered[i],self.flying[i],total as i128-done as i128-self.flying[i] as i128));
+                    fraction as f64/10.,self.recovered[i],self.flying[i],waiting));
             }
             message
         }
+        // verus-boundary 39847e345d16ec36771d0bb2e1847ba9ac16e9d3e79c53346a311ed6d86f7afc Bind the host clock and stdout to begin_report and append terminal output to the GitHub summary file if supplied.
         fn emit(&mut self, now: f64, changed: bool, final_state: Option<&str>) -> Result<()> {
-            if !changed && final_state.is_none() && now - self.last < 60. {
+            let stamp = Duration::from_secs_f64(now).as_nanos();
+            if !begin_report(&mut self.last, stamp, changed, final_state.is_some()) {
                 return Ok(());
             }
-            self.last = now;
             let text = self.lines(now, final_state);
             println!("{text}");
             if final_state.is_some() {
@@ -4024,21 +4302,21 @@ pub mod runtime {
         }
     }
 
+    // verus-boundary 82b4efd0337314042613b666588f61843bda49b00aaf9f1190ca1c2880511ae5 Project required membership from the publisher receipt map through count_matches and read the completed lane set cardinality.
     fn counts(schedule: &Schedule<'_>) -> Counts {
-        [
-            schedule
-                .required
-                .iter()
-                .filter(|k| schedule.receipts.contains_key(*k))
-                .count(),
-            schedule.finished.len(),
-        ]
+        let hits: Vec<_> = schedule
+            .required
+            .iter()
+            .map(|k| schedule.receipts.contains_key(k))
+            .collect();
+        [count_matches(&hits, true), schedule.finished.len()]
     }
     struct Progress {
         start: Instant,
         snapshot: Mutex<Snapshot>,
     }
     impl Progress {
+        // verus-boundary 86daa735e0bf9b755d0743b243235d69f15c307d5a34f841276d7a3c982de7d7 Read JSON unit and lane memberships for count_matches, lock the progress snapshot and apply update_counts before writing the observation.
         fn report(
             &self,
             schedule: &Schedule<'_>,
@@ -4046,29 +4324,26 @@ pub mod runtime {
             changed: bool,
             status: Option<&str>,
         ) -> Result<()> {
-            let mut flying = [0, 0];
+            let mut observed = [Vec::new(), Vec::new()];
             for (phase, values) in active.values() {
                 for v in values {
-                    if phase == "units" {
-                        flying[0] += usize::from(!schedule.receipts.contains_key(unit(v)?));
+                    if unit_phase(phase) {
+                        observed[0].push(schedule.receipts.contains_key(unit(v)?));
                     } else {
-                        flying[1] += usize::from(!schedule.finished.contains(&lane(v)?));
+                        observed[1].push(schedule.finished.contains(&lane(v)?));
                     }
                 }
             }
+            let flying = [
+                count_matches(&observed[0], false),
+                count_matches(&observed[1], false),
+            ];
+            let next = recount(changed, status.is_some()).then(|| counts(schedule));
             let mut snapshot = self
                 .snapshot
                 .lock()
                 .map_err(|_| "compiler progress unavailable")?;
-            if changed || status.is_some() {
-                let n = counts(schedule);
-                if n[0] < snapshot.counts[0] || n[1] < snapshot.counts[1] {
-                    snapshot.samples.clear();
-                }
-                snapshot.counts = n;
-            }
-            snapshot.flying = flying;
-            snapshot.runs = active.len();
+            update_counts(&mut snapshot, next, flying, active.len());
             snapshot.emit(self.start.elapsed().as_secs_f64(), changed, status)
         }
     }
