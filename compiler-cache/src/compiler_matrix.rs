@@ -44,6 +44,123 @@ fn scoped_receipts(requested: usize, found: usize, unique: usize) -> bool {
     requested == found && requested == unique
 }
 
+// Keep serde_json's string, unsigned-integer and serialized-key projections
+// at the protocol boundary. Both the direct and matrix routes check these.
+#[cfg(verus_keep_ghost)]
+verus! {
+pub(crate) trait MatrixValue {
+    spec fn text(&self) -> Option<Seq<u8>>;
+    spec fn number(&self) -> Option<u64>;
+    spec fn key(&self) -> Seq<char>;
+    fn as_text(&self) -> (s: Option<&[u8]>)
+        ensures self.text() == match s { Some(bytes) => Some(bytes@), None => None };
+    fn as_number(&self) -> (n: Option<u64>)
+        ensures n == self.number();
+    // The protocol adapter serializes the JSON value exactly once. The
+    // external std::collections insertion reports whether that wire key is new.
+    fn insert_json_key(&self, seen: &mut std::collections::BTreeSet<String>) -> (fresh: bool)
+        ensures
+            final(seen).deep_view() == old(seen).deep_view().insert(self.key()),
+            fresh == !old(seen).deep_view().contains(self.key());
+}
+
+pub(crate) open spec fn valid_value<T: MatrixValue>(units: bool, value: T) -> bool {
+    if units {
+        match value.text() {
+            Some(bytes) => bytes.len() == 64 && forall|j:int| 0 <= j < 64 ==>
+                (48 <= (#[trigger] bytes[j]) <= 57 || 97 <= bytes[j] <= 102),
+            None => false,
+        }
+    } else {
+        value.number() is Some && value.number()->Some_0 <= 9007199254740991
+    }
+}
+
+pub(crate) open spec fn prefix_valid<T: MatrixValue>(units: bool, values: Seq<T>, n: int) -> bool {
+    forall|i:int| 0 <= i < n ==> (
+        valid_value(units, #[trigger] values[i]) &&
+        forall|j:int| 0 <= j < i ==> (#[trigger] values[j]).key() != values[i].key()
+    )
+}
+
+pub(crate) open spec fn valid_values<T: MatrixValue>(units: bool, values: Seq<T>) -> bool {
+    values.len() > 0 && prefix_valid(units,values,values.len() as int)
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) trait MatrixValue {
+    fn as_text(&self) -> Option<&[u8]>;
+    fn as_number(&self) -> Option<u64>;
+    fn insert_json_key(&self, seen: &mut std::collections::BTreeSet<String>) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == valid_value(units,*value),
+))]
+fn valid<T: MatrixValue>(units: bool, value: &T) -> bool {
+    if units {
+        match value.as_text() {
+            Some(s) => crate::publication_policy::lowercase_hex(s, 64),
+            None => false,
+        }
+    } else {
+        match value.as_number() {
+            Some(n) => n <= 9_007_199_254_740_991,
+            None => false,
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result.is_ok() == valid_values(phase@ == "units"@,values@),
+    values.len() == 0 ==> result == Err::<(),&str>("empty compiler matrix assignment"),
+    values.len() > 0 && result.is_err() ==> result == Err::<(),&str>("invalid compiler matrix assignment"),
+))]
+pub(crate) fn validate_values<T: MatrixValue>(
+    phase: &str,
+    values: &[T],
+) -> Result<(), &'static str> {
+    let mut seen = std::collections::BTreeSet::<String>::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= values.len(),
+            prefix_valid(phase@ == "units"@,values@,i as int),
+            forall|s: Seq<char>| #[trigger] seen.deep_view().contains(s) == (exists|j:int| 0 <= j < i && (#[trigger] values@[j]).key() == s),
+        decreases values.len() - i,
+    ))]
+    while i < values.len() {
+        let value = &values[i];
+        if !valid(phase == "units", value) {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(!valid_value(phase@ == "units"@,values@[i as int])); }
+            return Err("invalid compiler matrix assignment");
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(seen.deep_view().contains(value.key()) ==
+                (exists|j:int| 0 <= j < i && (#[trigger] values@[j]).key() == value.key()));
+        }
+        if !value.insert_json_key(&mut seen) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let j = choose|j:int| 0 <= j < i && (#[trigger] values@[j]).key() == value.key();
+                assert(values@[j].key() == values@[i as int].key());
+            }
+            return Err("invalid compiler matrix assignment");
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(forall|j:int| 0 <= j < i ==> (#[trigger] values@[j]).key() != values@[i as int].key());
+        }
+        i += 1;
+    }
+    if values.is_empty() {
+        return Err("empty compiler matrix assignment");
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -74,24 +191,19 @@ pub(crate) mod runtime {
 
     type Group = (u64, String, Vec<Value>, BTreeMap<String, Value>);
 
-    pub(crate) fn validate_values(phase: &str, values: &[Value]) -> Result<()> {
-        let mut seen = BTreeSet::new();
-        for value in values {
-            let valid = if phase == "units" {
-                value
-                    .as_str()
-                    .is_some_and(|s| lowercase_hex(s.as_bytes(), 64))
-            } else {
-                value.as_u64().is_some_and(|n| n <= 9_007_199_254_740_991)
-            };
-            if !valid || !seen.insert(value.to_string()) {
-                return Err("invalid compiler matrix assignment".into());
-            }
+    impl MatrixValue for Value {
+        // verus-boundary c60b3fb3d70491d387eae4d9fc9480540d06b9a042d78334f328c37f663e404a Borrow the UTF-8 bytes of a serde_json string if present. The caller checks its length and alphabet.
+        fn as_text(&self) -> Option<&[u8]> {
+            self.as_str().map(str::as_bytes)
         }
-        if values.is_empty() {
-            return Err("empty compiler matrix assignment".into());
+        // verus-boundary d394c39d41dd50e2e6adf9ba29761813ec96c00908f6a60e74016fbaa1f13eba Read serde_json's unsigned integer projection. The caller checks the safe integer limit.
+        fn as_number(&self) -> Option<u64> {
+            self.as_u64()
         }
-        Ok(())
+        // verus-boundary f2d266d84566f004c02f4b7e87a55e4002f35bdd7599f40dd380d017ef6d36b8 Observe std BTreeSet::insert on the original serde_json serialized String. Assume insertion reports freshness by string content. The caller rejects duplicates.
+        fn insert_json_key(&self, seen: &mut BTreeSet<String>) -> bool {
+            seen.insert(self.to_string())
+        }
     }
 
     pub(crate) fn validate_dispatch(batch: u64, phase: &str, assignment: &[Value]) -> Result<()> {

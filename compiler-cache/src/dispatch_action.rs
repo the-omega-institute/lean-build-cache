@@ -4,6 +4,9 @@
 //! The publication binary and its sibling coordinator replace mise and the
 //! Python launcher. The pinned selector, workers and their arguments are unchanged.
 #[cfg(verus_keep_ghost)]
+use crate::compiler_matrix::valid_values;
+use crate::compiler_matrix::{MatrixValue, validate_values};
+#[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 pub(crate) enum Operation {
@@ -145,19 +148,19 @@ enum Call<E,V> {
     Attempt(Result<(),E>),
     Coordinate(Seq<Seq<char>>,Result<(),E>),
     Bundle(bool,Result<(),E>),
-    Select(Result<(String,V,bool),E>),
-    Parse(Seq<char>,Result<(String,V,bool),E>),
+    Select(Result<(String,Vec<V>),E>),
+    Parse(Seq<char>,Result<(String,Vec<V>),E>),
     Directory(Result<(),E>),
     Receipt(Receipts,Result<(),E>),
-    Save(V,Result<(),E>),
+    Save(Vec<V>,Result<(),E>),
     Lookup(Result<bool,E>),
     Worker(Seq<char>,Option<bool>,Result<(),E>),
 }
 
 trait Dispatch {
     type Error;
-    type Values;
-    spec fn calls(&self) -> Seq<Call<Self::Error,Self::Values>>;
+    type Value: MatrixValue;
+    spec fn calls(&self) -> Seq<Call<Self::Error,Self::Value>>;
     fn invalid(&self, message: &'static str) -> Self::Error;
     fn prepare(&mut self) -> (r: Result<(),Self::Error>)
         ensures final(self).calls() == old(self).calls().push(Call::Prepare(r));
@@ -173,9 +176,9 @@ trait Dispatch {
         ensures final(self).calls() == old(self).calls().push(Call::Bundle(true,r));
     fn inline_bundle(&mut self, bundle: &str) -> (r: Result<(),Self::Error>)
         ensures final(self).calls() == old(self).calls().push(Call::Bundle(false,r));
-    fn select(&mut self) -> (r: Result<(String,Self::Values,bool),Self::Error>)
+    fn select(&mut self) -> (r: Result<(String, Vec<Self::Value>),Self::Error>)
         ensures final(self).calls() == old(self).calls().push(Call::Select(r));
-    fn parse(&mut self, phase: &str) -> (r: Result<(String,Self::Values,bool),Self::Error>)
+    fn parse(&mut self, phase: &str) -> (r: Result<(String, Vec<Self::Value>),Self::Error>)
         ensures final(self).calls() == old(self).calls().push(Call::Parse(phase@,r)),
             r is Ok ==> r->Ok_0.0@ == phase@;
     fn directory(&mut self) -> (r: Result<(),Self::Error>)
@@ -186,7 +189,7 @@ trait Dispatch {
         ensures final(self).calls() == old(self).calls().push(Call::Receipt(Receipts::Inline,r));
     fn plan_receipts(&mut self) -> (r: Result<(),Self::Error>)
         ensures final(self).calls() == old(self).calls().push(Call::Receipt(Receipts::FromPlan,r));
-    fn save(&mut self, values: Self::Values) -> (r: Result<(),Self::Error>)
+    fn save(&mut self, values: Vec<Self::Value>) -> (r: Result<(),Self::Error>)
         ensures final(self).calls() == old(self).calls().push(Call::Save(values,r));
     fn lookup(&mut self) -> (r: Result<bool,Self::Error>)
         ensures final(self).calls() == old(self).calls().push(Call::Lookup(r));
@@ -198,7 +201,7 @@ trait Dispatch {
 #[cfg(not(verus_keep_ghost))]
 trait Dispatch {
     type Error;
-    type Values;
+    type Value: MatrixValue;
     fn invalid(&self, message: &'static str) -> Self::Error;
     fn prepare(&mut self) -> Result<(), Self::Error>;
     fn producer(&mut self) -> Result<bool, Self::Error>;
@@ -207,13 +210,13 @@ trait Dispatch {
     fn coordinate(&mut self, args: Vec<&str>) -> Result<(), Self::Error>;
     fn bundle_index(&mut self, bundle: &str) -> Result<(), Self::Error>;
     fn inline_bundle(&mut self, bundle: &str) -> Result<(), Self::Error>;
-    fn select(&mut self) -> Result<(String, Self::Values, bool), Self::Error>;
-    fn parse(&mut self, phase: &str) -> Result<(String, Self::Values, bool), Self::Error>;
+    fn select(&mut self) -> Result<(String, Vec<Self::Value>), Self::Error>;
+    fn parse(&mut self, phase: &str) -> Result<(String, Vec<Self::Value>), Self::Error>;
     fn directory(&mut self) -> Result<(), Self::Error>;
     fn receipt_index(&mut self, digest: &str) -> Result<(), Self::Error>;
     fn inline_receipts(&mut self, data: &str) -> Result<(), Self::Error>;
     fn plan_receipts(&mut self) -> Result<(), Self::Error>;
-    fn save(&mut self, values: Self::Values) -> Result<(), Self::Error>;
+    fn save(&mut self, values: Vec<Self::Value>) -> Result<(), Self::Error>;
     fn lookup(&mut self) -> Result<bool, Self::Error>;
     fn worker(&mut self, name: &str, lookup: Option<bool>) -> Result<(), Self::Error>;
 }
@@ -238,7 +241,7 @@ spec fn prepared<E,V>(log: Seq<Call<E,V>>, i: int, out: Result<(),E>) -> bool {
     }
 }
 
-spec fn worker<E,V>(log: Seq<Call<E,V>>, i: int, values: V, units: bool, out: Result<(),E>) -> bool {
+spec fn worker<E,V>(log: Seq<Call<E,V>>, i: int, values: Vec<V>, units: bool, out: Result<(),E>) -> bool {
     let n = log.len() - i;
     n >= 1 && match log[i] {
         Call::Save(v,r) => v == values && match r {
@@ -257,7 +260,7 @@ spec fn worker<E,V>(log: Seq<Call<E,V>>, i: int, values: V, units: bool, out: Re
     }
 }
 
-spec fn receipts<E,V>(log: Seq<Call<E,V>>, i: int, input: &Inputs, values: V, units: bool, out: Result<(),E>) -> bool {
+spec fn receipts<E,V>(log: Seq<Call<E,V>>, i: int, input: &Inputs, values: Vec<V>, units: bool, out: Result<(),E>) -> bool {
     let digest = input.digest@ != ""@;
     let inline = input.inline@ != ""@;
     if digest && inline {
@@ -276,12 +279,12 @@ spec fn receipts<E,V>(log: Seq<Call<E,V>>, i: int, input: &Inputs, values: V, un
     }
 }
 
-spec fn assigned<E,V>(log: Seq<Call<E,V>>, i: int, input: &Inputs, row: Result<(String,V,bool),E>, out: Result<(),E>) -> bool {
+spec fn assigned<E,V: MatrixValue>(log: Seq<Call<E,V>>, i: int, input: &Inputs, row: Result<(String,Vec<V>),E>, out: Result<(),E>) -> bool {
     match row {
         Err(e) => log.len() == i && out == Err(e),
-        Ok((phase,values,valid)) => {
+        Ok((phase,values)) => {
             let units = phase@ == "units"@;
-            if !valid || (!units && phase@ != "shards"@) {
+            if !valid_values(units,values@) || (!units && phase@ != "shards"@) {
                 log.len() == i && out is Err
             } else {
                 log.len() > i && match log[i] {
@@ -294,7 +297,7 @@ spec fn assigned<E,V>(log: Seq<Call<E,V>>, i: int, input: &Inputs, row: Result<(
     }
 }
 
-spec fn dispatched<E,V>(log: Seq<Call<E,V>>, i: int, operation: Operation, input: &Inputs, out: Result<(),E>) -> bool {
+spec fn dispatched<E,V: MatrixValue>(log: Seq<Call<E,V>>, i: int, operation: Operation, input: &Inputs, out: Result<(),E>) -> bool {
     match operation {
         Operation::Prepare => prepared(log,i,out),
         Operation::Coordinate => log.len() == i+1 && log[i] == Call::<E,V>::Coordinate(flags(input).map_values(|s: &str| s@),out),
@@ -331,9 +334,10 @@ spec fn dispatched<E,V>(log: Seq<Call<E,V>>, i: int, operation: Operation, input
 fn run_assigned<D: Dispatch>(
     io: &mut D,
     input: &Inputs,
-    row: Result<(String, D::Values, bool), D::Error>,
+    row: Result<(String, Vec<D::Value>), D::Error>,
 ) -> Result<(), D::Error> {
-    let (phase, values, valid) = row?;
+    let (phase, values) = row?;
+    let valid = validate_values(phase.as_str(), values.as_slice()).is_ok();
     let units = match worker_phase(phase.as_str(), valid) {
         Some(units) => units,
         None => return Err(io.invalid("invalid compiler assignment")),
@@ -532,11 +536,11 @@ pub(crate) mod runtime {
 
     // JSON.parse and Number.isSafeInteger also accept 1e1 and -0. Decode
     // those spellings before applying the pinned selector's value checks.
-    // verus-boundary a03c6407fa9e89d1b1fa21c44d6172d711038a2eba1a2a7e3a52d475568f9aa7 Decode the JSON assignment array with Node numeric spelling and forward the original compiler_matrix::validate_values observation for worker_phase.
-    fn assignment(phase: String, mut assignments: Value) -> Result<(String, Value, bool)> {
-        let values = assignments
-            .as_array_mut()
-            .ok_or("invalid compiler assignment")?;
+    // verus-boundary d94873bfb0613aaa0a3bf87c8b8e026b955da36547466e60c97fd5fba2134363 Decode a JSON array and normalize equivalent Node integer spellings before the verified validate_values call.
+    fn assignment(phase: String, assignments: Value) -> Result<(String, Vec<Value>)> {
+        let Value::Array(mut values) = assignments else {
+            return Err("invalid compiler assignment".into());
+        };
         if phase == "shards" {
             for value in values.iter_mut() {
                 if let Some(n) = value.as_f64().filter(|n| *n >= 0.0 && n.fract() == 0.0) {
@@ -544,13 +548,12 @@ pub(crate) mod runtime {
                 }
             }
         }
-        let valid = crate::compiler_matrix::runtime::validate_values(&phase, values).is_ok();
-        Ok((phase, assignments, valid))
+        Ok((phase, values))
     }
 
     impl<A: Actions> Dispatch for Publisher<'_, A> {
         type Error = Box<dyn Error>;
-        type Values = Value;
+        type Value = Value;
 
         // verus-boundary 6827e54b43e58ebaaff6aafbd65923661531cb2b7d72c8f9ea6e57e642116f19 Convert the verified action's diagnostic string to the runner error type.
         fn invalid(&self, message: &'static str) -> Self::Error {
@@ -626,8 +629,8 @@ pub(crate) mod runtime {
             inline_file(bundle, &self.temp.join("compiler-bundle.json"))
         }
 
-        // verus-boundary ca8b9033c5c30942c1d1a380293a3f608da473911e27262e76f40e92a597d23a Capture select-compiler-matrix output with its scoped receipts path and decode the returned phase and assignment fields.
-        fn select(&mut self) -> Result<(String, Value, bool)> {
+        // verus-boundary 676636f14f820d8a0b59bc36d5b13a6413a786cfc136c7e4887ce3f46e323f41 Capture select-compiler-matrix output with its scoped receipts path and decode the returned phase and assignment fields.
+        fn select(&mut self) -> Result<(String, Vec<Value>)> {
             let data = self.io.execute(
                 Command::new(self.launcher)
                     .arg("select-compiler-matrix")
@@ -647,8 +650,8 @@ pub(crate) mod runtime {
             )
         }
 
-        // verus-boundary 1806ce3de800066be1f05ed9917a1d33f82a7aad90c94c402410f6d58e8f2177 Read COMPILER_ASSIGNMENT and decode its JSON under the supplied direct phase.
-        fn parse(&mut self, phase: &str) -> Result<(String, Value, bool)> {
+        // verus-boundary 605e81de5565235c32402413a87921c53d8052f7872b50658796b66135ab1b28 Read COMPILER_ASSIGNMENT and decode its JSON under the supplied direct phase.
+        fn parse(&mut self, phase: &str) -> Result<(String, Vec<Value>)> {
             let json = (self.env)("COMPILER_ASSIGNMENT").unwrap_or_default();
             assignment(phase.to_owned(), serde_json::from_str(&json)?)
         }
@@ -680,8 +683,8 @@ pub(crate) mod runtime {
             Ok(fs::write(self.temp.join("compiler-receipts.json"), data)?)
         }
 
-        // verus-boundary d9d209e904f0ced159fec68e4f229dacc550fde99b08e9e34fc441781f60471c Serialize the supplied assignment as JSON and write compiler-assignment.json.
-        fn save(&mut self, values: Value) -> Result<()> {
+        // verus-boundary 5a2f6351687965c7a0a01292de19d92c55b1cc41929747b990b2434769ceab89 Serialize the supplied assignment as JSON and write compiler-assignment.json.
+        fn save(&mut self, values: Vec<Value>) -> Result<()> {
             Ok(fs::write(
                 self.temp.join("compiler-assignment.json"),
                 serde_json::to_vec(&values)?,
