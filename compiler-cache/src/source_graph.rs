@@ -1427,7 +1427,9 @@ impl<P: LakePath> SourcePrefixes<P> {
     }
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn scoped_paths<P:LakePath>(scope:&Option<Layout<P>>,out:PathResult<P,Option<(&str,Vec<String>)>>)->bool {
     match scope {
         None=>out==Ok::<Option<(&str,Vec<String>)>,P::Fault>(None),
         Some(layout)=>if layout.workspace.empty() {
@@ -1439,8 +1441,10 @@ impl<P: LakePath> SourcePrefixes<P> {
                 Ok(paths)=>out matches Ok(Some((dir,specs))) && dir==base && specs@==paths,
             }
         }}
-    },
-))]
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures scoped_paths(scope,out)))]
 fn inventory_scope<P: LakePath>(
     scope: &Option<Layout<P>>,
 ) -> PathResult<P, Option<(&str, Vec<String>)>> {
@@ -1458,36 +1462,6 @@ fn inventory_scope<P: LakePath>(
 pub(crate) const INSPECTOR: &str = "tools/lean-inspector";
 const INTERFACE: &str = "tools/lean-inspector-interface";
 pub(crate) const REG: &str = "tools/lean-inspector-reg";
-
-impl<P: LakePath> SourcePrefixes<P> {
-    #[cfg_attr(verus_keep_ghost,verus_spec(owner =>
-        requires registered.requires(()),
-        ensures
-            single ==> owner==".",
-            !single && p.under(&self.inspector) ==> (registered.ensures((),true) && owner==REG)
-                || (registered.ensures((),false) && owner==INSPECTOR),
-            !single && !p.under(&self.inspector) ==> owner==if p.under(&self.interface) {INTERFACE}
-                else if p.under(&self.reg) {"Reg"} else {"."},
-    ))]
-    fn package_owner<F: FnOnce() -> bool>(
-        &self,
-        single: bool,
-        p: &P,
-        registered: F,
-    ) -> &'static str {
-        if single {
-            "."
-        } else if p.descends_from(&self.inspector) {
-            if registered() { REG } else { INSPECTOR }
-        } else if p.descends_from(&self.interface) {
-            INTERFACE
-        } else if p.descends_from(&self.reg) {
-            "Reg"
-        } else {
-            "."
-        }
-    }
-}
 
 type HeaderOutput<E> = Result<(bool, Vec<u8>), E>;
 
@@ -3132,6 +3106,459 @@ where
     Ok(true)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+// The table view projects package, build and source from each JSON row.
+// The adapter receives the package keys returned by load_packages and the
+// same NUL-delimited Git response that the original collector consumed.
+type SourceTable<P> = Map<ModuleName,(ModuleName,P,P)>;
+trait Collection<P:InterfacePath>:Sized {
+    type Files;
+    type Table;
+    spec fn bundled(&self,bound:bool)->PathResult<P,(bool,Collected<P>)>;
+    spec fn scope(&self)->PathResult<P,Option<Layout<P>>>;
+    spec fn query(&self,args:Seq<Seq<char>>)->PathResult<P,String>;
+    spec fn records(listed:Seq<char>)->Set<P>;
+    spec fn sorted(paths:Set<P>)->Seq<P>;
+    spec fn rest(files:&Self::Files)->Seq<P>;
+    spec fn release_patterns(&self)->PathResult<P,Vec<String>>;
+    spec fn package(&self,owner:Seq<char>)->(LakePackage<P>,P);
+    spec fn table(table:&Self::Table)->SourceTable<P>;
+    spec fn ambiguous(name:ModuleName)->P::Fault;
+    spec fn missing(name:ModuleName)->P::Fault;
+    fn bundle(&self,bound:bool)->(r:PathResult<P,(bool,Collected<P>)>) ensures r==self.bundled(bound);
+    fn resolve(&self)->(r:PathResult<P,Option<Layout<P>>>) ensures r==self.scope();
+    fn list(&self,args:&[&str])->(r:PathResult<P,String>) ensures r==self.query(args.deep_view());
+    fn merge(sources:&mut Collected<P>,paths:&[P])->(r:()) ensures final(sources)@==old(sources)@.union(paths@.to_set());
+    fn ordered(sources:Collected<P>,listed:String)->(r:Self::Files) ensures Self::rest(&r)==Self::sorted(sources@.union(Self::records(listed@))),Self::rest(&r).to_set()==sources@.union(Self::records(listed@)),Self::rest(&r).no_duplicates();
+    fn take(files:&mut Self::Files)->(r:Option<P>) ensures r==if Self::rest(old(files)).len()==0 {None} else {Some(Self::rest(old(files))[0])},
+           r.is_some() ==> Self::rest(final(files))==Self::rest(old(files)).drop_first();
+    fn globs(&self)->(r:PathResult<P,Vec<String>>) ensures r==self.release_patterns();
+    fn lookup(&self,owner:&str)->(r:&(LakePackage<P>,P)) ensures *r==self.package(owner@);
+    fn empty_table()->(r:Self::Table) ensures Self::table(&r)==Map::empty();
+    fn write(table:&mut Self::Table,name:&String,package:&str,build:&P,source:&P)->(r:bool) ensures Self::table(final(table))==Self::table(old(table)).insert(name@,(package@,*build,*source)),r==Self::table(old(table)).contains_key(name@);
+    fn collision(name:&String)->(r:P::Fault) ensures r==Self::ambiguous(name@);
+    fn unresolved(name:&String)->(r:P::Fault) ensures r==Self::missing(name@);
+    fn publish(roots:&mut Names,name:String)->(r:()) ensures final(roots).deep_view()==old(roots).deep_view().insert(name@);
+    fn includes(roots:&Names,name:&String)->(r:bool) ensures r==roots.deep_view().contains(name@);
+    fn same(path:&P,other:&P)->(r:bool) ensures r==(path==other);
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Collection<P: InterfacePath>: Sized {
+    type Files;
+    type Table;
+    fn bundle(&self, bound: bool) -> PathResult<P, (bool, Collected<P>)>;
+    fn resolve(&self) -> PathResult<P, Option<Layout<P>>>;
+    fn list(&self, args: &[&str]) -> PathResult<P, String>;
+    fn merge(sources: &mut Collected<P>, paths: &[P]) -> ();
+    fn ordered(sources: Collected<P>, listed: String) -> Self::Files;
+    fn take(files: &mut Self::Files) -> Option<P>;
+    fn globs(&self) -> PathResult<P, Vec<String>>;
+    fn lookup(&self, owner: &str) -> &(LakePackage<P>, P);
+    fn empty_table() -> Self::Table;
+    fn write(table: &mut Self::Table, name: &String, package: &str, build: &P, source: &P) -> bool;
+    fn collision(name: &String) -> P::Fault;
+    fn unresolved(name: &String) -> P::Fault;
+    fn publish(roots: &mut Names, name: String) -> ();
+    fn includes(roots: &Names, name: &String) -> bool;
+    fn same(path: &P, other: &P) -> bool;
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn original_list(single:bool,bundled:bool,bound:bool)->Seq<Seq<char>> {
+    let roots=seq!["D5"@,"Reg"@,"src"@,"Trureturing.lean"@];
+    if single {seq!["*.lean"@]} else if bundled {roots}
+    else if bound {roots.push(INSPECTOR@)} else {roots.push(INSPECTOR@).push(INTERFACE@)}
+}
+spec fn git_listing(scoped:&Option<(&str,Vec<String>)>,single:bool,bundled:bool,bound:bool)->Seq<Seq<char>> {
+    let args=seq!["ls-files"@,"-z"@,"--cached"@,"--others"@,"--exclude-standard"@,"--"@];
+    match scoped {
+        Some((base,paths))=>seq!["-C"@,base@]+args+paths.deep_view(),
+        None=>args+original_list(single,bundled,bound),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(args=> ensures
+    args.deep_view()==git_listing(scoped,single,bundled,bound),
+))]
+fn list_args<'a>(
+    scoped: &'a Option<(&'a str, Vec<String>)>,
+    single: bool,
+    bundled: bool,
+    bound: bool,
+) -> Vec<&'a str> {
+    let mut args = Vec::new();
+    if let Some((base, _)) = scoped {
+        args.push("-C");
+        args.push(*base);
+    }
+    args.push("ls-files");
+    args.push("-z");
+    args.push("--cached");
+    args.push("--others");
+    args.push("--exclude-standard");
+    args.push("--");
+    if let Some((_, paths)) = scoped {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=paths.len(),args.len()==8+i,
+                args.deep_view()==git_listing(scoped,single,bundled,bound).take(8+i),
+                git_listing(scoped,single,bundled,bound).len()==8+paths.len(),
+                forall|j:int| 0<=j<paths.len() ==> git_listing(scoped,single,bundled,bound)[8+j]==(#[trigger] paths@[j])@,
+            decreases paths.len()-i,
+        ))]
+        while i < paths.len() {
+            args.push(paths[i].as_str());
+            i += 1;
+        }
+    } else if single {
+        args.push("*.lean");
+    } else {
+        args.push("D5");
+        args.push("Reg");
+        args.push("src");
+        args.push("Trureturing.lean");
+        if !bundled {
+            args.push(INSPECTOR);
+            if !bound {
+                args.push(INTERFACE);
+            }
+        }
+    }
+    args
+}
+
+// Files are consumed in the native set order. The first duplicate module
+// stops collection before later paths and before validating missing roots.
+type CollectionResult<P, C> = PathResult<P, (<C as Collection<P>>::Table, Names, P)>;
+struct Collector<'a, P: InterfacePath, C: Collection<P>> {
+    input: &'a C,
+    root: &'a P,
+    single: bool,
+    layout: Option<Layout<P>>,
+    binding: &'a Option<InterfaceBinding<P>>,
+    prefixes: SourcePrefixes<P>,
+    globs: Option<Vec<String>>,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn row_owner<P:InterfacePath,C:Collection<P>>(ctx:&Collector<P,C>,p:&P,n:ModuleName)->Seq<char>{
+    let reg=ctx.input.package(REG@).0;
+    if ctx.single {"."@}
+    else if p.under(&ctx.prefixes.inspector) {
+        if executable(reg.lean_exe@,n) || member(reg.lean_lib@,n) {REG@} else {INSPECTOR@}
+    } else if p.under(&ctx.prefixes.interface) {INTERFACE@}
+    else if p.under(&ctx.prefixes.reg) {"Reg"@} else {"."@}
+}
+spec fn metadata<P:InterfacePath,C:Collection<P>>(ctx:&Collector<P,C>,owner:Seq<char>)->(Seq<char>,P){
+    if owner==INSPECTOR@ {("leanInspector"@,P::from_text("lean-inspector/producer"@))}
+    else if owner==INTERFACE@ && ctx.binding.is_some() {("leanInspectorInterface"@,ctx.binding.unwrap().build)}
+    else { let pkg=ctx.input.package(owner); (pkg.0.name@,pkg.1) }
+}
+spec fn published<P:InterfacePath,C:Collection<P>>(ctx:&Collector<P,C>,p:&P,n:ModuleName)->bool {
+    match ctx.globs {
+        Some(globs)=>matches_any(globs@,n),
+        None=>p.under(&P::from_text("D5"@)) || p.under(&P::from_text("Reg"@)) || *p==P::from_text("Trureturing.lean"@)
+    }
+}
+spec fn absent_root(globs:Seq<String>,roots:Set<ModuleName>)->Option<ModuleName>
+    decreases globs.len()
+{
+    if globs.len()==0 {None}
+    else if !wildcard(vstd::utf8::encode_utf8(globs[0]@)) && !roots.contains(globs[0]@) {Some(globs[0]@)}
+    else {absent_root(globs.drop_first(),roots)}
+}
+spec fn check_patterns<P:InterfacePath,C:Collection<P>>(globs:&Option<Vec<String>>,roots:Set<ModuleName>)->PathResult<P,()> {
+    match globs {
+        Some(items)=>match absent_root(items@,roots) {Some(n)=>Err(C::missing(n)),None=>Ok(())},
+        None=>Ok(())
+    }
+}
+spec fn module_rows<P:InterfacePath,C:Collection<P>>(ctx:&Collector<P,C>,paths:Seq<P>,table:SourceTable<P>,roots:Set<ModuleName>)
+    ->PathResult<P,(SourceTable<P>,Set<ModuleName>)>
+    decreases paths.len()
+{
+    if paths.len()==0 {match check_patterns::<P,C>(&ctx.globs,roots) {
+        Err(e)=>Err(e),Ok(())=>Ok((table,roots))
+    }} else {
+        match located(ctx.root,&ctx.prefixes,ctx.single,&ctx.layout,paths[0]) {
+            Err(e)=>Err(e),
+            Ok(None)=>module_rows(ctx,paths.drop_first(),table,roots),
+            Ok(Some((p,name)))=>if table.contains_key(name@) {Err(C::ambiguous(name@))}
+            else {
+                let data=metadata(ctx,row_owner(ctx,&p,name@));
+                module_rows(ctx,paths.drop_first(),table.insert(name@,(data.0,data.1,p)),
+                    if published(ctx,&p,name@) {roots.insert(name@)} else {roots})
+            }
+        }
+    }
+}
+spec fn table_result<P:InterfacePath,C:Collection<P>>(out:CollectionResult<P,C>,ctx:&Collector<P,C>,paths:Seq<P>)->bool {
+    let rows=module_rows(ctx,paths,Map::empty(),Set::empty());
+    match out {
+        Err(e)=>rows==Err::<(SourceTable<P>,Set<ModuleName>),P::Fault>(e),
+        Ok((table,roots,dir))=>rows==Ok::<(SourceTable<P>,Set<ModuleName>),P::Fault>((C::table(&table),roots.deep_view()))
+            && dir==if ctx.binding.is_some() {ctx.binding.unwrap().config_dir} else {P::from_text(INTERFACE@)},
+    }
+}
+}
+
+impl<P: InterfacePath, C: Collection<P>> Collector<'_, P, C> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out@==row_owner(self,p,name@)))]
+    fn package_owner(&self, p: &P, name: &String) -> &'static str {
+        if self.single {
+            "."
+        } else if p.descends_from(&self.prefixes.inspector) {
+            if self.input.lookup(REG).0.owns(name.as_str()) {
+                REG
+            } else {
+                INSPECTOR
+            }
+        } else if p.descends_from(&self.prefixes.interface) {
+            INTERFACE
+        } else if p.descends_from(&self.prefixes.reg) {
+            "Reg"
+        } else {
+            "."
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(repeated => ensures
+        repeated==C::table(old(table)).contains_key(name@),
+        C::table(final(table))==C::table(old(table)).insert(name@,(metadata(self,owner@).0,metadata(self,owner@).1,*p)),
+    ))]
+    fn row(&self, table: &mut C::Table, owner: &str, p: &P, name: &String) -> bool {
+        if owner == INSPECTOR {
+            return C::write(
+                table,
+                name,
+                "leanInspector",
+                &P::path_text("lean-inspector/producer"),
+                p,
+            );
+        }
+        if owner == INTERFACE {
+            if let Some(binding) = self.binding {
+                return C::write(table, name, "leanInspectorInterface", &binding.build, p);
+            }
+        }
+        let (package, build) = self.input.lookup(owner);
+        C::write(table, name, package.name.as_str(), build, p)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures yes==published(self,p,name@)))]
+    fn selected(&self, p: &P, name: &String) -> bool {
+        if let Some(globs) = &self.globs {
+            declared(globs, name.as_str())
+        } else {
+            p.descends_from(&P::path_text("D5"))
+                || p.descends_from(&P::path_text("Reg"))
+                || C::same(p, &P::path_text("Trureturing.lean"))
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==check_patterns::<P,C>(&self.globs,roots.deep_view())))]
+    fn check_roots(&self, roots: &Names) -> PathResult<P, ()> {
+        if let Some(globs) = &self.globs {
+            let mut i = 0;
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(globs@.skip(0)==globs@);}
+            #[cfg_attr(verus_keep_ghost,verus_spec(
+                invariant self.globs==Some(*globs),i<=globs.len(),absent_root(globs@,roots.deep_view())==absent_root(globs@.skip(i as int),roots.deep_view()),
+                decreases globs.len()-i,
+            ))]
+            while i < globs.len() {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    reveal_with_fuel(absent_root,2);
+                    assert(globs@.skip(i as int)[0]==globs@[i as int]);
+                    assert(globs@.skip(i as int).drop_first()==globs@.skip(i+1));
+                }
+                let glob = &globs[i];
+                if !glob_suffix(glob.as_str().as_bytes()) && !C::includes(roots, glob) {
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        reveal_with_fuel(absent_root,2);
+                        assert(!wildcard(vstd::utf8::encode_utf8(glob@)));
+                        assert(absent_root(globs@.skip(i as int),roots.deep_view())==Some(glob@));
+                        assert(absent_root(globs@,roots.deep_view())==Some(glob@));
+                    }
+                    return Err(C::unresolved(glob));
+                }
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures table_result(out,self,C::rest(old(files)))))]
+    fn collect_rows(&self, files: &mut C::Files) -> CollectionResult<P, C> {
+        let mut modules = C::empty_table();
+        let mut release_roots = Names::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_sets_equal!(release_roots.deep_view(),Set::<ModuleName>::empty());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant module_rows(self,C::rest(old(files)),Map::empty(),Set::empty())
+                ==module_rows(self,C::rest(files),C::table(&modules),release_roots.deep_view()),
+            decreases C::rest(files).len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            proof! {reveal_with_fuel(module_rows,2);}
+            let Some(path) = C::take(files) else {
+                self.check_roots(&release_roots)?;
+                let config = match self.binding {
+                    Some(binding) => Some(binding.config_dir.copy_path()),
+                    None => None,
+                };
+                return Ok((modules, release_roots, interface_directory(Ok(config))?));
+            };
+            let Some((p, name)) =
+                self.prefixes
+                    .locate(self.root, self.single, &self.layout, path)?
+            else {
+                continue;
+            };
+            let owner = self.package_owner(&p, &name);
+            if self.row(&mut modules, owner, &p, &name) {
+                return Err(C::collision(&name));
+            }
+            if self.selected(&p, &name) {
+                C::publish(&mut release_roots, name);
+            }
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn collection_prefixes<P:InterfacePath>(binding:&Option<InterfaceBinding<P>>)->SourcePrefixes<P> {
+    SourcePrefixes {
+        direct:P::from_text(""@),src:P::from_text("src"@),inspector:P::from_text(INSPECTOR@),
+        interface:if binding.is_some(){binding.unwrap().source_dir}else{P::from_text(INTERFACE@)},reg:P::from_text("Reg"@),
+    }
+}
+spec fn starting_paths<P:InterfacePath,C:Collection<P>>(input:&C,single:bool,binding:&Option<InterfaceBinding<P>>)
+    ->PathResult<P,(bool,Set<P>)> {
+    let bound=binding.is_some();
+    let extras=if bound {binding.unwrap().sources@.to_set()} else {Set::empty()};
+    if single {Ok((false,if bound {Set::empty().union(extras)} else {Set::empty()}))}
+    else {match input.bundled(bound) {
+        Err(e)=>Err(e),
+        Ok((bundled,paths))=>Ok((bundled,if bound {paths@.union(extras)} else {paths@})),
+    }}
+}
+spec fn from_listing<P:InterfacePath,C:Collection<P>>(
+    input:&C,root:&P,single:bool,binding:&Option<InterfaceBinding<P>>,layout:Option<Layout<P>>,
+    sources:Set<P>,listed:PathResult<P,String>,out:CollectionResult<P,C>
+)->bool {
+    match listed {
+        Err(e)=>out==Err::<(C::Table,Names,P),P::Fault>(e),
+        Ok(names)=>{
+            let paths=C::sorted(sources.union(C::records(names@)));
+            let globs=if single {match input.release_patterns() { Ok(rows)=>Ok(Some(rows)), Err(e)=>Err(e) }} else {Ok(None)};
+            match globs {
+                Err(e)=>out==Err::<(C::Table,Names,P),P::Fault>(e),
+                Ok(patterns)=>table_result(out,&Collector{input,root,single,layout,binding,prefixes:collection_prefixes(binding),globs:patterns},paths),
+            }
+        }
+    }
+}
+spec fn expected_listing<P:InterfacePath>(layout:&Option<Layout<P>>,single:bool,bundled:bool,bound:bool)->PathResult<P,Seq<Seq<char>>> {
+    let standard=git_listing(&None,single,bundled,bound);
+    match layout {
+        None=>Ok(standard),
+        Some(l)=>if l.workspace.empty() {Ok(standard)} else {match l.base.text() {
+            None=>Err(P::diagnostic("invalid compiler checkout root"@)),
+            Some(dir)=>match patterns(&l.workspace,l.patterns@,false,Seq::empty()) {
+                Err(e)=>Err(e),
+                Ok(paths)=>Ok(seq!["-C"@,dir@]+seq!["ls-files"@,"-z"@,"--cached"@,"--others"@,"--exclude-standard"@,"--"@]+paths.map_values(|s:String|s@)),
+            }
+        }}
+    }
+}
+spec fn assembled<P:InterfacePath,C:Collection<P>>(input:&C,root:&P,single:bool,binding:&Option<InterfaceBinding<P>>,out:CollectionResult<P,C>)->bool {
+    match starting_paths(input,single,binding) {
+        Err(e)=>out==Err::<(C::Table,Names,P),P::Fault>(e),
+        Ok((bundled,sources))=>match if single {input.scope()} else {Ok(None)} {
+            Err(e)=>out==Err::<(C::Table,Names,P),P::Fault>(e),
+            Ok(layout)=>match expected_listing(&layout,single,bundled,binding.is_some()) {
+                Err(e)=>out==Err::<(C::Table,Names,P),P::Fault>(e),
+                Ok(args)=>from_listing(input,root,single,binding,layout,sources,input.query(args),out),
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    match out {
+        Err(e)=>starting_paths(input,single,binding)==Err::<(bool,Set<P>),P::Fault>(e),
+        Ok((bundled,paths))=>starting_paths(input,single,binding)==Ok::<(bool,Set<P>),P::Fault>((bundled,paths@))
+    },
+))]
+fn initial_sources<P: InterfacePath, C: Collection<P>>(
+    input: &C,
+    single: bool,
+    binding: &Option<InterfaceBinding<P>>,
+) -> PathResult<P, (bool, Collected<P>)> {
+    let (bundled, mut sources) = if single {
+        (false, Collected::new())
+    } else {
+        input.bundle(binding.is_some())?
+    };
+    if let Some(binding) = binding {
+        C::merge(&mut sources, &binding.sources);
+    }
+    Ok((bundled, sources))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures assembled(input,root,single,binding,out),
+))]
+fn assemble_inventory<P: InterfacePath, C: Collection<P>>(
+    input: &C,
+    root: &P,
+    single: bool,
+    binding: &Option<InterfaceBinding<P>>,
+) -> CollectionResult<P, C> {
+    let (bundled, sources) = initial_sources(input, single, binding)?;
+    let layout = if single { input.resolve()? } else { None };
+    let scope = inventory_scope(&layout)?;
+    let args = list_args(&scope, single, bundled, binding.is_some());
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if let Some((_,paths))=&scope {
+            vstd::assert_seqs_equal!(paths.deep_view(), paths@.map_values(|s:String|s@));
+        }
+        assert(expected_listing(&layout,single,bundled,binding.is_some())==Ok::<Seq<Seq<char>>,P::Fault>(args.deep_view()));
+    }
+    let listed = input.list(&args)?;
+    let mut files = C::ordered(sources, listed);
+    let globs = if single { Some(input.globs()?) } else { None };
+    let interface = match binding {
+        Some(b) => b.source_dir.copy_path(),
+        None => P::path_text(INTERFACE),
+    };
+    let prefixes = SourcePrefixes {
+        direct: P::path_text(""),
+        src: P::path_text("src"),
+        inspector: P::path_text(INSPECTOR),
+        interface,
+        reg: P::path_text("Reg"),
+    };
+    let ctx = Collector {
+        input,
+        root,
+        single,
+        layout,
+        binding,
+        prefixes,
+        globs,
+    };
+    ctx.collect_rows(&mut files)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -3920,6 +4347,93 @@ pub mod runtime {
         )
     }
 
+    struct ListSources<'a, F> {
+        root: &'a Path,
+        packages: &'a BTreeMap<&'a str, (Package, PathBuf)>,
+        manifest: Option<&'a str>,
+        git: F,
+    }
+    impl<F: Fn(&[&str]) -> Result<String>> Collection<PathBuf> for ListSources<'_, F> {
+        type Files = std::collections::btree_set::IntoIter<PathBuf>;
+        type Table = BTreeMap<String, Value>;
+        // verus-boundary e12a03d6a4300322ff64f957fb85f6b2dbdc73bc580b34f6e33fc35995b91f10 Supply the native source set to inspector_sources with the original manifest and binding flag.
+        fn bundle(&self, bound: bool) -> PathResult<PathBuf, (bool, Collected<PathBuf>)> {
+            let mut sources = BTreeSet::new();
+            let used = inspector_sources(self.root, &mut sources, bound, self.manifest)?;
+            Ok((used, sources))
+        }
+        // verus-boundary 140389485c3df6d9209a1ad39d7165ff069a02ace08f8f32abf7a6cced6798a8 Wire the native root package and Git callback to the existing workspace resolver.
+        fn resolve(&self) -> PathResult<PathBuf, Option<Layout<PathBuf>>> {
+            SourceRoots::resolve(self.root, &self.packages["."].0, &self.git)
+        }
+        // verus-boundary 2ac8c4f677f7df388b445dadbaa49ec9e475a433d01838ca659f625c8317081f Invoke the supplied native Git callback on the selected argument sequence.
+        fn list(&self, args: &[&str]) -> PathResult<PathBuf, String> {
+            (self.git)(args)
+        }
+        // verus-boundary 6cdc482411e5e33c75c08e6408ce7b506021bee4cd0ee11254e531370613d486 Extend the native BTreeSet with the bound paths.
+        fn merge(sources: &mut Collected<PathBuf>, paths: &[PathBuf]) -> () {
+            sources.extend(paths.iter().cloned());
+        }
+        // verus-boundary 8d7f863ba7e4b6256a4164b91d04bad16eab0ba1832b52fcc3b972df5004fe81 Merge NUL-separated Git records into the native BTreeSet and expose its sorted owning iterator.
+        fn ordered(mut sources: Collected<PathBuf>, listed: String) -> Self::Files {
+            sources.extend(
+                listed
+                    .split('\0')
+                    .filter(|n| !n.is_empty())
+                    .map(PathBuf::from),
+            );
+            sources.into_iter()
+        }
+        // verus-boundary 4dd0e890f5b6e7d7270af793a25d16f3b0a22a0bc3a5ba157d9cbb22b04ffcc2 Observe the next path in the original ordered set iterator.
+        fn take(files: &mut Self::Files) -> Option<PathBuf> {
+            files.next()
+        }
+        // verus-boundary 22c3a33778aeb97d0b0e520472d6df6220be41f8cc36f3d78909ca16caf080b0 Project the ordered release_globs result into the verified selector loop.
+        fn globs(&self) -> PathResult<PathBuf, Vec<String>> {
+            Ok(self.packages["."].0.release_globs()?.into_iter().collect())
+        }
+        // verus-boundary ff20ab682878c0822319a057b284a44bb6fad0ee4589caebebd865324ff536f9 Look up the already loaded package and build path by the selected native key.
+        fn lookup(&self, owner: &str) -> &(LakePackage<PathBuf>, PathBuf) {
+            &self.packages[owner]
+        }
+        // verus-boundary b929d42a47b1d93b811079d5cb30f36d3284a76d6cb167c75107e3309c27bde1 Create the original empty map of JSON module rows.
+        fn empty_table() -> Self::Table {
+            BTreeMap::new()
+        }
+        // verus-boundary 142c6c484b2f9098c5c9bd93a4911b1aede261435e139a24af6b9de830e5978e Serialize one original JSON row and return the previous-key observation from BTreeMap::insert.
+        fn write(
+            table: &mut Self::Table,
+            name: &String,
+            package: &str,
+            build: &PathBuf,
+            source: &PathBuf,
+        ) -> bool {
+            let row = json!({"package":package,"build":build,"source":source,"extra_builds":[],"shared_builds":[],"report":false,"report_utility":null,"conditional_backends":false,"plugin_input":false});
+            table.insert(name.clone(), row).is_some()
+        }
+        // verus-boundary 835c6f9767a9c7cc0adf5bb13e772e474da89eb485c96350aa33612ea75a1f75 Format the original diagnostic containing the duplicate module name.
+        fn collision(name: &String) -> Box<dyn Error> {
+            format!("ambiguous module ownership: {name}").into()
+        }
+        // verus-boundary 0a7d45176da6a45e960c2ce1f1520e01ef2ff269fb04ce0846c8a25423a61163 Format the original diagnostic containing the missing requested root.
+        fn unresolved(name: &String) -> Box<dyn Error> {
+            format!("unknown Lean module: {name}").into()
+        }
+        // verus-boundary 9b208240063f91e3f771c979b64c92b467c32552aed88454e06ef057fb92f4f3 Forward the selected name to the existing ordered release set insertion.
+        fn publish(roots: &mut Names, name: String) -> () {
+            Inventory::add(roots, name);
+        }
+        // verus-boundary 4016183e7f9cc54c633c6467f9450c6602da37c6b7779e998c6d087b3440f414 Observe the native ordered release set through the existing membership operation.
+        fn includes(roots: &Names, name: &String) -> bool {
+            Inventory::contains(roots, name)
+        }
+        // verus-boundary b3496c44e2091fef8ff208442b57f529bedc3bd9c816370a99332bd213f28979 Compare native paths by their standard component equality.
+        fn same(path: &PathBuf, other: &PathBuf) -> bool {
+            path == other
+        }
+    }
+
+    // verus-boundary d13110d273c0446e194b0ad225defe530a2dd69166a37998f9b01f82c0c9d156 Pass native references and Git callback to assemble_inventory and wrap the resulting table, release roots and directory as Inventory.
     fn collect(
         root: &Path,
         packages: &BTreeMap<&str, (Package, PathBuf)>,
@@ -3928,103 +4442,18 @@ pub mod runtime {
         binding: Option<Binding>,
         git: impl Fn(&[&str]) -> Result<String>,
     ) -> Result<Inventory> {
-        let interface = binding
-            .as_ref()
-            .map_or(Path::new(INTERFACE), |b| b.source_dir.as_path());
-        let mut sources = BTreeSet::new();
-        let mut roots = if single {
-            vec!["*.lean"]
-        } else {
-            vec!["D5", "Reg", "src", "Trureturing.lean"]
+        let input = ListSources {
+            root,
+            packages,
+            manifest,
+            git,
         };
-        if !single && !inspector_sources(root, &mut sources, binding.is_some(), manifest)? {
-            roots.push(INSPECTOR);
-            if binding.is_none() {
-                roots.push(INTERFACE);
-            }
-        }
-        if let Some(binding) = &binding {
-            sources.extend(binding.sources.iter().cloned());
-        }
-        let layout = if single {
-            SourceRoots::resolve(root, &packages["."].0, &git)?
-        } else {
-            None
-        };
-        let mut args = Vec::new();
-        let scoped = inventory_scope(&layout)?;
-        if let Some((base, paths)) = &scoped {
-            args.extend(["-C", *base]);
-            roots = paths.iter().map(String::as_str).collect();
-        }
-        args.extend([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-        ]);
-        args.extend(roots);
-        sources.extend(
-            git(&args)?
-                .split('\0')
-                .filter(|n| !n.is_empty())
-                .map(PathBuf::from),
-        );
-        let mut modules = BTreeMap::new();
-        let mut release_roots = Names::new();
-        let globs = single
-            .then(|| packages["."].0.release_globs())
-            .transpose()?;
-        let checkout = root.to_owned();
-        let prefixes = SourcePrefixes {
-            direct: PathBuf::new(),
-            src: PathBuf::from("src"),
-            inspector: PathBuf::from(INSPECTOR),
-            interface: interface.to_owned(),
-            reg: PathBuf::from("Reg"),
-        };
-        for p in sources {
-            let Some((p, name)) = prefixes.locate(&checkout, single, &layout, p)? else {
-                continue;
-            };
-            let owner = prefixes.package_owner(single, &p, || packages[REG].0.owns(&name));
-            let (package, build) = if owner == INSPECTOR {
-                ("leanInspector", Path::new("lean-inspector/producer"))
-            } else if let (INTERFACE, Some(binding)) = (owner, &binding) {
-                ("leanInspectorInterface", binding.build.as_path())
-            } else {
-                let (pkg, build) = &packages[owner];
-                (pkg.name.as_str(), build.as_path())
-            };
-            let row = json!({"package":package,"build":build,"source":p,"extra_builds":[],"shared_builds":[],
-                "report":false,"report_utility":null,"conditional_backends":false,"plugin_input":false});
-            if modules.insert(name.clone(), row).is_some() {
-                return Err(format!("ambiguous module ownership: {name}").into());
-            }
-            if let Some(globs) = &globs {
-                if globs.iter().any(|glob| matches_glob(glob, &name)) {
-                    release_roots.insert(name);
-                }
-            } else if p.starts_with("D5")
-                || p.starts_with("Reg")
-                || p == Path::new("Trureturing.lean")
-            {
-                release_roots.insert(name);
-            }
-        }
-        if let Some(globs) = globs {
-            for glob in globs {
-                if !glob_suffix(glob.as_bytes()) && !release_roots.contains(&glob) {
-                    return Err(format!("unknown Lean module: {glob}").into());
-                }
-            }
-        }
+        let (modules, release_roots, config_dir) =
+            assemble_inventory(&input, &root.to_owned(), single, &binding)?;
         Ok(Inventory {
             modules,
             release_roots,
-            config_dir: interface_directory(Ok(binding.map(|b| b.config_dir)))?,
+            config_dir,
         })
     }
 
@@ -4099,6 +4528,160 @@ pub mod runtime {
     mod tests {
         use super::*;
         use crate::module_promotion::runtime::Scratch;
+
+        #[test]
+        fn collection_preserves_selection_and_ownership() {
+            let dir = Scratch::named(&env::temp_dir(), "source-groups").unwrap();
+            let root = dir.0.canonicalize().unwrap();
+            let package = |name: &str, build: &str, extra: &str| {
+                (
+                    toml::from_str::<Package>(&format!("name='{name}'\n{extra}")).unwrap(),
+                    PathBuf::from(build),
+                )
+            };
+            let packages = BTreeMap::from([
+                (".", package("main", ".", "")),
+                ("Reg", package("registry", "Reg", "")),
+                (
+                    REG,
+                    package(
+                        "producerReg",
+                        "registry-out",
+                        "[[lean_lib]]\nname='Registration'",
+                    ),
+                ),
+                (INTERFACE, package("interface", "interface-out", "")),
+            ]);
+            let inputs = [
+                "D5/First.lean",
+                "Reg/Second.lean",
+                "Trureturing.lean",
+                "src/Third.lean",
+                "tools/lean-inspector/Registration/Test.lean",
+                "tools/lean-inspector/Local.lean",
+                "tools/lean-inspector-interface/Bridge.lean",
+            ];
+            for p in inputs {
+                file(&root, p);
+            }
+            let base = [
+                "ls-files",
+                "-z",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "--",
+                "D5",
+                "Reg",
+                "src",
+                "Trureturing.lean",
+            ];
+            let inv = collect(&root, &packages, false, None, None, |args| {
+                assert_eq!(&args[..base.len()], &base);
+                assert_eq!(&args[base.len()..], &[INSPECTOR, INTERFACE]);
+                Ok(format!("{}\0src/Third.lean\0\0README\0", inputs.join("\0")))
+            })
+            .unwrap();
+            assert_eq!(inv.modules.len(), 7);
+            assert_eq!(inv.config_dir, Path::new(INTERFACE));
+            assert_eq!(
+                inv.release_roots,
+                Names::from(["D5.First".into(), "Reg.Second".into(), "Trureturing".into()])
+            );
+            for (name, pkg, build, index) in [
+                ("D5.First", "main", ".", 0),
+                ("Reg.Second", "registry", "Reg", 1),
+                ("Trureturing", "main", ".", 2),
+                ("Third", "main", ".", 3),
+                ("Registration.Test", "producerReg", "registry-out", 4),
+                ("Local", "leanInspector", "lean-inspector/producer", 5),
+                ("Bridge", "interface", "interface-out", 6),
+            ] {
+                assert_eq!(
+                    inv.modules[name],
+                    json!({"package":pkg,"build":build,"source":inputs[index],
+                    "extra_builds":[],"shared_builds":[],"report":false,"report_utility":null,
+                    "conditional_backends":false,"plugin_input":false})
+                );
+            }
+            file(&root, "custom/Bound.lean");
+            let binding = || Binding {
+                revision: "c".repeat(40),
+                source_dir: "custom".into(),
+                config_dir: "cfg".into(),
+                build: "lean-inspector/compiled".into(),
+                sources: vec!["custom/Bound.lean".into()],
+            };
+            for bundled in [true, false] {
+                let manifest = bundled.then_some(
+                    "tools/lean-inspector/Local.lean\ntools/lean-inspector-interface/Bridge.lean",
+                );
+                let inv = collect(&root, &packages, false, manifest, Some(binding()), |args| {
+                    assert_eq!(&args[..base.len()], &base);
+                    if bundled {
+                        assert_eq!(args.len(), base.len());
+                    } else {
+                        assert_eq!(&args[base.len()..], &[INSPECTOR]);
+                    }
+                    Ok(String::new())
+                })
+                .unwrap();
+                assert_eq!(inv.config_dir, Path::new("cfg"));
+                assert_eq!(inv.modules["Bound"]["package"], "leanInspectorInterface");
+                assert_eq!(inv.modules["Bound"]["build"], "lean-inspector/compiled");
+                assert_eq!(inv.modules.contains_key("Local"), bundled);
+                assert!(!inv.modules.contains_key("Bridge"));
+            }
+            file(&root, "src/Clash.lean");
+            file(&root, "tools/lean-inspector/Clash.lean");
+            let err = collect(&root, &packages, false, None, None, |_| {
+                Ok("src/Clash.lean\0tools/lean-inspector/Clash.lean\0zMissing.lean".into())
+            })
+            .err()
+            .unwrap();
+            assert_eq!(err.to_string(), "ambiguous module ownership: Clash");
+            let err = collect(
+                &root,
+                &packages,
+                false,
+                Some("tools/lean-inspector/Absent.lean"),
+                None,
+                |_| panic!("failed before Git"),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(
+                err.to_string(),
+                "missing or redirected source tools/lean-inspector/Absent.lean"
+            );
+            let bad = "name='demo'\ndefaultTargets=['NoSuchTarget']";
+            assert_eq!(
+                scan(&root, bad, |_| Err("list failed".into()))
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "list failed"
+            );
+            let config = "name='demo'\ndefaultTargets=['Lib']\n[[lean_lib]]\nname='Lib'\nglobs=['MissingZ','A.*','MissingB']";
+            let missing = scan(&root, config, |args| {
+                assert_eq!(
+                    args,
+                    &[
+                        "ls-files",
+                        "-z",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                        "--",
+                        "*.lean"
+                    ]
+                );
+                Ok(String::new())
+            })
+            .err()
+            .unwrap();
+            assert_eq!(missing.to_string(), "unknown Lean module: MissingB");
+        }
 
         #[test]
         fn inspector_sources_check_archive_and_manifest() {
