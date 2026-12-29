@@ -722,3 +722,37 @@ fn nondecimal_rate_hint_uses_the_original_fallback_delay() {
     client.get("runs", false, false).unwrap();
     assert_eq!(client.exec.delays, [60]);
 }
+
+#[test]
+fn dispatch_attempt_budget_requires_an_explicit_positive_retry_every_time() {
+    for (classification, attempts) in [
+        (r#"{"action":"retry","seconds":1}"#, 4),
+        (r#"{"action":"retry","seconds":0}"#, 1),
+        (r#"{"action":"retry","seconds":"1"}"#, 1),
+        (r#"{"action":"run","id":0}"#, 1),
+        (r#"{"action":"run","id":true}"#, 1),
+        (r#"{"action":"unknown","seconds":5}"#, 1),
+        ("not json", 1),
+    ] {
+        let mut replies = Vec::new();
+        for _ in 0..attempts {
+            replies.push(response(false, "HTTP/2 429\n\n{}", "busy"));
+            replies.push(response(true, classification, ""));
+        }
+        let mut client = api(replies);
+        let submit = json!({"ref":"main","inputs":{"batch":"9"}});
+        assert_eq!(
+            client
+                .post("dispatches", &submit, "/pin/chrono-ci")
+                .unwrap(),
+            None
+        );
+        assert_eq!(client.exec.delays, vec![1; attempts - 1]);
+        assert_eq!(client.exec.calls.len(), 2 * attempts);
+        for (i, calls) in client.exec.calls.chunks_exact(2).enumerate() {
+            assert_eq!(calls[0], client.exec.calls[0]);
+            let entry: Value = serde_json::from_slice(calls[1].2.as_ref().unwrap()).unwrap();
+            assert_eq!(entry["attempt"], i + 1);
+        }
+    }
+}
