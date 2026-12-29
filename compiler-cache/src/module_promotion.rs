@@ -393,6 +393,204 @@ fn saved_plan(compiler: bool, schema: bool, version: bool, checkout: &[u8], sour
     compiler && schema && version && source.len() == 40 && equal_bytes(checkout, source)
 }
 
+pub(crate) struct SavedPlan {
+    pub data: Vec<u8>,
+    pub lanes: usize,
+    pub shards: usize,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn source_commit(source: String) -> bool {
+        let bytes = vstd::utf8::encode_utf8(source@);
+        bytes.len() == 40 && forall|i:int| 0 <= i < 40 ==>
+            ('0' as u8) <= (#[trigger] bytes[i]) <= ('9' as u8)
+                || ('a' as u8) <= bytes[i] <= ('f' as u8)
+    }
+}
+
+// A missing Release can authorize checkout only for the verified source.
+// If it exists, both the release ref and its assets must be checked.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        head.requires(()),
+        forall|source:&String| #[trigger] check_head.requires((source,)),
+        forall|source:&String| #[trigger] lookup.requires((source,)),
+        forall|source:&String, item:T| #[trigger] read.requires((source, item)),
+        forall|message:&str| #[trigger] error.requires((message,)),
+    ensures
+        repository matches Err(e) ==> out == Err(e),
+        out matches Ok((source, saved)) ==> {
+            &&& repository matches Ok(repo) && repo@ == expected@
+            &&& head.ensures((), Ok(source))
+            &&& source_commit(source)
+            &&& check_head.ensures((&source,), Ok(()))
+            &&& ((lookup.ensures((&source,), Ok(None)) && saved is None)
+                || (exists|item:T| #[trigger] lookup.ensures((&source,), Ok(Some(item)))
+                    && read.ensures((&source, item), Ok(saved))))
+        },
+))]
+fn lookup_saved_plan<T, E, H, V, L, R, F>(
+    repository: Result<String, E>,
+    expected: &str,
+    head: H,
+    check_head: V,
+    lookup: L,
+    read: R,
+    error: F,
+) -> Result<(String, Option<SavedPlan>), E>
+where
+    H: FnOnce() -> Result<String, E>,
+    V: FnOnce(&String) -> Result<(), E>,
+    L: FnOnce(&String) -> Result<Option<T>, E>,
+    R: FnOnce(&String, T) -> Result<Option<SavedPlan>, E>,
+    F: FnOnce(&'static str) -> E,
+{
+    if repository?.as_str() != expected {
+        return Err(error("unexpected compiler repository"));
+    }
+    let source = head()?;
+    if !crate::publication_policy::commit_id(source.as_str().as_bytes()) {
+        return Err(error("invalid compiler checkout"));
+    }
+    check_head(&source)?;
+    let saved = match lookup(&source)? {
+        None => None,
+        Some(item) => read(&source, item)?,
+    };
+    Ok((source, saved))
+}
+
+// Only the decoded header and counts are needed after checking the raw asset.
+// The standalone replay must return those original bytes, including whitespace.
+struct PlanFields {
+    data: Vec<u8>,
+    compiler: bool,
+    schema: bool,
+    version: bool,
+    source: Vec<u8>,
+    lanes: Option<usize>,
+    shards: Option<usize>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        forall|item:T| #[trigger] read.requires((item,)),
+        forall|message:&str| #[trigger] error.requires((message,)),
+    ensures
+        match asset {
+            Err(e) => out == Err(e),
+            Ok(None) => out == Ok(None),
+            Ok(Some((item, starter, size))) => {
+                &&& (out == Ok(None)) == (starter && size == Some(0u64))
+                &&& out matches Ok(Some(plan)) ==> exists|f:PlanFields|
+                    #[trigger] read.ensures((item,), Ok(f)) && f.compiler && f.schema && f.version
+                    && f.source@ == source@ && source.len() == 40 && f.data == plan.data
+                    && f.lanes == Some(plan.lanes) && f.shards == Some(plan.shards)
+            },
+        },
+))]
+fn read_saved_plan<T, E, R, F>(
+    source: &[u8],
+    asset: Result<Option<(T, bool, Option<u64>)>, E>,
+    read: R,
+    error: F,
+) -> Result<Option<SavedPlan>, E>
+where
+    R: FnOnce(T) -> Result<PlanFields, E>,
+    F: FnOnce(&'static str) -> E,
+{
+    let Some((item, starter, size)) = asset? else {
+        return Ok(None);
+    };
+    if missing_plan(true, starter, size.unwrap_or(u64::MAX)) {
+        return Ok(None);
+    }
+    let fields = read(item)?;
+    if !saved_plan(fields.compiler, fields.schema, fields.version, source, &fields.source) {
+        return Err(error("saved compiler plan differs from pinned source"));
+    }
+    let Some(lanes) = fields.lanes else {
+        return Err(error("invalid saved lanes"));
+    };
+    let Some(shards) = fields.shards else {
+        return Err(error("invalid saved shards"));
+    };
+    Ok(Some(SavedPlan {
+        data: fields.data,
+        lanes,
+        shards,
+    }))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(code =>
+    requires
+        forall|source:&String| #[trigger] check_head.requires((source,)),
+        forall|data:&Vec<u8>| #[trigger] write.requires((data,)),
+        forall|lanes:usize| #[trigger] outputs.requires((lanes,)),
+    ensures match observed {
+        Err(e) => code == Err(e),
+        Ok((_, None)) => code == Ok(3u8),
+        Ok((source, Some(plan))) => match code {
+            Ok(status) => status == 0 && check_head.ensures((&source,), Ok(()))
+                && write.ensures((&plan.data,), Ok(())) && outputs.ensures((plan.lanes,), Ok(())),
+            Err(e) => check_head.ensures((&source,), Err(e))
+                || (check_head.ensures((&source,), Ok(())) && (
+                    write.ensures((&plan.data,), Err(e))
+                    || (write.ensures((&plan.data,), Ok(())) && outputs.ensures((plan.lanes,), Err(e))))),
+        },
+    },
+))]
+fn replay<E, V, W, O>(
+    observed: Result<(String, Option<SavedPlan>), E>,
+    check_head: V,
+    write: W,
+    outputs: O,
+) -> Result<u8, E>
+where
+    V: FnOnce(&String) -> Result<(), E>,
+    W: FnOnce(&Vec<u8>) -> Result<(), E>,
+    O: FnOnce(usize) -> Result<(), E>,
+{
+    let (source, Some(saved)) = observed? else {
+        return Ok(3);
+    };
+    check_head(&source)?;
+    write(&saved.data)?;
+    outputs(saved.lanes)?;
+    Ok(0)
+}
+
+// Keep the original gh contract. On a successful process the stderr
+// diagnostic cannot suppress decoding. A failed process is never decoded.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires not_found.requires(()), decode.requires(()), failed.requires(()),
+    ensures
+        out == Ok(None) ==> !success && not_found.ensures((), true),
+        out matches Ok(Some(body)) ==> success && decode.ensures((), Ok(body)),
+        out matches Err(e) ==> if success { decode.ensures((), Err(e)) }
+            else { not_found.ensures((), false) && failed.ensures((), e) },
+))]
+fn optional_response<T, E, N, D, F>(
+    success: bool,
+    not_found: N,
+    decode: D,
+    failed: F,
+) -> Result<Option<T>, E>
+where
+    N: FnOnce() -> bool,
+    D: FnOnce() -> Result<T, E>,
+    F: FnOnce() -> E,
+{
+    if success {
+        Ok(Some(decode()?))
+    } else if not_found() {
+        Ok(None)
+    } else {
+        Err(failed())
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
     (action is Upload) == !present,
     (action is Recover) == (present && named && starter && empty && !retried),
@@ -748,16 +946,16 @@ fn module_put_failed<P: FnOnce() -> bool>(flag: Option<&str>, put: P) -> bool {
 
 // The optional module cache cannot supply a trusted archive on its own.
 #[cfg_attr(verus_keep_ghost, verus_spec(hit =>
-    requires fetch.requires(()), verify.requires(()),
-    ensures hit ==> enabled && fetch.ensures((), true) && verify.ensures((), true),
-        !hit ==> !enabled || fetch.ensures((), false) || verify.ensures((), false),
+    requires fetch.requires(()), valid_archive.requires(()),
+    ensures hit ==> enabled && fetch.ensures((), true) && valid_archive.ensures((), true),
+        !hit ==> !enabled || fetch.ensures((), false) || valid_archive.ensures((), false),
 ))]
 fn module_hit<G: FnOnce() -> bool, V: FnOnce() -> bool>(
     enabled: bool,
     fetch: G,
-    verify: V,
+    valid_archive: V,
 ) -> bool {
-    enabled && fetch() && verify()
+    enabled && fetch() && valid_archive()
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(seconds => ensures
@@ -1131,15 +1329,20 @@ pub mod runtime {
     const FINAL: &str = "index.json";
     const CANDIDATE: &str = "candidate-index.json";
 
-    // verus-boundary 63b2ca7f07f72bfec0b95370a2649819beac6ab21522c0f4866b1ad2cd20c53d Return the child stdout for a successful process or expose its OS exit and stderr.
+    // verus-boundary ed26303a1ee5b7382d9da9b3e0e5634f0e54dbe041067c82261eb80671d7ab5f Format the observed OS exit status and stderr using the original transport diagnostic.
+    fn transport_error(out: &Output) -> Box<dyn Error> {
+        format!(
+            "publication transport {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )
+        .into()
+    }
+
+    // verus-boundary e79b3bc45707e03ecf2ef6a5f3c74cad0d780ee86d2aac8f96628da7a1dc3fdb Return child stdout for a successful process or expose its OS exit and stderr.
     fn checked(out: Output) -> Result<Vec<u8>> {
         if !out.status.success() {
-            return Err(format!(
-                "publication transport {}: {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            )
-            .into());
+            return Err(transport_error(&out));
         }
         Ok(out.stdout)
     }
@@ -1164,14 +1367,18 @@ pub mod runtime {
         cmd
     }
 
+    // verus-boundary 885aa50aa1f156031ab56aade8b876590d0a0c6d27cfb67c5628321b4bd1e84e Supply gh exit status, the original stderr marker, serde decoding and transport diagnostics to optional_response.
     pub(crate) fn optional(path: &str) -> Result<Option<Value>> {
         let out = api(path).output()?;
-        if !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("(HTTP 404)") {
-            return Ok(None);
-        }
-        Ok(Some(serde_json::from_slice(&checked(out)?)?))
+        optional_response(
+            out.status.success(),
+            || String::from_utf8_lossy(&out.stderr).contains("(HTTP 404)"),
+            || Ok(serde_json::from_slice(&out.stdout)?),
+            || transport_error(&out),
+        )
     }
 
+    // verus-boundary e9d365bfd0890105e05e3eb1039a28b460830354de1bc4cc426f0db62580b162 Translate an absent optional gh response to the original missing-path diagnostic for a required read.
     fn get(path: &str) -> Result<Value> {
         optional(path)?.ok_or_else(|| format!("missing {path}").into())
     }
@@ -3395,6 +3602,66 @@ pub mod runtime {
                 assert!(!file.exists());
             }
         }
+    }
+
+    #[test]
+    fn replay_stops_at_first_error() {
+        let missing = optional_response::<(), &str, _, _, _>(
+            false, || true, || panic!(), || panic!(),
+        );
+        assert_eq!(missing, Ok(None));
+        assert_eq!(
+            optional_response(false, || false, || Ok(1), || "denied"),
+            Err("denied")
+        );
+        assert_eq!(
+            optional_response(true, || panic!(), || Err::<(), _>("bad JSON"), || panic!()),
+            Err("bad JSON")
+        );
+
+        let source = "a".repeat(40);
+        for (observed, expected) in [
+            (Err("read failed"), Err("read failed")),
+            (Ok((source.clone(), None)), Ok(3)),
+        ] {
+            assert_eq!(replay(observed, |_| panic!(), |_| panic!(), |_| panic!()), expected);
+        }
+        let saved = || {
+            Ok((source.clone(), Some(SavedPlan {
+                data: b"  {}\n".to_vec(),
+                lanes: 2,
+                shards: 7,
+            })))
+        };
+        assert_eq!(
+            replay(saved(), |_| Err("moved"), |_| panic!(), |_| panic!()),
+            Err("moved")
+        );
+        assert_eq!(
+            replay(saved(), |_| Ok(()), |_| Err("stdout"), |_| panic!()),
+            Err("stdout")
+        );
+        let calls = std::cell::RefCell::new(Vec::new());
+        let actual = replay(
+            saved(),
+            |head| {
+                assert_eq!(head, &source);
+                calls.borrow_mut().push("checkout");
+                Ok(())
+            },
+            |bytes| {
+                assert_eq!(bytes, b"  {}\n");
+                calls.borrow_mut().push("stdout");
+                Ok(())
+            },
+            |count| {
+                assert_eq!(count, 2);
+                calls.borrow_mut().push("outputs");
+                Err("output file")
+            },
+        );
+        assert_eq!(actual, Err("output file"));
+        assert_eq!(calls.into_inner(), ["checkout", "stdout", "outputs"]);
     }
 
     #[test]
@@ -5900,80 +6167,78 @@ pub mod runtime {
         assemble(&plan, &rows)
     }
 
+    // verus-boundary f9abfc39ef95b6a5c33478ede6b2248489f7d23b3ccda8bff6e6a1698520267e Read Git input status and HEAD and translate the clean_checkout result into the original CLI error.
     pub(crate) fn verify_checkout(source: &str) -> Result<()> {
         let root = std::path::Path::new(".");
         let status =
             crate::input_status(root, crate::git).map_err(|_| "cannot inspect compiler inputs")?;
         let head = crate::git(root, &["rev-parse", "--verify", "HEAD"], &[])
             .map_err(|_| "cannot resolve compiler checkout")?;
-        if !crate::publication_policy::clean_checkout(
+        crate::publication_policy::clean_checkout(
             source.as_bytes(),
             head.as_bytes(),
             status.as_bytes(),
-        ) {
-            return Err("compiler inputs differ from the checked-out commit".into());
-        }
-        Ok(())
+        )
+        .then_some(())
+        .ok_or_else(|| "compiler inputs differ from the checked-out commit".into())
     }
 
-    pub(crate) struct SavedPlan {
-        pub data: Vec<u8>,
-        pub lanes: usize,
-        pub shards: usize,
-    }
+    pub(crate) use super::SavedPlan;
 
     // Only a definitive absence may authorize a new checkout plan.
+    // verus-boundary c3d9ed3190fdc7ca45194d0eed894e13a695f9d541bd756e9ea3735420cba20c Connect publisher admission, environment, Git HEAD and the addressed Release and ref API to lookup_saved_plan.
     pub(crate) fn saved_compiler_plan() -> Result<(String, Option<SavedPlan>)> {
         crate::module_publication::runtime::admit_compiler_plan()?;
-        if env::var("GITHUB_REPOSITORY")? != REPO {
-            return Err("unexpected compiler repository".into());
-        }
-        let head = String::from_utf8(checked(
-            Command::new("git").args(["rev-parse", "HEAD"]).output()?,
-        )?)?;
-        let source = head.trim();
-        if !commit_id(source.as_bytes()) {
-            return Err("invalid compiler checkout".into());
-        }
-        verify_checkout(source)?;
-        let tag = format!("lean-modules-{source}");
-        let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
-            return Ok((source.to_owned(), None));
-        };
-        check_source(&release, &tag, source)?;
-        let catalog = assets(&release)?;
-        let asset = catalog.get(PLAN_ASSET).copied();
-        if missing_plan(
-            asset.is_some(),
-            asset.is_some_and(|a| a["state"] == "starter"),
-            asset.and_then(|a| a["size"].as_u64()).unwrap_or(u64::MAX),
-        ) {
-            return Ok((source.to_owned(), None));
-        }
-        let data = read_bytes(asset.ok_or("missing compiler plan")?)?;
-        let plan: Value = serde_json::from_slice(&data)?;
-        if !saved_plan(
-            plan["kind"] == "compiler",
-            plan["schema"] == "lean-module-shards-v1",
-            plan["version"] == tag,
+        lookup_saved_plan(
+            env::var("GITHUB_REPOSITORY").map_err(Into::into),
+            REPO,
+            || {
+                let head = String::from_utf8(checked(
+                    Command::new("git").args(["rev-parse", "HEAD"]).output()?,
+                )?)?;
+                Ok(head.trim().to_owned())
+            },
+            |source| verify_checkout(source),
+            |source| {
+                let tag = format!("lean-modules-{source}");
+                Ok(optional(&format!("releases/tags/{tag}"))?.map(|release| (tag, release)))
+            },
+            |source, (tag, release)| {
+                check_source(&release, &tag, source)?;
+                saved_asset(source, &tag, &release)
+            },
+            |message| message.into(),
+        )
+    }
+
+    // verus-boundary 569b503aeb7380c0efa3c15bf6b29e52746da6ffeaf207f54fc5b5004dd30f87 Project the v2 Release row and decoded JSON header and counts for read_saved_plan without reserializing the downloaded bytes.
+    fn saved_asset(source: &str, tag: &str, release: &Value) -> Result<Option<SavedPlan>> {
+        let asset = assets(release).map(|catalog| {
+            catalog
+                .get(PLAN_ASSET)
+                .map(|&a| (a, a["state"] == "starter", a["size"].as_u64()))
+        });
+        read_saved_plan(
             source.as_bytes(),
-            field(&plan, "source")?.as_bytes(),
-        ) {
-            return Err("saved compiler plan differs from pinned source".into());
-        }
-        let lanes = plan["lanes"].as_array().ok_or("invalid saved lanes")?.len();
-        let shards = plan["shards"]
-            .as_object()
-            .ok_or("invalid saved shards")?
-            .len();
-        Ok((
-            source.to_owned(),
-            Some(SavedPlan {
-                data,
-                lanes,
-                shards,
-            }),
-        ))
+            asset,
+            |asset| {
+                let data = read_bytes(asset)?;
+                let mut plan: Value = serde_json::from_slice(&data)?;
+                let Some(Value::String(sha)) = plan.get_mut("source").map(Value::take) else {
+                    return Err("invalid source".into());
+                };
+                Ok(PlanFields {
+                    data,
+                    compiler: plan["kind"] == "compiler",
+                    schema: plan["schema"] == "lean-module-shards-v1",
+                    version: plan["version"] == tag,
+                    source: sha.into_bytes(),
+                    lanes: plan["lanes"].as_array().map(Vec::len),
+                    shards: plan["shards"].as_object().map(|rows| rows.len()),
+                })
+            },
+            |message| message.into(),
+        )
     }
 
     // verus-boundary 3e67c057ddef39e85d8e1a152cbaf0621edd39d469e9904e822164fab87d96d5 Append the original matrix and nonempty lane flag to the optional Actions output file.
@@ -5989,19 +6254,17 @@ pub mod runtime {
         Ok(())
     }
 
-    fn replay() -> Result<ExitCode> {
-        use std::io::Write;
-        let (source, Some(saved)) = saved_compiler_plan()? else {
-            return Ok(ExitCode::from(3));
-        };
-        verify_checkout(&source)?;
-        std::io::stdout().lock().write_all(&saved.data)?;
-        compiler_outputs(saved.lanes)?;
-        Ok(ExitCode::SUCCESS)
-    }
-
+    // verus-boundary 48844c1d5099f05e792aa11cdf163a734d7b07483a16d33c04ed4833fe7d17b8 Wire replay to checkout, raw stdout and Actions outputs, reporting errors on stderr and returning the process exit code.
     pub fn replay_compiler_plan() -> ExitCode {
-        replay().unwrap_or_else(|err| {
+        use std::io::Write;
+        replay(
+            saved_compiler_plan(),
+            |source| verify_checkout(source),
+            |bytes| Ok(std::io::stdout().lock().write_all(bytes)?),
+            compiler_outputs,
+        )
+        .map(ExitCode::from)
+        .unwrap_or_else(|err| {
             eprintln!("{err}");
             ExitCode::FAILURE
         })
@@ -6276,6 +6539,7 @@ pub mod runtime {
         promote(&release, tag, source, kind, report, audit, &expected)
     }
 
+    // verus-boundary a085266a811029e77d85b8c72efb75810ecda4678e9b5c14eb0001ab4b92e4f8 Read the addressed ref and decode Release and tag metadata for release_matches, converting failure to the CLI diagnostic.
     pub(crate) fn check_source(release: &Value, tag: &str, source: &str) -> Result<()> {
         let reference = get(&format!("git/ref/tags/{tag}"))?;
         let identity = Release {
@@ -6288,10 +6552,9 @@ pub mod runtime {
             object_type: field(&reference["object"], "type")?.as_bytes(),
             object_sha: field(&reference["object"], "sha")?.as_bytes(),
         };
-        if !release_matches(tag.as_bytes(), source.as_bytes(), &identity) {
-            return Err("module tag differs from its claimed source".into());
-        }
-        Ok(())
+        release_matches(tag.as_bytes(), source.as_bytes(), &identity)
+            .then_some(())
+            .ok_or_else(|| "module tag differs from its claimed source".into())
     }
 
     fn promote(

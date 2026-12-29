@@ -128,6 +128,9 @@ fn replay_saved_compiler_plan(program: &str, op: &str) {
         ("wrong-kind", 1),
         ("wrong-tag", 1),
         ("wrong-source", 1),
+        ("non-object", 1),
+        ("missing-source", 1),
+        ("invalid-source", 1),
         ("wrong-schema", 1),
         ("bad-lanes", 1),
         ("bad-shards", 1),
@@ -164,6 +167,11 @@ fn replay_saved_compiler_plan(program: &str, op: &str) {
             "empty" => plan["lanes"] = json!([]),
             "wrong-kind" => plan["kind"] = json!("report"),
             "wrong-source" => plan["source"] = json!("b".repeat(40)),
+            "non-object" => plan = json!([]),
+            "missing-source" => {
+                plan.as_object_mut().unwrap().remove("source");
+            }
+            "invalid-source" => plan["source"] = json!(42),
             "wrong-tag" => plan["version"] = json!("other"),
             "wrong-schema" => plan["schema"] = json!("old"),
             "bad-lanes" => plan["lanes"] = json!(null),
@@ -278,6 +286,12 @@ fn replay_saved_compiler_plan(program: &str, op: &str) {
             "{op} {case}: {}",
             String::from_utf8_lossy(&result.stderr)
         );
+        if matches!(case, "non-object" | "missing-source" | "invalid-source") {
+            assert!(
+                String::from_utf8_lossy(&result.stderr).contains("invalid source"),
+                "{op} {case}"
+            );
+        }
         if matches!(case, "above-old-limit" | "at-plan-limit" | "wrong-digest") {
             assert!(
                 String::from_utf8_lossy(&result.stderr)
