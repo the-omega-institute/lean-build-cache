@@ -911,6 +911,48 @@
       }
     },
     {
+      "path": "src/module_publication.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/module_promotion.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
       "path": "src/admission.rs",
       "owner": "cache",
       "surface": "product",
@@ -1097,6 +1139,22 @@
             "operation": "verify.cache"
           }
         ]
+      }
+    },
+    {
+      "path": "tests/module_promotion.rs",
+      "owner": "cache-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
       }
     },
     {
