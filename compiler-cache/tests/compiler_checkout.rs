@@ -29,7 +29,7 @@ const SOURCE: &str = "1234567890abcdef1234567890abcdef12345678";
 
 fn fixture(case: &str) -> Fixture {
     let d = Fixture::new(case);
-    for name in ["git", "gh", "node", "python3", "zstd"] {
+    for name in ["git", "gh", "node", "python3", "zstd", "curl"] {
         symlink(env::current_exe().unwrap(), d.0.join(name)).unwrap();
     }
     d
@@ -702,6 +702,154 @@ fn stage_candidate_before_final_publication() {
             _ => String::new(),
         };
         assert_eq!(fs::read_to_string(output).unwrap(), expected, "{case}");
+        if case == "initial" && option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+            staged_reads(
+                &dir,
+                &tag,
+                &source,
+                &hash,
+                &fs::read(dir.0.join("data")).unwrap(),
+            );
+        }
+    }
+}
+
+fn catalog_curl(args: &[&str]) {
+    let tag = env::var("TAG").unwrap();
+    let [
+        "-q",
+        "--silent",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--max-redirs",
+        "0",
+        "--suppress-connect-headers",
+        "--include",
+        "--max-time",
+        budget,
+        "--request",
+        "GET",
+        headers @ ..,
+        "--url",
+        url,
+    ] = args
+    else {
+        panic!("unexpected curl: {args:?}")
+    };
+    assert!((0.0..=120.0).contains(&budget.parse::<f64>().unwrap()));
+    assert!(env::var_os("GH_TOKEN").is_none() && env::var_os("GITHUB_TOKEN").is_none());
+    let body = if *url == format!("https://api.github.com/repos/{REPO}/releases/tags/{tag}") {
+        assert_eq!(
+            headers,
+            [
+                "--header",
+                "@-",
+                "--header",
+                "Accept: application/vnd.github+json",
+                "--header",
+                "User-Agent: trureturing-generation"
+            ]
+        );
+        assert_eq!(
+            io::read_to_string(io::stdin()).unwrap(),
+            "Authorization: Bearer fixture\n"
+        );
+        append("read-trace", "catalog");
+        fs::read("catalog").unwrap()
+    } else {
+        assert_eq!(
+            *url,
+            format!("https://github.com/{REPO}/releases/download/{tag}/candidate-index.json")
+        );
+        assert_eq!(
+            headers,
+            [
+                "--header",
+                "User-Agent: trureturing-generation",
+                "--header",
+                "Accept: application/vnd.github+json"
+            ]
+        );
+        assert_eq!(io::read_to_string(io::stdin()).unwrap(), "");
+        append("read-trace", "asset");
+        fs::read("asset").unwrap()
+    };
+    print!("HTTP/2 200\r\nContent-Length: {}\r\n\r\n", body.len());
+    io::stdout().write_all(&body).unwrap();
+}
+
+// #668 check-staged-compiler uses the Release digest to address an optional
+// cache read. The immutable Release is an independent source of verified bytes.
+fn staged_reads(dir: &Fixture, tag: &str, source: &str, digest: &str, data: &[u8]) {
+    let mut catalog: Value =
+        serde_json::from_slice(&fs::read(dir.0.join("after")).unwrap()).unwrap();
+    let original: Value = serde_json::from_slice(&fs::read(dir.0.join("before")).unwrap()).unwrap();
+    catalog["assets"]
+        .as_array_mut()
+        .unwrap()
+        .push(original["assets"][0].clone());
+    dir.file("catalog", catalog.to_string());
+    assert_eq!(fs::read(dir.0.join("entry")).unwrap(), data);
+    for case in ["hit", "broken", "denied", "miss", "damaged-release"] {
+        let mut damaged = data.to_owned();
+        damaged[0] ^= 1;
+        let ok = case != "damaged-release";
+        dir.file("asset", if ok { data } else { &damaged });
+        match case {
+            "broken" | "damaged-release" => {
+                dir.file("entry", &damaged);
+            }
+            "miss" => fs::remove_file(dir.0.join("entry")).unwrap(),
+            _ => {
+                dir.file("entry", data);
+            }
+        }
+        let output = dir.file("observed", "");
+        let trace = dir.file("read-trace", "");
+        let requests = dir.file("sdk-requests", "");
+        let result = command(dir, "check-staged-compiler")
+            .args(["--repository", ".", "--plan", "plan"])
+            .env("GH_TOKEN", "fixture")
+            .env("TAG", tag)
+            .env("CASE", case)
+            .env("GITHUB_EVENT_NAME", "pull_request")
+            .env("STRATALINT_CACHE_WRITES", "false")
+            .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+            .env("KEY", format!("lean-module-index-{source}"))
+            .env("HASH", digest)
+            .env("GITHUB_OUTPUT", &output)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{case} {result:?}");
+        assert!(result.stdout.is_empty(), "{case} {result:?}");
+        assert_eq!(fs::read_to_string(requests).unwrap(), "get\n");
+        assert_eq!(
+            fs::read_to_string(trace).unwrap(),
+            if case == "hit" {
+                "catalog\n"
+            } else {
+                "catalog\nasset\n"
+            },
+            "{case} {result:?}"
+        );
+        let expected = if ok {
+            format!("candidate_sha256={digest}\nstaged_complete=true\n")
+        } else {
+            String::new()
+        };
+        assert_eq!(
+            fs::read_to_string(output).unwrap(),
+            expected,
+            "{case} {result:?}"
+        );
+        if !ok {
+            assert!(
+                String::from_utf8_lossy(&result.stderr)
+                    .contains("Release asset readback differs from metadata"),
+                "{result:?}"
+            );
+        }
     }
 }
 
@@ -844,6 +992,11 @@ fn checkpoint_action(program: &str) {
             process::exit(1);
         }
         fs::copy(path, entry).unwrap();
+        if module && case == "cold" {
+            // test-generation.mjs:294-306, another writer supplied these bytes.
+            println!("::warning::Cache write denied: your cache is now read-only");
+            return;
+        }
         println!("::debug::FinalizeCacheEntryUploadResponse: true");
         println!("Cache saved with key: {key}");
         return;
@@ -918,6 +1071,13 @@ fn checkpoint_receipts() {
         }
         let result = cmd.output().unwrap();
         assert_eq!(result.status.code(), Some(code), "{case} {result:?}");
+        if code == 4 || code == 5 {
+            let reason = if code == 4 { "missing" } else { "corrupt" };
+            assert_eq!(
+                String::from_utf8_lossy(&result.stderr),
+                format!("{reason} Actions generation index {digest}\n")
+            );
+        }
         assert!(result.stdout.is_empty(), "{case} {result:?}");
         assert_eq!(
             fs::read_to_string(&trace).unwrap(),
@@ -1201,6 +1361,7 @@ fn main() {
         "git" => git(&args),
         "node" => node(&args),
         "gh" => gh(&args),
+        "curl" => catalog_curl(&args),
         "python3" => historical_worker(&args),
         "zstd" => {
             assert_eq!(args, ["--quiet", "--version"]);
