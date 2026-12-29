@@ -8,6 +8,9 @@
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
+/// Applies only to compiler-plan-v2.json, including its exact replay.
+pub const MAX_COMPILER_PLAN_BYTES: u64 = 1_073_741_824;
+
 // The trusted build fixes both values. The running job only supplies observations.
 // A build without overrides retains the original publication installation.
 #[cfg(not(verus_keep_ghost))]
