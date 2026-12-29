@@ -378,7 +378,11 @@ pub mod runtime {
                 let payload = json!({
                     "tag_name": tag,
                     "name": format!("Lean compilation cache · {}", &source[..8]),
-                    "body": format!("CI uses this cache to restore compiled Lean modules. Available after index verification. [Download the latest Truth snapshot and DAG](https://github.com/{repo}/releases/latest)"),
+                    "body": if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+                        "CI uses this cache to restore compiled Lean modules. Available after index verification.".to_owned()
+                    } else {
+                        format!("CI uses this cache to restore compiled Lean modules. Available after index verification. [Download the latest Truth snapshot and DAG](https://github.com/{repo}/releases/latest)")
+                    },
                     "prerelease": false,
                     "target_commitish": source,
                     "make_latest": "false",
