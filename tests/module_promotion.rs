@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 #[test]
 fn module_writes_require_the_matching_publisher() {
     let repo = b"example/project";
-    let push = publisher(true, true, true, true, false, false, true);
+    let push = publisher(false, true, true, true, true, false, false, false, true);
     assert!(writer(repo, repo, push));
     assert!(!writer(b"other/project", repo, push));
     assert!(!writer(b"", b"", push));
@@ -27,23 +27,18 @@ fn module_writes_require_the_matching_publisher() {
         (true, true, true, false, true),
         (true, true, true, true, false),
     ] {
-        let allowed = publisher(branch, protected, enabled, matching, false, false, event);
+        let allowed = publisher(
+            false, branch, protected, enabled, matching, false, false, false, event,
+        );
         assert!(!writer(repo, repo, allowed));
     }
-    for (event, expected) in [
-        ("schedule", true),
-        ("workflow_dispatch", true),
-        ("workflow_run", false),
-        ("pull_request", false),
+    for (scheduled, manual, completed, expected) in [
+        (true, false, false, true),
+        (false, true, false, true),
+        (false, false, true, false),
     ] {
         let allowed = publisher(
-            true,
-            true,
-            true,
-            true,
-            event == "schedule",
-            event == "workflow_dispatch",
-            event == "push",
+            false, true, true, true, true, scheduled, manual, completed, false,
         );
         assert_eq!(writer(repo, repo, allowed), expected);
     }
@@ -181,7 +176,7 @@ fn digest_corrupt_readback_and_lost_label_are_distinct() {
     assert!(!verified_digest(other.as_bytes(), digest, digest));
     assert!(!verified_digest(digest, digest, other.as_bytes()));
     assert!(!verified_digest(b"short", b"short", b"short"));
-    let label = verified_index(b"index.json", b"verified-compiler-index");
+    let label = verified_index(b"index.json", b"verified-compiler-index", false);
     assert!(accepted(bytes, bytes, true, label));
     assert!(!accepted(b"bad", bytes, true, label));
     assert!(!accepted(bytes, bytes, false, label));
@@ -189,12 +184,12 @@ fn digest_corrupt_readback_and_lost_label_are_distinct() {
         bytes,
         bytes,
         true,
-        verified_index(b"index.json", b"")
+        verified_index(b"index.json", b"", false)
     ));
     assert!(!accepted(
         bytes,
         bytes,
         true,
-        verified_index(b"index.json", b"verified-report-index")
+        verified_index(b"index.json", b"verified-report-index", false)
     ));
 }
