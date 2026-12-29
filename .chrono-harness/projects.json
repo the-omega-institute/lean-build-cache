@@ -318,6 +318,8 @@
             "--",
             "module_writes_require_the_matching_publisher",
             "module_writes_reject_self_selected_publishers",
+            "module_promotion_requires_a_matching_final_record_for_the_summary",
+            "compiler_publication_actions_stop_before_untrusted_writes",
             "module_plan_bounds_match_the_action",
             "checkout_uses_the_bound_root_and_preserves_the_overlay_exclusion",
             "--exact"
@@ -340,6 +342,8 @@
             "assigned_units::runtime::assigned_roots_keep_the_lake_scope_and_stop_on_failure",
             "module_page::runtime::compiler_links_belong_to_the_bound_repository",
             "source_graph::runtime::release_roots_follow_default_lake_targets",
+            "source_graph::runtime::single_package_preserves_overlay_and_pin_failures",
+            "compiler_keys::runtime::root_package_requires_the_declared_lake_name",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "--exact"
           ]
@@ -391,6 +395,7 @@
             "catalog_rate::",
             "sparse_manifest::",
             "plan_action::",
+            "publication_action::",
             "module_promotion::checkpoint_sdk::",
             "module_promotion::runtime::cache_get_budget_and_retry",
             "catalog_transport::",

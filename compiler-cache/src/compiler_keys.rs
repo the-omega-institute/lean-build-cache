@@ -380,7 +380,7 @@ pub mod runtime {
         Ok(json!({"targets":reports,"empty_projections":empty}))
     }
 
-    fn import_closure(
+    pub(crate) fn import_closure(
         graph: &BTreeMap<String, Vec<String>>,
         roots: &BTreeSet<String>,
     ) -> BTreeSet<String> {

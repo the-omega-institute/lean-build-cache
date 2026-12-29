@@ -2,6 +2,44 @@
 
 [English](README.md) · [路线图](https://github.com/the-omega-institute/lean-build-cache/issues/1)
 
+## 编译缓存发布候选
+
+[原包移植](compiler-cache/) 正在做 [宿主联验](https://github.com/the-omega-institute/lean-build-cache/issues/19)，
+尚有运行时函数缺少严格证明。把库的固定提交检出到 Lean 工作区之外。
+由受信工作流在**构建时**把 `LEAN_CACHE_REPOSITORY` 固定为目标组织和仓名，
+把 `LEAN_CACHE_BRANCH` 固定为受保护分支名。两者都不设时保留上游原配置，
+只设一个会编译失败。运行时传入的同名变量无法改写这些值。
+
+在已设置这两项的 Linux runner 上，从库根执行以下命令，将两个程序放在同一目录。
+
+```sh
+cd compiler-cache
+cargo build --release --locked --target-dir "$RUNNER_TEMP/target" \
+  --bin trureturing-compiler-publication --bin compiler-release-coordinator
+PUBLISHER="$RUNNER_TEMP/target/release/trureturing-compiler-publication"
+```
+
+在已准备好的 Lake 根目录运行 `"$PUBLISHER" compiler-source-graph` 或
+`"$PUBLISHER" compiler-source-keys`，默认读取声明的全部目标。可以追加多个模块名，
+逐个参数传入。两者把 JSON 写到标准输出，使用前先检查退出码。
+
+宿主负责凭据、并发、检出固定源码、准备依赖和验证父任务仍然有效。
+受保护工作流使用真实 Actions 环境和 `INPUT_KIND=compiler`，通过发布程序调用下列操作。
+
+| 操作 | 交接内容 |
+| --- | --- |
+| `pin-compiler` | 读取步骤输出中的源码提交或跳过状态，保留固定源码的制品供重试使用。 |
+| `module-plan` | 先重放计划。仅重放退出 3 时允许从检出生成新计划。此步可能写目录缓存和 Release 资产，计划落在 `$RUNNER_TEMP/module-plan.json`。 |
+| `compiler-coordinate-prepare` | 读取计划和现有回执，保留临时目录下的 `compiler-resume/module-plan.json` 和 `compiler-resume/pending.json`。 |
+| `compiler-coordinate` | 调用同目录协调器，派发未完成工作并核对结果。 |
+| `compiler-assigned` | 已核准的子任务按计划和分配执行，向父任务交回 `compiler-result/result.json`。 |
+
+序列化的计划上限为 128 MiB。`LEAN_COMPILER_WORKERS` 影响计划和物理分片分组，
+`COMPILER_MAX_ACTIVE` 单独限制同时派发的任务数。按[固定版本说明](SOURCES.md#compiler-publication-package)
+准备外部工具。晋升前须复查暂存资产，并取得独立验证的索引摘要。只完成计划或派发仍不能确认正式索引已发布。
+
+## 本地检查
+
 在已解析依赖、可以信任的 Lake 工作区运行 `lean-build-cache Probe.Basic`。
 它用 `lake build --no-cache --no-build Probe.Basic` 检查单个目标，关闭标准输入，
 超时为 300 秒。禁用构建缓存下载和补编。Lake 仍可执行项目配置并写入诊断记录，

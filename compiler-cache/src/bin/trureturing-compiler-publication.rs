@@ -19,6 +19,9 @@ mod module_publication;
 #[path = "../module_promotion.rs"]
 mod module_promotion;
 
+#[path = "../module_shard.rs"]
+mod module_shard;
+
 #[path = "../assigned_units.rs"]
 mod assigned_units;
 
@@ -65,6 +68,8 @@ mod compiler_archive;
 mod compiler_checkout;
 #[path = "../plan_action.rs"]
 mod plan_action;
+#[path = "../publication_action.rs"]
+mod publication_action;
 #[path = "../dispatch_action.rs"]
 mod dispatch_action;
 #[path = "../compiler_imports.rs"]
@@ -1003,6 +1008,12 @@ fn main() -> ExitCode {
         return plan_action::runtime::job();
     }
     if let [cmd] = args.as_slice() {
+        if cmd == "module-stage" {
+            return publication_action::runtime::job(publication_action::Action::Stage);
+        }
+        if cmd == "module-promote" {
+            return publication_action::runtime::job(publication_action::Action::Promote);
+        }
         if let Some(operation) = cmd.to_str().and_then(dispatch_action::operation) {
             return dispatch_action::runtime::job(operation);
         }
@@ -1033,6 +1044,9 @@ fn main() -> ExitCode {
         .is_some_and(|cmd| cmd == "restore-published-compiler")
     {
         return module_promotion::runtime::select_published(&args[1..], true);
+    }
+    if args.first().is_some_and(|cmd| cmd == "module-shard-recovery") {
+        return module_shard::runtime::run(&args[1..]);
     }
     if matches!(args.as_slice(),[arg, _] if arg=="read-published-report-pair") {
         return module_promotion::runtime::read_report_pair(&args[1]);

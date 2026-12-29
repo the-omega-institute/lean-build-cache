@@ -251,12 +251,16 @@ pub(crate) mod runtime {
         1
     }
 
+    // verus-boundary 9dc6b1e1ef3a6dc6804287cb1e9cc2be47bf13ec26ed94e3555aba41b425699e Use a closed stdin for planning and dispatch and forward the command to the shared pipe reader.
+    pub(crate) fn capture(command: &mut Command, limit: usize) -> Result<Vec<u8>, i32> {
+        capture_stdout(command.stdin(Stdio::null()), limit)
+    }
+
     // execFileSync captures stdout only. Always close the pipe and join the child
     // before accepting any bytes or considering the replay-miss exit status.
-    // verus-boundary 3affc482b7a9a0588a20c14beb67f06fcf1dc719803562257361394d7a3baa36 Bound the child stdout pipe, reap the process and forward its exit status or I/O error. The caller decides whether status 3 is a replay miss.
-    pub(crate) fn capture(command: &mut Command, limit: usize) -> Result<Vec<u8>, i32> {
+    // verus-boundary ade94679be8ab32ceebbd69dddcc54e966efc8aa013db86db81c87f177863e01 Bound the child stdout pipe, reap the process and return its bytes or the observed exit or I/O error.
+    pub(crate) fn capture_stdout(command: &mut Command, limit: usize) -> Result<Vec<u8>, i32> {
         let mut process = command
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
             .map_err(failed)?;

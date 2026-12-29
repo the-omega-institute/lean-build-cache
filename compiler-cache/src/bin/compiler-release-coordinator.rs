@@ -283,6 +283,93 @@ fn decimal_hint(digits: &[u8]) -> bool {
     true
 }
 
+// The transport observes one POST and its pinned classifier. Only the verified
+// controller can issue a second request. The observation log is ghost state.
+struct Observation {
+    run: bool,
+    id: u64,
+    reject: bool,
+    retry: bool,
+    seconds: u64,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+enum DispatchEvent {
+    Sent(u8, Option<Observation>),
+    Slept(u64),
+}
+
+trait DispatchPost {
+    spec fn events(&self) -> Seq<DispatchEvent>;
+    fn issue(&mut self, attempt:u8) -> (reply:Option<Observation>)
+        ensures final(self).events() == old(self).events().push(DispatchEvent::Sent(attempt, reply));
+    fn wait(&mut self, seconds:u64)
+        ensures final(self).events() == old(self).events().push(DispatchEvent::Slept(seconds));
+}
+
+spec fn submission(log: Seq<DispatchEvent>, pos:int, attempt:int, out: Result<Option<u64>,()>) -> bool
+    decreases 5-attempt
+{
+    1 <= attempt <= 4 && 0 <= pos < log.len() &&
+    match log[pos] {
+        DispatchEvent::Sent(i,obs) => i == attempt && match obs {
+            None => pos+1 == log.len() && out == Err(()),
+            Some(r) => if r.run && r.id > 0 {
+                pos+1 == log.len() && out == Ok(Some(r.id))
+            } else if r.reject {
+                pos+1 == log.len() && out == Err(())
+            } else if r.retry && r.seconds > 0 && attempt < 4 {
+                pos+1 < log.len() && log[pos+1] == DispatchEvent::Slept(r.seconds) &&
+                submission(log,pos+2,attempt+1,out)
+            } else {
+                pos+1 == log.len() && out == Ok(None)
+            },
+        },
+        _ => false,
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait DispatchPost {
+    fn issue(&mut self, attempt: u8) -> Option<Observation>;
+    fn wait(&mut self, seconds: u64);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires 1 <= attempt <= 4,
+    ensures
+        final(io).events().take(old(io).events().len() as int) == old(io).events(),
+        old(io).events().len() < final(io).events().len() <= old(io).events().len()+2*(4-attempt)+1,
+        submission(final(io).events(),old(io).events().len() as int,attempt as int,out),
+    decreases 5-attempt,
+))]
+fn submit_attempt<T: DispatchPost>(io: &mut T, attempt: u8) -> Result<Option<u64>, ()> {
+    let Some(r) = io.issue(attempt) else {
+        return Err(());
+    };
+    match dispatch_decision(r.run, r.id, r.reject) {
+        Some(true) => return Ok(Some(r.id)),
+        Some(false) => return Err(()),
+        None => {}
+    }
+    if !retry_post(r.retry, attempt, r.seconds) {
+        return Ok(None);
+    }
+    io.wait(r.seconds);
+    let result = submit_attempt(io, attempt + 1);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let before=io.events().take(old(io).events().len() as int+2);
+        assert(io.events()[before.len()-1] == before[before.len()-1]);
+        assert(io.events()[before.len()-2] == before[before.len()-2]);
+        assert(submission(io.events(), before.len() as int,attempt+1,result));
+        assert(submission(io.events(), before.len()-2, attempt as int, result));
+    }
+    result
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -944,6 +1031,7 @@ pub mod runtime {
 
         // Only a confirmed, rate-limited rejection is safe to resubmit. An
         // uncertain POST, including a lost classifier response, goes to resolve.
+        // verus-boundary d48818ec08b27657f91548c65d745d0c27c283400a61d9548fc1d250c85ed297 Serialize a dispatch payload once for gh and present the verified submit_attempt result on the CLI diagnostic and API result channels.
         pub fn post(
             &mut self,
             endpoint: &str,
@@ -961,57 +1049,101 @@ pub mod runtime {
                 &format!("repos/{}/{endpoint}", self.repo),
             ]
             .map(str::to_owned);
+
             let data = serde_json::to_vec(payload)?;
-            for attempt in 1..=4 {
-                let Some(out) = self.exec.command("gh", &args, Some(&data), 120)? else {
-                    return Ok(None);
-                };
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let observation = json!({"success":out.success,"attempt":attempt,"now":self.exec.now(),
-                    "stdout":String::from_utf8_lossy(&out.stdout),"stderr":stderr.trim()});
-                let classified = self.exec.command(
-                    classifier,
-                    &["classify-workflow-dispatch".into()],
-                    Some(&serde_json::to_vec(&observation)?),
-                    30,
-                );
-                let reply = match classified {
-                    Ok(Some(r)) if r.success => serde_json::from_slice::<Value>(&r.stdout).ok(),
-                    _ => None,
-                };
-                let Some(reply) = reply.filter(Value::is_object) else {
-                    eprintln!("unconfirmed GitHub {endpoint} after classifier failure");
-                    return Ok(None);
-                };
-                let action = &reply["action"];
-                let id = reply["id"].as_u64().unwrap_or_default();
-                let decision = dispatch_decision(action == "run", id, action == "reject");
-                if decision == Some(true) {
-                    return Ok(Some(id));
+            let mut post = PostRequest {
+                exec: &mut self.exec,
+                endpoint,
+                classifier,
+                args: &args,
+                data: &data,
+                diagnostic: String::new(),
+            };
+            match submit_attempt(&mut post, 1) {
+                Ok(None) => {
+                    eprintln!("unconfirmed GitHub {endpoint}: {}", post.diagnostic);
+                    Ok(None)
                 }
-                let reason = [
-                    reply["diagnostic"].as_str().unwrap_or_default(),
-                    stderr.trim(),
-                ]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(": ");
-                if decision == Some(false) {
-                    return Err(format!("GitHub {endpoint}: {reason}").into());
-                }
-                let seconds = reply["seconds"].as_u64().unwrap_or(0);
-                if !retry_post(action == "retry", attempt, seconds) {
-                    eprintln!("unconfirmed GitHub {endpoint}: {reason}");
-                    return Ok(None);
-                }
-                eprintln!("GitHub rate limit for {endpoint}; retry in {seconds}s ({reason})");
-                self.exec.pause(seconds);
+                Ok(id) => Ok(id),
+                Err(()) => Err(format!("GitHub {endpoint}: {}", post.diagnostic).into()),
             }
-            Ok(None)
         }
     }
 
+    struct PostRequest<'a, E> {
+        exec: &'a mut E,
+        endpoint: &'a str,
+        classifier: &'a str,
+        args: &'a [String],
+        data: &'a [u8],
+        diagnostic: String,
+    }
+
+    impl<E: Exec> DispatchPost for PostRequest<'_, E> {
+        // verus-boundary c8a2a14a0146a126ca8bea9a7cd28925a3684cebd9b70e117c3526c13f60ee80 Send one fixed POST, capture that process result, run the pinned chrono-ci classifier and decode its reply as an observation. No retries occur at this I/O boundary.
+        fn issue(&mut self, attempt: u8) -> Option<Observation> {
+            let unknown = Observation {
+                run: false,
+                id: 0,
+                reject: false,
+                retry: false,
+                seconds: 0,
+            };
+            let out = match self.exec.command("gh", self.args, Some(self.data), 120) {
+                Err(e) => {
+                    self.diagnostic = e.to_string();
+                    return None;
+                }
+                Ok(None) => {
+                    self.diagnostic = "dispatch timed out".into();
+                    return Some(unknown);
+                }
+                Ok(Some(out)) => out,
+            };
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let observation = json!({"success":out.success,"attempt":attempt,"now":self.exec.now(),
+                "stdout":String::from_utf8_lossy(&out.stdout),"stderr":stderr.trim()});
+            let input = observation.to_string();
+            let classified = self.exec.command(
+                self.classifier,
+                &["classify-workflow-dispatch".into()],
+                Some(input.as_bytes()),
+                30,
+            );
+            let reply = match classified {
+                Ok(Some(r)) if r.success => serde_json::from_slice::<Value>(&r.stdout).ok(),
+                _ => None,
+            };
+            let Some(reply) = reply.filter(Value::is_object) else {
+                self.diagnostic = "classifier failure".into();
+                return Some(unknown);
+            };
+            let action = &reply["action"];
+            self.diagnostic = [
+                reply["diagnostic"].as_str().unwrap_or_default(),
+                stderr.trim(),
+            ]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(": ");
+            Some(Observation {
+                run: action == "run",
+                id: reply["id"].as_u64().unwrap_or(0),
+                reject: action == "reject",
+                retry: action == "retry",
+                seconds: reply["seconds"].as_u64().unwrap_or(0),
+            })
+        }
+        // verus-boundary 80052ce52b6875a8fcfb6388567fcc06d15a3fc3667448d544ada91f93074f76 Log the server's rate limit diagnostic and wait on the host timer for the positive delay selected by submit_attempt.
+        fn wait(&mut self, seconds: u64) {
+            eprintln!(
+                "GitHub rate limit for {}; retry in {seconds}s ({})",
+                self.endpoint, self.diagnostic
+            );
+            self.exec.pause(seconds);
+        }
+    }
     use std::os::unix::fs::DirBuilderExt;
 
     struct Scratch(PathBuf);

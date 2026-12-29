@@ -722,3 +722,193 @@ fn nondecimal_rate_hint_uses_the_original_fallback_delay() {
     client.get("runs", false, false).unwrap();
     assert_eq!(client.exec.delays, [60]);
 }
+
+#[test]
+fn dispatch_attempt_budget_requires_an_explicit_positive_retry_every_time() {
+    for (classification, attempts) in [
+        (r#"{"action":"retry","seconds":1}"#, 4),
+        (r#"{"action":"retry","seconds":0}"#, 1),
+        (r#"{"action":"retry","seconds":"1"}"#, 1),
+        (r#"{"action":"run","id":0}"#, 1),
+        (r#"{"action":"run","id":true}"#, 1),
+        (r#"{"action":"unknown","seconds":5}"#, 1),
+        ("not json", 1),
+    ] {
+        let mut replies = Vec::new();
+        for _ in 0..attempts {
+            replies.push(response(false, "HTTP/2 429\n\n{}", "busy"));
+            replies.push(response(true, classification, ""));
+        }
+        let mut client = api(replies);
+        let submit = json!({"ref":"main","inputs":{"batch":"9"}});
+        assert_eq!(
+            client
+                .post("dispatches", &submit, "/pin/chrono-ci")
+                .unwrap(),
+            None
+        );
+        assert_eq!(client.exec.delays, vec![1; attempts - 1]);
+        assert_eq!(client.exec.calls.len(), 2 * attempts);
+        for (i, calls) in client.exec.calls.chunks_exact(2).enumerate() {
+            assert_eq!(calls[0], client.exec.calls[0]);
+            let entry: Value = serde_json::from_slice(calls[1].2.as_ref().unwrap()).unwrap();
+            assert_eq!(entry["attempt"], i + 1);
+        }
+    }
+}
+
+#[test]
+fn jobs_permission_denial_never_returns_partial_rows() {
+    let mut client = GitHub::from_api(
+        api(vec![
+            response(
+                true,
+                "HTTP/2 200\nLink: <a>; rel=\"next\"\n\n{\"jobs\":[{\"id\":1}],\"total_count\":2}",
+                "",
+            ),
+            response(
+                false,
+                "HTTP/2 403\nX-RateLimit-Remaining: 900\n\n{}",
+                "denied",
+            ),
+        ]),
+        5,
+        2,
+        71,
+    );
+    assert!(
+        client
+            .jobs(91)
+            .unwrap_err()
+            .to_string()
+            .contains("HTTP 403")
+    );
+    let path = "repos/owner/repo/actions/runs/91/attempts/1/jobs?per_page=100";
+    assert_eq!(
+        client
+            .api
+            .exec
+            .calls
+            .iter()
+            .map(|c| c.1.last().unwrap().as_str())
+            .collect::<Vec<_>>(),
+        vec![path, &format!("{path}&page=2")]
+    );
+    assert!(client.api.exec.delays.is_empty());
+}
+
+#[test]
+fn jobs_stop_at_a_full_page_without_a_next_link() {
+    let jobs: Vec<_> = (1..=100).map(|id| json!({"id":id})).collect();
+    let page = json!({"jobs":jobs,"total_count":100});
+    let mut client = GitHub::from_api(
+        api(vec![response(true, &format!("HTTP/2 200\n\n{page}"), "")]),
+        5,
+        2,
+        71,
+    );
+    assert_eq!(client.jobs(91).unwrap(), json!(jobs));
+    assert_eq!(client.api.exec.calls.len(), 1);
+    assert!(client.api.exec.delays.is_empty());
+}
+
+#[test]
+fn uncertain_dispatch_accepts_the_last_poll_or_exhausts_without_reposting() {
+    // The pinned resolve-compiler-dispatch command supplies the observation delays.
+    let delays = [1u64, 4, 10, 20, 40];
+    for found in [true, false] {
+        let mut replies = vec![response(false, "HTTP/2 429\n\n", ""), None];
+        for i in 1..=5 {
+            let rows = if i == 5 && found {
+                json!([{"id":91}])
+            } else {
+                json!([])
+            };
+            replies.push(response(
+                true,
+                &json!([{"workflow_runs":rows}]).to_string(),
+                "",
+            ));
+        }
+        let mut client = GitHub::from_api(api(replies), 5, 2, 71);
+        let result=client.submit(&json!({"ref":"main"}),"Compiler release 5/2/1 matrix","/pin/chrono-ci",
+            &mut |op,input|{
+                assert_eq!(op,"resolve-compiler-dispatch");
+                assert_eq!(input["dispatch"],json!({"repo":"owner/repo","title":"Compiler release 5/2/1 matrix","workflow_id":71}));
+                let poll=input["poll"].as_u64().unwrap() as usize;
+                if let Some(delay)=delays.get(poll) {
+                    assert_eq!(input["rows"],json!([]));
+                    return Ok(json!({"delay":delay,"poll":poll+1}));
+                }
+                assert_eq!(poll,5);
+                if found {
+                    assert_eq!(input["rows"],json!([{"id":91}]));
+                    Ok(json!({"identifier":91}))
+                } else {
+                    Ok(json!({"error":"cannot identify the child run"}))
+                }
+            });
+        if found {
+            assert_eq!(result.unwrap(), 91)
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cannot identify the child run")
+            )
+        }
+        assert_eq!(client.api.exec.delays, delays);
+        assert_eq!(client.api.exec.calls.len(), 7);
+        assert_eq!(
+            client
+                .api
+                .exec
+                .calls
+                .iter()
+                .filter(|(_, a, _, _)| a.iter().any(|arg| arg == "POST"))
+                .count(),
+            1
+        );
+        for call in &client.api.exec.calls[2..] {
+            assert!(
+                call.1
+                    .last()
+                    .unwrap()
+                    .contains("event=workflow_dispatch&branch=main")
+            );
+            assert!(call.1.iter().any(|a| a == "--paginate"));
+            assert!(call.2.is_none());
+        }
+    }
+}
+
+#[test]
+fn ambiguous_dispatch_never_selects_the_first_row_or_dispatches_again() {
+    let mut client = GitHub::from_api(
+        api(vec![
+            None,
+            response(true, r#"[{"workflow_runs":[{"id":91},{"id":91}]}]"#, ""),
+        ]),
+        5,
+        2,
+        71,
+    );
+    let failure = client
+        .submit(
+            &json!({"ref":"main"}),
+            "title",
+            "/pin/chrono-ci",
+            &mut |_, input| {
+                if input["poll"] == 0 {
+                    return Ok(json!({"poll":1,"delay":1}));
+                }
+                assert_eq!(input["rows"], json!([{"id":91},{"id":91}]));
+                Err("multiple workflow runs match dispatch title".into())
+            },
+        )
+        .unwrap_err();
+    assert!(failure.to_string().contains("multiple workflow runs"));
+    assert_eq!(client.api.exec.calls.len(), 2);
+    assert_eq!(client.api.exec.delays, [1]);
+}
