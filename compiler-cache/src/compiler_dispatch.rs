@@ -342,6 +342,54 @@ fn route_wire<W: WireIo>(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Check,
+    Plan,
+    Encode,
+    Recover,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (out==Some(Operation::Check)) == (cmd@=="check-compiler-release"@),
+    (out==Some(Operation::Plan)) == (cmd@=="plan-compiler-dispatch"@),
+    (out==Some(Operation::Encode)) == (cmd@=="encode-compiler-dispatch"@),
+    (out==Some(Operation::Recover)) == (cmd@=="recover-compiler-dispatch"@),
+))]
+fn operation(cmd: &str) -> Option<Operation> {
+    if cmd == "check-compiler-release" {
+        Some(Operation::Check)
+    } else if cmd == "plan-compiler-dispatch" {
+        Some(Operation::Plan)
+    } else if cmd == "encode-compiler-dispatch" {
+        Some(Operation::Encode)
+    } else if cmd == "recover-compiler-dispatch" {
+        Some(Operation::Recover)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires
+        forall|v:T| success.requires((v,)),
+        forall|e:E| failure.requires((e,)),
+    ensures match reply {
+        Ok(v)=>success.ensures((v,),out),
+        Err(e)=>failure.ensures((e,),out),
+    },
+))]
+fn emit<T, E, X, S: FnOnce(T) -> X, F: FnOnce(E) -> X>(
+    reply: Result<T, E>,
+    success: S,
+    failure: F,
+) -> X {
+    match reply {
+        Ok(v) => success(v),
+        Err(e) => failure(e),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -663,17 +711,19 @@ pub(crate) mod runtime {
         )
     }
 
+    // verus-boundary f2a15180f6adb7c13a1f69ca41b8935cd5ba2b47015e90a6016cf2a2d519a532 Read the request at the arity checked by the binary, decode serde input, and forward the operation selected by the exact command mapping.
     fn execute(args: &[OsString]) -> Result<Value> {
         let input = fs::read(&args[1])?;
-        match args[0].to_str() {
-            Some("check-compiler-release") => check(serde_json::from_slice(&input)?),
-            Some("plan-compiler-dispatch") => plan(serde_json::from_slice(&input)?),
-            Some("encode-compiler-dispatch") => encode(serde_json::from_slice(&input)?, &args[2]),
-            Some("recover-compiler-dispatch") => recover(serde_json::from_slice(&input)?),
-            _ => Err("unknown compiler dispatch operation".into()),
+        match args[0].to_str().and_then(operation) {
+            Some(Operation::Check) => check(serde_json::from_slice(&input)?),
+            Some(Operation::Plan) => plan(serde_json::from_slice(&input)?),
+            Some(Operation::Encode) => encode(serde_json::from_slice(&input)?, &args[2]),
+            Some(Operation::Recover) => recover(serde_json::from_slice(&input)?),
+            None => Err("unknown compiler dispatch operation".into()),
         }
     }
 
+    // verus-boundary 787b73cba5a0551bb13428d0a5a7d8a2f70508c250b7f55444c124e6a97f0691 Print to the stream corresponding to the verified emit branch and return the platform ExitCode.
     pub fn run(args: &[OsString]) -> ExitCode {
         match execute(args) {
             Ok(value) => {
@@ -873,6 +923,40 @@ pub(crate) mod runtime {
                 }
             }
             fs::remove_file(&file).unwrap();
+        }
+
+        #[test]
+        fn routes_only_exact_commands_and_emits_one_channel() {
+            for (name, kind) in [
+                ("check-compiler-release", Operation::Check),
+                ("plan-compiler-dispatch", Operation::Plan),
+                ("encode-compiler-dispatch", Operation::Encode),
+                ("recover-compiler-dispatch", Operation::Recover),
+            ] {
+                assert_eq!(operation(name), Some(kind));
+                assert_eq!(operation(&format!("{name} ")), None);
+                assert_eq!(operation(&name[1..]), None);
+            }
+            assert_eq!(emit(Ok::<u8, u8>(4), |v| v, |_| panic!()), 4);
+            assert_eq!(emit(Err::<u8, u8>(9), |_| panic!(), |e| e), 9);
+        }
+
+        #[test]
+        fn missing_request_precedes_malformed_data_and_unknown_command() {
+            let path = std::env::temp_dir().join(format!("dispatch-{}", uuid::Uuid::new_v4()));
+            let mut args = [OsString::from("other"), path.clone().into_os_string()];
+            let err = execute(&args).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::NotFound
+            );
+            fs::write(&path, b"broken").unwrap();
+            let unknown = execute(&args).unwrap_err();
+            assert_eq!(unknown.to_string(), "unknown compiler dispatch operation");
+            args[0] = "plan-compiler-dispatch".into();
+            let bad = execute(&args).unwrap_err();
+            assert!(bad.downcast_ref::<serde_json::Error>().is_some());
+            fs::remove_file(path).unwrap();
         }
 
         #[test]
