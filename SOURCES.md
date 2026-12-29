@@ -22,3 +22,30 @@ These links supply source attribution only. Running this library needs no access
 Module imports use the shared library path under both Cargo and Verus. The proof root
 enables the original loop attribute support only for verification. The CLI still
 performs the local Lake inspection described in the [README](README.md).
+
+## Compiler key inputs
+
+[compiler_keys.rs](src/compiler_keys.rs) uses [module-plan at 0932320c](https://github.com/the-omega-institute/trureturing-harness-lean/blob/0932320c4d359c3a8f4b163cf10eb75c6f08add1/compiler-cache/src/compiler_keys.rs#L215-L235).
+The proof expands the first component of an import and the original string patterns.
+The three package fingerprints come from the caller.
+[The eight fields of keyed_targets](https://github.com/the-omega-institute/trureturing-harness-lean/blob/0932320c4d359c3a8f4b163cf10eb75c6f08add1/compiler-cache/src/compiler_keys.rs#L636-L675)
+are exposed as the tuple for one target. Its serialized JSON retains dependency order.
+The [environment](https://github.com/the-omega-institute/trureturing-harness-lean/blob/0932320c4d359c3a8f4b163cf10eb75c6f08add1/compiler-cache/src/bin/trureturing-compiler-publication.rs#L255-L294)
+and the publication checks for unique Mathlib resolution, overrides and leaf identity
+come from that same version. The Mathlib lookup is specific to that reader.
+
+[observer_io.rs](src/observer_io.rs) uses the [deployed encoder](https://github.com/the-omega-institute/trureturing-harness-lean/blob/0932320c4d359c3a8f4b163cf10eb75c6f08add1/compiler-cache/src/staged_compiler.rs#L521-L540),
+now in [observer_io.rs upstream](https://github.com/the-omega-institute/trureturing-harness-lean/blob/58fe3106681442791fa5456c1f05ea80080e5e6f/compiler-cache/src/observer_io.rs#L20-L46).
+The verified loop receives UTF-16 words in order and spells out the original lowercase
+four-digit formatting. The external operations are serde_json serialization, standard
+Unicode conversion and SHA-256. The [Rust tests](tests/compiler_keys.rs) compare the
+bytes with the original formatter and exercise the [original source key cases](https://github.com/the-omega-institute/trureturing-harness-lean/blob/58fe3106681442791fa5456c1f05ea80080e5e6f/compiler-cache/tests/compiler_checkout.rs#L195-L272)
+at the decoded input boundary.
+
+The [fixture](tests/compiler-inputs.json) uses the [published compiler index](https://github.com/the-omega-institute/trureturing/releases/tag/lean-modules-22368a348c494f2659568ee1ad264788e1609cbf),
+asset 965171248, SHA-256 `8ab9b33d4180343e811eb0b9aa0c85f97218960600e61c9e80d3fc95ac65d387`.
+Module paths identify the corresponding files at the recorded source revision.
+The sample contains their SHA-256 readings, imports, index keys and ordered dependency
+keys. The package and settings arrays are projections of the [lock](https://github.com/the-omega-institute/trureturing/blob/22368a348c494f2659568ee1ad264788e1609cbf/lake-manifest.json)
+and [configuration](https://github.com/the-omega-institute/trureturing/blob/22368a348c494f2659568ee1ad264788e1609cbf/lakefile.toml).
+The fixture supplies these projections. It covers neither live graph discovery nor authorization.

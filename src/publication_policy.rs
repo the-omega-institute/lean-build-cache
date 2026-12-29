@@ -185,3 +185,67 @@ pub fn physical_owner(
         && equal_bytes(owner, version)
         && equal_bytes(shard_asset, release_asset)
 }
+
+// Additional compiler input checks from module-plan 0932320c.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result is Some ==> (
+        result->Some_0 < names.len()
+        && names@[result->Some_0 as int]@ == "mathlib".spec_bytes()
+        && forall|j: int| 0 <= j < names.len() && j != result->Some_0 ==>
+            (#[trigger] names@[j])@ != "mathlib".spec_bytes()
+    ),
+))]
+pub fn resolved_mathlib(names: &[&[u8]]) -> Option<usize> {
+    let name = "mathlib".as_bytes();
+    let mut found = names.len();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= names.len(), found == names.len() || found < i,
+            name@ == "mathlib".spec_bytes(),
+            forall|j: int| 0 <= j < i ==> ((#[trigger] names@[j])@ == name@) == (j == found),
+        decreases names.len() - i,
+    ))]
+    while i < names.len() {
+        if equal_bytes(names[i], name) {
+            if found < names.len() {
+                return None;
+            }
+            found = i;
+        }
+        i += 1;
+    }
+    if found < names.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(names@[found as int]@ == name@); }
+        Some(found)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    initial@ == observed@ && initial_input@ == observed_input@
+)))]
+pub fn same_leaf_input(
+    initial: &[u8],
+    observed: &[u8],
+    initial_input: &[u8],
+    observed_input: &[u8],
+) -> bool {
+    equal_bytes(initial, observed) && equal_bytes(initial_input, observed_input)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+    lean_path@.len() == 0 && lean_src_path@.len() == 0 && lean_sysroot@.len() == 0 && lean_opts@.len() == 0
+)))]
+pub fn unoverridden(
+    lean_path: &[u8],
+    lean_src_path: &[u8],
+    lean_sysroot: &[u8],
+    lean_opts: &[u8],
+) -> bool {
+    lean_path.is_empty()
+        && lean_src_path.is_empty()
+        && lean_sysroot.is_empty()
+        && lean_opts.is_empty()
+}

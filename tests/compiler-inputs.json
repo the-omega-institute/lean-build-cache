@@ -1,0 +1,207 @@
+{
+  "source": "22368a348c494f2659568ee1ad264788e1609cbf",
+  "compiler_environment": [
+    "leanprover/lean4:v4.35.0",
+    [
+      "56a005855ea17e0b0958f73ec801ae140b0a1679/darwin-arm64",
+      "56a005855ea17e0b0958f73ec801ae140b0a1679/linux-arm64"
+    ],
+    ""
+  ],
+  "mathlib": [
+    {
+      "fixedToolchain": false,
+      "lakeDir": ".lake",
+      "name": "trureturing",
+      "packagesDir": ".lake/packages",
+      "version": "1.3.0"
+    },
+    [
+      {
+        "configFile": "lakefile.toml",
+        "inherited": true,
+        "inputRev": "v4.35.0",
+        "manifestFile": "lake-manifest.json",
+        "name": "Cli",
+        "rev": "c24fe6078c630e89b489bffe59b3e20ac30d12c8",
+        "scope": "leanprover",
+        "subDir": null,
+        "type": "git",
+        "url": "https://github.com/leanprover/lean4-cli"
+      },
+      {
+        "configFile": "lakefile.toml",
+        "inherited": true,
+        "inputRev": "main",
+        "manifestFile": "lake-manifest.json",
+        "name": "LeanSearchClient",
+        "rev": "d6b4c7be5be75ec4917c873ac50c756dc1436372",
+        "scope": "leanprover-community",
+        "subDir": null,
+        "type": "git",
+        "url": "https://github.com/leanprover-community/LeanSearchClient"
+      },
+      {
+        "configFile": "lakefile.toml",
+        "inherited": true,
+        "inputRev": "master",
+        "manifestFile": "lake-manifest.json",
+        "name": "Qq",
+        "rev": "dce0ad79c486cb1fb504af04f953c3466b0c6db8",
+        "scope": "leanprover-community",
+        "subDir": null,
+        "type": "git",
+        "url": "https://github.com/leanprover-community/quote4"
+      },
+      {
+        "configFile": "lakefile.toml",
+        "inherited": true,
+        "inputRev": "master",
+        "manifestFile": "lake-manifest.json",
+        "name": "aesop",
+        "rev": "4a174c490d8707121c4a9290800489f105d85e07",
+        "scope": "leanprover-community",
+        "subDir": null,
+        "type": "git",
+        "url": "https://github.com/leanprover-community/aesop"
+      },
+      {
+        "configFile": "lakefile.toml",
+        "inherited": true,
+        "inputRev": "main",
+        "manifestFile": "lake-manifest.json",
+        "name": "batteries",
+        "rev": "66e469188fe07963e5cf666c7d4433f45b8131c5",
+        "scope": "leanprover-community",
+        "subDir": null,
+        "type": "git",
+        "url": "https://github.com/leanprover-community/batteries"
+      },
+      {
+        "configFile": "lakefile.toml",
+        "inherited": true,
+        "inputRev": "main",
+        "manifestFile": "lake-manifest.json",
+        "name": "importGraph",
+        "rev": "a41f0e9a4dea23188ea9cc1c41ac9f8bbafe0b93",
+        "scope": "leanprover-community",
+        "subDir": null,
+        "type": "git",
+        "url": "https://github.com/leanprover-community/import-graph"
+      },
+      {
+        "configFile": "lakefile.lean",
+        "inherited": false,
+        "inputRev": "v4.35.0",
+        "manifestFile": "lake-manifest.json",
+        "name": "mathlib",
+        "rev": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+        "scope": "leanprover-community",
+        "subDir": null,
+        "type": "git",
+        "url": "https://github.com/leanprover-community/mathlib4"
+      },
+      {
+        "configFile": "lakefile.toml",
+        "inherited": true,
+        "inputRev": "main",
+        "manifestFile": "lake-manifest.json",
+        "name": "plausible",
+        "rev": "dfa4f38190d07c37e315953e08b90fe2d95b3c24",
+        "scope": "leanprover-community",
+        "subDir": null,
+        "type": "git",
+        "url": "https://github.com/leanprover-community/plausible"
+      },
+      {
+        "configFile": "lakefile.lean",
+        "inherited": true,
+        "inputRev": "main",
+        "manifestFile": "lake-manifest.json",
+        "name": "proofwidgets",
+        "rev": "df72b022e558978a1c50264cfc4d7fec86fa8e04",
+        "scope": "leanprover-community",
+        "subDir": null,
+        "type": "git",
+        "url": "https://github.com/leanprover-community/ProofWidgets4"
+      }
+    ],
+    [
+      {
+        "name": "mathlib",
+        "rev": "v4.35.0",
+        "scope": "leanprover-community"
+      }
+    ]
+  ],
+  "plain": [
+    {
+      "fixedToolchain": false,
+      "lakeDir": ".lake",
+      "name": "trureturing",
+      "packagesDir": ".lake/packages",
+      "version": "1.3.0"
+    },
+    [],
+    []
+  ],
+  "settings": {
+    "leanOptions": {
+      "maxSynthPendingDepth": 3,
+      "pp": {
+        "unicode": {
+          "fun": true
+        }
+      },
+      "relaxedAutoImplicit": false,
+      "weak": {
+        "linter": {
+          "mathlibStandardSet": true
+        }
+      }
+    },
+    "lean_exe": [],
+    "lean_lib": [
+      {
+        "name": "Trureturing"
+      }
+    ],
+    "name": "trureturing",
+    "version": "0.1.0",
+    "weakLeanArgs": [
+      "-j1"
+    ]
+  },
+  "owner": "trureturing",
+  "build": ".",
+  "modules": [
+    {
+      "path": "D5/S0/Asymptotics/FinitePartitionCellMeasure.lean",
+      "sha": "76c23c265c474fe87c5f2b9cdd7b1f366e3711c88ed2ba94cd7219055b3fd313",
+      "external": [
+        "Mathlib.Data.ENNReal.BigOperators",
+        "Mathlib.MeasureTheory.Measure.Typeclasses.Probability"
+      ],
+      "keys": [],
+      "expected": "48a62cb4e7e58e2de0d04ad09344407d8a09f9fea72df4193acab3d9384eb882"
+    },
+    {
+      "path": "D5/S0/Asymptotics/DensePhaseEscapeIdentity.lean",
+      "sha": "9b1533b148982252911272b620adcfb6dea714e075adf3ace8df0e676f9a7810",
+      "external": [
+        "Mathlib.Tactic"
+      ],
+      "keys": [
+        [
+          "D5.S0.Asymptotics.DensePhaseUnrealizable",
+          "46f6f27fad146e0149ca4ec8d5574f8aa23eec326ec0cffd0fd358430ccebcec"
+        ],
+        [
+          "D5.S0.Asymptotics.FixedPointFreeEscapeProbability",
+          "8581960a6e43c0a293efe77529c8aaab42f8213e0dc4d121f906add7ec06cbb5"
+        ]
+      ],
+      "expected": "e2f83432fcbeb7e5ea60282ca05fb1967f1516b5bbb4d1978f18b96fe12da3e9"
+    }
+  ]
+}

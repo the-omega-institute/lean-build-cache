@@ -974,6 +974,48 @@
       }
     },
     {
+      "path": "src/observer_io.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/compiler_keys.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
       "path": "src/publication_policy.rs",
       "owner": "cache",
       "surface": "product",
@@ -1091,6 +1133,38 @@
     },
     {
       "path": "tests/compiler.rs",
+      "owner": "cache-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tests/compiler_keys.rs",
+      "owner": "cache-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "tests/compiler-inputs.json",
       "owner": "cache-tests",
       "surface": "test",
       "cost": "unmeasured",

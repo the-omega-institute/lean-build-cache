@@ -99,6 +99,24 @@
       ]
     },
     {
+      "id": "cache/compiler-key-fields",
+      "title": "Reproduce published module keys from the original compiler inputs",
+      "behavior": "Given the original package fingerprints and projected compiler observations, select the import family and retain the eight fields and dependency order of the deployed module-plan.",
+      "acceptance": [
+        "Reproduce the published keys of a leaf and a target with two dependencies. Reject equality after a change to the compiler inputs or ordered dependency keys.",
+        "Preserve compact ASCII JSON, including non-BMP scalar escapes. Compare encoded bytes and SHA-256 against the deployed formatter.",
+        "Verify production selection, ordered fields and escaping in the registered proof root. Bind the external serializer, Unicode codecs and digest implementation to tested source boundaries."
+      ],
+      "requires": [
+        "template/default-rust-proofs",
+        "template/default-file-registration"
+      ],
+      "evidence": [
+        "https://github.com/the-omega-institute/lean-build-cache/issues/9",
+        "https://github.com/the-omega-institute/trureturing/releases/tag/lean-modules-22368a348c494f2659568ee1ad264788e1609cbf"
+      ]
+    },
+    {
       "id": "cache/compiler-source",
       "title": "Select the compiler publication source and compare decoded cache facts",
       "behavior": "The compiler writer selects a source from protected history. Retries restore the recorded source. The cache reader compares the decoded module, input, environment, unique membership and archive observation.",
