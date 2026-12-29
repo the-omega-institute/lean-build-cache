@@ -352,6 +352,7 @@
             "source_graph::runtime::tests::interface_binding_checks_selection_and_files",
             "source_graph::runtime::tests::plan_files_preserve_registration_and_manifest_order",
             "source_graph::runtime::tests::inspector_sources_check_archive_and_manifest",
+            "source_graph::runtime::tests::collection_preserves_selection_and_ownership",
             "compiler_keys::runtime::root_package_requires_the_declared_lake_name",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
