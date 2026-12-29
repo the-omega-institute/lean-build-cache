@@ -3,7 +3,7 @@
 pub(crate) mod checkpoint_sdk;
 #[path = "compiler_checkpoint.rs"]
 pub(crate) mod compiler_checkpoint;
-use crate::publication_policy::{equal_bytes, lowercase_hex};
+use crate::publication_policy::{PLAN_ASSET, equal_bytes, lowercase_hex, release_metadata_size};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -604,13 +604,14 @@ fn index_assets<'a, T, M: AssetTable<'a, T>>(
         forall|bytes: &Vec<u8>| #[trigger] digest.requires((bytes,)),
         forall|msg: &str| #[trigger] error.requires((msg,)),
     ensures
-        out matches Ok(data) ==> 0 < size <= 134217728 && uploaded && id != 0
+        out matches Ok(data) ==> crate::publication_policy::metadata_fits(name, size) && uploaded && id != 0
             && read.ensures((id,), Ok(data)) && data@.len() == size
             && exists|actual: String| #[trigger] digest.ensures((&data,), actual)
                 && actual@ == expected@,
-        size == 0 || size > 134217728 || !uploaded || id == 0 ==> out is Err,
+        !crate::publication_policy::metadata_fits(name, size) || !uploaded || id == 0 ==> out is Err,
 ))]
 fn release_bytes<E, R, H, F>(
+    name: &str,
     size: u64,
     uploaded: bool,
     id: u64,
@@ -624,7 +625,7 @@ where
     H: FnOnce(&Vec<u8>) -> String,
     F: FnOnce(&'static str) -> E,
 {
-    if size == 0 || size > LIMIT {
+    if !release_metadata_size(name, size) {
         return Err(error("invalid index size"));
     }
     if !uploaded {
@@ -1217,9 +1218,10 @@ pub mod runtime {
         format!("{:x}", Sha256::digest(data))
     }
 
-    // verus-boundary b3872bc40d943972465d28b8bccd9e85b360860d647b41e971ee5af70b14be70 Adapt GitHub JSON metadata, gh binary output, and sha2 to release_bytes, which checks admission and readback.
+    // verus-boundary 28360f6d87ad8f270379eb7b4364766d6f4ed795c10465c545ed7f3e49a8d303 Supply the JSON asset name and metadata, gh binary output and sha2 to release_bytes for admission and readback.
     pub(crate) fn read_bytes(asset: &Value) -> Result<Vec<u8>> {
         release_bytes(
+            asset["name"].as_str().unwrap_or_default(),
             asset["size"].as_u64().unwrap_or(0),
             asset["state"] == "uploaded",
             asset["id"].as_u64().unwrap_or(0),
@@ -1718,7 +1720,7 @@ pub mod runtime {
             index.get("compiler_imports_verified"),
             None | Some(Value::Null | Value::Bool(false))
         ) || index["compiler_imports_verified"] == 0;
-        let Some(asset) = catalog.get("compiler-plan-v2.json").or_else(|| {
+        let Some(asset) = catalog.get(PLAN_ASSET).or_else(|| {
             if legacy {
                 catalog.get("compiler-plan-v1.json")
             } else {
@@ -3397,6 +3399,26 @@ pub mod runtime {
 
     #[test]
     fn release_and_catalog_readback() {
+        // An invalid id distinguishes an admitted size from a size error
+        // before the transport can be invoked, without a GiB allocation.
+        for (name, size, error) in [
+            ("compiler-plan-v2.json", LIMIT + 1, "invalid GitHub id"),
+            ("compiler-plan-v2.json", 1_073_741_824, "invalid GitHub id"),
+            ("compiler-plan-v2.json", 1_073_741_825, "invalid index size"),
+            ("compiler-plan-v1.json", LIMIT + 1, "invalid index size"),
+            ("compiler-plan-v2.json.bak", LIMIT + 1, "invalid index size"),
+            ("publication-layout.json", LIMIT + 1, "invalid index size"),
+            ("index.json", LIMIT + 1, "invalid index size"),
+            ("candidate-index.json", LIMIT + 1, "invalid index size"),
+            ("compiler-units-abc.json", LIMIT + 1, "invalid index size"),
+        ] {
+            let asset = json!({"name": name, "state": "uploaded", "size": size, "id": 0});
+            assert_eq!(
+                read_bytes(&asset).unwrap_err().to_string(),
+                error,
+                "{name} at {size}"
+            );
+        }
         let one = json!({"name":"index.json","id":9});
         let other = json!({"name":"candidate-index.json","id":7});
         let release = json!({"assets":[one,other]});
@@ -3420,7 +3442,7 @@ pub mod runtime {
             (LIMIT, true, 0, "invalid GitHub id"),
         ] {
             assert_eq!(
-                release_bytes(size, uploaded, id, &expected, |_| panic!(), hash, |m| m),
+                release_bytes(FINAL, size, uploaded, id, &expected, |_| panic!(), hash, |m| m),
                 Err(msg)
             );
         }
@@ -3428,17 +3450,27 @@ pub mod runtime {
             assert_eq!(id, 9);
             Ok(bytes.clone())
         };
+        for size in [LIMIT + 1, 1_073_741_824] {
+            assert_eq!(
+                release_bytes(PLAN_ASSET, size, true, 9, &expected, fetch, hash, |m| m),
+                Err("Release asset readback differs from metadata")
+            );
+        }
         assert_eq!(
-            release_bytes(5, true, 9, &expected, fetch, hash, |m| m),
+            release_bytes(PLAN_ASSET, 5, true, 9, "wrong", fetch, hash, |m| m),
+            Err("Release asset readback differs from metadata")
+        );
+        assert_eq!(
+            release_bytes(FINAL, 5, true, 9, &expected, fetch, hash, |m| m),
             Ok(bytes.clone())
         );
         assert_eq!(
-            release_bytes(5, true, 9, &expected, |_| Err("denied"), hash, |m| m),
+            release_bytes(FINAL, 5, true, 9, &expected, |_| Err("denied"), hash, |m| m),
             Err("denied")
         );
         for (size, digest) in [(4, expected.as_str()), (5, "wrong")] {
             assert_eq!(
-                release_bytes(size, true, 9, digest, fetch, hash, |m| m),
+                release_bytes(FINAL, size, true, 9, digest, fetch, hash, |m| m),
                 Err("Release asset readback differs from metadata")
             );
         }
@@ -5910,7 +5942,7 @@ pub mod runtime {
         };
         check_source(&release, &tag, source)?;
         let catalog = assets(&release)?;
-        let asset = catalog.get("compiler-plan-v2.json").copied();
+        let asset = catalog.get(PLAN_ASSET).copied();
         if missing_plan(
             asset.is_some(),
             asset.is_some_and(|a| a["state"] == "starter"),
@@ -6031,7 +6063,7 @@ pub mod runtime {
         }
         for (name, bytes) in [
             ("publication-layout.json", layout),
-            ("compiler-plan-v2.json", Some(data)),
+            (PLAN_ASSET, Some(data)),
         ] {
             let Some(bytes) = bytes else { continue };
             verify_checkout(source)?;

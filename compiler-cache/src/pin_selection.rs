@@ -1,5 +1,5 @@
 //! Select a compiler publication on the first-parent chain of a fixed dev tip.
-use crate::publication_policy::{equal_bytes, lowercase_hex, verified_index};
+use crate::publication_policy::{equal_bytes, lowercase_hex, release_metadata_size, verified_index};
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
@@ -98,7 +98,8 @@ fn release_state(
 #[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
     (action is Skip) == (state@ == "starter".spec_bytes() && size == Some(0u64)),
     (action is Accept) == (
-        state@ == "uploaded".spec_bytes() && size is Some && 0 < size->Some_0 <= 134217728
+        state@ == "uploaded".spec_bytes() && size is Some
+        && crate::publication_policy::metadata_fits(name, size->Some_0)
         && digest@.len() == 71 && digest@.subrange(0, 7) == "sha256:".spec_bytes()
         && { let hex = digest@.subrange(7, 71);
              forall|i: int| 0 <= i < 64 ==>
@@ -106,7 +107,7 @@ fn release_state(
                  || ('a' as u8) <= hex[i] <= ('f' as u8)) }
     ),
 ))]
-fn asset_metadata(state: &[u8], size: Option<u64>, digest: &[u8]) -> Admission {
+fn asset_metadata(name: &str, state: &[u8], size: Option<u64>, digest: &[u8]) -> Admission {
     let Some(size) = size else {
         return Admission::Reject;
     };
@@ -114,8 +115,7 @@ fn asset_metadata(state: &[u8], size: Option<u64>, digest: &[u8]) -> Admission {
         return Admission::Skip;
     }
     if equal_bytes(state, "uploaded".as_bytes())
-        && size > 0
-        && size <= 128 * 1024 * 1024
+        && release_metadata_size(name, size)
         && digest.len() == 71
         && equal_bytes(&digest[0..7], "sha256:".as_bytes())
         && lowercase_hex(&digest[7..71], 64)
@@ -600,6 +600,7 @@ pub(crate) mod runtime {
             return Ok(None);
         };
         match asset_metadata(
+            name,
             bytes(&row["state"]),
             row["size"].as_u64(),
             bytes(&row["digest"]),
@@ -888,6 +889,52 @@ pub(crate) mod runtime {
         fn plan(sha: &str) -> Value {
             json!({"version":format!("lean-modules-{sha}"), "source":sha,
                 "kind":"compiler","schema":"lean-module-shards-v1"})
+        }
+
+        #[test]
+        fn only_v2_plan_accepts_large_release_metadata() {
+            let old = 134_217_728u64;
+            let max = 1_073_741_824u64;
+            for name in [
+                PLAN_ASSET,
+                "compiler-plan-v1.json",
+                INDEX_ASSET,
+                CANDIDATE,
+                LAYOUT,
+                RECEIPT,
+                "compiler-plan-v2.json.bak",
+                "compiler-units-abc.json",
+            ] {
+                for size in [0, 1, old, old + 1, max, max + 1, u64::MAX] {
+                    let mut asset = row(name, 7, b"{}");
+                    asset["size"] = json!(size);
+                    let rows = Rows::from([(name.to_owned(), asset)]);
+                    assert_eq!(
+                        matches!(uploaded(&rows, name), Ok(Some(_))),
+                        size > 0 && (size <= old || (name == "compiler-plan-v2.json" && size <= max)),
+                        "{name} at {size}"
+                    );
+                }
+            }
+            let mut large = row(PLAN_ASSET, 7, b"{}");
+            large["size"] = json!(max);
+            let rows = Rows::from([(PLAN_ASSET.to_owned(), large.clone())]);
+            let reads = Mock(RefCell::new([Asset(7, b"{}".to_vec())].into()));
+            let Err(err) = pending_plan(&reads, &rows) else {
+                panic!("accepted truncated plan")
+            };
+            assert!(err.to_string().contains("digest or size"));
+            assert!(reads.0.borrow().is_empty());
+            large["digest"] = json!("sha256:bad");
+            let rows = Rows::from([(PLAN_ASSET.to_owned(), large)]);
+            assert!(uploaded(&rows, PLAN_ASSET).is_err());
+            let mut oversized = row(PLAN_ASSET, 7, b"{}");
+            oversized["size"] = json!(max + 1);
+            let rows = Rows::from([(PLAN_ASSET.to_owned(), oversized)]);
+            let Err(err) = pending_plan(&reads, &rows) else {
+                panic!("oversized plan must not be treated as missing")
+            };
+            assert!(err.to_string().contains("invalid Release metadata"));
         }
 
         #[test]
