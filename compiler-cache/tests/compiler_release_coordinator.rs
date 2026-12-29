@@ -1533,3 +1533,110 @@ fn observation_reads_every_page_in_order_and_rejects_partial_listings() {
         assert_eq!(client.api.exec.delays, [1]);
     }
 }
+
+#[test]
+fn encode_inlines_or_uploads_one_exact_file_before_dispatch() {
+    let work = Work::new("handoff");
+    let source = json!("a".repeat(40));
+    let digest = "3".repeat(64);
+    let payload = json!({"ref":"main","inputs":{"batch":"82"}});
+    for matrix in [false, true] {
+        let mut assignments = vec![(
+            82,
+            "units".to_string(),
+            vec![json!(key(2))],
+            json!({"scope": [key(1)]}),
+        )];
+        if matrix {
+            assignments.push((83, "shards".to_string(), vec![json!(7)], json!({})));
+        }
+        let file = work.0.join(if matrix {
+            "compiler-matrix.json"
+        } else {
+            "receipts.json"
+        });
+        for mode in [
+            "inline",
+            "large",
+            "put_failed",
+            "too_large",
+            "no_digest",
+            "no_payload",
+        ] {
+            let client = GitHub::from_api(api(vec![]), 5, 2, 71);
+            let mut commands = Vec::new();
+            let mut puts = 0;
+            let mut publisher = |op: &str,
+                                 request: &serde_json::Value,
+                                 path: Option<&Path>,
+                                 root: &Path|
+             -> controller::runtime::Result<serde_json::Value> {
+                commands.push(op.to_owned());
+                assert_eq!(root, work.0);
+                assert_eq!(path, Some(file.as_path()));
+                if op == "compose-compiler-matrix" {
+                    assert!(matrix);
+                    assert_eq!(*request, json!(assignments));
+                    fs::write(&file, b"combined")?;
+                    return Ok(json!([{"batch":82},{"batch":83}]));
+                }
+                assert_eq!(op, "encode-compiler-dispatch");
+                let (phase, assignment) = if matrix {
+                    ("matrix", json!([{"batch":82},{"batch":83}]))
+                } else {
+                    ("units", json!([key(2)]))
+                };
+                assert_eq!(
+                    *request,
+                    json!({"parent_run":"5","parent_attempt":"2","source":source,"batch":82,"phase":phase,"assignment":assignment,"inline_limit":67108864,"dispatch_limit":65535})
+                );
+                if !matrix {
+                    assert_eq!(fs::read(&file)?, serde_json::to_vec(&assignments[0].3)?);
+                }
+                match mode {
+                    "too_large" => Err("dispatch limit".into()),
+                    "inline" => Ok(json!({"payload":payload,"digest":null})),
+                    "no_payload" => Ok(json!({"digest":digest})),
+                    "no_digest" => Ok(json!({"payload":payload})),
+                    _ => Ok(json!({"payload":payload,"digest":digest})),
+                }
+            };
+            let mut upload =
+                |op: &str, sha: &str, path: &Path| -> controller::runtime::Result<()> {
+                    assert_eq!(op, "compiler-receipts-put");
+                    puts += 1;
+                    assert_eq!(sha, digest);
+                    assert_eq!(path, file);
+                    if mode == "put_failed" {
+                        Err("write refused".into())
+                    } else {
+                        Ok(())
+                    }
+                };
+            let outcome = client.encode(
+                &source,
+                &assignments,
+                matrix,
+                &work.0,
+                &mut publisher,
+                &mut upload,
+            );
+            match mode {
+                "inline" | "large" => assert_eq!(outcome.unwrap(), payload),
+                "put_failed" => assert_eq!(outcome.unwrap_err().to_string(), "write refused"),
+                "too_large" => assert_eq!(outcome.unwrap_err().to_string(), "dispatch limit"),
+                _ => assert!(outcome.is_err(), "accepted {mode}"),
+            }
+            assert_eq!(puts, usize::from(matches!(mode, "large" | "put_failed")));
+            assert_eq!(
+                commands,
+                if matrix {
+                    vec!["compose-compiler-matrix", "encode-compiler-dispatch"]
+                } else {
+                    vec!["encode-compiler-dispatch"]
+                }
+            );
+            assert!(client.api.exec.calls.is_empty());
+        }
+    }
+}

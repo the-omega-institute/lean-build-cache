@@ -1384,6 +1384,78 @@ fn collect_runs<P: RunsPage>(original: Vec<P>) -> Result<Vec<P::Row>, P::Error> 
     Ok(runs)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+enum HandoffEvent<F,T,E>{
+    Prepare(bool,Result<F,E>),
+    Encode(F,u64,u64,Result<(T,Option<String>),E>),
+    Upload(F,Seq<char>,Result<(),E>),
+}
+trait HandoffIo {
+    type File;
+    type Payload;
+    type Error;
+    spec fn history(&self)->Seq<HandoffEvent<Self::File,Self::Payload,Self::Error>>;
+    fn matrix(&mut self)->(r:Result<Self::File,Self::Error>)
+        ensures final(self).history()==old(self).history().push(HandoffEvent::Prepare(true,r));
+    fn receipts(&mut self)->(r:Result<Self::File,Self::Error>)
+        ensures final(self).history()==old(self).history().push(HandoffEvent::Prepare(false,r));
+    fn encode(&mut self,f:&Self::File,inline:u64,limit:u64)->(r:Result<(Self::Payload,Option<String>),Self::Error>)
+        ensures final(self).history()==old(self).history().push(HandoffEvent::Encode(*f,inline,limit,r));
+    fn upload(&mut self,f:&Self::File,digest:&str)->(r:Result<(),Self::Error>)
+        ensures final(self).history()==old(self).history().push(HandoffEvent::Upload(*f,digest@,r));
+}
+spec fn handoff_history<F,T,E>(log:Seq<HandoffEvent<F,T,E>>,i:int,matrix:bool,out:Result<T,E>)->bool {
+    0<=i<log.len() && match log[i] {
+        HandoffEvent::Prepare(m,Err(e))=>m==matrix && i+1==log.len() && out==Err(e),
+        HandoffEvent::Prepare(m,Ok(file))=> m==matrix && i+1<log.len() && match log[i+1] {
+            HandoffEvent::Encode(f,a,b,r)=> f==file && a==67108864 && b==65535 && match r {
+                Err(e)=> i+2==log.len() && out==Err(e),
+                Ok((p,None))=>i+2==log.len() && out==Ok(p),
+                Ok((p,Some(d)))=>i+3==log.len() && match log[i+2] {
+                    HandoffEvent::Upload(u,s,status)=>u==file && s==d@ && out==match status {
+                        Ok(())=>Ok(p),Err(e)=>Err(e),
+                    },
+                    _=>false,
+                }
+            },
+            _=>false,
+        },
+        _=>false,
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait HandoffIo {
+    type File;
+    type Payload;
+    type Error;
+    fn matrix(&mut self) -> Result<Self::File, Self::Error>;
+    fn receipts(&mut self) -> Result<Self::File, Self::Error>;
+    fn encode(
+        &mut self,
+        file: &Self::File,
+        inline: u64,
+        limit: u64,
+    ) -> Result<(Self::Payload, Option<String>), Self::Error>;
+    fn upload(&mut self, file: &Self::File, digest: &str) -> Result<(), Self::Error>;
+}
+
+// An inline bundle goes straight to dispatch. A referenced bundle must be
+// stored successfully under the digest returned for that same file.
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    final(io).history().take(old(io).history().len() as int)==old(io).history(),
+    handoff_history(final(io).history(),old(io).history().len() as int,matrix,out),
+))]
+fn handoff<H: HandoffIo>(io: &mut H, matrix: bool) -> Result<H::Payload, H::Error> {
+    let file = if matrix { io.matrix()? } else { io.receipts()? };
+    let (payload, digest) = io.encode(&file, 64 * 1024 * 1024, 65_535)?;
+    if let Some(key) = digest {
+        io.upload(&file, &key)?;
+    }
+    Ok(payload)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2378,43 +2450,27 @@ pub mod runtime {
             dispatch_child(&mut child)
         }
 
-        fn encode(
-            &mut self,
+        // verus-boundary 952a8f6f8da3ec6d1a9de39695825671a342bb98c69888651c8e9047fdde61f8 Bind the publisher and cache command callbacks, the first assignment and the source JSON to handoff, returning the empty-input error if there is no batch.
+        pub(crate) fn encode<'p>(
+            &self,
             source: &Value,
             assignments: &[Assignment],
             matrix: bool,
             root: &Path,
+            publisher: &mut EncodePublisher<'p>,
+            put: &mut PutReceipts<'p>,
         ) -> Result<Value> {
-            let (batch, phase, values, scope) = assignments.first().ok_or("empty assignments")?;
-            let (phase, assignment, file) = if matrix {
-                let path = root.join("compiler-matrix.json");
-                let jobs = publisher(
-                    "compose-compiler-matrix",
-                    &json!(assignments),
-                    Some(&path),
-                    root,
-                )?;
-                ("matrix", jobs, path)
-            } else {
-                let path = root.join("receipts.json");
-                fs::write(&path, serde_json::to_vec(scope)?)?;
-                (phase.as_str(), json!(values), path)
+            let mut bundle = Bundle {
+                parent: self.parent,
+                attempt: self.attempt,
+                source,
+                first: assignments.first().ok_or("empty assignments")?,
+                assignments,
+                root,
+                publisher,
+                put,
             };
-            let request = json!({"parent_run":self.parent.to_string(),"parent_attempt":self.attempt.to_string(),
-                "source":source,"batch":batch,"phase":phase,"assignment":assignment,
-                "inline_limit":64*1024*1024,"dispatch_limit":65_535});
-            let dispatch = publisher("encode-compiler-dispatch", &request, Some(&file), root)?;
-            if !dispatch["digest"].is_null() {
-                let status = publication()?
-                    .arg("compiler-receipts-put")
-                    .arg(unit(&dispatch["digest"])?)
-                    .arg(&file)
-                    .status()?;
-                if !status.success() {
-                    return Err(format!("compiler-receipts-put failed: {status}").into());
-                }
-            }
-            Ok(dispatch["payload"].clone())
+            handoff(&mut bundle, matrix)
         }
 
         // verus-boundary 5aa63e263c29dc0f625d662365a69a3d76fa2585851ed741553ed88d0d6df67a Encode this child's identity, batches and listing as the installed publisher's JSON request and decode poll_results output into batch and conclusion pairs.
@@ -2457,6 +2513,79 @@ pub mod runtime {
         }
     }
 
+    type EncodePublisher<'a> = dyn FnMut(&str, &Value, Option<&Path>, &Path) -> Result<Value> + 'a;
+    type PutReceipts<'a> = dyn FnMut(&str, &str, &Path) -> Result<()> + 'a;
+    struct Bundle<'a, 'p> {
+        parent: u64,
+        attempt: u64,
+        source: &'a Value,
+        first: &'a Assignment,
+        assignments: &'a [Assignment],
+        root: &'a Path,
+        publisher: &'a mut EncodePublisher<'p>,
+        put: &'a mut PutReceipts<'p>,
+    }
+
+    impl HandoffIo for Bundle<'_, '_> {
+        type File = (String, Value, PathBuf);
+        type Payload = Value;
+        type Error = Box<dyn std::error::Error>;
+
+        // verus-boundary e75a769e57447af4ccfc233a23ef389b59fbf00c912f565724e22c0f96ec78f0 Pass the assignment JSON and matrix file path to the installed compose-compiler-matrix command and keep its returned job list.
+        fn matrix(&mut self) -> Result<Self::File> {
+            let path = self.root.join("compiler-matrix.json");
+            let jobs = (self.publisher)(
+                "compose-compiler-matrix",
+                &json!(self.assignments),
+                Some(&path),
+                self.root,
+            )?;
+            Ok(("matrix".to_owned(), jobs, path))
+        }
+        // verus-boundary 17bc3b9d8a03f9cc91c6d841e302166500fa569cf92f128ee236424f21e4d539 Serialize the single assignment's receipt scope into the OS scratch directory and encode its value list as JSON.
+        fn receipts(&mut self) -> Result<Self::File> {
+            let path = self.root.join("receipts.json");
+            let (_, phase, values, scope) = self.first;
+            fs::write(&path, serde_json::to_vec(scope)?)?;
+            Ok((phase.clone(), json!(values), path))
+        }
+        // verus-boundary f18f8f99074ccabd8db0bb1136d171a31f82804108c2e2f7d2c66625cd4631dc Use the installed encode-compiler-dispatch command with the source and parent identity. Decode both required wire fields, mapping the explicit JSON null digest to None.
+        fn encode(
+            &mut self,
+            file: &Self::File,
+            inline: u64,
+            limit: u64,
+        ) -> Result<(Value, Option<String>)> {
+            let (phase, assignment, path) = file;
+            let request = json!({"parent_run":self.parent.to_string(),"parent_attempt":self.attempt.to_string(),
+                "source":self.source,"batch":self.first.0,"phase":phase,"assignment":assignment,
+                "inline_limit":inline,"dispatch_limit":limit});
+            let mut dispatch =
+                (self.publisher)("encode-compiler-dispatch", &request, Some(path), self.root)?;
+            let digest = match dispatch.get("digest").ok_or("missing dispatch digest")? {
+                Value::Null => None,
+                value => Some(unit(value)?.to_owned()),
+            };
+            let payload = dispatch
+                .get_mut("payload")
+                .ok_or("missing dispatch payload")?
+                .take();
+            Ok((payload, digest))
+        }
+        // verus-boundary 1d5b54606f07525da247e784ca3db35f41006cf46dd268ab60a40646a0498833 Bind the digest and file from handoff to the compiler-receipts-put command callback.
+        fn upload(&mut self, file: &Self::File, digest: &str) -> Result<()> {
+            (self.put)("compiler-receipts-put", digest, &file.2)
+        }
+    }
+
+    // verus-boundary f7d57cb2c6a7f1a55e18d85bac9aba0a4036938a8b9167335de63820e9168c2c Launch the sibling publisher with the supplied operation, digest and file. Forward process errors or the unsuccessful exit status.
+    fn put_dispatch(op: &str, digest: &str, file: &Path) -> Result<()> {
+        let status = publication()?.arg(op).arg(digest).arg(file).status()?;
+        if !status.success() {
+            return Err(format!("compiler-receipts-put failed: {status}").into());
+        }
+        Ok(())
+    }
     struct DispatchChild<'a, 'q, E> {
         github: &'a mut GitHub<E>,
         start: String,
@@ -2772,8 +2901,14 @@ pub mod runtime {
                 let start = since(client.api.exec.now())?;
                 let first = assignments[0].0;
                 let title = client.title(first, if matrix { "matrix" } else { &assignments[0].1 });
-                let payload =
-                    client.encode(&schedule.plan["source"], &assignments, matrix, root)?;
+                let payload = client.encode(
+                    &schedule.plan["source"],
+                    &assignments,
+                    matrix,
+                    root,
+                    &mut publisher,
+                    &mut put_dispatch,
+                )?;
                 let id = client.submit(&payload, &title, classifier, query)?;
                 if runs.contains_key(&id) {
                     return Err("multiple assignments resolved to the same workflow run".into());
