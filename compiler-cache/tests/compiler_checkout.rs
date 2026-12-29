@@ -352,7 +352,7 @@ fn compiler_unit_receipts() {
 fn stage_candidate_before_final_publication() {
     let source = "a".repeat(40);
     let repo = REPO;
-    for (case, writes, ok) in [
+    for ((case, writes, ok), via_action) in [
         ("initial", "upload\ncache\n", true),
         ("cold", "upload\ncache\n", true),
         ("cold-report", "upload\ncache\n", true),
@@ -385,7 +385,12 @@ fn stage_candidate_before_final_publication() {
         ("unprotected", "", false),
         ("missing", "", false),
         ("cache-unavailable", "upload\ncache\n", true),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|row| {
+        let replay = matches!(row.0, "cold" | "cold-resume");
+        std::iter::once((row, false)).chain(replay.then_some((row, true)))
+    }) {
         let dir = fixture(&format!("stage-{case}"));
         dir.file("Trureturing.lean", "");
         let report = matches!(case, "report" | "cold-report");
@@ -621,12 +626,20 @@ fn stage_candidate_before_final_publication() {
             }
             assert_eq!(fs::read_to_string(&log).unwrap(), "");
         }
-        let result = command(&dir, "stage-module-index")
-            .args(if cold {
-                vec!["plan"]
-            } else {
-                vec!["plan", "partials"]
-            })
+        let mut stage = if via_action {
+            dir.file("module-plan.json", plan.to_string());
+            let mut action = command(&dir, "module-stage");
+            action.env("INPUT_KIND", "compiler");
+            action
+        } else {
+            let mut stage = command(&dir, "stage-module-index");
+            stage.arg("plan");
+            if !cold {
+                stage.arg("partials");
+            }
+            stage
+        };
+        let result = stage
             .env("CASE", case)
             .env(
                 "SOURCE",
@@ -697,7 +710,17 @@ fn stage_candidate_before_final_publication() {
                 );
             }
         }
-        assert_eq!(result.stdout, if ok { data } else { vec![] }, "{case}");
+        if via_action {
+            assert!(result.stdout.is_empty(), "{case} {result:?}");
+            assert_eq!(
+                fs::read(dir.0.join("module-index.json")).unwrap(),
+                data,
+                "{case}"
+            );
+            assert!(!dir.0.join("module-index.json.partial").exists());
+        } else {
+            assert_eq!(result.stdout, if ok { data } else { vec![] }, "{case}");
+        }
         let expected = match case {
             "report" | "cold-report" => format!("report_sha256={hash}\n"),
             "resume" | "final" | "cold-resume" => format!("candidate_sha256={hash}\n"),
