@@ -960,6 +960,126 @@ fn resume_output_persistence_follows_successful_reader_and_plan_write() {
 }
 
 #[test]
+fn child_artifact_listing_timeout_resumes_only_the_pinned_assignment() {
+    let (plan, pending) = example(&[&[], &[0]], &[&[0, 1]]);
+    let pinned = serde_json::to_vec(&plan).unwrap();
+    let saved = json!({key(0):{"marker":"saved"}});
+    let row = json!({"id":133,"name":"compiler-result-2-1","expired":false,
+                     "workflow_run":{"id":91},"digest":format!("sha256:{}",key(1))});
+    let result = json!({key(1):{"marker":"accepted"}});
+    let endpoint = "actions/runs/91/artifacts?name=compiler-result-2-1";
+    let opts = parse(["--plan", "saved", "--pending", "inventory", "--matrix"]).unwrap();
+    // Compare immediate, last-budget and exhausted observations of the same assignment.
+    for failures in [0, 3, 4] {
+        let work = Work::new("child-artifact-timeout");
+        let file = work.0.join("module-plan.json");
+        fs::write(&file, &pinned).unwrap();
+        let frozen: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let mut schedule =
+            Schedule::new(&frozen, pending.clone(), saved.clone(), &mut admit).unwrap();
+        assert_eq!(schedule.waiting, [key(1)].into());
+        let group: Vec<Group> = serde_json::from_value(json!([["units", [key(1)]]])).unwrap();
+        let scopes = schedule
+            .receipt_groups(&group, &mut |op, req| {
+                assert_eq!(op, "compiler-receipt-scopes");
+                assert_eq!(req["received"], json!([key(0)]));
+                Ok(json!([[key(0)]]))
+            })
+            .unwrap();
+        let jobs = schedule.assign(0, group, scopes).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].0, 1);
+        let mut replies: Vec<Option<Output>> = (0..failures).map(|_| None).collect();
+        if failures < 4 {
+            replies.push(response(true, &json!({"artifacts":[row]}).to_string(), ""));
+            replies.push(response(true, "PK\0saved", ""));
+        }
+        let mut client = GitHub::from_api(api(replies), 5, 2, 71);
+        let mut validations = 0;
+        let observed = client.result(91, 1, &work.0, |op, request, archive, root| {
+            assert_eq!(op, "compiler-result-artifact");
+            assert_eq!(
+                *request,
+                json!({"identifier":91,"attempt":2,"batch":1,"artifacts":[row]})
+            );
+            validations += 1;
+            if let Some(path) = archive {
+                assert_eq!(path, root.join("result.zip"));
+                assert_eq!(fs::read(path).unwrap(), b"PK\0saved");
+                Ok(result.clone())
+            } else {
+                Ok(json!(133))
+            }
+        });
+        let exec = &client.api.exec;
+        assert!(exec.replies.is_empty());
+        assert_eq!(exec.delays, [1u64, 2, 4][..failures.min(3)]);
+        let list_count = (failures + 1).min(4);
+        assert_eq!(exec.calls.len(), list_count + usize::from(failures < 4));
+        for (i, (name, args, input, timeout)) in exec.calls.iter().enumerate() {
+            assert_eq!(name, "gh");
+            let path = if i < list_count {
+                endpoint
+            } else {
+                "actions/artifacts/133/zip"
+            };
+            assert_eq!(
+                args,
+                &[
+                    "api",
+                    "--allow-escape-sequences",
+                    "--include",
+                    &format!("repos/owner/repo/{path}")
+                ]
+            );
+            assert!(input.is_none());
+            assert_eq!(*timeout, 120);
+        }
+        assert_eq!(fs::read(&file).unwrap(), pinned);
+        assert_eq!(schedule.plan["source"], "a".repeat(40));
+        assert_eq!(
+            schedule.plan["version"],
+            format!("lean-modules-{}", "a".repeat(40))
+        );
+        if failures == 4 {
+            assert_eq!(
+                observed.unwrap_err().to_string(),
+                format!("GitHub {endpoint} timed out")
+            );
+            assert_eq!(validations, 0);
+            assert_eq!(json!(schedule.receipts), saved);
+            assert!(!work.0.join("result.zip").exists());
+            assert!(schedule.finished.is_empty());
+            let retry = Schedule::new(&frozen, pending.clone(), saved.clone(), &mut admit).unwrap();
+            assert_eq!(retry.waiting, [key(1)].into());
+            continue;
+        }
+        assert_eq!(validations, 2);
+        schedule
+            .accept(
+                "units",
+                &[json!(key(1))],
+                observed.unwrap(),
+                &mut |op, req| {
+                    assert_eq!(op, "check-compiler-batch");
+                    assert_eq!(req["receipts"], result);
+                    assert_eq!(req["assignment"], json!([key(1)]));
+                    assert_eq!(req["units"][key(1)], plan["compiler_dag"]["units"][key(1)]);
+                    Ok(Value::Null)
+                },
+            )
+            .unwrap();
+        let next = serde_json::to_value(schedule.request(&opts, 0, 1, 1)).unwrap();
+        assert_eq!(next["graph"]["received"], json!([key(0), key(1)]));
+        assert_eq!(next["graph"]["waiting"], json!([]));
+        assert_eq!(next["graph"]["lanes"], json!({"0":[key(0),key(1)]}));
+        assert_eq!(schedule.receipts[&key(0)], saved[key(0)]);
+        assert_eq!(schedule.receipts[&key(1)], result[key(1)]);
+        assert!(schedule.finished.is_empty());
+    }
+}
+
+#[test]
 fn only_missing_artifacts_are_retried_before_download() {
     let work = Work::new("absent-result");
     let row = json!({"id":133,"name":"compiler-result-2-1","expired":false});
