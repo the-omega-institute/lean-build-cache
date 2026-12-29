@@ -53,6 +53,16 @@ fn command(d: &Fixture, op: &str) -> Command {
         .env("HOME", &d.0)
         .env("TMPDIR", &d.0)
         .env("RUNNER_TEMP", &d.0);
+    if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+        cmd.env(
+            "LEAN_CACHE_ACTION_PATH",
+            env::var_os("LEAN_CACHE_ACTION_PATH")
+                .expect("bound replay requires the pinned actions/cache dist as input"),
+        )
+        .env("ACTIONS_CACHE_SERVICE_V2", "true")
+        .env("ACTIONS_RESULTS_URL", "https://fixture.invalid")
+        .env("ACTIONS_RUNTIME_TOKEN", "fixture");
+    }
     cmd
 }
 
@@ -654,11 +664,37 @@ fn stage_candidate_before_final_publication() {
             Some(if ok { 0 } else { 1 }),
             "{case} {result:?}"
         );
-        assert_eq!(
-            fs::read_to_string(log).unwrap(),
-            writes,
-            "{case} {result:?}"
-        );
+        if report && option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+            // The bound compiler has no report writer. The original installation
+            // still exercises both report workflows and their original receipts.
+            assert_eq!(
+                fs::read_to_string(log).unwrap(),
+                "upload\n",
+                "{case} {result:?}"
+            );
+            assert!(!dir.0.join("sdk-requests").exists());
+        } else {
+            assert_eq!(
+                fs::read_to_string(log).unwrap(),
+                writes,
+                "{case} {result:?}"
+            );
+            if option_env!("LEAN_CACHE_REPOSITORY").is_some() && writes.contains("cache") {
+                let requests = fs::read_to_string(dir.0.join("sdk-requests")).unwrap();
+                let expected = if case == "cache-unavailable" {
+                    "lookup\nput\n"
+                } else {
+                    "lookup\nput\nget\n"
+                };
+                assert!(requests.ends_with(expected), "{case} {requests}");
+                assert_eq!(requests.lines().filter(|&op| op == "put").count(), 1);
+                assert_eq!(
+                    String::from_utf8_lossy(&result.stderr)
+                        .contains("Actions cache put unavailable"),
+                    case == "cache-unavailable"
+                );
+            }
+        }
         assert_eq!(result.stdout, if ok { data } else { vec![] }, "{case}");
         let expected = match case {
             "report" | "cold-report" => format!("report_sha256={hash}\n"),
@@ -728,8 +764,195 @@ fn git(args: &[&str]) {
     }
 }
 
+fn checkpoint_action(program: &str) {
+    let var = |name| env::var(name).unwrap();
+    let root = std::path::PathBuf::from(var("HOME"));
+    let expected = std::path::PathBuf::from(var("LEAN_CACHE_ACTION_PATH")).join("dist");
+    let save = Path::new(program) == expected.join("save-only/index.js");
+    if !save {
+        assert_eq!(Path::new(program), expected.join("restore-only/index.js"));
+    }
+    let here = env::current_dir().unwrap();
+    for name in ["RUNNER_TEMP", "TMPDIR", "GITHUB_WORKSPACE"] {
+        assert_eq!(Path::new(&var(name)).canonicalize().unwrap(), here);
+    }
+    for name in [
+        "GITHUB_OUTPUT",
+        "GITHUB_STATE",
+        "GITHUB_ENV",
+        "GITHUB_PATH",
+        "GITHUB_STEP_SUMMARY",
+    ] {
+        let file = std::path::PathBuf::from(var(name));
+        assert_eq!(file.parent().unwrap().canonicalize().unwrap(), here);
+        assert_eq!(fs::read(file).unwrap(), b"");
+    }
+    let key = var("INPUT_KEY");
+    let hash = var("HASH");
+    let path = var("INPUT_PATH");
+    assert_eq!(key, var("KEY"));
+    assert_eq!(var("INPUT_RESTORE-KEYS"), "");
+    assert_eq!(var("INPUT_ENABLECROSSOSARCHIVE"), "false");
+    assert_eq!(var("INPUT_FAIL-ON-CACHE-MISS"), "false");
+    let module = key.starts_with("lean-module-index-");
+    let lookup = var("INPUT_LOOKUP-ONLY") == "true";
+    if module {
+        assert_eq!(path, format!("build/lean-cache/modules/{hash}/payload"));
+        if lookup {
+            assert!(!root.join("entry").exists());
+        }
+    } else {
+        assert!(!lookup);
+        assert_eq!(key, format!("lean-generation-v1-{hash}"));
+        assert_eq!(path, "build/lean-cache/generation/index.json");
+    }
+    if var("CASE") == "no-v2" {
+        assert!(!save && env::var_os("ACTIONS_CACHE_SERVICE_V2").is_none());
+    } else {
+        assert_eq!(var("ACTIONS_CACHE_SERVICE_V2"), "true");
+    }
+    assert!(io::read_to_string(io::stdin()).unwrap().is_empty());
+    let case = var("CASE");
+    let mut trace = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join("sdk-requests"))
+        .unwrap();
+    writeln!(
+        trace,
+        "{}",
+        if save {
+            "put"
+        } else if lookup {
+            "lookup"
+        } else {
+            "get"
+        }
+    )
+    .unwrap();
+    let entry = root.join("entry");
+    if save {
+        assert!(!lookup);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            fs::read(root.join("data")).unwrap()
+        );
+        if module {
+            append(root.join("writes").to_str().unwrap(), "cache");
+        }
+        if case == "cache-unavailable" {
+            process::exit(1);
+        }
+        fs::copy(path, entry).unwrap();
+        println!("::debug::FinalizeCacheEntryUploadResponse: true");
+        println!("Cache saved with key: {key}");
+        return;
+    }
+    let mut fields = fs::File::create(var("GITHUB_OUTPUT")).unwrap();
+    if case == "no-receipt" {
+        return;
+    }
+    writeln!(fields, "cache-primary-key<<d\n{key}\nd").unwrap();
+    if case == "denied" {
+        eprintln!("::warning::Failed to restore: HTTP 403 Forbidden");
+    }
+    if !entry.exists() {
+        println!("Cache not found for input keys: {key}");
+        return;
+    }
+    writeln!(
+        fields,
+        "cache-matched-key<<a\n{key}\na\ncache-hit<<x\ntrue\nx"
+    )
+    .unwrap();
+    if !lookup {
+        fs::copy(entry, path).unwrap();
+    }
+}
+
+fn checkpoint_receipts() {
+    let dir = fixture("checkpoint-receipts");
+    let data = b"{\"unit\":\"a\"}";
+    dir.file("data", data);
+    let digest = format!("{:x}", Sha256::digest(data));
+    let key = format!("lean-generation-v1-{digest}");
+    let trace = dir.file("sdk-requests", "");
+    let output = dir.file("outside", "untouched");
+    let invoke = |op: &str, case: &str, code: i32, requests: &str| {
+        fs::write(&trace, "").unwrap();
+        let mut cmd = command(&dir, op);
+        cmd.args([
+            digest.as_str(),
+            if op == "generation-get" {
+                "received"
+            } else {
+                "data"
+            },
+        ])
+        .env("CASE", case)
+        .env("KEY", &key)
+        .env("HASH", &digest)
+        .env("GITHUB_OUTPUT", &output)
+        .env("GITHUB_STATE", &output);
+        match case {
+            "write-only" => {
+                cmd.env("ACTIONS_CACHE_MODE", "write-only");
+            }
+            "read-only" => {
+                cmd.env("ACTIONS_CACHE_MODE", "read");
+            }
+            "no-v2" => {
+                cmd.env_remove("ACTIONS_CACHE_SERVICE_V2");
+            }
+            "wrong-repo" => {
+                cmd.env("GITHUB_REPOSITORY", "example/other");
+            }
+            "wrong-action" => {
+                cmd.env("LEAN_CACHE_ACTION_PATH", &dir.0);
+            }
+            "child" => {
+                cmd.env("GITHUB_EVENT_NAME","workflow_dispatch")
+                .env("GITHUB_WORKFLOW_REF",format!("{REPO}/.github/workflows/ci-lean-generation-compile.yml@refs/heads/{BRANCH}"));
+            }
+            _ => {}
+        }
+        let result = cmd.output().unwrap();
+        assert_eq!(result.status.code(), Some(code), "{case} {result:?}");
+        assert!(result.stdout.is_empty(), "{case} {result:?}");
+        assert_eq!(
+            fs::read_to_string(&trace).unwrap(),
+            requests,
+            "{case} {result:?}"
+        );
+        assert_eq!(fs::read_to_string(&output).unwrap(), "untouched");
+        assert_eq!(
+            dir.0.join("received").exists(),
+            code == 0 && op == "generation-get"
+        );
+        assert!(!dir.0.join("build").exists());
+    };
+    for case in ["wrong-repo", "wrong-action", "write-only", "child"] {
+        invoke("compiler-receipts-put", case, 1, "");
+    }
+    for case in ["read-only", "no-v2"] {
+        invoke("compiler-receipts-put", case, 1, "get\n");
+    }
+    for case in ["denied", "no-receipt"] {
+        invoke("generation-get", case, 1, "get\n");
+    }
+    invoke("generation-get", "child", 4, "get\n");
+    invoke("compiler-receipts-put", "new", 0, "get\nput\nget\n");
+    invoke("compiler-receipts-put", "reuse", 0, "get\n");
+    dir.file("entry", "broken");
+    invoke("generation-get", "broken", 5, "get\n");
+    dir.file("entry", data);
+    invoke("generation-get", "hit", 0, "get\n");
+    assert_eq!(fs::read(dir.0.join("received")).unwrap(), data);
+}
+
 fn node(args: &[&str]) {
     match args {
+        [program] => checkpoint_action(program),
         [
             ".github/actions/lean-cache-shards/run.mjs",
             "compiler-cache-list",
@@ -986,6 +1209,9 @@ fn main() {
             }
         }
         name if name.starts_with("compiler_checkout-") => {
+            if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+                checkpoint_receipts();
+            }
             compiler_unit_receipts();
             pending_compiler_lanes();
             stage_candidate_before_final_publication();

@@ -86,7 +86,7 @@ pub(crate) mod runtime {
         Ok(run(&job))
     }
 
-    fn cache_version(path: &str) -> String {
+    pub(crate) fn cache_version(path: &str) -> String {
         let output = Command::new("zstd").args(["--quiet", "--version"]).output();
         let nonblank = |s: &[u8]| !String::from_utf8_lossy(s).trim().is_empty();
         let zstd = output.is_ok_and(|v| use_zstd(nonblank(&v.stdout), nonblank(&v.stderr)));

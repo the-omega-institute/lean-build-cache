@@ -377,6 +377,8 @@ pub enum CacheError {
     Address,
     Publisher,
     Io,
+    NoServiceUrl,
+    Copy,
     UnexpectedKey,
     Miss,
     Corrupt,
@@ -539,6 +541,123 @@ pub fn generation_index<C: Cache>(
         cache.copy(path, file)?;
     }
     Ok(())
+}
+
+}
+
+verus! {
+
+pub open spec fn key_units(s: Seq<u8>, n: nat) -> int
+    recommends n <= s.len()
+    decreases n,
+{
+    if n == 0 {
+        0
+    } else {
+        let byte = s[n as int - 1];
+        key_units(s, (n - 1) as nat)
+            + if byte >= 240 { 2int } else if 128 <= byte < 192 { 0int } else { 1int }
+    }
+}
+
+pub open spec fn valid_key(s: Seq<u8>) -> bool {
+    &&& s.len() > 0
+    &&& key_units(s, s.len()) <= 512
+    &&& forall|j: int| 0 <= j < s.len() ==> (#[trigger] s[j]) != 44 && s[j] != 10 && s[j] != 13
+}
+
+fn module_key(s: &[u8]) -> (valid: bool)
+    ensures valid == valid_key(s@),
+{
+    let mut i = 0usize;
+    let mut units = 0u128;
+    while i < s.len()
+        invariant
+            i <= s.len(), units <= 2 * i, units == key_units(s@, i as nat),
+            forall|j: int| 0 <= j < i ==> (#[trigger] s@[j]) != 44 && s@[j] != 10 && s@[j] != 13,
+        decreases s.len() - i,
+    {
+        let byte = s[i];
+        if byte == b',' || byte == 10 || byte == 13 {
+            return false;
+        }
+        if byte >= 240 {
+            units += 2;
+        } else if byte < 128 || byte >= 192 {
+            units += 1;
+        }
+        proof {
+            reveal_with_fuel(key_units, 2);
+            assert((i + 1) - 1 == i);
+        }
+        i += 1;
+    }
+    s.len() > 0 && units <= 512
+}
+
+fn module_payload<C: Cache>(
+    cache: &mut C, put: bool, key: &str, digest: &str, file: &str, path: &str,
+) -> (result: Result<(), CacheError>)
+    ensures
+        result is Ok ==> hexadecimal(digest.spec_bytes(), 64),
+{
+    if put {
+        let hit = cache.restore(path, key, None, true, None)?;
+        if match hit { Some(matched) => matched.as_str() != key, None => true } {
+            check_digest(cache, file, digest, false)?;
+            cache.copy(file, path)?;
+            cache.save(path, key, false, true)?;
+        }
+    }
+    cache.remove(path)?;
+    if restore_checkpoint(cache, path, key, put, false, None)?.is_none() {
+        return Err(CacheError::Miss);
+    }
+    check_digest(cache, path, digest, true)?;
+    if !put && cache.copy(path, file).is_err() {
+        return Err(CacheError::Copy);
+    }
+    Ok(())
+}
+
+/// Only the original compiler path enters this library. Host overlay, run
+/// artifacts and report publication have their own authority in the host.
+pub fn module_cache_entry<C: Cache>(
+    cache: &mut C, refs: &PublisherRefs, env: &PublisherEnv, operation: &str,
+    key: &str, digest: &str, file: &str,
+) -> (result: Result<(), CacheError>)
+    ensures result is Ok ==> (
+        valid_key(key.spec_bytes()) && hexadecimal(digest.spec_bytes(), 64)
+        && file.spec_bytes().len() > 0
+        && (operation@ == "module-get"@
+            || (operation@ == "module-put"@ && permitted(refs, env, Some("compiler"), true)
+                && (key.spec_bytes().len() < 7
+                    || key.spec_bytes().skip(key.spec_bytes().len() as int - 7) != "-report".spec_bytes())))
+    ),
+{
+    let put = operation == "module-put";
+    let bytes = key.as_bytes();
+    if put {
+        let report = bytes.len() >= 7
+            && equal_bytes(&bytes[bytes.len() - 7..bytes.len()], "-report".as_bytes());
+        let kind = if report { "report" } else { "compiler" };
+        if require_publisher(refs, env, Some(kind), true).is_err() {
+            return Err(CacheError::Publisher);
+        }
+    } else if operation != "module-get" {
+        return Err(CacheError::Address);
+    }
+    if !module_key(bytes) || !lowercase_hex(digest.as_bytes(), 64) || file.as_bytes().len() == 0 {
+        return Err(CacheError::Address);
+    }
+    let mut path = String::new();
+    path.push_str("build/lean-cache/modules/");
+    path.push_str(digest);
+    path.push_str("/payload");
+    cache.prepare(path.as_str(), false)?;
+    let result = module_payload(cache, put, key, digest, file, path.as_str());
+    cache.remove(path.as_str())?;
+    result
 }
 
 }

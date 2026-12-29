@@ -2096,6 +2096,12 @@ pub mod runtime {
         if env::var("LEAN_MODULE_ACTIONS_CACHE").as_deref() != Ok("1") {
             return;
         }
+        if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+            if checkpoint_sdk::runtime::module_put(key, digest, file).is_err() {
+                eprintln!("Actions cache put unavailable for {key}");
+            }
+            return;
+        }
         let saved = Command::new("node")
             .args([
                 ".github/actions/lean-cache-shards/run.mjs",
@@ -2966,16 +2972,20 @@ pub mod runtime {
         } else {
             let key = field(row, "key")?;
             let cached = env::var("LEAN_MODULE_ACTIONS_CACHE").as_deref() == Ok("1")
-                && Command::new("node")
-                    .args([
-                        ".github/actions/lean-cache-shards/run.mjs",
-                        "module-get",
-                        key,
-                        digest,
-                    ])
-                    .arg(&file)
-                    .output()
-                    .is_ok_and(|out| out.status.success())
+                && (if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+                    checkpoint_sdk::runtime::module_get(key, digest, &file).is_ok()
+                } else {
+                    Command::new("node")
+                        .args([
+                            ".github/actions/lean-cache-shards/run.mjs",
+                            "module-get",
+                            key,
+                            digest,
+                        ])
+                        .arg(&file)
+                        .output()
+                        .is_ok_and(|out| out.status.success())
+                })
                 && verified_payload(&file, size, digest).unwrap_or(false);
             if !cached {
                 // A failed optional cache read may leave a partial archive.

@@ -311,7 +311,9 @@ fn inventory_filters_the_ref_version_and_address_before_returning_receipts() {
 
 // test-generation.mjs:14–172, 365–410 and 513–635.
 // The mock stores the original bytes at the same key and SDK input path.
-use lean_build_cache::transport::{Cache, CacheError, compiler_transfer, generation_index};
+use lean_build_cache::transport::{
+    Cache, CacheError, compiler_transfer, generation_index, module_cache_entry,
+};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -556,6 +558,123 @@ fn generation_readback_and_compiler_receipts_keep_different_success_conditions()
     assert_eq!(
         run(&mut sdk, &push, "compiler-receipts-put", "input.json"),
         Err(CacheError::Checksum)
+    );
+}
+
+#[test]
+fn module_key_retrieves_two_versions_and_never_delivers_damaged_bytes() {
+    let (refs, env) = publisher();
+    let reader = PublisherEnv {
+        event: "pull_request",
+        ..env
+    };
+    let mut sdk = Sdk::default();
+    let key = "v4.35.0-D5.S0.tar.gz";
+    let entry = |sdk: &mut Sdk, e: &PublisherEnv, op, hash: &str, file| {
+        module_cache_entry(sdk, &refs, e, op, key, hash, file)
+    };
+    for bytes in ["first archive", "updated archive"] {
+        let hash = sha(bytes.as_bytes());
+        sdk.files
+            .insert("shard.tar.gz".into(), bytes.as_bytes().to_vec());
+        sdk.receipt = Some(-1);
+        sdk.invisible = 1;
+        for _ in 0..2 {
+            entry(&mut sdk, &env, "module-put", &hash, "shard.tar.gz").unwrap();
+        }
+        let path = format!("build/lean-cache/modules/{hash}/payload");
+        assert_eq!(sdk.storage[&(key.into(), path.clone())], bytes.as_bytes());
+        assert!(!sdk.files.contains_key(&path));
+    }
+    for bytes in ["first archive", "updated archive"] {
+        let hash = sha(bytes.as_bytes());
+        entry(&mut sdk, &reader, "module-get", &hash, "restored").unwrap();
+        assert_eq!(sdk.files["restored"], bytes.as_bytes());
+        assert_eq!(
+            entry(&mut sdk, &reader, "module-put", &hash, "restored"),
+            Err(CacheError::Publisher)
+        );
+    }
+    assert_eq!(
+        sdk.requests
+            .iter()
+            .filter(|req| req.starts_with("put "))
+            .count(),
+        2
+    );
+    assert_eq!(
+        entry(&mut sdk, &reader, "module-get", &"0".repeat(64), "out"),
+        Err(CacheError::Miss)
+    );
+    let hash = sha(b"first archive");
+    for error in [CacheError::NoServiceUrl, CacheError::Io] {
+        sdk.diagnostic = Some(error);
+        assert_eq!(
+            entry(&mut sdk, &reader, "module-get", &hash, "out"),
+            Err(error)
+        );
+    }
+    assert_eq!(
+        entry(
+            &mut sdk,
+            &reader,
+            "module-get",
+            &hash,
+            "missing-directory/restored"
+        ),
+        Err(CacheError::Copy)
+    );
+    let path = format!("build/lean-cache/modules/{hash}/payload");
+    sdk.storage
+        .insert((key.into(), path.clone()), b"damaged".to_vec());
+    assert_eq!(
+        entry(&mut sdk, &reader, "module-get", &hash, "out"),
+        Err(CacheError::Corrupt)
+    );
+    assert!(!sdk.files.contains_key(&path) && !sdk.files.contains_key("out"));
+    sdk.unexpected = Some(format!("{key}-retry-0123456789abcdef"));
+    assert_eq!(
+        entry(&mut sdk, &reader, "module-get", &hash, "out"),
+        Err(CacheError::UnexpectedKey)
+    );
+}
+
+#[test]
+fn module_address_rejects_separators_and_counts_js_utf16_units() {
+    let (refs, env) = publisher();
+    let hash = "0".repeat(64);
+    let mut sdk = Sdk::default();
+    for key in [
+        "",
+        "a,b",
+        "a\rb",
+        "a\nb",
+        &"a".repeat(513),
+        &"𐐀".repeat(257),
+    ] {
+        assert_eq!(
+            module_cache_entry(&mut sdk, &refs, &env, "module-get", key, &hash, "out"),
+            Err(CacheError::Address)
+        );
+    }
+    assert!(sdk.requests.is_empty());
+    for key in ["a".repeat(512), "𐐀".repeat(256)] {
+        assert_eq!(
+            module_cache_entry(&mut sdk, &refs, &env, "module-get", &key, &hash, "out"),
+            Err(CacheError::Miss)
+        );
+    }
+    assert_eq!(
+        module_cache_entry(
+            &mut sdk,
+            &refs,
+            &env,
+            "module-put",
+            "shard-report",
+            &hash,
+            "out"
+        ),
+        Err(CacheError::Publisher)
     );
 }
 
