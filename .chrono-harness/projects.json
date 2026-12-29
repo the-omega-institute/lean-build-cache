@@ -387,7 +387,13 @@
             "pin_transport::",
             "catalog_rate::",
             "sparse_manifest::",
-            "plan_action::"
+            "plan_action::",
+            "module_promotion::checkpoint_sdk::",
+            "module_promotion::runtime::cache_get_budget_and_retry",
+            "catalog_transport::",
+            "staged_asset::",
+            "release_catalog::",
+            "staged_compiler::runtime::"
           ]
         }
       },
