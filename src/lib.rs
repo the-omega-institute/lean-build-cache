@@ -2,8 +2,12 @@
 pub mod module_promotion;
 pub mod module_publication;
 pub mod admission;
+#[path = "compiler_keys.rs"]
+pub mod compiler_keys;
 #[path = "compiler_pin.rs"]
 pub mod compiler_pin;
+#[path = "observer_io.rs"]
+pub mod observer_io;
 #[path = "pin_selection.rs"]
 pub mod pin_selection;
 #[path = "policy.rs"]
