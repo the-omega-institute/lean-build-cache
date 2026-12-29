@@ -179,3 +179,5 @@ pub mod legacy_receipt;
 pub mod shard_plan;
 #[path = "source_graph.rs"]
 pub mod source_graph;
+#[path = "plan.rs"]
+pub mod plan;

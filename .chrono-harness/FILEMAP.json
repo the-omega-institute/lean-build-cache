@@ -1498,6 +1498,85 @@
         "role": "data",
         "roots": []
       }
+    },
+    {
+      "path": "src/plan.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/plan/module_publication.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/plan/module_promotion.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tests/plan_action.rs",
+      "owner": "cache-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     }
   ],
   "project_edges": [
