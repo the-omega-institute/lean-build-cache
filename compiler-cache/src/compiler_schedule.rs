@@ -1263,6 +1263,14 @@ pub mod runtime {
         let (size, extra) = sizes(width, count);
         let mut it = T::into_keys(ready);
         let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let ns=T::ascending(ready.deep_view());
+            assert(offset(0,size as int,extra as int)==0);
+            assert(ns.skip(0)==ns);
+            assert(chunks(ns,0,size as int,extra as int)==Seq::<Set<Name>>::empty());
+            vstd::assert_sets_equal!(ns.take(0).to_set(),Set::<Name>::empty());
+        }
         #[cfg_attr(verus_keep_ghost,verus_spec(
             invariant
                 i<=count, 1<=size<=32, extra>0 ==> size<32, extra<count,
@@ -1370,8 +1378,139 @@ pub mod runtime {
         else {assert(ls.push(row).drop_last()==ls);}
     }
 
+    // The reserved foundation can exceed the ordinary width limit. Keep
+    // disjointness separate from the size bounds in partitioned().
+    spec fn separate(rows:Layers)->bool
+        decreases rows.len()
+    {
+        rows.len()==0 || (separate(rows.drop_last()) && rows.last().disjoint(done(rows.drop_last())))
+    }
+
+    spec fn one_owner(rows:Layers,cold:Set<Name>)->bool {
+        &&& forall|n:Name| #[trigger] cold.contains(n) <==>
+            exists|i:int| 0<=i<rows.len() && #[trigger] rows[i].contains(n)
+        &&& forall|i:int,j:int| 0<=i<j<rows.len() ==> (#[trigger] rows[i]).disjoint(#[trigger] rows[j])
+    }
+
+    proof fn ownership(rows:Layers)
+        requires separate(rows),
+        ensures one_owner(rows,done(rows)),
+        decreases rows.len(),
+    {
+        if rows.len()>0 {
+            let prev=rows.drop_last();
+            ownership(prev);
+            assert forall|n:Name| #[trigger] done(rows).contains(n) <==>
+                (exists|i:int| 0<=i<rows.len() && #[trigger] rows[i].contains(n)) by {
+                if done(prev).contains(n) {
+                    let i=choose|i:int| 0<=i<prev.len() && #[trigger] prev[i].contains(n);
+                    assert(rows[i]==prev[i]);
+                }
+                if rows.last().contains(n) { assert(rows[rows.len()-1].contains(n)); }
+                if exists|i:int| 0<=i<rows.len() && #[trigger] rows[i].contains(n) {
+                    let i=choose|i:int| 0<=i<rows.len() && #[trigger] rows[i].contains(n);
+                    if i<prev.len() {
+                        assert(prev[i].contains(n));
+                        assert(done(prev).contains(n));
+                    } else {assert(rows.last().contains(n));}
+                }
+            }
+            assert forall|i:int,j:int| 0<=i<j<rows.len() implies (#[trigger] rows[i]).disjoint(#[trigger] rows[j]) by {
+                assert(rows[i]==prev[i]);
+                if j<prev.len() {
+                    assert(rows[j]==prev[j]);
+                    assert(prev[i].disjoint(prev[j]));
+                } else {
+                    group_included(prev,i);
+                    assert(rows[j].disjoint(done(prev)));
+                }
+            }
+        }
+    }
+
+    spec fn distinct_pack(state:Packed)->bool {
+        separate(state.0) && state.1.disjoint(done(state.0))
+    }
+
+    // Folded levels contain at most one representative of the foundation.
+    spec fn compacted(keys:Set<Name>,f:Set<Name>,a:Option<Name>)->bool {
+        forall|n:Name| #[trigger] keys.contains(n) && f.contains(n) ==> a==Some(n)
+    }
+
+    proof fn compact_image(cold:Set<Name>,f:Set<Name>,anchor:Option<&String>)
+        requires anchored(f,anchor),
+        ensures compacted(cold.map(|n:Name|representative(f,anchor_name(anchor),n)),f,anchor_name(anchor)),
+    {
+        broadcast use Set::lemma_map_contains;
+        let a=anchor_name(anchor);
+        let rep=|n:Name|representative(f,a,n);
+        assert forall |n:Name| #[trigger] cold.map(rep).contains(n) && f.contains(n) implies a==Some(n) by {
+            let v=choose|v:Name| cold.contains(v) && rep(v)==n;
+            if !f.contains(v) {assert(v==n);}
+        }
+    }
+
+    proof fn distinct_levels(g:Edges,ls:Layers)
+        requires layered(g,ls),
+        ensures separate(ls),
+        decreases ls.len(),
+    {
+        if ls.len()>0 {
+            distinct_levels(g,ls.drop_last());
+            assert(ls.last().disjoint(done(ls.drop_last())));
+        }
+    }
+
+    proof fn next_distinct(ls:Layers,i:int,f:Set<Name>,a:Option<Name>)
+        requires separate(ls),compacted(done(ls),f,a),0<=i<ls.len(),
+        ensures compacted(ls[i],f,a),
+            expanded(ls[i],f,a).disjoint(expanded(done(ls.take(i)),f,a)),
+        decreases ls.len(),
+    {
+        let prev=ls.drop_last();
+        assert(compacted(done(prev),f,a)) by {
+            assert forall|k:Name| #[trigger] done(prev).contains(k) && f.contains(k) implies a==Some(k) by {assert(done(ls).contains(k));}
+        }
+        if i+1==ls.len() {
+            assert(ls.take(i)==prev);
+            assert forall|k:Name| #[trigger] ls[i].contains(k) && f.contains(k) implies a==Some(k) by {assert(done(ls).contains(k));}
+            assert forall|k:Name| #[trigger] expanded(ls[i],f,a).contains(k) implies !expanded(done(prev),f,a).contains(k) by {
+                if ls[i].contains(k) {assert(!done(prev).contains(k));}
+                if a is Some && ls[i].contains(a->Some_0) {assert(!done(prev).contains(a->Some_0));}
+            }
+        } else {
+            next_distinct(prev,i,f,a);
+            assert(prev.take(i)==ls.take(i));
+        }
+    }
+
+    proof fn separate_splits(prefix:Layers,parts:Layers)
+        requires separate(prefix),partitioned(parts,done(parts)),done(parts).disjoint(done(prefix)),
+        ensures separate(prefix+parts),
+        decreases parts.len(),
+    {
+        if parts.len()==0 {assert(prefix+parts==prefix);}
+        else {
+            let prev=parts.drop_last();
+            assert(done(prev).disjoint(done(prefix)));
+            separate_splits(prefix,prev);
+            merged_groups(prefix,prev);
+            assert((prefix+parts).drop_last()==prefix+prev);
+            assert((prefix+parts).last()==parts.last());
+            assert(parts.last().disjoint(done(prefix+prev)));
+        }
+    }
+
+    proof fn distinct_flush(state:Packed)
+        requires distinct_pack(state),
+        ensures separate(flushed(state.0,state.1)),
+    {
+        if !state.1.is_empty() {assert(state.0.push(state.1).drop_last()==state.0);}
+    }
+
     proof fn included<T:ScheduleOps>(state:Packed,l:Set<Name>,f:Set<Name>,a:Option<Name>,workers:usize)
         requires a is Some ==> f.contains(a->Some_0),
+            distinct_pack(state),compacted(l,f,a),expanded(l,f,a).disjoint(done(state.0).union(state.1)),
               ({
                 let ready=if a is Some {l.remove(a->Some_0)} else {l};
                 let reserved=a is Some && l.contains(a->Some_0);
@@ -1379,7 +1518,7 @@ pub mod runtime {
               }),
         ensures ({
             let out=pack_level::<T>(state,l,f,a,workers);
-            done(out.0).union(out.1)==done(state.0).union(state.1).union(expanded(l,f,a))
+            distinct_pack(out) && done(out.0).union(out.1)==done(state.0).union(state.1).union(expanded(l,f,a))
         }),
     {
         let ready=if a is Some {l.remove(a->Some_0)} else {l};
@@ -1388,19 +1527,29 @@ pub mod runtime {
         let narrow=if reserved {Set::empty()} else {state.1};
         let out=pack_level::<T>(state,l,f,a,workers);
         flushed_keys(state.0,state.1);
-        if reserved {assert(rows.drop_last()==flushed(state.0,state.1));}
+        if reserved {
+            distinct_flush(state);
+            assert(rows.drop_last()==flushed(state.0,state.1));
+            assert(f.disjoint(done(flushed(state.0,state.1))));
+            assert(ready.disjoint(f));
+        }
+        assert(distinct_pack((rows,narrow)));
+        assert(ready.disjoint(done(rows).union(narrow)));
         vstd::assert_sets_equal!(done(rows).union(narrow).union(ready),done(state.0).union(state.1).union(expanded(l,f,a)));
         if ready.len()==1 {
             let chain=narrow.union(ready);
+            assert(chain.disjoint(done(rows)));
             if chain.len()>=32 {assert(rows.push(chain).drop_last()==rows);}
         } else {
             let prefix=flushed(rows,narrow);
             flushed_keys(rows,narrow);
+            distinct_flush((rows,narrow));
             if !ready.is_empty() {
                 let parts=split::<T>(ready,workers,reserved);
                 assert(parts.len()>0);
                 assert(done(parts)==ready);
                 merged_groups(prefix,parts);
+                separate_splits(prefix,parts);
             }
         }
         vstd::assert_sets_equal!(done(out.0).union(out.1),done(rows).union(narrow).union(ready));
@@ -1408,7 +1557,11 @@ pub mod runtime {
     }
     #[cfg_attr(verus_keep_ghost,verus_spec(out =>
         requires anchored(foundation.deep_view(),anchor),
-        ensures done(final(result).deep_view()).union(final(narrow).deep_view())==
+            distinct_pack((old(result).deep_view(),old(narrow).deep_view())),
+            compacted(level.deep_view(),foundation.deep_view(),anchor_name(anchor)),
+            expanded(level.deep_view(),foundation.deep_view(),anchor_name(anchor)).disjoint(done(old(result).deep_view()).union(old(narrow).deep_view())),
+        ensures distinct_pack((final(result).deep_view(),final(narrow).deep_view())),
+            done(final(result).deep_view()).union(final(narrow).deep_view())==
             done(old(result).deep_view()).union(old(narrow).deep_view()).union(expanded(level.deep_view(),foundation.deep_view(),anchor_name(anchor))),
             (final(result).deep_view(),final(narrow).deep_view()) == pack_level::<T>(
             (old(result).deep_view(),old(narrow).deep_view()),level.deep_view(),foundation.deep_view(),anchor_name(anchor),workers),
@@ -1455,7 +1608,8 @@ pub mod runtime {
 
     #[cfg_attr(verus_keep_ghost,verus_spec(out =>
         requires anchored(foundation.deep_view(),anchor),
-        ensures done(out.deep_view())==expanded(done(levels.deep_view()),foundation.deep_view(),anchor_name(anchor)),
+            separate(levels.deep_view()),compacted(done(levels.deep_view()),foundation.deep_view(),anchor_name(anchor)),
+        ensures separate(out.deep_view()),done(out.deep_view())==expanded(done(levels.deep_view()),foundation.deep_view(),anchor_name(anchor)),
         out.deep_view()==packed::<T>((Seq::empty(),Set::empty()),levels@,foundation.deep_view(),anchor_name(anchor),workers),
     ))]
     fn pack<T: ScheduleOps>(
@@ -1477,6 +1631,8 @@ pub mod runtime {
             invariant
                 it.remaining().len()<=levels.len(), it.remaining()==levels@.skip(levels.len()-it.remaining().len()),
                 anchored(foundation.deep_view(),anchor),
+                separate(levels.deep_view()),compacted(done(levels.deep_view()),foundation.deep_view(),anchor_name(anchor)),
+                distinct_pack((result.deep_view(),narrow.deep_view())),
                 done(result.deep_view()).union(narrow.deep_view())==
                     expanded(done(levels.deep_view().take(levels.len()-it.remaining().len())),foundation.deep_view(),anchor_name(anchor)),
                 packed::<T>((result.deep_view(),narrow.deep_view()),it.remaining(),foundation.deep_view(),anchor_name(anchor),workers)
@@ -1492,10 +1648,15 @@ pub mod runtime {
             )));
             let Some(ready) = it.next() else {
                 #[cfg(verus_keep_ghost)]
-                proof! {flushed_keys(result.deep_view(),narrow.deep_view());assert(levels.deep_view().take(prev@.0)==levels.deep_view());}
+                proof! {distinct_flush((result.deep_view(),narrow.deep_view()));flushed_keys(result.deep_view(),narrow.deep_view());assert(levels.deep_view().take(prev@.0)==levels.deep_view());}
                 flush::<T>(&mut result, &mut narrow);
                 return result;
             };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(levels@[prev@.0]==ready);
+                next_distinct(levels.deep_view(),prev@.0,foundation.deep_view(),anchor_name(anchor));
+            }
             group_level::<T>(&mut result, &mut narrow, ready, foundation, anchor, workers);
             #[cfg(verus_keep_ghost)]
             proof! {
@@ -1516,7 +1677,8 @@ pub mod runtime {
     #[cfg_attr(verus_keep_ghost,verus_spec(out =>
         requires sel.cold.deep_view().subset_of(parents.deep_view().dom()),
         ensures grouped::<T,V>(sel,parents,workers,out),
-            out is Ok ==> done(out->Ok_0.deep_view())==sel.cold.deep_view(),
+            out is Ok ==> separate(out->Ok_0.deep_view()) && done(out->Ok_0.deep_view())==sel.cold.deep_view()
+                && one_owner(out->Ok_0.deep_view(),sel.cold.deep_view()),
     ))]
     fn groups<T: ScheduleOps, V>(
         sel: &Selection<V>,
@@ -1531,8 +1693,13 @@ pub mod runtime {
         proof! {
             assert(result_for(edges.deep_view(),levels));
             expand_fold(sel.cold.deep_view(),foundation.deep_view(),anchor);
+            compact_image(sel.cold.deep_view(),foundation.deep_view(),anchor);
+            if levels is Ok {distinct_levels(edges.deep_view(),levels->Ok_0.deep_view());}
         }
-        Ok(pack::<T>(levels?, &foundation, anchor, workers))
+        let result = pack::<T>(levels?, &foundation, anchor, workers);
+        #[cfg(verus_keep_ghost)]
+        proof! {ownership(result.deep_view());}
+        Ok(result)
     }
 
     #[cfg(verus_keep_ghost)]
@@ -2620,7 +2787,7 @@ pub mod runtime {
         &&& input_result::<T,V>(sel,modules,workers,Ok((prepared.targets,prepared.mathlib,prepared.names)))
         &&& domains(state,names)
         &&& addressable(state.closure.deep_view(),prepared.ordinal.deep_view())
-        &&& done(prepared.groups.deep_view())==sel.cold.deep_view()
+        &&& done(prepared.groups.deep_view())==sel.cold.deep_view() && one_owner(prepared.groups.deep_view(),sel.cold.deep_view())
         &&& prepared.ordinal.deep_view().dom()==names
         &&& forall|i:int| 0<=i<prepared.names.len() ==> prepared.ordinal.deep_view()[#[trigger] prepared.names@[i]@]==i
         &&& basis_members(names,prepared.ordinal.deep_view(),state.scope.0@)==sel.foundation.deep_view()
