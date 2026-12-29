@@ -370,6 +370,74 @@ fn submit_attempt<T: DispatchPost>(io: &mut T, attempt: u8) -> Result<Option<u64
     result
 }
 
+// Only the external reader, serde_json decoder and two file destinations are
+// trusted. Log both the bytes and any failure at the step where it occurred.
+#[cfg(verus_keep_ghost)]
+verus! {
+enum ReadStep<E>{
+    Read(bool,Result<Vec<u8>,E>),
+    Decode(Vec<u8>,Result<(Vec<u8>,Vec<u8>),E>),
+    Save(bool,Vec<u8>,Result<(),E>),
+}
+trait ReaderIo {
+    type Error;
+    spec fn steps(&self) -> Seq<ReadStep<Self::Error>>;
+    fn load(&mut self, resume:bool) -> (r:Result<Vec<u8>,Self::Error>)
+        ensures final(self).steps()==old(self).steps().push(ReadStep::Read(resume,r));
+    fn decode(&mut self, bytes: Vec<u8>)->(r:Result<(Vec<u8>,Vec<u8>),Self::Error>)
+        ensures final(self).steps()==old(self).steps().push(ReadStep::Decode(bytes,r));
+    fn write(&mut self, plan:bool, bytes: Vec<u8>)->(r:Result<(),Self::Error>)
+        ensures final(self).steps()==old(self).steps().push(ReadStep::Save(plan,bytes,r));
+}
+
+spec fn read_trace<E>(events:Seq<ReadStep<E>>,start:int,resume:bool,out:Result<(),E>)->bool{
+    let n=events.len()-start;
+    0<=start && n>=1 && match events[start] {
+        ReadStep::Read(flag,result) => flag==resume && match result {
+            Err(e)=> n==1 && out==Err(e),
+            Ok(data)=> if !resume {
+                n==2 && events[start+1]==ReadStep::Save(false,data,out)
+            }else{
+                n>=2 && match events[start+1] {
+                    ReadStep::Decode(wire,pair)=>wire==data && match pair {
+                        Err(e)=>n==2 && out==Err(e),
+                        Ok((plan,pending))=>n>=3 && match events[start+2]{
+                            ReadStep::Save(is_plan,bytes,saved)=> is_plan && bytes==plan && match saved {
+                                Err(e)=>n==3 && out==Err(e),
+                                Ok(())=> n==4 && events[start+3]==ReadStep::Save(false,pending,out),
+                            },
+                            _=>false,
+                        },
+                    },
+                    _=>false,
+                }
+            },
+        },
+        _=>false,
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ReaderIo {
+    type Error;
+    fn load(&mut self, resume: bool) -> Result<Vec<u8>, Self::Error>;
+    fn decode(&mut self, bytes: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), Self::Error>;
+    fn write(&mut self, plan: bool, bytes: Vec<u8>) -> Result<(), Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures read_trace(final(io).steps(),old(io).steps().len() as int,resume,out)
+))]
+fn persist_reader<R: ReaderIo>(io: &mut R, resume: bool) -> Result<(), R::Error> {
+    let bytes = io.load(resume)?;
+    if !resume {
+        return io.write(false, bytes);
+    }
+    let (plan, pending) = io.decode(bytes)?;
+    io.write(true, plan)?;
+    io.write(false, pending)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -469,6 +537,43 @@ pub mod runtime {
         })
     }
 
+    struct Reader<'a, F> {
+        command: Option<F>,
+        operation: &'a str,
+        input: &'a Path,
+        output: &'a Path,
+        plan: Option<&'a Path>,
+    }
+    impl<F: FnOnce(&str, &Path, &[&str]) -> Result<Vec<u8>>> ReaderIo for Reader<'_, F> {
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary ae21fad350e0b04e7085c06040dcc3b0146aa0a5311914b9d523e523fec01558 Invoke the installed reader via its one-shot process adapter with the plan path and the resume flag chosen by persist_reader.
+        fn load(&mut self, resume: bool) -> Result<Vec<u8>> {
+            let run = self.command.take().ok_or("reader already called")?;
+            run(
+                self.operation,
+                self.input,
+                if resume { &["--resume"] } else { &[] },
+            )
+        }
+        // verus-boundary 6da96cd1710d2158baf4832f4cd83282252ae2bdb1bf604aba00f2aec0b1b476 Decode both named values from the publisher's JSON response and serialize their file contents through serde_json before any write.
+        fn decode(&mut self, bytes: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>)> {
+            let pair: Value = serde_json::from_slice(&bytes)?;
+            let pending = pair.get("pending").ok_or("missing pending")?;
+            let resumed = pair.get("resume_plan").ok_or("missing resume_plan")?;
+            Ok((serde_json::to_vec(resumed)?, serde_json::to_vec(pending)?))
+        }
+        // verus-boundary 1c7e254fcb5fbd0596292ee30dea60d32b117949e903dd2388c93753ea3257ff Write the supplied bytes to the selected OS path and propagate creation or write errors.
+        fn write(&mut self, plan: bool, bytes: Vec<u8>) -> Result<()> {
+            let path = if plan {
+                self.plan.ok_or("missing plan path")?
+            } else {
+                self.output
+            };
+            Ok(fs::write(path, bytes)?)
+        }
+    }
+
+    // verus-boundary 14ecb659ced007e1cc7d95fe320714a95ca405a9c9dc3ff4d0b852a635d87fc3 Adapt the installed reader command and file paths to persist_reader after validating the compiler operation and resume flag in reader_options.
     pub fn cache(
         operation: &str,
         plan: &Path,
@@ -479,16 +584,14 @@ pub mod runtime {
         if !reader_options(operation == "compiler-pending-shards", resume.is_some()) {
             return Err("unexpected compiler reader options".into());
         }
-        if let Some(resume) = resume {
-            let pair: Value = serde_json::from_slice(&run(operation, plan, &["--resume"])?)?;
-            let pending = pair.get("pending").ok_or("missing pending")?;
-            let resumed = pair.get("resume_plan").ok_or("missing resume_plan")?;
-            fs::write(resume, serde_json::to_vec(resumed)?)?;
-            fs::write(output, serde_json::to_vec(pending)?)?;
-        } else {
-            fs::write(output, run(operation, plan, &[])?)?;
-        }
-        Ok(())
+        let mut io = Reader {
+            command: Some(run),
+            operation,
+            input: plan,
+            output,
+            plan: resume,
+        };
+        persist_reader(&mut io, resume.is_some())
     }
 
     // verus-boundary 38d00f14db685294f9ce2880e99d892c7655bf954a97255670c12984f00a4498 Locate the sibling compiler publisher through the operating system's current executable path.

@@ -912,3 +912,49 @@ fn ambiguous_dispatch_never_selects_the_first_row_or_dispatches_again() {
     assert_eq!(client.api.exec.calls.len(), 2);
     assert_eq!(client.api.exec.delays, [1]);
 }
+
+#[test]
+fn resume_output_persistence_follows_successful_reader_and_plan_write() {
+    let dir = Work::new("persist");
+    let input = dir.0.join("saved");
+    let pending = dir.0.join("pending.json");
+    let plan = dir.0.join("resume-plan.json");
+    let original = br#"{"units":["previous"]}"#;
+    let prepared = br#"{"pending":{"units":["waiting"]},"resume_plan":{"source":"saved"}}"#;
+    fs::write(&pending, original).unwrap();
+    let mut calls = 0;
+    fs::create_dir(&plan).unwrap();
+    let mut run = |command: &str, path: &Path, flags: &[&str]| -> Result<Vec<u8>> {
+        calls += 1;
+        assert_eq!(command, "compiler-pending-shards");
+        assert_eq!(path, input);
+        assert_eq!(flags, ["--resume"]);
+        Ok(prepared.to_vec())
+    };
+    assert!(
+        cache(
+            "compiler-pending-shards",
+            &input,
+            &pending,
+            Some(&plan),
+            &mut run
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&pending).unwrap(), original);
+    fs::remove_dir(&plan).unwrap();
+    fs::remove_file(&pending).unwrap();
+    fs::create_dir(&pending).unwrap();
+    assert!(
+        cache(
+            "compiler-pending-shards",
+            &input,
+            &pending,
+            Some(&plan),
+            &mut run
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&plan).unwrap(), br#"{"source":"saved"}"#);
+    assert_eq!(calls, 2);
+}
