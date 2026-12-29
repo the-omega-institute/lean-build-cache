@@ -2920,6 +2920,218 @@ where
     selected_files::<P>(select(context))
 }
 
+type Collected<P> = std::collections::BTreeSet<P>;
+type BundleRow<P, S> = PathResult<
+    P,
+    (
+        <S as BundleRows<P>>::Raw,
+        Option<<S as BundleRows<P>>::Body>,
+    ),
+>;
+#[cfg(verus_keep_ghost)]
+verus! {
+trait BundleRows<P:InterfacePath>:Sized {
+    type Raw;
+    type Body;
+    spec fn rows(&self)->Seq<BundleRow<P,Self>>;
+    spec fn owned(path:&Self::Raw)->P;
+    spec fn regular(body:&Self::Body)->bool;
+    spec fn contents(body:Self::Body,p:&P)->PathResult<P,(String,String)>;
+    spec fn changed(p:&P)->P::Fault;
+    fn next_row(&mut self)->(r:Option<BundleRow<P,Self>>)
+        ensures r==if old(self).rows().len()==0 {None} else {Some(old(self).rows()[0])},
+            r.is_some() ==> final(self).rows()==old(self).rows().drop_first();
+    fn flags(raw:&Self::Raw,inspector:&P,interface:&P)->(r:(bool,bool,bool))
+        ensures r==(Self::owned(raw).extension_lean() && Self::owned(raw).not_lakefile(),
+                    Self::owned(raw).under(inspector),Self::owned(raw).under(interface));
+    fn own(raw:Self::Raw)->(r:P) ensures r==Self::owned(&raw);
+    fn is_file(body:&Self::Body)->(r:bool) ensures r==Self::regular(body);
+    fn hashes(body:Self::Body,p:&P)->(r:PathResult<P,(String,String)>) ensures r==Self::contents(body,p);
+    fn changed_input(p:&P)->(r:P::Fault) ensures r==Self::changed(p);
+    fn record(sources:&mut Collected<P>,p:P)
+        ensures final(sources)@==old(sources)@.insert(p);
+}
+spec fn matches_bundle<P:InterfacePath>(p:P,bound:bool)->bool {
+    p.extension_lean() && p.not_lakefile() &&
+      (p.under(&P::from_text(INSPECTOR@)) || (!bound && p.under(&P::from_text(INTERFACE@))))
+}
+spec fn checked_entry<P:InterfacePath,S:BundleRows<P>>(root:&P,p:&P,body:Option<S::Body>)->PathResult<P,()> {
+    match checked_file(root,p) {
+        Err(e)=>Err(e),
+        Ok(())=>match body {
+            None=>Ok(()),
+            Some(item)=>if !S::regular(&item) {Err(S::changed(p))} else {
+                match S::contents(item,p) {
+                    Err(e)=>Err(e),
+                    Ok((archived,local))=>if archived@==local@ {Ok(())} else {Err(S::changed(p))}
+                }
+            }
+        }
+    }
+}
+spec fn consume<P:InterfacePath,S:BundleRows<P>>(root:&P,bound:bool,rows:Seq<BundleRow<P,S>>,added:Set<P>)
+    ->(PathResult<P,()>,Set<P>) decreases rows.len()
+{
+    if rows.len()==0 {(Ok(()),added)} else {
+        match rows[0] {
+            Err(e)=>(Err(e),added),
+            Ok((raw,body))=>{
+                let p=S::owned(&raw);
+                if !matches_bundle(p,bound) {consume::<P,S>(root,bound,rows.drop_first(),added)}
+                else { match checked_entry::<P,S>(root,&p,body) {
+                    Err(e)=>(Err(e),added),
+                    Ok(())=>consume::<P,S>(root,bound,rows.drop_first(),added.insert(p))
+                }}
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait BundleRows<P: InterfacePath>: Sized {
+    type Raw;
+    type Body;
+    fn next_row(&mut self) -> Option<BundleRow<P, Self>>;
+    fn flags(raw: &Self::Raw, inspector: &P, interface: &P) -> (bool, bool, bool);
+    fn own(raw: Self::Raw) -> P;
+    fn is_file(body: &Self::Body) -> bool;
+    fn hashes(body: Self::Body, p: &P) -> PathResult<P, (String, String)>;
+    fn changed_input(p: &P) -> P::Fault;
+    fn record(sources: &mut Collected<P>, p: P);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==checked_entry::<P,S>(root,p,body)))]
+fn check_entry<P: InterfacePath, S: BundleRows<P>>(
+    root: &P,
+    p: &P,
+    body: Option<S::Body>,
+) -> PathResult<P, ()> {
+    verify_source(root, p)?;
+    if let Some(member) = body {
+        if !S::is_file(&member) {
+            return Err(S::changed_input(p));
+        }
+        let (archived, local) = S::hashes(member, p)?;
+        if archived.as_str() != local.as_str() {
+            return Err(S::changed_input(p));
+        }
+    }
+    Ok(())
+}
+
+// Preserve streaming traversal: inspect each path before taking ownership
+// of a manifest line, and only hash selected, installed regular entries.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures (out,final(sources)@)==consume::<P,S>(root,bound,old(rows).rows(),old(sources)@),
+))]
+fn read_bundle<P: InterfacePath, S: BundleRows<P>>(
+    root: &P,
+    sources: &mut Collected<P>,
+    bound: bool,
+    rows: &mut S,
+) -> PathResult<P, ()> {
+    let inspector = P::path_text(INSPECTOR);
+    let interface = P::path_text(INTERFACE);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant consume::<P,S>(root,bound,old(rows).rows(),old(sources)@)==consume::<P,S>(root,bound,rows.rows(),sources@),
+            inspector==P::from_text(INSPECTOR@),interface==P::from_text(INTERFACE@),
+        decreases rows.rows().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_with_fuel(consume,2);}
+        let Some(row) = rows.next_row() else {
+            return Ok(());
+        };
+        let (raw, body) = row?;
+        let (lean, inside, api) = S::flags(&raw, &inspector, &interface);
+        if lean && from_bundle(inside, api, bound) {
+            let path = S::own(raw);
+            check_entry::<P, S>(root, &path, body)?;
+            S::record(sources, path);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn release_digest(s:Seq<u8>)->bool {
+    s.len()==64 && forall|i:int| 0<=i<s.len() ==>
+        (('0' as u8)<= (#[trigger] s[i]) <=('9' as u8) || ('a' as u8)<=s[i]<=('f' as u8))
+}
+#[verifier::prophetic]
+spec fn source_choice<'a,P:InterfacePath,T,C,R,O,A,M>(
+    pinned:bool,manifest:Option<&'a str>,context:C,read:R,open:O,archive:A,lines:M,out:PathResult<P,bool>)->bool
+    where R:FnOnce()->PathResult<P,Option<String>>,O:FnOnce(&String)->PathResult<P,(T,String)>,
+        A:FnOnce(C,T)->PathResult<P,()>,M:FnOnce(C,&'a str)->PathResult<P,()>
+{
+    if !pinned {match manifest {
+        None=>out==Ok::<bool,P::Fault>(false),
+        Some(files)=>match out {
+            Ok(used)=>used && lines.ensures((context,files),Ok(())),
+            Err(e)=>lines.ensures((context,files),Err(e)),
+        }
+    }} else {
+        (out matches Err(e) && read.ensures((),Err(e))) ||
+        (read.ensures((),Ok(None)) && out==Err::<bool,P::Fault>(P::diagnostic("missing release digest"@))) ||
+        (exists|sha:String| #[trigger] read.ensures((),Ok(Some(sha))) &&
+            if !release_digest(vstd::utf8::encode_utf8(sha@)) {out==Err::<bool,P::Fault>(P::diagnostic("invalid release digest"@))}
+            else {
+                (out matches Err(e) && open.ensures((&sha,),Err(e))) ||
+                (exists|t:T,actual:String| #[trigger] open.ensures((&sha,),Ok((t,actual))) &&
+                    if sha@!=actual@ {out==Err::<bool,P::Fault>(P::diagnostic("incorrect release archive"@))}
+                    else {match out {
+                        Ok(used)=>used && archive.ensures((context,t),Ok(())),
+                        Err(e)=>archive.ensures((context,t),Err(e))
+                    }})
+            })
+    }
+}
+}
+
+// A release pin wins even when a manifest is supplied. Never switch to the
+// manifest on an archive error. Opening and hashing precede the first entry.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires read.requires(()),forall|sha:&String| #[trigger] open.requires((sha,)),
+        forall|t:T| #[trigger] archive.requires((context,t)),forall|text:&'a str| #[trigger] lines.requires((context,text)),
+    ensures source_choice::<P,T,C,R,O,A,M>(pinned,manifest,context,read,open,archive,lines,out),
+))]
+fn choose_sources<'a, P: InterfacePath, T, C, R, O, A, M>(
+    pinned: bool,
+    manifest: Option<&'a str>,
+    context: C,
+    read: R,
+    open: O,
+    archive: A,
+    lines: M,
+) -> PathResult<P, bool>
+where
+    R: FnOnce() -> PathResult<P, Option<String>>,
+    O: FnOnce(&String) -> PathResult<P, (T, String)>,
+    A: FnOnce(C, T) -> PathResult<P, ()>,
+    M: FnOnce(C, &'a str) -> PathResult<P, ()>,
+{
+    if pinned {
+        let Some(sha) = read()? else {
+            return Err(P::problem("missing release digest"));
+        };
+        if !crate::publication_policy::lowercase_hex(sha.as_str().as_bytes(), 64) {
+            return Err(P::problem("invalid release digest"));
+        }
+        let (file, actual) = open(&sha)?;
+        if actual.as_str() != sha.as_str() {
+            return Err(P::problem("incorrect release archive"));
+        }
+        archive(context, file)?;
+    } else if let Some(files) = manifest {
+        lines(context, files)?;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -3337,54 +3549,111 @@ pub mod runtime {
         )
     }
 
+    type BundleArchive<'a> = tar::Entries<'a, GzDecoder<fs::File>>;
+    enum NativeRows<'a> {
+        Archive(&'a Path, BundleArchive<'a>),
+        Manifest(std::str::Lines<'a>),
+    }
+    impl<'a> BundleRows<PathBuf> for NativeRows<'a> {
+        type Raw = std::borrow::Cow<'a, Path>;
+        type Body = (&'a Path, tar::Entry<'a, GzDecoder<fs::File>>);
+        // verus-boundary 4e4a31fef5ca6d5aa24a771601c43462fb19c462cd5623598916af7251d8cec0 Expose the next native tar entry and owned path or the next borrowed manifest line, preserving stream errors.
+        fn next_row(&mut self) -> Option<BundleRow<PathBuf, Self>> {
+            use std::borrow::Cow;
+            match self {
+                Self::Archive(cwd, entries) => entries.next().map(|item| {
+                    let member = item?;
+                    let path = member.path()?.into_owned();
+                    Ok((Cow::Owned(path), Some((*cwd, member))))
+                }),
+                Self::Manifest(lines) => lines
+                    .next()
+                    .map(|line| Ok((Cow::Borrowed(Path::new(line)), None))),
+            }
+        }
+        // verus-boundary 8a9e3152a594345850419e993664628b58142b6b2a292d3d8e2d03ce4223bda7 Project lean_file and native path prefix observations for the two supplied roots.
+        fn flags(p: &Self::Raw, inspector: &PathBuf, interface: &PathBuf) -> (bool, bool, bool) {
+            (
+                lean_file(p),
+                p.starts_with(inspector),
+                p.starts_with(interface),
+            )
+        }
+        // verus-boundary 507c9d996629cf0bce2e4c034fde2f73647f5d83bd2fc90d93d54684e770a082 Materialize an accepted Cow<Path> as an owned native path.
+        fn own(raw: Self::Raw) -> PathBuf {
+            raw.into_owned()
+        }
+        // verus-boundary 4853545c62c7a5df3f4e5382c6b21898ec35319669927a8937fbe3b2f7de310b Observe the tar header entry type using tar::EntryType::is_file.
+        fn is_file(body: &Self::Body) -> bool {
+            body.1.header().entry_type().is_file()
+        }
+        // verus-boundary ac05ff93b60d92c893c0d79ae2604abca794cd0bcd294034bc78cb71a13cbce5 Stream the archive member and the on-disk member through digest in order and propagate native read errors.
+        fn hashes((cwd, member): Self::Body, p: &PathBuf) -> Result<(String, String)> {
+            Ok((digest(member)?, digest(fs::File::open(cwd.join(p))?)?))
+        }
+        // verus-boundary 6fc2bd78fbf7860ab278b59e8dbae691d6169a3e9ee90eeb3e90661424c98b7a Format the original changed-input diagnostic for a native path.
+        fn changed_input(p: &PathBuf) -> Box<dyn Error> {
+            format!("changed Inspector input {}", p.display()).into()
+        }
+        // verus-boundary 9c13c502e5a23d69d93bf8f2de91e88cbcf82c74c261d2c08e0615b65c3f17a1 Insert the accepted path into the original BTreeSet.
+        fn record(sources: &mut Collected<PathBuf>, p: PathBuf) {
+            sources.insert(p);
+        }
+    }
+
+    // verus-boundary dcd99b7adf09298e0001f22166e66e0d67db57ace60c1346a68782fe9f29cc3d Provide the process working directory and the supplied native checkout to inspect_at.
     fn inspector_sources(
         root: &Path,
         sources: &mut BTreeSet<PathBuf>,
         bound: bool,
         manifest: Option<&str>,
     ) -> Result<bool> {
-        let pin = Path::new("Meta/tools-release.json");
-        let inspector = |p: &Path| {
-            lean_file(p) && from_bundle(p.starts_with(INSPECTOR), p.starts_with(INTERFACE), bound)
-        };
-        if pin.is_file() {
-            let release: Value = serde_json::from_slice(&fs::read(pin)?)?;
-            let sha = release["sha256"].as_str().ok_or("missing release digest")?;
-            if !crate::publication_policy::lowercase_hex(sha.as_bytes(), 64) {
-                return Err("invalid release digest".into());
-            }
-            let mut file = fs::File::open(format!("build/tools-releases/{sha}.tar.gz"))?;
-            if digest(&file)? != sha {
-                return Err("incorrect release archive".into());
-            }
-            file.rewind()?;
-            let mut archive = tar::Archive::new(GzDecoder::new(file));
-            for item in archive.entries()? {
-                let member = item?;
-                let p = member.path()?.into_owned();
-                if !inspector(&p) {
-                    continue;
-                }
-                installed(root, &p)?;
-                if !member.header().entry_type().is_file()
-                    || digest(member)? != digest(fs::File::open(&p)?)?
-                {
-                    return Err(format!("changed Inspector input {}", p.display()).into());
-                }
-                sources.insert(p);
-            }
-        } else if let Some(files) = manifest {
-            for line in files.lines() {
-                let p = Path::new(line);
-                if inspector(p) {
-                    installed(root, p)?;
-                    sources.insert(p.to_owned());
-                }
-            }
-        } else {
-            return Ok(false);
-        }
-        Ok(true)
+        // Keep the release pin, tarball and member comparison relative to
+        // cwd. Installed-file validation is relative to the checkout root.
+        inspect_at(Path::new(""), &root.to_owned(), sources, bound, manifest)
+    }
+
+    // verus-boundary bf0eb8e3283676e64bb60d8830377151cc3c850f6eac291644c1471285ebd0a9 Supply the original JSON pin, tar stream, file reads and line iterator to choose_sources and read_bundle.
+    fn inspect_at(
+        cwd: &Path,
+        root: &PathBuf,
+        sources: &mut BTreeSet<PathBuf>,
+        bound: bool,
+        manifest: Option<&str>,
+    ) -> Result<bool> {
+        let pin = cwd.join("Meta/tools-release.json");
+        choose_sources::<PathBuf, _, _, _, _, _, _>(
+            pin.is_file(),
+            manifest,
+            sources,
+            || {
+                let release: Value = serde_json::from_slice(&fs::read(pin)?)?;
+                Ok(release["sha256"].as_str().map(str::to_owned))
+            },
+            |sha| {
+                let file = fs::File::open(cwd.join(format!("build/tools-releases/{sha}.tar.gz")))?;
+                let actual = digest(&file)?;
+                Ok((file, actual))
+            },
+            |sources, mut file| {
+                file.rewind()?;
+                let mut archive = tar::Archive::new(GzDecoder::new(file));
+                read_bundle(
+                    root,
+                    sources,
+                    bound,
+                    &mut NativeRows::Archive(cwd, archive.entries()?),
+                )
+            },
+            |sources, files| {
+                read_bundle(
+                    root,
+                    sources,
+                    bound,
+                    &mut NativeRows::Manifest(files.lines()),
+                )
+            },
+        )
     }
 
     type SourceRoots = Layout<PathBuf>;
@@ -3830,6 +4099,105 @@ pub mod runtime {
     mod tests {
         use super::*;
         use crate::module_promotion::runtime::Scratch;
+
+        #[test]
+        fn inspector_sources_check_archive_and_manifest() {
+            use flate2::{Compression, write::GzEncoder};
+            let dir = Scratch::named(&env::temp_dir(), "source-archive").unwrap();
+            let root = dir.0.canonicalize().unwrap();
+            let main = "tools/lean-inspector/First.lean";
+            let api = "tools/lean-inspector-interface/Second.lean";
+            for p in [main, api] {
+                file(&root, p);
+            }
+            let manifest = format!(
+                "unrelated/No.lean\n{main}\r\n{main}\n{api}\ntools/lean-inspector/lakefile.lean\n"
+            );
+            let mut picked = BTreeSet::new();
+            let inspect =
+                |set: &mut BTreeSet<_>, bound, files| inspect_at(&root, &root, set, bound, files);
+            assert!(!inspect(&mut picked, false, None).unwrap());
+            assert!(inspect(&mut picked, true, Some(&manifest)).unwrap());
+            assert_eq!(picked, BTreeSet::from([PathBuf::from(main)]));
+            assert!(inspect(&mut picked, false, Some(&manifest)).unwrap());
+            let both = BTreeSet::from([PathBuf::from(main), PathBuf::from(api)]);
+            assert_eq!(picked, both);
+            picked.clear();
+            file(&root, "Meta/tools-release.json");
+            let pin = root.join("Meta/tools-release.json");
+            for (value, why) in [
+                (json!({}), "missing release digest"),
+                (json!({"sha256":"B".repeat(64)}), "invalid release digest"),
+                (json!({"sha256":"a".repeat(63)}), "invalid release digest"),
+            ] {
+                fs::write(&pin, value.to_string()).unwrap();
+                assert_eq!(
+                    inspect(&mut picked, false, Some(&manifest))
+                        .unwrap_err()
+                        .to_string(),
+                    why
+                );
+                assert!(picked.is_empty());
+            }
+            let path = |sha: &str| root.join(format!("build/tools-releases/{sha}.tar.gz"));
+            let select = |sha: &str| fs::write(&pin, json!({"sha256":sha}).to_string()).unwrap();
+            fs::create_dir_all(root.join("build/tools-releases")).unwrap();
+            let wrong = "a".repeat(64);
+            select(&wrong);
+            fs::write(path(&wrong), b"wrong").unwrap();
+            assert_eq!(
+                inspect(&mut picked, false, Some(&manifest))
+                    .unwrap_err()
+                    .to_string(),
+                "incorrect release archive"
+            );
+            assert!(picked.is_empty());
+            let archive = |last: tar::EntryType| {
+                let mut tar = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+                for (name, kind) in [
+                    ("skip/Other.lean", tar::EntryType::Regular),
+                    (main, tar::EntryType::Regular),
+                    (api, last),
+                ] {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(0);
+                    header.set_entry_type(kind);
+                    header.set_cksum();
+                    tar.append_data(&mut header, name, io::empty()).unwrap();
+                }
+                let bytes = tar.into_inner().unwrap().finish().unwrap();
+                let sha = digest(&bytes[..]).unwrap();
+                fs::write(path(&sha), bytes).unwrap();
+                select(&sha);
+            };
+            archive(tar::EntryType::Regular);
+            assert!(inspect(&mut picked, false, None).unwrap());
+            assert_eq!(picked, both);
+            picked.clear();
+            fs::write(root.join(api), "changed").unwrap();
+            let changed = format!("changed Inspector input {api}");
+            assert_eq!(
+                inspect(&mut picked, false, Some(&manifest))
+                    .unwrap_err()
+                    .to_string(),
+                changed
+            );
+            assert_eq!(picked, BTreeSet::from([PathBuf::from(main)]));
+            picked.clear();
+            assert!(inspect(&mut picked, true, Some(&manifest)).unwrap());
+            assert_eq!(picked, BTreeSet::from([PathBuf::from(main)]));
+            archive(tar::EntryType::Directory);
+            file(&root, api);
+            assert_eq!(
+                inspect(&mut picked, false, None).unwrap_err().to_string(),
+                changed
+            );
+            fs::remove_file(root.join(api)).unwrap();
+            assert_eq!(
+                inspect(&mut picked, false, None).unwrap_err().to_string(),
+                format!("missing or redirected source {api}")
+            );
+        }
 
         #[test]
         fn plan_files_preserve_registration_and_manifest_order() {
