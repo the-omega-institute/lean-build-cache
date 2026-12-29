@@ -30,6 +30,70 @@ fn unit_writer(owner: bool, parent: bool, child: bool, manual: bool) -> bool {
     owner && (parent || (child && manual))
 }
 
+// The expected repository and branch come from the installed publisher.
+// Neither is derived from the running workflow's claims.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == ({
+    let reference = "refs/heads/"@ + branch@;
+    let prefix = expected@ + "/.github/workflows/"@;
+    let parent = if report { "report-release-publish.yml@"@ } else { "cache-release-publish.yml@"@ };
+    let manual = event@ == "workflow_dispatch"@;
+    repo@ == expected@ && git_ref@ == reference
+        && protected@ == "true"@ && enabled@ == "true"@
+        && (current@ == prefix + parent + reference
+            || (worker && manual && current@ == prefix + "ci-lean-generation-compile.yml@"@ + reference))
+        && (event@ == "schedule"@ || manual || (report && event@ == "workflow_run"@)
+            || (!report && event@ == "push"@))
+})))]
+fn check_writer(
+    report: bool,
+    worker: bool,
+    expected: &str,
+    branch: &str,
+    repo: &str,
+    event: &str,
+    current: &str,
+    git_ref: &str,
+    protected: &str,
+    enabled: &str,
+) -> bool {
+    let mut reference = String::new();
+    reference.push_str("refs/heads/");
+    reference.push_str(branch);
+    let mut workflow = String::new();
+    workflow.push_str(expected);
+    workflow.push_str("/.github/workflows/");
+    let mut child = workflow.clone();
+    workflow.push_str(if report {
+        "report-release-publish.yml@"
+    } else {
+        "cache-release-publish.yml@"
+    });
+    workflow.push_str(reference.as_str());
+    let matching = if worker {
+        child.push_str("ci-lean-generation-compile.yml@");
+        child.push_str(reference.as_str());
+        unit_writer(
+            repo == expected,
+            current == workflow.as_str(),
+            current == child.as_str(),
+            event == "workflow_dispatch",
+        )
+    } else {
+        repo == expected && current == workflow.as_str()
+    };
+    publisher(
+        report,
+        git_ref == reference.as_str(),
+        protected == "true",
+        enabled == "true",
+        matching,
+        event == "schedule",
+        event == "workflow_dispatch",
+        event == "workflow_run",
+        event == "push",
+    )
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(bytes => ensures
     (bytes is Some) == (1 <= mib < 2048),
     bytes is Some ==> bytes->Some_0 == mib * 1048576 && bytes->Some_0 < 2147483648
@@ -129,6 +193,7 @@ pub mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+    // verus-boundary 91000bfaebca03c6ce3bb98aafdc80595ef194a3ccf33c2ceacd8223b2eb05d4 Decode an Actions environment variable, preserving invalid Unicode errors and treating absent inputs as empty.
     fn input(key: &str) -> Result<String> {
         match env::var(key) {
             Err(env::VarError::NotPresent) => Ok(String::new()),
@@ -136,46 +201,30 @@ pub mod runtime {
         }
     }
 
+    // verus-boundary 122bac92906136b0d2d3c98f4698834b34b6f63aa3c4d54d8ee5422dee4d7d40 Forward publisher environment reads for the requested publication type.
     pub(crate) fn check_publisher(report: bool) -> Result<()> {
-        check_writer(report, false)
+        writer_environment(report, false)
     }
 
+    // verus-boundary cb4476ded9deb17245e2ca2ea2409ca6744794c8eb5e4eae4b69ed6bb73f8bca Forward the compiler worker's environment to the same reader.
     pub(crate) fn check_compiler_worker() -> Result<()> {
-        check_writer(false, true)
+        writer_environment(false, true)
     }
 
-    fn check_writer(report: bool, worker: bool) -> Result<()> {
+    // verus-boundary cfd2b46b656db4c292c0078d3a6b1d91023140d9517793976c9a75b5b8a65ea5 Read the six Actions inputs, pass the installed policy to check_writer and translate denial into the CLI diagnostic.
+    fn writer_environment(report: bool, worker: bool) -> Result<()> {
         use crate::publication_policy::{BRANCH, REPO};
-        let repo = input("GITHUB_REPOSITORY")?;
-        let name = if report { "report" } else { "cache" };
-        let reference = format!("refs/heads/{BRANCH}");
-        let workflow =
-            format!("{REPO}/.github/workflows/{name}-release-publish.yml@{reference}");
-        let event = input("GITHUB_EVENT_NAME")?;
-        let current = input("GITHUB_WORKFLOW_REF")?;
-        let matching = if worker {
-            unit_writer(
-                repo == REPO,
-                current == workflow,
-                current
-                    == format!(
-                        "{REPO}/.github/workflows/ci-lean-generation-compile.yml@{reference}"
-                    ),
-                event == "workflow_dispatch",
-            )
-        } else {
-            repo == REPO && current == workflow
-        };
-        if !publisher(
+        if !check_writer(
             report,
-            input("GITHUB_REF")? == reference,
-            input("GITHUB_REF_PROTECTED")? == "true",
-            input("STRATALINT_CACHE_WRITES")? == "true",
-            matching,
-            event == "schedule",
-            event == "workflow_dispatch",
-            event == "workflow_run",
-            event == "push",
+            worker,
+            REPO,
+            BRANCH,
+            &input("GITHUB_REPOSITORY")?,
+            &input("GITHUB_EVENT_NAME")?,
+            &input("GITHUB_WORKFLOW_REF")?,
+            &input("GITHUB_REF")?,
+            &input("GITHUB_REF_PROTECTED")?,
+            &input("STRATALINT_CACHE_WRITES")?,
         ) {
             return Err(format!("shared cache writes require the protected {BRANCH} Release publisher").into());
         }
@@ -183,6 +232,7 @@ pub mod runtime {
     }
 
     // The action accepts integer-valued Number inputs, including e.g. "1e2".
+    // verus-boundary 2cd580fda33e5ea4a1126732f9daf2fdc0b8f38e0510af78713b88523e743582 Decode the action's Number text using Rust radix and floating point parsers. Capacity and worker limits are checked by capacity and valid_workers.
     fn number(key: &str, default: u64) -> Result<u64> {
         let raw = input(key)?;
         if raw.is_empty() {
@@ -458,6 +508,7 @@ pub mod runtime {
         Ok(ExitCode::SUCCESS)
     }
 
+    // verus-boundary e0de06f81104dab6551cb3391d752c3e64b7dadd176bb0a1aa77f877650ce666 Forward OS arguments and map execution errors to stderr and the CLI failure code.
     pub fn run(args: &[OsString]) -> ExitCode {
         execute(args).unwrap_or_else(|error| {
             eprintln!("{error}");

@@ -100,6 +100,189 @@ fn group_count(count: usize, matrix: bool) -> bool {
     count != 0 && (matrix || count == 1)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn tag_prefix(bytes: Seq<u8>) -> int {
+        if bytes.len() >= 2 && bytes[0]==87 && bytes[1]==47 { 2 } else { 0 }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(start => ensures
+    start == tag_prefix(tag@),
+    start <= tag@.len(),
+))]
+fn validator_start(tag: &[u8]) -> usize {
+    if tag.len() >= 2 && tag[0] == 87 && tag[1] == 47 {
+        2
+    } else {
+        0
+    }
+}
+
+// The same bytes appear in If-None-Match. Only a quoted entity tag, optionally
+// weak, may reach that header. A space, embedded quote or control byte is invalid.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == ({
+        let start:int=tag_prefix(tag@);
+        tag@.len()>=start+2 && tag@[start]==34 && tag@[tag@.len()-1]==34 &&
+          (forall|i:int| start < i < tag@.len()-1 ==>
+            (#[trigger] tag@[i]) == 33 || 35 <= tag@[i] <= 126)
+    })
+))]
+fn validator(tag: &[u8]) -> bool {
+    let start = validator_start(tag);
+    if tag.len() - start < 2 || tag[start] != 34 || tag[tag.len() - 1] != 34 {
+        return false;
+    }
+    let mut i = start + 1;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant start == tag_prefix(tag@), start < i < tag.len(),tag.len()>=start+2,
+            tag@[start as int]==34, tag@[tag@.len()-1]==34,
+            forall|j:int| start < j < i ==> (#[trigger] tag@[j])==33 || 35<=tag@[j]<=126,
+        decreases tag.len()-i,
+    ))]
+    while i < tag.len() - 1 {
+        let byte = tag[i];
+        if byte != 33 && (byte < 35 || byte > 126) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(equal => ensures
+    equal == ({
+        let a:int=tag_prefix(saved@);
+        let b:int=tag_prefix(next@);
+        saved@.len()-a==next@.len()-b &&
+        (forall|i:int|0<=i<saved@.len()-a ==> (#[trigger] saved@[a+i]) == next@[b+i])
+    })
+))]
+fn same_validator(saved: &[u8], next: &[u8]) -> bool {
+    let a = validator_start(saved);
+    let b = validator_start(next);
+    let length = saved.len() - a;
+    if length != next.len() - b {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant a == tag_prefix(saved@), b == tag_prefix(next@), i<=length,length==saved.len()-a,length==next.len()-b,
+          forall|j:int|0<=j<i ==> (#[trigger] saved@[a+j])==next@[b+j],
+        decreases length-i,
+    ))]
+    while i < length {
+        if saved[a + i] != next[b + i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    out == if limited {
+        if attempt==0 {60u64} else if attempt==1 {120u64} else {240u64}
+    } else {
+        if attempt==0 {1u64} else if attempt==1 {2u64} else {4u64}
+    }
+))]
+fn read_backoff(attempt: u8, limited: bool) -> u64 {
+    let seconds = if attempt == 0 {
+        1
+    } else if attempt == 1 {
+        2
+    } else {
+        4
+    };
+    if limited { 60 * seconds } else { seconds }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures ok == (!conditional || !pages)))]
+fn allow_conditional(pages: bool, conditional: bool) -> bool {
+    !(pages && conditional)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(state => ensures
+    (state == Some(true)) == (recognized && confirmed > 0),
+    (state == Some(false)) == (!(recognized && confirmed > 0) && rejected),
+    state.is_none() == (!(recognized && confirmed > 0) && !rejected)
+))]
+fn dispatch_decision(recognized: bool, confirmed: u64, rejected: bool) -> Option<bool> {
+    if recognized && confirmed > 0 {
+        Some(true)
+    } else if rejected {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn ends_header(bytes: Seq<u8>, i: int) -> bool {
+        0 <= i && i+1 < bytes.len() && bytes[i] == 10 &&
+            (bytes[i+1] == 10 ||
+             (i+2 < bytes.len() && bytes[i+1] == 13 && bytes[i+2] == 10))
+    }
+}
+
+// gh can emit LF or CRLF. Match the first empty line, including when the
+// artifact itself contains a later CRLF separator. A trailing CR in the last
+// header is removed by the same whitespace trimming as for the other lines.
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    match result {
+        None => forall|j:int| 0 <= j < bytes@.len() ==> !ends_header(bytes@,j),
+        Some((pos,body)) => ends_header(bytes@,pos as int)
+            && (forall|j:int| 0 <= j < pos ==> !ends_header(bytes@,j))
+            && pos < body <= bytes@.len()
+            && ((bytes@[pos+1] == 10 && body == pos+2) ||
+                (bytes@[pos+1] == 13 && body == pos+3)),
+    }
+))]
+fn first_empty_line(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i <= bytes.len(), forall|j:int| 0<=j<i ==> !ends_header(bytes@,j),
+        decreases bytes.len()-i,
+    ))]
+    while i < bytes.len() {
+        if bytes[i] == 10 && bytes.len() - i >= 2 {
+            if bytes[i + 1] == 10 {
+                return Some((i, i + 2));
+            }
+            if bytes[i + 1] == 13 && bytes.len() - i >= 3 && bytes[i + 2] == 10 {
+                return Some((i, i + 3));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (digits@.len() > 0 && (forall|i:int| 0<=i<digits@.len() ==> 48 <= (#[trigger] digits@[i]) <= 57))
+))]
+fn decimal_hint(digits: &[u8]) -> bool {
+    if digits.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i<=digits.len(), digits.len()>0,
+            forall|j:int|0<=j<i ==> 48 <= (#[trigger] digits@[j]) <= 57,
+        decreases digits.len()-i,
+    ))]
+    while i < digits.len() {
+        if digits[i] < 48 || digits[i] > 57 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -221,11 +404,13 @@ pub mod runtime {
         Ok(())
     }
 
+    // verus-boundary 38d00f14db685294f9ce2880e99d892c7655bf954a97255670c12984f00a4498 Locate the sibling compiler publisher through the operating system's current executable path.
     fn publication() -> Result<Command> {
         Ok(Command::new(
             env::current_exe()?.with_file_name("trureturing-compiler-publication"),
         ))
     }
+    // verus-boundary 33e605cb1c23ee07d7018b36ca3f7c5facbb07da0e8f9b88df48d04d63aeed41 Capture the pinned publisher's stdout, propagate its process failure and inherit stderr for the original diagnostic.
     fn reader(operation: &str, plan: &Path, flags: &[&str]) -> Result<Vec<u8>> {
         let result = publication()?
             .arg(operation)
@@ -253,6 +438,7 @@ pub mod runtime {
         dispatch(opts)
     }
 
+    // verus-boundary 58a9d0ef8f924013d10f480cb0826605cd6dab5aecdc80feb970ea9b02906db3 Read the process arguments and emit the CLI error and exit status for the parser or executor.
     pub fn entry() -> ExitCode {
         let opts = match parse(env::args().skip(1)) {
             Ok(args) => args,
@@ -279,21 +465,26 @@ pub mod runtime {
     type Assignment = (u64, String, Vec<Value>, Value);
     type Query<'a> = dyn FnMut(&str, &Value) -> Result<Value> + 'a;
 
+    // verus-boundary 213b2fd02eecbfdc0115f6b30b82cb28947ff91728abbdd7856b7fbffbed49dc Decode an object borrowed from the publisher's serde_json value or return its wire type error.
     fn object(v: &Value) -> Result<&Rows> {
         v.as_object()
             .ok_or_else(|| "expected a compiler object".into())
     }
+    // verus-boundary 6082c3f6a9fb0c5425cfe823915faed4e62097fd5507359c08007fb592d480a3 Decode a list borrowed from the publisher's serde_json value or return its wire type error.
     fn array(v: &Value) -> Result<&Vec<Value>> {
         v.as_array()
             .ok_or_else(|| "expected a compiler list".into())
     }
+    // verus-boundary 83be63b8e90005f0ec133d038a5fa85ed5bb3065e9ec6dded5f5f0bed9280373 Decode the unit string in a serde_json message without assigning or accepting the unit.
     fn unit(v: &Value) -> Result<&str> {
         v.as_str().ok_or_else(|| "invalid compiler unit".into())
     }
+    // verus-boundary 4e771f90443ad55254967e0fa95975d55500589f312dfa09fbc4bca31b38a4b6 Decode an unsigned JSON number from serde_json without deciding whether the lane is ready.
     fn lane(v: &Value) -> Result<u64> {
         v.as_u64().ok_or_else(|| "invalid compiler lane".into())
     }
 
+    // verus-boundary b3c9d3b2e6939865096c36174aaf442482cb625ff0fdb883cdeadad04fcb7baa Send the plan's kind, version and source as a JSON request to the installed check-compiler-release command and propagate its result.
     pub fn admission(plan: &Value, query: &mut Query<'_>) -> Result<()> {
         query(
             "check-compiler-release",
@@ -493,6 +684,7 @@ pub mod runtime {
     // timeout. A file on stdin also avoids blocking on a full pipe before wait().
     struct Process(PathBuf);
     impl Exec for Process {
+        // verus-boundary 046b4c9063269e72572ae2874cdb208572da9b24844e8a9bcebbf8932e9be454 Feed the original command bytes through a private stdin file, capture both pipes and reap the OS child with process_control's timeout.
         fn command(
             &mut self,
             name: &str,
@@ -524,9 +716,11 @@ pub mod runtime {
                 stderr: o.stderr,
             }))
         }
+        // verus-boundary 877d4d6c3071f28b21b8088469bf262cb33148c10ebb35301a31b8eb51fd7446 Block on the host timer for the interval selected by the retry policy.
         fn pause(&mut self, seconds: u64) {
             std::thread::sleep(Duration::from_secs(seconds))
         }
+        // verus-boundary cea88fc1382e307ecb2010f8baf8d5ff2245ce73656d3941ef5f7ed9a67314f1 Read UTC epoch seconds from the platform clock for GitHub retry and timestamp calculations.
         fn now(&self) -> i64 {
             OffsetDateTime::now_utc().unix_timestamp()
         }
@@ -544,26 +738,12 @@ pub mod runtime {
         page: Option<Saved>,
     }
 
-    fn etag_value(s: &str) -> &str {
-        s.strip_prefix("W/").unwrap_or(s)
-    }
-    fn validator(s: &str) -> bool {
-        etag_value(s)
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .is_some_and(|v| v.bytes().all(|b| b == b'!' || (b'#'..=b'~').contains(&b)))
-    }
     fn parse_response(bytes: Vec<u8>, pages: bool) -> Result<(u16, Headers, Vec<u8>)> {
         let mut headers = Headers::new();
         if pages || !bytes.starts_with(b"HTTP/") {
             return Ok((0, headers, bytes));
         }
-        let (n, skip) = bytes
-            .windows(4)
-            .position(|s| s == b"\r\n\r\n")
-            .map(|i| (i, 4))
-            .or_else(|| bytes.windows(2).position(|s| s == b"\n\n").map(|i| (i, 2)))
-            .ok_or("missing GitHub response body")?;
+        let (n, body) = first_empty_line(&bytes).ok_or("missing GitHub response body")?;
         let head = String::from_utf8_lossy(&bytes[..n]);
         let mut lines = head.lines();
         let status = lines
@@ -576,7 +756,7 @@ pub mod runtime {
                 headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
             }
         }
-        Ok((status, headers, bytes[n + skip..].to_vec()))
+        Ok((status, headers, bytes[body..].to_vec()))
     }
     fn diagnostic(code: u16, headers: &Headers, message: &str) -> String {
         let mut parts = Vec::new();
@@ -613,14 +793,17 @@ pub mod runtime {
         0
     }
     fn delay(headers: &Headers, attempt: u8, limited: bool, now: i64) -> u64 {
-        let mut seconds = 1u64 << attempt;
+        let mut seconds = read_backoff(attempt, limited);
         if !limited {
             return seconds;
         }
-        seconds *= 60;
         if let Some(after) = headers.get("retry-after") {
             use time::format_description::well_known::Rfc2822;
-            if let Ok(n) = after.parse::<u64>() {
+            if let Some(n) = after
+                .parse::<u64>()
+                .ok()
+                .filter(|_| decimal_hint(after.as_bytes()))
+            {
                 seconds = n.max(1);
             } else if let Ok(d) = OffsetDateTime::parse(after, &Rfc2822) {
                 seconds = d.unix_timestamp().saturating_sub(now).max(1) as u64;
@@ -632,6 +815,7 @@ pub mod runtime {
         {
             if let Some(reset) = headers
                 .get("x-ratelimit-reset")
+                .filter(|v| decimal_hint(v.as_bytes()))
                 .and_then(|v| v.parse::<u64>().ok())
             {
                 seconds = seconds.max(reset.saturating_add(1).saturating_sub(now.max(0) as u64));
@@ -654,7 +838,7 @@ pub mod runtime {
             pages: bool,
             conditional: bool,
         ) -> Result<(Vec<u8>, Headers)> {
-            if pages && conditional {
+            if !allow_conditional(pages, conditional) {
                 return Err("only single-page GETs can use conditional requests".into());
             }
             let mut attempt = 0;
@@ -677,7 +861,7 @@ pub mod runtime {
                     if !retry_read(attempt, 0, false, true) {
                         return Err(format!("GitHub {endpoint} timed out").into());
                     }
-                    self.exec.pause(1 << attempt);
+                    self.exec.pause(read_backoff(attempt, false));
                     attempt += 1;
                     continue;
                 };
@@ -686,7 +870,9 @@ pub mod runtime {
                 if status == 304 {
                     let previous = saved
                         .ok_or_else(|| format!("unexpected HTTP 304 for GitHub {endpoint}"))?;
-                    if !etag.is_empty() && etag_value(etag) != etag_value(&previous.etag) {
+                    if !etag.is_empty()
+                        && !same_validator(etag.as_bytes(), previous.etag.as_bytes())
+                    {
                         self.page = None;
                         attempt = 0;
                         continue;
@@ -695,8 +881,8 @@ pub mod runtime {
                 }
                 if output.success {
                     if conditional {
-                        self.page =
-                            cache_page(status, validator(etag), body.len()).then(|| Saved {
+                        self.page = cache_page(status, validator(etag.as_bytes()), body.len())
+                            .then(|| Saved {
                                 endpoint: endpoint.into(),
                                 etag: etag.into(),
                                 body: body.clone(),
@@ -798,8 +984,10 @@ pub mod runtime {
                     return Ok(None);
                 };
                 let action = &reply["action"];
-                if action == "run" {
-                    return Ok(reply["id"].as_u64().filter(|&i| positive(i)));
+                let id = reply["id"].as_u64().unwrap_or_default();
+                let decision = dispatch_decision(action == "run", id, action == "reject");
+                if decision == Some(true) {
+                    return Ok(Some(id));
                 }
                 let reason = [
                     reply["diagnostic"].as_str().unwrap_or_default(),
@@ -809,7 +997,7 @@ pub mod runtime {
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(": ");
-                if action == "reject" {
+                if decision == Some(false) {
                     return Err(format!("GitHub {endpoint}: {reason}").into());
                 }
                 let seconds = reply["seconds"].as_u64().unwrap_or(0);
@@ -828,6 +1016,7 @@ pub mod runtime {
 
     struct Scratch(PathBuf);
     impl Scratch {
+        // verus-boundary c2fe4bd0c02163d93c09374843b9b3ea9e8c0a41d405932b63267143c06f9649 Create the private 0700 request directory under the operating system's temporary directory using the current process id.
         fn new() -> Result<Self> {
             let root = env::temp_dir().join(format!("compiler-coordinator-{}", std::process::id()));
             fs::DirBuilder::new().mode(0o700).create(&root)?;
@@ -835,17 +1024,20 @@ pub mod runtime {
         }
     }
     impl Drop for Scratch {
+        // verus-boundary 8ede8ba408cf094980ba81ce2d057f976efaf8f358db206dcf05bbf9c2cde44e Release this process's temporary request and response files through filesystem removal.
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
 
+    // verus-boundary fde0937d6ec31d3ce2b648809a11bfa45d86c720c4fd0be106ca337ea96fa9b8 Read a plan or pending file through the OS and deserialize the bytes with serde_json.
     fn read(path: &Path) -> Result<Value> {
         Ok(serde_json::from_reader(std::io::BufReader::new(
             fs::File::open(path)?,
         ))?)
     }
 
+    // verus-boundary 5c1572c5059c414e964dfd073a6a68539b947b873ad1712ed54cfc2b3ad72915 Write the request JSON, launch the sibling publisher with its file arguments and decode stdout or surface its stderr and status.
     fn publisher(cmd: &str, request: &Value, data: Option<&Path>, root: &Path) -> Result<Value> {
         let path = root.join("request.json");
         fs::write(&path, serde_json::to_vec(request)?)?;
@@ -1584,6 +1776,7 @@ pub mod runtime {
     }
 }
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f03a289084db3fef577ba9ce03fd8ce7acd4fb118f967dc73ca595a4e9655a8f Forward the coordinator process exit status to the OS.
 fn main() -> std::process::ExitCode {
     runtime::entry()
 }
