@@ -61,6 +61,10 @@ pub mod runtime {
             return Ok(None);
         }
         let manifest: Value = serde_json::from_slice(&fs::read(path)?)?;
+        locked_mathlib(&manifest).map(Some)
+    }
+
+    fn locked_mathlib(manifest: &Value) -> Result<(String, String)> {
         let packages = manifest["packages"]
             .as_array()
             .ok_or("missing manifest packages")?;
@@ -83,7 +87,35 @@ pub mod runtime {
                     || crate::publication_policy::approved_producer(v.as_bytes(), rev.as_bytes())
             })
             .ok_or("expected a mathlib release version")?;
-        Ok(Some((rev.to_owned(), input.to_owned())))
+        Ok((rev.to_owned(), input.to_owned()))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn mathlib_allows_only_the_resolved_commit_or_release() {
+        use serde_json::json;
+        let rev = "b".repeat(40);
+        let mut lock = json!({"packages":[
+            {"name":"other"}, {"name":"mathlib", "rev":rev, "inputRev":rev}
+        ]});
+        for input in [&rev[..], "v4.35.0", "v4.35.0-rc.1"] {
+            lock["packages"][1]["inputRev"] = json!(input);
+            assert_eq!(
+                locked_mathlib(&lock).unwrap(),
+                (rev.clone(), input.to_owned())
+            );
+        }
+        for input in ["main", "", &rev[..39], &"a".repeat(40), &rev.to_uppercase()] {
+            lock["packages"][1]["inputRev"] = json!(input);
+            assert!(locked_mathlib(&lock).is_err(), "{input}");
+        }
+        lock["packages"][1]["inputRev"] = json!(rev);
+        lock["packages"][1]["rev"] = json!("main");
+        assert!(locked_mathlib(&lock).is_err());
+        lock["packages"][1]["rev"] = json!(rev);
+        lock["packages"][0] = lock["packages"][1].clone();
+        assert!(locked_mathlib(&lock).is_err());
+        assert!(locked_mathlib(&json!({"packages":[]})).is_err());
     }
 
     fn checkout(index: &Value) -> Result<Option<String>> {

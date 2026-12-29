@@ -187,6 +187,63 @@ pub mod runtime {
         }
     }
 
+    #[cfg(test)]
+    #[test]
+    fn release_roots_follow_default_lake_targets() {
+        // A target label need not name a module. An explicit glob is still
+        // the entry point when the library declares an empty roots array.
+        let mut package: Package = toml::from_str(
+            r#"
+            name = "example"
+            defaultTargets = ["One", "Two", "App", "Direct", "Nested", "Empty"]
+            [[lean_lib]]
+            name = "One"
+            roots = []
+            globs = ["Lib.Entry"]
+            [[lean_lib]]
+            name = "Two"
+            roots = ["Lib.Root"]
+            [[lean_lib]]
+            name = "Direct"
+            [[lean_lib]]
+            name = "Nested"
+            globs = ["A.*", "B.+"]
+            [[lean_lib]]
+            name = "Empty"
+            roots = []
+            [[lean_lib]]
+            name = "NotSelected"
+            [[lean_exe]]
+            name = "App"
+            root = "Main"
+        "#,
+        )
+        .unwrap();
+        let globs = package.release_globs().unwrap();
+        assert_eq!(package.output(".").unwrap(), Path::new("."));
+        let selected = |name| globs.iter().any(|glob| matches_glob(glob, name));
+        for name in ["Lib.Entry", "Lib.Root", "Main", "Direct", "A", "A.X", "B.X"] {
+            assert!(selected(name), "{name}");
+        }
+        for name in [
+            "One",
+            "Two",
+            "Lib.Entry.X",
+            "B",
+            "AB",
+            "App",
+            "Empty",
+            "NotSelected",
+        ] {
+            assert!(!selected(name), "{name}");
+        }
+        package.defaults.push("Missing".into());
+        assert_eq!(
+            package.release_globs().unwrap_err().to_string(),
+            "unknown default Lake target: Missing"
+        );
+    }
+
     pub(crate) fn clean_path(p: &Path) -> Result<()> {
         if p.as_os_str().is_empty()
             || !p.components().all(|c| matches!(c, Component::Normal(_)))
