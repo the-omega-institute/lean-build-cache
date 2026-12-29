@@ -69,7 +69,7 @@ fn single_lf(mut data: Vec<u8>) -> (out: Vec<u8>)
             #[trigger] data@[i] == 10 || data@[i] == 13,
 {
     let ghost input = data@;
-    while data.len() > 0
+    while data.len() > 0 && (data[data.len()-1] == 10 || data[data.len()-1] == 13)
         invariant
             data@.len() <= input.len() <= 134217728,
             data@ == input.take(data@.len() as int),
@@ -77,13 +77,10 @@ fn single_lf(mut data: Vec<u8>) -> (out: Vec<u8>)
                 #[trigger] input[i] == 10 || input[i] == 13,
         decreases data@.len(),
     {
-        let last = data[data.len() - 1];
-        if last != 10 && last != 13 {
-            break;
-        }
         data.pop();
         proof { vstd::assert_seqs_equal!(data@, input.take(data@.len() as int)); }
     }
+    assert(data@.len() == 0 || (data@.last() != 10 && data@.last() != 13));
     data.push(10);
     proof { vstd::assert_seqs_equal!(data@.drop_last(), input.take(data@.len() - 1)); }
     data

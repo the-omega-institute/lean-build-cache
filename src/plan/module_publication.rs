@@ -46,7 +46,7 @@ pub fn request(
     ensures ({
         let mib = match shard_mib { Some(n) => n, None => 256u64 };
         let count = match workers { Some(n) => n, None => 500u64 };
-        let admitted = env.repository@.len() > 0 && permitted(refs, env, Some("compiler"), false)
+        let admitted = env.repository@ != ""@ && permitted(refs, env, Some("compiler"), false)
             && (kind@ == "compiler"@ || kind@ == ""@)
             && 1 <= mib < 2048 && 1 <= count <= 9007199254740991;
         result.is_ok() == admitted && (result.is_ok() ==> (
