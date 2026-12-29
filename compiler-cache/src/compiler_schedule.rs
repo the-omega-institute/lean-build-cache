@@ -3060,6 +3060,58 @@ pub mod runtime {
             else {captured(xs.drop_first(),ord,parents,owners,cleared(m,ord[key]),ids.union(indices(deps,owners)))}
         }
     }
+    spec fn available(members:Set<Name>,parents:Edges,owners:Set<Name>)->bool {
+        forall|n:Name| #[trigger] members.contains(n) ==> parents[n].subset_of(owners)
+    }
+
+    proof fn captured_ok(xs:Seq<&String>,ord:Degrees,parents:Edges,owners:Degrees,m:Seq<u8>,ids:Set<usize>)
+        ensures (captured(xs,ord,parents,owners,m,ids) is Ok)==available(names_of(xs),parents,owners.dom()),
+        decreases xs.len(),
+    {
+        if xs.len()>0 {
+            let key=xs[0]@;
+            let deps=parents[key];
+            let rest=names_of(xs.drop_first());
+            assert(names_of(xs)==rest.insert(key));
+            assert(names_of(xs).contains(key));
+            if deps.subset_of(owners.dom()) {
+                captured_ok(xs.drop_first(),ord,parents,owners,cleared(m,ord[key]),ids.union(indices(deps,owners)));
+                if available(rest,parents,owners.dom()) {
+                    assert forall|n:Name| #[trigger] names_of(xs).contains(n) implies parents[n].subset_of(owners.dom()) by {
+                        if n!=key {assert(rest.contains(n));}
+                    }
+                }
+                if available(names_of(xs),parents,owners.dom()) {
+                    assert forall |n:Name| #[trigger] rest.contains(n) implies parents[n].subset_of(owners.dom()) by {
+                        assert(names_of(xs).contains(n));
+                    }
+                }
+            }
+        }
+    }
+
+    // A cold prerequisite can be compiled inside the same unit. Only
+    // dependencies in earlier units can become external dependency edges.
+    spec fn closed_prefix(groups:Layers,parents:Edges,count:int)->bool {
+        forall|j:int| 0<=j<count ==> available(#[trigger] groups[j],parents,done(groups.take(j+1)))
+    }
+
+    spec fn first_unavailable(groups:Layers,parents:Edges,i:int)->bool {
+        0<=i<groups.len() && closed_prefix(groups,parents,i)
+            && !available(groups[i],parents,done(groups.take(i+1)))
+    }
+
+    proof fn extend_prefix(groups:Layers,parents:Edges,i:int)
+        requires 0<=i<groups.len(),closed_prefix(groups,parents,i),
+            available(groups[i],parents,done(groups.take(i)).union(groups[i])),
+        ensures closed_prefix(groups,parents,i+1),done(groups.take(i+1))==done(groups.take(i)).union(groups[i]),
+    {
+        assert(groups.take(i+1).drop_last()==groups.take(i));
+        assert(groups.take(i+1).last()==groups[i]);
+        assert forall|j:int| 0<=j<i+1 implies available(#[trigger] groups[j],parents,done(groups.take(j+1))) by {
+            if j!=i {assert(j<i);}
+        }
+    }
     }
 
     #[cfg_attr(verus_keep_ghost,verus_spec(out =>
@@ -3067,7 +3119,7 @@ pub mod runtime {
             members.deep_view().subset_of(parents.deep_view().dom()),
             forall|n:Name| #[trigger] members.deep_view().contains(n) ==>
                ordinal.deep_view().contains_key(n) && ordinal.deep_view()[n]/8<old(restore).0.len(),
-        ensures
+        ensures out.is_ok()==available(members.deep_view(),parents.deep_view(),owners.deep_view().dom()),
             match out {
                 Ok(ids)=>numbers_in(ids@,i) &&
                     captured(T::ordered(members),ordinal.deep_view(),parents.deep_view(),owners.deep_view(),old(restore).0@,Set::empty())==
@@ -3088,10 +3140,15 @@ pub mod runtime {
         let mut ids = Candidates::new();
         let mut it = T::keys(members);
         #[cfg(verus_keep_ghost)]
-        proof! {vstd::assert_sets_equal!(ids@,Set::<usize>::empty());}
+        proof! {
+            vstd::assert_sets_equal!(ids@,Set::<usize>::empty());
+            captured_ok(it.remaining(),ordinal.deep_view(),parents.deep_view(),owners.deep_view(),restore.0@,ids@);
+        }
         #[cfg_attr(verus_keep_ghost,verus_spec(
             invariant bounded_owners(owners.deep_view(),i),numbers_in(ids@,i),
                 members.deep_view().subset_of(parents.deep_view().dom()),
+                (captured(T::ordered(members),ordinal.deep_view(),parents.deep_view(),owners.deep_view(),old(restore).0@,Set::empty()) is Ok)
+                    ==available(members.deep_view(),parents.deep_view(),owners.deep_view().dom()),
                 names_of(it.remaining()).subset_of(members.deep_view()),
                 forall|n:Name| #[trigger] members.deep_view().contains(n) ==>
                   ordinal.deep_view().contains_key(n) && ordinal.deep_view()[n]/8<restore.0.len(),
@@ -3479,6 +3536,7 @@ pub mod runtime {
         exists |keys:Seq<Name>,next:Seq<Names>,before:Map<Name,V>,after:Map<Name,V>,catalog:Map<Name,V>|
             keys.len()==p.groups.len() && next.len()==keys.len() &&
             paired(&req.selection,p,keys,before,catalog) &&
+            closed_prefix(p.groups.deep_view(),p.state.parents.deep_view(),keys.len() as int) &&
             before.dom()==#[trigger] catalog.dom() && before.dom()==#[trigger] after.dom() &&
             (catalog.dom().is_empty()==(keys.len()==0)) && successors_known(next,before.dom()) &&
             ranked_below(before,0) && ranked_below(after,keys.len() as int) &&
@@ -3496,7 +3554,8 @@ pub mod runtime {
             Ok(result)=>exists|p:Prepared<V>| #[trigger] expected_shape::<V::Ops,V>(s,m,w,&p) && assembled(req,&p,result),
             Err(error)=>prepared_result::<V::Ops,V>(s,m,w,Err::<Prepared<V>,V::Fault>(error))
                 || (exists|p:Prepared<V>| #[trigger] expected_shape::<V::Ops,V>(s,m,w,&p) && (
-                    error==V::message("compiler prerequisite scheduled too late"@) ||
+                    (error==V::message("compiler prerequisite scheduled too late"@) &&
+                        exists |i:int| #[trigger] first_unavailable(p.groups.deep_view(),p.state.parents.deep_view(),i)) ||
                     (exists|b:Seq<u8>| #[trigger] V::compressed(b)==Err::<String,V::Fault>(error)) ||
                     (exists|j:int,basis:Option<&String>| 0<=j<p.groups.len() &&
                         #[trigger] V::context_of(p.groups.deep_view()[j],p.state.identities.deep_view(),basis)==Err::<String,V::Fault>(error)) ||
@@ -3557,6 +3616,8 @@ pub mod runtime {
             vstd::assert_sets_equal!(keys.deep_view().to_set(),Set::<Name>::empty());
             vstd::assert_sets_equal!(records(&catalog).dom(),Set::<Name>::empty());
             assert(successors_known(successors@,records(&units).dom()));
+            assert(p.groups.deep_view().take(0)==Seq::<Set<Name>>::empty());
+            vstd::assert_sets_equal!(owners.deep_view().dom(),done(p.groups.deep_view().take(0)));
         }
         #[cfg_attr(verus_keep_ghost,verus_spec(
             invariant
@@ -3571,6 +3632,8 @@ pub mod runtime {
                 ranked_below(records(&units),0),
                 successors_known(successors@,records(&units).dom()),
                 bounded_owners(owners.deep_view(),i),
+                owners.deep_view().dom()==done(p.groups.deep_view().take(i as int)),
+                closed_prefix(p.groups.deep_view(),p.state.parents.deep_view(),i as int),
             decreases p.groups.len()-i,
         ))]
         while i < p.groups.len() {
@@ -3623,8 +3686,22 @@ pub mod runtime {
                 &mut restore,
             ) {
                 Ok(ids) => ids,
-                Err(e) => return Err(V::fault(e)),
+                Err(e) => {
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        let groups=p.groups.deep_view();
+                        assert(groups.take(i+1).drop_last()==groups.take(i as int));
+                        assert(groups.take(i+1).last()==members.deep_view());
+                        assert(done(groups.take(i+1))==owners.deep_view().dom());
+                        assert(first_unavailable(groups,p.state.parents.deep_view(),i as int));
+                    }
+                    return Err(V::fault(e));
+                }
             };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                extend_prefix(p.groups.deep_view(),p.state.parents.deep_view(),i as int);
+            }
             let mut indirect = inherited::<V::Ops>(&candidates, i, &ancestors);
             #[cfg(verus_keep_ghost)]
             let prev: Ghost<(Layers, Set<Name>)> =
