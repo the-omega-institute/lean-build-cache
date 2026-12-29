@@ -652,6 +652,134 @@ where
     Ok(())
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (out is Ok) == valid_hex(digest.spec_bytes()),
+    out matches Ok(sha) ==> sha == digest,
+    out is Err ==> out == Err::<&str,&str>("invalid compiler seed digest"),
+))]
+fn seed_digest(digest: &str) -> Result<&str, &'static str> {
+    if !lowercase_hex(digest.as_bytes(), 64) {
+        return Err("invalid compiler seed digest");
+    }
+    Ok(digest)
+}
+
+// A physical archive always starts with the original bounded member manifest.
+// Its compressed input and its tar header are independent of v2 plan sizing.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires read.requires(()), forall|msg: &str| #[trigger] error.requires((msg,)),
+    ensures out matches Ok(bytes) ==> regular && named && 0 < size <= 134217728
+        && read.ensures((), Ok(bytes)) && bytes@.len() == size,
+        !(regular && named && 0 < size <= 134217728) ==> out is Err,
+))]
+fn manifest_entry<E, R, F>(
+    regular: bool,
+    named: bool,
+    size: u64,
+    read: R,
+    error: F,
+) -> Result<Vec<u8>, E>
+where
+    R: FnOnce() -> Result<Vec<u8>, E>,
+    F: Fn(&'static str) -> E,
+{
+    if !manifest_allowed(regular, named, size) {
+        return Err(error("invalid physical compiler member manifest"));
+    }
+    let bytes = read()?;
+    if bytes.len() as u64 != size {
+        return Err(error("incomplete physical compiler member manifest"));
+    }
+    Ok(bytes)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (out is Ok) == object,
+    out matches Ok(value) ==> value == assembly,
+    !object ==> out == Err::<T,&str>("missing compiler assembly"),
+))]
+fn compiler_assembly<T>(assembly: T, object: bool) -> Result<T, &'static str> {
+    if !object {
+        return Err("missing compiler assembly");
+    }
+    Ok(assembly)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    #[verifier::prophetic]
+    spec fn ordered_names<P: Fn(&str, &str) -> bool>(names: Seq<&str>, precedes: P) -> bool {
+        names.len() > 0 && forall|j:int| 0 < j < names.len() ==>
+            #[trigger] precedes.ensures((names[j-1], names[j]), true)
+    }
+
+    #[verifier::prophetic]
+    spec fn descriptor_accepted<'a,T,E,M,P,B>(members: M, precedes: P, build: B, value: T) -> bool
+    where M: FnOnce() -> Result<Vec<&'a str>, E>,
+        P: Fn(&str,&str) -> bool,
+        B: FnOnce(Vec<&'a str>) -> Result<(T,usize), E>,
+    {
+        exists|names: Vec<&str>, width: usize| #[trigger] build.ensures((names,), Ok((value,width)))
+            && width <= 512 && members.ensures((), Ok(names)) && ordered_names(names@, precedes)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires members.requires(()),
+        forall|a: &str, b: &str| #[trigger] precedes.requires((a,b)),
+        forall|keys: Vec<&str>| #[trigger] build.requires((keys,)),
+        forall|msg: &str| #[trigger] error.requires((msg,)),
+    ensures out matches Ok(value) ==> valid_group &&
+        descriptor_accepted::<T,E,M,P,B>(members, precedes, build, value),
+))]
+fn physical_descriptor<'a, T, E, M, P, B, F>(
+    valid_group: bool,
+    members: M,
+    precedes: P,
+    build: B,
+    error: F,
+) -> Result<T, E>
+where
+    M: FnOnce() -> Result<Vec<&'a str>, E>,
+    P: Fn(&str, &str) -> bool,
+    B: FnOnce(Vec<&'a str>) -> Result<(T, usize), E>,
+    F: Fn(&'static str) -> E,
+{
+    if !valid_group {
+        return Err(error("invalid physical group name"));
+    }
+    let names = members()?;
+    if names.is_empty() {
+        return Err(error("invalid physical compiler members"));
+    }
+    let mut i = 1;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant 1 <= i <= names.len(), valid_group, members.ensures((), Ok(names)),
+            forall|a: &str, b: &str| #[trigger] precedes.requires((a,b)),
+            forall|keys: Vec<&str>| #[trigger] build.requires((keys,)),
+            forall|msg: &str| #[trigger] error.requires((msg,)),
+            forall|j:int| 0 < j < i ==> #[trigger] precedes.ensures((names@[j-1], names@[j]), true),
+        decreases names.len() - i,
+    ))]
+    while i < names.len() {
+        if !precedes(names[i - 1], names[i]) {
+            return Err(error("invalid physical compiler members"));
+        }
+        i += 1;
+    }
+    let (value, width) = build(names)?;
+    if width > 512 {
+        return Err(error("compiler key too long"));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(build.ensures((names,), Ok((value,width))));
+        assert(ordered_names(names@, precedes));
+        assert(descriptor_accepted::<T,E,M,P,B>(members, precedes, build, value));
+    }
+    Ok(value)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -819,14 +947,12 @@ pub(crate) mod runtime {
         Ok(selected)
     }
 
+    // verus-boundary f97a4df0f60d42d9c28dde73f1a08d5d0a009df69fc96e9364dd8b0624d39f70 Project the seed owner and digest from the serde plan before seed_digest checks its canonical bytes.
     fn seed<'a>(plan: &'a Value, name: &str) -> Result<&'a str> {
         let seeds = &plan["compiler_dag"]["seeds"];
         let key = field(&seeds["owners"], name)?;
         let sha = field(&seeds["rows"][key], "sha256")?;
-        if !lowercase_hex(sha.as_bytes(), 64) {
-            return Err("invalid compiler seed digest".into());
-        }
-        Ok(sha)
+        Ok(seed_digest(sha)?)
     }
     // verus-boundary 77c988f68f18746ab91de03e3f4909072277b74fb590a0de8e4dda84ac8eb4e8 Serialize the ordered input map and both fingerprints into the serde assembly descriptor.
     fn bind(row: &mut Value, outputs: &BTreeMap<&str, &str>) -> Result<()> {
@@ -880,6 +1006,7 @@ pub(crate) mod runtime {
         Ok(Value::Object(rows))
     }
 
+    // verus-boundary a4747d7fce4afb311b5623b49d976a81c964d01390b384b1967f99dbb154a6a8 Read the first raw gzip/tar entry under the original stream limits, then decode JSON and supply its first sorted member to compiler_assembly. manifest_entry checks header and byte count.
     pub fn origin(input: impl Read) -> Result<Value> {
         const LIMIT: u64 = 128 * 1024 * 1024;
         let gzip = flate2::read::GzDecoder::new(input.take(LIMIT));
@@ -888,50 +1015,49 @@ pub(crate) mod runtime {
         let mut first = entries.next().ok_or("missing compiler manifest")??;
         let header = first.header();
         let size = header.size()?;
-        if !manifest_allowed(
+        let bytes = manifest_entry(
             header.entry_type().is_file(),
             header.path_bytes().as_ref() == b"shard-members.json",
             size,
-        ) {
-            return Err("invalid physical compiler member manifest".into());
-        }
-        let mut bytes = Vec::new();
-        if first.read_to_end(&mut bytes)? as u64 != size {
-            return Err("incomplete physical compiler member manifest".into());
-        }
+            || {
+                let mut bytes = Vec::new();
+                first.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            },
+            |msg| -> Box<dyn std::error::Error> { msg.into() },
+        )?;
         let members: Rows = serde_json::from_slice(&bytes)?;
         let mut names = members.keys().collect::<Vec<_>>();
         names.sort_unstable();
         let first = names.first().ok_or("empty compiler manifest")?;
-        let mut origin = members[*first]["compiler_assembly"].clone();
-        if !origin.is_object() {
-            return Err("missing compiler assembly".into());
-        }
+        let assembly = &members[*first]["compiler_assembly"];
+        let mut origin = compiler_assembly(assembly, assembly.is_object())?.clone();
         origin["members"] = json!(names);
         Ok(origin)
     }
 
+    // verus-boundary 4912515ebb9a04bcc4bec1d39cd50c2ae734051faba5aa5e15bbed2af7a6c4c9 Supply the original group predicate, serde members, native string ordering and character count, and fingerprint wire inputs to physical_descriptor.
     pub(crate) fn physical_row(plan: &Value, group: &str, names: &Value) -> Result<Value> {
-        if !crate::shard_plan::runtime::valid_name(group) {
-            return Err("invalid physical group name".into());
-        }
-        let members = strings(names)?;
-        if members.is_empty() || members.windows(2).any(|m| m[0] >= m[1]) {
-            return Err("invalid physical compiler members".into());
-        }
-        let keys = members
-            .iter()
-            .map(|name| Ok(json!([name, field(&plan["targets"][*name], "key")?])))
-            .collect::<Result<Vec<_>>>()?;
-        let fp = fingerprint(&json!([
-            [plan["schema"], "compiler"],
-            plan["mathlib"],
-            keys
-        ]))?;
-        let key = format!("{}-{group}.tar.gz", field(plan, "mathlib_version")?);
-        if key.chars().count() > 512 {
-            return Err("compiler key too long".into());
-        }
+        let (key, fp) = physical_descriptor(
+            crate::shard_plan::runtime::valid_name(group),
+            || strings(names),
+            |a, b| a < b,
+            |members| {
+                let keys = members
+                    .iter()
+                    .map(|name| Ok(json!([name, field(&plan["targets"][*name], "key")?])))
+                    .collect::<Result<Vec<_>>>()?;
+                let fp = fingerprint(&json!([
+                    [plan["schema"], "compiler"],
+                    plan["mathlib"],
+                    keys
+                ]))?;
+                let key = format!("{}-{group}.tar.gz", field(plan, "mathlib_version")?);
+                let width = key.chars().count();
+                Ok(((key, fp), width))
+            },
+            |msg| msg.into(),
+        )?;
         Ok(json!({"key":key,"fingerprint":fp,"members":names,"artifact_kind":"compiler"}))
     }
 
@@ -1483,6 +1609,96 @@ pub(crate) mod runtime {
         assert_eq!(
             restore(&[0], 0),
             Err("compiler restore scope exceeds module count".into())
+        );
+    }
+
+    #[test]
+    fn physical_manifest_must_be_first_regular_and_bounded() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        use tar::{EntryType, Header};
+
+        // A valid gzip stream with a raw first header permits oversized or
+        // truncated tar entries without allocating the declared payload.
+        let read = |path: &str, kind: EntryType, size: u64, bytes: &[u8]| {
+            let mut header = Header::new_gnu();
+            header.set_path(path).unwrap();
+            header.set_entry_type(kind);
+            header.set_size(size);
+            header.set_cksum();
+            let mut compressed = GzEncoder::new(Vec::new(), Compression::fast());
+            compressed.write_all(header.as_bytes()).unwrap();
+            compressed.write_all(bytes).unwrap();
+            let archive = compressed.finish().unwrap();
+            origin(archive.as_slice()).map_err(|e| e.to_string())
+        };
+        let name = "shard-members.json";
+        let raw = br#"{"Z":{},"A":{"compiler_assembly":{"group":"G","origins":{}}}}"#;
+        let regular = EntryType::Regular;
+        let size = raw.len() as u64;
+        let limit = 128 * 1024 * 1024;
+        assert_eq!(
+            read(name, regular, size, raw).unwrap(),
+            json!({"group":"G","members":["A","Z"],"origins":{}})
+        );
+        for (path, kind, bytes) in [
+            ("index.json", regular, size),
+            (name, EntryType::Directory, size),
+            (name, regular, 0),
+            (name, regular, limit + 1),
+            ("compiler-plan-v2.json", regular, 1_073_741_824),
+        ] {
+            assert_eq!(
+                read(path, kind, bytes, raw).unwrap_err(),
+                "invalid physical compiler member manifest"
+            );
+        }
+        assert!(manifest_allowed(true, true, limit));
+        assert!(read(name, regular, size + 1, raw).is_err());
+        assert_eq!(
+            read(name, regular, 2, b"{}").unwrap_err(),
+            "empty compiler manifest"
+        );
+        let wrong = br#"{"A":{},"B":{"compiler_assembly":{"group":"G"}}}"#;
+        assert_eq!(
+            read(name, regular, wrong.len() as u64, wrong).unwrap_err(),
+            "missing compiler assembly"
+        );
+    }
+
+    #[test]
+    fn physical_rows_keep_member_and_key_boundaries() {
+        let mut plan = json!({"schema":"lean-module-shards-v1","mathlib":"M",
+            "mathlib_version":"x","targets":{"A":{"key":"y"},"B":{"key":"z"}}});
+        for names in [json!([]), json!(["A", "A"]), json!(["B", "A"])] {
+            assert_eq!(
+                physical_row(&plan, "G", &names).unwrap_err().to_string(),
+                "invalid physical compiler members"
+            );
+        }
+        assert_eq!(
+            physical_row(&plan, "A..B", &Value::Null)
+                .unwrap_err()
+                .to_string(),
+            "invalid physical group name"
+        );
+        let members = json!(["A", "B"]);
+        let key_limit = 512 - "-G.tar.gz".len();
+        plan["mathlib_version"] = json!("é".repeat(key_limit));
+        let row = physical_row(&plan, "G", &members).unwrap();
+        assert_eq!(field(&row, "key").unwrap().chars().count(), 512);
+        plan["mathlib_version"] = json!("é".repeat(key_limit + 1));
+        assert_eq!(
+            physical_row(&plan, "G", &members).unwrap_err().to_string(),
+            "compiler key too long"
+        );
+        plan["compiler_dag"] =
+            json!({"seeds":{"owners":{"A":"seed"},"rows":{"seed":{"sha256":"e".repeat(64)}}}});
+        assert_eq!(seed(&plan, "A").unwrap(), "e".repeat(64));
+        plan["compiler_dag"]["seeds"]["rows"]["seed"]["sha256"] = json!("E".repeat(64));
+        assert_eq!(
+            seed(&plan, "A").unwrap_err().to_string(),
+            "invalid compiler seed digest"
         );
     }
 
