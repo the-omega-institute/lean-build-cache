@@ -99,6 +99,8 @@ pub mod runtime {
     #[derive(Deserialize)]
     struct Package {
         name: String,
+        #[serde(default, rename = "defaultTargets")]
+        defaults: Vec<String>,
         #[serde(rename = "buildDir")]
         build: Option<PathBuf>,
         #[serde(default)]
@@ -144,18 +146,44 @@ pub mod runtime {
                         .unwrap_or(std::slice::from_ref(&lib.name));
                     roots.iter().any(|r| {
                         name == r || name.strip_prefix(r).is_some_and(|s| s.starts_with('.'))
-                    }) || lib.globs.as_deref().unwrap_or_default().iter().any(|glob| {
-                        if let Some(prefix) =
-                            glob.strip_suffix(".*").or_else(|| glob.strip_suffix(".+"))
-                        {
-                            name.strip_prefix(prefix).is_some_and(|s| {
-                                s.starts_with('.') || (s.is_empty() && glob.ends_with(".*"))
-                            })
-                        } else {
-                            name == glob
-                        }
-                    })
+                    }) || lib
+                        .globs
+                        .as_deref()
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|glob| matches_glob(glob, name))
                 })
+        }
+
+        fn release_globs(&self) -> Result<Names> {
+            let mut globs = Names::new();
+            for target in &self.defaults {
+                if let Some(lib) = self.lean_lib.iter().find(|lib| &lib.name == target) {
+                    // Lake defaults globs to Glob.one for each root, even with roots = [].
+                    globs.extend(
+                        lib.globs
+                            .as_ref()
+                            .or(lib.roots.as_ref())
+                            .map_or(std::slice::from_ref(target), Vec::as_slice)
+                            .iter()
+                            .cloned(),
+                    );
+                } else if let Some(exe) = self.lean_exe.iter().find(|exe| &exe.name == target) {
+                    globs.insert(exe.root.as_ref().unwrap_or(target).clone());
+                } else {
+                    return Err(format!("unknown default Lake target: {target}").into());
+                }
+            }
+            Ok(globs)
+        }
+    }
+
+    fn matches_glob(glob: &str, name: &str) -> bool {
+        if let Some(prefix) = glob.strip_suffix(".*").or_else(|| glob.strip_suffix(".+")) {
+            name.strip_prefix(prefix)
+                .is_some_and(|s| s.starts_with('.') || (s.is_empty() && glob.ends_with(".*")))
+        } else {
+            name == glob
         }
     }
 
@@ -418,8 +446,20 @@ pub mod runtime {
         let interface = binding
             .as_ref()
             .map_or(Path::new(INTERFACE), |b| b.source_dir.as_path());
+        let single = !archive
+            && manifest.is_none()
+            && binding.is_none()
+            && !regular_pin("Reg/lakefile.toml")?
+            && !regular_pin("tools/lean-inspector-reg/lakefile.toml")?
+            && !regular_pin("tools/lean-inspector-interface/lakefile.toml")?
+            && !Path::new("src/D5Checks/host_lake.py").is_file();
         let mut packages = BTreeMap::new();
-        for dir in [".", "Reg", REG, INTERFACE] {
+        let dirs: &[&str] = if single {
+            &["."]
+        } else {
+            &[".", "Reg", REG, INTERFACE]
+        };
+        for &dir in dirs {
             if dir == INTERFACE && binding.is_some() {
                 continue;
             }
@@ -428,8 +468,14 @@ pub mod runtime {
             packages.insert(dir, (pkg, build));
         }
         let mut sources = BTreeSet::new();
-        let mut roots = vec!["D5", "Reg", "src", "Trureturing.lean"];
-        if !inspector_sources(&root, &mut sources, binding.is_some(), manifest.as_deref())? {
+        let mut roots = if single {
+            vec!["*.lean"]
+        } else {
+            vec!["D5", "Reg", "src", "Trureturing.lean"]
+        };
+        if !single
+            && !inspector_sources(&root, &mut sources, binding.is_some(), manifest.as_deref())?
+        {
             roots.push(INSPECTOR);
             if binding.is_none() {
                 roots.push(INTERFACE);
@@ -460,22 +506,30 @@ pub mod runtime {
         );
         let mut modules = BTreeMap::new();
         let mut release_roots = Names::new();
+        let globs = single
+            .then(|| packages["."].0.release_globs())
+            .transpose()?;
         for p in sources {
             if !lean_file(&p) {
                 continue;
             }
             installed(&root, &p)?;
-            let relative = p
-                .strip_prefix("src")
-                .or_else(|_| p.strip_prefix(INSPECTOR))
-                .or_else(|_| p.strip_prefix(interface))
-                .unwrap_or(&p);
+            let relative = if single {
+                &p
+            } else {
+                p.strip_prefix("src")
+                    .or_else(|_| p.strip_prefix(INSPECTOR))
+                    .or_else(|_| p.strip_prefix(interface))
+                    .unwrap_or(&p)
+            };
             let name = relative
                 .with_extension("")
                 .to_str()
                 .ok_or("non-UTF8 source")?
                 .replace('/', ".");
-            let owner = if p.starts_with(INSPECTOR) {
+            let owner = if single {
+                "."
+            } else if p.starts_with(INSPECTOR) {
                 if packages[REG].0.owns(&name) {
                     REG
                 } else {
@@ -501,8 +555,23 @@ pub mod runtime {
             if modules.insert(name.clone(), row).is_some() {
                 return Err(format!("ambiguous module ownership: {name}").into());
             }
-            if p.starts_with("D5") || p.starts_with("Reg") || p == Path::new("Trureturing.lean") {
+            if let Some(globs) = &globs {
+                if globs.iter().any(|glob| matches_glob(glob, &name)) {
+                    release_roots.insert(name);
+                }
+            } else if p.starts_with("D5")
+                || p.starts_with("Reg")
+                || p == Path::new("Trureturing.lean")
+            {
                 release_roots.insert(name);
+            }
+        }
+        if let Some(globs) = globs {
+            for glob in globs {
+                if !glob.ends_with(".*") && !glob.ends_with(".+") && !release_roots.contains(&glob)
+                {
+                    return Err(format!("unknown Lean module: {glob}").into());
+                }
             }
         }
         Ok(Inventory {

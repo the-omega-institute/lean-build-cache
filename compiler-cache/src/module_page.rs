@@ -79,7 +79,10 @@ pub mod runtime {
             .ok_or("invalid mathlib revision")?;
         let input = package["inputRev"]
             .as_str()
-            .filter(|v| version(v))
+            .filter(|v| {
+                version(v)
+                    || crate::publication_policy::approved_producer(v.as_bytes(), rev.as_bytes())
+            })
             .ok_or("expected a mathlib release version")?;
         Ok(Some((rev.to_owned(), input.to_owned())))
     }
