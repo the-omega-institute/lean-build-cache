@@ -1829,3 +1829,225 @@ fn projection_preserves_chunk_order_and_the_original_malformed_scope_errors() {
             .is_empty()
     );
 }
+
+#[test]
+fn failed_matrix_only_revokes_unavailable_prerequisites_and_prefers_fresh_receipts() {
+    let (plan, pending) = example(&[&[], &[], &[], &[0, 1], &[]], &[&[3]]);
+    for matrix in [true, false] {
+        let mut schedule = Schedule::new(
+            &plan,
+            pending.clone(),
+            json!({key(0):"old",key(1):"stale",key(2):"sibling"}),
+            &mut admit,
+        )
+        .unwrap();
+        schedule.waiting.clear();
+        let failed = vec![(
+            123,
+            4,
+            "units".into(),
+            vec![json!(key(3))],
+            "failure".into(),
+        )];
+        let active = Active::from([(5, ("units".into(), vec![json!(key(4))]))]);
+        let fresh = json!({key(0):"new"});
+        let mut order = Vec::new();
+        let mut refreshes = Vec::new();
+        let result=recover_dispatch(&mut schedule,&failed,&active,json!({}),matrix,&mut |phase|{
+            refreshes.push(phase.to_owned());
+            Ok((fresh.clone(),None))
+        },&mut |cmd,request|{
+            order.push(cmd.to_owned());
+            match cmd {
+                "check-compiler-results"=>{
+                    assert_eq!(request["receipts"],fresh);
+                    assert_eq!(request["units"],json!({key(0):plan["compiler_dag"]["units"][key(0)]}));
+                    Ok(Value::Null)
+                }
+                "compiler-receipt-scopes"=>{
+                    assert!(matrix);
+                    assert_eq!(request["groups"],json!([["units",[key(3)]]]));
+                    Ok(json!([[key(0),key(1)]]))
+                }
+                "recover-compiler-dispatch"=>{
+                    assert_eq!(request["affected"],if matrix{json!([key(0),key(1)])}else{json!([])});
+                    assert_eq!(request["running"],json!([key(4)]));
+                    assert_eq!(request["fresh"],json!([key(0)]));
+                    assert_eq!(request["received"],json!([key(0),key(1),key(2)]));
+                    assert_eq!(request["pending"],Value::Null);
+                    let (received,waiting)=if matrix{(json!([key(0),key(2)]),json!([key(1),key(3)]))}else{(json!([key(0)]),json!([key(1),key(2),key(3)]))};
+                    Ok(json!({"received":received,"waiting":waiting,"lanes":[0],"finished":[],"error":null,"counts":[1],"attempts":{format!("units/{}",key(3)):[123]}}))
+                }
+                _=>panic!("{cmd}"),
+            }
+        }).unwrap();
+        assert_eq!(refreshes, ["units"]);
+        assert_eq!(
+            order,
+            if matrix {
+                vec![
+                    "check-compiler-results",
+                    "compiler-receipt-scopes",
+                    "recover-compiler-dispatch",
+                ]
+            } else {
+                vec!["check-compiler-results", "recover-compiler-dispatch"]
+            }
+        );
+        assert_eq!(result, json!({format!("units/{}",key(3)):[123]}));
+        assert_eq!(schedule.receipts[&key(0)], "new");
+        assert!(!schedule.receipts.contains_key(&key(1)));
+        assert_eq!(
+            schedule.receipts.get(&key(2)),
+            matrix.then_some(&json!("sibling"))
+        );
+        assert_eq!(
+            schedule.waiting,
+            if matrix {
+                [key(1), key(3)].into()
+            } else {
+                [key(1), key(2), key(3)].into()
+            }
+        );
+    }
+}
+
+#[test]
+fn broken_recovery_reply_cannot_publish_a_partial_snapshot() {
+    let (plan, pending) = example(&[&[], &[0]], &[&[1]]);
+    for (field, bad) in [
+        ("received", json!([key(9)])),
+        ("received", json!([key(0), key(0)])),
+        ("received", json!([1])),
+        ("waiting", json!([0])),
+        ("lanes", json!([-1])),
+        ("finished", json!(["x"])),
+        ("counts", json!([])),
+        ("attempts", json!(null)),
+        ("error", json!(false)),
+    ] {
+        let mut schedule = Schedule::new(
+            &plan,
+            pending.clone(),
+            json!({key(0):"preserved"}),
+            &mut admit,
+        )
+        .unwrap();
+        schedule.lanes.clear();
+        let failed = vec![(91, 8, "shards".into(), vec![json!(0)], "failure".into())];
+        let mut state = json!({"received":[],"waiting":[key(0),key(1)],"lanes":[0],"finished":[],"error":null,"counts":[1],"attempts":{"shards/0":[91]}});
+        state[field] = bad;
+        let result = recover_dispatch(
+            &mut schedule,
+            &failed,
+            &Active::new(),
+            json!({}),
+            false,
+            &mut |_| Ok((json!({}), Some(json!({"lanes":[0]})))),
+            &mut |cmd, _| {
+                assert_eq!(cmd, "recover-compiler-dispatch");
+                Ok(state.clone())
+            },
+        );
+        assert!(result.is_err(), "{field}");
+        assert_eq!(
+            json!(schedule.receipts),
+            json!({key(0):"preserved"}),
+            "{field}"
+        );
+        assert_eq!(schedule.waiting, [key(1)].into(), "{field}");
+        assert!(
+            schedule.lanes.is_empty() && schedule.finished.is_empty(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn recovery_commits_validated_state_even_when_attempts_run_out() {
+    let (plan, pending) = example(&[&[], &[]], &[&[1]]);
+    let mut schedule = Schedule::new(&plan, pending, json!({}), &mut admit).unwrap();
+    schedule.waiting.clear();
+    schedule.lanes.clear();
+    let failed = vec![
+        (13, 4, "units".into(), vec![json!(key(0))], "failure".into()),
+        (14, 5, "shards".into(), vec![json!(0)], "failure".into()),
+    ];
+    let msg = "compiler units batch 4 ended failure; child runs [11, 12, 13]";
+    let attempts = json!({format!("units/{}",key(0)):[11,12]});
+    let err=recover_dispatch(&mut schedule,&failed,&Active::new(),attempts.clone(),true,&mut |phase|{
+        assert_eq!(phase,"shards");
+        Ok((json!({key(1):"ok"}),Some(json!({"lanes":[]}))))
+    },&mut |cmd,req|match cmd {
+        "check-compiler-results"=>Ok(Value::Null),
+        "compiler-receipt-scopes"=>Ok(json!([[],[]])),
+        "recover-compiler-dispatch"=>{
+            assert_eq!(req["attempts"],attempts);
+            Ok(json!({"received":[key(1)],"waiting":[key(0)],"lanes":[],"finished":[0],"error":msg,"counts":[1,0],"attempts":{format!("units/{}",key(0)):[11,12,13]}}))
+        },
+        _=>panic!("{cmd}"),
+    }).unwrap_err();
+    assert_eq!(err.to_string(), msg);
+    assert_eq!(schedule.receipts[&key(1)], "ok");
+    assert_eq!(schedule.waiting, [key(0)].into());
+    assert_eq!(schedule.finished, [0].into());
+}
+
+#[test]
+fn validation_and_scope_faults_stop_before_recovery_selection() {
+    let (plan, pending) = example(&[&[], &[0]], &[&[1]]);
+    let failed = vec![(91, 8, "units".into(), vec![json!(key(1))], "failure".into())];
+    let commands = [
+        "check-compiler-results",
+        "compiler-receipt-scopes",
+        "recover-compiler-dispatch",
+    ];
+    for stop in 0..=commands.len() {
+        let mut schedule = Schedule::new(
+            &plan,
+            pending.clone(),
+            json!({key(0):"previous"}),
+            &mut admit,
+        )
+        .unwrap();
+        schedule.waiting.clear();
+        let mut seen = 0;
+        let err = recover_dispatch(
+            &mut schedule,
+            &failed,
+            &Active::new(),
+            json!({}),
+            true,
+            &mut |_| {
+                if stop == 0 {
+                    Err("refresh failed".into())
+                } else {
+                    Ok((json!({key(0):"new"}), None))
+                }
+            },
+            &mut |cmd, _| {
+                assert_eq!(cmd, commands[seen]);
+                seen += 1;
+                if seen == stop {
+                    Err(cmd.to_owned().into())
+                } else if seen == 1 {
+                    Ok(Value::Null)
+                } else {
+                    Ok(json!([[key(0)]]))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            if stop == 0 {
+                "refresh failed"
+            } else {
+                commands[stop - 1]
+            }
+        );
+        assert_eq!(seen, stop);
+        assert_eq!(schedule.receipts[&key(0)], "previous");
+        assert!(schedule.waiting.is_empty());
+    }
+}

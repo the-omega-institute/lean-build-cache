@@ -1807,6 +1807,167 @@ fn collect_scopes<T: ScopeBatches>(io: &mut T, len: usize) -> Result<Vec<T::Row>
     Ok(rows)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn preferred<T:ScopeWire>(old:Map<Seq<char>,T>,fresh:Map<Seq<char>,T>)->Map<Seq<char>,T> {
+    Map::new(old.dom()+fresh.dom(),
+        |k|if fresh.contains_key(k){fresh[k]}else{old[k]})
+}
+}
+
+// The publisher selects the keys. Recover exactly those entries from the
+// refreshed inventory, falling back to previously validated siblings.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures match out {
+        Ok(rows)=>scope_prefix(preferred(T::entries(stock),T::entries(fresh)),values@,values.len() as int)==Some(T::entries(&rows)),
+        Err(_)=>scope_prefix(preferred(T::entries(stock),T::entries(fresh)),values@,values.len() as int) is None,
+    },
+))]
+fn recovery_rows<T: ScopeWire>(
+    stock: &T::Object,
+    fresh: &T::Object,
+    values: &[T],
+) -> Result<T::Object, &'static str> {
+    let mut rows = T::empty();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=values.len(),
+            scope_prefix(preferred(T::entries(stock),T::entries(fresh)),values@,i as int)==Some(T::entries(&rows)),
+        decreases values.len()-i,
+    ))]
+    while i < values.len() {
+        let Some(key) = values[i].unit_id() else {
+            #[cfg(verus_keep_ghost)]
+            proof! {poisoned_scope(preferred(T::entries(stock),T::entries(fresh)),values@,i+1,values.len() as int);}
+            return Err("invalid compiler unit");
+        };
+        let source = if T::has(fresh, key) { fresh } else { stock };
+        if !valid_scope(T::has(source, key), !T::has(&rows, key)) {
+            #[cfg(verus_keep_ghost)]
+            proof! {poisoned_scope(preferred(T::entries(stock),T::entries(fresh)),values@,i+1,values.len() as int);}
+            return Err("unknown or duplicate recovered receipt");
+        }
+        T::copy_one(&mut rows, source, key);
+        i += 1;
+    }
+    Ok(rows)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures (out@=="shards"@ <==> exists|i:int| 0<=i<phases.len() && (#[trigger] phases@[i])@=="shards"@),
+            out@=="units"@ || out@=="shards"@,
+))]
+fn recovery_phase(phases: &[&str]) -> &'static str {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=phases.len(),
+            forall|j:int| 0<=j<i ==> (#[trigger] phases@[j])@!="shards"@,
+        decreases phases.len()-i,
+    ))]
+    while i < phases.len() {
+        if phases[i] == "shards" {
+            return "shards";
+        }
+        i += 1;
+    }
+    "units"
+}
+
+// Install all four collections together. An invalid reply changes none of
+// them. A well-formed retry-budget error still carries the last good snapshot.
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    match decoded {
+        Err(e)=>out==Err::<R,E>(e) && *final(receipts)==*old(receipts) && *final(waiting)==*old(waiting)
+            && *final(lanes)==*old(lanes) && *final(finished)==*old(finished),
+        Ok((a,b,c,d,r))=>out==r && *final(receipts)==a && *final(waiting)==b
+            && *final(lanes)==c && *final(finished)==d,
+    },
+))]
+fn install_recovery<A, B, C, R, E>(
+    receipts: &mut A,
+    waiting: &mut B,
+    lanes: &mut C,
+    finished: &mut C,
+    decoded: Result<(A, B, C, C, Result<R, E>), E>,
+) -> Result<R, E> {
+    let (a, b, c, d, outcome) = decoded?;
+    *receipts = a;
+    *waiting = b;
+    *lanes = c;
+    *finished = d;
+    outcome
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+enum RecoveryCall<S,R,E>{
+    Check(Result<(),E>),
+    Scopes(Result<S,E>),
+    Select(Option<S>,Result<R,E>),
+}
+trait RecoveryIo {
+    type Scopes;
+    type Reply;
+    type Error;
+    spec fn trace(&self)->Seq<RecoveryCall<Self::Scopes,Self::Reply,Self::Error>>;
+    fn validate(&mut self)->(r:Result<(),Self::Error>)
+        ensures final(self).trace()==old(self).trace().push(RecoveryCall::Check(r));
+    fn affected(&mut self)->(r:Result<Self::Scopes,Self::Error>)
+        ensures final(self).trace()==old(self).trace().push(RecoveryCall::Scopes(r));
+    fn select(&mut self,scope:Option<Self::Scopes>)->(r:Result<Self::Reply,Self::Error>)
+        ensures final(self).trace()==old(self).trace().push(RecoveryCall::Select(scope,r));
+}
+spec fn checked_recovery<S,R,E>(log:Seq<RecoveryCall<S,R,E>>,i:int,matrix:bool,out:Result<R,E>)->bool{
+    0<=i<log.len() && if matrix {
+        match log[i] {
+            RecoveryCall::Scopes(Err(e))=>i+1==log.len() && out==Err(e),
+            RecoveryCall::Scopes(Ok(s))=>i+2==log.len() && log[i+1]==RecoveryCall::Select(Some(s),out),
+            _=>false,
+        }
+    } else { i+1==log.len() && log[i]==RecoveryCall::Select(None,out) }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait RecoveryIo {
+    type Scopes;
+    type Reply;
+    type Error;
+    fn validate(&mut self) -> Result<(), Self::Error>;
+    fn affected(&mut self) -> Result<Self::Scopes, Self::Error>;
+    fn select(&mut self, scope: Option<Self::Scopes>) -> Result<Self::Reply, Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures ({
+        let log=final(io).trace();
+        let i=old(io).trace().len() as int;
+        log.take(i)==old(io).trace() && i<log.len() &&
+        if nonempty {
+            match log[i] {
+                RecoveryCall::Check(Err(e))=>i+1==log.len() && out==Err(e),
+                RecoveryCall::Check(Ok(()))=>checked_recovery(log,i+1,matrix,out),
+                _=>false,
+            }
+        } else {checked_recovery(log,i,matrix,out)}
+    }),
+))]
+fn request_recovery<T: RecoveryIo>(
+    io: &mut T,
+    nonempty: bool,
+    matrix: bool,
+) -> Result<T::Reply, T::Error> {
+    if nonempty {
+        io.validate()?;
+    }
+    let scope = if matrix { Some(io.affected()?) } else { None };
+    io.select(scope)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==(s@=="units"@)))]
+fn unit_phase(s: &str) -> bool {
+    s == "units"
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2077,7 +2238,7 @@ pub mod runtime {
         fn has(map: &Rows, key: &str) -> bool {
             map.contains_key(key)
         }
-        // verus-boundary ec30551648966f7ff1d53753abd7ffdd3280eb10572022ee1e7b02ca39be69b9 Insert a clone of the existing JSON receipt under its original key after one_scope checks membership and uniqueness.
+        // verus-boundary ec30551648966f7ff1d53753abd7ffdd3280eb10572022ee1e7b02ca39be69b9 Insert a clone of the existing JSON receipt under its original key after one_scope or recovery_rows checks membership and uniqueness.
         fn copy_one(dest: &mut Rows, source: &Rows, key: &str) {
             dest.insert(key.to_owned(), source[key].clone());
         }
@@ -3210,6 +3371,82 @@ pub mod runtime {
     type Failed = (u64, u64, String, Vec<Value>, String);
     type Refresh<'a> = dyn FnMut(&str) -> Result<(Value, Option<Value>)> + 'a;
 
+    #[derive(serde::Deserialize)]
+    struct RecoveryReply {
+        received: Vec<Value>,
+        waiting: Keys,
+        lanes: Lanes,
+        finished: Lanes,
+        counts: Vec<u64>,
+        attempts: BTreeMap<String, Vec<u64>>,
+        error: Value,
+    }
+
+    struct RecoveryRequest<'a, 'p, 'q> {
+        schedule: &'a Schedule<'p>,
+        failed: &'a [Failed],
+        active: &'a Active,
+        attempts: Value,
+        fresh: &'a Rows,
+        pending: Option<Value>,
+        query: &'a mut Query<'q>,
+    }
+
+    impl RecoveryIo for RecoveryRequest<'_, '_, '_> {
+        type Error = Box<dyn std::error::Error>;
+        type Scopes = Keys;
+        type Reply = Value;
+
+        // verus-boundary ddee24b810043c1bdb16b872712289763cc305b1b153b4319e7f5f9ea48ca25e Project the JSON plan entries present in the refreshed inventory into the original check-compiler-results request, including all received keys for validation.
+        fn validate(&mut self) -> Result<()> {
+            let selected: Rows = self
+                .fresh
+                .keys()
+                .filter_map(|k| self.schedule.units.get(k).map(|v| (k.clone(), v.clone())))
+                .collect();
+            (self.query)(
+                "check-compiler-results",
+                &json!({"units":selected,"receipts":self.fresh}),
+            )?;
+            Ok(())
+        }
+        // verus-boundary 75a0565e9e3f3804e0430088033c1e1d45c914cf95e32d0c71f2dd724ead66b8 Bind the failed assignments to the receipt scope callback and collect the union of keys in its projected JSON maps.
+        fn affected(&mut self) -> Result<Keys> {
+            let groups: Vec<_> = self
+                .failed
+                .iter()
+                .map(|f| (f.2.clone(), f.3.clone()))
+                .collect();
+            let mut affected = Keys::new();
+            for scope in self.schedule.receipt_groups(&groups, self.query)? {
+                affected.extend(object(&scope)?.keys().cloned());
+            }
+            Ok(affected)
+        }
+        // verus-boundary b121a0c86bd1f55c86f025d2f95d18e0844aba2dd98046e0c2f4866786e85153 Serialize the ordered schedule, running unit keys, refreshed inventory and optional matrix scopes for recover-compiler-dispatch and return its wire reply.
+        fn select(&mut self, scope: Option<Keys>) -> Result<Value> {
+            let matrix = scope.is_some();
+            let affected = scope.unwrap_or_default();
+            let schedule = self.schedule;
+            let running = self
+                .active
+                .values()
+                .filter(|g| unit_phase(&g.0))
+                .flat_map(|g| g.1.iter())
+                .map(unit)
+                .collect::<Result<BTreeSet<_>>>()?;
+            (self.query)(
+                "recover-compiler-dispatch",
+                &json!({
+                    "matrix":matrix,"required":schedule.required,"received":schedule.receipts.keys().collect::<Vec<_>>(),
+                    "waiting":schedule.waiting,"running":running,"lanes":schedule.lanes,"finished":schedule.finished,"affected":affected,
+                    "fresh":self.fresh.keys().collect::<Vec<_>>(),"pending":self.pending.as_ref().map(|p|&p["lanes"]),
+                    "failed":self.failed,"attempts":self.attempts
+                }),
+            )
+        }
+    }
+    // verus-boundary 7ecb0bf00b26fccfd4f17b12a88840462a69f91f206d8f86b35f6c47862506ae Bind refresh and publisher I/O to recovery_phase and request_recovery. Decode the JSON reply with recovery_rows and complete_scopes before install_recovery, preserving publisher errors and emitting per-run diagnostics.
     pub fn recover_dispatch(
         schedule: &mut Schedule<'_>,
         failed: &[Failed],
@@ -3219,72 +3456,50 @@ pub mod runtime {
         refresh: &mut Refresh<'_>,
         query: &mut Query<'_>,
     ) -> Result<Value> {
-        let phase = if failed.iter().any(|f| f.2 == "shards") {
-            "shards"
-        } else {
-            "units"
-        };
-        let (receipts, pending) = refresh(phase)?;
+        let phases: Vec<_> = failed.iter().map(|f| f.2.as_str()).collect();
+        let (receipts, pending) = refresh(recovery_phase(&phases))?;
         let fresh = object(&receipts)?;
-        if !fresh.is_empty() {
-            let selected: Rows = fresh
-                .keys()
-                .filter_map(|k| schedule.units.get(k).map(|v| (k.clone(), v.clone())))
-                .collect();
-            query(
-                "check-compiler-results",
-                &json!({"units":selected,"receipts":fresh}),
-            )?;
-        }
-        let mut affected = Keys::new();
-        if matrix {
-            let groups: Vec<_> = failed.iter().map(|f| (f.2.clone(), f.3.clone())).collect();
-            for scope in schedule.receipt_groups(&groups, query)? {
-                affected.extend(object(&scope)?.keys().cloned());
-            }
-        }
-        let running = active
-            .values()
-            .filter(|g| g.0 == "units")
-            .flat_map(|g| g.1.iter())
-            .map(unit)
-            .collect::<Result<BTreeSet<_>>>()?;
-        let mut state = query(
-            "recover-compiler-dispatch",
-            &json!({
-                "matrix":matrix,"required":schedule.required,"received":schedule.receipts.keys().collect::<Vec<_>>(),
-                "waiting":schedule.waiting,"running":running,"lanes":schedule.lanes,"finished":schedule.finished,"affected":affected,
-                "fresh":fresh.keys().collect::<Vec<_>>(),"pending":pending.as_ref().map(|p|&p["lanes"]),
-                "failed":failed,"attempts":attempts
-            }),
+
+        let state = request_recovery(
+            &mut RecoveryRequest {
+                schedule,
+                failed,
+                active,
+                attempts,
+                fresh,
+                pending,
+                query,
+            },
+            !fresh.is_empty(),
+            matrix,
         )?;
-        let mut updated = Rows::new();
-        for k in array(&state["received"])? {
-            let key = unit(k)?;
-            let r = fresh
-                .get(key)
-                .or_else(|| schedule.receipts.get(key))
-                .ok_or("unknown recovered receipt")?;
-            updated.insert(key.to_owned(), r.clone());
-        }
-        schedule.receipts = updated;
-        schedule.waiting = serde_json::from_value(state["waiting"].take())?;
-        schedule.lanes = serde_json::from_value(state["lanes"].take())?;
-        schedule.finished = serde_json::from_value(state["finished"].take())?;
-        if let Some(error) = state["error"].as_str() {
-            return Err(error.to_owned().into());
-        }
-        let counts = array(&state["counts"])?;
-        if !complete_scopes(failed.len(), counts.len()) {
-            return Err("missing compiler failure counts".into());
-        }
+        let decoded = (|| -> Result<_> {
+            let state: RecoveryReply = serde_json::from_value(state)?;
+            let rows = recovery_rows(&schedule.receipts, fresh, &state.received)?;
+            if !complete_scopes(failed.len(), state.counts.len()) {
+                return Err("missing compiler failure counts".into());
+            }
+            let outcome: Result<_> = match state.error {
+                Value::Null => Ok((serde_json::to_value(state.attempts)?, state.counts)),
+                Value::String(error) => Err(error.into()),
+                _ => return Err("invalid compiler recovery error".into()),
+            };
+            Ok((rows, state.waiting, state.lanes, state.finished, outcome))
+        })();
+        let (attempts, counts) = install_recovery(
+            &mut schedule.receipts,
+            &mut schedule.waiting,
+            &mut schedule.lanes,
+            &mut schedule.finished,
+            decoded,
+        )?;
         for ((id, _, _, values, conclusion), count) in failed.iter().zip(counts) {
             eprintln!(
                 "Compiler run {id} ended {conclusion}; {count} of {} inputs remain",
                 values.len()
             );
         }
-        Ok(state["attempts"].take())
+        Ok(attempts)
     }
 
     struct Run {
