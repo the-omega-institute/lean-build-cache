@@ -212,6 +212,136 @@ fn plan_wave<T, E, F: FnOnce(Limits) -> Result<Vec<T>, E>>(
     }
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires run.requires(()), attempt.requires(()),
+    ensures
+        !valid ==> out==Ok(false),
+        valid ==> (match out {
+            Ok(true) => exists |r:u64,a:u64| r>0 && a>0 && #[trigger] run.ensures((),Ok(r)) && #[trigger] attempt.ensures((),Ok(a)),
+            Ok(false) => run.ensures((), Ok(0)) || (exists |r:u64| r>0 && #[trigger] run.ensures((),Ok(r)) && attempt.ensures((),Ok(0))),
+            Err(e) => run.ensures((), Err(e)) || (exists |r:u64| r>0 && #[trigger] run.ensures((),Ok(r)) && attempt.ensures((),Err(e))),
+        }),
+))]
+fn dispatch_identity<E, F: FnOnce() -> Result<u64, E>, G: FnOnce() -> Result<u64, E>>(
+    valid: bool,
+    run: F,
+    attempt: G,
+) -> Result<bool, E> {
+    Ok(valid && run()? != 0 && attempt()? != 0)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+enum WireEvent<E> {
+    Pack(bool,Result<usize,E>),
+    Inline(bool,usize,Result<bool,E>),
+    Rewind(Result<(),E>),
+    Digest(bool,usize,Result<bool,E>),
+}
+trait WireIo {
+    type Error;
+    spec fn history(&self)->Seq<WireEvent<Self::Error>>;
+    fn pack(&mut self,matrix:bool)->(out:Result<usize, Self::Error>)
+        ensures final(self).history()==old(self).history().push(WireEvent::Pack(matrix,out));
+    fn inline(&mut self,matrix:bool,limit:usize)->(out:Result<bool, Self::Error>)
+        ensures final(self).history()==old(self).history().push(WireEvent::Inline(matrix,limit,out));
+    fn rewind(&mut self)->(out:Result<(),Self::Error>)
+        ensures final(self).history()==old(self).history().push(WireEvent::Rewind(out));
+    fn address(&mut self,matrix:bool,limit:usize)->(out:Result<bool,Self::Error>)
+        ensures final(self).history()==old(self).history().push(WireEvent::Digest(matrix,limit,out));
+}
+
+spec fn addressed<E>(s:Seq<WireEvent<E>>,i:int,matrix:bool,limit:usize,out:Result<(),WireError<E>>)->bool {
+    0<=i && i+1==s.len() && match s[i] {
+        WireEvent::Digest(m,n,r)=> m==matrix && n==limit && out==match r{
+            Err(e)=>Err(WireError::Io(e)),
+            Ok(true)=>Ok(()),
+            Ok(false)=>Err(WireError::TooLarge(matrix)),
+        },
+        _=>false,
+    }
+}
+spec fn retry_by_digest<E>(s:Seq<WireEvent<E>>,i:int,matrix:bool,limit:usize,out:Result<(),WireError<E>>)->bool {
+    0<=i<s.len() && match s[i] {
+        WireEvent::Rewind(Err(e))=> i+1==s.len() && out==Err(WireError::Io(e)),
+        WireEvent::Rewind(Ok(()))=> addressed(s,i+1,matrix,limit,out),
+        _=>false
+    }
+}
+spec fn packed_route<E>(s:Seq<WireEvent<E>>,i:int,matrix:bool,limit:usize,out:Result<(),WireError<E>>)->bool {
+    0<=i<s.len() && match s[i] {
+        WireEvent::Pack(m,r)=>m==matrix && match r {
+            Err(e)=> i+1==s.len() && out==Err(WireError::Io(e)),
+            Ok(len)=> if len>65535 { retry_by_digest(s,i+1,matrix,limit,out) } else {
+                i+1<s.len() && match s[i+1] {
+                    WireEvent::Inline(b,n,v)=>b==matrix && n==limit && match v {
+                        Err(e)=>i+2==s.len() && out==Err(WireError::Io(e)),
+                        Ok(true)=>i+2==s.len() && out==Ok(()),
+                        Ok(false)=>retry_by_digest(s,i+2,matrix,limit,out),
+                    },
+                    _=>false
+                }
+            },
+        },
+        _=>false
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait WireIo {
+    type Error;
+    fn pack(&mut self, matrix: bool) -> Result<usize, Self::Error>;
+    fn inline(&mut self, matrix: bool, limit: usize) -> Result<bool, Self::Error>;
+    fn rewind(&mut self) -> Result<(), Self::Error>;
+    fn address(&mut self, matrix: bool, limit: usize) -> Result<bool, Self::Error>;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WireError<E> {
+    Io(E),
+    TooLarge(bool),
+}
+
+// The wire limit applies twice: to the inline attempt and again after
+// replacing its field with the address of the original, uncompressed file.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    final(io).history().take(old(io).history().len() as int)==old(io).history(),
+    if bytes<=inline && bytes<=67108864 {
+        packed_route(final(io).history(),old(io).history().len() as int,matrix,limit,out)
+    }else{
+        addressed(final(io).history(),old(io).history().len() as int,matrix,limit,out)
+    },
+))]
+fn route_wire<W: WireIo>(
+    io: &mut W,
+    matrix: bool,
+    bytes: u64,
+    inline: usize,
+    limit: usize,
+) -> Result<(), WireError<W::Error>> {
+    if bytes <= bounded(inline, 64 * 1024 * 1024) as u64 {
+        let packed = match io.pack(matrix) {
+            Ok(n) => n,
+            Err(e) => return Err(WireError::Io(e)),
+        };
+        if packed <= 65535 {
+            match io.inline(matrix, limit) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => return Err(WireError::Io(e)),
+            }
+        }
+        if let Err(e) = io.rewind() {
+            return Err(WireError::Io(e));
+        }
+    }
+    match io.address(matrix, limit) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(WireError::TooLarge(matrix)),
+        Err(e) => Err(WireError::Io(e)),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -317,6 +447,63 @@ pub(crate) mod runtime {
         Ok(wire_size(serde_json::to_vec(payload)?.len(), n, limit))
     }
 
+    struct Wire {
+        file: File,
+        payload: Value,
+        packed: Vec<u8>,
+        digest: Option<String>,
+    }
+
+    impl WireIo for Wire {
+        type Error = Box<dyn Error>;
+        // verus-boundary b5054f2fa506145ad4db01815eb26e56fb35d32687957ce8e81df73c56135c6b Read the source file into the protocol gzip encoder and expose the compressed length.
+        fn pack(&mut self, matrix: bool) -> Result<usize> {
+            let mut gzip = GzEncoder::new(
+                Vec::new(),
+                if matrix {
+                    Compression::fast()
+                } else {
+                    Compression::default()
+                },
+            );
+            io::copy(&mut self.file, &mut gzip)?;
+            self.packed = gzip.finish()?;
+            Ok(self.packed.len())
+        }
+
+        // verus-boundary 9880d5551dfa8a17a82f1a506c2ee004596c42ec74765c73541c29016e98b668 Base64-encode the gzip bytes into the selected JSON field, then measure the envelope.
+        fn inline(&mut self, matrix: bool, limit: usize) -> Result<bool> {
+            let key = if matrix { "bundle" } else { "receipts" };
+            self.payload["inputs"][key] = json!(STANDARD.encode(&self.packed));
+            envelope_fits(&self.payload, limit)
+        }
+
+        // verus-boundary 16ac47d03ede7d9c84a9f5afd928f2c21ab0a776c6e622a293030bab1eaf92ca Seek the same open file back to byte zero before hashing the original bytes.
+        fn rewind(&mut self) -> Result<()> {
+            io::Seek::rewind(&mut self.file)?;
+            Ok(())
+        }
+
+        // verus-boundary 94133a3ca88835291482a65c4e925e62a3e7c48d2378b95118cd1eb4bb30d75c Hash the original file using SHA-256 and serialize its reference instead of the inline field. Reuse the wire size check.
+        fn address(&mut self, matrix: bool, limit: usize) -> Result<bool> {
+            let mut sha = Sha256::new();
+            io::copy(&mut self.file, &mut sha)?;
+            let digest = format!("{:x}", sha.finalize());
+            if matrix {
+                self.payload["inputs"]["bundle"] = json!(format!("sha256:{digest}"));
+            } else {
+                self.payload["inputs"]
+                    .as_object_mut()
+                    .ok_or("missing dispatch inputs")?
+                    .remove("receipts");
+                self.payload["inputs"]["receipt_digest"] = json!(digest);
+            }
+            self.digest = Some(digest);
+            envelope_fits(&self.payload, limit)
+        }
+    }
+
+    // verus-boundary 341527fc146f3e23d5b2dcee4baa9be41ff5237dc65439670899d597319882e9 Read JSON identifiers through the ordered dispatch_identity check, forward assignments to compiler_matrix, open the file and serialize the verified route_wire outcome.
     fn encode(request: Dispatch, path: &OsString) -> Result<Value> {
         let Dispatch {
             parent_run,
@@ -329,10 +516,11 @@ pub(crate) mod runtime {
             inline_limit,
         } = request;
         let matrix = phase == "matrix";
-        if !crate::publication_policy::lowercase_hex(source.as_bytes(), 40)
-            || parent_run.parse::<u64>()? == 0
-            || parent_attempt.parse::<u64>()? == 0
-        {
+        if !dispatch_identity(
+            crate::publication_policy::lowercase_hex(source.as_bytes(), 40),
+            || parent_run.parse::<u64>(),
+            || parent_attempt.parse::<u64>(),
+        )? {
             return Err("invalid compiler dispatch identity".into());
         }
         crate::compiler_matrix::runtime::validate_dispatch(batch, &phase, &assignment)?;
@@ -340,50 +528,34 @@ pub(crate) mod runtime {
         if !assignment.is_ascii() {
             return Err("invalid dispatch encoding".into());
         }
-        let mut payload = json!({"ref":crate::publication_policy::BRANCH,"return_run_details":true,
+        let payload = json!({"ref":crate::publication_policy::BRANCH,"return_run_details":true,
             "inputs":{"parent_run":parent_run,"parent_attempt":parent_attempt,"source":source,
             "batch":batch.to_string(),"phase":phase,"assignment":assignment}});
         let limit = dispatch_limit.unwrap_or(65_535);
-        let mut file = File::open(path)?;
-        let inline = bounded(inline_limit.unwrap_or(usize::MAX), 64 * 1024 * 1024);
-        let key = if matrix { "bundle" } else { "receipts" };
-        if file.metadata()?.len() <= inline as u64 {
-            let mut gzip = GzEncoder::new(
-                Vec::new(),
-                if matrix {
-                    Compression::fast()
-                } else {
-                    Compression::default()
-                },
-            );
-            io::copy(&mut file, &mut gzip)?;
-            let packed = gzip.finish()?;
-            if packed.len() <= 65_535 {
-                payload["inputs"][key] = json!(STANDARD.encode(packed));
-                if envelope_fits(&payload, limit)? {
-                    return Ok(json!({"payload":payload,"digest":null}));
-                }
-                payload["inputs"].as_object_mut().unwrap().remove(key);
+        let file = File::open(path)?;
+        let bytes = file.metadata()?.len();
+        let mut wire = Wire {
+            file,
+            payload,
+            packed: Vec::new(),
+            digest: None,
+        };
+        match route_wire(
+            &mut wire,
+            matrix,
+            bytes,
+            inline_limit.unwrap_or(usize::MAX),
+            limit,
+        ) {
+            Ok(()) => Ok(json!({"payload":wire.payload,"digest":wire.digest})),
+            Err(WireError::Io(e)) => Err(e),
+            Err(WireError::TooLarge(true)) => {
+                Err("compiler matrix exceeds the workflow dispatch limit".into())
             }
-            io::Seek::rewind(&mut file)?;
-        }
-        let mut sha = Sha256::new();
-        io::copy(&mut file, &mut sha)?;
-        let digest = format!("{:x}", sha.finalize());
-        if matrix {
-            payload["inputs"]["bundle"] = json!(format!("sha256:{digest}"));
-        } else {
-            payload["inputs"]["receipt_digest"] = json!(digest);
-        }
-        if !envelope_fits(&payload, limit)? {
-            return Err(if matrix {
-                "compiler matrix exceeds the workflow dispatch limit"
-            } else {
-                "compiler assignment exceeds the workflow dispatch limit"
+            Err(WireError::TooLarge(false)) => {
+                Err("compiler assignment exceeds the workflow dispatch limit".into())
             }
-            .into());
         }
-        Ok(json!({"payload":payload,"digest":digest}))
     }
 
     #[derive(Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -548,6 +720,159 @@ pub(crate) mod runtime {
                 check(json!({})).unwrap_err().to_string(),
                 "missing compiler source"
             );
+        }
+
+        #[test]
+        fn identity_fails_in_wire_order() {
+            assert_eq!(
+                dispatch_identity::<(), _, _>(false, || panic!(), || panic!()),
+                Ok(false)
+            );
+            assert_eq!(
+                dispatch_identity::<(), _, _>(true, || Ok(0), || panic!()),
+                Ok(false)
+            );
+            assert_eq!(
+                dispatch_identity(true, || Err("run"), || panic!()),
+                Err("run")
+            );
+            assert_eq!(
+                dispatch_identity(true, || Ok(1), || Err("attempt")),
+                Err("attempt")
+            );
+            assert_eq!(
+                dispatch_identity::<(), _, _>(true, || Ok(1), || Ok(0)),
+                Ok(false)
+            );
+            assert_eq!(
+                dispatch_identity::<(), _, _>(true, || Ok(u64::MAX), || Ok(1)),
+                Ok(true)
+            );
+        }
+
+        #[derive(Default)]
+        struct Probe {
+            log: String,
+            packed: usize,
+            fits: bool,
+            fail: char,
+            matrix: bool,
+        }
+
+        impl Probe {
+            fn observe(&mut self, event: char) -> std::result::Result<(), char> {
+                self.log.push(event);
+                if self.fail == event {
+                    Err(event)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        impl WireIo for Probe {
+            type Error = char;
+            fn pack(&mut self, matrix: bool) -> std::result::Result<usize, char> {
+                assert_eq!(matrix, self.matrix);
+                self.observe('p')?;
+                Ok(self.packed)
+            }
+            fn inline(&mut self, matrix: bool, limit: usize) -> std::result::Result<bool, char> {
+                assert_eq!((matrix, limit), (self.matrix, 802));
+                self.observe('i')?;
+                Ok(self.fits)
+            }
+            fn rewind(&mut self) -> std::result::Result<(), char> {
+                self.observe('r')
+            }
+            fn address(&mut self, matrix: bool, limit: usize) -> std::result::Result<bool, char> {
+                assert_eq!((matrix, limit), (self.matrix, 802));
+                self.observe('a')?;
+                Ok(self.fits)
+            }
+        }
+
+        #[test]
+        fn inline_rewind_and_addressed_retry_respect_both_limits() {
+            for matrix in [true, false] {
+                for (bytes, inline, packed, fits, events) in [
+                    (67108864, usize::MAX, 65535, true, "pi"),
+                    (67108865, usize::MAX, 0, true, "a"),
+                    (101, 100, 0, true, "a"),
+                    (100, 100, 65536, true, "pra"),
+                    (100, 100, 65535, false, "pira"),
+                ] {
+                    let mut io = Probe {
+                        matrix,
+                        packed,
+                        fits,
+                        ..Probe::default()
+                    };
+                    let result = route_wire(&mut io, matrix, bytes, inline, 802);
+                    assert_eq!(io.log, events);
+                    assert_eq!(
+                        result,
+                        if fits {
+                            Ok(())
+                        } else {
+                            Err(WireError::TooLarge(matrix))
+                        }
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn first_compression_rewind_or_wire_error_stops_the_attempt() {
+            for (fail, log) in [('p', "p"), ('i', "pi"), ('r', "pir"), ('a', "pira")] {
+                let mut io = Probe {
+                    fail,
+                    ..Probe::default()
+                };
+                assert_eq!(
+                    route_wire(&mut io, false, 2, 2, 802),
+                    Err(WireError::Io(fail))
+                );
+                assert_eq!(io.log, log);
+            }
+        }
+
+        #[test]
+        fn rejected_inline_is_replaced_by_the_uncompressed_file_digest() {
+            let file = std::env::temp_dir().join(format!("wire-{}", uuid::Uuid::new_v4()));
+            let bytes: Vec<_> = (0u64..64)
+                .flat_map(|x| Sha256::digest(x.to_le_bytes()))
+                .collect();
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            fs::write(&file, &bytes).unwrap();
+            for matrix in [false, true] {
+                let req = Dispatch {
+                    parent_run: "1".into(),
+                    parent_attempt: "2".into(),
+                    source: "a".repeat(40),
+                    batch: 5,
+                    phase: if matrix { "matrix" } else { "units" }.into(),
+                    assignment: if matrix {
+                        vec![json!({"batch":5,"phase":"units"})]
+                    } else {
+                        vec![json!("a".repeat(64))]
+                    },
+                    dispatch_limit: Some(600),
+                    inline_limit: None,
+                };
+                let r = encode(req, &file.clone().into_os_string()).unwrap();
+                assert_eq!(r["digest"], digest);
+                let input = &r["payload"]["inputs"];
+                assert!(input.get("receipts").is_none());
+                if matrix {
+                    assert_eq!(input["bundle"], format!("sha256:{digest}"));
+                    assert!(input.get("receipt_digest").is_none());
+                } else {
+                    assert_eq!(input["receipt_digest"], digest);
+                    assert!(input.get("bundle").is_none());
+                }
+            }
+            fs::remove_file(&file).unwrap();
         }
 
         #[test]
