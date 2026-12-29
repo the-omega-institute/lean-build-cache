@@ -1125,6 +1125,379 @@
           }
         ]
       }
+    },
+    {
+      "path": "src/compiler_archive.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/compiler_checkout.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/compiler_imports.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/compiler_layout.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/compiler_legacy.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/compiler_pending.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/compiler_receipts.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/compiler_recovery.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/compiler_schedule.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/compiler_selection.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/compiler_workers.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/compiler_writer.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/legacy_discovery.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/legacy_keys.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/legacy_receipt.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/shard_plan.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "src/source_graph.rs",
+      "owner": "cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "src/main.rs",
+            "operation": "verify.cache"
+          }
+        ]
+      }
+    },
+    {
+      "path": "tests/plan.rs",
+      "owner": "cache-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:cache-tests"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     }
   ],
   "project_edges": [
