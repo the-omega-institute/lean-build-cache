@@ -415,11 +415,26 @@ spec fn include(sel:&Select, k:Name) -> bool {
 }
 
 trait Tables {
-spec fn content(items:&Remaining)->Set<Address>;
-fn has_lane(keys:&Lanes,id:usize)->(out:bool) ensures out==keys.deep_view().contains(id);
-fn insert_lane(keys:&mut Lanes,id:usize)->(out:()) ensures final(keys).deep_view()==old(keys).deep_view().insert(id);
-fn items<'a>()->(out:Remaining<'a>) ensures Self::content(&out)==Set::empty();
-fn record<'a>(items:&mut Remaining<'a>,input:&'a Input)->(out:()) ensures Self::content(final(items))==Self::content(old(items)).insert(address(input));
+
+    fn separated(left:&Keys,right:&Keys)->(out:bool) ensures out==left.deep_view().disjoint(right.deep_view());
+    fn apart(left:&Lanes,right:&Lanes)->(out:bool) ensures out==left.deep_view().disjoint(right.deep_view());
+    fn batches()->(out:BTreeSet<u64>) ensures out.deep_view()==Set::<u64>::empty();
+    fn mark(ids:&mut BTreeSet<u64>,batch:u64)->(out:bool) ensures out==!old(ids).deep_view().contains(batch),final(ids).deep_view()==old(ids).deep_view().insert(batch);
+    spec fn order(items:Set<Address>)->Seq<Address>;
+    spec fn label(item:Address)->Name;
+    spec fn details(child:&Failed,items:Set<Address>,runs:Seq<u64>)->Name;
+    fn ordered<'a>(items:&Remaining<'a>)->(out:Vec<&'a Input>) ensures out.len()==Self::order(Self::content(items)).len(),
+    out.len()==Self::content(items).len(),Self::order(Self::content(items)).to_set()==Self::content(items),Self::order(Self::content(items)).no_duplicates(),
+    forall|n:int| 0<=n<out.len() ==> address(#[trigger] out@[n])==Self::order(Self::content(items))[n];
+    fn key(item:&Input)->(out:String) ensures out@==Self::label(address(item));
+    fn append(log:&mut Attempts,key:&String,run:u64)->(out:usize) ensures final(log).deep_view()==old(log).deep_view().insert(key@,prior(old(log).deep_view(),key@).push(run)),
+    out==prior(old(log).deep_view(),key@).len()+1;
+    fn describe(child:&Failed,items:&Remaining,log:&Attempts,key:&String)->(out:String) requires log.deep_view().contains_key(key@), ensures out@==Self::details(child,Self::content(items),log.deep_view()[key@]);
+    spec fn content(items:&Remaining)->Set<Address>;
+    fn has_lane(keys:&Lanes,id:usize)->(out:bool) ensures out==keys.deep_view().contains(id);
+    fn insert_lane(keys:&mut Lanes,id:usize)->(out:()) ensures final(keys).deep_view()==old(keys).deep_view().insert(id);
+    fn items<'a>()->(out:Remaining<'a>) ensures Self::content(&out)==Set::empty();
+    fn record<'a>(items:&mut Remaining<'a>,input:&'a Input)->(out:()) ensures Self::content(final(items))==Self::content(old(items)).insert(address(input));
     fn iter(keys:&Keys)->(it:std::collections::btree_set::Iter<'_,String>)
         ensures names(it.remaining())==keys.deep_view();
     fn has(keys:&Keys,key:&String)->(out:bool)
@@ -433,6 +448,14 @@ fn record<'a>(items:&mut Remaining<'a>,input:&'a Input)->(out:()) ensures Self::
 
 #[cfg(not(verus_keep_ghost))]
 trait Tables {
+    fn separated(left: &Keys, right: &Keys) -> bool;
+    fn apart(left: &Lanes, right: &Lanes) -> bool;
+    fn batches() -> BTreeSet<u64>;
+    fn mark(ids: &mut BTreeSet<u64>, batch: u64) -> bool;
+    fn ordered<'a>(items: &Remaining<'a>) -> Vec<&'a Input>;
+    fn key(item: &Input) -> String;
+    fn append(log: &mut Attempts, key: &String, run: u64) -> usize;
+    fn describe(child: &Failed, items: &Remaining, log: &Attempts, key: &String) -> String;
     fn has_lane(keys: &Lanes, id: usize) -> bool;
     fn insert_lane(keys: &mut Lanes, id: usize) -> ();
     fn items<'a>() -> Remaining<'a>;
@@ -636,6 +659,239 @@ fn requeue<'a, T: Tables>(
     Some((q, items))
 }
 
+type Attempts = BTreeMap<String, Vec<u64>>;
+type Failed = (u64, u64, String, Vec<Input>, String);
+
+struct History {
+    attempts: Attempts,
+    error: Option<String>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Runs=Map<Name,Seq<u64>>;
+struct Journal {
+    attempts:Runs,
+    error:Option<Name>,
+}
+
+spec fn journal(h:&History)->Journal {
+    Journal {attempts:h.attempts.deep_view(),error:match &h.error {Some(s)=>Some(s@),None=>None}}
+}
+
+spec fn prior(m:Runs,k:Name)->Seq<u64> {
+    if m.contains_key(k) {m[k]} else {Seq::empty()}
+}
+
+spec fn account<T:Tables>(child:&Failed,items:Set<Address>,entries:Seq<Address>,j:Journal)->Journal
+    decreases entries.len()
+{
+    if entries.len()==0 {j}
+    else {
+        let key=T::label(entries[0]);
+        let runs=prior(j.attempts,key).push(child.0);
+        let error=if runs.len()>=3 && j.error.is_none() {
+            Some(T::details(child,items,runs))
+        } else {j.error};
+        account::<T>(child,items,entries.drop_first(),Journal{attempts:j.attempts.insert(key,runs),error})
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    journal(&out.0)==account::<T>(child,T::content(items),T::order(T::content(items)),journal(&before)),
+    out.1==T::content(items).len(),
+))]
+fn tally<T: Tables>(before: History, child: &Failed, items: &Remaining<'_>) -> (History, usize) {
+    let entries = T::ordered(items);
+    let mut h = before;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(T::order(T::content(items)).skip(0)==T::order(T::content(items)));}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=entries.len(),entries.len()==T::content(items).len(),
+            entries.len()==T::order(T::content(items)).len(),
+            forall |n:int| 0<=n<entries.len() ==> address(#[trigger] entries@[n])==T::order(T::content(items))[n],
+            account::<T>(child,T::content(items),T::order(T::content(items)).skip(i as int),journal(&h))==
+            account::<T>(child,T::content(items),T::order(T::content(items)),journal(&before)),
+        decreases entries.len()-i,
+    ))]
+    while i < entries.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let xs=T::order(T::content(items));
+            assert(xs.skip(i as int)[0]==xs[i as int]);
+            assert(xs.skip(i as int).drop_first()==xs.skip(i+1));
+        }
+        let key = T::key(entries[i]);
+        let count = T::append(&mut h.attempts, &key, child.0);
+        if exhausted(count) && h.error.is_none() {
+            h.error = Some(T::describe(child, items, &h.attempts, &key));
+        }
+        i += 1;
+    }
+    (h, i)
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+struct Recovery {
+    matrix: bool,
+    required: Keys,
+    received: Keys,
+    running: Keys,
+    waiting: Keys,
+    lanes: Lanes,
+    finished: Lanes,
+    affected: Keys,
+    fresh: Option<Keys>,
+    pending: Option<Lanes>,
+    attempts: Attempts,
+    failed: Vec<Failed>,
+}
+
+struct Outcome {
+    received: Keys,
+    queue: Queue,
+    history: History,
+    counts: Vec<usize>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+struct Answer {
+    received:Set<Name>, queue:Work, log:Journal, counts:Seq<usize>,
+}
+
+spec fn result(r:&Outcome)->Answer {
+    Answer{received:r.received.deep_view(),queue:work(&r.queue,Set::empty()),log:journal(&r.history),counts:r.counts@}
+}
+
+spec fn apply_failures<T:Tables>(xs:Seq<Failed>,seen:Set<u64>,running:Set<Name>,pending:&Option<Lanes>,
+    a:Answer)->Result<Answer,Seq<char>>
+    decreases xs.len()
+{
+    if xs.len()==0 {Ok(a)}
+    else {
+        let child=xs[0];
+        if child.0==0 || child.1==0 || seen.contains(child.1) || child.3.len()==0 {
+            Err("invalid failed compiler child"@)
+        } else {
+            match enqueue(child.3@,child.2@,a.received,running,pending,a.queue) {
+                None=>Err("invalid failed compiler assignment"@),
+                Some(q)=>apply_failures::<T>(xs.drop_first(),seen.insert(child.1),running,pending,Answer{
+                    received:a.received,queue:Work{items:Set::empty(),..q},
+                    log:account::<T>(&child,q.items,T::order(q.items),a.log),
+                    counts:a.counts.push(q.items.len() as usize),
+                }),
+            }
+        }
+    }
+}
+
+spec fn expected<T:Tables>(r:&Recovery)->Result<Answer,Seq<char>> {
+    let running=r.running.deep_view();
+    if r.failed.len()==0 || !running.disjoint(r.waiting.deep_view())
+        || !r.finished.deep_view().disjoint(r.lanes.deep_view()) {
+        Err("invalid compiler recovery state"@)
+    } else {
+        let received=match &r.fresh {
+            None=>r.received.deep_view(),
+            Some(list)=>list.deep_view().union(r.received.deep_view().filter(|k:Name|r.matrix && !r.affected.deep_view().contains(k))),
+        };
+        let waiting=match &r.fresh {
+            None=>r.waiting.deep_view(),
+            Some(_)=>r.required.deep_view().filter(|k:Name|!received.contains(k) && !running.contains(k)),
+        };
+        apply_failures::<T>(r.failed@,Set::empty(),running,&r.pending,Answer {
+            received, queue:Work{waiting,lanes:r.lanes.deep_view(),finished:r.finished.deep_view(),items:Set::empty()},
+            log:Journal{attempts:r.attempts.deep_view(),error:None},counts:Seq::empty(),
+        })
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    expected::<T>(&r)==match out {Ok(answer)=>Ok(result(&answer)),Err(msg)=>Err(msg@)},
+    match out {Ok(answer)=>answer.counts.len()==r.failed.len(),Err(_)=>true},
+))]
+fn reconcile<T: Tables>(r: Recovery) -> Result<Outcome, &'static str> {
+    if r.failed.is_empty()
+        || !T::separated(&r.running, &r.waiting)
+        || !T::apart(&r.finished, &r.lanes)
+    {
+        return Err("invalid compiler recovery state");
+    }
+    #[cfg(verus_keep_ghost)]
+    let start: Ghost<Recovery> = verus_exec_expr!(Ghost(r));
+    let (received, waiting) = refresh::<T>(
+        r.matrix,
+        r.received,
+        r.waiting,
+        &r.affected,
+        r.fresh,
+        &r.required,
+        &r.running,
+    );
+    let mut answer = Outcome {
+        received,
+        queue: Queue {
+            waiting,
+            lanes: r.lanes,
+            finished: r.finished,
+        },
+        history: History {
+            attempts: r.attempts,
+            error: None,
+        },
+        counts: Vec::new(),
+    };
+    let mut batches = T::batches();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(r.failed@.skip(0)==r.failed@);
+        if let Some(list)=&start@.fresh {
+            let got=list.deep_view().union(r.received.deep_view().filter(|k:Name|r.matrix && !r.affected.deep_view().contains(k)));
+            assert(received.deep_view()==got);
+            assert(waiting.deep_view() == r.required.deep_view().filter(|k:Name|!got.contains(k) && !r.running.deep_view().contains(k)));
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=r.failed.len(),answer.counts.len()==i,
+            apply_failures::<T>(r.failed@.skip(i as int),batches.deep_view(),r.running.deep_view(),&r.pending,result(&answer))==expected::<T>(&r),
+        decreases r.failed.len()-i,
+    ))]
+    while i < r.failed.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(r.failed@.skip(i as int)[0]==r.failed@[i as int]);
+            assert(r.failed@.skip(i as int).drop_first()==r.failed@.skip(i+1));
+        }
+        let child = &r.failed[i];
+        let (run, batch, phase, inputs, _) = child;
+        if *run == 0 || *batch == 0 || !T::mark(&mut batches, *batch) || inputs.is_empty() {
+            return Err("invalid failed compiler child");
+        }
+        let Some((queue, remaining)) = requeue::<T>(
+            answer.queue,
+            phase,
+            inputs,
+            &answer.received,
+            &r.running,
+            &r.pending,
+        ) else {
+            return Err("invalid failed compiler assignment");
+        };
+        let (history, count) = tally::<T>(answer.history, child, &remaining);
+        answer.queue = queue;
+        answer.history = history;
+        answer.counts.push(count);
+        i += 1;
+    }
+    Ok(answer)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -654,6 +910,48 @@ pub(crate) mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     impl Tables for Value {
+        // verus-boundary 8700ed3d25c81eac601b41acdf1c3081e0f65aa511d8c25878b690b41c1eb6e4 Observe disjointness of standard ordered String sets.
+        fn separated(left: &Keys, right: &Keys) -> bool {
+            left.is_disjoint(right)
+        }
+        // verus-boundary 4b203d13f0df9333654afe732d332478f92c24b762bf66c89d6375543fb58e60 Observe disjointness of the standard lane sets.
+        fn apart(left: &Lanes, right: &Lanes) -> bool {
+            left.is_disjoint(right)
+        }
+        // verus-boundary 743f1446139b015957d5a4a0594cdb89cb9169152766156f8379abe28f397af8 Use the empty standard set of batch IDs.
+        fn batches() -> BTreeSet<u64> {
+            BTreeSet::new()
+        }
+        // verus-boundary 21c5c5244ec68e749675caee4fa15ba907d1add1ae5750ce7fabb38c66014791 Insert a batch ID and observe standard set novelty.
+        fn mark(ids: &mut BTreeSet<u64>, batch: u64) -> bool {
+            ids.insert(batch)
+        }
+        // verus-boundary 3a32aedadf79e04fcd814cf5c4ada472f55104868f01507a497444664a2a9f68 Observe the derived order of distinct inputs and the standard set cardinality.
+        fn ordered<'a>(items: &Remaining<'a>) -> Vec<&'a Input> {
+            items.iter().copied().collect()
+        }
+        // verus-boundary a863602b4229aec1d3af6b738354a6c0e3f5777336a6a0646d2b1bcacd99812e Format the original unit or decimal shard attempt key.
+        fn key(item: &Input) -> String {
+            match item {
+                Input::Unit(key) => format!("units/{key}"),
+                Input::Lane(lane) => format!("shards/{lane}"),
+            }
+        }
+        // verus-boundary 2827cc52c5d79ce1c032afbb121c0cbf6b859182f6fb22c1e7d8f9d267a2eff9 Use the standard map entry API to append one run and observe the resulting vector length.
+        fn append(log: &mut Attempts, key: &String, run: u64) -> usize {
+            let attempts = log.entry(key.clone()).or_default();
+            attempts.push(run);
+            attempts.len()
+        }
+        // verus-boundary 445ebd93f0ee3296376b7e0a5d9909d89f5d214ad11777b4201759985a0a9558 Serialize the sorted set of remaining inputs and format the original diagnostic for the specified attempt history.
+        fn describe(child: &Failed, items: &Remaining, log: &Attempts, key: &String) -> String {
+            let (_, batch, phase, _, conclusion) = child;
+            let attempts = &log[key];
+            format!(
+                "compiler {phase} batch {batch} ended {conclusion}; child runs {attempts:?}; remaining inputs {}",
+                json!(items)
+            )
+        }
         // verus-boundary a3adf6e861737814b7189734604641abe1642bdb74826676b35154b06adfeae6 Read a lane number from the standard ordered set.
         fn has_lane(keys: &Lanes, id: usize) -> bool {
             keys.contains(&id)
@@ -883,74 +1181,12 @@ pub(crate) mod runtime {
         }
     }
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Recovery {
-        matrix: bool,
-        required: Keys,
-        received: Keys,
-        running: Keys,
-        waiting: Keys,
-        lanes: Lanes,
-        finished: Lanes,
-        affected: Keys,
-        fresh: Option<Keys>,
-        pending: Option<Lanes>,
-        attempts: BTreeMap<String, Vec<u64>>,
-        failed: Vec<(u64, u64, String, Vec<Input>, String)>,
-    }
-
-    fn recover(mut r: Recovery) -> Result<Value> {
-        if r.failed.is_empty()
-            || !r.running.is_disjoint(&r.waiting)
-            || !r.finished.is_disjoint(&r.lanes)
-        {
-            return Err("invalid compiler recovery state".into());
-        }
-        (r.received, r.waiting) = refresh::<Value>(
-            r.matrix,
-            r.received,
-            r.waiting,
-            &r.affected,
-            r.fresh,
-            &r.required,
-            &r.running,
-        );
-        let mut counts = Vec::new();
-        let mut error = None;
-        let mut batches = BTreeSet::new();
-        let mut q = Queue {
-            waiting: r.waiting,
-            lanes: r.lanes,
-            finished: r.finished,
-        };
-        for (run, batch, phase, inputs, conclusion) in r.failed {
-            if run == 0 || batch == 0 || !batches.insert(batch) || inputs.is_empty() {
-                return Err("invalid failed compiler child".into());
-            }
-            let (next, remaining) =
-                requeue::<Value>(q, &phase, &inputs, &r.received, &r.running, &r.pending)
-                    .ok_or("invalid failed compiler assignment")?;
-            q = next;
-            counts.push(remaining.len());
-            for item in &remaining {
-                let key = match item {
-                    Input::Unit(key) => format!("units/{key}"),
-                    Input::Lane(lane) => format!("shards/{lane}"),
-                };
-                let attempts = r.attempts.entry(key).or_default();
-                attempts.push(run);
-                if exhausted(attempts.len()) && error.is_none() {
-                    error = Some(format!(
-                        "compiler {phase} batch {batch} ended {conclusion}; child runs {attempts:?}; remaining inputs {}",
-                        json!(remaining)
-                    ));
-                }
-            }
-        }
+    // verus-boundary 52c2f5684d13a83e0d528371526ef65b942319fca3068592970fbab4779850b8 Pass the decoded request to reconcile and serialize its exact outcome to the original JSON fields.
+    fn recover(r: Recovery) -> Result<Value> {
+        let x = super::reconcile::<Value>(r)?;
         Ok(
-            json!({"received":r.received,"waiting":q.waiting,"lanes":q.lanes,"finished":q.finished,
-            "attempts":r.attempts,"counts":counts,"error":error}),
+            json!({"received":x.received,"waiting":x.queue.waiting,"lanes":x.queue.lanes,
+           "finished":x.queue.finished,"attempts":x.history.attempts,"counts":x.counts,"error":x.history.error}),
         )
     }
 
