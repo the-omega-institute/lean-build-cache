@@ -252,7 +252,7 @@ pub(crate) mod runtime {
 
     // execFileSync captures stdout only. Always close the pipe and join the child
     // before accepting any bytes or considering the replay-miss exit status.
-    fn capture(command: &mut Command, limit: usize) -> Result<Vec<u8>, i32> {
+    pub(crate) fn capture(command: &mut Command, limit: usize) -> Result<Vec<u8>, i32> {
         let mut process = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

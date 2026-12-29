@@ -65,6 +65,8 @@ mod compiler_archive;
 mod compiler_checkout;
 #[path = "../plan_action.rs"]
 mod plan_action;
+#[path = "../dispatch_action.rs"]
+mod dispatch_action;
 #[path = "../compiler_imports.rs"]
 mod compiler_imports;
 #[path = "../compiler_layout.rs"]
@@ -997,6 +999,11 @@ fn main() -> ExitCode {
     }
     if matches!(args.as_slice(), [cmd] if cmd == "module-plan") {
         return plan_action::runtime::job();
+    }
+    if let [cmd] = args.as_slice() {
+        if let Some(operation) = cmd.to_str().and_then(dispatch_action::operation) {
+            return dispatch_action::runtime::job(operation);
+        }
     }
     if matches!(args.as_slice(), [cmd] if cmd == "plan-compiler-checkout") {
         return compiler_checkout::runtime::job();
