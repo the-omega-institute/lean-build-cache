@@ -1,6 +1,6 @@
 //! Source inventory and scoped import readings for the publication planner.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(size => ensures
     size == if remaining <= 512 { remaining } else { 512 },
@@ -58,6 +58,119 @@ fn inspector_inputs(planning: bool, archive: bool, registered: bool, bound: bool
     )
 }
 
+// Lake's default target names are looked up in their declaration order.
+// A present but empty globs or roots array selects no modules.
+#[cfg_attr(verus_keep_ghost,verus_spec(patterns => ensures
+    match lib {
+        Some((Some(globs), _)) => patterns == Some(globs),
+        Some((None,Some(roots))) => patterns == Some(roots),
+        Some((None,None)) => patterns == Some(target),
+        None => match exe {
+            None => patterns is None,
+            Some(Some(root)) => patterns == Some(root),
+            Some(None) => patterns == Some(target),
+        },
+    },
+))]
+fn release_patterns<'a>(
+    target: &'a [String],
+    lib: Option<(Option<&'a [String]>, Option<&'a [String]>)>,
+    exe: Option<Option<&'a [String]>>,
+) -> Option<&'a [String]> {
+    if let Some((globs, roots)) = lib {
+        if let Some(patterns) = globs {
+            return Some(patterns);
+        }
+        if let Some(patterns) = roots {
+            return Some(patterns);
+        }
+        return Some(target);
+    }
+    match exe {
+        Some(Some(root)) => Some(root),
+        Some(None) => Some(target),
+        None => None,
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn wildcard(g: Seq<u8>) -> bool {
+    let n = g.len();
+    n >= 2 && g[n-2] == 46 && (g[n-1] == 42 || g[n-1] == 43)
+}
+
+spec fn selected(g: Seq<u8>, name: Seq<u8>) -> bool {
+    let n = g.len() - 2;
+    if wildcard(g) {
+        name.len() >= n && name.subrange(0,n) == g.subrange(0,n)
+        && (if name.len() == n { g[n+1] == 42 } else { name[n] == 46 })
+    } else { name == g }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures yes == wildcard(g@)))]
+fn glob_suffix(g: &[u8]) -> bool {
+    let n = g.len();
+    n >= 2 && g[n - 2] == b'.' && (g[n - 1] == b'*' || g[n - 1] == b'+')
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
+    yes == selected(glob.spec_bytes(),name.spec_bytes()),
+))]
+fn matches_glob(glob: &str, name: &str) -> bool {
+    let g = glob.as_bytes();
+    let bytes = name.as_bytes();
+    if !glob_suffix(g) {
+        return crate::publication_policy::equal_bytes(g, bytes);
+    }
+    let n = g.len() - 2;
+    n <= bytes.len()
+        && crate::publication_policy::equal_bytes(&g[0..n], &bytes[0..n])
+        && if n == bytes.len() {
+            g[n + 1] == b'*'
+        } else {
+            bytes[n] == b'.'
+        }
+}
+
+// Keep the original short circuit. A missing pin, a regular pin and an
+// unreadable pin have distinct effects on single-package discovery.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|name: &str| #[trigger] pin.requires((name,)), legacy.requires(()),
+    ensures
+        archive || manifest || binding ==> out == Ok::<bool,E>(false),
+        out == Ok::<bool,E>(true) ==> !archive && !manifest && !binding
+            && pin.ensures(("Reg/lakefile.toml",),Ok(false))
+            && pin.ensures(("tools/lean-inspector-reg/lakefile.toml",),Ok(false))
+            && pin.ensures(("tools/lean-inspector-interface/lakefile.toml",),Ok(false))
+            && legacy.ensures((),false),
+        out == Ok::<bool,E>(false) ==> archive || manifest || binding
+            || pin.ensures(("Reg/lakefile.toml",),Ok(true))
+            || pin.ensures(("tools/lean-inspector-reg/lakefile.toml",),Ok(true))
+            || pin.ensures(("tools/lean-inspector-interface/lakefile.toml",),Ok(true))
+            || legacy.ensures((),true),
+        out is Err ==> !archive && !manifest && !binding && (
+            pin.ensures(("Reg/lakefile.toml",),out)
+            || pin.ensures(("tools/lean-inspector-reg/lakefile.toml",),out)
+            || pin.ensures(("tools/lean-inspector-interface/lakefile.toml",),out)),
+))]
+fn single_package<E, F: Fn(&str) -> Result<bool, E>, G: Fn() -> bool>(
+    archive: bool,
+    manifest: bool,
+    binding: bool,
+    pin: &F,
+    legacy: &G,
+) -> Result<bool, E> {
+    Ok(!archive
+        && !manifest
+        && !binding
+        && !pin("Reg/lakefile.toml")?
+        && !pin("tools/lean-inspector-reg/lakefile.toml")?
+        && !pin("tools/lean-inspector-interface/lakefile.toml")?
+        && !legacy())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -110,6 +223,7 @@ pub mod runtime {
     }
 
     impl Package {
+        // verus-boundary de8019470c59ea932f91f0d253327b8348ebb7558ca7ce71dae834e9bfc2b0fc Read and decode the selected directory's lakefile.toml through serde.
         fn load(dir: &str) -> Result<Self> {
             Ok(toml::from_str(&fs::read_to_string(
                 Path::new(dir).join("lakefile.toml"),
@@ -155,36 +269,78 @@ pub mod runtime {
                 })
         }
 
+        // verus-boundary 27a6c57e3c22a0e9bcaba10e3e10b96bb44af32c909d24afb9286a0befe2fa24 Project the first matching TOML declarations for each default target and collect the verified release_patterns slices into the original ordered set.
         fn release_globs(&self) -> Result<Names> {
             let mut globs = Names::new();
             for target in &self.defaults {
-                if let Some(lib) = self.lean_lib.iter().find(|lib| &lib.name == target) {
-                    // Lake defaults globs to Glob.one for each root, even with roots = [].
-                    globs.extend(
-                        lib.globs
-                            .as_ref()
-                            .or(lib.roots.as_ref())
-                            .map_or(std::slice::from_ref(target), Vec::as_slice)
-                            .iter()
-                            .cloned(),
-                    );
-                } else if let Some(exe) = self.lean_exe.iter().find(|exe| &exe.name == target) {
-                    globs.insert(exe.root.as_ref().unwrap_or(target).clone());
-                } else {
-                    return Err(format!("unknown default Lake target: {target}").into());
-                }
+                let lib = self
+                    .lean_lib
+                    .iter()
+                    .find(|lib| &lib.name == target)
+                    .map(|l| (l.globs.as_deref(), l.roots.as_deref()));
+                let exe = lib
+                    .is_none()
+                    .then(|| self.lean_exe.iter().find(|exe| &exe.name == target))
+                    .flatten()
+                    .map(|e| e.root.as_ref().map(std::slice::from_ref));
+                let patterns = release_patterns(std::slice::from_ref(target), lib, exe)
+                    .ok_or_else(|| format!("unknown default Lake target: {target}"))?;
+                globs.extend(patterns.iter().cloned());
             }
             Ok(globs)
         }
     }
 
-    fn matches_glob(glob: &str, name: &str) -> bool {
-        if let Some(prefix) = glob.strip_suffix(".*").or_else(|| glob.strip_suffix(".+")) {
-            name.strip_prefix(prefix)
-                .is_some_and(|s| s.starts_with('.') || (s.is_empty() && glob.ends_with(".*")))
-        } else {
-            name == glob
+    #[cfg(test)]
+    #[test]
+    fn single_package_preserves_overlay_and_pin_failures() {
+        let absent = |_: &str| Ok::<bool, &str>(false);
+        assert_eq!(
+            single_package(false, false, false, &absent, &|| false),
+            Ok(true)
+        );
+        for (archive, manifest, binding) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert_eq!(
+                single_package(
+                    archive,
+                    manifest,
+                    binding,
+                    &|_| Err("unexpected read"),
+                    &|| panic!("legacy")
+                ),
+                Ok(false)
+            );
         }
+        let present = |name: &str| {
+            if name == "Reg/lakefile.toml" {
+                Ok(true)
+            } else {
+                Err("unexpected read")
+            }
+        };
+        assert_eq!(
+            single_package(false, false, false, &present, &|| panic!("legacy")),
+            Ok(false)
+        );
+        assert_eq!(
+            single_package(false, false, false, &absent, &|| true),
+            Ok(false)
+        );
+        let invalid = |name: &str| {
+            if name == "tools/lean-inspector-reg/lakefile.toml" {
+                Err("invalid pin")
+            } else {
+                Ok(false)
+            }
+        };
+        assert_eq!(
+            single_package(false, false, false, &invalid, &|| panic!("legacy")),
+            Err("invalid pin")
+        );
     }
 
     #[cfg(test)]
@@ -220,6 +376,10 @@ pub mod runtime {
         )
         .unwrap();
         let globs = package.release_globs().unwrap();
+        assert!(matches_glob("代数.*", "代数.群"));
+        assert!(!matches_glob("代数.+", "代数"));
+        assert!(!matches_glob("代数.*", "代数系"));
+        assert!(!matches_glob("Lib.Root", "Lib.Root.More"));
         assert_eq!(package.output(".").unwrap(), Path::new("."));
         let selected = |name| globs.iter().any(|glob| matches_glob(glob, name));
         for name in ["Lib.Entry", "Lib.Root", "Main", "Direct", "A", "A.X", "B.X"] {
@@ -362,6 +522,7 @@ pub mod runtime {
         Ok(Some(binding))
     }
 
+    // verus-boundary bb14c821e95bc4ddf3f0e2247aee75752f063a150eb7b1e281d6a06ec572277f Read symlink metadata and expose regular file, absence or filesystem error to single_package.
     fn regular_pin(path: &str) -> Result<bool> {
         match fs::symlink_metadata(path) {
             Ok(m) if m.is_file() => Ok(true),
@@ -503,13 +664,13 @@ pub mod runtime {
         let interface = binding
             .as_ref()
             .map_or(Path::new(INTERFACE), |b| b.source_dir.as_path());
-        let single = !archive
-            && manifest.is_none()
-            && binding.is_none()
-            && !regular_pin("Reg/lakefile.toml")?
-            && !regular_pin("tools/lean-inspector-reg/lakefile.toml")?
-            && !regular_pin("tools/lean-inspector-interface/lakefile.toml")?
-            && !Path::new("src/D5Checks/host_lake.py").is_file();
+        let single = single_package(
+            archive,
+            manifest.is_some(),
+            binding.is_some(),
+            &regular_pin,
+            &|| Path::new("src/D5Checks/host_lake.py").is_file(),
+        )?;
         let mut packages = BTreeMap::new();
         let dirs: &[&str] = if single {
             &["."]
@@ -625,8 +786,7 @@ pub mod runtime {
         }
         if let Some(globs) = globs {
             for glob in globs {
-                if !glob.ends_with(".*") && !glob.ends_with(".+") && !release_roots.contains(&glob)
-                {
+                if !glob_suffix(glob.as_bytes()) && !release_roots.contains(&glob) {
                     return Err(format!("unknown Lean module: {glob}").into());
                 }
             }

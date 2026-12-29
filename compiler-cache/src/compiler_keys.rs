@@ -70,6 +70,45 @@ fn restore_target(wanted: bool, supporting: bool) -> bool {
     wanted || supporting
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(dir => ensures
+    dir == if package@ == "reg"@ { Ok::<&str,&str>("Reg") }
+    else if package@ == "leanInspectorInterface"@ {
+        match interface { Some(p) => Ok(p), None => Err("invalid interface directory") }
+    } else if package@ == "leanInspector"@ { Ok("tools/lean-inspector") }
+    else if package@ == "regInspector"@ { Ok("tools/lean-inspector-reg") }
+    else { Ok(".") },
+))]
+fn package_directory<'a>(
+    package: &str,
+    interface: Option<&'a str>,
+) -> Result<&'a str, &'static str> {
+    if package == "reg" {
+        Ok("Reg")
+    } else if package == "leanInspectorInterface" {
+        match interface {
+            Some(p) => Ok(p),
+            None => Err("invalid interface directory"),
+        }
+    } else if package == "leanInspector" {
+        Ok("tools/lean-inspector")
+    } else if package == "regInspector" {
+        Ok("tools/lean-inspector-reg")
+    } else {
+        Ok(".")
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (!root || (name is Some && name->Some_0@ == package@)),
+))]
+fn known_package(root: bool, name: Option<&str>, package: &str) -> bool {
+    !root
+        || match name {
+            Some(n) => n == package,
+            None => false,
+        }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -135,17 +174,28 @@ pub mod runtime {
         Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
     }
 
+    #[cfg(test)]
+    #[test]
+    fn root_package_requires_the_declared_lake_name() {
+        assert_eq!(package_directory("sample", None), Ok("."));
+        assert!(known_package(true, Some("sample"), "sample"));
+        assert!(!known_package(true, None, "sample"));
+        assert!(!known_package(true, Some("other"), "sample"));
+        assert_eq!(package_directory("reg", None), Ok("Reg"));
+        assert_eq!(
+            package_directory("leanInspectorInterface", Some("bound")),
+            Ok("bound")
+        );
+        assert_eq!(
+            package_directory("leanInspectorInterface", None),
+            Err("invalid interface directory")
+        );
+        assert!(known_package(false, None, "leanInspectorInterface"));
+    }
+
     impl Package {
         fn load(package: &str, interface: &Path) -> Result<Self> {
-            let dir = Path::new(match package {
-                "reg" => "Reg",
-                "leanInspectorInterface" => {
-                    interface.to_str().ok_or("invalid interface directory")?
-                }
-                "leanInspector" => "tools/lean-inspector",
-                "regInspector" => "tools/lean-inspector-reg",
-                _ => ".",
-            });
+            let dir = Path::new(package_directory(package, interface.to_str())?);
             let dsl = dir.join("lakefile.lean");
             let config = if dsl.is_file() {
                 json!({"lakefile.lean":file_sha(&dsl)?})
@@ -154,7 +204,7 @@ pub mod runtime {
                     toml::from_str(&fs::read_to_string(dir.join("lakefile.toml"))?)?;
                 serde_json::to_value(input)?
             };
-            if dir == Path::new(".") && config["name"] != package {
+            if !known_package(dir == Path::new("."), config["name"].as_str(), package) {
                 return Err(format!("unknown compiler package: {package}").into());
             }
             let file = dir.join("lake-manifest.json");
