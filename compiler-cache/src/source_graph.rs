@@ -2769,6 +2769,157 @@ where
     inventory_reply(root, run(&binary, root))
 }
 
+// The original manifest reader consumes lines lazily. It only needs the
+// component prefix, extension and basename observations for a candidate.
+type ManifestRow = (bool, bool, bool);
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ManifestLines {
+    spec fn rest(&self)->Seq<ManifestRow>;
+    fn observe(&mut self)->(r:Option<ManifestRow>)
+        ensures r==if old(self).rest().len()==0 {None} else {Some(old(self).rest()[0])},
+            r.is_some() ==> final(self).rest()==old(self).rest().drop_first();
+}
+spec fn has_input(rows:Seq<ManifestRow>)->bool
+    decreases rows.len()
+{
+    rows.len()!=0 && ((rows[0].0 && rows[0].1 && rows[0].2) || has_input(rows.drop_first()))
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ManifestLines {
+    fn observe(&mut self) -> Option<ManifestRow>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures ok==has_input(old(lines).rest())))]
+fn manifest_input<L: ManifestLines>(lines: &mut L) -> bool {
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant has_input(lines.rest())==has_input(old(lines).rest()),
+        decreases lines.rest().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_with_fuel(has_input,2);}
+        let Some((inside, extension, source)) = lines.observe() else {
+            return false;
+        };
+        if inside && lean_source(extension, source) {
+            return true;
+        }
+    }
+}
+
+const PROFILE_PIN: &str = "Meta/checkpoint-workspace/mise.toml";
+const PROFILE_ROOT: &str = "Meta/checkpoint-workspace";
+const RUNTIME_FILES: &str = "runtime-files.txt";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ManifestPath:InterfacePath {
+    spec fn decoded_path(bytes:Seq<u8>)->PathResult<Self,Self>;
+    spec fn named(&self,name:Seq<char>)->Self;
+    spec fn entry_status(&self)->PathResult<Self,bool>;
+    spec fn read_text(&self)->PathResult<Self,String>;
+    spec fn line_observations(files:Seq<char>)->Seq<ManifestRow>;
+    fn decoded_runtime(bytes:&Vec<u8>)->(r:PathResult<Self,Self>) ensures r==Self::decoded_path(bytes@);
+    fn sibling(&self,name:&str)->(r:Self) ensures r==self.named(name@);
+    fn regular_entry(&self)->(r:PathResult<Self,bool>) ensures r==self.entry_status();
+    fn read_manifest(&self)->(r:PathResult<Self,String>) ensures r==self.read_text();
+    fn has_source(files:&str)->(r:bool) ensures r==has_input(Self::line_observations(files@));
+}
+spec fn checked_manifest<P:ManifestPath>(file:P)->PathResult<P,String> {
+    match file.entry_status() {
+        Err(e)=>Err(e),
+        Ok(false)=>Err(P::diagnostic("invalid Inspector file manifest"@)),
+        Ok(true)=>match file.read_text() {
+            Err(e)=>Err(e),
+            Ok(files)=>if has_input(P::line_observations(files@)) {Ok(files)}
+                else {Err(P::diagnostic("missing Inspector sources in file manifest"@))}
+        }
+    }
+}
+spec fn runtime_manifest<P:ManifestPath>(selection:InventoryOutput<P>)->PathResult<P,String> {
+    match selection {
+        Err(e)=>Err(e),
+        Ok((ok,stdout,_))=>match P::decoded_path(stdout@) {
+            Err(e)=>Err(e),
+            Ok(path)=>if !ok || !path.rooted() || !path.regular_here() {
+                Err(P::diagnostic("cannot resolve the source Inspector runtime"@))
+            } else {match path.canonical_path() {
+                Err(e)=>Err(e),
+                Ok(canonical)=>checked_manifest(canonical.named(RUNTIME_FILES@)),
+            }}
+        }
+    }
+}
+#[verifier::prophetic]
+spec fn registration_result<P:ManifestPath,T,R:FnOnce(&P)->PathResult<P,(bool,T)>,Q:FnOnce(T)->InventoryOutput<P>>(
+    root:&P,register:R,select:Q,out:PathResult<P,String>)->bool {
+    match checked_file(root,&P::from_text(PROFILE_PIN@)) {
+        Err(e)=>out==Err::<String,P::Fault>(e),
+        Ok(())=>{
+            let profile=root.with_dir(&P::from_text(PROFILE_ROOT@));
+            (out matches Err(e) && register.ensures((&profile,),Err(e))) ||
+            (exists|t:T| #[trigger] register.ensures((&profile,),Ok((false,t)))
+                && out==Err::<String,P::Fault>(P::diagnostic("cannot register the source Inspector workspace"@))) ||
+            (exists|t:T,reply:InventoryOutput<P>| #[trigger] register.ensures((&profile,),Ok((true,t)))
+                && #[trigger] select.ensures((t,),reply) && out==runtime_manifest::<P>(reply))
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ManifestPath: InterfacePath {
+    fn decoded_runtime(bytes: &Vec<u8>) -> PathResult<Self, Self>;
+    fn sibling(&self, name: &str) -> Self;
+    fn regular_entry(&self) -> PathResult<Self, bool>;
+    fn read_manifest(&self) -> PathResult<Self, String>;
+    fn has_source(files: &str) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==runtime_manifest::<P>(selection)))]
+fn selected_files<P: ManifestPath>(selection: InventoryOutput<P>) -> PathResult<P, String> {
+    let (success, stdout, _) = selection?;
+    // Unlike the inventory query, the published planner decodes stdout
+    // before testing the status. Preserve which failure the caller sees.
+    let runtime = P::decoded_runtime(&stdout)?;
+    if !success || !runtime.absolute() || !runtime.file_here() {
+        return Err(P::problem("cannot resolve the source Inspector runtime"));
+    }
+    let manifest = runtime.real()?.sibling(RUNTIME_FILES);
+    if !manifest.regular_entry()? {
+        return Err(P::problem("invalid Inspector file manifest"));
+    }
+    let files = manifest.read_manifest()?;
+    if !P::has_source(&files) {
+        return Err(P::problem("missing Inspector sources in file manifest"));
+    }
+    Ok(files)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires register.requires((&root.with_dir(&P::from_text(PROFILE_ROOT@)),)),
+        forall|t:T| #[trigger] select.requires((t,)),
+    ensures registration_result(root,register,select,out),
+))]
+fn registered_files<P: ManifestPath, T, R, Q>(
+    root: &P,
+    register: R,
+    select: Q,
+) -> PathResult<P, String>
+where
+    R: FnOnce(&P) -> PathResult<P, (bool, T)>,
+    Q: FnOnce(T) -> InventoryOutput<P>,
+{
+    let profile = root.target_dir(&P::path_text(PROFILE_ROOT));
+    verify_source(root, &P::path_text(PROFILE_PIN))?;
+    let (success, context) = register(&profile)?;
+    if !success {
+        return Err(P::problem("cannot register the source Inspector workspace"));
+    }
+    selected_files::<P>(select(context))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -3087,56 +3238,103 @@ pub mod runtime {
         }
     }
 
-    fn plan_files(root: &Path) -> Result<String> {
-        let profile = root.join("Meta/checkpoint-workspace");
-        installed(root, Path::new("Meta/checkpoint-workspace/mise.toml"))?;
-        let trusted = env::join_paths([&profile, &root.join(".config/mise/conf.d")])?;
-        let mise = || {
+    impl ManifestLines for std::str::Lines<'_> {
+        // verus-boundary 0d0fb82783f4d804c92298d054dc6b695b683661c595b82021f7c6ad9d1f32df Observe one native str::lines item and project its path prefix, extension and basename.
+        fn observe(&mut self) -> Option<ManifestRow> {
+            self.next().map(|s| {
+                let p = Path::new(s);
+                (
+                    p.starts_with(INSPECTOR),
+                    p.extension().is_some_and(|v| v == "lean"),
+                    p.file_name().is_some_and(|v| v != "lakefile.lean"),
+                )
+            })
+        }
+    }
+
+    impl ManifestPath for PathBuf {
+        // verus-boundary 3f32954db3269f6ed22f121c0823bde339216938dd58bc98554f77f86d4cf9e2 Decode the selected native runtime path as UTF-8 with the original trim_end.
+        fn decoded_runtime(bytes: &Vec<u8>) -> PathResult<Self, Self> {
+            Ok(std::str::from_utf8(bytes)?.trim_end().into())
+        }
+        // verus-boundary f270735c242166b7755eb954b98e7af4de62a90842d7242e83c12dc8a6d8bc20 Replace the native file name with the supplied component.
+        fn sibling(&self, name: &str) -> Self {
+            self.with_file_name(name)
+        }
+        // verus-boundary 2777f8cfa60cb8eedd910482e6c90231ee0df9739faafa27344546ad0d5e1607 Observe the filesystem entry type without following symbolic links.
+        fn regular_entry(&self) -> PathResult<Self, bool> {
+            Ok(self.symlink_metadata()?.is_file())
+        }
+        // verus-boundary a38a128f743eda134cafc70b0bac7ca5654a4d799fd9af94f79f45f70ec59d36 Return the UTF-8 file contents or the native read error.
+        fn read_manifest(&self) -> PathResult<Self, String> {
+            Ok(fs::read_to_string(self)?)
+        }
+        // verus-boundary e2ef669f434001287fcc8e47072eeed44bd1c1507e91d0fb84b966a2d8a3b9bf Feed the native str::lines iterator into the verified manifest_input loop without collecting or copying its text.
+        fn has_source(files: &str) -> bool {
+            manifest_input(&mut files.lines())
+        }
+    }
+
+    const TOOL: &str = "http:trureturing-compiled-judge-runtime";
+    const DRIVER: &str = "trureturing-compiled-judge-runtime";
+    struct PlanCommands<'a> {
+        root: &'a Path,
+        profile: PathBuf,
+        trusted: OsString,
+    }
+    impl<'a> PlanCommands<'a> {
+        // verus-boundary 40dfd50210462253b1bd9c6d59680848d11d2a4bf16f6274ad1bd1f26c2494e0 Join the two original trusted configuration paths with the native platform separator.
+        fn new(root: &'a Path, profile: &Path) -> Result<Self> {
+            let trusted = env::join_paths([profile, &root.join(".config/mise/conf.d")])?;
+            Ok(Self {
+                root,
+                profile: profile.to_owned(),
+                trusted,
+            })
+        }
+        // verus-boundary b18eac35899c76f6d40900920e5b6bad994b4eca4a8cf45c726df6e99499823e Build the original mise process environment and remove the inherited runtime variables.
+        fn mise(&self) -> Command {
             let mut cmd = Command::new("mise");
             cmd.env("MISE_OVERRIDE_CONFIG_FILENAMES", "mise.toml")
-                .env("MISE_TRUSTED_CONFIG_PATHS", &trusted)
-                .env("MISE_CEILING_PATHS", root.join("Meta"))
+                .env("MISE_TRUSTED_CONFIG_PATHS", &self.trusted)
+                .env("MISE_CEILING_PATHS", self.root.join("Meta"))
                 .env("MISE_ACTIVATE_AGGRESSIVE", "1")
                 .env_remove("TRURETURING_CACHE_RUNTIME_HOST")
                 .env_remove("TRURETURING_CACHE_RUNTIME_PACKAGE")
                 .env_remove("TRURETURING_CACHE_RUNTIME_FILES");
             cmd
-        };
-        const TOOL: &str = "http:trureturing-compiled-judge-runtime";
-        const DRIVER: &str = "trureturing-compiled-judge-runtime";
-        if !mise()
-            .arg("-C")
-            .arg(&profile)
-            .args(["exec", TOOL, "--", DRIVER, "--host-root"])
-            .arg(root)
-            .arg("register-workspace")
-            .stdout(Stdio::null())
-            .status()?
-            .success()
-        {
-            return Err("cannot register the source Inspector workspace".into());
         }
-        let selected = mise()
-            .args(["-q", "-C"])
-            .arg(&profile)
-            .args(["which", "--tool", TOOL, DRIVER])
-            .output()?;
-        let runtime = PathBuf::from(std::str::from_utf8(&selected.stdout)?.trim_end());
-        if !selected.status.success() || !runtime.is_absolute() || !runtime.is_file() {
-            return Err("cannot resolve the source Inspector runtime".into());
+        // verus-boundary 72a53cb231e810a8d4d85988c9d1c523d9760c6581ae5db591e3ec80c1e25040 Construct the native registration command with its original arguments and stdout sink.
+        fn register(&self) -> Command {
+            let mut cmd = self.mise();
+            cmd.arg("-C")
+                .arg(&self.profile)
+                .args(["exec", TOOL, "--", DRIVER, "--host-root"])
+                .arg(self.root)
+                .arg("register-workspace")
+                .stdout(Stdio::null());
+            cmd
         }
-        let manifest = runtime.canonicalize()?.with_file_name("runtime-files.txt");
-        if !manifest.symlink_metadata()?.is_file() {
-            return Err("invalid Inspector file manifest".into());
+        // verus-boundary d62f753b6c544160a072ecc504a995cf8b35b43abb64c4ee30101308efaf111f Construct the original native runtime selection command.
+        fn select(&self) -> Command {
+            let mut cmd = self.mise();
+            cmd.args(["-q", "-C"])
+                .arg(&self.profile)
+                .args(["which", "--tool", TOOL, DRIVER]);
+            cmd
         }
-        let files = fs::read_to_string(manifest)?;
-        if !files
-            .lines()
-            .any(|s| Path::new(s).starts_with(INSPECTOR) && lean_file(Path::new(s)))
-        {
-            return Err("missing Inspector sources in file manifest".into());
-        }
-        Ok(files)
+    }
+
+    // verus-boundary d95c8ecb9b477b89c2917a66ff8fef98374b4165883ffa3f1168a2f59e8a5119 Supply the two native process callbacks to registered_files and expose the status and captured streams.
+    fn plan_files(root: &Path) -> Result<String> {
+        registered_files(
+            &root.to_owned(),
+            |profile| {
+                let commands = PlanCommands::new(root, profile)?;
+                Ok((commands.register().status()?.success(), commands))
+            },
+            |commands| inventory_process(&mut commands.select()),
+        )
     }
 
     fn inspector_sources(
@@ -3632,6 +3830,145 @@ pub mod runtime {
     mod tests {
         use super::*;
         use crate::module_promotion::runtime::Scratch;
+
+        #[test]
+        fn plan_files_preserve_registration_and_manifest_order() {
+            use std::ffi::OsStr;
+            use std::os::unix::fs::symlink;
+            let dir = Scratch::named(&env::temp_dir(), "source-manifest").unwrap();
+            let root = dir.0.canonicalize().unwrap();
+            let default = root.join("Meta/checkpoint-workspace");
+            let install = |profile: &PathBuf| {
+                assert_eq!(profile, &default);
+                let commands = PlanCommands::new(&root, profile)?;
+                let cmd = commands.register();
+                assert_eq!(cmd.get_program(), "mise");
+                assert!(cmd.get_args().eq([
+                    "-C",
+                    default.to_str().unwrap(),
+                    "exec",
+                    "http:trureturing-compiled-judge-runtime",
+                    "--",
+                    "trureturing-compiled-judge-runtime",
+                    "--host-root",
+                    root.to_str().unwrap(),
+                    "register-workspace"
+                ]));
+                for cmd in [cmd, commands.select()] {
+                    let env: BTreeMap<_, _> = cmd.get_envs().collect();
+                    assert_eq!(
+                        env[OsStr::new("MISE_OVERRIDE_CONFIG_FILENAMES")],
+                        Some(OsStr::new("mise.toml"))
+                    );
+                    assert_eq!(
+                        env[OsStr::new("MISE_ACTIVATE_AGGRESSIVE")],
+                        Some(OsStr::new("1"))
+                    );
+                    assert_eq!(
+                        env[OsStr::new("MISE_CEILING_PATHS")],
+                        Some(root.join("Meta").as_os_str())
+                    );
+                    let paths =
+                        env::split_paths(env[OsStr::new("MISE_TRUSTED_CONFIG_PATHS")].unwrap());
+                    assert!(paths.eq([default.clone(), root.join(".config/mise/conf.d")]));
+                    for key in [
+                        "TRURETURING_CACHE_RUNTIME_HOST",
+                        "TRURETURING_CACHE_RUNTIME_PACKAGE",
+                        "TRURETURING_CACHE_RUNTIME_FILES",
+                    ] {
+                        assert_eq!(env[OsStr::new(key)], None);
+                    }
+                }
+                Ok((true, commands))
+            };
+            assert_eq!(
+                registered_files(&root, |_| panic!("missing pin"), |_: ()| panic!("no query"))
+                    .unwrap_err()
+                    .to_string(),
+                "missing or redirected source Meta/checkpoint-workspace/mise.toml"
+            );
+            file(&root, "Meta/checkpoint-workspace/mise.toml");
+            assert_eq!(
+                registered_files(
+                    &root,
+                    |_| Ok((false, ())),
+                    |_| panic!("registration failed")
+                )
+                .unwrap_err()
+                .to_string(),
+                "cannot register the source Inspector workspace"
+            );
+            assert_eq!(
+                registered_files(
+                    &root,
+                    |_| Err("spawn".into()),
+                    |_: ()| panic!("not started")
+                )
+                .unwrap_err()
+                .to_string(),
+                "spawn"
+            );
+            assert!(
+                registered_files(&root, install, |_| Ok((false, vec![255], vec![])))
+                    .unwrap_err()
+                    .is::<std::str::Utf8Error>()
+            );
+            for (status, name) in [
+                (true, "relative"),
+                (false, "/absolute"),
+                (true, root.to_str().unwrap()),
+            ] {
+                assert_eq!(
+                    registered_files(&root, install, |_| Ok((
+                        status,
+                        name.as_bytes().to_vec(),
+                        vec![]
+                    )))
+                    .unwrap_err()
+                    .to_string(),
+                    "cannot resolve the source Inspector runtime"
+                );
+            }
+            file(&root, "tools/runtime");
+            symlink("tools/runtime", root.join("selected")).unwrap();
+            let read = || {
+                registered_files(&root, install, |commands| {
+                    let cmd = commands.select();
+                    assert_eq!(cmd.get_program(), "mise");
+                    assert!(cmd.get_args().eq([
+                        "-q",
+                        "-C",
+                        default.to_str().unwrap(),
+                        "which",
+                        "--tool",
+                        "http:trureturing-compiled-judge-runtime",
+                        "trureturing-compiled-judge-runtime"
+                    ]));
+                    Ok((
+                        true,
+                        format!("{}/selected \r\n", root.display()).into_bytes(),
+                        vec![],
+                    ))
+                })
+            };
+            let manifest = root.join("tools/runtime-files.txt");
+            assert!(read().unwrap_err().is::<std::io::Error>());
+            let invalid = "tools/lean-inspector-interface/A.lean\ntools/lean-inspector/lakefile.lean\ntools/lean-inspector/X.txt\n";
+            fs::write(&manifest, invalid).unwrap();
+            assert_eq!(
+                read().unwrap_err().to_string(),
+                "missing Inspector sources in file manifest"
+            );
+            let valid = format!("{invalid}tools/lean-inspector/X.lean\r\n");
+            fs::write(&manifest, &valid).unwrap();
+            assert_eq!(read().unwrap(), valid);
+            fs::rename(&manifest, root.join("tools/preserved")).unwrap();
+            symlink("preserved", &manifest).unwrap();
+            assert_eq!(
+                read().unwrap_err().to_string(),
+                "invalid Inspector file manifest"
+            );
+        }
 
         #[test]
         fn interface_binding_checks_selection_and_files() {
