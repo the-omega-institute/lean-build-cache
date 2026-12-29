@@ -2048,9 +2048,11 @@ pub mod runtime {
             )
         };
         let title = format!("{title} · {}", &source[..8]);
-        let body = format!(
-            "{purpose} Available after index verification. [Download the latest Truth snapshot and DAG](https://github.com/{REPO}/releases/latest)"
-        );
+        let body = if !report && option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+            format!("{purpose} Available after index verification.")
+        } else {
+            format!("{purpose} Available after index verification. [Download the latest Truth snapshot and DAG](https://github.com/{REPO}/releases/latest)")
+        };
         let response = api("releases")
             .args([
                 "-X",

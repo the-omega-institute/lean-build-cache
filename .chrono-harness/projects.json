@@ -338,6 +338,7 @@
             "--",
             "tests::final_checkout_check_refuses_changed_report_selection",
             "assigned_units::runtime::assigned_roots_keep_the_lake_scope_and_stop_on_failure",
+            "module_page::runtime::compiler_links_belong_to_the_bound_repository",
             "--exact"
           ]
         },

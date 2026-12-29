@@ -119,7 +119,11 @@ pub mod runtime {
     }
     impl Page {
         fn body(&self) -> String {
-            format!("{} · {}", self.navigation, self.content)
+            if self.navigation.is_empty() {
+                self.content.clone()
+            } else {
+                format!("{} · {}", self.navigation, self.content)
+            }
         }
     }
 
@@ -179,7 +183,11 @@ pub mod runtime {
                 "View source ",
             )
         };
-        let navigation = format!("[{truth}]({base}/releases/latest)");
+        let navigation = if !report && option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+            String::new()
+        } else {
+            format!("[{truth}]({base}/releases/latest)")
+        };
         let source_link = if old {
             format!("{tree}（{short}）")
         } else {
@@ -281,6 +289,23 @@ pub mod runtime {
             navigation,
             content,
         })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn compiler_links_belong_to_the_bound_repository() {
+        let source = "a".repeat(40);
+        let tag = format!("lean-modules-{source}");
+        let input = serde_json::json!({"version":tag,"source":source,"shards":{},"targets":{}});
+        let repo = crate::publication_policy::REPO;
+        for old in [false, true] {
+            let page = render(&input, false, None, old).unwrap().body();
+            assert!(page.contains(&format!("https://github.com/{repo}/releases/download/{tag}/index.json")));
+            assert!(page.contains(&format!("https://github.com/{repo}/tree/{source}")));
+            assert_eq!(page.contains("Truth"), option_env!("LEAN_CACHE_REPOSITORY").is_none());
+            assert_eq!(page.contains("/releases/latest"), option_env!("LEAN_CACHE_REPOSITORY").is_none());
+            assert!(page.starts_with('['));
+        }
     }
 
     #[cfg(test)]
