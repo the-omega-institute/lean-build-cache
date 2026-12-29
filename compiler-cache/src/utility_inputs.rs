@@ -20,7 +20,7 @@ fn obligation(refutes: bool, claim: bool, result: bool) -> bool {
     ok == (forall|j:int| 0 <= j < digits@.len() ==>
         ('0' as u8) <= (#[trigger] digits@[j]) <= ('9' as u8))
 ))]
-fn digits_only(digits: &[u8]) -> bool {
+pub(crate) fn digits_only(digits: &[u8]) -> bool {
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i<=digits.len(),forall|j:int|0<=j<i==>('0' as u8)<=(#[trigger] digits@[j])<=('9' as u8),

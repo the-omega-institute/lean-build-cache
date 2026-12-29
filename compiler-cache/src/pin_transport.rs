@@ -80,6 +80,31 @@ fn has_next(link: &[u8]) -> bool {
     false
 }
 
+// Compiler case of history_plan at 1dd1368b. This reader always obtains its
+// own comparison. It has no Report caller supplying a comparison document.
+enum History<'a> {
+    Empty,
+    Full,
+    Compare(&'a str),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(plan => ensures
+    (plan is Empty) == (marker is Some && marker->Some_0.spec_bytes() == tip.spec_bytes()),
+    (plan is Full) == (marker is None),
+    (plan is Compare) == (marker is Some && marker->Some_0.spec_bytes() != tip.spec_bytes()),
+    plan is Compare ==> marker is Some && plan == History::Compare(marker->Some_0),
+))]
+fn history_plan<'a>(tip: &str, marker: Option<&'a str>) -> History<'a> {
+    if let Some(stop) = marker {
+        if !equal_bytes(tip.as_bytes(), stop.as_bytes()) {
+            return History::Compare(stop);
+        }
+        History::Empty
+    } else {
+        History::Full
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(depth => ensures
     (depth is Some) == (base@ == marker@ && 0 < ahead < u64::MAX),
     depth is Some ==> depth->Some_0 == ahead + 1,
@@ -134,14 +159,14 @@ fn history_prefix<'a>(
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{Reply, fetch_depth, has_next, history_prefix, pin_wait, reply};
+    use super::{History, Reply, fetch_depth, has_next, history_plan, history_prefix, pin_wait, reply};
     use crate::{
         catalog_rate::runtime::retry_delay,
         catalog_transport::runtime::{Response, parse},
         compiler_pin::runtime::{PinResult, Reads},
         module_promotion::runtime::Scratch,
         operation_budget::output_until,
-        publication_policy::{commit_id, equal_bytes},
+        publication_policy::commit_id,
     };
     use serde_json::Value;
     use std::{
@@ -171,6 +196,7 @@ pub(crate) mod runtime {
     }
 
     impl std::fmt::Display for HttpFailure {
+        // verus-boundary 66077bbfcb69cde9208943eb397227e7d6bed353d91e3e410ee3d2c7fdb508f6 Format the original HTTP status and diagnostic for the caller's error stream.
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             write!(
                 f,
@@ -181,6 +207,7 @@ pub(crate) mod runtime {
     }
     impl std::error::Error for HttpFailure {}
 
+    // verus-boundary 505ac4af006522066816df4dbefa9d5daed45190f02738c49ed6a369b7c87eee Downcast an OS or HTTP error to expose only the typed HTTP status.
     pub(crate) fn http_status(error: &(dyn std::error::Error + 'static)) -> Option<u16> {
         error
             .downcast_ref::<HttpFailure>()
@@ -194,6 +221,7 @@ pub(crate) mod runtime {
     }
 
     // gh api --include may spell the HTTP/2 version with a minor component.
+    // verus-boundary 418a07c21b8ceb9746546d2ab617913e5463ea1e108c954c300b361d7c542912 Decode gh HTTP framing or the diagnostic status field, leaving the asset body opaque. The reply function handles retries and misses.
     fn response(
         mut stdout: Vec<u8>,
         message: &str,
@@ -227,6 +255,7 @@ pub(crate) mod runtime {
     }
 
     impl Github {
+        // verus-boundary 205f7a25ed78a28147cb8f65e4bd26d807c3f24f617c8b4975d38b506c3bdafe Bind the runner's repository, server URL and temporary directory to the OS clock, delay and subprocess adapters.
         pub(crate) fn new(repository: &str, server_url: &str, temp: &Path) -> Self {
             Self {
                 repository: repository.to_owned(),
@@ -243,6 +272,7 @@ pub(crate) mod runtime {
             &self.repository
         }
 
+        // verus-boundary a8671592e3be410172be15ac2f5ba56cd14a8964674045d34d431b7259df59d6 Read the Actions artifact ZIP from gh and return the raw bytes.
         pub(crate) fn artifact(&self, id: u64) -> PinResult<Vec<u8>> {
             let mut command = Command::new("gh");
             command.arg("api").arg(format!(
@@ -356,6 +386,7 @@ pub(crate) mod runtime {
             Err("GitHub read attempts exhausted".into())
         }
 
+        // verus-boundary 5b4297dce1e6cdb1992ae584952c3adfa6de44afd9849ad548982b56d04a9f8c Decode one gh response using serde_json and supply its Link header to has_next.
         fn json(&self, endpoint: &str, optional: bool) -> PinResult<Option<(Value, bool)>> {
             let mut command = Command::new("gh");
             command
@@ -371,6 +402,7 @@ pub(crate) mod runtime {
             Ok(Some((serde_json::from_slice(&result.body)?, more)))
         }
 
+        // verus-boundary e0aefc3d72030f09e7c168d86450eeba656bb99819517823b48f8d950fdeb95a Run Git outside inherited Git directories and return stdout or the failed command's diagnostic.
         fn git(&self, command: &mut Command, seconds: u64) -> PinResult<Vec<u8>> {
             let output = (self.run)(
                 command.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE"),
@@ -388,12 +420,14 @@ pub(crate) mod runtime {
     }
 
     impl Reads for Github {
+        // verus-boundary 3038925b40002db1e25c268155f09cd9ef8b4001700e168fbc894679539bcfcf Supply the body of a required GitHub JSON response, returning an error for absent data.
         fn api(&self, endpoint: &str) -> PinResult<Value> {
             self.json(endpoint, false)?
                 .map(|(body, _)| body)
                 .ok_or_else(|| "missing GitHub response".into())
         }
 
+        // verus-boundary d45b3e713705a3de5673b8b8f7314f3c8799cfd132520695259d0161276af42d Forward the optional GitHub JSON body without its pagination header.
         fn optional(&self, endpoint: &str) -> PinResult<Option<Value>> {
             Ok(self.json(endpoint, true)?.map(|(body, _)| body))
         }
@@ -413,6 +447,7 @@ pub(crate) mod runtime {
             }
         }
 
+        // verus-boundary 3fe1162b4761e30109e25cc635f50ae4307c5880edc9c984562eaab1393e51b9 Request the specified Release asset as an octet stream for the digest and length checks.
         fn asset(&self, id: u64) -> PinResult<Vec<u8>> {
             let mut command = Command::new("gh");
             command
@@ -424,6 +459,7 @@ pub(crate) mod runtime {
                 .body)
         }
 
+        // verus-boundary 02c4f617cc16b3384a0ac9e046fdf470379ebfdc925def729ede16257a66f1dd Pass the selected run, artifact name and destination to gh run download.
         fn download(&self, run: &str, name: &str, destination: &Path) -> PinResult<()> {
             let mut command = Command::new("gh");
             command
@@ -447,23 +483,22 @@ pub(crate) mod runtime {
             if !commit_id(tip.as_bytes()) || marker.is_some_and(|s| !commit_id(s.as_bytes())) {
                 return Err("invalid protected dev revision".into());
             }
-            let depth = if let Some(stop) = marker {
-                if equal_bytes(tip.as_bytes(), stop.as_bytes()) {
-                    return Ok(Vec::new());
+            let depth = match history_plan(tip, marker) {
+                History::Empty => return Ok(Vec::new()),
+                History::Full => None,
+                History::Compare(stop) => {
+                    let comparison = self.api(&format!("compare/{stop}...{tip}?per_page=1"))?;
+                    let base = comparison["merge_base_commit"]["sha"]
+                        .as_str()
+                        .ok_or("missing merge base")?;
+                    let ahead = comparison["ahead_by"]
+                        .as_u64()
+                        .ok_or("invalid comparison depth")?;
+                    Some(
+                        fetch_depth(base.as_bytes(), stop.as_bytes(), ahead)
+                            .ok_or("invalid protected dev comparison")?,
+                    )
                 }
-                let comparison = self.api(&format!("compare/{stop}...{tip}?per_page=1"))?;
-                let base = comparison["merge_base_commit"]["sha"]
-                    .as_str()
-                    .ok_or("missing merge base")?;
-                let ahead = comparison["ahead_by"]
-                    .as_u64()
-                    .ok_or("invalid comparison depth")?;
-                Some(
-                    fetch_depth(base.as_bytes(), stop.as_bytes(), ahead)
-                        .ok_or("invalid protected dev comparison")?,
-                )
-            } else {
-                None
             };
             let history = Scratch::named(&self.temp, "compiler-pin-first-parents")?;
             self.git(

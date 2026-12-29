@@ -1,4 +1,4 @@
-//! Bind a compiler writer and its retries to one source on protected dev.
+//! Bind a compiler writer and its retries to one source on the protected branch.
 use crate::publication_policy::{commit_id, equal_bytes};
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
@@ -9,6 +9,20 @@ use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 )))]
 fn protected_tip(protected: bool, tip: &[u8]) -> bool {
     protected && commit_id(tip)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == (run > 0 && attempt > 0 && absolute_temp && absolute_output)
+))]
+fn workflow_environment(run: u64, attempt: u64, absolute_temp: bool, absolute_output: bool) -> bool {
+    run != 0 && attempt != 0 && absolute_temp && absolute_output
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(skipped => ensures
+    skipped == (name@ == "Record superseded compiler workflow"@ && conclusion@ == "success"@)
+))]
+fn superseded_step(name: &str, conclusion: &str) -> bool {
+    name == "Record superseded compiler workflow" && conclusion == "success"
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(fits => ensures
@@ -145,7 +159,10 @@ fn decide(
 
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{Decision, Pin, Start, bind, decide, pin_expected, protected_tip, start};
+    use super::{
+        Decision, Pin, Start, bind, decide, pin_expected, protected_tip, start, superseded_step,
+        workflow_environment,
+    };
     use crate::module_promotion::runtime::Scratch;
     use crate::publication_policy::commit_id;
     use serde_json::Value;
@@ -182,8 +199,10 @@ pub(crate) mod runtime {
             for job in page["jobs"].as_array().ok_or("missing run jobs")? {
                 let skipped = job["steps"].as_array().is_some_and(|steps| {
                     steps.iter().any(|step| {
-                        step["name"] == "Record superseded compiler workflow"
-                            && step["conclusion"] == "success"
+                        superseded_step(
+                            step["name"].as_str().unwrap_or_default(),
+                            step["conclusion"].as_str().unwrap_or_default(),
+                        )
                     })
                 });
                 if pin_expected(
@@ -198,6 +217,7 @@ pub(crate) mod runtime {
         Ok(false)
     }
 
+    // verus-boundary 3180d0e85992951f9d316e71c3e0cc117bb765f2cc1ba1078ac969a408a9d63e Read the configured branch from GitHub, pass the protection flag and commit bytes to protected_tip and report a rejected observation.
     pub(crate) fn dev_tip(reads: &impl Reads) -> PinResult<String> {
         let branch = reads.api(&format!("branches/{}", crate::publication_policy::BRANCH))?;
         let tip = branch["commit"]["sha"]
@@ -251,6 +271,7 @@ pub(crate) mod runtime {
 
     // Exceeding RLIMIT_FSIZE can terminate the process before write_all
     // returns an error, leaving a partial Actions field or source pin.
+    // verus-boundary f6acb39bbe56cac4eac41ef44cc217cb0d04f09064cbef9a73833c7b9dd20465 Supply the OS file size limit to fits_file_limit and return the filesystem error on denial.
     pub(crate) fn check_size(prior: u64, data: &str) -> std::io::Result<()> {
         use rustix::process::{Resource, getrlimit};
         if !super::fits_file_limit(prior, data.len(), getrlimit(Resource::Fsize).current) {
@@ -261,6 +282,7 @@ pub(crate) mod runtime {
 
     // The runner consumes the step's command file even after a failed step.
     // Keep any earlier outputs and retract an incomplete set of pin fields.
+    // verus-boundary ce69e443e3967c69374e82e269223fbe8950d69e2e9620f884c3bc78924603c7 Append the fields to the runner output and truncate a failed write to the previously observed file length.
     pub(crate) fn append(output: &mut fs::File, fields: &str) -> std::io::Result<()> {
         let prior = output.metadata()?.len();
         check_size(prior, fields)?;
@@ -377,11 +399,8 @@ pub(crate) mod runtime {
         let output = PathBuf::from(env::var_os("GITHUB_OUTPUT").ok_or("missing GITHUB_OUTPUT")?);
         let id = env::var("GITHUB_RUN_ID")?;
         let attempt = env::var("GITHUB_RUN_ATTEMPT")?.parse::<u64>()?;
-        if !id.bytes().all(|b| b.is_ascii_digit())
-            || id.parse::<u64>()? == 0
-            || attempt == 0
-            || !temp.is_absolute()
-            || !output.is_absolute()
+        if !crate::utility_inputs::digits_only(id.as_bytes())
+            || !workflow_environment(id.parse::<u64>()?, attempt, temp.is_absolute(), output.is_absolute())
         {
             return Err("invalid compiler workflow environment".into());
         }
@@ -410,6 +429,7 @@ pub(crate) mod runtime {
         pin(&reads, &run)
     }
 
+    // verus-boundary 4774bb86abfdc33b31639fb2160122925aa00f060d742aebe3d2f5ba7d0bf6ba Forward the pin operation's result to stderr and the process exit status.
     pub(crate) fn run() -> ExitCode {
         match execute() {
             Ok(()) => ExitCode::SUCCESS,
@@ -498,6 +518,21 @@ pub(crate) mod runtime {
                 temp: &dir.0,
                 output,
             }
+        }
+
+        #[test]
+        fn workflow_inputs_require_a_positive_run_and_absolute_command_files() {
+            assert!(workflow_environment(1, 2, true, true));
+            for (run, attempt, temp, output) in [
+                (0, 1, true, true),
+                (1, 0, true, true),
+                (1, 1, false, true),
+                (1, 1, true, false),
+            ] {
+                assert!(!workflow_environment(run, attempt, temp, output));
+            }
+            assert!(!crate::utility_inputs::digits_only(b"+1"));
+            assert!(crate::utility_inputs::digits_only(b"123"));
         }
 
         #[test]

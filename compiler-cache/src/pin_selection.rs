@@ -551,6 +551,7 @@ pub(crate) mod runtime {
         Ok(refs)
     }
 
+    // verus-boundary 6f9c13294269659ea059c7c9238c6cd9ea4b58f979a04286b7ea8a47d36c6e0c Project a serde_json string as UTF-8 bytes and supply an empty slice for non-string values.
     fn bytes(value: &Value) -> &[u8] {
         value.as_str().unwrap_or_default().as_bytes()
     }
@@ -609,6 +610,7 @@ pub(crate) mod runtime {
         }
     }
 
+    // verus-boundary 88c9632d5645b2bcb2827803372d6f244b9bbb3a1cf020625dbebb0298d1bf7e Format the sha2 digest and supply the JSON length and digest along with actual observations to matches_bytes.
     fn authentic(row: &Value, data: &[u8]) -> bool {
         let digest = format!("sha256:{:x}", Sha256::digest(data));
         matches_bytes(
@@ -636,7 +638,9 @@ pub(crate) mod runtime {
         Ok(value)
     }
 
+    // verus-boundary 7111e9da0df740d01928dbe05fa6d46ca76f99c7076d5fbeda4891f0ba20d150 Decode the four publication fields from serde_json, keeping an absent kind distinct from an invalid value.
     fn document(mut value: Value) -> Document {
+        // verus-boundary ba26037c5baaa1acd4d70bce6c4ff8959828e2df1de6e091b08494186a7cc918 Take ownership of a JSON string as UTF-8 bytes and encode other value types as empty.
         fn take(field: &mut Value) -> Vec<u8> {
             match field.take() {
                 Value::String(s) => s.into_bytes(),
