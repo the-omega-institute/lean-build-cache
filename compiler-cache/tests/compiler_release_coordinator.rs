@@ -1485,3 +1485,51 @@ fn a_sixth_lookup_is_never_started_even_if_the_resolver_asks() {
         1
     );
 }
+
+#[test]
+fn observation_reads_every_page_in_order_and_rejects_partial_listings() {
+    for (pages, valid) in [
+        (
+            json!([{"workflow_runs":[{"id":4}]},{"workflow_runs":[]},{"workflow_runs":[{"id":8},{"id":4}]}]),
+            true,
+        ),
+        (
+            json!([{"workflow_runs":[{"id":4}]},{"workflow_runs":null}]),
+            false,
+        ),
+        (json!([{"workflow_runs":[{"id":4}]},{}]), false),
+        (json!({"workflow_runs":[{"id":4}]}), false),
+    ] {
+        let mut client = GitHub::from_api(
+            api(vec![None, response(true, &pages.to_string(), "")]),
+            5,
+            2,
+            71,
+        );
+        let mut polls = Vec::new();
+        let result = client.submit(
+            &json!({"ref":"main"}),
+            "title",
+            "/pin/chrono-ci",
+            &mut |op, req| {
+                assert_eq!(op, "resolve-compiler-dispatch");
+                polls.push(req["poll"].as_u64().unwrap());
+                if req["poll"] == 0 {
+                    assert_eq!(req["rows"], json!([]));
+                    return Ok(json!({"poll":1,"delay":1}));
+                }
+                assert_eq!(req["rows"], json!([{"id":4},{"id":8},{"id":4}]));
+                Ok(json!({"identifier":8}))
+            },
+        );
+        if valid {
+            assert_eq!(polls, [0, 1]);
+            assert_eq!(result.unwrap(), 8);
+        } else {
+            assert_eq!(polls, [0]);
+            assert_eq!(result.unwrap_err().to_string(), "expected a compiler list");
+        }
+        assert_eq!(client.api.exec.calls.len(), 2);
+        assert_eq!(client.api.exec.delays, [1]);
+    }
+}

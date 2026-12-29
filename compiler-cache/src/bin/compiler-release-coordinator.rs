@@ -1279,6 +1279,111 @@ fn poll_results<T: JobIo>(io: &mut T) -> Result<T::Data, T::Error> {
     Ok(reply.value)
 }
 
+// Keep the client state independent of the platform clock. The first POST
+// records its own dispatch time and branch.
+pub struct WorkflowClient<E, Clock> {
+    pub api: Api<E>,
+    parent: u64,
+    attempt: u64,
+    workflow_id: u64,
+    branch: String,
+    last_dispatch: Option<Clock>,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl<E, Clock> WorkflowClient<E, Clock> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(client => ensures
+        client.api==api, client.parent==parent, client.attempt==attempt,
+        client.workflow_id==workflow_id, client.branch@.len()==0,
+        client.last_dispatch is None,
+    ))]
+    pub(crate) fn from_api(api: Api<E>, parent: u64, attempt: u64, workflow_id: u64) -> Self {
+        Self {
+            api,
+            parent,
+            attempt,
+            workflow_id,
+            branch: String::new(),
+            last_dispatch: None,
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait RunsPage: Sized {
+    type Row;
+    type Error;
+    spec fn decoded(&self) -> Result<Seq<Self::Row>, Self::Error>;
+    fn take_rows(&mut self) -> (r:Result<Vec<Self::Row>, Self::Error>)
+        ensures match r {
+            Ok(rows)=>old(self).decoded()==Ok(rows@),
+            Err(e)=>old(self).decoded()==Err(e),
+        };
+}
+
+spec fn workflow_rows<P:RunsPage>(pages:Seq<P>, n:int)->Result<Seq<P::Row>, P::Error>
+    decreases n
+{
+    if 0<n<=pages.len() {
+        match workflow_rows(pages,n-1) {
+            Err(e)=>Err(e),
+            Ok(prefix)=> match pages[n-1].decoded() {
+                Ok(rows)=>Ok(prefix+rows),
+                Err(e)=>Err(e),
+            }
+        }
+    }else { Ok(Seq::empty()) }
+}
+proof fn malformed_listing<P:RunsPage>(pages:Seq<P>, n:int, m:int, e:P::Error)
+    requires 0<=n<=m<=pages.len(), workflow_rows(pages,n)==Err(e),
+    ensures workflow_rows(pages,m)==Err(e),
+    decreases m-n
+{
+    if n<m {malformed_listing(pages,n,m-1,e);}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait RunsPage {
+    type Row;
+    type Error;
+    fn take_rows(&mut self) -> Result<Vec<Self::Row>, Self::Error>;
+}
+
+// Resolve a dispatch against the full listing, including duplicates. Never
+// return a partial list if a later page cannot be decoded.
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    workflow_rows(original@,original@.len() as int)==match out {
+        Ok(rows)=>Ok(rows@),
+        Err(e)=>Err(e),
+    },
+))]
+fn collect_runs<P: RunsPage>(original: Vec<P>) -> Result<Vec<P::Row>, P::Error> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    let mut pages = original;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            i<=pages@.len(), pages@.len()==original@.len(),
+            forall|k:int|i<=k<original@.len() ==> pages@[k]==original@[k],
+            workflow_rows(original@,i as int)==Ok(runs@),
+        decreases pages@.len()-i,
+    ))]
+    while i < pages.len() {
+        match pages[i].take_rows() {
+            Err(e) => {
+                #[cfg(verus_keep_ghost)]
+                proof! { malformed_listing(original@,i+1,original@.len() as int,e); }
+                return Err(e);
+            }
+            Ok(mut rows) => runs.append(&mut rows),
+        }
+        i += 1;
+    }
+    Ok(runs)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2201,25 +2306,19 @@ pub mod runtime {
         ))
     }
     const WORKFLOW: &str = "actions/workflows/ci-lean-generation-compile.yml";
-    pub struct GitHub<E> {
-        pub api: Api<E>,
-        parent: u64,
-        attempt: u64,
-        workflow_id: u64,
-        branch: String,
-        last_dispatch: Option<Instant>,
+    pub type GitHub<E> = WorkflowClient<E, Instant>;
+    impl RunsPage for Value {
+        type Row = Value;
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary d96e003c6e12f75f3d8d1bcc8defe5e05cdd75499dccd3620d66ac9475d08fe7 Decode the workflow_runs JSON array through serde_json and transfer ownership of its entries, preserving wire type errors.
+        fn take_rows(&mut self) -> Result<Vec<Value>> {
+            self.get_mut("workflow_runs")
+                .and_then(Value::as_array_mut)
+                .map(std::mem::take)
+                .ok_or_else(|| "expected a compiler list".into())
+        }
     }
     impl<E: Exec> GitHub<E> {
-        pub fn from_api(api: Api<E>, parent: u64, attempt: u64, workflow_id: u64) -> Self {
-            Self {
-                api,
-                parent,
-                attempt,
-                workflow_id,
-                branch: String::new(),
-                last_dispatch: None,
-            }
-        }
         // verus-boundary df4faf98f0434bf5a1a70035abea27f375852430e21e2b51425fd05ef2988085 Format the child run title required by the workflow_dispatch API and the installed compiler job matching command.
         fn title(&self, batch: u64, phase: &str) -> String {
             format!(
@@ -2231,22 +2330,19 @@ pub mod runtime {
         fn identity(&self, title: &str) -> Value {
             json!({"repo":self.api.repo,"workflow_id":self.workflow_id,"title":title})
         }
+        // verus-boundary 1ef54b7b41f5ed67a64577c8d3e1d9111bac170768ed8c328e8dc378e44d1e80 Bind the protected branch, created filter and pagination mode to the GitHub runs endpoint. Decode the gh single-page object or slurped JSON list and pass its pages to collect_runs.
         fn runs(&mut self, created: &str, pages: bool) -> Result<Vec<Value>> {
             let path = format!(
                 "{WORKFLOW}/runs?event=workflow_dispatch&branch={}&per_page=100&created=%3E%3D{created}",
                 self.branch
             );
             let (result, _) = self.api.get(&path, pages, !pages)?;
-            let pages = if pages {
-                array(&result)?.as_slice()
-            } else {
-                std::slice::from_ref(&result)
+            let listing = match (pages, result) {
+                (true, Value::Array(list)) => list,
+                (true, _) => return Err("expected a compiler list".into()),
+                (false, page) => vec![page],
             };
-            let mut runs = Vec::new();
-            for page in pages {
-                runs.extend_from_slice(array(&page["workflow_runs"])?);
-            }
-            Ok(runs)
+            collect_runs(listing)
         }
         // verus-boundary d30767eb6e5e8849bab9e0c8ef92a52f3c8e72f628c7797b2b7ea97c73dd25d9 Bind the child attempt-one GitHub endpoint to collect_jobs and return its complete result as a serde_json array.
         pub fn jobs(&mut self, id: u64) -> Result<Value> {
