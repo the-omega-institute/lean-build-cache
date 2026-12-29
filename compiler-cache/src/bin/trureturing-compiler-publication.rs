@@ -1005,7 +1005,7 @@ fn main() -> ExitCode {
         return report_matrix::runtime::job();
     }
     if matches!(args.as_slice(), [cmd] if cmd == "module-plan") {
-        return plan_action::runtime::job();
+        return compiler_checkout::runtime::plan_action();
     }
     if let [cmd] = args.as_slice() {
         if cmd == "module-stage" {
