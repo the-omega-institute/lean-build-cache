@@ -487,6 +487,143 @@ impl Dispatch {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Read {
+    Invalid,
+    Pending,
+    FetchRun,
+    Untrusted,
+    Serial(u64),
+    FetchJobs,
+    Matrix,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==(attempt is None || attempt==Some(true)),ok==(attempt!=Some(false)),))]
+fn first(attempt: Option<bool>) -> bool {
+    match attempt {
+        None => true,
+        Some(one) => one,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures match out{
+    Ok(status)=>value==Some(status),
+    Err(e)=>value is None && e@=="missing compiler conclusion"@,
+}))]
+fn conclusion(value: Option<&str>) -> Result<&str, &'static str> {
+    match value {
+        Some(status) => Ok(status),
+        None => Err("missing compiler conclusion"),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==(
+    id!=0 && 1<=batches.len()<=256 && (matrix || batches.len()==1) &&
+    distinct==batches.len() && forall|i:int|0<=i<batches.len() ==> batches@[i]>0
+),))]
+fn valid_poll(id: u64, matrix: bool, batches: &[u64], distinct: usize) -> bool {
+    if id == 0
+        || batches.is_empty()
+        || batches.len() > 256
+        || (!matrix && batches.len() != 1)
+        || distinct != batches.len()
+    {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=batches.len(),forall|j:int|0<=j<i ==> batches@[j]>0,
+        decreases batches.len()-i,
+    ))]
+    while i < batches.len() {
+        if batches[i] == 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+struct Observed {
+    empty: bool,
+    terminal: bool,
+    active: bool,
+    attempt: Option<bool>,
+    id: u64,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    if id==0 || batches.len()==0 || batches.len()>256 || (!matrix && batches.len()!=1)
+       || distinct!=batches.len() || (exists |i:int|0<=i<batches.len() && batches@[i]==0){
+        out==Read::Invalid
+    } else if !matrix && !row.terminal && !row.empty {out==Read::Pending}
+    else if !matched && !exact {out==Read::FetchRun}
+    else if id!=row.id || (matrix && row.attempt==Some(false)) || (!matched && row.terminal) {out==Read::Untrusted}
+    else if !matched || (!row.terminal && !row.active) {out==Read::Pending}
+    else if !matrix {out==Read::Serial(batches@[0])}
+    else if !jobs {out==Read::FetchJobs}
+    else {out==Read::Matrix},
+    out is Matrix ==> matched && matrix && jobs && id==row.id && id>0 && row.attempt!=Some(false) && 1<=batches.len()<=256,
+))]
+fn classify(
+    id: u64,
+    matrix: bool,
+    batches: &[u64],
+    distinct: usize,
+    row: &Observed,
+    matched: bool,
+    exact: bool,
+    jobs: bool,
+) -> Read {
+    if !valid_poll(id, matrix, batches, distinct) {
+        return Read::Invalid;
+    }
+    if !matrix && !row.terminal && !row.empty {
+        return Read::Pending;
+    }
+    if !matched && !exact {
+        return Read::FetchRun;
+    }
+    if !belongs(id, row.id, !matrix || first(row.attempt), true) || (!matched && row.terminal) {
+        return Read::Untrusted;
+    }
+    if !matched || (!row.terminal && !row.active) {
+        return Read::Pending;
+    }
+    if !matrix {
+        return Read::Serial(batches[0]);
+    }
+    if !jobs {
+        return Read::FetchJobs;
+    }
+    Read::Matrix
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>requires
+    result is Ok ==> stdout.requires((result->Ok_0,)),
+    result is Err ==> stderr.requires((result->Err_0,)),
+    ensures match result {
+        Ok(v)=>code==0 && stdout.ensures((v,),()),
+        Err(e)=>code==1 && stderr.ensures((e,),()),
+    },
+))]
+fn emit<T, E, Out: FnOnce(T), ErrOut: FnOnce(E)>(
+    result: Result<T, E>,
+    stdout: Out,
+    stderr: ErrOut,
+) -> u8 {
+    match result {
+        Ok(v) => {
+            stdout(v);
+            0
+        }
+        Err(e) => {
+            stderr(e);
+            1
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -516,16 +653,6 @@ pub(crate) mod runtime {
             }
         }
     }
-    fn first(row: &Value) -> bool {
-        row.get("run_attempt").is_none_or(|attempt| attempt == 1)
-    }
-
-    fn conclusion(row: &Value) -> Result<&str> {
-        row["conclusion"]
-            .as_str()
-            .ok_or_else(|| "missing compiler conclusion".into())
-    }
-
     #[derive(Deserialize)]
     struct Poll {
         identifier: u64,
@@ -546,42 +673,38 @@ pub(crate) mod runtime {
             exact,
             jobs,
         } = poll;
-        let distinct = batches.iter().collect::<BTreeSet<_>>();
-        if identifier == 0
-            || batches.is_empty()
-            || batches.len() > 256
-            || (!matrix && batches.len() != 1)
-            || batches.len() != distinct.len()
-            || batches.contains(&0)
-        {
-            return Err("invalid compiler poll".into());
-        }
-        let terminal = row["status"] == "completed";
-        if !matrix && !terminal && !row.is_null() {
-            return Ok(json!({"results":[]}));
-        }
-        let matched = dispatch.matched(&row).is_some();
-        if !matched && !exact {
-            return Ok(json!({"fetch":"run"}));
-        }
-        if !belongs(
-            identifier,
-            row["id"].as_u64().unwrap_or(0),
-            !matrix || first(&row),
-            true,
-        ) || (!matched && terminal)
-        {
-            return Err(format!("untrusted compiler workflow run {identifier}").into());
-        }
-        if !matched || (!terminal && row["status"] != "in_progress") {
-            return Ok(json!({"results":[]}));
-        }
-        if !matrix {
-            return Ok(json!({"results":[[batches[0],conclusion(&row)?]]}));
-        }
-        let Some(jobs) = jobs else {
-            return Ok(json!({"fetch":"jobs"}));
+        let distinct = batches.iter().collect::<BTreeSet<_>>().len();
+        let observed = Observed {
+            empty: row.is_null(),
+            terminal: row["status"] == "completed",
+            active: row["status"] == "in_progress",
+            attempt: row.get("run_attempt").map(|x| x == 1),
+            id: row["id"].as_u64().unwrap_or(0),
         };
+        match classify(
+            identifier,
+            matrix,
+            &batches,
+            distinct,
+            &observed,
+            dispatch.matched(&row).is_some(),
+            exact,
+            jobs.is_some(),
+        ) {
+            Read::Invalid => return Err("invalid compiler poll".into()),
+            Read::Pending => return Ok(json!({"results":[]})),
+            Read::FetchRun => return Ok(json!({"fetch":"run"})),
+            Read::Untrusted => {
+                return Err(format!("untrusted compiler workflow run {identifier}").into());
+            }
+            Read::Serial(batch) => {
+                return Ok(json!({"results":[[batch,conclusion(row["conclusion"].as_str())?]]}));
+            }
+            Read::FetchJobs => return Ok(json!({"fetch":"jobs"})),
+            Read::Matrix => {}
+        }
+        let jobs = jobs.unwrap_or_default();
+        let terminal = observed.terminal;
         let mut indexed = BTreeMap::new();
         for job in &jobs {
             let name = job["name"].as_str().ok_or("missing job name")?;
@@ -591,7 +714,7 @@ pub(crate) mod runtime {
             if !belongs(
                 identifier,
                 job["run_id"].as_u64().unwrap_or(0),
-                first(job),
+                first(job.get("run_attempt").map(|x| x == 1)),
                 indexed.insert(name, job).is_none(),
             ) {
                 return Err(format!(
@@ -608,8 +731,11 @@ pub(crate) mod runtime {
                 .filter(|job| job["status"] == "completed");
             if resolved(completed.is_some(), terminal) {
                 let status = match completed {
-                    Some(job) => conclusion(job)?.to_owned(),
-                    None => format!("missing completed job in {} matrix", conclusion(&row)?),
+                    Some(job) => conclusion(job["conclusion"].as_str())?.to_owned(),
+                    None => format!(
+                        "missing completed job in {} matrix",
+                        conclusion(row["conclusion"].as_str())?
+                    ),
                 };
                 outcomes.push((batch, status));
             }
@@ -734,30 +860,84 @@ pub(crate) mod runtime {
         }
     }
 
+    // verus-boundary 97ea178e9ca231240f452edb40967c4547c67a79dae64fa7e27fde394bd3c72b Forward the optional ZIP path to artifact and return the exit code of write_result.
     pub fn artifact_command(path: &OsStr, archive: Option<&OsStr>) -> ExitCode {
         write_result(artifact(path, archive))
     }
 
+    // verus-boundary 9db37d6787138ccb4628fbfe81de0d09c687be0d30eb9482ef963cd01223d9eb Forward the two OsStr inputs and route the command result to write_result.
     pub fn run(path: &OsStr, command: &OsStr) -> ExitCode {
         write_result(execute(path, command))
     }
 
+    // verus-boundary 1f42d23ff40b5784034306a80f87ba06d056d308ebf4fc7548ea6bac59ebc992 Bind emit to the standard JSON stdout and diagnostic stderr printers, converting its exact byte to ExitCode.
     fn write_result(result: Result<Value>) -> ExitCode {
-        match result {
-            Ok(value) => {
-                println!("{value}");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        }
+        ExitCode::from(emit(
+            result,
+            |value| println!("{value}"),
+            |error| eprintln!("{error}"),
+        ))
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn batch_limits_and_input_errors_precede_run_lookup() {
+            let mut data = json!({"identifier":8,"matrix":true,"batches":[1],"row":null});
+            let dispatch = Dispatch {
+                workflow_id: 7,
+                title: "t".into(),
+                repo: "r".into(),
+            };
+            let test = |v: &Value| {
+                results(&dispatch, serde_json::from_value(v.clone()).unwrap())
+                    .map_err(|e| e.to_string())
+            };
+            for batches in [vec![], vec![1, 1], vec![0], vec![1, 0], (1..=257).collect()] {
+                data["batches"] = json!(batches);
+                assert_eq!(test(&data), Err("invalid compiler poll".into()));
+            }
+            data["batches"] = json!((1..=256).collect::<Vec<u64>>());
+            assert_eq!(test(&data), Ok(json!({"fetch":"run"})));
+            data["matrix"] = json!(false);
+            assert_eq!(test(&data), Err("invalid compiler poll".into()));
+            data["batches"] = json!([u64::MAX]);
+            data["identifier"] = json!(0);
+            assert_eq!(test(&data), Err("invalid compiler poll".into()));
+            data["identifier"] = json!(8);
+            assert_eq!(test(&data), Ok(json!({"fetch":"run"})));
+            data["row"] = json!({"id":3,"status":"queued"});
+            assert_eq!(test(&data), Ok(json!({"results":[]})));
+            data["matrix"] = json!(true);
+            assert_eq!(test(&data), Ok(json!({"fetch":"run"})));
+            data["exact"] = json!(true);
+            assert_eq!(test(&data), Err("untrusted compiler workflow run 8".into()));
+            data["row"]["id"] = json!(8);
+            assert_eq!(test(&data), Ok(json!({"results":[]})));
+            for bad in [Value::Null, json!(false), json!(0), json!(2), json!("1")] {
+                data["row"]["run_attempt"] = bad;
+                assert_eq!(test(&data), Err("untrusted compiler workflow run 8".into()));
+            }
+            data["row"]["run_attempt"] = json!(1);
+            data["row"]["status"] = json!("completed");
+            assert_eq!(test(&data), Err("untrusted compiler workflow run 8".into()));
+        }
+
+        #[test]
+        fn emit_sends_only_the_selected_stream_with_the_original_exit_code() {
+            let mut successes = Vec::new();
+            let mut errors = Vec::new();
+            for (result, code) in [(Ok(4), 0), (Err("failed"), 1)] {
+                assert_eq!(
+                    emit(result, |v| successes.push(v), |e| errors.push(e)),
+                    code
+                );
+            }
+            assert_eq!(successes, [4]);
+            assert_eq!(errors, ["failed"]);
+        }
 
         #[test]
         fn selection_rejects_missing_matched_ids_and_keeps_order_and_multiplicity() {
