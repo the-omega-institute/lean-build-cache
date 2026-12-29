@@ -95,9 +95,13 @@ fn release_state(
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
-    (action is Skip) == (state@ == "starter".spec_bytes() && size == Some(0u64)),
-    (action is Accept) == (
+// A malformed upload must occupy its slot in the pending selection. Only an
+// absent row or an empty starter permits inspection of a lower priority row.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires invalid.requires(()),
+    ensures
+    (out == Ok(None)) == (row is None || (state@ == "starter".spec_bytes() && size == Some(0u64))),
+    (out is Ok && out->Ok_0 is Some) == (row is Some &&
         state@ == "uploaded".spec_bytes() && size is Some
         && crate::publication_policy::metadata_fits(name, size->Some_0)
         && digest@.len() == 71 && digest@.subrange(0, 7) == "sha256:".spec_bytes()
@@ -106,13 +110,25 @@ fn release_state(
                 (('0' as u8) <= (#[trigger] hex[i]) <= ('9' as u8)
                  || ('a' as u8) <= hex[i] <= ('f' as u8)) }
     ),
+    out is Ok && out->Ok_0 is Some ==> out->Ok_0 == row,
+    out matches Err(e) ==> invalid.ensures((), e),
 ))]
-fn asset_metadata(name: &str, state: &[u8], size: Option<u64>, digest: &[u8]) -> Admission {
+fn asset_metadata<T, E, F: FnOnce() -> E>(
+    name: &str,
+    row: Option<T>,
+    state: &[u8],
+    size: Option<u64>,
+    digest: &[u8],
+    invalid: F,
+) -> Result<Option<T>, E> {
+    if row.is_none() {
+        return Ok(None);
+    }
     let Some(size) = size else {
-        return Admission::Reject;
+        return Err(invalid());
     };
     if size == 0 && equal_bytes(state, "starter".as_bytes()) {
-        return Admission::Skip;
+        return Ok(None);
     }
     if equal_bytes(state, "uploaded".as_bytes())
         && release_metadata_size(name, size)
@@ -120,9 +136,9 @@ fn asset_metadata(name: &str, state: &[u8], size: Option<u64>, digest: &[u8]) ->
         && equal_bytes(&digest[0..7], "sha256:".as_bytes())
         && lowercase_hex(&digest[7..71], 64)
     {
-        Admission::Accept
+        Ok(row)
     } else {
-        Admission::Reject
+        Err(invalid())
     }
 }
 
@@ -131,6 +147,56 @@ fn asset_metadata(name: &str, state: &[u8], size: Option<u64>, digest: &[u8]) ->
 ))]
 fn matches_bytes(size: u64, actual: u64, expected: &[u8], digest: &[u8]) -> bool {
     size == actual && equal_bytes(expected, digest)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        forall|n:u64| #[trigger] fetch.requires((n,)),
+        forall|data:&Vec<u8>| #[trigger] hash.requires((data,)),
+        forall|data:&Vec<u8>| #[trigger] decode.requires((data,)),
+        forall|error:AssetError| #[trigger] invalid.requires((error,)),
+    ensures
+        id == 0 ==> out is Err && invalid.ensures((AssetError::Id,), out->Err_0),
+        out matches Ok(value) ==> id > 0 && exists|data:Vec<u8>, actual:String|
+            #[trigger] fetch.ensures((id,), Ok(data))
+            && #[trigger] hash.ensures((&data,), Ok(actual))
+            && data.len() == size && wire(actual) == expected@
+            && decode.ensures((&data,), Ok((value,true))),
+))]
+fn read_asset<T, E, R, H, D, F>(
+    id: u64,
+    size: u64,
+    expected: &[u8],
+    fetch: R,
+    hash: H,
+    decode: D,
+    invalid: F,
+) -> Result<T, E>
+where
+    R: FnOnce(u64) -> Result<Vec<u8>, E>,
+    H: FnOnce(&Vec<u8>) -> Result<String, E>,
+    D: FnOnce(&Vec<u8>) -> Result<(T, bool), E>,
+    F: FnOnce(AssetError) -> E,
+{
+    if id == 0 {
+        return Err(invalid(AssetError::Id));
+    }
+    let data = fetch(id)?;
+    let actual = hash(&data)?;
+    if !matches_bytes(size, data.len() as u64, expected, actual.as_str().as_bytes()) {
+        return Err(invalid(AssetError::Identity));
+    }
+    let (value, object) = decode(&data)?;
+    if !object {
+        return Err(invalid(AssetError::NotObject));
+    }
+    Ok(value)
+}
+
+enum AssetError {
+    Id,
+    Identity,
+    NotObject,
 }
 
 // The I/O adapter authenticates the original bytes and decodes these fields.
@@ -275,6 +341,28 @@ struct Query<'a> {
 }
 
 type Snapshot = Option<(Role, Document)>;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall|row:T| #[trigger] read.requires((row,)),
+    ensures match selected {
+        None => out == Ok(None),
+        Some((_,Err(e))) => out == Err(e),
+        Some((role,Ok(row))) => match out {
+            Err(e) => read.ensures((row,), Err(e)),
+            Ok(Some((kind,doc))) => kind == role && read.ensures((row,), Ok(doc)),
+            Ok(None) => false,
+        },
+    },
+))]
+fn read_pending<T, E, F: FnOnce(T) -> Result<Document, E>>(
+    selected: Option<(Role, Result<T, E>)>,
+    read: F,
+) -> Result<Snapshot, E> {
+    let Some((role, row)) = selected else {
+        return Ok(None);
+    };
+    Ok(Some((role, read(row?)?)))
+}
 
 enum Decision {
     Take,
@@ -595,20 +683,18 @@ pub(crate) mod runtime {
         Ok(assets)
     }
 
+    // verus-boundary 24c4314eeedffdf91ed8cc926347d08ded8ff3c35b30dee63db4b35d14045ca8 Look up the exact key in the Release map and project serde fields for asset_metadata, retaining absence in the row argument.
     pub(crate) fn uploaded<'a>(assets: &'a Rows, name: &str) -> PinResult<Option<&'a Value>> {
-        let Some(row) = assets.get(name) else {
-            return Ok(None);
-        };
-        match asset_metadata(
+        let row = assets.get(name);
+        let fields = row.unwrap_or(&Value::Null);
+        asset_metadata(
             name,
-            bytes(&row["state"]),
-            row["size"].as_u64(),
-            bytes(&row["digest"]),
-        ) {
-            Admission::Skip => Ok(None),
-            Admission::Accept => Ok(Some(row)),
-            Admission::Reject => Err(format!("invalid Release metadata for {name}").into()),
-        }
+            row,
+            bytes(&fields["state"]),
+            fields["size"].as_u64(),
+            bytes(&fields["digest"]),
+            || format!("invalid Release metadata for {name}").into(),
+        )
     }
 
     // verus-boundary 88c9632d5645b2bcb2827803372d6f244b9bbb3a1cf020625dbebb0298d1bf7e Format the sha2 digest and supply the JSON length and digest along with actual observations to matches_bytes.
@@ -622,21 +708,33 @@ pub(crate) mod runtime {
         )
     }
 
+    // verus-boundary 5b7c076ddbae658417be0c43f821937c35f1f55c2cc0bcad8a61f926c8de09b2 Supply GitHub transport, SHA-256, strict JSON decoding and formatted diagnostics to the verified read_asset.
     pub(crate) fn read_asset(reads: &impl Reads, row: &Value) -> PinResult<Value> {
-        let id = row["id"]
-            .as_u64()
-            .filter(|&id| id > 0)
-            .ok_or("expected a positive GitHub ID")?;
-        let data = reads.asset(id)?;
-        let name = field(row, "name")?;
-        if !authentic(row, &data) {
-            return Err(format!("Release asset {name} differs from its digest or size").into());
-        }
-        let value = decode(&data)?;
-        if !value.is_object() {
-            return Err(format!("expected an object in Release asset {name}").into());
-        }
-        Ok(value)
+        super::read_asset(
+            row["id"].as_u64().unwrap_or_default(),
+            row["size"].as_u64().unwrap_or_default(),
+            bytes(&row["digest"]),
+            |id| reads.asset(id),
+            |data| {
+                field(row, "name")?;
+                Ok(format!("sha256:{:x}", Sha256::digest(data)))
+            },
+            |data| {
+                let value = decode(data)?;
+                let object = value.is_object();
+                Ok((value, object))
+            },
+            |error| {
+                let name = row["name"].as_str().unwrap_or_default();
+                match error {
+                    AssetError::Id => "expected a positive GitHub ID".into(),
+                    AssetError::Identity => {
+                        format!("Release asset {name} differs from its digest or size").into()
+                    }
+                    AssetError::NotObject => format!("expected an object in Release asset {name}").into(),
+                }
+            },
+        )
     }
 
     // verus-boundary 7111e9da0df740d01928dbe05fa6d46ca76f99c7076d5fbeda4891f0ba20d150 Decode the four publication fields from serde_json, keeping an absent kind distinct from an invalid value.
@@ -694,6 +792,7 @@ pub(crate) mod runtime {
         Ok(Some(read_asset(reads, index)?))
     }
 
+    // verus-boundary ab901e660c7865018bf5e5f45a43fe3ab0cff3724dc21dbfe47aeb01ef516abb Project the four catalog slots and bind the single selected document download to read_pending.
     fn pending_plan(reads: &impl Reads, assets: &Rows) -> PinResult<Option<(Role, Document)>> {
         // Only inspect the in-memory listing here. Fetch one body after selection.
         let rows = Pending {
@@ -702,10 +801,7 @@ pub(crate) mod runtime {
             plan: uploaded(assets, PLAN_ASSET).transpose(),
             index: uploaded(assets, INDEX_ASSET).transpose(),
         };
-        let Some((role, row)) = first_pending(rows) else {
-            return Ok(None);
-        };
-        Ok(Some((role, document(read_asset(reads, row?)?))))
+        read_pending(first_pending(rows), |row| Ok(document(read_asset(reads, row)?)))
     }
 
     pub(crate) fn select(
@@ -935,6 +1031,37 @@ pub(crate) mod runtime {
                 panic!("oversized plan must not be treated as missing")
             };
             assert!(err.to_string().contains("invalid Release metadata"));
+        }
+
+        #[test]
+        fn invalid_selected_plan_does_not_fall_through_to_an_index() {
+            let data = plan(OLD).to_string().into_bytes();
+            let index = row(INDEX_ASSET, 8, &data);
+            let mut invalid = row(PLAN_ASSET, 7, &data);
+            invalid["size"] = json!(1_073_741_825u64);
+            let reads = Mock(RefCell::new([Asset(8, data)].into()));
+            let mut rows = Rows::from([
+                (PLAN_ASSET.to_owned(), invalid),
+                (INDEX_ASSET.to_owned(), index),
+            ]);
+            let Err(error) = pending_plan(&reads, &rows) else {
+                panic!("selected plan rejected without trying the pending index")
+            };
+            assert_eq!(error.to_string(), "invalid Release metadata for compiler-plan-v2.json");
+            assert_eq!(reads.0.borrow().len(), 1);
+            rows.insert(PLAN_ASSET.to_owned(), json!({"state":"starter","size":0}));
+            assert!(matches!(pending_plan(&reads, &rows), Ok(Some((Role::PendingIndex, _)))));
+            assert!(reads.0.borrow().is_empty());
+
+            let zero = row(PLAN_ASSET, 0, b"{}");
+            assert_eq!(read_asset(&reads, &zero).unwrap_err().to_string(), "expected a positive GitHub ID");
+            let reads = Mock(RefCell::new([Asset(7, b"[]".to_vec())].into()));
+            let array = row(PLAN_ASSET, 7, b"[]");
+            assert_eq!(
+                read_asset(&reads, &array).unwrap_err().to_string(),
+                "expected an object in Release asset compiler-plan-v2.json"
+            );
+            assert!(reads.0.borrow().is_empty());
         }
 
         #[test]
