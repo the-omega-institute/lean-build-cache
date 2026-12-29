@@ -2,6 +2,51 @@
 
 [简体中文](README.zh-CN.md) · [Roadmap](https://github.com/the-omega-institute/lean-build-cache/issues/1)
 
+## Compiler publication candidate
+
+The [compiler-cache port](compiler-cache/) is under [integration testing](https://github.com/the-omega-institute/lean-build-cache/issues/19).
+The package still has unverified runtime functions. Keep its checkout at a
+fixed revision outside the Lean workspace. The trusted workflow must set
+`LEAN_CACHE_REPOSITORY` to the intended owner/repository and
+`LEAN_CACHE_BRANCH` to its protected branch name at **build time**.
+Omitting both retains the original upstream installation. A partial binding
+fails to build. Values supplied at execution cannot change this policy.
+
+From the library checkout in a Linux runner with those settings, build both
+binaries in one directory.
+
+```sh
+cd compiler-cache
+cargo build --release --locked --target-dir "$RUNNER_TEMP/target" \
+  --bin trureturing-compiler-publication --bin compiler-release-coordinator
+PUBLISHER="$RUNNER_TEMP/target/release/trureturing-compiler-publication"
+```
+
+From the prepared Lake root, `"$PUBLISHER" compiler-source-graph` and
+`"$PUBLISHER" compiler-source-keys` read the declared default targets.
+Pass module names as separate arguments to inspect a subset. Both write JSON
+to stdout. Check the exit code before consuming the file.
+
+The protected host owns credentials, concurrency, source checkout, dependency
+preparation and active parent verification. It runs the following operations
+through the publisher with the real Actions environment and `INPUT_KIND=compiler`.
+
+| Operation | Handoff |
+| --- | --- |
+| `pin-compiler` | Read the selected source or skip state from the step outputs. Preserve the pin artifact for retries. |
+| `module-plan` | Replay the saved plan. Only replay exit 3 permits a cold checkout plan. This operation can write the catalog and Release assets. It produces `$RUNNER_TEMP/module-plan.json`. |
+| `compiler-coordinate-prepare` | Read the plan and inventory. Preserve `compiler-resume/module-plan.json` and `compiler-resume/pending.json` under the runner temporary directory. |
+| `compiler-coordinate` | Call the sibling coordinator to dispatch pending work and reconcile results. |
+| `compiler-assigned` | The verified child uses the supplied plan and assignment. Forward `compiler-result/result.json` to the parent. |
+
+Keep serialized plans within 128 MiB. `LEAN_COMPILER_WORKERS` affects the
+plan and physical lanes. `COMPILER_MAX_ACTIVE` separately limits concurrent
+dispatches. Use the [pinned external tools](SOURCES.md#compiler-publication-package).
+Verify staged assets and the independently verified index digest before promotion.
+A successful plan or dispatch alone gives no assurance of a published index.
+
+## Local probe
+
 From a trusted Lake workspace with resolved dependencies, run the built
 `lean-build-cache Probe.Basic` to check one target. The CLI runs
 `lake build --no-cache --no-build Probe.Basic` with closed stdin and a
