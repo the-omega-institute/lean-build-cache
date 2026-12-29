@@ -1862,6 +1862,294 @@ where
     Ok((files, bound, single, packages))
 }
 
+type Names = std::collections::BTreeSet<String>;
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct ObservedHeader<D> {
+    errors: Vec<D>,
+    result: Option<Header>,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct Header {
+    imports: Vec<Import>,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct Import {
+    module: String,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type ModuleName=Seq<char>;
+trait SourceIndex:Sized {
+    type Fault;
+    type Diagnostic;
+    spec fn modules(&self)->Set<ModuleName>;
+    spec fn release_roots(&self)->Set<ModuleName>;
+    spec fn unknown(name:ModuleName)->Self::Fault;
+    fn keys(&self)->(r:Vec<&String>) ensures r.deep_view().to_set()==self.modules();
+    fn release(&self,name:&String)->(r:bool) ensures r==self.release_roots().contains(name@);
+    fn names(rows:&[String])->(r:Names) ensures r.deep_view()==rows.deep_view().to_set();
+    fn ordered(keys:&Names)->(r:Vec<&String>) ensures r.deep_view().to_set()==keys.deep_view();
+    fn unknown_root(name:&String)->(r:Self::Fault) ensures r==Self::unknown(name@);
+    spec fn invalid(name:ModuleName)->Self::Fault;
+    spec fn problem(s:ModuleName)->Self::Fault;
+    fn known(&self,name:&String)->(r:bool) ensures r==self.modules().contains(name@);
+    fn contains(set:&Names,name:&String)->(r:bool) ensures r==set.deep_view().contains(name@);
+    fn add(set:&mut Names,name:String)
+        ensures final(set).deep_view()==old(set).deep_view().insert(name@);
+    fn invalid_header(name:&String)->(r:Self::Fault) ensures r==Self::invalid(name@);
+    fn error(message:&'static str)->(r:Self::Fault) ensures r==Self::problem(message@);
+}
+spec fn dependencies(rows:Seq<Import>)->Set<ModuleName>
+    decreases rows.len()
+{
+    if rows.len()==0 {Set::empty()} else {dependencies(rows.drop_first()).insert(rows[0].module@)}
+}
+
+spec fn import_result<I:SourceIndex>(inv:&I,name:&String,reading:ObservedHeader<I::Diagnostic>,out:Result<(Names,Names),I::Fault>)->bool {
+    if reading.errors.len()>0 {out==Err::<(Names,Names),I::Fault>(I::invalid(name@))}
+    else {match reading.result {
+        None=>out==Err::<(Names,Names),I::Fault>(I::problem("missing Lean header"@)),
+        Some(header)=>{
+            let all=dependencies(header.imports@);
+            if all.contains(Seq::empty()) {out==Err::<(Names,Names),I::Fault>(I::problem("empty imported module name"@))}
+            else {out matches Ok((local,outside)) &&
+                local.deep_view()==all.intersect(inv.modules()) && outside.deep_view()==all.difference(inv.modules())}
+        }
+    }}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait SourceIndex: Sized {
+    type Fault;
+    type Diagnostic;
+    fn keys(&self) -> Vec<&String>;
+    fn release(&self, name: &String) -> bool;
+    fn names(rows: &[String]) -> Names;
+    fn ordered(keys: &Names) -> Vec<&String>;
+    fn unknown_root(name: &String) -> Self::Fault;
+    fn known(&self, name: &String) -> bool;
+    fn contains(set: &Names, name: &String) -> bool;
+    fn add(set: &mut Names, name: String);
+    fn invalid_header(name: &String) -> Self::Fault;
+    fn error(message: &'static str) -> Self::Fault;
+}
+
+// The original wave queue contains only newly discovered local names. A
+// dependency may recur in a batch or already belong to the current wave.
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    import_result(inv,name,reading,out),
+    out matches Ok((local,outside)) ==> (
+        final(seen).deep_view()==old(seen).deep_view().union(local.deep_view()) &&
+        final(pending).deep_view()==old(pending).deep_view().union(local.deep_view().difference(old(seen).deep_view())) &&
+        local.deep_view().subset_of(inv.modules()) && outside.deep_view().disjoint(inv.modules())),
+))]
+fn header_imports<I: SourceIndex>(
+    inv: &I,
+    name: &String,
+    reading: ObservedHeader<I::Diagnostic>,
+    seen: &mut Names,
+    pending: &mut Names,
+) -> Result<(Names, Names), I::Fault> {
+    if reading.errors.len() != 0 {
+        return Err(I::invalid_header(name));
+    }
+    let mut local = Names::new();
+    let mut outside = Names::new();
+    let Some(header) = reading.result else {
+        return Err(I::error("missing Lean header"));
+    };
+    let mut it = header.imports.into_iter();
+    #[cfg(verus_keep_ghost)]
+    let mut handled: Ghost<Set<ModuleName>> = verus_exec_expr!(Ghost(Set::empty()));
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            reading.errors.len()==0,reading.result==Some(header),
+            handled@.union(dependencies(it.remaining()))==dependencies(header.imports@),
+            !handled@.contains(Seq::empty()),
+            local.deep_view()==handled@.intersect(inv.modules()),
+            outside.deep_view()==handled@.difference(inv.modules()),
+            seen.deep_view()==old(seen).deep_view().union(local.deep_view()),
+            pending.deep_view()==old(pending).deep_view().union(local.deep_view().difference(old(seen).deep_view())),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Seq<Import>> = verus_exec_expr!(Ghost(it.remaining()));
+        let Some(import) = it.next() else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(dependencies(before@)==Set::<ModuleName>::empty());
+                vstd::assert_sets_equal!(handled@,dependencies(header.imports@));
+            }
+            return Ok((local, outside));
+        };
+        let dep = import.module;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(dependencies(before@)==dependencies(it.remaining()).insert(dep@));}
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_strlit("");vstd::assert_seqs_equal!(""@,Seq::<char>::empty());}
+        if dep.as_str() == "" {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(dependencies(header.imports@).contains(Seq::empty()));}
+            return Err(I::error("empty imported module name"));
+        }
+        let internal = inv.known(&dep);
+        if discover(internal, I::contains(seen, &dep)) {
+            I::add(seen, dep.clone());
+            I::add(pending, dep.clone());
+        }
+        if internal {
+            I::add(&mut local, dep);
+        } else {
+            I::add(&mut outside, dep);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            *handled.borrow_mut()=handled@.insert(dep@);
+            vstd::assert_sets_equal!(handled@.union(dependencies(it.remaining())),dependencies(header.imports@));
+            vstd::assert_sets_equal!(local.deep_view(),handled@.intersect(inv.modules()));
+            vstd::assert_sets_equal!(outside.deep_view(),handled@.difference(inv.modules()));
+            vstd::assert_sets_equal!(seen.deep_view(),old(seen).deep_view().union(local.deep_view()));
+            vstd::assert_sets_equal!(pending.deep_view(),old(pending).deep_view().union(local.deep_view().difference(old(seen).deep_view())));
+        }
+    }
+}
+
+const TEMPLATE: &str = "LeanInformationAudit.TemplateEnrollment";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn defaults<I:SourceIndex>(inv:&I)->Set<ModuleName>{
+    inv.modules().filter(|n:ModuleName| inv.release_roots().contains(n)||n==TEMPLATE@)
+}
+spec fn requested_roots<I:SourceIndex>(inv:&I,requested:&Option<Vec<String>>)->Set<ModuleName>{
+    match requested {Some(names)=>names.deep_view().to_set(),None=>defaults(inv)}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|a:&A| #[trigger] text.requires((a,)),
+    ensures
+        (out==Ok::<Option<Vec<String>>,I::Fault>(None))==(args.len()==0),
+        out matches Ok(Some(names)) ==> names.len()==args.len() &&
+            forall|i:int| 0<=i<args.len() ==> #[trigger] text.ensures((&args@[i],),Some(names@[i])),
+        out matches Err(e) ==> e==I::problem("invalid root"@) &&
+            exists|j:int| 0<=j<args.len() && #[trigger] text.ensures((&args@[j],),None),
+))]
+fn root_args<I: SourceIndex, A, F: Fn(&A) -> Option<String>>(
+    args: &[A],
+    text: F,
+) -> Result<Option<Vec<String>>, I::Fault> {
+    if args.len() == 0 {
+        return Ok(None);
+    }
+    let mut names = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=args.len(),args.len()>0,names.len()==i,
+            forall|a:&A| #[trigger] text.requires((a,)),
+            forall|k:int| 0<=k<i ==> #[trigger] text.ensures((&args@[k],),Some(names@[k])),
+        decreases args.len()-i,
+    ))]
+    while i < args.len() {
+        let Some(name) = text(&args[i]) else {
+            return Err(I::error("invalid root"));
+        };
+        names.push(name);
+        i += 1;
+    }
+    Ok(Some(names))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out.deep_view()==defaults(inv)))]
+fn release_names<I: SourceIndex>(inv: &I) -> Names {
+    let keys = inv.keys();
+    let mut roots = Names::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=keys.len(),keys.deep_view().to_set()==inv.modules(),
+            roots.deep_view()==keys.deep_view().take(i as int).to_set().intersect(defaults(inv)),
+        decreases keys.len()-i,
+    ))]
+    while i < keys.len() {
+        let name = keys[i];
+        if default_root(inv.release(name), name.as_str() == TEMPLATE) {
+            I::add(&mut roots, name.clone());
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let before=keys.deep_view().take(i as int);
+            assert(keys.deep_view().take(i+1)==before.push(name@));
+            vstd::assert_sets_equal!(before.push(name@).to_set(),before.to_set().insert(name@), n=>{
+                if before.push(name@).contains(n) {
+                    let k=choose|k:int| 0<=k<before.len()+1 && before.push(name@)[k]==n;
+                    if k<before.len() {assert(before[k]==n);assert(before.contains(n));}
+                }
+                if before.contains(n) {
+                    let k=choose|k:int| 0<=k<before.len() && before[k]==n;
+                    assert(before.push(name@)[k]==n);
+                }
+                assert(before.push(name@)[before.len() as int]==name@);
+            });
+            assert(keys.deep_view()[i as int]==name@);
+            assert(keys.deep_view().contains(name@));
+            assert(inv.modules().contains(name@));
+            vstd::assert_sets_equal!(roots.deep_view(),before.push(name@).to_set().intersect(defaults(inv)));
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(keys.deep_view().take(i as int)==keys.deep_view());
+        vstd::assert_sets_equal!(roots.deep_view(),defaults(inv));
+    }
+    roots
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    out.is_ok()==requested_roots(inv,requested).subset_of(inv.modules()),
+    out matches Ok(roots) ==> roots.deep_view()==requested_roots(inv,requested),
+    out matches Err(e) ==> exists|name:ModuleName| #[trigger] requested_roots(inv,requested).contains(name)
+        && !inv.modules().contains(name) && e==I::unknown(name),
+))]
+fn source_roots<I: SourceIndex>(
+    inv: &I,
+    requested: &Option<Vec<String>>,
+) -> Result<Names, I::Fault> {
+    let roots = match requested {
+        Some(names) => I::names(names),
+        None => release_names(inv),
+    };
+    let ordered = I::ordered(&roots);
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=ordered.len(),ordered.deep_view().to_set()==roots.deep_view(),
+            roots.deep_view()==requested_roots(inv,requested),
+            forall|j:int| 0<=j<i ==> inv.modules().contains(#[trigger] ordered.deep_view()[j]),
+        decreases ordered.len()-i,
+    ))]
+    while i < ordered.len() {
+        let root = ordered[i];
+        if !inv.known(root) {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(ordered.deep_view()[i as int]==root@);assert(ordered.deep_view().contains(root@));assert(requested_roots(inv,requested).contains(root@));}
+            return Err(I::unknown_root(root));
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|name:ModuleName| #[trigger] roots.deep_view().contains(name) implies inv.modules().contains(name) by {
+            assert(ordered.deep_view().contains(name));
+            let j=choose|j:int| 0<=j<ordered.len() && ordered.deep_view()[j]==name;
+        }
+    }
+    Ok(roots)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1881,9 +2169,7 @@ pub mod runtime {
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    type Names = BTreeSet<String>;
     pub(crate) use super::{INSPECTOR, REG};
-    const TEMPLATE: &str = "LeanInformationAudit.TemplateEnrollment";
 
     type Package = LakePackage<PathBuf>;
     impl Package {
@@ -2680,26 +2966,173 @@ pub mod runtime {
         imports: Vec<Reading>,
     }
 
-    #[derive(Deserialize)]
-    struct Reading {
-        errors: Vec<Value>,
-        result: Option<Header>,
-    }
-
-    #[derive(Deserialize)]
-    struct Header {
-        imports: Vec<Import>,
-    }
-
-    #[derive(Deserialize)]
-    struct Import {
-        module: String,
+    type Reading = ObservedHeader<Value>;
+    impl SourceIndex for Inventory {
+        type Fault = Box<dyn Error>;
+        type Diagnostic = Value;
+        // verus-boundary f7084a8a25cad78c47ef83955168479934139e7c92dcd6d9e88b70e0328bc0e0 Collect references to the existing native BTreeMap keys without copying strings.
+        fn keys(&self) -> Vec<&String> {
+            self.modules.keys().collect()
+        }
+        // verus-boundary 4879b39d4b566717b0bc9cec4328e155470cba4d2bf60d2267f0a71d65a459f7 Observe source inventory release set membership.
+        fn release(&self, name: &String) -> bool {
+            self.release_roots.contains(name)
+        }
+        // verus-boundary 8f0ce1fcbc4d40a442679aa3953482f0fec6ea8ef2b3fa3b914fc1bbaa60b71b Collect requested arguments into the ordered, deduplicated BTreeSet.
+        fn names(rows: &[String]) -> Names {
+            rows.iter().cloned().collect()
+        }
+        // verus-boundary 398f059f2e2fd20c945f5e7bb5b4b936f883c45cea11d93ff3cba5be60eb74ca Expose native BTreeSet order without cloning module names.
+        fn ordered(keys: &Names) -> Vec<&String> {
+            keys.iter().collect()
+        }
+        // verus-boundary 204632ce1b440f2f0a7c0cfeaa80f1d5d74a2729e80d261da6a97336b45739a4 Format the existing unknown root diagnostic.
+        fn unknown_root(name: &String) -> Self::Fault {
+            format!("unknown Lean module: {name}").into()
+        }
+        // verus-boundary 205df7afee7fb03b67eafd74bb8dc301eebccb615709cc8d2300064824dda816 Observe BTreeMap membership of the exact module name.
+        fn known(&self, name: &String) -> bool {
+            self.modules.contains_key(name)
+        }
+        // verus-boundary 4372f585857ae160381f115ec7b97f73c153b0f53184fe6a7253ecb0f1fd52be Observe membership of the exact name in the native BTreeSet.
+        fn contains(set: &Names, name: &String) -> bool {
+            set.contains(name)
+        }
+        // verus-boundary 2dcc1b13397bfe2dba69a2cb9071dac54b065b8cf1641b2e2e84cfaa69dd4cfd Insert the supplied module name into the BTreeSet with native duplicate handling.
+        fn add(set: &mut Names, name: String) {
+            set.insert(name);
+        }
+        // verus-boundary dbda94aa97700d1acb0b9f2e494bbc3196a59899a1c9279c2bdac9883de4afcf Format the name of the invalid Lean header in the original error.
+        fn invalid_header(name: &String) -> Self::Fault {
+            format!("invalid Lean header: {name}").into()
+        }
+        // verus-boundary 6079cce75bdb9399366c2aa560d080e028e5205a589f78720051da4f2694fe71 Box the supplied static message as a std error.
+        fn error(message: &'static str) -> Self::Fault {
+            message.into()
+        }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
         use crate::module_promotion::runtime::Scratch;
+
+        #[test]
+        fn header_graph_separates_local_and_external_imports() {
+            use std::cell::RefCell;
+            let decode = |s: &&str| (!s.is_empty()).then(|| s.to_string());
+            assert_eq!(root_args::<Inventory, _, _>(&[], decode).unwrap(), None);
+            assert_eq!(
+                root_args::<Inventory, _, _>(&["C", "A", "C"], decode).unwrap(),
+                Some(vec!["C".to_owned(), "A".to_owned(), "C".to_owned()])
+            );
+            assert_eq!(
+                root_args::<Inventory, _, _>(&["C", ""], decode)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid root"
+            );
+            let fixture = |names: &[&str], roots: &[&str]| Inventory {
+                modules: names
+                    .iter()
+                    .map(|n| (n.to_string(), json!({"source":format!("{n}.lean")})))
+                    .collect(),
+                release_roots: roots.iter().map(|n| n.to_string()).collect(),
+                config_dir: "fixture".into(),
+            };
+            let read = |imports: &[&str]| Reading {
+                errors: Vec::new(),
+                result: Some(Header {
+                    imports: imports
+                        .iter()
+                        .map(|d| Import {
+                            module: d.to_string(),
+                        })
+                        .collect(),
+                }),
+            };
+            let calls = RefCell::new(Vec::new());
+            let inv = fixture(&["A", "B", "C", "Unused", TEMPLATE], &["A"]);
+            let (data, config) = graph_from(inv, None, |batch, _| {
+                calls.borrow_mut().push(batch.to_vec());
+                Ok(batch
+                    .iter()
+                    .map(|name| match name.as_str() {
+                        "A" => read(&["B", "External", "C", "B", "External"]),
+                        "B" => read(&["A", "C"]),
+                        "C" => read(&["Other"]),
+                        TEMPLATE => read(&["B"]),
+                        _ => panic!("unexpected dependency"),
+                    })
+                    .collect())
+            })
+            .unwrap();
+            assert_eq!(config, Path::new("fixture"));
+            assert_eq!(
+                json!(calls.into_inner()),
+                json!([["A", TEMPLATE], ["B", "C"]])
+            );
+            assert_eq!(
+                data["graph"],
+                json!({"A":["B","C"],"B":["A","C"],"C":[],"LeanInformationAudit.TemplateEnrollment":["B"]})
+            );
+            assert_eq!(
+                data["external"],
+                json!({"A":["External"],"B":[],"C":["Other"],"LeanInformationAudit.TemplateEnrollment":[]})
+            );
+            assert_eq!(data["roots"], json!(["A", TEMPLATE]));
+            assert_eq!(data["requested"], Value::Null);
+            let wanted = Some(vec!["C".into(), "C".into()]);
+            let inv = fixture(&["A", "C", TEMPLATE], &["A"]);
+            let (data, _) = graph_from(inv, wanted, |batch, _| {
+                assert_eq!(batch, ["C"]);
+                Ok(vec![read(&[])])
+            })
+            .unwrap();
+            assert_eq!(data["requested"], json!(["C", "C"]));
+            assert_eq!(data["roots"], json!(["C"]));
+            assert_eq!(data["graph"], json!({"C":[]}));
+            let inv = fixture(&["A"], &[]);
+            assert_eq!(
+                graph_from(inv, Some(vec!["missing".into()]), |_, _| panic!(
+                    "unknown root"
+                ))
+                .unwrap_err()
+                .to_string(),
+                "unknown Lean module: missing"
+            );
+            for (failure, message) in [
+                ("read", "reader error"),
+                ("errors", "invalid Lean header: A"),
+                ("missing", "missing Lean header"),
+                ("empty", "empty imported module name"),
+            ] {
+                let err = graph_from(fixture(&["A"], &["A"]), None, |_, _| match failure {
+                    "read" => Err("reader error".into()),
+                    "errors" => Ok(vec![Reading {
+                        errors: vec![Value::Null],
+                        result: None,
+                    }]),
+                    "missing" => Ok(vec![Reading {
+                        errors: vec![],
+                        result: None,
+                    }]),
+                    _ => Ok(vec![read(&[""])]),
+                })
+                .unwrap_err();
+                assert_eq!(err.to_string(), message);
+            }
+            let roots: Vec<_> = (0..513).map(|i| format!("M{i:03}")).collect();
+            let refs: Vec<_> = roots.iter().map(String::as_str).collect();
+            let batches = RefCell::new(Vec::new());
+            let (data, _) = graph_from(fixture(&refs, &refs), None, |batch, _| {
+                batches.borrow_mut().push(batch.len());
+                Ok(batch.iter().map(|_| read(&[])).collect())
+            })
+            .unwrap();
+            assert_eq!(batches.into_inner(), [512, 1]);
+            assert_eq!(data["graph"].as_object().unwrap().len(), 513);
+        }
 
         #[test]
         fn inventory_preserves_overlay_and_selection_order() {
@@ -3331,33 +3764,21 @@ pub mod runtime {
         graph_for(args, false)
     }
 
+    // verus-boundary c73d08a0b232417016efcde43a41b926504a79eec1705417496b3f4f38ab7bd8 Pass the inventory, OS argument decoder and native Lean reader to root_args and graph_from, preserving lookup errors.
     pub(crate) fn graph_for(args: &[OsString], planning: bool) -> Result<(Value, PathBuf)> {
         let inv = inventory(planning)?;
-        let requested: Option<Vec<String>> = if args.is_empty() {
-            None
-        } else {
-            Some(
-                args.iter()
-                    .map(|a| a.to_str().map(str::to_owned).ok_or("invalid root"))
-                    .collect::<std::result::Result<_, _>>()?,
-            )
-        };
-        let roots: Names = if let Some(names) = &requested {
-            names.iter().cloned().collect()
-        } else {
-            inv.modules
-                .keys()
-                .filter(|name| {
-                    default_root(inv.release_roots.contains(*name), name.as_str() == TEMPLATE)
-                })
-                .cloned()
-                .collect()
-        };
-        for root in &roots {
-            if !inv.modules.contains_key(root) {
-                return Err(format!("unknown Lean module: {root}").into());
-            }
-        }
+        let requested = root_args::<Inventory, _, _>(args, |a| a.to_str().map(str::to_owned))?;
+        graph_from(inv, requested, |names, inv| {
+            headers(names, inv, lean_output)
+        })
+    }
+
+    fn graph_from(
+        inv: Inventory,
+        requested: Option<Vec<String>>,
+        read: impl Fn(&[String], &Inventory) -> Result<Vec<Reading>>,
+    ) -> Result<(Value, PathBuf)> {
+        let roots = source_roots(&inv, &requested)?;
         let mut graph = BTreeMap::new();
         let mut external = BTreeMap::new();
         let mut pending = roots.clone();
@@ -3365,29 +3786,10 @@ pub mod runtime {
         while !pending.is_empty() {
             let wave: Vec<_> = std::mem::take(&mut pending).into_iter().collect();
             for batch in wave.chunks(batch_size(wave.len())) {
-                let readings = headers(batch, &inv, lean_output)?;
+                let readings = read(batch, &inv)?;
                 for (name, header) in batch.iter().zip(readings) {
-                    if !header.errors.is_empty() {
-                        return Err(format!("invalid Lean header: {name}").into());
-                    }
-                    let mut local = Names::new();
-                    let mut outside = Names::new();
-                    for import in header.result.ok_or("missing Lean header")?.imports {
-                        let dep = import.module;
-                        if dep.is_empty() {
-                            return Err("empty imported module name".into());
-                        }
-                        let internal = inv.modules.contains_key(&dep);
-                        if discover(internal, seen.contains(&dep)) {
-                            seen.insert(dep.clone());
-                            pending.insert(dep.clone());
-                        }
-                        if internal {
-                            local.insert(dep);
-                        } else {
-                            outside.insert(dep);
-                        }
-                    }
+                    let (local, outside) =
+                        header_imports(&inv, name, header, &mut seen, &mut pending)?;
                     graph.insert(name.clone(), local);
                     external.insert(name.clone(), outside);
                 }
