@@ -1894,6 +1894,11 @@ trait SourceIndex:Sized {
     fn names(rows:&[String])->(r:Names) ensures r.deep_view()==rows.deep_view().to_set();
     fn ordered(keys:&Names)->(r:Vec<&String>) ensures r.deep_view().to_set()==keys.deep_view();
     fn unknown_root(name:&String)->(r:Self::Fault) ensures r==Self::unknown(name@);
+
+    fn store(rows:&mut Imports,name:&String,deps:Names)->(r:()) ensures final(rows).deep_view()==old(rows).deep_view().insert(name@,deps.deep_view());
+    fn clone_names(names:&Names)->(r:Names) ensures r.deep_view()==names.deep_view();
+    fn no_names(names:&Names)->(r:bool) ensures r==names.deep_view().is_empty();
+    fn take_wave(names:&mut Names)->(r:Vec<String>) ensures final(names).deep_view().is_empty(),r.deep_view().to_set()==old(names).deep_view(),r.deep_view().no_duplicates();
     spec fn invalid(name:ModuleName)->Self::Fault;
     spec fn problem(s:ModuleName)->Self::Fault;
     fn known(&self,name:&String)->(r:bool) ensures r==self.modules().contains(name@);
@@ -1931,6 +1936,10 @@ trait SourceIndex: Sized {
     fn names(rows: &[String]) -> Names;
     fn ordered(keys: &Names) -> Vec<&String>;
     fn unknown_root(name: &String) -> Self::Fault;
+    fn store(rows: &mut Imports, name: &String, deps: Names) -> ();
+    fn clone_names(names: &Names) -> Names;
+    fn no_names(names: &Names) -> bool;
+    fn take_wave(names: &mut Names) -> Vec<String>;
     fn known(&self, name: &String) -> bool;
     fn contains(set: &Names, name: &String) -> bool;
     fn add(set: &mut Names, name: String);
@@ -2148,6 +2157,329 @@ fn source_roots<I: SourceIndex>(
         }
     }
     Ok(roots)
+}
+
+type Imports = std::collections::BTreeMap<String, Names>;
+struct HeaderGraph {
+    roots: Names,
+    graph: Imports,
+    external: Imports,
+    seen: Names,
+    pending: Names,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type ModuleSet=Set<ModuleName>;
+type ImportMap=Map<ModuleName,ModuleSet>;
+
+// Relative to the headers already read, every local node has a path from
+// the selected roots. In particular a cycle cannot introduce an unrelated
+// component, and dependencies outside the workspace stay out of the queue.
+spec fn closed_under(g:ImportMap,roots:ModuleSet,s:ModuleSet)->bool {
+    roots.subset_of(s) && forall|k:ModuleName| g.contains_key(k) && s.contains(k) ==> (#[trigger] g[k]).subset_of(s)
+}
+
+spec fn discovered(all:ModuleSet,roots:ModuleSet,g:ImportMap,x:ImportMap,seen:ModuleSet)->bool {
+    &&& g.dom()==x.dom()
+    &&& g.dom().subset_of(seen)
+    &&& seen.subset_of(all)
+    &&& closed_under(g,roots,seen)
+    &&& forall|s:ModuleSet| #[trigger] closed_under(g,roots,s) ==> seen.subset_of(s)
+    &&& forall|k:ModuleName| g.contains_key(k) ==> (#[trigger] x[k]).disjoint(all)
+}
+
+spec fn scanning(all:ModuleSet,roots:ModuleSet,g:ImportMap,x:ImportMap,seen:ModuleSet,next:ModuleSet,left:ModuleSet)->bool {
+    &&& discovered(all,roots,g,x,seen)
+    &&& seen==g.dom().union(next).union(left)
+    &&& g.dom().disjoint(next.union(left))
+    &&& next.disjoint(left)
+}
+
+spec fn scanning_wave<I:SourceIndex>(inv:&I,state:&HeaderGraph,left:ModuleSet)->bool {
+    scanning(inv.modules(),state.roots.deep_view(),state.graph.deep_view(),state.external.deep_view(),
+        state.seen.deep_view(),state.pending.deep_view(),left)
+}
+
+proof fn advance_graph(
+    all:ModuleSet,roots:ModuleSet,g:ImportMap,x:ImportMap,seen:ModuleSet,next:ModuleSet,
+    tail:ModuleSet,key:ModuleName,local:ModuleSet,external:ModuleSet,
+)
+    requires scanning(all,roots,g,x,seen,next,tail.insert(key)),
+        !tail.contains(key),local.subset_of(all),external.disjoint(all),
+    ensures
+        scanning(all,roots,g.insert(key,local),x.insert(key,external),
+            seen.union(local),next.union(local.difference(seen)),tail),
+        g.insert(key,local).dom().len()==g.dom().len()+1,
+{
+    let extended=g.insert(key,local);
+    let outside=x.insert(key,external);
+    let known=seen.union(local);
+    let pending=next.union(local.difference(seen));
+    assert(seen.contains(key));
+    assert(!g.contains_key(key));
+    assert forall|k:ModuleName| extended.contains_key(k) && known.contains(k)
+        implies (#[trigger] extended[k]).subset_of(known) by {
+        if k!=key {assert(g.contains_key(k));assert(g[k].subset_of(seen));}
+    }
+    assert forall|k:ModuleName| extended.contains_key(k) implies (#[trigger] outside[k]).disjoint(all) by {
+        if k!=key {assert(x[k].disjoint(all));}
+    }
+    assert forall|s:ModuleSet| #[trigger] closed_under(extended,roots,s) implies known.subset_of(s) by {
+        assert forall|k:ModuleName| g.contains_key(k) && s.contains(k) implies (#[trigger] g[k]).subset_of(s)
+            by {assert(extended[k]==g[k]);}
+        assert(closed_under(g,roots,s));
+        assert(seen.subset_of(s));
+        assert(s.contains(key));
+        assert(extended[key].subset_of(s));
+    }
+    assert(discovered(all,roots,extended,outside,known));
+    vstd::assert_sets_equal!(known,extended.dom().union(pending).union(tail));
+}
+
+proof fn next_in_wave(names:Seq<ModuleName>,i:int)
+    requires 0<=i<names.len(),names.no_duplicates(),
+    ensures names.skip(i).to_set()==names.skip(i+1).to_set().insert(names[i]),
+        !names.skip(i+1).to_set().contains(names[i]),
+{
+    let rest=names.skip(i+1);
+    if rest.contains(names[i]) {
+        let k=choose|k:int| 0<=k<rest.len() && rest[k]==names[i];
+        assert(names[i+1+k]==names[i]);
+    }
+    vstd::assert_sets_equal!(names.skip(i).to_set(),rest.to_set().insert(names[i]),n=>{
+        if names.skip(i).contains(n) {
+            let j=choose|j:int| 0<=j<names.skip(i).len() && names.skip(i)[j]==n;
+            if j>0 {assert(rest[j-1]==n);assert(rest.contains(n));}
+        }
+        if rest.contains(n) {
+            let k=choose|k:int| 0<=k<rest.len() && rest[k]==n;
+            assert(names.skip(i)[k+1]==n);
+        }
+        assert(names.skip(i)[0]==names[i]);
+    });
+}
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn per_header_error<I:SourceIndex>(inv:&I,e:I::Fault)->bool {
+    e==I::problem("missing Lean header"@) || e==I::problem("empty imported module name"@)
+    || exists|n:ModuleName| inv.modules().contains(n) && e==#[trigger] I::invalid(n)
+}
+}
+
+impl HeaderGraph {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires wave.deep_view().no_duplicates(), start+rows.len()<=wave.len(),
+            scanning_wave(inv,old(self),wave.deep_view().skip(start as int).to_set()),
+        ensures
+            out.is_ok() ==> (
+                final(self).roots.deep_view()==old(self).roots.deep_view()
+                && scanning_wave(inv,final(self),wave.deep_view().skip(start+rows.len()).to_set())
+                && final(self).graph.deep_view().dom().len()==old(self).graph.deep_view().dom().len()+rows.len()),
+            out matches Err(e) ==> per_header_error(inv,e),
+    ))]
+    fn apply_batch<I: SourceIndex>(
+        &mut self,
+        inv: &I,
+        wave: &[String],
+        start: usize,
+        rows: Vec<ObservedHeader<I::Diagnostic>>,
+    ) -> Result<(), I::Fault> {
+        let mut it = rows.into_iter();
+        let mut i = start;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant start<=i,i+it.remaining().len()==start+rows.len(),start+rows.len()<=wave.len(),
+                wave.deep_view().no_duplicates(),self.roots.deep_view()==old(self).roots.deep_view(),
+                scanning_wave(inv,self,wave.deep_view().skip(i as int).to_set()),
+                self.graph.deep_view().dom().len()==old(self).graph.deep_view().dom().len()+i-start,
+            decreases it.remaining().len(),
+        ))]
+        loop {
+            let Some(header) = it.next() else {
+                return Ok(());
+            };
+            let name = &wave[i];
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<(ImportMap, ImportMap, ModuleSet, ModuleSet)> =
+                verus_exec_expr!(Ghost((
+                    self.graph.deep_view(),
+                    self.external.deep_view(),
+                    self.seen.deep_view(),
+                    self.pending.deep_view()
+                )));
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                next_in_wave(wave.deep_view(),i as int);
+                assert(wave.deep_view()[i as int]==name@);
+                assert(wave.deep_view().skip(i as int).to_set().contains(name@));
+                assert(inv.modules().contains(name@));
+            }
+            let (local, outside) =
+                header_imports(inv, name, header, &mut self.seen, &mut self.pending)?;
+            I::store(&mut self.graph, name, local);
+            I::store(&mut self.external, name, outside);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                advance_graph(inv.modules(),self.roots.deep_view(),before@.0,before@.1,before@.2,before@.3,
+                    wave.deep_view().skip(i+1).to_set(),name@,local.deep_view(),outside.deep_view());
+            }
+            i += 1;
+        }
+    }
+}
+
+type HeaderResult<I> =
+    Result<Vec<ObservedHeader<<I as SourceIndex>::Diagnostic>>, <I as SourceIndex>::Fault>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn reader_batch<I:SourceIndex>(inv:&I,q:&[String])->bool {
+    1<=q.len()<=512 && q.deep_view().to_set().subset_of(inv.modules())
+}
+
+// The actual reader is query_headers. Its success contract supplies the
+// count assumed here for the inventory's JSON and subprocess adapter.
+#[verifier::prophetic]
+spec fn reads_batches<I:SourceIndex,R:Fn(&[String],&I)->HeaderResult<I>>(inv:&I,read:&R)->bool {
+    (forall|q:&[String]| reader_batch(inv,q) ==> #[trigger] read.requires((q,inv))) &&
+    (forall|q:&[String],rows:Vec<ObservedHeader<I::Diagnostic>>|
+        reader_batch(inv,q) && #[trigger] read.ensures((q,inv),Ok(rows)) ==> rows.len()==q.len())
+}
+
+#[verifier::prophetic]
+spec fn wave_error<I:SourceIndex,R:Fn(&[String],&I)->HeaderResult<I>>(inv:&I,read:&R,e:I::Fault)->bool {
+    per_header_error(inv,e) || exists|q:&[String]| reader_batch(inv,q) && #[trigger] read.ensures((q,inv),Err(e))
+}
+}
+
+impl HeaderGraph {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires reads_batches(inv,read),scanning_wave(inv,old(self),Set::empty()),
+            !old(self).pending.deep_view().is_empty(),
+        ensures
+            out.is_ok() ==> (
+                final(self).roots.deep_view()==old(self).roots.deep_view()
+                && scanning_wave(inv,final(self),Set::empty())
+                && final(self).graph.deep_view().dom().len()>old(self).graph.deep_view().dom().len()),
+            out matches Err(e) ==> wave_error(inv,read,e),
+    ))]
+    fn apply_wave<I: SourceIndex, R: Fn(&[String], &I) -> HeaderResult<I>>(
+        &mut self,
+        inv: &I,
+        read: &R,
+    ) -> Result<(), I::Fault> {
+        let wave = I::take_wave(&mut self.pending);
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(wave.deep_view().skip(0)==wave.deep_view());
+            assert(wave.len()>0);
+            vstd::assert_sets_equal!(self.pending.deep_view(),Set::<ModuleName>::empty());
+            let done=self.graph.deep_view().dom();
+            let left=wave.deep_view().to_set();
+            vstd::assert_sets_equal!(self.seen.deep_view(),done.union(self.pending.deep_view()).union(left));
+            assert(done.disjoint(self.pending.deep_view().union(left)));
+            assert(scanning_wave(inv,self,left));
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant reads_batches(inv,read),0<wave.len(),i<=wave.len(),
+                self.roots.deep_view()==old(self).roots.deep_view(),
+                wave.deep_view().no_duplicates(),
+                scanning_wave(inv,self,wave.deep_view().skip(i as int).to_set()),
+                self.graph.deep_view().dom().len()==old(self).graph.deep_view().dom().len()+i,
+            decreases wave.len()-i,
+        ))]
+        while i < wave.len() {
+            let end = i + batch_size(wave.len() - i);
+            let batch = &wave[i..end];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let remaining=wave.deep_view().skip(i as int);
+                assert forall|n:ModuleName| #[trigger] batch.deep_view().to_set().contains(n) implies inv.modules().contains(n) by {
+                    let k=choose|k:int| 0<=k<batch.len() && batch.deep_view()[k]==n;
+                    assert(batch@[k]==wave@[i+k]);
+                    assert(remaining[k]==n);
+                    assert(remaining.contains(n));
+                }
+                assert(reader_batch(inv,batch));
+            }
+            let rows = read(batch, inv)?;
+            self.apply_batch(inv, &wave, i, rows)?;
+            i = end;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(wave.deep_view().skip(i as int).to_set()==Set::<ModuleName>::empty());
+            assert(scanning_wave(inv,self,Set::empty()));
+        }
+        Ok(())
+    }
+}
+
+// Repeat the published wave loop until the smallest set containing the
+// roots and closed under the graph's local imports has been read in full.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires reads_batches(inv,read),
+    ensures
+        out matches Ok((roots,g,x)) ==> roots.deep_view()==requested_roots(inv,requested)
+            && discovered(inv.modules(),roots.deep_view(),g.deep_view(),x.deep_view(),g.deep_view().dom()),
+        out matches Err(e) ==> if requested_roots(inv,requested).subset_of(inv.modules()) {
+            wave_error(inv,read,e)
+        } else {
+            exists|n:ModuleName| #[trigger] requested_roots(inv,requested).contains(n)
+                && !inv.modules().contains(n) && e==I::unknown(n)
+        },
+))]
+fn scan_headers<I: SourceIndex, R: Fn(&[String], &I) -> HeaderResult<I>>(
+    inv: &I,
+    requested: &Option<Vec<String>>,
+    read: &R,
+) -> Result<(Names, Imports, Imports), I::Fault> {
+    let roots = source_roots(inv, requested)?;
+    let mut state = HeaderGraph {
+        graph: Imports::new(),
+        external: Imports::new(),
+        pending: I::clone_names(&roots),
+        seen: I::clone_names(&roots),
+        roots,
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(state.graph);
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(state.external);
+        vstd::assert_sets_equal!(state.graph.deep_view().dom(),Set::<ModuleName>::empty());
+        vstd::assert_sets_equal!(state.external.deep_view().dom(),Set::<ModuleName>::empty());
+        assert(discovered(inv.modules(),roots.deep_view(),state.graph.deep_view(),state.external.deep_view(),state.seen.deep_view()));
+        vstd::assert_sets_equal!(state.seen.deep_view(),state.graph.deep_view().dom().union(state.pending.deep_view()).union(Set::empty()));
+        assert(scanning_wave(inv,&state,Set::empty()));
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant reads_batches(inv,read),state.roots.deep_view()==requested_roots(inv,requested),
+            requested_roots(inv,requested).subset_of(inv.modules()),
+            scanning_wave(inv,&state,Set::empty()),
+        decreases inv.modules().len()-state.graph.deep_view().dom().len(),
+    ))]
+    while !I::no_names(&state.pending) {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(state.graph.deep_view().dom().subset_of(inv.modules()));
+            vstd::set_lib::lemma_len_subset(state.graph.deep_view().dom(),inv.modules());
+        }
+        #[cfg(verus_keep_ghost)]
+        let count: Ghost<nat> = verus_exec_expr!(Ghost(state.graph.deep_view().dom().len()));
+        state.apply_wave(inv, read)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(state.graph.deep_view().dom().len()>count@);
+            assert(state.graph.deep_view().dom().subset_of(inv.modules()));
+            vstd::set_lib::lemma_len_subset(state.graph.deep_view().dom(),inv.modules());
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_sets_equal!(state.seen.deep_view(),state.graph.deep_view().dom());}
+    Ok((state.roots, state.graph, state.external))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2970,6 +3302,22 @@ pub mod runtime {
     impl SourceIndex for Inventory {
         type Fault = Box<dyn Error>;
         type Diagnostic = Value;
+        // verus-boundary 5e08adf67af64372d433cf483acb272d8bbb3136153ef8c471f7578b991f77c5 Insert one owned BTreeMap adjacency row at the supplied key.
+        fn store(rows: &mut Imports, name: &String, deps: Names) -> () {
+            rows.insert(name.clone(), deps);
+        }
+        // verus-boundary b52017d64e6245de9bb1113bb8fc9056deda19bcfd767540c9967921fcd065ad Copy the original ordered module name set.
+        fn clone_names(names: &Names) -> Names {
+            names.clone()
+        }
+        // verus-boundary dc9a7c6cbccd9f7a3e955e967796007790f339a11cdfd0735eac4e0e54db9823 Read native BTreeSet emptiness.
+        fn no_names(names: &Names) -> bool {
+            names.is_empty()
+        }
+        // verus-boundary 4f6b6966c09d760f39f1a1ff577afa09f306471553c985b12fa980937808aef7 Drain the native BTreeSet once, in its key order, into a duplicate-free vector.
+        fn take_wave(names: &mut Names) -> Vec<String> {
+            std::mem::take(names).into_iter().collect()
+        }
         // verus-boundary f7084a8a25cad78c47ef83955168479934139e7c92dcd6d9e88b70e0328bc0e0 Collect references to the existing native BTreeMap keys without copying strings.
         fn keys(&self) -> Vec<&String> {
             self.modules.keys().collect()
@@ -3132,6 +3480,40 @@ pub mod runtime {
             .unwrap();
             assert_eq!(batches.into_inner(), [512, 1]);
             assert_eq!(data["graph"].as_object().unwrap().len(), 513);
+            // A shared dependency first seen in the full batch and repeated
+            // in the tail must be read only once, in the next wave.
+            let mut all = refs.clone();
+            all.extend(["Tail", "Unrelated"]);
+            let calls = RefCell::new(Vec::new());
+            let (data, _) = graph_from(fixture(&all, &refs), None, |batch, _| {
+                calls.borrow_mut().push((batch[0].clone(), batch.len()));
+                Ok(batch
+                    .iter()
+                    .map(|name| match name.as_str() {
+                        "M000" => read(&["Tail", "First"]),
+                        "M511" => read(&["M512", "Tail"]),
+                        "M512" => read(&["Tail", "Last"]),
+                        "Tail" => read(&["M000"]),
+                        _ => read(&[]),
+                    })
+                    .collect())
+            })
+            .unwrap();
+            assert_eq!(
+                calls.into_inner(),
+                [("M000".into(), 512), ("M512".into(), 1), ("Tail".into(), 1)]
+            );
+            assert_eq!(data["graph"].as_object().unwrap().len(), 514);
+            assert_eq!(data["graph"]["M511"], json!(["M512", "Tail"]));
+            assert_eq!(data["graph"]["M512"], json!(["Tail"]));
+            assert_eq!(data["external"]["M000"], json!(["First"]));
+            assert_eq!(data["external"]["M512"], json!(["Last"]));
+            assert!(data["graph"].get("Unrelated").is_none());
+            let (empty, _) = graph_from(fixture(&["A"], &[]), None, |_, _| {
+                panic!("no requested roots")
+            })
+            .unwrap();
+            assert_eq!(empty["graph"], json!({}));
         }
 
         #[test]
@@ -3773,28 +4155,13 @@ pub mod runtime {
         })
     }
 
+    // verus-boundary b3a120a21f9f112f1d12c1414024bed4ad40af8ec6ae5377989579a82e9dd10d Pass the checked query_headers reader to scan_headers, serialize the original graph fields with serde and return the native configuration path.
     fn graph_from(
         inv: Inventory,
         requested: Option<Vec<String>>,
         read: impl Fn(&[String], &Inventory) -> Result<Vec<Reading>>,
     ) -> Result<(Value, PathBuf)> {
-        let roots = source_roots(&inv, &requested)?;
-        let mut graph = BTreeMap::new();
-        let mut external = BTreeMap::new();
-        let mut pending = roots.clone();
-        let mut seen = roots.clone();
-        while !pending.is_empty() {
-            let wave: Vec<_> = std::mem::take(&mut pending).into_iter().collect();
-            for batch in wave.chunks(batch_size(wave.len())) {
-                let readings = read(batch, &inv)?;
-                for (name, header) in batch.iter().zip(readings) {
-                    let (local, outside) =
-                        header_imports(&inv, name, header, &mut seen, &mut pending)?;
-                    graph.insert(name.clone(), local);
-                    external.insert(name.clone(), outside);
-                }
-            }
-        }
+        let (roots, graph, external) = scan_headers(&inv, &requested, &read)?;
         Ok((
             json!({"modules":inv.modules,"release_roots":inv.release_roots,"requested":requested,
             "roots":roots,"graph":graph,"external":external}),
