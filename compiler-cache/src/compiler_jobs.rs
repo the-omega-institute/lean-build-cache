@@ -158,13 +158,13 @@ fn ticket<T: Artifact>(rows: &[T], name: &str, expected: u64, archive: bool) -> 
     ))]
     while i < rows.len() {
         if rows[i].matches_name(name) {
-            if let Some(first) = selected {
+            if let Some(_first) = selected {
                 #[cfg(verus_keep_ghost)]
                 proof! {
-                    assert(rows@[first as int].named(name@));
+                    assert(rows@[_first as int].named(name@));
                     assert forall|k:int| 0<=k<rows.len() implies !eligible(rows@,name@,expected,k) by {
                         if unique(rows@,name@,k) {
-                            assert(k==first);assert(k==i);
+                            assert(k==_first);assert(k==i);
                         }
                     }
                 }
@@ -264,6 +264,229 @@ fn checked_archive<T, F: FnOnce() -> T>(observed: &[u8], digest: &[u8], read: F)
     }
 }
 
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct Dispatch {
+    workflow_id: u64,
+    repo: String,
+    title: String,
+}
+
+struct RunClaims {
+    workflow: bool,
+    title: bool,
+    bot: bool,
+    dispatched: bool,
+    branch: bool,
+    repo: bool,
+    head: bool,
+    id: u64,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Run {
+    spec fn observation(&self,dispatch:&Dispatch)->RunClaims;
+    fn claims(&self,dispatch:&Dispatch)->(out:RunClaims)
+        ensures out==self.observation(dispatch);
+}
+
+spec fn trusted(x:RunClaims)->bool {
+    x.workflow && x.title && x.bot && x.dispatched && x.branch && x.repo && x.head
+}
+
+spec fn collect_runs<R:Run>(d:&Dispatch,rows:Seq<R>,ids:Seq<u64>)->Option<Seq<u64>>
+    decreases rows.len()
+{
+    if rows.len()==0 {Some(ids)}
+    else {
+        let c=rows[0].observation(d);
+        if !trusted(c) {collect_runs(d,rows.drop_first(),ids)}
+        else if c.id==0 {None}
+        else {collect_runs(d,rows.drop_first(),ids.push(c.id))}
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Run {
+    fn claims(&self, dispatch: &Dispatch) -> RunClaims;
+}
+
+impl Dispatch {
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+        ok==(self.workflow_id>0 && self.repo@.len()>0 && self.title@.len()>0),
+    ))]
+    fn valid(&self) -> bool {
+        self.workflow_id != 0 && !self.repo.is_empty() && !self.title.is_empty()
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        (out is Some)==trusted(row.observation(self)),
+        out is Some ==> out.unwrap()==row.observation(self).id,
+    ))]
+    fn matched<R: Run>(&self, row: &R) -> Option<u64> {
+        let c = row.claims(self);
+        if matches_run(
+            c.workflow,
+            c.title,
+            c.bot,
+            c.dispatched,
+            c.branch,
+            c.repo,
+            c.head,
+        ) {
+            Some(c.id)
+        } else {
+            None
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        collect_runs(self,rows@,Seq::empty())==match out{Some(ids)=>Some(ids@),None=>None},
+    ))]
+    fn select<R: Run>(&self, rows: &[R]) -> Option<Vec<u64>> {
+        let mut ids = Vec::new();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(rows@.skip(0)==rows@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=rows.len(),collect_runs(self,rows@.skip(i as int),ids@)==collect_runs(self,rows@,Seq::empty()),
+            decreases rows.len()-i,
+        ))]
+        while i < rows.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(rows@.skip(i as int)[0]==rows@[i as int]);
+                assert(rows@.skip(i as int).drop_first()==rows@.skip(i+1));
+            }
+            if let Some(id) = self.matched(&rows[i]) {
+                if id == 0 {
+                    return None;
+                }
+                ids.push(id);
+            }
+            i += 1;
+        }
+        Some(ids)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Resolution {
+    Wait(u64, u64),
+    Found(u64),
+    Multiple,
+    Exhausted,
+}
+
+// An uncertain POST can only be followed by reads. Two matching rows
+// cannot be collapsed, even when both pages carry the same run ID.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match out {
+        Err(msg)=> if observed==0 && count>0 {
+            msg@=="unexpected initial compiler listing"@
+        } else { (observed>5 || (observed==0 && ids.len()>0)) && msg@=="invalid compiler run observation"@ },
+        Ok(Resolution::Wait(delay,next))=>ids.len()==0 && observed<5 && next==observed+1 &&
+            (observed>0 || count==0) &&
+            delay==(if observed==0{1u64}else if observed==1{4u64}else if observed==2{10u64}else if observed==3{20u64}else{40u64}),
+        Ok(Resolution::Found(id))=>1<=observed<=5 && ids.len()==1 && id>0 && id==ids@[0],
+        Ok(Resolution::Multiple)=>1<=observed<=5 && ids.len()>0 && (ids.len()>1 || ids@[0]==0),
+        Ok(Resolution::Exhausted)=>observed==5 && ids.len()==0,
+    }
+))]
+fn resolve(observed: u64, count: usize, ids: &[u64]) -> Result<Resolution, &'static str> {
+    if observed == 0 && count > 0 {
+        return Err("unexpected initial compiler listing");
+    }
+    if observed > 5 || (observed == 0 && !ids.is_empty()) {
+        return Err("invalid compiler run observation");
+    }
+    let delay = lookup_delay(observed, ids.len());
+    if delay != 0 {
+        return Ok(Resolution::Wait(delay, observed + 1));
+    }
+    let id = if ids.is_empty() { 0 } else { ids[0] };
+    if confirmed_child(observed, ids.len(), id) {
+        return Ok(Resolution::Found(id));
+    }
+    if !ids.is_empty() {
+        return Ok(Resolution::Multiple);
+    }
+    Ok(Resolution::Exhausted)
+}
+
+#[derive(Debug)]
+enum Request {
+    Outcomes,
+    Selected(Vec<u64>),
+    Resolved(Resolution),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn resolution_for(ids:Seq<u64>,poll:u64,r:Resolution)->bool{
+    match r {
+        Resolution::Wait(delay,next)=>ids.len()==0 && poll<5 && next==poll+1 &&
+            delay==(if poll==0{1u64}else if poll==1{4u64}else if poll==2{10u64}else if poll==3{20u64}else{40u64}),
+        Resolution::Found(id)=>1<=poll<=5 && ids.len()==1 && id>0 && id==ids[0],
+        Resolution::Multiple=>1<=poll<=5 && ids.len()>0 && (ids.len()>1 || ids[0]==0),
+        Resolution::Exhausted=>poll==5 && ids.len()==0,
+    }
+}
+}
+
+impl Dispatch {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        if self.workflow_id==0 || self.repo@.len()==0 || self.title@.len()==0 {
+            out is Err && out->Err_0@=="invalid compiler dispatch"@
+        } else if !select && !resolve_run {out is Ok && out.unwrap() is Outcomes}
+        else if rows is None {out is Err && out->Err_0@=="missing compiler runs"@}
+        else {
+            let data=rows.unwrap()@;
+            let sel=collect_runs(self,data,Seq::empty());
+            if sel is None {out is Err && out->Err_0@=="missing compiler run id"@}
+            else if select {match out {Ok(Request::Selected(ids))=>ids@==sel.unwrap(),_=>false}}
+            else if poll is None {out is Err && out->Err_0@=="missing compiler poll number"@}
+            else if poll==Some(0u64) && data.len()>0 {out is Err && out->Err_0@=="unexpected initial compiler listing"@}
+            else if poll.unwrap()>5 || (poll==Some(0u64) && sel.unwrap().len()>0) {
+                out is Err && out->Err_0@=="invalid compiler run observation"@
+            } else {
+                match out {Ok(Request::Resolved(r))=>resolution_for(sel.unwrap(),poll.unwrap(),r),_=>false}
+            }
+        },
+    ))]
+    fn request<R: Run>(
+        &self,
+        select: bool,
+        resolve_run: bool,
+        rows: Option<&[R]>,
+        poll: Option<u64>,
+    ) -> Result<Request, &'static str> {
+        if !self.valid() {
+            return Err("invalid compiler dispatch");
+        }
+        if !select && !resolve_run {
+            return Ok(Request::Outcomes);
+        }
+        let Some(rows) = rows else {
+            return Err("missing compiler runs");
+        };
+        let Some(ids) = self.select(rows) else {
+            return Err("missing compiler run id");
+        };
+        if select {
+            return Ok(Request::Selected(ids));
+        }
+        let Some(observed) = poll else {
+            return Err("missing compiler poll number");
+        };
+        match resolve(observed, rows.len(), &ids) {
+            Ok(r) => Ok(Request::Resolved(r)),
+            Err(e) => Err(e),
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -278,27 +501,21 @@ pub(crate) mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    #[derive(Deserialize)]
-    struct Dispatch {
-        workflow_id: u64,
-        repo: String,
-        title: String,
-    }
-
-    impl Dispatch {
-        fn matches(&self, row: &Value) -> bool {
-            matches_run(
-                row["workflow_id"] == self.workflow_id,
-                row["display_title"] == self.title,
-                row["actor"]["login"] == "github-actions[bot]",
-                row["event"] == "workflow_dispatch",
-                row["head_branch"] == crate::publication_policy::BRANCH,
-                row["repository"]["full_name"] == self.repo,
-                row["head_repository"]["full_name"] == self.repo,
-            )
+    impl Run for Value {
+        // verus-boundary 1de4d8248fe83084de0e83da24da20efe5a5820f4c267d8d3ff407927d3b119c Read exact JSON equalities against dispatch and platform constants. A missing or non-unsigned id maps to zero for select to reject on a match.
+        fn claims(&self, dispatch: &Dispatch) -> RunClaims {
+            RunClaims {
+                workflow: self["workflow_id"] == dispatch.workflow_id,
+                title: self["display_title"] == dispatch.title,
+                bot: self["actor"]["login"] == "github-actions[bot]",
+                dispatched: self["event"] == "workflow_dispatch",
+                branch: self["head_branch"] == crate::publication_policy::BRANCH,
+                repo: self["repository"]["full_name"] == dispatch.repo,
+                head: self["head_repository"]["full_name"] == dispatch.repo,
+                id: self["id"].as_u64().unwrap_or(0),
+            }
         }
     }
-
     fn first(row: &Value) -> bool {
         row.get("run_attempt").is_none_or(|attempt| attempt == 1)
     }
@@ -343,7 +560,7 @@ pub(crate) mod runtime {
         if !matrix && !terminal && !row.is_null() {
             return Ok(json!({"results":[]}));
         }
-        let matched = dispatch.matches(&row);
+        let matched = dispatch.matched(&row).is_some();
         if !matched && !exact {
             return Ok(json!({"fetch":"run"}));
         }
@@ -400,56 +617,28 @@ pub(crate) mod runtime {
         Ok(json!({"results":outcomes}))
     }
 
-    fn resolve(dispatch: &Dispatch, observed: u64, ids: &[u64]) -> Result<Value> {
-        if observed > 5 || (observed == 0 && !ids.is_empty()) {
-            return Err("invalid compiler run observation".into());
-        }
-        // An uncertain POST can only be followed by reads. Never choose the first
-        // of several matching rows, even if two pages report the same identifier.
-        let delay = lookup_delay(observed, ids.len());
-        if delay != 0 {
-            return Ok(json!({"delay":delay, "poll":observed+1}));
-        }
-        let id = ids.first().copied().unwrap_or(0);
-        if confirmed_child(observed, ids.len(), id) {
-            return Ok(json!({"identifier":id}));
-        }
-        if !ids.is_empty() {
-            return Err(format!("multiple workflow runs match dispatch {}", dispatch.title).into());
-        }
-        Ok(json!({"error":format!("cannot identify the child run for {}",dispatch.title)}))
-    }
-
+    // verus-boundary 7415b125d7fb2d133c348a1781f703ebcc41e7dd9cb5065b59eff83b7f9ad96c Read request JSON, compare the two OsStr selectors, and encode each decision of Dispatch::request or pass the decoded poll to results. Preserve the difference between an error value and a failed command.
     fn execute(path: &OsStr, command: &OsStr) -> Result<Value> {
         let mut request: Value = serde_json::from_slice(&fs::read(path)?)?;
         let dispatch: Dispatch = serde_json::from_value(request["dispatch"].take())?;
-        if dispatch.workflow_id == 0 || dispatch.repo.is_empty() || dispatch.title.is_empty() {
-            return Err("invalid compiler dispatch".into());
-        }
-        if command == "select-compiler-runs" || command == "resolve-compiler-dispatch" {
-            let rows = request["rows"].as_array().ok_or("missing compiler runs")?;
-            let ids: Vec<_> = rows
-                .iter()
-                .filter(|row| dispatch.matches(row))
-                .map(|row| {
-                    row["id"]
-                        .as_u64()
-                        .filter(|&id| id > 0)
-                        .ok_or("missing compiler run id")
-                })
-                .collect::<std::result::Result<_, _>>()?;
-            if command == "select-compiler-runs" {
-                return Ok(json!(ids));
-            }
-            let observed = request["poll"]
-                .as_u64()
-                .ok_or("missing compiler poll number")?;
-            if observed == 0 && !rows.is_empty() {
-                return Err("unexpected initial compiler listing".into());
-            }
-            resolve(&dispatch, observed, &ids)
-        } else {
-            results(&dispatch, serde_json::from_value(request)?)
+        match dispatch.request(
+            command == "select-compiler-runs",
+            command == "resolve-compiler-dispatch",
+            request["rows"].as_array().map(Vec::as_slice),
+            request["poll"].as_u64(),
+        )? {
+            Request::Outcomes => results(&dispatch, serde_json::from_value(request)?),
+            Request::Selected(ids) => Ok(json!(ids)),
+            Request::Resolved(r) => match r {
+                Resolution::Wait(delay, poll) => Ok(json!({"delay":delay,"poll":poll})),
+                Resolution::Found(id) => Ok(json!({"identifier":id})),
+                Resolution::Multiple => {
+                    Err(format!("multiple workflow runs match dispatch {}", dispatch.title).into())
+                }
+                Resolution::Exhausted => Ok(
+                    json!({"error":format!("cannot identify the child run for {}",dispatch.title)}),
+                ),
+            },
         }
     }
 
@@ -569,6 +758,101 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn selection_rejects_missing_matched_ids_and_keeps_order_and_multiplicity() {
+            let d = Dispatch {
+                workflow_id: 7,
+                repo: "example/repo".into(),
+                title: "job 8".into(),
+            };
+            let row = json!({"workflow_id":7,"display_title":"job 8","actor":{"login":"github-actions[bot]"},"event":"workflow_dispatch","head_branch":crate::publication_policy::BRANCH,"repository":{"full_name":d.repo},"head_repository":{"full_name":d.repo},"id":13});
+            let mut invalid = row.clone();
+            invalid["id"] = Value::Null;
+            assert_eq!(d.select(&[row.clone(), invalid.clone()]), None);
+            let mut other = row.clone();
+            other["id"] = json!(2);
+            for key in [
+                "workflow_id",
+                "display_title",
+                "actor",
+                "event",
+                "head_branch",
+                "repository",
+                "head_repository",
+            ] {
+                let mut bad = invalid.clone();
+                bad[key] = Value::Null;
+                assert_eq!(
+                    d.select(&[row.clone(), bad, other.clone(), row.clone()]),
+                    Some(vec![13, 2, 13])
+                );
+            }
+            assert_eq!(resolve(1, 2, &[13, 13]), Ok(Resolution::Multiple));
+            assert_eq!(
+                resolve(0, 1, &[]),
+                Err("unexpected initial compiler listing")
+            );
+            assert_eq!(resolve(0, 0, &[1]), Err("invalid compiler run observation"));
+            assert_eq!(resolve(6, 0, &[]), Err("invalid compiler run observation"));
+            for (n, delay) in [1, 4, 10, 20, 40].into_iter().enumerate() {
+                assert_eq!(
+                    resolve(n as u64, 0, &[]),
+                    Ok(Resolution::Wait(delay, n as u64 + 1))
+                );
+            }
+            assert_eq!(resolve(5, 0, &[]), Ok(Resolution::Exhausted));
+            assert_eq!(resolve(5, 1, &[13]), Ok(Resolution::Found(13)));
+        }
+
+        #[test]
+        fn resolve_reports_the_first_bad_field_before_reading_the_poll_number() {
+            let dir = std::env::temp_dir().join(format!("job-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("request");
+            let attempt = |request: &Value, command: &str| {
+                fs::write(&path, serde_json::to_vec(request).unwrap()).unwrap();
+                execute(path.as_os_str(), OsStr::new(command)).map_err(|e| e.to_string())
+            };
+            let resolve = "resolve-compiler-dispatch";
+            let mut req = json!({"dispatch":{"workflow_id":0,"title":"t","repo":"r"}});
+            assert_eq!(
+                attempt(&req, resolve),
+                Err("invalid compiler dispatch".into())
+            );
+            req["dispatch"]["workflow_id"] = json!(7);
+            assert_eq!(attempt(&req, resolve), Err("missing compiler runs".into()));
+            req["rows"] = json!([{"workflow_id":7,"display_title":"t","actor":{"login":"github-actions[bot]"},"event":"workflow_dispatch","head_branch":crate::publication_policy::BRANCH,"repository":{"full_name":"r"},"head_repository":{"full_name":"r"}}]);
+            assert_eq!(
+                attempt(&req, resolve),
+                Err("missing compiler run id".into())
+            );
+            req["rows"][0]["id"] = json!(6);
+            assert_eq!(
+                attempt(&req, resolve),
+                Err("missing compiler poll number".into())
+            );
+            assert_eq!(attempt(&req, "select-compiler-runs"), Ok(json!([6])));
+            req["poll"] = json!(0);
+            assert_eq!(
+                attempt(&req, resolve),
+                Err("unexpected initial compiler listing".into())
+            );
+            req["poll"] = json!(1);
+            assert_eq!(attempt(&req, resolve), Ok(json!({"identifier":6})));
+            req["rows"] = json!([req["rows"][0], req["rows"][0]]);
+            assert_eq!(
+                attempt(&req, resolve),
+                Err("multiple workflow runs match dispatch t".into())
+            );
+            req["rows"] = json!([]);
+            req["poll"] = json!(5);
+            assert_eq!(
+                attempt(&req, resolve),
+                Ok(json!({"error":"cannot identify the child run for t"}))
+            );
+            fs::remove_dir_all(dir).unwrap();
+        }
 
         #[test]
         fn archive_rejects_a_wrong_digest_before_decoding_and_checks_both_headers() {
