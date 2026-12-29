@@ -38,12 +38,18 @@ through the publisher with the real Actions environment and `INPUT_KIND=compiler
 | `compiler-coordinate-prepare` | Read the plan and inventory. Preserve `compiler-resume/module-plan.json` and `compiler-resume/pending.json` under the runner temporary directory. |
 | `compiler-coordinate` | Call the sibling coordinator to dispatch pending work and reconcile results. |
 | `compiler-assigned` | The verified child uses the supplied plan and assignment. Forward `compiler-result/result.json` to the parent. |
+| `module-stage` | The protected parent reads `$RUNNER_TEMP/module-plan.json`. Only a successful stage renames `module-index.json.partial` to `module-index.json` in that directory. |
+| `module-shard-recovery restore compiler STAGED TAG targets-file FILE` | Pass `true` for a staged index and `false` for a published one. Use a clean checkout. A missing index returns 3. A partial restore returns 1. |
+| `module-promote` | Supply `INPUT_VERSION` and the independent verifier's `LEAN_COMPILER_VERIFIED_INDEX_SHA256` (64 lowercase hex digits). The protected publisher checks the staged bytes and shards, then reads back the final index before accepting its label. |
 
 Keep serialized plans within 128 MiB. `LEAN_COMPILER_WORKERS` affects the
 plan and physical lanes. `COMPILER_MAX_ACTIVE` separately limits concurrent
 dispatches. Use the [pinned external tools](SOURCES.md#compiler-publication-package).
-Verify staged assets and the independently verified index digest before promotion.
-A successful plan or dispatch alone gives no assurance of a published index.
+The first stage can omit the digest output. Verify the staged assets separately.
+The restore operation skips an empty file and counts the dependency closure
+of roots present in the graph. Verify every intended target with Lake builds
+disabled before accepting the digest. A successful plan or dispatch alone
+gives no assurance of a published index.
 
 ## Local probe
 

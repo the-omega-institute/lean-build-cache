@@ -397,6 +397,7 @@
             "plan_action::",
             "publication_action::",
             "module_promotion::checkpoint_sdk::",
+            "module_promotion::compiler_checkpoint::",
             "module_promotion::runtime::cache_get_budget_and_retry",
             "catalog_transport::",
             "staged_asset::",
