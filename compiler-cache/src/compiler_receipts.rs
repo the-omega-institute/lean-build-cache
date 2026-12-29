@@ -134,6 +134,17 @@ fn contains_all<F: Fn(&str) -> bool>(keys: &[&str], contains: F) -> bool {
 
 // Keep the five original comparisons short-circuiting and in wire order.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires equal.requires(()),
+    ensures match expected_null {
+        Some(false) => equal.ensures((),ok),
+        _ => !ok,
+    },
+))]
+fn planned_value(expected_null: Option<bool>, equal: impl FnOnce() -> bool) -> bool {
+    matches!(expected_null, Some(false)) && equal()
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
     requires forall|name: &str| #[trigger] matches.requires((name,)),
     ensures ok ==> matches.ensures(("key",), true)
         && matches.ensures(("asset",), true)
@@ -203,6 +214,15 @@ where
             || exists|pair: (u64,u64)| #[trigger] part.ensures((), Ok(pair))
                 && pair.0 <= pair.1 < pair.0 as int + 8),
         actual@ == key@ && version@ == "actions-cache"@ ==> out is Ok,
+        out matches Err(e) ==> if actual@ != key@ {
+            error.ensures(("compiler receipt differs from planned inputs",),e)
+        } else {
+            version@ != "actions-cache"@ &&
+                (part.ensures((),Err(e)) ||
+                    (error.ensures(("compiler receipt outside reserved range",),e)
+                        && exists|pair:(u64,u64)| #[trigger] part.ensures((),Ok(pair))
+                            && !(pair.0 <= pair.1 < pair.0 as int + 8)))
+        },
 ))]
 fn receipt_source<E, P, F>(
     actual: &str,
@@ -246,6 +266,18 @@ verus! {
         exists|id: String| #[trigger] checkpoint.ensures((&rows[i].0,), Ok(id))
             && id@ == rows[i].1@
     }
+
+    #[verifier::prophetic]
+    spec fn parent_failure<T, E, C: Fn(&T) -> Result<String, E>, F: FnOnce() -> E>(
+        rows: Seq<(T, &str)>, checkpoint: C, mismatch: F, i: int, result: Result<(), E>,
+    ) -> bool {
+        result matches Err(e) && 0 <= i < rows.len()
+        && (forall|j: int| 0 <= j < i ==> #[trigger] parent_matches::<T,E,C>(rows,checkpoint,j))
+        && (checkpoint.ensures((&rows[i].0,), Err(e))
+            || (mismatch.ensures((), e)
+                && exists|id: String| #[trigger] checkpoint.ensures((&rows[i].0,), Ok(id))
+                    && id@ != rows[i].1@))
+    }
 }
 
 // Run only after all rows are available. Every v3 receipt must bind the
@@ -256,8 +288,7 @@ verus! {
     ensures
         out is Ok ==> forall|i: int| 0 <= i < rows.len() ==>
             #[trigger] parent_matches::<T,E,C>(rows@,checkpoint,i),
-        out matches Err(e) ==> mismatch.ensures((), e)
-            || exists|i: int| 0 <= i < rows.len() && #[trigger] checkpoint.ensures((&rows@[i].0,), Err(e)),
+        out is Err ==> exists|i: int| #[trigger] parent_failure(rows@,checkpoint,mismatch,i,out),
 ))]
 fn bind_parents<T, E, C, F>(rows: &[(T, &str)], checkpoint: C, mismatch: F) -> Result<(), E>
 where
@@ -274,9 +305,24 @@ where
         decreases rows.len() - i,
     ))]
     while i < rows.len() {
-        let computed = checkpoint(&rows[i].0)?;
+        let computed = match checkpoint(&rows[i].0) {
+            Ok(id) => id,
+            Err(e) => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(parent_failure(rows@,checkpoint,mismatch,i as int,Err(e)));
+                }
+                return Err(e);
+            }
+        };
         if rows[i].1 != computed.as_str() {
-            return Err(mismatch());
+            let e = mismatch();
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(checkpoint.ensures((&rows@[i as int].0,), Ok(computed)));
+                assert(parent_failure(rows@,checkpoint,mismatch,i as int,Err(e)));
+            }
+            return Err(e);
         }
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -798,8 +844,9 @@ verus! {
     ensures out matches Ok(value) ==> exists|states:Seq<T>|
         #[trigger] folded::<T,E,F>(step, names@, states, names@.len()) &&
         states[0] == initial && states[names.len() as int] == value,
-        out matches Err(e) ==> exists|prior:T, j:int| 0 <= j < names.len() &&
-            #[trigger] step.ensures((prior,names@[j]), Err(e)),
+        out matches Err(e) ==> exists|states:Seq<T>, j:nat| j < names.len() &&
+            #[trigger] folded::<T,E,F>(step, names@, states, j) && states[0] == initial &&
+            step.ensures((states[j as int],names@[j as int]), Err(e)),
 ))]
 fn collect_inputs<'a, T, E, F>(names: &[&'a str], initial: T, step: F) -> Result<T, E>
 where
@@ -875,6 +922,437 @@ where
     }
 }
 
+// Read the same borrowed serde iterator for worker results, dependency
+// receipts and restored owners. No second map or sorted key list is built.
+#[cfg(verus_keep_ghost)]
+verus! {
+    trait ReceiptStream: Sized {
+        type Item;
+        spec fn remaining(&self) -> Seq<Self::Item>;
+        fn take_row(&mut self) -> (out: Option<Self::Item>)
+            ensures match out {
+                None => old(self).remaining().len() == 0,
+                Some(item) => old(self).remaining().len() > 0
+                    && old(self).remaining()[0] == item
+                    && final(self).remaining() == old(self).remaining().drop_first(),
+            };
+    }
+
+    #[verifier::prophetic]
+    spec fn receipt_steps<K,T,E,F: Fn(T,K) -> Result<T,E>>(
+        items: Seq<K>, state: T, step: F, result: Result<T,E>,
+    ) -> bool
+        decreases items.len()
+    {
+        if items.len() == 0 { result == Ok(state) }
+        else {
+            exists|r:Result<T,E>| #[trigger] step.ensures((state,items[0]),r) &&
+                match r {
+                    Err(e) => result == Err(e),
+                    Ok(next) => receipt_steps(items.drop_first(),next,step,result),
+                }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReceiptStream: Sized {
+    type Item;
+    fn take_row(&mut self) -> Option<Self::Item>;
+}
+
+// A failure is reachable only after successful visits to its entire prefix.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|state:T, item:I::Item| #[trigger] step.requires((state,item)),
+    ensures receipt_steps(items.remaining(),initial,step,out),
+))]
+fn receipt_rows<I: ReceiptStream, T, E, F>(items: I, initial: T, step: F) -> Result<T, E>
+where
+    F: Fn(T, I::Item) -> Result<T, E>,
+{
+    let mut it = items;
+    let mut state = initial;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            forall|state:T, item:I::Item| #[trigger] step.requires((state,item)),
+            forall|r:Result<T,E>| #[trigger] receipt_steps(it.remaining(),state,step,r)
+                ==> receipt_steps(items.remaining(),initial,step,r),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<Seq<I::Item>> = verus_exec_expr!(Ghost(it.remaining()));
+        let Some(item) = it.take_row() else {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(receipt_steps(prior@,state,step,Ok(state))); }
+            return Ok(state);
+        };
+        let result = step(state, item);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(step.ensures((state,prior@[0]),result));
+            match &result {
+                Err(e) => { assert(receipt_steps(prior@,state,step,Err(*e))); },
+                Ok(next) => {
+                    assert forall|r:Result<T,E>| #[trigger] receipt_steps(it.remaining(),*next,step,r)
+                        implies receipt_steps(items.remaining(),initial,step,r) by {
+                        assert(receipt_steps(prior@,state,step,r));
+                    }
+                },
+            }
+        }
+        state = result?;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    out == match units {
+        None => Err("invalid compiler units"),
+        Some(u) => match entries {
+            None => Err("missing compiler receipts"),
+            Some(e) => Ok((u,e)),
+        },
+    },
+))]
+fn receipt_maps<'a, T>(
+    units: Option<&'a T>,
+    entries: Option<&'a T>,
+) -> Result<(&'a T, &'a T), &'static str> {
+    Ok((
+        units.ok_or("invalid compiler units")?,
+        entries.ok_or("missing compiler receipts")?,
+    ))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    out == match unit { Some(value) => Ok(value), None => Err("unknown compiler receipt") },
+))]
+fn receipt_unit<T>(unit: Option<T>) -> Result<T, &'static str> {
+    unit.ok_or("unknown compiler receipt")
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == if matches_plan && valid_hex(key.spec_bytes()) && valid_hex(sha.spec_bytes())
+        && size > 0 && version.spec_bytes().len() > 0 {
+        Ok((sha,size,version))
+    } else { Err("compiler receipt differs from planned inputs") },
+))]
+fn result_address<'a>(
+    matches_plan: bool,
+    key: &str,
+    sha: &'a str,
+    size: u64,
+    version: &'a str,
+) -> Result<(&'a str, u64, &'a str), &'static str> {
+    if !valid_result(
+        matches_plan,
+        address(key.as_bytes(), sha.as_bytes(), size),
+        version.as_bytes().len(),
+    ) {
+        return Err("compiler receipt differs from planned inputs");
+    }
+    Ok((sha, size, version))
+}
+
+// Only context-bearing rows have a worker cache address. Validate the physical
+// descriptor against the row including that address, before a parent can use it.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires read_id.requires(()), invalid.requires(()),
+        forall|r:T,id:&str| #[trigger] cache.requires((r,id)),
+        forall|r:T,p:&T| #[trigger] attach.requires((r,p)),
+    ensures
+        !context ==> out == Ok(row),
+        context ==> exists|decoded:Result<&str,E>| #[trigger] read_id.ensures((),decoded)
+            && match decoded {
+                Err(e) => out == Err(e),
+                Ok(id) => if version@ != "actions-cache"@ || !valid_hex(id.spec_bytes()) {
+                    out matches Err(e) && invalid.ensures((),e)
+                } else {
+                    exists|addressed:T| #[trigger] cache.ensures((row,id),addressed)
+                        && match parts {
+                            None => out == Ok(addressed),
+                            Some(p) => attach.ensures((addressed,p),out),
+                        }
+                },
+            },
+))]
+fn worker_receipt<'a, T, E, I, C, P, F>(
+    row: T,
+    context: bool,
+    version: &str,
+    parts: Option<&'a T>,
+    read_id: I,
+    cache: C,
+    attach: P,
+    invalid: F,
+) -> Result<T, E>
+where
+    I: FnOnce() -> Result<&'a str, E>,
+    C: FnOnce(T, &'a str) -> T,
+    P: FnOnce(T, &'a T) -> Result<T, E>,
+    F: FnOnce() -> E,
+{
+    if !context {
+        return Ok(row);
+    }
+    let decoded = read_id();
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(read_id.ensures((),decoded)); }
+    let id = decoded?;
+    if !worker_address(version, id.as_bytes()) {
+        return Err(invalid());
+    }
+    let addressed = cache(row, id);
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(cache.ensures((row,id),addressed)); }
+    match parts {
+        Some(p) => attach(addressed, p),
+        None => Ok(addressed),
+    }
+}
+
+// Finish the whole local pass before binding parents. The binding receives
+// the exact same rows that are returned and all the collected checkpoint IDs.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall|s:(T,C),item:I::Item| #[trigger] visit.requires((s,item)),
+        forall|rows:&T,ids:&C| #[trigger] bind.requires((rows,ids)),
+    ensures
+        out matches Ok((rows,ids)) ==> receipt_steps(items.remaining(),initial,visit,out)
+            && bind.ensures((&rows,&ids),Ok(())),
+        out matches Err(e) ==> receipt_steps(items.remaining(),initial,visit,Err(e))
+            || exists|rows:T,ids:C|
+                receipt_steps(items.remaining(),initial,visit,Ok((rows,ids)))
+                && #[trigger] bind.ensures((&rows,&ids),Err(e)),
+))]
+fn completed_receipts<I: ReceiptStream, T, C, E, F, B>(
+    items: I,
+    initial: (T, C),
+    visit: F,
+    bind: B,
+) -> Result<(T, C), E>
+where
+    F: Fn((T, C), I::Item) -> Result<(T, C), E>,
+    B: FnOnce(&T, &C) -> Result<(), E>,
+{
+    let (rows, ids) = receipt_rows(items, initial, visit)?;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(receipt_steps(items.remaining(),initial,visit,Ok((rows,ids)))); }
+    bind(&rows, &ids)?;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(bind.ensures((&rows,&ids),Ok(()))); }
+    Ok((rows, ids))
+}
+
+// Only an empty assignment may skip the names table. Dependencies are
+// inspected in order; a repeated name is counted each time, as on the wire.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires read.requires(()),
+    ensures empty ==> (out matches Ok(xs) && xs.len() == 0),
+        !empty ==> read.ensures((),out),
+))]
+fn restore_names<T, E, F: FnOnce() -> Result<Vec<T>, E>>(
+    empty: bool,
+    read: F,
+) -> Result<Vec<T>, E> {
+    if empty { Ok(Vec::new()) } else { read() }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(count =>
+    requires forall|name:&str| #[trigger] available.requires((name,)),
+    ensures count <= deps.len(),
+        count == deps.len() ==> forall|j:int| 0 <= j < deps.len() ==>
+            #[trigger] available.ensures((deps@[j],),true),
+        count < deps.len() ==> exists|j:int| 0 <= j < deps.len() &&
+            #[trigger] available.ensures((deps@[j],),false),
+))]
+fn available_inputs<F: Fn(&str) -> bool>(deps: &[&str], available: F) -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant count <= i <= deps.len(),
+            forall|name:&str| #[trigger] available.requires((name,)),
+            count == i ==> forall|j:int| 0 <= j < i ==> #[trigger] available.ensures((deps@[j],),true),
+            count < i ==> exists|j:int| 0 <= j < i && #[trigger] available.ensures((deps@[j],),false),
+        decreases deps.len()-i,
+    ))]
+    while i < deps.len() {
+        let found = available(deps[i]);
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(available.ensures((deps@[i as int],), found)); }
+        if found {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires decode.requires(()), reject.requires(()),
+    ensures if unique && identity@ == key@ && available == required {
+        decode.ensures((),out)
+    } else { out matches Err(e) && reject.ensures((),e) },
+))]
+fn assigned_scope<T, E, D, R>(
+    unique: bool,
+    identity: &str,
+    key: &str,
+    available: usize,
+    required: usize,
+    decode: D,
+    reject: R,
+) -> Result<T, E>
+where
+    D: FnOnce() -> Result<T, E>,
+    R: FnOnce() -> E,
+{
+    if !admit_task(unique, identity == key, available, required) {
+        return Err(reject());
+    }
+    decode()
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures out == if object { Ok(value) } else { Err("invalid compiler fallback map") },
+))]
+fn fallback_map<T>(value: T, object: bool) -> Result<T, &'static str> {
+    if !object {
+        return Err("invalid compiler fallback map");
+    }
+    Ok(value)
+}
+
+// A physical shard can contain other units' members. Model a native serde
+// update as changing one owner, including when it replaces a seed.
+#[cfg(verus_keep_ghost)]
+verus! {
+    trait OwnerTable {
+        type Value;
+        spec fn entries(&self) -> Map<Seq<char>, Self::Value>;
+        spec fn text(address: Seq<char>) -> Self::Value;
+        fn includes(members: &Members, name: &str) -> (yes: bool)
+            ensures yes == members.deep_view().contains(name@);
+        fn point(&mut self, name: &str, address: &str)
+            ensures final(self).entries() == old(self).entries().insert(name@, Self::text(address@));
+    }
+
+    spec fn redirects<T: OwnerTable>(
+        initial: Map<Seq<char>,T::Value>, members: Set<Seq<char>>,
+        names: Seq<&str>, address: Seq<char>, n: nat,
+    ) -> Map<Seq<char>,T::Value>
+        decreases n
+    {
+        if n == 0 { initial }
+        else {
+            let prior = redirects::<T>(initial,members,names,address,(n-1) as nat);
+            let name = names[n-1]@;
+            if members.contains(name) { prior.insert(name,T::text(address)) } else { prior }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait OwnerTable {
+    fn includes(members: &Members, name: &str) -> bool;
+    fn point(&mut self, name: &str, address: &str);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(
+    ensures final(owners).entries() == redirects::<T>(old(owners).entries(),
+        members.deep_view(), names@, address@, names@.len()),
+        final(owners).entries().remove_keys(members.deep_view()) ==
+            old(owners).entries().remove_keys(members.deep_view()),
+))]
+fn redirect_owners<T: OwnerTable>(
+    owners: &mut T,
+    members: &Members,
+    names: &[&str],
+    address: &str,
+) {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i <= names.len(),
+            owners.entries() == redirects::<T>(old(owners).entries(),
+                members.deep_view(), names@, address@, i as nat),
+            owners.entries().remove_keys(members.deep_view()) ==
+                old(owners).entries().remove_keys(members.deep_view()),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        let name = names[i];
+        if T::includes(members, name) {
+            owners.point(name, address);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(owners.entries().remove_keys(members.deep_view()) ==
+                    old(owners).entries().remove_keys(members.deep_view()));
+            }
+        }
+        i += 1;
+    }
+}
+
+// A physical receipt contributes only the still-unclaimed names of its unit.
+// Keep claims local until the seed digests and the resulting asset agree.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == match triple {
+        None => Err("invalid origin receipt"),
+        Some((id,sha,size)) => if valid_hex(id.spec_bytes()) && valid_hex(sha.spec_bytes()) && size > 0 {
+            Ok((id,sha,size))
+        } else { Err("invalid compiler unit address") },
+    },
+))]
+fn origin_address<'a>(
+    triple: Option<(&'a str, &'a str, u64)>,
+) -> Result<(&'a str, &'a str, u64), &'static str> {
+    let (id, sha, size) = triple.ok_or("invalid origin receipt")?;
+    if !address(id.as_bytes(), sha.as_bytes(), size) {
+        return Err("invalid compiler unit address");
+    }
+    Ok((id, sha, size))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires record.requires((state,)),
+    ensures if removed { record.ensures((state,),out) } else { out == state },
+))]
+fn claim_member<T>(state: T, removed: bool, record: impl FnOnce(T) -> T) -> T {
+    if removed { record(state) } else { state }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures out == if seen.len() == 0 { Err("unrelated compiler origin") } else { Ok(seen) },
+))]
+fn claimed_names(seen: Vec<String>) -> Result<Vec<String>, &'static str> {
+    if seen.is_empty() {
+        return Err("unrelated compiler origin");
+    }
+    Ok(seen)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|s:T,claim:I::Item| #[trigger] record.requires((s,claim)),
+        mismatch.requires(()),
+    ensures if same { receipt_steps(claims.remaining(),table,record,out) }
+        else { out matches Err(e) && mismatch.ensures((),e) },
+))]
+fn record_claims<I: ReceiptStream, T, E, R, M>(
+    same: bool,
+    claims: I,
+    table: T,
+    record: R,
+    mismatch: M,
+) -> Result<T, E>
+where
+    R: Fn(T, I::Item) -> Result<T, E>,
+    M: FnOnce() -> E,
+{
+    if !same {
+        return Err(mismatch());
+    }
+    receipt_rows(claims, table, record)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -886,6 +1364,54 @@ pub(crate) mod runtime {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     type Rows = Map<String, Value>;
     pub(crate) type Selected = BTreeMap<String, (String, String)>;
+
+    impl OwnerTable for Rows {
+        // verus-boundary 9e772bc5bb1182e28018672e959cdeb127193754b60353d6df5683f5e1a4f3d6 Read a single borrowed string from the native set for redirect_owners.
+        fn includes(members: &Members, name: &str) -> bool {
+            members.contains(name)
+        }
+
+        // verus-boundary dfe58735f3c9e4794e5fe39991f34d163363dacff969fff84a51802becb56adb Insert one JSON string under the given key in the native serde owner map.
+        fn point(&mut self, name: &str, address: &str) {
+            self.insert(name.to_owned(), json!(address));
+        }
+    }
+
+    impl<'a> ReceiptStream for serde_json::map::Iter<'a> {
+        type Item = (&'a String, &'a Value);
+
+        // verus-boundary a76ba2d85a92bc15eb4e69242c79c6fcd35c44a6aab88e8c6f2fde32aa063508 Borrow the next serde map entry in its original iteration order.
+        fn take_row(&mut self) -> Option<Self::Item> {
+            self.next()
+        }
+    }
+
+    impl<T> ReceiptStream for std::vec::IntoIter<T> {
+        type Item = T;
+
+        // verus-boundary a76ba2d85a92bc15eb4e69242c79c6fcd35c44a6aab88e8c6f2fde32aa063508 Move the next bound claim out of the native vector iterator.
+        fn take_row(&mut self) -> Option<Self::Item> {
+            self.next()
+        }
+    }
+
+    impl<'a, T> ReceiptStream for std::slice::Iter<'a, T> {
+        type Item = &'a T;
+
+        // verus-boundary a76ba2d85a92bc15eb4e69242c79c6fcd35c44a6aab88e8c6f2fde32aa063508 Borrow the next assignment or physical entry with the native slice iterator.
+        fn take_row(&mut self) -> Option<Self::Item> {
+            self.next()
+        }
+    }
+
+    impl<'a, 'b> ReceiptStream for std::collections::btree_set::Iter<'a, &'b str> {
+        type Item = &'a &'b str;
+
+        // verus-boundary a76ba2d85a92bc15eb4e69242c79c6fcd35c44a6aab88e8c6f2fde32aa063508 Borrow the next distinct member name from the native ordered set iterator.
+        fn take_row(&mut self) -> Option<Self::Item> {
+            self.next()
+        }
+    }
 
     // verus-boundary fc98dc82f0bb3dc2ce987349354ccc7d1ef79a751a8502bfc02b24ac34233c5b Borrow a named string from a serde JSON receipt or report its decoding error.
     fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
@@ -1157,49 +1683,67 @@ pub(crate) mod runtime {
     }
 
     impl Physical {
+        // verus-boundary 820cd21238f77397ba205bf7cdcf70fe726773dea8f594f018fa3f7557b4f73f Decode the serde origin triples and supply native set removal, digest maps and asset equality to receipt_rows, origin_address, claim_member, claimed_names and record_claims.
         pub fn add(&mut self, plan: &Value, origin: &Value, asset: &str) -> Result<Value> {
             let group = field(origin, "group")?;
             let mut descriptor = physical_row(plan, group, &origin["members"])?;
             let members = strings(&origin["members"])?;
-            let mut outputs = BTreeMap::new();
-            let mut remaining: BTreeSet<&str> = members.iter().copied().collect();
-            let mut claims = Vec::new();
-            for (key, row) in origin["origins"]
+            let remaining: Members = members.into_iter().collect();
+            let origins = origin["origins"]
                 .as_object()
-                .ok_or("missing compiler origins")?
-            {
-                let unit = units(plan)?.get(key).ok_or("unknown compiler unit")?;
-                let [Value::String(id), Value::String(sha), length] =
-                    row.as_array().ok_or("invalid origin receipt")?.as_slice()
-                else {
-                    return Err("invalid origin receipt".into());
-                };
-                let size = length.as_u64().unwrap_or(0);
-                if !address(id.as_bytes(), sha.as_bytes(), size) {
-                    return Err("invalid compiler unit address".into());
-                }
-                let mut seen = Vec::new();
-                for name in strings(&unit["members"])? {
-                    if remaining.remove(name) {
-                        outputs.insert(name, sha.as_str());
-                        seen.push(name.to_owned());
-                    }
-                }
-                if seen.is_empty() {
-                    return Err("unrelated compiler origin".into());
-                }
-                claims.push((key, id, sha, size, seen));
-            }
-            for name in remaining {
-                outputs.insert(name, seed(plan, name)?);
-            }
+                .ok_or("missing compiler origins")?;
+            let (remaining, outputs, claims) = receipt_rows(
+                origins.iter(),
+                (remaining, BTreeMap::new(), Vec::new()),
+                |(remaining, outputs, mut claims), (key, row)| -> Result<_> {
+                    let unit = units(plan)?.get(key).ok_or("unknown compiler unit")?;
+                    let (id, sha, size) =
+                        origin_address(match row.as_array().map(Vec::as_slice) {
+                            Some([Value::String(id), Value::String(sha), length]) => {
+                                Some((id.as_str(), sha.as_str(), length.as_u64().unwrap_or(0)))
+                            }
+                            _ => None,
+                        })?;
+                    let (remaining, outputs, seen) = collect_inputs(
+                        &strings(&unit["members"])?,
+                        (remaining, outputs, Vec::new()),
+                        |(mut remaining, outputs, seen), name| -> Result<_> {
+                            let (outputs, seen) = claim_member(
+                                (outputs, seen),
+                                remaining.remove(name),
+                                |(mut outputs, mut seen)| {
+                                    outputs.insert(name, sha);
+                                    seen.push(name.to_owned());
+                                    (outputs, seen)
+                                },
+                            );
+                            Ok((remaining, outputs, seen))
+                        },
+                    )?;
+                    claims.push((key, id, sha, size, claimed_names(seen)?));
+                    Ok((remaining, outputs, claims))
+                },
+            )?;
+            let outputs = receipt_rows(
+                remaining.iter(),
+                outputs,
+                |mut outputs, &name| -> Result<_> {
+                    outputs.insert(name, seed(plan, name)?);
+                    Ok(outputs)
+                },
+            )?;
             bind(&mut descriptor, &outputs)?;
-            if descriptor["asset"] != asset {
-                return Err("physical checkpoint differs from selected outputs".into());
-            }
-            for (key, id, sha, size, seen) in claims {
-                self.record(key, id, sha, size, seen);
-            }
+            record_claims(
+                descriptor["asset"] == asset,
+                claims.into_iter(),
+                self,
+                |table, (key, id, sha, size, seen)| -> Result<_> {
+                    table.record(key, id, sha, size, seen);
+                    Ok(table)
+                },
+                || "physical checkpoint differs from selected outputs".into(),
+            )?;
+
             descriptor["group"] = json!(group);
             descriptor["origins"] = origin["origins"].clone();
             Ok(descriptor)
@@ -1332,7 +1876,7 @@ pub(crate) mod runtime {
         )
     }
 
-    // verus-boundary ae37064b76d1bde6341c9bd2171c5bc02c7cfb9eff4f5220f6cd40d45fcd628c Supply serde field equality, address bytes and version length to planned_fields, address and valid_result.
+    // verus-boundary 46ae3921e62c24df41ad26e23b289e6bb4ed2a6bbc5180dd5b098894d2befdd1 Project JSON strings, byte count, nulls and serde field equality for planned_fields, planned_value and result_address.
     fn result_identity<'a>(
         key: &str,
         expected: &Value,
@@ -1342,33 +1886,24 @@ pub(crate) mod runtime {
         let size = receipt["bytes"].as_u64().unwrap_or(0);
         let version = field(receipt, "version")?;
         let matches_plan = planned_fields(|name| {
-            expected
-                .get(name)
-                .is_some_and(|v| !v.is_null() && receipt.get(name) == Some(v))
+            let value = expected.get(name);
+            planned_value(value.map(Value::is_null), || receipt.get(name) == value)
         });
-        if !valid_result(
-            matches_plan,
-            address(key.as_bytes(), sha.as_bytes(), size),
-            version.len(),
-        ) {
-            return Err("compiler receipt differs from planned inputs".into());
-        }
-        Ok((sha, size, version))
+        Ok(result_address(matches_plan, key, sha, size, version)?)
     }
 
     // Individual jobs return only their own outputs. Full restore also binds every parent below.
+    // verus-boundary c466b57b03d4341f4ac22a3d0f3639b41436a46e6d9132ab6db11dd8a285220b Supply borrowed serde maps, lookups and result_identity to the receipt_maps and receipt_rows checks.
     pub(crate) fn checked_results(request: &Value) -> Result<(&Rows, &Rows)> {
-        let units = request["units"]
-            .as_object()
-            .ok_or("invalid compiler units")?;
-        let entries = request["receipts"]
-            .as_object()
-            .ok_or("missing compiler receipts")?;
-        for (key, receipt) in entries {
-            let unit = units.get(key).ok_or("unknown compiler receipt")?;
+        let (units, entries) = receipt_maps(
+            request["units"].as_object(),
+            request["receipts"].as_object(),
+        )?;
+        receipt_rows(entries.iter(), (units, entries), |maps, (key, receipt)| {
+            let unit = receipt_unit(units.get(key))?;
             result_identity(key, unit, receipt)?;
-        }
-        Ok((units, entries))
+            Ok(maps)
+        })
     }
 
     // verus-boundary 2686dacae9bae8cef41071f57dfc9e1b6e7bb280a865f6a8ae8f41a6c600f753 Decode the serde unit or lane batch and supply map cardinalities, set sizes and sequence equality to assigned_batch.
@@ -1425,49 +1960,62 @@ pub(crate) mod runtime {
         }
     }
 
+    // verus-boundary a8a9eced9231c5f5178239865c17d0f99a557df1a2f0ace2089093846bbd2da7 Project serde unit and part fields and materialize JSON rows and cache IDs for completed_receipts, receipt_source, worker_receipt and bind_parents.
     pub(crate) fn checked(plan: &Value, receipts: &Value) -> Result<Value> {
-        let units = units(plan)?;
-        let entries = receipts.as_object().ok_or("missing compiler receipts")?;
-        let mut rows = Rows::new();
-        let mut checkpoints = Vec::new();
-        for (key, r) in entries {
-            let unit = units.get(key).ok_or("unknown compiler receipt")?;
-            let mut row = unit_row(key, unit)?;
-            let (sha, size, version) = result_identity(key, &row, r)?;
-            receipt_source(
-                &unit_identity(plan, unit)?,
-                key,
-                version,
-                || -> Result<_> {
-                    Ok((
-                        unit["part"].as_u64().ok_or("missing compiler part")?,
-                        part(plan, version)?,
-                    ))
-                },
-                |message| message.into(),
-            )?;
-            row["version"] = json!(version);
-            row["sha256"] = json!(sha);
-            row["bytes"] = json!(size);
-            if unit.get("context").is_some() {
-                let id = field(r, "cache_id")?;
-                if !worker_address(version, id.as_bytes()) {
-                    return Err("invalid compiler worker cache address".into());
-                }
-                row["cache_id"] = json!(id);
-                checkpoints.push((key, id));
-                if let Some(parts) = r.get("physical") {
-                    validate_physical(plan, key, &row, parts)?;
-                    row["physical"] = parts.clone();
-                }
-            }
-            rows.insert(key.clone(), row);
-        }
-        // Bind the selected bytes of every parent, independent of receipt order.
-        bind_parents(
-            &checkpoints,
-            |&key| checkpoint_id(&units[key], key, &rows),
-            || "compiler checkpoint differs from selected prerequisites".into(),
+        let (units, entries) = receipt_maps(
+            plan["compiler_dag"]["units"].as_object(),
+            receipts.as_object(),
+        )?;
+        let (rows, _) = completed_receipts(
+            entries.iter(),
+            (Rows::new(), Vec::new()),
+            |(mut rows, mut checkpoints), (key, r)| -> Result<_> {
+                let unit = receipt_unit(units.get(key))?;
+                let mut row = unit_row(key, unit)?;
+                let (sha, size, version) = result_identity(key, &row, r)?;
+                receipt_source(
+                    &unit_identity(plan, unit)?,
+                    key,
+                    version,
+                    || -> Result<_> {
+                        Ok((
+                            unit["part"].as_u64().ok_or("missing compiler part")?,
+                            part(plan, version)?,
+                        ))
+                    },
+                    |message| message.into(),
+                )?;
+                row["version"] = json!(version);
+                row["sha256"] = json!(sha);
+                row["bytes"] = json!(size);
+                let row = worker_receipt(
+                    row,
+                    unit.get("context").is_some(),
+                    version,
+                    r.get("physical"),
+                    || field(r, "cache_id"),
+                    |mut row, id| {
+                        row["cache_id"] = json!(id);
+                        checkpoints.push((key, id));
+                        row
+                    },
+                    |mut row, parts| {
+                        validate_physical(plan, key, &row, parts)?;
+                        row["physical"] = parts.clone();
+                        Ok(row)
+                    },
+                    || "invalid compiler worker cache address".into(),
+                )?;
+                rows.insert(key.clone(), row);
+                Ok((rows, checkpoints))
+            },
+            |rows, checkpoints| {
+                bind_parents(
+                    checkpoints,
+                    |&key| checkpoint_id(&units[key], key, rows),
+                    || "compiler checkpoint differs from selected prerequisites".into(),
+                )
+            },
         )?;
         Ok(Value::Object(rows))
     }
@@ -1486,65 +2034,102 @@ pub(crate) mod runtime {
         Ok(restored)
     }
 
+    // verus-boundary 26010c42180fb661f1a9c72c97f68529cf3f00020e569a3eff3da156989b7e27 Supply serde assignment fields, native set lookups and inserts, and scope decoding to restore_names, receipt_rows, available_inputs and assigned_scope.
+    fn restore_steps(
+        plan: &Value,
+        units: &Rows,
+        received: &Rows,
+        order: &Value,
+    ) -> Result<Vec<Value>> {
+        let assignment = strings(order)?;
+        let available: BTreeSet<_> = received.keys().map(String::as_str).collect();
+        let names = restore_names(assignment.is_empty(), || {
+            strings(&plan["compiler_dag"]["names"])
+        })?;
+        let (_, _, steps) = receipt_rows(
+            assignment.iter(),
+            (available, BTreeSet::new(), Vec::new()),
+            |(mut available, mut seen, mut steps), &key| -> Result<_> {
+                let unit = units.get(key).ok_or("unknown assigned compiler unit")?;
+                let deps = strings(&unit["deps"])?;
+                let count = available_inputs(&deps, |dep| available.contains(dep));
+                let scope = assigned_scope(
+                    seen.insert(key),
+                    &unit_identity(plan, unit)?,
+                    key,
+                    count,
+                    deps.len(),
+                    || restore_scope(field(unit, "restore")?, &names),
+                    || "invalid compiler assignment or missing prerequisites".into(),
+                )?;
+                steps.push(json!({"unit":key,"restore":scope}));
+                available.insert(key);
+                Ok((available, seen, steps))
+            },
+        )?;
+        Ok(steps)
+    }
+
+    // verus-boundary 42b8f28c281f0f117d5d4f4c9d2a1391c1d3b8d9e80faaa981ac8b5df80fe162 Supply native iterators, JSON map inserts and formatted shard addresses to receipt_rows and redirect_owners.
+    fn restore_owners(
+        units: &Rows,
+        received: &Rows,
+        owners: Rows,
+        rows: Rows,
+    ) -> Result<(Rows, Rows)> {
+        receipt_rows(
+            received.iter(),
+            (owners, rows),
+            |(owners, mut rows), (key, row)| {
+                let members: BTreeSet<_> = strings(&units[key]["members"])?.into_iter().collect();
+                let owners =
+                    receipt_rows(members.iter(), owners, |mut owners, name| -> Result<_> {
+                        owners.insert(name.to_string(), json!(key));
+                        Ok(owners)
+                    })?;
+                rows.insert(key.clone(), row.clone());
+                let physical = row["physical"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                receipt_rows(
+                    physical.iter(),
+                    (owners, rows),
+                    |(mut owners, mut rows), shard| {
+                        let address =
+                            format!("{}/{}", field(shard, "version")?, field(shard, "asset")?);
+                        redirect_owners(
+                            &mut owners,
+                            &members,
+                            &strings(&shard["members"])?,
+                            &address,
+                        );
+                        rows.insert(address, shard.clone());
+                        Ok((owners, rows))
+                    },
+                )
+            },
+        )
+    }
+
+    // verus-boundary 9d860916caba16075709b1596f041d506525bb1addb3cff0dc98eabe6843e00f Decode seed maps and optional fallbacks, then serialize the checked steps, owners and rows into the original JSON reply.
     pub(crate) fn restore_inputs(plan: &Value, order: &Value, receipts: Value) -> Result<Value> {
         let dag = &plan["compiler_dag"];
         let units = units(plan)?;
         let received = receipts.as_object().ok_or("missing checked receipts")?;
-        let assignment = strings(order)?;
-        let mut available: BTreeSet<_> = received.keys().map(String::as_str).collect();
-        let mut seen = BTreeSet::new();
-        let mut steps = Vec::new();
-        let names = if assignment.is_empty() {
-            Vec::new()
-        } else {
-            strings(&dag["names"])?
-        };
-        for key in assignment {
-            let unit = units.get(key).ok_or("unknown assigned compiler unit")?;
-            let deps = strings(&unit["deps"])?;
-            let count = deps.iter().filter(|d| available.contains(**d)).count();
-            if !admit_task(
-                seen.insert(key),
-                unit_identity(plan, unit)? == key,
-                count,
-                deps.len(),
-            ) {
-                return Err("invalid compiler assignment or missing prerequisites".into());
-            }
-            let scope = restore_scope(field(unit, "restore")?, &names)?;
-            steps.push(json!({"unit":key,"restore":scope}));
-            available.insert(key);
-        }
+        let steps = restore_steps(plan, units, received, order)?;
         let seeds = &dag["seeds"];
-        let mut owners = seeds["owners"]
+        let owners = seeds["owners"]
             .as_object()
             .ok_or("missing compiler seed owners")?
             .clone();
-        let mut rows = seeds["rows"]
+        let rows = seeds["rows"]
             .as_object()
             .ok_or("missing compiler seed rows")?
             .clone();
         let fallbacks = seeds.get("fallbacks").cloned().unwrap_or_else(|| json!({}));
-        if !fallbacks.is_object() {
-            return Err("invalid compiler fallback map".into());
-        }
-        for (key, row) in received {
-            let members: BTreeSet<_> = strings(&units[key]["members"])?.into_iter().collect();
-            for name in &members {
-                owners.insert(name.to_string(), json!(key));
-            }
-            rows.insert(key.clone(), row.clone());
-            // A physical shard may also contain modules owned by unrelated units.
-            for shard in row["physical"].as_array().into_iter().flatten() {
-                let address = format!("{}/{}", field(shard, "version")?, field(shard, "asset")?);
-                for name in strings(&shard["members"])? {
-                    if members.contains(name) {
-                        owners.insert(name.to_owned(), json!(address));
-                    }
-                }
-                rows.insert(address, shard.clone());
-            }
-        }
+        let fallbacks = fallback_map(&fallbacks, fallbacks.is_object())?;
+        let (owners, rows) = restore_owners(units, received, owners, rows)?;
         Ok(json!({"steps":steps,"rows":rows,"owners":owners,"fallbacks":fallbacks}))
     }
 
@@ -1942,6 +2527,189 @@ pub(crate) mod runtime {
         assert_eq!(
             check(json!([a, extra])).unwrap_err().to_string(),
             "physical receipt does not match compiler unit"
+        );
+    }
+
+    #[test]
+    fn physical_add_does_not_record_partial_or_unbound_claims() {
+        let id = "b".repeat(64);
+        let sha = "c".repeat(64);
+        let plan = json!({
+            "schema":"lean-module-shards-v1", "mathlib":"m", "mathlib_version":"v",
+            "targets":{"A":{"key":"a"},"B":{"key":"b"}},
+            "compiler_dag":{"units":{"x":{"members":["A"]},"y":{"members":["A"]}},
+                "seeds":{"owners":{"B":"seed"}, "rows":{"seed":{"sha256":"d".repeat(64)}}}}
+        });
+        let mut origin = json!({"group":"G","members":["A","B"],
+            "origins":{"x":[id,sha,1],"y":[id,sha,1]}});
+        let mut physical = Physical::default();
+        for (claim, message) in [
+            (json!([id, sha]), "invalid origin receipt"),
+            (json!([id, sha, 0]), "invalid compiler unit address"),
+            (json!([id, sha, 1]), "unrelated compiler origin"),
+        ] {
+            origin["origins"]["y"] = claim;
+            assert_eq!(
+                physical
+                    .add(&plan, &origin, "wrong")
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+            assert!(physical.0.is_empty());
+        }
+        origin["origins"].as_object_mut().unwrap().remove("y");
+        assert_eq!(
+            physical
+                .add(&plan, &origin, "wrong")
+                .unwrap_err()
+                .to_string(),
+            "physical checkpoint differs from selected outputs"
+        );
+        assert!(physical.0.is_empty());
+        let mut expected = physical_row(&plan, "G", &origin["members"]).unwrap();
+        bind(
+            &mut expected,
+            &BTreeMap::from([("A", sha.as_str()), ("B", "d".repeat(64).as_str())]),
+        )
+        .unwrap();
+        let row = physical
+            .add(&plan, &origin, field(&expected, "asset").unwrap())
+            .unwrap();
+        assert_eq!(row["origins"], origin["origins"]);
+        assert_eq!(physical.select("x", &id, &["A"]), Some(&sha));
+        assert_eq!(physical.select("x", &id, &["B"]), None);
+    }
+
+    #[test]
+    fn checked_results_keeps_the_first_wire_error_and_borrows_both_maps() {
+        let error = |request: &Value| checked_results(request).unwrap_err().to_string();
+        assert_eq!(error(&json!({})), "invalid compiler units");
+        assert_eq!(error(&json!({"units":{}})), "missing compiler receipts");
+        let first = "1".repeat(64);
+        let second = "2".repeat(64);
+        let unit = unit_row(&first, &json!({"members":["A"]})).unwrap();
+        let mut request = json!({"units":{(&first):unit},"receipts":{}});
+        let (units, rows) = checked_results(&request).unwrap();
+        assert!(std::ptr::eq(units, request["units"].as_object().unwrap()));
+        assert!(std::ptr::eq(rows, request["receipts"].as_object().unwrap()));
+        request["receipts"][&second] = Value::Null;
+        request["receipts"][&first] = unit;
+        assert_eq!(error(&request), "invalid compiler sha256");
+        request["receipts"][&first]["sha256"] = json!("f".repeat(64));
+        assert_eq!(error(&request), "invalid compiler version");
+        request["receipts"][&first]["version"] = json!("actions-cache");
+        assert_eq!(
+            error(&request),
+            "compiler receipt differs from planned inputs"
+        );
+        request["receipts"][&first]["bytes"] = json!(1);
+        assert_eq!(error(&request), "unknown compiler receipt");
+        request["units"][&second] = json!({});
+        assert_eq!(error(&request), "invalid compiler sha256");
+        request["units"][&first]["key"] = Value::Null;
+        request["receipts"][&first]["key"] = Value::Null;
+        assert_eq!(
+            error(&request),
+            "compiler receipt differs from planned inputs"
+        );
+        request["units"][&first]
+            .as_object_mut()
+            .unwrap()
+            .remove("key");
+        request["receipts"][&first]
+            .as_object_mut()
+            .unwrap()
+            .remove("key");
+        assert_eq!(
+            error(&request),
+            "compiler receipt differs from planned inputs"
+        );
+    }
+
+    #[test]
+    fn parent_checks_stop_at_the_first_invalid_checkpoint() {
+        use std::cell::RefCell;
+        let visited = RefCell::new(Vec::new());
+        let checkpoint = |i: &usize| {
+            visited.borrow_mut().push(*i);
+            if *i == 2 {
+                Err("missing")
+            } else {
+                Ok(i.to_string())
+            }
+        };
+        let mut rows = [(0, "0"), (1, "wrong"), (2, "2"), (3, "3")];
+        assert_eq!(
+            bind_parents(&rows, checkpoint, || "mismatch"),
+            Err("mismatch")
+        );
+        assert_eq!(visited.take(), [0, 1]);
+        rows[1].1 = "1";
+        assert_eq!(
+            bind_parents(&rows, checkpoint, || "mismatch"),
+            Err("missing")
+        );
+        assert_eq!(visited.take(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn checked_defers_parents_until_all_local_and_physical_fields_are_valid() {
+        let unit = json!({"members":["A"],"deps":["missing"],"context":null});
+        let mut plan = json!({"mathlib":"m","targets":{"A":{"key":"a"}}});
+        let key = unit_identity(&plan, &unit).unwrap();
+        plan["compiler_dag"]["units"] = json!({(&key):unit});
+        let mut row = unit_row(&key, &unit).unwrap();
+        row["sha256"] = json!("1".repeat(64));
+        row["bytes"] = json!(1);
+        row["version"] = json!("actions-cache");
+        row["physical"] = json!([]);
+        let err = |r: &Value| checked(&plan, &json!({(&key):r})).unwrap_err().to_string();
+        assert_eq!(err(&row), "invalid compiler cache_id");
+        row["cache_id"] = json!("bad");
+        assert_eq!(err(&row), "invalid compiler worker cache address");
+        row["cache_id"] = json!("2".repeat(64));
+        assert_eq!(err(&row), "empty physical receipt");
+        row.as_object_mut().unwrap().remove("physical");
+        let mixed = json!({(&key):row,"z":{}});
+        assert_eq!(
+            checked(&plan, &mixed).unwrap_err().to_string(),
+            "unknown compiler receipt"
+        );
+        assert_eq!(err(&row), "missing compiler prerequisite receipt");
+        row["version"] = json!("unknown");
+        assert_eq!(err(&row), "missing compiler part");
+    }
+
+    #[test]
+    fn restore_preserves_first_error_and_only_redirects_owned_members() {
+        let mut plan = json!({"compiler_dag":{"units":{"k":{"members":["A"],"deps":["x"]}}}});
+        let err = |p: &Value, order: Value| {
+            restore_inputs(p, &order, json!({}))
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(err(&plan, json!([])), "missing compiler seed owners");
+        assert_eq!(err(&plan, json!(["unknown"])), "missing compiler members");
+        plan["compiler_dag"]["names"] = json!([]);
+        assert_eq!(
+            err(&plan, json!(["unknown"])),
+            "unknown assigned compiler unit"
+        );
+        assert_eq!(err(&plan, json!(["k"])), "invalid compiler key");
+        plan["compiler_dag"]["seeds"] = json!({"owners":{"B":"old"},"rows":{},"fallbacks":null});
+        assert_eq!(err(&plan, json!([])), "invalid compiler fallback map");
+        plan["compiler_dag"]["seeds"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fallbacks");
+        let part = json!({"version":"v","asset":"s","members":["A","B"]});
+        let received = json!({"k":{"physical":[part]}});
+        let restored = restore_inputs(&plan, &json!([]), received.clone()).unwrap();
+        assert_eq!(
+            restored,
+            json!({"steps":[],"owners":{"A":"v/s","B":"old"},
+            "rows":{"k":received["k"],"v/s":part},"fallbacks":{}})
         );
     }
 
