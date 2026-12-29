@@ -4927,6 +4927,26 @@
           }
         ]
       }
+    },
+    {
+      "path": "compiler-cache/tests/fixtures/staged.rs",
+      "owner": "compiler-cache-tests",
+      "surface": "test",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/tests/compiler_checkout.rs"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
     }
   ],
   "project_edges": [

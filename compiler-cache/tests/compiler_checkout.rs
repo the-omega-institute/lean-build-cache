@@ -5,6 +5,8 @@
 //! Retain the standalone lane and legacy worker cases from 0932320c.
 #[path = "fixtures/checkout.rs"]
 mod checkout;
+#[path = "fixtures/staged.rs"]
+mod staged;
 
 use checkout::Fixture;
 use serde_json::{Value, json};
@@ -1357,6 +1359,17 @@ fn historical_worker(args: &[&str]) {
 fn main() {
     let argv: Vec<_> = env::args().collect();
     let args: Vec<_> = argv[1..].iter().map(String::as_str).collect();
+    if let Some(root) = env::var_os("STAGED_FIXTURE") {
+        return match Path::new(&argv[0]).file_name().unwrap().to_str().unwrap() {
+            "curl" => staged::curl(&args),
+            "node" => staged::node(&args),
+            "python3" | "python" => {
+                fs::write(Path::new(&root).join("called-python"), b"").unwrap();
+                process::exit(85);
+            }
+            name => panic!("unexpected staged command {name}"),
+        };
+    }
     match Path::new(&argv[0]).file_name().unwrap().to_str().unwrap() {
         "git" => git(&args),
         "node" => node(&args),
@@ -1376,6 +1389,8 @@ fn main() {
             compiler_unit_receipts();
             pending_compiler_lanes();
             stage_candidate_before_final_publication();
+            staged::protected_check_runs_through_publication_cli();
+            println!("Staged compiler verification passed");
             println!("Compiler unit receipts, pending compiler lanes and candidate staging passed");
         }
         name => panic!("unexpected command {name}"),
