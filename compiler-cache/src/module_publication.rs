@@ -143,28 +143,30 @@ pub mod runtime {
     }
 
     fn check_writer(report: bool, worker: bool) -> Result<()> {
+        use crate::publication_policy::{BRANCH, REPO};
         let repo = input("GITHUB_REPOSITORY")?;
         let name = if report { "report" } else { "cache" };
+        let reference = format!("refs/heads/{BRANCH}");
         let workflow =
-            format!("{repo}/.github/workflows/{name}-release-publish.yml@refs/heads/dev");
+            format!("{REPO}/.github/workflows/{name}-release-publish.yml@{reference}");
         let event = input("GITHUB_EVENT_NAME")?;
         let current = input("GITHUB_WORKFLOW_REF")?;
         let matching = if worker {
             unit_writer(
-                repo == "the-omega-institute/trureturing",
+                repo == REPO,
                 current == workflow,
                 current
                     == format!(
-                        "{repo}/.github/workflows/ci-lean-generation-compile.yml@refs/heads/dev"
+                        "{REPO}/.github/workflows/ci-lean-generation-compile.yml@{reference}"
                     ),
                 event == "workflow_dispatch",
             )
         } else {
-            !repo.is_empty() && current == workflow
+            repo == REPO && current == workflow
         };
         if !publisher(
             report,
-            input("GITHUB_REF")? == "refs/heads/dev",
+            input("GITHUB_REF")? == reference,
             input("GITHUB_REF_PROTECTED")? == "true",
             input("STRATALINT_CACHE_WRITES")? == "true",
             matching,
@@ -173,7 +175,7 @@ pub mod runtime {
             event == "workflow_run",
             event == "push",
         ) {
-            return Err("shared cache writes require the protected dev Release publisher".into());
+            return Err(format!("shared cache writes require the protected {BRANCH} Release publisher").into());
         }
         Ok(())
     }

@@ -229,8 +229,8 @@ pub(crate) mod runtime {
         let producer = &index["producer"];
         let run = lookup(valid_id(&producer["run"])?, valid_id(&producer["attempt"])?)?;
         if !trusted(
-            run["repository"]["full_name"] == "the-omega-institute/trureturing",
-            run["head_branch"] == "dev",
+            run["repository"]["full_name"] == crate::publication_policy::REPO,
+            run["head_branch"] == crate::publication_policy::BRANCH,
             run["path"] == ".github/workflows/cache-release-publish.yml",
             run["event"] == "workflow_dispatch",
             run["event"] == "schedule",

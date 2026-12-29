@@ -1,13 +1,13 @@
 //! Protected transfer and promotion of a module index.
 use crate::publication_policy::{equal_bytes, lowercase_hex};
 #[cfg(verus_keep_ghost)]
-use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (repository@ == "the-omega-institute/trureturing".spec_bytes() && workflow)
+    ok == (repository@ == expected@ && workflow)
 ))]
-fn writer(repository: &[u8], workflow: bool) -> bool {
-    workflow && equal_bytes(repository, "the-omega-institute/trureturing".as_bytes())
+fn writer(repository: &[u8], expected: &[u8], workflow: bool) -> bool {
+    workflow && equal_bytes(repository, expected)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -619,7 +619,7 @@ pub mod runtime {
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    const REPO: &str = "the-omega-institute/trureturing";
+    use crate::publication_policy::{BRANCH, REPO};
     const FINAL: &str = "index.json";
     const CANDIDATE: &str = "candidate-index.json";
     const LIMIT: u64 = 128 * 1024 * 1024;
@@ -1041,10 +1041,10 @@ pub mod runtime {
         if tags.is_empty() {
             return Ok(None);
         }
-        let branch = get("branches/dev")?;
+        let branch = get(&format!("branches/{BRANCH}"))?;
         let tip = field(&branch["commit"], "sha")?;
         if branch["protected"] != true || !commit_id(tip.as_bytes()) {
-            return Err("module discovery requires protected dev".into());
+            return Err(format!("module discovery requires protected {BRANCH}").into());
         }
         work.git(&["init", "--bare", "--quiet"])?;
         let mut depth = 128u64;
@@ -2122,12 +2122,14 @@ pub mod runtime {
         let mut tags = vec![tag.to_owned()];
         let mut seen = BTreeSet::from([tag.to_owned()]);
         if plan["source_only"] != true {
-            const QUERY: &str = "query($cursor:String){repository(owner:\"the-omega-institute\",name:\"trureturing\"){refs(refPrefix:\"refs/tags/\",query:\"lean-modules-\",first:100,after:$cursor,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){nodes{name} pageInfo{endCursor hasNextPage}}}}";
+            const QUERY: &str = "query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){refs(refPrefix:\"refs/tags/\",query:\"lean-modules-\",first:100,after:$cursor,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){nodes{name} pageInfo{endCursor hasNextPage}}}}";
+            let (owner, name) = REPO.split_once('/').ok_or("invalid publisher repository")?;
             let mut cursor = None;
             let mut cursors = BTreeSet::new();
             'pages: loop {
                 let mut cmd = gh();
                 cmd.args(["api", "graphql", "-f", &format!("query={QUERY}")]);
+                cmd.args(["-f", &format!("owner={owner}"), "-f", &format!("name={name}")]);
                 if let Some(value) = cursor {
                     cmd.args(["-f", &format!("cursor={value}")]);
                 }
@@ -5230,6 +5232,7 @@ pub mod runtime {
     pub(crate) fn publication_source(report: bool) -> Result<String> {
         if !writer(
             env::var("GITHUB_REPOSITORY")?.as_bytes(),
+            REPO.as_bytes(),
             check_publisher(report).is_ok(),
         ) {
             return Err("unexpected module publisher".into());
@@ -5297,6 +5300,7 @@ pub mod runtime {
         let source = field(plan, "source")?;
         let protected = writer(
             env::var("GITHUB_REPOSITORY")?.as_bytes(),
+            REPO.as_bytes(),
             check_publisher(true).is_ok(),
         );
         let head = String::from_utf8(checked(
@@ -5361,6 +5365,7 @@ pub mod runtime {
         let source = field(&plan, "source")?;
         let protected = writer(
             env::var("GITHUB_REPOSITORY")?.as_bytes(),
+            REPO.as_bytes(),
             check_publisher(report).is_ok(),
         );
         let head = String::from_utf8(checked(
@@ -5464,6 +5469,7 @@ pub mod runtime {
         if !audit
             && !writer(
                 env::var("GITHUB_REPOSITORY")?.as_bytes(),
+                REPO.as_bytes(),
                 check_publisher(report).is_ok(),
             )
         {

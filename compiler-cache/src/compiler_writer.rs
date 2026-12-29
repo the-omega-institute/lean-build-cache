@@ -205,7 +205,7 @@ pub(crate) mod runtime {
         let source = plan["source"].as_str().ok_or("missing compiler source")?;
         let tag = plan["version"].as_str().ok_or("missing compiler version")?;
         if !allowed(
-            env::var("GITHUB_REPOSITORY")? == "the-omega-institute/trureturing",
+            env::var("GITHUB_REPOSITORY")? == crate::publication_policy::REPO,
             plan["kind"] == "compiler" && plan["schema"] == "lean-module-shards-v1",
             plan["compiler_dag"]["coherent"] == true,
             tag.as_bytes(),

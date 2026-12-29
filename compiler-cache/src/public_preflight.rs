@@ -26,10 +26,10 @@ pub mod runtime {
         source: &std::ffi::OsStr,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let destination = std::env::var_os("STRATALINT_CACHE_REPO")
-            .unwrap_or_else(|| "the-omega-institute/trureturing".into());
+            .unwrap_or_else(|| crate::publication_policy::REPO.into());
         let shared = destination
             .as_encoded_bytes()
-            .eq_ignore_ascii_case(b"the-omega-institute/trureturing");
+            .eq_ignore_ascii_case(crate::publication_policy::REPO.as_bytes());
         let explicit = !reference.is_empty() || !source.is_empty();
         match public_preflight(shared, explicit, false, false, false) {
             PublicPreflight::WrongDestination => {
