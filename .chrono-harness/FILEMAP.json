@@ -1828,10 +1828,6 @@
       "cost": "unmeasured",
       "edges": [
         {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/assigned_units.rs"
-        },
-        {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
         },
@@ -1845,163 +1841,7 @@
         },
         {
           "kind": "runtime-input",
-          "to": "file:compiler-cache/src/sparse_base.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/write_snapshot.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/public_preflight.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/custom_v4.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/staged_compiler.rs"
-        },
-        {
-          "kind": "runtime-input",
           "to": "file:compiler-cache/tests/staged_compiler.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/module_publication.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/module_page.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/module_promotion.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/shard_plan.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/source_graph.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_keys.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_receipts.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_dispatch.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_jobs.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_matrix.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_ready.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_pending.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/pr_preparation.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/preparation_pack.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/preparation_adopt.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/report_selection.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/utility_inputs.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/utility_workspace.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/report_matrix.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_layout.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_imports.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_archive.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:tools/shared/scoped_install.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_selection.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_schedule.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_recovery.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_workers.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_writer.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_checkout.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/compiler_legacy.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/legacy_keys.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/legacy_receipt.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/legacy_discovery.rs"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/operation_budget.rs"
         },
         {
           "kind": "runtime-input",
@@ -2031,10 +1871,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/tests/route.py"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/operation_budget.rs"
         }
       ],
       "verification": {
@@ -2060,10 +1896,6 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/exact.py"
-        },
-        {
-          "kind": "runtime-input",
-          "to": "file:compiler-cache/src/report_glob.rs"
         }
       ],
       "verification": {
