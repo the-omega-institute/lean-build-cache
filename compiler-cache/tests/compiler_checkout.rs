@@ -914,6 +914,469 @@ fn git(args: &[&str]) {
     }
 }
 
+// 0932320c tests/staged_compiler.rs:4349-4414,6398-6570,6610-6726,6734-6908,
+// 6960-7166. Keep the original CLI, catalog, unit, split, overflow and resume.
+// Only the subprocesses outside the publisher are Rust doubles on a private PATH.
+fn sha(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+
+fn checkpoint_worker() {
+    let d = fixture("checkpoint-worker");
+    for name in ["lake", "lean", "stager"] {
+        symlink(env::current_exe().unwrap(), d.0.join(name)).unwrap();
+    }
+    d.file("Trureturing.lean", "");
+    d.file("lean-toolchain", "leanprover/lean4:v4.35.0\n");
+    d.file(
+        "lake-manifest.json",
+        json!({"packages":[{"name":"mathlib","rev":"a".repeat(40)}]}).to_string(),
+    );
+    let tag = format!("lean-modules-{SOURCE}");
+    let context = "b".repeat(64);
+    let key = sha(&serde_json::to_vec(&json!([
+        "lean-compiler-unit-v3",
+        "mathlib",
+        [["B", "b"]],
+        context
+    ]))
+    .unwrap());
+    let id = sha(&serde_json::to_vec(&json!(["lean-compiler-checkpoint-v3", key, []])).unwrap());
+    let mut plan = json!({"kind":"compiler","version":tag,"schema":"lean-module-shards-v1","source":SOURCE,"mathlib":"mathlib","targets":{"B":{"key":"b","shard":"part-1"}}});
+    let mut modules = json!({});
+    for name in ["A", "B"] {
+        modules[name] = json!({"package":"sample","source":format!("{name}.lean"),"build":".","extra_builds":[],"shared_builds":[],"conditional_backends":name=="B","plugin_input":false});
+    }
+    let schedule = json!({"units":{(key.clone()):{"members":["B"],"deps":[],"context":context,"roots":["B"],"restore":"eAEDAAAAAAE="}},"names":["B"],"coherent":true,"seeds":{"owners":{},"rows":{}}});
+    let snap = |plan: &Value| {
+        let request = json!({"plan":plan,"modules":modules,"schedule":schedule});
+        let out = command(&d, "snapshot-compiler-workers")
+            .arg(d.file("req", request.to_string()))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    plan["compiler_dag"] = snap(&plan);
+    let catalog=json!({"format":"compiler-checkpoints-v3","mathlib":"mathlib","units":{(key.clone()):{"inputs":{"B":"b"},"context":context,"deps":[]}}}).to_string();
+    d.file("catalog", &catalog);
+    let event = d.file(
+        "event",
+        json!({"repository":{"default_branch":BRANCH}}).to_string(),
+    );
+    let request = |op: &str, fault: &str| {
+        let mut c = command(&d, op);
+        c.env("GITHUB_EVENT_PATH", &event)
+            .env("FAULT", fault)
+            .env("UNIT_ID", &id)
+            .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+            .env("TRURETURING_COMPILER_SHARD_STAGER", d.0.join("stager"))
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch");
+        if op != "publish-compiler-catalog" {
+            c.env(
+                "GITHUB_WORKFLOW_REF",
+                format!(
+                    "{REPO}/.github/workflows/ci-lean-generation-compile.yml@refs/heads/{BRANCH}"
+                ),
+            );
+        }
+        c
+    };
+    let trace = d.file("events", "");
+    let events = |expected: &str| {
+        assert_eq!(fs::read_to_string(&trace).unwrap(), expected);
+        fs::write(&trace, "").unwrap();
+    };
+    for fault in ["denied", "interrupted", "corrupt", "ok"] {
+        let out = request("publish-compiler-catalog", fault)
+            .env(
+                "STRATALINT_CACHE_WRITES",
+                if fault == "denied" { "false" } else { "true" },
+            )
+            .arg(d.file("plan", plan.to_string()))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), fault == "ok", "{fault}: {out:?}");
+        assert!(out.stdout.is_empty());
+        events(match fault {
+            "denied" => "",
+            "interrupted" => "put catalog\n",
+            _ => "put catalog\nget catalog\n",
+        });
+    }
+    fs::create_dir_all(d.0.join(".lake/build")).unwrap();
+    d.file("assignment", json!([key]).to_string());
+    d.file("receipts", "{}");
+    let result = d.0.join("unit-result");
+    for (fault, code, log) in [
+        ("fail", 1, "lookup unit\nbuild\n"),
+        ("corrupt", 1, "lookup unit\nbuild\nput unit\nget unit\n"),
+        ("build", 0, "lookup unit\nbuild\nput unit\nget unit\n"),
+        ("hit", 0, "lookup unit\nget unit\n"),
+        ("complete", 0, ""),
+    ] {
+        let out = request("run-compiler-units", fault)
+            .env("LEAN_COMPILER_UNIT_LOOKUP", "1")
+            .args([
+                "plan",
+                "assignment",
+                if fault == "complete" {
+                    "pack-rows"
+                } else {
+                    "receipts"
+                },
+                "unit-result",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{fault}: {out:?}");
+        assert_eq!(result.exists(), code == 0, "{fault}: {out:?}");
+        events(log);
+        if code == 0 {
+            let rows: Value = serde_json::from_slice(&fs::read(&result).unwrap()).unwrap();
+            let bytes = fs::read(d.0.join("stored-unit")).unwrap();
+            assert_eq!(rows[&key]["version"], "actions-cache");
+            assert_eq!(rows[&key]["cache_id"], id);
+            assert_eq!(rows[&key]["sha256"], sha(&bytes));
+            assert_eq!(rows[&key]["bytes"], bytes.len());
+            if fault == "build" {
+                fs::copy(&result, d.0.join("pack-rows")).unwrap();
+                fs::remove_dir_all(d.0.join(".lake/build")).unwrap();
+                fs::create_dir(d.0.join(".lake/build")).unwrap();
+            } else {
+                assert_eq!(
+                    fs::read(&result).unwrap(),
+                    fs::read(d.0.join("pack-rows")).unwrap()
+                );
+            }
+            fs::remove_file(&result).unwrap();
+        }
+    }
+    let fingerprint = |inputs: Value| {
+        sha(&serde_json::to_vec(&json!([
+            ["lean-module-shards-v1", "compiler"],
+            "mathlib",
+            inputs
+        ]))
+        .unwrap())
+    };
+    plan["mathlib_version"] = json!("v4");
+    plan["capacity"] = json!(1);
+    plan["shards"] = json!({"part-1":{"members":["B"],"fingerprint":fingerprint(json!([["B","b"]])),"key":"v4-part-1.tar.gz","artifact_kind":"compiler","asset":"v4-part-1.tar.gz"}});
+    plan["inherited"] = json!({});
+    plan["lanes"] = json!([["part-1"]]);
+    let mut pair = plan.clone();
+    pair["targets"]["A"] = json!({"key":"a","shard":"part-1"});
+    pair["compiler_dag"] = snap(&pair);
+    pair["compiler_dag"]["seeds"]["owners"]["A"] = json!(format!("{tag}/X.tar.gz"));
+    pair["compiler_dag"]["seeds"]["rows"][format!("{tag}/X.tar.gz")] =
+        json!({"sha256":sha(&fs::read(d.0.join("stored-unit")).unwrap())});
+    pair["shards"]["part-1"]["members"] = json!(["A", "B"]);
+    pair["shards"]["part-1"]["fingerprint"] = json!(fingerprint(json!([["A", "a"], ["B", "b"]])));
+    pair["lanes"] = json!([[], ["part-1"]]);
+    for path in [
+        "lib/lean/B.trace",
+        "lib/lean/B.olean",
+        "lib/lean/B.ilean",
+        "ir/B.c",
+        "lib/lean/B.olean.hash",
+        "lib/lean/B.ilean.hash",
+        "ir/B.c.hash",
+    ] {
+        let build = d.0.join(".lake/build");
+        fs::copy(build.join(path), build.join(path.replace("/B.", "/A."))).unwrap();
+    }
+    d.file("physical-plan", pair.to_string());
+    let measure = |op: &str, to: &str| {
+        let out = request(op, "measure")
+            .args(["physical-plan", "pack-rows", "part-1", to])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let parent = measure("pack-compiler-shard", "physical.gz");
+    assert_eq!(parent["split_required"], true);
+    let rows = measure("measure-compiler-shards", "measured");
+    assert_eq!(rows.as_object().unwrap().len(), 2);
+    let split = |row: &Value, layout: Value| {
+        let identity = json!(["part-1", row["fingerprint"], row["assembly"]]);
+        let filename = format!("split-{}.json", sha(identity.to_string().as_bytes()));
+        let payload=json!({"group":"part-1","fingerprint":row["fingerprint"],"assembly":row["assembly"],"layout":layout}).to_string();
+        let entry = json!({"name":filename,"id":21,"state":"uploaded","size":payload.len(),"digest":format!("sha256:{}",sha(payload.as_bytes()))});
+        (filename, payload, entry)
+    };
+    let (name, data, entry) = split(&parent, json!({"A":["A"],"B":["B"]}));
+    let mut existing = vec![entry];
+    let mut assets = String::new();
+    for n in ["A", "B"] {
+        let r = &rows[n];
+        existing.push(json!({"name":r["asset"],"id":existing.len()+21,"state":"uploaded","size":r["bytes"],"digest":format!("sha256:{}",r["sha256"].as_str().unwrap())}));
+        assets.push_str(&format!(
+            "1 {} {}\n",
+            r["asset"].as_str().unwrap(),
+            r["sha256"].as_str().unwrap()
+        ));
+    }
+    let uploads = d.0.join("uploads");
+    for fault in [
+        "denied",
+        "wrong-lane",
+        "missing",
+        "conflict",
+        "bad-digest",
+        "bad-size",
+        "busy",
+        "ok",
+        "reuse",
+    ] {
+        let out = request("publish-compiler-shards", fault)
+            .args([
+                "physical-plan",
+                "pack-rows",
+                "part-1",
+                if fault == "wrong-lane" { "0" } else { "1" },
+            ])
+            .env(
+                "STRATALINT_CACHE_WRITES",
+                if fault == "denied" { "false" } else { "true" },
+            )
+            .env("SPLIT", &name)
+            .env("EXISTING", json!(existing).to_string())
+            .output()
+            .unwrap();
+        let success = matches!(fault, "busy" | "ok" | "reuse");
+        assert_eq!(out.status.success(), success, "{fault}: {out:?}");
+        if !success {
+            assert!(out.stdout.is_empty());
+            if fault.starts_with("bad-") {
+                assert_eq!(fs::read_to_string(&uploads).unwrap().lines().count(), 1);
+                fs::remove_file(&uploads).unwrap();
+            } else {
+                assert!(!uploads.exists());
+            }
+            continue;
+        }
+        let saved: Value = serde_json::from_slice(&out.stdout).unwrap();
+        for n in ["A", "B"] {
+            assert_eq!(saved[n]["version"], tag);
+            assert_eq!(saved[n]["sha256"], rows[n]["sha256"]);
+        }
+        if fault == "reuse" {
+            assert!(!uploads.exists());
+            continue;
+        }
+        let part = if fault == "busy" { 3 } else { 1 };
+        assert_eq!(
+            fs::read_to_string(&uploads).unwrap(),
+            format!("{part} {name} {}\n{assets}", sha(data.as_bytes()))
+        );
+        assert_eq!(fs::read(d.0.join("saved-split")).unwrap(), data.as_bytes());
+        fs::remove_file(&uploads).unwrap();
+    }
+    d.file("physical-plan", plan.to_string());
+    for fault in ["ok", "resume"] {
+        fs::remove_dir_all(d.0.join(".lake/build")).unwrap();
+        fs::create_dir(d.0.join(".lake/build")).unwrap();
+        let mut worker = request("run-compiler-shard-lane", fault);
+        if fault == "resume" {
+            let (_, layout, entry) = split(&rows["B"], json!({"B":["B"]}));
+            d.file("saved-split", layout);
+            worker.env("EXISTING", json!([entry]).to_string());
+        }
+        let out = worker
+            .args(["physical-plan", "0", "pack-rows"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{fault}: {out:?}");
+        events("get unit\n");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+            json!({"compiled_modules":0,"saved_shards":1})
+        );
+        let log = fs::read_to_string(&uploads).unwrap();
+        assert_eq!(log.lines().count(), 1);
+        if fault == "resume" {
+            assert!(log.contains(rows["B"]["asset"].as_str().unwrap()));
+        }
+        fs::remove_file(&uploads).unwrap();
+    }
+    println!("Bound compiler catalog, unit readback, physical splits and resume passed");
+}
+
+fn lake(args: &[&str]) {
+    assert_eq!(args, ["build", "@sample/+B:olean"]);
+    append("events", "build");
+    if env::var("FAULT").unwrap() == "fail" {
+        process::exit(17);
+    }
+    let root = Path::new(".lake/build");
+    for p in ["ir/B.c", "lib/lean/B.olean", "lib/lean/B.ilean"] {
+        fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+        fs::write(root.join(p), "example").unwrap();
+        fs::write(root.join(format!("{p}.hash")), "2097dbbab075d7a5").unwrap();
+    }
+    fs::write(root.join("lib/lean/B.trace"),br#"{"depHash":"00000000000006bb","outputs":{"o":["2097dbbab075d7a5.olean"],"i":"2097dbbab075d7a5.ilean","c":"2097dbbab075d7a5.c"}}"#).unwrap();
+}
+
+fn lean(args: &[&str]) {
+    let ["--run", reader] = args else {
+        panic!("unexpected lean {args:?}");
+    };
+    assert!(Path::new(reader).ends_with("ModuleArtifactHashes.lean"));
+    let req: Value = serde_json::from_reader(io::stdin()).unwrap();
+    assert_eq!(req["localTraces"], json!([]));
+    assert_eq!(req["traces"], json!([]));
+    for p in req["files"].as_array().unwrap() {
+        assert_eq!(fs::read(p.as_str().unwrap()).unwrap(), b"example");
+        println!("2097dbbab075d7a5");
+    }
+}
+
+fn checkpoint_payload(root: &Path, path: &str, key: &str, save: bool, lookup: bool) {
+    let kind = path
+        .strip_prefix("build/lean-cache/shards/compiler-checkpoints/")
+        .unwrap();
+    assert!(matches!(kind, "catalog" | "unit"));
+    let fault = env::var("FAULT").unwrap();
+    let id = if kind == "catalog" {
+        sha(&fs::read(root.join("catalog")).unwrap())
+    } else {
+        env::var("UNIT_ID").unwrap()
+    };
+    let prefix = format!("lean-compiler-{kind}-v1-{id}-");
+    let stored = root.join(format!("stored-{kind}"));
+    let log = root.join("events");
+    let op = if save {
+        "put"
+    } else if lookup {
+        "lookup"
+    } else {
+        "get"
+    };
+    append(log.to_str().unwrap(), &format!("{op} {kind}"));
+    let restore = env::var("INPUT_RESTORE-KEYS").unwrap();
+    let address = |bytes: &[u8]| format!("{prefix}{}-{}", sha(bytes), bytes.len());
+    if save {
+        assert!(!lookup);
+        assert_eq!(restore, "");
+        let data = fs::read(path).unwrap();
+        assert_eq!(key, address(&data));
+        if kind == "catalog" {
+            assert_eq!(data, fs::read(root.join("catalog")).unwrap());
+        }
+        if fault == "interrupted" {
+            process::exit(11);
+        }
+        fs::write(stored, data).unwrap();
+        println!("::debug::FinalizeCacheEntryUploadResponse: true");
+        println!("Cache saved with key: {key}");
+        return;
+    }
+    let mut output = fs::File::create(env::var_os("GITHUB_OUTPUT").unwrap()).unwrap();
+    writeln!(output, "cache-primary-key<<d\n{key}\nd").unwrap();
+    if lookup {
+        assert_eq!(kind, "unit");
+        assert_eq!(key, prefix);
+        assert_eq!(restore, prefix);
+        if fault != "hit" {
+            println!("Cache not found for input keys: {key}, {prefix}");
+            return;
+        }
+    } else {
+        assert_eq!(restore, format!("{key}-retry-"));
+    }
+    let mut bytes = fs::read(stored).unwrap();
+    let matched = address(&bytes);
+    if !lookup {
+        assert_eq!(key, matched);
+        if fault == "corrupt" {
+            bytes[0] ^= 1;
+        }
+        fs::write(path, bytes).unwrap();
+    }
+    writeln!(
+        output,
+        "cache-matched-key<<a\n{matched}\na\ncache-hit<<x\n{}\nx",
+        !lookup
+    )
+    .unwrap();
+}
+
+fn shard_gh(args: &[&str], fault: &str) {
+    let ["api", "--allow-escape-sequences", uri, extra @ ..] = args else {
+        panic!("unexpected gh {args:?}");
+    };
+    let path = uri.strip_prefix(&format!("repos/{REPO}/")).unwrap();
+    let version = format!("lean-modules-{SOURCE}");
+    if path == "releases/assets/21" {
+        assert_eq!(extra, ["-H", "Accept: application/octet-stream"]);
+        return send("saved-split");
+    }
+    assert!(extra.is_empty());
+    if path == format!("git/matching-refs/tags/{version}-part-") {
+        return print!("[]");
+    }
+    if let Some(tag) = path.strip_prefix("git/ref/tags/") {
+        return print!(
+            "{}",
+            json!({"ref":format!("refs/tags/{tag}"),"object":{"type":"commit","sha":SOURCE}})
+        );
+    }
+    let tag = path.strip_prefix("releases/tags/").unwrap();
+    let id = if tag == version {
+        1
+    } else {
+        assert_eq!(tag, format!("{version}-part-3"));
+        3
+    };
+    let mut assets = json!([]);
+    if id == 1 {
+        match fault {
+            "missing" => {
+                eprintln!("(HTTP 404)");
+                process::exit(1);
+            }
+            "reuse" | "resume" => {
+                assets = serde_json::from_str(&env::var("EXISTING").unwrap()).unwrap()
+            }
+            "busy" => assets = json!([{"name":env::var("SPLIT").unwrap(),"state":"starter"}]),
+            "conflict" => {
+                assets = json!([{"name":env::var("SPLIT").unwrap(),"state":"uploaded","size":2,"digest":"sha256:bad"}])
+            }
+            _ => {}
+        }
+    }
+    print!(
+        "{}",
+        json!({"tag_name":tag,"draft":false,"prerelease":false,"id":id,"assets":assets})
+    );
+}
+
+fn stager(args: &[&str]) {
+    let ["stage-release-asset", repo, id, name, digest, file] = args else {
+        panic!("unexpected stager {args:?}");
+    };
+    assert_eq!(*repo, REPO);
+    let bytes = fs::read(file).unwrap();
+    assert_eq!(*digest, sha(&bytes));
+    append("uploads", &format!("{id} {name} {digest}"));
+    if name.starts_with("split-") {
+        fs::write("saved-split", &bytes).unwrap();
+    }
+    let fault = env::var("FAULT").unwrap();
+    let size = bytes.len() + usize::from(fault == "bad-size");
+    let digest = if fault == "bad-digest" {
+        "bad"
+    } else {
+        *digest
+    };
+    print!(
+        "{}",
+        json!({"name":name,"id":21,"state":"uploaded","size":size,"digest":format!("sha256:{digest}")})
+    );
+}
+
 fn checkpoint_action(program: &str) {
     let var = |name| env::var(name).unwrap();
     let root = std::path::PathBuf::from(var("HOME"));
@@ -938,8 +1401,11 @@ fn checkpoint_action(program: &str) {
         assert_eq!(fs::read(file).unwrap(), b"");
     }
     let key = var("INPUT_KEY");
-    let hash = var("HASH");
     let path = var("INPUT_PATH");
+    if env::var_os("UNIT_ID").is_some() {
+        return checkpoint_payload(&root, &path, &key, save, var("INPUT_LOOKUP-ONLY") == "true");
+    }
+    let hash = var("HASH");
     assert_eq!(key, var("KEY"));
     assert_eq!(var("INPUT_RESTORE-KEYS"), "");
     assert_eq!(var("INPUT_ENABLECROSSOSARCHIVE"), "false");
@@ -1295,6 +1761,9 @@ fn inventory(endpoint: &str) {
 fn gh(args: &[&str]) {
     assert_eq!(env::var("GH_HOST").unwrap(), "github.com");
     assert_eq!(env::var("GH_PROMPT_DISABLED").unwrap(), "1");
+    if let Ok(fault) = env::var("FAULT") {
+        return shard_gh(args, &fault);
+    }
     if let ["api", "--include", endpoint] = args {
         return inventory(endpoint);
     }
@@ -1372,6 +1841,9 @@ fn main() {
     }
     match Path::new(&argv[0]).file_name().unwrap().to_str().unwrap() {
         "git" => git(&args),
+        "lean" => lean(&args),
+        "lake" => lake(&args),
+        "stager" => stager(&args),
         "node" => node(&args),
         "gh" => gh(&args),
         "curl" => catalog_curl(&args),
@@ -1385,6 +1857,7 @@ fn main() {
         name if name.starts_with("compiler_checkout-") => {
             if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
                 checkpoint_receipts();
+                checkpoint_worker();
             }
             compiler_unit_receipts();
             pending_compiler_lanes();
