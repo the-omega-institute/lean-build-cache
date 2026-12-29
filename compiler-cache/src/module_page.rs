@@ -1,6 +1,6 @@
 //! Release notes for verified compiler and report indexes.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(keep => ensures
     keep == ((current_title && current_body) || (old_title && (old_body || old_without_link)))
@@ -22,39 +22,140 @@ fn visible(total: usize, limit: usize) -> usize {
     if total < limit { total } else { limit }
 }
 
+// The manifest adapter supplies the original strip_prefix / split_once /
+// split projections. A fourth component suffices to reject a longer stem.
+struct Version<'a> {
+    prefixed: bool,
+    components: [&'a [u8]; 3],
+    extra: bool,
+    tag: Option<&'a [u8]>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn component(bytes: Seq<u8>, tag: bool) -> bool {
+    bytes.len() > 0 && forall|j:int| 0 <= j < bytes.len() ==> (
+        48 <= (#[trigger] bytes[j]) <= 57 ||
+        (tag && (65 <= bytes[j] <= 90 || 97 <= bytes[j] <= 122 || bytes[j] == 45 || bytes[j] == 46))
+    )
+}
+
+spec fn release(v: &Version) -> bool {
+    v.prefixed && (match v.tag { Some(t) => component(t@,true), None => true })
+    && !v.extra
+    && forall|j:int| 0 <= j < 3 ==> component((#[trigger] v.components@[j])@,false)
+}
+
+spec fn revision(bytes: Seq<u8>) -> bool {
+    bytes.len() == 40 && forall|j:int| 0 <= j < 40 ==>
+        (48 <= (#[trigger] bytes[j]) <= 57 || 97 <= bytes[j] <= 102)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == component(bytes@,tag),
+))]
+fn version_component(bytes: &[u8], tag: bool) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i <= bytes.len(), bytes.len() > 0,
+            forall|j:int| 0 <= j < i ==> (
+                48 <= (#[trigger] bytes@[j]) <= 57 ||
+                (tag && (65 <= bytes@[j] <= 90 || 97 <= bytes@[j] <= 122 || bytes@[j] == 45 || bytes@[j] == 46))
+            ),
+        decreases bytes.len()-i,
+    ))]
+    while i < bytes.len() {
+        let b = bytes[i];
+        let digit = b'0' <= b && b <= b'9';
+        if !(digit
+            || tag && (b'A' <= b && b <= b'Z' || b'a' <= b && b <= b'z' || b == b'.' || b == b'-'))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == release(v)))]
+fn version(v: &Version) -> bool {
+    if !v.prefixed {
+        return false;
+    }
+    if let Some(tag) = v.tag {
+        if !version_component(tag, true) {
+            return false;
+        }
+    }
+    let parts = &v.components;
+    !v.extra
+        && version_component(parts[0], false)
+        && version_component(parts[1], false)
+        && version_component(parts[2], false)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(result => ensures
+    !objects ==> result == Err::<usize,&str>("invalid package"),
+    result is Ok ==> objects && result->Ok_0 < names.len() &&
+        names@[result->Ok_0 as int]@ == "mathlib".spec_bytes() &&
+        forall|j:int| 0 <= j < names.len() && j != result->Ok_0 ==>
+            (#[trigger] names@[j])@ != "mathlib".spec_bytes(),
+    objects && result is Err ==> result == Err::<usize,&str>("expected one mathlib package"),
+))]
+fn lock_index(objects: bool, names: &[&[u8]]) -> Result<usize, &'static str> {
+    if !objects {
+        return Err("invalid package");
+    }
+    match crate::publication_policy::resolved_mathlib(names) {
+        Some(i) => Ok(i),
+        None => Err("expected one mathlib package"),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(result => ensures
+    result.is_ok() == (revision(rev@) && (release(parts) || input@ == rev@)),
+    !revision(rev@) ==> result == Err::<(),&str>("invalid mathlib revision"),
+    revision(rev@) && !release(parts) && input@ != rev@ ==> result == Err::<(),&str>("expected a mathlib release version"),
+))]
+fn validate_mathlib(rev: &[u8], input: &[u8], parts: &Version) -> Result<(), &'static str> {
+    if !crate::publication_policy::commit_id(rev) {
+        return Err("invalid mathlib revision");
+    }
+    if !version(parts) && !crate::publication_policy::approved_producer(input, rev) {
+        return Err("expected a mathlib release version");
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
-    use crate::publication_policy::{commit_id, resolved_mathlib};
     use serde_json::Value;
     use std::{collections::BTreeMap, error::Error, fmt::Write, fs, path::Path};
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-    fn version(input: &str) -> bool {
-        let Some(v) = input.strip_prefix('v') else {
-            return false;
-        };
-        let stem = match v.split_once('-') {
-            Some((stem, tag))
-                if !tag.is_empty()
-                    && tag
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) =>
-            {
-                stem
-            }
-            Some(_) => return false,
-            None => v,
-        };
-        let mut components = stem.split('.');
-        (0..3).all(|_| {
-            components
-                .next()
-                .is_some_and(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()))
-        }) && components.next().is_none()
+    // verus-boundary 824c631839f6c93523f420425a43c278bf6bb184af48d0f05ee8a0b8ccd26b0b Split the input at its v prefix, first hyphen and dots, reporting any fourth part. version checks the observed bytes and arity.
+    fn version_fields(input: &str) -> Version<'_> {
+        let v = input.strip_prefix('v');
+        let data = v.unwrap_or_default();
+        let (stem, tag) = data
+            .split_once('-')
+            .map_or((data, None), |(s, t)| (s, Some(t.as_bytes())));
+        let mut parts = stem.split('.');
+        Version {
+            prefixed: v.is_some(),
+            tag,
+            components: std::array::from_fn(|_| parts.next().unwrap_or_default().as_bytes()),
+            extra: parts.next().is_some(),
+        }
     }
 
+    // verus-boundary 3e093fd8f86fe6f6981a089edace7a37b77849e178ea6e908ceefb81d6f30e3c Observe lake-manifest.json presence and read its JSON bytes for the locked package check.
     pub(crate) fn mathlib() -> Result<Option<(String, String)>> {
         let path = Path::new("lake-manifest.json");
         if !path.is_file() {
@@ -64,29 +165,19 @@ pub mod runtime {
         locked_mathlib(&manifest).map(Some)
     }
 
+    // verus-boundary 86230cb8a608439eb2123b7d689f431c817b24bc5097c46a68b900f1710d86ca Decode package objects, names, rev and inputRev with serde_json. lock_index and validate_mathlib decide acceptance.
     fn locked_mathlib(manifest: &Value) -> Result<(String, String)> {
         let packages = manifest["packages"]
             .as_array()
             .ok_or("missing manifest packages")?;
-        if !packages.iter().all(Value::is_object) {
-            return Err("invalid package".into());
-        }
         let names: Vec<_> = packages
             .iter()
             .map(|p| p["name"].as_str().unwrap_or_default().as_bytes())
             .collect();
-        let package = &packages[resolved_mathlib(&names).ok_or("expected one mathlib package")?];
-        let rev = package["rev"]
-            .as_str()
-            .filter(|v| commit_id(v.as_bytes()))
-            .ok_or("invalid mathlib revision")?;
-        let input = package["inputRev"]
-            .as_str()
-            .filter(|v| {
-                version(v)
-                    || crate::publication_policy::approved_producer(v.as_bytes(), rev.as_bytes())
-            })
-            .ok_or("expected a mathlib release version")?;
+        let package = &packages[lock_index(packages.iter().all(Value::is_object), &names)?];
+        let rev = package["rev"].as_str().unwrap_or_default();
+        let input = package["inputRev"].as_str().unwrap_or_default();
+        validate_mathlib(rev.as_bytes(), input.as_bytes(), &version_fields(input))?;
         Ok((rev.to_owned(), input.to_owned()))
     }
 
@@ -98,14 +189,27 @@ pub mod runtime {
         let mut lock = json!({"packages":[
             {"name":"other"}, {"name":"mathlib", "rev":rev, "inputRev":rev}
         ]});
-        for input in [&rev[..], "v4.35.0", "v4.35.0-rc.1"] {
+        for input in [&rev[..], "v4.35.0", "v4.35.0-rc.1", "v1.0.0-RC-2"] {
             lock["packages"][1]["inputRev"] = json!(input);
             assert_eq!(
                 locked_mathlib(&lock).unwrap(),
                 (rev.clone(), input.to_owned())
             );
         }
-        for input in ["main", "", &rev[..39], &"a".repeat(40), &rev.to_uppercase()] {
+        for input in [
+            "main",
+            "",
+            "4.34.1",
+            "v1..2",
+            "v1.2",
+            "v1.2.3.4",
+            "v1.2.3-",
+            "v1.2.3-a_b",
+            "v1.2.3-β",
+            &rev[..39],
+            &"a".repeat(40),
+            &rev.to_uppercase(),
+        ] {
             lock["packages"][1]["inputRev"] = json!(input);
             assert!(locked_mathlib(&lock).is_err(), "{input}");
         }
@@ -186,7 +290,7 @@ pub mod runtime {
             let candidate = file
                 .strip_suffix(&format!("-{name}.tar.gz"))
                 .unwrap_or(file);
-            if version(candidate) {
+            if version(&version_fields(candidate)) {
                 release = Some(candidate)
             }
         }
@@ -332,10 +436,18 @@ pub mod runtime {
         let repo = crate::publication_policy::REPO;
         for old in [false, true] {
             let page = render(&input, false, None, old).unwrap().body();
-            assert!(page.contains(&format!("https://github.com/{repo}/releases/download/{tag}/index.json")));
+            assert!(page.contains(&format!(
+                "https://github.com/{repo}/releases/download/{tag}/index.json"
+            )));
             assert!(page.contains(&format!("https://github.com/{repo}/tree/{source}")));
-            assert_eq!(page.contains("Truth"), option_env!("LEAN_CACHE_REPOSITORY").is_none());
-            assert_eq!(page.contains("/releases/latest"), option_env!("LEAN_CACHE_REPOSITORY").is_none());
+            assert_eq!(
+                page.contains("Truth"),
+                option_env!("LEAN_CACHE_REPOSITORY").is_none()
+            );
+            assert_eq!(
+                page.contains("/releases/latest"),
+                option_env!("LEAN_CACHE_REPOSITORY").is_none()
+            );
             assert!(page.starts_with('['));
         }
     }
