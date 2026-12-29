@@ -2457,6 +2457,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/module_shard.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
@@ -2774,6 +2778,10 @@
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/module_shard.rs"
+        },
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
@@ -3395,6 +3403,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/module_shard.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/publication_action.rs"
         },
         {
@@ -3674,6 +3686,10 @@
       "cost": "unmeasured",
       "edges": [
         {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/module_shard.rs"
+        },
+        {
           "kind": "test-execution",
           "to": "test:compiler-cache-tests"
         },
@@ -3938,6 +3954,10 @@
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/module_shard.rs"
+        },
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
@@ -4907,6 +4927,31 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/release_catalog.rs"
+        }
+      ],
+      "verification": {
+        "role": "program",
+        "roots": [
+          {
+            "path": "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "operation": "verify.compiler-cache-publication"
+          }
+        ]
+      }
+    },
+    {
+      "path": "compiler-cache/src/module_shard.rs",
+      "owner": "compiler-cache",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
+        },
+        {
+          "kind": "test-execution",
+          "to": "test:compiler-cache-tests"
         }
       ],
       "verification": {
