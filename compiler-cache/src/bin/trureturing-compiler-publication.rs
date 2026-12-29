@@ -19,6 +19,9 @@ mod module_publication;
 #[path = "../module_promotion.rs"]
 mod module_promotion;
 
+#[path = "../module_shard.rs"]
+mod module_shard;
+
 #[path = "../assigned_units.rs"]
 mod assigned_units;
 
@@ -1041,6 +1044,9 @@ fn main() -> ExitCode {
         .is_some_and(|cmd| cmd == "restore-published-compiler")
     {
         return module_promotion::runtime::select_published(&args[1..], true);
+    }
+    if args.first().is_some_and(|cmd| cmd == "module-shard-recovery") {
+        return module_shard::runtime::run(&args[1..]);
     }
     if matches!(args.as_slice(),[arg, _] if arg=="read-published-report-pair") {
         return module_promotion::runtime::read_report_pair(&args[1]);

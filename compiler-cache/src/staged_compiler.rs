@@ -150,7 +150,7 @@ pub mod runtime {
         Ok(bytes)
     }
 
-    struct Observer<'a> {
+    pub(crate) struct Observer<'a> {
         root: &'a Path,
         github: Catalog<'a>,
         catalogs: BTreeMap<String, Map<String, Value>>,
@@ -158,7 +158,7 @@ pub mod runtime {
     }
 
     impl<'a> Observer<'a> {
-        fn start(root: &'a Path) -> Result<Self> {
+        pub(crate) fn start(root: &'a Path) -> Result<Self> {
             Ok(Self {
                 root,
                 github: Catalog::start(root)?,
@@ -167,7 +167,7 @@ pub mod runtime {
             })
         }
 
-        fn catalog(&mut self, tag: &str) -> Result<&Map<String, Value>> {
+        pub(crate) fn catalog(&mut self, tag: &str) -> Result<&Map<String, Value>> {
             if self.catalogs.contains_key(tag) {
                 return Ok(&self.catalogs[tag]);
             }
@@ -229,7 +229,7 @@ pub mod runtime {
             }
         }
 
-        fn index(&self, tag: &str, asset: &Value, digest: &str) -> Result<Value> {
+        pub(crate) fn index(&self, tag: &str, asset: &Value, digest: &str) -> Result<Value> {
             let size = asset["size"].as_u64().ok_or("invalid index size")?;
             let matches = |bytes: &[u8]| {
                 index_matches(
@@ -291,7 +291,7 @@ pub mod runtime {
         asset.is_some_and(|asset| asset["state"] == "uploaded")
     }
 
-    fn digest(asset: &Value) -> Option<&str> {
+    pub(crate) fn digest(asset: &Value) -> Option<&str> {
         let raw = asset["digest"].as_str()?;
         let digest = raw.strip_prefix("sha256:").unwrap_or(raw);
         (digest.len() == 64
@@ -313,6 +313,16 @@ pub mod runtime {
             return Err("expected a compiler publication plan".into());
         }
         let tag = field(plan, "version")?;
+        let Some(index) = staged_index(observer, tag)? else {
+            return Ok(false);
+        };
+        check_plan(plan, &index)?;
+        confirm_shards(observer, index["shards"].as_object().unwrap())
+    }
+
+    // #668 and the exact reader emit the selected digest at the same point,
+    // after index identity and before either path checks or installs shards.
+    pub(crate) fn staged_index(observer: &mut Observer, tag: &str) -> Result<Option<Value>> {
         let source = source(tag)
             .filter(|_| tag.len() == 53)
             .ok_or("invalid staged module version")?;
@@ -323,7 +333,7 @@ pub mod runtime {
         ) {
             1 => CANDIDATE,
             2 => INDEX,
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
         // A prerelease catalog is fetched again and can replace the selected asset.
         let selected = catalog[name].clone();
@@ -351,11 +361,10 @@ pub mod runtime {
         if env::var_os("GITHUB_OUTPUT").is_some_and(|output| !output.is_empty()) {
             write_output("candidate_sha256", address)?;
         }
-        check_plan(plan, &index)?;
-        confirm_shards(observer, index["shards"].as_object().unwrap())
+        Ok(Some(index))
     }
 
-    fn truthy(value: &Value) -> bool {
+    pub(crate) fn truthy(value: &Value) -> bool {
         match value {
             Value::Null | Value::Bool(false) => false,
             Value::Number(number) => number.as_f64() != Some(0.0),

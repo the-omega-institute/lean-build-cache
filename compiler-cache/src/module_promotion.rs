@@ -235,7 +235,7 @@ fn report_plan_allowed(
 #[cfg_attr(verus_keep_ghost, verus_spec(miss => ensures
     miss == (!present || (starter && size == 0))
 ))]
-fn missing_plan(present: bool, starter: bool, size: u64) -> bool {
+pub(crate) fn missing_plan(present: bool, starter: bool, size: u64) -> bool {
     !present || (starter && size == 0)
 }
 
@@ -683,7 +683,7 @@ pub mod runtime {
             .ok_or_else(|| "invalid GitHub id".into())
     }
 
-    fn assets(release: &Value) -> Result<BTreeMap<&str, &Value>> {
+    pub(crate) fn assets(release: &Value) -> Result<BTreeMap<&str, &Value>> {
         let mut output = BTreeMap::new();
         for item in release["assets"]
             .as_array()
@@ -999,7 +999,7 @@ pub mod runtime {
         Ok(commit == source)
     }
 
-    fn published(source: &str, report: bool) -> Result<Option<Value>> {
+    pub(crate) fn published(source: &str, report: bool) -> Result<Option<Value>> {
         let suffix = if report { "-report" } else { "" };
         let tag = format!("lean-modules-{source}{suffix}");
         let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
@@ -1310,18 +1310,7 @@ pub mod runtime {
         };
         let index: Value = serde_json::from_slice(&bytes)?;
         validate_base(&index, "compiler")?;
-        let source = if install {
-            let head = crate::git(
-                std::path::Path::new("."),
-                &["rev-parse", "--verify", "HEAD"],
-                &[],
-            )
-            .map_err(|_| "cannot resolve compiler checkout")?;
-            verify_checkout(&head)?;
-            Some(head)
-        } else {
-            None
-        };
+        let source = install.then(restore_head).transpose()?;
         let checkout = if install {
             crate::compiler_keys::runtime::restore_targets(&roots)?
         } else {
@@ -1332,6 +1321,30 @@ pub mod runtime {
                 eprintln!("Lake seed environment unavailable: {err}");
                 false
             });
+        select_checkout(&index, &checkout, source, seed, compatible, judge).map(Some)
+    }
+
+    pub(crate) fn restore_head() -> Result<String> {
+        let head = crate::git(
+            std::path::Path::new("."),
+            &["rev-parse", "--verify", "HEAD"],
+            &[],
+        )
+        .map_err(|_| "cannot resolve compiler checkout")?;
+        verify_checkout(&head)?;
+        Ok(head)
+    }
+
+    // Both readers use the original published key, physical shard and
+    // installation checks. Exact compiler recovery never requests Lake seeds.
+    pub(crate) fn select_checkout(
+        index: &Value,
+        checkout: &Value,
+        source: Option<String>,
+        seed: bool,
+        compatible: bool,
+        judge: Option<&OsString>,
+    ) -> Result<Value> {
         let mut selected = BTreeMap::<&str, Vec<&str>>::new();
         let mut assignments = BTreeMap::new();
         let mut exact = Vec::new();
@@ -1365,11 +1378,11 @@ pub mod runtime {
             selected.entry(group).or_default().push(name);
             assignments.insert(name.as_str(), group);
         }
-        check_selected(&index, &assignments)?;
+        check_selected(index, &assignments)?;
         if let Some(head) = source {
-            let mut result = install_published(head.clone(), &index, &checkout, &selected, &seeds)?;
+            let mut result = install_published(head.clone(), index, checkout, &selected, &seeds)?;
             if let Some(runtime) = judge {
-                match restore_reports(&head, &index, &checkout, runtime) {
+                match restore_reports(&head, index, checkout, runtime) {
                     Ok(reports) => result["reports"] = json!(reports),
                     Err(e) => {
                         eprintln!("Module report restore failed: {e}");
@@ -1378,11 +1391,11 @@ pub mod runtime {
                 }
                 verify_checkout(&head)?;
             }
-            return Ok(Some(result));
+            return Ok(result);
         }
-        Ok(Some(
+        Ok(
             json!({"version":index["version"],"selected":selected,"exact":exact,"seeds":seeds}),
-        ))
+        )
     }
 
     pub fn select_published(args: &[OsString], install: bool) -> ExitCode {
@@ -1685,7 +1698,7 @@ pub mod runtime {
         )
     }
 
-    fn check_index_identity(index: &Value, tag: &str, source: &str, kind: &str) -> Result<()> {
+    pub(crate) fn check_index_identity(index: &Value, tag: &str, source: &str, kind: &str) -> Result<()> {
         if !baseline_identity(
             index["schema"] == "lean-module-shards-v1",
             index["version"] == tag,
@@ -5532,7 +5545,7 @@ pub mod runtime {
         promote(&release, tag, source, kind, report, audit, &expected)
     }
 
-    fn check_source(release: &Value, tag: &str, source: &str) -> Result<()> {
+    pub(crate) fn check_source(release: &Value, tag: &str, source: &str) -> Result<()> {
         let reference = get(&format!("git/ref/tags/{tag}"))?;
         let identity = Release {
             tag: field(release, "tag_name")?.as_bytes(),
