@@ -1,5 +1,6 @@
 //! Freeze worker module metadata and check its inputs before materializing it.
 use crate::publication_policy::{equal_bytes, lowercase_hex};
+use crate::source_graph::LakePath;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -30,14 +31,114 @@ fn environment_matches(
     same_partitions && equal_bytes(toolchain, local) && equal_bytes(elan, active)
 }
 
+// Field order is the seven-element tuple in deployed compiler plans.
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Serialize, serde::Deserialize))]
+struct Module<P> {
+    package: String,
+    source: P,
+    build: P,
+    extra_builds: Vec<P>,
+    conditional_backends: bool,
+    shared_builds: Vec<P>,
+    plugin_input: bool,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn build_path<P: LakePath>(p: &P) -> Result<(), P::Fault> {
+    if p.here() && !p.empty() { Ok(()) } else { p.clean_result() }
+}
+
+spec fn build_paths<P: LakePath>(paths: Seq<P>) -> Result<(), P::Fault>
+    decreases paths.len()
+{
+    if paths.len() == 0 { Ok(()) } else {
+        match build_path(&paths[0]) {
+            Err(e) => Err(e),
+            Ok(()) => build_paths(paths.drop_first()),
+        }
+    }
+}
+
+spec fn checked<P: LakePath>(m: &Module<P>, source: Result<(), P::Fault>) -> Result<(), P::Fault> {
+    match source {
+        Err(e) => Err(e),
+        Ok(()) => match build_path(&m.build) {
+            Err(e) => Err(e),
+            Ok(()) => match build_paths(m.extra_builds@) {
+                Err(e) => Err(e),
+                Ok(()) => match build_paths(m.shared_builds@) {
+                    Err(e) => Err(e),
+                    Ok(()) => if m.package@.len() == 0 {
+                        Err(P::diagnostic("missing compiler package"@))
+                    } else { Ok(()) },
+                },
+            },
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == build_path(path)))]
+fn check_build<P: LakePath>(path: &P) -> Result<(), P::Fault> {
+    // Lake accepts both empty and dot as source defaults. Only dot is a build root.
+    if path.local_default() && !path.empty_path() {
+        return Ok(());
+    }
+    path.clean()
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == build_paths(paths@)))]
+fn check_builds<P: LakePath>(paths: &[P]) -> Result<(), P::Fault> {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(paths@.skip(0) == paths@); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= paths.len(), build_paths(paths@.skip(i as int)) == build_paths(paths@),
+        decreases paths.len() - i,
+    ))]
+    while i < paths.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(paths@.skip(i as int)[0] == paths@[i as int]);
+            assert(paths@.skip(i as int).drop_first() == paths@.skip(i+1));
+        }
+        check_build(&paths[i])?;
+        i += 1;
+    }
+    Ok(())
+}
+
+impl<P: LakePath> Module<P> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires source.requires((name, &self.source)),
+        ensures exists|r: Result<(), P::Fault>| #[trigger] source.ensures((name, &self.source), r)
+            && out == checked(self, r),
+    ))]
+    fn check(
+        &self,
+        name: &str,
+        source: impl FnOnce(&str, &P) -> Result<(), P::Fault>,
+    ) -> Result<(), P::Fault> {
+        source(name, &self.source)?;
+        check_build(&self.build)?;
+        check_builds(&self.extra_builds)?;
+        check_builds(&self.shared_builds)?;
+        if self.package.is_empty() {
+            return Err(P::problem("missing compiler package"));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
     use crate::compiler_keys::runtime::current_environment;
     use crate::source_graph::runtime::{
-        INSPECTOR, ModuleSources, REG, clean_path, digest, installed, interface_config,
+        INSPECTOR, ModuleSources, REG, digest, installed, interface_config,
     };
-    use serde::{Deserialize, Serialize};
+    use serde::Deserialize;
     use serde_json::{Value, json};
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -49,34 +150,8 @@ pub(crate) mod runtime {
     };
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    // Struct field order is the seven-element tuple in deployed compiler plans.
-    #[derive(Serialize, Deserialize)]
-    struct Module {
-        package: String,
-        source: PathBuf,
-        build: PathBuf,
-        extra_builds: Vec<PathBuf>,
-        conditional_backends: bool,
-        shared_builds: Vec<PathBuf>,
-        plugin_input: bool,
-    }
-
-    impl Module {
-        fn check(&self, name: &str, sources: &mut ModuleSources) -> Result<()> {
-            sources.check(name, &self.source)?;
-            for build in std::iter::once(&self.build)
-                .chain(&self.extra_builds)
-                .chain(&self.shared_builds)
-            {
-                if build != Path::new(".") {
-                    clean_path(build)?;
-                }
-            }
-            if self.package.is_empty() {
-                return Err("missing compiler package".into());
-            }
-            Ok(())
-        }
+    impl Module<PathBuf> {
+        // verus-boundary e4c0b83437014aae2439c598652ba529d5a511d1cf5f39be82aefcda7aa697cf Serialize the deployed seven fields in their original order with serde_json.
         fn tuple(&self) -> Value {
             json!([
                 self.package,
@@ -112,8 +187,8 @@ pub(crate) mod runtime {
             .ok_or("missing compiler targets")?
             .keys()
         {
-            let module: Module = serde_json::from_value(request["modules"][name].clone())?;
-            module.check(name, &mut sources)?;
+            let module: Module<PathBuf> = serde_json::from_value(request["modules"][name].clone())?;
+            module.check(name, |name, path| sources.check(name, path))?;
             modules.insert(name.clone(), module.tuple());
             if bind_source(
                 pinned,
@@ -202,8 +277,8 @@ pub(crate) mod runtime {
             if !row.is_array() {
                 return Err("expected compiler module tuple".into());
             }
-            let module: Module = serde_json::from_value(row)?;
-            module.check(&name, &mut sources)?;
+            let module: Module<PathBuf> = serde_json::from_value(row)?;
+            module.check(&name, |name, path| sources.check(name, path))?;
             modules.insert(name, module);
         }
         Ok(json!(modules))

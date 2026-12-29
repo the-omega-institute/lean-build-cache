@@ -596,10 +596,8 @@ fn nested_compiler_sources() {
             .output()
             .unwrap()
     };
-    assert_eq!(
-        success(worker(&dag))["Core"]["source"],
-        "../../src/Core.lean"
-    );
+    let mut module = success(worker(&dag))["Core"].take();
+    assert_eq!(module["source"], "../../src/Core.lean");
     for (field, path) in [
         (1, "../../src/Side.lean"),
         (1, "../../../outside.lean"),
@@ -610,6 +608,72 @@ fn nested_compiler_sources() {
         assert_eq!(err.status.code(), Some(1), "{err:?}");
         assert!(err.stdout.is_empty());
         dag = saved["compiler_dag"].clone();
+    }
+    // The source can be shared across workspaces. All build directories
+    // remain local, and capture and replay must report the same first error.
+    let capture = |module: &Value| {
+        let request = json!({
+            "plan":{"kind":"compiler","targets":{"Core":{}}},
+            "modules":{"Core":module},"schedule":{"units":{}}
+        });
+        fs::write(other.join("capture"), request.to_string()).unwrap();
+        run(&other, "snapshot-compiler-workers")
+            .arg("capture")
+            .output()
+            .unwrap()
+    };
+    module["extra_builds"] = json!([".", "out/extra"]);
+    module["shared_builds"] = json!(["./", "out/shared"]);
+    module["conditional_backends"] = json!(true);
+    module["plugin_input"] = json!(false);
+    let mut snapshot = success(capture(&module));
+    assert_eq!(
+        snapshot["modules"]["Core"],
+        json!([
+            module["package"],
+            "../../src/Core.lean",
+            ".",
+            [".", "out/extra"],
+            true,
+            ["./", "out/shared"],
+            false
+        ])
+    );
+    assert_eq!(success(worker(&snapshot))["Core"], module);
+    for (field, index, invalid, reason) in [
+        ("package", 0, json!(""), "missing compiler package"),
+        (
+            "shared_builds",
+            5,
+            json!([".", "../shared"]),
+            "invalid source path ../shared",
+        ),
+        (
+            "extra_builds",
+            3,
+            json!(["local", "../extra", "../later"]),
+            "invalid source path ../extra",
+        ),
+        ("build", 2, json!(""), "invalid source path "),
+        ("build", 2, json!("../main"), "invalid source path ../main"),
+        (
+            "source",
+            1,
+            json!("../../../outside.lean"),
+            "Lake source outside checkout",
+        ),
+    ] {
+        // Keep earlier faults in place to distinguish error precedence.
+        module[field] = invalid.clone();
+        snapshot["modules"]["Core"][index] = invalid;
+        for result in [capture(&module), worker(&snapshot)] {
+            assert_eq!(result.status.code(), Some(1), "{field}: {result:?}");
+            assert!(result.stdout.is_empty());
+            assert_eq!(
+                result.stderr,
+                format!("compiler workers: {reason}\n").as_bytes()
+            );
+        }
     }
     println!("Nested Lake graph, keys, reverse dependencies, checkout and worker paths passed");
 }
