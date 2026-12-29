@@ -82,23 +82,6 @@
       ]
     },
     {
-      "id": "cache/inspect",
-      "title": "Inspect one Lake target without rebuilding",
-      "behavior": "Rust and CLI callers make the same decision on one local Lake observation. A project may have zero dependencies.",
-      "acceptance": [
-        "Reject invalid or ambiguous input without starting Lake.",
-        "Request --no-cache and --no-build. Distinguish ready, rebuild required, failure and timeout. Preserve the target and command evidence.",
-        "Check the registered production proof and the external Rust consumer with a command substitute."
-      ],
-      "requires": [
-        "template/default-rust-proofs",
-        "template/default-file-registration"
-      ],
-      "evidence": [
-        "https://github.com/the-omega-institute/lean-build-cache/issues/8"
-      ]
-    },
-    {
       "id": "cache/compiler-plan",
       "title": "Check compiler planning inputs and replay a saved plan",
       "behavior": "The compiler publisher checks decoded graph, archive, scheduling and receipt observations. It requests a plan and tries replay before starting the selected cold planner.",
@@ -115,6 +98,23 @@
       "evidence": [
         "https://github.com/the-omega-institute/lean-build-cache/issues/13",
         "https://github.com/the-omega-institute/trureturing/actions/runs/52521946171"
+      ]
+    },
+    {
+      "id": "cache/inspect",
+      "title": "Inspect one Lake target without rebuilding",
+      "behavior": "Rust and CLI callers make the same decision on one local Lake observation. A project may have zero dependencies.",
+      "acceptance": [
+        "Reject invalid or ambiguous input without starting Lake.",
+        "Request --no-cache and --no-build. Distinguish ready, rebuild required, failure and timeout. Preserve the target and command evidence.",
+        "Check the registered production proof and the external Rust consumer with a command substitute."
+      ],
+      "requires": [
+        "template/default-rust-proofs",
+        "template/default-file-registration"
+      ],
+      "evidence": [
+        "https://github.com/the-omega-institute/lean-build-cache/issues/8"
       ]
     },
     {

@@ -26,11 +26,7 @@ Checkpoint admission, addresses, lookup and inventory follow the [original actio
 and its [tests](https://github.com/the-omega-institute/trureturing/blob/22368a348c494f2659568ee1ad264788e1609cbf/.github/actions/lean-cache-shards/test-generation.mjs#L513-L635).
 The host supplies its protected ref. The SDK still owns archive I/O at this boundary.
 
-Module imports use the shared library path under both Cargo and Verus. The proof root
-enables the original loop attribute support only for verification. The CLI still
-performs the local Lake inspection described in the [README](README.md).
-
-## Compiler planning and replay
+**Compiler planning and replay**
 
 The module-plan recipe above pins [compiler-cache 133.pr.631](https://github.com/the-omega-institute/trureturing-harness-lean/blob/0932320c4d359c3a8f4b163cf10eb75c6f08add1/compiler-cache/Cargo.toml).
 These 17 files under `src/` take 57 decisions and their Verus contracts from
@@ -72,3 +68,7 @@ and the [measured split case](https://github.com/the-omega-institute/trureturing
 with Rust command and filesystem substitutes.
 The [later checkout tests](https://github.com/the-omega-institute/trureturing-harness-lean/blob/58fe3106681442791fa5456c1f05ea80080e5e6f/compiler-cache/tests/compiler_checkout.rs)
 were used for comparison only. The recipe still selects 0932320c.
+
+Module imports use the shared library path under both Cargo and Verus. The proof root
+enables the original loop attribute support only for verification. The CLI still
+performs the local Lake inspection described in the [README](README.md).
