@@ -298,3 +298,293 @@ fn retry_scopes_keep_order_and_reject_missing_or_duplicate_ids() {
         );
     }
 }
+
+use controller::runtime::{Api, Exec, Output};
+use std::collections::VecDeque;
+
+#[derive(Default)]
+struct Fake {
+    calls: Vec<(String, Vec<String>, Option<Vec<u8>>, u64)>,
+    replies: VecDeque<Option<Output>>,
+    delays: Vec<u64>,
+}
+fn response(success: bool, out: &str, err: &str) -> Option<Output> {
+    Some(Output {
+        success,
+        stdout: out.as_bytes().to_owned(),
+        stderr: err.as_bytes().to_owned(),
+    })
+}
+impl Exec for Fake {
+    fn command(
+        &mut self,
+        name: &str,
+        args: &[String],
+        input: Option<&[u8]>,
+        timeout: u64,
+    ) -> Result<Option<Output>> {
+        self.calls.push((
+            name.to_string(),
+            args.to_vec(),
+            input.map(<[u8]>::to_vec),
+            timeout,
+        ));
+        Ok(self
+            .replies
+            .pop_front()
+            .expect("unexpected external invocation"))
+    }
+    fn pause(&mut self, seconds: u64) {
+        self.delays.push(seconds)
+    }
+    fn now(&self) -> i64 {
+        100
+    }
+}
+fn api(replies: Vec<Option<Output>>) -> Api<Fake> {
+    Api::new(
+        "owner/repo".into(),
+        Fake {
+            replies: replies.into(),
+            ..Fake::default()
+        },
+    )
+}
+#[test]
+fn revalidate_only_the_same_run_page() -> Result<()> {
+    let mut client = api(vec![
+        response(true, "HTTP/2.0 200 OK\r\nETag: W/\"alpha\"\r\n\r\n[1]", ""),
+        response(
+            false,
+            "HTTP/2.0 304 Not Modified\r\nETag: \"alpha\"\r\n\r\n",
+            "gh: HTTP 304",
+        ),
+        response(
+            false,
+            "HTTP/2.0 304 Not Modified\r\nETag: \"other\"\r\n\r\n",
+            "",
+        ),
+        response(true, "HTTP/2.0 200 OK\r\nETag: \"new\"\r\n\r\n[2]", ""),
+        response(true, "HTTP/2.0 200 OK\n\n[3]", ""),
+    ]);
+    for (path, expected) in [("runs", 1), ("runs", 1), ("runs", 2), ("other", 3)] {
+        assert_eq!(client.get(path, false, true)?.0, json!([expected]));
+    }
+    for (i, (name, args, data, timeout)) in client.exec.calls.iter().enumerate() {
+        assert_eq!(name, "gh");
+        assert_eq!(*timeout, 120);
+        assert!(data.is_none());
+        assert_eq!(
+            args.contains(&"If-None-Match: W/\"alpha\"".into()),
+            i == 1 || i == 2
+        );
+    }
+    Ok::<(), Box<dyn std::error::Error>>(())
+}
+#[test]
+fn unsolicited_304_and_permission_denial_never_become_success() {
+    for line in ["304 Not Modified", "403 Forbidden"] {
+        let mut client = api(vec![response(
+            false,
+            &format!("HTTP/2 {line}\nX-RateLimit-Remaining: 900\n\n{{}}"),
+            "denied",
+        )]);
+        assert!(client.get("runs", false, true).is_err());
+        assert!(client.exec.delays.is_empty());
+        assert_eq!(client.exec.calls.len(), 1);
+    }
+}
+#[test]
+fn rate_reset_and_transient_read_timeout_preserve_binary_body() {
+    let mut client = api(vec![
+        response(
+            false,
+            "HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 701\r\n\r\n{}",
+            "denied",
+        ),
+        None,
+        response(false, "HTTP/2 404 Not Found\n\n{}", "not found"),
+        response(true, "HTTP/2.0 200 OK\n\nPK\0\n", ""),
+    ]);
+    assert_eq!(client.read("artifact", false, false).unwrap().0, b"PK\0\n");
+    assert_eq!(client.exec.delays, [602, 2, 4]);
+}
+
+#[test]
+fn timed_out_submission_or_classifier_does_not_repost() {
+    for responses in [vec![None], vec![response(true, "HTTP/2 204\n\n", ""), None]] {
+        let mut client = api(responses);
+        assert_eq!(
+            client
+                .post("dispatches", &json!({}), "/pin/chrono-ci")
+                .unwrap(),
+            None
+        );
+        assert_eq!(client.exec.calls.iter().filter(|v| v.0 == "gh").count(), 1);
+        assert!(client.exec.delays.is_empty());
+    }
+}
+
+#[test]
+fn only_confirmed_rate_rejection_can_retry_post() {
+    let mut client = api(vec![
+        response(false, "HTTP/2 429\n\n", "rate limit"),
+        response(true, r#"{"action":"retry","seconds":8}"#, ""),
+        response(true, "HTTP/2 200\n\n{}", ""),
+        response(true, r#"{"action":"run","id":74}"#, ""),
+    ]);
+    assert_eq!(
+        Some(74),
+        client
+            .post("dispatches", &json!({"ref":"dev"}), "/pin/chrono-ci")
+            .unwrap()
+    );
+    assert_eq!(client.exec.delays, [8]);
+    assert_eq!(client.exec.calls[0], client.exec.calls[2]);
+    for i in [1, 3] {
+        let (name, args, input, timeout) = &client.exec.calls[i];
+        assert_eq!(name, "/pin/chrono-ci");
+        assert_eq!(args, &["classify-workflow-dispatch"]);
+        assert_eq!(*timeout, 30);
+        let v: Value = serde_json::from_slice(input.as_deref().unwrap()).unwrap();
+        assert_eq!(v["attempt"], (i + 1) / 2);
+        assert_eq!(v["now"], 100);
+    }
+}
+
+use controller::runtime::{Active, GitHub, recover_dispatch};
+
+#[test]
+fn failed_physical_worker_can_have_completed_a_lane() {
+    let (plan, pending) = example(&[&[]], &[&[0]]);
+    let mut schedule = Schedule::new(&plan, pending, json!({}), &mut admit).unwrap();
+    schedule.lanes.clear();
+    let failed = vec![(2000, 1, "shards".into(), vec![json!(0)], "failure".into())];
+    let mut refreshed = 0;
+    let state=recover_dispatch(&mut schedule,&failed,&Active::new(),json!({}),false,&mut |phase|{
+        refreshed+=1;
+        assert_eq!(phase,"shards");
+        Ok((json!({}),Some(json!({"lanes":[]}))))
+    },&mut |cmd,req|{
+        assert_eq!(cmd,"recover-compiler-dispatch");
+        assert_eq!(req["pending"],json!([]));
+        assert_eq!(req["failed"],json!(failed));
+        Ok(json!({"received":[],"waiting":[],"lanes":[],"finished":[0],"error":null,"counts":[0],"attempts":{}}))
+    }).unwrap();
+    assert_eq!(state, json!({}));
+    assert_eq!(refreshed, 1);
+    assert_eq!(schedule.finished, [0].into());
+    assert!(schedule.lanes.is_empty());
+}
+
+#[test]
+fn lost_dispatch_recovers_only_by_observation() {
+    let mut github = GitHub::from_api(
+        api(vec![
+            None,
+            response(true, r#"[{"workflow_runs":[{"id":71}]}]"#, ""),
+        ]),
+        1,
+        1,
+        74,
+    );
+    let mut polls = Vec::new();
+    let child = github
+        .submit(
+            &json!({"ref":"dev"}),
+            "title",
+            "/pin/chrono-ci",
+            &mut |cmd, req| {
+                assert_eq!(cmd, "resolve-compiler-dispatch");
+                polls.push(req["poll"].clone());
+                if req["poll"] == 0 {
+                    return Ok(json!({"delay":2,"poll":1}));
+                }
+                assert_eq!(req["rows"], json!([{"id":71}]));
+                Ok(json!({"identifier":71}))
+            },
+        )
+        .unwrap();
+    assert_eq!(child, 71);
+    assert_eq!(polls, [json!(0), json!(1)]);
+    assert_eq!(github.api.exec.calls.len(), 2);
+    assert_eq!(
+        github
+            .api
+            .exec
+            .calls
+            .iter()
+            .filter(|v| v.1.iter().any(|a| a == "POST"))
+            .count(),
+        1
+    );
+    assert!(
+        github.api.exec.calls[1]
+            .1
+            .last()
+            .unwrap()
+            .contains("branch=dev")
+    );
+}
+
+#[test]
+fn jobs_retry_a_later_page_without_repeating_the_first() {
+    let mut github = GitHub::from_api(
+        api(vec![
+            response(
+                true,
+                "HTTP/2 200\nLink: <a>; rel=\"next\"\n\n{\"jobs\":[1]}",
+                "",
+            ),
+            response(false, "HTTP/2 429\nRetry-After: 8\n\n{}", "limited"),
+            response(true, "HTTP/2 200\n\n{\"jobs\":[2]}", ""),
+        ]),
+        1,
+        1,
+        74,
+    );
+    assert_eq!(github.jobs(71).unwrap(), json!([1, 2]));
+    assert_eq!(github.api.exec.delays, [8]);
+    assert_eq!(github.api.exec.calls[1], github.api.exec.calls[2]);
+    assert!(
+        github.api.exec.calls[2]
+            .1
+            .last()
+            .unwrap()
+            .ends_with("&page=2")
+    );
+}
+
+use controller::runtime::Snapshot;
+#[test]
+fn progress_eta_samples_recent_completions_and_stops_extrapolating() {
+    let mut report = Snapshot::new([10, 10], [0, 0], 10);
+    for (t, counts, expected) in [
+        (0, [0, 0], "sampling"),
+        (30, [1, 1], "sampling"),
+        (60, [2, 2], "~4m at recent unit/lane rates"),
+        (400, [2, 2], "sampling"),
+        (401, [1, 2], "sampling"),
+        (402, [10, 10], "0m"),
+    ] {
+        assert_eq!(report.eta(t as f64, counts), expected);
+    }
+}
+
+#[test]
+fn empty_and_hot_schedules_and_failed_dispatch_report_only_confirmed_work() {
+    for total in [0, 1] {
+        let mut report = Snapshot::new([0, total], [0, total], 1);
+        let message = report.lines(0.0, Some("complete"));
+        assert!(message.contains("scheduling complete"));
+        assert!(message.contains(&format!("{total}/{total} (100.0%)")));
+    }
+    let mut outstanding = Snapshot::new([1, 0], [0, 0], 1);
+    let text = outstanding.lines(1.0, Some("failed"));
+    assert!(text.contains("scheduling failed") && text.contains("scheduling ETA stopped"));
+    assert!(text.contains("0/1 (0.0%) | recovered at start 0 | in flight 0 | waiting 1"));
+    outstanding.flying = [1, 0];
+    let text = outstanding.lines(60.0, None);
+    assert!(text.contains("elapsed 0:01:00"));
+    assert!(text.contains("0/1 (0.0%) | recovered at start 0 | in flight 1 | waiting 0"));
+}
