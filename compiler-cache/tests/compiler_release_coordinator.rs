@@ -1748,3 +1748,22 @@ fn dispatch_serializes_only_requested_lanes_and_does_not_duplicate_the_graph() {
         );
     }
 }
+
+#[test]
+fn invalid_late_assignment_does_not_take_earlier_batches_from_waiting() {
+    let (plan, pending) = example(&[&[], &[]], &[&[], &[]]);
+    for (last, expected) in [
+        (json!(["shards", [1, "bad"]]), "invalid compiler lane"),
+        (json!(["units", [key(1), null]]), "invalid compiler unit"),
+    ] {
+        let mut schedule = Schedule::new(&plan, pending.clone(), json!({}), &mut admit).unwrap();
+        let groups: Vec<Group> =
+            serde_json::from_value(json!([["units", [key(0)]], ["shards", [0]], last])).unwrap();
+        let failure = schedule.assign(0, groups, vec![json!({}); 3]).unwrap_err();
+        assert_eq!(failure.to_string(), expected);
+        assert_eq!(schedule.waiting, [key(0), key(1)].into());
+        assert_eq!(schedule.lanes, [0, 1].into());
+        assert!(schedule.finished.is_empty());
+        assert!(schedule.receipts.is_empty());
+    }
+}

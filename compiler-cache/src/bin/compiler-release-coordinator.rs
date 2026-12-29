@@ -1514,6 +1514,110 @@ fn absent_keys<K: Copy>(observed: &[(K, bool)]) -> Vec<K> {
     out
 }
 
+enum Selection<'a> {
+    Lane(u64),
+    Unit(&'a str),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait WireKey {
+    spec fn number(&self)->Option<u64>;
+    spec fn text(&self)->Option<Seq<char>>;
+    fn lane_id(&self)->(r:Option<u64>) ensures r==self.number();
+    fn unit_id(&self)->(r:Option<&str>) ensures match r {Some(s)=>self.text()==Some(s@),None=>self.text() is None};
+}
+spec fn selected<T:WireKey>(shards:bool, value:&T, item:&Selection)->bool {
+    match item {
+        Selection::Lane(n)=>shards && value.number()==Some(*n),
+        Selection::Unit(s)=>!shards && value.text()==Some(s@),
+    }
+}
+spec fn valid_items<T:WireKey>(shards:bool, values:Seq<T>, items:Seq<Selection>)->bool {
+    items.len()==values.len() && forall|i:int| #![trigger items[i]] 0<=i<items.len() ==>
+        selected(shards,&values[i],&items[i])
+}
+spec fn decode_fault<T:WireKey>(shards:bool,values:Seq<T>,why:Seq<char>)->bool {
+    exists|j:int| 0<=j<values.len() && {
+        let v=#[trigger] values[j];
+        if shards {v.number() is None && why=="invalid compiler lane"@}
+        else {v.text() is None && why=="invalid compiler unit"@}
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait WireKey {
+    fn lane_id(&self) -> Option<u64>;
+    fn unit_id(&self) -> Option<&str>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures match out {
+        Ok(items)=>valid_items(phase@=="shards"@,values@,items@),
+        Err(e)=>decode_fault(phase@=="shards"@,values@,e@),
+    },
+))]
+fn batch_keys<'a, T: WireKey>(
+    phase: &str,
+    values: &'a [T],
+) -> Result<Vec<Selection<'a>>, &'static str> {
+    let shards = phase == "shards";
+    let mut items = Vec::with_capacity(values.len());
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=values.len(), items.len()==i, shards==(phase@=="shards"@),
+            forall|k:int| #![trigger items@[k]] 0<=k<i ==> selected(shards,&values@[k],&items@[k]),
+        decreases values.len()-i,
+    ))]
+    while i < values.len() {
+        let value = &values[i];
+        if shards {
+            let Some(id) = value.lane_id() else {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(values@[i as int].number() is None);}
+                return Err("invalid compiler lane");
+            };
+            items.push(Selection::Lane(id));
+        } else {
+            let Some(key) = value.unit_id() else {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(values@[i as int].text() is None);}
+                return Err("invalid compiler unit");
+            };
+            items.push(Selection::Unit(key));
+        }
+        i += 1;
+    }
+    Ok(items)
+}
+
+// Only after every numbered group has decoded may any waiting entry be removed.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures match out {
+        Ok(rows)=>rows.len()==groups.len() &&
+            forall|j:int| 0<=j<groups.len()==>valid_items(groups@[j].1@=="shards"@,groups@[j].2@,(#[trigger] rows@[j])@),
+        Err(e)=>exists|j:int|0<=j<groups.len() && decode_fault((#[trigger] groups@[j]).1@=="shards"@,groups@[j].2@,e@),
+    },
+))]
+fn assignment_keys<T: WireKey>(
+    groups: &[(u64, String, Vec<T>, T)],
+) -> Result<Vec<Vec<Selection<'_>>>, &'static str> {
+    let mut rows = Vec::with_capacity(groups.len());
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=groups.len(),rows.len()==i,
+            forall|j:int|0<=j<i==>valid_items(groups@[j].1@=="shards"@,groups@[j].2@,(#[trigger] rows@[j])@),
+        decreases groups.len()-i,
+    ))]
+    while i < groups.len() {
+        let (_, phase, values, _) = &groups[i];
+        let keys = batch_keys(phase, values)?;
+        rows.push(keys);
+        i += 1;
+    }
+    Ok(rows)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1759,6 +1863,17 @@ pub mod runtime {
         Ok(())
     }
 
+    impl WireKey for Value {
+        // verus-boundary cb179b8cf9665da090ce8d672fe5fb2279a9584431603f5a920dc749d2e835c3 Borrow the numeric lane from a serde_json scalar using as_u64.
+        fn lane_id(&self) -> Option<u64> {
+            self.as_u64()
+        }
+        // verus-boundary 430f9d6cea003879805a059be1cf23213844ff8df5aff7861f2b7b8d7ecf16cc Borrow the unit key from a serde_json string using as_str.
+        fn unit_id(&self) -> Option<&str> {
+            self.as_str()
+        }
+    }
+
     pub struct Schedule<'a> {
         pub plan: &'a Value,
         units: &'a Rows,
@@ -1923,6 +2038,7 @@ pub mod runtime {
             Ok(projected)
         }
 
+        // verus-boundary 1cb2ab4cfa21b1e0a3d67b68bd0cdd23f43021dc6ba3129e18fa3275e1676c42 Map the batch numbering diagnostics to CLI errors and apply each decoded key to its corresponding ordered set. The entire assignment_keys result is required before the first removal.
         pub fn assign(
             &mut self,
             serial: u64,
@@ -1934,12 +2050,13 @@ pub mod runtime {
                     NumberingError::MissingScope => "incomplete compiler receipt scopes",
                     NumberingError::Overflow => "batch id overflow",
                 })?;
-            for (_, phase, values, _) in &assignments {
-                for v in values {
-                    if phase == "shards" {
-                        self.lanes.remove(&lane(v)?);
-                    } else {
-                        self.waiting.remove(unit(v)?);
+            for key in assignment_keys(&assignments)?.into_iter().flatten() {
+                match key {
+                    Selection::Lane(n) => {
+                        self.lanes.remove(&n);
+                    }
+                    Selection::Unit(s) => {
+                        self.waiting.remove(s);
                     }
                 }
             }
