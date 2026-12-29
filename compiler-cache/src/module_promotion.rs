@@ -1,4 +1,6 @@
 //! Protected transfer and promotion of a module index.
+#[path = "checkpoint_sdk.rs"]
+pub(crate) mod checkpoint_sdk;
 #[path = "compiler_checkpoint.rs"]
 pub(crate) mod compiler_checkpoint;
 use crate::publication_policy::{equal_bytes, lowercase_hex};
@@ -2131,7 +2133,12 @@ pub mod runtime {
             'pages: loop {
                 let mut cmd = gh();
                 cmd.args(["api", "graphql", "-f", &format!("query={QUERY}")]);
-                cmd.args(["-f", &format!("owner={owner}"), "-f", &format!("name={name}")]);
+                cmd.args([
+                    "-f",
+                    &format!("owner={owner}"),
+                    "-f",
+                    &format!("name={name}"),
+                ]);
                 if let Some(value) = cursor {
                     cmd.args(["-f", &format!("cursor={value}")]);
                 }
@@ -2673,6 +2680,9 @@ pub mod runtime {
         let file = scratch.0.canonicalize()?.join("catalog.json");
         fs::write(&file, data)?;
         let id = sha(data);
+        if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+            return checkpoint_sdk::runtime::put("catalog", &id, &id, data.len() as u64, &file);
+        }
         checked(
             Command::new("node")
                 .args([
@@ -2717,7 +2727,7 @@ pub mod runtime {
     }
 
     fn get_with_retry(
-        mut command: impl FnMut() -> Command,
+        mut command: impl FnMut(&Scratch, &std::path::Path, Instant) -> Result<Option<bool>>,
         scratch: &Scratch,
         file: &std::path::Path,
         deadline: Instant,
@@ -2728,27 +2738,16 @@ pub mod runtime {
             fs::create_dir(&dir)?;
             let stage = Scratch(dir);
             let payload = stage.0.canonicalize()?.join("payload");
-            let mut cmd = command();
-            cmd.arg(&payload);
-            if let Some(temp) = env::var_os("RUNNER_TEMP") {
-                let sdk = PathBuf::from(temp).join("lean-actions-sdk");
-                fs::create_dir_all(&sdk)?;
-                std::os::unix::fs::symlink(sdk.canonicalize()?, stage.0.join("lean-actions-sdk"))?;
-                cmd.env("RUNNER_TEMP", &stage.0).env("TMPDIR", &stage.0);
-            }
             let until = deadline.min(Instant::now() + per_attempt);
-            let Some(status) = wait_get(&mut cmd, until)? else {
+            let Some(found) = command(&stage, &payload, until)? else {
                 if retry_cache_timeout(attempt, Instant::now() < deadline) {
                     eprintln!("Compiler cache GET timed out, retrying once");
                     continue;
                 }
                 return Err("compiler cache GET timed out".into());
             };
-            if status.code() == Some(4) {
+            if !found {
                 return Ok(false);
-            }
-            if !status.success() {
-                return Err(format!("compiler cache GET failed: {status}").into());
             }
             if !fs::symlink_metadata(&payload)?.is_file() {
                 return Err("invalid compiler cache payload".into());
@@ -2773,16 +2772,16 @@ pub mod runtime {
         for recover in [true, false] {
             let mut calls = 0;
             let result = get_with_retry(
-                || {
+                |_, payload, _| {
                     calls += 1;
-                    let mut cmd = Command::new("sh");
-                    let script = if recover && calls == 2 {
-                        r#"test ! -e "$1" && printf good > "$1""#
+                    assert!(!payload.try_exists()?);
+                    if recover && calls == 2 {
+                        fs::write(payload, b"good")?;
+                        Ok(Some(true))
                     } else {
-                        r#"printf partial > "$1" && exec sleep 5"#
-                    };
-                    cmd.args(["-c", script, "test-get"]);
-                    cmd
+                        fs::write(payload, b"partial")?;
+                        Ok(None)
+                    }
                 },
                 &scratch,
                 &file,
@@ -2818,7 +2817,10 @@ pub mod runtime {
         let seconds = crate::operation_budget::operation_timeout(raw)
             .ok_or_else(|| format!("{TIMEOUT} must be 1..21600"))?;
         get_with_retry(
-            || {
+            |stage, payload, until| {
+                if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+                    return checkpoint_sdk::runtime::get(kind, id, digest, size, payload, until);
+                }
                 let mut cmd = Command::new("node");
                 cmd.args([
                     ".github/actions/lean-cache-shards/run.mjs",
@@ -2828,7 +2830,22 @@ pub mod runtime {
                     digest,
                     &size.to_string(),
                 ]);
-                cmd
+                cmd.arg(payload);
+                if let Some(temp) = env::var_os("RUNNER_TEMP") {
+                    let sdk = PathBuf::from(temp).join("lean-actions-sdk");
+                    fs::create_dir_all(&sdk)?;
+                    std::os::unix::fs::symlink(
+                        sdk.canonicalize()?,
+                        stage.0.join("lean-actions-sdk"),
+                    )?;
+                    cmd.env("RUNNER_TEMP", &stage.0).env("TMPDIR", &stage.0);
+                }
+                match wait_get(&mut cmd, until)? {
+                    None => Ok(None),
+                    Some(status) if status.code() == Some(4) => Ok(Some(false)),
+                    Some(status) if status.success() => Ok(Some(true)),
+                    Some(status) => Err(format!("compiler cache GET failed: {status}").into()),
+                }
             },
             scratch,
             file,
@@ -4389,19 +4406,23 @@ pub mod runtime {
             fs::hard_link(archive, dest)?;
         } else {
             let id = row["cache_id"].as_str().unwrap_or(key);
-            checked(
-                Command::new("node")
-                    .args([
-                        ".github/actions/lean-cache-shards/run.mjs",
-                        "compiler-cache-put",
-                        "unit",
-                        id,
-                        field(&row, "sha256")?,
-                        &bytes.to_string(),
-                    ])
-                    .arg(archive)
-                    .output()?,
-            )?;
+            if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+                checkpoint_sdk::runtime::put("unit", id, field(&row, "sha256")?, bytes, &archive)?;
+            } else {
+                checked(
+                    Command::new("node")
+                        .args([
+                            ".github/actions/lean-cache-shards/run.mjs",
+                            "compiler-cache-put",
+                            "unit",
+                            id,
+                            field(&row, "sha256")?,
+                            &bytes.to_string(),
+                        ])
+                        .arg(archive)
+                        .output()?,
+                )?;
+            }
             row["version"] = json!("actions-cache");
         }
         Ok(row)

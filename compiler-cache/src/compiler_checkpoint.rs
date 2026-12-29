@@ -62,7 +62,7 @@ pub(crate) mod runtime {
     };
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    fn publisher(branch: &str) -> PublisherRefs<'_> {
+    pub(crate) fn publisher(branch: &str) -> PublisherRefs<'_> {
         PublisherRefs {
             branch,
             publisher: "cache-release-publish.yml",
@@ -70,20 +70,20 @@ pub(crate) mod runtime {
         }
     }
 
-    fn address(refs: &PublisherRefs, kind: &str) -> Result<(&'static str, &'static str)> {
+    pub(crate) fn with_job<T>(run: impl FnOnce(&PublisherEnv) -> T) -> Result<T> {
         let repo = env::var("GITHUB_REPOSITORY")?;
         if repo != REPO {
             return Err("unexpected compiler repository".into());
         }
         let job = PublisherEnv {
             repository: &repo,
-            event: &env::var("GITHUB_EVENT_NAME")?,
-            git_ref: &env::var("GITHUB_REF")?,
-            workflow_ref: &env::var("GITHUB_WORKFLOW_REF")?,
-            ref_protected: &env::var("GITHUB_REF_PROTECTED")?,
-            cache_writes: &env::var("STRATALINT_CACHE_WRITES")?,
+            event: &env::var("GITHUB_EVENT_NAME").unwrap_or_default(),
+            git_ref: &env::var("GITHUB_REF").unwrap_or_default(),
+            workflow_ref: &env::var("GITHUB_WORKFLOW_REF").unwrap_or_default(),
+            ref_protected: &env::var("GITHUB_REF_PROTECTED").unwrap_or_default(),
+            cache_writes: &env::var("STRATALINT_CACHE_WRITES").unwrap_or_default(),
         };
-        Ok(compiler_checkpoint(refs, &job, kind)?)
+        Ok(run(&job))
     }
 
     fn cache_version(path: &str) -> String {
@@ -199,7 +199,7 @@ pub(crate) mod runtime {
     pub(crate) fn compiler_entries(kind: &str) -> Result<Value> {
         let branch = format!("refs/heads/{BRANCH}");
         let refs = publisher(&branch);
-        let (prefix, path) = address(&refs, kind)?;
+        let (prefix, path) = with_job(|job| compiler_checkpoint(&refs, job, kind))??;
         let version = cache_version(path);
         let query = format!(
             "repos/{REPO}/actions/caches?sort=created_at&direction=asc&ref={}&per_page=100&key={prefix}",

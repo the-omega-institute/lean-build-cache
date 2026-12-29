@@ -809,6 +809,9 @@ fn main() -> ExitCode {
     if matches!(args.first(), Some(cmd) if cmd=="run-compiler-units") {
         return assigned_units::runtime::assignment_command(&args[1..]);
     }
+    if matches!(args.first(), Some(cmd) if cmd=="compiler-receipts-put" || cmd=="generation-get") {
+        return module_promotion::checkpoint_sdk::runtime::generation_command(&args);
+    }
     if matches!(args.first(),Some(cmd) if cmd=="pack-compiler-shard" || cmd=="measure-compiler-shards" || cmd=="publish-compiler-shards")
     {
         return module_promotion::runtime::pack_shard_command(&args);
