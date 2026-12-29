@@ -122,14 +122,17 @@ pub mod runtime {
     }
     }
 
+    // The verifier sees the same selection loops as Cargo. Observe only
+    // std collections, arithmetic primitives, sorting, and JSON at this boundary.
     #[cfg(verus_keep_ghost)]
     verus! {
     trait Snapshot: Sized {
-        spec fn lane_rows(rows:&Lanes) -> Seq<(&usize,&Keys)>;
+        type Error;
+        spec fn diagnostic(message:Seq<char>) -> Self::Error;
+        spec fn payload(&self) -> Group;
 
-
-
-            spec fn rows(rows:&Units) -> Seq<(&String,&Unit)>;
+        spec fn lane_rows<'a>(rows:Map<usize,Keys>) -> LaneRows<'a>;
+        spec fn rows(rows:&Units) -> Seq<(&String,&Unit)>;
         fn collect_keys(keys: Vec<String>) -> (r: Keys)
             ensures r.deep_view() == keys.deep_view().to_set(), r.len() == r.deep_view().len();
         fn disjoint(left: &Keys, right: &Keys) -> (r: bool)
@@ -141,13 +144,15 @@ pub mod runtime {
         fn keys(keys: &Keys) -> (r: std::collections::btree_set::Iter<'_,String>)
             ensures members(r.remaining()) == keys.deep_view(), r.remaining().len() == keys.len(), distinct(r.remaining());
         fn entries(rows: &Units) -> (r: std::collections::btree_map::Iter<'_,String,Unit>)
-            ensures r.remaining() == Self::rows(rows);
+            ensures r.remaining() == Self::rows(rows), r.remaining().unref().to_set() == rows@.kv_pairs();
         fn deps<'a>(units: &'a Units, key: &String) -> (r: &'a Keys)
             requires known_key(units,key@), ensures r.deep_view() == parents(units,key@);
         fn subset(left: &Keys, right: &Keys) -> (r: bool)
             ensures r == left.deep_view().subset_of(right.deep_view());
         fn order(units:&Units, keys:&mut Vec<&String>) -> (r: ())
-            requires forall|i:int| 0 <= i < old(keys).len() ==> known_key(units, (#[trigger] old(keys)@[i])@), ensures final(keys).len() == old(keys).len(), roots(final(keys)@) == roots(old(keys)@), ordered(units,final(keys)@);
+            requires forall|i:int| 0 <= i < old(keys).len() ==> known_key(units, (#[trigger] old(keys)@[i])@),
+            ensures final(keys).len() == old(keys).len(), roots(final(keys)@) == roots(old(keys)@),
+                ordered(units,final(keys)@);
         fn copy_keys(keys:&Keys) -> (r: Keys)
             ensures r.deep_view() == keys.deep_view(), r.len() == keys.len();
         fn insert(keys:&mut Keys,key:&String) -> (r: ())
@@ -169,12 +174,22 @@ pub mod runtime {
         fn second<'a>(left:&'a Keys,right:&'a Keys) -> (r: Option<&'a String>)
             ensures (r is Some) == (left.deep_view().intersect(right.deep_view()).len() >= 2);
         fn lanes(rows:&Lanes) -> (r: std::collections::btree_map::Iter<'_,usize,Keys>)
-            ensures r.remaining() == Self::lane_rows(rows), r.remaining().len() == rows.len();
+            ensures r.remaining() == Self::lane_rows(rows@), r.remaining().len() == rows.len(),
+                lane_order(rows@,r.remaining()), r.remaining().unref().to_set() == rows@.kv_pairs();
+        fn remove_lane(lanes:&mut Lanes,id:usize) -> (r: ())
+            ensures final(lanes)@ == old(lanes)@.remove(id);
+        fn unit_group(group: Vec<String>) -> (r: Self)
+            ensures r.payload()==Group::Units(group.deep_view());
+        fn lane_group(ids:Vec<usize>) -> (r: Self)
+            ensures r.payload()==Group::Shards(ids@);
+        fn error(message:&'static str) -> (r: Self::Error)
+            ensures r == Self::diagnostic(message@);
     }
     }
 
     #[cfg(not(verus_keep_ghost))]
     trait Snapshot: Sized {
+        type Error;
         fn collect_keys(keys: Vec<String>) -> Keys;
         fn disjoint(left: &Keys, right: &Keys) -> bool;
         fn known(units: &Units, key: &String) -> bool;
@@ -195,10 +210,15 @@ pub mod runtime {
         fn unique(prefix: &[String]) -> Keys;
         fn second<'a>(left: &'a Keys, right: &'a Keys) -> Option<&'a String>;
         fn lanes(rows: &Lanes) -> std::collections::btree_map::Iter<'_, usize, Keys>;
+        fn remove_lane(lanes: &mut Lanes, id: usize) -> ();
+        fn unit_group(group: Vec<String>) -> Self;
+        fn lane_group(ids: Vec<usize>) -> Self;
+        fn error(message: &'static str) -> Self::Error;
     }
 
     #[cfg(not(verus_keep_ghost))]
     impl Snapshot for Value {
+        type Error = Box<dyn Error>;
         // verus-boundary c4d8dfb75f14e95b3b20ed1b314dc99e2e4d7cbc3b82218ac4b8aaa78dd77107 Assume std collection of String keys retains distinct content and reports its cardinality.
         fn collect_keys(keys: Vec<String>) -> Keys {
             keys.into_iter().collect()
@@ -279,6 +299,22 @@ pub mod runtime {
         fn lanes(rows: &Lanes) -> std::collections::btree_map::Iter<'_, usize, Keys> {
             rows.iter()
         }
+        // verus-boundary 79dbaa3d4830ef7cafce9716c87aa00f052aa8043ccd5ec5f2a1d4c7734f0ed1 Assume std BTreeMap removal subtracts the given numeric key only.
+        fn remove_lane(lanes: &mut Lanes, id: usize) -> () {
+            lanes.remove(&id);
+        }
+        // verus-boundary fd6b915393aed5ce192db7c58fd36930148fc44b7d03da8fae9ad89dab443159 Serialize the verified ordered String group to the original serde_json units tuple.
+        fn unit_group(group: Vec<String>) -> Self {
+            json!(["units", group])
+        }
+        // verus-boundary cb2c359bcbb18d70d15f1fef97301027d06beec46271384d7b54d7fbd99785eb Serialize the verified numeric IDs to the original serde_json shards tuple.
+        fn lane_group(ids: Vec<usize>) -> Self {
+            json!(["shards", ids])
+        }
+        // verus-boundary 1bc6a257f94b6d766ac17cc6dfd00d3adf49749a30cbdf56ac6dc73fdf1499e5 Box the original static error text as a std error.
+        fn error(message: &'static str) -> Self::Error {
+            message.into()
+        }
     }
 
     #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
@@ -337,7 +373,7 @@ pub mod runtime {
                 && graph.successors.deep_view() == invert(T::rows(&req.units),Map::empty())
                 && received == req.received && lanes == req.lanes && slots > 0
                 && req.shard_size > 0 && 0 < req.limit <= 256
-                && waiting.deep_view().disjoint(received.deep_view())
+                && waiting.len() == waiting.deep_view().len() && waiting.deep_view().disjoint(received.deep_view())
                 && (forall |k:Name| #[trigger] waiting.deep_view().contains(k) ==> known_key(&graph.units,k))
                 && (omega ==> slots == 1 && lanes.len() == 0),
         },
@@ -389,11 +425,32 @@ pub mod runtime {
         keys.filter(|k:Name| parents(units,k).subset_of(receipts))
     }
 
+    spec fn first_or_equal(units:&Units,left:Name,right:Name) -> bool {
+        let a=unit(units,left).rank;
+        let b=unit(units,right).rank;
+        a>b || (a==b && (
+            (left.len() <= right.len() && left == right.take(left.len() as int)) ||
+            exists|i:int| 0 <= i < left.len() && i < right.len() && left.take(i)==right.take(i)
+                && (#[trigger] left[i] as int) < (right[i] as int)))
+    }
+
     spec fn ordered(units:&Units,keys:Seq<&String>) -> bool {
         forall|i:int,j:int| 0 <= i < j < keys.len() ==> {
             let left = (#[trigger] keys[i])@;
             let right = (#[trigger] keys[j])@;
-            unit(units,left).rank >= unit(units,right).rank
+            first_or_equal(units,left,right)
+        }
+    }
+
+    proof fn first_root(units:&Units, keys:Seq<&String>)
+        requires keys.len()>0, ordered(units,keys),
+        ensures forall|k:Name| #[trigger] roots(keys).contains(k) ==> first_or_equal(units,keys[0]@,k),
+    {
+        assert forall|k:Name| #[trigger] roots(keys).contains(k) implies first_or_equal(units,keys[0]@,k) by {
+            let names=keys.map_values(|k:&String| k@);
+            let i=choose |i:int| 0<=i<keys.len() && #[trigger] names[i]==k;
+            assert(keys[i]@==k);
+            if i==0 { assert(k.take(k.len() as int)==k); }
         }
     }
 
@@ -595,12 +652,12 @@ pub mod runtime {
     }
 
     #[cfg_attr(verus_keep_ghost,verus_spec(found => ensures
-        found == lane_ready(T::lane_rows(lanes),received.deep_view()),
+        found == lane_ready(T::lane_rows(lanes@),received.deep_view()),
     ))]
     fn any_lane<T: Snapshot>(lanes: &Lanes, received: &Keys) -> bool {
         let mut it = T::lanes(lanes);
         #[cfg_attr(verus_keep_ghost,verus_spec(
-            invariant lane_ready(T::lane_rows(lanes),received.deep_view()) == lane_ready(it.remaining(),received.deep_view()),
+            invariant lane_ready(T::lane_rows(lanes@),received.deep_view()) == lane_ready(it.remaining(),received.deep_view()),
             decreases it.remaining().len(),
         ))]
         loop {
@@ -709,6 +766,8 @@ pub mod runtime {
             requires self.cap > 0, slots > 0, known(&self.units,waiting.deep_view()),
             ensures
                 group.len() <= self.cap,
+                group.len()>0 ==> forall|k:Name| #[trigger] eligible(&self.units,waiting.deep_view(),receipts.deep_view()).contains(k)
+                    ==> first_or_equal(&self.units,group.deep_view()[0],k),
                 (group.len() == 0) == eligible(&self.units,waiting.deep_view(),receipts.deep_view()).is_empty(),
                 runnable(&self.units,waiting.deep_view(),receipts.deep_view(),group.deep_view()),
         ))]
@@ -717,6 +776,8 @@ pub mod runtime {
             if ready.is_empty() {
                 return Vec::new();
             }
+            #[cfg(verus_keep_ghost)]
+            proof! { first_root(&self.units,ready@); }
             let runners = T::ceil(waiting.len(), self.cap).min(slots);
             let target = batch_target(self.cap, T::ceil(ready.len(), runners));
             let mut selected: Vec<String> = Vec::new();
@@ -728,10 +789,11 @@ pub mod runtime {
                     roots(ready@) == eligible(&self.units,waiting.deep_view(),receipts.deep_view()),
                     0 < target <= self.cap, 0 < ready.len(), i <= ready.len(),
                     selected.len() < target, i <= selected.len(),
+                    selected.len() > 0 ==> selected.deep_view()[0] == ready@[0]@,
                     available.deep_view() == receipts.deep_view().union(selected.deep_view().to_set()),
                     runnable(&self.units,waiting.deep_view(),receipts.deep_view(),selected.deep_view()),
                 ensures
-                    0 < selected.len() <= self.cap,
+                    0 < selected.len() <= self.cap, selected.deep_view()[0] == ready@[0]@,
                     runnable(&self.units,waiting.deep_view(),receipts.deep_view(),selected.deep_view()),
                 decreases ready.len() - i,
             ))]
@@ -747,10 +809,12 @@ pub mod runtime {
                         known(&self.units,waiting.deep_view()), waiting.deep_view().contains(key@),
                         parents(&self.units,key@).subset_of(available.deep_view()),
                         i <= selected.len() < self.cap,
+                        selected.len()==0 ==> key@ == ready@[0]@,
+                        selected.len()>0 ==> selected.deep_view()[0] == ready@[0]@,
                         available.deep_view() == receipts.deep_view().union(selected.deep_view().to_set()),
                         runnable(&self.units,waiting.deep_view(),receipts.deep_view(),selected.deep_view()),
                     ensures
-                        i < selected.len() <= self.cap,
+                        i < selected.len() <= self.cap, selected.deep_view()[0] == ready@[0]@,
                         available.deep_view() == receipts.deep_view().union(selected.deep_view().to_set()),
                         runnable(&self.units,waiting.deep_view(),receipts.deep_view(),selected.deep_view()),
                     decreases self.cap - selected.len(),
@@ -843,57 +907,297 @@ pub mod runtime {
         }
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn select(req: Request) -> Result<Vec<Value>, Box<dyn Error>> {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type LaneRows<'a> = Seq<(&'a usize,&'a Keys)>;
+
+    spec fn lane_order(lanes:Map<usize,Keys>,rows:LaneRows) -> bool {
+        (forall|i:int| 0 <= i < rows.len() ==> {
+            let id = *(#[trigger] rows[i]).0;
+            lanes.contains_key(id) && lanes[id] == *rows[i].1
+        }) &&
+        (forall|i:int,j:int| 0 <= i < j < rows.len() ==>
+            *(#[trigger] rows[i]).0 < *(#[trigger] rows[j]).0)
+    }
+
+    spec fn ready_ids(lanes:Map<usize,Keys>,receipts:Set<Name>,ids:Seq<usize>) -> bool {
+        (forall|i:int| 0 <= i < ids.len() ==> lanes.contains_key(#[trigger] ids[i]) &&
+            lanes[ids[i]].deep_view().subset_of(receipts)) &&
+        (forall|i:int,j:int| 0 <= i < j < ids.len() ==> (#[trigger] ids[i]) < (#[trigger] ids[j]))
+    }
+
+    proof fn picked(lanes:Map<usize,Keys>, rows:LaneRows, receipts:Set<Name>, max:int)
+        requires lane_order(lanes,rows),
+        ensures ready_ids(lanes,receipts,pick(rows,receipts,max)),
+            forall|i:int| 0 <= i < pick(rows,receipts,max).len() ==>
+                (#[trigger] pick(rows,receipts,max)[i]) >= *rows[0].0,
+        decreases rows.len()
+    {
+        if max<=0 || rows.len()==0 { return; }
+        let tail=rows.drop_first();
+        assert forall|i:int| 0 <= i < tail.len() implies #[trigger] tail[i] == rows[i+1] by {}
+        assert(lane_order(lanes,tail));
+        if rows[0].1.deep_view().subset_of(receipts) {
+            picked(lanes,tail,receipts,max-1);
+            let ids=pick(rows,receipts,max);
+            let rest=pick(tail,receipts,max-1);
+            if rest.len() > 0 { assert(tail.len()>0); assert(*tail[0].0 > *rows[0].0); }
+            assert forall|i:int| 1 <= i < ids.len() implies
+                (#[trigger] ids[i]) == rest[i-1] && ids[i] > *rows[0].0 by {}
+            assert(ready_ids(lanes,receipts,ids));
+        } else {
+            picked(lanes,tail,receipts,max);
+            if pick(tail,receipts,max).len() > 0 { assert(tail.len()>0); assert(*tail[0].0 > *rows[0].0); }
+        }
+    }
+
+    spec fn pick(rows:LaneRows, receipts:Set<Name>, max:int) -> Seq<usize>
+        decreases rows.len()
+    {
+        if max <= 0 || rows.len() == 0 { Seq::empty() }
+        else if rows[0].1.deep_view().subset_of(receipts) {
+            seq![*rows[0].0]+pick(rows.drop_first(),receipts,max-1)
+        } else { pick(rows.drop_first(),receipts,max) }
+    }
+
+    spec fn without(lanes:Map<usize,Keys>, ids:Seq<usize>) -> Map<usize,Keys>
+        decreases ids.len()
+    {
+        if ids.len() == 0 { lanes } else { without(lanes.remove(ids[0]), ids.drop_first()) }
+    }
+
+    spec fn covered(rows:Seq<(&String,&Unit)>,waiting:Set<Name>,received:Set<Name>) -> bool
+        decreases rows.len()
+    {
+        rows.len() == 0 || ((waiting.contains(rows[0].0@) || received.contains(rows[0].0@))
+            && covered(rows.drop_first(),waiting,received))
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ids =>
+        ensures ready_ids(lanes@,received.deep_view(),ids@), ids@ == pick(T::lane_rows(lanes@),received.deep_view(),cap as int), ids.len() <= cap, lanes.len()==0 ==> ids.len()==0,
+    ))]
+    fn ready_lanes<T: Snapshot>(lanes: &Lanes, received: &Keys, cap: usize) -> Vec<usize> {
+        let mut it = T::lanes(lanes);
+        #[cfg(verus_keep_ghost)]
+        proof! { picked(lanes@,it.remaining(),received.deep_view(),cap as int); }
+        let mut ready = Vec::new();
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant ready_ids(lanes@,received.deep_view(),pick(T::lane_rows(lanes@),received.deep_view(),cap as int)),
+                ready.len() <= cap, ready.len()+it.remaining().len() <= lanes.len(),
+                ready@ + pick(it.remaining(),received.deep_view(),cap - ready.len()) ==
+                    pick(T::lane_rows(lanes@),received.deep_view(),cap as int),
+            decreases it.remaining().len(),
+        ))]
+        while ready.len() < cap {
+            let Some((id, deps)) = it.next() else {
+                return ready;
+            };
+            if T::subset(deps, received) {
+                ready.push(*id);
+            }
+        }
+        ready
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        ensures final(lanes)@ == without(old(lanes)@,ready@),
+    ))]
+    fn consume_lanes<T: Snapshot>(lanes: &mut Lanes, ready: &[usize]) {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(ready@.skip(0) == ready@); }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i <= ready.len(), without(lanes@,ready@.skip(i as int)) == without(old(lanes)@,ready@),
+            decreases ready.len()-i,
+        ))]
+        while i < ready.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(ready@.skip(i as int)[0] == ready@[i as int]);
+                assert(ready@.skip(i as int).drop_first() == ready@.skip(i+1));
+            }
+            T::remove_lane(lanes, ready[i]);
+            i += 1;
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok =>
+        ensures ok == covered(T::rows(units), waiting.deep_view(),received.deep_view()),
+    ))]
+    fn complete<T: Snapshot>(units: &Units, waiting: &Keys, received: &Keys) -> bool {
+        let mut rows = T::entries(units);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant covered(T::rows(units),waiting.deep_view(),received.deep_view())
+                == covered(rows.remaining(),waiting.deep_view(),received.deep_view()),
+            decreases rows.remaining().len(),
+        ))]
+        loop {
+            let Some((key, _)) = rows.next() else {
+                return true;
+            };
+            if !T::contains(received, key) && !T::contains(waiting, key) {
+                return false;
+            }
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    enum Group {
+        Units(Seq<Name>),
+        Shards(Seq<usize>),
+    }
+    type State = (Set<Name>, Set<Name>, Map<usize,Keys>);
+
+    // Interpret each actual wire group against the state left by its predecessors.
+    // The second component only advances in serial Omega mode.
+    spec fn step<T: Snapshot>(req:&Request, s:State, group:T) -> Option<State> {
+        let (waiting,received,lanes)=s;
+        let ready=pick(T::lane_rows(lanes),received,req.shard_size as int);
+        match group.payload() {
+            Group::Units(keys) => {
+                if ready.len() != 0 || keys.len() == 0 || keys.len() > req.unit_size ||
+                    !runnable(&req.units,waiting,received,keys) { None }
+                else { Some((waiting.difference(keys.to_set()),
+                    if req.mode is Omega { received.union(keys.to_set()) } else { received }, lanes)) }
+            },
+            Group::Shards(ids) => {
+                if req.mode is Omega || ids.len() == 0 || ids != ready || !ready_ids(lanes,received,ids) || ids.len() > req.shard_size { None }
+                else { Some((waiting,received,without(lanes,ids))) }
+            },
+        }
+    }
+
+    spec fn replay<T:Snapshot>(req:&Request, groups:Seq<T>) -> Option<State>
+        decreases groups.len()
+    {
+        if groups.len()==0 {Some((req.waiting.deep_view().to_set(),req.received.deep_view(),req.lanes@))}
+        else {
+            match replay(req,groups.drop_last()) {
+                Some(s) => step(req,s,groups.last()),
+                None => None,
+            }
+        }
+    }
+
+    proof fn next<T:Snapshot>(req:&Request, groups:Seq<T>, group:T)
+        requires replay(req,groups) is Some,
+        ensures replay(req,groups.push(group)) == step(req,replay(req,groups)->Some_0,group),
+    {
+        assert(groups.push(group).drop_last() == groups);
+    }
+
+    spec fn stopped<T:Snapshot>(req:&Request, groups:Seq<T>, slots:usize) -> bool {
+        match replay(req,groups) {
+            None => false,
+            Some((waiting,received,lanes)) => {
+                if req.mode is Omega { waiting.is_empty() }
+                else {
+                    groups.len() <= req.limit && groups.len() <= slots &&
+                    received == req.received.deep_view() &&
+                    (groups.len()==req.limit || groups.len()==slots ||
+                        (pick(T::lane_rows(lanes),received,req.shard_size as int).len()==0 &&
+                         eligible(&req.units,waiting,received).is_empty()))
+                }
+            },
+        }
+    }
+
+    spec fn selection<T:Snapshot>(req:&Request,out:Result<Vec<T>,&'static str>)->bool {
+        match admitted(req) {
+            Err(e) => out == Err::<Vec<T>,&str>(e),
+            Ok((_,slots,omega)) => match out {
+                Err(e) => omega && e == "Omega assignment lacks prerequisite receipts" &&
+                    exists |prefix:Seq<T>| match #[trigger] replay(req,prefix) {
+                        Some((waiting,received,_)) => !waiting.is_empty() && eligible(&req.units,waiting,received).is_empty(),
+                        None => false,
+                    },
+                Ok(groups) => stopped(req,groups@,slots),
+            },
+        }
+    }
+
+    proof fn progress(units:&Units,waiting:Set<Name>,received:Set<Name>,keys:Seq<Name>)
+        requires keys.len()>0, runnable(units,waiting,received,keys),
+        ensures waiting.difference(keys.to_set()).len() < waiting.len(),
+    {
+        let rest=waiting.difference(keys.to_set());
+        assert(waiting.contains(keys[0]));
+        assert(!rest.contains(keys[0]));
+        assert(rest.subset_of(waiting));
+        assert(rest != waiting);
+        rest.lemma_subset_not_in_lt(waiting,keys[0]);
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures selection(&req,out)))]
+    fn select<T: Snapshot>(req: Request) -> Result<Vec<T>, &'static str> {
         let (shard_size, limit) = (req.shard_size, req.limit);
-        let (graph, mut waiting, mut received, mut lanes, mut slots, omega) = admit::<Value>(req)?;
-        let mut result = Vec::new();
+        let (graph, mut waiting, mut received, mut lanes, mut slots, omega) = admit::<T>(req)?;
+        let mut result: Vec<T> = Vec::new();
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant
+                admitted(&req) is Ok, graph.units == req.units, graph.cap == req.unit_size, graph.cap>0,
+                shard_size == req.shard_size, limit == req.limit, shard_size>0, 0 < limit <= 256,
+                omega == (req.mode is Omega),
+                omega ==> slots==1 && lanes.len()==0,
+                !omega ==> result.len() + slots == admitted(&req)->Ok_0.1 && result.len()<=limit
+                    && received.deep_view() == req.received.deep_view(),
+                known(&graph.units,waiting.deep_view()), waiting.len() == waiting.deep_view().len(),
+                replay(&req,result@) == Some((waiting.deep_view(),received.deep_view(),lanes@)),
+            decreases if omega { waiting.len() as int } else { slots as int },
+        ))]
         while omega || (result.len() < limit && slots > 0) {
-            let ready: Vec<_> = lanes
-                .iter()
-                .filter(|(_, deps)| deps.is_subset(&received))
-                .take(shard_size)
-                .map(|(id, _)| *id)
-                .collect();
+            let ready = ready_lanes::<T>(&lanes, &received, shard_size);
             if ready.is_empty() {
-                if waiting.is_empty() {
-                    break;
+                if waiting.len() == 0 {
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        assert(waiting.deep_view().is_empty());
+                        assert(eligible(&graph.units,waiting.deep_view(),received.deep_view()).is_empty());
+                    }
+                    return Ok(result);
                 }
                 let mut group = Vec::new();
-                if !omega
-                    && graph
-                        .units
-                        .keys()
-                        .all(|k| received.contains(k) || waiting.contains(k))
-                {
-                    group = graph.serial_prefix::<Value>(
-                        waiting.clone(),
-                        received.clone(),
+                if !omega && complete::<T>(&graph.units, &waiting, &received) {
+                    group = graph.serial_prefix::<T>(
+                        T::copy_keys(&waiting),
+                        T::copy_keys(&received),
                         slots,
                         &lanes,
                     );
                 }
                 if group.is_empty() {
-                    group = graph.batch::<Value>(&waiting, &received, slots);
+                    group = graph.batch::<T>(&waiting, &received, slots);
                 }
                 if group.is_empty() {
                     if omega {
-                        return Err("Omega assignment lacks prerequisite receipts".into());
+                        #[cfg(verus_keep_ghost)]
+                        proof! {
+                            assert(!waiting.deep_view().is_empty());
+                            assert(replay(&req,result@) == Some((waiting.deep_view(),received.deep_view(),lanes@)));
+                        }
+                        return Err("Omega assignment lacks prerequisite receipts");
                     }
-                    break;
+                    return Ok(result);
                 }
-                for key in &group {
-                    waiting.remove(key);
-                }
+                #[cfg(verus_keep_ghost)]
+                proof! { progress(&graph.units,waiting.deep_view(),received.deep_view(),group.deep_view()); }
+                consume::<T>(&mut waiting, &group);
                 if omega {
-                    received.extend(group.iter().cloned());
+                    T::credit(&mut received, &group);
                 }
-                result.push(json!(["units", group]));
+                let encoded = T::unit_group(group);
+                #[cfg(verus_keep_ghost)]
+                proof! { next(&req,result@,encoded); }
+                result.push(encoded);
             } else {
-                for lane in &ready {
-                    lanes.remove(lane);
-                }
-                result.push(json!(["shards", ready]));
+                consume_lanes::<T>(&mut lanes, &ready);
+                let encoded = T::lane_group(ready);
+                #[cfg(verus_keep_ghost)]
+                proof! { next(&req,result@,encoded); }
+                result.push(encoded);
             }
             if !omega {
                 slots -= 1;
@@ -902,25 +1206,87 @@ pub mod runtime {
         Ok(result)
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    pub(crate) fn dispatch(graph: Value) -> Result<Vec<Value>, Box<dyn Error>> {
-        select(serde_json::from_value(graph)?)
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn issued<T:Snapshot>(input: Result<Request,T::Error>, output: Result<Vec<T>,T::Error>) -> bool {
+        match input {
+            Err(e) => output == Err::<Vec<T>,T::Error>(e),
+            Ok(req) => match output {
+                Ok(groups) => selection(&req,Ok(groups)),
+                Err(e) => exists|message:&'static str| e == #[trigger] T::diagnostic(message@)
+                    && selection(&req,Err::<Vec<T>,&str>(message)),
+            },
+        }
+    }
+
+    trait Console<T:Snapshot> {
+        spec fn writes(&self) -> Seq<Result<Vec<T>,T::Error>>;
+        fn stdout(&mut self, groups: Vec<T>)
+            ensures final(self).writes() == old(self).writes().push(Ok(groups));
+        fn stderr(&mut self, error: T::Error)
+            ensures final(self).writes() == old(self).writes().push(Err(error));
+    }
     }
 
     #[cfg(not(verus_keep_ghost))]
-    pub fn run(input: &OsStr) -> ExitCode {
-        let batches =
-            || -> Result<_, Box<dyn Error>> { select(serde_json::from_slice(&fs::read(input)?)?) };
-        match batches() {
+    trait Console<T: Snapshot> {
+        fn stdout(&mut self, groups: Vec<T>);
+        fn stderr(&mut self, error: T::Error);
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Console<Value> for () {
+        // verus-boundary 836a6d6ef19becaba167adfc5ff00b2ca8239a1fe3fd9f16b1628d3d921b8c51 Write one serde_json array with its trailing newline on stdout.
+        fn stdout(&mut self, groups: Vec<Value>) {
+            println!("{}", Value::Array(groups));
+        }
+        // verus-boundary 9021a98bbbcf03bf3fc06e6ad04e8fffdd162f06c25566d43c03d1e24f62189f Display the original error on stderr with its trailing newline.
+        fn stderr(&mut self, error: Box<dyn Error>) {
+            eprintln!("{error}");
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(result => ensures issued(input,result)))]
+    fn issue<T: Snapshot>(input: Result<Request, T::Error>) -> Result<Vec<T>, T::Error> {
+        match select::<T>(input?) {
+            Ok(groups) => Ok(groups),
+            Err(message) => Err(T::error(message)),
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(code => ensures
+        final(console).writes() == old(console).writes().push(result),
+        code == if result.is_ok() { 0u8 } else { 1u8 },
+    ))]
+    fn emit<T: Snapshot, C: Console<T>>(result: Result<Vec<T>, T::Error>, console: &mut C) -> u8 {
+        match result {
             Ok(groups) => {
-                println!("{}", Value::Array(groups));
-                ExitCode::SUCCESS
+                console.stdout(groups);
+                0
             }
             Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
+                console.stderr(error);
+                1
             }
         }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary d0b38b5547b4ff5d593dfdf399ddc30b41693c9f550054d06ce2ec9c0a0704aa Decode the caller's serde_json value and forward its result to verified issue.
+    pub(crate) fn dispatch(graph: Value) -> Result<Vec<Value>, Box<dyn Error>> {
+        issue::<Value>(serde_json::from_value(graph).map_err(Into::into))
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary be6e4112ea6ec9f833dba186844e509b0d0934c11f433fb188a86869bf447913 Read the OS file and decode the original serde_json request, propagating either external error.
+    fn request(input: &OsStr) -> Result<Request, Box<dyn Error>> {
+        Ok(serde_json::from_slice(&fs::read(input)?)?)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 7ea9c6d15fbd83ec1c843d2ed8a307925dd3729b8713c635707a9696fc8b8ab7 Bind the OS path and console to verified issue and emit, converting the returned byte to ExitCode.
+    pub fn run(input: &OsStr) -> ExitCode {
+        ExitCode::from(emit(issue::<Value>(request(input)), &mut ()))
     }
 
     #[cfg(test)]
@@ -938,6 +1304,64 @@ pub mod runtime {
                 "waiting":["c","b","a"],"received":[],"lanes":{},
                 "mode":"dispatch","unit_size":1,"shard_size":1,"slots":3,"limit":3
             })
+        }
+
+        #[test]
+        fn only_success_emits_assignments_and_input_errors_survive() {
+            #[derive(Default)]
+            struct Streams(Vec<Vec<Value>>, Vec<String>);
+            impl Console<Value> for Streams {
+                fn stdout(&mut self, groups: Vec<Value>) {
+                    self.0.push(groups);
+                }
+                fn stderr(&mut self, error: Box<dyn Error>) {
+                    self.1.push(error.to_string());
+                }
+            }
+            let mut streams = Streams::default();
+            let mut req = chain();
+            req["extra"] = json!(false);
+            let error = dispatch(req).unwrap_err();
+            assert!(error.is::<serde_json::Error>());
+            let message = error.to_string();
+            assert_eq!(emit::<Value, _>(Err(error), &mut streams), 1);
+            let mut bad = chain();
+            bad["waiting"] = json!(["a", "a"]);
+            assert_eq!(emit(dispatch(bad), &mut streams), 1);
+            assert!(streams.0.is_empty());
+            assert_eq!(
+                streams.1,
+                [message, "invalid pending compiler units".to_owned()]
+            );
+            assert_eq!(emit(dispatch(chain()), &mut streams), 0);
+            assert_eq!(streams.1.len(), 2);
+            assert_eq!(streams.0, vec![vec![json!(["units", ["a"]])]]);
+        }
+
+        #[test]
+        fn independent_units_cover_the_next_matrix_without_crediting_inflight_work() {
+            let keys: Vec<_> = (0..257).map(|n| format!("{n:03}")).collect();
+            let mut units: serde_json::Map<_, _> = keys
+                .iter()
+                .map(|k| (k.clone(), json!({"rank":1,"deps":[]})))
+                .collect();
+            units.insert("tail".into(), json!({"rank":0,"deps":["000","256"]}));
+            let mut waiting = keys.clone();
+            waiting.push("tail".to_string());
+            let mut req = json!({"units":units,"waiting":waiting,"received":[],"lanes":{},
+                "mode":"dispatch","unit_size":1,"shard_size":4,"slots":null,"limit":256});
+            let first = groups(&req);
+            assert_eq!(first.as_array().unwrap().len(), 256);
+            for (i, k) in keys[..256].iter().enumerate() {
+                assert_eq!(first[i], json!(["units", [k]]));
+            }
+            req["waiting"] = json!(["256", "tail"]);
+            assert_eq!(groups(&req), json!([["units", ["256"]]]));
+            req["waiting"] = json!(["tail"]);
+            req["received"] = json!(["256"]);
+            assert_eq!(groups(&req), json!([]));
+            req["received"] = json!(["256", "000"]);
+            assert_eq!(groups(&req), json!([["units", ["tail"]]]));
         }
 
         #[test]
