@@ -48,10 +48,12 @@ fn valid_workers(n: u64) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
-    ok == (compiler && plan && current && !overlay)
+    ok == (compiler && plan && (current || (bound && lake_root)) && !overlay)
 ))]
-fn checkout_capable(compiler: bool, plan: bool, current: bool, overlay: bool) -> bool {
-    compiler && plan && current && !overlay
+fn checkout_capable(
+    compiler: bool, plan: bool, current: bool, bound: bool, lake_root: bool, overlay: bool,
+) -> bool {
+    compiler && plan && (current || (bound && lake_root)) && !overlay
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(seed => ensures seed == (
@@ -427,6 +429,8 @@ pub mod runtime {
                     kind == "compiler",
                     op == "module-plan",
                     std::path::Path::new("src/D5Checks/host_lake.py").is_file(),
+                    option_env!("LEAN_CACHE_REPOSITORY").is_some(),
+                    std::path::Path::new("lakefile.toml").is_file(),
                     std::path::Path::new("src/OmegaChecks/strict_lake.py").is_file(),
                 ) {
                     response["checkout"] = json!(true);

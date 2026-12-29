@@ -109,6 +109,34 @@ fn module_writes_reject_self_selected_publishers() {
 }
 
 #[test]
+fn checkout_uses_the_bound_root_and_preserves_the_overlay_exclusion() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../.chrono-harness/state/preparation")
+        .join(format!("checkout-marker-{}", std::process::id()));
+    fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let read = |operation: &str| {
+        let out = module_cli("module-request", operation)
+            .current_dir(&dir)
+            .env("INPUT_KIND", "compiler")
+            .output().unwrap();
+        admitted(out).get("checkout").cloned()
+    };
+    assert_eq!(read("module-plan"), None);
+    fs::write(dir.join("lakefile.toml"), "name = 'Example'").unwrap();
+    let bound = option_env!("LEAN_CACHE_REPOSITORY").is_some();
+    assert_eq!(read("module-plan"), bound.then_some(json!(true)));
+    assert_eq!(read("module-stage"), None);
+    fs::create_dir_all(dir.join("src/D5Checks")).unwrap();
+    fs::write(dir.join("src/D5Checks/host_lake.py"), "").unwrap();
+    assert_eq!(read("module-plan"), Some(json!(true)));
+    fs::create_dir_all(dir.join("src/OmegaChecks")).unwrap();
+    fs::write(dir.join("src/OmegaChecks/strict_lake.py"), "").unwrap();
+    assert_eq!(read("module-plan"), None);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn module_plan_bounds_match_the_action() {
     let mut cmd = module_cli("module-request", "module-plan");
     assert_eq!(
