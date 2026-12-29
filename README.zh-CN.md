@@ -29,7 +29,7 @@ PUBLISHER="$RUNNER_TEMP/target/release/trureturing-compiler-publication"
 | 操作 | 交接内容 |
 | --- | --- |
 | `pin-compiler` | 读取步骤输出中的源码提交或跳过状态，保留固定源码的制品供重试使用。 |
-| `module-plan` | 先重放计划。仅重放退出 3 时允许从检出生成新计划。此步可能写目录缓存和 Release 资产，计划落在 `$RUNNER_TEMP/module-plan.json`。 |
+| `module-plan` | 设置 `LEAN_MODULE_ACTIONS_CACHE=1`，先重放固定源码对应的计划。仅缺少 Release、缺少计划资产或遇到零字节 `starter` 时允许冷规划。此步可能写目录缓存和 Release 资产，替换 `$RUNNER_TEMP/module-plan.json` 前会再核对检出源码。 |
 | `compiler-coordinate-prepare` | 读取计划和现有回执，保留临时目录下的 `compiler-resume/module-plan.json` 和 `compiler-resume/pending.json`。 |
 | `compiler-coordinate` | 调用同目录协调器，派发未完成工作并核对结果。 |
 | `compiler-assigned` | 已核准的子任务按计划和分配执行，向父任务交回 `compiler-result/result.json`。 |

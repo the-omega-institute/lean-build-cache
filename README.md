@@ -34,7 +34,7 @@ through the publisher with the real Actions environment and `INPUT_KIND=compiler
 | Operation | Handoff |
 | --- | --- |
 | `pin-compiler` | Read the selected source or skip state from the step outputs. Preserve the pin artifact for retries. |
-| `module-plan` | Replay the saved plan. Only replay exit 3 permits a cold checkout plan. This operation can write the catalog and Release assets. It produces `$RUNNER_TEMP/module-plan.json`. |
+| `module-plan` | Set `LEAN_MODULE_ACTIONS_CACHE=1`. Replay the plan for the pinned source. Only a missing Release, a missing plan asset or an empty `starter` permits cold planning. This step can write the catalog and Release assets. It rechecks the checkout before replacing `$RUNNER_TEMP/module-plan.json`. |
 | `compiler-coordinate-prepare` | Read the plan and inventory. Preserve `compiler-resume/module-plan.json` and `compiler-resume/pending.json` under the runner temporary directory. |
 | `compiler-coordinate` | Call the sibling coordinator to dispatch pending work and reconcile results. |
 | `compiler-assigned` | The verified child uses the supplied plan and assignment. Forward `compiler-result/result.json` to the parent. |
