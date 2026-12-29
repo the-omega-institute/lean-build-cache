@@ -1073,3 +1073,54 @@ fn result_download_checks_the_same_observation_before_acceptance() {
         assert_eq!(client.api.exec.delays, [2]);
     }
 }
+
+#[test]
+fn read_delay_respects_quota_and_the_original_retry_hint() {
+    for (hint, remaining, reset, seconds) in [
+        ("10", "0", "130", 31),
+        ("45", "0", "130", 45),
+        ("0", "1", "300", 1),
+        ("3", "0", "+130", 3),
+        ("Thu, 01 Jan 1970 00:00:00 GMT", "2", "200", 1),
+        ("bad date", "0", "130", 60),
+        ("", "0", "90", 60),
+    ] {
+        let header = format!(
+            "HTTP/2 429\nRetry-After: {hint}\nX-RateLimit-Remaining: {remaining}\nX-RateLimit-Reset: {reset}\n\n{{}}"
+        );
+        let mut client = api(vec![
+            response(false, &header, "limited"),
+            response(true, "HTTP/2 200\n\n[]", ""),
+        ]);
+        client.get("actions/runs", false, false).unwrap();
+        assert_eq!(client.exec.delays, [seconds]);
+    }
+    let mut client = api(vec![
+        response(false, "HTTP/2 502\nRetry-After: 500\n\n{}", ""),
+        response(true, "HTTP/2 200\n\n[]", ""),
+    ]);
+    client.get("actions/runs", false, false).unwrap();
+    assert_eq!(client.exec.delays, [1]);
+}
+
+#[test]
+fn paginated_read_extracts_only_a_complete_http_status() {
+    for reason in [
+        "αHTTP 429",
+        "HTTP 429x",
+        "HTTP 502_",
+        "HTTP 5027",
+        "HTTP 4二",
+        "HTTP 50",
+    ] {
+        let mut client = api(vec![response(false, "", reason)]);
+        assert!(client.get("pages", true, false).is_err());
+        assert!(client.exec.delays.is_empty());
+    }
+    let mut client = api(vec![
+        response(false, "", "xHTTP 429; original error (HTTP 502)"),
+        response(true, "[[1]]", ""),
+    ]);
+    assert_eq!(client.get("pages", true, false).unwrap().0, json!([[1]]));
+    assert_eq!(client.exec.delays, [1]);
+}

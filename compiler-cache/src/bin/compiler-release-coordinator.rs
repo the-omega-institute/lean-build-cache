@@ -527,6 +527,119 @@ fn fetch_result<T: ArtifactIo>(io: &mut T, attempt: u8) -> Result<Option<T::Data
     result
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn quota_seconds(reset:Option<u64>, now:i64)->int {
+        match reset {
+            None=>0,
+            Some(epoch)=> {
+                let next = if epoch == u64::MAX {epoch as int} else {epoch+1};
+                let current = if now < 0 {0int} else {now as int};
+                if next > current {next-current}else{0int}
+            },
+        }
+    }
+    spec fn suggested_seconds(base:u64,hint:Option<u64>,date:Option<i64>,now:i64)->int {
+        match hint {
+            Some(n)=>if n==0 {1int} else {n as int},
+            None=>match date {
+                None=>base as int,
+                Some(epoch)=>if epoch-now<=1 {1int}
+                    else if epoch-now > i64::MAX {i64::MAX as int}else{epoch-now},
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(seconds => ensures
+    !limited ==> seconds == base,
+    limited ==> seconds == ({
+        let wait=suggested_seconds(base,hint,date,now);
+        let reset_delay=quota_seconds(reset,now);
+        if wait>reset_delay { wait }else{ reset_delay }
+    }),
+))]
+fn read_delay(
+    base: u64,
+    limited: bool,
+    hint: Option<u64>,
+    date: Option<i64>,
+    reset: Option<u64>,
+    now: i64,
+) -> u64 {
+    if !limited {
+        return base;
+    }
+    let seconds = match hint {
+        Some(n) => {
+            if n == 0 {
+                1
+            } else {
+                n
+            }
+        }
+        None => match date {
+            None => base,
+            Some(epoch) => {
+                let d = epoch as i128 - now as i128;
+                if d < 1 {
+                    1
+                } else if d > i64::MAX as i128 {
+                    i64::MAX as u64
+                } else {
+                    d as u64
+                }
+            }
+        },
+    };
+    if let Some(epoch) = reset {
+        let current = if now < 0 { 0 } else { now as u64 };
+        let next = if epoch == u64::MAX { epoch } else { epoch + 1 };
+        let remaining = if next > current { next - current } else { 0 };
+        if remaining > seconds {
+            return remaining;
+        }
+    }
+    seconds
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(parse => ensures
+    parse == (!pages && bytes@.len()>=5 && bytes@[0]==72 && bytes@[1]==84 &&
+        bytes@[2]==84 && bytes@[3]==80 && bytes@[4]==47)
+))]
+fn included_headers(bytes: &[u8], pages: bool) -> bool {
+    !pages
+        && bytes.len() >= 5
+        && bytes[0] == b'H'
+        && bytes[1] == b'T'
+        && bytes[2] == b'T'
+        && bytes[3] == b'P'
+        && bytes[4] == b'/'
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(time => ensures
+    time.is_none() == (now < i64::MIN + 60),
+    time matches Some(t) ==> t == now-60
+))]
+fn dispatch_window(now: i64) -> Option<i64> {
+    if now < i64::MIN + 60 {
+        None
+    } else {
+        Some(now - 60)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code => ensures
+    code.is_some() == (!before && !after && text@.len()==3 &&
+        (forall|i:int| 0 <= i < 3 ==> 48 <= (#[trigger] text@[i]) <= 57)),
+    code matches Some(n) ==> n == (text@[0]-48)*100+(text@[1]-48)*10+(text@[2]-48),
+))]
+fn http_digits(text: &[u8], before: bool, after: bool) -> Option<u16> {
+    if before || after || text.len() != 3 || !decimal_hint(text) {
+        return None;
+    }
+    Some(u16::from(text[0] - 48) * 100 + u16::from(text[1] - 48) * 10 + u16::from(text[2] - 48))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1017,9 +1130,10 @@ pub mod runtime {
         page: Option<Saved>,
     }
 
+    // verus-boundary e4249240996a43fbe05140ca98874bd64dd5d1a71cbc00f3927a235e9934b8ee Decode the gh wire status and response headers from its stdout using Rust's lossy UTF-8 and numeric codecs. included_headers and first_empty_line select the header and preserve the artifact body.
     fn parse_response(bytes: Vec<u8>, pages: bool) -> Result<(u16, Headers, Vec<u8>)> {
         let mut headers = Headers::new();
-        if pages || !bytes.starts_with(b"HTTP/") {
+        if !included_headers(&bytes, pages) {
             return Ok((0, headers, bytes));
         }
         let (n, body) = first_empty_line(&bytes).ok_or("missing GitHub response body")?;
@@ -1037,6 +1151,7 @@ pub mod runtime {
         }
         Ok((status, headers, bytes[body..].to_vec()))
     }
+    // verus-boundary 86db97a738a7c90707a0d74fcaf43af3571c4c5f5acf9e7433eb95f632f45b33 Format the HTTP status, request id, retry hint and original gh stderr for the process diagnostic.
     fn diagnostic(code: u16, headers: &Headers, message: &str) -> String {
         let mut parts = Vec::new();
         if code != 0 {
@@ -1053,56 +1168,48 @@ pub mod runtime {
             .collect::<Vec<_>>()
             .join(": ")
     }
+    // verus-boundary 900d21a0ced1e844e23a0c2eecd2dabb114946bb24f0ececd60669411a53a4bd Read gh's paginated error text via Unicode string matching and alphanumeric classification. http_digits checks the status token and its word boundaries.
     fn status_in_message(m: &str) -> u16 {
         for (i, _) in m.match_indices("HTTP ") {
             let word = |c: char| c.is_alphanumeric() || c == '_';
             let rest = &m[i + 5..];
-            if m[..i].chars().next_back().is_some_and(word) || rest.chars().nth(3).is_some_and(word)
-            {
-                continue;
-            }
-            if let Some(code) = rest
-                .get(..3)
-                .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|s| s.parse().ok())
+            let before = m[..i].chars().next_back().is_some_and(word);
+            let after = rest.chars().nth(3).is_some_and(word);
+            if let Some(code) =
+                http_digits(rest.as_bytes().get(..3).unwrap_or_default(), before, after)
             {
                 return code;
             }
         }
         0
     }
-    fn delay(headers: &Headers, attempt: u8, limited: bool, now: i64) -> u64 {
-        let mut seconds = read_backoff(attempt, limited);
-        if !limited {
-            return seconds;
-        }
-        if let Some(after) = headers.get("retry-after") {
-            use time::format_description::well_known::Rfc2822;
-            if let Some(n) = after
-                .parse::<u64>()
-                .ok()
-                .filter(|_| decimal_hint(after.as_bytes()))
-            {
-                seconds = n.max(1);
-            } else if let Ok(d) = OffsetDateTime::parse(after, &Rfc2822) {
-                seconds = d.unix_timestamp().saturating_sub(now).max(1) as u64;
-            }
-        }
-        if headers
-            .get("x-ratelimit-remaining")
-            .is_some_and(|v| v == "0")
-        {
-            if let Some(reset) = headers
-                .get("x-ratelimit-reset")
-                .filter(|v| decimal_hint(v.as_bytes()))
-                .and_then(|v| v.parse::<u64>().ok())
-            {
-                seconds = seconds.max(reset.saturating_add(1).saturating_sub(now.max(0) as u64));
-            }
-        }
-        seconds
-    }
 
+    // verus-boundary 75cc30070328f9775486bf41b4ecbc576ee6f85eaed3ab664b8a8c578b8de4d5 Decode quota header fields through the decimal and RFC 2822 timestamp parsers. read_backoff and read_delay decide how many seconds to wait.
+    fn delay(headers: &Headers, attempt: u8, limited: bool, now: i64) -> u64 {
+        use time::format_description::well_known::Rfc2822;
+        let numeric = |s: &String| s.parse::<u64>().ok().filter(|_| decimal_hint(s.as_bytes()));
+        let after = headers.get("retry-after");
+        let hint = after.and_then(numeric);
+        let date = after
+            .and_then(|s| OffsetDateTime::parse(s, &Rfc2822).ok())
+            .map(|d| d.unix_timestamp());
+        let reset = headers
+            .get("x-ratelimit-reset")
+            .filter(|_| {
+                headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|v| v == "0")
+            })
+            .and_then(numeric);
+        read_delay(
+            read_backoff(attempt, limited),
+            limited,
+            hint,
+            date,
+            reset,
+            now,
+        )
+    }
     impl<E: Exec> Api<E> {
         pub fn new(repo: String, exec: E) -> Self {
             Self {
@@ -1204,6 +1311,7 @@ pub mod runtime {
                 attempt += 1;
             }
         }
+        // verus-boundary 98e1320859113357fd7b04796e78a52d6a3665de138cd94f76afc107dd2428ba Deserialize the observed GitHub GET payload using serde_json, preserving empty bodies as JSON null and all response headers.
         pub fn get(
             &mut self,
             path: &str,
@@ -1383,8 +1491,11 @@ pub mod runtime {
         }
         Ok(serde_json::from_slice(&out.stdout)?)
     }
+    // verus-boundary 9fe45350296c85e7665f2d8998f74ba7ab7660f99d46eb26bf6be101b0e7df92 Encode the UTC dispatch_window timestamp with the time crate for GitHub's created filter.
     fn since(now: i64) -> Result<String> {
-        let time = OffsetDateTime::from_unix_timestamp(now - 60)?;
+        let time = OffsetDateTime::from_unix_timestamp(
+            dispatch_window(now).ok_or("invalid dispatch timestamp")?,
+        )?;
         Ok(format!(
             "{:04}-{:02}-{:02}T{:02}%3A{:02}%3A{:02}Z",
             time.year(),
@@ -1415,12 +1526,14 @@ pub mod runtime {
                 last_dispatch: None,
             }
         }
+        // verus-boundary df4faf98f0434bf5a1a70035abea27f375852430e21e2b51425fd05ef2988085 Format the child run title required by the workflow_dispatch API and the installed compiler job matching command.
         fn title(&self, batch: u64, phase: &str) -> String {
             format!(
                 "Compiler release {}/{}/{batch} {phase}",
                 self.parent, self.attempt
             )
         }
+        // verus-boundary 60d7f592b6a3992f0276e54b326a13abead01a8bf7c354e685e61f7175e02f23 Serialize the repository, workflow id and title in the request format of the publisher's child identity validator.
         fn identity(&self, title: &str) -> Value {
             json!({"repo":self.api.repo,"workflow_id":self.workflow_id,"title":title})
         }
