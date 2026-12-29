@@ -23,7 +23,6 @@ tar = { version = "0.4", default-features = false }
 toml = "0.8"
 unicode-general-category = "1"
 
-[dev-dependencies]
 uuid = { version = "=1.29.3", features = ["v4"] }
 
 [[test]]

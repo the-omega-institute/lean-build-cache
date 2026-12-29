@@ -90,7 +90,9 @@ fn backoff(attempt: u32, seconds: u64) -> u64 {
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
-    use crate::module_promotion::compiler_checkpoint::runtime::{publisher, with_job};
+    use crate::module_promotion::compiler_checkpoint::runtime::{
+        cache_version, publisher, with_job,
+    };
     use crate::module_promotion::runtime::Scratch;
     use crate::publication_policy::BRANCH;
     use lean_build_cache::transport::{self, Cache, CacheError};
@@ -119,6 +121,7 @@ pub(crate) mod runtime {
                 prefix: Some("k-retry-"),
                 lookup: false,
                 save: false,
+                preserve: false,
                 catalog: Some("compiler-cache-get catalog restore"),
             }
         }
@@ -342,6 +345,8 @@ pub(crate) mod runtime {
     enum Response {
         Match(String),
         Miss,
+        NoServiceUrl,
+        Unconfirmed,
         Saved,
         Reserved,
         Retry(Duration, bool),
@@ -434,6 +439,7 @@ pub(crate) mod runtime {
         prefix: Option<&'a str>,
         lookup: bool,
         save: bool,
+        preserve: bool,
         catalog: Option<&'a str>,
     }
 
@@ -570,15 +576,28 @@ pub(crate) mod runtime {
             if let Some(secs) = rate {
                 let wait = Duration::from_secs(backoff(attempt, secs))
                     .saturating_add(Duration::from_millis(random()? % 2000));
-                if !self.lookup
+                if !(self.lookup && self.prefix.is_some())
                     && wait < deadline.saturating_duration_since(Instant::now())
                     && !(retried && terminal.is_some())
                 {
                     return Ok(Response::Retry(wait, false));
                 }
+                if self.preserve && success {
+                    return Ok(Response::Unconfirmed);
+                }
                 return Err("Actions Cache retry budget exhausted".into());
             }
-            if terminal.is_some() {
+            if let Some(msg) = terminal {
+                if self.preserve && success {
+                    return Ok(Response::Unconfirmed);
+                }
+                if !self.save
+                    && msg
+                        .to_ascii_lowercase()
+                        .contains("cache service url not found")
+                {
+                    return Ok(Response::NoServiceUrl);
+                }
                 return Err("Actions Cache SDK reported a failure".into());
             }
             if success && reserved {
@@ -639,8 +658,20 @@ pub(crate) mod runtime {
                         .into(),
                 );
             }
+            // @actions/core trims inputs, so refuse an altered key before any request.
+            if request.key.trim() != request.key {
+                return Err("SDK would trim cache key".into());
+            }
+            if request.save {
+                sdk(false)?;
+            }
             let program = sdk(request.save)?;
-            let budget = Instant::now() + Duration::from_secs(if request.lookup { 0 } else { 75 });
+            let budget = Instant::now()
+                + Duration::from_secs(if request.lookup && request.prefix.is_some() {
+                    0
+                } else {
+                    75
+                });
             let mut retried = false;
             let mut attempt = 0;
             loop {
@@ -786,15 +817,17 @@ pub(crate) mod runtime {
                 prefix,
                 lookup: lookup_only,
                 save: false,
+                preserve: false,
                 catalog: catalog_restore,
             };
             match self.run(request).map_err(io_error)? {
                 Response::Match(key) => Ok(Some(key)),
                 Response::Miss => Ok(None),
+                Response::NoServiceUrl => Err(CacheError::NoServiceUrl),
                 _ => Err(CacheError::Io),
             }
         }
-        fn save(&mut self, path: &str, key: &str, _: bool, _: bool) -> Effect<i64> {
+        fn save(&mut self, path: &str, key: &str, _: bool, preserve: bool) -> Effect<i64> {
             match self
                 .run(Request {
                     path,
@@ -802,12 +835,14 @@ pub(crate) mod runtime {
                     prefix: None,
                     lookup: false,
                     save: true,
+                    preserve,
                     catalog: None,
                 })
                 .map_err(io_error)?
             {
                 Response::Saved => Ok(0), // No numeric ID exported. Verify by restoring the original key.
                 Response::Reserved => Ok(-1),
+                Response::Unconfirmed if preserve => Ok(-1),
                 _ => Err(CacheError::Io),
             }
         }
@@ -908,6 +943,60 @@ pub(crate) mod runtime {
             Err(_) if sdk.timed_out => Ok(None),
             Err(error) => Err(format!("compiler cache GET failed: {error:?}").into()),
         }
+    }
+
+    fn module_entry(
+        operation: &str,
+        key: &str,
+        digest: &str,
+        file: &Path,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        let start = Instant::now();
+        if file.as_os_str().is_empty() {
+            return Err("invalid module cache address".into());
+        }
+        let file = std::path::absolute(file)?;
+        let file = filename(&file)?;
+        let branch = format!("refs/heads/{BRANCH}");
+        let refs = publisher(&branch);
+        let mut sdk = Sdk::new(deadline)?;
+        let result = with_job(|job| {
+            transport::module_cache_entry(&mut sdk, &refs, job, operation, key, digest, file)
+        })?;
+        if operation == "module-get" && env::var("LEAN_MODULE_READ_TRACE").as_deref() == Ok("1") {
+            let outcome = match result {
+                Ok(()) => "verified",
+                Err(CacheError::Miss) => "miss",
+                Err(CacheError::Corrupt) => "checksum-mismatch",
+                Err(CacheError::NoServiceUrl) => "no-service-url",
+                Err(CacheError::Copy) => "copy-error",
+                _ => "read-error",
+            };
+            let version = cache_version(&format!("build/lean-cache/modules/{digest}/payload"));
+            eprintln!(
+                "MODULE_CACHE_READ {}",
+                serde_json::json!({"key":key,"version":version,"digest":digest,"result":outcome,"delivered":result.is_ok(),"ms":start.elapsed().as_millis()})
+            );
+        }
+        result.map_err(|error| format!("module cache {operation}: {error:?}").into())
+    }
+
+    pub(crate) fn module_get(key: &str, digest: &str, file: &Path) -> Result<()> {
+        module_entry("module-get", key, digest, file, None)
+    }
+
+    pub(crate) fn module_get_until(
+        key: &str,
+        digest: &str,
+        file: &Path,
+        deadline: Instant,
+    ) -> Result<()> {
+        module_entry("module-get", key, digest, file, Some(deadline))
+    }
+
+    pub(crate) fn module_put(key: &str, digest: &str, file: &Path) -> Result<()> {
+        module_entry("module-put", key, digest, file, None)
     }
 
     fn generation(operation: &str, digest: &str, file: &Path) -> Result<Effect<()>> {

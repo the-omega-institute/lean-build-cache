@@ -122,6 +122,8 @@ mod catalog_transport;
 #[path = "../sparse_manifest.rs"]
 mod sparse_manifest;
 
+#[path = "../staged_asset.rs"]
+mod staged_asset;
 #[path = "../staged_compiler.rs"]
 mod staged_compiler;
 
