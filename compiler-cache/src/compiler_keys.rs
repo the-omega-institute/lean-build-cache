@@ -138,14 +138,13 @@ pub mod runtime {
     impl Package {
         fn load(package: &str, interface: &Path) -> Result<Self> {
             let dir = Path::new(match package {
-                "trureturing" => ".",
                 "reg" => "Reg",
                 "leanInspectorInterface" => {
                     interface.to_str().ok_or("invalid interface directory")?
                 }
                 "leanInspector" => "tools/lean-inspector",
                 "regInspector" => "tools/lean-inspector-reg",
-                _ => return Err(format!("unknown compiler package: {package}").into()),
+                _ => ".",
             });
             let dsl = dir.join("lakefile.lean");
             let config = if dsl.is_file() {
@@ -155,6 +154,9 @@ pub mod runtime {
                     toml::from_str(&fs::read_to_string(dir.join("lakefile.toml"))?)?;
                 serde_json::to_value(input)?
             };
+            if dir == Path::new(".") && config["name"] != package {
+                return Err(format!("unknown compiler package: {package}").into());
+            }
             let file = dir.join("lake-manifest.json");
             let mut lock: Value = if file.is_file() {
                 serde_json::from_slice(&fs::read(file)?)?
