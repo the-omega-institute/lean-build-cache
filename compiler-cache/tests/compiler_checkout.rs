@@ -17,12 +17,19 @@ use std::{
     process::{self, Command},
 };
 
-const REPO: &str = "the-omega-institute/trureturing";
+const REPO: &str = match option_env!("LEAN_CACHE_REPOSITORY") {
+    Some(repo) => repo,
+    None => "the-omega-institute/trureturing",
+};
+const BRANCH: &str = match option_env!("LEAN_CACHE_BRANCH") {
+    Some(branch) => branch,
+    None => "dev",
+};
 const SOURCE: &str = "1234567890abcdef1234567890abcdef12345678";
 
 fn fixture(case: &str) -> Fixture {
     let d = Fixture::new(case);
-    for name in ["git", "gh", "node", "python3"] {
+    for name in ["git", "gh", "node", "python3", "zstd"] {
         symlink(env::current_exe().unwrap(), d.0.join(name)).unwrap();
     }
     d
@@ -33,6 +40,15 @@ fn command(d: &Fixture, op: &str) -> Command {
     cmd.current_dir(&d.0)
         .arg(op)
         .env_clear()
+        .env("GITHUB_REPOSITORY", REPO)
+        .env("GITHUB_REF", format!("refs/heads/{BRANCH}"))
+        .env("GITHUB_EVENT_NAME", "push")
+        .env("GITHUB_REF_PROTECTED", "true")
+        .env("STRATALINT_CACHE_WRITES", "true")
+        .env(
+            "GITHUB_WORKFLOW_REF",
+            format!("{REPO}/.github/workflows/cache-release-publish.yml@refs/heads/{BRANCH}"),
+        )
         .env("PATH", &d.0)
         .env("HOME", &d.0)
         .env("TMPDIR", &d.0)
@@ -271,6 +287,31 @@ fn compiler_unit_receipts() {
     );
     let mut row = json!({"key":asset,"asset":asset,"fingerprint":key,"members":["A","C"],"artifact_kind":"compiler","version":"actions-cache","sha256":digest,"bytes":12});
     assert_eq!(run(&plan), json!({(key.clone()):row}));
+    if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+        dir.file("limited", "");
+        dir.file("second-page", "");
+        dir.file("list-calls", "");
+        let limited = invoke(&plan);
+        assert!(limited.status.success(), "{limited:?}");
+        assert!(String::from_utf8_lossy(&limited.stderr).contains("inventory page 1 rate limited"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&limited.stdout).unwrap(),
+            json!({(key.clone()):row})
+        );
+        assert_eq!(
+            fs::read_to_string(dir.0.join("list-calls")).unwrap(),
+            "1\n1\n2\n"
+        );
+        fs::remove_file(dir.0.join("second-page")).unwrap();
+        dir.file("gzip", "");
+        assert_eq!(run(&plan), json!({(key.clone()):row}));
+        dir.file("denied", "");
+        let denied = invoke(&plan);
+        assert_eq!(denied.status.code(), Some(1));
+        assert!(denied.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("Forbidden (HTTP 403)"));
+        fs::remove_file(dir.0.join("denied")).unwrap();
+    }
     dir.file("receipt-units", "invalid");
     let invalid = invoke(&plan);
     assert_eq!(invalid.status.code(), Some(1));
@@ -298,7 +339,7 @@ fn compiler_unit_receipts() {
 
 fn stage_candidate_before_final_publication() {
     let source = "a".repeat(40);
-    let repo = "the-omega-institute/trureturing";
+    let repo = REPO;
     for (case, writes, ok) in [
         ("initial", "upload\ncache\n", true),
         ("cold", "upload\ncache\n", true),
@@ -590,7 +631,7 @@ fn stage_candidate_before_final_publication() {
             .env("HASH", &hash)
             .env("GITHUB_REPOSITORY", repo)
             .env("GITHUB_EVENT_NAME", "workflow_dispatch")
-            .env("GITHUB_REF", "refs/heads/dev")
+            .env("GITHUB_REF", format!("refs/heads/{BRANCH}"))
             .env(
                 "GITHUB_REF_PROTECTED",
                 if case == "unprotected" {
@@ -601,7 +642,9 @@ fn stage_candidate_before_final_publication() {
             )
             .env(
                 "GITHUB_WORKFLOW_REF",
-                format!("{repo}/.github/workflows/{workflow}-release-publish.yml@refs/heads/dev"),
+                format!(
+                    "{repo}/.github/workflows/{workflow}-release-publish.yml@refs/heads/{BRANCH}"
+                ),
             )
             .env("STRATALINT_CACHE_WRITES", "true")
             .output()
@@ -804,9 +847,72 @@ fn stage_gh(args: &[&str], case: &str) {
     }
 }
 
+// test-generation.mjs:513–635. Exercise the original list operation via
+// compiler-receipts, including pagination before filtering and an unavailable page.
+fn inventory(endpoint: &str) {
+    let prefix = "lean-compiler-unit-v1-";
+    let base = format!(
+        "repos/{REPO}/actions/caches?sort=created_at&direction=asc&ref=refs%2Fheads%2F{}&per_page=100&key={prefix}&page=",
+        BRANCH.replace('/', "%2F")
+    );
+    let page = endpoint.strip_prefix(&base).unwrap();
+    append("list-calls", page);
+    if Path::new("limited").exists() {
+        fs::remove_file("limited").unwrap();
+        print!("HTTP/2.0 403 Forbidden\r\nRetry-After: 0\r\n\r\n{{}}");
+        eprintln!("gh: API rate limit exceeded (HTTP 403)");
+        process::exit(1);
+    }
+    if Path::new("denied").exists() {
+        eprintln!("gh: Forbidden (HTTP 403)");
+        process::exit(1);
+    }
+    let raw = if Path::new("units").exists() {
+        fs::read("units").unwrap()
+    } else if Path::new("receipt-units").exists() {
+        fs::read("receipt-units").unwrap()
+    } else {
+        b"[]".to_vec()
+    };
+    print!("HTTP/2.0 200 OK\r\n\r\n");
+    let Ok(units) = serde_json::from_slice::<Vec<Value>>(&raw) else {
+        print!("invalid");
+        return;
+    };
+    let reference = format!("refs/heads/{BRANCH}");
+    let version = if Path::new("gzip").exists() {
+        "d6abaff4ffe87209ef558eb8178930275705eb0e0e2d257e45238b4a6c84b8f4"
+    } else {
+        "2bff694f94e00efede1e8ef17bcacd9609433a36c11ffc4428ae221ba7377120"
+    };
+    let mut rows = Vec::new();
+    if Path::new("second-page").exists() && page == "1" {
+        rows.resize(100, json!({"ref":"refs/heads/pr"}));
+    } else {
+        for unit in units {
+            let id = unit["id"].as_str().unwrap();
+            let sha = unit["sha256"].as_str().unwrap();
+            let bytes = unit["bytes"].as_u64().unwrap();
+            let key = format!("{prefix}{id}-{sha}-{bytes}");
+            let wrong = key.replace(sha, &"0".repeat(64));
+            rows.extend([
+                json!({"key":wrong,"ref":"refs/heads/pr","version":version}),
+                json!({"key":wrong,"ref":reference,"version":"different"}),
+                json!({"key":format!("{wrong}x"),"ref":reference,"version":version}),
+                json!({"key":key.replace(sha,"bad"),"ref":reference,"version":version}),
+                json!({"key":format!("{key}-retry-0001020304050607"),"ref":reference,"version":version}),
+            ]);
+        }
+    }
+    print!("{}", json!({"actions_caches":rows}));
+}
+
 fn gh(args: &[&str]) {
     assert_eq!(env::var("GH_HOST").unwrap(), "github.com");
     assert_eq!(env::var("GH_PROMPT_DISABLED").unwrap(), "1");
+    if let ["api", "--include", endpoint] = args {
+        return inventory(endpoint);
+    }
     if let Ok(case) = env::var("CASE") {
         return stage_gh(args, &case);
     }
@@ -873,6 +979,12 @@ fn main() {
         "node" => node(&args),
         "gh" => gh(&args),
         "python3" => historical_worker(&args),
+        "zstd" => {
+            assert_eq!(args, ["--quiet", "--version"]);
+            if !Path::new("gzip").exists() {
+                eprintln!("zstd version 1.5.7");
+            }
+        }
         name if name.starts_with("compiler_checkout-") => {
             compiler_unit_receipts();
             pending_compiler_lanes();

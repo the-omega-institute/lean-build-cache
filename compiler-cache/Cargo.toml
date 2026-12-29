@@ -9,6 +9,8 @@ license = "Apache-2.0"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
 
 [dependencies]
+lean-build-cache = { path = ".." }
+process_control = "=5.2.0"
 base64 = "0.22.1"
 rustix = { version = "1", features = ["fs"] }
 flate2 = { version = "1", default-features = false, features = ["zlib"] }

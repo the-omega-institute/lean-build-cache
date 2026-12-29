@@ -1,4 +1,6 @@
 //! Protected transfer and promotion of a module index.
+#[path = "compiler_checkpoint.rs"]
+pub(crate) mod compiler_checkpoint;
 use crate::publication_policy::{equal_bytes, lowercase_hex};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -2646,6 +2648,9 @@ pub mod runtime {
     }
 
     pub(crate) fn compiler_inventory(kind: &str) -> Result<Value> {
+        if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+            return compiler_checkpoint::runtime::compiler_entries(kind);
+        }
         let scratch = Scratch::new()?;
         let file = scratch.0.canonicalize()?.join("entries.json");
         let output = Command::new("node")
