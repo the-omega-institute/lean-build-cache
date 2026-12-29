@@ -4,7 +4,7 @@
 //! The publication binary and its sibling coordinator replace mise and the
 //! Python launcher. The pinned selector, workers and their arguments are unchanged.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 pub(crate) enum Operation {
     Prepare,
@@ -80,6 +80,322 @@ fn inline_size(bytes: usize) -> bool {
     bytes <= 64 * 1024 * 1024
 }
 
+// Environment snapshot as in runCompilerDispatch. Paths and process I/O
+// stay in the adapter. The proof observes each result, including failures.
+struct Inputs<'a> {
+    matrices: &'a str,
+    active: &'a str,
+    units: &'a str,
+    shards: &'a str,
+    phase: &'a str,
+    bundle: &'a str,
+    digest: &'a str,
+    inline: &'a str,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn option<'a>(args: Seq<&'a str>, flag: &'a str, value: &'a str) -> Seq<&'a str> {
+    if value@ == ""@ { args } else { args.push(flag).push(value) }
+}
+
+spec fn flags<'a>(input: &Inputs<'a>) -> Seq<&'a str> {
+    let args = if input.matrices@ == "true"@ { seq!["--matrix"] } else { seq![] };
+    let args = option(args, "--max-active", input.active);
+    let args = option(args, "--units-per-batch", input.units);
+    option(args, "--shards-per-batch", input.shards)
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(args)@ == option(old(args)@, flag, value),
+))]
+fn push_option<'a>(args: &mut Vec<&'a str>, flag: &'a str, value: &'a str) {
+    if value != "" {
+        args.push(flag);
+        args.push(value);
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(args => ensures args@ == flags(input)))]
+fn coordinator_flags<'a>(input: &Inputs<'a>) -> Vec<&'a str> {
+    let mut args = Vec::new();
+    if input.matrices == "true" {
+        args.push("--matrix");
+    }
+    push_option(&mut args, "--max-active", input.active);
+    push_option(&mut args, "--units-per-batch", input.units);
+    push_option(&mut args, "--shards-per-batch", input.shards);
+    args
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(is_digest => ensures
+    is_digest == (bytes@.len() >= 7 && bytes@.subrange(0,7) == "sha256:".spec_bytes())
+))]
+fn bundle_digest(bytes: &[u8]) -> bool {
+    bytes.len() >= 7 && crate::publication_policy::equal_bytes(&bytes[0..7], "sha256:".as_bytes())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+enum Call<E,V> {
+    Prepare(Result<(),E>),
+    Producer(Result<bool,E>),
+    Move(Result<(),E>),
+    Attempt(Result<(),E>),
+    Coordinate(Seq<Seq<char>>,Result<(),E>),
+    Bundle(bool,Result<(),E>),
+    Select(Result<(String,V,bool),E>),
+    Parse(Seq<char>,Result<(String,V,bool),E>),
+    Directory(Result<(),E>),
+    Receipt(Receipts,Result<(),E>),
+    Save(V,Result<(),E>),
+    Lookup(Result<bool,E>),
+    Worker(Seq<char>,Option<bool>,Result<(),E>),
+}
+
+trait Dispatch {
+    type Error;
+    type Values;
+    spec fn calls(&self) -> Seq<Call<Self::Error,Self::Values>>;
+    fn invalid(&self, message: &'static str) -> Self::Error;
+    fn prepare(&mut self) -> (r: Result<(),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Prepare(r));
+    fn producer(&mut self) -> (r: Result<bool,Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Producer(r));
+    fn move_producer(&mut self) -> (r: Result<(),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Move(r));
+    fn parent_attempt(&mut self) -> (r: Result<(),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Attempt(r));
+    fn coordinate(&mut self, args: Vec<&str>) -> (r: Result<(),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Coordinate(args@.map_values(|s: &str| s@),r));
+    fn bundle_index(&mut self, bundle: &str) -> (r: Result<(),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Bundle(true,r));
+    fn inline_bundle(&mut self, bundle: &str) -> (r: Result<(),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Bundle(false,r));
+    fn select(&mut self) -> (r: Result<(String,Self::Values,bool),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Select(r));
+    fn parse(&mut self, phase: &str) -> (r: Result<(String,Self::Values,bool),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Parse(phase@,r)),
+            r is Ok ==> r->Ok_0.0@ == phase@;
+    fn directory(&mut self) -> (r: Result<(),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Directory(r));
+    fn receipt_index(&mut self, digest: &str) -> (r: Result<(),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Receipt(Receipts::Digest,r));
+    fn inline_receipts(&mut self, data: &str) -> (r: Result<(),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Receipt(Receipts::Inline,r));
+    fn plan_receipts(&mut self) -> (r: Result<(),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Receipt(Receipts::FromPlan,r));
+    fn save(&mut self, values: Self::Values) -> (r: Result<(),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Save(values,r));
+    fn lookup(&mut self) -> (r: Result<bool,Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Lookup(r));
+    fn worker(&mut self, name: &str, lookup: Option<bool>) -> (r: Result<(),Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Worker(name@,lookup,r));
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Dispatch {
+    type Error;
+    type Values;
+    fn invalid(&self, message: &'static str) -> Self::Error;
+    fn prepare(&mut self) -> Result<(), Self::Error>;
+    fn producer(&mut self) -> Result<bool, Self::Error>;
+    fn move_producer(&mut self) -> Result<(), Self::Error>;
+    fn parent_attempt(&mut self) -> Result<(), Self::Error>;
+    fn coordinate(&mut self, args: Vec<&str>) -> Result<(), Self::Error>;
+    fn bundle_index(&mut self, bundle: &str) -> Result<(), Self::Error>;
+    fn inline_bundle(&mut self, bundle: &str) -> Result<(), Self::Error>;
+    fn select(&mut self) -> Result<(String, Self::Values, bool), Self::Error>;
+    fn parse(&mut self, phase: &str) -> Result<(String, Self::Values, bool), Self::Error>;
+    fn directory(&mut self) -> Result<(), Self::Error>;
+    fn receipt_index(&mut self, digest: &str) -> Result<(), Self::Error>;
+    fn inline_receipts(&mut self, data: &str) -> Result<(), Self::Error>;
+    fn plan_receipts(&mut self) -> Result<(), Self::Error>;
+    fn save(&mut self, values: Self::Values) -> Result<(), Self::Error>;
+    fn lookup(&mut self) -> Result<bool, Self::Error>;
+    fn worker(&mut self, name: &str, lookup: Option<bool>) -> Result<(), Self::Error>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn prepared<E,V>(log: Seq<Call<E,V>>, i: int, out: Result<(),E>) -> bool {
+    let n = log.len() - i;
+    n >= 1 && match log[i] {
+        Call::Prepare(Err(e)) => n == 1 && out == Err(e),
+        Call::Prepare(Ok(())) => n >= 2 && match log[i+1] {
+            Call::Producer(Err(e)) => n == 2 && out == Err(e),
+            Call::Producer(Ok(false)) => n == 2 && out == Ok(()),
+            Call::Producer(Ok(true)) => n >= 3 && match log[i+2] {
+                Call::Move(Err(e)) => n == 3 && out == Err(e),
+                Call::Move(Ok(())) => n == 4 && log[i+3] == Call::<E,V>::Attempt(out),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+spec fn worker<E,V>(log: Seq<Call<E,V>>, i: int, values: V, units: bool, out: Result<(),E>) -> bool {
+    let n = log.len() - i;
+    n >= 1 && match log[i] {
+        Call::Save(v,r) => v == values && match r {
+            Err(e) => n == 1 && out == Err(e),
+            Ok(()) => n >= 2 && if !units {
+                n == 2 && log[i+1] == Call::<E,V>::Worker("run-compiler-shard-batch"@,None,out)
+            } else {
+                match log[i+1] {
+                    Call::Lookup(Err(e)) => n == 2 && out == Err(e),
+                    Call::Lookup(Ok(b)) => n == 3 && log[i+2] == Call::<E,V>::Worker("run-compiler-units"@,Some(b),out),
+                    _ => false,
+                }
+            },
+        },
+        _ => false,
+    }
+}
+
+spec fn receipts<E,V>(log: Seq<Call<E,V>>, i: int, input: &Inputs, values: V, units: bool, out: Result<(),E>) -> bool {
+    let digest = input.digest@ != ""@;
+    let inline = input.inline@ != ""@;
+    if digest && inline {
+        log.len() == i && out is Err
+    } else if !digest && !inline && input.phase@ == "matrix"@ {
+        worker(log,i,values,units,out)
+    } else {
+        log.len() > i && match log[i] {
+            Call::Receipt(source,r) => source == (if digest { Receipts::Digest } else if inline { Receipts::Inline } else { Receipts::FromPlan })
+                && match r {
+                    Err(e) => log.len() == i+1 && out == Err(e),
+                    Ok(()) => worker(log,i+1,values,units,out),
+                },
+            _ => false,
+        }
+    }
+}
+
+spec fn assigned<E,V>(log: Seq<Call<E,V>>, i: int, input: &Inputs, row: Result<(String,V,bool),E>, out: Result<(),E>) -> bool {
+    match row {
+        Err(e) => log.len() == i && out == Err(e),
+        Ok((phase,values,valid)) => {
+            let units = phase@ == "units"@;
+            if !valid || (!units && phase@ != "shards"@) {
+                log.len() == i && out is Err
+            } else {
+                log.len() > i && match log[i] {
+                    Call::Directory(Err(e)) => log.len() == i+1 && out == Err(e),
+                    Call::Directory(Ok(())) => receipts(log,i+1,input,values,units,out),
+                    _ => false,
+                }
+            }
+        },
+    }
+}
+
+spec fn dispatched<E,V>(log: Seq<Call<E,V>>, i: int, operation: Operation, input: &Inputs, out: Result<(),E>) -> bool {
+    match operation {
+        Operation::Prepare => prepared(log,i,out),
+        Operation::Coordinate => log.len() == i+1 && log[i] == Call::<E,V>::Coordinate(flags(input).map_values(|s: &str| s@),out),
+        Operation::Assigned => if input.phase@ != "matrix"@ {
+            log.len() > i && match log[i] {
+                Call::Parse(p,r) => p == input.phase@ && (r is Ok ==> r->Ok_0.0@ == p)
+                    && assigned(log,i+1,input,r,out),
+                _ => false,
+            }
+        } else if input.bundle@ == ""@ {
+            log.len() == i && out is Err
+        } else {
+            let bytes = input.bundle.spec_bytes();
+            log.len() > i && match log[i] {
+                Call::Bundle(digest,r) => digest == (bytes.len() >= 7 && bytes.subrange(0,7) == "sha256:".spec_bytes())
+                    && match r {
+                        Err(e) => log.len() == i+1 && out == Err(e),
+                        Ok(()) => log.len() >= i+2 && match log[i+1] {
+                            Call::Select(row) => assigned(log,i+2,input,row,out),
+                            _ => false,
+                        },
+                    },
+                _ => false,
+            }
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    forall|j:int| 0 <= j < old(io).calls().len() ==> (#[trigger] final(io).calls()[j]) == old(io).calls()[j],
+    assigned(final(io).calls(),old(io).calls().len() as int,input,row,out),
+))]
+fn run_assigned<D: Dispatch>(
+    io: &mut D,
+    input: &Inputs,
+    row: Result<(String, D::Values, bool), D::Error>,
+) -> Result<(), D::Error> {
+    let (phase, values, valid) = row?;
+    let units = match worker_phase(phase.as_str(), valid) {
+        Some(units) => units,
+        None => return Err(io.invalid("invalid compiler assignment")),
+    };
+    io.directory()?;
+    match receipt_input(
+        input.digest != "",
+        input.inline != "",
+        input.phase == "matrix",
+    ) {
+        None => return Err(io.invalid("multiple compiler receipt inputs")),
+        Some(Receipts::Digest) => io.receipt_index(input.digest)?,
+        Some(Receipts::Inline) => io.inline_receipts(input.inline)?,
+        Some(Receipts::FromPlan) => io.plan_receipts()?,
+        Some(Receipts::Selected) => {}
+    }
+    io.save(values)?;
+    if units {
+        let lookup = io.lookup()?;
+        io.worker("run-compiler-units", Some(lookup))
+    } else {
+        io.worker("run-compiler-shard-batch", None)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    dispatched(final(io).calls(),old(io).calls().len() as int,operation,input,out),
+))]
+fn run_compiler_dispatch<D: Dispatch>(
+    io: &mut D,
+    operation: Operation,
+    input: &Inputs,
+) -> Result<(), D::Error> {
+    match operation {
+        Operation::Prepare => {
+            io.prepare()?;
+            if io.producer()? {
+                io.move_producer()?;
+                io.parent_attempt()?;
+            }
+            Ok(())
+        }
+        Operation::Coordinate => io.coordinate(coordinator_flags(input)),
+        Operation::Assigned => {
+            let row = if input.phase == "matrix" {
+                if input.bundle == "" {
+                    return Err(io.invalid("missing compiler matrix bundle"));
+                }
+                if bundle_digest(input.bundle.as_bytes()) {
+                    io.bundle_index(input.bundle)?;
+                } else {
+                    io.inline_bundle(input.bundle)?;
+                }
+                io.select()
+            } else {
+                io.parse(input.phase)
+            };
+            run_assigned(io, input, row)
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -121,6 +437,7 @@ pub(crate) mod runtime {
 
     struct Runner;
     impl Actions for Runner {
+        // verus-boundary 53d30635b4673df72ebcb6a0c8c7ae0ee9f24ad639983c511b50b42bf0b309fa Capture bounded child stdout or inherit the runner streams and return the process exit status.
         fn execute(&mut self, cmd: &mut Command, capture: bool) -> Result<Vec<u8>> {
             if capture {
                 return crate::plan_action::runtime::capture(cmd, MAX_BUFFER)
@@ -132,6 +449,7 @@ pub(crate) mod runtime {
             }
             Ok(Vec::new())
         }
+        // verus-boundary df94a08e91c9f507aa9c9f7b040f31c78681351f4a6e9104a9d4c601810bcc1a Delegate the digest and destination to the Actions checkpoint SDK and forward its typed I/O result.
         fn generation(
             &mut self,
             digest: &str,
@@ -139,6 +457,7 @@ pub(crate) mod runtime {
         ) -> Result<std::result::Result<(), CacheError>> {
             assigned_receipts(digest, path)
         }
+        // verus-boundary 12ab805d2a08fea9449989f4d61ceb664cb9269bb1c8c8cdada25e974bb9918a Observe the checkpoint SDK's unit lookup setting for this runner.
         fn lookup(&mut self) -> Result<bool> {
             compiler_lookup_in_dev()
         }
@@ -147,6 +466,7 @@ pub(crate) mod runtime {
     #[derive(Debug)]
     struct Generation(CacheError, String);
     impl fmt::Display for Generation {
+        // verus-boundary 3d3dbb4dccb76a0c2e475542ee09b06660c3536a72488b93472cef3ddcf6c68e Render the generation index SDK diagnostic and digest for stderr.
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             let message = match self.0 {
                 CacheError::Miss => "missing Actions generation index",
@@ -157,6 +477,7 @@ pub(crate) mod runtime {
         }
     }
     impl Error for Generation {}
+    // verus-boundary fb559a4f2a928320920382173b3bf930e47b13e3906c210fd6e9fee53a26e008 Write the observed error to stderr and expose the transport CacheError::exit_code result or ordinary process failure.
     fn failure(error: Box<dyn Error>) -> u8 {
         eprintln!("LEAN_ACTIONS_SHARDS {error}");
         error
@@ -164,11 +485,13 @@ pub(crate) mod runtime {
             .map_or(1, |e| e.0.exit_code())
     }
 
+    // verus-boundary 4b096643ed3a6fea3f895e990bdedcf05415b7fe919c298510672944c21b5b1d Adapt the SDK generation response to the runner error type and preserve the failed digest.
     fn generation_index(io: &mut impl Actions, digest: &str, path: &Path) -> Result<()> {
         io.generation(digest, path)?
             .map_err(|e| Generation(e, digest.to_owned()).into())
     }
 
+    // verus-boundary 5f00d45f5da921fad37af0083d2a589df5f4d8b430f5a403bedb2b8b5a3ceb00 Decode Node-compatible base64 and bounded gzip bytes and write the caller-selected temporary file using the verified inline_size bound.
     fn inline_file(encoded: &str, path: &Path) -> Result<()> {
         // Buffer.from(..., "base64") also accepts URL-safe and unpadded input.
         let mut input: Vec<u8> = encoded
@@ -200,111 +523,20 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    fn matrix_assignment(
-        io: &mut impl Actions,
-        launcher: &Path,
-        bundle: &str,
-        plan: &Path,
-        receipts: &Path,
-    ) -> Result<Value> {
-        let path = plan.with_file_name("compiler-bundle.json");
-        if bundle.is_empty() {
-            return Err("missing compiler matrix bundle".into());
-        }
-        if let Some(digest) = bundle.strip_prefix("sha256:") {
-            generation_index(io, digest, &path)?;
-        } else {
-            inline_file(bundle, &path)?;
-        }
-        let selected = io.execute(
-            Command::new(launcher)
-                .arg("select-compiler-matrix")
-                .arg(plan)
-                .arg(path)
-                .arg(receipts)
-                .env("LEAN_MODULE_ACTIONS_CACHE", "1"),
-            true,
-        )?;
-        Ok(serde_json::from_slice(&selected)?)
+    struct Publisher<'a, A: Actions> {
+        io: &'a mut A,
+        temp: &'a Path,
+        launcher: &'a Path,
+        env: &'a dyn Fn(&str) -> Option<String>,
     }
 
-    fn run_compiler_dispatch(
-        io: &mut impl Actions,
-        operation: Operation,
-        temp: &Path,
-        launcher: &Path,
-        env: impl Fn(&str) -> Option<String>,
-    ) -> Result<()> {
-        let plan = temp.join("module-plan.json");
-        let resume = temp.join("compiler-resume");
-        let input = |key: &str| env(key).unwrap_or_default();
-        if !matches!(operation, Operation::Assigned) {
-            let mut controller =
-                Command::new(launcher.with_file_name("compiler-release-coordinator"));
-            controller.env("LEAN_MODULE_ACTIONS_CACHE", "1");
-            if matches!(operation, Operation::Prepare) {
-                io.execute(
-                    controller
-                        .args(["--prepare-only", "--plan"])
-                        .arg(plan)
-                        .arg("--directory")
-                        .arg(&resume),
-                    false,
-                )?;
-                let entries = fs::read_dir(temp)?
-                    .map(|entry| entry.map(|e| e.file_name()))
-                    .collect::<std::io::Result<Vec<_>>>()?;
-                if entries.iter().any(|name| name == "compiler-producer") {
-                    let destination = resume.join("compiler-producer");
-                    fs::rename(temp.join("compiler-producer"), &destination)?;
-                    let attempt = env("GITHUB_RUN_ATTEMPT").unwrap_or_else(|| "undefined".into());
-                    fs::write(destination.join("parent-attempt"), format!("{attempt}\n"))?;
-                }
-            } else {
-                controller
-                    .arg("--plan")
-                    .arg(resume.join("module-plan.json"))
-                    .arg("--pending")
-                    .arg(resume.join("pending.json"));
-                if input("COMPILER_DISPATCH_MATRICES") == "true" {
-                    controller.arg("--matrix");
-                }
-                for (name, flag) in [
-                    ("COMPILER_MAX_ACTIVE", "--max-active"),
-                    ("COMPILER_UNITS_PER_BATCH", "--units-per-batch"),
-                    ("COMPILER_SHARDS_PER_BATCH", "--shards-per-batch"),
-                ] {
-                    let value = input(name);
-                    if !value.is_empty() {
-                        controller.arg(flag).arg(value);
-                    }
-                }
-                io.execute(&mut controller, false)?;
-            }
-            return Ok(());
-        }
-
-        let receipts = temp.join("compiler-receipts.json");
-        let phase = input("COMPILER_PHASE");
-        let matrix = phase == "matrix";
-        let (phase, mut assignments) = if matrix {
-            let mut selected =
-                matrix_assignment(io, launcher, &input("COMPILER_BUNDLE"), &plan, &receipts)?;
-            (
-                selected["phase"].as_str().unwrap_or_default().to_owned(),
-                selected
-                    .get_mut("assignment")
-                    .ok_or("invalid compiler assignment")?
-                    .take(),
-            )
-        } else {
-            (phase, serde_json::from_str(&input("COMPILER_ASSIGNMENT"))?)
-        };
+    // JSON.parse and Number.isSafeInteger also accept 1e1 and -0. Decode
+    // those spellings before applying the pinned selector's value checks.
+    // verus-boundary a03c6407fa9e89d1b1fa21c44d6172d711038a2eba1a2a7e3a52d475568f9aa7 Decode the JSON assignment array with Node numeric spelling and forward the original compiler_matrix::validate_values observation for worker_phase.
+    fn assignment(phase: String, mut assignments: Value) -> Result<(String, Value, bool)> {
         let values = assignments
             .as_array_mut()
             .ok_or("invalid compiler assignment")?;
-        // JSON.parse + Number.isSafeInteger accept e.g. 1e1 and -0.
-        // Normalize before the original distinctness and safe-integer checks.
         if phase == "shards" {
             for value in values.iter_mut() {
                 if let Some(n) = value.as_f64().filter(|n| *n >= 0.0 && n.fract() == 0.0) {
@@ -313,49 +545,204 @@ pub(crate) mod runtime {
             }
         }
         let valid = crate::compiler_matrix::runtime::validate_values(&phase, values).is_ok();
-        let units = worker_phase(&phase, valid).ok_or("invalid compiler assignment")?;
-        let directory = temp.join("compiler-result");
-        fs::create_dir_all(&directory)?;
-        let result = directory.join("result.json");
-        let digest = input("COMPILER_RECEIPT_DIGEST");
-        let inline = input("COMPILER_RECEIPTS");
-        match receipt_input(!digest.is_empty(), !inline.is_empty(), matrix)
-            .ok_or("multiple compiler receipt inputs")?
-        {
-            Receipts::Digest => generation_index(io, &digest, &receipts)?,
-            Receipts::Inline => inline_file(&inline, &receipts)?,
-            Receipts::FromPlan => {
-                let data = io.execute(
-                    Command::new(launcher)
-                        .arg("compiler-receipts")
-                        .arg(&plan)
-                        .env("LEAN_MODULE_ACTIONS_CACHE", "1"),
-                    true,
-                )?;
-                fs::write(&receipts, data)?;
-            }
-            Receipts::Selected => {}
-        }
-        let assignment = temp.join("compiler-assignment.json");
-        fs::write(&assignment, serde_json::to_vec(values)?)?;
-        let mut cmd = Command::new(launcher);
-        cmd.env("LEAN_MODULE_ACTIONS_CACHE", "1");
-        if units {
-            cmd.env(
-                "LEAN_COMPILER_UNIT_LOOKUP",
-                if io.lookup()? { "1" } else { "0" },
-            );
-            cmd.arg("run-compiler-units");
-        } else {
-            cmd.arg("run-compiler-shard-batch");
-        }
-        io.execute(
-            cmd.arg(plan).arg(assignment).arg(receipts).arg(result),
-            false,
-        )?;
-        Ok(())
+        Ok((phase, assignments, valid))
     }
 
+    impl<A: Actions> Dispatch for Publisher<'_, A> {
+        type Error = Box<dyn Error>;
+        type Values = Value;
+
+        // verus-boundary 6827e54b43e58ebaaff6aafbd65923661531cb2b7d72c8f9ea6e57e642116f19 Convert the verified action's diagnostic string to the runner error type.
+        fn invalid(&self, message: &'static str) -> Self::Error {
+            message.into()
+        }
+
+        // verus-boundary 5ae32435b570f2333a51d5b72c5230f81203b386f6574e3e7ed3b67d5c0ee138 Run the sibling coordinator with --prepare-only and the two original paths and forward its status.
+        fn prepare(&mut self) -> Result<()> {
+            self.io.execute(
+                Command::new(self.launcher.with_file_name("compiler-release-coordinator"))
+                    .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+                    .args(["--prepare-only", "--plan"])
+                    .arg(self.temp.join("module-plan.json"))
+                    .arg("--directory")
+                    .arg(self.temp.join("compiler-resume")),
+                false,
+            )?;
+            Ok(())
+        }
+
+        // verus-boundary 974b12f05b7dc1501052b1d9692349cb952bf2584b8528d94673307f4e40e9da Observe the compiler-producer directory entry in RUNNER_TEMP and report directory read errors.
+        fn producer(&mut self) -> Result<bool> {
+            let entries = fs::read_dir(self.temp)?
+                .map(|entry| entry.map(|e| e.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            Ok(entries.iter().any(|name| name == "compiler-producer"))
+        }
+
+        // verus-boundary c3ec3aaa1f947f3d1b2bdd4cec144a903d9ef60adcc7214db8ac3ba732fc5f52 Rename compiler-producer into compiler-resume and return the OS result.
+        fn move_producer(&mut self) -> Result<()> {
+            Ok(fs::rename(
+                self.temp.join("compiler-producer"),
+                self.temp.join("compiler-resume/compiler-producer"),
+            )?)
+        }
+
+        // verus-boundary 539578888aabc0373e266d45b87a1f162de3e103be737129752c265c8bf20f70 Write the observed GITHUB_RUN_ATTEMPT and trailing newline into the moved producer.
+        fn parent_attempt(&mut self) -> Result<()> {
+            let attempt = (self.env)("GITHUB_RUN_ATTEMPT").unwrap_or_else(|| "undefined".into());
+            Ok(fs::write(
+                self.temp
+                    .join("compiler-resume/compiler-producer/parent-attempt"),
+                format!("{attempt}\n"),
+            )?)
+        }
+
+        // verus-boundary 4e832978fe8cdca8407b37e588a604cfd0037ae09f7b6a8d1b4bc8d3547cc3b0 Pass the plan, pending file and verified optional arguments verbatim to the sibling coordinator.
+        fn coordinate(&mut self, args: Vec<&str>) -> Result<()> {
+            let resume = self.temp.join("compiler-resume");
+            self.io.execute(
+                Command::new(self.launcher.with_file_name("compiler-release-coordinator"))
+                    .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+                    .arg("--plan")
+                    .arg(resume.join("module-plan.json"))
+                    .arg("--pending")
+                    .arg(resume.join("pending.json"))
+                    .args(args),
+                false,
+            )?;
+            Ok(())
+        }
+
+        // verus-boundary b7c26ceda27d2724ce53877befc457281b3ff9f7f917dbaee3f34a612d257a43 Decode the sha256 wire prefix and invoke the SDK for the compiler-bundle.json destination.
+        fn bundle_index(&mut self, bundle: &str) -> Result<()> {
+            let digest = bundle
+                .strip_prefix("sha256:")
+                .ok_or("missing compiler matrix bundle")?;
+            generation_index(self.io, digest, &self.temp.join("compiler-bundle.json"))
+        }
+
+        // verus-boundary fbcc4fbad958754a371bcd4d5336595f9b471bedb956bc9550b2c057bd169dc1 Decode and write the inline bundle to compiler-bundle.json.
+        fn inline_bundle(&mut self, bundle: &str) -> Result<()> {
+            inline_file(bundle, &self.temp.join("compiler-bundle.json"))
+        }
+
+        // verus-boundary ca8b9033c5c30942c1d1a380293a3f608da473911e27262e76f40e92a597d23a Capture select-compiler-matrix output with its scoped receipts path and decode the returned phase and assignment fields.
+        fn select(&mut self) -> Result<(String, Value, bool)> {
+            let data = self.io.execute(
+                Command::new(self.launcher)
+                    .arg("select-compiler-matrix")
+                    .arg(self.temp.join("module-plan.json"))
+                    .arg(self.temp.join("compiler-bundle.json"))
+                    .arg(self.temp.join("compiler-receipts.json"))
+                    .env("LEAN_MODULE_ACTIONS_CACHE", "1"),
+                true,
+            )?;
+            let mut selected: Value = serde_json::from_slice(&data)?;
+            assignment(
+                selected["phase"].as_str().unwrap_or_default().to_owned(),
+                selected
+                    .get_mut("assignment")
+                    .ok_or("invalid compiler assignment")?
+                    .take(),
+            )
+        }
+
+        // verus-boundary 1806ce3de800066be1f05ed9917a1d33f82a7aad90c94c402410f6d58e8f2177 Read COMPILER_ASSIGNMENT and decode its JSON under the supplied direct phase.
+        fn parse(&mut self, phase: &str) -> Result<(String, Value, bool)> {
+            let json = (self.env)("COMPILER_ASSIGNMENT").unwrap_or_default();
+            assignment(phase.to_owned(), serde_json::from_str(&json)?)
+        }
+
+        // verus-boundary 7923ca0f68185d9503bba05972a3be0df656a3c7b59108e85732a12ff20a3df3 Create the compiler-result directory and surface filesystem errors.
+        fn directory(&mut self) -> Result<()> {
+            Ok(fs::create_dir_all(self.temp.join("compiler-result"))?)
+        }
+
+        // verus-boundary 97061aa558e7f1ef423a9512b7f9ef545eb83412ae9cf8bae099be2ab6ab46b8 Call the SDK for the supplied digest and compiler-receipts.json destination.
+        fn receipt_index(&mut self, digest: &str) -> Result<()> {
+            generation_index(self.io, digest, &self.temp.join("compiler-receipts.json"))
+        }
+
+        // verus-boundary 3d81a40d734eafd61a264232f9e8ef3dfb4edf66be326cf9947d62973226db47 Decode and write the inline parent receipts to compiler-receipts.json.
+        fn inline_receipts(&mut self, data: &str) -> Result<()> {
+            inline_file(data, &self.temp.join("compiler-receipts.json"))
+        }
+
+        // verus-boundary afa0ba0fd80b2b64caf0d7858cbf5c9a0a8819944754087e667ec15830c65bf2 Capture compiler-receipts output for the pinned plan and write the returned bytes to compiler-receipts.json.
+        fn plan_receipts(&mut self) -> Result<()> {
+            let data = self.io.execute(
+                Command::new(self.launcher)
+                    .arg("compiler-receipts")
+                    .arg(self.temp.join("module-plan.json"))
+                    .env("LEAN_MODULE_ACTIONS_CACHE", "1"),
+                true,
+            )?;
+            Ok(fs::write(self.temp.join("compiler-receipts.json"), data)?)
+        }
+
+        // verus-boundary d9d209e904f0ced159fec68e4f229dacc550fde99b08e9e34fc441781f60471c Serialize the supplied assignment as JSON and write compiler-assignment.json.
+        fn save(&mut self, values: Value) -> Result<()> {
+            Ok(fs::write(
+                self.temp.join("compiler-assignment.json"),
+                serde_json::to_vec(&values)?,
+            )?)
+        }
+
+        // verus-boundary 91408836cde8342f5e2da6f8a9fa19e5133ad1413a6390de5a2f608f85d61c6f Forward the checkpoint lookup observation or error to the units branch.
+        fn lookup(&mut self) -> Result<bool> {
+            self.io.lookup()
+        }
+
+        // verus-boundary 999a509486ea9b348c50c500b457e922d3cda258555ccc2e9393c2a969a31b07 Invoke the supplied worker command with the four original paths and encode the optional unit lookup as a child environment variable.
+        fn worker(&mut self, name: &str, lookup: Option<bool>) -> Result<()> {
+            let mut cmd = Command::new(self.launcher);
+            cmd.env("LEAN_MODULE_ACTIONS_CACHE", "1");
+            if let Some(enabled) = lookup {
+                cmd.env("LEAN_COMPILER_UNIT_LOOKUP", if enabled { "1" } else { "0" });
+            }
+            self.io.execute(
+                cmd.arg(name)
+                    .arg(self.temp.join("module-plan.json"))
+                    .arg(self.temp.join("compiler-assignment.json"))
+                    .arg(self.temp.join("compiler-receipts.json"))
+                    .arg(self.temp.join("compiler-result/result.json")),
+                false,
+            )?;
+            Ok(())
+        }
+    }
+
+    // verus-boundary 092d659b4bddebd3007bff2743a60c54a55700f8806133dc2b2288a43b0c0771 Read the named environment strings and supply the runner paths and process adapter to run_compiler_dispatch.
+    fn dispatch_env(
+        io: &mut impl Actions,
+        operation: Operation,
+        temp: &Path,
+        launcher: &Path,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<()> {
+        let input = |key: &str| env(key).unwrap_or_default();
+        run_compiler_dispatch(
+            &mut Publisher {
+                io,
+                temp,
+                launcher,
+                env: &env,
+            },
+            operation,
+            &Inputs {
+                matrices: &input("COMPILER_DISPATCH_MATRICES"),
+                active: &input("COMPILER_MAX_ACTIVE"),
+                units: &input("COMPILER_UNITS_PER_BATCH"),
+                shards: &input("COMPILER_SHARDS_PER_BATCH"),
+                phase: &input("COMPILER_PHASE"),
+                bundle: &input("COMPILER_BUNDLE"),
+                digest: &input("COMPILER_RECEIPT_DIGEST"),
+                inline: &input("COMPILER_RECEIPTS"),
+            },
+        )
+    }
+
+    // verus-boundary 84519e824cbc33f3483bce2c01773f6db0dad690b23e1a741666f70e9d4c6d9c Supply the job environment to admission::require_compiler_dispatch and convert its denial or the action result to a CLI diagnostic and exit status.
     pub(crate) fn job(operation: Operation) -> ExitCode {
         let execute = || -> Result<()> {
             let branch = format!("refs/heads/{BRANCH}");
@@ -372,7 +759,7 @@ pub(crate) mod runtime {
                 }
             })?;
             let temp = env::var_os("RUNNER_TEMP").ok_or("missing runner temp")?;
-            run_compiler_dispatch(
+            dispatch_env(
                 &mut Runner,
                 operation,
                 Path::new(&temp),
@@ -508,7 +895,7 @@ pub(crate) mod runtime {
             Scratch::named(&env::temp_dir(), &uuid::Uuid::new_v4().to_string()).unwrap()
         }
         fn run(mock: &mut Mock, op: Operation, root: &Path, vars: &[(&str, &str)]) -> Result<()> {
-            run_compiler_dispatch(
+            dispatch_env(
                 mock,
                 op,
                 root,
