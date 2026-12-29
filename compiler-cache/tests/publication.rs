@@ -258,6 +258,52 @@ fn module_restore_selects_the_pr_seed_and_retains_explicit_failures() {
 }
 
 #[test]
+fn compiler_publication_actions_stop_before_untrusted_writes() {
+    // test-generation.mjs:1102–1143. No git or network operation is reachable.
+    let root = std::env::temp_dir().join(format!("publication action {}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root).unwrap();
+    let index = root.join("module-index.json");
+    let partial = root.join("module-index.json.partial");
+    let summary = root.join("summary");
+    fs::write(&index, b"previous").unwrap();
+    fs::write(root.join("module-plan.json"), b"{").unwrap();
+    let run = |action: &str, event: &str| {
+        Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"))
+            .env_clear()
+            .current_dir(&root)
+            .arg(action)
+            .env("PATH", &root)
+            .env("RUNNER_TEMP", &root)
+            .env("GITHUB_STEP_SUMMARY", &summary)
+            .env("INPUT_KIND", "compiler")
+            .env("INPUT_VERSION", format!("lean-modules-{COMMIT}"))
+            .env("LEAN_COMPILER_VERIFIED_INDEX_SHA256", "bad")
+            .env("GITHUB_REPOSITORY", REPO)
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_REF", format!("refs/heads/{BRANCH}"))
+            .env("GITHUB_REF_PROTECTED", "true")
+            .env("STRATALINT_CACHE_WRITES", "true")
+            .env("GITHUB_WORKFLOW_REF",
+                format!("{REPO}/.github/workflows/cache-release-publish.yml@refs/heads/{BRANCH}"))
+            .output().unwrap()
+    };
+    rejects(run("module-stage", "pull_request"), 1,
+        &format!("shared cache writes require the protected {BRANCH} Release publisher"));
+    assert!(!partial.exists());
+    let failed = run("module-stage", "push");
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty() && String::from_utf8_lossy(&failed.stderr).contains("EOF"));
+    assert_eq!(fs::read(&partial).unwrap(), b"");
+    assert_eq!(fs::read(&index).unwrap(), b"previous");
+    rejects(run("module-promote", "pull_request"), 1,
+        "module promotion: only the protected generation publisher can promote a module index");
+    rejects(run("module-promote", "workflow_dispatch"), 1,
+        "module promotion: invalid verified index digest");
+    assert!(!summary.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn module_promotion_requires_a_matching_final_record_for_the_summary() {
     for (version, status, expected) in [
         ("v", "published", "published and verified"),

@@ -193,8 +193,8 @@ pub mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-    // verus-boundary 91000bfaebca03c6ce3bb98aafdc80595ef194a3ccf33c2ceacd8223b2eb05d4 Decode an Actions environment variable, preserving invalid Unicode errors and treating absent inputs as empty.
-    fn input(key: &str) -> Result<String> {
+    // verus-boundary 400e58325a2b7f4f25a2d9adabe3772bd19c2b6438b1ca25631233c680999c5c Decode an Actions environment variable, preserving invalid Unicode errors and treating absent inputs as empty.
+    pub(crate) fn input(key: &str) -> Result<String> {
         match env::var(key) {
             Err(env::VarError::NotPresent) => Ok(String::new()),
             value => Ok(value?),
