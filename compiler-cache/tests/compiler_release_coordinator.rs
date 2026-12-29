@@ -1369,3 +1369,46 @@ fn transport_failure_and_page_decoding_do_not_turn_into_rate_retries() {
     assert_eq!(c.exec.calls.len(), 1);
     assert!(c.exec.delays.is_empty());
 }
+
+#[test]
+fn jobs_follow_the_link_even_after_an_empty_page_and_stop_on_decode_failure() {
+    for (last, valid) in [(r#"{"jobs":[4,5]}"#, true), (r#"{"jobs":null}"#, false)] {
+        let mut client = GitHub::from_api(
+            api(vec![
+                response(
+                    true,
+                    "HTTP/2 200\nLink: <path>; rel=\"next\"\n\n{\"jobs\":[1,2]}",
+                    "",
+                ),
+                response(
+                    true,
+                    "HTTP/2 200\nLink: <prev>; rel=\"prev\", <more>; rel=\"next\"\n\n{\"jobs\":[]}",
+                    "",
+                ),
+                response(
+                    true,
+                    &format!("HTTP/2 200\nLink: <prev>; rel=\"prev\"\n\n{last}"),
+                    "",
+                ),
+            ]),
+            19,
+            2,
+            71,
+        );
+        let result = client.jobs(99);
+        if valid {
+            assert_eq!(result.unwrap(), json!([1, 2, 4, 5]));
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), "expected a compiler list");
+        }
+        assert_eq!(client.api.exec.calls.len(), 3);
+        for (i, (_, args, _, _)) in client.api.exec.calls.iter().enumerate() {
+            let suffix = ["", "&page=2", "&page=3"][i];
+            assert_eq!(
+                args.last().unwrap(),
+                &format!("repos/owner/repo/actions/runs/99/attempts/1/jobs?per_page=100{suffix}")
+            );
+            assert!(!args.iter().any(|a| a == "--paginate" || a == "-H"));
+        }
+    }
+}

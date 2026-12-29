@@ -979,6 +979,101 @@ impl<E> Api<E> {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait JobPages {
+    type Row;
+    type Error;
+    spec fn history(&self)->Seq<(u64, Result<(Vec<Self::Row>,bool),Self::Error>)>;
+    fn get(&mut self, page:u64)->(r:Result<(Vec<Self::Row>,bool),Self::Error>)
+        requires page>0,
+        ensures final(self).history()==old(self).history().push((page,r)),
+                final(self).history().take(old(self).history().len() as int)==old(self).history();
+    fn overflow(&self)->Self::Error;
+}
+spec fn listed<T,E>(s:Seq<(u64, Result<(Vec<T>,bool),E>)>,n:int)->Seq<T>
+    decreases n
+{
+    if 0<n<=s.len() {
+        listed(s,n-1) + match s[n-1].1 {Ok((v,_))=>v@, Err(_)=>Seq::empty()}
+    }else {Seq::empty()}
+}
+spec fn continued<T,E>(s:Seq<(u64, Result<(Vec<T>,bool),E>)>,n:int)->bool {
+    0<=n<=s.len() && forall|i:int|0<=i<n ==> {
+        let row=#[trigger] s[i];
+        row.0==i+1 && row.1 is Ok && row.1->Ok_0.1
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait JobPages {
+    type Row;
+    type Error;
+    fn get(&mut self, page: u64) -> Result<(Vec<Self::Row>, bool), Self::Error>;
+    fn overflow(&self) -> Self::Error;
+}
+
+// Page retries are inside Api::read. Never expose the prefix of a failed
+// listing. In particular an empty 'jobs' array may still have a next link.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires old(io).history().len()==0,
+    ensures ({
+        let s=final(io).history();
+        let i=s.len()-1;
+        0<s.len()<=u64::MAX && continued(s,i) && s[i].0==s.len() &&
+        match s[i].1 {
+            Ok((_,true))=>s.len()==u64::MAX && out is Err,
+            Ok((_,false))=>out is Ok && out->Ok_0@==listed(s,s.len() as int),
+            Err(e)=>out==Err(e),
+        }
+    }),
+))]
+fn collect_jobs<T: JobPages>(io: &mut T) -> Result<Vec<T::Row>, T::Error> {
+    let mut page = 1u64;
+    let mut jobs = Vec::new();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            page>0, io.history().len()==page-1,
+            continued(io.history(),page-1),
+            jobs@==listed(io.history(),page-1),
+        decreases u64::MAX-page,
+    ))]
+    loop {
+        let reply = io.get(page);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let s=io.history();
+            let before=s.take(page-1);
+            assert(jobs@==listed(before,page-1));
+            listed_prefix(before,s,page-1);
+            assert(continued(s,page-1));
+        }
+        let (mut rows, more) = reply?;
+        jobs.append(&mut rows);
+        if !more {
+            return Ok(jobs);
+        }
+        if page == u64::MAX {
+            return Err(io.overflow());
+        }
+        page += 1;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn listed_prefix<T,E>(a:Seq<(u64,Result<(Vec<T>,bool),E>)>,b:Seq<(u64,Result<(Vec<T>,bool),E>)>,n:int)
+    requires 0<=n<=a.len(), a.len()<=b.len(), a==b.take(a.len() as int),
+    ensures listed(a,n)==listed(b,n),
+    decreases n
+{
+    if n>0 {
+        listed_prefix(a,b,n-1);
+        assert(a[n-1]==b[n-1]);
+    }
+}
+}
+
 struct Reply<T> {
     run: bool,
     jobs: bool,
@@ -2029,22 +2124,13 @@ pub mod runtime {
             }
             Ok(runs)
         }
+        // verus-boundary d30767eb6e5e8849bab9e0c8ef92a52f3c8e72f628c7797b2b7ea97c73dd25d9 Bind the child attempt-one GitHub endpoint to collect_jobs and return its complete result as a serde_json array.
         pub fn jobs(&mut self, id: u64) -> Result<Value> {
-            let path = format!("actions/runs/{id}/attempts/1/jobs?per_page=100");
-            let mut jobs = Vec::new();
-            for page in 1.. {
-                let target = if page == 1 {
-                    path.clone()
-                } else {
-                    format!("{path}&page={page}")
-                };
-                let (v, h) = self.api.get(&target, false, false)?;
-                jobs.extend_from_slice(array(&v["jobs"])?);
-                if !h.get("link").is_some_and(|s| s.contains("rel=\"next\"")) {
-                    return Ok(Value::Array(jobs));
-                }
-            }
-            unreachable!()
+            let mut listing = JobListing {
+                api: &mut self.api,
+                path: format!("actions/runs/{id}/attempts/1/jobs?per_page=100"),
+            };
+            Ok(Value::Array(collect_jobs(&mut listing)?))
         }
         pub fn submit(
             &mut self,
@@ -2157,6 +2243,36 @@ pub mod runtime {
             };
             fetch_result(&mut task, 0)?
                 .ok_or_else(|| format!("child {id} has no unique live result artifact").into())
+        }
+    }
+
+    struct JobListing<'a, E> {
+        api: &'a mut Api<E>,
+        path: String,
+    }
+    impl<E: Exec> JobPages for JobListing<'_, E> {
+        type Row = Value;
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary 12adad3170407ae9090ab1b455b9893301e28cd6b43289c01c97bc03c0df774e Format one GitHub jobs page request and decode its jobs array and Link header. collect_jobs supplies the page and decides whether to continue.
+        fn get(&mut self, page: u64) -> Result<(Vec<Value>, bool)> {
+            let target = if page == 1 {
+                self.path.clone()
+            } else {
+                format!("{}&page={page}", self.path)
+            };
+            let (mut v, h) = self.api.get(&target, false, false)?;
+            let Value::Array(rows) = v.get_mut("jobs").map(Value::take).unwrap_or(Value::Null)
+            else {
+                return Err("expected a compiler list".into());
+            };
+            Ok((
+                rows,
+                h.get("link").is_some_and(|s| s.contains("rel=\"next\"")),
+            ))
+        }
+        // verus-boundary 94358d292c7163291900e56048cf9f39beea7ef8515ced242fc3b63145bef8ab Encode the exhausted page counter as the CLI's boxed error message.
+        fn overflow(&self) -> Self::Error {
+            "compiler job listing page overflow".into()
         }
     }
 
