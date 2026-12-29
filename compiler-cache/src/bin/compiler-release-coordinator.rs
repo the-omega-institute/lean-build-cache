@@ -100,6 +100,125 @@ fn group_count(count: usize, matrix: bool) -> bool {
     count != 0 && (matrix || count == 1)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn tag_prefix(bytes: Seq<u8>) -> int {
+        if bytes.len() >= 2 && bytes[0]==87 && bytes[1]==47 { 2 } else { 0 }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(start => ensures
+    start == tag_prefix(tag@),
+    start <= tag@.len(),
+))]
+fn validator_start(tag: &[u8]) -> usize {
+    if tag.len() >= 2 && tag[0] == 87 && tag[1] == 47 {
+        2
+    } else {
+        0
+    }
+}
+
+// The same bytes appear in If-None-Match. Only a quoted entity tag, optionally
+// weak, may reach that header. A space, embedded quote or control byte is invalid.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == ({
+        let start:int=tag_prefix(tag@);
+        tag@.len()>=start+2 && tag@[start]==34 && tag@[tag@.len()-1]==34 &&
+          (forall|i:int| start < i < tag@.len()-1 ==>
+            (#[trigger] tag@[i]) == 33 || 35 <= tag@[i] <= 126)
+    })
+))]
+fn validator(tag: &[u8]) -> bool {
+    let start = validator_start(tag);
+    if tag.len() - start < 2 || tag[start] != 34 || tag[tag.len() - 1] != 34 {
+        return false;
+    }
+    let mut i = start + 1;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant start == tag_prefix(tag@), start < i < tag.len(),tag.len()>=start+2,
+            tag@[start as int]==34, tag@[tag@.len()-1]==34,
+            forall|j:int| start < j < i ==> (#[trigger] tag@[j])==33 || 35<=tag@[j]<=126,
+        decreases tag.len()-i,
+    ))]
+    while i < tag.len() - 1 {
+        let byte = tag[i];
+        if byte != 33 && (byte < 35 || byte > 126) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(equal => ensures
+    equal == ({
+        let a:int=tag_prefix(saved@);
+        let b:int=tag_prefix(next@);
+        saved@.len()-a==next@.len()-b &&
+        (forall|i:int|0<=i<saved@.len()-a ==> (#[trigger] saved@[a+i]) == next@[b+i])
+    })
+))]
+fn same_validator(saved: &[u8], next: &[u8]) -> bool {
+    let a = validator_start(saved);
+    let b = validator_start(next);
+    let length = saved.len() - a;
+    if length != next.len() - b {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant a == tag_prefix(saved@), b == tag_prefix(next@), i<=length,length==saved.len()-a,length==next.len()-b,
+          forall|j:int|0<=j<i ==> (#[trigger] saved@[a+j])==next@[b+j],
+        decreases length-i,
+    ))]
+    while i < length {
+        if saved[a + i] != next[b + i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    out == if limited {
+        if attempt==0 {60u64} else if attempt==1 {120u64} else {240u64}
+    } else {
+        if attempt==0 {1u64} else if attempt==1 {2u64} else {4u64}
+    }
+))]
+fn read_backoff(attempt: u8, limited: bool) -> u64 {
+    let seconds = if attempt == 0 {
+        1
+    } else if attempt == 1 {
+        2
+    } else {
+        4
+    };
+    if limited { 60 * seconds } else { seconds }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures ok == (!conditional || !pages)))]
+fn allow_conditional(pages: bool, conditional: bool) -> bool {
+    !(pages && conditional)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(state => ensures
+    (state == Some(true)) == (recognized && confirmed > 0),
+    (state == Some(false)) == (!(recognized && confirmed > 0) && rejected),
+    state.is_none() == (!(recognized && confirmed > 0) && !rejected)
+))]
+fn dispatch_decision(recognized: bool, confirmed: u64, rejected: bool) -> Option<bool> {
+    if recognized && confirmed > 0 {
+        Some(true)
+    } else if rejected {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -544,15 +663,6 @@ pub mod runtime {
         page: Option<Saved>,
     }
 
-    fn etag_value(s: &str) -> &str {
-        s.strip_prefix("W/").unwrap_or(s)
-    }
-    fn validator(s: &str) -> bool {
-        etag_value(s)
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .is_some_and(|v| v.bytes().all(|b| b == b'!' || (b'#'..=b'~').contains(&b)))
-    }
     fn parse_response(bytes: Vec<u8>, pages: bool) -> Result<(u16, Headers, Vec<u8>)> {
         let mut headers = Headers::new();
         if pages || !bytes.starts_with(b"HTTP/") {
@@ -613,11 +723,10 @@ pub mod runtime {
         0
     }
     fn delay(headers: &Headers, attempt: u8, limited: bool, now: i64) -> u64 {
-        let mut seconds = 1u64 << attempt;
+        let mut seconds = read_backoff(attempt, limited);
         if !limited {
             return seconds;
         }
-        seconds *= 60;
         if let Some(after) = headers.get("retry-after") {
             use time::format_description::well_known::Rfc2822;
             if let Ok(n) = after.parse::<u64>() {
@@ -654,7 +763,7 @@ pub mod runtime {
             pages: bool,
             conditional: bool,
         ) -> Result<(Vec<u8>, Headers)> {
-            if pages && conditional {
+            if !allow_conditional(pages, conditional) {
                 return Err("only single-page GETs can use conditional requests".into());
             }
             let mut attempt = 0;
@@ -677,7 +786,7 @@ pub mod runtime {
                     if !retry_read(attempt, 0, false, true) {
                         return Err(format!("GitHub {endpoint} timed out").into());
                     }
-                    self.exec.pause(1 << attempt);
+                    self.exec.pause(read_backoff(attempt, false));
                     attempt += 1;
                     continue;
                 };
@@ -686,7 +795,9 @@ pub mod runtime {
                 if status == 304 {
                     let previous = saved
                         .ok_or_else(|| format!("unexpected HTTP 304 for GitHub {endpoint}"))?;
-                    if !etag.is_empty() && etag_value(etag) != etag_value(&previous.etag) {
+                    if !etag.is_empty()
+                        && !same_validator(etag.as_bytes(), previous.etag.as_bytes())
+                    {
                         self.page = None;
                         attempt = 0;
                         continue;
@@ -695,8 +806,8 @@ pub mod runtime {
                 }
                 if output.success {
                     if conditional {
-                        self.page =
-                            cache_page(status, validator(etag), body.len()).then(|| Saved {
+                        self.page = cache_page(status, validator(etag.as_bytes()), body.len())
+                            .then(|| Saved {
                                 endpoint: endpoint.into(),
                                 etag: etag.into(),
                                 body: body.clone(),
@@ -798,8 +909,10 @@ pub mod runtime {
                     return Ok(None);
                 };
                 let action = &reply["action"];
-                if action == "run" {
-                    return Ok(reply["id"].as_u64().filter(|&i| positive(i)));
+                let id = reply["id"].as_u64().unwrap_or_default();
+                let decision = dispatch_decision(action == "run", id, action == "reject");
+                if decision == Some(true) {
+                    return Ok(Some(id));
                 }
                 let reason = [
                     reply["diagnostic"].as_str().unwrap_or_default(),
@@ -809,7 +922,7 @@ pub mod runtime {
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(": ");
-                if action == "reject" {
+                if decision == Some(false) {
                     return Err(format!("GitHub {endpoint}: {reason}").into());
                 }
                 let seconds = reply["seconds"].as_u64().unwrap_or(0);

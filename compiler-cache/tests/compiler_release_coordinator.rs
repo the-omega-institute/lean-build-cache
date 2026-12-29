@@ -588,3 +588,96 @@ fn empty_and_hot_schedules_and_failed_dispatch_report_only_confirmed_work() {
     assert!(text.contains("elapsed 0:01:00"));
     assert!(text.contains("0/1 (0.0%) | recovered at start 0 | in flight 1 | waiting 0"));
 }
+
+#[test]
+fn unusable_validator_and_oversized_page_still_return_fresh_rows() {
+    for etag in [
+        "",
+        "\"broken",
+        "not-quoted",
+        "\"tab\there\"",
+        "W/\"a b\"",
+        "\"\u{7f}\"",
+        "\"a\"b\"",
+    ] {
+        let mut client = api(vec![
+            response(
+                true,
+                &format!("HTTP/2.0 200 OK\r\nETag: {etag}\r\n\r\n[1]"),
+                "",
+            ),
+            response(true, "HTTP/2.0 200 OK\n\n[2]", ""),
+        ]);
+        assert_eq!(client.get("runs", false, true).unwrap().0, json!([1]));
+        assert_eq!(client.get("runs", false, true).unwrap().0, json!([2]));
+        assert!(
+            !client.exec.calls[1]
+                .1
+                .iter()
+                .any(|a| a.starts_with("If-None-Match"))
+        );
+    }
+    for n in [4 * 1024 * 1024, 4 * 1024 * 1024 + 1] {
+        let mut client = api(vec![
+            response(
+                true,
+                &format!("HTTP/2 200\nETag: \"etag\"\n\n{}", "x".repeat(n)),
+                "",
+            ),
+            response(true, "HTTP/2 200\n\n{}", ""),
+        ]);
+        assert_eq!(client.read("runs", false, true).unwrap().0.len(), n);
+        client.get("runs", false, true).unwrap();
+        assert_eq!(
+            client.exec.calls[1]
+                .1
+                .iter()
+                .any(|a| a.starts_with("If-None-Match")),
+            n == 4 * 1024 * 1024
+        );
+    }
+}
+#[test]
+fn dispatch_explicit_rejection_stops_and_never_recovers_a_phantom_run() {
+    let mut client = api(vec![
+        response(false, "HTTP/2 403 Forbidden\n\n{}", "denied"),
+        response(
+            true,
+            r#"{"action":"reject","diagnostic":"X-GitHub-Request-Id: AB"}"#,
+            "",
+        ),
+    ]);
+    let error = client
+        .post("dispatches", &json!({}), "/pin/chrono-ci")
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("X-GitHub-Request-Id: AB: denied")
+    );
+    assert!(client.exec.delays.is_empty());
+    assert_eq!(client.exec.calls.len(), 2);
+}
+
+#[test]
+fn reads_recover_from_diagnostics_and_retry_date_or_fail_at_the_bound() {
+    let mut client = api(vec![
+        response(false, "", "not found HTTP 404"),
+        response(false, "", "TLS handshake timeout"),
+        response(true, "[[1]]", ""),
+    ]);
+    assert_eq!(client.get("pages", true, false).unwrap().0, json!([[1]]));
+    assert_eq!(client.exec.delays, [1, 2]);
+    let mut client = api(vec![
+        response(
+            false,
+            "HTTP/2 429\nRetry-After: Thu, 01 Jan 1970 00:02:00 GMT\n\n{}",
+            "limited",
+        ),
+        None,
+        None,
+        None,
+    ]);
+    assert!(client.get("runs", false, false).is_err());
+    assert_eq!(client.exec.delays, [20, 2, 4]);
+}
