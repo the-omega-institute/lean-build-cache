@@ -15,7 +15,9 @@ pub const PLAN_ASSET: &str = "compiler-plan-v2.json";
 #[cfg(verus_keep_ghost)]
 verus! {
 pub(crate) proof fn compiler_plan_limit()
-    ensures MAX_COMPILER_PLAN_BYTES == 1_073_741_824u64,
+    ensures
+        MAX_COMPILER_PLAN_BYTES == 1_073_741_824u64,
+        PLAN_ASSET@ == "compiler-plan-v2.json"@,
 {}
 
 pub(crate) open spec fn metadata_fits(name: &str, size: u64) -> bool {

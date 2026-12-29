@@ -428,6 +428,25 @@ fn cold_plan_action(program: &str) {
         }
         fs::write(&host, config).unwrap();
         if miss == "no-asset" {
+            // The SDK can finalize a save and return different bytes on restore.
+            // Neither that nor an interrupted legacy PUT may publish the layout.
+            let failed = run().env("INTERRUPT", "catalog").output().unwrap();
+            assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+            assert!(failed.stdout.is_empty() && read(&outputs).is_empty());
+            assert_eq!(read(&file), "old");
+            assert!(!d.0.join(LAYOUT).exists() && !d.0.join(PLAN).exists());
+            if bound {
+                assert!(
+                    String::from_utf8_lossy(&failed.stderr).contains("Checksum"),
+                    "{failed:?}"
+                );
+                assert_eq!(read(&d.0.join("events")), "put catalog\nget catalog\n");
+                assert_eq!(read(&writes), "catalog\n");
+                fs::write(&writes, "").unwrap();
+            } else {
+                assert!(read(&writes).is_empty());
+            }
+
             // A layout is not a usable checkpoint until its readback succeeds.
             let corrupt = run().env("CORRUPT_LAYOUT_READBACK", "1").output().unwrap();
             assert_eq!(corrupt.status.code(), Some(1), "{corrupt:?}");
@@ -1544,7 +1563,7 @@ fn checkpoint_worker() {
         assert_eq!(fs::read_to_string(&trace).unwrap(), expected);
         fs::write(&trace, "").unwrap();
     };
-    for fault in ["denied", "interrupted", "corrupt", "ok"] {
+    for fault in ["denied", "interrupted", "corrupt", "changed", "ok"] {
         let out = request("publish-compiler-catalog", fault)
             .env(
                 "STRATALINT_CACHE_WRITES",
@@ -1555,6 +1574,14 @@ fn checkpoint_worker() {
             .unwrap();
         assert_eq!(out.status.success(), fault == "ok", "{fault}: {out:?}");
         assert!(out.stdout.is_empty());
+        if fault == "changed" {
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .contains("compiler inputs differ from the checked-out commit"),
+                "{out:?}"
+            );
+            d.file("Trureturing.lean", "");
+        }
         events(match fault {
             "denied" => "",
             "interrupted" => "put catalog\n",
@@ -1820,7 +1847,11 @@ fn checkpoint_payload(root: &Path, path: &str, key: &str, save: bool, lookup: bo
             fs::copy(path, root.join("catalog")).unwrap();
             append(root.join("writes").to_str().unwrap(), "catalog");
         }
-        String::new()
+        if env::var("INTERRUPT").as_deref() == Ok("catalog") {
+            "corrupt".to_owned()
+        } else {
+            String::new()
+        }
     } else {
         env::var("FAULT").unwrap()
     };
@@ -1879,6 +1910,9 @@ fn checkpoint_payload(root: &Path, path: &str, key: &str, save: bool, lookup: bo
             bytes[0] ^= 1;
         }
         fs::write(path, bytes).unwrap();
+        if fault == "changed" {
+            fs::write(root.join("Trureturing.lean"), "changed").unwrap();
+        }
     }
     writeln!(
         output,
