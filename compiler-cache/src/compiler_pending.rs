@@ -120,7 +120,9 @@ pub(crate) mod runtime {
     #[cfg(not(verus_keep_ghost))]
     use std::{ffi::OsString, io::Write, process::ExitCode};
     #[cfg(verus_keep_ghost)]
-    use vstd::{assert_sets_equal_internal, map::assert_maps_equal_internal};
+    use vstd::{
+        assert_seqs_equal_internal, assert_sets_equal_internal, map::assert_maps_equal_internal,
+    };
 
     #[cfg(not(verus_keep_ghost))]
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -167,10 +169,36 @@ pub(crate) mod runtime {
             ensures r@==version@ + "/"@ + asset@;
         fn address(key:&String) -> (r: Self)
             ensures r==Self::string_value(key@);
-        fn put(rows:&mut Self::Rows,key:&str,value:Self) -> (r: ())
+        fn put(rows:&mut Self::Rows,key:String,value:Self) -> (r: ())
             ensures Self::table(final(rows))==Self::table(old(rows)).insert(key@,value);
         fn or_insert(rows:&mut Self::Rows,key:&String,row:&Self) -> (r: ())
             ensures Self::table(final(rows))==if Self::table(old(rows)).contains_key(key@){Self::table(old(rows))}else{Self::table(old(rows)).insert(key@,*row)};
+
+        fn row<'a>(rows:&'a Self::Rows,name:&str) -> (r: Option<&'a Self>)
+            ensures match r {Some(v)=>Self::table(rows).contains_key(name@) && *v==Self::table(rows)[name@],None=>!Self::table(rows).contains_key(name@)};
+        fn visit<'a>(set:&mut Needed<'a>,name:&'a str) -> (r: bool)
+            ensures final(set).deep_view()==old(set).deep_view().insert(name@), r==!old(set).deep_view().contains(name@);
+        spec fn split_at(splits:&BTreeMap<String,Self>,name:Name)->Option<&Self>;
+        spec fn keys(rows:&Self::Rows)->Seq<&str>;
+        fn owner<'a>(owners:&Owners<'a>,name:&str) -> (r: Option<&'a str>)
+            ensures match r {Some(k)=>owners.deep_view().contains_key(name@) && k@==owners.deep_view()[name@],None=>!owners.deep_view().contains_key(name@)};
+        fn has(rows:&Self::Rows,key:&str) -> (r: bool)
+            ensures r==Self::table(rows).contains_key(key@);
+        fn split<'a>(splits:&'a BTreeMap<String,Self>,key:&str) -> (r: Option<&'a Self>)
+            ensures r==Self::split_at(splits,key@);
+        fn key_names(rows:&Self::Rows) -> (r: Vec<&str>)
+            ensures r@==Self::keys(rows);
+        spec fn decimal_key(i:usize)->Name;
+        spec fn ordered_set(needed:Set<Name>)->Self;
+        spec fn encoded(lanes:Seq<usize>,units:Set<Name>,lane_units:Map<Name,Self>)->Self;
+        fn decimal(i:usize) -> (r: String)
+            ensures r@==Self::decimal_key(i);
+        fn unit_list(needed:&Needed<'_>) -> (r: Self)
+            ensures r==Self::ordered_set(needed.deep_view());
+        fn merge<'a>(units:&mut Needed<'a>,needed:Needed<'a>) -> (r: ())
+            ensures final(units).deep_view()==old(units).deep_view().union(needed.deep_view());
+        fn pending_json(lanes:Vec<usize>,units:Needed<'_>,lane_units:Self::Rows) -> (r: Self)
+            ensures r==Self::encoded(lanes@,units.deep_view(),Self::table(&lane_units));
     }
     trait Entries<'a>:PendingValue+'a {
         type Iter;
@@ -202,8 +230,18 @@ pub(crate) mod runtime {
         fn same(&self, other: &Self) -> bool;
         fn archive_key(version: &str, asset: &str) -> String;
         fn address(key: &String) -> Self;
-        fn put(rows: &mut Self::Rows, key: &str, value: Self) -> ();
+        fn put(rows: &mut Self::Rows, key: String, value: Self) -> ();
         fn or_insert(rows: &mut Self::Rows, key: &String, row: &Self) -> ();
+        fn row<'a>(rows: &'a Self::Rows, name: &str) -> Option<&'a Self>;
+        fn visit<'a>(set: &mut Needed<'a>, name: &'a str) -> bool;
+        fn owner<'a>(owners: &Owners<'a>, name: &str) -> Option<&'a str>;
+        fn has(rows: &Self::Rows, key: &str) -> bool;
+        fn split<'a>(splits: &'a BTreeMap<String, Self>, key: &str) -> Option<&'a Self>;
+        fn key_names(rows: &Self::Rows) -> Vec<&str>;
+        fn decimal(i: usize) -> String;
+        fn unit_list(needed: &Needed<'_>) -> Self;
+        fn merge<'a>(units: &mut Needed<'a>, needed: Needed<'a>) -> ();
+        fn pending_json(lanes: Vec<usize>, units: Needed<'_>, lane_units: Self::Rows) -> Self;
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -261,13 +299,53 @@ pub(crate) mod runtime {
         fn address(key: &String) -> Self {
             json!(key)
         }
-        // verus-boundary fb9adfcad693e4473fe98f2b160ded7b26a79ce9293ec5abed2e6842d58aef49 Store one supplied value under its owned String key in the serde_json object.
-        fn put(rows: &mut Self::Rows, key: &str, value: Self) -> () {
-            rows.insert(key.into(), value);
+        // verus-boundary 5c119d0c6793121e5dc4600cc03ab07fd646154907295c1ab91409f91bc425dc Insert a supplied owned String key and value into the serde_json object without an extra allocation.
+        fn put(rows: &mut Self::Rows, key: String, value: Self) -> () {
+            rows.insert(key, value);
         }
         // verus-boundary 672e4065dab1c8b8008cf4ffc42aeeb1b840fe632dec52c22d922560a2742ab3 Use serde_json entry.or_insert_with to retain the first archive row under each address.
         fn or_insert(rows: &mut Self::Rows, key: &String, row: &Self) -> () {
             rows.entry(key.clone()).or_insert_with(|| row.clone());
+        }
+        // verus-boundary edd933875c3c0996616ff1c123e54582f1bddca4823a18ea31c48fc96c62bb58 Observe the optional borrowed serde_json row at a key.
+        fn row<'a>(rows: &'a Self::Rows, name: &str) -> Option<&'a Self> {
+            rows.get(name)
+        }
+        // verus-boundary ed113c23b84859e919541313e3e1822bf3abb4ec5b360c1fb4bfd02606da3462 Insert a borrowed str in std BTreeSet and return freshness. The pinned vstd does not derive the required borrowed str ordering laws.
+        fn visit<'a>(set: &mut Needed<'a>, name: &'a str) -> bool {
+            set.insert(name)
+        }
+        // verus-boundary c10f1104aec9bb27c81aecc62bbdc2cf5c0f6997ae856edd5ea9dc393c246365 Look up a borrowed str in the std BTreeMap and copy its optional borrowed value.
+        fn owner<'a>(owners: &Owners<'a>, name: &str) -> Option<&'a str> {
+            owners.get(name).copied()
+        }
+        // verus-boundary 9718808c9091826b67b9736353f23e69c4163bb2c40f5dfdeb863f3478856725 Observe serde_json object key presence, including a present null.
+        fn has(rows: &Self::Rows, key: &str) -> bool {
+            rows.contains_key(key)
+        }
+        // verus-boundary 22b8576e9bc1c4a4d2f26fc32b525d6650f165c089e79da2067f11a956adfad4 Borrow the std BTreeMap split entry selected by the supplied string.
+        fn split<'a>(splits: &'a BTreeMap<String, Self>, key: &str) -> Option<&'a Self> {
+            splits.get(key)
+        }
+        // verus-boundary 1a4e148ffd23a8f7d09600a715a94acf82e62180d6fb5289acc8d76436ff0d2d Collect borrowed serde_json keys in the existing map iteration order.
+        fn key_names(rows: &Self::Rows) -> Vec<&str> {
+            rows.keys().map(String::as_str).collect()
+        }
+        // verus-boundary 7a01a0837d9514a1e3165ea55278b63285783e09bdaa1b0c64c9c31f010294e0 Format the physical index with standard unsigned decimal formatting.
+        fn decimal(i: usize) -> String {
+            i.to_string()
+        }
+        // verus-boundary e6e12a82f3db2a124619011a747ce821c5be63524c0fe6ad2a6144ae46be0baa Serialize the sorted borrowed BTreeSet via serde_json without changing its iteration order.
+        fn unit_list(needed: &Needed<'_>) -> Self {
+            json!(needed)
+        }
+        // verus-boundary 7722cfe3dc42bc2361f7afc9bbb740b2d43eb005af53e3e7b589c8dbbef7f11d Extend the ordered std set with the supplied unit set using its native deduplication.
+        fn merge<'a>(units: &mut Needed<'a>, needed: Needed<'a>) -> () {
+            units.extend(needed);
+        }
+        // verus-boundary b8ebb237570edbd6d1fcd36c64df96d1f0aa5262d18b4fef6318ce0a6a89d398 Serialize the three already computed collections into the original serde_json envelope.
+        fn pending_json(lanes: Vec<usize>, units: Needed<'_>, lane_units: Self::Rows) -> Self {
+            json!({"lanes":lanes,"units":units,"lane_units":lane_units})
         }
     }
 
@@ -496,7 +574,7 @@ pub(crate) mod runtime {
             };
             if keep {
                 V::or_insert(archives, key, row);
-                V::put(owners, name, V::address(key));
+                V::put(owners, name.to_string(), V::address(key));
             }
             i += 1;
         }
@@ -678,57 +756,359 @@ pub(crate) mod runtime {
         }
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn ancestors<'a>(units: &'a Rows, mut stack: Vec<&'a str>) -> Result<BTreeSet<&'a str>> {
-        let mut needed = BTreeSet::new();
-        while let Some(unit) = stack.pop() {
-            if needed.insert(unit) {
-                let row = units.get(unit).ok_or("unknown compiler prerequisite")?;
-                stack.extend(names(&row["deps"])?);
-            }
-        }
-        Ok(needed)
+    type Needed<'a> = BTreeSet<&'a str>;
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn labels(xs:Seq<&str>)->Seq<Name> { xs.map_values(|x:&str| x@) }
+
+    proof fn visit_decreases(all:Set<Name>,seen:Set<Name>,name:Name)
+        requires all.contains(name),!seen.contains(name),
+        ensures all.difference(seen.insert(name)).len()<all.difference(seen).len(),
+    {
+        assert(all.difference(seen).contains(name));
+        vstd::assert_sets_equal!(all.difference(seen.insert(name)),all.difference(seen).remove(name));
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn schedule(plan: &Value, remaining: &Rows, splits: &Splits, complete: &Rows) -> Result<Value> {
-        let owners = member_owners::<Value>(remaining)?;
-        let mut lanes = Vec::new();
-        let mut units = BTreeSet::new();
-        let mut lane_units = Rows::new();
-        for (i, lane) in plan["lanes"]
-            .as_array()
-            .ok_or("missing lanes")?
-            .iter()
-            .enumerate()
-        {
-            let mut stack = Vec::new();
-            let mut missing = 0;
-            for group in names(lane)? {
-                let children = match splits.get(group) {
-                    Some(split) => rows(split)?.keys().map(String::as_str).collect(),
-                    None => vec![group],
-                };
-                for child in children {
-                    if complete.contains_key(child) {
-                        continue;
-                    }
-                    missing += 1;
-                    for name in names(&plan["shards"][child]["members"])? {
-                        if let Some(&key) = owners.get(name) {
-                            stack.push(key)
-                        }
-                    }
+    // Receipt scopes also use this walk. Revisited nodes are skipped here;
+    // dependency cycle rejection belongs to collapse.
+    spec fn walk<V:PendingValue>(graph:Map<Name,V>,stack:Seq<Name>,seen:Set<Name>)->Result<Set<Name>,V::Fault>
+        decreases graph.dom().difference(seen).len(),stack.len()
+        via walk_terminates::<V>
+    {
+        if stack.len()==0 {Ok(seen)}
+        else {
+            let key=stack.last();
+            let rest=stack.drop_last();
+            if seen.contains(key) {walk(graph,rest,seen)}
+            else if !graph.contains_key(key) {Err(V::message("unknown compiler prerequisite"@))}
+            else {
+                match parsed(graph[key].at("deps"@)) {
+                    Err(e)=>Err(e),
+                    Ok(deps)=>walk(graph,rest+labels(deps),seen.insert(key)),
                 }
             }
-            if pending_lane(missing) {
-                let needed = ancestors(remaining, stack)?;
-                lanes.push(i);
-                lane_units.insert(i.to_string(), json!(needed));
-                units.extend(needed);
+        }
+    }
+
+    #[via_fn]
+    proof fn walk_terminates<V:PendingValue>(graph:Map<Name,V>,stack:Seq<Name>,seen:Set<Name>) {
+        if stack.len()>0 && !seen.contains(stack.last()) && graph.contains_key(stack.last()) {
+            visit_decreases(graph.dom(),seen,stack.last());
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        walk(V::table(units),labels(roots@),Set::empty())==match out {Ok(needed)=>Ok(needed.deep_view()),Err(e)=>Err(e)},
+    ))]
+    fn ancestors<'a, V: PendingValue + 'a>(
+        units: &'a V::Rows,
+        roots: Vec<&'a str>,
+    ) -> Checked<V, Needed<'a>> {
+        let mut stack = roots;
+        let mut needed = Needed::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_sets_equal!(needed.deep_view(),Set::<Name>::empty());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant walk(V::table(units),labels(stack@),needed.deep_view())==walk(V::table(units),labels(roots@),Set::empty()),
+            decreases V::table(units).dom().difference(needed.deep_view()).len(),stack.len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<(Set<Name>, Seq<&str>)> =
+                verus_exec_expr!(Ghost((needed.deep_view(),stack@)));
+            let Some(unit) = stack.pop() else {
+                return Ok(needed);
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(labels(before@.1).last()==unit@);
+                vstd::assert_seqs_equal!(labels(before@.1).drop_last(),labels(stack@));
+            }
+            if V::visit(&mut needed, unit) {
+                let Some(row) = V::row(units, unit) else {
+                    return Err(V::error("unknown compiler prerequisite"));
+                };
+                #[cfg(verus_keep_ghost)]
+                proof! {visit_decreases(V::table(units).dom(),before@.0,unit@);}
+                let mut deps = names(row.field("deps"))?;
+                #[cfg(verus_keep_ghost)]
+                proof! {vstd::assert_seqs_equal!(labels(stack@+deps@),labels(stack@)+labels(deps@));}
+                stack.append(&mut deps);
+            } else {
+                #[cfg(verus_keep_ghost)]
+                proof! {vstd::assert_sets_equal!(before@.0,needed.deep_view());}
             }
         }
-        Ok(json!({"lanes":lanes,"units":units,"lane_units":lane_units}))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Roots=(bool,Seq<Name>);
+
+    spec fn mapped(xs:Seq<&str>,owners:Owned,stack:Seq<Name>)->Seq<Name>
+        decreases xs.len()
+    {
+        if xs.len()==0 {stack}
+        else {
+            let name=xs[0]@;
+            let next=if owners.contains_key(name) {stack.push(owners[name])} else {stack};
+            mapped(xs.drop_first(),owners,next)
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ensures
+        labels(final(stack)@)==mapped(xs@,owners.deep_view(),labels(old(stack)@)),
+    ))]
+    fn push_members<'a, V: PendingValue>(
+        stack: &mut Vec<&'a str>,
+        owners: &Owners<'a>,
+        xs: Vec<&str>,
+    ) {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(xs@.skip(0)==xs@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=xs.len(),
+                mapped(xs@.skip(i as int),owners.deep_view(),labels(stack@))==mapped(xs@,owners.deep_view(),labels(old(stack)@)),
+            decreases xs.len()-i,
+        ))]
+        while i < xs.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(xs@.skip(i as int)[0]==xs@[i as int]);
+                assert(xs@.skip(i as int).drop_first()==xs@.skip(i+1));
+            }
+            if let Some(key) = V::owner(owners, xs[i]) {
+                #[cfg(verus_keep_ghost)]
+                proof! {vstd::assert_seqs_equal!(labels(stack@.push(key)),labels(stack@).push(key@));}
+                stack.push(key);
+            }
+            i += 1;
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn cold_children<V:PendingValue>(plan:&V,owners:Owned,complete:Map<Name,V>,children:Seq<&str>,state:Roots)->Result<Roots,V::Fault>
+        decreases children.len()
+    {
+        if children.len()==0 {Ok(state)}
+        else {
+            let child=children[0]@;
+            if complete.contains_key(child) {
+                cold_children(plan,owners,complete,children.drop_first(),state)
+            } else {
+                match parsed(plan.at("shards"@).at(child).at("members"@)) {
+                    Err(e)=>Err(e),
+                    Ok(xs)=>cold_children(plan,owners,complete,children.drop_first(),(true,mapped(xs,owners,state.1))),
+                }
+            }
+        }
+    }
+
+    spec fn expanded<'a,V:PendingValue+'a>(splits:&'a BTreeMap<String,V>,group:&'a str)->Result<Seq<&'a str>,V::Fault> {
+        match V::split_at(splits,group@) {
+            None=>Ok(seq![group]),
+            Some(split)=>match split.as_rows() {
+                None=>Err(V::message("expected compiler map"@)),
+                Some(r)=>Ok(V::keys(r)),
+            }
+        }
+    }
+
+    spec fn cold_groups<V:PendingValue>(plan:&V,owners:Owned,complete:Map<Name,V>,splits:&BTreeMap<String,V>,groups:Seq<&str>,state:Roots)->Result<Roots,V::Fault>
+        decreases groups.len()
+    {
+        if groups.len()==0 {Ok(state)}
+        else {
+            match expanded(splits,groups[0]) {
+                Err(e)=>Err(e),
+                Ok(xs)=>match cold_children(plan,owners,complete,xs,state) {
+                    Err(e)=>Err(e),
+                    Ok(next)=>cold_groups(plan,owners,complete,splits,groups.drop_first(),next),
+                }
+            }
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        cold_children(plan,owners.deep_view(),V::table(complete),children@,(pending,labels(old(stack)@)))==
+            match out {Ok(more)=>Ok((more,labels(final(stack)@))),Err(e)=>Err(e)},
+    ))]
+    fn group_roots<'a, V: PendingValue>(
+        plan: &V,
+        owners: &Owners<'a>,
+        complete: &V::Rows,
+        children: Vec<&str>,
+        pending: bool,
+        stack: &mut Vec<&'a str>,
+    ) -> Checked<V, bool> {
+        // A lane needs work iff some group has a missing child. Count per
+        // group, including children whose members all came from seeds.
+        let mut missing = 0;
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(children@.skip(0)==children@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant missing<=i<=children.len(),
+                cold_children(plan,owners.deep_view(),V::table(complete),children@.skip(i as int),(pending||missing>0,labels(stack@)))==
+                    cold_children(plan,owners.deep_view(),V::table(complete),children@,(pending,labels(old(stack)@))),
+            decreases children.len()-i,
+        ))]
+        while i < children.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(children@.skip(i as int)[0]==children@[i as int]);
+                assert(children@.skip(i as int).drop_first()==children@.skip(i+1));
+            }
+            let child = children[i];
+            if !V::has(complete, child) {
+                missing += 1;
+                let members = names(plan.field("shards").field(child).field("members"))?;
+                push_members::<V>(stack, owners, members);
+            }
+            i += 1;
+        }
+        Ok(pending || pending_lane(missing))
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        cold_groups(plan,owners.deep_view(),V::table(complete),splits,groups@,(false,Seq::empty()))==
+            match out {Ok((pending,stack))=>Ok((pending,labels(stack@))),Err(e)=>Err(e)},
+    ))]
+    fn lane_roots<'a, V: PendingValue>(
+        plan: &V,
+        owners: &Owners<'a>,
+        complete: &V::Rows,
+        splits: &BTreeMap<String, V>,
+        groups: Vec<&str>,
+    ) -> Checked<V, (bool, Vec<&'a str>)> {
+        let mut stack = Vec::new();
+        let mut pending = false;
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(groups@.skip(0)==groups@);
+            vstd::assert_seqs_equal!(labels(stack@),Seq::<Name>::empty());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=groups.len(),
+                cold_groups(plan,owners.deep_view(),V::table(complete),splits,groups@.skip(i as int),(pending,labels(stack@)))==
+                    cold_groups(plan,owners.deep_view(),V::table(complete),splits,groups@,(false,Seq::empty())),
+            decreases groups.len()-i,
+        ))]
+        while i < groups.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(groups@.skip(i as int)[0]==groups@[i as int]);
+                assert(groups@.skip(i as int).drop_first()==groups@.skip(i+1));
+            }
+            let group = groups[i];
+            let children = match V::split(splits, group) {
+                Some(split) => V::key_names(rows(split)?),
+                None => {
+                    let mut one = Vec::with_capacity(1);
+                    one.push(group);
+                    #[cfg(verus_keep_ghost)]
+                    proof! {vstd::assert_seqs_equal!(one@,seq![group]);}
+                    one
+                }
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(expanded(splits,group)==Ok(children@));}
+            pending = group_roots(plan, owners, complete, children, pending, &mut stack)?;
+            i += 1;
+        }
+        Ok((pending, stack))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn lane_work<V:PendingValue>(plan:&V,lane:&V,owners:Owned,graph:Map<Name,V>,splits:&BTreeMap<String,V>,complete:Map<Name,V>)->Result<Option<Set<Name>>,V::Fault> {
+        match parsed(lane) {
+            Err(e)=>Err(e),
+            Ok(groups)=>match cold_groups(plan,owners,complete,splits,groups,(false,Seq::empty())) {
+                Err(e)=>Err(e),
+                Ok((false,_))=>Ok(None),
+                Ok((true,roots))=>match walk(graph,roots,Set::empty()) {
+                    Err(e)=>Err(e),
+                    Ok(needed)=>Ok(Some(needed)),
+                }
+            }
+        }
+    }
+
+    // Preserve physical lane indices. A pending lane with no cold owner
+    // still contributes its decimal key and an empty dependency list.
+    spec fn scheduled_lanes<V:PendingValue>(
+        plan:&V,owners:Owned,graph:Map<Name,V>,splits:&BTreeMap<String,V>,complete:Map<Name,V>,
+        lanes:Seq<V>,i:nat,indices:Seq<usize>,units:Set<Name>,lane_units:Map<Name,V>,
+    )->Result<V,V::Fault>
+        decreases lanes.len()-i
+    {
+        if i>=lanes.len() {Ok(V::encoded(indices,units,lane_units))}
+        else {
+            match lane_work(plan,&lanes[i as int],owners,graph,splits,complete) {
+                Err(e)=>Err(e),
+                Ok(None)=>scheduled_lanes(plan,owners,graph,splits,complete,lanes,i+1,indices,units,lane_units),
+                Ok(Some(needed))=>scheduled_lanes(plan,owners,graph,splits,complete,lanes,i+1,indices.push(i as usize),
+                    units.union(needed),lane_units.insert(V::decimal_key(i as usize),V::ordered_set(needed))),
+            }
+        }
+    }
+
+    spec fn scheduled<'a,V:Entries<'a>>(plan:&V,remaining:&'a V::Rows,splits:&BTreeMap<String,V>,complete:&V::Rows)->Result<V,V::Fault> {
+        match owner_map(V::ordered(remaining),Map::empty()) {
+            Err(e)=>Err(e),
+            Ok(owners)=>match plan.at("lanes"@).as_list() {
+                None=>Err(V::message("missing lanes"@)),
+                Some(lanes)=>scheduled_lanes(plan,owners,V::table(remaining),splits,V::table(complete),lanes@,0,Seq::empty(),Set::empty(),Map::empty()),
+            }
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        out==scheduled::<V>(plan,remaining,splits,complete),
+    ))]
+    fn schedule<'a, V: Entries<'a>>(
+        plan: &V,
+        remaining: &'a V::Rows,
+        splits: &BTreeMap<String, V>,
+        complete: &V::Rows,
+    ) -> Checked<V, V> {
+        let owners = member_owners::<V>(remaining)?;
+        let mut lanes = Vec::new();
+        let mut units = Needed::new();
+        let mut lane_units = V::new_map();
+        let Some(physical) = plan.field("lanes").list() else {
+            return Err(V::error("missing lanes"));
+        };
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_sets_equal!(units.deep_view(),Set::<Name>::empty());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=physical.len(),
+                scheduled_lanes(plan,owners.deep_view(),V::table(remaining),splits,V::table(complete),
+                    physical@,i as nat,lanes@,units.deep_view(),V::table(&lane_units))==scheduled::<V>(plan,remaining,splits,complete),
+            decreases physical.len()-i,
+        ))]
+        while i < physical.len() {
+            let (pending, stack) =
+                lane_roots(plan, &owners, complete, splits, names(&physical[i])?)?;
+            if pending {
+                let needed = ancestors::<V>(remaining, stack)?;
+                lanes.push(i);
+                V::put(&mut lane_units, V::decimal(i), V::unit_list(&needed));
+                V::merge(&mut units, needed);
+            }
+            i += 1;
+        }
+        Ok(V::pending_json(lanes, units, lane_units))
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -1037,7 +1417,7 @@ pub(crate) mod runtime {
             ) {
                 return Err("invalid receipt assignment".into());
             }
-            let needed = ancestors(units, roots)?;
+            let needed = ancestors::<Value>(units, roots)?;
             scopes.push(needed.intersection(&received).copied().collect::<Vec<_>>());
         }
         Ok(json!(scopes))
@@ -1173,6 +1553,93 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn pending_lanes_retain_their_index_across_empty_splits_and_completed_groups() {
+            let dag = json!({"a":{"members":["A"],"deps":[]},"b":{"members":["B"],"deps":["a"]}});
+            let splits = Splits::from([
+                ("split".into(), json!({"done":{},"right":{}})),
+                ("empty".into(), json!({})),
+            ]);
+            let done = json!({"done":{}});
+            let shards = json!({"right":{"members":["B"]},"only":{"members":["Seed"]}});
+            let plan = json!({"lanes":[["split","done"],["empty"],["done"],[],[],[],[],[],[],[],["only","empty"]],"shards":shards});
+            assert_eq!(
+                schedule(&plan, rows(&dag).unwrap(), &splits, rows(&done).unwrap()).unwrap(),
+                json!({"lanes":[0,10],"units":["a","b"],"lane_units":{"0":["a","b"],"10":[]}})
+            );
+            let missing = json!({"lanes":[["split","missing"]],"shards":shards});
+            assert_eq!(
+                schedule(&missing, rows(&dag).unwrap(), &splits, rows(&done).unwrap())
+                    .unwrap_err()
+                    .to_string(),
+                "expected compiler list"
+            );
+        }
+
+        #[test]
+        fn ancestry_revisits_once_and_reports_the_last_pushed_bad_root_first() {
+            let dag = json!({"a":{"deps":["b","c"]},"b":{"deps":["a"]},"c":{"deps":["b"]},"bad":{"deps":false}});
+            let units = rows(&dag).unwrap();
+            assert_eq!(
+                ancestors::<Value>(units, vec!["a", "b", "a"]).unwrap(),
+                BTreeSet::from(["a", "b", "c"])
+            );
+            assert_eq!(
+                ancestors::<Value>(units, vec!["missing", "bad"])
+                    .unwrap_err()
+                    .to_string(),
+                "expected compiler list"
+            );
+            assert_eq!(
+                ancestors::<Value>(units, vec!["bad", "missing"])
+                    .unwrap_err()
+                    .to_string(),
+                "unknown compiler prerequisite"
+            );
+            assert!(ancestors::<Value>(units, vec![]).unwrap().is_empty());
+        }
+
+        #[test]
+        fn duplicate_members_precede_bad_lanes_and_complete_children_do_not_require_members() {
+            let dag = json!({"a":{"members":["A","A"],"deps":[]}});
+            let splits = Splits::from([("g".into(), json!({"x":{},"y":{}}))]);
+            let empty = Rows::new();
+            let done = json!({"x":{},"y":{}});
+            let plan = json!({"lanes":[["g"]],"shards":{"x":{},"y":{"members":["Seed"]}}});
+            assert_eq!(
+                schedule(&Value::Null, rows(&dag).unwrap(), &splits, &empty)
+                    .unwrap_err()
+                    .to_string(),
+                "duplicate compiler owner"
+            );
+            assert_eq!(
+                schedule(&plan, &empty, &splits, rows(&done).unwrap()).unwrap(),
+                json!({"lanes":[],"units":[],"lane_units":{}})
+            );
+            assert_eq!(
+                schedule(&plan, &empty, &splits, &empty)
+                    .unwrap_err()
+                    .to_string(),
+                "expected compiler list"
+            );
+            let partial = json!({"x":{}});
+            assert_eq!(
+                schedule(&plan, &empty, &splits, rows(&partial).unwrap()).unwrap(),
+                json!({"lanes":[0],"units":[],"lane_units":{"0":[]}})
+            );
+            assert_eq!(
+                schedule(
+                    &plan,
+                    &empty,
+                    &Splits::from([("g".into(), Value::Null)]),
+                    &empty
+                )
+                .unwrap_err()
+                .to_string(),
+                "expected compiler map"
+            );
+        }
 
         #[test]
         fn seeds_check_shard_first_and_skip_only_changed_compiler_inputs() {
