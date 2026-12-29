@@ -438,6 +438,95 @@ fn persist_reader<R: ReaderIo>(io: &mut R, resume: bool) -> Result<(), R::Error>
     io.write(false, pending)
 }
 
+// test-compiler-release-coordinator: only missing results can be retried.
+// A ticket binds the selected id to the complete metadata observation used
+// by compiler-result-artifact. An error is terminal at either step.
+#[cfg(verus_keep_ghost)]
+verus! {
+enum ArtifactEvent<T,D,E> {
+    List(Result<Option<T>,E>),
+    Wait(u64),
+    Read(T,Result<D,E>),
+}
+trait ArtifactIo {
+    type Ticket;
+    type Data;
+    type Error;
+    spec fn log(&self) -> Seq<ArtifactEvent<Self::Ticket,Self::Data,Self::Error>>;
+    fn lookup(&mut self)->(r:Result<Option<Self::Ticket>,Self::Error>)
+        ensures final(self).log()==old(self).log().push(ArtifactEvent::List(r));
+    fn read(&mut self,ticket:Self::Ticket)->(r:Result<Self::Data,Self::Error>)
+        ensures final(self).log()==old(self).log().push(ArtifactEvent::Read(ticket,r));
+    fn delay(&mut self,seconds:u64)
+        ensures final(self).log()==old(self).log().push(ArtifactEvent::Wait(seconds));
+}
+spec fn result_trace<T,D,E>(log:Seq<ArtifactEvent<T,D,E>>,start:int,attempt:int,out:Result<Option<D>,E>)->bool
+    decreases 4-attempt
+{
+    0<=start<log.len() && 0<=attempt<=3 &&
+    match log[start] {
+        ArtifactEvent::List(Err(e))=>start+1==log.len() && out==Err(e),
+        ArtifactEvent::List(Ok(Some(ticket)))=>start+2==log.len() && match log[start+1]{
+            ArtifactEvent::Read(t,r)=>t==ticket && match r{
+                Err(e)=>out==Err(e),
+                Ok(data)=>out==Ok(Some(data)),
+            },
+            _=>false,
+        },
+        ArtifactEvent::List(Ok(None))=> if attempt==3{
+            log.len()==start+1 && out==Ok(None)
+        }else{
+            start+1<log.len() && log[start+1]==ArtifactEvent::Wait(if attempt==0{2u64}else if attempt==1{4u64}else{8u64}) &&
+            result_trace(log,start+2,attempt+1,out)
+        },
+        _=>false,
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ArtifactIo {
+    type Ticket;
+    type Data;
+    type Error;
+    fn lookup(&mut self) -> Result<Option<Self::Ticket>, Self::Error>;
+    fn read(&mut self, ticket: Self::Ticket) -> Result<Self::Data, Self::Error>;
+    fn delay(&mut self, seconds: u64);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires attempt<=3,
+    ensures
+        final(io).log().take(old(io).log().len() as int)==old(io).log(),
+        old(io).log().len()<final(io).log().len()<=old(io).log().len()+2*(4-attempt),
+        result_trace(final(io).log(),old(io).log().len() as int,attempt as int,out),
+    decreases 4-attempt,
+))]
+fn fetch_result<T: ArtifactIo>(io: &mut T, attempt: u8) -> Result<Option<T::Data>, T::Error> {
+    if let Some(ticket) = io.lookup()? {
+        return Ok(Some(io.read(ticket)?));
+    }
+    if attempt == 3 {
+        return Ok(None);
+    }
+    io.delay(if attempt == 0 {
+        2
+    } else if attempt == 1 {
+        4
+    } else {
+        8
+    });
+    let result = fetch_result(io, attempt + 1);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let before=io.log().take(old(io).log().len() as int+2);
+        assert(io.log()[before.len()-1]==before[before.len()-1]);
+        assert(io.log()[before.len()-2]==before[before.len()-2]);
+        assert(result_trace(io.log(),before.len() as int,attempt+1,result));
+        assert(result_trace(io.log(),before.len()-2,attempt as int,result));
+    }
+    result
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1465,32 +1554,77 @@ pub mod runtime {
             }
             Ok(serde_json::from_value(reply["results"].take())?)
         }
-        fn result(&mut self, id: u64, batch: u64, root: &Path) -> Result<Value> {
-            let path = format!(
-                "actions/runs/{id}/artifacts?name=compiler-result-{}-{batch}",
-                self.attempt
-            );
-            for delay in [0, 2, 4, 8] {
-                if delay > 0 {
-                    self.api.exec.pause(delay);
-                }
-                let metadata = self.api.get(&path, false, false)?.0;
-                let request = json!({"identifier":id,"attempt":self.attempt,"batch":batch,"artifacts":metadata["artifacts"]});
-                let item = publisher("compiler-result-artifact", &request, None, root)?;
-                if let Some(artifact) = item.as_u64() {
-                    let bytes = self
-                        .api
-                        .read(&format!("actions/artifacts/{artifact}/zip"), false, false)?
-                        .0;
-                    let archive = root.join("result.zip");
-                    fs::write(&archive, bytes)?;
-                    return publisher("compiler-result-artifact", &request, Some(&archive), root);
-                }
-            }
-            Err(format!("child {id} has no unique live result artifact").into())
+
+        // verus-boundary a3ad74467d6f07541ef42d06aa9ea6e41460114515e9f8e5bb08cbe29bbaa927 Bind the concrete API, child id, batch, directory and publisher to fetch_result, mapping absence after exhaustion to the original CLI error.
+        pub fn result(
+            &mut self,
+            id: u64,
+            batch: u64,
+            root: &Path,
+            check: impl FnMut(&str, &Value, Option<&Path>, &Path) -> Result<Value>,
+        ) -> Result<Value> {
+            let mut task = ResultArtifact {
+                github: self,
+                id,
+                batch,
+                root,
+                check,
+            };
+            fetch_result(&mut task, 0)?
+                .ok_or_else(|| format!("child {id} has no unique live result artifact").into())
         }
     }
 
+    struct ResultArtifact<'a, E, F> {
+        github: &'a mut GitHub<E>,
+        id: u64,
+        batch: u64,
+        root: &'a Path,
+        check: F,
+    }
+
+    impl<E: Exec, F: FnMut(&str, &Value, Option<&Path>, &Path) -> Result<Value>> ArtifactIo
+        for ResultArtifact<'_, E, F>
+    {
+        type Ticket = (u64, Value);
+        type Data = Value;
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary 6b22817129d7e5998ab9a86aa4ec7700f52924979150f0f8f7eac8679bfe3242 Request this child's named artifacts from GitHub and pass the metadata to compiler-result-artifact. Decode its null or artifact id response and preserve the matching request.
+        fn lookup(&mut self) -> Result<Option<Self::Ticket>> {
+            let name = format!("compiler-result-{}-{}", self.github.attempt, self.batch);
+            let path = format!("actions/runs/{}/artifacts?name={name}", self.id);
+            let mut metadata = self.github.api.get(&path, false, false)?.0;
+            let request = json!({"identifier":self.id,"attempt":self.github.attempt,"batch":self.batch,"artifacts":metadata["artifacts"].take()});
+            let item = (self.check)("compiler-result-artifact", &request, None, self.root)?;
+            if item.is_null() {
+                return Ok(None);
+            }
+            Ok(Some((
+                item.as_u64().ok_or("invalid compiler artifact id")?,
+                request,
+            )))
+        }
+        // verus-boundary 914af268462164bbf578d01990710a87fac2d897a7ee7e02aee6a58a894a8f10 Fetch the selected ZIP bytes into the private directory and pass the original request and archive to the installed digest and member validator.
+        fn read(&mut self, (artifact, request): Self::Ticket) -> Result<Value> {
+            let bytes = self
+                .github
+                .api
+                .read(&format!("actions/artifacts/{artifact}/zip"), false, false)?
+                .0;
+            let archive = self.root.join("result.zip");
+            fs::write(&archive, bytes)?;
+            (self.check)(
+                "compiler-result-artifact",
+                &request,
+                Some(&archive),
+                self.root,
+            )
+        }
+        // verus-boundary 6062fe05a11ce73185a9c718c9d53d257210fd121ae6e0ae8764be34f4ae5e87 Wait on the host timer for the missing-result interval selected by fetch_result.
+        fn delay(&mut self, seconds: u64) {
+            self.github.api.exec.pause(seconds);
+        }
+    }
     pub type Active = BTreeMap<u64, Group>;
     type Failed = (u64, u64, String, Vec<Value>, String);
     type Refresh<'a> = dyn FnMut(&str) -> Result<(Value, Option<Value>)> + 'a;
@@ -1698,7 +1832,12 @@ pub mod runtime {
                     }
                     let (phase, values) = active.remove(&batch).ok_or("unassigned batch")?;
                     if conclusion == "success" {
-                        schedule.accept(&phase, &values, client.result(id, batch, root)?, query)?;
+                        schedule.accept(
+                            &phase,
+                            &values,
+                            client.result(id, batch, root, publisher)?,
+                            query,
+                        )?;
                     } else {
                         failed.push((id, batch, phase, values, conclusion));
                     }
