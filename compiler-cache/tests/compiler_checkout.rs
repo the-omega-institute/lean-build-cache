@@ -133,6 +133,12 @@ fn replay_saved_compiler_plan(program: &str, op: &str) {
         ("bad-shards", 1),
         ("occupied", 1),
         ("corrupt", 1),
+        ("wrong-digest", 1),
+        ("above-old-limit", 1),
+        ("at-plan-limit", 1),
+        ("over-plan-limit", 1),
+        ("unknown-size", 1),
+        ("zero-uploaded", 1),
         ("failed", 1),
         ("bad-release", 1),
         ("bad-capacity", 1),
@@ -183,6 +189,19 @@ fn replay_saved_compiler_plan(program: &str, op: &str) {
         }
         if case == "starter" {
             asset["size"] = json!(0);
+        }
+        // These declared lengths exercise the metadata gate. The mock always
+        // returns a tiny payload, so an admitted length must still fail readback.
+        match case {
+            "wrong-digest" => asset["digest"] = json!(format!("sha256:{}", "0".repeat(64))),
+            "above-old-limit" => asset["size"] = json!(134_217_729),
+            "at-plan-limit" => asset["size"] = json!(1_073_741_824),
+            "over-plan-limit" => asset["size"] = json!(1_073_741_825),
+            "unknown-size" => {
+                asset.as_object_mut().unwrap().remove("size");
+            }
+            "zero-uploaded" => asset["size"] = json!(0),
+            _ => {}
         }
         let assets = match case {
             "no-asset" => vec![],
@@ -259,10 +278,19 @@ fn replay_saved_compiler_plan(program: &str, op: &str) {
             "{op} {case}: {}",
             String::from_utf8_lossy(&result.stderr)
         );
+        if matches!(case, "above-old-limit" | "at-plan-limit" | "wrong-digest") {
+            assert!(
+                String::from_utf8_lossy(&result.stderr)
+                    .contains("Release asset readback differs from metadata"),
+                "{op} {case}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
         let requests = match case {
             "unprotected" | "bad-capacity" | "dirty" | "moved" => 0,
             "absent" | "failed" | "denied" => 1,
-            "bad-release" | "no-asset" | "starter" | "occupied" | "duplicate" => 2,
+            "bad-release" | "no-asset" | "starter" | "occupied" | "duplicate"
+            | "over-plan-limit" | "unknown-size" | "zero-uploaded" => 2,
             _ => 3,
         };
         let calls = dir.0.join("calls");
@@ -2921,7 +2949,7 @@ fn main() {
             cold_plan_action(PUBLISHER);
             replay_saved_compiler_plan(PUBLISHER, "replay-compiler-plan");
             replay_saved_compiler_plan(PUBLISHER, PLAN_ACTION);
-            println!("20 compiler replay and 26 module plan action cases passed");
+            println!("26 compiler replay and 32 module plan action cases passed");
             exact_restore();
             if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
                 restore_compiler_files();

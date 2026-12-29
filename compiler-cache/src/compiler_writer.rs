@@ -1,5 +1,5 @@
 //! Persist a compiler plan only for the protected publisher and its clean checkout.
-use crate::publication_policy::addressed_tag;
+use crate::publication_policy::{PLAN_ASSET, addressed_tag, release_metadata_size};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -20,6 +20,46 @@ fn allowed(protected: bool, compiler: bool, coherent: bool, tag: &[u8], source: 
 ))]
 fn metadata_size(size: usize) -> bool {
     size > 0 && size <= 134217728
+}
+
+// The size applies to the encoded asset. The checkout's LF is not on the wire.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.is_ok() == crate::publication_policy::metadata_fits(name, data.len() as u64),
+    out.is_ok() ==> out->Ok_0@ == data@,
+    out.is_err() ==> out == Err::<Vec<u8>,&str>("invalid compiler metadata size"),
+))]
+fn encode(name: &str, data: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+    if !release_metadata_size(name, data.len() as u64) {
+        return Err("invalid compiler metadata size");
+    }
+    Ok(data)
+}
+
+#[cfg(test)]
+#[cfg(not(verus_keep_ghost))]
+#[test]
+fn compiler_plan_limit_does_not_expand_layout_or_catalog() {
+    const OLD: usize = 134_217_728;
+    const MAX: u64 = 1_073_741_824;
+    assert_eq!(PLAN_ASSET, "compiler-plan-v2.json");
+    for n in [0, 1, OLD as u64, OLD as u64 + 1, MAX, MAX + 1, u64::MAX] {
+        assert_eq!(release_metadata_size(PLAN_ASSET, n), (1..=MAX).contains(&n));
+        for name in [
+            "publication-layout.json",
+            "compiler-plan-v1.json",
+            "compiler-plan-v2.json.tmp",
+        ] {
+            assert_eq!(
+                release_metadata_size(name, n),
+                (1..=OLD as u64).contains(&n)
+            );
+        }
+    }
+    assert!(metadata_size(OLD));
+    assert!(!metadata_size(OLD + 1));
+    assert!(encode(PLAN_ASSET, Vec::new()).is_err());
+    let payload = b" { } ";
+    assert_eq!(encode(PLAN_ASSET, payload.to_vec()).unwrap(), payload);
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(write => ensures
@@ -93,14 +133,6 @@ pub(crate) mod runtime {
             return Err("invalid compiler catalog size".into());
         }
         Ok(Some(data))
-    }
-
-    fn encode(value: &Value) -> Result<Vec<u8>> {
-        let data = wire_json(value)?.into_bytes();
-        if !metadata_size(data.len()) {
-            return Err("invalid compiler metadata size".into());
-        }
-        Ok(data)
     }
 
     pub(crate) fn compose(mut req: Value) -> Result<(Value, Option<Vec<u8>>)> {
@@ -193,7 +225,15 @@ pub(crate) mod runtime {
         plan["lanes"] = json!(lanes);
         plan["source_only"] = json!(true);
         plan["compiler_dag"] = dag;
-        Ok((plan, fresh.then(|| encode(&layout)).transpose()?))
+        let layout = if fresh {
+            Some(encode(
+                "publication-layout.json",
+                wire_json(&layout)?.into_bytes(),
+            )?)
+        } else {
+            None
+        };
+        Ok((plan, layout))
     }
 
     pub(crate) fn persist(
@@ -214,7 +254,11 @@ pub(crate) mod runtime {
             return Err("unexpected compiler publisher or plan".into());
         }
         verify_checkout(source)?;
-        let bytes = full.then(|| encode(plan)).transpose()?;
+        let bytes = if full {
+            Some(encode(PLAN_ASSET, wire_json(plan)?.into_bytes())?)
+        } else {
+            None
+        };
         if let Some(data) = catalog(plan)? {
             put_catalog(&data)?;
             verify_checkout(source)?;

@@ -96,6 +96,23 @@ fn saved_end(bytes: &[u8]) -> usize {
     end
 }
 
+// Retain the entire Release payload except for terminal CR/LF. The local
+// publisher appends one LF outside the Release byte budget.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.len() <= data.len(),
+    out@ == data@.take(out.len() as int),
+    out.len() > 0 ==> out@[out.len()-1] != 10 && out@[out.len()-1] != 13,
+    forall|i:int| out.len() <= i < data.len() ==> #[trigger] data@[i] == 10 || data@[i] == 13,
+    data.len() <= crate::publication_policy::MAX_COMPILER_PLAN_BYTES ==> out.len() + 1 <= 1_073_741_825,
+))]
+fn replay_payload(mut data: Vec<u8>) -> Vec<u8> {
+    let end = saved_end(data.as_slice());
+    data.truncate(end);
+    #[cfg(verus_keep_ghost)]
+    proof! { crate::publication_policy::compiler_plan_limit(); }
+    data
+}
+
 // Follow the source observed by the reader through either branch. A failed
 // observation never authorizes checkout, even if its exit status was three.
 #[cfg(verus_keep_ghost)]
@@ -190,8 +207,8 @@ trait PlanPublisher<P> {
         ensures final(self).calls() == old(self).calls().push(Call::Create(r));
     fn produce(&mut self, producer: P) -> (r: Result<Vec<u8>, Self::Error>)
         ensures final(self).calls() == old(self).calls().push(Call::Produce(r));
-    fn write(&mut self, file: Self::File, data: &[u8]) -> (r: Result<(), Self::Error>)
-        ensures final(self).calls() == old(self).calls().push(Call::Write(file, data@, r));
+    fn write(&mut self, file: Self::File, data: &[u8], last: u8) -> (r: Result<(), Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(Call::Write(file, data@.push(last), r));
     fn verify(&mut self, source: &str) -> (r: Result<(), Self::Error>)
         ensures final(self).calls() == old(self).calls().push(Call::Verify(source@, r));
     fn rename(&mut self) -> (r: Result<(), Self::Error>)
@@ -207,7 +224,10 @@ spec fn stored<F, E>(log: Seq<Call<F, E>>, at: int, file: F, source: &str, out: 
     n >= 1 && match log[at] {
         Call::Produce(Err(e)) => n == 1 && out == Err(e),
         Call::Produce(Ok(bytes)) => n >= 2 && match log[at + 1] {
-            Call::Write(f, data, r) => f == file && data == bytes@ && match r {
+            Call::Write(f, data, r) => f == file && data == bytes@.push(10u8)
+                && (bytes.len() <= crate::publication_policy::MAX_COMPILER_PLAN_BYTES ==>
+                    data.len() <= 1_073_741_825 && data.last() == 10)
+                && match r {
                 Err(e) => n == 2 && out == Err(e),
                 Ok(()) => n >= 3 && match log[at + 2] {
                     Call::Verify(s, check) => s == source@ && match check {
@@ -242,7 +262,7 @@ trait PlanPublisher<P> {
     type Error;
     fn create(&mut self) -> Result<Self::File, Self::Error>;
     fn produce(&mut self, producer: P) -> Result<Vec<u8>, Self::Error>;
-    fn write(&mut self, file: Self::File, data: &[u8]) -> Result<(), Self::Error>;
+    fn write(&mut self, file: Self::File, data: &[u8], last: u8) -> Result<(), Self::Error>;
     fn verify(&mut self, source: &str) -> Result<(), Self::Error>;
     fn rename(&mut self) -> Result<(), Self::Error>;
     fn discard(&mut self);
@@ -261,7 +281,9 @@ fn store<P, I: PlanPublisher<P>>(
     produce: P,
 ) -> Result<(), I::Error> {
     let data = io.produce(produce)?;
-    io.write(file, data.as_slice())?;
+    #[cfg(verus_keep_ghost)]
+    proof! { crate::publication_policy::compiler_plan_limit(); }
+    io.write(file, data.as_slice(), b'\n')?;
     io.verify(source)?;
     io.rename()
 }
@@ -425,10 +447,10 @@ pub(crate) mod runtime {
             producer()
         }
 
-        // verus-boundary 4dbb5216f616755aa6850b5b56a6fa630a69d8c6a7008051af36d488228db1f9 Write the supplied bytes and LF, sync the file and close it on return.
-        fn write(&mut self, mut file: fs::File, data: &[u8]) -> Result<()> {
+        // verus-boundary 2d4e051c2c659477b839c4f05448b38af420111e91e90ec9799a758b0f82b964 Write both slices supplied by store, sync the file and close it on return. The verified caller supplies the LF.
+        fn write(&mut self, mut file: fs::File, data: &[u8], last: u8) -> Result<()> {
             file.write_all(data)?;
-            writeln!(file)?;
+            file.write_all(&[last])?;
             file.sync_all()?;
             Ok(())
         }
@@ -487,10 +509,9 @@ pub(crate) mod runtime {
             compiler_job(Some(source))
         }
 
-        // verus-boundary 262a8931936d12b1f05731c663fc529228fed628062e0db441188675614ec3aa Pass saved bytes through saved_end to the verified file publisher, then print the original JSON summary.
+        // verus-boundary 74de1572f613e0f67692abe6226cf79e77885bf26b59cc2b1437dd1c7ab5dbf1 Forward replay_payload to the verified publisher with the runner directory and print the original JSON summary.
         fn replay(&mut self, source: String, plan: Self::Saved) -> Result<ExitCode> {
-            let mut bytes = plan.data;
-            bytes.truncate(saved_end(&bytes));
+            let bytes = replay_payload(plan.data);
             publish(&plan_directory()?, &source, plan.lanes, || Ok(bytes))?;
             writeln!(
                 std::io::stdout().lock(),
@@ -578,11 +599,11 @@ mod plan_action {
             Ok(bytes)
         }
 
-        fn write(&mut self, file: u8, bytes: &[u8]) -> Result<(), Self::Error> {
+        fn write(&mut self, file: u8, bytes: &[u8], last: u8) -> Result<(), Self::Error> {
             assert_eq!(file, 17);
             let partial = self.partial.as_mut().unwrap();
             partial.extend_from_slice(bytes);
-            partial.push(b'\n');
+            partial.push(last);
             self.step("write")
         }
 
@@ -612,8 +633,7 @@ mod plan_action {
     fn replay_normalizes_only_the_final_line_ending_before_rename() {
         let plan = b"  {\"lanes\":[[1],[2]], \"shards\":{}} \t";
         for ending in [b"\n".as_slice(), b"\r\n\n\r", b"", b"\r\n"] {
-            let mut data = [plan.as_slice(), ending].concat();
-            data.truncate(saved_end(&data));
+            let data = replay_payload([plan.as_slice(), ending].concat());
             let mut io = Mock::default();
             publish(&mut io, "pinned", 2, data).unwrap();
             assert_eq!(
