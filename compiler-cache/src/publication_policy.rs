@@ -10,6 +10,28 @@ use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 /// Applies only to compiler-plan-v2.json, including its exact replay.
 pub const MAX_COMPILER_PLAN_BYTES: u64 = 1_073_741_824;
+pub const PLAN_ASSET: &str = "compiler-plan-v2.json";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub(crate) proof fn compiler_plan_limit()
+    ensures MAX_COMPILER_PLAN_BYTES == 1_073_741_824u64,
+{}
+
+pub(crate) open spec fn metadata_fits(name: &str, size: u64) -> bool {
+    0 < size <= if name@ == "compiler-plan-v2.json"@ { 1_073_741_824u64 } else { 134_217_728u64 }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == metadata_fits(name, size)))]
+pub(crate) fn release_metadata_size(name: &str, size: u64) -> bool {
+    let limit = if name == PLAN_ASSET {
+        MAX_COMPILER_PLAN_BYTES
+    } else {
+        128 * 1024 * 1024
+    };
+    size > 0 && size <= limit
+}
 
 // The trusted build fixes both values. The running job only supplies observations.
 // A build without overrides retains the original publication installation.
