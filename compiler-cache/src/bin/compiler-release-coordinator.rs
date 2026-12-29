@@ -1074,6 +1074,130 @@ proof fn listed_prefix<T,E>(a:Seq<(u64,Result<(Vec<T>,bool),E>)>,b:Seq<(u64,Resu
 }
 }
 
+enum Resolution {
+    Found(u64),
+    Observe(u64, u64),
+}
+
+// The installed compiler_jobs::resolve accepts at most five observations.
+// An unconfirmed response must never enter the submit path again.
+#[cfg(verus_keep_ghost)]
+verus! {
+enum ResolutionEvent<E>{
+    Post(Result<Option<u64>,E>),
+    Decide(u64,Result<Resolution,E>),
+    Read(u64,Result<(),E>),
+}
+trait ChildIo {
+    type Error;
+    spec fn log(&self)->Seq<ResolutionEvent<Self::Error>>;
+    fn dispatch(&mut self)->(r:Result<Option<u64>,Self::Error>)
+        ensures final(self).log()==old(self).log().push(ResolutionEvent::Post(r));
+    fn resolve(&mut self,n:u64)->(r:Result<Resolution,Self::Error>)
+        ensures final(self).log()==old(self).log().push(ResolutionEvent::Decide(n,r));
+    fn observe(&mut self,seconds:u64)->(r:Result<(),Self::Error>)
+        ensures final(self).log()==old(self).log().push(ResolutionEvent::Read(seconds,r));
+    fn invalid(&self)->Self::Error;
+}
+spec fn lookup_trace<E>(log:Seq<ResolutionEvent<E>>,i:int,n:int,out:Result<u64,E>)->bool
+    decreases 5-n
+{
+    0<=i<log.len() && 0<=n<=5 && match log[i] {
+        ResolutionEvent::Decide(p,r)=>p==n && match r {
+            Err(e)=>i+1==log.len() && out==Err(e),
+            Ok(Resolution::Found(id))=> i+1==log.len() &&
+                if n>0 && id>0 {out==Ok(id)}else{out is Err},
+            Ok(Resolution::Observe(next,delay))=>
+                if n==5 || next!=n+1 || delay==0 {i+1==log.len() && out is Err}
+                else {
+                    i+1<log.len() && match log[i+1]{
+                        ResolutionEvent::Read(s,reply)=>s==delay && match reply {
+                            Err(e)=>i+2==log.len() && out==Err(e),
+                            Ok(())=>lookup_trace(log,i+2,n+1,out),
+                        },
+                        _=>false,
+                    }
+                },
+        },
+        _=>false,
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ChildIo {
+    type Error;
+    fn dispatch(&mut self) -> Result<Option<u64>, Self::Error>;
+    fn resolve(&mut self, n: u64) -> Result<Resolution, Self::Error>;
+    fn observe(&mut self, seconds: u64) -> Result<(), Self::Error>;
+    fn invalid(&self) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires n<=5,
+    ensures
+        out is Ok ==> out->Ok_0>0,
+        final(io).log().take(old(io).log().len() as int)==old(io).log(),
+        old(io).log().len()<final(io).log().len()<=old(io).log().len()+1+2*(5-n),
+        lookup_trace(final(io).log(),old(io).log().len() as int,n as int,out),
+    decreases 5-n,
+))]
+fn observe_child<T: ChildIo>(io: &mut T, n: u64) -> Result<u64, T::Error> {
+    match io.resolve(n)? {
+        Resolution::Found(id) => {
+            if n == 0 || id == 0 {
+                Err(io.invalid())
+            } else {
+                Ok(id)
+            }
+        }
+        Resolution::Observe(next, delay) => {
+            if n == 5 || next != n + 1 || delay == 0 {
+                return Err(io.invalid());
+            }
+            io.observe(delay)?;
+            let out = observe_child(io, next);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let i=old(io).log().len() as int;
+                let before=io.log().take(i+2);
+                assert(io.log()[i]==before[i]);
+                assert(io.log()[i+1]==before[i+1]);
+                assert(lookup_trace(io.log(),i+2,n+1,out));
+                assert(lookup_trace(io.log(),i,n as int,out));
+            }
+            out
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures
+        out is Ok ==> out->Ok_0>0,
+        old(io).log().len()<final(io).log().len()<=old(io).log().len()+12,
+        ({
+            let i=old(io).log().len() as int;
+            let log=final(io).log();
+            match log[i] {
+                ResolutionEvent::Post(Ok(Some(id)))=>i+1==log.len() && if id>0 {out==Ok(id)} else {out is Err},
+                ResolutionEvent::Post(Ok(None))=>lookup_trace(log,i+1,0,out),
+                ResolutionEvent::Post(Err(e))=>i+1==log.len() && out==Err(e),
+                _=>false,
+            }
+        }),
+))]
+fn dispatch_child<T: ChildIo>(io: &mut T) -> Result<u64, T::Error> {
+    if let Some(id) = io.dispatch()? {
+        return if id == 0 { Err(io.invalid()) } else { Ok(id) };
+    }
+    let out = observe_child(io, 0);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let i=old(io).log().len() as int;
+        assert(io.log()[i]==io.log().take(i+1)[i]);
+    }
+    out
+}
+
 struct Reply<T> {
     run: bool,
     jobs: bool,
@@ -2132,6 +2256,7 @@ pub mod runtime {
             };
             Ok(Value::Array(collect_jobs(&mut listing)?))
         }
+        // verus-boundary eef39a263c2a66789f54ad2484bd8c0751b3d41c19227163724266d652f1884c Deserialize the protected branch, space dispatches on the monotonic OS timer and bind the observed start time, API and publisher to dispatch_child.
         pub fn submit(
             &mut self,
             payload: &Value,
@@ -2145,26 +2270,16 @@ pub mod runtime {
             }
             self.last_dispatch = Some(Instant::now());
             let start = since(self.api.exec.now())?;
-            if let Some(id) =
-                self.api
-                    .post(&format!("{WORKFLOW}/dispatches"), payload, classifier)?
-            {
-                return Ok(id);
-            }
-            eprintln!("Recovering dispatch {title} after an unconfirmed response");
-            let mut request = json!({"dispatch":self.identity(title),"poll":0,"rows":[]});
-            loop {
-                let decision = query("resolve-compiler-dispatch", &request)?;
-                if let Some(id) = decision["identifier"].as_u64() {
-                    return Ok(id);
-                }
-                if let Some(message) = decision["error"].as_str() {
-                    return Err(message.to_owned().into());
-                }
-                self.api.exec.pause(lane(&decision["delay"])?);
-                request["poll"] = decision["poll"].clone();
-                request["rows"] = Value::Array(self.runs(&start, true)?);
-            }
+            let mut child = DispatchChild {
+                github: self,
+                start,
+                payload,
+                title,
+                classifier,
+                query,
+                rows: Vec::new(),
+            };
+            dispatch_child(&mut child)
         }
 
         fn encode(
@@ -2243,6 +2358,58 @@ pub mod runtime {
             };
             fetch_result(&mut task, 0)?
                 .ok_or_else(|| format!("child {id} has no unique live result artifact").into())
+        }
+    }
+
+    struct DispatchChild<'a, 'q, E> {
+        github: &'a mut GitHub<E>,
+        start: String,
+        payload: &'a Value,
+        title: &'a str,
+        classifier: &'a str,
+        query: &'a mut Query<'q>,
+        rows: Vec<Value>,
+    }
+    impl<E: Exec> ChildIo for DispatchChild<'_, '_, E> {
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary 9da5996e29815f42ff83bba59580e3a884413c50a66bb22d74fdde33268a3a9d Forward a single dispatch operation to the existing HTTP classifier and submit_attempt with the installed classifier and original payload.
+        fn dispatch(&mut self) -> Result<Option<u64>> {
+            self.github.api.post(
+                &format!("{WORKFLOW}/dispatches"),
+                self.payload,
+                self.classifier,
+            )
+        }
+        // verus-boundary 3237b4b785b1b9eb66470568032ce74a6567774bb38d30f3b49722c857ff09b0 Send the pinned publisher the observation number, identity and listing and decode its child identifier, failure message or delayed lookup response.
+        fn resolve(&mut self, n: u64) -> Result<Resolution> {
+            if n == 0 {
+                eprintln!(
+                    "Recovering dispatch {} after an unconfirmed response",
+                    self.title
+                );
+            }
+            let request = json!({"dispatch":self.github.identity(self.title),"poll":n,"rows":std::mem::take(&mut self.rows)});
+            let decision = (self.query)("resolve-compiler-dispatch", &request)?;
+            if let Some(id) = decision["identifier"].as_u64() {
+                return Ok(Resolution::Found(id));
+            }
+            if let Some(message) = decision["error"].as_str() {
+                return Err(message.to_owned().into());
+            }
+            Ok(Resolution::Observe(
+                lane(&decision["poll"])?,
+                lane(&decision["delay"])?,
+            ))
+        }
+        // verus-boundary 9533258ec4f4755c1935b7622dcc09dbdf51078fb5c146c7e6a8805fdb2a5c22 Use the host timer for the chosen delay and retrieve the paginated GitHub workflow listing from the original dispatch window.
+        fn observe(&mut self, seconds: u64) -> Result<()> {
+            self.github.api.exec.pause(seconds);
+            self.rows = self.github.runs(&self.start, true)?;
+            Ok(())
+        }
+        // verus-boundary ed0feba193530fb3416c4a2c6e8b30a28be23bc4e88d58c99a3badeb05022869 Construct the CLI error for an invalid observation returned by the external resolver.
+        fn invalid(&self) -> Self::Error {
+            "invalid compiler run observation".into()
         }
     }
 

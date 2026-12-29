@@ -1412,3 +1412,76 @@ fn jobs_follow_the_link_even_after_an_empty_page_and_stop_on_decode_failure() {
         }
     }
 }
+
+#[test]
+fn unconfirmed_dispatch_cannot_acknowledge_an_empty_listing_or_repeat_poll() {
+    // resolve-compiler-dispatch sees no rows at poll zero. Its original
+    // five-read protocol requires the next observation, never a child id.
+    for malformed in [
+        json!({"identifier":0}),
+        json!({"identifier":99}),
+        json!({"poll":0,"delay":1}),
+        json!({"poll":2,"delay":1}),
+    ] {
+        let mut client = GitHub::from_api(
+            api(vec![None, response(true, r#"[{"workflow_runs":[]}]"#, "")]),
+            5,
+            2,
+            71,
+        );
+        let mut queries = 0;
+        let result = client.submit(
+            &json!({"ref":"main"}),
+            "title",
+            "/pin/chrono-ci",
+            &mut |_, req| {
+                queries += 1;
+                if queries > 1 {
+                    return Err("duplicate observation".into());
+                }
+                assert_eq!(req["poll"], 0);
+                assert_eq!(req["rows"], json!([]));
+                Ok(malformed.clone())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(client.api.exec.calls.len(), 1);
+        assert_eq!(queries, 1);
+        assert!(client.api.exec.delays.is_empty());
+    }
+}
+
+#[test]
+fn a_sixth_lookup_is_never_started_even_if_the_resolver_asks() {
+    let mut replies = vec![None];
+    replies.extend((0..5).map(|_| response(true, r#"[{"workflow_runs":[]}]"#, "")));
+    let mut client = GitHub::from_api(api(replies), 5, 2, 71);
+    let mut polls = Vec::new();
+    let result = client.submit(
+        &json!({"ref":"main"}),
+        "title",
+        "/pin/chrono-ci",
+        &mut |_, req| {
+            let p = req["poll"].as_u64().unwrap();
+            polls.push(p);
+            Ok(json!({"poll":p+1,"delay":1}))
+        },
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "invalid compiler run observation"
+    );
+    assert_eq!(polls, [0, 1, 2, 3, 4, 5]);
+    assert_eq!(client.api.exec.delays, [1; 5]);
+    assert_eq!(client.api.exec.calls.len(), 6);
+    assert_eq!(
+        client
+            .api
+            .exec
+            .calls
+            .iter()
+            .filter(|c| c.1.iter().any(|a| a == "POST"))
+            .count(),
+        1
+    );
+}
