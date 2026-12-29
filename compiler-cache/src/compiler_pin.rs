@@ -570,6 +570,190 @@ pub(crate) mod runtime {
         }
 
         #[test]
+        fn generation_pin_timeout_retries_the_saved_plan_without_repinning_tip() -> PinResult<()> {
+            use crate::pin_transport::runtime::tests::{mock, output};
+            use crate::publication_policy::BRANCH;
+            use sha2::{Digest, Sha256};
+            use std::sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            };
+
+            const TIMEOUT: &str = "Release operation deadline exhausted";
+            const LIST: &str = "actions/runs/45/artifacts?per_page=100";
+            let dir = sandbox();
+            let fields = dir.0.join("outputs");
+            let run = retry(&dir, &fields);
+            let tag = format!("lean-modules-{OLD}");
+            let plan = serde_json::to_vec(&json!({
+                "version":tag, "source":OLD, "kind":"compiler", "schema":"lean-module-shards-v1"
+            }))?;
+            let release = json!({
+                "tag_name":tag, "draft":false, "prerelease":false,
+                "assets":[{"name":"compiler-plan-v2.json", "id":7, "state":"uploaded",
+                           "size":plan.len(), "digest":format!("sha256:{:x}", Sha256::digest(&plan))}]
+            });
+
+            // Each call is a separate workflow retry of run 45, with the same saved plan.
+            for (fault, expected_calls) in [
+                ("page", 2),
+                ("plan", 15),
+                ("digest", 15),
+                ("download", 16),
+                ("success", 17),
+            ] {
+                let calls = Arc::new(AtomicUsize::new(0));
+                let observed = calls.clone();
+                let plan = plan.clone();
+                let release = release.clone();
+                let root = dir.0.clone();
+                let client = mock(&dir.0, move |program, args, seconds| {
+                    let step = observed.fetch_add(1, Ordering::Relaxed) + 1;
+                    let api = |path: &str, body: Value| {
+                        assert_eq!((program, seconds), ("gh", 120));
+                        assert_eq!(
+                            args,
+                            ["api", "--include", &format!("repos/owner/repo/{path}")]
+                        );
+                        // The matching pin on page one does not establish uniqueness.
+                        let link = if path == LIST {
+                            "Link: <1>; rel=\"next\"\n"
+                        } else {
+                            ""
+                        };
+                        output(0, format!("HTTP/2 200\n{link}\n{body}"), "")
+                    };
+                    Ok(match step {
+                        1 => api(LIST, recorded()),
+                        2 => {
+                            let page = api(&format!("{LIST}&page=2"), json!({"artifacts":[]}));
+                            if fault == "page" {
+                                return Err(TIMEOUT.into());
+                            }
+                            page
+                        }
+                        3 => api(
+                            &format!("branches/{BRANCH}"),
+                            json!({"protected":true,"commit":{"sha":TIP}}),
+                        ),
+                        4 => api("git/matching-refs/heads/lean-modules-published", json!([])),
+                        // The published-index pass and the pending-plan pass see the same tag.
+                        5 | 10 => api(
+                            "git/matching-refs/tags/lean-modules-?per_page=100",
+                            json!([{
+                                "ref":format!("refs/tags/lean-modules-{OLD}"), "object":{"type":"commit","sha":OLD}
+                            }]),
+                        ),
+                        6 | 11 => {
+                            assert_eq!((program, seconds), ("git", 30));
+                            assert!(matches!(args.as_slice(), ["init", "--bare", "--quiet", d]
+                                if Path::new(d).parent() == Some(root.as_path())));
+                            output(0, "", "")
+                        }
+                        7 | 12 => {
+                            assert_eq!((program, seconds), ("git", 300));
+                            assert!(
+                                matches!(args.as_slice(), ["-C", d, "fetch", "--quiet", "--no-tags",
+                                "--filter=tree:0", "https://github.com/owner/repo.git", TIP]
+                                if Path::new(d).parent() == Some(root.as_path()))
+                            );
+                            output(0, "", "")
+                        }
+                        8 | 13 => {
+                            assert_eq!((program, seconds), ("git", 60));
+                            assert!(
+                                matches!(args.as_slice(), ["-C", d, "rev-list", "--first-parent", TIP]
+                                if Path::new(d).parent() == Some(root.as_path()))
+                            );
+                            output(0, format!("{TIP}\n{OLD}\n"), "")
+                        }
+                        9 | 14 => api(
+                            &format!("releases/tags/lean-modules-{OLD}"),
+                            release.clone(),
+                        ),
+                        15 => {
+                            assert_eq!((program, seconds), ("gh", 120));
+                            assert_eq!(
+                                args,
+                                [
+                                    "api",
+                                    "-H",
+                                    "Accept: application/octet-stream",
+                                    "repos/owner/repo/releases/assets/7"
+                                ]
+                            );
+                            if fault == "plan" {
+                                return Err(TIMEOUT.into());
+                            }
+                            let mut asset = output(0, &plan, "");
+                            if fault == "digest" {
+                                asset.stdout[0] ^= 1;
+                            }
+                            asset
+                        }
+                        16 => {
+                            assert_eq!((program, seconds), ("gh", 120));
+                            let [
+                                "run",
+                                "download",
+                                "45",
+                                "-R",
+                                "owner/repo",
+                                "-n",
+                                "generation-pin-45",
+                                "--dir",
+                                path,
+                            ] = args.as_slice()
+                            else {
+                                panic!("unexpected download {args:?}");
+                            };
+                            assert_eq!(Path::new(path).parent(), Some(root.as_path()));
+                            let file = Path::new(path).join("source");
+                            if fault == "download" {
+                                fs::write(file, &OLD[..8])?;
+                                return Err(TIMEOUT.into());
+                            }
+                            fs::write(file, format!("{OLD}\n"))?;
+                            output(0, "", "")
+                        }
+                        17 => api(
+                            &format!("compare/{OLD}...{TIP}?per_page=1"),
+                            json!({"merge_base_commit":{"sha":OLD}}),
+                        ),
+                        _ => panic!("unexpected command {program} {args:?}"),
+                    })
+                });
+                let result = pin(&client, &run);
+                assert_eq!(
+                    calls.load(Ordering::Relaxed),
+                    expected_calls,
+                    "{fault}: {result:?}"
+                );
+                if fault == "success" {
+                    result?;
+                    assert_eq!(
+                        fs::read_to_string(dir.0.join("pin/source"))?,
+                        format!("{OLD}\n")
+                    );
+                    assert_eq!(
+                        fs::read_to_string(&fields)?,
+                        format!("earlier=kept\nsource={OLD}\nupload=false\n")
+                    );
+                } else {
+                    let error = if fault == "digest" {
+                        "Release asset compiler-plan-v2.json differs from its digest or size"
+                    } else {
+                        TIMEOUT
+                    };
+                    assert_eq!(result.unwrap_err().to_string(), error);
+                    assert_eq!(fs::read_to_string(&fields)?, "earlier=kept\n");
+                    assert_eq!(fs::read_dir(&dir.0)?.count(), 1);
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
         fn skipped_workflow_and_stale_retry_are_distinct() {
             let dir = sandbox();
             let output = dir.0.join("outputs");

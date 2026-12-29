@@ -548,7 +548,7 @@ pub(crate) mod runtime {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
         use serde_json::json;
         use std::{
@@ -561,7 +561,7 @@ pub(crate) mod runtime {
         const MID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         const STOP: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
-        fn output(code: i32, body: impl AsRef<[u8]>, error: &str) -> Output {
+        pub(crate) fn output(code: i32, body: impl AsRef<[u8]>, error: &str) -> Output {
             Output {
                 status: ExitStatus::from_raw(code << 8),
                 stdout: body.as_ref().to_vec(),
@@ -569,7 +569,7 @@ pub(crate) mod runtime {
             }
         }
 
-        fn mock(
+        pub(crate) fn mock(
             temp: &Path,
             execute: impl Fn(&str, Vec<&str>, u64) -> PinResult<Output> + Send + Sync + 'static,
         ) -> Github {
