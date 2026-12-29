@@ -62,12 +62,154 @@ fn fits(bytes: usize, spaces: usize, limit: usize) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok ==> kind && version && source@.len() == 40,
-    ok ==> forall|i:int| 0 <= i < 40 ==>
-        (('0' as u8) <= (#[trigger] source@[i]) <= ('9' as u8) || ('a' as u8) <= source@[i] <= ('f' as u8))
+    ok == (kind && version && source@.len() == 40 &&
+         forall|i:int| 0 <= i < source@.len() ==>
+           (('0' as u8) <= (#[trigger] source@[i]) <= ('9' as u8) || ('a' as u8) <= source@[i] <= ('f' as u8)))
 ))]
 fn release(kind: bool, version: bool, source: &[u8]) -> bool {
     kind && version && crate::publication_policy::lowercase_hex(source, 40)
+}
+
+// Account for the HTTP client's spaces in the outer object and its
+// inputs map. No valid envelope can fit more than this many fields.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok==(bytes + 4 + 2*fields <= limit && bytes + 4 + 2*fields <= 65535),
+))]
+fn wire_size(bytes: usize, fields: usize, limit: usize) -> bool {
+    fields <= (65_535 - 4) / 2 && fits(bytes, 4 + 2 * fields, limit)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Limits {
+    unit_size: usize,
+    shard_size: usize,
+    slots: usize,
+    limit: usize,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (out is Some) == (graph && sent<=serial && (matrix||sent<20)),
+    match out {
+        Some(window)=>window.unit_size==(if units<940{units}else{940})
+            && window.shard_size==(if shards<4000{shards}else{4000})
+            && window.slots==(if active>=maximum{0int}else{maximum-active})
+            && window.limit==(if matrix{256usize}else{1usize}),
+        None=>true,
+    },
+))]
+fn limits(
+    graph: bool,
+    matrix: bool,
+    sent: usize,
+    serial: usize,
+    active: usize,
+    maximum: usize,
+    units: usize,
+    shards: usize,
+) -> Option<Limits> {
+    if sent > serial || (!matrix && sent >= 20) || !graph {
+        return None;
+    }
+    Some(Limits {
+        unit_size: bounded(units, 940),
+        shard_size: bounded(shards, 4000),
+        slots: free_slots(maximum, active),
+        limit: if matrix { 256 } else { 1 },
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Counters {
+    serial: usize,
+    sent: usize,
+    wait: bool,
+    again: bool,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires sent<=serial,
+    ensures match out {
+        Ok(c)=> (count>0||active>0) && c.serial==serial+count && c.sent==sent+count
+            && c.sent<=c.serial && c.wait==(matrix||sent+count<20)
+            && c.again==(slots>count && (if matrix{count==256}else{count==1 && sent<19})),
+        Err(e)=> if count==0 && active==0 {e@=="compiler dependencies do not admit a ready batch"@}
+            else{serial+count>usize::MAX && e@=="batch id overflow"@},
+    },
+))]
+fn counters(
+    matrix: bool,
+    slots: usize,
+    active: usize,
+    serial: usize,
+    sent: usize,
+    count: usize,
+) -> Result<Counters, &'static str> {
+    if count == 0 && active == 0 {
+        return Err("compiler dependencies do not admit a ready batch");
+    }
+    let Some(next) = serial.checked_add(count) else {
+        return Err("batch id overflow");
+    };
+    Ok(Counters {
+        serial: next,
+        sent: sent + count,
+        wait: matrix || sent + count < 20,
+        again: continue_wave(matrix, sent, count, slots),
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WaveError<E> {
+    Invalid,
+    Ready(E),
+    Progress(&'static str),
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires forall|window:Limits| ready.requires((window,)),
+    ensures match out{
+        Err(WaveError::Invalid)=> !graph || sent>serial || (!matrix && sent>=20),
+        Err(WaveError::Ready(e))=> graph && sent<=serial && (matrix || sent<20) && active<maximum
+            && (exists|window:Limits| #![auto] window.slots+active==maximum && ready.ensures((window,),Err(e))),
+        Err(WaveError::Progress(e))=> graph && sent<=serial && (matrix||sent<20) &&
+            (e@=="compiler dependencies do not admit a ready batch"@ && active==0 || e@=="batch id overflow"@),
+        Ok((rows,c))=>graph && sent<=serial && (matrix || sent<20)
+            && (active>=maximum ==> rows.len()==0)
+            && (active<maximum ==> exists|window:Limits| #![auto] ready.ensures((window,),Ok(rows)) && window.slots+active==maximum
+                && window.unit_size==(if units<940{units}else{940})
+                && window.shard_size==(if shards<4000{shards}else{4000})
+                && window.limit==(if matrix{256usize}else{1usize}))
+            && (active>0 || rows.len()>0) && c.serial==serial+rows.len() && c.sent==sent+rows.len()
+            && c.wait==(matrix||c.sent<20) && c.again==(maximum>active+rows.len() &&
+                (if matrix{rows.len()==256}else{rows.len()==1 && sent<19})),
+    },
+))]
+fn plan_wave<T, E, F: FnOnce(Limits) -> Result<Vec<T>, E>>(
+    graph: bool,
+    matrix: bool,
+    sent: usize,
+    serial: usize,
+    active: usize,
+    maximum: usize,
+    units: usize,
+    shards: usize,
+    ready: F,
+) -> Result<(Vec<T>, Counters), WaveError<E>> {
+    let Some(window) = limits(graph, matrix, sent, serial, active, maximum, units, shards) else {
+        return Err(WaveError::Invalid);
+    };
+    let slots = window.slots;
+    let groups = if slots == 0 {
+        Vec::new()
+    } else {
+        match ready(window) {
+            Ok(g) => g,
+            Err(e) => return Err(WaveError::Ready(e)),
+        }
+    };
+    match counters(matrix, slots, active, serial, sent, groups.len()) {
+        Ok(c) => Ok((groups, c)),
+        Err(e) => Err(WaveError::Progress(e)),
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -91,6 +233,7 @@ pub(crate) mod runtime {
     type Keys = BTreeSet<String>;
     type Lanes = BTreeSet<usize>;
 
+    // verus-boundary b293469b7308109388e00701448e6c187592c9087a8d05919cbdd5bda5f0879c Read the serde fields and compare the wire tag with the formatted tag. The verified release predicate decides acceptance.
     fn check(data: Value) -> Result<Value> {
         let source = data["source"].as_str().ok_or("missing compiler source")?;
         if !release(
@@ -116,33 +259,35 @@ pub(crate) mod runtime {
         graph: Value,
     }
 
+    // verus-boundary 42ebcc2070a4ea577ecea3e06415ee0c4a992a156e75ea864e6a71b017f68ada Decode graph values and serialize the response. The verified plan_wave controls admission, group selection via compiler_ready dispatch, and progress.
     fn plan(w: Wave) -> Result<Value> {
-        let slots = free_slots(w.maximum.unwrap_or(usize::MAX), w.active);
-        if w.sent > w.serial || (!w.matrix && w.sent >= 20) || !w.graph.is_object() {
-            return Err("invalid dispatch wave".into());
-        }
         let mut graph = w.graph;
-        graph["mode"] = json!("dispatch");
-        graph["unit_size"] = json!(bounded(w.unit_size, 940));
-        graph["shard_size"] = json!(bounded(w.shard_size, 4000));
-        graph["slots"] = json!(slots);
-        graph["limit"] = json!(if w.matrix { 256 } else { 1 });
-        let groups = if slots == 0 {
-            Vec::new()
-        } else {
-            crate::compiler_ready::runtime::dispatch(graph)?
+        let (groups, counts) = match plan_wave(
+            graph.is_object(),
+            w.matrix,
+            w.sent,
+            w.serial,
+            w.active,
+            w.maximum.unwrap_or(usize::MAX),
+            w.unit_size,
+            w.shard_size,
+            |window| {
+                graph["mode"] = json!("dispatch");
+                graph["unit_size"] = json!(window.unit_size);
+                graph["shard_size"] = json!(window.shard_size);
+                graph["slots"] = json!(window.slots);
+                graph["limit"] = json!(window.limit);
+                crate::compiler_ready::runtime::dispatch(graph)
+            },
+        ) {
+            Ok(result) => result,
+            Err(WaveError::Invalid) => return Err("invalid dispatch wave".into()),
+            Err(WaveError::Ready(error)) => return Err(error),
+            Err(WaveError::Progress(message)) => return Err(message.into()),
         };
-        if groups.is_empty() && w.active == 0 {
-            return Err("compiler dependencies do not admit a ready batch".into());
-        }
-        let serial = w
-            .serial
-            .checked_add(groups.len())
-            .ok_or("batch id overflow")?;
-        let sent = w.sent + groups.len();
         Ok(
-            json!({"groups": groups, "serial":serial, "sent":sent, "wait":w.matrix || sent < 20,
-            "again":continue_wave(w.matrix,w.sent,groups.len(),slots)}),
+            json!({"groups":groups,"serial":counts.serial,"sent":counts.sent,
+            "wait":counts.wait,"again":counts.again}),
         )
     }
 
@@ -161,6 +306,7 @@ pub(crate) mod runtime {
         inline_limit: Option<usize>,
     }
 
+    // verus-boundary 20fb8b51beb45ce5ef4ee29619db0b8479666919d1313a4d266eefb23754988a Obtain the input count and compact byte length from serde_json. The verified wire_size accounts for separators and both limits.
     fn envelope_fits(payload: &Value, limit: usize) -> Result<bool> {
         // The HTTP client uses json.dumps defaults. Both objects have ASCII scalar
         // fields, so add one space for each colon and comma outside the strings.
@@ -168,11 +314,7 @@ pub(crate) mod runtime {
             .as_object()
             .ok_or("missing dispatch inputs")?
             .len();
-        Ok(fits(
-            serde_json::to_vec(payload)?.len(),
-            5 + 2 * n - 1,
-            limit,
-        ))
+        Ok(wire_size(serde_json::to_vec(payload)?.len(), n, limit))
     }
 
     fn encode(request: Dispatch, path: &OsString) -> Result<Value> {
@@ -370,6 +512,195 @@ pub(crate) mod runtime {
                 eprintln!("{error}");
                 ExitCode::FAILURE
             }
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn pin_requires_the_exact_kind_and_source_version() {
+            for (source, kind, version, ok) in [
+                ("abc123ef".repeat(5), "compiler", true, true),
+                ("abc123ef".repeat(5), "report", true, false),
+                ("a".repeat(40), "compiler", false, false),
+                ("f".repeat(39), "compiler", true, false),
+                ("a".repeat(41), "compiler", true, false),
+                ("A".repeat(40), "compiler", true, false),
+                ("g".repeat(40), "compiler", true, false),
+            ] {
+                let tag = if version {
+                    format!("lean-modules-{source}")
+                } else {
+                    source.clone()
+                };
+                let value = check(json!({"source":source,"kind":kind,"version":tag}));
+                if ok {
+                    assert_eq!(value.unwrap(), source);
+                } else {
+                    assert_eq!(
+                        value.unwrap_err().to_string(),
+                        "invalid pinned compiler release"
+                    );
+                }
+            }
+            assert_eq!(
+                check(json!({})).unwrap_err().to_string(),
+                "missing compiler source"
+            );
+        }
+
+        #[test]
+        fn matrix_capacity_and_reentry() {
+            let wave = |active| {
+                plan_wave(
+                    true,
+                    true,
+                    30,
+                    31,
+                    active,
+                    300,
+                    usize::MAX,
+                    usize::MAX,
+                    |window| {
+                        assert_eq!(
+                            window,
+                            Limits {
+                                unit_size: 940,
+                                shard_size: 4000,
+                                slots: 300 - active,
+                                limit: 256
+                            }
+                        );
+                        Ok::<_, ()>((0..256).collect())
+                    },
+                )
+                .unwrap()
+            };
+            let (rows, c) = wave(43);
+            assert_eq!(rows, (0..256).collect::<Vec<_>>());
+            assert_eq!(
+                c,
+                Counters {
+                    serial: 287,
+                    sent: 286,
+                    wait: true,
+                    again: true
+                }
+            );
+            assert!(!wave(44).1.again);
+        }
+
+        #[test]
+        fn serial_budget_and_invalid_inputs_precede_ready() {
+            for (sent, wait, again) in [(18, true, true), (19, false, false)] {
+                let (_, c) = plan_wave(true, false, sent, 35, 1, 3, 8, 4, |window| {
+                    assert_eq!(
+                        window,
+                        Limits {
+                            unit_size: 8,
+                            shard_size: 4,
+                            slots: 2,
+                            limit: 1
+                        }
+                    );
+                    Ok::<_, ()>(vec![0])
+                })
+                .unwrap();
+                assert_eq!(
+                    c,
+                    Counters {
+                        serial: 36,
+                        sent: sent + 1,
+                        wait,
+                        again
+                    }
+                );
+            }
+            for (graph, matrix, sent, serial) in [
+                (true, false, 20, 20),
+                (true, true, 9, 8),
+                (false, true, 0, 0),
+            ] {
+                assert_eq!(
+                    plan_wave(
+                        graph,
+                        matrix,
+                        sent,
+                        serial,
+                        0,
+                        1,
+                        8,
+                        4,
+                        |_| -> std::result::Result<Vec<()>, ()> { panic!("unexpected graph call") }
+                    ),
+                    Err(WaveError::Invalid)
+                );
+            }
+        }
+
+        #[test]
+        fn zero_slots_empty_graph_and_overflow_are_distinct() {
+            let wave = |active, maximum| {
+                plan_wave(
+                    true,
+                    true,
+                    0,
+                    0,
+                    active,
+                    maximum,
+                    8,
+                    4,
+                    |_| -> std::result::Result<Vec<u8>, ()> { panic!("no free slots") },
+                )
+            };
+            assert_eq!(
+                wave(2, 1).unwrap(),
+                (
+                    vec![],
+                    Counters {
+                        serial: 0,
+                        sent: 0,
+                        wait: true,
+                        again: false
+                    }
+                )
+            );
+            assert_eq!(
+                wave(0, 0),
+                Err(WaveError::Progress(
+                    "compiler dependencies do not admit a ready batch"
+                ))
+            );
+            assert_eq!(
+                plan_wave(true, true, 0, 0, 0, 1, 8, 4, |_| Err::<Vec<u8>, _>(
+                    "bad graph"
+                )),
+                Err(WaveError::Ready("bad graph"))
+            );
+            assert_eq!(
+                plan_wave(true, true, usize::MAX, usize::MAX, 0, 1, 8, 4, |_| Ok::<
+                    _,
+                    (),
+                >(
+                    vec![
+                    1
+                ]
+                )),
+                Err(WaveError::Progress("batch id overflow"))
+            );
+        }
+
+        #[test]
+        fn envelope_exact_boundary_accounts_for_separators() {
+            let payload = json!({"ref":"main","return_run_details":true,"inputs":{"phase":"matrix","bundle":"a,b:c"}});
+            let on_wire = r#"{"ref": "main", "return_run_details": true, "inputs": {"phase": "matrix", "bundle": "a,b:c"}}"#;
+            assert!(envelope_fits(&payload, on_wire.len()).unwrap());
+            assert!(!envelope_fits(&payload, on_wire.len() - 1).unwrap());
+            assert!(envelope_fits(&json!({"inputs":[]}), usize::MAX).is_err());
+            assert!(wire_size(65517, 7, usize::MAX));
+            assert!(!wire_size(65518, 7, usize::MAX));
+            assert!(!wire_size(0, usize::MAX, usize::MAX));
         }
     }
 }
