@@ -1456,6 +1456,64 @@ fn handoff<H: HandoffIo>(io: &mut H, matrix: bool) -> Result<H::Payload, H::Erro
     Ok(payload)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn absent<K>(s:Seq<(K,bool)>,n:int)->Seq<K>
+    decreases n
+{
+    if 0<n<=s.len() {
+        let prefix=absent(s,n-1);
+        if s[n-1].1 { prefix } else { prefix.push(s[n-1].0) }
+    } else { Seq::empty() }
+}
+}
+
+// After check-compiler-schedule succeeds, waiting units are exactly the
+// required keys missing receipts. Finished lanes are the complement of pending.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures out@==absent(observed@,observed.len() as int),
+        out.len()<=observed.len(),
+        forall|key:K| #[trigger] out@.contains(key) <==> observed@.contains((key,false)),
+))]
+fn absent_keys<K: Copy>(observed: &[(K, bool)]) -> Vec<K> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            i<=observed.len(), out.len()<=i,
+            out@==absent(observed@,i as int),
+            forall|key:K| #[trigger] out@.contains(key) <==> observed@.take(i as int).contains((key,false)),
+        decreases observed.len()-i,
+    ))]
+    while i < observed.len() {
+        let (key, seen) = observed[i];
+        #[cfg(verus_keep_ghost)]
+        let previous: Ghost<Seq<K>> = verus_exec_expr!(Ghost(out@));
+        if !seen {
+            out.push(key);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(observed@.take(i+1)==observed@.take(i as int).push((key,seen)));
+            observed@.take(i as int).lemma_push_to_set_commute((key,seen));
+            previous@.lemma_push_to_set_commute(key);
+            assert forall|k:K| #[trigger] out@.contains(k) <==> observed@.take(i+1).contains((k,false)) by {
+                assert(previous@.contains(k)==observed@.take(i as int).contains((k,false)));
+                assert(out@.contains(k)==out@.to_set().contains(k));
+                assert(previous@.contains(k)==previous@.to_set().contains(k));
+                assert(observed@.take(i+1).contains((k,false))==observed@.take(i+1).to_set().contains((k,false)));
+                assert(observed@.take(i as int).contains((k,false))==observed@.take(i as int).to_set().contains((k,false)));
+                assert(observed@.take(i+1).contains((k,false)) ==
+                    (observed@.take(i as int).contains((k,false)) || (k==key && !seen)));
+            }
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(observed@.take(i as int)==observed@);}
+    out
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1713,34 +1771,64 @@ pub mod runtime {
         graph: Rows,
     }
 
+    // Match serde_json::Map's lexical field order. Borrow the inventory so a
+    // 500-lane request doesn't create copies of millions of dependency ids.
+    #[derive(serde::Serialize)]
+    pub(crate) struct DispatchGraph<'a> {
+        pub(crate) lanes: BTreeMap<String, &'a Value>,
+        received: Vec<&'a String>,
+        units: &'a Rows,
+        waiting: &'a Keys,
+    }
+
+    #[derive(serde::Serialize)]
+    pub(crate) struct DispatchRequest<'a> {
+        active: usize,
+        pub(crate) graph: DispatchGraph<'a>,
+        matrix: bool,
+        maximum: Option<u64>,
+        sent: u64,
+        serial: u64,
+        shard_size: u64,
+        unit_size: u64,
+    }
+
     impl<'a> Schedule<'a> {
+        // verus-boundary 1763243fbb87ec703ad1097438e4a772ff10d7b687c56f4225c03db603faf4ef Bind the plan and owned inventory to the publisher schedule validator. Decode its accepted JSON, map unit metadata and set membership into absent_keys, then materialize the verified complements in ordered sets.
         pub fn new(
             plan: &'a Value,
-            mut pending: Value,
+            pending: Value,
             receipts: Value,
             query: &mut Query<'_>,
         ) -> Result<Self> {
             let units = object(&plan["compiler_dag"]["units"])?;
             let count = array(&plan["lanes"])?.len() as u64;
-            query(
-                "check-compiler-schedule",
-                &json!({"units":units,"lane_count":count,"pending":pending,"receipts":receipts}),
-            )?;
+            // The lane inventory can exceed a gigabyte. Move it into the
+            // request and take it back after validation, preserving the wire.
+            let mut request = json!({"units":units, "lane_count":count});
+            request["pending"] = pending;
+            request["receipts"] = receipts;
+            query("check-compiler-schedule", &request)?;
+            let mut pending = request["pending"].take();
+            let receipts = request["receipts"].take();
+            drop(request);
             let required: Keys = serde_json::from_value(pending["units"].take())?;
             let lanes: Lanes = serde_json::from_value(pending["lanes"].take())?;
-            let lane_units = serde_json::from_value(pending["lane_units"].take())?;
+            let lane_units = match pending["lane_units"].take() {
+                Value::Object(rows) => rows,
+                v => serde_json::from_value(v)?,
+            };
             let receipts: Rows = serde_json::from_value(receipts)?;
-            let waiting = required
-                .iter()
-                .filter(|k| !receipts.contains_key(*k))
-                .cloned()
-                .collect();
-            let finished = (0..count).filter(|i| !lanes.contains(i)).collect();
             let mut graph = Rows::new();
+            let mut observed = Vec::with_capacity(required.len());
             for k in &required {
                 let u = units.get(k).ok_or("unknown pending unit")?;
                 graph.insert(k.clone(), json!({"rank":u["rank"],"deps":u["deps"]}));
+                observed.push((k, receipts.contains_key(k)));
             }
+            let waiting = absent_keys(&observed).into_iter().cloned().collect();
+            let pending_lanes: Vec<_> = (0..count).map(|n| (n, lanes.contains(&n))).collect();
+            let finished = absent_keys(&pending_lanes).into_iter().collect();
             Ok(Self {
                 plan,
                 units,
@@ -1754,14 +1842,38 @@ pub mod runtime {
             })
         }
 
-        fn request(&self) -> Value {
-            let lanes: Rows = self
+        // verus-boundary f4a2e06d3a9c55260c209837cac7939243466c086cd6e2743c17f99cca3639b4 Serialize a borrowed projection of the pending lane lists, directed graph, completion keys and original scheduling arguments in the publisher's wire order.
+        pub(crate) fn request(
+            &self,
+            opts: &Options,
+            active: usize,
+            serial: u64,
+            sent: u64,
+        ) -> DispatchRequest<'_> {
+            let lanes = self
                 .lanes
                 .iter()
-                .map(|i| i.to_string())
-                .map(|s| (s.clone(), self.lane_units[&s].clone()))
+                .map(u64::to_string)
+                .map(|key| {
+                    let values = &self.lane_units[&key];
+                    (key, values)
+                })
                 .collect();
-            json!({"units":self.graph,"waiting":self.waiting,"received":self.receipts.keys().collect::<Vec<_>>(),"lanes":lanes})
+            DispatchRequest {
+                active,
+                graph: DispatchGraph {
+                    lanes,
+                    received: self.receipts.keys().collect(),
+                    units: &self.graph,
+                    waiting: &self.waiting,
+                },
+                matrix: opts.matrix,
+                maximum: opts.max_active,
+                sent,
+                serial,
+                shard_size: opts.shards_per_batch,
+                unit_size: opts.units_per_batch,
+            }
         }
 
         pub fn receipt_groups(
@@ -2340,10 +2452,19 @@ pub mod runtime {
         ))?)
     }
 
-    // verus-boundary 5c1572c5059c414e964dfd073a6a68539b947b873ad1712ed54cfc2b3ad72915 Write the request JSON, launch the sibling publisher with its file arguments and decode stdout or surface its stderr and status.
-    fn publisher(cmd: &str, request: &Value, data: Option<&Path>, root: &Path) -> Result<Value> {
+    // verus-boundary 7ce447290b2d6582f0a82044c4f8551f778683a2fa65bd86268e804a8cef8589 Stream the publisher request into a buffered OS file, finish all writes before invoking the sibling CLI, and decode its stdout or preserve stderr and status.
+    fn publisher(
+        cmd: &str,
+        request: &impl serde::Serialize,
+        data: Option<&Path>,
+        root: &Path,
+    ) -> Result<Value> {
         let path = root.join("request.json");
-        fs::write(&path, serde_json::to_vec(request)?)?;
+        {
+            let mut file = std::io::BufWriter::with_capacity(128 * 1024, fs::File::create(&path)?);
+            serde_json::to_writer(&mut file, request)?;
+            file.flush()?;
+        }
         let mut command = publication()?;
         command.arg(cmd).arg(path);
         if let Some(file) = data {
@@ -2880,13 +3001,11 @@ pub mod runtime {
         while work_left(schedule.waiting.len(), schedule.lanes.len(), active.len()) {
             let mut sent = 0;
             let wait = loop {
-                let mut wave = query(
+                let mut wave = publisher(
                     "plan-compiler-dispatch",
-                    &json!({
-                        "graph":schedule.request(),"matrix":matrix,"maximum":opts.max_active,
-                        "active":active.len(),"serial":serial,"sent":sent,
-                        "unit_size":opts.units_per_batch,"shard_size":opts.shards_per_batch
-                    }),
+                    &schedule.request(opts, active.len(), serial, sent),
+                    None,
+                    root,
                 )?;
                 let groups: Vec<Group> = serde_json::from_value(wave["groups"].take())?;
                 let wait = wave["wait"].as_bool().ok_or("missing dispatch wait")?;

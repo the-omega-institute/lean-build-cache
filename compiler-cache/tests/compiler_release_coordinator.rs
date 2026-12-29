@@ -1640,3 +1640,111 @@ fn encode_inlines_or_uploads_one_exact_file_before_dispatch() {
         }
     }
 }
+
+#[test]
+fn resume_excludes_only_completed_required_units_and_pending_lanes() {
+    let (plan, mut pending) = example(&[&[], &[0], &[0], &[1, 2]], &[&[0], &[1, 2], &[3]]);
+    pending["units"] = json!([key(3), key(1), key(2)]);
+    pending["lanes"] = json!([2, 1]);
+    pending["lane_units"].as_object_mut().unwrap().remove("0");
+    for mask in 0..16 {
+        let mut received = json!({});
+        for index in 0..4 {
+            if mask & (1 << index) != 0 {
+                received[key(index)] = json!({"index":index});
+            }
+        }
+        let mut calls = 0;
+        let state = Schedule::new(&plan, pending.clone(), received.clone(), &mut |op, req| {
+            calls += 1;
+            assert_eq!(op, "check-compiler-schedule");
+            assert_eq!(
+                *req,
+                json!({"pending":pending,"receipts":received,"lane_count":3,
+                "units":plan["compiler_dag"]["units"]})
+            );
+            Ok(json!(null))
+        })
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(state.finished, [0].into());
+        assert_eq!(state.lanes, [1, 2].into());
+        assert_eq!(
+            state.waiting,
+            (1..=3).filter(|n| mask & (1 << n) == 0).map(key).collect()
+        );
+        assert_eq!(state.receipts, received.as_object().unwrap().clone());
+    }
+    let error = Schedule::new(&plan, pending, json!({}), &mut |_, _| {
+        Err("schedule rejected".into())
+    })
+    .err()
+    .unwrap();
+    assert_eq!(error.to_string(), "schedule rejected");
+}
+
+#[test]
+fn schedule_checks_the_owned_lane_inventory_without_copying_every_dependency() {
+    let (plan, pending) = example(&[&[], &[0]], &[&[0, 1]]);
+    let receipts = json!({key(0):{"members":["M0"]}});
+    let original = pending["lane_units"]["0"][0].as_str().unwrap().as_ptr();
+    let completed = receipts[key(0)]["members"][0].as_str().unwrap().as_ptr();
+    let schedule = Schedule::new(&plan, pending, receipts, &mut |op, request| {
+        assert_eq!(op, "check-compiler-schedule");
+        assert_eq!(
+            request["pending"]["lane_units"]["0"][0]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            original
+        );
+        assert_eq!(
+            request["receipts"][key(0)]["members"][0]
+                .as_str()
+                .unwrap()
+                .as_ptr(),
+            completed
+        );
+        Ok(Value::Null)
+    })
+    .unwrap();
+    assert_eq!(schedule.waiting, [key(1)].into());
+}
+
+#[test]
+fn dispatch_serializes_only_requested_lanes_and_does_not_duplicate_the_graph() {
+    let (plan, pending) = example(&[&[], &[0], &[0]], &[&[0], &[1], &[2]]);
+    let inventory = pending["lane_units"]["2"][0].as_str().unwrap().as_ptr();
+    let mut schedule = Schedule::new(&plan, pending, json!({key(0):{"v":1}}), &mut admit).unwrap();
+    schedule.lanes.remove(&1);
+    let opts = parse([
+        "--plan",
+        "plan",
+        "--pending",
+        "pending",
+        "--matrix",
+        "--units-per-batch",
+        "64",
+        "--shards-per-batch",
+        "4",
+    ])
+    .unwrap();
+    let mut units = json!({});
+    for (k, v) in plan["compiler_dag"]["units"].as_object().unwrap() {
+        units[k] = json!({"rank":v["rank"],"deps":v["deps"]});
+    }
+    let wire = json!({
+        "graph":{"units":units,"waiting":[key(1),key(2)],"received":[key(0)],"lanes":{"0":[key(0)],"2":[key(2)]}},
+        "matrix":true,"maximum":null,"active":3,"serial":10,"sent":1,"unit_size":64,"shard_size":4});
+    for _ in 0..2 {
+        let req = schedule.request(&opts, 3, 10, 1);
+        assert_eq!(
+            serde_json::to_vec(&req).unwrap(),
+            serde_json::to_vec(&wire).unwrap()
+        );
+        assert_eq!(
+            req.graph.lanes["2"][0].as_str().unwrap().as_ptr(),
+            inventory
+        );
+    }
+}
