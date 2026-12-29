@@ -171,6 +171,76 @@ fn single_package<E, F: Fn(&str) -> Result<bool, E>, G: Fn() -> bool>(
         && !legacy())
 }
 
+// Resolve package and target components against the checkout-relative
+// workspace prefix. A parent may never consume the checkout itself.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn normalized<'a>(base:Seq<&'a str>,parts:Seq<&'a str>)->Option<Seq<&'a str>>
+    decreases parts.len()
+{
+    if parts.len()==0 {Some(base)}
+    else if parts[0]@=="."@ || parts[0]@==""@ {normalized(base,parts.drop_first())}
+    else if parts[0]@==".."@ {
+        if base.len()==0 {None} else {normalized(base.drop_last(),parts.drop_first())}
+    } else {normalized(base.push(parts[0]),parts.drop_first())}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    normalized(base@,parts@)==match out {Some(v)=>Some(v@),None=>None},
+))]
+fn normalize_source<'a>(base: Vec<&'a str>, parts: &[&'a str]) -> Option<Vec<&'a str>> {
+    let mut path = base;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(parts@.skip(0)==parts@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=parts.len(),normalized(path@,parts@.skip(i as int))==normalized(base@,parts@),
+        decreases parts.len()-i,
+    ))]
+    while i < parts.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(parts@.skip(i as int)[0]==parts@[i as int]);
+            assert(parts@.skip(i as int).drop_first()==parts@.skip(i+1));
+        }
+        let part = parts[i];
+        if part == ".." {
+            path.pop()?;
+        } else if part != "." && part != "" {
+            path.push(part);
+        }
+        i += 1;
+    }
+    Some(path)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
+    yes == (exists|i:int| 0<=i<patterns.len() && selected(#[trigger] vstd::utf8::encode_utf8(patterns@[i]@),name.spec_bytes())),
+))]
+fn declared(patterns: &[String], name: &str) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=patterns.len(),
+            forall|j:int| 0<=j<i ==> !selected(#[trigger] vstd::utf8::encode_utf8(patterns@[j]@),name.spec_bytes()),
+        decreases patterns.len()-i,
+    ))]
+    while i < patterns.len() {
+        if matches_glob(patterns[i].as_str(), name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok==(canonical && lean && declared_here && matches),
+))]
+fn authorized_source(canonical: bool, lean: bool, declared_here: bool, matches: bool) -> bool {
+    canonical && lean && declared_here && matches
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -198,6 +268,8 @@ pub mod runtime {
 
     #[derive(Deserialize)]
     struct Library {
+        #[serde(rename = "srcDir")]
+        src_dir: Option<PathBuf>,
         name: String,
         roots: Option<Vec<String>>,
         globs: Option<Vec<String>>,
@@ -205,12 +277,16 @@ pub mod runtime {
 
     #[derive(Deserialize)]
     struct Executable {
+        #[serde(rename = "srcDir")]
+        src_dir: Option<PathBuf>,
         name: String,
         root: Option<String>,
     }
 
     #[derive(Deserialize)]
     struct Package {
+        #[serde(rename = "srcDir")]
+        src_dir: Option<PathBuf>,
         name: String,
         #[serde(default, rename = "defaultTargets")]
         defaults: Vec<String>,
@@ -427,7 +503,7 @@ pub mod runtime {
 
     pub(crate) fn installed(root: &Path, p: &Path) -> Result<()> {
         clean_path(p)?;
-        if !p.is_file() || p.canonicalize()? != root.join(p) {
+        if !root.join(p).is_file() || root.join(p).canonicalize()? != root.join(p) {
             return Err(format!("missing or redirected source {}", p.display()).into());
         }
         Ok(())
@@ -634,6 +710,231 @@ pub mod runtime {
         Ok(true)
     }
 
+    struct SourceRoots {
+        // All map keys are normalized relative to the enclosing checkout.
+        base: PathBuf,
+        workspace: PathBuf,
+        patterns: BTreeMap<PathBuf, Vec<String>>,
+    }
+
+    impl SourceRoots {
+        fn resolve(
+            root: &Path,
+            pkg: &Package,
+            git: &impl Fn(&[&str]) -> Result<String>,
+        ) -> Result<Option<Self>> {
+            // Lake resolves each target below the package source directory.
+            // Roots own their descendants, even if only the root is a default
+            // release target. Globs also claim modules outside that prefix.
+            let mut dirs = BTreeMap::<PathBuf, Vec<String>>::new();
+            let package = pkg.src_dir.as_deref().unwrap_or(Path::new("."));
+            for lib in &pkg.lean_lib {
+                let dir = package.join(lib.src_dir.as_deref().unwrap_or(Path::new(".")));
+                let patterns = dirs.entry(dir).or_default();
+                for prefix in lib
+                    .roots
+                    .as_deref()
+                    .unwrap_or(std::slice::from_ref(&lib.name))
+                {
+                    patterns.push(format!("{prefix}.*"));
+                }
+                patterns.extend(lib.globs.iter().flatten().cloned());
+            }
+            for exe in &pkg.lean_exe {
+                let dir = package.join(exe.src_dir.as_deref().unwrap_or(Path::new(".")));
+                dirs.entry(dir)
+                    .or_default()
+                    .push(exe.root.as_ref().unwrap_or(&exe.name).clone());
+            }
+            if dirs.is_empty() {
+                dirs.insert(package.to_owned(), Vec::new());
+            }
+            if dirs
+                .keys()
+                .all(|p| p == Path::new(".") || p.as_os_str().is_empty())
+            {
+                return Ok(None);
+            }
+            let nested = dirs
+                .keys()
+                .any(|p| p.components().any(|c| c == Component::ParentDir));
+            let base = if nested {
+                let top = git(&[
+                    "-C",
+                    root.to_str().ok_or("invalid Lake directory")?,
+                    "rev-parse",
+                    "--show-toplevel",
+                ])?;
+                let path = PathBuf::from(top.trim_end_matches('\n'));
+                if !path.is_absolute() || path.canonicalize()? != path || !root.starts_with(&path) {
+                    return Err("invalid compiler checkout root".into());
+                }
+                path
+            } else {
+                root.to_owned()
+            };
+            let workspace = root.strip_prefix(&base)?.to_owned();
+            let mut patterns = BTreeMap::<PathBuf, Vec<String>>::new();
+            for (dir, selectors) in dirs {
+                let raw = dir.to_str().ok_or("non-UTF8 Lake source directory")?;
+                if dir.is_absolute() || raw.contains(['\n', '\r']) {
+                    return Err("invalid Lake source directory".into());
+                }
+                let prefix = workspace
+                    .iter()
+                    .map(|part| part.to_str().ok_or("invalid Lake directory"))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let pieces = raw.split('/').collect::<Vec<_>>();
+                let normalized: PathBuf = normalize_source(prefix, &pieces)
+                    .ok_or("Lake source outside checkout")?
+                    .into_iter()
+                    .collect();
+                let expected = base.join(&normalized);
+                let mut step = root.to_owned();
+                for part in dir.components() {
+                    step.push(part);
+                    if step.is_symlink() {
+                        return Err("redirected Lake source directory".into());
+                    }
+                }
+                if !expected.is_dir() || root.join(&dir).canonicalize()? != expected {
+                    return Err("missing or redirected Lake source directory".into());
+                }
+                patterns.entry(normalized).or_default().extend(selectors);
+            }
+            Ok(Some(Self {
+                base,
+                workspace,
+                patterns,
+            }))
+        }
+
+        fn relative(&self, path: &Path) -> PathBuf {
+            let common = self
+                .workspace
+                .iter()
+                .zip(path)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let mut out = PathBuf::new();
+            for _ in self.workspace.iter().skip(common) {
+                out.push("..");
+            }
+            out.extend(path.iter().skip(common));
+            out
+        }
+
+        fn paths(&self, outer_only: bool) -> Result<Vec<String>> {
+            let mut paths = Vec::new();
+            for dir in self.patterns.keys() {
+                let relative = self.relative(dir);
+                if outer_only && !relative.starts_with("..") {
+                    continue;
+                }
+                let base = if outer_only { &relative } else { dir };
+                let name = base.to_str().ok_or("invalid Lake source directory")?;
+                if name.starts_with(':') || name.contains(['*', '?', '[', '\\', '\n', '\r']) {
+                    return Err("invalid Lake source pathspec".into());
+                }
+                paths.push(
+                    base.join("*.lean")
+                        .to_str()
+                        .ok_or("invalid Lake source pathspec")?
+                        .to_owned(),
+                );
+            }
+            Ok(paths)
+        }
+
+        fn module(&self, p: &Path) -> Result<Option<String>> {
+            let mut found = None;
+            for (dir, patterns) in &self.patterns {
+                let Ok(file) = p.strip_prefix(dir) else {
+                    continue;
+                };
+                let name = file
+                    .with_extension("")
+                    .to_str()
+                    .ok_or("non-UTF8 source")?
+                    .replace('/', ".");
+                if declared(patterns, &name) {
+                    if found.replace(name).is_some() {
+                        return Err(format!("ambiguous module source: {}", p.display()).into());
+                    }
+                }
+            }
+            Ok(found)
+        }
+
+        fn check(&self, name: &str, path: &Path) -> Result<()> {
+            let raw = path.to_str().ok_or("non-UTF8 source")?;
+            let prefix = self
+                .workspace
+                .iter()
+                .map(|s| s.to_str().ok_or("invalid Lake directory"))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let parts = raw.split('/').collect::<Vec<_>>();
+            let p: PathBuf = normalize_source(prefix, &parts)
+                .ok_or("Lake source outside checkout")?
+                .into_iter()
+                .collect();
+            let found = self.module(&p)?;
+            if !authorized_source(
+                self.relative(&p).as_os_str() == path.as_os_str(),
+                lean_file(&p),
+                found.is_some(),
+                found.as_deref() == Some(name),
+            ) {
+                return Err(format!("invalid compiler source for {name}").into());
+            }
+            installed(&self.base, &p)
+        }
+    }
+
+    fn workspace_sources(root: &Path) -> Result<Option<SourceRoots>> {
+        let file = root.join("lakefile.toml");
+        if !file.try_exists()?
+            || !single_package(
+                root.join("Meta/tools-release.json").try_exists()?,
+                false,
+                false,
+                &|pin| root.join(pin).try_exists(),
+                &|| root.join("src/D5Checks/host_lake.py").is_file(),
+            )?
+        {
+            return Ok(None);
+        }
+        let package: Package = toml::from_str(&fs::read_to_string(file)?)?;
+        SourceRoots::resolve(&root.canonicalize()?, &package, &git_sources)
+    }
+
+    // git status already covers *.lean below the current Lake workspace.
+    pub(crate) fn outer_lean_paths(root: &Path) -> Result<Vec<String>> {
+        match workspace_sources(root)? {
+            None => Ok(Vec::new()),
+            Some(sources) => sources.paths(true),
+        }
+    }
+
+    // Resolve the checkout once per capture or read, never once per module.
+    #[derive(Default)]
+    pub(crate) struct ModuleSources(Option<SourceRoots>);
+
+    impl ModuleSources {
+        pub(crate) fn check(&mut self, name: &str, path: &Path) -> Result<()> {
+            if !path.starts_with("..") {
+                return clean_path(path);
+            }
+            if self.0.is_none() {
+                self.0 = workspace_sources(Path::new("."))?;
+            }
+            self.0
+                .as_ref()
+                .ok_or("undeclared external compiler source")?
+                .check(name, path)
+        }
+    }
+
     struct Inventory {
         modules: BTreeMap<String, Value>,
         release_roots: Names,
@@ -661,9 +962,6 @@ pub mod runtime {
             None
         };
         let binding = interface_binding(&root)?;
-        let interface = binding
-            .as_ref()
-            .map_or(Path::new(INTERFACE), |b| b.source_dir.as_path());
         let single = single_package(
             archive,
             manifest.is_some(),
@@ -685,15 +983,42 @@ pub mod runtime {
             let build = pkg.output(dir)?;
             packages.insert(dir, (pkg, build));
         }
+        collect(
+            &root,
+            &packages,
+            single,
+            manifest.as_deref(),
+            binding,
+            git_sources,
+        )
+    }
+
+    fn git_sources(args: &[&str]) -> Result<String> {
+        let git = Command::new("git").args(args).output()?;
+        if !git.status.success() {
+            return Err("failed to read workspace sources".into());
+        }
+        Ok(String::from_utf8(git.stdout)?)
+    }
+
+    fn collect(
+        root: &Path,
+        packages: &BTreeMap<&str, (Package, PathBuf)>,
+        single: bool,
+        manifest: Option<&str>,
+        binding: Option<Binding>,
+        git: impl Fn(&[&str]) -> Result<String>,
+    ) -> Result<Inventory> {
+        let interface = binding
+            .as_ref()
+            .map_or(Path::new(INTERFACE), |b| b.source_dir.as_path());
         let mut sources = BTreeSet::new();
         let mut roots = if single {
             vec!["*.lean"]
         } else {
             vec!["D5", "Reg", "src", "Trureturing.lean"]
         };
-        if !single
-            && !inspector_sources(&root, &mut sources, binding.is_some(), manifest.as_deref())?
-        {
+        if !single && !inspector_sources(root, &mut sources, binding.is_some(), manifest)? {
             roots.push(INSPECTOR);
             if binding.is_none() {
                 roots.push(INTERFACE);
@@ -702,22 +1027,37 @@ pub mod runtime {
         if let Some(binding) = &binding {
             sources.extend(binding.sources.iter().cloned());
         }
-        let git = Command::new("git")
-            .args([
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                "--",
-            ])
-            .args(roots)
-            .output()?;
-        if !git.status.success() {
-            return Err("failed to read workspace sources".into());
+        let layout = if single {
+            SourceRoots::resolve(root, &packages["."].0, &git)?
+        } else {
+            None
+        };
+        let mut args = Vec::new();
+        let scoped;
+        if let Some(scope) = &layout {
+            if !scope.workspace.as_os_str().is_empty() {
+                args.extend([
+                    "-C",
+                    scope
+                        .base
+                        .to_str()
+                        .ok_or("invalid compiler checkout root")?,
+                ]);
+                scoped = scope.paths(false)?;
+                roots = scoped.iter().map(String::as_str).collect();
+            }
         }
+        args.extend([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ]);
+        args.extend(roots);
         sources.extend(
-            std::str::from_utf8(&git.stdout)?
+            git(&args)?
                 .split('\0')
                 .filter(|n| !n.is_empty())
                 .map(PathBuf::from),
@@ -731,20 +1071,30 @@ pub mod runtime {
             if !lean_file(&p) {
                 continue;
             }
-            installed(&root, &p)?;
-            let relative = if single {
-                &p
+            let (p, name) = if let Some(scope) = &layout {
+                clean_path(&p)?;
+                let Some(name) = scope.module(&p)? else {
+                    continue;
+                };
+                installed(&scope.base, &p)?;
+                (scope.relative(&p), name)
             } else {
-                p.strip_prefix("src")
-                    .or_else(|_| p.strip_prefix(INSPECTOR))
-                    .or_else(|_| p.strip_prefix(interface))
-                    .unwrap_or(&p)
+                installed(root, &p)?;
+                let relative = if single {
+                    &p
+                } else {
+                    p.strip_prefix("src")
+                        .or_else(|_| p.strip_prefix(INSPECTOR))
+                        .or_else(|_| p.strip_prefix(interface))
+                        .unwrap_or(&p)
+                };
+                let name = relative
+                    .with_extension("")
+                    .to_str()
+                    .ok_or("non-UTF8 source")?
+                    .replace('/', ".");
+                (p, name)
             };
-            let name = relative
-                .with_extension("")
-                .to_str()
-                .ok_or("non-UTF8 source")?
-                .replace('/', ".");
             let owner = if single {
                 "."
             } else if p.starts_with(INSPECTOR) {
@@ -817,6 +1167,213 @@ pub mod runtime {
     #[derive(Deserialize)]
     struct Import {
         module: String,
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::module_promotion::runtime::Scratch;
+
+        fn scan(
+            root: &Path,
+            toml: &str,
+            git: impl Fn(&[&str]) -> Result<String>,
+        ) -> Result<Inventory> {
+            let package: Package = toml::from_str(toml)?;
+            let build = package.output(".")?;
+            collect(
+                root,
+                &BTreeMap::from([(".", (package, build))]),
+                true,
+                None,
+                None,
+                git,
+            )
+        }
+
+        fn file(root: &Path, name: &str) {
+            let source = root.join(name);
+            fs::create_dir_all(source.parent().unwrap()).unwrap();
+            fs::write(source, "").unwrap();
+        }
+
+        #[test]
+        fn module_sources_reject_redirects_and_collisions() {
+            use std::os::unix::fs::symlink;
+            let dir = Scratch::named(&env::temp_dir(), "lake-source-limits").unwrap();
+            let top = dir.0.canonicalize().unwrap();
+            let root = top.join("work/check");
+            file(&top, "src/A.lean");
+            file(&top, "src/Outside.lean");
+            file(&root, "src/A.lean");
+            let config =
+                "name='sample'\ndefaultTargets=['A']\n[[lean_lib]]\nname='A'\nsrcDir='../../src'";
+            let git = |args: &[&str]| -> Result<String> {
+                assert_eq!(
+                    args,
+                    ["-C", root.to_str().unwrap(), "rev-parse", "--show-toplevel"]
+                );
+                Ok(format!("{}\n", top.display()))
+            };
+            let resolve = |src: &str| {
+                SourceRoots::resolve(
+                    &root,
+                    &toml::from_str(&config.replace("../../src", src)).unwrap(),
+                    &git,
+                )
+            };
+            let scope = resolve("../../src").unwrap().unwrap();
+            assert_eq!(scope.paths(true).unwrap(), ["../../src/*.lean"]);
+            let mut sources = ModuleSources(Some(scope));
+            sources.check("A", Path::new("../../src/A.lean")).unwrap();
+            for (name, p) in [
+                ("A", "../../../src/A.lean"),
+                ("B", "../../src/A.lean"),
+                ("A", "../../src/./A.lean"),
+                ("A", "../../src//A.lean"),
+                ("A", "../../src/A.txt"),
+                ("Outside", "../../src/Outside.lean"),
+                ("A", "../../src/../src/A.lean"),
+                ("A", "../../work/check/src/A.lean"),
+                ("A", "../../src/../work/check/src/A.lean"),
+                ("A", "/src/A.lean"),
+            ] {
+                assert!(sources.check(name, Path::new(p)).is_err(), "{p}");
+            }
+            assert!(resolve("../../../src").is_err());
+            assert!(resolve(top.join("src").to_str().unwrap()).is_err());
+            let duplicate = format!("{config}\n[[lean_exe]]\nname='app'\nroot='A'\nsrcDir='src'");
+            let err = scan(&root, &duplicate, |args| {
+                if args[2] == "rev-parse" {
+                    return git(args);
+                }
+                Ok("src/A.lean\0work/check/src/A.lean\0".into())
+            })
+            .err()
+            .unwrap();
+            assert_eq!(err.to_string(), "ambiguous module ownership: A");
+            symlink(top.join("src"), top.join("redirect")).unwrap();
+            assert!(resolve("../../redirect").is_err());
+            assert!(resolve("../../redirect/../src").is_err());
+            symlink(top.join("src/A.lean"), top.join("src/A.Link.lean")).unwrap();
+            assert!(
+                sources
+                    .check("A.Link", Path::new("../../src/A.Link.lean"))
+                    .is_err()
+            );
+            assert!(outer_lean_paths(&root.join("absent")).unwrap().is_empty());
+            assert!(outer_lean_paths(&root).unwrap().is_empty());
+            fs::write(root.join("lakefile.toml"), "broken = [").unwrap();
+            assert!(outer_lean_paths(&root).is_err());
+        }
+
+        #[test]
+        fn lake_source_directories_follow_targets() {
+            let dir = Scratch::named(&env::temp_dir(), "lake-package-roots").unwrap();
+            let root = dir.0.canonicalize().unwrap();
+            let config = r#"
+                name="demo"
+                srcDir="lean"
+                defaultTargets=["Lib","tool"]
+                [[lean_lib]]
+                name="Lib"
+                roots=["Util.Entry"]
+                srcDir="./core"
+                [[lean_exe]]
+                name="tool"
+                root="Cli.Main"
+                srcDir="bin"
+            "#;
+            let files = [
+                "lean/core/Util/Entry.lean",
+                "lean/core/Util/Entry/Sub.lean",
+                "lean/bin/Cli/Main.lean",
+                "out/Util/Entry.lean",
+            ];
+            for f in files {
+                file(&root, f);
+            }
+            let found = scan(&root, config, |args| {
+                assert_eq!(
+                    args,
+                    [
+                        "ls-files",
+                        "-z",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                        "--",
+                        "*.lean"
+                    ]
+                );
+                Ok(files.join("\0") + "\0")
+            })
+            .unwrap();
+            assert_eq!(
+                found.modules["Util.Entry"]["source"],
+                "lean/core/Util/Entry.lean"
+            );
+            assert_eq!(
+                found.modules["Cli.Main"]["source"],
+                "lean/bin/Cli/Main.lean"
+            );
+            assert_eq!(found.modules["Cli.Main"]["build"], ".");
+            assert_eq!(found.modules.len(), 3);
+            assert_eq!(
+                found.release_roots,
+                Names::from(["Util.Entry".into(), "Cli.Main".into()])
+            );
+        }
+
+        #[test]
+        fn nested_lake_sources_stay_in_checkout() {
+            let dir = Scratch::named(&env::temp_dir(), "lake-nested-roots").unwrap();
+            let top = dir.0.canonicalize().unwrap();
+            let root = top.join("work/check");
+            let config = r#"
+                name="nested"
+                defaultTargets=["Core","Other"]
+                [[lean_lib]]
+                name="Core"
+                srcDir="../../src"
+                [[lean_lib]]
+                name="Other"
+                srcDir="src"
+            "#;
+            file(&top, "src/Core.lean");
+            file(&top, "src/Other.lean");
+            file(&root, "src/Other.lean");
+            let found = scan(&root, config, |args| {
+                if args[2] == "rev-parse" {
+                    assert_eq!(
+                        args,
+                        ["-C", root.to_str().unwrap(), "rev-parse", "--show-toplevel"]
+                    );
+                    return Ok(format!("{}\n", top.display()));
+                }
+                assert_eq!(
+                    args,
+                    [
+                        "-C",
+                        top.to_str().unwrap(),
+                        "ls-files",
+                        "-z",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                        "--",
+                        "src/*.lean",
+                        "work/check/src/*.lean"
+                    ]
+                );
+                Ok("src/Core.lean\0src/Other.lean\0work/check/src/Other.lean\0".into())
+            })
+            .unwrap();
+            assert_eq!(found.modules["Core"]["source"], "../../src/Core.lean");
+            assert_eq!(found.modules["Other"]["source"], "src/Other.lean");
+            assert_eq!(found.modules["Core"]["build"], ".");
+            assert_eq!(found.modules.len(), 2);
+        }
     }
 
     fn headers(names: &[String], inventory: &Inventory) -> Result<Vec<Reading>> {
