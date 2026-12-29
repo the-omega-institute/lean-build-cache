@@ -346,6 +346,7 @@
             "source_graph::runtime::tests::lake_source_directories_follow_targets",
             "source_graph::runtime::tests::nested_lake_sources_stay_in_checkout",
             "source_graph::runtime::tests::module_sources_reject_redirects_and_collisions",
+            "source_graph::runtime::tests::lean_headers_preserve_order_and_fail_closed",
             "compiler_keys::runtime::root_package_requires_the_declared_lake_name",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
