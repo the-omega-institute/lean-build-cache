@@ -1674,6 +1674,194 @@ fn interface_directory<P: LakePath>(declared: PathResult<P, Option<P>>) -> PathR
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+#[verifier::prophetic]
+spec fn manifest_result<P:LakePath,C:FnOnce()->PathResult<P,String>>(
+    callback:C,out:PathResult<P,(bool,Option<String>)>)->bool {
+    match out {
+        Err(e)=>callback.ensures((),Err(e)),
+        Ok((archive,manifest))=>!archive && (manifest matches Some(data) && callback.ensures((),Ok(data))),
+    }
+}
+
+#[verifier::prophetic]
+spec fn manifest_selected<P:LakePath,Q:Fn(&str)->PathResult<P,bool>,H:FnOnce()->bool,
+    R:FnOnce()->PathResult<P,String>,I:FnOnce()->PathResult<P,String>>(
+    planning:bool,pin:&Q,bound:H,register:R,inherit:I,out:PathResult<P,(bool,Option<String>)>)->bool
+{
+    (out matches Err(e) && pin.ensures(("Meta/tools-release.json",),Err(e)))
+    || (pin.ensures(("Meta/tools-release.json",),Ok(true)) &&
+        out==Ok::<(bool,Option<String>),P::Fault>((true,None)))
+    || (pin.ensures(("Meta/tools-release.json",),Ok(false)) &&
+        (if planning {
+            (out matches Err(e) && pin.ensures(("Meta/checkpoint-workspace/mise.toml",),Err(e)))
+            || (pin.ensures(("Meta/checkpoint-workspace/mise.toml",),Ok(true)) && manifest_result::<P,R>(register,out))
+            || (pin.ensures(("Meta/checkpoint-workspace/mise.toml",),Ok(false)) &&
+                out==Ok::<(bool,Option<String>),P::Fault>((false,None)))
+        } else {
+            (bound.ensures((),true) && manifest_result::<P,I>(inherit,out))
+            || (bound.ensures((),false) && out==Ok::<(bool,Option<String>),P::Fault>((false,None)))
+        }))
+}
+
+spec fn package_order(single:bool,bound:bool)->Seq<&'static str> {
+    if single {seq!["."]} else if bound {seq![".","Reg",REG]} else {seq![".","Reg",REG,INTERFACE]}
+}
+
+#[verifier::prophetic]
+spec fn loaded<P:LakePath,L:Fn(&str)->PathResult<P,LakePackage<P>>>(load:&L,dir:&str,row:PackageRow<P>)->bool {
+    row.0==dir && load.ensures((dir,),Ok(row.1.0))
+    && build_directory(dir@,row.1.0.build)==Ok::<P,P::Fault>(row.1.1)
+}
+
+#[verifier::prophetic]
+spec fn load_ok<P:LakePath,L:Fn(&str)->PathResult<P,LakePackage<P>>>(load:&L,dir:&str)->bool {
+    exists|row:PackageRow<P>| #[trigger] loaded(load,dir,row)
+}
+
+#[verifier::prophetic]
+spec fn load_failure<P:LakePath,L:Fn(&str)->PathResult<P,LakePackage<P>>>(load:&L,dir:&str,err:P::Fault)->bool {
+    load.ensures((dir,),Err(err)) || exists|pkg:LakePackage<P>| #[trigger] load.ensures((dir,),Ok(pkg))
+        && build_directory(dir@,pkg.build)==Err::<P,P::Fault>(err)
+}
+}
+
+// Registration supplies ignored package declarations. Preserve the original
+// short-circuits before either registering or inheriting the file manifest.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|name:&str| #[trigger] pin.requires((name,)),
+        bound.requires(()),register.requires(()),inherit.requires(()),
+    ensures if overlay {
+        out==Err::<(bool,Option<String>),P::Fault>(P::diagnostic("Omega workspaces require the overlay planner"@))
+    } else {manifest_selected::<P,Q,H,R,I>(planning,pin,bound,register,inherit,out)},
+))]
+fn inventory_manifest<P: LakePath, Q, H, R, I>(
+    overlay: bool,
+    planning: bool,
+    pin: &Q,
+    bound: H,
+    register: R,
+    inherit: I,
+) -> PathResult<P, (bool, Option<String>)>
+where
+    Q: Fn(&str) -> PathResult<P, bool>,
+    H: FnOnce() -> bool,
+    R: FnOnce() -> PathResult<P, String>,
+    I: FnOnce() -> PathResult<P, String>,
+{
+    if overlay {
+        return Err(P::problem("Omega workspaces require the overlay planner"));
+    }
+    let archive = pin("Meta/tools-release.json")?;
+    let (create, reuse) = inspector_inputs(
+        planning,
+        archive,
+        planning && !archive && pin("Meta/checkpoint-workspace/mise.toml")?,
+        bound(),
+    );
+    let manifest = if create {
+        Some(register()?)
+    } else if reuse {
+        Some(inherit()?)
+    } else {
+        None
+    };
+    Ok((archive, manifest))
+}
+
+type PackageRow<P> = (&'static str, (LakePackage<P>, P));
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out@==package_order(single,bound)))]
+fn package_dirs(single: bool, bound: bool) -> Vec<&'static str> {
+    let mut dirs = Vec::new();
+    dirs.push(".");
+    if !single {
+        dirs.push("Reg");
+        dirs.push(REG);
+        if !bound {
+            dirs.push(INTERFACE);
+        }
+    }
+    dirs
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|name:&str| #[trigger] load.requires((name,)),
+    ensures
+        out matches Ok(rows) ==> rows.len()==package_order(single,bound).len()
+            && forall|i:int| 0<=i<rows.len() ==> loaded(load,package_order(single,bound)[i],#[trigger] rows@[i]),
+        out matches Err(e) ==> exists|i:int| 0<=i<package_order(single,bound).len() &&
+            load_failure::<P,L>(load,#[trigger] package_order(single,bound)[i],e)
+            && (forall|k:int| 0<=k<i ==> load_ok::<P,L>(load,#[trigger] package_order(single,bound)[k])),
+))]
+fn load_packages<P: LakePath, L: Fn(&str) -> PathResult<P, LakePackage<P>>>(
+    single: bool,
+    bound: bool,
+    load: &L,
+) -> PathResult<P, Vec<PackageRow<P>>> {
+    let dirs = package_dirs(single, bound);
+    let mut packages = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant dirs@==package_order(single,bound),i<=dirs.len(),packages.len()==i,
+            forall|name:&str| #[trigger] load.requires((name,)),
+            forall|j:int| 0<=j<i ==> loaded(load,dirs@[j],#[trigger] packages@[j]),
+        decreases dirs.len()-i,
+    ))]
+    while i < dirs.len() {
+        let dir = dirs[i];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|j:int| 0<=j<i implies load_ok::<P,L>(load,#[trigger] dirs@[j]) by {
+                assert(loaded(load,dirs@[j],packages@[j]));
+            }
+        }
+        let pkg = load(dir)?;
+        let build = pkg.output(dir)?;
+        packages.push((dir, (pkg, build)));
+        i += 1;
+    }
+    Ok(packages)
+}
+
+// Preserve registration -> binding -> package selection -> package reads
+// before inventory collection. Each observer sees only the state it needs.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires binding.requires(()),
+        forall|a:bool,m:bool,b:bool| #[trigger] choose.requires((a,m,b)),
+        forall|s:bool,b:bool| #[trigger] load.requires((s,b)),
+    ensures
+        manifest matches Err(e) ==> out==Err::<(Option<String>,Option<B>,bool,Packages),E>(e),
+        manifest matches Ok((archive,files)) ==> (
+            (out matches Err(e) && binding.ensures((),Err(e))) ||
+            (exists|bound:Option<B>| #[trigger] binding.ensures((),Ok(bound)) && (
+                (out matches Err(e) && choose.ensures((archive,files.is_some(),bound.is_some()),Err(e))) ||
+                (exists|single:bool| #[trigger] choose.ensures((archive,files.is_some(),bound.is_some()),Ok(single))
+                    && match out {
+                        Err(e)=>load.ensures((single,bound.is_some()),Err(e)),
+                        Ok((saved,active,mode,packages))=>saved==files && active==bound && mode==single
+                            && load.ensures((single,bound.is_some()),Ok(packages)),
+                    })))),
+))]
+fn inventory_packages<B, Packages, E, F, C, L>(
+    manifest: Result<(bool, Option<String>), E>,
+    binding: F,
+    choose: C,
+    load: L,
+) -> Result<(Option<String>, Option<B>, bool, Packages), E>
+where
+    F: FnOnce() -> Result<Option<B>, E>,
+    C: FnOnce(bool, bool, bool) -> Result<bool, E>,
+    L: FnOnce(bool, bool) -> Result<Packages, E>,
+{
+    let (archive, files) = manifest?;
+    let bound = binding()?;
+    let single = choose(archive, files.is_some(), bound.is_some())?;
+    let packages = load(single, bound.is_some())?;
+    Ok((files, bound, single, packages))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2337,48 +2525,28 @@ pub mod runtime {
         config_dir: PathBuf,
     }
 
+    // verus-boundary 545b7bcadb3b06c9bc6efda382cb72a23e877f059aac83030ab7aeef2d04d1bf Wire filesystem, environment, pin and binding reads to inventory_manifest, inventory_packages, single_package and load_packages. Convert the ordered package rows into the native BTreeMap for collect.
     fn inventory(planning: bool) -> Result<Inventory> {
         let root = env::current_dir()?.canonicalize()?;
-        if Path::new("src/OmegaChecks/strict_lake.py").is_file() {
-            return Err("Omega workspaces require the overlay planner".into());
-        }
-        let archive = regular_pin("Meta/tools-release.json")?;
-        let (register, inherit) = inspector_inputs(
+        let manifest = inventory_manifest::<PathBuf, _, _, _, _>(
+            Path::new("src/OmegaChecks/strict_lake.py").is_file(),
             planning,
-            archive,
-            planning && !archive && regular_pin("Meta/checkpoint-workspace/mise.toml")?,
-            env::var_os("TRURETURING_CACHE_RUNTIME_HOST").is_some_and(|p| Path::new(&p) == root),
-        );
-        // Registration supplies the ignored Lake package declarations used below.
-        let manifest = if register {
-            Some(plan_files(&root)?)
-        } else if inherit {
-            Some(env::var("TRURETURING_CACHE_RUNTIME_FILES")?)
-        } else {
-            None
-        };
-        let binding = interface_binding(&root)?;
-        let single = single_package(
-            archive,
-            manifest.is_some(),
-            binding.is_some(),
             &regular_pin,
-            &|| Path::new("src/D5Checks/host_lake.py").is_file(),
+            || env::var_os("TRURETURING_CACHE_RUNTIME_HOST").is_some_and(|p| Path::new(&p) == root),
+            || plan_files(&root),
+            || Ok(env::var("TRURETURING_CACHE_RUNTIME_FILES")?),
+        );
+        let (manifest, binding, single, rows) = inventory_packages(
+            manifest,
+            || interface_binding(&root),
+            |archive, has_manifest, bound| {
+                single_package(archive, has_manifest, bound, &regular_pin, &|| {
+                    Path::new("src/D5Checks/host_lake.py").is_file()
+                })
+            },
+            |single, bound| load_packages(single, bound, &Package::load),
         )?;
-        let mut packages = BTreeMap::new();
-        let dirs: &[&str] = if single {
-            &["."]
-        } else {
-            &[".", "Reg", REG, INTERFACE]
-        };
-        for &dir in dirs {
-            if dir == INTERFACE && binding.is_some() {
-                continue;
-            }
-            let pkg = Package::load(dir)?;
-            let build = pkg.output(dir)?;
-            packages.insert(dir, (pkg, build));
-        }
+        let packages = rows.into_iter().collect();
         collect(
             &root,
             &packages,
@@ -2532,6 +2700,193 @@ pub mod runtime {
     mod tests {
         use super::*;
         use crate::module_promotion::runtime::Scratch;
+
+        #[test]
+        fn inventory_preserves_overlay_and_selection_order() {
+            use std::cell::RefCell;
+            let picked = inventory_packages::<_, _, &str, _, _, _>(
+                Ok((false, Some("data".into()))),
+                || Ok(Some("binding")),
+                |archive, manifest, bound| {
+                    assert!(!archive && manifest && bound);
+                    Ok(false)
+                },
+                |single, bound| {
+                    assert!(!single && bound);
+                    Ok("packages")
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                picked,
+                (Some("data".into()), Some("binding"), false, "packages")
+            );
+            for fault in ["register", "binding", "mode", "read"] {
+                let got = inventory_packages(
+                    if fault == "register" {
+                        Err(fault)
+                    } else {
+                        Ok((false, None))
+                    },
+                    || {
+                        assert_ne!(fault, "register");
+                        if fault == "binding" {
+                            Err(fault)
+                        } else {
+                            Ok(None::<()>)
+                        }
+                    },
+                    |_, _, _| {
+                        assert!(fault == "mode" || fault == "read");
+                        if fault == "mode" {
+                            Err(fault)
+                        } else {
+                            Ok(true)
+                        }
+                    },
+                    |_, _| {
+                        assert_eq!(fault, "read");
+                        Err::<(), _>(fault)
+                    },
+                );
+                assert_eq!(got.unwrap_err(), fault);
+            }
+            let calls = RefCell::new(Vec::<String>::new());
+            let choice = |overlay, planning, archive, registered, bound| {
+                calls.borrow_mut().clear();
+                inventory_manifest::<PathBuf, _, _, _, _>(
+                    overlay,
+                    planning,
+                    &|p| {
+                        calls.borrow_mut().push(p.to_owned());
+                        match p {
+                            "Meta/tools-release.json" => Ok(archive),
+                            "Meta/checkpoint-workspace/mise.toml" => Ok(registered),
+                            _ => panic!("unexpected pin {p}"),
+                        }
+                    },
+                    || bound,
+                    || {
+                        calls.borrow_mut().push("register".into());
+                        Ok("registered".into())
+                    },
+                    || {
+                        calls.borrow_mut().push("inherit".into());
+                        Ok("inherited".into())
+                    },
+                )
+            };
+            assert_eq!(
+                choice(true, true, true, true, true)
+                    .unwrap_err()
+                    .to_string(),
+                "Omega workspaces require the overlay planner"
+            );
+            assert!(calls.borrow().is_empty());
+            assert_eq!(choice(false, true, true, true, true).unwrap(), (true, None));
+            assert_eq!(*calls.borrow(), ["Meta/tools-release.json"]);
+            assert_eq!(
+                choice(false, true, false, true, true).unwrap(),
+                (false, Some("registered".into()))
+            );
+            assert_eq!(
+                *calls.borrow(),
+                [
+                    "Meta/tools-release.json",
+                    "Meta/checkpoint-workspace/mise.toml",
+                    "register"
+                ]
+            );
+            assert_eq!(
+                choice(false, false, false, true, true).unwrap(),
+                (false, Some("inherited".into()))
+            );
+            assert_eq!(*calls.borrow(), ["Meta/tools-release.json", "inherit"]);
+            assert_eq!(
+                choice(false, true, false, false, true).unwrap(),
+                (false, None)
+            );
+            assert_eq!(
+                choice(false, false, false, true, false).unwrap(),
+                (false, None)
+            );
+            let failed = inventory_manifest::<PathBuf, _, _, _, _>(
+                false,
+                true,
+                &|pin| {
+                    if pin == "Meta/tools-release.json" {
+                        Ok(false)
+                    } else {
+                        Err("unreadable".into())
+                    }
+                },
+                || panic!("unexpected host lookup"),
+                || panic!("register"),
+                || panic!("inherit"),
+            );
+            assert_eq!(failed.unwrap_err().to_string(), "unreadable");
+            for (single, bound, expected) in [
+                (true, false, vec!["."]),
+                (true, true, vec!["."]),
+                (false, false, vec![".", "Reg", REG, INTERFACE]),
+                (false, true, vec![".", "Reg", REG]),
+            ] {
+                calls.borrow_mut().clear();
+                let load = |dir: &str| -> Result<Package> {
+                    calls.borrow_mut().push(dir.to_owned());
+                    let mut pkg: Package = toml::from_str("name='fixture'")?;
+                    let up = if dir == "." {
+                        ""
+                    } else if dir == "Reg" {
+                        "../"
+                    } else {
+                        "../../"
+                    };
+                    pkg.build = Some(PathBuf::from(format!("{up}.lake/build")));
+                    Ok(pkg)
+                };
+                let packages = load_packages(single, bound, &load).unwrap();
+                assert_eq!(*calls.borrow(), expected);
+                assert_eq!(
+                    packages.iter().map(|row| row.0).collect::<Vec<_>>(),
+                    expected
+                );
+                assert!(
+                    packages
+                        .iter()
+                        .all(|(_, (_, build))| build == Path::new("."))
+                );
+            }
+            calls.borrow_mut().clear();
+            let load = |dir: &str| -> Result<Package> {
+                calls.borrow_mut().push(dir.to_owned());
+                if dir == "Reg" {
+                    return Err("read Reg".into());
+                }
+                Ok(toml::from_str("name='fixture'")?)
+            };
+            assert_eq!(
+                load_packages(false, false, &load)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "read Reg"
+            );
+            assert_eq!(*calls.borrow(), [".", "Reg"]);
+            calls.borrow_mut().clear();
+            let bad_dir = |dir: &str| -> Result<Package> {
+                calls.borrow_mut().push(dir.to_owned());
+                Ok(toml::from_str("name='fixture'\nbuildDir='../escape'")?)
+            };
+            assert_eq!(
+                load_packages(false, false, &bad_dir)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "invalid package build directory"
+            );
+            assert_eq!(*calls.borrow(), ["."]);
+        }
 
         #[test]
         fn lean_headers_preserve_order_and_fail_closed() {
