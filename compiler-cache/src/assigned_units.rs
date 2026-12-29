@@ -156,19 +156,91 @@ pub mod runtime {
         Ok(())
     }
 
-    fn build_roots(modules: &Value, roots: &[String]) -> Result<()> {
-        let build = |targets: &[String]| -> Result<()> {
-            let status = Command::new("bash")
-                .args([
+    #[cfg(all(test, unix))]
+    #[test]
+    fn assigned_roots_keep_the_lake_scope_and_stop_on_failure() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        let roots: Vec<_> = (0..513).map(|i| format!("Lib.M{i}")).collect();
+        let mut modules = json!({});
+        for root in &roots {
+            modules[root] = json!({"package":"sample"});
+        }
+        let mut observed = Vec::new();
+        build_roots(&modules, &roots, |cmd| {
+            let mut args = cmd.get_args();
+            if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+                assert_eq!(cmd.get_program(), "lake");
+                assert_eq!(args.next().unwrap(), "build");
+                assert!(cmd.get_current_dir().is_none());
+            } else {
+                assert_eq!(cmd.get_program(), "bash");
+                assert_eq!(
+                    args.by_ref().take(5).collect::<Vec<_>>(),
+                    [
+                        "tools/scripts/worktree/lean-cache-run.sh",
+                        "lake",
+                        "-d",
+                        "tools/lean-inspector-reg",
+                        "build"
+                    ]
+                );
+            }
+            observed.push(
+                args.map(|s| s.to_str().unwrap().to_owned())
+                    .collect::<Vec<_>>(),
+            );
+            Ok(ExitStatus::from_raw(0))
+        })
+        .unwrap();
+        assert_eq!(observed.iter().map(Vec::len).collect::<Vec<_>>(), [512, 1]);
+        assert_eq!(
+            observed.concat(),
+            roots
+                .iter()
+                .map(|s| format!("@sample/+{s}:olean"))
+                .collect::<Vec<_>>()
+        );
+        assert!(build_roots(&modules, &[], |_| panic!("empty build")).is_err());
+        let mut calls = 0;
+        let error = build_roots(&modules, &roots, |_| {
+            calls += 1;
+            Ok(ExitStatus::from_raw(17 << 8))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(
+            error
+                .to_string()
+                .contains("assigned Lake build failed: exit status: 17")
+        );
+        assert!(fits_lake_batch(1, 49151, 1));
+        assert!(!fits_lake_batch(1, 49151, 2));
+    }
+
+    fn build_roots(
+        modules: &Value,
+        roots: &[String],
+        mut run: impl FnMut(&mut Command) -> std::io::Result<std::process::ExitStatus>,
+    ) -> Result<()> {
+        let mut build = |targets: &[String]| -> Result<()> {
+            let mut command = if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+                // The bound worker runs in its own prepared Lake checkout.
+                Command::new("lake")
+            } else {
+                let mut launcher = Command::new("bash");
+                launcher.args([
                     "tools/scripts/worktree/lean-cache-run.sh",
                     "lake",
                     "-d",
                     "tools/lean-inspector-reg",
-                    "build",
-                ])
+                ]);
+                launcher
+            };
+            let status = run(command
+                .arg("build")
                 .args(targets)
-                .stdout(Stdio::from(std::io::stderr()))
-                .status()?;
+                .stdout(Stdio::from(std::io::stderr())))?;
             if !status.success() {
                 return Err(format!("assigned Lake build failed: {status}").into());
             }
@@ -379,7 +451,7 @@ pub mod runtime {
             install(&selected, &modules, &mut installed, &members, true, false)?;
             install(&selected, &modules, &mut installed, &members, true, true)?;
             check()?;
-            build_roots(&modules, &names(&unit["roots"])?)?;
+            build_roots(&modules, &names(&unit["roots"])?, Command::status)?;
             build_plugins(&modules, &members)?;
             check()?;
             let saved = save_unit(
