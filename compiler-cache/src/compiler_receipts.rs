@@ -2,13 +2,11 @@
 use crate::publication_policy::{equal_bytes, lowercase_hex};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
-    ok ==> size > 0 && id@.len()==64 && digest@.len()==64,
-    ok ==> forall|i:int| 0<=i<64 ==>
-        (('0' as u8) <= (#[trigger] id@[i]) <= ('9' as u8) || ('a' as u8) <= id@[i] <= ('f' as u8)),
-    ok ==> forall|i:int| 0<=i<64 ==>
-        (('0' as u8) <= (#[trigger] digest@[i]) <= ('9' as u8) || ('a' as u8) <= digest@[i] <= ('f' as u8))
+    ok == (size > 0 && valid_hex(id@) && valid_hex(digest@))
 ))]
 fn address(id: &[u8], digest: &[u8], size: u64) -> bool {
     size > 0 && lowercase_hex(id, 64) && lowercase_hex(digest, 64)
@@ -290,6 +288,370 @@ where
     Ok(())
 }
 
+// The original zlib bitset is little endian within each byte. Sort and
+// deduplicate the selected borrowed names only after checking the entire mask.
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn marked(input: Seq<u8>, j: int) -> bool {
+        input[j / 8] & (1u8 << ((j % 8) as usize)) != 0u8
+    }
+
+    spec fn selected_prefix<'a>(input: Seq<u8>, names: Seq<&'a str>, count: nat) -> Seq<&'a str>
+        decreases count
+    {
+        if count == 0 { Seq::empty() }
+        else {
+            let j = count - 1;
+            let prior = selected_prefix(input, names, j as nat);
+            if marked(input, j) { prior.push(names[j]) } else { prior }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(limit => ensures
+    limit as int == (count as int + 7) / 8,
+    limit < u64::MAX,
+))]
+fn scope_limit(count: usize) -> u64 {
+    (count / 8) as u64 + if count % 8 == 0 { 0 } else { 1 }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out matches Ok(selected) ==> selected@ == selected_prefix(bytes@, names@, bytes@.len() * 8),
+    (out is Ok) == (bytes@.len() <= (names@.len() + 7) / 8
+        && forall|j: int| names@.len() <= j < bytes@.len() * 8 ==> !(#[trigger] marked(bytes@, j))),
+))]
+fn scope_members<'a>(bytes: &[u8], names: &[&'a str]) -> Result<Vec<&'a str>, &'static str> {
+    if bytes.len() as u64 > scope_limit(names.len()) {
+        return Err("compiler restore scope exceeds module count");
+    }
+    let mut selected = Vec::new();
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= bytes.len(), bytes@.len() <= (names@.len()+7)/8,
+            names@.len() <= usize::MAX,
+            selected@ == selected_prefix(bytes@, names@, i as nat * 8),
+            forall|j: int| names@.len() <= j < i * 8 ==> !(#[trigger] marked(bytes@, j)),
+        decreases bytes.len() - i,
+    ))]
+    while i < bytes.len() {
+        let mut bit = 0usize;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant i < bytes.len(), bytes@.len() <= (names@.len()+7)/8, bit <= 8,
+                names@.len() <= usize::MAX,
+                selected@ == selected_prefix(bytes@, names@, i as nat * 8 + bit as nat),
+                forall|j: int| names@.len() <= j < i * 8 + bit ==> !(#[trigger] marked(bytes@, j)),
+            decreases 8 - bit,
+        ))]
+        while bit < 8 {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert((8*i + bit) / 8 == i);
+                assert((8*i + bit) % 8 == bit);
+                assert(usize::MAX == u32::MAX || usize::MAX == u64::MAX);
+                assert(usize::MAX % 8 == 7);
+                assert(i <= usize::MAX / 8);
+                assert(8 * i + bit <= usize::MAX);
+            }
+            if bytes[i] & (1u8 << bit) != 0 {
+                let index = 8 * i + bit;
+                if !valid_index(index, names.len()) {
+                    #[cfg(verus_keep_ghost)]
+                    proof! { assert(marked(bytes@,index as int)); }
+                    return Err("compiler restore bit outside module table");
+                }
+                selected.push(names[index]);
+            }
+            bit += 1;
+        }
+        i += 1;
+    }
+    Ok(selected)
+}
+
+type Inventory = std::collections::BTreeMap<String, String>;
+
+// Keep the existing serde_json::Value and native ordered maps and sets.
+// The proof relies on these field projections and std collection operations.
+#[cfg(verus_keep_ghost)]
+verus! {
+    trait ReceiptFields: Sized {
+        fn member_count(rows: &Members) -> (n: usize)
+            ensures n == rows@.len();
+        fn remove_member(rows: &mut Members, name: &str)
+            ensures final(rows)@ == old(rows)@.remove(name);
+        spec fn fields(&self) -> (Option<&str>, Option<&str>, u64);
+        fn cache_fields(&self) -> (r: (Option<&str>, Option<&str>, u64))
+            ensures r == self.fields();
+        fn insert_first(rows: &mut Inventory, id: &str, digest: &str)
+            ensures contents(final(rows)@) == keep_first(contents(old(rows)@), id@, digest@);
+    }
+
+    spec fn contents(m: Map<String,String>) -> Map<Seq<char>,Seq<char>> {
+        Map::new(
+            m.dom().map(|s: String| s@),
+            |k: Seq<char>| m[choose|s: String| #[trigger] m.contains_key(s) && s@ == k]@,
+        )
+    }
+
+    spec fn keep_first(prior: Map<Seq<char>,Seq<char>>, id: Seq<char>, digest: Seq<char>)
+        -> Map<Seq<char>,Seq<char>>
+    {
+        if prior.contains_key(id) { prior } else { prior.insert(id,digest) }
+    }
+
+    spec fn valid_hex(bytes: Seq<u8>) -> bool {
+        bytes.len() == 64 && forall|i: int| 0 <= i < 64 ==>
+            (48 <= (#[trigger] bytes[i]) <= 57 || 97 <= bytes[i] <= 102)
+    }
+
+    spec fn before<T: ReceiptFields>(items: Seq<T>, count: nat) -> Map<Seq<char>,Seq<char>>
+        decreases count
+    {
+        if count == 0 { Map::empty() } else {
+            let prior = before(items, (count-1) as nat);
+            match items[count-1].fields() {
+                (Some(id), Some(digest), _) => keep_first(prior, id@, digest@),
+                _ => prior,
+            }
+        }
+    }
+
+    spec fn addressable<T: ReceiptFields>(item: T) -> bool {
+        match item.fields() {
+            (Some(id), Some(digest), size) => size > 0
+                && valid_hex(id.spec_bytes()) && valid_hex(digest.spec_bytes()),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReceiptFields: Sized {
+    fn member_count(rows: &Members) -> usize;
+    fn remove_member(rows: &mut Members, name: &str);
+    fn cache_fields(&self) -> (Option<&str>, Option<&str>, u64);
+    fn insert_first(rows: &mut Inventory, id: &str, digest: &str);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (out is Ok) == (forall|j: int| 0 <= j < items.len() ==> addressable(#[trigger] items@[j])),
+    out matches Ok(rows) ==> contents(rows@) == before(items@, items@.len()),
+))]
+fn read_inventory<T: ReceiptFields>(items: &[T]) -> Result<Inventory, &'static str> {
+    let mut rows = Inventory::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(rows@ == Map::<String, String>::empty());
+        assert(contents(rows@) == Map::<Seq<char>,Seq<char>>::empty());
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= items.len(), contents(rows@) == before(items@, i as nat),
+            forall|j: int| 0 <= j < i ==> addressable(#[trigger] items@[j]),
+        decreases items.len() - i,
+    ))]
+    while i < items.len() {
+        let (id, digest, size) = items[i].cache_fields();
+        let Some(id) = id else {
+            return Err("invalid compiler id");
+        };
+        let Some(digest) = digest else {
+            return Err("invalid compiler sha256");
+        };
+        if !address(id.as_bytes(), digest.as_bytes(), size) {
+            return Err("invalid compiler cache address");
+        }
+        T::insert_first(&mut rows, id, digest);
+        i += 1;
+    }
+    Ok(rows)
+}
+
+// Preserve the parser's own empty and overflow errors. The leading-zero
+// and ASCII checks run before std's parser as in the original release reader.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == ((s@.len() == 0 || s@[0] != 48) &&
+        forall|i: int| 0 <= i < s.len() ==> 48 <= (#[trigger] s@[i]) <= 57),
+))]
+fn part_digits(s: &[u8]) -> bool {
+    if !s.is_empty() && s[0] == b'0' {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= s.len(), s@.len() == 0 || s@[0] != 48,
+            forall|j: int| 0 <= j < i ==> 48 <= (#[trigger] s@[j]) <= 57,
+        decreases s.len() - i,
+    ))]
+    while i < s.len() {
+        if s[i] < b'0' || s[i] > b'9' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall|suffix: &str| #[trigger] parse.requires((suffix,)),
+        invalid.requires(()),
+    ensures out matches Ok(n) ==> n >= 2 && suffix is Some &&
+        parse.ensures((suffix->Some_0,), Ok(n)) &&
+        (suffix->Some_0.spec_bytes().len() == 0 || suffix->Some_0.spec_bytes()[0] != 48) &&
+        (forall|i: int| 0 <= i < suffix->Some_0.spec_bytes().len()
+            ==> 48 <= (#[trigger] suffix->Some_0.spec_bytes()[i]) <= 57),
+))]
+fn part_number<E, P, F>(suffix: Option<&str>, parse: P, invalid: F) -> Result<u64, E>
+where
+    P: FnOnce(&str) -> Result<u64, E>,
+    F: FnOnce() -> E,
+{
+    let Some(s) = suffix else {
+        return Err(invalid());
+    };
+    if !part_digits(s.as_bytes()) {
+        return Err(invalid());
+    }
+    let n = parse(s)?;
+    if n < 2 {
+        return Err(invalid());
+    }
+    Ok(n)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires parse.requires(()), read.requires(()), invalid.requires(()),
+    ensures out matches Ok((sha,size)) ==> size > 0 && valid_hex(sha.spec_bytes())
+        && read.ensures((), Ok((sha,size)))
+        && (tag@ == base@ || exists|n: u64| #[trigger] parse.ensures((), Ok(n))),
+))]
+fn physical_metadata<'a, E, P, R, F>(
+    tag: &str,
+    base: &str,
+    parse: P,
+    read: R,
+    invalid: F,
+) -> Result<(&'a str, u64), E>
+where
+    P: FnOnce() -> Result<u64, E>,
+    R: FnOnce() -> Result<(&'a str, u64), E>,
+    F: FnOnce() -> E,
+{
+    if tag != base {
+        parse()?;
+    }
+    let (sha, size) = read()?;
+    if !lowercase_hex(sha.as_bytes(), 64) || size == 0 {
+        return Err(invalid());
+    }
+    Ok((sha, size))
+}
+
+type Members<'a> = std::collections::BTreeSet<&'a str>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn remove_prefix<'a>(initial: Set<&'a str>, names: Seq<&str>, n: nat) -> Set<&'a str>
+        decreases n
+    {
+        if n == 0 { initial }
+        else { remove_prefix(initial, names, (n-1) as nat).remove(names[n-1]) }
+    }
+
+    #[verifier::prophetic]
+    spec fn chain<'a, T, E, C: Fn(Members<'a>, &T) -> Result<(Members<'a>, bool, bool), E>>(
+        step: C, parts: Seq<T>, sets: Seq<Members<'a>>, n: nat,
+    ) -> bool {
+        sets.len() == n + 1 && forall|j: int| 0 <= j < n ==>
+            step.ensures((sets[j], &parts[j]), Ok((#[trigger] sets[j+1], true, true)))
+            && sets[j+1]@.len() < sets[j]@.len()
+    }
+
+    #[verifier::prophetic]
+    spec fn covered<'a, T, E, C: Fn(Members<'a>, &T) -> Result<(Members<'a>, bool, bool), E>>(
+        step: C, parts: Seq<T>, initial: Members<'a>, remaining: Members<'a>, n: nat,
+    ) -> bool {
+        exists|sets: Seq<Members<'a>>| #[trigger] chain::<T,E,C>(step, parts, sets, n)
+            && sets[0] == initial && sets[n as int] == remaining
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(remaining)@ == remove_prefix(old(remaining)@, names@, names@.len()),
+))]
+fn remove_members<T: ReceiptFields>(remaining: &mut Members<'_>, names: &[&str]) {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= names.len(),
+            remaining@ == remove_prefix(old(remaining)@, names@, i as nat),
+        decreases names.len() - i,
+    ))]
+    while i < names.len() {
+        T::remove_member(remaining, names[i]);
+        i += 1;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall|set: Members<'a>, item: &T| #[trigger] step.requires((set, item)),
+        forall|msg: &str| #[trigger] error.requires((msg,)),
+    ensures out is Ok ==> 0 < parts.len() <= initial@.len()
+        && exists|last: Members<'a>| last@.len() == 0 &&
+            #[trigger] covered::<T,E,C>(step, parts@, initial, last, parts@.len()),
+))]
+fn physical_cover<'a, T: ReceiptFields, E, C, F>(
+    parts: &[T],
+    initial: Members<'a>,
+    step: C,
+    error: F,
+) -> Result<(), E>
+where
+    C: Fn(Members<'a>, &T) -> Result<(Members<'a>, bool, bool), E>,
+    F: Fn(&'static str) -> E,
+{
+    if parts.is_empty() {
+        return Err(error("empty physical receipt"));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(chain::<T,E,C>(step, parts@, seq![initial], 0));
+        assert(covered::<T,E,C>(step, parts@, initial, initial, 0));
+    }
+    let mut remaining = initial;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= parts.len(), parts.len() > 0,
+            remaining@.len() + i <= initial@.len(),
+            covered::<T,E,C>(step, parts@, initial, remaining, i as nat),
+            forall|set: Members<'a>, item: &T| #[trigger] step.requires((set, item)),
+            forall|msg: &str| #[trigger] error.requires((msg,)),
+        decreases parts.len() - i,
+    ))]
+    while i < parts.len() {
+        let before = T::member_count(&remaining);
+        let (next, same, bound) = step(remaining, &parts[i])?;
+        if !accepts_part(same, bound, before, T::member_count(&next)) {
+            return Err(error("physical receipt does not match compiler unit"));
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let sets = choose|sets: Seq<Members<'a>>|
+                #[trigger] chain::<T,E,C>(step, parts@, sets, i as nat) &&
+                sets[0] == initial && sets[i as int] == remaining;
+            assert(step.ensures((remaining, &parts@[i as int]), Ok((next, true, true))));
+            assert(chain::<T,E,C>(step, parts@, sets.push(next), i as nat + 1));
+            assert(covered::<T,E,C>(step, parts@, initial, next, i as nat + 1));
+        }
+        remaining = next;
+        i += 1;
+    }
+    if T::member_count(&remaining) != 0 {
+        return Err(error("incomplete physical compiler receipt"));
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -301,7 +663,6 @@ pub(crate) mod runtime {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     type Rows = Map<String, Value>;
     pub(crate) type Selected = BTreeMap<String, (String, String)>;
-    type Inventory = BTreeMap<String, String>;
 
     // verus-boundary fc98dc82f0bb3dc2ce987349354ccc7d1ef79a751a8502bfc02b24ac34233c5b Borrow a named string from a serde JSON receipt or report its decoding error.
     fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
@@ -323,26 +684,39 @@ pub(crate) mod runtime {
             .as_object()
             .ok_or_else(|| "invalid compiler units".into())
     }
-    pub fn inventory(entries: &Value) -> Result<Inventory> {
-        let mut cache = BTreeMap::new();
-        for row in entries
-            .as_array()
-            .ok_or("invalid compiler cache inventory")?
-        {
-            let id = field(row, "id")?;
-            let digest = field(row, "sha256")?;
-            if !address(
-                id.as_bytes(),
-                digest.as_bytes(),
-                row["bytes"].as_u64().unwrap_or(0),
-            ) {
-                return Err("invalid compiler cache address".into());
-            }
-            cache
-                .entry(id.to_string())
+    impl ReceiptFields for Value {
+        // verus-boundary 83adcc793160eac9ffc4ce92db4b4c9789c37e44b8e56b2f63201dffd762a6b0 Expose the native BTreeSet length for the proved physical_cover walk.
+        fn member_count(rows: &Members) -> usize {
+            rows.len()
+        }
+
+        // verus-boundary 2e321b8ca042d6c06fba79860fa56871958f5531db6300bd8737c8eaa3e5884b Apply one borrowed-name removal to the native set, with the ordered walk verified by remove_members.
+        fn remove_member(rows: &mut Members, name: &str) {
+            rows.remove(name);
+        }
+
+        // verus-boundary 5618dc82ba08c9728c4a1605f556894c2f375e8b6dbe8744bbc8f39893baf6d9 Read optional strings and the unsigned byte count from the original serde row.
+        fn cache_fields(&self) -> (Option<&str>, Option<&str>, u64) {
+            (
+                self["id"].as_str(),
+                self["sha256"].as_str(),
+                self["bytes"].as_u64().unwrap_or(0),
+            )
+        }
+
+        // verus-boundary 27cb913d652afe8070fb4c807ac40a24689b628dabfe130e6f2f1c29aaa2197a Expose std BTreeMap entry insertion, retaining any existing value for the key.
+        fn insert_first(rows: &mut Inventory, id: &str, digest: &str) {
+            rows.entry(id.to_string())
                 .or_insert_with(|| digest.to_string());
         }
-        Ok(cache)
+    }
+
+    // verus-boundary e14d01577762f2e87496b1fb3cc2ed3a376cc4229ba05a60ef967029b9326f49 Borrow the serde array and box decoding errors for read_inventory, which checks every row.
+    pub fn inventory(entries: &Value) -> Result<Inventory> {
+        let items = entries
+            .as_array()
+            .ok_or("invalid compiler cache inventory")?;
+        Ok(read_inventory(items)?)
     }
 
     // Only a complete set for the same cache ID, digest and archive size
@@ -621,57 +995,48 @@ pub(crate) mod runtime {
         )
     }
 
+    // verus-boundary e9fa81dd0730612b9ac3643ed754ace25e328230a945d5130a45e6dcc3088953 Supply std prefix stripping on the release tag and decimal parsing with original parse errors to part_number.
     fn part(plan: &Value, tag: &str) -> Result<u64> {
-        let n = tag
+        let suffix = tag
             .strip_prefix(field(plan, "version")?)
-            .and_then(|s| s.strip_prefix("-part-"))
-            .filter(|n| !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit()))
-            .ok_or("invalid compiler receipt part")?
-            .parse::<u64>()?;
-        if n < 2 {
-            return Err("invalid compiler receipt part".into());
-        }
-        Ok(n)
+            .and_then(|s| s.strip_prefix("-part-"));
+        part_number(
+            suffix,
+            |s| Ok(s.parse::<u64>()?),
+            || "invalid compiler receipt part".into(),
+        )
     }
 
+    // verus-boundary d3f2a1bc0e947f697504fe0c502a191a60d6c96cd9723589fc28049eed56bf7a Supply JSON fields, the Physical::add descriptor, its serde equality and origin equality to physical_metadata and physical_cover. Membership removal is verified by remove_members.
     fn validate_physical(plan: &Value, key: &str, row: &Value, parts: &Value) -> Result<()> {
-        let mut remaining: BTreeSet<_> = strings(&row["members"])?.into_iter().collect();
+        let members = strings(&row["members"])?.into_iter().collect();
         let address = json!([row["cache_id"], row["sha256"], row["bytes"]]);
-        let parts = parts
-            .as_array()
-            .filter(|p| !p.is_empty())
-            .ok_or("empty physical receipt")?;
-        for p in parts {
-            let tag = field(p, "version")?;
-            if tag != field(plan, "version")? {
-                part(plan, tag)?;
-            }
-            let sha = field(p, "sha256")?;
-            let size = p["bytes"].as_u64().unwrap_or(0);
-            if !lowercase_hex(sha.as_bytes(), 64) || size == 0 {
-                return Err("invalid physical receipt address".into());
-            }
-            let mut expected = Physical::default().add(plan, p, field(p, "asset")?)?;
-            expected["version"] = json!(tag);
-            expected["sha256"] = json!(sha);
-            expected["bytes"] = json!(size);
-            let before = remaining.len();
-            for name in strings(&expected["members"])? {
-                remaining.remove(name);
-            }
-            if !accepts_part(
-                *p == expected,
-                expected["origins"][key] == address,
-                before,
-                remaining.len(),
-            ) {
-                return Err("physical receipt does not match compiler unit".into());
-            }
-        }
-        if !remaining.is_empty() {
-            return Err("incomplete physical compiler receipt".into());
-        }
-        Ok(())
+        let parts = parts.as_array().ok_or("empty physical receipt")?;
+        physical_cover(
+            parts,
+            members,
+            |mut remaining, p| {
+                let tag = field(p, "version")?;
+                let (sha, size) = physical_metadata(
+                    tag,
+                    field(plan, "version")?,
+                    || part(plan, tag),
+                    || Ok((field(p, "sha256")?, p["bytes"].as_u64().unwrap_or(0))),
+                    || -> Box<dyn std::error::Error> { "invalid physical receipt address".into() },
+                )?;
+                let mut expected = Physical::default().add(plan, p, field(p, "asset")?)?;
+                expected["version"] = json!(tag);
+                expected["sha256"] = json!(sha);
+                expected["bytes"] = json!(size);
+                remove_members::<Value>(&mut remaining, &strings(&expected["members"])?);
+                Ok((
+                    remaining,
+                    *p == expected,
+                    expected["origins"][key] == address,
+                ))
+            },
+            |message| message.into(),
+        )
     }
 
     fn unit_identity(plan: &Value, unit: &Value) -> Result<String> {
@@ -877,32 +1242,15 @@ pub(crate) mod runtime {
         Ok(Value::Object(rows))
     }
 
+    // verus-boundary 5f621c3a967b7e3657db0e0fc4495d15499a1a01c33d8bae98b013b1143296db Decode base64 and bounded zlib input for scope_members and apply native sorting and deduplication to its borrowed strings.
     fn restore_scope<'a>(encoded: &str, names: &[&'a str]) -> Result<Vec<&'a str>> {
         use base64::{Engine, engine::general_purpose::STANDARD};
-        let limit = names.len().div_ceil(8);
+        let limit = scope_limit(names.len());
         let compressed = STANDARD.decode(encoded)?;
         let mut bytes = Vec::new();
         let mut decoder = flate2::read::ZlibDecoder::new(compressed.as_slice());
-        decoder
-            .by_ref()
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > limit {
-            return Err("compiler restore scope exceeds module count".into());
-        }
-        let mut restored = Vec::new();
-        for (i, byte) in bytes.iter().enumerate() {
-            for bit in 0..8 {
-                if byte & (1 << bit) == 0 {
-                    continue;
-                }
-                let index = 8 * i + bit;
-                if !valid_index(index, names.len()) {
-                    return Err("compiler restore bit outside module table".into());
-                }
-                restored.push(names[index]);
-            }
-        }
+        decoder.by_ref().take(limit + 1).read_to_end(&mut bytes)?;
+        let mut restored = scope_members(&bytes, names)?;
         restored.sort_unstable();
         restored.dedup();
         Ok(restored)
@@ -1073,6 +1421,143 @@ pub(crate) mod runtime {
             receipts.insert(key.to_owned(), row);
         }
         Ok(Value::Object(receipts))
+    }
+
+    #[test]
+    fn cache_inventory_validates_later_duplicates_and_keeps_the_first_digest() {
+        let id = "1".repeat(64);
+        let first = json!({"id":id,"sha256":"a".repeat(64),"bytes":8});
+        let second = json!({"id":id,"sha256":"b".repeat(64),"bytes":9});
+        let cache = inventory(&json!([first, second])).unwrap();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache[&id], first["sha256"]);
+        for (name, invalid) in [
+            ("id", json!("a".repeat(63))),
+            ("sha256", json!("A".repeat(64))),
+            ("bytes", json!(0)),
+        ] {
+            let mut row = second.clone();
+            row[name] = invalid;
+            assert_eq!(
+                inventory(&json!([first, row])).unwrap_err().to_string(),
+                "invalid compiler cache address"
+            );
+        }
+        assert_eq!(
+            inventory(&json!([first, {}])).unwrap_err().to_string(),
+            "invalid compiler id"
+        );
+        assert_eq!(
+            inventory(&json!([{"id":id}])).unwrap_err().to_string(),
+            "invalid compiler sha256"
+        );
+        assert_eq!(
+            inventory(&Value::Null).unwrap_err().to_string(),
+            "invalid compiler cache inventory"
+        );
+    }
+
+    #[test]
+    fn restore_scope_keeps_the_little_endian_table_bounds() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+        let restore = |bytes: &[u8], count: usize| {
+            let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(bytes).unwrap();
+            let encoded = STANDARD.encode(encoder.finish().unwrap());
+            let names = ["Z", "B", "C", "D", "E", "F", "G", "A", "Z"];
+            restore_scope(&encoded, &names[..count]).map_err(|e| e.to_string())
+        };
+        assert_eq!(restore(&[], 0), Ok(vec![]));
+        assert_eq!(restore(&[0x80], 8), Ok(vec!["A"]));
+        assert_eq!(restore(&[0x83, 1], 9), Ok(vec!["A", "B", "Z"]));
+        assert_eq!(
+            restore(&[0, 2], 9),
+            Err("compiler restore bit outside module table".into())
+        );
+        assert_eq!(
+            restore(&[0, 0], 8),
+            Err("compiler restore scope exceeds module count".into())
+        );
+        assert_eq!(
+            restore(&[0], 0),
+            Err("compiler restore scope exceeds module count".into())
+        );
+    }
+
+    #[test]
+    fn physical_parts_bind_one_output_and_must_contribute() {
+        let key = "a".repeat(64);
+        let id = "b".repeat(64);
+        let sha = "c".repeat(64);
+        let plan = json!({
+            "version":"lean-modules-root","schema":"lean-module-shards-v1",
+            "mathlib":"mathlib","mathlib_version":"v4",
+            "targets":{"A":{"key":"a"},"B":{"key":"b"}},
+            "compiler_dag":{"units":{(&key):{"members":["A","B"]}}}
+        });
+        let row = json!({"cache_id":id,"sha256":sha,"bytes":20,"members":["A","B"]});
+        let make = |name: &str, version: &str| {
+            let mut p = physical_row(&plan, name, &json!([name])).unwrap();
+            bind(&mut p, &BTreeMap::from([(name, sha.as_str())])).unwrap();
+            p["group"] = json!(name);
+            p["version"] = json!(version);
+            p["sha256"] = json!("d".repeat(64));
+            p["bytes"] = json!(11);
+            p["origins"] = json!({(&key):[id,sha,20]});
+            p
+        };
+        let a = make("A", "lean-modules-root");
+        let b = make("B", "lean-modules-root-part-2");
+        let check = |parts: Value| validate_physical(&plan, &key, &row, &parts);
+        check(json!([a, b])).unwrap();
+        check(json!([b, a])).unwrap();
+        for parts in [json!([]), json!([a]), json!([a, a, b]), json!([a, b, b])] {
+            assert!(check(parts).is_err());
+        }
+        for version in [
+            "other-part-2",
+            "lean-modules-root-part-1",
+            "lean-modules-root-part-02",
+            "lean-modules-root-part-+2",
+            "lean-modules-root-part-18446744073709551616",
+        ] {
+            assert!(check(json!([a, make("B", version)])).is_err());
+        }
+        for (i, value) in [
+            (0, json!("f".repeat(64))),
+            (1, json!("e".repeat(64))),
+            (2, json!(21)),
+        ] {
+            let mut changed = b.clone();
+            changed["origins"][&key][i] = value;
+            assert!(check(json!([a, changed])).is_err());
+        }
+        let mut bad = b.clone();
+        bad["bytes"] = json!(0);
+        assert_eq!(
+            check(json!([a, bad])).unwrap_err().to_string(),
+            "invalid physical receipt address"
+        );
+        bad["version"] = json!("lean-modules-root-part-0");
+        assert_eq!(
+            check(json!([a, bad])).unwrap_err().to_string(),
+            "invalid compiler receipt part"
+        );
+        for suffix in ["", "18446744073709551616"] {
+            let tag = format!("lean-modules-root-part-{suffix}");
+            assert_eq!(
+                part(&plan, &tag).unwrap_err().to_string(),
+                suffix.parse::<u64>().unwrap_err().to_string()
+            );
+        }
+        let mut extra = b.clone();
+        extra["extra"] = json!(true);
+        assert_eq!(
+            check(json!([a, extra])).unwrap_err().to_string(),
+            "physical receipt does not match compiler unit"
+        );
     }
 
     #[test]
