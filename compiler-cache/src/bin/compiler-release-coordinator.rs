@@ -640,6 +640,55 @@ fn http_digits(text: &[u8], before: bool, after: bool) -> Option<u16> {
     Some(u16::from(text[0] - 48) * 100 + u16::from(text[1] - 48) * 10 + u16::from(text[2] - 48))
 }
 
+enum NumberingError {
+    MissingScope,
+    Overflow,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures
+        out is Ok <==> (groups.len()==scopes.len() && serial+groups.len()<=u64::MAX),
+        (out==Err(NumberingError::MissingScope)) == (groups.len()!=scopes.len()),
+        (out==Err(NumberingError::Overflow)) == (groups.len()==scopes.len() && serial+groups.len()>u64::MAX),
+        out matches Ok(rows) ==> rows.len()==groups.len()
+            && forall|i:int| 0<=i<rows.len() ==>
+                (#[trigger] rows@[i])==((serial+i+1) as u64,groups@[i].0,groups@[i].1,scopes@[i]),
+))]
+fn number_batches<P, V, S>(
+    serial: u64,
+    groups: Vec<(P, V)>,
+    scopes: Vec<S>,
+) -> Result<Vec<(u64, P, V, S)>, NumberingError> {
+    if !complete_scopes(groups.len(), scopes.len()) {
+        return Err(NumberingError::MissingScope);
+    }
+    if groups.len() as u64 > u64::MAX - serial {
+        return Err(NumberingError::Overflow);
+    }
+    let mut g = groups;
+    let mut s = scopes;
+    let mut rows = Vec::with_capacity(g.len());
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            groups.len()==scopes.len(), serial+groups.len()<=u64::MAX,
+            g.len()==s.len(), g.len()+rows.len()==groups.len(),
+            g@==groups@.take(g.len() as int),s@==scopes@.take(s.len() as int),
+            forall|i:int| 0<=i<rows.len() ==> {
+                let j=groups.len()-1-i;
+                (#[trigger] rows@[i])==((serial+j+1) as u64,groups@[j].0,groups@[j].1,scopes@[j])
+            },
+        decreases g.len(),
+    ))]
+    while !g.is_empty() {
+        let batch = serial + g.len() as u64;
+        let (phase, values) = g.pop().unwrap();
+        let scope = s.pop().unwrap();
+        rows.push((batch, phase, values, scope));
+    }
+    rows.reverse();
+    Ok(rows)
+}
+
 struct Reply<T> {
     run: bool,
     jobs: bool,
@@ -1082,26 +1131,19 @@ pub mod runtime {
             groups: Vec<Group>,
             scopes: Vec<Value>,
         ) -> Result<Vec<Assignment>> {
-            if !complete_scopes(groups.len(), scopes.len()) {
-                return Err("incomplete compiler receipt scopes".into());
-            }
-            let mut assignments = Vec::new();
-            for (idx, ((phase, values), scope)) in groups.into_iter().zip(scopes).enumerate() {
-                for v in &values {
+            let assignments =
+                number_batches(serial, groups, scopes).map_err(|error| match error {
+                    NumberingError::MissingScope => "incomplete compiler receipt scopes",
+                    NumberingError::Overflow => "batch id overflow",
+                })?;
+            for (_, phase, values, _) in &assignments {
+                for v in values {
                     if phase == "shards" {
                         self.lanes.remove(&lane(v)?);
                     } else {
                         self.waiting.remove(unit(v)?);
                     }
                 }
-                assignments.push((
-                    serial
-                        .checked_add(idx as u64 + 1)
-                        .ok_or("batch id overflow")?,
-                    phase,
-                    values,
-                    scope,
-                ));
             }
             Ok(assignments)
         }
