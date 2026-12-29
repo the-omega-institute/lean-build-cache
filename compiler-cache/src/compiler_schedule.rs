@@ -1664,6 +1664,14 @@ pub mod runtime {
             requires Self::field_names(targets).contains(n@), ensures r==Self::string_key(targets,n@);
         fn module<'a>(modules:&'a BTreeMap<String,Self>,name:&String) -> (r: Option<&'a Self>)
             ensures r==Self::module_at(modules,name@);
+        spec fn rank(&self)->Option<u64>;
+        spec fn with_rank(&self,rank:u64,next:Set<Name>)->Self;
+        fn successor_rank(units:&BTreeMap<String,Self>,key:&String) -> (r: Option<u64>)
+            requires records(units).contains_key(key@), ensures r==records(units)[key@].rank();
+        fn unit_mut<'a>(units:&'a mut BTreeMap<String,Self>,key:&String) -> (r: Option<&'a mut Self>)
+            ensures match r {Some(v) => records(old(units)).contains_key(key@) && *v==records(old(units))[key@] && records(final(units))==records(old(units)).insert(key@,*final(v)), None => !records(old(units)).contains_key(key@) && records(final(units))==records(old(units))};
+        fn assign_rank(&mut self,rank:u64,next:Names) -> (r: ())
+            ensures *final(self)==old(self).with_rank(rank,next.deep_view()), final(self).rank()==Some(rank);
     }
     }
 
@@ -1691,6 +1699,12 @@ pub mod runtime {
         fn same_names(targets: &Self::Fields, graph: &Graph) -> bool;
         fn key_is_string(targets: &Self::Fields, n: &String) -> bool;
         fn module<'a>(modules: &'a BTreeMap<String, Self>, name: &String) -> Option<&'a Self>;
+        fn successor_rank(units: &BTreeMap<String, Self>, key: &String) -> Option<u64>;
+        fn unit_mut<'a>(
+            units: &'a mut BTreeMap<String, Self>,
+            key: &String,
+        ) -> Option<&'a mut Self>;
+        fn assign_rank(&mut self, rank: u64, next: Names) -> ();
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -1749,6 +1763,22 @@ pub mod runtime {
         // verus-boundary 5b3f283bd3d759c8cd552848ab20d6ea4cbac01ab3ee74a50e3253f44041487e Return the optional std BTreeMap entry by exact String value.
         fn module<'a>(modules: &'a BTreeMap<String, Self>, name: &String) -> Option<&'a Self> {
             modules.get(name)
+        }
+        // verus-boundary 2fba17c3ab87d47a9a6130b1f9df371db650bf7acb3ce234cd2ccfe11bbbcab4 Read the checked successor row through std indexing and observe its optional serde_json u64 rank.
+        fn successor_rank(units: &BTreeMap<String, Self>, key: &String) -> Option<u64> {
+            units[key]["rank"].as_u64()
+        }
+        // verus-boundary 02f3f61ee3cd80b17db1490da1de1914eea507bc624c0b917461563eda353524 Borrow the original std BTreeMap entry by String key, exposing the optional mutable reference.
+        fn unit_mut<'a>(
+            units: &'a mut BTreeMap<String, Self>,
+            key: &String,
+        ) -> Option<&'a mut Self> {
+            units.get_mut(key)
+        }
+        // verus-boundary 7719d6c2d365802b07d6f2b371794a0694f31232b0424c86f9d7a5a1758a1022 Store the already computed rank and ordered successor set through serde_json field indexing.
+        fn assign_rank(&mut self, rank: u64, next: Names) -> () {
+            self["rank"] = json!(rank);
+            self["next"] = json!(next);
         }
     }
 
@@ -2893,6 +2923,145 @@ pub mod runtime {
         }
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    // As for compiler_matrix::indexed, use the content of each std String as its map key.
+    spec fn records<V>(rows:&BTreeMap<String,V>)->Map<Name,V> {
+        Map::new(rows@.dom().map(|k:String| k@), |n:Name| {
+            let k=choose|k:String| rows@.contains_key(k) && #[trigger] k@==n;
+            rows@[k]
+        })
+    }
+    spec fn ranked_below<V:PlanValue>(rows:Map<Name,V>,limit:int)->bool {
+        forall|k:Name| #[trigger] rows.contains_key(k) ==> (rows[k].rank() matches Some(r) ==> r<=limit)
+    }
+    spec fn successors_known(next:Seq<Names>,scope:Set<Name>)->bool {
+        forall|j:int| 0<=j<next.len() ==> #[trigger] next[j].deep_view().subset_of(scope)
+    }
+    spec fn maximum<V:PlanValue>(names:Seq<&String>,rows:Map<Name,V>,best:u64)->u64
+        decreases names.len()
+    {
+        if names.len()==0 {best}
+        else {
+            let value=rows[names[0]@].rank();
+            maximum(names.drop_first(),rows,if value is Some && value->Some_0>best {value->Some_0} else {best})
+        }
+    }
+
+    spec fn ranked<T:ScheduleOps,V:PlanValue>(keys:Seq<Name>,next:Seq<Names>,rows:Map<Name,V>)->ScheduleResult<Map<Name,V>>
+        decreases keys.len()
+    {
+        if keys.len()==0 {Ok(rows)}
+        else {
+            let key=keys.last();
+            let top=maximum(T::ordered(&next.last()),rows,0);
+            if !rows.contains_key(key) {Err("missing compiler unit")}
+            else {
+                let value=rows[key].with_rank((top+1) as u64,next.last().deep_view());
+                ranked::<T,V>(keys.drop_last(),next.drop_last(),rows.insert(key,value))
+            }
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires next.deep_view().subset_of(records(units).dom()),
+        ensures out==maximum(T::ordered(next),records(units),0),
+            out==0 || exists |n:Name| #[trigger] next.deep_view().contains(n) && records(units)[n].rank()==Some(out),
+            forall |n:Name| #[trigger] next.deep_view().contains(n) ==> (records(units)[n].rank() matches Some(r) ==> r<=out),
+    ))]
+    fn highest<T: ScheduleOps, V: PlanValue>(units: &BTreeMap<String, V>, next: &Names) -> u64 {
+        let mut best = 0u64;
+        let mut it = T::keys(next);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant next.deep_view().subset_of(records(units).dom()),
+                names_of(it.remaining()).subset_of(next.deep_view()),
+                maximum(it.remaining(),records(units),best)==maximum(T::ordered(next),records(units),0),
+                best==0 || exists |n:Name| #[trigger] next.deep_view().contains(n) && records(units)[n].rank()==Some(best),
+                forall |n:Name| #[trigger] next.deep_view().contains(n) && !names_of(it.remaining()).contains(n)
+                    ==> (records(units)[n].rank() matches Some(r) ==> r<=best),
+            decreases it.remaining().len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<Seq<&String>> = verus_exec_expr!(Ghost(it.remaining()));
+            let Some(k) = it.next() else { return best };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(names_of(before@)==names_of(it.remaining()).insert(k@));
+                assert(names_of(before@).contains(k@));
+                assert(next.deep_view().contains(k@));
+            }
+            if let Some(r) = V::successor_rank(units, k) {
+                if r > best {
+                    best = r;
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires keys.len()==successors.len(),successors_known(successors@,records(old(units)).dom()),
+            ranked_below(records(old(units)),0),
+        ensures match out {
+            Ok(())=>ranked::<T,V>(keys.deep_view(),successors@,records(old(units)))==Ok::<Map<Name,V>,&str>(records(final(units))) &&
+                records(final(units)).dom()==records(old(units)).dom() && ranked_below(records(final(units)),keys.len() as int),
+            Err(e)=>e=="missing compiler unit" && ranked::<T,V>(keys.deep_view(),successors@,records(old(units)))==Err::<Map<Name,V>,&str>(e),
+        },
+    ))]
+    fn rank_units<T: ScheduleOps, V: PlanValue>(
+        units: &mut BTreeMap<String, V>,
+        keys: Vec<String>,
+        successors: Vec<Names>,
+    ) -> ScheduleResult<()> {
+        // Consume the same paired rows as keys.into_iter().zip(successors).rev().
+        let mut remaining = keys;
+        let mut rest = successors;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant remaining.len()==rest.len()<=keys.len(), keys.len()<=u64::MAX,
+                successors_known(rest@,records(units).dom()),
+                records(units).dom()==records(old(units)).dom(),
+                ranked_below(records(units),keys.len()-remaining.len()),
+                ranked::<T,V>(remaining.deep_view(),rest@,records(units))==ranked::<T,V>(keys.deep_view(),successors@,records(old(units))),
+            decreases remaining.len(),
+        ))]
+        while !remaining.is_empty() {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<(Seq<Name>, Seq<Names>, Map<Name, V>)> =
+                verus_exec_expr!(Ghost((remaining.deep_view(),rest@,records(units))));
+            let key = remaining.pop().unwrap();
+            let next = rest.pop().unwrap();
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(before@.0.last()==key@);
+                vstd::assert_seqs_equal!(remaining.deep_view(),before@.0.drop_last());
+                assert(next.deep_view().subset_of(records(units).dom()));
+                assert(successors_known(rest@,records(units).dom()));
+            }
+            let top = highest::<T, V>(units, &next);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if top>0 {
+                    let n=choose|n:Name| #[trigger] next.deep_view().contains(n) && records(units)[n].rank()==Some(top);
+                    assert(records(units).contains_key(n));
+                }
+            }
+            let rank = 1 + top;
+            let Some(unit) = V::unit_mut(units, &key) else {
+                return Err("missing compiler unit");
+            };
+            unit.assign_rank(rank, next);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_sets_equal!(records(units).dom(),before@.2.dom());
+                assert forall|k:Name| #[trigger] records(units).contains_key(k) implies (records(units)[k].rank() matches Some(r) ==> r<=keys.len()-remaining.len()) by {
+                    if k!=key@ {assert(before@.2.contains_key(k));}
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub(crate) fn scheduled(selection: Value, modules: &Value, workers: usize) -> Result<Value> {
         schedule(Request {
@@ -2976,16 +3145,7 @@ pub mod runtime {
             );
             keys.push(key);
         }
-        for (key, next) in keys.into_iter().zip(successors).rev() {
-            let rank = 1 + next
-                .iter()
-                .filter_map(|k| units[k]["rank"].as_u64())
-                .max()
-                .unwrap_or(0);
-            let unit = units.get_mut(&key).ok_or("missing compiler unit")?;
-            unit["rank"] = json!(rank);
-            unit["next"] = json!(next);
-        }
+        rank_units::<Graph, _>(&mut units, keys, successors)?;
         let checkpoint = (!catalog.is_empty())
             .then(|| json!({"format":"compiler-checkpoints-v3","mathlib":mathlib,"units":catalog}));
         Ok(
@@ -3161,6 +3321,42 @@ pub mod runtime {
             assert!(next[9].is_empty());
             record_parents::<Graph>(&ids, 9, &mut indirect);
             assert_eq!(indirect.0, [131, 1]);
+        }
+
+        #[test]
+        fn reverse_ranking_uses_the_highest_numeric_successor_and_stops_on_missing_unit() {
+            let mut rows = Rows::from([
+                ("A".into(), json!({"key":"a"})),
+                ("B".into(), json!({})),
+                ("C".into(), json!({})),
+                ("D".into(), json!({})),
+            ]);
+            let keys = vec!["A".into(), "B".into(), "C".into(), "D".into()];
+            let next = vec![
+                names(&["B", "C", "D"]),
+                names(&["C"]),
+                names(&["D"]),
+                Names::new(),
+            ];
+            rank_units::<Graph, _>(&mut rows, keys, next).unwrap();
+            assert_eq!(rows["A"], json!({"key":"a","rank":4,"next":["B","C","D"]}));
+            assert_eq!(rows["B"]["rank"], 3);
+            assert_eq!(rows["C"]["rank"], 2);
+            assert_eq!(rows["D"], json!({"rank":1,"next":[]}));
+            rows.get_mut("B").unwrap()["rank"] = json!("10");
+            rows.get_mut("D").unwrap()["rank"] = json!(-1);
+            assert_eq!(highest::<Graph, _>(&rows, &names(&["B", "C", "D"])), 2);
+            let mut partial = Rows::from([("A".into(), json!({})), ("C".into(), json!({}))]);
+            assert_eq!(
+                rank_units::<Graph, _>(
+                    &mut partial,
+                    vec!["A".into(), "B".into(), "C".into()],
+                    vec![Names::new(), names(&["C"]), Names::new()]
+                ),
+                Err("missing compiler unit")
+            );
+            assert_eq!(partial["A"], json!({}));
+            assert_eq!(partial["C"], json!({"rank":1,"next":[]}));
         }
 
         fn fixture() -> (Value, Value) {
