@@ -169,3 +169,132 @@ fn prepared_inputs_cross_the_first_attempt_job_boundary() {
         (None, 3, 1)
     );
 }
+
+use controller::runtime::{Group, Result, Schedule, admission};
+use serde_json::Value;
+
+fn key(n: usize) -> String {
+    format!("{n:064x}")
+}
+fn example(dependencies: &[&[usize]], lanes: &[&[usize]]) -> (Value, Value) {
+    let mut units = json!({});
+    for (n, deps) in dependencies.iter().enumerate() {
+        let name = format!("compiler-unit-{}.tar.gz", key(n));
+        units[key(n)] = json!({"key":name,"asset":name,"fingerprint":key(n),"members":[format!("M{n}")],
+            "artifact_kind":"compiler","rank":deps.len(),"deps":deps.iter().copied().map(key).collect::<Vec<_>>()});
+    }
+    let mut shards = json!({});
+    let mut lane_units = json!({});
+    for (i, deps) in lanes.iter().enumerate() {
+        shards[i.to_string()] =
+            json!({"members":deps.iter().map(|n|format!("M{n}")).collect::<Vec<_>>()});
+        lane_units[i.to_string()] = json!(deps.iter().copied().map(key).collect::<Vec<_>>());
+    }
+    let source = "a".repeat(40);
+    let plan = json!({"kind":"compiler","source":source,"version":format!("lean-modules-{source}"),"shards":shards,
+        "lanes":(0..lanes.len()).map(|i|[i.to_string()]).collect::<Vec<_>>(),"compiler_dag":{"units":units}});
+    let pending = json!({"units":(0..dependencies.len()).map(key).collect::<Vec<_>>(),"lanes":(0..lanes.len()).collect::<Vec<_>>(),"lane_units":lane_units});
+    (plan, pending)
+}
+
+fn admit(cmd: &str, _: &Value) -> Result<Value> {
+    assert_eq!(cmd, "check-compiler-schedule");
+    Ok(Value::Null)
+}
+
+#[test]
+fn dispatch_rejects_mismatched_source_before_loading_receipts() {
+    let (mut plan, _) = example(&[&[]], &[&[0]]);
+    plan["version"] = json!(format!("lean-modules-{}", "b".repeat(40)));
+    let err = admission(&plan, &mut |cmd, req| {
+        assert_eq!(cmd, "check-compiler-release");
+        assert_eq!(
+            req,
+            &json!({"kind":"compiler","version":plan["version"],"source":plan["source"]})
+        );
+        Err("invalid pinned compiler release".into())
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "invalid pinned compiler release");
+}
+
+#[test]
+fn whole_wave_does_not_claim_receipts() {
+    let (plan, pending) = example(&[&[], &[], &[0, 1]], &[&[], &[2]]);
+    let mut schedule = Schedule::new(&plan, pending, json!({}), &mut admit).unwrap();
+    let groups: Vec<Group> = serde_json::from_value(json!([
+        ["shards", [0]],
+        ["units", [key(0)]],
+        ["units", [key(1)]]
+    ]))
+    .unwrap();
+    let scopes = schedule
+        .receipt_groups(&groups, &mut |cmd, request| {
+            assert_eq!(cmd, "compiler-receipt-scopes");
+            assert_eq!(request["groups"], json!(groups));
+            assert_eq!(request["lanes"], plan["lanes"]);
+            assert_eq!(request["units"][key(2)]["deps"], json!([key(0), key(1)]));
+            Ok(json!([[], [], []]))
+        })
+        .unwrap();
+    let assigned = schedule.assign(0, groups, scopes).unwrap();
+    assert_eq!(assigned.len(), 3);
+    assert_eq!(assigned[2].0, 3);
+    assert_eq!(schedule.waiting, [key(2)].into());
+    assert_eq!(schedule.lanes, [1].into());
+    assert!(schedule.receipts.is_empty());
+    assert!(schedule.finished.is_empty());
+}
+
+#[test]
+fn rejected_batch_preserves_accepted_state() {
+    let (plan, pending) = example(&[&[]], &[&[0]]);
+    let mut schedule = Schedule::new(&plan, pending, json!({}), &mut admit).unwrap();
+    let mut reject = |cmd: &str, request: &Value| -> Result<Value> {
+        assert_eq!(cmd, "check-compiler-batch");
+        assert_eq!(request["assignment"].as_array().unwrap().len(), 1);
+        Err("rejected".into())
+    };
+    assert!(
+        schedule
+            .accept("units", &[json!(key(0))], json!({key(0):{}}), &mut reject)
+            .is_err()
+    );
+    assert!(
+        schedule
+            .accept("shards", &[json!(0)], json!({"lanes":[0]}), &mut reject)
+            .is_err()
+    );
+    assert!(schedule.receipts.is_empty() && schedule.finished.is_empty());
+}
+
+#[test]
+fn retry_scopes_keep_order_and_reject_missing_or_duplicate_ids() {
+    let (plan, pending) = example(&[&[], &[0]], &[&[1]]);
+    let schedule = Schedule::new(&plan, pending, json!({key(0):{"anchor":1}}), &mut admit).unwrap();
+    let groups = vec![("units".to_owned(), vec![json!(key(1))]); 257];
+    let mut sizes = Vec::new();
+    let scopes = schedule
+        .receipt_groups(&groups, &mut |_, req| {
+            assert!(req.get("shards").is_none());
+            let n = req["groups"].as_array().unwrap().len();
+            sizes.push(n);
+            Ok(json!(vec![vec![key(0)]; n]))
+        })
+        .unwrap();
+    assert_eq!(sizes, [256, 1]);
+    assert_eq!(scopes.len(), 257);
+    assert_eq!(scopes[256], json!({key(0):{"anchor":1}}));
+    for invalid in [
+        json!([]),
+        json!([[key(0), key(0)]]),
+        json!([[key(1)]]),
+        json!([[1]]),
+    ] {
+        assert!(
+            schedule
+                .receipt_groups(&groups[..1], &mut |_, _| Ok(invalid.clone()))
+                .is_err()
+        );
+    }
+}

@@ -28,10 +28,30 @@ fn reader_options(pending: bool, resume: bool) -> bool {
     !resume || pending
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (expected == supplied)))]
+fn complete_scopes(expected: usize, supplied: usize) -> bool {
+    expected == supplied
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (known && distinct)))]
+fn valid_scope(known: bool, distinct: bool) -> bool {
+    known && distinct
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (needs_shard && prepared)))]
+fn refresh_resume(needs_shard: bool, prepared: bool) -> bool {
+    needs_shard && prepared
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (waiting > 0 || lanes > 0 || running > 0)))]
+fn work_left(waiting: usize, lanes: usize, running: usize) -> bool {
+    waiting != 0 || lanes != 0 || running != 0
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
-    use serde_json::Value;
+    use serde_json::{Value, json};
     use std::env;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -195,6 +215,204 @@ pub mod runtime {
                 eprintln!("compiler-release-coordinator: {e}");
                 ExitCode::FAILURE
             }
+        }
+    }
+
+    use serde_json::Map;
+    use std::collections::{BTreeMap, BTreeSet};
+    type Rows = Map<String, Value>;
+    type Keys = BTreeSet<String>;
+    type Lanes = BTreeSet<u64>;
+    pub type Group = (String, Vec<Value>);
+    type Assignment = (u64, String, Vec<Value>, Value);
+    type Query<'a> = dyn FnMut(&str, &Value) -> Result<Value> + 'a;
+
+    fn object(v: &Value) -> Result<&Rows> {
+        v.as_object()
+            .ok_or_else(|| "expected a compiler object".into())
+    }
+    fn array(v: &Value) -> Result<&Vec<Value>> {
+        v.as_array()
+            .ok_or_else(|| "expected a compiler list".into())
+    }
+    fn unit(v: &Value) -> Result<&str> {
+        v.as_str().ok_or_else(|| "invalid compiler unit".into())
+    }
+    fn lane(v: &Value) -> Result<u64> {
+        v.as_u64().ok_or_else(|| "invalid compiler lane".into())
+    }
+
+    pub fn admission(plan: &Value, query: &mut Query<'_>) -> Result<()> {
+        query(
+            "check-compiler-release",
+            &json!({"kind":plan["kind"],"version":plan["version"],"source":plan["source"]}),
+        )?;
+        Ok(())
+    }
+
+    pub struct Schedule<'a> {
+        pub plan: &'a Value,
+        units: &'a Rows,
+        required: Keys,
+        pub receipts: Rows,
+        pub waiting: Keys,
+        pub lanes: Lanes,
+        pub finished: Lanes,
+        lane_units: Rows,
+        graph: Rows,
+    }
+
+    impl<'a> Schedule<'a> {
+        pub fn new(
+            plan: &'a Value,
+            mut pending: Value,
+            receipts: Value,
+            query: &mut Query<'_>,
+        ) -> Result<Self> {
+            let units = object(&plan["compiler_dag"]["units"])?;
+            let count = array(&plan["lanes"])?.len() as u64;
+            query(
+                "check-compiler-schedule",
+                &json!({"units":units,"lane_count":count,"pending":pending,"receipts":receipts}),
+            )?;
+            let required: Keys = serde_json::from_value(pending["units"].take())?;
+            let lanes: Lanes = serde_json::from_value(pending["lanes"].take())?;
+            let lane_units = serde_json::from_value(pending["lane_units"].take())?;
+            let receipts: Rows = serde_json::from_value(receipts)?;
+            let waiting = required
+                .iter()
+                .filter(|k| !receipts.contains_key(*k))
+                .cloned()
+                .collect();
+            let finished = (0..count).filter(|i| !lanes.contains(i)).collect();
+            let mut graph = Rows::new();
+            for k in &required {
+                let u = units.get(k).ok_or("unknown pending unit")?;
+                graph.insert(k.clone(), json!({"rank":u["rank"],"deps":u["deps"]}));
+            }
+            Ok(Self {
+                plan,
+                units,
+                required,
+                receipts,
+                waiting,
+                lanes,
+                finished,
+                lane_units,
+                graph,
+            })
+        }
+
+        fn request(&self) -> Value {
+            let lanes: Rows = self
+                .lanes
+                .iter()
+                .map(|i| i.to_string())
+                .map(|s| (s.clone(), self.lane_units[&s].clone()))
+                .collect();
+            json!({"units":self.graph,"waiting":self.waiting,"received":self.receipts.keys().collect::<Vec<_>>(),"lanes":lanes})
+        }
+
+        pub fn receipt_groups(
+            &self,
+            groups: &[Group],
+            query: &mut Query<'_>,
+        ) -> Result<Vec<Value>> {
+            if groups.is_empty() {
+                return Ok(Vec::new());
+            }
+            let units: Rows = self
+                .units
+                .iter()
+                .map(|(k, u)| (k.clone(), json!({"deps":u["deps"],"members":u["members"]})))
+                .collect();
+            let mut request =
+                json!({"units":units,"received":self.receipts.keys().collect::<Vec<_>>()});
+            if groups.iter().any(|g| g.0 == "shards") {
+                request["lanes"] = self.plan["lanes"].clone();
+                request["shards"] = Value::Object(
+                    object(&self.plan["shards"])?
+                        .iter()
+                        .map(|(k, s)| (k.clone(), json!({"members":s["members"]})))
+                        .collect(),
+                );
+            }
+            let mut projected = Vec::with_capacity(groups.len());
+            for chunk in groups.chunks(256) {
+                request["groups"] = json!(chunk);
+                let scopes = query("compiler-receipt-scopes", &request)?;
+                let scopes = array(&scopes)?;
+                if !complete_scopes(chunk.len(), scopes.len()) {
+                    return Err("incomplete compiler receipt scopes".into());
+                }
+                for keys in scopes {
+                    let mut scope = Rows::new();
+                    for value in array(keys)? {
+                        let k = unit(value)?;
+                        if !valid_scope(self.receipts.contains_key(k), !scope.contains_key(k)) {
+                            return Err("invalid compiler receipt scope".into());
+                        }
+                        scope.insert(k.to_string(), self.receipts[k].clone());
+                    }
+                    projected.push(Value::Object(scope));
+                }
+            }
+            Ok(projected)
+        }
+
+        pub fn assign(
+            &mut self,
+            serial: u64,
+            groups: Vec<Group>,
+            scopes: Vec<Value>,
+        ) -> Result<Vec<Assignment>> {
+            if !complete_scopes(groups.len(), scopes.len()) {
+                return Err("incomplete compiler receipt scopes".into());
+            }
+            let mut assignments = Vec::new();
+            for (idx, ((phase, values), scope)) in groups.into_iter().zip(scopes).enumerate() {
+                for v in &values {
+                    if phase == "shards" {
+                        self.lanes.remove(&lane(v)?);
+                    } else {
+                        self.waiting.remove(unit(v)?);
+                    }
+                }
+                assignments.push((
+                    serial
+                        .checked_add(idx as u64 + 1)
+                        .ok_or("batch id overflow")?,
+                    phase,
+                    values,
+                    scope,
+                ));
+            }
+            Ok(assignments)
+        }
+
+        pub fn accept(
+            &mut self,
+            phase: &str,
+            assignment: &[Value],
+            result: Value,
+            query: &mut Query<'_>,
+        ) -> Result<()> {
+            let units: Rows = assignment
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|k| self.units.get(k).map(|row| (k.to_owned(), row.clone())))
+                .collect();
+            query(
+                "check-compiler-batch",
+                &json!({"phase":phase,"assignment":assignment,"units":units,"receipts":result}),
+            )?;
+            if phase == "shards" {
+                self.finished
+                    .extend(assignment.iter().map(lane).collect::<Result<Vec<_>>>()?);
+            } else {
+                self.receipts.extend(object(&result)?.clone());
+            }
+            Ok(())
         }
     }
 }
