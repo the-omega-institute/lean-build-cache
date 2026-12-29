@@ -99,6 +99,25 @@
       ]
     },
     {
+      "id": "cache/compiler-plan",
+      "title": "Check compiler planning inputs and replay a saved plan",
+      "behavior": "The compiler publisher checks decoded graph, archive, scheduling and receipt observations. It requests a plan and tries replay before starting the selected cold planner.",
+      "acceptance": [
+        "Check the protected publisher, shard capacity and worker count. The default capacity is 256 MiB and the default worker count is 500.",
+        "Apply the pinned decisions to direct and inherited invalidation, cold splits, lane loads, checkpoint extents, receipt eligibility and pending dependencies.",
+        "Reject a saved plan with a different source, kind, schema or version. Only replay exit 3 selects checkout or the fallback planner. Propagate lookup, request, parse, write, rename and checkout failures.",
+        "Preserve replay bytes except for replacing trailing CR and LF bytes with one LF. Write the partial file before renaming it.",
+        "Verify the production predicates on the registered proof root and test the action with Rust substitutes for commands, decoding and file operations."
+      ],
+      "requires": [
+        "cache/compiler-source"
+      ],
+      "evidence": [
+        "https://github.com/the-omega-institute/lean-build-cache/issues/13",
+        "https://github.com/the-omega-institute/trureturing/actions/runs/52521946171"
+      ]
+    },
+    {
       "id": "cache/compiler-source",
       "title": "Select the compiler publication source and compare decoded cache facts",
       "behavior": "The compiler writer selects a source from protected history. Retries restore the recorded source. The cache reader compares the decoded module, input, environment, unique membership and archive observation.",
