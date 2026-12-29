@@ -689,6 +689,52 @@ fn number_batches<P, V, S>(
     Ok(rows)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+enum BatchAction<E> {
+    Validate(Seq<char>,Result<(),E>),
+    Lanes(Result<(),E>),
+    Units(Result<(),E>),
+}
+trait BatchIo {
+    type Error;
+    spec fn actions(&self) -> Seq<BatchAction<Self::Error>>;
+    fn validate(&mut self, phase:&str)->(r:Result<(),Self::Error>)
+        ensures final(self).actions()==old(self).actions().push(BatchAction::Validate(phase@,r));
+    fn record_lanes(&mut self)->(r:Result<(),Self::Error>)
+        ensures final(self).actions()==old(self).actions().push(BatchAction::Lanes(r));
+    fn record_units(&mut self)->(r:Result<(),Self::Error>)
+        ensures final(self).actions()==old(self).actions().push(BatchAction::Units(r));
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait BatchIo {
+    type Error;
+    fn validate(&mut self, phase: &str) -> Result<(), Self::Error>;
+    fn record_lanes(&mut self) -> Result<(), Self::Error>;
+    fn record_units(&mut self) -> Result<(), Self::Error>;
+}
+
+// Schedule.accept in the source coordinator asks check-compiler-batch to
+// validate the phase, exact assignments and identities before any update.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures ({
+        let log=old(io).actions();
+        let checked=log.push(BatchAction::Validate(phase@,Ok(())));
+        final(io).actions()==checked.push(if phase@=="shards"@ {BatchAction::Lanes(out)}
+            else {BatchAction::Units(out)}) ||
+        (out is Err && final(io).actions()==log.push(BatchAction::Validate(phase@,out)))
+    }),
+))]
+fn accept_batch<T: BatchIo>(io: &mut T, phase: &str) -> Result<(), T::Error> {
+    io.validate(phase)?;
+    if phase == "shards" {
+        io.record_lanes()
+    } else {
+        io.record_units()
+    }
+}
+
 struct Reply<T> {
     run: bool,
     jobs: bool,
@@ -1148,6 +1194,7 @@ pub mod runtime {
             Ok(assignments)
         }
 
+        // verus-boundary 552778427614009faf6c03dd300e1cec8b82be4e62cb9326d89098766384b168 Borrow the publisher callback, original plan rows, assignment and two destination collections for accept_batch. Its verified branch determines the only update after validation.
         pub fn accept(
             &mut self,
             phase: &str,
@@ -1155,21 +1202,56 @@ pub mod runtime {
             result: Value,
             query: &mut Query<'_>,
         ) -> Result<()> {
-            let units: Rows = assignment
+            let mut batch = Batch {
+                units: self.units,
+                finished: &mut self.finished,
+                receipts: &mut self.receipts,
+                result,
+                assignment,
+                query,
+            };
+            accept_batch(&mut batch, phase)
+        }
+    }
+
+    struct Batch<'a, 'q> {
+        units: &'a Rows,
+        finished: &'a mut Lanes,
+        receipts: &'a mut Rows,
+        assignment: &'a [Value],
+        result: Value,
+        query: &'a mut Query<'q>,
+    }
+
+    impl BatchIo for Batch<'_, '_> {
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary 0d70f1134087e758ed89edff0a8f8bd0f5ff67713595c7bb6f4bb15a373a65a0 Encode the assigned unit rows and exact reply as JSON, then pass the original phase and assignment to the installed check-compiler-batch and propagate its verdict.
+        fn validate(&mut self, phase: &str) -> Result<()> {
+            let units: Rows = self
+                .assignment
                 .iter()
                 .filter_map(Value::as_str)
                 .filter_map(|k| self.units.get(k).map(|row| (k.to_owned(), row.clone())))
                 .collect();
-            query(
+            (self.query)(
                 "check-compiler-batch",
-                &json!({"phase":phase,"assignment":assignment,"units":units,"receipts":result}),
+                &json!({"phase":phase,"assignment":self.assignment,"units":units,"receipts":self.result}),
             )?;
-            if phase == "shards" {
-                self.finished
-                    .extend(assignment.iter().map(lane).collect::<Result<Vec<_>>>()?);
-            } else {
-                self.receipts.extend(object(&result)?.clone());
-            }
+            Ok(())
+        }
+        // verus-boundary 7408eba24f7adef4d1b15a817f50e9f5069b3c2708bf7dc0b38de26cf53336fa Decode all assigned lane numbers from the publisher's JSON assignment before extending the completed lane set.
+        fn record_lanes(&mut self) -> Result<()> {
+            self.finished.extend(
+                self.assignment
+                    .iter()
+                    .map(lane)
+                    .collect::<Result<Vec<_>>>()?,
+            );
+            Ok(())
+        }
+        // verus-boundary a784e31b963873106f7f0cba824ae6c347b3e95a235ccc826783a64fd66e7531 Decode the publisher-validated receipts as a serde_json object and merge its key-value pairs into the live receipt inventory.
+        fn record_units(&mut self) -> Result<()> {
+            self.receipts.extend(object(&self.result)?.clone());
             Ok(())
         }
     }

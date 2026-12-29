@@ -1265,3 +1265,56 @@ fn numbering_failures_do_not_consume_waiting_units_or_lanes() {
     assert_eq!(schedule.waiting, [key(1)].into());
     assert!(schedule.lanes.is_empty());
 }
+
+#[test]
+fn completed_jobs_update_only_the_validated_phase() {
+    let (plan, pending) = example(&[&[], &[]], &[&[0], &[1]]);
+    let mut schedule = Schedule::new(&plan, pending, json!({}), &mut admit).unwrap();
+    let mut calls = Vec::new();
+    let mut check = |cmd: &str, req: &Value| -> Result<Value> {
+        assert_eq!(cmd, "check-compiler-batch");
+        calls.push(req.clone());
+        Ok(Value::Null)
+    };
+    // A later sibling may finish first. The publisher receives only its own
+    // assignment and the matching slice of the original plan.
+    let second = json!({key(1):{"cache_id":"second"}});
+    schedule
+        .accept("units", &[json!(key(1))], second.clone(), &mut check)
+        .unwrap();
+    assert_eq!(schedule.receipts, second.as_object().unwrap().clone());
+    assert!(schedule.finished.is_empty());
+    schedule
+        .accept("shards", &[json!(1)], json!({"lanes":[1]}), &mut check)
+        .unwrap();
+    assert_eq!(schedule.receipts, second.as_object().unwrap().clone());
+    assert_eq!(schedule.finished, [1].into());
+    let expected = plan["compiler_dag"]["units"][key(1)].clone();
+    assert_eq!(
+        calls,
+        vec![
+            json!({"phase":"units","assignment":[key(1)],"units":{key(1):expected},"receipts":second}),
+            json!({"phase":"shards","assignment":[1],"units":{},"receipts":{"lanes":[1]}}),
+        ]
+    );
+    let before = schedule.receipts.clone();
+    assert!(
+        schedule
+            .accept(
+                "shards",
+                &[json!(0), json!("bad")],
+                Value::Null,
+                &mut |_, _| Ok(Value::Null)
+            )
+            .is_err()
+    );
+    assert!(
+        schedule
+            .accept("units", &[json!(key(0))], json!([]), &mut |_, _| Ok(
+                Value::Null
+            ))
+            .is_err()
+    );
+    assert_eq!(schedule.receipts, before);
+    assert_eq!(schedule.finished, [1].into());
+}
