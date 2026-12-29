@@ -3,9 +3,8 @@
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok ==> planned && fresh && id@.len() == 64,
-    ok ==> forall|i:int| 0 <= i < 64 ==>
-        (('0' as u8) <= (#[trigger] id@[i]) <= ('9' as u8) || ('a' as u8) <= id@[i] <= ('f' as u8))
+    ok == (planned && fresh && id@.len() == 64 && forall|i:int| 0 <= i < id@.len() ==>
+        (48 <= (#[trigger] id@[i]) <= 57 || 97 <= id@[i] <= 102)),
 ))]
 fn pending_key(id: &[u8], planned: bool, fresh: bool) -> bool {
     planned && fresh && crate::publication_policy::lowercase_hex(id, 64)
@@ -188,10 +187,10 @@ pub(crate) mod runtime {
             ensures r==Self::split_at(splits,key@);
         fn key_names(rows:&Self::Rows) -> (r: Vec<&str>)
             ensures r@==Self::keys(rows);
-        spec fn decimal_key(i:usize)->Name;
+        spec fn decimal_key(i:u64)->Name;
         spec fn ordered_set(needed:Set<Name>)->Self;
         spec fn encoded(lanes:Seq<usize>,units:Set<Name>,lane_units:Map<Name,Self>)->Self;
-        fn decimal(i:usize) -> (r: String)
+        fn decimal(i:u64) -> (r: String)
             ensures r@==Self::decimal_key(i);
         fn unit_list(needed:&Needed<'_>) -> (r: Self)
             ensures r==Self::ordered_set(needed.deep_view());
@@ -199,6 +198,21 @@ pub(crate) mod runtime {
             ensures final(units).deep_view()==old(units).deep_view().union(needed.deep_view());
         fn pending_json(lanes:Vec<usize>,units:Needed<'_>,lane_units:Self::Rows) -> (r: Self)
             ensures r==Self::encoded(lanes@,units.deep_view(),Self::table(&lane_units));
+        spec fn unsigned(&self)->Option<u64>;
+        fn number(&self) -> (r: Option<u64>)
+            ensures r==self.unsigned();
+        fn length(rows:&Self::Rows) -> (r: usize)
+            ensures r==Self::table(rows).len();
+        fn includes(keys:&Needed<'_>,name:&str) -> (r: bool)
+            ensures r==keys.deep_view().contains(name@);
+        spec fn sorted_units(keys:Set<Name>)->Seq<Name>;
+        spec fn unseen(it:&UnitIter<'_>)->Seq<Name>;
+        fn unit_iter<'a>(keys:&'a Needed<'a>) -> (r: UnitIter<'a>)
+            ensures Self::unseen(&r)==Self::sorted_units(keys.deep_view()), Self::unseen(&r).to_set()==keys.deep_view();
+        fn next_unit<'a>(it:&mut UnitIter<'a>) -> (r: Option<&'a str>)
+            ensures match r {Some(key)=>Self::unseen(old(it)).len()>0 && Self::unseen(old(it))[0]==key@ && Self::unseen(final(it))==Self::unseen(old(it)).drop_first(),None=>Self::unseen(old(it)).len()==0};
+        fn indexed<'a>(rows:&'a Self::Rows,key:&str) -> (r: &'a Self)
+            requires Self::table(rows).contains_key(key@), ensures *r==Self::table(rows)[key@];
     }
     trait Entries<'a>:PendingValue+'a {
         type Iter;
@@ -238,10 +252,16 @@ pub(crate) mod runtime {
         fn has(rows: &Self::Rows, key: &str) -> bool;
         fn split<'a>(splits: &'a BTreeMap<String, Self>, key: &str) -> Option<&'a Self>;
         fn key_names(rows: &Self::Rows) -> Vec<&str>;
-        fn decimal(i: usize) -> String;
+        fn decimal(i: u64) -> String;
         fn unit_list(needed: &Needed<'_>) -> Self;
         fn merge<'a>(units: &mut Needed<'a>, needed: Needed<'a>) -> ();
         fn pending_json(lanes: Vec<usize>, units: Needed<'_>, lane_units: Self::Rows) -> Self;
+        fn number(&self) -> Option<u64>;
+        fn length(rows: &Self::Rows) -> usize;
+        fn includes(keys: &Needed<'_>, name: &str) -> bool;
+        fn unit_iter<'a>(keys: &'a Needed<'a>) -> UnitIter<'a>;
+        fn next_unit<'a>(it: &mut UnitIter<'a>) -> Option<&'a str>;
+        fn indexed<'a>(rows: &'a Self::Rows, key: &str) -> &'a Self;
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -331,8 +351,8 @@ pub(crate) mod runtime {
         fn key_names(rows: &Self::Rows) -> Vec<&str> {
             rows.keys().map(String::as_str).collect()
         }
-        // verus-boundary 7a01a0837d9514a1e3165ea55278b63285783e09bdaa1b0c64c9c31f010294e0 Format the physical index with standard unsigned decimal formatting.
-        fn decimal(i: usize) -> String {
+        // verus-boundary 75c67d089271418d6c1e457bb768dcbcb2ead041466718db2c78d4c65dfbee0d Format the original u64 lane identifier with std decimal formatting.
+        fn decimal(i: u64) -> String {
             i.to_string()
         }
         // verus-boundary e6e12a82f3db2a124619011a747ce821c5be63524c0fe6ad2a6144ae46be0baa Serialize the sorted borrowed BTreeSet via serde_json without changing its iteration order.
@@ -346,6 +366,30 @@ pub(crate) mod runtime {
         // verus-boundary b8ebb237570edbd6d1fcd36c64df96d1f0aa5262d18b4fef6318ce0a6a89d398 Serialize the three already computed collections into the original serde_json envelope.
         fn pending_json(lanes: Vec<usize>, units: Needed<'_>, lane_units: Self::Rows) -> Self {
             json!({"lanes":lanes,"units":units,"lane_units":lane_units})
+        }
+        // verus-boundary b8cbc06b3991f584466556d63d98ee588a2607fe04c254d77584c3ecea7dbd50 Read an unsigned serde_json number, preserving absence for floats and non-numbers.
+        fn number(&self) -> Option<u64> {
+            self.as_u64()
+        }
+        // verus-boundary 8c79b3e6db6dbe96c772a6412f0e0125c8689a9e83646cb642b2946aa6b3711a Observe the original serde_json object cardinality.
+        fn length(rows: &Self::Rows) -> usize {
+            rows.len()
+        }
+        // verus-boundary ccf0381f8b5d025afffe4094326909e86935548a3f9b26c8eb896d0a6048e49a Test borrowed string membership in std BTreeSet.
+        fn includes(keys: &Needed<'_>, name: &str) -> bool {
+            keys.contains(name)
+        }
+        // verus-boundary 3b3dfefc9c5616eff4a5d426b755bd5815f2ecc708f077a7fda4a3d97921a87f Borrow the std BTreeSet iterator in sorted key order over its exact member set.
+        fn unit_iter<'a>(keys: &'a Needed<'a>) -> UnitIter<'a> {
+            keys.iter()
+        }
+        // verus-boundary 48a7058ddc93fb111422d3605407efcd56880d964a4cdf308e125b12b2fe057d Observe one borrowed str from the std set iterator or its exhaustion.
+        fn next_unit<'a>(it: &mut UnitIter<'a>) -> Option<&'a str> {
+            it.next().copied()
+        }
+        // verus-boundary d041a4acc9863f9a4f8550483445bd8ac1cbef7c777d699f5db4efaa42b8f76e Index one serde_json row at a key whose presence the caller proves.
+        fn indexed<'a>(rows: &'a Self::Rows, key: &str) -> &'a Self {
+            &rows[key]
         }
     }
 
@@ -1056,7 +1100,7 @@ pub(crate) mod runtime {
                 Err(e)=>Err(e),
                 Ok(None)=>scheduled_lanes(plan,owners,graph,splits,complete,lanes,i+1,indices,units,lane_units),
                 Ok(Some(needed))=>scheduled_lanes(plan,owners,graph,splits,complete,lanes,i+1,indices.push(i as usize),
-                    units.union(needed),lane_units.insert(V::decimal_key(i as usize),V::ordered_set(needed))),
+                    units.union(needed),lane_units.insert(V::decimal_key(i as u64),V::ordered_set(needed))),
             }
         }
     }
@@ -1103,7 +1147,7 @@ pub(crate) mod runtime {
             if pending {
                 let needed = ancestors::<V>(remaining, stack)?;
                 lanes.push(i);
-                V::put(&mut lane_units, V::decimal(i), V::unit_list(&needed));
+                V::put(&mut lane_units, V::decimal(i as u64), V::unit_list(&needed));
                 V::merge(&mut units, needed);
             }
             i += 1;
@@ -1302,61 +1346,349 @@ pub(crate) mod runtime {
         write_result(execute(args))
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn check_schedule(input: &Value) -> Result<()> {
-        let (units, receipts) = checked_results(input)?;
-        let pending = &input["pending"];
-        let mut keys = BTreeSet::new();
-        for key in names(&pending["units"])? {
-            if !pending_key(key.as_bytes(), units.contains_key(key), keys.insert(key)) {
-                return Err("unknown or duplicate pending compiler unit".into());
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn valid_id(name:Name)->bool {
+        let bytes=vstd::utf8::encode_utf8(name);
+        bytes.len()==64 && forall|j:int| 0<=j<bytes.len() ==>
+            (48<=(#[trigger] bytes[j])<=57 || 97<=bytes[j]<=102)
+    }
+
+    spec fn unit_keys(xs:Seq<&str>,planned:Set<Name>,seen:Set<Name>)->Option<Set<Name>>
+        decreases xs.len()
+    {
+        if xs.len()==0 {Some(seen)}
+        else if !valid_id(xs[0]@) || !planned.contains(xs[0]@) || seen.contains(xs[0]@) {None}
+        else {unit_keys(xs.drop_first(),planned,seen.insert(xs[0]@))}
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        match out {
+            Ok(keys)=>unit_keys(xs@,V::table(units).dom(),Set::empty())==Some(keys.deep_view())
+                && keys.deep_view().subset_of(V::table(units).dom()),
+            Err(e)=>unit_keys(xs@,V::table(units).dom(),Set::empty()).is_none()
+                && e==V::message("unknown or duplicate pending compiler unit"@),
+        },
+    ))]
+    fn schedule_keys<'a, V: PendingValue>(
+        units: &V::Rows,
+        xs: Vec<&'a str>,
+    ) -> Checked<V, Needed<'a>> {
+        let mut keys = Needed::new();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(xs@.skip(0)==xs@);
+            vstd::assert_sets_equal!(keys.deep_view(),Set::<Name>::empty());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=xs.len(),keys.deep_view().subset_of(V::table(units).dom()),
+                unit_keys(xs@.skip(i as int),V::table(units).dom(),keys.deep_view())==unit_keys(xs@,V::table(units).dom(),Set::empty()),
+            decreases xs.len()-i,
+        ))]
+        while i < xs.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(xs@.skip(i as int)[0]==xs@[i as int]);
+                assert(xs@.skip(i as int).drop_first()==xs@.skip(i+1));
+            }
+            let key = xs[i];
+            if !pending_key(key.as_bytes(), V::has(units, key), V::visit(&mut keys, key)) {
+                return Err(V::error("unknown or duplicate pending compiler unit"));
+            }
+            i += 1;
+        }
+        Ok(keys)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn lane_indices<V:PendingValue>(lanes:Seq<V>,count:u64,rows:Map<Name,V>,seen:Set<u64>)->Result<(),V::Fault>
+        decreases lanes.len()
+    {
+        if lanes.len()==0 {Ok(())}
+        else {
+            match lanes[0].unsigned() {
+                None=>Err(V::message("invalid physical lane"@)),
+                Some(index)=>if index>=count || seen.contains(index) || !rows.contains_key(V::decimal_key(index)) {
+                    Err(V::message("unknown, duplicate or unmapped pending physical lane"@))
+                } else {lane_indices(lanes.drop_first(),count,rows,seen.insert(index))},
             }
         }
-        let count = input["lane_count"]
-            .as_u64()
-            .ok_or("invalid physical lane count")?;
-        let lane_units = rows(&pending["lane_units"])?;
-        let lanes = pending["lanes"]
-            .as_array()
-            .ok_or("expected pending lanes")?;
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        out==lane_indices(lanes@,count,V::table(lane_units),Set::empty()),
+    ))]
+    fn check_lanes<V: PendingValue>(
+        lanes: &[V],
+        count: u64,
+        lane_units: &V::Rows,
+    ) -> Checked<V, ()> {
         // Check canonical decimal keys before using cardinality to exclude extra rows.
         let mut seen = BTreeSet::new();
-        for lane in lanes {
-            let index = lane.as_u64().ok_or("invalid physical lane")?;
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(lanes@.skip(0)==lanes@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=lanes.len(),vstd::std_specs::btree::btree_set_inv(&seen),
+                lane_indices(lanes@.skip(i as int),count,V::table(lane_units),seen@)==lane_indices(lanes@,count,V::table(lane_units),Set::empty()),
+            decreases lanes.len()-i,
+        ))]
+        while i < lanes.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(lanes@.skip(i as int)[0]==lanes@[i as int]);
+                assert(lanes@.skip(i as int).drop_first()==lanes@.skip(i+1));
+            }
+            let Some(index) = lanes[i].number() else {
+                return Err(V::error("invalid physical lane"));
+            };
             if !physical_lane(
                 index,
                 count,
                 seen.insert(index),
-                lane_units.contains_key(&index.to_string()),
+                V::has(lane_units, V::decimal(index).as_str()),
             ) {
-                return Err("unknown, duplicate or unmapped pending physical lane".into());
+                return Err(V::error(
+                    "unknown, duplicate or unmapped pending physical lane",
+                ));
             }
-        }
-        if lanes.len() != lane_units.len() {
-            return Err("missing or unexpected physical lane dependency list".into());
-        }
-        for deps in keys
-            .iter()
-            .map(|&key| &units[key]["deps"])
-            .chain(lane_units.values())
-        {
-            let mut distinct = BTreeSet::new();
-            for dep in names(deps)? {
-                if !covered_dependency(
-                    distinct.insert(dep),
-                    keys.contains(dep),
-                    receipts.contains_key(dep),
-                ) {
-                    return Err("physical plan omits a compiler prerequisite".into());
-                }
-            }
+            i += 1;
         }
         Ok(())
     }
 
+    type UnitIter<'a> = std::collections::btree_set::Iter<'a, &'a str>;
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn covered(xs:Seq<&str>,keys:Set<Name>,received:Set<Name>,distinct:Set<Name>)->bool
+        decreases xs.len()
+    {
+        if xs.len()==0 {true}
+        else {
+            let dep=xs[0]@;
+            !distinct.contains(dep) && (keys.contains(dep)||received.contains(dep))
+                && covered(xs.drop_first(),keys,received,distinct.insert(dep))
+        }
+    }
+
+    spec fn covered_row<V:PendingValue>(row:&V,keys:Set<Name>,received:Set<Name>)->Result<(),V::Fault> {
+        match parsed(row) {
+            Err(e)=>Err(e),
+            Ok(xs)=>if covered(xs,keys,received,Set::empty()) {Ok(())}
+                else {Err(V::message("physical plan omits a compiler prerequisite"@))},
+        }
+    }
+
+    spec fn unit_deps<V:PendingValue>(xs:Seq<Name>,units:Map<Name,V>,keys:Set<Name>,received:Set<Name>)->Result<(),V::Fault>
+        decreases xs.len()
+    {
+        if xs.len()==0 {Ok(())}
+        else {
+            match covered_row(units[xs[0]].at("deps"@),keys,received) {
+                Ok(())=>unit_deps(xs.drop_first(),units,keys,received),
+                Err(e)=>Err(e),
+            }
+        }
+    }
+
+    spec fn lane_deps<V:PendingValue>(rows:Items<V>,keys:Set<Name>,received:Set<Name>)->Result<(),V::Fault>
+        decreases rows.len()
+    {
+        if rows.len()==0 {Ok(())}
+        else {
+            match covered_row(rows[0].1,keys,received) {
+                Err(e)=>Err(e),
+                Ok(())=>lane_deps(rows.drop_first(),keys,received),
+            }
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        out==covered_row(row,keys.deep_view(),V::table(receipts).dom()),
+    ))]
+    fn check_deps<V: PendingValue>(
+        row: &V,
+        keys: &Needed<'_>,
+        receipts: &V::Rows,
+    ) -> Checked<V, ()> {
+        let mut distinct = Needed::new();
+        let xs = names(row)?;
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(xs@.skip(0)==xs@);
+            vstd::assert_sets_equal!(distinct.deep_view(),Set::<Name>::empty());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=xs.len(),parsed(row)==Ok(xs@),
+                covered(xs@.skip(i as int),keys.deep_view(),V::table(receipts).dom(),distinct.deep_view())==
+                    covered(xs@,keys.deep_view(),V::table(receipts).dom(),Set::empty()),
+            decreases xs.len()-i,
+        ))]
+        while i < xs.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(xs@.skip(i as int)[0]==xs@[i as int]);
+                assert(xs@.skip(i as int).drop_first()==xs@.skip(i+1));
+            }
+            let dep = xs[i];
+            if !covered_dependency(
+                V::visit(&mut distinct, dep),
+                V::includes(keys, dep),
+                V::has(receipts, dep),
+            ) {
+                return Err(V::error("physical plan omits a compiler prerequisite"));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires keys.deep_view().subset_of(V::table(units).dom()),
+        ensures out==unit_deps(V::sorted_units(keys.deep_view()),V::table(units),keys.deep_view(),V::table(receipts).dom()),
+    ))]
+    fn check_unit_deps<V: PendingValue>(
+        keys: &Needed<'_>,
+        units: &V::Rows,
+        receipts: &V::Rows,
+    ) -> Checked<V, ()> {
+        let mut it = V::unit_iter(keys);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant V::unseen(&it).to_set().subset_of(V::table(units).dom()),
+                unit_deps(V::unseen(&it),V::table(units),keys.deep_view(),V::table(receipts).dom())==
+                    unit_deps(V::sorted_units(keys.deep_view()),V::table(units),keys.deep_view(),V::table(receipts).dom()),
+            decreases V::unseen(&it).len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(V::unseen(&it)));
+            let Some(key) = V::next_unit(&mut it) else {
+                return Ok(());
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(prev@.contains(key@));
+                assert(V::unseen(&it).to_set().subset_of(prev@.to_set())) by {
+                    assert forall|k:Name| #[trigger] V::unseen(&it).to_set().contains(k) implies prev@.to_set().contains(k) by {
+                        let j=choose|j:int| 0<=j<V::unseen(&it).len() && V::unseen(&it)[j]==k;
+                        assert(prev@[j+1]==k);
+                        assert(prev@.contains(k));
+                    }
+                }
+            }
+            check_deps(V::indexed(units, key).field("deps"), keys, receipts)?;
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        out==lane_deps(V::ordered(lane_units),keys.deep_view(),V::table(receipts).dom()),
+    ))]
+    fn check_lane_deps<'a, V: Entries<'a>>(
+        keys: &Needed<'_>,
+        lane_units: &'a V::Rows,
+        receipts: &V::Rows,
+    ) -> Checked<V, ()> {
+        let mut it = V::entries(lane_units);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant lane_deps(V::remaining(&it),keys.deep_view(),V::table(receipts).dom())==
+                lane_deps(V::ordered(lane_units),keys.deep_view(),V::table(receipts).dom()),
+            decreases V::remaining(&it).len(),
+        ))]
+        loop {
+            let Some((_, row)) = V::next(&mut it) else {
+                return Ok(());
+            };
+            check_deps(row, keys, receipts)?;
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn required_deps<'a,V:Entries<'a>>(lanes:Seq<V>,count:u64,lane_units:&'a V::Rows,
+        keys:Set<Name>,graph:Map<Name,V>,received:Set<Name>)->Result<(),V::Fault> {
+        match lane_indices(lanes,count,V::table(lane_units),Set::empty()) {
+            Err(e)=>Err(e),
+            Ok(())=>if lanes.len()!=V::table(lane_units).len() {
+                Err(V::message("missing or unexpected physical lane dependency list"@))
+            } else {
+                match unit_deps(V::sorted_units(keys),graph,keys,received) {
+                    Err(e)=>Err(e),
+                    Ok(())=>lane_deps(V::ordered(lane_units),keys,received),
+                }
+            }
+        }
+    }
+
+    spec fn physical_plan<'a,V:Entries<'a>>(input:&'a V,graph:Map<Name,V>,received:Set<Name>)->Result<(),V::Fault> {
+        let pending=input.at("pending"@);
+        match parsed(pending.at("units"@)) {
+            Err(e)=>Err(e),
+            Ok(xs)=>match unit_keys(xs,graph.dom(),Set::empty()) {
+                None=>Err(V::message("unknown or duplicate pending compiler unit"@)),
+                Some(keys)=>match input.at("lane_count"@).unsigned() {
+                    None=>Err(V::message("invalid physical lane count"@)),
+                    Some(count)=>match pending.at("lane_units"@).as_rows() {
+                        None=>Err(V::message("expected compiler map"@)),
+                        Some(lane_units)=>match pending.at("lanes"@).as_list() {
+                            None=>Err(V::message("expected pending lanes"@)),
+                            Some(lanes)=>required_deps::<V>(lanes@,count,lane_units,keys,graph,received),
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+
+    // Receipt identity remains the responsibility of checked_results.
+    // Its error takes precedence over every pending schedule diagnostic.
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires check.requires((input,)),
+        ensures exists|r:Checked<V,(&V::Rows,&V::Rows)>| #[trigger] check.ensures((input,),r) &&
+            out==match r {
+                Err(e)=>Err(e),
+                Ok((units,receipts))=>physical_plan(input,V::table(units),V::table(receipts).dom()),
+            },
+    ))]
+    fn check_schedule<'a, V: Entries<'a>, F>(input: &'a V, check: F) -> Checked<V, ()>
+    where
+        F: FnOnce(&'a V) -> Checked<V, (&'a V::Rows, &'a V::Rows)>,
+    {
+        let (units, receipts) = check(input)?;
+        let pending = input.field("pending");
+        let keys = schedule_keys::<V>(units, names(pending.field("units"))?)?;
+        let Some(count) = input.field("lane_count").number() else {
+            return Err(V::error("invalid physical lane count"));
+        };
+        let lane_units = rows(pending.field("lane_units"))?;
+        let Some(lanes) = pending.field("lanes").list() else {
+            return Err(V::error("expected pending lanes"));
+        };
+        check_lanes(lanes, count, lane_units)?;
+        if lanes.len() != V::length(lane_units) {
+            return Err(V::error(
+                "missing or unexpected physical lane dependency list",
+            ));
+        }
+        check_unit_deps::<V>(&keys, units, receipts)?;
+        check_lane_deps::<V>(&keys, lane_units, receipts)
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub fn schedule_command(path: &OsString) -> ExitCode {
-        let check = || check_schedule(&serde_json::from_slice(&std::fs::read(path)?)?);
+        let check = || {
+            check_schedule(
+                &serde_json::from_slice(&std::fs::read(path)?)?,
+                checked_results,
+            )
+        };
         match check() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -1553,6 +1885,63 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn check_schedule_reports_the_first_invalid_layer() {
+            let a = "a".repeat(64);
+            let b = "b".repeat(64);
+            let mut req = json!({"units":{(a.clone()):{"deps":[b]},(b.clone()):{"deps":[]}},
+                "receipts":{},"pending":{"units":[a,a],"lanes":[1,1],"lane_units":{"01":[]}}});
+            let err = |r: &Value| check_schedule(r, checked_results).unwrap_err().to_string();
+            req["receipts"] = json!({"missing":{}});
+            assert_eq!(err(&req), "unknown compiler receipt");
+            req["receipts"] = json!({});
+            assert_eq!(err(&req), "unknown or duplicate pending compiler unit");
+            req["pending"]["units"] = json!([a]);
+            assert_eq!(err(&req), "invalid physical lane count");
+            req["lane_count"] = json!(2);
+            assert_eq!(
+                err(&req),
+                "unknown, duplicate or unmapped pending physical lane"
+            );
+            req["pending"]["lanes"] = json!([1]);
+            assert_eq!(
+                err(&req),
+                "unknown, duplicate or unmapped pending physical lane"
+            );
+            req["pending"]["lane_units"]["1"] = json!([false]);
+            assert_eq!(
+                err(&req),
+                "missing or unexpected physical lane dependency list"
+            );
+            req["pending"]["lane_units"] = json!({"1":[false]});
+            assert_eq!(err(&req), "physical plan omits a compiler prerequisite");
+            req["pending"]["units"] = json!([a, b]);
+            assert_eq!(err(&req), "expected compiler name");
+            req["pending"]["lane_units"] = json!({"1":[b,b]});
+            assert_eq!(err(&req), "physical plan omits a compiler prerequisite");
+            req["pending"]["lane_units"] = json!({"1":[b,a]});
+            check_schedule(&req, checked_results).unwrap();
+        }
+
+        #[test]
+        fn check_schedule_checks_exact_unsigned_indices_and_key_bytes() {
+            let key = "F".repeat(64);
+            let last = (u64::MAX - 1).to_string();
+            let mut req = json!({"units":{(key.clone()):{"deps":[]}},"receipts":{},"lane_count":u64::MAX,
+                "pending":{"units":[key],"lanes":[u64::MAX-1],"lane_units":{(last):[]}}});
+            let err = |r: &Value| check_schedule(r, checked_results).unwrap_err().to_string();
+            assert_eq!(err(&req), "unknown or duplicate pending compiler unit");
+            req["pending"]["units"] = json!([]);
+            check_schedule(&req, checked_results).unwrap();
+            req["pending"]["lanes"] = json!([u64::MAX]);
+            assert_eq!(
+                err(&req),
+                "unknown, duplicate or unmapped pending physical lane"
+            );
+            req["pending"]["lanes"] = json!([1.0]);
+            assert_eq!(err(&req), "invalid physical lane");
+        }
 
         #[test]
         fn pending_lanes_retain_their_index_across_empty_splits_and_completed_groups() {
