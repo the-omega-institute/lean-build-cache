@@ -333,6 +333,7 @@ pub mod runtime {
             .ok_or_else(|| "shard_mib must be between 1 and 2047".into())
     }
 
+    // verus-boundary 7f47cc2498280160246c6d3892be72b0a63cfb7d7d2d93229571540b09055d49 Project CLI strings, build-time binding and workspace file metadata into checkout_capable.
     pub(crate) fn checkout_supported(kind: &str, op: &str) -> bool {
         checkout_capable(
             kind == "compiler",

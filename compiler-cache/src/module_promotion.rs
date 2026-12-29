@@ -5401,6 +5401,7 @@ pub mod runtime {
         ))
     }
 
+    // verus-boundary 3e67c057ddef39e85d8e1a152cbaf0621edd39d469e9904e822164fab87d96d5 Append the original matrix and nonempty lane flag to the optional Actions output file.
     pub(crate) fn compiler_outputs(lanes: usize) -> Result<()> {
         use std::io::Write;
         if let Some(output) = env::var_os("GITHUB_OUTPUT").filter(|s| !s.is_empty()) {
