@@ -53,13 +53,14 @@ pub mod runtime {
     type Names = BTreeSet<String>;
     type Graph = BTreeMap<String, Names>;
 
-    #[cfg(not(verus_keep_ghost))]
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
+    #[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+    #[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
     struct Selection {
+        #[cfg(not(verus_keep_ghost))]
         plan: Value,
         graph: Graph,
         cold: Names,
+        #[cfg(not(verus_keep_ghost))]
         seeds: Value,
         foundation: Names,
         basis: Names,
@@ -612,10 +613,15 @@ pub mod runtime {
     // Standard collections expose their values by String content. The verified
     // callers perform the edge checks, decrements and grouping decisions.
     trait ScheduleOps: Sized {
+        type Sorted;
+        spec fn rest(it:&Self::Sorted)->Seq<Name>;
+        spec fn ascending(keys:Set<Name>)->Seq<Name>;
+        spec fn first_of(keys:Set<Name>)->Option<Name>;
+        spec fn ordered(keys:&Names)->Seq<&String>;
         fn ceil(n:usize,d:usize) -> (r: usize)
             requires d>0, ensures r==(n+d-1)/(d as int);
         fn keys(set:&Names) -> (r: std::collections::btree_set::Iter<'_,String>)
-            ensures names_of(r.remaining()) == set.deep_view(), unique(r.remaining()), set.len()==set.deep_view().len();
+            ensures r.remaining()==Self::ordered(set), names_of(r.remaining()) == set.deep_view(), unique(r.remaining()), set.len()==set.deep_view().len();
         fn entries(g:&Graph) -> (r: std::collections::btree_map::Iter<'_,String,Names>)
             ensures rows_of(r.remaining()) == g.deep_view(), distinct_rows(r.remaining()), g.deep_view().len()==g.len();
         fn has(graph:&Graph,key:&String) -> (r: bool)
@@ -634,11 +640,36 @@ pub mod runtime {
             ensures r==set.deep_view().len();
         fn take(set:&mut Names) -> (r: Names)
             ensures r==*old(set),final(set).deep_view()==Set::<Name>::empty();
+        fn intersect(left:&Names,right:&Names) -> (r: Names)
+            ensures r.deep_view()==left.deep_view().intersect(right.deep_view());
+        fn first(keys:&Names) -> (r: Option<&String>)
+            ensures anchor_name(r)==Self::first_of(keys.deep_view()), anchored(keys.deep_view(),r);
+        fn contains(keys:&Names,key:&String) -> (r: bool)
+            ensures r==keys.deep_view().contains(key@);
+        fn equal(a:&String,b:&String) -> (r: bool)
+            ensures r==(a@==b@);
+        fn parents<'a>(graph:&'a Graph,key:&String) -> (r: &'a Names)
+            requires graph.deep_view().contains_key(key@), ensures r.deep_view()==graph.deep_view()[key@];
+        fn edge<'a>(graph:&'a mut Graph,key:&String) -> (r: &'a mut Names)
+            ensures r.deep_view()==prior(old(graph).deep_view(),key@), final(graph).deep_view()==old(graph).deep_view().insert(key@,final(r).deep_view());
+        fn insert_owned(set:&mut Names,key:String) -> (r: ())
+            ensures final(set).deep_view()==old(set).deep_view().insert(key@);
+        fn into_keys(keys:Names) -> (r: Self::Sorted)
+            ensures Self::rest(&r)==Self::ascending(keys.deep_view()), Self::rest(&r).len()==keys.deep_view().len(), Self::rest(&r).to_set()==keys.deep_view(), Self::rest(&r).no_duplicates();
+        fn chunk(it:&mut Self::Sorted,n:usize) -> (r: Names)
+            requires n<=Self::rest(old(it)).len(), ensures r.deep_view()==Self::rest(old(it)).take(n as int).to_set(), Self::rest(final(it))==Self::rest(old(it)).skip(n as int);
+        fn remove(ready:&mut Names,key:&String) -> (r: bool)
+            ensures r==old(ready).deep_view().contains(key@),final(ready).deep_view()==old(ready).deep_view().remove(key@);
+        fn extend(keys:&mut Names,other:Names) -> (r: ())
+            ensures final(keys).deep_view()==old(keys).deep_view().union(other.deep_view());
+        fn copy(keys:&Names) -> (r: Names)
+            ensures r.deep_view()==keys.deep_view();
     }
     }
 
     #[cfg(not(verus_keep_ghost))]
     trait ScheduleOps: Sized {
+        type Sorted;
         fn ceil(n: usize, d: usize) -> usize;
         fn keys(set: &Names) -> std::collections::btree_set::Iter<'_, String>;
         fn entries(g: &Graph) -> std::collections::btree_map::Iter<'_, String, Names>;
@@ -650,10 +681,23 @@ pub mod runtime {
         fn next_keys<'a, 'b>(rows: &'a Children<'b>, key: &String) -> &'a [&'b String];
         fn len(set: &Names) -> usize;
         fn take(set: &mut Names) -> Names;
+        fn intersect(left: &Names, right: &Names) -> Names;
+        fn first(keys: &Names) -> Option<&String>;
+        fn contains(keys: &Names, key: &String) -> bool;
+        fn equal(a: &String, b: &String) -> bool;
+        fn parents<'a>(graph: &'a Graph, key: &String) -> &'a Names;
+        fn edge<'a>(graph: &'a mut Graph, key: &String) -> &'a mut Names;
+        fn insert_owned(set: &mut Names, key: String) -> ();
+        fn into_keys(keys: Names) -> Self::Sorted;
+        fn chunk(it: &mut Self::Sorted, n: usize) -> Names;
+        fn remove(ready: &mut Names, key: &String) -> bool;
+        fn extend(keys: &mut Names, other: Names) -> ();
+        fn copy(keys: &Names) -> Names;
     }
 
     #[cfg(not(verus_keep_ghost))]
     impl ScheduleOps for Graph {
+        type Sorted = std::collections::btree_set::IntoIter<String>;
         // verus-boundary 56966a350d08548ee661a70a513399daf5fdbed306ff8f85dbe53b5e4e65533f Use std usize::div_ceil with a verified positive divisor.
         fn ceil(n: usize, d: usize) -> usize {
             n.div_ceil(d)
@@ -697,6 +741,54 @@ pub mod runtime {
         // verus-boundary edb4ae5cd4f291416734445338cad622a96be4b43f9cc99663eb65339ff99a59 Use std mem::take to move out the set and leave the empty default.
         fn take(set: &mut Names) -> Names {
             std::mem::take(set)
+        }
+        // verus-boundary c2687793174e716d8d3ece28b03a025f3c580b644815ee79ca5c62581b800af1 Observe std BTreeSet intersection as a set of String values.
+        fn intersect(left: &Names, right: &Names) -> Names {
+            left.intersection(right).cloned().collect()
+        }
+        // verus-boundary 63c56ee473696614323a5c25324ffe7baa3970431bc1bb3e048d3c2be895df47 Observe the first String key in std BTreeSet order, absent only for the empty set.
+        fn first(keys: &Names) -> Option<&String> {
+            keys.first()
+        }
+        // verus-boundary 2b1d0e1e85b15315890ccec3e360c55253cf05d3b7ec6fb3514e5e789f0ea1e6 Use std BTreeSet membership by String content.
+        fn contains(keys: &Names, key: &String) -> bool {
+            keys.contains(key)
+        }
+        // verus-boundary 0023cd5a16e012b5981407c297eb6264b16a8d2f30afcd2e39bc386eb92049ba Use std String equality on borrowed values.
+        fn equal(a: &String, b: &String) -> bool {
+            a == b
+        }
+        // verus-boundary 408b8d472dfb144b4b3bee9e2f1df4b9f9a3d53c558e973d54a7787ee79a81b0 Read the dependency row for the proven std BTreeMap key.
+        fn parents<'a>(graph: &'a Graph, key: &String) -> &'a Names {
+            &graph[key]
+        }
+        // verus-boundary b48e26aa8d28bcb29938b42c3c36732eb8fc7cc0c6ea1d19d9e29b4e0490ff03 Borrow or default the requested std BTreeMap entry, preserving other rows.
+        fn edge<'a>(graph: &'a mut Graph, key: &String) -> &'a mut Names {
+            graph.entry(key.clone()).or_default()
+        }
+        // verus-boundary 436cda06955cb1364048e5ca9d4423d47ea9a580fa5547d18304afb7f35f5921 Observe std BTreeSet insertion of an owned String.
+        fn insert_owned(set: &mut Names, key: String) -> () {
+            set.insert(key);
+        }
+        // verus-boundary 3f08650b69982d334e4df98396a920405c0e86cf1d806780165800116300f8b7 Observe std BTreeSet owned iteration in ascending order without duplicate String keys.
+        fn into_keys(keys: Names) -> Self::Sorted {
+            keys.into_iter()
+        }
+        // verus-boundary acd4925f58dc81afe176ddff6bca97eceae302274f8b8bf4e1dfe7507feb3ead Collect exactly the caller-proved prefix of a std iterator and retain its tail.
+        fn chunk(it: &mut Self::Sorted, n: usize) -> Names {
+            it.by_ref().take(n).collect()
+        }
+        // verus-boundary 52315ce7045640f9ad8d4b1196c9b7d22acb354284664022c8dc74981751bcd1 Use std BTreeSet removal and its prior membership result.
+        fn remove(ready: &mut Names, key: &String) -> bool {
+            ready.remove(key)
+        }
+        // verus-boundary fbf17f752c4b7c1063f58b902974777f0c3432e38e8f10adc94d1ef929e509cc Use std BTreeSet extension to form the union of two String sets.
+        fn extend(keys: &mut Names, other: Names) -> () {
+            keys.extend(other);
+        }
+        // verus-boundary a56f5a96f7138021f40e3ee37e4267d18962add07b38524c8be46a364c41926b Clone the std BTreeSet without changing its String keys.
+        fn copy(keys: &Names) -> Names {
+            keys.clone()
         }
     }
 
@@ -749,59 +841,421 @@ pub mod runtime {
         base + if i < extra { 1 } else { 0 }
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn groups(sel: &Selection, parents: &Graph, workers: usize) -> Result<Vec<Names>> {
-        let foundation: Names = sel.foundation.intersection(&sel.cold).cloned().collect();
-        let anchor = foundation.first();
-        let owner = |n: &String| {
-            if foundation.contains(n) {
-                anchor.unwrap().clone()
-            } else {
-                n.clone()
-            }
-        };
-        let mut edges = Graph::new();
-        for n in &sel.cold {
-            let key = owner(n);
-            edges
-                .entry(key.clone())
-                .or_default()
-                .extend(parents[n].iter().map(owner).filter(|d| d != &key));
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn anchor_name(anchor:Option<&String>) -> Option<Name> {
+        match anchor {Some(n)=>Some(n@), None=>None}
+    }
+
+    spec fn anchored(f:Set<Name>,anchor:Option<&String>)->bool {
+        match anchor {Some(n)=>f.contains(n@), None=>f.is_empty()}
+    }
+
+    spec fn representative(f:Set<Name>,anchor:Option<Name>,key:Name)->Name {
+        if f.contains(key) { anchor->Some_0 } else {key}
+    }
+
+    spec fn prior(g:Edges,k:Name)->Set<Name> {
+        if g.contains_key(k) {g[k]} else {Set::empty()}
+    }
+
+    spec fn folded(deps:Set<Name>,f:Set<Name>,anchor:Option<Name>,k:Name)->Set<Name> {
+        deps.map(|p:Name| representative(f,anchor,p)).remove(k)
+    }
+
+    spec fn collapse(names:Seq<&String>,parents:Edges,f:Set<Name>,a:Option<Name>,g:Edges)->Edges
+        decreases names.len()
+    {
+        if names.len()==0 {g} else {
+            let n=names[0]@;
+            let k=representative(f,a,n);
+            let deps=prior(g,k).union(folded(parents[n],f,a,k));
+            collapse(names.drop_first(),parents,f,a,g.insert(k,deps))
         }
+    }
+
+    proof fn folded_step(deps:Set<Name>,p:Name,f:Set<Name>,anchor:Option<Name>,k:Name)
+        ensures folded(deps.insert(p),f,anchor,k) ==
+            if representative(f,anchor,p)==k {folded(deps,f,anchor,k)}
+            else {folded(deps,f,anchor,k).insert(representative(f,anchor,p))},
+    {
+        broadcast use {Set::lemma_map_contains,Set::lemma_set_map_insert_commute};
+        vstd::assert_sets_equal!(folded(deps.insert(p),f,anchor,k),
+            if representative(f,anchor,p)==k {folded(deps,f,anchor,k)}
+            else {folded(deps,f,anchor,k).insert(representative(f,anchor,p))});
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(key =>
+        requires anchored(foundation.deep_view(),anchor),
+        ensures key@ == representative(foundation.deep_view(),anchor_name(anchor),n@),
+    ))]
+    fn owner<T: ScheduleOps>(foundation: &Names, anchor: Option<&String>, n: &String) -> String {
+        if T::contains(foundation, n) {
+            anchor.unwrap().clone()
+        } else {
+            n.clone()
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires anchored(foundation.deep_view(),anchor),
+        ensures final(row).deep_view()==old(row).deep_view().union(folded(deps.deep_view(),foundation.deep_view(),anchor_name(anchor),key@)),
+    ))]
+    fn add_parents<T: ScheduleOps>(
+        row: &mut Names,
+        key: &String,
+        deps: &Names,
+        foundation: &Names,
+        anchor: Option<&String>,
+    ) {
+        let mut it = T::keys(deps);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant anchored(foundation.deep_view(),anchor),
+                row.deep_view().union(folded(names_of(it.remaining()),foundation.deep_view(),anchor_name(anchor),key@))==
+                    old(row).deep_view().union(folded(deps.deep_view(),foundation.deep_view(),anchor_name(anchor),key@)),
+            decreases it.remaining().len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<(Seq<&String>, Set<Name>)> =
+                verus_exec_expr!(Ghost((it.remaining(), row.deep_view())));
+            let Some(dep) = it.next() else {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    broadcast use Set::lemma_map_contains;
+                    vstd::assert_sets_equal!(row.deep_view().union(folded(names_of(before@.0),foundation.deep_view(),anchor_name(anchor),key@)),row.deep_view());
+                }
+                return;
+            };
+            let parent = owner::<T>(foundation, anchor, dep);
+            if !T::equal(&parent, key) {
+                T::insert_owned(row, parent);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let f=foundation.deep_view();
+                let a=anchor_name(anchor);
+                let rest=names_of(it.remaining());
+                assert(names_of(before@.0)==rest.insert(dep@));
+                folded_step(rest,dep@,f,a,key@);
+                vstd::assert_sets_equal!(row.deep_view().union(folded(rest,f,a,key@)),
+                    before@.1.union(folded(names_of(before@.0),f,a,key@)));
+            }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(g =>
+        requires anchored(foundation.deep_view(),anchor),cold.deep_view().subset_of(parents.deep_view().dom()),
+        ensures g.deep_view()==collapse(T::ordered(cold),parents.deep_view(),foundation.deep_view(),anchor_name(anchor),Map::empty()),
+    ))]
+    fn edges<T: ScheduleOps>(
+        cold: &Names,
+        parents: &Graph,
+        foundation: &Names,
+        anchor: Option<&String>,
+    ) -> Graph {
+        let mut edges = Graph::new();
+        let mut it = T::keys(cold);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(edges);
+            vstd::assert_maps_equal!(edges.deep_view(),Map::<Name,Set<Name>>::empty());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant anchored(foundation.deep_view(),anchor),
+                names_of(it.remaining()).subset_of(parents.deep_view().dom()),
+                collapse(it.remaining(),parents.deep_view(),foundation.deep_view(),anchor_name(anchor),edges.deep_view())==
+                    collapse(T::ordered(cold),parents.deep_view(),foundation.deep_view(),anchor_name(anchor),Map::empty()),
+            decreases it.remaining().len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<(Seq<&String>, Edges)> =
+                verus_exec_expr!(Ghost((it.remaining(), edges.deep_view())));
+            let Some(n) = it.next() else {
+                return edges;
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(names_of(before@.0)==names_of(it.remaining()).insert(n@));
+                assert(parents.deep_view().contains_key(n@));
+            }
+            let key = owner::<T>(foundation, anchor, n);
+            let row = T::edge(&mut edges, &key);
+            add_parents::<T>(row, &key, T::parents(parents, n), foundation, anchor);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(collapse(before@.0,parents.deep_view(),foundation.deep_view(),anchor_name(anchor),before@.1)==
+                    collapse(it.remaining(),parents.deep_view(),foundation.deep_view(),anchor_name(anchor),edges.deep_view()));
+            }
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn offset(i:int,size:int,extra:int)->int {
+        i*size+if i<extra {i} else {extra}
+    }
+
+    spec fn chunks(ns:Seq<Name>,i:int,size:int,extra:int)->Layers
+        decreases i when i>=0
+    {
+        if i<=0 {Seq::empty()}
+        else {
+            let k=offset(i-1,size,extra);
+            chunks(ns,i-1,size,extra).push(ns.skip(k).take(if i<=extra {size+1} else {size}).to_set())
+        }
+    }
+
+    spec fn split<T:ScheduleOps>(keys:Set<Name>,workers:usize,reserved:bool)->Layers {
+        let width=keys.len() as int;
+        let count=split_count(width,workers,reserved);
+        if width==0 {Seq::empty()} else {chunks(T::ascending(keys),count,width/count,width%count)}
+    }
+
+    // The width bound applies to ordinary splits. The reserved foundation
+    // remains one unit, even when it contains more than 32 members.
+    spec fn partitioned(parts:Layers,keys:Set<Name>)->bool
+        decreases parts.len()
+    {
+        if parts.len()==0 { keys.is_empty() } else {
+            let last=parts.last();
+            0 < last.len() <= 32 && keys==done(parts.drop_last()).union(last)
+                && last.disjoint(done(parts.drop_last()))
+                && partitioned(parts.drop_last(),done(parts.drop_last()))
+        }
+    }
+
+    proof fn take_part(xs:Seq<Name>,k:int,n:int,prev:Layers)
+        requires xs.no_duplicates(),0<=k,0<n<=32,k+n<=xs.len(),
+            done(prev)==xs.take(k).to_set(),partitioned(prev,done(prev)),
+        ensures ({
+            let next=prev.push(xs.skip(k).take(n).to_set());
+            done(next)==xs.take(k+n).to_set() && partitioned(next,done(next))
+        }),
+    {
+        broadcast use vstd::seq_lib::lemma_seq_concat_contains_all_elements;
+        let row=xs.skip(k).take(n);
+        assert forall|i:int,j:int| 0<=i<row.len() && 0<=j<row.len() && i!=j
+            implies (#[trigger] row[i])!=(#[trigger] row[j]) by {
+            assert(row[i]==xs[k+i]);assert(row[j]==xs[k+j]);
+        }
+        row.unique_seq_to_set();
+        assert(xs.take(k+n)==xs.take(k)+row);
+        vstd::assert_sets_equal!(xs.take(k+n).to_set(),done(prev).union(row.to_set()));
+        assert forall |x:Name| #[trigger] row.to_set().contains(x) implies !done(prev).contains(x) by {
+            if done(prev).contains(x) {
+                let i=choose|i:int| 0<=i<row.len() && #[trigger] row[i]==x;
+                let j=choose|j:int| 0<=j<k && #[trigger] xs.take(k)[j]==x;
+                assert(xs[k+i]==xs[j]);
+            }
+        }
+        assert(prev.push(row.to_set()).drop_last()==prev);
+    }
+
+    proof fn bounds(i:int,count:int,size:int,extra:int)
+        requires 0<=i<count, size>=1,0<=extra<count,
+        ensures offset(i+1,size,extra)==offset(i,size,extra)+if i<extra {size+1} else {size},
+            offset(i+1,size,extra)<=count*size+extra,
+    {
+        assert((i+1)*size==i*size+size) by(nonlinear_arith);
+        assert((i+1)*size<=count*size) by(nonlinear_arith)
+            requires i+1<=count,size>=1;
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires ready.deep_view().len()>0,
+        ensures final(result).deep_view()==old(result).deep_view()+split::<T>(ready.deep_view(),workers,reserved),
+            partitioned(split::<T>(ready.deep_view(),workers,reserved),ready.deep_view()),
+    ))]
+    fn wide<T: ScheduleOps>(result: &mut Vec<Names>, ready: Names, workers: usize, reserved: bool) {
+        let width = T::len(&ready);
+        let count = parts::<T>(width, workers, reserved);
+        let (size, extra) = sizes(width, count);
+        let mut it = T::into_keys(ready);
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant
+                i<=count, 1<=size<=32, extra>0 ==> size<32, extra<count,
+                width==ready.deep_view().len(),width==count*size+extra,
+                count==split_count(width as int,workers,reserved),size==width/count,extra==width%count,
+                T::ascending(ready.deep_view()).len()==width,
+                T::ascending(ready.deep_view()).no_duplicates(),
+                T::ascending(ready.deep_view()).to_set()==ready.deep_view(),
+                partitioned(chunks(T::ascending(ready.deep_view()),i as int,size as int,extra as int),
+                    T::ascending(ready.deep_view()).take(offset(i as int,size as int,extra as int)).to_set()),
+                done(chunks(T::ascending(ready.deep_view()),i as int,size as int,extra as int))==
+                    T::ascending(ready.deep_view()).take(offset(i as int,size as int,extra as int)).to_set(),
+                0<=offset(i as int,size as int,extra as int)<=width,
+                T::rest(&it)==T::ascending(ready.deep_view()).skip(offset(i as int,size as int,extra as int)),
+                result.deep_view()==old(result).deep_view()+chunks(T::ascending(ready.deep_view()),i as int,size as int,extra as int),
+            decreases count-i,
+        ))]
+        while i < count {
+            let n = group_size(size, extra, i);
+            #[cfg(verus_keep_ghost)]
+            proof! { bounds(i as int,count as int,size as int,extra as int); }
+            let chunk = T::chunk(&mut it, n);
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<Layers> = verus_exec_expr!(Ghost(result.deep_view()));
+            result.push(chunk);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let ns=T::ascending(ready.deep_view());
+                take_part(ns,offset(i as int,size as int,extra as int),n as int,chunks(ns,i as int,size as int,extra as int));
+                assert(T::rest(&it)==ns.skip(offset(i+1,size as int,extra as int)));
+                assert(result.deep_view()==prev@.push(chunk.deep_view()));
+                assert(chunks(ns,i+1,size as int,extra as int)==chunks(ns,i as int,size as int,extra as int).push(chunk.deep_view()));
+            }
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(offset(count as int,size as int,extra as int)==width);
+            assert(T::rest(&it).len()==0);
+            assert(T::ascending(ready.deep_view()).take(width as int)==T::ascending(ready.deep_view()));
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Packed=(Layers,Set<Name>);
+
+    spec fn flushed(rows:Layers,narrow:Set<Name>)->Layers {
+        if narrow.is_empty() {rows} else {rows.push(narrow)}
+    }
+
+    spec fn pack_level<T:ScheduleOps>(state:Packed,level:Set<Name>,foundation:Set<Name>,anchor:Option<Name>,workers:usize)->Packed {
+        let reserved=anchor is Some && level.contains(anchor->Some_0);
+        let ready=if anchor is Some {level.remove(anchor->Some_0)} else {level};
+        let rows=if reserved {flushed(state.0,state.1).push(foundation)} else {state.0};
+        let narrow=if reserved {Set::empty()} else {state.1};
+        if ready.len()==1 {
+            let chain=narrow.union(ready);
+            if chain.len()>=32 {(rows.push(chain),Set::empty())} else {(rows,chain)}
+        } else {
+            let prefix=flushed(rows,narrow);
+            if ready.is_empty() {(prefix,Set::empty())}
+            else {(prefix+split::<T>(ready,workers,reserved),Set::empty())}
+        }
+    }
+
+    spec fn packed<T:ScheduleOps>(state:Packed,levels:Seq<Names>,foundation:Set<Name>,anchor:Option<Name>,workers:usize)->Layers
+        decreases levels.len()
+    {
+        if levels.len()==0 {flushed(state.0,state.1)}
+        else {
+            let updated=pack_level::<T>(state,levels[0].deep_view(),foundation,anchor,workers);
+            packed::<T>(updated,levels.drop_first(),foundation,anchor,workers)
+        }
+    }
+
+    spec fn grouped<T:ScheduleOps>(sel:&Selection,parents:&Graph,workers:usize,out:ScheduleResult<Vec<Names>>)->bool {
+        let f=sel.foundation.deep_view().intersect(sel.cold.deep_view());
+        let a=T::first_of(f);
+        let g=collapse(T::ordered(&sel.cold),parents.deep_view(),f,a,Map::empty());
+        exists|layers:ScheduleResult<Vec<Names>>| #[trigger] result_for(g,layers) &&
+            match layers {
+                Err(e) => out == Err::<Vec<Names>,&str>(e),
+                Ok(levels) => out is Ok && out->Ok_0.deep_view()==packed::<T>((Seq::empty(),Set::empty()),levels@,f,a,workers),
+            }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        ensures final(result).deep_view()==flushed(old(result).deep_view(),old(narrow).deep_view()),
+            final(narrow).deep_view().is_empty(),
+    ))]
+    fn flush<T: ScheduleOps>(result: &mut Vec<Names>, narrow: &mut Names) {
+        if T::len(narrow) > 0 {
+            result.push(T::take(narrow));
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        ensures (final(result).deep_view(),final(narrow).deep_view()) == pack_level::<T>(
+            (old(result).deep_view(),old(narrow).deep_view()),level.deep_view(),foundation.deep_view(),anchor_name(anchor),workers),
+    ))]
+    fn group_level<T: ScheduleOps>(
+        result: &mut Vec<Names>,
+        narrow: &mut Names,
+        level: Names,
+        foundation: &Names,
+        anchor: Option<&String>,
+        workers: usize,
+    ) {
+        let mut ready = level;
+        let reserved = match anchor {
+            Some(n) => T::remove(&mut ready, n),
+            None => false,
+        };
+        if reserved {
+            flush::<T>(result, narrow);
+            result.push(T::copy(foundation));
+        }
+        if T::len(&ready) == 1 {
+            T::extend(narrow, ready);
+            if full(T::len(narrow)) {
+                result.push(T::take(narrow));
+            }
+            return;
+        }
+        flush::<T>(result, narrow);
+        if T::len(&ready) > 0 {
+            wide::<T>(result, ready, workers, reserved);
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        out.deep_view()==packed::<T>((Seq::empty(),Set::empty()),levels@,foundation.deep_view(),anchor_name(anchor),workers),
+    ))]
+    fn pack<T: ScheduleOps>(
+        levels: Vec<Names>,
+        foundation: &Names,
+        anchor: Option<&String>,
+        workers: usize,
+    ) -> Vec<Names> {
         let mut result = Vec::new();
         let mut narrow = Names::new();
-        for mut ready in fronts::<Graph>(&edges)? {
-            let reserved = anchor.is_some_and(|n| ready.remove(n));
-            if reserved {
-                if !narrow.is_empty() {
-                    result.push(std::mem::take(&mut narrow));
-                }
-                result.push(foundation.clone());
-            }
-            if ready.len() == 1 {
-                narrow.extend(ready);
-                if full(narrow.len()) {
-                    result.push(std::mem::take(&mut narrow));
-                }
-                continue;
-            }
-            if !narrow.is_empty() {
-                result.push(std::mem::take(&mut narrow));
-            }
-            if ready.is_empty() {
-                continue;
-            }
-            let count = parts::<Graph>(ready.len(), workers, reserved);
-            let (size, extra) = sizes(ready.len(), count);
-            let mut it = ready.into_iter();
-            for i in 0..count {
-                result.push(it.by_ref().take(group_size(size, extra, i)).collect());
-            }
+        let mut it = levels.into_iter();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(narrow.deep_view()==Set::<Name>::empty());
+            assert(result.deep_view()==Seq::<Set<Name>>::empty());
         }
-        if !narrow.is_empty() {
-            result.push(narrow);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant
+                packed::<T>((result.deep_view(),narrow.deep_view()),it.remaining(),foundation.deep_view(),anchor_name(anchor),workers)
+                    ==packed::<T>((Seq::empty(),Set::empty()),levels@,foundation.deep_view(),anchor_name(anchor),workers),
+            decreases it.remaining().len(),
+        ))]
+        loop {
+            let Some(ready) = it.next() else {
+                flush::<T>(&mut result, &mut narrow);
+                return result;
+            };
+            group_level::<T>(&mut result, &mut narrow, ready, foundation, anchor, workers);
         }
-        Ok(result)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires sel.cold.deep_view().subset_of(parents.deep_view().dom()),
+        ensures grouped::<T>(sel,parents,workers,out),
+    ))]
+    fn groups<T: ScheduleOps>(
+        sel: &Selection,
+        parents: &Graph,
+        workers: usize,
+    ) -> ScheduleResult<Vec<Names>> {
+        let foundation = T::intersect(&sel.foundation, &sel.cold);
+        let anchor = T::first(&foundation);
+        let edges = edges::<T>(&sel.cold, parents, &foundation, anchor);
+        let levels = fronts::<T>(&edges);
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(result_for(edges.deep_view(),levels)); }
+        Ok(pack::<T>(levels?, &foundation, anchor, workers))
     }
 
     #[cfg(verus_keep_ghost)]
@@ -982,7 +1436,7 @@ pub mod runtime {
                 .map(|n| (n, &identities[n]))
                 .collect::<Vec<_>>()
         ))?;
-        let groups = groups(&sel, &parents, workers)?;
+        let groups = groups::<Graph>(&sel, &parents, workers)?;
         let mut units = Rows::new();
         let mut catalog = Rows::new();
         let mut keys = Vec::<String>::new();
@@ -1134,7 +1588,7 @@ pub mod runtime {
                 foundation,
                 basis: Names::new(),
             };
-            groups(&sel, parents, workers).unwrap()
+            groups::<Graph>(&sel, parents, workers).unwrap()
         }
 
         #[test]
