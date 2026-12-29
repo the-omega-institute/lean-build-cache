@@ -1,6 +1,6 @@
 //! Plan a compiler dispatch wave, route its payload and reconcile failed children.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, std_specs::iter::IteratorSpec};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(n => ensures
     n <= requested, n <= cap, requested <= cap ==> n == requested,
@@ -390,6 +390,117 @@ fn emit<T, E, X, S: FnOnce(T) -> X, F: FnOnce(E) -> X>(
     }
 }
 
+use std::collections::{BTreeMap, BTreeSet};
+type Keys = BTreeSet<String>;
+type Lanes = BTreeSet<usize>;
+
+enum Select<'a> {
+    Siblings(bool, &'a Keys),
+    Waiting(&'a Keys, &'a Keys),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Name=Seq<char>;
+
+spec fn names(xs:Seq<&String>) -> Set<Name> decreases xs.len() {
+    if xs.len()==0 {Set::empty()} else {names(xs.drop_first()).insert(xs[0]@)}
+}
+
+spec fn include(sel:&Select, k:Name) -> bool {
+    match sel {
+        Select::Siblings(matrix,affected)=>*matrix && !affected.deep_view().contains(k),
+        Select::Waiting(received,running)=> !received.deep_view().contains(k) && !running.deep_view().contains(k),
+    }
+}
+
+trait Tables {
+    fn iter(keys:&Keys)->(it:std::collections::btree_set::Iter<'_,String>)
+        ensures names(it.remaining())==keys.deep_view();
+    fn has(keys:&Keys,key:&String)->(out:bool)
+        ensures out==keys.deep_view().contains(key@);
+    fn add(keys:&mut Keys,key:&String)
+        ensures final(keys).deep_view()==old(keys).deep_view().insert(key@);
+    fn empty()->(out:Keys)
+        ensures out.deep_view()==Set::<Name>::empty();
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Tables {
+    fn iter(keys: &Keys) -> std::collections::btree_set::Iter<'_, String>;
+    fn has(keys: &Keys, key: &String) -> bool;
+    fn add(keys: &mut Keys, key: &String);
+    fn empty() -> Keys;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    forall|k:Name| #[trigger] out.deep_view().contains(k) ==
+        (base.deep_view().contains(k) || (candidates.deep_view().contains(k) && include(&sel,k))),
+))]
+fn select_keys<T: Tables>(base: Keys, candidates: &Keys, sel: Select<'_>) -> Keys {
+    let mut out = base;
+    let mut it = T::iter(candidates);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant names(it.remaining()).subset_of(candidates.deep_view()),
+            base.deep_view().subset_of(out.deep_view()),
+            forall|k:Name| #[trigger] out.deep_view().contains(k) ==>
+                base.deep_view().contains(k) || (candidates.deep_view().contains(k) && include(&sel,k)),
+            forall|k:Name| #[trigger] out.deep_view().contains(k) ||
+                !(base.deep_view().contains(k) || (candidates.deep_view().contains(k) && include(&sel,k))) ||
+                names(it.remaining()).contains(k),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let prev: Ghost<Seq<&String>> = verus_exec_expr!(Ghost(it.remaining()));
+        let Some(key) = it.next() else {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(names(prev@)==Set::<Name>::empty());}
+            return out;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(names(prev@)==names(it.remaining()).insert(key@));}
+        let keep = match &sel {
+            Select::Siblings(matrix, affected) => {
+                keep_receipt(*matrix, true, T::has(affected, key), false)
+            }
+            Select::Waiting(received, running) => {
+                needs_unit(T::has(received, key), T::has(running, key))
+            }
+        };
+        if keep {
+            T::add(&mut out, key);
+        }
+    }
+}
+
+// Fresh entries are authoritative. In a matrix the listing can lag siblings
+// outside the failed assignments' receipt scopes. A missing listing changes nothing.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures match fresh {
+    None=>out.0.deep_view()==received.deep_view() && out.1.deep_view()==waiting.deep_view(),
+    Some(list)=> (forall|k:Name| #[trigger] out.0.deep_view().contains(k)==
+         (list.deep_view().contains(k)||(matrix && received.deep_view().contains(k)&& !affected.deep_view().contains(k))))
+        && (forall|k:Name| #[trigger] out.1.deep_view().contains(k)==
+         (required.deep_view().contains(k)&& !out.0.deep_view().contains(k)&& !running.deep_view().contains(k))),
+}))]
+fn refresh<T: Tables>(
+    matrix: bool,
+    received: Keys,
+    waiting: Keys,
+    affected: &Keys,
+    fresh: Option<Keys>,
+    required: &Keys,
+    running: &Keys,
+) -> (Keys, Keys) {
+    let Some(list) = fresh else {
+        return (received, waiting);
+    };
+    let accepted = select_keys::<T>(list, &received, Select::Siblings(matrix, affected));
+    let queued = select_keys::<T>(T::empty(), required, Select::Waiting(&accepted, running));
+    (accepted, queued)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -399,7 +510,6 @@ pub(crate) mod runtime {
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::{
-        collections::{BTreeMap, BTreeSet},
         error::Error,
         ffi::OsString,
         fs::{self, File},
@@ -408,8 +518,24 @@ pub(crate) mod runtime {
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    type Keys = BTreeSet<String>;
-    type Lanes = BTreeSet<usize>;
+    impl Tables for Value {
+        // verus-boundary 5f5b92a2c20efc0f837a72a15d72ad5b6b97c111af8902ff05435f4fa3fbac11 Observe the keys yielded by the standard BTreeSet iterator.
+        fn iter(keys: &Keys) -> std::collections::btree_set::Iter<'_, String> {
+            keys.iter()
+        }
+        // verus-boundary 46cc51b2bbdb703e7a711f0d5b6be4572cfd92596c670ccc479adbb65d900604 Read membership of a String by value in the standard BTreeSet.
+        fn has(keys: &Keys, key: &String) -> bool {
+            keys.contains(key)
+        }
+        // verus-boundary 711ffd8945c8caf67e216aa10f30010a6ebc1947d5a5e999999eb62d8f25d0b7 Copy one key into the standard set, preserving its other members.
+        fn add(keys: &mut Keys, key: &String) {
+            keys.insert(key.clone());
+        }
+        // verus-boundary 83b7c7253c94bf3a61858bd88eb0536a5715f5779ed7964cb9ef4c6b375863ed Construct the standard empty BTreeSet.
+        fn empty() -> Keys {
+            Keys::new()
+        }
+    }
 
     // verus-boundary b293469b7308109388e00701448e6c187592c9087a8d05919cbdd5bda5f0879c Read the serde fields and compare the wire tag with the formatted tag. The verified release predicate decides acceptance.
     fn check(data: Value) -> Result<Value> {
@@ -637,28 +763,15 @@ pub(crate) mod runtime {
         {
             return Err("invalid compiler recovery state".into());
         }
-        if let Some(fresh) = r.fresh {
-            // A listing can lag successful siblings. Only invalidate stale prerequisites
-            // inside the failed matrix assignments' publisher-selected receipt scopes.
-            r.received = r
-                .received
-                .union(&fresh)
-                .filter(|key| {
-                    keep_receipt(
-                        r.matrix,
-                        r.received.contains(*key),
-                        r.affected.contains(*key),
-                        fresh.contains(*key),
-                    )
-                })
-                .cloned()
-                .collect();
-            r.waiting = r
-                .required
-                .into_iter()
-                .filter(|key| needs_unit(r.received.contains(key), r.running.contains(key)))
-                .collect();
-        }
+        (r.received, r.waiting) = refresh::<Value>(
+            r.matrix,
+            r.received,
+            r.waiting,
+            &r.affected,
+            r.fresh,
+            &r.required,
+            &r.running,
+        );
         let mut counts = Vec::new();
         let mut error = None;
         let mut batches = BTreeSet::new();
@@ -740,6 +853,105 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn failed_wave() -> Value {
+            json!({
+                "matrix":true, "required":["old","fresh","busy","sibling","missing"],
+                "received":["old","sibling"], "running":["busy"], "waiting":["obsolete"],
+                "lanes":[7], "finished":[8], "affected":["old","fresh"], "fresh":["fresh"],
+                "pending":[4,5], "attempts":{"units/old":[5,6],"shards/4":[3,4]},
+                "failed":[
+                    [9, 12,"units",["sibling","fresh","busy","old","old"],"failure"],
+                    [20,13,"shards",[5,4,3,4],"cancelled"],
+                    [20,14,"units",["busy","fresh"],"failure"]
+                ]
+            })
+        }
+
+        fn reconcile(data: Value) -> Result<Value> {
+            recover(serde_json::from_value(data)?)
+        }
+
+        #[test]
+        fn refresh_only_invalidates_affected_matrix_receipts_and_counts_distinct_inputs() {
+            let mut req = failed_wave();
+            assert_eq!(
+                reconcile(req.clone()).unwrap(),
+                json!({
+                    "received":["fresh","sibling"],"waiting":["missing","old"],
+                    "finished":[3,8],"lanes":[4,5,7],"counts":[1,2,0],
+                    "attempts":{"units/old":[5,6,9],"shards/4":[3,4,20],"shards/5":[20]},
+                    "error":r#"compiler units batch 12 ended failure; child runs [5, 6, 9]; remaining inputs ["old"]"#
+                })
+            );
+            req["matrix"] = json!(false);
+            let serial = reconcile(req).unwrap();
+            assert_eq!(serial["received"], json!(["fresh"]));
+            assert_eq!(serial["waiting"], json!(["missing", "old", "sibling"]));
+            assert_eq!(serial["counts"], json!([2, 2, 0]));
+            assert_eq!(serial["attempts"]["units/sibling"], json!([9]));
+        }
+
+        #[test]
+        fn absent_listing_preserves_prior_state_and_retry_history_is_per_input() {
+            let mut req = failed_wave();
+            req["fresh"] = Value::Null;
+            req["pending"] = Value::Null;
+            let absent = reconcile(req.clone()).unwrap();
+            assert_eq!(absent["received"], json!(["old", "sibling"]));
+            assert_eq!(absent["waiting"], json!(["fresh", "obsolete"]));
+            assert_eq!(absent["lanes"], json!([3, 4, 5, 7]));
+            assert_eq!(absent["finished"], json!([8]));
+            assert_eq!(absent["counts"], json!([1, 3, 1]));
+            assert_eq!(absent["attempts"]["units/fresh"], json!([9, 20]));
+            assert_eq!(
+                absent["error"],
+                "compiler shards batch 13 ended cancelled; child runs [3, 4, 20]; remaining inputs [3,4,5]"
+            );
+            req["attempts"] = json!({});
+            req["pending"] = json!([]);
+            let complete = reconcile(req).unwrap();
+            assert_eq!(complete["error"], Value::Null);
+            assert_eq!(complete["counts"], json!([1, 0, 1]));
+            assert_eq!(complete["lanes"], json!([7]));
+            assert_eq!(complete["finished"], json!([3, 4, 5, 8]));
+        }
+
+        #[test]
+        fn invalid_state_precedes_failed_child_then_assignment_checks() {
+            for (key, value) in [
+                ("failed", json!([])),
+                ("waiting", json!(["busy"])),
+                ("finished", json!([7])),
+            ] {
+                let mut req = failed_wave();
+                req[key] = value;
+                assert_eq!(
+                    reconcile(req).unwrap_err().to_string(),
+                    "invalid compiler recovery state"
+                );
+            }
+            for (field, value) in [(0, json!(0)), (1, json!(0)), (1, json!(12)), (3, json!([]))] {
+                let mut req = failed_wave();
+                req["failed"][1][field] = value;
+                assert_eq!(
+                    reconcile(req).unwrap_err().to_string(),
+                    "invalid failed compiler child"
+                );
+            }
+            for (field, value) in [
+                (2, json!("other")),
+                (2, json!("shards")),
+                (3, json!(["x", 1])),
+            ] {
+                let mut req = failed_wave();
+                req["failed"][0][field] = value;
+                assert_eq!(
+                    reconcile(req).unwrap_err().to_string(),
+                    "invalid failed compiler assignment"
+                );
+            }
+        }
 
         #[test]
         fn pin_requires_the_exact_kind_and_source_version() {
