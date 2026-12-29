@@ -41,6 +41,35 @@ fn save_observed(success: bool, denied: bool, saved: bool, finalized: bool) -> b
     success && !denied && saved && finalized
 }
 
+// The paired save requires a v2 finalization signal and permission to read it back.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (readable && (!save || (writable && v2 && results && token)))
+))]
+fn can_run(
+    save: bool,
+    readable: bool,
+    writable: bool,
+    v2: bool,
+    results: bool,
+    token: bool,
+) -> bool {
+    readable && (!save || (writable && v2 && results && token))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (!save && success && primary && !miss && nonempty && hit_agrees)
+))]
+fn matched_receipt(
+    save: bool,
+    success: bool,
+    primary: bool,
+    miss: bool,
+    nonempty: bool,
+    hit_agrees: bool,
+) -> bool {
+    !save && success && primary && !miss && nonempty && hit_agrees
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(wait => ensures
     wait >= seconds,
     wait >= 1,
@@ -78,6 +107,178 @@ pub(crate) mod runtime {
     };
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     type Effect<T> = std::result::Result<T, CacheError>;
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn restore() -> Request<'static> {
+            Request {
+                path: "build/lean-cache/shards/compiler-checkpoints/catalog",
+                key: "k",
+                prefix: Some("k-retry-"),
+                lookup: false,
+                save: false,
+                catalog: Some("compiler-cache-get catalog restore"),
+            }
+        }
+        const PRIMARY: &str = "cache-primary-key<<ghadelimiter\nk\nghadelimiter\n";
+        const MISS: &str = "Cache not found for input keys: k, k-retry-";
+        const EMPTY: &str = "::warning::Failed to restore: ";
+        const BUSY: &str = "::warning::HTTP 503 Service Unavailable";
+        const THROTTLED: &str = "::warning::Failed to GetCacheEntryDownloadURL: Rate limited: Failed request: (429) Too Many Requests: previous response was HTTP 403";
+        const DENIED: &str = "::error::Failed to restore: Failed to GetCacheEntryDownloadURL: Received non-retryable error: Failed request: (403) Forbidden: scope lookup returned 503";
+
+        fn reply(
+            request: &Request,
+            stdout: &str,
+            stderr: &str,
+            fields: &str,
+            repeat: bool,
+        ) -> Result<Response> {
+            request.response(
+                true,
+                stdout,
+                stderr,
+                fields,
+                0,
+                repeat,
+                Instant::now() + Duration::from_secs(75),
+            )
+        }
+
+        // test-generation.mjs:638–779. A past HTTP status in a 429 explanation
+        // is not a new denial. A current denial dominates even a separate 503.
+        #[test]
+        fn catalog_diagnostics_follow_the_current_response() {
+            let r = restore();
+            assert!(
+                matches!(reply(&r,EMPTY,"",PRIMARY,false),Ok(Response::Retry(delay,true)) if (250..500).contains(&delay.as_millis()))
+            );
+            for message in [BUSY, THROTTLED] {
+                assert!(
+                    matches!(
+                        reply(&r, message, "", PRIMARY, true),
+                        Ok(Response::Retry(_, false))
+                    ),
+                    "{message}"
+                );
+                assert!(reply(&r, EMPTY, message, PRIMARY, false).is_err());
+            }
+            for denied in [
+                DENIED,
+                "::warning::Failed to restore: HTTP/2.0 403 Forbidden",
+                "::error::Failed to restore: cache read denied: scope lookup returned 503",
+                "::error::Failed to restore: HTTP 401: scope lookup returned 503",
+            ] {
+                assert!(
+                    reply(&r, &format!("{BUSY}\n{denied}"), THROTTLED, PRIMARY, false).is_err()
+                );
+            }
+            assert!(reply(&r, EMPTY, "", PRIMARY, true).is_err());
+            assert!(reply(&r, MISS, "", PRIMARY, true).is_err());
+            assert!(reply(&r, EMPTY, EMPTY, PRIMARY, false).is_err());
+            assert!(reply(&r, "::warning::Failed to restore:", "", PRIMARY, false).is_err());
+            let unit = Request {
+                catalog: None,
+                ..restore()
+            };
+            assert!(reply(&unit, EMPTY, "", PRIMARY, false).is_err());
+            let lookup = Request {
+                lookup: true,
+                ..unit
+            };
+            assert!(reply(&lookup, THROTTLED, "", PRIMARY, false).is_err());
+            assert!(reply(&lookup, EMPTY, "", PRIMARY, false).is_err());
+        }
+
+        #[test]
+        fn sdk_restore_requires_the_matching_output_and_no_denial() {
+            let r = restore();
+            let fields = format!("{PRIMARY}cache-matched-key<<x\nk\nx\ncache-hit<<y\ntrue\ny\n");
+            assert!(matches!(reply(&r,"","",&fields,false),Ok(Response::Match(k)) if k=="k"));
+            let lookup = Request {
+                lookup: true,
+                catalog: None,
+                prefix: Some("k"),
+                ..restore()
+            };
+            let partial = fields
+                .replace("x\nk\nx", "x\nk-found\nx")
+                .replace("true", "false");
+            assert!(
+                matches!(reply(&lookup,"Lookup only - skipping download","",&partial,false),Ok(Response::Match(k)) if k=="k-found")
+            );
+            assert!(reply(&r, "", DENIED, &fields, false).is_err());
+            assert!(reply(&r, MISS, "", &fields, false).is_err());
+            assert!(reply(&r, "", "", &fields.replace("true", "false"), false).is_err());
+            assert!(reply(&r, "", "", &fields.repeat(2), false).is_err());
+            assert!(reply(&r, "", "", "", false).is_err());
+            assert!(reply(&r, MISS, "", "", false).is_err());
+            assert!(matches!(
+                reply(&r, MISS, "", PRIMARY, false),
+                Ok(Response::Miss)
+            ));
+            assert!(
+                r.response(false, MISS, "", PRIMARY, 0, false, Instant::now())
+                    .is_err()
+            );
+            assert!(
+                reply(
+                    &r,
+                    MISS,
+                    "::warning::Failed to restore: rejected",
+                    PRIMARY,
+                    false
+                )
+                .is_err()
+            );
+            assert!(reply(&r,MISS,"Cache restore skipped: the effective cache-mode 'write-only' does not permit reads.",PRIMARY,false).is_err());
+        }
+
+        #[test]
+        fn sdk_save_needs_finalize_and_the_original_key() {
+            let r = Request {
+                prefix: None,
+                save: true,
+                catalog: None,
+                ..restore()
+            };
+            let done = "::debug::FinalizeCacheEntryUploadResponse: true\nCache saved with key: k";
+            assert!(matches!(
+                reply(&r, done, "", "", false),
+                Ok(Response::Saved)
+            ));
+            assert!(reply(&r, "Cache saved with key: k", "", "", false).is_err());
+            assert!(
+                reply(
+                    &r,
+                    done,
+                    "::warning::Cache write denied: your cache is now read-only",
+                    "",
+                    false
+                )
+                .is_err()
+            );
+            assert!(reply(&r, &done.replace("key: k", "key: x"), "", "", false).is_err());
+            assert!(reply(&r, "::debug::Cache was not saved.", "", "", false).is_err());
+            let conflict = "Failed to save: Unable to reserve cache with key k, another job may be creating this cache.";
+            assert!(matches!(
+                reply(&r, conflict, "", "", false),
+                Ok(Response::Reserved)
+            ));
+            assert!(
+                reply(
+                    &r,
+                    conflict,
+                    "::debug::Failed to reserve cache: Error: Failed request: (403) Forbidden",
+                    "",
+                    false
+                )
+                .is_err()
+            );
+        }
+    }
 
     const SAVE: &str = "144f233f8773871a72904b6ec115f6a7e0835c636c4a127593483d3d4d9908dc";
     const RESTORE: &str = "1a6b6fb8cbf928183ca3164862171b5eb7eb3d395cc9601bff115f4741c48ad3";
@@ -146,6 +347,63 @@ pub(crate) mod runtime {
         Retry(Duration, bool),
     }
 
+    // run.mjs:32–34. Match the status of the current request, never an
+    // earlier response quoted in a throttle diagnostic.
+    fn denied_response(text: &str) -> bool {
+        if [
+            "cache read denied:",
+            "cache write denied:",
+            "your cache is now read-only",
+            "your cache is now read only",
+        ]
+        .iter()
+        .any(|v| text.contains(v))
+        {
+            return true;
+        }
+        let mut msg = text;
+        for prefix in [
+            "failed to restore: ",
+            "failed to getcacheentrydownloadurl: ",
+            "failed to createcacheentry: ",
+            "received non-retryable error: ",
+        ] {
+            msg = msg.strip_prefix(prefix).unwrap_or(msg);
+        }
+        if let Some((attempts, tail)) = msg
+            .strip_prefix("failed to make request after ")
+            .and_then(|rest| rest.split_once(" attempts: "))
+        {
+            if !attempts.is_empty() && attempts.bytes().all(|c| c.is_ascii_digit()) {
+                msg = tail;
+            }
+        }
+        let starts = |s: &str, p: &str| {
+            s.strip_prefix(p).is_some_and(|rest| {
+                rest.chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+            })
+        };
+        if starts(msg, "401 unauthorized") || starts(msg, "403 forbidden") {
+            return true;
+        }
+        let status = msg
+            .strip_prefix("http ")
+            .or_else(|| msg.strip_prefix("cache service responded with "))
+            .or_else(|| msg.strip_prefix("failed request: ("))
+            .or_else(|| {
+                msg.strip_prefix("http/")?
+                    .split_once(' ')
+                    .and_then(|(version, s)| {
+                        (!version.is_empty()
+                            && version.bytes().all(|c| c == b'.' || c.is_ascii_digit()))
+                        .then_some(s)
+                    })
+            });
+        status.is_some_and(|s| starts(s, "401") || starts(s, "403"))
+    }
+
     fn retry_seconds(message: &str) -> Option<u64> {
         if let Some((_, rest)) = message.split_once("rate limit will reset in ") {
             if let Some((seconds, unit)) = rest.split_once(' ') {
@@ -206,6 +464,23 @@ pub(crate) mod runtime {
             };
             let expected_miss = format!("Cache not found for input keys: {keys}");
             for line in stdout.lines().chain(stderr.lines()) {
+                if line.starts_with("Cache restore skipped: the effective cache-mode")
+                    || line.starts_with("Cache save skipped: the effective cache-mode")
+                {
+                    denied = true;
+                    continue;
+                }
+                // The v2 SDK masks a failed reservation as a possible race.
+                // Do not create a second reservation after an explicit denial.
+                if let Some(detail) = line.strip_prefix("::debug::Failed to reserve cache: ") {
+                    denied |= denied_response(
+                        &detail
+                            .strip_prefix("Error: ")
+                            .unwrap_or(detail)
+                            .to_ascii_lowercase(),
+                    );
+                    continue;
+                }
                 if line == expected_save {
                     saved = true;
                     continue;
@@ -230,26 +505,7 @@ pub(crate) mod runtime {
                     continue;
                 }
                 let text = msg.to_ascii_lowercase();
-                if text.split_whitespace().any(|word| {
-                    matches!(
-                        word.trim_matches(|c: char| !c.is_ascii_digit()),
-                        "401" | "403"
-                    )
-                }) || [
-                    "cache read denied:",
-                    "cache write denied:",
-                    "401 unauthorized",
-                    "403 forbidden",
-                    "http 401",
-                    "http 403",
-                    "responded with 401",
-                    "responded with 403",
-                    "your cache is now read-only",
-                    "your cache is now read only",
-                ]
-                .iter()
-                .any(|v| text.contains(v))
-                {
+                if denied_response(&text) {
                     denied = true;
                 } else if let Some(seconds) = retry_seconds(&text) {
                     if rate.is_none() || text.contains("rate limit will reset in ") {
@@ -298,14 +554,15 @@ pub(crate) mod runtime {
             }
             let primary = values.get("cache-primary-key").copied() == Some(self.key);
             if let Some(key) = matched {
-                if self.save
-                    || !success
-                    || !primary
-                    || missing
-                    || key.is_empty()
-                    || values.get("cache-hit").copied()
-                        != Some(if key == self.key { "true" } else { "false" })
-                {
+                if !matched_receipt(
+                    self.save,
+                    success,
+                    primary,
+                    missing,
+                    !key.is_empty(),
+                    values.get("cache-hit").copied()
+                        == Some(if key == self.key { "true" } else { "false" }),
+                ) {
                     return Err("invalid Actions Cache restore receipt".into());
                 }
                 return Ok(Response::Match(key.into()));
@@ -364,6 +621,24 @@ pub(crate) mod runtime {
         }
 
         fn run(&mut self, request: Request<'_>) -> Result<Response> {
+            let mode = env::var("ACTIONS_CACHE_MODE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let present = |key| env::var_os(key).is_some_and(|s| !s.is_empty());
+            if !can_run(
+                request.save,
+                !matches!(mode.as_str(), "none" | "write-only"),
+                !matches!(mode.as_str(), "none" | "read"),
+                present("ACTIONS_CACHE_SERVICE_V2"),
+                present("ACTIONS_RESULTS_URL"),
+                present("ACTIONS_RUNTIME_TOKEN"),
+            ) {
+                return Err(
+                    "Actions Cache must permit reads and, for saves, provide a writable v2 runtime"
+                        .into(),
+                );
+            }
             let program = sdk(request.save)?;
             let budget = Instant::now() + Duration::from_secs(if request.lookup { 0 } else { 75 });
             let mut retried = false;
