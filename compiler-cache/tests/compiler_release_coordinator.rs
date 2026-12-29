@@ -681,3 +681,44 @@ fn reads_recover_from_diagnostics_and_retry_date_or_fail_at_the_bound() {
     assert!(client.get("runs", false, false).is_err());
     assert_eq!(client.exec.delays, [20, 2, 4]);
 }
+
+#[test]
+fn http_header_delimiter_precedes_every_byte_in_the_binary_archive() {
+    // The original reader splits once on the first CR? LF CR? LF.
+    let archive = b"PK\x03\x04\xff\r\n\r\nHTTP/2 429\n\n\x00";
+    for divider in ["\r\n\r\n", "\n\n", "\r\n\n", "\n\r\n"] {
+        let mut bytes = b"HTTP/2 200 OK\nContent-Type: application/zip".to_vec();
+        bytes.extend_from_slice(divider.as_bytes());
+        bytes.extend_from_slice(archive);
+        let mut client = api(vec![Some(Output {
+            success: true,
+            stdout: bytes,
+            stderr: Vec::new(),
+        })]);
+        let (body, headers) = client
+            .read("actions/artifacts/7/zip", false, false)
+            .unwrap();
+        assert_eq!(body, archive, "divider {divider:?}");
+        assert_eq!(headers["content-type"], "application/zip");
+    }
+    let mut client = api(vec![response(
+        true,
+        "HTTP/2 200 OK\r\nContent-Type: application/zip",
+        "",
+    )]);
+    assert!(
+        client
+            .read("actions/artifacts/7/zip", false, false)
+            .is_err()
+    );
+}
+
+#[test]
+fn nondecimal_rate_hint_uses_the_original_fallback_delay() {
+    let mut client = api(vec![
+        response(false, "HTTP/2 429\nRetry-After: +1\n\n{}", "limited"),
+        response(true, "HTTP/2 200\n\n[]", ""),
+    ]);
+    client.get("runs", false, false).unwrap();
+    assert_eq!(client.exec.delays, [60]);
+}
