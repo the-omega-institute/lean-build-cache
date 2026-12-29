@@ -425,6 +425,7 @@
             "compiler_writer::compiler_plan_limit_does_not_expand_layout_or_catalog",
             "compiler_ready::runtime::tests::",
             "compiler_schedule::runtime::tests::",
+            "compiler_pending::runtime::tests::",
             "publication_action::",
             "compiler_matrix::",
             "compiler_receipts::runtime::",
