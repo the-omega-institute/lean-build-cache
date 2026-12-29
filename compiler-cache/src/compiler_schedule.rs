@@ -73,60 +73,583 @@ pub mod runtime {
         workers: usize,
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn fronts(graph: &Graph) -> Result<Vec<Names>> {
-        let mut counts = BTreeMap::new();
-        let mut children: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        let mut ready = Names::new();
-        for (n, deps) in graph {
-            counts.insert(n, deps.len());
-            if deps.is_empty() {
-                ready.insert(n.clone());
-            }
-            for dep in deps {
-                if !graph.contains_key(dep) {
-                    return Err("unknown compiler dependency".into());
+    type Counts<'a> = BTreeMap<&'a String, usize>;
+    type Children<'a> = BTreeMap<&'a String, Vec<&'a String>>;
+    type ScheduleResult<T> = std::result::Result<T, &'static str>;
+
+    #[cfg(verus_keep_ghost)]
+    use vstd::{
+        assert_sets_equal_internal, map::assert_maps_equal_internal, std_specs::iter::IteratorSpec,
+    };
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Name = Seq<char>;
+    type Edges = Map<Name,Set<Name>>;
+    type Links = Map<Name,Seq<Name>>;
+    type RowList<'a> = Seq<(&'a String,&'a Names)>;
+
+    spec fn rows_of(rows:RowList) -> Edges
+        decreases rows.len()
+    {
+        if rows.len()==0 {Map::empty()} else {
+            rows_of(rows.drop_first()).insert(rows[0].0@,rows[0].1.deep_view())
+        }
+    }
+
+    spec fn distinct_rows(rows:RowList) -> bool
+        decreases rows.len()
+    {
+        rows.len()==0 || (!rows_of(rows.drop_first()).contains_key(rows[0].0@) && distinct_rows(rows.drop_first()))
+    }
+
+    spec fn names_of(items:Seq<&String>)->Set<Name>
+        decreases items.len()
+    {
+        if items.len()==0 {Set::empty()} else {names_of(items.drop_first()).insert(items[0]@)}
+    }
+
+    spec fn unique(items:Seq<&String>)->bool
+        decreases items.len()
+    {
+        items.len()==0 || (!names_of(items.drop_first()).contains(items[0]@) && unique(items.drop_first()))
+    }
+
+    spec fn kids(children:Links,p:Name)->Seq<Name> {
+        if children.contains_key(p) {children[p]} else {Seq::empty()}
+    }
+
+    spec fn reverse_edges(g:Edges,seen:Set<Name>,links:Links)->bool {
+        forall|p:Name| {
+            let list=#[trigger] kids(links,p);
+            list.no_duplicates() && (forall|k:Name| #[trigger] list.contains(k) == (seen.contains(k) && g[k].contains(p)))
+        }
+    }
+
+    proof fn linked(g:Edges,seen:Set<Name>,k:Name,old_links:Links,links:Links)
+        requires !seen.contains(k),reverse_edges(g,seen,old_links),
+            forall|p:Name| #[trigger] kids(links,p) ==
+                if g[k].contains(p) {kids(old_links,p).push(k)} else {kids(old_links,p)},
+        ensures reverse_edges(g,seen.insert(k),links),
+    {
+        assert forall|p:Name| {
+            let list=#[trigger] kids(links,p);
+            list.no_duplicates() && (forall|name:Name| #[trigger] list.contains(name) == (seen.insert(k).contains(name) && g[name].contains(p)))
+        } by {
+            let prev=kids(old_links,p);
+            assert(prev.no_duplicates());
+            assert(!prev.contains(k));
+            if g[k].contains(p) {
+                assert(prev.push(k).no_duplicates());
+                assert forall|name:Name| #[trigger] prev.push(k).contains(name) ==
+                    (seen.insert(k).contains(name) && g[name].contains(p)) by {
+                    vstd::seq_lib::lemma_seq_contains_after_push(prev,k,name);
+                    assert(prev.contains(name) == (seen.contains(name) && g[name].contains(p)));
                 }
-                children.entry(dep).or_default().push(n);
             }
         }
-        let mut levels = Vec::new();
-        let mut visited = 0;
-        while !ready.is_empty() {
-            let level = std::mem::take(&mut ready);
-            visited += level.len();
-            for n in &level {
-                if let Some(next) = children.get(n) {
-                    for child in next {
-                        let count = counts.get_mut(child).ok_or("missing child")?;
-                        *count -= 1;
-                        if *count == 0 {
-                            ready.insert((*child).clone());
-                        }
+    }
+
+    spec fn valid(g:Edges,seen:Set<Name>)->bool {
+        forall|k:Name| #[trigger] seen.contains(k) ==> g[k].subset_of(g.dom())
+    }
+
+    spec fn initialized(g:Edges,remaining:Edges,c:Map<Name,usize>,links:Links,ready:Set<Name>)->bool {
+        &&& remaining.dom().disjoint(c.dom())
+        &&& remaining.dom().union(c.dom()) == g.dom()
+        &&& forall |k:Name| #[trigger] remaining.contains_key(k) ==> remaining[k]==g[k]
+        &&& valid(g,c.dom())
+        &&& forall |k:Name| #[trigger] c.contains_key(k) ==> c[k]==g[k].len()
+        &&& reverse_edges(g,c.dom(),links)
+        &&& forall |k:Name| #[trigger] ready.contains(k) == (c.contains_key(k) && g[k].is_empty())
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        ensures deps.len()==deps.deep_view().len(), out.is_ok() == deps.deep_view().subset_of(graph.deep_view().dom()),
+            out.is_err() ==> out == Err::<(),&str>("unknown compiler dependency"),
+            out.is_ok() ==> forall|p:Name| #[trigger] kids(final(children).deep_view(),p) ==
+                if deps.deep_view().contains(p) {kids(old(children).deep_view(),p).push(key@)}
+                else {kids(old(children).deep_view(),p)},
+    ))]
+    fn connect<'a, T: ScheduleOps>(
+        graph: &Graph,
+        key: &'a String,
+        deps: &'a Names,
+        children: &mut Children<'a>,
+    ) -> ScheduleResult<()> {
+        let mut it = T::keys(deps);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant deps.len()==deps.deep_view().len(),unique(it.remaining()), names_of(it.remaining()).subset_of(deps.deep_view()),
+                deps.deep_view().difference(names_of(it.remaining())).subset_of(graph.deep_view().dom()),
+                forall|p:Name| #[trigger] kids(children.deep_view(),p) ==
+                    if deps.deep_view().contains(p) && !names_of(it.remaining()).contains(p) {
+                        kids(old(children).deep_view(),p).push(key@)
+                    } else {kids(old(children).deep_view(),p)},
+            decreases it.remaining().len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<Seq<&String>> = verus_exec_expr!(Ghost(it.remaining()));
+            let Some(dep) = it.next() else {
+                return Ok(());
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(names_of(prev@)==names_of(it.remaining()).insert(dep@));
+                assert(!names_of(it.remaining()).contains(dep@));
+                assert(deps.deep_view().contains(dep@));
+            }
+            if !T::has(graph, dep) {
+                return Err("unknown compiler dependency");
+            }
+            #[cfg(verus_keep_ghost)]
+            let old_links: Ghost<Links> = verus_exec_expr!(Ghost(children.deep_view()));
+            T::link(children, dep, key);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|p:Name| #[trigger] kids(children.deep_view(),p) ==
+                    if deps.deep_view().contains(p) && !names_of(it.remaining()).contains(p) {
+                        kids(old(children).deep_view(),p).push(key@)
+                    } else {kids(old(children).deep_view(),p)} by {
+                        assert(kids(old_links@,p) == if deps.deep_view().contains(p) && !names_of(prev@).contains(p)
+                            { kids(old(children).deep_view(),p).push(key@) } else {kids(old(children).deep_view(),p)});
+                    }
+            }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        ensures out.is_ok() == valid(graph.deep_view(),graph.deep_view().dom()),
+            out.is_err() ==> out == Err::<(Counts,Children,Names),&str>("unknown compiler dependency"),
+            out.is_ok() ==> initialized(graph.deep_view(),Map::empty(),out->Ok_0.0.deep_view(),out->Ok_0.1.deep_view(),out->Ok_0.2.deep_view()),
+            graph.deep_view().len()==graph.len(),
+    ))]
+    fn index<T: ScheduleOps>(graph: &Graph) -> ScheduleResult<(Counts<'_>, Children<'_>, Names)> {
+        let mut counts = Counts::new();
+        let mut children = Children::new();
+        let mut ready = Names::new();
+        let mut rows = T::entries(graph);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(counts);
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(children);
+            assert(ready.deep_view().is_empty());
+            assert(reverse_edges(graph.deep_view(),counts.deep_view().dom(),children.deep_view()));
+            vstd::assert_sets_equal!(rows_of(rows.remaining()).dom().union(counts.deep_view().dom()),graph.deep_view().dom());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant graph.deep_view().len()==graph.len(),distinct_rows(rows.remaining()),
+                initialized(graph.deep_view(),rows_of(rows.remaining()),counts.deep_view(),children.deep_view(),ready.deep_view()),
+            decreases rows.remaining().len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<(RowList, Map<Name, usize>, Links)> = verus_exec_expr!(Ghost((
+                rows.remaining(),
+                counts.deep_view(),
+                children.deep_view()
+            )));
+            let Some((key, deps)) = rows.next() else {
+                return Ok((counts, children, ready));
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(rows_of(before@.0) == rows_of(rows.remaining()).insert(key@,deps.deep_view()));
+                assert(!rows_of(rows.remaining()).contains_key(key@));
+                assert(rows_of(before@.0).contains_key(key@));
+                assert(graph.deep_view().dom().contains(key@));
+                assert(graph.deep_view()[key@] == deps.deep_view());
+            }
+            T::set_count(&mut counts, key, deps.len());
+            if deps.len() == 0 {
+                T::insert(&mut ready, key);
+            }
+            if let Err(error) = connect::<T>(graph, key, deps, &mut children) {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(!valid(graph.deep_view(),graph.deep_view().dom()));}
+                return Err(error);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_sets_equal!(rows_of(rows.remaining()).dom().union(counts.deep_view().dom()),graph.deep_view().dom());
+                assert(valid(graph.deep_view(),counts.deep_view().dom()));
+                linked(graph.deep_view(),before@.1.dom(),key@,before@.2,children.deep_view());
+                vstd::assert_sets_equal!(counts.deep_view().dom(),before@.1.dom().insert(key@));
+                assert(rows_of(rows.remaining()).dom().disjoint(counts.deep_view().dom()));
+                assert forall|k:Name| #[trigger] rows_of(rows.remaining()).contains_key(k) implies rows_of(rows.remaining())[k]==graph.deep_view()[k] by {
+                    assert(rows_of(before@.0).contains_key(k));
+                }
+                assert forall|k:Name| #[trigger] ready.deep_view().contains(k) == (counts.deep_view().contains_key(k) && graph.deep_view()[k].is_empty()) by {
+                    if k!=key@ {assert(counts.deep_view().contains_key(k)==before@.1.contains_key(k));}
+                }
+                assert forall|k:Name| #[trigger] counts.deep_view().contains_key(k) implies counts.deep_view()[k]==graph.deep_view()[k].len() by {
+                    if k!=key@ {assert(before@.1.contains_key(k));}
+                }
+            }
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Degrees = Map<Name,usize>;
+
+    spec fn positive(c:Degrees,work:Seq<Name>) -> bool {
+        work.no_duplicates() &&
+        forall|i:int| 0<=i<work.len() ==> c.contains_key(#[trigger] work[i]) && c[work[i]]>0
+    }
+
+    spec fn updated(c:Degrees,live:Set<Name>,touched:Set<Name>,after:Degrees,ready:Set<Name>)->bool {
+        &&& after.dom()==c.dom()
+        &&& forall|n:Name| #[trigger] c.contains_key(n) ==> c[n]==after[n]+if touched.contains(n) {1int} else {0int}
+        &&& forall|n:Name| #[trigger] ready.contains(n) == (live.contains(n) || (touched.contains(n) && after[n]==0))
+    }
+
+    proof fn decrement(c:Degrees,live:Set<Name>,xs:Seq<Name>,i:int,d:Degrees,ready:Set<Name>)
+        requires positive(c,xs),0<=i<xs.len(),updated(c,live,xs.take(i).to_set(),d,ready),
+        ensures d.contains_key(xs[i]), d[xs[i]]>0,
+            updated(c,live,xs.take(i+1).to_set(),d.insert(xs[i],(d[xs[i]]-1) as usize),
+                if d[xs[i]]==1 {ready.insert(xs[i])} else {ready}),
+    {
+        let n=xs[i];
+        assert(!xs.take(i).to_set().contains(n)) by {
+            if xs.take(i).contains(n) {
+                let j=choose |j:int| 0<=j<i && #[trigger] xs.take(i)[j]==n;
+                assert(xs[j]==n);
+            }
+        }
+        xs.lemma_take_succ_push(i);
+        xs.take(i).lemma_push_to_set_commute(n);
+        assert(d.contains_key(n));
+        assert(c[n]==d[n]);
+        vstd::assert_sets_equal!(d.insert(n,(d[n]-1) as usize).dom(),c.dom());
+        let following=if d[n]==1 {ready.insert(n)} else {ready};
+        assert forall|k:Name| #[trigger] following.contains(k)==(live.contains(k) ||
+            (xs.take(i+1).to_set().contains(k) && d.insert(n,(d[n]-1) as usize)[k]==0)) by {
+            assert(ready.contains(k)==(live.contains(k)||(xs.take(i).to_set().contains(k) && d[k]==0)));
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires positive(old(counts).deep_view(),next.deep_view()),
+        ensures out.is_ok(), updated(old(counts).deep_view(),old(ready).deep_view(),next.deep_view().to_set(),
+            final(counts).deep_view(),final(ready).deep_view()),
+    ))]
+    fn release<T: ScheduleOps>(
+        counts: &mut Counts,
+        ready: &mut Names,
+        next: &[&String],
+    ) -> ScheduleResult<()> {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=next.len(),positive(old(counts).deep_view(),next.deep_view()),
+                updated(old(counts).deep_view(),old(ready).deep_view(),next.deep_view().take(i as int).to_set(),
+                    counts.deep_view(),ready.deep_view()),
+            decreases next.len()-i,
+        ))]
+        while i < next.len() {
+            let child = next[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(child@==next.deep_view()[i as int]);
+                decrement(old(counts).deep_view(),old(ready).deep_view(),next.deep_view(),i as int,counts.deep_view(),ready.deep_view());
+            }
+            let Some(count) = T::counter(counts, child) else {
+                return Err("missing child");
+            };
+            *count -= 1;
+            if *count == 0 {
+                T::insert(ready, child);
+            }
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(next.deep_view().take(i as int)==next.deep_view());}
+        Ok(())
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Layers=Seq<Set<Name>>;
+
+    spec fn done(levels:Layers)->Set<Name>
+        decreases levels.len()
+    {
+        if levels.len()==0 { Set::empty() } else { done(levels.drop_last()).union(levels.last()) }
+    }
+
+    spec fn frontier(g:Edges,seen:Set<Name>)->Set<Name> {
+        g.dom().filter(|n:Name| !seen.contains(n) && g[n].subset_of(seen))
+    }
+
+    spec fn layered(g:Edges,levels:Layers)->bool
+        decreases levels.len()
+    {
+        levels.len()==0 || (layered(g,levels.drop_last()) && !levels.last().is_empty()
+            && levels.last()==frontier(g,done(levels.drop_last())))
+    }
+
+    // Include the unprocessed part of the current level while releasing edges.
+    // It stays disjoint from newly enabled children until the level is complete.
+    spec fn wave(g:Edges,seen:Set<Name>,counts:Degrees,ready:Set<Name>)->bool {
+        &&& seen.subset_of(g.dom())
+        &&& counts.dom()==g.dom()
+        &&& forall|n:Name| #[trigger] g.contains_key(n) ==> (
+            counts[n]==g[n].difference(seen).len() && (seen.contains(n) ==> g[n].subset_of(seen)))
+        &&& ready==frontier(g,seen)
+    }
+
+    proof fn start(g:Edges,c:Degrees,links:Links,ready:Set<Name>)
+        requires initialized(g,Map::empty(),c,links,ready),
+        ensures reverse_edges(g,g.dom(),links),wave(g,Set::empty(),c,ready),
+    {
+        assert(c.dom()==g.dom());
+        assert forall|n:Name| #[trigger] g.contains_key(n) implies c[n]==g[n].difference(Set::empty()).len() by {
+            assert(c.contains_key(n));
+            vstd::assert_sets_equal!(g[n].difference(Set::empty()),g[n]);
+        }
+        vstd::assert_sets_equal!(ready,frontier(g,Set::empty()),n=>{
+            assert(c.contains_key(n)==g.contains_key(n));
+            if g.contains_key(n) { assert(g[n].is_empty()==g[n].subset_of(Set::empty())); }
+        });
+    }
+
+    proof fn positive_children(g:Edges,seen:Set<Name>,c:Degrees,live:Set<Name>,links:Links,p:Name)
+        requires wave(g,seen,c,live),live.contains(p),reverse_edges(g,g.dom(),links),
+        ensures positive(c,kids(links,p)),
+    {
+        let xs=kids(links,p);
+        assert(!seen.contains(p));
+        assert forall|i:int| 0<=i<xs.len() implies c.contains_key(#[trigger] xs[i]) && c[xs[i]]>0 by {
+            let k=xs[i];
+            assert(xs.contains(k));
+            assert(g.contains_key(k));
+            assert(g[k].difference(seen).contains(p));
+            if c[k]==0 { g[k].difference(seen).lemma_len0_is_empty(); }
+        }
+    }
+
+    proof fn advance(g:Edges,seen:Set<Name>,c:Degrees,remaining:Set<Name>,ready:Set<Name>,links:Links,p:Name,
+                     after:Degrees,next:Set<Name>)
+        requires wave(g,seen,c,remaining.union(ready)),remaining.contains(p),remaining.disjoint(ready),
+            reverse_edges(g,g.dom(),links),
+            updated(c,ready,kids(links,p).to_set(),after,next),
+        ensures wave(g,seen.insert(p),after,remaining.remove(p).union(next)),remaining.remove(p).disjoint(next),
+    {
+        let later=seen.insert(p);
+        let xs=kids(links,p);
+        assert(remaining.union(ready).contains(p));
+        assert(!seen.contains(p));
+        assert(g[p].subset_of(seen));
+        assert(g.contains_key(p));
+        assert forall|n:Name| #[trigger] g.contains_key(n) implies (
+                after[n]==g[n].difference(later).len() && (later.contains(n) ==> g[n].subset_of(later))) by {
+            assert(c.contains_key(n));
+            assert(xs.contains(n)==g[n].contains(p));
+            let deps=g[n].difference(seen);
+            vstd::assert_sets_equal!(g[n].difference(later),deps.remove(p));
+            if !deps.contains(p) { vstd::assert_sets_equal!(deps,deps.remove(p)); }
+        }
+        assert forall|n:Name| #[trigger] next.contains(n) implies !remaining.contains(n) by {
+            if remaining.contains(n) {
+                assert(remaining.union(ready).contains(n));
+                assert(g[n].subset_of(seen));
+                assert(!xs.contains(n));
+            }
+        }
+        vstd::assert_sets_equal!(remaining.remove(p).union(next),frontier(g,later),n=>{
+            assert(next.contains(n) == (ready.contains(n) || (xs.to_set().contains(n) && after[n]==0)));
+            assert(xs.contains(n)==(g.contains_key(n) && g[n].contains(p)));
+            assert(remaining.union(ready).contains(n)==frontier(g,seen).contains(n));
+            if g.contains_key(n) {
+                assert(after[n]==g[n].difference(later).len());
+                if after[n]==0 {
+                    g[n].difference(later).lemma_len0_is_empty();
+                    assert forall |p:Name| #[trigger] g[n].contains(p) implies later.contains(p) by {
+                        assert(!g[n].difference(later).contains(p));
                     }
                 }
+                if g[n].subset_of(later) {
+                    vstd::assert_sets_equal!(g[n].difference(later),Set::<Name>::empty());
+                    if !g[n].contains(p) { assert(g[n].subset_of(seen)); }
+                }
+                if seen.contains(n) {assert(g[n].subset_of(seen));assert(!g[n].contains(p));}
+                if n==p {assert(!ready.contains(p));assert(!g[n].contains(p));}
+                if g[n].subset_of(seen) { assert(g[n].subset_of(later)); }
+                assert(g[n].subset_of(later) == (after[n]==0));
             }
+            assert(remaining.remove(p).union(next).contains(n) == frontier(g,later).contains(n));
+        });
+    }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn result_for(g:Edges,out:ScheduleResult<Vec<Names>>)->bool {
+        if !valid(g,g.dom()) {out == Err::<Vec<Names>,&str>("unknown compiler dependency")}
+        else {
+            match out {
+                Ok(levels) => layered(g,levels.deep_view()) && done(levels.deep_view())==g.dom(),
+                Err(error) => error=="cyclic compiler schedule" &&
+                    exists |partial:Layers| #[trigger] layered(g,partial) &&
+                        done(partial)!=g.dom() && frontier(g,done(partial)).is_empty(),
+            }
+        }
+    }
+
+    proof fn extend_order(g:Edges,ls:Layers,level:Set<Name>)
+        requires layered(g,ls), done(ls).subset_of(g.dom()), level==frontier(g,done(ls)), !level.is_empty(),
+        ensures layered(g,ls.push(level)), done(ls.push(level))==done(ls).union(level),
+            done(ls).len()+level.len() == done(ls.push(level)).len() <= g.len(),
+    {
+        assert(ls.push(level).drop_last()==ls);
+        assert(level.disjoint(done(ls)));
+        assert(done(ls).disjoint(level));
+        vstd::set_lib::lemma_set_disjoint_lens(done(ls),level);
+        vstd::set_lib::lemma_len_subset(done(ls).union(level),g.dom());
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures result_for(graph.deep_view(),out)))]
+    fn fronts<T: ScheduleOps>(graph: &Graph) -> ScheduleResult<Vec<Names>> {
+        let (mut counts, children, mut ready) = index::<T>(graph)?;
+        let mut levels: Vec<Names> = Vec::new();
+        let mut visited: usize = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            start(graph.deep_view(),counts.deep_view(),children.deep_view(),ready.deep_view());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant
+                graph.deep_view().len()==graph.len(),valid(graph.deep_view(),graph.deep_view().dom()),
+                visited==done(levels.deep_view()).len(),visited<=graph.len(),
+                layered(graph.deep_view(),levels.deep_view()),
+                reverse_edges(graph.deep_view(),graph.deep_view().dom(),children.deep_view()),
+                wave(graph.deep_view(),done(levels.deep_view()),counts.deep_view(),ready.deep_view()),
+            ensures ready.deep_view().is_empty(),
+            decreases graph.len()-visited,
+        ))]
+        loop {
+            let width = T::len(&ready);
+            if width == 0 {
+                break;
+            }
+            let level = T::take(&mut ready);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                extend_order(graph.deep_view(),levels.deep_view(),level.deep_view());
+                vstd::assert_sets_equal!(done(levels.deep_view()).union(level.deep_view().difference(level.deep_view())),done(levels.deep_view()));
+                vstd::assert_sets_equal!(level.deep_view().union(ready.deep_view()),level.deep_view());
+            }
+            visited += width;
+            let mut nodes = T::keys(&level);
+            #[cfg_attr(verus_keep_ghost,verus_spec(
+                invariant
+                    reverse_edges(graph.deep_view(),graph.deep_view().dom(),children.deep_view()),
+                    unique(nodes.remaining()),names_of(nodes.remaining()).subset_of(level.deep_view()),
+                    names_of(nodes.remaining()).disjoint(ready.deep_view()),
+                    wave(graph.deep_view(),done(levels.deep_view()).union(level.deep_view().difference(names_of(nodes.remaining()))),
+                        counts.deep_view(),names_of(nodes.remaining()).union(ready.deep_view())),
+                ensures wave(graph.deep_view(),done(levels.deep_view()).union(level.deep_view()),counts.deep_view(),ready.deep_view()),
+                decreases nodes.remaining().len(),
+            ))]
+            loop {
+                #[cfg(verus_keep_ghost)]
+                let before: Ghost<(Seq<&String>, Degrees, Set<Name>)> = verus_exec_expr!(Ghost((
+                    nodes.remaining(),
+                    counts.deep_view(),
+                    ready.deep_view()
+                )));
+                let Some(n) = nodes.next() else {
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        vstd::assert_sets_equal!(level.deep_view().difference(names_of(before@.0)),level.deep_view());
+                        vstd::assert_sets_equal!(names_of(before@.0).union(ready.deep_view()),ready.deep_view());
+                    }
+                    break;
+                };
+                let next = T::next_keys(&children, n);
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let rem=names_of(before@.0);
+                    assert(rem==names_of(nodes.remaining()).insert(n@));
+                    assert(rem.union(ready.deep_view()).contains(n@));
+                    positive_children(graph.deep_view(),done(levels.deep_view()).union(level.deep_view().difference(rem)),
+                        counts.deep_view(),rem.union(ready.deep_view()),children.deep_view(),n@);
+                }
+                release::<T>(&mut counts, &mut ready, next)?;
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let rem=names_of(before@.0);
+                    let prior=done(levels.deep_view()).union(level.deep_view().difference(rem));
+                    advance(graph.deep_view(),prior,before@.1,rem,before@.2,children.deep_view(),n@,counts.deep_view(),ready.deep_view());
+                    assert(!names_of(nodes.remaining()).contains(n@));
+                    vstd::assert_sets_equal!(rem.remove(n@),names_of(nodes.remaining()));
+                    vstd::assert_sets_equal!(prior.insert(n@),done(levels.deep_view()).union(level.deep_view().difference(names_of(nodes.remaining()))));
+                }
+            }
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<Layers> = verus_exec_expr!(Ghost(levels.deep_view()));
             levels.push(level);
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(levels.deep_view()==prev@.push(level.deep_view()));}
         }
         if visited != graph.len() {
-            return Err("cyclic compiler schedule".into());
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(layered(graph.deep_view(),levels.deep_view()));
+                assert(done(levels.deep_view()) != graph.deep_view().dom());
+            }
+            return Err("cyclic compiler schedule");
         }
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::set_lib::lemma_subset_equality(done(levels.deep_view()),graph.deep_view().dom());}
         Ok(levels)
     }
 
     #[cfg(verus_keep_ghost)]
     verus! {
+    // Standard collections expose their values by String content. The verified
+    // callers perform the edge checks, decrements and grouping decisions.
     trait ScheduleOps: Sized {
-
-
         fn ceil(n:usize,d:usize) -> (r: usize)
             requires d>0, ensures r==(n+d-1)/(d as int);
+        fn keys(set:&Names) -> (r: std::collections::btree_set::Iter<'_,String>)
+            ensures names_of(r.remaining()) == set.deep_view(), unique(r.remaining()), set.len()==set.deep_view().len();
+        fn entries(g:&Graph) -> (r: std::collections::btree_map::Iter<'_,String,Names>)
+            ensures rows_of(r.remaining()) == g.deep_view(), distinct_rows(r.remaining()), g.deep_view().len()==g.len();
+        fn has(graph:&Graph,key:&String) -> (r: bool)
+            ensures r == graph.deep_view().contains_key(key@);
+        fn insert(set:&mut Names,key:&String) -> (r: ())
+            ensures final(set).deep_view()==old(set).deep_view().insert(key@), final(set).len()==final(set).deep_view().len();
+        fn set_count<'a>(counts:&mut Counts<'a>,key:&'a String,value:usize) -> (r: ())
+            ensures final(counts).deep_view()==old(counts).deep_view().insert(key@,value);
+        fn link<'a>(children:&mut Children<'a>,parent:&'a String,child:&'a String) -> (r: ())
+            ensures final(children).deep_view()==old(children).deep_view().insert(parent@,kids(old(children).deep_view(),parent@).push(child@));
+        fn counter<'a,'b>(counts:&'a mut Counts<'b>,key:&String) -> (r: Option<&'a mut usize>)
+            ensures match r {Some(v) => old(counts).deep_view().contains_key(key@) && *v==old(counts).deep_view()[key@] && final(counts).deep_view()==old(counts).deep_view().insert(key@,*final(v)), None => !old(counts).deep_view().contains_key(key@)};
+        fn next_keys<'a,'b>(rows:&'a Children<'b>,key:&String) -> (r: &'a [&'b String])
+            ensures r.deep_view()==kids(rows.deep_view(),key@);
+        fn len(set:&Names) -> (r: usize)
+            ensures r==set.deep_view().len();
+        fn take(set:&mut Names) -> (r: Names)
+            ensures r==*old(set),final(set).deep_view()==Set::<Name>::empty();
     }
     }
 
     #[cfg(not(verus_keep_ghost))]
     trait ScheduleOps: Sized {
         fn ceil(n: usize, d: usize) -> usize;
+        fn keys(set: &Names) -> std::collections::btree_set::Iter<'_, String>;
+        fn entries(g: &Graph) -> std::collections::btree_map::Iter<'_, String, Names>;
+        fn has(graph: &Graph, key: &String) -> bool;
+        fn insert(set: &mut Names, key: &String) -> ();
+        fn set_count<'a>(counts: &mut Counts<'a>, key: &'a String, value: usize) -> ();
+        fn link<'a>(children: &mut Children<'a>, parent: &'a String, child: &'a String) -> ();
+        fn counter<'a, 'b>(counts: &'a mut Counts<'b>, key: &String) -> Option<&'a mut usize>;
+        fn next_keys<'a, 'b>(rows: &'a Children<'b>, key: &String) -> &'a [&'b String];
+        fn len(set: &Names) -> usize;
+        fn take(set: &mut Names) -> Names;
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -134,6 +657,46 @@ pub mod runtime {
         // verus-boundary 56966a350d08548ee661a70a513399daf5fdbed306ff8f85dbe53b5e4e65533f Use std usize::div_ceil with a verified positive divisor.
         fn ceil(n: usize, d: usize) -> usize {
             n.div_ceil(d)
+        }
+        // verus-boundary 8ff4c78452cb922f445cb98b083b11f1b7d20c61eeec84aac9c28b2048f4267f Observe std BTreeSet iteration exactly once per String value.
+        fn keys(set: &Names) -> std::collections::btree_set::Iter<'_, String> {
+            set.iter()
+        }
+        // verus-boundary 385f2ed1a91367129c5eee1911f4dd10c67c4dcd59d7772325eb0dd78ce4c115 Observe std BTreeMap entries with their original dependency sets and unique String keys.
+        fn entries(g: &Graph) -> std::collections::btree_map::Iter<'_, String, Names> {
+            g.iter()
+        }
+        // verus-boundary 1bd270821a986c899624f2be08850c324085bd16a7c1f9118026f88f011b7cce Observe std map membership by String content.
+        fn has(graph: &Graph, key: &String) -> bool {
+            graph.contains_key(key)
+        }
+        // verus-boundary 17402cfb73010f6b3082e6c44aea33da91a202738976c8f205fca8e1ef79917b Observe insertion of one cloned String in the std set.
+        fn insert(set: &mut Names, key: &String) -> () {
+            set.insert(key.clone());
+        }
+        // verus-boundary c10b2ee0dcaf139f2650ce7e981a3d036ef1a655aa6f098084f725aca83abeec Assume std map insertion associates the supplied count with its borrowed key.
+        fn set_count<'a>(counts: &mut Counts<'a>, key: &'a String, value: usize) -> () {
+            counts.insert(key, value);
+        }
+        // verus-boundary 3b381f5d690cea025109fe26e2bc9e298b1206346ac8fcca3faae39d582b9bb3 Assume std entry/or_default appends one borrowed child to the specified parent list.
+        fn link<'a>(children: &mut Children<'a>, parent: &'a String, child: &'a String) -> () {
+            children.entry(parent).or_default().push(child);
+        }
+        // verus-boundary ba262a292fd7742f38f1eb66a61cf438e305d8a1a1cd9cbe9cad7a47f620d7bb Borrow one std map element by String content, preserving all other counts.
+        fn counter<'a, 'b>(counts: &'a mut Counts<'b>, key: &String) -> Option<&'a mut usize> {
+            counts.get_mut(key)
+        }
+        // verus-boundary f5bfcc5fb23425cb1b9e6b096e6bc3d0adff5875de76a6319242e7b3fa4ef9ff Observe an optional std adjacency row as a borrowed slice, empty if absent.
+        fn next_keys<'a, 'b>(rows: &'a Children<'b>, key: &String) -> &'a [&'b String] {
+            rows.get(key).map(Vec::as_slice).unwrap_or_default()
+        }
+        // verus-boundary 5ee9de8e33247598fe2ea957e92fd31a259e52c9f6e5f40120462c9917be3b2d Use std BTreeSet cardinality by String content.
+        fn len(set: &Names) -> usize {
+            set.len()
+        }
+        // verus-boundary edb4ae5cd4f291416734445338cad622a96be4b43f9cc99663eb65339ff99a59 Use std mem::take to move out the set and leave the empty default.
+        fn take(set: &mut Names) -> Names {
+            std::mem::take(set)
         }
     }
 
@@ -207,7 +770,7 @@ pub mod runtime {
         }
         let mut result = Vec::new();
         let mut narrow = Names::new();
-        for mut ready in fronts(&edges)? {
+        for mut ready in fronts::<Graph>(&edges)? {
             let reserved = anchor.is_some_and(|n| ready.remove(n));
             if reserved {
                 if !narrow.is_empty() {
@@ -374,7 +937,7 @@ pub mod runtime {
         let mut identities = BTreeMap::<String, String>::new();
         let mut foundation = Names::new();
         let mut scope = Mask::default();
-        for n in fronts(&sel.graph)?.into_iter().flatten() {
+        for n in fronts::<Graph>(&sel.graph)?.into_iter().flatten() {
             let mut mask = Mask::default();
             mask.add(ordinal[&n]);
             let mut cold = Names::new();
@@ -543,7 +1106,7 @@ pub mod runtime {
 
         fn layers(rows: Value) -> std::result::Result<Vec<Names>, String> {
             let graph: Graph = serde_json::from_value(rows).unwrap();
-            fronts(&graph).map_err(|e| e.to_string())
+            fronts::<Graph>(&graph).map_err(|e| e.to_string())
         }
 
         #[test]
