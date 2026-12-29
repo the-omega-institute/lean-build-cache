@@ -552,17 +552,24 @@ struct Observed {
     id: u64,
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn decision(id:u64,matrix:bool,batches:&[u64],distinct:usize,row:&Observed,matched:bool,exact:bool,jobs:bool)->Read{
     if id==0 || batches.len()==0 || batches.len()>256 || (!matrix && batches.len()!=1)
        || distinct!=batches.len() || (exists |i:int|0<=i<batches.len() && batches@[i]==0){
-        out==Read::Invalid
-    } else if !matrix && !row.terminal && !row.empty {out==Read::Pending}
-    else if !matched && !exact {out==Read::FetchRun}
-    else if id!=row.id || (matrix && row.attempt==Some(false)) || (!matched && row.terminal) {out==Read::Untrusted}
-    else if !matched || (!row.terminal && !row.active) {out==Read::Pending}
-    else if !matrix {out==Read::Serial(batches@[0])}
-    else if !jobs {out==Read::FetchJobs}
-    else {out==Read::Matrix},
+        Read::Invalid
+    } else if !matrix && !row.terminal && !row.empty {Read::Pending}
+    else if !matched && !exact {Read::FetchRun}
+    else if id!=row.id || (matrix && row.attempt==Some(false)) || (!matched && row.terminal) {Read::Untrusted}
+    else if !matched || (!row.terminal && !row.active) {Read::Pending}
+    else if !matrix {Read::Serial(batches@[0])}
+    else if !jobs {Read::FetchJobs}
+    else {Read::Matrix}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==decision(id,matrix,batches,distinct,row,matched,exact,jobs),
     out is Matrix ==> matched && matrix && jobs && id==row.id && id>0 && row.attempt!=Some(false) && 1<=batches.len()<=256,
 ))]
 fn classify(
@@ -624,6 +631,283 @@ fn emit<T, E, Out: FnOnce(T), ErrOut: FnOnce(E)>(
     }
 }
 
+type Index<'a, J> = std::collections::BTreeMap<&'a str, &'a J>;
+
+#[derive(Debug, PartialEq, Eq)]
+enum JobError<'a> {
+    Unnamed,
+    Rejected(&'a str),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Job:Sized{
+    spec fn title(&self)->Option<&str>;
+    spec fn owner(&self)->u64;
+    spec fn attempt(&self)->Option<bool>;
+    spec fn tracked(name:&str)->bool;
+    spec fn label(batch:u64)->Seq<char>;
+    spec fn entries<'a>(m:&Index<'a,Self>)->Map<Seq<char>,&'a Self>;
+    spec fn finished(&self)->bool;
+    spec fn status(&self)->Option<&str>;
+
+    fn copy_status(s:&str)->(v:String) ensures v@==s@;
+    fn missing_status(s:&str)->(v:String) ensures v@=="missing completed job in "@+s@+" matrix"@;
+    fn name(&self)->(v:Option<&str>) ensures v==self.title();
+    fn metadata(&self)->(v:(u64,Option<bool>)) ensures v==(self.owner(),self.attempt());
+    fn is_batch(name:&str)->(v:bool) ensures v==Self::tracked(name);
+    fn empty<'a>()->(m:Index<'a,Self>) ensures Self::entries(&m)==Map::<Seq<char>,&Self>::empty();
+    fn put<'a>(&'a self,m:&mut Index<'a,Self>,key:&'a str)->(v:bool)
+        ensures v==!Self::entries(old(m)).dom().contains(key@),
+            Self::entries(final(m))==Self::entries(old(m)).insert(key@,self);
+    fn get<'a>(m:&Index<'a,Self>,batch:u64)->(v:Option<&'a Self>)
+        ensures v==lookup(Self::entries(m),Self::label(batch));
+    fn completed(&self)->(v:bool) ensures v==self.finished();
+    fn outcome(&self)->(v:Option<&str>) ensures v==self.status();
+}
+
+spec fn lookup<'a,J>(table:Map<Seq<char>,&'a J>,key:Seq<char>)->Option<&'a J> {
+    if table.dom().contains(key){Some(table[key])}else{None}
+}
+
+spec fn scan<'a,J:Job>(jobs:Seq<J>,identifier:u64,seen:Map<Seq<char>,&'a J>)->Result<Map<Seq<char>,&'a J>,JobError<'a>>
+    decreases jobs.len()
+{
+    if jobs.len()==0 {Ok(seen)} else {
+        let job=&jobs[0];
+        match job.title(){
+            None=>Err(JobError::Unnamed),
+            Some(name)=>if !J::tracked(name) {scan(jobs.drop_first(),identifier,seen)}
+            else if job.owner()!=identifier || job.attempt()==Some(false) || seen.dom().contains(name@) {
+                Err(JobError::Rejected(name))
+            } else {scan(jobs.drop_first(),identifier,seen.insert(name@,job))}
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Job: Sized {
+    fn copy_status(s: &str) -> String;
+    fn missing_status(s: &str) -> String;
+    fn name(&self) -> Option<&str>;
+    fn metadata(&self) -> (u64, Option<bool>);
+    fn is_batch(name: &str) -> bool;
+    fn empty<'a>() -> Index<'a, Self>;
+    fn put<'a>(&'a self, m: &mut Index<'a, Self>, key: &'a str) -> bool;
+    fn get<'a>(m: &Index<'a, Self>, batch: u64) -> Option<&'a Self>;
+    fn completed(&self) -> bool;
+    fn outcome(&self) -> Option<&str>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    scan::<J>(jobs@,identifier,Map::empty())==match out {
+        Ok(indexed)=>Ok(J::entries(&indexed)),Err(e)=>Err(e)
+    },
+))]
+fn index_jobs<J: Job>(jobs: &[J], identifier: u64) -> Result<Index<'_, J>, JobError<'_>> {
+    let mut indexed = J::empty();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(jobs@.skip(0)==jobs@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=jobs.len(),
+           scan::<J>(jobs@.skip(i as int),identifier,J::entries(&indexed))==scan::<J>(jobs@,identifier,Map::empty()),
+        decreases jobs.len()-i,
+    ))]
+    while i < jobs.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(jobs@.skip(i as int)[0]==jobs@[i as int]);
+            assert(jobs@.skip(i as int).drop_first()==jobs@.skip(i+1));
+        }
+        let job = &jobs[i];
+        let Some(name) = job.name() else {
+            return Err(JobError::Unnamed);
+        };
+        if J::is_batch(name) {
+            let (id, attempt) = job.metadata();
+            if !belongs(identifier, id, first(attempt), job.put(&mut indexed, name)) {
+                return Err(JobError::Rejected(name));
+            }
+        }
+        i += 1;
+    }
+    Ok(indexed)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Rows = Seq<(u64,Seq<char>)>;
+spec fn wire(rows:Seq<(u64,String)>)->Rows {rows.map(|i:int,x:(u64,String)|(x.0,x.1@))}
+
+spec fn append_status(batch:u64,info:Option<&str>,missing:bool,rows:Rows)->Option<Rows> {
+    match info {
+        None=>None,
+        Some(text)=>Some(rows.push((batch,if missing {"missing completed job in "@ + text@ + " matrix"@} else {text@}))),
+    }
+}
+
+spec fn gather<J:Job>(index:Map<Seq<char>,&J>,batches:Seq<u64>,terminal:bool,overall:Option<&str>,rows:Rows)->Option<Rows>
+    decreases batches.len()
+{
+    if batches.len()==0 {Some(rows)} else {
+        let batch=batches[0];
+        let found=lookup(index,J::label(batch));
+        let next=if found is Some && found.unwrap().finished() {
+            append_status(batch,found.unwrap().status(),false,rows)
+        } else if terminal {append_status(batch,overall,true,rows)} else {Some(rows)};
+        match next {
+            None=>None,
+            Some(more)=>gather::<J>(index,batches.drop_first(),terminal,overall,more),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match out {
+        Ok(rows)=>gather::<J>(J::entries(indexed),batches@,terminal,overall,Seq::empty())==Some(wire(rows@)),
+        Err(e)=>e@=="missing compiler conclusion"@ && gather::<J>(J::entries(indexed),batches@,terminal,overall,Seq::empty()) is None,
+    },
+))]
+fn outcomes<J: Job>(
+    indexed: &Index<'_, J>,
+    batches: &[u64],
+    terminal: bool,
+    overall: Option<&str>,
+) -> Result<Vec<(u64, String)>, &'static str> {
+    let mut rows = Vec::new();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(batches@.skip(0)==batches@);assert(wire(rows@)==Seq::<(u64,Seq<char>)>::empty());}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=batches.len(),
+            gather::<J>(J::entries(indexed),batches@.skip(i as int),terminal,overall,wire(rows@))==gather::<J>(J::entries(indexed),batches@,terminal,overall,Seq::empty()),
+        decreases batches.len()-i,
+    ))]
+    while i < batches.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(batches@.skip(i as int)[0]==batches@[i as int]);
+            assert(batches@.skip(i as int).drop_first()==batches@.skip(i+1));
+        }
+        let batch = batches[i];
+        let job = J::get(indexed, batch);
+        let complete = match job {
+            Some(j) => j.completed(),
+            None => false,
+        };
+        if resolved(complete, terminal) {
+            let text = match job {
+                Some(j) if complete => match conclusion(j.outcome()) {
+                    Ok(s) => J::copy_status(s),
+                    Err(e) => return Err(e),
+                },
+                _ => match conclusion(overall) {
+                    Ok(s) => J::missing_status(s),
+                    Err(e) => return Err(e),
+                },
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(wire(rows@.push((batch,text)))==wire(rows@).push((batch,text@)));
+            }
+            rows.push((batch, text));
+        }
+        i += 1;
+    }
+    Ok(rows)
+}
+
+enum Reply<'a> {
+    Invalid,
+    Untrusted,
+    FetchRun,
+    FetchJobs,
+    Incomplete(&'static str),
+    BadJob(JobError<'a>),
+    Results(Vec<(u64, String)>),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn presents(out:Reply,rows:Option<Rows>)->bool {
+    match out {
+        Reply::Results(v)=>rows==Some(wire(v@)),
+        Reply::Incomplete(e)=>rows is None && e@=="missing compiler conclusion"@,
+        _=>false,
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match decision(id,matrix,batches,distinct,row,matched,exact,jobs is Some){
+        Read::Invalid=>out is Invalid,
+        Read::Pending=>presents(out,Some(Seq::empty())),
+        Read::FetchRun=>out is FetchRun,
+        Read::Untrusted=>out is Untrusted,
+        Read::FetchJobs=>out is FetchJobs,
+        Read::Serial(batch)=>presents(out,append_status(batch,overall,false,Seq::empty())),
+        Read::Matrix=>jobs is Some && match scan::<J>(jobs.unwrap()@,id,Map::empty()){
+            Err(e)=>match out {Reply::BadJob(x)=>x==e,_=>false},
+            Ok(table)=>presents(out,gather::<J>(table,batches@,row.terminal,overall,Seq::empty())),
+        }
+    },
+))]
+fn answer<'a, J: Job>(
+    id: u64,
+    matrix: bool,
+    batches: &[u64],
+    distinct: usize,
+    row: &Observed,
+    matched: bool,
+    exact: bool,
+    jobs: Option<&'a [J]>,
+    overall: Option<&str>,
+) -> Reply<'a> {
+    match classify(
+        id,
+        matrix,
+        batches,
+        distinct,
+        row,
+        matched,
+        exact,
+        jobs.is_some(),
+    ) {
+        Read::Invalid => Reply::Invalid,
+        Read::Pending => {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(wire(Seq::empty())==Seq::empty());}
+            Reply::Results(Vec::new())
+        }
+        Read::FetchRun => Reply::FetchRun,
+        Read::Untrusted => Reply::Untrusted,
+        Read::FetchJobs => Reply::FetchJobs,
+        Read::Serial(batch) => match conclusion(overall) {
+            Err(e) => Reply::Incomplete(e),
+            Ok(s) => {
+                let mut rows = Vec::new();
+                rows.push((batch, J::copy_status(s)));
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(wire(rows@)==Seq::empty().push((batch,s@)));}
+                Reply::Results(rows)
+            }
+        },
+        Read::Matrix => {
+            let indexed = match index_jobs(jobs.unwrap(), id) {
+                Ok(indexed) => indexed,
+                Err(e) => return Reply::BadJob(e),
+            };
+            match outcomes(&indexed, batches, row.terminal, overall) {
+                Ok(rows) => Reply::Results(rows),
+                Err(e) => Reply::Incomplete(e),
+            }
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -653,6 +937,52 @@ pub(crate) mod runtime {
             }
         }
     }
+    impl Job for Value {
+        // verus-boundary 1274068b5ec2eab36b8ee30803700739f6dbbc07fd18cbba2eaeaab3779a3194 Copy a borrowed string with the original UTF-8 bytes using str::to_owned.
+        fn copy_status(s: &str) -> String {
+            s.to_owned()
+        }
+        // verus-boundary 10b433e422271dde39fcc029bb501283ccc13012f0aecddf18c58021969493d2 Interpolate the matrix conclusion in the fixed diagnostic format.
+        fn missing_status(s: &str) -> String {
+            format!("missing completed job in {s} matrix")
+        }
+        // verus-boundary f27663f4f481b2c773ca4a1aa4b1e0ca06188a62a171269866eb5cb29f97b2bb Read the optional name as an exact JSON string.
+        fn name(&self) -> Option<&str> {
+            self["name"].as_str()
+        }
+        // verus-boundary 3845b2b33730ce441848e8e2f65f48a2ffeae4ecdd5780b7e2a65d61743db103 Read the unsigned run_id or zero, and distinguish absent run_attempt from the equality of a present value to integer one.
+        fn metadata(&self) -> (u64, Option<bool>) {
+            (
+                self["run_id"].as_u64().unwrap_or(0),
+                self.get("run_attempt").map(|x| x == 1),
+            )
+        }
+        // verus-boundary 85d1856d0bad51380322ce8e660da16f2eb0ee61c60c5214387b37970ac7b156 Observe str::starts_with for the exact compiler batch prefix including its final space.
+        fn is_batch(name: &str) -> bool {
+            name.starts_with("compiler batch ")
+        }
+        // verus-boundary b984f1f913e677dad15f70d130eefa185ba97939a20ef33df0c76febf1ad6490 Construct the empty standard BTreeMap of borrowed job names and rows.
+        fn empty<'a>() -> Index<'a, Self> {
+            BTreeMap::new()
+        }
+        // verus-boundary 7c9f704134623e1855c3e9356a13c709e716de391b96a7f48be0ffcc46b7ea2b Expose the previous absence and updated binding returned by BTreeMap::insert for this exact name.
+        fn put<'a>(&'a self, m: &mut Index<'a, Self>, key: &'a str) -> bool {
+            m.insert(key, self).is_none()
+        }
+        // verus-boundary 754436b682bf6ab39afff6a6d508bcf1d5929e8c08ef483d3c3a7b6695e95e47 Use the original decimal label and BTreeMap::get by string content to borrow the corresponding job.
+        fn get<'a>(m: &Index<'a, Self>, batch: u64) -> Option<&'a Self> {
+            m.get(format!("compiler batch {batch}").as_str()).copied()
+        }
+        // verus-boundary 35c01889225f81444407e3af7c9aaefa5225d209ce37f55bafed5735c24fe807 Observe equality of the JSON status to completed.
+        fn completed(&self) -> bool {
+            self["status"] == "completed"
+        }
+        // verus-boundary 874a82ea292523e6a53a42a78d51222c93389ab521755e9428b23f3fb4f84df1 Read the optional conclusion as a JSON string without coercion.
+        fn outcome(&self) -> Option<&str> {
+            self["conclusion"].as_str()
+        }
+    }
+
     #[derive(Deserialize)]
     struct Poll {
         identifier: u64,
@@ -664,6 +994,7 @@ pub(crate) mod runtime {
         jobs: Option<Vec<Value>>,
     }
 
+    // verus-boundary 47ea16e192518dadea0d08baac3f0d41afd883d4d210605470f41f0b132d5497 Read the JSON status fields and the standard BTreeSet cardinality, pass observations into answer and render its reply as the original JSON or diagnostic.
     fn results(dispatch: &Dispatch, poll: Poll) -> Result<Value> {
         let Poll {
             identifier,
@@ -681,7 +1012,7 @@ pub(crate) mod runtime {
             attempt: row.get("run_attempt").map(|x| x == 1),
             id: row["id"].as_u64().unwrap_or(0),
         };
-        match classify(
+        match answer(
             identifier,
             matrix,
             &batches,
@@ -689,58 +1020,21 @@ pub(crate) mod runtime {
             &observed,
             dispatch.matched(&row).is_some(),
             exact,
-            jobs.is_some(),
+            jobs.as_deref(),
+            row.outcome(),
         ) {
-            Read::Invalid => return Err("invalid compiler poll".into()),
-            Read::Pending => return Ok(json!({"results":[]})),
-            Read::FetchRun => return Ok(json!({"fetch":"run"})),
-            Read::Untrusted => {
-                return Err(format!("untrusted compiler workflow run {identifier}").into());
-            }
-            Read::Serial(batch) => {
-                return Ok(json!({"results":[[batch,conclusion(row["conclusion"].as_str())?]]}));
-            }
-            Read::FetchJobs => return Ok(json!({"fetch":"jobs"})),
-            Read::Matrix => {}
+            Reply::Invalid => Err("invalid compiler poll".into()),
+            Reply::Untrusted => Err(format!("untrusted compiler workflow run {identifier}").into()),
+            Reply::FetchRun => Ok(json!({"fetch":"run"})),
+            Reply::FetchJobs => Ok(json!({"fetch":"jobs"})),
+            Reply::Results(rows) => Ok(json!({"results":rows})),
+            Reply::Incomplete(e) => Err(e.into()),
+            Reply::BadJob(JobError::Unnamed) => Err("missing job name".into()),
+            Reply::BadJob(JobError::Rejected(name)) => Err(format!(
+                "ambiguous or untrusted job {name} in compiler run {identifier}"
+            )
+            .into()),
         }
-        let jobs = jobs.unwrap_or_default();
-        let terminal = observed.terminal;
-        let mut indexed = BTreeMap::new();
-        for job in &jobs {
-            let name = job["name"].as_str().ok_or("missing job name")?;
-            if !name.starts_with("compiler batch ") {
-                continue;
-            }
-            if !belongs(
-                identifier,
-                job["run_id"].as_u64().unwrap_or(0),
-                first(job.get("run_attempt").map(|x| x == 1)),
-                indexed.insert(name, job).is_none(),
-            ) {
-                return Err(format!(
-                    "ambiguous or untrusted job {name} in compiler run {identifier}"
-                )
-                .into());
-            }
-        }
-        let mut outcomes = Vec::new();
-        for batch in batches {
-            let name = format!("compiler batch {batch}");
-            let completed = indexed
-                .get(name.as_str())
-                .filter(|job| job["status"] == "completed");
-            if resolved(completed.is_some(), terminal) {
-                let status = match completed {
-                    Some(job) => conclusion(job["conclusion"].as_str())?.to_owned(),
-                    None => format!(
-                        "missing completed job in {} matrix",
-                        conclusion(row["conclusion"].as_str())?
-                    ),
-                };
-                outcomes.push((batch, status));
-            }
-        }
-        Ok(json!({"results":outcomes}))
     }
 
     // verus-boundary 7415b125d7fb2d133c348a1781f703ebcc41e7dd9cb5065b59eff83b7f9ad96c Read request JSON, compare the two OsStr selectors, and encode each decision of Dispatch::request or pass the decoded poll to results. Preserve the difference between an error value and a failed command.
@@ -882,6 +1176,70 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn matrix_checks_every_batch_name_before_using_any_conclusion() {
+            let d = Dispatch {
+                workflow_id: 1,
+                title: "compile".into(),
+                repo: "r".into(),
+            };
+            let mut row = json!({"id":32,"actor":{"login":"github-actions[bot]"},"event":"workflow_dispatch","workflow_id":1,
+                "display_title":"compile","head_branch":crate::publication_policy::BRANCH,
+                "repository":{"full_name":"r"},"head_repository":{"full_name":"r"},"status":"in_progress"});
+            let check = |row: &Value, jobs: Value| {
+                results(&d,serde_json::from_value(json!({"identifier":32,"matrix":true,"batches":[7,2,99],"row":row,"jobs":jobs})).unwrap())
+                .map_err(|e|e.to_string())
+            };
+            let mut seven = json!({"name":"compiler batch 7","run_id":32,"status":"completed"});
+            let two = json!({"name":"compiler batch 2","run_id":32,"run_attempt":1,"status":"completed","conclusion":"success"});
+            let bad = json!({"name":"compiler batch 1","run_id":32,"run_attempt":null});
+            assert_eq!(
+                check(&row, json!([seven, {}, bad])),
+                Err("missing job name".into())
+            );
+            assert_eq!(
+                check(&row, json!([seven, bad, {}])),
+                Err("ambiguous or untrusted job compiler batch 1 in compiler run 32".into())
+            );
+            assert_eq!(
+                check(&row, json!([two, seven, two])),
+                Err("ambiguous or untrusted job compiler batch 2 in compiler run 32".into())
+            );
+            assert_eq!(
+                check(&row, json!([two, seven])),
+                Err("missing compiler conclusion".into())
+            );
+            seven["conclusion"] = json!("cancelled");
+            let other = json!({"name":"compiler batch","run_id":0});
+            let queued = json!({"name":"compiler batch 99","run_id":32,"status":"queued","conclusion":"success"});
+            let jobs = json!([two, queued, other, seven]);
+            assert_eq!(
+                check(&row, jobs.clone()),
+                Ok(json!({"results":[[7,"cancelled"],[2,"success"]]}))
+            );
+            row["status"] = json!("completed");
+            assert_eq!(
+                check(&row, jobs.clone()),
+                Err("missing compiler conclusion".into())
+            );
+            row["conclusion"] = json!("failure");
+            assert_eq!(
+                check(&row, jobs),
+                Ok(
+                    json!({"results":[[7,"cancelled"],[2,"success"],[99,"missing completed job in failure matrix"]]})
+                )
+            );
+        }
+
+        #[test]
+        fn all_256_jobs_can_finish_out_of_listing_order() {
+            let jobs:Vec<_>=(1..=256u64).rev().map(|b|json!({"name":format!("compiler batch {b}"),"run_id":8,"status":"completed","conclusion":b.to_string()})).collect();
+            let indexed = index_jobs(&jobs, 8).unwrap();
+            let batches: Vec<_> = (1..=256u64).collect();
+            let expected: Vec<_> = batches.iter().map(|b| (*b, b.to_string())).collect();
+            assert_eq!(outcomes(&indexed, &batches, true, None).unwrap(), expected);
+        }
 
         #[test]
         fn batch_limits_and_input_errors_precede_run_lookup() {
