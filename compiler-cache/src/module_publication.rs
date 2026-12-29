@@ -48,10 +48,12 @@ fn valid_workers(n: u64) -> bool {
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
-    ok == (compiler && plan && current && !overlay)
+    ok == (compiler && plan && (current || (bound && lake_root)) && !overlay)
 ))]
-fn checkout_capable(compiler: bool, plan: bool, current: bool, overlay: bool) -> bool {
-    compiler && plan && current && !overlay
+fn checkout_capable(
+    compiler: bool, plan: bool, current: bool, bound: bool, lake_root: bool, overlay: bool,
+) -> bool {
+    compiler && plan && (current || (bound && lake_root)) && !overlay
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(seed => ensures seed == (
@@ -143,28 +145,30 @@ pub mod runtime {
     }
 
     fn check_writer(report: bool, worker: bool) -> Result<()> {
+        use crate::publication_policy::{BRANCH, REPO};
         let repo = input("GITHUB_REPOSITORY")?;
         let name = if report { "report" } else { "cache" };
+        let reference = format!("refs/heads/{BRANCH}");
         let workflow =
-            format!("{repo}/.github/workflows/{name}-release-publish.yml@refs/heads/dev");
+            format!("{REPO}/.github/workflows/{name}-release-publish.yml@{reference}");
         let event = input("GITHUB_EVENT_NAME")?;
         let current = input("GITHUB_WORKFLOW_REF")?;
         let matching = if worker {
             unit_writer(
-                repo == "the-omega-institute/trureturing",
+                repo == REPO,
                 current == workflow,
                 current
                     == format!(
-                        "{repo}/.github/workflows/ci-lean-generation-compile.yml@refs/heads/dev"
+                        "{REPO}/.github/workflows/ci-lean-generation-compile.yml@{reference}"
                     ),
                 event == "workflow_dispatch",
             )
         } else {
-            !repo.is_empty() && current == workflow
+            repo == REPO && current == workflow
         };
         if !publisher(
             report,
-            input("GITHUB_REF")? == "refs/heads/dev",
+            input("GITHUB_REF")? == reference,
             input("GITHUB_REF_PROTECTED")? == "true",
             input("STRATALINT_CACHE_WRITES")? == "true",
             matching,
@@ -173,7 +177,7 @@ pub mod runtime {
             event == "workflow_run",
             event == "push",
         ) {
-            return Err("shared cache writes require the protected dev Release publisher".into());
+            return Err(format!("shared cache writes require the protected {BRANCH} Release publisher").into());
         }
         Ok(())
     }
@@ -425,6 +429,8 @@ pub mod runtime {
                     kind == "compiler",
                     op == "module-plan",
                     std::path::Path::new("src/D5Checks/host_lake.py").is_file(),
+                    option_env!("LEAN_CACHE_REPOSITORY").is_some(),
+                    std::path::Path::new("lakefile.toml").is_file(),
                     std::path::Path::new("src/OmegaChecks/strict_lake.py").is_file(),
                 ) {
                     response["checkout"] = json!(true);

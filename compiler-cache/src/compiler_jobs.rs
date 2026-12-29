@@ -116,7 +116,7 @@ pub(crate) mod runtime {
                 row["display_title"] == self.title,
                 row["actor"]["login"] == "github-actions[bot]",
                 row["event"] == "workflow_dispatch",
-                row["head_branch"] == "dev",
+                row["head_branch"] == crate::publication_policy::BRANCH,
                 row["repository"]["full_name"] == self.repo,
                 row["head_repository"]["full_name"] == self.repo,
             )

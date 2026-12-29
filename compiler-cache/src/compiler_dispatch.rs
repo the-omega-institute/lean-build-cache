@@ -198,7 +198,7 @@ pub(crate) mod runtime {
         if !assignment.is_ascii() {
             return Err("invalid dispatch encoding".into());
         }
-        let mut payload = json!({"ref":"dev","return_run_details":true,
+        let mut payload = json!({"ref":crate::publication_policy::BRANCH,"return_run_details":true,
             "inputs":{"parent_run":parent_run,"parent_attempt":parent_attempt,"source":source,
             "batch":batch.to_string(),"phase":phase,"assignment":assignment}});
         let limit = dispatch_limit.unwrap_or(65_535);

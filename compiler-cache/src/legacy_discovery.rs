@@ -174,13 +174,19 @@ pub(crate) mod runtime {
         Some(json!({"digest":digest,"source":source,"advertised":keys}))
     }
     fn page(prefix: &str, cursor: Option<&str>) -> Result<Value> {
-        const QUERY: &str = r#"query($prefix:String!, $cursor:String){repository(owner:"the-omega-institute", name:"trureturing"){refs(refPrefix:"refs/tags/",query:$prefix,first:100,after:$cursor){nodes{name target{... on Tag{message target{oid}}}} pageInfo{endCursor hasNextPage}}}}"#;
+        const QUERY: &str = r#"query($owner:String!, $name:String!, $prefix:String!, $cursor:String){repository(owner:$owner, name:$name){refs(refPrefix:"refs/tags/",query:$prefix,first:100,after:$cursor){nodes{name target{... on Tag{message target{oid}}}} pageInfo{endCursor hasNextPage}}}}"#;
+        let (owner, name) = crate::publication_policy::REPO
+            .split_once('/').ok_or("invalid publisher repository")?;
         let mut cmd = gh();
         cmd.args([
             "api",
             "graphql",
             "-f",
             &format!("query={QUERY}"),
+            "-f",
+            &format!("owner={owner}"),
+            "-f",
+            &format!("name={name}"),
             "-f",
             &format!("prefix={prefix}"),
         ]);

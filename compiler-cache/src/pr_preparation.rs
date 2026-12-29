@@ -113,7 +113,7 @@ pub mod runtime {
         let reference = source["target_ref"].as_str().unwrap_or("");
         let branch = reference.strip_prefix("refs/heads/").unwrap_or("");
         require(
-            branch == "dev"
+            branch == crate::publication_policy::BRANCH
                 || branch.strip_prefix("integration-").is_some_and(|suffix| {
                     !suffix.is_empty()
                         && suffix

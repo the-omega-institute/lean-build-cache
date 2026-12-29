@@ -97,7 +97,7 @@ pub mod runtime {
         let source = env("STRATALINT_CACHE_SOURCE_COMMIT");
         env("GITHUB_EVENT_NAME") == "workflow_dispatch"
             && env("STRATALINT_CACHE_SOURCE_VALIDATED") == "true"
-            && (reference == "refs/heads/dev"
+            && (reference == format!("refs/heads/{}", crate::publication_policy::BRANCH)
                 || branch_suffix(&reference, "refs/heads/integration-"))
             && reference == env("GITHUB_REF")
             && hex(&source, 40)

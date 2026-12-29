@@ -269,26 +269,38 @@ pub mod runtime {
         let Some(id) = row["cache_id"].as_str().filter(|_| *enabled) else {
             return Ok(None);
         };
-        let target = dir.0.join(id);
-        let status = Command::new("node")
-            .args([
-                ".github/actions/lean-cache-shards/run.mjs",
-                "compiler-cache-lookup",
-                "unit",
-                id,
-            ])
-            .arg(&target)
-            .stdout(Stdio::null())
-            .status()?;
-        if status.code() == Some(4) {
-            return Ok(None);
-        }
-        if !status.success() {
-            *enabled = false;
-            eprintln!("Compiler cache lookup unavailable: {status}");
-            return Ok(None);
-        }
-        let data: Value = serde_json::from_slice(&fs::read(target)?)?;
+        let data: Value = if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+            match crate::module_promotion::checkpoint_sdk::runtime::lookup(id) {
+                Ok(Some(data)) => data,
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    *enabled = false;
+                    eprintln!("Compiler cache lookup unavailable: {error}");
+                    return Ok(None);
+                }
+            }
+        } else {
+            let target = dir.0.join(id);
+            let status = Command::new("node")
+                .args([
+                    ".github/actions/lean-cache-shards/run.mjs",
+                    "compiler-cache-lookup",
+                    "unit",
+                    id,
+                ])
+                .arg(&target)
+                .stdout(Stdio::null())
+                .status()?;
+            if status.code() == Some(4) {
+                return Ok(None);
+            }
+            if !status.success() {
+                *enabled = false;
+                eprintln!("Compiler cache lookup unavailable: {status}");
+                return Ok(None);
+            }
+            serde_json::from_slice(&fs::read(target)?)?
+        };
         let sha = field(&data, "sha256")?;
         let bytes = data["bytes"]
             .as_u64()

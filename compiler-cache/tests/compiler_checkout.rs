@@ -1,0 +1,996 @@
+#![cfg(not(verus_keep_ghost))]
+
+//! Exercise the publication binary with a private PATH containing only Rust mocks.
+//! Receipt doubles from trureturing-harness-lean PRs #972 (d082fbc4) and #973 (b4e5aa48).
+//! Retain the standalone lane and legacy worker cases from 0932320c.
+#[path = "fixtures/checkout.rs"]
+mod checkout;
+
+use checkout::Fixture;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    env, fs,
+    io::{self, Write},
+    os::unix::fs::symlink,
+    path::Path,
+    process::{self, Command},
+};
+
+const REPO: &str = match option_env!("LEAN_CACHE_REPOSITORY") {
+    Some(repo) => repo,
+    None => "the-omega-institute/trureturing",
+};
+const BRANCH: &str = match option_env!("LEAN_CACHE_BRANCH") {
+    Some(branch) => branch,
+    None => "dev",
+};
+const SOURCE: &str = "1234567890abcdef1234567890abcdef12345678";
+
+fn fixture(case: &str) -> Fixture {
+    let d = Fixture::new(case);
+    for name in ["git", "gh", "node", "python3", "zstd"] {
+        symlink(env::current_exe().unwrap(), d.0.join(name)).unwrap();
+    }
+    d
+}
+
+fn command(d: &Fixture, op: &str) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
+    cmd.current_dir(&d.0)
+        .arg(op)
+        .env_clear()
+        .env("GITHUB_REPOSITORY", REPO)
+        .env("GITHUB_REF", format!("refs/heads/{BRANCH}"))
+        .env("GITHUB_EVENT_NAME", "push")
+        .env("GITHUB_REF_PROTECTED", "true")
+        .env("STRATALINT_CACHE_WRITES", "true")
+        .env(
+            "GITHUB_WORKFLOW_REF",
+            format!("{REPO}/.github/workflows/cache-release-publish.yml@refs/heads/{BRANCH}"),
+        )
+        .env("PATH", &d.0)
+        .env("HOME", &d.0)
+        .env("TMPDIR", &d.0)
+        .env("RUNNER_TEMP", &d.0);
+    cmd
+}
+
+fn pending_compiler_lanes() {
+    let dir = fixture("pending-compiler");
+    dir.file("Trureturing.lean", "");
+    let source = SOURCE;
+    let tag = format!("lean-modules-{source}");
+    dir.file(
+        "release",
+        json!({"tag_name":tag,"draft":false,"assets":[]}).to_string(),
+    );
+    let run = |plan: &Value, resume: bool, success: bool| {
+        let mut cmd = command(&dir, "compiler-pending-shards");
+        cmd.arg(dir.file("plan", plan.to_string()));
+        if resume {
+            cmd.arg("--resume");
+        }
+        let result = cmd.output().unwrap();
+        assert_eq!(result.status.success(), success, "{result:?}");
+        if !success {
+            assert!(result.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let mut plan = json!({"source":source,"version":tag,"schema":"lean-module-shards-v1","kind":"compiler",
+        "mathlib":"mathlib","targets":{},"shards":{},"inherited":{},"lanes":[["A"],["B"],["C"]],
+        "compiler_dag":{"units":{},"seeds":{"owners":{},"rows":{}}}});
+    for (name, deps) in [("A", json!([])), ("B", json!(["A"])), ("C", json!(["B"]))] {
+        let key = format!("mathlib-{name}.tar.gz");
+        plan["targets"][name] = json!({"shard":name,"key":name});
+        plan["shards"][name] =
+            json!({"key":key,"asset":key,"members":[name],"fingerprint":"b".repeat(64)});
+        plan["compiler_dag"]["units"][name] = json!({"deps":deps,"members":[name]});
+    }
+    let mut warm = plan["shards"]["B"].clone();
+    warm["version"] = json!(tag);
+    warm["sha256"] = json!("c".repeat(64));
+    warm["bytes"] = json!(120);
+    plan["inherited"]["B"] = warm.clone();
+    let layout = |value: &Value, lane: &str, receipts: Value, ok: bool| {
+        let result = command(&dir, "compiler-lane-layout")
+            .arg(dir.file("lane-plan", value.to_string()))
+            .arg(lane)
+            .arg(dir.file("receipts", receipts.to_string()))
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), ok, "{result:?}");
+        if !ok {
+            assert!(result.stdout.is_empty());
+            return Value::Null;
+        }
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let mut task = plan.clone();
+    task["lanes"] = json!([["C", "B"], ["A"]]);
+    let expected = json!({"lane":0,"assigned":["C","B"],"pending":["C"],"splits":{},
+        "shards":{"C":task["shards"]["C"],"B":task["shards"]["B"]},"complete":{"B":warm}});
+    assert_eq!(layout(&task, "0", json!({}), true), expected);
+    for lane in ["-1", "2", "1.5"] {
+        layout(&task, lane, json!({}), false);
+    }
+    layout(&task, "0", json!({"unknown":{}}), false);
+    task["lanes"][0] = json!(["C", "C"]);
+    layout(&task, "0", json!({}), false);
+    task["lanes"][0] = json!(["unknown"]);
+    layout(&task, "0", json!({}), false);
+    task["lanes"][0] = json!(["B"]);
+    task["compiler_dag"]["coherent"] = json!(true);
+    let done = layout(&task, "0", json!({}), true);
+    assert_eq!(done["pending"], json!([]));
+    assert_eq!(done["shards"], json!({"B":warm}));
+    let run_lane = |plan: &Value| {
+        command(&dir, "run-compiler-shard-lane")
+            .arg(dir.file("lane-plan", plan.to_string()))
+            .arg("0")
+            .arg(dir.file("receipts", "{}"))
+            .output()
+            .unwrap()
+    };
+    let empty = run_lane(&task);
+    assert!(empty.status.success(), "{empty:?}");
+    let batch = |input: &Value, assignment: Value, expected: bool| {
+        let receipt = dir.0.join("batch-result.json");
+        let prior = fs::read(&receipt).ok();
+        let out = Command::new(
+            std::env::var_os("STAGED_PUBLICATION_BINARY")
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_trureturing-compiler-publication").into()),
+        )
+        .env_clear()
+        .current_dir(&dir.0)
+        .env("PATH", &dir.0)
+        .env("HOME", &dir.0)
+        .env("TMPDIR", &dir.0)
+        .env("RUNNER_TEMP", &dir.0)
+        .arg("run-compiler-shard-batch")
+        .arg(dir.file("batch-plan", input.to_string()))
+        .arg(dir.file("batch-assignment", assignment.to_string()))
+        .arg(dir.file("receipts", "{}"))
+        .arg(&receipt)
+        .output()
+        .unwrap();
+        assert_eq!(out.status.success(), expected, "{out:?}");
+        if let Some(bytes) = prior {
+            assert!(!expected);
+            assert_eq!(fs::read(&receipt).unwrap(), bytes);
+            return;
+        }
+        assert_eq!(receipt.exists(), expected);
+        if expected {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(&receipt).unwrap()).unwrap(),
+                json!({"lanes":assignment})
+            );
+            fs::remove_file(receipt).unwrap();
+        }
+    };
+    batch(&task, json!([0]), true);
+    batch(&task, json!([0, 1]), false);
+    for invalid in [
+        json!([]),
+        json!([0, 0]),
+        json!([0, 2]),
+        json!([-1]),
+        json!(["0"]),
+    ] {
+        batch(&task, invalid, false);
+    }
+    batch(&plan, json!([0]), false);
+    fs::create_dir_all(dir.0.join("tools/scripts/worktree")).unwrap();
+    fs::create_dir_all(dir.0.join("Meta")).unwrap();
+    dir.file(
+        "Meta/tools-release.json",
+        json!({"sha256":"d".repeat(64)}).to_string(),
+    );
+    dir.file("tools/scripts/worktree/lean_module_cache.py", "");
+    dir.file("tools/.release-sha256", "e".repeat(64));
+    batch(&plan, json!([0]), false);
+    dir.file("tools/.release-sha256", format!("{}\n", "d".repeat(64)));
+    batch(&plan, json!([0, 3]), false);
+    let mut malformed = plan.clone();
+    malformed["compiler_dag"]["coherent"] = json!("false");
+    batch(&malformed, json!([0]), false);
+    let existing = dir.file("batch-result.json", "original");
+    batch(&plan, json!([1]), false);
+    fs::remove_file(existing).unwrap();
+    batch(&task, json!([0]), true);
+    assert!(!dir.0.join("lanes").exists());
+    batch(&plan, json!([1, 0]), true);
+    batch(&plan, json!([0, 2, 1]), false);
+    assert_eq!(
+        fs::read_to_string(dir.0.join("lanes")).unwrap(),
+        "1\n0\n0\n2\n"
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&empty.stdout).unwrap(),
+        json!({"compiled_modules":0,"saved_shards":0})
+    );
+    for lanes in [json!([["B"], ["B"]]), json!([["C"]]), json!([["B", "C"]])] {
+        let mut invalid = task.clone();
+        invalid["lanes"] = lanes;
+        let result = run_lane(&invalid);
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{result:?}"
+        );
+    }
+    let pending =
+        json!({"lanes":[0,2],"units":["A","B","C"],"lane_units":{"0":["A"],"2":["A","B","C"]}});
+    assert_eq!(run(&plan, false, true), pending);
+    let resumed = run(&plan, true, true);
+    assert_eq!(
+        resumed["pending"],
+        json!({"lanes":[0,2],"units":["A","C"],"lane_units":{"0":["A"],"2":["A","C"]}})
+    );
+    let dag = &resumed["resume_plan"]["compiler_dag"];
+    assert_eq!(dag["units"]["C"]["deps"], json!(["A"]));
+    assert_eq!(dag["units"]["A"]["next"], json!(["C"]));
+    assert!(dag["units"].get("B").is_none());
+    let owner = format!("{tag}/mathlib-B.tar.gz");
+    assert_eq!(dag["seeds"]["owners"]["B"], owner);
+    assert_eq!(dag["seeds"]["rows"][owner], warm);
+    plan["compiler_dag"]["coherent"] = json!(true);
+    let resumed = run(&plan, true, true);
+    assert_eq!(resumed["resume_plan"], plan);
+    let mut coherent = pending;
+    coherent["receipts"] = json!({});
+    assert_eq!(resumed["pending"], coherent);
+    plan["compiler_dag"]["units"]["A"]["deps"] = json!(["C"]);
+    run(&plan, true, false);
+    plan["compiler_dag"]["coherent"] = json!(false);
+    run(&plan, true, false);
+    plan["source"] = json!("b".repeat(40));
+    run(&plan, false, false);
+}
+
+fn compiler_unit_receipts() {
+    let dir = fixture("unit-receipts");
+    let source = SOURCE;
+    let version = format!("lean-modules-{source}");
+    let invoke = |plan: &Value| {
+        command(&dir, "compiler-receipts")
+            .arg(dir.file("plan", plan.to_string()))
+            .output()
+            .unwrap()
+    };
+    let run = |plan: &Value| {
+        let result = invoke(plan);
+        assert!(result.status.success(), "{result:?}");
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let mut plan = json!({"schema":"lean-module-shards-v1","kind":"compiler","version":version,"source":source});
+    dir.file("Trureturing.lean", "changed");
+    let dirty = invoke(&plan);
+    assert_eq!(dirty.status.code(), Some(1));
+    assert!(dirty.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&dirty.stderr).contains("compiler inputs differ"));
+    dir.file("Trureturing.lean", "");
+    assert_eq!(run(&plan), json!({}));
+    plan["compiler_dag"] = json!({"units":{},"coherent":true});
+    assert_eq!(run(&plan), json!({}));
+    let key = "e".repeat(64);
+    let asset = format!("compiler-unit-{key}.tar.gz");
+    let tag = format!("{version}-part-10000009");
+    let digest = "b".repeat(64);
+    plan["compiler_dag"] =
+        json!({"units":{(key.clone()):{"asset":asset,"members":["C","A"],"part":10000002}}});
+    dir.file(
+        "receipt-units",
+        json!([{"id":key,"sha256":digest,"bytes":12}]).to_string(),
+    );
+    let mut row = json!({"key":asset,"asset":asset,"fingerprint":key,"members":["A","C"],"artifact_kind":"compiler","version":"actions-cache","sha256":digest,"bytes":12});
+    assert_eq!(run(&plan), json!({(key.clone()):row}));
+    if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
+        dir.file("limited", "");
+        dir.file("second-page", "");
+        dir.file("list-calls", "");
+        let limited = invoke(&plan);
+        assert!(limited.status.success(), "{limited:?}");
+        assert!(String::from_utf8_lossy(&limited.stderr).contains("inventory page 1 rate limited"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&limited.stdout).unwrap(),
+            json!({(key.clone()):row})
+        );
+        assert_eq!(
+            fs::read_to_string(dir.0.join("list-calls")).unwrap(),
+            "1\n1\n2\n"
+        );
+        fs::remove_file(dir.0.join("second-page")).unwrap();
+        dir.file("gzip", "");
+        assert_eq!(run(&plan), json!({(key.clone()):row}));
+        dir.file("denied", "");
+        let denied = invoke(&plan);
+        assert_eq!(denied.status.code(), Some(1));
+        assert!(denied.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("Forbidden (HTTP 403)"));
+        fs::remove_file(dir.0.join("denied")).unwrap();
+    }
+    dir.file("receipt-units", "invalid");
+    let invalid = invoke(&plan);
+    assert_eq!(invalid.status.code(), Some(1));
+    assert!(invalid.stdout.is_empty());
+    dir.file("receipt-units", "[]");
+    dir.file(
+        "receipt-tags",
+        json!([{"ref":format!("refs/tags/{tag}")}]).to_string(),
+    );
+    dir.file("release",json!({"tag_name":tag,"draft":false,"assets":[{"name":asset,"digest":format!("sha256:{digest}"),"state":"uploaded","size":52}]}).to_string());
+    row["version"] = json!(tag);
+    row["bytes"] = json!(52);
+    for part in [10000009, 10000002, 10000001] {
+        plan["compiler_dag"]["units"][&key]["part"] = json!(part);
+        assert_eq!(
+            run(&plan),
+            if part == 10000001 {
+                json!({})
+            } else {
+                json!({(key.clone()):row})
+            }
+        );
+    }
+}
+
+fn stage_candidate_before_final_publication() {
+    let source = "a".repeat(40);
+    let repo = REPO;
+    for (case, writes, ok) in [
+        ("initial", "upload\ncache\n", true),
+        ("cold", "upload\ncache\n", true),
+        ("cold-report", "upload\ncache\n", true),
+        ("cold-split", "upload\ncache\n", true),
+        ("cold-legacy", "upload\ncache\n", true),
+        ("cold-changed", "", false),
+        ("cold-repeated", "", false),
+        ("cold-coherent", "", false),
+        ("cold-dag", "upload\ncache\n", true),
+        ("cold-dag-stale", "", false),
+        ("cold-dag-missing", "", false),
+        ("cold-dag-cycle", "", false),
+        ("cold-dag-physical", "upload\ncache\n", true),
+        ("cold-dag-physical-stale", "", false),
+        ("cold-dag-physical-partial", "", false),
+        ("cold-dag-physical-bad-header", "", false),
+        ("cold-inherited", "upload\ncache\n", true),
+        ("cold-resume", "cache\n", true),
+        ("concurrent", "upload\ncache\n", true),
+        ("report", "upload\ncache\n", true),
+        ("created", "create\nupload\ncache\n", true),
+        ("resume", "cache\n", true),
+        ("final", "upload\ncache\n", true),
+        ("starter", "delete\nupload\ncache\n", true),
+        ("occupied", "", false),
+        ("conflict", "", false),
+        ("corrupt", "upload\n", false),
+        ("bad-source", "", false),
+        ("bad-tag", "", false),
+        ("unprotected", "", false),
+        ("missing", "", false),
+        ("cache-unavailable", "upload\ncache\n", true),
+    ] {
+        let dir = fixture(&format!("stage-{case}"));
+        dir.file("Trureturing.lean", "");
+        let report = matches!(case, "report" | "cold-report");
+        let suffix = if report { "-report" } else { "" };
+        let kind = if report { "report" } else { "compiler" };
+        let tag = format!("lean-modules-{source}{suffix}");
+        let schema = "lean-module-shards-v1";
+        let fingerprint = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&json!([[schema, kind], "mathlib", [["A", "key"]]])).unwrap()
+            )
+        );
+        let digest = "b".repeat(64);
+        let owner = if case == "created" {
+            format!("lean-modules-{}", "c".repeat(40))
+        } else {
+            tag.clone()
+        };
+        let mut index = json!({"schema":schema,"source":source,"kind":kind,"version":tag,"mathlib":"mathlib",
+            "targets":{"A":{"key":"key","shard":"one"}},"shards":{"one":{"members":["A"],"key":"abc","version":owner,
+            "asset":"a.tar.gz","bytes":31,"sha256":digest,"fingerprint":fingerprint}}});
+        if report {
+            index["compiler_version"] = json!(format!("lean-modules-{source}"));
+        }
+        let mut plan = index.clone();
+        plan["inherited"] = json!({});
+        let cold = case.starts_with("cold");
+        if cold {
+            plan["source_only"] = json!(true);
+            if case == "cold-inherited" {
+                plan["inherited"] = index["shards"].clone();
+            }
+            if matches!(case, "cold-coherent" | "cold-resume") {
+                plan["compiler_dag"] = json!({"coherent":true});
+                if case == "cold-resume" {
+                    index["compiler_imports_verified"] = json!(1);
+                }
+            }
+            for k in ["bytes", "sha256", "version"] {
+                plan["shards"]["one"].as_object_mut().unwrap().remove(k);
+            }
+        }
+        let split = matches!(
+            case,
+            "cold-split" | "cold-legacy" | "cold-changed" | "cold-repeated"
+        );
+        if split {
+            let mut row = index["shards"]["one"].clone();
+            row["asset"] = json!("mathlib-child.tar.gz");
+            row["key"] = row["asset"].clone();
+            row["artifact_kind"] = json!("compiler");
+            index["targets"]["A"]["shard"] = json!("child");
+            index["shards"] = json!({"child":row});
+        }
+        let physical = case.starts_with("cold-dag-physical");
+        if case.starts_with("cold-dag") {
+            let hash = |v: Value| format!("{:x}", Sha256::digest(serde_json::to_vec(&v).unwrap()));
+            let parent = "f".repeat(64);
+            let unit = "1".repeat(64);
+            let parent_digest = "2".repeat(64);
+            let selected = "3".repeat(64);
+            let id = hash(json!([
+                "lean-compiler-checkpoint-v3",
+                unit,
+                [[parent, parent, parent_digest]]
+            ]));
+            let deps = if case == "cold-dag-cycle" {
+                vec![&unit]
+            } else {
+                vec![]
+            };
+            plan["compiler_dag"] = json!({"coherent":true,"units":{
+                (parent.clone()):{"deps":deps,"members":["Base"]},
+                (unit.clone()):{"deps":[parent],"members":["A"],"context":true}
+            },"seeds":{"owners":{},"rows":{}}});
+            let changed = if case == "cold-dag-stale" {
+                "4".repeat(64)
+            } else {
+                parent_digest
+            };
+            let mut cache = vec![json!({"id":id,"sha256":selected,"bytes":44})];
+            if case != "cold-dag-missing" {
+                cache.push(json!({"id":parent,"sha256":changed,"bytes":55}));
+            }
+            cache.push(json!({"id":id,"sha256":"5".repeat(64),"bytes":44}));
+            index["compiler_imports_verified"] = json!(1);
+            let assembly = hash(json!([fingerprint, [["A", selected]]]));
+            if physical {
+                cache.retain(|entry| entry["id"] == parent);
+                plan["mathlib_version"] = json!("v4.29.0");
+                plan["shards"]["one"]["key"] = json!("v4.29.0-one.tar.gz");
+                index["shards"]["one"]["key"] = plan["shards"]["one"]["key"].clone();
+                if case == "cold-dag-physical-partial" {
+                    plan["compiler_dag"]["units"][&unit]["members"] = json!(["A", "B"]);
+                }
+                let cache_id = if case == "cold-dag-physical-stale" {
+                    "7".repeat(64)
+                } else {
+                    id
+                };
+                let members=json!({"A":{"compiler_assembly":{"group":"one","origins":{(unit):[cache_id,selected,44]}}}}).to_string();
+                let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+                    Vec::new(),
+                    flate2::Compression::default(),
+                ));
+                let mut header = tar::Header::new_gnu();
+                header.set_size(members.len() as u64);
+                header.set_mode(0o644);
+                let filename = if case == "cold-dag-physical-bad-header" {
+                    "other.json"
+                } else {
+                    "shard-members.json"
+                };
+                builder
+                    .append_data(&mut header, filename, members.as_bytes())
+                    .unwrap();
+                let compressed = builder.into_inner().unwrap().finish().unwrap();
+                index["shards"]["one"]["bytes"] = json!(compressed.len());
+                index["shards"]["one"]["sha256"] =
+                    json!(format!("{:x}", Sha256::digest(&compressed)));
+                dir.file("physical", compressed);
+            }
+            dir.file("units", json!(cache).to_string());
+            let address = hash(json!([index["shards"]["one"]["key"], assembly]));
+            index["shards"]["one"]["assembly"] = json!(assembly);
+            index["shards"]["one"]["asset"] = json!(format!("compiler-shard-{address}.tar.gz"));
+        }
+        let data = serde_json::to_vec(&index).unwrap();
+        let hash = format!("{:x}", Sha256::digest(&data));
+        dir.file("plan", plan.to_string());
+        dir.file(
+            "partials",
+            if case == "resume" {
+                String::from("unused")
+            } else {
+                index["shards"].to_string()
+            },
+        );
+        dir.file("data", &data);
+        let receipt = &index["shards"][if split { "child" } else { "one" }];
+        let shard = json!({"id":7,"name":receipt["asset"],"label":fingerprint,"state":"uploaded","size":receipt["bytes"],"digest":format!("sha256:{}",receipt["sha256"].as_str().unwrap())});
+        let candidate = json!({"name":"candidate-index.json","id":11,"state":"uploaded","size":data.len(),"digest":format!("sha256:{hash}")});
+        let release = |tag: &str, rows: &[Value]| json!({"tag_name":tag,"id":10,"assets":rows,"draft":false,"prerelease":false});
+        dir.file(
+            "prior",
+            release(&owner, std::slice::from_ref(&shard)).to_string(),
+        );
+        let mut entries = if matches!(
+            case,
+            "created" | "missing" | "cold-dag-stale" | "cold-dag-missing"
+        ) {
+            vec![]
+        } else {
+            vec![shard]
+        };
+        if matches!(case, "starter" | "occupied") {
+            entries.push(json!({"name":"candidate-index.json","id":14,"state":"starter","size":u64::from(case=="occupied")}));
+        }
+        if split {
+            let identity = if case == "cold-legacy" {
+                fingerprint.clone()
+            } else {
+                format!(
+                    "{:x}",
+                    Sha256::digest(serde_json::to_vec(&json!(["one", fingerprint])).unwrap())
+                )
+            };
+            let members = match case {
+                "cold-changed" => vec!["B"],
+                "cold-repeated" => vec!["A", "A"],
+                _ => vec!["A"],
+            };
+            let body = json!({"group":"one","fingerprint":fingerprint,"layout":{"child":members}})
+                .to_string();
+            dir.file("split", &body);
+            entries.push(json!({"name":format!("split-{identity}.json"),"id":15,"size":body.len(),"state":"uploaded","digest":format!("sha256:{:x}",Sha256::digest(body.as_bytes()))}));
+        }
+        if matches!(case, "resume" | "final" | "conflict" | "cold-resume") {
+            let mut stored = candidate.clone();
+            if case == "conflict" {
+                plan["targets"]["A"]["key"] = json!("changed");
+                dir.file("plan", plan.to_string());
+            }
+            if case == "final" {
+                stored["name"] = json!("index.json");
+            }
+            entries.push(stored);
+        }
+        dir.file("before", release(&tag, &entries).to_string());
+        dir.file("after", release(&tag, &[candidate]).to_string());
+        dir.file("reference",json!({"ref":format!("refs/tags/{tag}"),"object":{"type":"commit","sha":if case=="bad-tag" {"bad"} else {&source}}}).to_string());
+        let output = dir.file("output", "");
+        let log = dir.file("writes", "");
+        let workflow = if report { "report" } else { "cache" };
+        if case.starts_with("cold-dag") {
+            let run = |head: &str| {
+                command(&dir, "compiler-receipts")
+                    .arg("plan")
+                    .env("TAG", &tag)
+                    .env("CASE", case)
+                    .env("SOURCE", head)
+                    .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+                    .output()
+                    .unwrap()
+            };
+            let wrong = run("wrong");
+            assert!(!wrong.status.success() && wrong.stdout.is_empty());
+            let got = run(&source);
+            if matches!(case, "cold-dag-cycle" | "cold-dag-physical-bad-header") {
+                assert!(!got.status.success() && got.stdout.is_empty());
+            } else {
+                assert!(got.status.success(), "{case}: {got:?}");
+                let result: Value = serde_json::from_slice(&got.stdout).unwrap();
+                let unit = &result["1".repeat(64)];
+                if matches!(case, "cold-dag" | "cold-dag-physical") {
+                    assert_eq!(unit["sha256"], "3".repeat(64));
+                    assert_eq!(unit["bytes"], 44);
+                    assert_eq!(unit["members"], json!(["A"]));
+                    assert_eq!(unit["version"], "actions-cache");
+                    assert_eq!(unit["fingerprint"], "1".repeat(64));
+                    assert_eq!(unit.get("physical").is_some(), physical);
+                    if physical {
+                        let owner = &unit["physical"][0];
+                        assert_eq!(owner["version"], tag);
+                        assert_eq!(owner["asset"], index["shards"]["one"]["asset"]);
+                        assert_eq!(owner["origins"]["1".repeat(64)][0], unit["cache_id"]);
+                        assert_eq!(owner["sha256"], index["shards"]["one"]["sha256"]);
+                    }
+                } else {
+                    assert!(unit.is_null(), "{case}");
+                }
+            }
+            assert_eq!(fs::read_to_string(&log).unwrap(), "");
+        }
+        let result = command(&dir, "stage-module-index")
+            .args(if cold {
+                vec!["plan"]
+            } else {
+                vec!["plan", "partials"]
+            })
+            .env("CASE", case)
+            .env(
+                "SOURCE",
+                if case == "bad-source" {
+                    "wrong"
+                } else {
+                    &source
+                },
+            )
+            .env("TAG", &tag)
+            .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+            .env("GITHUB_OUTPUT", &output)
+            .env("KEY", format!("lean-module-index-{source}{suffix}"))
+            .env("HASH", &hash)
+            .env("GITHUB_REPOSITORY", repo)
+            .env("GITHUB_EVENT_NAME", "workflow_dispatch")
+            .env("GITHUB_REF", format!("refs/heads/{BRANCH}"))
+            .env(
+                "GITHUB_REF_PROTECTED",
+                if case == "unprotected" {
+                    "false"
+                } else {
+                    "true"
+                },
+            )
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                format!(
+                    "{repo}/.github/workflows/{workflow}-release-publish.yml@refs/heads/{BRANCH}"
+                ),
+            )
+            .env("STRATALINT_CACHE_WRITES", "true")
+            .output()
+            .unwrap();
+        assert_eq!(
+            result.status.code(),
+            Some(if ok { 0 } else { 1 }),
+            "{case} {result:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(log).unwrap(),
+            writes,
+            "{case} {result:?}"
+        );
+        assert_eq!(result.stdout, if ok { data } else { vec![] }, "{case}");
+        let expected = match case {
+            "report" | "cold-report" => format!("report_sha256={hash}\n"),
+            "resume" | "final" | "cold-resume" => format!("candidate_sha256={hash}\n"),
+            _ => String::new(),
+        };
+        assert_eq!(fs::read_to_string(output).unwrap(), expected, "{case}");
+    }
+}
+
+fn append(file: &str, line: &str) {
+    writeln!(
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+            .unwrap(),
+        "{line}"
+    )
+    .unwrap();
+}
+
+fn send(file: &str) {
+    io::stdout().write_all(&fs::read(file).unwrap()).unwrap();
+}
+
+fn git(args: &[&str]) {
+    let source = env::var("SOURCE").unwrap_or_else(|_| SOURCE.to_owned());
+    match args {
+        ["rev-parse", "HEAD"] => println!("{source}"),
+        [
+            "--no-optional-locks",
+            "-C",
+            ".",
+            "rev-parse",
+            "--verify",
+            "HEAD",
+        ] => println!("{source}"),
+        [
+            "--no-optional-locks",
+            "-C",
+            ".",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--",
+            paths @ ..,
+        ] => {
+            assert_eq!(
+                paths,
+                [
+                    "*.lean",
+                    "lean-toolchain",
+                    "*lake-manifest.json",
+                    "*lakefile.toml",
+                    "Meta/tools-release.json",
+                    "lean-report-inputs.json",
+                    "src/D5Checks/*.py",
+                    "src/OmegaChecks/*.py"
+                ]
+            );
+            if !fs::read("Trureturing.lean").unwrap().is_empty() {
+                println!(" M Trureturing.lean");
+            }
+        }
+        _ => panic!("unexpected git {args:?}"),
+    }
+}
+
+fn node(args: &[&str]) {
+    match args {
+        [
+            ".github/actions/lean-cache-shards/run.mjs",
+            "compiler-cache-list",
+            "unit",
+            path,
+        ] => {
+            if Path::new("units").exists() {
+                fs::copy("units", path).unwrap();
+            } else if Path::new("receipt-units").exists() {
+                fs::copy("receipt-units", path).unwrap();
+            } else {
+                fs::write(path, "[]").unwrap();
+            }
+        }
+        [
+            ".github/actions/lean-cache-shards/run.mjs",
+            "module-put",
+            key,
+            digest,
+            path,
+        ] => {
+            assert_eq!(*key, env::var("KEY").unwrap());
+            assert_eq!(*digest, env::var("HASH").unwrap());
+            assert_eq!(fs::read(path).unwrap(), fs::read("data").unwrap());
+            append("writes", "cache");
+            if env::var("CASE").as_deref() == Ok("cache-unavailable") {
+                process::exit(1);
+            }
+        }
+        _ => panic!("unexpected node {args:?}"),
+    }
+}
+
+// Command responses used by #631 stage_candidate_before_final_publication.
+// The files under this fixture replace all network and cache services.
+fn stage_gh(args: &[&str], case: &str) {
+    let tag = env::var("TAG").unwrap();
+    match args {
+        ["release", "upload", target, "-R", REPO, path] => {
+            let name = Path::new(path).file_name().unwrap().to_str().unwrap();
+            assert_eq!(*target, tag);
+            assert_eq!(name, "candidate-index.json");
+            assert_eq!(fs::read(path).unwrap(), fs::read("data").unwrap());
+            append("writes", "upload");
+            if case == "concurrent" {
+                process::exit(1);
+            }
+        }
+        ["api", "--allow-escape-sequences", uri, tail @ ..] => {
+            let path = uri.strip_prefix(&format!("repos/{REPO}/")).unwrap();
+            match (path, tail) {
+                (_, []) if path == format!("git/matching-refs/tags/{tag}-part-") => {
+                    assert!(!matches!(case, "cold-inherited" | "cold-resume"));
+                    print!("[]");
+                }
+                ("releases/assets/15", ["-H", "Accept: application/octet-stream"]) => send("split"),
+                ("releases/assets/7", ["-H", "Accept: application/octet-stream", "-H", range]) => {
+                    let end = fs::metadata("physical").unwrap().len() - 1;
+                    assert_eq!(*range, format!("Range: bytes=0-{end}"));
+                    send("physical");
+                }
+                (_, []) if path == format!("git/ref/tags/{tag}") => send("reference"),
+                (_, []) if path == format!("releases/tags/lean-modules-{}", "c".repeat(40)) => {
+                    send("prior")
+                }
+                (_, []) if path == format!("releases/tags/{tag}") => {
+                    let writes = fs::read_to_string("writes").unwrap();
+                    if writes.contains("upload") {
+                        send("after");
+                    } else if case == "created" && !writes.contains("create") {
+                        eprintln!("(HTTP 404)");
+                        process::exit(1);
+                    } else {
+                        send("before");
+                    }
+                }
+                (
+                    "releases",
+                    [
+                        "-X",
+                        "POST",
+                        "-f",
+                        name,
+                        "-f",
+                        target,
+                        "-f",
+                        title,
+                        "-f",
+                        body,
+                        "-f",
+                        "make_latest=false",
+                    ],
+                ) => {
+                    assert_eq!(*name, format!("tag_name={tag}"));
+                    assert_eq!(
+                        *target,
+                        format!("target_commitish={}", env::var("SOURCE").unwrap())
+                    );
+                    assert!(title.starts_with("name=") && body.starts_with("body="));
+                    append("writes", "create");
+                    send("before");
+                }
+                ("releases/assets/14", ["-X", "DELETE"]) => append("writes", "delete"),
+                ("releases/assets/11", ["-H", "Accept: application/octet-stream"]) => {
+                    if case == "corrupt" {
+                        println!("different");
+                    } else {
+                        send("data");
+                    }
+                }
+                _ => panic!("unexpected API call {args:?}"),
+            }
+        }
+        _ => panic!("unexpected gh {args:?}"),
+    }
+}
+
+// test-generation.mjs:513–635. Exercise the original list operation via
+// compiler-receipts, including pagination before filtering and an unavailable page.
+fn inventory(endpoint: &str) {
+    let prefix = "lean-compiler-unit-v1-";
+    let base = format!(
+        "repos/{REPO}/actions/caches?sort=created_at&direction=asc&ref=refs%2Fheads%2F{}&per_page=100&key={prefix}&page=",
+        BRANCH.replace('/', "%2F")
+    );
+    let page = endpoint.strip_prefix(&base).unwrap();
+    append("list-calls", page);
+    if Path::new("limited").exists() {
+        fs::remove_file("limited").unwrap();
+        print!("HTTP/2.0 403 Forbidden\r\nRetry-After: 0\r\n\r\n{{}}");
+        eprintln!("gh: API rate limit exceeded (HTTP 403)");
+        process::exit(1);
+    }
+    if Path::new("denied").exists() {
+        eprintln!("gh: Forbidden (HTTP 403)");
+        process::exit(1);
+    }
+    let raw = if Path::new("units").exists() {
+        fs::read("units").unwrap()
+    } else if Path::new("receipt-units").exists() {
+        fs::read("receipt-units").unwrap()
+    } else {
+        b"[]".to_vec()
+    };
+    print!("HTTP/2.0 200 OK\r\n\r\n");
+    let Ok(units) = serde_json::from_slice::<Vec<Value>>(&raw) else {
+        print!("invalid");
+        return;
+    };
+    let reference = format!("refs/heads/{BRANCH}");
+    let version = if Path::new("gzip").exists() {
+        "d6abaff4ffe87209ef558eb8178930275705eb0e0e2d257e45238b4a6c84b8f4"
+    } else {
+        "2bff694f94e00efede1e8ef17bcacd9609433a36c11ffc4428ae221ba7377120"
+    };
+    let mut rows = Vec::new();
+    if Path::new("second-page").exists() && page == "1" {
+        rows.resize(100, json!({"ref":"refs/heads/pr"}));
+    } else {
+        for unit in units {
+            let id = unit["id"].as_str().unwrap();
+            let sha = unit["sha256"].as_str().unwrap();
+            let bytes = unit["bytes"].as_u64().unwrap();
+            let key = format!("{prefix}{id}-{sha}-{bytes}");
+            let wrong = key.replace(sha, &"0".repeat(64));
+            rows.extend([
+                json!({"key":wrong,"ref":"refs/heads/pr","version":version}),
+                json!({"key":wrong,"ref":reference,"version":"different"}),
+                json!({"key":format!("{wrong}x"),"ref":reference,"version":version}),
+                json!({"key":key.replace(sha,"bad"),"ref":reference,"version":version}),
+                json!({"key":format!("{key}-retry-0001020304050607"),"ref":reference,"version":version}),
+            ]);
+        }
+    }
+    print!("{}", json!({"actions_caches":rows}));
+}
+
+fn gh(args: &[&str]) {
+    assert_eq!(env::var("GH_HOST").unwrap(), "github.com");
+    assert_eq!(env::var("GH_PROMPT_DISABLED").unwrap(), "1");
+    if let ["api", "--include", endpoint] = args {
+        return inventory(endpoint);
+    }
+    if let Ok(case) = env::var("CASE") {
+        return stage_gh(args, &case);
+    }
+    let tag = format!("lean-modules-{SOURCE}");
+    match args {
+        ["api", "--allow-escape-sequences", uri] => {
+            let path = uri.strip_prefix(&format!("repos/{REPO}/")).unwrap();
+            if Path::new("receipt-units").exists() {
+                if path == format!("git/matching-refs/tags/{tag}-part-") {
+                    send("receipt-tags");
+                } else {
+                    assert_eq!(path, format!("releases/tags/{tag}-part-10000009"));
+                    send("release");
+                }
+                return;
+            }
+            if path == format!("git/matching-refs/tags/{tag}-part-") {
+                print!("[]");
+            } else {
+                assert_eq!(path, format!("releases/tags/{tag}"));
+                send("release");
+            }
+        }
+        _ => panic!("unexpected gh {args:?}"),
+    }
+}
+
+// #631 invokes the historical worker only for non-coherent plans.
+fn historical_worker(args: &[&str]) {
+    let [
+        "-B",
+        "tools/scripts/worktree/lean_module_cache.py",
+        "worker",
+        "--plan",
+        plan,
+        "--lane",
+        lane,
+        "--receipts",
+        receipts,
+        "--output",
+        output,
+    ] = args
+    else {
+        panic!("unexpected worker {args:?}");
+    };
+    let root = env::current_dir().unwrap();
+    assert_eq!(Path::new(plan), root.join("batch-plan"));
+    assert_eq!(Path::new(receipts), root.join("receipts"));
+    assert_eq!(
+        Path::new(output),
+        root.join(format!("compiler-shards-{lane}"))
+    );
+    append("lanes", lane);
+    if *lane == "2" {
+        process::exit(1);
+    }
+}
+
+fn main() {
+    let argv: Vec<_> = env::args().collect();
+    let args: Vec<_> = argv[1..].iter().map(String::as_str).collect();
+    match Path::new(&argv[0]).file_name().unwrap().to_str().unwrap() {
+        "git" => git(&args),
+        "node" => node(&args),
+        "gh" => gh(&args),
+        "python3" => historical_worker(&args),
+        "zstd" => {
+            assert_eq!(args, ["--quiet", "--version"]);
+            if !Path::new("gzip").exists() {
+                eprintln!("zstd version 1.5.7");
+            }
+        }
+        name if name.starts_with("compiler_checkout-") => {
+            compiler_unit_receipts();
+            pending_compiler_lanes();
+            stage_candidate_before_final_publication();
+            println!("Compiler unit receipts, pending compiler lanes and candidate staging passed");
+        }
+        name => panic!("unexpected command {name}"),
+    }
+}

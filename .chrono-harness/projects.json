@@ -6,7 +6,9 @@
     "host-registrations",
     "rust-proof-policy-tests",
     "cache",
-    "cache-tests"
+    "cache-tests",
+    "compiler-cache",
+    "compiler-cache-tests"
   ],
   "projects": [
     {
@@ -135,6 +137,262 @@
             ".chrono-harness/state/cache-target"
           ]
         }
+      }
+    },
+    {
+      "id": "compiler-cache",
+      "kind": "production",
+      "language": "rust",
+      "root": "compiler-cache/src",
+      "manifest": "compiler-cache/Cargo.toml",
+      "lockfile": "compiler-cache/Cargo.lock",
+      "test_project": "compiler-cache-tests",
+      "actions": {
+        "build": {
+          "operation": "build.compiler-cache",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            "compiler-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiler-cache/cargo"
+          ]
+        },
+        "prove-policy": {
+          "operation": "verify.compiler-cache-policy",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-policy.rlib,dep-info={operation_state}/verify.compiler-cache-policy.rlib.d",
+            "compiler-cache/src/main.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-policy.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.12.06.d8ac11a",
+            "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
+          }
+        },
+        "prove-route": {
+          "operation": "verify.compiler-cache-route",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-route.rlib,dep-info={operation_state}/verify.compiler-cache-route.rlib.d",
+            "compiler-cache/src/bin/trureturing-lean-cache-fetch.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-route.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.12.06.d8ac11a",
+            "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
+          }
+        },
+        "prove-publication": {
+          "operation": "verify.compiler-cache-publication",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-publication.rlib,dep-info={operation_state}/verify.compiler-cache-publication.rlib.d",
+            "compiler-cache/src/bin/trureturing-compiler-publication.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-publication.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.12.06.d8ac11a",
+            "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
+          }
+        },
+        "prove-report": {
+          "operation": "verify.compiler-cache-report",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-report.rlib,dep-info={operation_state}/verify.compiler-cache-report.rlib.d",
+            "compiler-cache/src/bin/trureturing-report-admission.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-report.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.12.06.d8ac11a",
+            "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
+          }
+        },
+        "prove-coordinator": {
+          "operation": "verify.compiler-cache-coordinator",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.compiler-cache-coordinator.rlib,dep-info={operation_state}/verify.compiler-cache-coordinator.rlib.d",
+            "compiler-cache/src/bin/compiler-release-coordinator.rs",
+            "-o",
+            "{operation_state}/verify.compiler-cache-coordinator.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.12.06.d8ac11a",
+            "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
+          }
+        }
+      }
+    },
+    {
+      "id": "compiler-cache-tests",
+      "kind": "test",
+      "language": "rust",
+      "root": "compiler-cache/tests",
+      "tests_for": "compiler-cache",
+      "actions": {
+        "contracts": {
+          "operation": "validate.compiler-cache-contracts",
+          "tool": "chrono-judge-registration",
+          "argv": [
+            "rust-contracts",
+            ".chrono-harness/config.json",
+            "compiler-cache"
+          ]
+        },
+        "execute": {
+          "operation": "test.compiler-cache-cargo",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "compiler-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiler-cache/cargo",
+            "--test",
+            "compiler_checkout"
+          ]
+        },
+        "publication": {
+          "operation": "test.compiler-publication",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "compiler-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiler-cache/cargo",
+            "--test",
+            "publication",
+            "--",
+            "module_writes_require_the_matching_publisher",
+            "module_writes_reject_self_selected_publishers",
+            "module_plan_bounds_match_the_action",
+            "checkout_uses_the_bound_root_and_preserves_the_overlay_exclusion",
+            "--exact"
+          ]
+        },
+        "checkout": {
+          "operation": "test.compiler-source",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "compiler-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiler-cache/cargo",
+            "--bin",
+            "trureturing-compiler-publication",
+            "--",
+            "tests::final_checkout_check_refuses_changed_report_selection",
+            "assigned_units::runtime::assigned_roots_keep_the_lake_scope_and_stop_on_failure",
+            "--exact"
+          ]
+        },
+        "fixtures": {
+          "operation": "build.compiler-cache-fixtures",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "compiler-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiler-cache/cargo",
+            "--all-targets",
+            "--no-run"
+          ]
+        },
+        "coordinator": {
+          "operation": "test.compiler-coordinator",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "compiler-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiler-cache/cargo",
+            "--test",
+            "compiler_release_coordinator"
+          ]
+        },
+        "pin": {
+          "operation": "test.compiler-pin",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "compiler-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiler-cache/cargo",
+            "--bin",
+            "trureturing-compiler-publication",
+            "--",
+            "compiler_pin::",
+            "pin_selection::",
+            "pin_transport::",
+            "catalog_rate::",
+            "sparse_manifest::",
+            "plan_action::"
+          ]
+        }
+      },
+      "test_groups": {
+        "compiler-cache-tests": "execute"
       }
     }
   ],

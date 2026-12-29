@@ -12,20 +12,28 @@ const INPUT: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789a
 const MODULE: &str = "D5.Example";
 const SOURCE: &str = "D5/Example.lean";
 const SHARD_ASSET: &str = "shard.tar.gz";
+const REPO: &str = match option_env!("LEAN_CACHE_REPOSITORY") {
+    Some(repo) => repo,
+    None => "the-omega-institute/trureturing",
+};
+const BRANCH: &str = match option_env!("LEAN_CACHE_BRANCH") {
+    Some(branch) => branch,
+    None => "dev",
+};
 
 fn module_cli(command: &str, op: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
     cmd.env_clear()
         .args([command, op])
         .env("RUNNER_TEMP", "/tmp/test directory")
-        .env("GITHUB_REF", "refs/heads/dev")
+        .env("GITHUB_REF", format!("refs/heads/{BRANCH}"))
         .env("GITHUB_REF_PROTECTED", "true")
         .env("STRATALINT_CACHE_WRITES", "true")
-        .env("GITHUB_REPOSITORY", "example/project")
+        .env("GITHUB_REPOSITORY", REPO)
         .env("GITHUB_EVENT_NAME", "push")
         .env(
             "GITHUB_WORKFLOW_REF",
-            "example/project/.github/workflows/cache-release-publish.yml@refs/heads/dev",
+            format!("{REPO}/.github/workflows/cache-release-publish.yml@refs/heads/{BRANCH}"),
         );
     cmd
 }
@@ -60,14 +68,14 @@ fn module_writes_require_the_matching_publisher() {
             rejects(
                 missing.output().unwrap(),
                 1,
-                "shared cache writes require the protected dev Release publisher",
+                &format!("shared cache writes require the protected {BRANCH} Release publisher"),
             );
         }
         cmd.env("INPUT_KIND", "report");
         assert!(!cmd.output().unwrap().status.success());
         cmd.env(
             "GITHUB_WORKFLOW_REF",
-            "example/project/.github/workflows/report-release-publish.yml@refs/heads/dev",
+            format!("{REPO}/.github/workflows/report-release-publish.yml@refs/heads/{BRANCH}"),
         );
         assert!(!cmd.output().unwrap().status.success());
         cmd.env("GITHUB_EVENT_NAME", "workflow_run")
@@ -80,6 +88,52 @@ fn module_writes_require_the_matching_publisher() {
                 .contains(&json!("--compiler-dag"))
         );
     }
+}
+
+#[test]
+fn module_writes_reject_self_selected_publishers() {
+    for (repo, branch) in [
+        (format!("{REPO}-fork"), BRANCH.to_owned()),
+        (REPO.to_owned(), format!("{BRANCH}-other")),
+    ] {
+        let output = module_cli("module-request", "module-plan")
+            .env("GITHUB_REPOSITORY", &repo)
+            .env("GITHUB_REF", format!("refs/heads/{branch}"))
+            .env("GITHUB_WORKFLOW_REF",
+                format!("{repo}/.github/workflows/cache-release-publish.yml@refs/heads/{branch}"))
+            .env("LEAN_CACHE_REPOSITORY", &repo)
+            .env("LEAN_CACHE_BRANCH", &branch)
+            .output().unwrap();
+        rejects(output, 1, &format!("shared cache writes require the protected {BRANCH} Release publisher"));
+    }
+}
+
+#[test]
+fn checkout_uses_the_bound_root_and_preserves_the_overlay_exclusion() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../.chrono-harness/state/preparation")
+        .join(format!("checkout-marker-{}", std::process::id()));
+    fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let read = |operation: &str| {
+        let out = module_cli("module-request", operation)
+            .current_dir(&dir)
+            .env("INPUT_KIND", "compiler")
+            .output().unwrap();
+        admitted(out).get("checkout").cloned()
+    };
+    assert_eq!(read("module-plan"), None);
+    fs::write(dir.join("lakefile.toml"), "name = 'Example'").unwrap();
+    let bound = option_env!("LEAN_CACHE_REPOSITORY").is_some();
+    assert_eq!(read("module-plan"), bound.then_some(json!(true)));
+    assert_eq!(read("module-stage"), None);
+    fs::create_dir_all(dir.join("src/D5Checks")).unwrap();
+    fs::write(dir.join("src/D5Checks/host_lake.py"), "").unwrap();
+    assert_eq!(read("module-plan"), Some(json!(true)));
+    fs::create_dir_all(dir.join("src/OmegaChecks")).unwrap();
+    fs::write(dir.join("src/OmegaChecks/strict_lake.py"), "").unwrap();
+    assert_eq!(read("module-plan"), None);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

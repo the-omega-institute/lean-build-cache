@@ -30,7 +30,6 @@ pub mod runtime {
     use std::{collections::BTreeMap, error::Error, fmt::Write, fs, path::Path};
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    const BASE: &str = "https://github.com/the-omega-institute/trureturing";
 
     fn version(input: &str) -> bool {
         let Some(v) = input.strip_prefix('v') else {
@@ -165,7 +164,8 @@ pub mod runtime {
             .map(|v| format!(" · mathlib {v}"))
             .unwrap_or_default();
         let title = format!("{product}{mathlib} · {short}");
-        let link = format!("{BASE}/releases/download/{tag}/index.json");
+        let base = format!("https://github.com/{}", crate::publication_policy::REPO);
+        let link = format!("{base}/releases/download/{tag}/index.json");
         let (truth, download, tree) = if old {
             (
                 "下载最新 Truth 与 DAG",
@@ -179,14 +179,14 @@ pub mod runtime {
                 "View source ",
             )
         };
-        let navigation = format!("[{truth}]({BASE}/releases/latest)");
+        let navigation = format!("[{truth}]({base}/releases/latest)");
         let source_link = if old {
             format!("{tree}（{short}）")
         } else {
             format!("{tree}({short})")
         };
         let mut content =
-            format!("[{download}]({link}) · [{source_link}]({BASE}/tree/{source})\n\n");
+            format!("[{download}]({link}) · [{source_link}]({base}/tree/{source})\n\n");
         let targets = grouped(index["targets"].as_object().ok_or("missing targets")?.len());
         let total = grouped(shards.len());
         let here = grouped(current.len());
@@ -221,7 +221,7 @@ pub mod runtime {
                 let count = grouped(row["members"].as_array().ok_or("missing members")?.len());
                 write!(
                     content,
-                    "\n| [{asset}]({BASE}/releases/download/{owner}/{}) | {count} | {size}.{fraction} MiB |",
+                    "\n| [{asset}]({base}/releases/download/{owner}/{}) | {count} | {size}.{fraction} MiB |",
                     quote(asset)
                 )?;
             }
@@ -257,7 +257,7 @@ pub mod runtime {
                     .unwrap_or_default();
                 write!(
                     content,
-                    "\n| [{}{part}]({BASE}/releases/tag/{owner}) | {} |",
+                    "\n| [{}{part}]({base}/releases/tag/{owner}) | {} |",
                     &owner[13..21],
                     grouped(*n)
                 )?;

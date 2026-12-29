@@ -8,6 +8,23 @@
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
+// The trusted build fixes both values. The running job only supplies observations.
+// A build without overrides retains the original publication installation.
+#[cfg(not(verus_keep_ghost))]
+pub const HOST: (&str, &str) = match (
+    option_env!("LEAN_CACHE_REPOSITORY"),
+    option_env!("LEAN_CACHE_BRANCH"),
+) {
+    (None, None) => ("the-omega-institute/trureturing", "dev"),
+    (Some(repo), Some(branch)) if !repo.is_empty() && !branch.is_empty() => (repo, branch),
+    _ => panic!("set both LEAN_CACHE_REPOSITORY and LEAN_CACHE_BRANCH or neither"),
+};
+
+#[cfg(not(verus_keep_ghost))]
+pub const REPO: &str = HOST.0;
+#[cfg(not(verus_keep_ghost))]
+pub const BRANCH: &str = HOST.1;
+
 #[cfg_attr(verus_keep_ghost, verus_spec(equal => ensures equal == (left@ == right@)))]
 pub fn equal_bytes(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
