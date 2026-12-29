@@ -2318,3 +2318,96 @@ fn refresh_pins_the_prepared_shard_snapshot_but_unit_failures_only_read_receipts
         }
     }
 }
+
+struct SessionMock {
+    events: Vec<&'static str>,
+    fail: Vec<&'static str>,
+}
+impl SessionMock {
+    fn record(&mut self, s: &'static str) -> std::result::Result<(), &'static str> {
+        self.events.push(s);
+        if self.fail.contains(&s) {
+            Err(s)
+        } else {
+            Ok(())
+        }
+    }
+}
+impl controller::SessionIo for SessionMock {
+    type Heartbeat = u64;
+    type Error = &'static str;
+    fn report(&mut self, label: Option<&'static str>) -> std::result::Result<(), Self::Error> {
+        self.record(label.unwrap_or("initial"))
+    }
+    fn start(&mut self) -> u64 {
+        self.events.push("start");
+        901
+    }
+    fn assign(&mut self) -> std::result::Result<(), Self::Error> {
+        self.record("work")
+    }
+    fn join(&mut self, h: u64) -> std::result::Result<(), Self::Error> {
+        assert_eq!(h, 901);
+        self.record("join")
+    }
+}
+
+#[test]
+fn session_stops_the_same_heartbeat_before_reporting_any_terminal_state() {
+    use controller::run_session;
+    for (waiting, lanes) in [(0, 0), (1, 0), (0, 1), (usize::MAX, usize::MAX)] {
+        let mut session = SessionMock {
+            events: vec![],
+            fail: vec![],
+        };
+        assert_eq!(run_session(&mut session, waiting, lanes), Ok(()));
+        if (waiting, lanes) == (0, 0) {
+            assert_eq!(session.events, ["initial", "start", "join", "complete"]);
+        } else {
+            assert_eq!(
+                session.events,
+                ["initial", "start", "work", "join", "complete"]
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_dispatch_is_joined_and_cannot_report_success() {
+    use controller::run_session;
+    for (fail, expected, events) in [
+        (vec!["initial"], "initial", vec!["initial"]),
+        (
+            vec!["work"],
+            "work",
+            vec!["initial", "start", "work", "join", "failed"],
+        ),
+        (
+            vec!["work", "join"],
+            "join",
+            vec!["initial", "start", "work", "join"],
+        ),
+        (
+            vec!["join"],
+            "join",
+            vec!["initial", "start", "work", "join"],
+        ),
+        (
+            vec!["complete"],
+            "complete",
+            vec!["initial", "start", "work", "join", "complete"],
+        ),
+        (
+            vec!["work", "failed"],
+            "failed",
+            vec!["initial", "start", "work", "join", "failed"],
+        ),
+    ] {
+        let mut session = SessionMock {
+            events: vec![],
+            fail,
+        };
+        assert_eq!(run_session(&mut session, 0, 1), Err(expected));
+        assert_eq!(session.events, events);
+    }
+}

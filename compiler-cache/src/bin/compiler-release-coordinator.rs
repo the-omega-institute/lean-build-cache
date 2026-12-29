@@ -2621,6 +2621,88 @@ pub(crate) fn refresh_inventory<T: InventoryIo>(
     Ok((io.read_receipts()?, pending))
 }
 
+// A successful start report owns exactly one ticker. Stop and join it
+// even when assigning work fails. No ticker may print after the final row.
+#[cfg(verus_keep_ghost)]
+verus! {
+enum SessionEvent<H,E>{
+    Report(Option<Seq<char>>,Result<(),E>),
+    Start(H),
+    Dispatch(Result<(),E>),
+    Join(H,Result<(),E>),
+}
+trait SessionIo {
+    type Heartbeat;
+    type Error;
+    spec fn log(&self)->Seq<SessionEvent<Self::Heartbeat,Self::Error>>;
+    fn report(&mut self, label:Option<&'static str>)->(r:Result<(),Self::Error>)
+        ensures final(self).log()==old(self).log().push(SessionEvent::Report(
+            match label {Some(t)=>Some(t@),None=>None},r));
+    fn start(&mut self)->(h:Self::Heartbeat)
+        ensures final(self).log()==old(self).log().push(SessionEvent::Start(h));
+    fn assign(&mut self)->(r:Result<(),Self::Error>)
+        ensures final(self).log()==old(self).log().push(SessionEvent::Dispatch(r));
+    fn join(&mut self,h:Self::Heartbeat)->(r:Result<(),Self::Error>)
+        ensures final(self).log()==old(self).log().push(SessionEvent::Join(h,r));
+}
+spec fn terminal_report<H,E>(log:Seq<SessionEvent<H,E>>,i:int,h:H,work:Result<(),E>,out:Result<(),E>)->bool{
+    0<=i<log.len() && match log[i] {
+        SessionEvent::Join(owned,Err(e))=>owned==h && i+1==log.len() && out==Err(e),
+        SessionEvent::Join(owned,Ok(()))=>owned==h && i+2==log.len() && match log[i+1] {
+            SessionEvent::Report(Some(t),r)=>t==if work is Ok {"complete"@}else{"failed"@}
+                && out==if r is Ok {work}else{r},
+            _=>false,
+        },
+        _=>false,
+    }
+}
+spec fn session_trace<H,E>(log:Seq<SessionEvent<H,E>>,i:int,needed:bool,out:Result<(),E>)->bool{
+    0<=i<log.len() && match log[i] {
+        SessionEvent::Report(None,Err(e))=>i+1==log.len() && out==Err(e),
+        SessionEvent::Report(None,Ok(()))=>i+1<log.len() && match log[i+1] {
+            SessionEvent::Start(h)=> if needed {
+                i+2<log.len() && match log[i+2] {
+                    SessionEvent::Dispatch(work)=>terminal_report(log,i+3,h,work,out),
+                    _=>false,
+                }
+            } else {terminal_report(log,i+2,h,Ok(()),out)},
+            _=>false,
+        },
+        _=>false,
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+pub(crate) trait SessionIo {
+    type Heartbeat;
+    type Error;
+    fn report(&mut self, label: Option<&'static str>) -> Result<(), Self::Error>;
+    fn start(&mut self) -> Self::Heartbeat;
+    fn assign(&mut self) -> Result<(), Self::Error>;
+    fn join(&mut self, h: Self::Heartbeat) -> Result<(), Self::Error>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    final(io).log().take(old(io).log().len() as int)==old(io).log(),
+    session_trace(final(io).log(),old(io).log().len() as int,waiting>0 || lanes>0,out),
+))]
+pub(crate) fn run_session<T: SessionIo>(
+    io: &mut T,
+    waiting: usize,
+    lanes: usize,
+) -> Result<(), T::Error> {
+    io.report(None)?;
+    let heartbeat = io.start();
+    let work = if work_left(waiting, lanes, 0) {
+        io.assign()
+    } else {
+        Ok(())
+    };
+    io.join(heartbeat)?;
+    let label = if work.is_ok() { "complete" } else { "failed" };
+    io.report(Some(label))?;
+    work
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -4496,6 +4578,63 @@ pub mod runtime {
         }
     }
 
+    struct Session<'s, 'env: 's, 'a, 'plan, 'q, 'r> {
+        scope: &'s std::thread::Scope<'s, 'env>,
+        progress: &'s Progress,
+        opts: &'a Options,
+        root: &'a Path,
+        schedule: &'a mut Schedule<'plan>,
+        active: Active,
+        query: &'a mut Query<'q>,
+        refresh: &'a mut Refresh<'r>,
+    }
+    impl<'s> SessionIo for Session<'s, '_, '_, '_, '_, '_> {
+        type Heartbeat = (mpsc::Sender<()>, std::thread::ScopedJoinHandle<'s, ()>);
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary a0d42c1a603edc16b2153a39bf17c7837efdaaf1831a61748fbea225f70196ef Forward the label from run_session to the locked progress reporter with the current active jobs.
+        fn report(&mut self, label: Option<&'static str>) -> Result<()> {
+            self.progress
+                .report(self.schedule, &self.active, false, label)
+        }
+        // verus-boundary 82ca21ec177d325510ee187ea06236b5e30813812fcb00d1a87d170f297d0b4c Spawn the scoped ticker using std channels, a monotonic timeout, mutex and diagnostic streams. It observes only locked snapshots and never changes assignment state.
+        fn start(&mut self) -> Self::Heartbeat {
+            let (stop, listener) = mpsc::channel::<()>();
+            let observed = self.progress;
+            let heartbeat = self.scope.spawn(move || {
+                while let Err(mpsc::RecvTimeoutError::Timeout) =
+                    listener.recv_timeout(Duration::from_secs(60))
+                {
+                    let Ok(mut s) = observed.snapshot.lock() else {
+                        break;
+                    };
+                    if let Err(e) = s.emit(observed.start.elapsed().as_secs_f64(), false, None) {
+                        eprintln!("compiler progress: {e}");
+                    }
+                }
+            });
+            (stop, heartbeat)
+        }
+        // verus-boundary 5c43f791dca3e07cbbfa57cecec94e6595cfd8d7572d3ad734c59409f15eb958 Forward the borrowed dispatch state to dispatch_ready, preserving the result.
+        fn assign(&mut self) -> Result<()> {
+            dispatch_ready(
+                self.opts,
+                self.root,
+                self.schedule,
+                &mut self.active,
+                self.query,
+                self.refresh,
+                self.progress,
+            )
+        }
+        // verus-boundary 2d4b8534bf15a3ce24596d383dfaef64b04d6557bf363c0cb4569cbe6509293c Close the scoped ticker channel and translate a thread panic to the coordinator error.
+        fn join(&mut self, (stop, heartbeat): Self::Heartbeat) -> Result<()> {
+            drop(stop);
+            heartbeat
+                .join()
+                .map_err(|_| "compiler heartbeat failed".into())
+        }
+    }
+    // verus-boundary 3cff8c7faff3d31ee69552ec73bd850809ef243a83f5b8ef133a059e48d52bde Borrow the initial inventory cardinalities and wire the clock, snapshot mutex, scoped threads and process callbacks into run_session.
     fn coordinate(
         opts: &Options,
         root: &Path,
@@ -4503,7 +4642,6 @@ pub mod runtime {
         query: &mut Query<'_>,
         refresh: &mut Refresh<'_>,
     ) -> Result<()> {
-        let mut active = Active::new();
         let totals = [
             schedule.required.len(),
             array(&schedule.plan["lanes"])?.len(),
@@ -4516,32 +4654,20 @@ pub mod runtime {
                 schedule.units.len(),
             )),
         };
-        progress.report(schedule, &active, false, None)?;
-        let (stop, listener) = mpsc::channel::<()>();
         std::thread::scope(|scope| {
-            let observed = &progress;
-            let heartbeat = scope.spawn(move || {
-                while let Err(mpsc::RecvTimeoutError::Timeout) =
-                    listener.recv_timeout(Duration::from_secs(60))
-                {
-                    let Ok(mut s) = observed.snapshot.lock() else {
-                        break;
-                    };
-                    if let Err(e) = s.emit(observed.start.elapsed().as_secs_f64(), false, None) {
-                        eprintln!("compiler progress: {e}");
-                    }
-                }
-            });
-            let result = if work_left(schedule.waiting.len(), schedule.lanes.len(), 0) {
-                dispatch_ready(opts, root, schedule, &mut active, query, refresh, &progress)
-            } else {
-                Ok(())
+            let waiting = schedule.waiting.len();
+            let lanes = schedule.lanes.len();
+            let mut session = Session {
+                scope,
+                progress: &progress,
+                opts,
+                root,
+                schedule,
+                active: Active::new(),
+                query,
+                refresh,
             };
-            drop(stop);
-            heartbeat.join().map_err(|_| "compiler heartbeat failed")?;
-            let final_state = if result.is_ok() { "complete" } else { "failed" };
-            progress.report(schedule, &active, false, Some(final_state))?;
-            result
+            run_session(&mut session, waiting, lanes)
         })
     }
 }
