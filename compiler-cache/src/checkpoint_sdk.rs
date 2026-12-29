@@ -58,45 +58,51 @@ fn verify_after_failure(
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (!(lookup && prefix) && in_budget && !(retried && terminal))
+    ok == (!lookup_prefix && in_budget && !(retried && terminal))
 ))]
-fn retry_diagnostic(
-    lookup: bool,
-    prefix: bool,
-    in_budget: bool,
-    retried: bool,
-    terminal: bool,
-) -> bool {
-    !(lookup && prefix) && in_budget && !(retried && terminal)
+fn retry_diagnostic(lookup_prefix: bool, in_budget: bool, retried: bool, terminal: bool) -> bool {
+    !lookup_prefix && in_budget && !(retried && terminal)
 }
 
 // The paired save requires a v2 finalization signal and permission to read it back.
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (readable && (!save || (writable && v2 && results && token)))
+    ok == (mode@ != "none"@ && mode@ != "write-only"@ && (!save || (mode@ != "read"@ && v2 && results && token)))
 ))]
-fn can_run(
-    save: bool,
-    readable: bool,
-    writable: bool,
-    v2: bool,
-    results: bool,
-    token: bool,
-) -> bool {
-    readable && (!save || (writable && v2 && results && token))
+fn can_run(save: bool, mode: &str, v2: bool, results: bool, token: bool) -> bool {
+    mode != "none" && mode != "write-only" && (!save || (mode != "read" && v2 && results && token))
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
-    ok == (!save && success && primary && !miss && nonempty && hit_agrees)
+    ok == (!save && success && primary && !miss && matched@.len() > 0
+        && ((matched@ == key@ && hit@ == "true"@) || (matched@ != key@ && hit@ == "false"@)))
 ))]
 fn matched_receipt(
     save: bool,
     success: bool,
     primary: bool,
     miss: bool,
-    nonempty: bool,
-    hit_agrees: bool,
+    matched: &str,
+    key: &str,
+    hit: &str,
 ) -> bool {
-    !save && success && primary && !miss && nonempty && hit_agrees
+    !save
+        && success
+        && primary
+        && !miss
+        && !matched.is_empty()
+        && hit == if matched == key { "true" } else { "false" }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(next => ensures
+    next.0 == (if empty || attempt==u32::MAX {attempt as int} else {attempt+1}),
+    next.1 == (empty || retried)
+))]
+fn advance(attempt: u32, retried: bool, empty: bool) -> (u32, bool) {
+    if empty {
+        (attempt, true)
+    } else {
+        (attempt.saturating_add(1), retried)
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(wait => ensures
@@ -114,6 +120,304 @@ fn backoff(attempt: u32, seconds: u64) -> u64 {
         _ => 16,
     };
     if step > seconds { step } else { seconds }
+}
+
+const SAVE: &str = "144f233f8773871a72904b6ec115f6a7e0835c636c4a127593483d3d4d9908dc";
+const RESTORE: &str = "1a6b6fb8cbf928183ca3164862171b5eb7eb3d395cc9601bff115f4741c48ad3";
+const PACKAGE: &str = "3ca9d4afd21425087cf31893b8f9f63c81b0b8408db5e343ca76e5f8aa26ab9a";
+
+// A single SDK diagnostic can quote multiple HTTP statuses. Explicit denial
+// applies to the entire request. A reset hint replaces a previous fallback.
+struct Diagnostics {
+    denied: bool,
+    empty: usize,
+    rate: Option<u64>,
+    terminal: Option<bool>, // Whether the last terminal error lacked a service URL.
+    reserved: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(next => ensures
+    next.denied == (prior.denied || !empty && denied),
+    next.empty == (if empty && prior.empty<usize::MAX {prior.empty+1} else {prior.empty as int}),
+    next.reserved == (prior.reserved || !empty && !denied && wait is None && reservation),
+    next.rate == if !empty && !denied && wait is Some && (reset || prior.rate is None) {wait} else {prior.rate},
+    next.terminal == if !empty && !denied && wait is None && !reservation {Some(missing_url)} else {prior.terminal}
+))]
+fn record(
+    mut prior: Diagnostics,
+    empty: bool,
+    denied: bool,
+    wait: Option<u64>,
+    reset: bool,
+    reservation: bool,
+    missing_url: bool,
+) -> Diagnostics {
+    if empty {
+        prior.empty = prior.empty.saturating_add(1);
+    } else if denied {
+        prior.denied = true;
+    } else if wait.is_some() {
+        if prior.rate.is_none() || reset {
+            prior.rate = wait;
+        }
+    } else if reservation {
+        prior.reserved = true;
+    } else {
+        prior.terminal = Some(missing_url);
+    }
+    prior
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(value => ensures
+    (value is Some) == (!denied && (empty > 0 || (!saved && !finalized && !matched && rate is Some))),
+    value is Some && empty > 0 ==> value->Some_0 == 0,
+    value is Some && empty == 0 ==> value->Some_0 >= 1 && value->Some_0 >= rate->Some_0
+))]
+fn jitter_base(
+    denied: bool,
+    empty: usize,
+    saved: bool,
+    finalized: bool,
+    matched: bool,
+    rate: Option<u64>,
+    attempt: u32,
+) -> Option<u64> {
+    if denied {
+        return None;
+    }
+    if empty > 0 {
+        return Some(0);
+    }
+    if saved || finalized || matched {
+        return None;
+    }
+    match rate {
+        Some(seconds) => Some(backoff(attempt, seconds)),
+        None => None,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(path => ensures
+    (save ==> path@ == "dist/save-only"@),
+    (!save ==> path@ == "dist/restore-only"@)
+))]
+fn action_directory(save: bool) -> &'static str {
+    if save {
+        "dist/save-only"
+    } else {
+        "dist/restore-only"
+    }
+}
+
+// run.mjs:486-564. The external action emits text, command files and a process
+// status. Keep the order of the original checkpointRequest decisions explicit.
+struct Observation<'a> {
+    save: bool,
+    preserve: bool,
+    lookup_prefix: bool,
+    catalog: bool,
+    success: bool,
+    retried: bool,
+    denied: bool,
+    empty: usize,
+    saved: bool,
+    finalized: bool,
+    key: &'a str,
+    primary: Option<&'a str>,
+    matched: Option<&'a str>,
+    hit: Option<&'a str>,
+    missing: bool,
+    rate: bool,
+    terminal: bool,
+    no_service: bool,
+    reserved: bool,
+}
+
+enum Decision {
+    Denied,
+    Verify,
+    RetryEmpty,
+    EmptyError,
+    Saved,
+    InvalidSave,
+    Match,
+    InvalidRestore,
+    Retry,
+    Exhausted,
+    NoService,
+    Failure,
+    Reserved,
+    Miss,
+    Invalid,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(d => ensures
+    o.denied ==> (d is Denied || d is Verify),
+    d is Verify ==> o.save && o.preserve && o.success && !o.saved && !o.finalized,
+    d is RetryEmpty ==> !o.denied && o.catalog && o.empty == 1 && !o.terminal && !o.rate
+        && !o.retried && o.matched is None && o.success && in_budget,
+    d is Saved ==> o.save && o.success && !o.denied && o.saved && o.finalized && o.empty == 0,
+    d is Match ==> !o.save && o.success && !o.denied && o.empty == 0 && !o.missing
+        && !o.saved && !o.finalized && o.primary is Some && o.primary->Some_0@ == o.key@ && o.matched is Some && o.matched->Some_0@.len() > 0 && o.hit is Some
+        && ((o.matched->Some_0@ == o.key@ && o.hit->Some_0@ == "true"@) || (o.matched->Some_0@ != o.key@ && o.hit->Some_0@ == "false"@)),
+    d is Retry ==> !o.denied && !o.lookup_prefix && o.matched is None && !o.saved && !o.finalized
+        && o.empty == 0 && o.rate && in_budget && !(o.retried && o.terminal),
+    d is Reserved ==> o.save && o.success && o.reserved && !o.denied && !o.saved && !o.finalized
+        && !o.terminal && !o.rate && o.matched is None && o.empty == 0,
+    d is Miss ==> !o.save && o.success && o.primary is Some && o.primary->Some_0@ == o.key@ && o.missing && o.matched is None && o.hit is None
+        && !o.denied && !o.retried && !o.rate && !o.terminal && o.empty == 0,
+    d is NoService ==> !o.save && o.terminal && o.no_service && !o.denied,
+    o.empty > 0 && !o.denied ==> (d is RetryEmpty || d is EmptyError)
+))]
+fn decide(o: &Observation<'_>, in_budget: bool) -> Decision {
+    let verify = verify_after_failure(o.save, o.preserve, o.success, o.saved, o.finalized);
+    if o.denied {
+        return if verify {
+            Decision::Verify
+        } else {
+            Decision::Denied
+        };
+    }
+    if o.empty > 0 {
+        return if retry_empty(
+            o.catalog,
+            o.retried,
+            o.empty,
+            o.terminal || o.rate,
+            !o.success,
+            o.matched.is_some(),
+            in_budget,
+        ) {
+            Decision::RetryEmpty
+        } else {
+            Decision::EmptyError
+        };
+    }
+    if o.save && save_observed(o.success, o.denied, o.saved, o.finalized) {
+        return Decision::Saved;
+    }
+    if o.saved || o.finalized {
+        return Decision::InvalidSave;
+    }
+    let primary = if let Some(key) = o.primary {
+        key == o.key
+    } else {
+        false
+    };
+    if let Some(observed_key) = o.matched {
+        return if matched_receipt(
+            o.save,
+            o.success,
+            primary,
+            o.missing,
+            observed_key,
+            o.key,
+            if let Some(hit) = o.hit { hit } else { "" },
+        ) {
+            Decision::Match
+        } else {
+            Decision::InvalidRestore
+        };
+    }
+    if o.rate {
+        if retry_diagnostic(o.lookup_prefix, in_budget, o.retried, o.terminal) {
+            return Decision::Retry;
+        }
+        return if verify {
+            Decision::Verify
+        } else {
+            Decision::Exhausted
+        };
+    }
+    if o.terminal {
+        if verify {
+            return Decision::Verify;
+        }
+        return if !o.save && o.no_service {
+            Decision::NoService
+        } else {
+            Decision::Failure
+        };
+    }
+    if o.save && o.success && o.reserved {
+        return Decision::Reserved;
+    }
+    if !o.save
+        && cache_miss(
+            o.success,
+            primary,
+            o.missing,
+            o.matched.is_some(),
+            o.retried,
+            o.hit.is_some(),
+        )
+    {
+        return Decision::Miss;
+    }
+    Decision::Invalid
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(wait => ensures
+    reset is Some ==> wait == reset,
+    reset is None && throttle ==> wait == Some(2u64),
+    reset is None && !throttle && transient ==> wait == Some(1u64),
+    (wait is None) == (reset is None && !throttle && !transient)
+))]
+fn retry_hint(reset: Option<u64>, throttle: bool, transient: bool) -> Option<u64> {
+    if reset.is_some() {
+        reset
+    } else if throttle {
+        Some(2)
+    } else if transient {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(value => ensures
+    value == (explicit || status == 401 || status == 403)
+))]
+fn auth_denied(explicit: bool, status: u16) -> bool {
+    explicit || status == 401 || status == 403
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == (delimiter@.len() != 0 && delimiter@ == end@ && !duplicate)
+))]
+fn valid_field(delimiter: &str, end: &str, duplicate: bool) -> bool {
+    !delimiter.is_empty() && end == delimiter && !duplicate
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == (program_file && package_file && package@ == PACKAGE@
+        && ((save && program@ == SAVE@) || (!save && program@ == RESTORE@)))
+))]
+fn pinned_sdk(
+    save: bool,
+    program_file: bool,
+    package_file: bool,
+    program: &str,
+    package: &str,
+) -> bool {
+    program_file
+        && package_file
+        && package == PACKAGE
+        && program == (if save { SAVE } else { RESTORE })
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(seconds => ensures
+    seconds == (if prefix_lookup {0int} else {75int})
+))]
+fn retry_budget(prefix_lookup: bool) -> u64 {
+    if prefix_lookup { 0 } else { 75 }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (op@ == "compiler-receipts-put"@ || op@ == "generation-get"@)
+))]
+fn generation_operation(op: &str) -> bool {
+    op == "compiler-receipts-put" || op == "generation-get"
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -183,6 +487,16 @@ pub(crate) mod runtime {
         // is not a new denial. A current denial dominates even a separate 503.
         #[test]
         fn catalog_diagnostics_follow_the_current_response() {
+            // run.mjs:503–506 examines all throttle indicators before transient 5xx.
+            assert_eq!(retry_seconds("http 503 then 429"), Some(2));
+            assert_eq!(
+                retry_seconds("too many requests: rate limit will reset in 7 seconds"),
+                Some(7)
+            );
+            assert_eq!(
+                retry_seconds("http 429: rate limit will reset in +5 seconds"),
+                Some(2)
+            );
             let r = restore();
             assert!(
                 matches!(reply(&r,EMPTY,"",PRIMARY,false),Ok(Response::Retry(delay,true)) if (250..500).contains(&delay.as_millis()))
@@ -312,16 +626,14 @@ pub(crate) mod runtime {
         }
     }
 
-    const SAVE: &str = "144f233f8773871a72904b6ec115f6a7e0835c636c4a127593483d3d4d9908dc";
-    const RESTORE: &str = "1a6b6fb8cbf928183ca3164862171b5eb7eb3d395cc9601bff115f4741c48ad3";
-    const PACKAGE: &str = "3ca9d4afd21425087cf31893b8f9f63c81b0b8408db5e343ca76e5f8aa26ab9a";
-
+    // verus-boundary c289f4a30c92f04955456e1f45d82baca4c5013a57db0ad12b0aa57dc98e7b95 Stream a file into sha2 and format the external digest as lowercase hexadecimal.
     fn hash(file: &Path) -> io::Result<String> {
         let mut hasher = Sha256::new();
         io::copy(&mut fs::File::open(file)?, &mut hasher)?;
         Ok(format!("{:x}", hasher.finalize()))
     }
 
+    // verus-boundary b2bf6c0c44d6e6f0e8e22afbe833397d9cb1f03793f37bae0d53e5ea535bfb5a Resolve the configured absolute action path, read regular file metadata and pass both file digests to pinned_sdk.
     fn sdk(save: bool) -> Result<PathBuf> {
         let root = PathBuf::from(
             env::var_os("LEAN_CACHE_ACTION_PATH").ok_or("missing LEAN_CACHE_ACTION_PATH")?,
@@ -329,42 +641,50 @@ pub(crate) mod runtime {
         if !root.is_absolute() {
             return Err("expected absolute cache action directory".into());
         }
-        let dir = root.join(if save {
-            "dist/save-only"
-        } else {
-            "dist/restore-only"
-        });
+        let dir = root.join(action_directory(save));
         let program = dir.join("index.js");
         let package = dir.join("package.json");
-        if !fs::symlink_metadata(&program)?.is_file()
-            || !fs::symlink_metadata(&package)?.is_file()
-            || hash(&program)? != (if save { SAVE } else { RESTORE })
-            || hash(&package)? != PACKAGE
-        {
+        let program_file = fs::symlink_metadata(&program)?.is_file();
+        let package_file = fs::symlink_metadata(&package)?.is_file();
+        let digest = |regular: bool, p: &Path| if regular { hash(p) } else { Ok(String::new()) };
+        if !pinned_sdk(
+            save,
+            program_file,
+            package_file,
+            &digest(program_file, &program)?,
+            &digest(package_file, &package)?,
+        ) {
             return Err("cache action differs from the pinned distribution".into());
         }
         Ok(program)
     }
 
+    // verus-boundary 9cd6a6098e7410578d41ea04e22a7db56feac025fd8f45c97d29892b57c06151 Read eight bytes from the host entropy source for SDK retry jitter and reservation suffixes.
     fn random() -> io::Result<u64> {
         let mut bytes = [0u8; 8];
         fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
         Ok(u64::from_be_bytes(bytes))
     }
 
+    // verus-boundary aaaacb9c2d91ebd3f2c9395f1aa17c0bcb53fc0b109a130aea56a275de83eb9c Report an external I/O diagnostic on stderr and convert it to the transport error type.
     fn io_error(error: impl std::fmt::Display) -> CacheError {
         eprintln!("compiler checkpoint: {error}");
         CacheError::Io
     }
 
     // @actions/core writes delimiter-delimited fields, including for plain strings.
+    // verus-boundary 9a16122468e55274c8370e51d85102ff117c3a9f58cde91c4a9b4b3f16e99739 Decode the Actions command file into borrowed fields, passing delimiter and duplicate checks to valid_field.
     fn outputs(data: &str) -> Result<std::collections::BTreeMap<&str, &str>> {
         let mut values = std::collections::BTreeMap::new();
         let mut lines = data.lines();
         while let Some(line) = lines.next() {
             let (name, end) = line.split_once("<<").ok_or("invalid cache output field")?;
             let value = lines.next().ok_or("missing cache output value")?;
-            if end.is_empty() || lines.next() != Some(end) || values.insert(name, value).is_some() {
+            if !valid_field(
+                end,
+                lines.next().unwrap_or(""),
+                values.insert(name, value).is_some(),
+            ) {
                 return Err("invalid cache output delimiter or duplicate field".into());
             }
         }
@@ -383,18 +703,16 @@ pub(crate) mod runtime {
 
     // run.mjs:32–34. Match the status of the current request, never an
     // earlier response quoted in a throttle diagnostic.
+    // verus-boundary f92cf8cf6a617b7bfdcd60c80d95d07c25b9a9dedfb37737674587e092a3c4b5 Decode the current status and explicit service-denial text from the SDK wire diagnostic for auth_denied.
     fn denied_response(text: &str) -> bool {
-        if [
+        let explicit = [
             "cache read denied:",
             "cache write denied:",
             "your cache is now read-only",
             "your cache is now read only",
         ]
         .iter()
-        .any(|v| text.contains(v))
-        {
-            return true;
-        }
+        .any(|v| text.contains(v));
         let mut msg = text;
         for prefix in [
             "failed to restore: ",
@@ -419,9 +737,6 @@ pub(crate) mod runtime {
                     .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
             })
         };
-        if starts(msg, "401 unauthorized") || starts(msg, "403 forbidden") {
-            return true;
-        }
         let status = msg
             .strip_prefix("http ")
             .or_else(|| msg.strip_prefix("cache service responded with "))
@@ -435,31 +750,39 @@ pub(crate) mod runtime {
                         .then_some(s)
                     })
             });
-        status.is_some_and(|s| starts(s, "401") || starts(s, "403"))
+        let code = if starts(msg, "401 unauthorized") || status.is_some_and(|s| starts(s, "401")) {
+            401
+        } else if starts(msg, "403 forbidden") || status.is_some_and(|s| starts(s, "403")) {
+            403
+        } else {
+            0
+        };
+        auth_denied(explicit, code)
     }
 
+    // verus-boundary d28f61e48eb009c39e42dc8e66ec335366e33616ae2e0366c3fa733039c47e49 Extract reset seconds and HTTP or network tokens from the SDK wire diagnostic for retry_hint.
     fn retry_seconds(message: &str) -> Option<u64> {
-        if let Some((_, rest)) = message.split_once("rate limit will reset in ") {
-            if let Some((seconds, unit)) = rest.split_once(' ') {
-                if unit.starts_with("second") {
+        let reset = message
+            .match_indices("rate limit will reset in ")
+            .find_map(|(i, phrase)| {
+                let (seconds, unit) = message[i + phrase.len()..].split_once(' ')?;
+                if unit.starts_with("second") && seconds.bytes().all(|b| b.is_ascii_digit()) {
                     return seconds.parse().ok();
                 }
-            }
-        }
-        if message.contains("rate limited") || message.contains("too many requests") {
-            return Some(2);
-        }
-        if message.contains("the server is busy") {
-            return Some(1);
-        }
-        for word in message.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-            match word {
-                "429" => return Some(2),
-                "502" | "503" | "504" | "econnreset" | "etimedout" | "eai_again" => return Some(1),
-                _ => (),
-            }
-        }
-        None
+                None
+            });
+        let mut words = message.split(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        let throttled = message.contains("rate limited")
+            || message.contains("too many requests")
+            || words.clone().any(|w| w == "429");
+        let transient = message.contains("the server is busy")
+            || words.any(|word| {
+                matches!(
+                    word,
+                    "502" | "503" | "504" | "econnreset" | "etimedout" | "eai_again"
+                )
+            });
+        retry_hint(reset, throttled, transient)
     }
 
     struct Request<'a> {
@@ -473,6 +796,7 @@ pub(crate) mod runtime {
     }
 
     impl Request<'_> {
+        // verus-boundary 131fba24f00478e1c35165ff9944d35fd8104045f2f89a83605faedc69e2e279 Decode the two action streams and command file, sample time and jitter, and transcribe record and decide results to SDK responses.
         fn response(
             &self,
             success: bool,
@@ -483,11 +807,13 @@ pub(crate) mod runtime {
             retried: bool,
             deadline: Instant,
         ) -> Result<Response> {
-            let mut empty = 0;
-            let mut rate = None;
-            let mut terminal = None;
-            let mut denied = false;
-            let mut reserved = false;
+            let mut diagnostics = Diagnostics {
+                empty: 0,
+                rate: None,
+                terminal: None,
+                denied: false,
+                reserved: false,
+            };
             let mut finalized = false;
             let mut saved = false;
             let mut missing = false;
@@ -502,13 +828,13 @@ pub(crate) mod runtime {
                 if line.starts_with("Cache restore skipped: the effective cache-mode")
                     || line.starts_with("Cache save skipped: the effective cache-mode")
                 {
-                    denied = true;
+                    diagnostics.denied = true;
                     continue;
                 }
                 // The v2 SDK masks a failed reservation as a possible race.
                 // Do not create a second reservation after an explicit denial.
                 if let Some(detail) = line.strip_prefix("::debug::Failed to reserve cache: ") {
-                    denied |= denied_response(
+                    diagnostics.denied |= denied_response(
                         &detail
                             .strip_prefix("Error: ")
                             .unwrap_or(detail)
@@ -535,124 +861,99 @@ pub(crate) mod runtime {
                 } else {
                     continue;
                 };
-                if self.catalog.is_some() && msg == "Failed to restore: " {
-                    empty += 1;
-                    continue;
-                }
                 let text = msg.to_ascii_lowercase();
-                if denied_response(&text) {
-                    denied = true;
-                } else if let Some(seconds) = retry_seconds(&text) {
-                    if rate.is_none() || text.contains("rate limit will reset in ") {
-                        rate = Some(seconds)
-                    }
-                } else if self.save
-                    && [
-                        "already exists",
-                        "another job may be creating",
-                        "another job may be finalizing",
-                        "already reserv",
-                    ]
-                    .iter()
-                    .any(|v| text.contains(v))
-                {
-                    reserved = true;
-                } else {
-                    terminal = Some(msg);
-                }
+                let reservation = [
+                    "already exists",
+                    "another job may be creating",
+                    "another job may be finalizing",
+                    "already reserv",
+                ]
+                .iter()
+                .any(|v| text.contains(v));
+                diagnostics = record(
+                    diagnostics,
+                    self.catalog.is_some() && msg == "Failed to restore: ",
+                    denied_response(&text),
+                    retry_seconds(&text),
+                    text.contains("rate limit will reset in "),
+                    self.save && reservation,
+                    text.contains("cache service url not found"),
+                );
             }
-            let can_restore =
-                verify_after_failure(self.save, self.preserve, success, saved, finalized);
-            if denied {
-                if can_restore {
-                    return Ok(Response::Unconfirmed);
-                }
-                return Err("Actions Cache access denied".into());
-            }
-            let values = outputs(output)?;
+            let Diagnostics {
+                denied,
+                empty,
+                rate,
+                terminal,
+                reserved,
+            } = diagnostics;
+            // A denial takes precedence over malformed output or throttle messages.
+            let values = if denied {
+                Default::default()
+            } else {
+                outputs(output)?
+            };
             let matched = values.get("cache-matched-key").copied();
-            if empty > 0 {
-                let wait = Duration::from_millis(250 + random()? % 250);
-                if retry_empty(
-                    self.catalog.is_some(),
-                    retried,
-                    empty,
-                    terminal.is_some() || rate.is_some(),
-                    !success,
-                    matched.is_some(),
-                    Instant::now() + wait < deadline,
-                ) {
-                    return Ok(Response::Retry(wait, true));
+            let hit = values.get("cache-hit").copied();
+            let observed = Observation {
+                save: self.save,
+                preserve: self.preserve,
+                lookup_prefix: self.lookup && self.prefix.is_some(),
+                catalog: self.catalog.is_some(),
+                success,
+                retried,
+                denied,
+                empty,
+                saved,
+                finalized,
+                key: self.key,
+                primary: values.get("cache-primary-key").copied(),
+                matched,
+                hit,
+                missing,
+                rate: rate.is_some(),
+                terminal: terminal.is_some(),
+                no_service: terminal == Some(true),
+                reserved,
+            };
+            let wait = match jitter_base(
+                denied,
+                empty,
+                saved,
+                finalized,
+                matched.is_some(),
+                rate,
+                attempt,
+            ) {
+                Some(0) => Duration::from_millis(250 + random()? % 250),
+                Some(secs) => Duration::from_secs(secs)
+                    .saturating_add(Duration::from_millis(random()? % 2000)),
+                None => Duration::ZERO,
+            };
+            match decide(
+                &observed,
+                wait < deadline.saturating_duration_since(Instant::now()),
+            ) {
+                Decision::Denied => Err("Actions Cache access denied".into()),
+                Decision::Verify => Ok(Response::Unconfirmed),
+                Decision::RetryEmpty => Ok(Response::Retry(wait, true)),
+                Decision::EmptyError => Err("empty Actions Cache restore diagnostic".into()),
+                Decision::Saved => Ok(Response::Saved),
+                Decision::InvalidSave => Err("inconsistent Actions Cache save receipt".into()),
+                Decision::Match => Ok(Response::Match(
+                    matched.ok_or("missing Actions Cache match")?.into(),
+                )),
+                Decision::InvalidRestore => Err("invalid Actions Cache restore receipt".into()),
+                Decision::Retry => Ok(Response::Retry(wait, false)),
+                Decision::Exhausted => Err("Actions Cache retry budget exhausted".into()),
+                Decision::NoService => Ok(Response::NoServiceUrl),
+                Decision::Failure => Err("Actions Cache SDK reported a failure".into()),
+                Decision::Reserved => Ok(Response::Reserved),
+                Decision::Miss => Ok(Response::Miss),
+                Decision::Invalid => {
+                    Err(format!("invalid Actions Cache response (success={success})").into())
                 }
-                return Err("empty Actions Cache restore diagnostic".into());
             }
-            if self.save && save_observed(success, denied, saved, finalized) {
-                return Ok(Response::Saved);
-            }
-            if saved || finalized {
-                return Err("inconsistent Actions Cache save receipt".into());
-            }
-            let primary = values.get("cache-primary-key").copied() == Some(self.key);
-            if let Some(key) = matched {
-                if !matched_receipt(
-                    self.save,
-                    success,
-                    primary,
-                    missing,
-                    !key.is_empty(),
-                    values.get("cache-hit").copied()
-                        == Some(if key == self.key { "true" } else { "false" }),
-                ) {
-                    return Err("invalid Actions Cache restore receipt".into());
-                }
-                return Ok(Response::Match(key.into()));
-            }
-            if let Some(secs) = rate {
-                let wait = Duration::from_secs(backoff(attempt, secs))
-                    .saturating_add(Duration::from_millis(random()? % 2000));
-                if retry_diagnostic(
-                    self.lookup,
-                    self.prefix.is_some(),
-                    wait < deadline.saturating_duration_since(Instant::now()),
-                    retried,
-                    terminal.is_some(),
-                ) {
-                    return Ok(Response::Retry(wait, false));
-                }
-                if can_restore {
-                    return Ok(Response::Unconfirmed);
-                }
-                return Err("Actions Cache retry budget exhausted".into());
-            }
-            if let Some(msg) = terminal {
-                if can_restore {
-                    return Ok(Response::Unconfirmed);
-                }
-                if !self.save
-                    && msg
-                        .to_ascii_lowercase()
-                        .contains("cache service url not found")
-                {
-                    return Ok(Response::NoServiceUrl);
-                }
-                return Err("Actions Cache SDK reported a failure".into());
-            }
-            if success && reserved {
-                return Ok(Response::Reserved);
-            }
-            if !self.save
-                && cache_miss(
-                    success,
-                    primary,
-                    missing,
-                    matched.is_some(),
-                    retried,
-                    values.contains_key("cache-hit"),
-                )
-            {
-                return Ok(Response::Miss);
-            }
-            Err(format!("invalid Actions Cache response (success={success})").into())
         }
     }
 
@@ -663,6 +964,7 @@ pub(crate) mod runtime {
     }
 
     impl Sdk {
+        // verus-boundary 5d975c092209529b352e53363eb5851d1b9c157717cd0b91e561c44812e87c22 Allocate a private absolute RUNNER_TEMP workspace owned by the transport scratch guard.
         fn new(deadline: Option<Instant>) -> Result<Self> {
             let parent = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or("missing RUNNER_TEMP")?);
             if !parent.is_absolute() {
@@ -676,6 +978,7 @@ pub(crate) mod runtime {
             })
         }
 
+        // verus-boundary 1fbe9bb993c60e74156f85119c6b1d407a725d6e3c57532195929c2d6fbddf0c Spawn and reap the pinned Node action with isolated files and an OS deadline, applying can_run, retry_budget, decide and advance.
         fn run(&mut self, request: Request<'_>) -> Result<Response> {
             let mode = env::var("ACTIONS_CACHE_MODE")
                 .unwrap_or_default()
@@ -684,8 +987,7 @@ pub(crate) mod runtime {
             let present = |key| env::var_os(key).is_some_and(|s| !s.is_empty());
             if !can_run(
                 request.save,
-                !matches!(mode.as_str(), "none" | "write-only"),
-                !matches!(mode.as_str(), "none" | "read"),
+                mode.as_str(),
                 present("ACTIONS_CACHE_SERVICE_V2"),
                 present("ACTIONS_RESULTS_URL"),
                 present("ACTIONS_RUNTIME_TOKEN"),
@@ -704,11 +1006,7 @@ pub(crate) mod runtime {
             }
             let program = sdk(request.save)?;
             let budget = Instant::now()
-                + Duration::from_secs(if request.lookup && request.prefix.is_some() {
-                    0
-                } else {
-                    75
-                });
+                + Duration::from_secs(retry_budget(request.lookup && request.prefix.is_some()));
             let mut retried = false;
             let mut attempt = 0;
             loop {
@@ -775,11 +1073,7 @@ pub(crate) mod runtime {
                 )?;
                 match reply {
                     Response::Retry(wait, empty) => {
-                        if empty {
-                            retried = true;
-                        } else {
-                            attempt += 1;
-                        }
+                        (attempt, retried) = advance(attempt, retried, empty);
                         eprintln!("Retrying Actions Cache request in {}ms", wait.as_millis());
                         self.pause(wait);
                     }
@@ -788,6 +1082,7 @@ pub(crate) mod runtime {
             }
         }
 
+        // verus-boundary f318c90f0608d5dc341081f2e7cb56ffd21abc95b7c7e29c2028b991a00cc590 Limit thread sleep to the remaining monotonic clock interval.
         fn pause(&self, delay: Duration) {
             std::thread::sleep(self.deadline.map_or(delay, |d| {
                 delay.min(d.saturating_duration_since(Instant::now()))
@@ -796,6 +1091,7 @@ pub(crate) mod runtime {
     }
 
     impl Cache for Sdk {
+        // verus-boundary 8b05d8d6f0da3619d05c1a2602a3fb53b1c031c17bb2e95dae48e08979edfc3f Create parent directories beneath the private SDK workspace before copying the input.
         fn prepare(&mut self, path: &str, _: bool) -> Effect<()> {
             fs::create_dir_all(
                 self.scratch
@@ -806,12 +1102,15 @@ pub(crate) mod runtime {
             )
             .map_err(io_error)
         }
+        // verus-boundary a8ef2ded358f3d95638c261d4937704179366bcdd432255972909b3a7633c04e Acknowledge the transport cleanup hook while the Rust scratch guard owns recursive removal on drop.
         fn cleanup(&mut self, _: &str) -> Effect<()> {
             Ok(())
         } // Scratch owns the entire workspace.
+        // verus-boundary 82a09db884e714673e2ec5d4bccb0e1cc6121604b7c94786d537306475cbba02 Resolve both operating-system paths against the same SDK workspace before comparing them.
         fn same_file(&self, a: &str, b: &str) -> bool {
             self.scratch.0.join(a) == self.scratch.0.join(b)
         }
+        // verus-boundary e7fb65a73f038da45e3de4bdb86617447002bd30f3e6f5ce7f638af3eb565027 Remove a workspace file, accepting the OS not-found result for idempotent removal.
         fn remove(&mut self, path: &str) -> Effect<()> {
             match fs::remove_file(self.scratch.0.join(path)) {
                 Ok(()) => Ok(()),
@@ -819,27 +1118,33 @@ pub(crate) mod runtime {
                 Err(e) => Err(io_error(e)),
             }
         }
+        // verus-boundary fa342efc9fd10b3b9a6f73e0ce8d35b4ebd7830672997b60260749e09f76d3ea Copy external input or restored bytes through the workspace path using the filesystem.
         fn copy(&mut self, from: &str, to: &str) -> Effect<()> {
             fs::copy(self.scratch.0.join(from), self.scratch.0.join(to))
                 .map(|_| ())
                 .map_err(io_error)
         }
+        // verus-boundary cb9227db87b299c38208d286422ec549c2e749223d8fc47aec7108bcc94f12a3 Read the workspace digest through the streaming sha2 adapter and expose the formatted bytes to transport.
         fn digest(&self, file: &str) -> Effect<Vec<u8>> {
             hash(&self.scratch.0.join(file))
                 .map(String::into_bytes)
                 .map_err(io_error)
         }
+        // verus-boundary 6c9329abaf5f17efa01dbedfcde4a47acc0e1ea477558364b637738f3033af49 Read the payload length from filesystem metadata for transport verification.
         fn size(&self, path: &str) -> Effect<u64> {
             fs::metadata(self.scratch.0.join(path))
                 .map(|m| m.len())
                 .map_err(io_error)
         }
+        // verus-boundary d05d10d3d3a39d91eb880233f308377ace5bd1d7e350051b2bf56ceb7e1a1deb Translate milliseconds into a clock-bounded thread sleep.
         fn delay(&mut self, ms: u64) {
             self.pause(Duration::from_millis(ms))
         }
+        // verus-boundary 94684b7e8b641826b3bc2365e69e2cebc110939c71eae5d3cbb22d72f409919a Format OS entropy as the fixed-width hexadecimal reservation suffix checked by transport.
         fn random_hex(&mut self) -> Effect<String> {
             random().map(|r| format!("{r:016x}")).map_err(io_error)
         }
+        // verus-boundary ec471bf1b24995e0fb630d9149ee81a4211b0271142a3846446e93bcf9db72ea Bind the restore-only action inputs and transcribe the verified match, miss or service error into Cache results.
         fn restore(
             &mut self,
             path: &str,
@@ -864,6 +1169,7 @@ pub(crate) mod runtime {
                 _ => Err(CacheError::Io),
             }
         }
+        // verus-boundary 1d8e64330a8a4d065053282d4df9dd5cc63aae154557c3defa1835a7677ecfac Invoke the pinned save action and forward its receipt without inventing a numeric SDK entry ID.
         fn save(&mut self, path: &str, key: &str, _: bool, preserve: bool) -> Effect<i64> {
             match self
                 .run(Request {
@@ -885,12 +1191,14 @@ pub(crate) mod runtime {
         }
     }
 
+    // verus-boundary 53d8d2d339abbf60f88c25b374d1a2564a0bceb98b84350044796c6f60356981 Convert a nonempty OS path to the UTF-8 input required by the transport crate.
     fn filename(path: &Path) -> Result<&str> {
         path.to_str()
             .filter(|p| !p.is_empty())
             .ok_or_else(|| "invalid compiler checkpoint path".into())
     }
 
+    // verus-boundary 779d2cb31e2101683dee05235055fca0b561ec6b50f8f96b4d9275dd073e9187 Read the optional Actions event file and pass its JSON default branch to the verified ref comparison.
     pub(crate) fn compiler_lookup_in_dev() -> Result<bool> {
         let Some(file) = env::var_os("GITHUB_EVENT_PATH").filter(|f| !f.is_empty()) else {
             return Ok(false);
@@ -903,6 +1211,7 @@ pub(crate) mod runtime {
         ))
     }
 
+    // verus-boundary 0c7511e511f91ac3ec35428fe4af447d26062e3992dfefdf0c3a89239c4e63bf Use the event and SDK lookup-only output with transport::compiler_lookup and serialize the verified address to JSON.
     pub(crate) fn lookup(id: &str) -> Result<Option<serde_json::Value>> {
         let branch = format!("refs/heads/{BRANCH}");
         let refs = publisher(&branch);
@@ -928,6 +1237,7 @@ pub(crate) mod runtime {
         ))
     }
 
+    // verus-boundary 82372c95c13d9a4f177beaf9e612bd8025602970987efa5266f30325604e44f6 Supply the current job, file and SDK workspace to the verified compiler_transfer write operation.
     pub(crate) fn put(kind: &str, id: &str, digest: &str, bytes: u64, file: &Path) -> Result<()> {
         let branch = format!("refs/heads/{BRANCH}");
         let refs = publisher(&branch);
@@ -950,6 +1260,7 @@ pub(crate) mod runtime {
     }
 
     // None is the original wait_get timeout. A miss is a completed request.
+    // verus-boundary 863a95f6cee0bce42163c8931eede6776ac582a57782f3120c77dcfe316f2011 Supply a deadline and workspace to compiler_transfer and convert its result and OS timeout to the caller's wait outcome.
     pub(crate) fn get(
         kind: &str,
         id: &str,
@@ -982,6 +1293,7 @@ pub(crate) mod runtime {
         }
     }
 
+    // verus-boundary d9838516c3543e72f011606e366a2d2e909412d057a2f317ff48e937aee21fa6 Resolve the OS payload path, invoke transport::module_cache_entry and emit the optional JSON read trace.
     fn module_entry(
         operation: &str,
         key: &str,
@@ -1019,10 +1331,12 @@ pub(crate) mod runtime {
         result.map_err(|error| format!("module cache {operation}: {error:?}").into())
     }
 
+    // verus-boundary eb13fa4135b559414cf523bddb108e3d06afdd09da5805d4a2833d75dca79416 Forward the OS path to the module-get file adapter without an observer deadline.
     pub(crate) fn module_get(key: &str, digest: &str, file: &Path) -> Result<()> {
         module_entry("module-get", key, digest, file, None)
     }
 
+    // verus-boundary 911b89a81d3eaaa9edfcec46fbdbc192529a549042cc25214f73b7ef63b3b196 Pass the observer's monotonic deadline unchanged to the same module-get file adapter.
     pub(crate) fn module_get_until(
         key: &str,
         digest: &str,
@@ -1032,10 +1346,12 @@ pub(crate) mod runtime {
         module_entry("module-get", key, digest, file, Some(deadline))
     }
 
+    // verus-boundary 7ce6a06402dabf16170d9a8b6676226d3e2c3ef95b6b86332d89598c0f7d6d76 Forward the OS path to the module-put file adapter.
     pub(crate) fn module_put(key: &str, digest: &str, file: &Path) -> Result<()> {
         module_entry("module-put", key, digest, file, None)
     }
 
+    // verus-boundary 03bdcffef5689ee6e966c3115958ea05d3eb91a952cb4f658c3663b4a3b95d08 Resolve the external file, read the job environment and connect the SDK workspace to transport::generation_index.
     fn generation(operation: &str, digest: &str, file: &Path) -> Result<Effect<()>> {
         if file.as_os_str().is_empty() {
             return Err("missing generation index filename".into());
@@ -1049,18 +1365,21 @@ pub(crate) mod runtime {
     }
 
     // Used by matrixAssignment and the direct compiler-assigned receipt branch.
+    // verus-boundary b74fee2d62607a9f45249f3de2c82d96454fd3400e060b60022baeabe4781695 Bind the admitted child file transfer to the compiler-assigned generation operation.
     pub(crate) fn assigned_receipts(digest: &str, file: &Path) -> Result<Effect<()>> {
         generation("compiler-assigned", digest, file)
     }
 
+    // verus-boundary 04fea92ddc35eb1d32ad6b1a63c57af4119fac26fb0bbb3aa4d78d966b018d64 Decode the OS argument vector and forward the verified operation and transport exit status to the CLI.
     pub(crate) fn generation_command(args: &[OsString]) -> ExitCode {
         let [operation, digest, file] = args else {
             eprintln!("expected compiler-receipts-put or generation-get DIGEST FILE");
             return ExitCode::FAILURE;
         };
-        let (Some(operation @ ("compiler-receipts-put" | "generation-get")), Some(digest)) =
-            (operation.to_str(), digest.to_str())
-        else {
+        let (Some(operation), Some(digest)) = (
+            operation.to_str().filter(|v| generation_operation(v)),
+            digest.to_str(),
+        ) else {
             return ExitCode::FAILURE;
         };
         match generation(operation, digest, Path::new(file)) {
