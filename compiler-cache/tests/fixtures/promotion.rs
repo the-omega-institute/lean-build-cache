@@ -44,7 +44,11 @@ pub fn gh(args: &[&str]) {
         assert_eq!((*version, *repo), (tag.as_str(), REPO));
         assert_eq!(Path::new(file).file_name().unwrap(), "index.json");
         assert_eq!(fs::read(file).unwrap(), fs::read("data").unwrap());
-        return append("writes", "upload");
+        append("writes", "upload");
+        if case == "lost-upload" {
+            std::process::exit(1);
+        }
+        return;
     }
     let ["api", "--allow-escape-sequences", url, flags @ ..] = args else {
         panic!("unexpected gh arguments {args:?}")
@@ -92,7 +96,12 @@ pub fn gh(args: &[&str]) {
             send("split-clear");
         }
         ("releases/assets/14", ["-H", "Accept: application/octet-stream"]) => send("split"),
-        ("releases/assets/12", ["-X", "DELETE"]) => append("writes", "delete"),
+        ("releases/assets/12", ["-X", "DELETE"]) => {
+            append("writes", "delete");
+            if case == "delete-failure" {
+                std::process::exit(1);
+            }
+        }
         ("releases/assets/12", ["-X", "PATCH", "-f", label]) => {
             assert_eq!(*label, format!("label={}", env::var("LABEL").unwrap()));
             append("writes", "label");
@@ -150,6 +159,13 @@ pub fn promote_verified_indexes_without_live_writes() {
         ("retry", "compiler", "", true),
         ("repair", "compiler", "label\n", true),
         ("recover", "compiler", "delete\nupload\nlabel\n", true),
+        // Existing finalizer cases from #18, now running through the original
+        // Release transport and action, with no network access.
+        ("lost-upload", "compiler", "upload\nlabel\n", true),
+        ("second-starter", "compiler", "delete\nupload\n", false),
+        ("delete-failure", "compiler", "delete\n", false),
+        ("nonempty-starter", "compiler", "", false),
+        ("invalid-starter", "compiler", "", false),
         ("conflict", "compiler", "", false),
         ("missing", "compiler", "", false),
         ("bad-shard", "compiler", "", false),
@@ -258,7 +274,12 @@ pub fn promote_verified_indexes_without_live_writes() {
         let stale = pending || matches!(case, "report" | "lost-page");
         let catalog = |rows: &[Value]| json!({"id":10,"tag_name":version,"draft":false,"prerelease":false,"assets":rows,"name":title,"body":if stale{""}else{&body}});
         let mut complete = rows.clone();
-        complete.push(final_item.clone());
+        let starter = json!({"name":"index.json","id":12,"state":"starter","size":0});
+        complete.push(if case == "second-starter" {
+            starter.clone()
+        } else {
+            final_item.clone()
+        });
         dir.file("after", catalog(&complete).to_string());
         if case == "repair" {
             rows.push(final_item.clone());
@@ -267,8 +288,12 @@ pub fn promote_verified_indexes_without_live_writes() {
         if matches!(case, "retry" | "audit") {
             rows.push(final_item.clone());
         }
-        if case == "recover" {
-            rows.push(json!({"name":"index.json","id":12,"state":"starter","size":0}));
+        if matches!(case, "recover" | "second-starter" | "delete-failure") {
+            rows.push(starter);
+        } else if case == "nonempty-starter" {
+            rows.push(json!({"name":"index.json","id":12,"state":"starter","size":1}));
+        } else if case == "invalid-starter" {
+            rows.push(json!({"name":"index.json","id":0,"state":"starter","size":0}));
         }
         if case == "conflict" {
             rows.push(json!({"name":"index.json","id":12,"state":"uploaded","size":1}));
