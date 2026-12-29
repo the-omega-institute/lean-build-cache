@@ -48,6 +48,12 @@ mod compiler_jobs;
 mod compiler_matrix;
 #[path = "../compiler_pending.rs"]
 mod compiler_pending;
+#[path = "../compiler_pin.rs"]
+mod compiler_pin;
+#[path = "../pin_selection.rs"]
+mod pin_selection;
+#[path = "../pin_transport.rs"]
+mod pin_transport;
 #[path = "../compiler_ready.rs"]
 mod compiler_ready;
 #[path = "../compiler_receipts.rs"]
@@ -105,6 +111,12 @@ mod checkpoint;
 
 #[path = "../release_catalog.rs"]
 mod release_catalog;
+#[path = "../catalog_rate.rs"]
+mod catalog_rate;
+#[path = "../catalog_transport.rs"]
+mod catalog_transport;
+#[path = "../sparse_manifest.rs"]
+mod sparse_manifest;
 
 #[path = "../staged_compiler.rs"]
 mod staged_compiler;
@@ -789,6 +801,9 @@ fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if matches!(args.as_slice(), [cmd] if cmd == "pin-compiler") {
+        return compiler_pin::runtime::run();
+    }
     if matches!(args.first(), Some(cmd) if cmd=="run-compiler-units") {
         return assigned_units::runtime::assignment_command(&args[1..]);
     }
