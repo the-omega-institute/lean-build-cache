@@ -213,6 +213,25 @@ pub(crate) mod runtime {
             ensures match r {Some(key)=>Self::unseen(old(it)).len()>0 && Self::unseen(old(it))[0]==key@ && Self::unseen(final(it))==Self::unseen(old(it)).drop_first(),None=>Self::unseen(old(it)).len()==0};
         fn indexed<'a>(rows:&'a Self::Rows,key:&str) -> (r: &'a Self)
             requires Self::table(rows).contains_key(key@), ensures *r==Self::table(rows)[key@];
+        spec fn by_index(&self,i:usize)->&Self;
+        spec fn too_large()->Self::Fault;
+        spec fn scope_output(rows:Seq<Seq<Name>>)->Self;
+        fn element(&self,i:usize) -> (r: &Self)
+            ensures r==self.by_index(i);
+        fn to_index(n:u64) -> (r: Checked<Self,usize>)
+            ensures r==if n<=usize::MAX {Ok(n as usize)} else {Err(Self::too_large())};
+        fn receipt_set<'a>(xs:&Vec<&'a str>) -> (r: Needed<'a>)
+            ensures r.deep_view()==labels(xs@).to_set(), r.len()==r.deep_view().len();
+        fn intersect<'a>(needed:&Needed<'a>,received:&Needed<'a>) -> (r: Vec<&'a str>)
+            ensures r.deep_view()==Self::sorted_units(needed.deep_view().intersect(received.deep_view())),
+                r.deep_view().to_set()==needed.deep_view().intersect(received.deep_view()), r.deep_view().no_duplicates();
+        fn scopes(rows:Vec<Vec<&str>>) -> (r: Self)
+            ensures r==Self::scope_output(rows.deep_view());
+
+        fn insert_key(keys:&mut BTreeSet<String>,key:String) -> (r: ())
+            ensures final(keys).deep_view()==old(keys).deep_view().insert(key@);
+        fn distinct_count(keys:&BTreeSet<String>) -> (r: usize)
+            ensures r==keys.deep_view().len();
     }
     trait Entries<'a>:PendingValue+'a {
         type Iter;
@@ -262,6 +281,13 @@ pub(crate) mod runtime {
         fn unit_iter<'a>(keys: &'a Needed<'a>) -> UnitIter<'a>;
         fn next_unit<'a>(it: &mut UnitIter<'a>) -> Option<&'a str>;
         fn indexed<'a>(rows: &'a Self::Rows, key: &str) -> &'a Self;
+        fn element(&self, i: usize) -> &Self;
+        fn to_index(n: u64) -> Checked<Self, usize>;
+        fn receipt_set<'a>(xs: &Vec<&'a str>) -> Needed<'a>;
+        fn intersect<'a>(needed: &Needed<'a>, received: &Needed<'a>) -> Vec<&'a str>;
+        fn scopes(rows: Vec<Vec<&str>>) -> Self;
+        fn insert_key(keys: &mut BTreeSet<String>, key: String) -> ();
+        fn distinct_count(keys: &BTreeSet<String>) -> usize;
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -390,6 +416,34 @@ pub(crate) mod runtime {
         // verus-boundary d041a4acc9863f9a4f8550483445bd8ac1cbef7c777d699f5db4efaa42b8f76e Index one serde_json row at a key whose presence the caller proves.
         fn indexed<'a>(rows: &'a Self::Rows, key: &str) -> &'a Self {
             &rows[key]
+        }
+        // verus-boundary a9656dd8ba667c563e49988c584636be426f44ac4c1725312b6df6423af6d051 Observe serde_json numeric indexing, including its null value for an out-of-range index.
+        fn element(&self, i: usize) -> &Self {
+            &self[i]
+        }
+        // verus-boundary 947ad89ee2611e2713a40bdbe11522d4ab85a4d3c4cba661d8793471acafd47c Invoke std usize::try_from on a supplied u64 and propagate the original integer conversion error.
+        fn to_index(n: u64) -> Checked<Self, usize> {
+            Ok(usize::try_from(n)?)
+        }
+        // verus-boundary ef261e06eed754ff14fae4c23c22a154bfac0a112e46dfc3b0e1a604f5aedc1c Collect the supplied borrowed strings into a std BTreeSet with its content-based deduplication.
+        fn receipt_set<'a>(xs: &Vec<&'a str>) -> Needed<'a> {
+            xs.iter().copied().collect()
+        }
+        // verus-boundary c5d1657612542f3ee486a4434fc54fb90a629b77a3d1a59cb7d449b85a2d37d0 Collect the sorted std BTreeSet intersection of two supplied sets, preserving borrowed strings.
+        fn intersect<'a>(needed: &Needed<'a>, received: &Needed<'a>) -> Vec<&'a str> {
+            needed.intersection(received).copied().collect()
+        }
+        // verus-boundary b751b4725bbb730716fec2d3b525d136795451d03d83bfb5c39992c6f371d384 Serialize the already selected scope vectors in input order with serde_json.
+        fn scopes(rows: Vec<Vec<&str>>) -> Self {
+            json!(rows)
+        }
+        // verus-boundary c946bf00099a9ef85f4badddac1555777dcc7fadc023e36ce2310b198092acb3 Insert the supplied owned string into std BTreeSet by content.
+        fn insert_key(keys: &mut BTreeSet<String>, key: String) -> () {
+            keys.insert(key);
+        }
+        // verus-boundary 92430e5e65767ca6ed2f057365e4adafd394a699c57e658a3b00c522fa1e2d9b Observe the std BTreeSet cardinality of distinct owned strings.
+        fn distinct_count(keys: &BTreeSet<String>) -> usize {
+            keys.len()
         }
     }
 
@@ -936,6 +990,10 @@ pub(crate) mod runtime {
 
     #[cfg(verus_keep_ghost)]
     verus! {
+    spec fn finished<V:PendingValue>(rows:Option<&V::Rows>)->Map<Name,V> {
+        match rows {Some(r)=>V::table(r),None=>Map::empty()}
+    }
+
     spec fn cold_children<V:PendingValue>(plan:&V,owners:Owned,complete:Map<Name,V>,children:Seq<&str>,state:Roots)->Result<Roots,V::Fault>
         decreases children.len()
     {
@@ -980,13 +1038,13 @@ pub(crate) mod runtime {
     }
 
     #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
-        cold_children(plan,owners.deep_view(),V::table(complete),children@,(pending,labels(old(stack)@)))==
+        cold_children(plan,owners.deep_view(),finished::<V>(complete),children@,(pending,labels(old(stack)@)))==
             match out {Ok(more)=>Ok((more,labels(final(stack)@))),Err(e)=>Err(e)},
     ))]
     fn group_roots<'a, V: PendingValue>(
         plan: &V,
         owners: &Owners<'a>,
-        complete: &V::Rows,
+        complete: Option<&V::Rows>,
         children: Vec<&str>,
         pending: bool,
         stack: &mut Vec<&'a str>,
@@ -999,8 +1057,8 @@ pub(crate) mod runtime {
         proof! {assert(children@.skip(0)==children@);}
         #[cfg_attr(verus_keep_ghost,verus_spec(
             invariant missing<=i<=children.len(),
-                cold_children(plan,owners.deep_view(),V::table(complete),children@.skip(i as int),(pending||missing>0,labels(stack@)))==
-                    cold_children(plan,owners.deep_view(),V::table(complete),children@,(pending,labels(old(stack)@))),
+                cold_children(plan,owners.deep_view(),finished::<V>(complete),children@.skip(i as int),(pending||missing>0,labels(stack@)))==
+                    cold_children(plan,owners.deep_view(),finished::<V>(complete),children@,(pending,labels(old(stack)@))),
             decreases children.len()-i,
         ))]
         while i < children.len() {
@@ -1010,7 +1068,11 @@ pub(crate) mod runtime {
                 assert(children@.skip(i as int).drop_first()==children@.skip(i+1));
             }
             let child = children[i];
-            if !V::has(complete, child) {
+            let done = match complete {
+                Some(rows) => V::has(rows, child),
+                None => false,
+            };
+            if !done {
                 missing += 1;
                 let members = names(plan.field("shards").field(child).field("members"))?;
                 push_members::<V>(stack, owners, members);
@@ -1064,7 +1126,7 @@ pub(crate) mod runtime {
             };
             #[cfg(verus_keep_ghost)]
             proof! {assert(expanded(splits,group)==Ok(children@));}
-            pending = group_roots(plan, owners, complete, children, pending, &mut stack)?;
+            pending = group_roots(plan, owners, Some(complete), children, pending, &mut stack)?;
             i += 1;
         }
         Ok((pending, stack))
@@ -1698,66 +1760,290 @@ pub(crate) mod runtime {
         }
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn receipt_scopes(input: &Value) -> Result<Value> {
-        let units = rows(&input["units"])?;
-        let receipts = names(&input["received"])?;
-        let received: BTreeSet<_> = receipts.iter().copied().collect();
-        let groups = input["groups"]
-            .as_array()
-            .ok_or("missing compiler groups")?;
-        if !scope_request(groups.len(), receipts.len(), received.len()) {
-            return Err("invalid compiler scope request".into());
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn cached(owners:&Option<Owners>)->Option<Owned> {
+        match owners {Some(m)=>Some(m.deep_view()),None=>None}
+    }
+
+    spec fn scope_lane<V:PendingValue>(input:&V,rows:Items<V>,lane:usize,prior:Option<Owned>,roots:Seq<Name>)->Result<(Owned,Seq<Name>),V::Fault> {
+        let lookup=match prior { Some(m)=>Ok(m),None=>owner_map(rows,Map::empty()) };
+        match lookup {
+            Err(e)=>Err(e),
+            Ok(by_name)=>match parsed(input.at("lanes"@).by_index(lane)) {
+                Err(e)=>Err(e),
+                Ok(shards)=>match cold_children(input,by_name,Map::empty(),shards,(false,roots)) {
+                    Err(e)=>Err(e),
+                    Ok(next)=>Ok((by_name,next.1)),
+                }
+            }
         }
-        let mut owners = None;
-        let mut scopes = Vec::new();
-        for group in groups {
-            let [phase, values] = group.as_array().ok_or("invalid compiler group")?.as_slice()
-            else {
-                return Err("expected phase and assignment".into());
-            };
-            let assignment = values.as_array().ok_or("missing assignment")?;
-            let mut roots = Vec::new();
-            let mut distinct = BTreeSet::new();
-            for value in assignment {
-                if phase == "units" {
-                    let key = text(value)?;
-                    distinct.insert(key.to_owned());
-                    roots.push(key);
-                } else if phase == "shards" {
-                    let lane = usize::try_from(value.as_u64().ok_or("invalid compiler lane")?)?;
-                    distinct.insert(lane.to_string());
-                    if owners.is_none() {
-                        owners = Some(member_owners::<Value>(units)?);
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        scope_lane(input,V::ordered(units),lane,cached(old(owners)),labels(old(roots)@))==
+            match out {
+                Err(e)=>Err(e),
+                Ok(())=>Ok((cached(final(owners))->Some_0,labels(final(roots)@))),
+            },
+        out.is_ok() ==> cached(final(owners)).is_some(),
+    ))]
+    fn scope_shards<'a, V: Entries<'a>>(
+        input: &V,
+        units: &'a V::Rows,
+        lane: usize,
+        owners: &mut Option<Owners<'a>>,
+        roots: &mut Vec<&'a str>,
+    ) -> Checked<V, ()> {
+        if owners.is_none() {
+            *owners = Some(member_owners::<V>(units)?);
+        }
+        let Some(by_name) = owners.as_ref() else {
+            return Err(V::error("missing compiler owners"));
+        };
+        // Include assembled pieces: their receipts identify physical splits on retry.
+        let shards = names(input.field("lanes").element(lane))?;
+        group_roots(input, by_name, None, shards, false, roots)?;
+        Ok(())
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Assignment=(Option<Owned>,Set<Name>,Seq<Name>);
+
+    spec fn scoped_assignment<V:PendingValue>(
+        input:&V,units:Items<V>,by_unit:bool,by_lane:bool,values:Seq<V>,state:Assignment
+    )->Result<Assignment,V::Fault>
+        decreases values.len()
+    {
+        if values.len()==0 {Ok(state)}
+        else if by_unit {
+            match values[0].as_name() {
+                None=>Err(V::message("expected compiler name"@)),
+                Some(key)=>scoped_assignment(input,units,by_unit,by_lane,values.drop_first(),
+                    (state.0,state.1.insert(key@),state.2.push(key@))),
+            }
+        } else if by_lane {
+            match values[0].unsigned() {
+                None=>Err(V::message("invalid compiler lane"@)),
+                Some(index)=>if index>usize::MAX {Err(V::too_large())}
+                else {
+                    match scope_lane(input,units,index as usize,state.0,state.2) {
+                        Err(e)=>Err(e),
+                        Ok((by_name,roots))=>scoped_assignment(input,units,by_unit,by_lane,values.drop_first(),
+                            (Some(by_name),state.1.insert(V::decimal_key(index)),roots)),
                     }
-                    let by_name = owners.as_ref().ok_or("missing compiler owners")?;
-                    // Include assembled pieces: their receipts identify physical splits on retry.
-                    for shard in names(&input["lanes"][lane])? {
-                        for name in names(&input["shards"][shard]["members"])? {
-                            if let Some(&key) = by_name.get(name) {
-                                roots.push(key);
+                }
+            }
+        } else {Ok(state)}
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        scoped_assignment(input,V::ordered(units),by_unit,by_lane,values@,(cached(old(owners)),Set::empty(),Seq::empty()))==
+            match out {Err(e)=>Err(e),Ok((distinct,roots))=>Ok((cached(final(owners)),distinct.deep_view(),labels(roots@)))},
+    ))]
+    fn scope_roots<'a, V: Entries<'a>>(
+        input: &V,
+        units: &'a V::Rows,
+        owners: &mut Option<Owners<'a>>,
+        by_unit: bool,
+        by_lane: bool,
+        values: &'a [V],
+    ) -> Checked<V, (BTreeSet<String>, Vec<&'a str>)> {
+        let mut roots = Vec::new();
+        let mut distinct = BTreeSet::new();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(values@.skip(0)==values@);
+            vstd::assert_seqs_equal!(labels(roots@),Seq::<Name>::empty());
+            vstd::assert_sets_equal!(distinct.deep_view(),Set::<Name>::empty());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=values.len(),
+                scoped_assignment(input,V::ordered(units),by_unit,by_lane,values@.skip(i as int),(cached(owners),distinct.deep_view(),labels(roots@)))==
+                scoped_assignment(input,V::ordered(units),by_unit,by_lane,values@,(cached(old(owners)),Set::empty(),Seq::empty())),
+            decreases values.len()-i,
+        ))]
+        while i < values.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(values@.skip(i as int)[0]==values@[i as int]);
+                assert(values@.skip(i as int).drop_first()==values@.skip(i+1));
+            }
+            let value = &values[i];
+            if by_unit {
+                let key = text(value)?;
+                V::insert_key(&mut distinct, key.to_string());
+                #[cfg(verus_keep_ghost)]
+                proof! {vstd::assert_seqs_equal!(labels(roots@.push(key)),labels(roots@).push(key@));}
+                roots.push(key);
+            } else if by_lane {
+                let Some(index) = value.number() else {
+                    return Err(V::error("invalid compiler lane"));
+                };
+                let lane = V::to_index(index)?;
+                V::insert_key(&mut distinct, V::decimal(lane as u64));
+                scope_shards(input, units, lane, owners, &mut roots)?;
+            }
+            i += 1;
+        }
+        Ok((distinct, roots))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn phase_is<V:PendingValue>(phase:&V,key:Name)->bool {
+        match phase.as_name() {Some(s)=>s@==key,None=>false}
+    }
+
+    spec fn one_scope<V:PendingValue>(input:&V,units:Items<V>,graph:Map<Name,V>,
+        received:Set<Name>,prior:Option<Owned>,group:&V)->Result<(Option<Owned>,Seq<Name>),V::Fault> {
+        match group.as_list() {
+            None=>Err(V::message("invalid compiler group"@)),
+            Some(pair)=>if pair@.len()!=2 {Err(V::message("expected phase and assignment"@))}
+            else {
+                let by_unit=phase_is(&pair@[0],"units"@);
+                let by_lane=phase_is(&pair@[0],"shards"@);
+                match pair@[1].as_list() {
+                    None=>Err(V::message("missing assignment"@)),
+                    Some(xs)=>match scoped_assignment(input,units,by_unit,by_lane,xs@,(prior,Set::empty(),Seq::empty())) {
+                        Err(e)=>Err(e),
+                        Ok((owners,distinct,roots))=>if xs@.len()==0 || xs@.len()!=distinct.len() || by_unit==by_lane {
+                            Err(V::message("invalid receipt assignment"@))
+                        } else {
+                            match walk(graph,roots,Set::empty()) {
+                                Err(e)=>Err(e),
+                                Ok(needed)=>Ok((owners,V::sorted_units(needed.intersect(received)))),
                             }
                         }
                     }
                 }
             }
-            if !valid_scope(
-                assignment.len(),
-                distinct.len(),
-                phase == "units",
-                phase == "shards",
-            ) {
-                return Err("invalid receipt assignment".into());
-            }
-            let needed = ancestors::<Value>(units, roots)?;
-            scopes.push(needed.intersection(&received).copied().collect::<Vec<_>>());
         }
-        Ok(json!(scopes))
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        one_scope(input,V::ordered(units),V::table(units),received.deep_view(),cached(old(owners)),group)==
+            match out {Err(e)=>Err(e),Ok(xs)=>Ok((cached(final(owners)),xs.deep_view()))},
+        out matches Ok(xs) ==> xs.deep_view().no_duplicates() && xs.deep_view().to_set().subset_of(received.deep_view()),
+    ))]
+    fn group_scope<'a, V: Entries<'a>>(
+        input: &V,
+        units: &'a V::Rows,
+        received: &Needed<'a>,
+        owners: &mut Option<Owners<'a>>,
+        group: &'a V,
+    ) -> Checked<V, Vec<&'a str>> {
+        let Some(pair) = group.list() else {
+            return Err(V::error("invalid compiler group"));
+        };
+        if pair.len() != 2 {
+            return Err(V::error("expected phase and assignment"));
+        }
+        let Some(assignment) = pair[1].list() else {
+            return Err(V::error("missing assignment"));
+        };
+        let (by_unit, by_lane) = match pair[0].string() {
+            Some(s) => (s == "units", s == "shards"),
+            None => (false, false),
+        };
+        let (distinct, roots) = scope_roots(input, units, owners, by_unit, by_lane, assignment)?;
+        if !valid_scope(
+            assignment.len(),
+            V::distinct_count(&distinct),
+            by_unit,
+            by_lane,
+        ) {
+            return Err(V::error("invalid receipt assignment"));
+        }
+        let needed = ancestors::<V>(units, roots)?;
+        Ok(V::intersect(&needed, received))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn group_scopes<V:PendingValue>(input:&V,units:Items<V>,graph:Map<Name,V>,
+        received:Set<Name>,prior:Option<Owned>,groups:Seq<V>,done:Seq<Seq<Name>>)->Result<V,V::Fault>
+        decreases groups.len()
+    {
+        if groups.len()==0 {Ok(V::scope_output(done))}
+        else {
+            match one_scope(input,units,graph,received,prior,&groups[0]) {
+                Err(e)=>Err(e),
+                Ok((owners,scope))=>group_scopes(input,units,graph,received,owners,groups.drop_first(),done.push(scope)),
+            }
+        }
+    }
+
+    spec fn requested_scopes<'a,V:Entries<'a>>(input:&'a V)->Result<V,V::Fault> {
+        match input.at("units"@).as_rows() {
+            None=>Err(V::message("expected compiler map"@)),
+            Some(units)=>match parsed(input.at("received"@)) {
+                Err(e)=>Err(e),
+                Ok(xs)=>match input.at("groups"@).as_list() {
+                    None=>Err(V::message("missing compiler groups"@)),
+                    Some(groups)=>if groups@.len()==0 || groups@.len()>256 || xs.len()!=labels(xs).to_set().len() {
+                        Err(V::message("invalid compiler scope request"@))
+                    } else {
+                        group_scopes(input,V::ordered(units),V::table(units),labels(xs).to_set(),None,groups@,Seq::empty())
+                    }
+                }
+            }
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        out==requested_scopes(input),
+    ))]
+    fn receipt_scopes<'a, V: Entries<'a>>(input: &'a V) -> Checked<V, V> {
+        let units = rows(input.field("units"))?;
+        let receipts = names(input.field("received"))?;
+        let received = V::receipt_set(&receipts);
+        let Some(groups) = input.field("groups").list() else {
+            return Err(V::error("missing compiler groups"));
+        };
+        if !scope_request(groups.len(), receipts.len(), received.len()) {
+            return Err(V::error("invalid compiler scope request"));
+        }
+        let mut owners = None;
+        let mut scopes = Vec::new();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(groups@.skip(0)==groups@);
+            vstd::assert_seqs_equal!(scopes.deep_view(),Seq::<Seq<Name>>::empty());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=groups.len(),
+                group_scopes(input,V::ordered(units),V::table(units),received.deep_view(),cached(&owners),
+                    groups@.skip(i as int),scopes.deep_view())==requested_scopes(input),
+            decreases groups.len()-i,
+        ))]
+        while i < groups.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(groups@.skip(i as int)[0]==groups@[i as int]);
+                assert(groups@.skip(i as int).drop_first()==groups@.skip(i+1));
+            }
+            let scope = group_scope(input, units, &received, &mut owners, &groups[i])?;
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<Seq<Seq<Name>>> = verus_exec_expr!(Ghost(scopes.deep_view()));
+            scopes.push(scope);
+            #[cfg(verus_keep_ghost)]
+            proof! {vstd::assert_seqs_equal!(scopes.deep_view(),prev@.push(scope.deep_view()));}
+            i += 1;
+        }
+        Ok(V::scopes(scopes))
     }
 
     #[cfg(not(verus_keep_ghost))]
     pub fn scope_command(path: &OsString) -> ExitCode {
-        let select = || receipt_scopes(&serde_json::from_slice(&std::fs::read(path)?)?);
+        let select = || receipt_scopes::<Value>(&serde_json::from_slice(&std::fs::read(path)?)?);
         write_result(select())
     }
 
@@ -1885,6 +2171,52 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn receipt_scopes_validate_owners_only_after_the_first_valid_lane_number() {
+            let mut req = json!({"units":{"a":{"members":["A"],"deps":[]},"b":{"members":["A"],"deps":[]}},
+                "groups":[["units",["a"]]],"received":["a","b"],"lanes":[["x"]],"shards":{"x":{"members":["A"]}}});
+            let err = |r: &Value| receipt_scopes(r).unwrap_err().to_string();
+            assert_eq!(receipt_scopes(&req).unwrap(), json!([["a"]]));
+            req["groups"] = json!([["shards", ["0"]]]);
+            assert_eq!(err(&req), "invalid compiler lane");
+            req["groups"] = json!([["shards", [1]]]);
+            assert_eq!(err(&req), "duplicate compiler owner");
+            req["units"]["b"]["members"] = json!(["B"]);
+            assert_eq!(err(&req), "expected compiler list");
+            req["groups"] = json!([["units", []]]);
+            assert_eq!(err(&req), "invalid receipt assignment");
+            req["groups"] = json!([["units", ["a", "a"]]]);
+            assert_eq!(err(&req), "invalid receipt assignment");
+            req["groups"] = json!([["units", ["a"]], ["shards", [0]], ["shards", [0]]]);
+            assert_eq!(receipt_scopes(&req).unwrap(), json!([["a"], ["a"], ["a"]]));
+        }
+
+        #[test]
+        fn receipt_scopes_keep_assembled_splits_and_bound_the_group_count() {
+            let mut req = json!({"units":{"a":{"members":["A"],"deps":[]},"b":{"members":["B"],"deps":["a"]}},
+                "groups":[["shards",[0]],["units",["a"]]],"received":["ignored","b","a"],
+                "lanes":[["x"]],"shards":{"x":{"members":["Seed","B"],"assembly":{}}}});
+            let err = |r: &Value| receipt_scopes(r).unwrap_err().to_string();
+            assert_eq!(receipt_scopes(&req).unwrap(), json!([["a", "b"], ["a"]]));
+            req["received"] = json!(["a"]);
+            assert_eq!(receipt_scopes(&req).unwrap(), json!([["a"], ["a"]]));
+            req["groups"] = json!(vec![json!(["shards", [0]]); 256]);
+            assert_eq!(receipt_scopes(&req).unwrap(), json!(vec![vec!["a"]; 256]));
+            req["groups"] = json!(vec![Value::Null; 257]);
+            assert_eq!(err(&req), "invalid compiler scope request");
+            req["groups"] = json!([]);
+            assert_eq!(err(&req), "invalid compiler scope request");
+            req["groups"] = json!([null]);
+            req["received"] = json!(["a", "a"]);
+            assert_eq!(err(&req), "invalid compiler scope request");
+            req["received"] = json!([]);
+            assert_eq!(err(&req), "invalid compiler group");
+            req["groups"] = json!([["shards"]]);
+            assert_eq!(err(&req), "expected phase and assignment");
+            req["groups"] = json!([["other", null]]);
+            assert_eq!(err(&req), "missing assignment");
+        }
 
         #[test]
         fn check_schedule_reports_the_first_invalid_layer() {
