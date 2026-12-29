@@ -33,7 +33,8 @@
       "rust-proof-policy": {
         "tests": [
           "test:rust-proof-policy-tests",
-          "test:cache-tests"
+          "test:cache-tests",
+          "test:compiler-cache-tests"
         ],
         "report_path": ".chrono-harness/state/rust-proof-policy/check.json"
       }

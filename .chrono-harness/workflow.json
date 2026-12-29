@@ -19,7 +19,8 @@
   "integration": {
     "tests": [
       "rust-proof-policy-tests",
-      "cache-tests"
+      "cache-tests",
+      "compiler-cache-tests"
     ],
     "bind": [
       "base",
