@@ -415,6 +415,11 @@ spec fn include(sel:&Select, k:Name) -> bool {
 }
 
 trait Tables {
+spec fn content(items:&Remaining)->Set<Address>;
+fn has_lane(keys:&Lanes,id:usize)->(out:bool) ensures out==keys.deep_view().contains(id);
+fn insert_lane(keys:&mut Lanes,id:usize)->(out:()) ensures final(keys).deep_view()==old(keys).deep_view().insert(id);
+fn items<'a>()->(out:Remaining<'a>) ensures Self::content(&out)==Set::empty();
+fn record<'a>(items:&mut Remaining<'a>,input:&'a Input)->(out:()) ensures Self::content(final(items))==Self::content(old(items)).insert(address(input));
     fn iter(keys:&Keys)->(it:std::collections::btree_set::Iter<'_,String>)
         ensures names(it.remaining())==keys.deep_view();
     fn has(keys:&Keys,key:&String)->(out:bool)
@@ -428,6 +433,10 @@ trait Tables {
 
 #[cfg(not(verus_keep_ghost))]
 trait Tables {
+    fn has_lane(keys: &Lanes, id: usize) -> bool;
+    fn insert_lane(keys: &mut Lanes, id: usize) -> ();
+    fn items<'a>() -> Remaining<'a>;
+    fn record<'a>(items: &mut Remaining<'a>, input: &'a Input) -> ();
     fn iter(keys: &Keys) -> std::collections::btree_set::Iter<'_, String>;
     fn has(keys: &Keys, key: &String) -> bool;
     fn add(keys: &mut Keys, key: &String);
@@ -501,12 +510,138 @@ fn refresh<T: Tables>(
     (accepted, queued)
 }
 
+#[cfg_attr(
+    not(verus_keep_ghost),
+    derive(serde::Deserialize, serde::Serialize, PartialEq, Eq, PartialOrd, Ord)
+)]
+#[cfg_attr(not(verus_keep_ghost), serde(untagged))]
+enum Input {
+    Unit(String),
+    Lane(usize),
+}
+
+type Remaining<'a> = BTreeSet<&'a Input>;
+struct Queue {
+    waiting: Keys,
+    lanes: Lanes,
+    finished: Lanes,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+enum Address {
+    Unit(Name),
+    Lane(usize),
+}
+spec fn address(input:&Input)->Address{
+    match input{
+        Input::Unit(key)=>Address::Unit(key@),
+        Input::Lane(id)=>Address::Lane(*id),
+    }
+}
+struct Work {
+    waiting:Set<Name>,
+    lanes:Set<usize>,
+    finished:Set<usize>,
+    items:Set<Address>,
+}
+
+spec fn work(q:&Queue, items:Set<Address>)->Work {
+    Work {waiting:q.waiting.deep_view(),lanes:q.lanes.deep_view(),finished:q.finished.deep_view(),items}
+}
+
+spec fn enqueue(xs:Seq<Input>,phase:Name,received:Set<Name>,running:Set<Name>,pending:&Option<Lanes>,q:Work)->Option<Work>
+    decreases xs.len()
+{
+    if xs.len()==0 {Some(q)}
+    else {
+        let item=address(&xs[0]);
+        match item {
+            Address::Unit(k)=> if phase!="units"@ {None} else {
+                let next=if received.contains(k)||running.contains(k) {q} else {
+                    Work{waiting:q.waiting.insert(k),items:q.items.insert(item),..q}
+                };
+                enqueue(xs.drop_first(),phase,received,running,pending,next)
+            },
+            Address::Lane(id)=>if phase!="shards"@ {None} else {
+                let next=if match pending {Some(set)=>set.deep_view().contains(id),None=>true} {
+                    Work{lanes:q.lanes.insert(id),items:q.items.insert(item),..q}
+                } else {
+                    Work{finished:q.finished.insert(id),..q}
+                };
+                enqueue(xs.drop_first(),phase,received,running,pending,next)
+            },
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    enqueue(inputs@,phase@,received.deep_view(),running.deep_view(),pending,work(&queue,Set::empty()))==
+        match out {Some((q,items))=>Some(work(&q,T::content(&items))),None=>None},
+))]
+fn requeue<'a, T: Tables>(
+    queue: Queue,
+    phase: &str,
+    inputs: &'a [Input],
+    received: &Keys,
+    running: &Keys,
+    pending: &Option<Lanes>,
+) -> Option<(Queue, Remaining<'a>)> {
+    let mut q = queue;
+    let mut items = T::items();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(inputs@.skip(0)==inputs@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+       invariant i<=inputs.len(),
+           enqueue(inputs@.skip(i as int),phase@,received.deep_view(),running.deep_view(),pending,work(&q,T::content(&items)))==
+           enqueue(inputs@,phase@,received.deep_view(),running.deep_view(),pending,work(&queue,Set::empty())),
+       decreases inputs.len()-i,
+    ))]
+    while i < inputs.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(inputs@.skip(i as int)[0]==inputs@[i as int]);
+            assert(inputs@.skip(i as int).drop_first()==inputs@.skip(i+1));
+        }
+        let input = &inputs[i];
+        match input {
+            Input::Unit(key) => {
+                if phase != "units" {
+                    return None;
+                }
+                if needs_unit(T::has(received, key), T::has(running, key)) {
+                    T::add(&mut q.waiting, key);
+                    T::record(&mut items, input);
+                }
+            }
+            Input::Lane(id) => {
+                if phase != "shards" {
+                    return None;
+                }
+                if match pending {
+                    Some(set) => T::has_lane(set, *id),
+                    None => true,
+                } {
+                    T::insert_lane(&mut q.lanes, *id);
+                    T::record(&mut items, input);
+                } else {
+                    T::insert_lane(&mut q.finished, *id);
+                }
+            }
+        }
+        i += 1;
+    }
+    Some((q, items))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use flate2::{Compression, write::GzEncoder};
-    use serde::{Deserialize, Serialize};
+    use serde::Deserialize;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::{
@@ -519,6 +654,22 @@ pub(crate) mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     impl Tables for Value {
+        // verus-boundary a3adf6e861737814b7189734604641abe1642bdb74826676b35154b06adfeae6 Read a lane number from the standard ordered set.
+        fn has_lane(keys: &Lanes, id: usize) -> bool {
+            keys.contains(&id)
+        }
+        // verus-boundary 783db48788adcbf8788a552ae8fe22ef71f8fb0ad5f352345defa221dcb10bf1 Insert one physical lane into the standard set.
+        fn insert_lane(keys: &mut Lanes, id: usize) -> () {
+            keys.insert(id);
+        }
+        // verus-boundary 4b553bcf6e995aca3bfeb35ffe2cb77750ebd5252f562f314e54d54e1f759d81 Create an empty set of borrowed input references.
+        fn items<'a>() -> Remaining<'a> {
+            BTreeSet::new()
+        }
+        // verus-boundary 8609de846d8fa46be3ce099fde989153c495dccf4af4bd1adc6579e5e76a3ef6 Insert by derived order of unit names and lane IDs into the standard set.
+        fn record<'a>(items: &mut Remaining<'a>, input: &'a Input) -> () {
+            items.insert(input);
+        }
         // verus-boundary 5f5b92a2c20efc0f837a72a15d72ad5b6b97c111af8902ff05435f4fa3fbac11 Observe the keys yielded by the standard BTreeSet iterator.
         fn iter(keys: &Keys) -> std::collections::btree_set::Iter<'_, String> {
             keys.iter()
@@ -732,13 +883,6 @@ pub(crate) mod runtime {
         }
     }
 
-    #[derive(Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-    #[serde(untagged)]
-    enum Input {
-        Unit(String),
-        Lane(usize),
-    }
-
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Recovery {
@@ -775,33 +919,19 @@ pub(crate) mod runtime {
         let mut counts = Vec::new();
         let mut error = None;
         let mut batches = BTreeSet::new();
+        let mut q = Queue {
+            waiting: r.waiting,
+            lanes: r.lanes,
+            finished: r.finished,
+        };
         for (run, batch, phase, inputs, conclusion) in r.failed {
             if run == 0 || batch == 0 || !batches.insert(batch) || inputs.is_empty() {
                 return Err("invalid failed compiler child".into());
             }
-            let mut remaining = BTreeSet::new();
-            for input in inputs {
-                match (&input, phase.as_str()) {
-                    (Input::Unit(key), "units") => {
-                        if needs_unit(r.received.contains(key), r.running.contains(key)) {
-                            r.waiting.insert(key.clone());
-                            remaining.insert(input);
-                        }
-                    }
-                    (Input::Lane(lane), "shards") => {
-                        if r.pending
-                            .as_ref()
-                            .is_none_or(|pending| pending.contains(lane))
-                        {
-                            r.lanes.insert(*lane);
-                            remaining.insert(input);
-                        } else {
-                            r.finished.insert(*lane);
-                        }
-                    }
-                    _ => return Err("invalid failed compiler assignment".into()),
-                }
-            }
+            let (next, remaining) =
+                requeue::<Value>(q, &phase, &inputs, &r.received, &r.running, &r.pending)
+                    .ok_or("invalid failed compiler assignment")?;
+            q = next;
             counts.push(remaining.len());
             for item in &remaining {
                 let key = match item {
@@ -819,7 +949,7 @@ pub(crate) mod runtime {
             }
         }
         Ok(
-            json!({"received":r.received,"waiting":r.waiting,"lanes":r.lanes,"finished":r.finished,
+            json!({"received":r.received,"waiting":q.waiting,"lanes":q.lanes,"finished":q.finished,
             "attempts":r.attempts,"counts":counts,"error":error}),
         )
     }
