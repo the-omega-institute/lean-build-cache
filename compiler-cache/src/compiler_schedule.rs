@@ -611,6 +611,9 @@ pub mod runtime {
     // Standard collections expose their values by String content. The verified
     // callers perform the edge checks, decrements and grouping decisions.
     trait ScheduleOps: Sized {
+
+
+
         spec fn graph_names(graph:&Graph)->Seq<&String>;
         type Sorted;
         spec fn rest(it:&Self::Sorted)->Seq<Name>;
@@ -667,6 +670,24 @@ pub mod runtime {
             ensures names_of(r@)==graph.deep_view().dom(),unique(r@),r@==Self::graph_names(graph);
         fn subset(left:&Names,right:&Names) -> (r: bool)
             ensures r==left.deep_view().subset_of(right.deep_view());
+        fn mask<'a>(closure:&'a Closures,key:&String) -> (r: &'a Mask)
+            requires closure.deep_view().contains_key(key@), ensures r.0@==closure.deep_view()[key@];
+        fn borrowed_extend(row:&mut Names,deps:&Names) -> (r: ())
+            ensures final(row).deep_view()==old(row).deep_view().union(deps.deep_view());
+        fn ordinals<'a>(names:&[&'a String]) -> (r: Counts<'a>)
+            requires unique(names@), ensures r.deep_view().dom()==names_of(names@),forall|i:int| 0<=i<names.len() ==> r.deep_view()[#[trigger] names@[i]@]==i;
+        fn ordinal(ord:&Counts,n:&String) -> (r: usize)
+            requires ord.deep_view().contains_key(n@), ensures r==ord.deep_view()[n@];
+        fn next_name(it:&mut Self::Sorted) -> (r: Option<String>)
+            ensures match r {Some(n)=>Self::rest(old(it)).len()>0 && Self::rest(old(it))[0]==n@ && Self::rest(final(it))==Self::rest(old(it)).drop_first(), None=>Self::rest(old(it)).len()==0};
+        fn save_mask(closure:&mut Closures,n:&String,mask:Mask) -> (r: ())
+            ensures final(closure).deep_view()==old(closure).deep_view().insert(n@,mask.0@);
+        fn save_parents(parents:&mut Graph,n:String,cold:Names) -> (r: ())
+            ensures final(parents).deep_view()==old(parents).deep_view().insert(n@,cold.deep_view());
+        fn save_identity(identities:&mut Identities,n:&String,id:String) -> (r: ())
+            ensures final(identities).deep_view()==old(identities).deep_view().insert(n@,id@);
+        fn same_set(a:&Names,b:&Names) -> (r: bool)
+            ensures r==(a.deep_view()==b.deep_view());
     }
     }
 
@@ -698,6 +719,15 @@ pub mod runtime {
         fn copy(keys: &Names) -> Names;
         fn sorted_names(graph: &Graph) -> Vec<&String>;
         fn subset(left: &Names, right: &Names) -> bool;
+        fn mask<'a>(closure: &'a Closures, key: &String) -> &'a Mask;
+        fn borrowed_extend(row: &mut Names, deps: &Names) -> ();
+        fn ordinals<'a>(names: &[&'a String]) -> Counts<'a>;
+        fn ordinal(ord: &Counts, n: &String) -> usize;
+        fn next_name(it: &mut Self::Sorted) -> Option<String>;
+        fn save_mask(closure: &mut Closures, n: &String, mask: Mask) -> ();
+        fn save_parents(parents: &mut Graph, n: String, cold: Names) -> ();
+        fn save_identity(identities: &mut Identities, n: &String, id: String) -> ();
+        fn same_set(a: &Names, b: &Names) -> bool;
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -802,6 +832,42 @@ pub mod runtime {
         // verus-boundary 8459f19e86fd9591e6628451a7b421ec246b1fe83401879eecdd9649e21e5c4e Observe the standard BTreeSet subset relation by String value.
         fn subset(left: &Names, right: &Names) -> bool {
             left.is_subset(right)
+        }
+        // verus-boundary 742fde7da96f3ed310811544fec4defd9bc9fd5093b370c44783c340c67d3b34 Borrow a mask by String from the std BTreeMap after proving the dependency is present.
+        fn mask<'a>(closure: &'a Closures, key: &String) -> &'a Mask {
+            &closure[key]
+        }
+        // verus-boundary 445b0b1acc9e8d9380771f6eb8eee8f94d0ac916d37a54087875f37af29e751d Observe cloned String insertion by std BTreeSet::extend as a union with a borrowed dependency set.
+        fn borrowed_extend(row: &mut Names, deps: &Names) -> () {
+            row.extend(deps.iter().cloned());
+        }
+        // verus-boundary 1d9681ad52c6d1b3eadfb63bbff918bd70536745d85f70b11f7c913b5d8134df Enumerate the unique borrowed names in vector order and collect each position in a std BTreeMap.
+        fn ordinals<'a>(names: &[&'a String]) -> Counts<'a> {
+            names.iter().enumerate().map(|(i, n)| (*n, i)).collect()
+        }
+        // verus-boundary 541dec1603e1ae8c350404351a64cf8fa537c27ea1bdb38f39259be6615035c9 Read a std map position for a previously enumerated name.
+        fn ordinal(ord: &Counts, n: &String) -> usize {
+            ord[n]
+        }
+        // verus-boundary 85d9089231262ef9ab2abbcbe21f3ba9c4d3e5b588e4d504f31c3e384a220321 Observe the next owned String and remaining order of std BTreeSet::IntoIter.
+        fn next_name(it: &mut Self::Sorted) -> Option<String> {
+            it.next()
+        }
+        // verus-boundary 4a7c4ddd0d1dfbd1cb9c30db4471eea3d62da8194552a38c42bb4484442607bb Bind one owned mask to its cloned String key with std BTreeMap insertion.
+        fn save_mask(closure: &mut Closures, n: &String, mask: Mask) -> () {
+            closure.insert(n.clone(), mask);
+        }
+        // verus-boundary d2281a77fa7bd1a29851ae2c58f2f6e97e3c3a3e8220141f36e5610d5c418d83 Move one resolved set and its name into a std BTreeMap.
+        fn save_parents(parents: &mut Graph, n: String, cold: Names) -> () {
+            parents.insert(n, cold);
+        }
+        // verus-boundary 2ce0eefb6192551f7e2da10a56a7bfa1a0ed53c86d6ac5971b57295be428a85f Insert the external digest under the cloned key in a std BTreeMap.
+        fn save_identity(identities: &mut Identities, n: &String, id: String) -> () {
+            identities.insert(n.clone(), id);
+        }
+        // verus-boundary f0f6aba69a329763111361c2e69d3d8d059a146756f91fd2ff19ed6abd821ea6 Observe standard BTreeSet equality by String value.
+        fn same_set(a: &Names, b: &Names) -> bool {
+            a == b
         }
     }
 
@@ -1369,7 +1435,19 @@ pub mod runtime {
     #[cfg(verus_keep_ghost)]
     verus! {
     trait PlanValue: Sized {
+        type Fault;
         type Fields;
+        spec fn basis_digest(names:Set<Name>,ids:Map<Name,Name>)->Result<String,Self::Fault>;
+        fn basis_fingerprint(foundation:&Names,ids:&Identities)->(r:Result<String,Self::Fault>)
+            requires foundation.deep_view().subset_of(ids.deep_view().dom()),
+            ensures r==Self::basis_digest(foundation.deep_view(),ids.deep_view());
+        spec fn message(text:Name)->Self::Fault;
+        spec fn encoded_identity(targets:&Self::Fields,name:Name,archive:Option<&str>,deps:Set<Name>,ids:Map<Name,Name>)->Result<String,Self::Fault>;
+        fn fault(message:&'static str)->(r:Self::Fault)
+            ensures r==Self::message(message@);
+        fn node_fingerprint(targets:&Self::Fields,n:&String,archive:Option<&str>,deps:&Names,ids:&Identities)->(r:Result<String,Self::Fault>)
+            requires Self::field_names(targets).contains(n@),deps.deep_view().subset_of(ids.deep_view().dom()),
+            ensures r==Self::encoded_identity(targets,n@,archive,deps.deep_view(),ids.deep_view());
         spec fn object_view(&self)->Option<&Self::Fields>;
         spec fn at(&self,key:Name)->&Self;
         spec fn item(&self,key:Name)->Option<&Self>;
@@ -1399,7 +1477,20 @@ pub mod runtime {
 
     #[cfg(not(verus_keep_ghost))]
     trait PlanValue: Sized {
+        type Fault;
         type Fields;
+        fn basis_fingerprint(
+            foundation: &Names,
+            ids: &Identities,
+        ) -> std::result::Result<String, Self::Fault>;
+        fn fault(message: &'static str) -> Self::Fault;
+        fn node_fingerprint(
+            targets: &Self::Fields,
+            n: &String,
+            archive: Option<&str>,
+            deps: &Names,
+            ids: &Identities,
+        ) -> std::result::Result<String, Self::Fault>;
         fn object(&self) -> Option<&Self::Fields>;
         fn field<'a>(&'a self, key: &str) -> &'a Self;
         fn lookup<'a>(&'a self, key: &str) -> Option<&'a Self>;
@@ -1413,6 +1504,28 @@ pub mod runtime {
     #[cfg(not(verus_keep_ghost))]
     impl PlanValue for Value {
         type Fields = serde_json::Map<String, Value>;
+        type Fault = Box<dyn Error>;
+        // verus-boundary 71e8d762ac8715cd47028e08ca5c7f11e3696b3fcca9aa3b44b6e0ff2cfe67c3 Serialize the original ordered name and identity pairs with serde_json and invoke the existing fingerprint codec.
+        fn basis_fingerprint(foundation: &Names, ids: &Identities) -> Result<String> {
+            fingerprint(&json!(
+                foundation.iter().map(|n| (n, &ids[n])).collect::<Vec<_>>()
+            ))
+        }
+        // verus-boundary 5e25ec1f228cdd4a4c66ef9c9a8d76bec18ad6fb4547344045469459f4afd975 Convert the fixed schedule diagnostic to the existing boxed std error.
+        fn fault(message: &'static str) -> Self::Fault {
+            message.into()
+        }
+        // verus-boundary 3953fde9c798c11745ef74a153be9e492aa06954782a54130887e8d02e7e6ff9 Encode the target key, optional archive and ordered dependency identity pairs with serde_json and invoke the original fingerprint codec.
+        fn node_fingerprint(
+            targets: &Self::Fields,
+            n: &String,
+            archive: Option<&str>,
+            deps: &Names,
+            ids: &Identities,
+        ) -> Result<String> {
+            let inputs: Vec<_> = deps.iter().map(|d| (d, &ids[d])).collect();
+            fingerprint(&json!([targets[n]["key"], archive, inputs]))
+        }
         // verus-boundary 92bb66e0b8425d6cb983d6b03b80061fc8d85c3f75d4b2227daedc0bac98ea51 Observe serde_json object access, returning None for any other JSON type.
         fn object(&self) -> Option<&Self::Fields> {
             self.as_object()
@@ -1589,7 +1702,7 @@ pub mod runtime {
                 None=>out==Err::<Inputs<V>,&str>("missing mathlib"),
                 Some(mathlib)=>if accepted::<V>(sel,modules,workers,targets) {
                     out is Ok && out->Ok_0.0==targets && out->Ok_0.1==mathlib &&
-                    out->Ok_0.2@==T::graph_names(&sel.graph) && names_of(out->Ok_0.2@)==sel.graph.deep_view().dom()
+                    out->Ok_0.2@==T::graph_names(&sel.graph) && unique(out->Ok_0.2@) && names_of(out->Ok_0.2@)==sel.graph.deep_view().dom()
                 } else {out==Err::<Inputs<V>,&str>("invalid compiler schedule inputs")}
             }
         }
@@ -1672,6 +1785,503 @@ pub mod runtime {
         }
     }
 
+    type Closures = BTreeMap<String, Mask>;
+    type Identities = BTreeMap<String, String>;
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    impl DeepView for Mask {
+        type V=Seq<u8>;
+        closed spec fn deep_view(&self)->Seq<u8> {self.0@}
+    }
+
+    type Masks=Map<Name,Seq<u8>>;
+    spec fn merged(a:Seq<u8>,b:Seq<u8>)->Seq<u8>{
+        Seq::new(if a.len()>b.len() {a.len()} else {b.len()}, |i:int|
+            if i<b.len() {byte_at(a,i) | b[i]} else {a[i]})
+    }
+
+    spec fn covered(deps:Seq<&String>,closure:Masks,parents:Edges,cold:Set<Name>,bytes:Seq<u8>,row:Set<Name>)->(Seq<u8>,Set<Name>)
+        decreases deps.len()
+    {
+        if deps.len()==0 {(bytes,row)}
+        else {
+            let d=deps[0]@;
+            let updated=if cold.contains(d) {row.insert(d)} else {row.union(parents[d])};
+            covered(deps.drop_first(),closure,parents,cold,merged(bytes,closure[d]),updated)
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(row =>
+        requires deps.deep_view().subset_of(closure.deep_view().dom()), deps.deep_view().subset_of(parents.deep_view().dom()),
+        ensures
+            (final(mask).0@,row.deep_view())==covered(T::ordered(deps),closure.deep_view(),parents.deep_view(),cold.deep_view(),old(mask).0@,Set::empty()),
+            final(mask).0.len()>=old(mask).0.len(),
+    ))]
+    fn propagate<T: ScheduleOps>(
+        deps: &Names,
+        closure: &Closures,
+        parents: &Graph,
+        cold: &Names,
+        mask: &mut Mask,
+    ) -> Names {
+        let mut row = Names::new();
+        let mut it = T::keys(deps);
+        #[cfg(verus_keep_ghost)]
+        proof! { vstd::assert_sets_equal!(row.deep_view(),Set::<Name>::empty()); }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant
+                names_of(it.remaining()).subset_of(closure.deep_view().dom()),
+                names_of(it.remaining()).subset_of(parents.deep_view().dom()),
+                mask.0.len()>=old(mask).0.len(),
+                covered(it.remaining(),closure.deep_view(),parents.deep_view(),cold.deep_view(),mask.0@,row.deep_view())==
+                  covered(T::ordered(deps),closure.deep_view(),parents.deep_view(),cold.deep_view(),old(mask).0@,Set::empty()),
+            decreases it.remaining().len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<(Seq<&String>, Seq<u8>, Set<Name>)> =
+                verus_exec_expr!(Ghost((it.remaining(),mask.0@,row.deep_view())));
+            let Some(d) = it.next() else {
+                return row;
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(names_of(before@.0)==names_of(it.remaining()).insert(d@));
+                assert(names_of(before@.0).contains(d@));
+                assert(closure.deep_view().contains_key(d@));
+                assert(parents.deep_view().contains_key(d@));
+            }
+            mask.merge(T::mask(closure, d));
+            if T::contains(cold, d) {
+                T::insert(&mut row, d);
+            } else {
+                T::borrowed_extend(&mut row, T::parents(parents, d));
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_seqs_equal!(mask.0@,merged(before@.1,closure.deep_view()[d@]));
+                assert(covered(before@.0,closure.deep_view(),parents.deep_view(),cold.deep_view(),before@.1,before@.2)==
+                       covered(it.remaining(),closure.deep_view(),parents.deep_view(),cold.deep_view(),mask.0@,row.deep_view()));
+            }
+        }
+    }
+
+    struct Resolved {
+        closure: Closures,
+        parents: Graph,
+        identities: Identities,
+        scope: Mask,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn domains(state:&Resolved,names:Set<Name>)->bool {
+        &&& state.closure.deep_view().dom()==names
+        &&& state.parents.deep_view().dom()==names
+        &&& state.identities.deep_view().dom()==names
+    }
+
+    spec fn singleton_mask(i:usize)->Seq<u8> {
+        Seq::new((i/8+1) as nat, |j:int| if j==i/8 {flag(i)} else {0u8})
+    }
+
+    spec fn inserted<T:ScheduleOps,V:PlanValue>(sel:&Selection<V>,ordinal:Degrees,n:Name,before:&Resolved,after:&Resolved)->bool {
+        exists |deps:&Names| deps.deep_view()==sel.graph.deep_view()[n] &&
+            ({
+                let row=covered(#[trigger] T::ordered(deps),before.closure.deep_view(),before.parents.deep_view(),
+                    sel.cold.deep_view(),singleton_mask(ordinal[n]),Set::empty());
+                after.closure.deep_view()==before.closure.deep_view().insert(n,row.0) &&
+                after.parents.deep_view()==before.parents.deep_view().insert(n,row.1)
+            })
+    }
+
+    spec fn identity_of<V:PlanValue>(sel:&Selection<V>,targets:&V::Fields,key:Name,state:&Resolved)->Result<String,V::Fault> {
+        match archive_value(&sel.seeds,key) {
+            Err(e)=>Err(V::message(e@)),
+            Ok(archive)=>V::encoded_identity(targets,key,archive,sel.graph.deep_view()[key],state.identities.deep_view()),
+        }
+    }
+
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires
+            V::field_names(targets).contains(n@),ordinal.deep_view().contains_key(n@),
+            sel.graph.deep_view().contains_key(n@),
+            domains(old(state),old(state).parents.deep_view().dom()),
+            sel.graph.deep_view()[n@].subset_of(old(state).parents.deep_view().dom()),
+        ensures
+            match identity_of::<V>(sel,targets,n@,old(state)) {
+                Err(e)=>out==Err::<(),V::Fault>(e) && *final(state)==*old(state),
+                Ok(id)=>out is Ok &&
+                    domains(&*final(state),old(state).parents.deep_view().dom().insert(n@)) &&
+                    inserted::<T,V>(sel,ordinal.deep_view(),n@,old(state),&*final(state)) &&
+                    final(state).identities.deep_view()==old(state).identities.deep_view().insert(n@,id@) &&
+                    final(state).scope.0@==if sel.basis.deep_view().contains(n@) {
+                        merged(old(state).scope.0@,final(state).closure.deep_view()[n@])
+                    } else {old(state).scope.0@},
+            },
+    ))]
+    fn resolve_node<T: ScheduleOps, V: PlanValue>(
+        sel: &Selection<V>,
+        targets: &V::Fields,
+        ordinal: &Counts,
+        n: String,
+        state: &mut Resolved,
+    ) -> std::result::Result<(), V::Fault> {
+        let mut mask = Mask(Vec::new());
+        mask.add(T::ordinal(ordinal, &n));
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_seqs_equal!(mask.0@,singleton_mask(ordinal.deep_view()[n@]),i=>{
+                if i==ordinal.deep_view()[n@]/8 {
+                    let bit=flag(ordinal.deep_view()[n@]);
+                    assert(0u8|bit==bit) by(bit_vector);
+                }
+            });
+        }
+        let deps = T::parents(&sel.graph, &n);
+        let cold = propagate::<T>(deps, &state.closure, &state.parents, &sel.cold, &mut mask);
+        let archive = match seed_archive(&sel.seeds, &n) {
+            Err(e) => return Err(V::fault(e)),
+            Ok(value) => value,
+        };
+        let identity = V::node_fingerprint(targets, &n, archive, deps, &state.identities)?;
+        T::save_identity(&mut state.identities, &n, identity);
+        if T::contains(&sel.basis, &n) {
+            state.scope.merge(&mask);
+            #[cfg(verus_keep_ghost)]
+            proof! { vstd::assert_seqs_equal!(state.scope.0@,merged(old(state).scope.0@,mask.0@)); }
+        }
+        T::save_mask(&mut state.closure, &n, mask);
+        T::save_parents(&mut state.parents, n, cold);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(inserted::<T,V>(sel,ordinal.deep_view(),n@,old(state),state));
+            let seen=old(state).parents.deep_view().dom().insert(n@);
+            vstd::assert_sets_equal!(state.closure.deep_view().dom(),seen);
+            vstd::assert_sets_equal!(state.parents.deep_view().dom(),seen);
+            vstd::assert_sets_equal!(state.identities.deep_view().dom(),seen);
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires
+            V::field_names(targets)==sel.graph.deep_view().dom(), ordinal.deep_view().dom()==sel.graph.deep_view().dom(),
+            domains(old(state),old(state).parents.deep_view().dom()),
+            forall|n:Name| #[trigger] level.deep_view().contains(n) ==>
+                sel.graph.deep_view().contains_key(n) &&
+                sel.graph.deep_view()[n].subset_of(old(state).parents.deep_view().dom()),
+        ensures out is Ok ==> domains(&*final(state),old(state).parents.deep_view().dom().union(level.deep_view())),
+            out is Err ==> exists |n:Name,prior:Resolved| level.deep_view().contains(n) &&
+               #[trigger] identity_of::<V>(sel,targets,n,&prior)==Err::<String,V::Fault>(out->Err_0),
+    ))]
+    fn resolve_level<T: ScheduleOps, V: PlanValue>(
+        sel: &Selection<V>,
+        targets: &V::Fields,
+        ordinal: &Counts,
+        level: Names,
+        state: &mut Resolved,
+    ) -> std::result::Result<(), V::Fault> {
+        let mut it = T::into_keys(level);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant
+                V::field_names(targets)==sel.graph.deep_view().dom(),
+                ordinal.deep_view().dom()==sel.graph.deep_view().dom(),
+                T::rest(&it).to_set().subset_of(level.deep_view()),
+                forall|n:Name| #[trigger] level.deep_view().contains(n) ==>
+                    sel.graph.deep_view().contains_key(n) &&
+                    sel.graph.deep_view()[n].subset_of(old(state).parents.deep_view().dom()),
+                domains(state,state.parents.deep_view().dom()),
+                old(state).parents.deep_view().dom().subset_of(state.parents.deep_view().dom()),
+                state.parents.deep_view().dom().union(T::rest(&it).to_set())==old(state).parents.deep_view().dom().union(level.deep_view()),
+            decreases T::rest(&it).len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<(Seq<Name>, Resolved)> =
+                verus_exec_expr!(Ghost((T::rest(&it), *state)));
+            let Some(n) = T::next_name(&mut it) else {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    vstd::assert_sets_equal!(state.parents.deep_view().dom().union(prev@.0.to_set()),state.parents.deep_view().dom());
+                }
+                return Ok(());
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(prev@.0.contains(n@));
+                assert(level.deep_view().contains(n@));
+                assert(sel.graph.deep_view().contains_key(n@));
+                vstd::assert_sets_equal!(prev@.0.to_set(),T::rest(&it).to_set().insert(n@), k=>{
+                    if prev@.0.contains(k) {
+                        let i=choose|i:int| 0<=i<prev@.0.len() && #[trigger] prev@.0[i]==k;
+                        if i>0 {assert(T::rest(&it)[i-1]==k);}
+                    }
+                    if T::rest(&it).contains(k) {
+                        let i=choose|i:int| 0<=i<T::rest(&it).len() && #[trigger] T::rest(&it)[i]==k;
+                        assert(prev@.0[i+1]==k);
+                    }
+                });
+                assert(sel.graph.deep_view()[n@].subset_of(state.parents.deep_view().dom()));
+            }
+            if let Err(e) = resolve_node::<T, V>(sel, targets, ordinal, n, state) {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(identity_of::<V>(sel,targets,n@,&prev@.1)==Err::<String,V::Fault>(e));}
+                return Err(e);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_sets_equal!(state.parents.deep_view().dom().union(T::rest(&it).to_set()),
+                       prev@.1.parents.deep_view().dom().union(prev@.0.to_set()));
+            }
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    proof fn prefix(g:Edges,levels:Layers,n:int)
+        requires layered(g,levels),0<=n<levels.len(),
+        ensures levels[n]==frontier(g,done(levels.take(n))),
+            done(levels.take(n+1))==done(levels.take(n)).union(levels[n]),
+        decreases levels.len(),
+    {
+        if n+1<levels.len() {
+            assert(levels.drop_last()[n]==levels[n]);
+            assert(levels.drop_last().take(n)==levels.take(n));
+            assert(levels.drop_last().take(n+1)==levels.take(n+1));
+            prefix(g,levels.drop_last(),n);
+        } else {
+            assert(levels.take(n+1)==levels);
+            assert(levels.take(n)==levels.drop_last());
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires
+            V::field_names(targets)==sel.graph.deep_view().dom(),ordinal.deep_view().dom()==sel.graph.deep_view().dom(),
+            layered(sel.graph.deep_view(),levels.deep_view()),done(levels.deep_view())==sel.graph.deep_view().dom(),
+        ensures out is Ok ==> domains(&out->Ok_0,sel.graph.deep_view().dom()),
+            out is Err ==> exists |n:Name,prior:Resolved| sel.graph.deep_view().contains_key(n) &&
+                #[trigger] identity_of::<V>(sel,targets,n,&prior)==Err::<String,V::Fault>(out->Err_0),
+    ))]
+    fn resolve<T: ScheduleOps, V: PlanValue>(
+        sel: &Selection<V>,
+        targets: &V::Fields,
+        ordinal: &Counts,
+        levels: Vec<Names>,
+    ) -> std::result::Result<Resolved, V::Fault> {
+        let mut state = Resolved {
+            closure: Closures::new(),
+            parents: Graph::new(),
+            identities: Identities::new(),
+            scope: Mask(Vec::new()),
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(state.closure);
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(state.parents);
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(state.identities);
+            vstd::assert_sets_equal!(state.closure.deep_view().dom(),Set::<Name>::empty());
+            vstd::assert_sets_equal!(state.parents.deep_view().dom(),Set::<Name>::empty());
+            vstd::assert_sets_equal!(state.identities.deep_view().dom(),Set::<Name>::empty());
+            assert(domains(&state,Set::empty()));
+        }
+        let mut it = levels.into_iter();
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant
+                V::field_names(targets)==sel.graph.deep_view().dom(), ordinal.deep_view().dom()==sel.graph.deep_view().dom(),
+                layered(sel.graph.deep_view(),levels.deep_view()),done(levels.deep_view())==sel.graph.deep_view().dom(),
+                it.remaining().len()<=levels.len(),it.remaining()==levels@.skip(levels.len()-it.remaining().len()),
+                domains(&state,done(levels.deep_view().take(levels.len()-it.remaining().len()))),
+            decreases it.remaining().len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let index: Ghost<int> = verus_exec_expr!(Ghost(levels.len() - it.remaining().len()));
+            let Some(level) = it.next() else {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(levels.deep_view().take(index@)==levels.deep_view());}
+                return Ok(state);
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(levels@[index@]==level);
+                assert(it.remaining()==levels@.skip(index@+1));
+                assert(levels.deep_view()[index@]==level.deep_view());
+                prefix(sel.graph.deep_view(),levels.deep_view(),index@);
+                assert(level.deep_view()==frontier(sel.graph.deep_view(),state.parents.deep_view().dom()));
+            }
+            if let Err(e) = resolve_level::<T, V>(sel, targets, ordinal, level, &mut state) {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let (n,prior)=choose |n:Name,prior:Resolved| level.deep_view().contains(n) &&
+                        #[trigger] identity_of::<V>(sel,targets,n,&prior)==Err::<String,V::Fault>(e);
+                    assert(sel.graph.deep_view().contains_key(n));
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn basis_members(names:Set<Name>,ordinal:Degrees,bytes:Seq<u8>)->Set<Name> {
+        names.filter(|n:Name| {
+            let j=ordinal[n];
+            j/8<bytes.len() && bytes[(j/8) as int] & flag(j) !=0
+        })
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires names_of(names@).subset_of(ordinal.deep_view().dom()),
+        ensures out.deep_view()==basis_members(names_of(names@),ordinal.deep_view(),scope.0@),
+    ))]
+    fn foundation_of<T: ScheduleOps>(names: &[&String], ordinal: &Counts, scope: &Mask) -> Names {
+        let mut result = Names::new();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(names@.skip(0)==names@);
+            vstd::assert_sets_equal!(result.deep_view(),Set::<Name>::empty());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=names.len(),
+                names_of(names@.skip(i as int)).subset_of(ordinal.deep_view().dom()),
+                result.deep_view().union(basis_members(names_of(names@.skip(i as int)),ordinal.deep_view(),scope.0@))
+                  ==basis_members(names_of(names@),ordinal.deep_view(),scope.0@),
+            decreases names.len()-i,
+        ))]
+        while i < names.len() {
+            let n = names[i];
+            #[cfg(verus_keep_ghost)]
+            let old_set: Ghost<Set<Name>> = verus_exec_expr!(Ghost(result.deep_view()));
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let xs=names@.skip(i as int);
+                assert(xs[0]==n && xs.drop_first()==names@.skip(i+1));
+                assert(names_of(xs)==names_of(names@.skip(i+1)).insert(n@));
+                assert(names_of(xs).contains(n@));
+                assert(ordinal.deep_view().contains_key(n@));
+            }
+            if scope.contains(T::ordinal(ordinal, n)) {
+                T::insert(&mut result, n);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_sets_equal!(
+                    result.deep_view().union(basis_members(names_of(names@.skip(i+1)),ordinal.deep_view(),scope.0@)),
+                    old_set@.union(basis_members(names_of(names@.skip(i as int)),ordinal.deep_view(),scope.0@)));
+            }
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_sets_equal!(basis_members(names_of(names@.skip(i as int)),ordinal.deep_view(),scope.0@),Set::<Name>::empty());
+            vstd::assert_sets_equal!(result.deep_view(),result.deep_view().union(Set::<Name>::empty()));
+        }
+        result
+    }
+
+    struct Prepared<'a, V: PlanValue> {
+        targets: &'a V::Fields,
+        mathlib: &'a str,
+        names: Vec<&'a String>,
+        ordinal: Counts<'a>,
+        state: Resolved,
+        basis_context: String,
+        groups: Vec<Names>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn expected_shape<T:ScheduleOps,V:PlanValue>(sel:&Selection<V>,modules:&BTreeMap<String,V>,workers:usize,prepared:&Prepared<V>)->bool {
+        let state=&prepared.state;
+        let names=sel.graph.deep_view().dom();
+        &&& input_result::<T,V>(sel,modules,workers,Ok((prepared.targets,prepared.mathlib,prepared.names)))
+        &&& domains(state,names)
+        &&& prepared.ordinal.deep_view().dom()==names
+        &&& forall|i:int| 0<=i<prepared.names.len() ==> prepared.ordinal.deep_view()[#[trigger] prepared.names@[i]@]==i
+        &&& basis_members(names,prepared.ordinal.deep_view(),state.scope.0@)==sel.foundation.deep_view()
+        &&& V::basis_digest(sel.foundation.deep_view(),state.identities.deep_view())==Ok::<String,V::Fault>(prepared.basis_context)
+        &&& grouped::<T,V>(sel,&state.parents,workers,Ok(prepared.groups))
+    }
+    spec fn prepared_result<T:ScheduleOps,V:PlanValue>(sel:&Selection<V>,modules:&BTreeMap<String,V>,workers:usize,
+        out:Result<Prepared<V>,V::Fault>)->bool {
+        &&& forall |e:&'static str| #[trigger] input_result::<T,V>(sel,modules,workers,Err::<Inputs<V>,&str>(e)) ==>
+            out==Err::<Prepared<V>,V::Fault>(V::message(e@))
+        &&& (out matches Ok(p) ==> expected_shape::<T,V>(sel,modules,workers,&p))
+        &&& (out matches Err(error) ==> (
+            (exists |e:&'static str| #[trigger] input_result::<T,V>(sel,modules,workers,Err::<Inputs<V>,&str>(e)) && error==V::message(e@))
+            || (exists |e:&'static str| #[trigger] result_for(sel.graph.deep_view(),Err::<Vec<Names>,&str>(e)) && error==V::message(e@))
+            || (exists |n:Name,prior:Resolved,targets:&V::Fields| sel.plan.at("targets"@).object_view()==Some(targets) &&
+                   sel.graph.deep_view().contains_key(n) && #[trigger] identity_of::<V>(sel,targets,n,&prior)==Err::<String,V::Fault>(error))
+            || error==V::message("compiler foundation differs from closure"@)
+            || (exists|ids:Map<Name,Name>| #[trigger] V::basis_digest(sel.foundation.deep_view(),ids)==Err::<String,V::Fault>(error))
+            || (exists|g:Graph,e:&'static str| #[trigger] grouped::<T,V>(sel,&g,workers,Err::<Vec<Names>,&str>(e)) && error==V::message(e@))
+        ))
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        ensures prepared_result::<T,V>(sel,modules,workers,out),
+    ))]
+    fn prepare<'a, T: ScheduleOps, V: PlanValue>(
+        sel: &'a Selection<V>,
+        modules: &BTreeMap<String, V>,
+        workers: usize,
+    ) -> std::result::Result<Prepared<'a, V>, V::Fault> {
+        let (targets, mathlib, names) = match inputs::<T, V>(sel, modules, workers) {
+            Err(e) => return Err(V::fault(e)),
+            Ok(value) => value,
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(accepted::<V>(sel,modules,workers,targets));
+            assert forall |e:&'static str| !#[trigger] input_result::<T,V>(sel,modules,workers,Err::<Inputs<V>,&str>(e)) by {}
+        }
+        let ordinal = T::ordinals(&names);
+        let levels = match fronts::<T>(&sel.graph) {
+            Err(e) => return Err(V::fault(e)),
+            Ok(value) => value,
+        };
+        let state = match resolve::<T, V>(sel, targets, &ordinal, levels) {
+            Ok(state) => state,
+            Err(error) => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let (n,prior)=choose|n:Name,prior:Resolved| sel.graph.deep_view().contains_key(n) &&
+                      #[trigger] identity_of::<V>(sel,targets,n,&prior)==Err::<String,V::Fault>(error);
+                    assert(identity_of::<V>(sel,targets,n,&prior)==Err::<String,V::Fault>(error));
+                }
+                return Err(error);
+            }
+        };
+        let foundation = foundation_of::<T>(&names, &ordinal, &state.scope);
+        if !T::same_set(&foundation, &sel.foundation) {
+            return Err(V::fault("compiler foundation differs from closure"));
+        }
+        let basis_context = V::basis_fingerprint(&foundation, &state.identities)?;
+        let groups = match groups::<T, V>(sel, &state.parents, workers) {
+            Ok(value) => value,
+            Err(e) => return Err(V::fault(e)),
+        };
+        Ok(Prepared {
+            targets,
+            mathlib,
+            names,
+            ordinal,
+            state,
+            basis_context,
+            groups,
+        })
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub(crate) fn scheduled(selection: Value, modules: &Value, workers: usize) -> Result<Value> {
         schedule(Request {
@@ -1688,50 +2298,21 @@ pub mod runtime {
             modules,
             workers,
         } = req;
-        let (targets, mathlib, names) = inputs::<Graph, _>(&sel, &modules, workers)?;
-        let ordinal: BTreeMap<_, _> = names.iter().enumerate().map(|(i, n)| (*n, i)).collect();
-        let mut closure = BTreeMap::<String, Mask>::new();
-        let mut parents = Graph::new();
-        let mut identities = BTreeMap::<String, String>::new();
-        let mut foundation = Names::new();
-        let mut scope = Mask::default();
-        for n in fronts::<Graph>(&sel.graph)?.into_iter().flatten() {
-            let mut mask = Mask::default();
-            mask.add(ordinal[&n]);
-            let mut cold = Names::new();
-            for d in &sel.graph[&n] {
-                mask.merge(&closure[d]);
-                if sel.cold.contains(d) {
-                    cold.insert(d.clone());
-                } else {
-                    cold.extend(parents[d].iter().cloned());
-                }
-            }
-            let archive = seed_archive(&sel.seeds, &n)?;
-            let inputs: Vec<_> = sel.graph[&n].iter().map(|d| (d, &identities[d])).collect();
-            let identity = fingerprint(&json!([targets[&n]["key"], archive, inputs]))?;
-            identities.insert(n.clone(), identity);
-            if sel.basis.contains(&n) {
-                scope.merge(&mask);
-            }
-            closure.insert(n.clone(), mask);
-            parents.insert(n, cold);
-        }
-        for n in &names {
-            if scope.contains(ordinal[n]) {
-                foundation.insert((*n).clone());
-            }
-        }
-        if foundation != sel.foundation {
-            return Err("compiler foundation differs from closure".into());
-        }
-        let basis_context = fingerprint(&json!(
-            foundation
-                .iter()
-                .map(|n| (n, &identities[n]))
-                .collect::<Vec<_>>()
-        ))?;
-        let groups = groups::<Graph, _>(&sel, &parents, workers)?;
+        let Prepared {
+            targets,
+            mathlib,
+            names,
+            ordinal,
+            state:
+                Resolved {
+                    closure,
+                    parents,
+                    identities,
+                    scope,
+                },
+            basis_context,
+            groups,
+        } = prepare::<Graph, _>(&sel, &modules, workers)?;
         let mut units = Rows::new();
         let mut catalog = Rows::new();
         let mut keys = Vec::<String>::new();
@@ -1888,6 +2469,47 @@ pub mod runtime {
     mod tests {
         use super::*;
         use std::io::Read;
+
+        #[test]
+        fn warm_chains_retain_the_first_cold_parents_and_every_restore_bit() {
+            let graph = json!({"A":[],"B":[],"C":["A"],"D":["B","C"],"E":["D"],"F":["A","E"]});
+            let mut modules = json!({});
+            let mut targets = json!({});
+            for name in graph.as_object().unwrap().keys() {
+                modules[name] = json!({});
+                targets[name] = json!({"key":name});
+            }
+            let selection = json!({
+                "plan":{"kind":"compiler","targets":targets,"mathlib":"m"},
+                "graph":graph,"seeds":{"owners":{},"rows":{}},
+                "cold":["A","B","F"],"basis":[],"foundation":[]
+            });
+            let result = scheduled(selection, &modules, 2).unwrap();
+            let units = result["units"].as_object().unwrap();
+            assert_eq!(units.len(), 3);
+            let at = |name: &str| {
+                units
+                    .iter()
+                    .find(|(_, u)| u["members"] == json!([name]))
+                    .unwrap()
+            };
+            let (f, row) = at("F");
+            let mut parents = [at("A").0, at("B").0];
+            parents.sort();
+            assert_eq!(row["deps"], json!(parents));
+            for name in ["A", "B"] {
+                let u = at(name).1;
+                assert_eq!(u["next"], json!([f]));
+                assert_eq!(u["rank"], 2);
+            }
+            assert_eq!(row["rank"], 1);
+            let wire = STANDARD.decode(row["restore"].as_str().unwrap()).unwrap();
+            let mut mask = Vec::new();
+            flate2::read::ZlibDecoder::new(wire.as_slice())
+                .read_to_end(&mut mask)
+                .unwrap();
+            assert_eq!(mask, [0b11111]);
+        }
 
         fn fixture() -> (Value, Value) {
             (
