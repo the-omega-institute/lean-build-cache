@@ -40,21 +40,14 @@ pub fn direct_tag(kind: &[u8], sha: &[u8], source: &[u8]) -> bool {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(needed => ensures
     needed == (!(marker is Some && marker->Some_0@ == source@)
-        && label@ != (if report { "verified-report-index".spec_bytes() } else { "verified-compiler-index".spec_bytes() }))
+        && label@ != "verified-compiler-index".spec_bytes())
 ))]
-pub fn needs_receipt(marker: Option<&[u8]>, source: &[u8], label: &[u8], report: bool) -> bool {
+pub fn needs_receipt(marker: Option<&[u8]>, source: &[u8], label: &[u8]) -> bool {
     let marked = match marker {
         Some(sha) => equal_bytes(sha, source),
         None => false,
     };
-    !marked && !verified_index("index.json".as_bytes(), label, report)
-}
-
-// Report consumers must also authenticate a receipt supplied alongside a
-// verified index. A labeled compiler index is already authoritative.
-#[cfg_attr(verus_keep_ghost, verus_spec(read => ensures read == (report || required)))]
-pub fn check_receipt(report: bool, required: bool) -> bool {
-    report || required
+    !marked && !verified_index("index.json".as_bytes(), label)
 }
 
 pub enum Admission {

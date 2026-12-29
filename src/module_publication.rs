@@ -1,29 +1,24 @@
 // Copyright 2026 The Omega Institute. Apache-2.0.
 // Ported from compiler-cache at 59438b06dd7779568a9fbdfe5bb41d8554d8fa51.
 // src/module_publication.rs:1–24,81–100. Expose the original publisher and result decisions.
-//! Actions request and result policy for Lean module publications.
+//! Actions request and result policy for compiler publications.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (
     dev && protected && enabled && matching_publisher
-    && (scheduled || manual || (report && completed) || (!report && push))
+    && (scheduled || manual || push)
 )))]
 pub fn publisher(
-    report: bool,
     dev: bool,
     protected: bool,
     enabled: bool,
     matching_publisher: bool,
     scheduled: bool,
     manual: bool,
-    completed: bool,
     push: bool,
 ) -> bool {
-    dev && protected
-        && enabled
-        && matching_publisher
-        && (scheduled || manual || if report { completed } else { push })
+    dev && protected && enabled && matching_publisher && (scheduled || manual || push)
 }
 
 pub enum Promotion {

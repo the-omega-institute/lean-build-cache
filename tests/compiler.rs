@@ -109,9 +109,16 @@ fn compiler_tag_and_direct_release_must_match() {
         object_sha: source,
     };
     assert!(addressed_tag(version, source, false));
+    assert!(!addressed_tag(version, source, true));
+    let other = format!("{tag}-report");
+    assert!(!addressed_tag(other.as_bytes(), source, false));
+    assert!(!addressed_tag(other.as_bytes(), source, true));
+    assert!(!addressed_tag(version, OLD.as_bytes(), false));
+    assert!(!addressed_tag(b"lean-modules-", b"", false));
+    let invalid = "A".repeat(40);
     assert!(!addressed_tag(
-        format!("{tag}-report").as_bytes(),
-        source,
+        format!("lean-modules-{invalid}").as_bytes(),
+        invalid.as_bytes(),
         false
     ));
     assert!(release_matches(version, source, &release));
@@ -120,16 +127,9 @@ fn compiler_tag_and_direct_release_must_match() {
     release.object_sha = source;
     release.draft = true;
     assert!(!release_matches(version, source, &release));
-    assert!(verified_index(
-        b"index.json",
-        b"verified-compiler-index",
-        false
-    ));
-    assert!(!verified_index(
-        b"index.json",
-        b"verified-report-index",
-        false
-    ));
+    assert!(verified_index(b"index.json", b"verified-compiler-index"));
+    assert!(!verified_index(b"index.json", b"verified-report-index"));
+    assert!(!verified_index(b"other.json", b"verified-compiler-index"));
     assert!(clean_checkout(source, source, b""));
     assert!(!clean_checkout(source, source, b" M lakefile.toml"));
 }
@@ -394,22 +394,22 @@ mod selection {
             release_state(b"x", b"t", Some(false), Some(false)),
             Reject
         ));
-        let required = needs_receipt(None, TIP.as_bytes(), b"", false);
-        assert!(check_receipt(false, required));
+        let required = needs_receipt(None, TIP.as_bytes(), b"");
+        assert!(required);
+        assert!(needs_receipt(
+            None,
+            TIP.as_bytes(),
+            b"verified-report-index"
+        ));
+        assert!(needs_receipt(Some(OLD.as_bytes()), TIP.as_bytes(), b""));
         assert!(matches!(receipt_status(required, None), Skip));
         assert!(matches!(receipt_status(required, Some(false)), Reject));
         assert!(matches!(receipt_status(required, Some(true)), Accept));
         assert!(!needs_receipt(
             None,
             TIP.as_bytes(),
-            b"verified-compiler-index",
-            false
+            b"verified-compiler-index"
         ));
-        assert!(!needs_receipt(
-            Some(TIP.as_bytes()),
-            TIP.as_bytes(),
-            b"",
-            false
-        ));
+        assert!(!needs_receipt(Some(TIP.as_bytes()), TIP.as_bytes(), b""));
     }
 }
