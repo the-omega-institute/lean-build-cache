@@ -362,6 +362,32 @@
             "--no-run"
           ]
         },
+        "dispatch": {
+          "operation": "test.compiler-dispatch",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "compiler-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiler-cache/cargo",
+            "--test",
+            "staged_compiler",
+            "--",
+            "compiler_result_artifact",
+            "pending_compiler_schedule",
+            "compiler_dispatch",
+            "compiler_job_outcomes",
+            "assigned_compiler_results",
+            "partial_compiler_receipts",
+            "compiler_receipt_scopes",
+            "ready_compiler_batches",
+            "compose_compiler_matrix",
+            "select_compiler_matrix",
+            "--exact"
+          ]
+        },
         "coordinator": {
           "operation": "test.compiler-coordinator",
           "tool": "cargo",
@@ -396,7 +422,9 @@
             "sparse_manifest::",
             "plan_action::",
             "publication_action::",
+            "compiler_matrix::",
             "module_promotion::checkpoint_sdk::",
+            "module_promotion::compiler_checkpoint::",
             "module_promotion::runtime::cache_get_budget_and_retry",
             "catalog_transport::",
             "staged_asset::",

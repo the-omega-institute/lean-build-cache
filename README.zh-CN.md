@@ -33,10 +33,15 @@ PUBLISHER="$RUNNER_TEMP/target/release/trureturing-compiler-publication"
 | `compiler-coordinate-prepare` | 读取计划和现有回执，保留临时目录下的 `compiler-resume/module-plan.json` 和 `compiler-resume/pending.json`。 |
 | `compiler-coordinate` | 调用同目录协调器，派发未完成工作并核对结果。 |
 | `compiler-assigned` | 已核准的子任务按计划和分配执行，向父任务交回 `compiler-result/result.json`。 |
+| `module-stage` | 受保护的父任务读取 `$RUNNER_TEMP/module-plan.json`，仅在暂存成功后把同目录的 `module-index.json.partial` 改名为 `module-index.json`。 |
+| `module-shard-recovery restore compiler STAGED TAG targets-file FILE` | 在干净的检出中恢复。暂存索引用 `true`，正式索引用 `false`。缺少索引退出 3，恢复不全退出 1。 |
+| `module-promote` | 提供 `INPUT_VERSION` 和独立验证得到的 `LEAN_COMPILER_VERIFIED_INDEX_SHA256`（64 位小写十六进制）。发布程序核对索引与分片，读回正式索引后确认验收标签。 |
 
 序列化的计划上限为 128 MiB。`LEAN_COMPILER_WORKERS` 影响计划和物理分片分组，
 `COMPILER_MAX_ACTIVE` 单独限制同时派发的任务数。按[固定版本说明](SOURCES.md#compiler-publication-package)
-准备外部工具。晋升前须复查暂存资产，并取得独立验证的索引摘要。只完成计划或派发仍不能确认正式索引已发布。
+准备外部工具。首次暂存可能没有摘要输出。恢复会跳过空文件，只统计图中存在的根及其传递依赖。
+晋升前须复查暂存资产，在禁止补编的条件下用 Lake 核对全部预期目标，再采信独立验证的索引摘要。
+只完成计划或派发仍不能确认正式索引已发布。
 
 ## 本地检查
 

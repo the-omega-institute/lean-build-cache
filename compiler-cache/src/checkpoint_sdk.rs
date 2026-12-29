@@ -420,6 +420,136 @@ fn generation_operation(op: &str) -> bool {
     op == "compiler-receipts-put" || op == "generation-get"
 }
 
+// run.mjs:479-564. Only successful Retry observations may cause another
+// invocation. The absolute monotonic deadline is checked by decide. Sleeping
+// consumes at least one millisecond of this same budget on every continuation.
+enum Response {
+    Match(String),
+    Miss,
+    NoServiceUrl,
+    Unconfirmed,
+    Saved,
+    Reserved,
+    Retry(u64, bool),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait RequestIo {
+    type Error;
+    spec fn calls(&self) -> Seq<(u32,bool,Result<Response,Self::Error>)>;
+    spec fn sleeps(&self) -> Seq<u64>;
+    fn execute(&mut self, attempt:u32, retried:bool) -> (r: Result<Response,Self::Error>)
+        ensures final(self).calls() == old(self).calls().push((attempt,retried,r)),
+            final(self).sleeps() == old(self).sleeps();
+    fn wait(&mut self, delay:u64)
+        ensures final(self).sleeps() == old(self).sleeps().push(delay),
+            final(self).calls() == old(self).calls();
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait RequestIo {
+    type Error;
+    fn execute(&mut self, attempt: u32, retried: bool) -> Result<Response, Self::Error>;
+    fn wait(&mut self, delay: u64);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    final(io).calls().len() > old(io).calls().len(),
+    final(io).calls().len() - old(io).calls().len() == 1 + final(io).sleeps().len() - old(io).sleeps().len(),
+    budget == 0 ==> final(io).sleeps() == old(io).sleeps(),
+    out == final(io).calls().last().2 || (out == Err(invalid)
+        && final(io).calls().last().2 matches Ok(Response::Retry(..))),
+    forall|i:int| old(io).calls().len() <= i < final(io).calls().len()-1 ==>
+        match #[trigger] final(io).calls()[i] {
+            (_,already,Ok(Response::Retry(ms,empty))) => ms > 0 && ms < budget && (!empty || !already),
+            _ => false,
+        },
+    out matches Ok(value) ==> !(value is Retry),
+))]
+fn checkpoint_request<I: RequestIo>(
+    io: &mut I,
+    budget: u64,
+    invalid: I::Error,
+) -> Result<Response, I::Error> {
+    let mut remaining = budget;
+    let mut retried = false;
+    let mut attempt = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            remaining <= budget,
+            io.calls().len() >= old(io).calls().len(),
+            io.calls().len() - old(io).calls().len() == io.sleeps().len() - old(io).sleeps().len(),
+            budget == 0 ==> io.sleeps() == old(io).sleeps(),
+            forall|i:int| old(io).calls().len() <= i < io.calls().len() ==>
+                match #[trigger] io.calls()[i] {
+                    (_,already,Ok(Response::Retry(ms,empty))) => ms > 0 && ms < budget && (!empty || !already),
+                    _ => false,
+                },
+        decreases remaining,
+    ))]
+    loop {
+        match io.execute(attempt, retried)? {
+            Response::Retry(wait, empty) => {
+                if wait == 0 || wait >= remaining || (empty && retried) {
+                    return Err(invalid);
+                }
+                let (next, used_empty) = advance(attempt, retried, empty);
+                attempt = next;
+                retried = used_empty;
+                io.wait(wait);
+                remaining -= wait;
+            }
+            result => return Ok(result),
+        }
+    }
+}
+
+// The external SDK trims inputs. A changed key cannot address a cache entry.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (key@ == trimmed@)))]
+fn sdk_key(key: &str, trimmed: &str) -> bool {
+    key == trimmed
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ready => ensures
+    (ready is Ok) == (mode@ != "none"@ && mode@ != "write-only"@
+        && (!save || (mode@ != "read"@ && v2 && results && token)) && key@ == trimmed@),
+    ready matches Ok((check_reader, seconds)) ==> check_reader == save
+        && seconds == if lookup && prefix {0int} else {75int},
+))]
+fn prepare_request(
+    save: bool,
+    mode: &str,
+    v2: bool,
+    results: bool,
+    token: bool,
+    key: &str,
+    trimmed: &str,
+    lookup: bool,
+    prefix: bool,
+) -> Result<(bool, u64), &'static str> {
+    if !can_run(save, mode, v2, results, token) {
+        return Err(
+            "Actions Cache must permit reads and, for saves, provide a writable v2 runtime",
+        );
+    }
+    if !sdk_key(key, trimmed) {
+        return Err("SDK would trim cache key");
+    }
+    Ok((save, retry_budget(lookup && prefix)))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(next => ensures
+    next.denied == (prior.denied || rejected),
+    next.empty == prior.empty, next.rate == prior.rate,
+    next.terminal == prior.terminal, next.reserved == prior.reserved,
+))]
+fn record_denial(mut prior: Diagnostics, rejected: bool) -> Diagnostics {
+    prior.denied |= rejected;
+    prior
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -488,18 +618,47 @@ pub(crate) mod runtime {
         #[test]
         fn catalog_diagnostics_follow_the_current_response() {
             // run.mjs:503–506 examines all throttle indicators before transient 5xx.
-            assert_eq!(retry_seconds("http 503 then 429"), Some(2));
+            assert_eq!(retry_seconds("http 503 then 429").0, Some(2));
             assert_eq!(
-                retry_seconds("too many requests: rate limit will reset in 7 seconds"),
+                retry_seconds("too many requests: rate limit will reset in 7 seconds").0,
                 Some(7)
             );
             assert_eq!(
-                retry_seconds("http 429: rate limit will reset in +5 seconds"),
+                retry_seconds("http 429: rate limit will reset in +5 seconds").0,
                 Some(2)
+            );
+            let observed = |messages: &[&str]| {
+                messages
+                    .iter()
+                    .fold(
+                        Diagnostics {
+                            empty: 0,
+                            rate: None,
+                            denied: false,
+                            reserved: false,
+                            terminal: None,
+                        },
+                        |prior, message| {
+                            let (wait, reset) = retry_seconds(message);
+                            record(prior, false, false, wait, reset, false, false)
+                        },
+                    )
+                    .rate
+            };
+            assert_eq!(observed(&["http 503 then 429"]), Some(2));
+            assert_eq!(observed(&["http 503", "http 429"]), Some(1));
+            assert_eq!(observed(&["http 429", "http 503"]), Some(2));
+            assert_eq!(
+                observed(&["http 503", "http 429: rate limit will reset in 7 seconds"]),
+                Some(7)
+            );
+            assert_eq!(
+                observed(&["http 503", "http 429: rate limit will reset in +5 seconds"]),
+                Some(1)
             );
             let r = restore();
             assert!(
-                matches!(reply(&r,EMPTY,"",PRIMARY,false),Ok(Response::Retry(delay,true)) if (250..500).contains(&delay.as_millis()))
+                matches!(reply(&r,EMPTY,"",PRIMARY,false),Ok(Response::Retry(delay,true)) if (250..500).contains(&delay))
             );
             for message in [BUSY, THROTTLED] {
                 assert!(
@@ -536,6 +695,63 @@ pub(crate) mod runtime {
             };
             assert!(reply(&lookup, THROTTLED, "", PRIMARY, false).is_err());
             assert!(reply(&lookup, EMPTY, "", PRIMARY, false).is_err());
+        }
+
+        #[test]
+        fn only_retry_receipts_continue_and_empty_restore_retries_once() {
+            struct Script {
+                attempts: Vec<(u32, bool)>,
+                waits: Vec<u64>,
+                results: std::vec::IntoIter<std::result::Result<Response, &'static str>>,
+            }
+            impl RequestIo for Script {
+                type Error = &'static str;
+                fn execute(
+                    &mut self,
+                    attempt: u32,
+                    retried: bool,
+                ) -> std::result::Result<Response, Self::Error> {
+                    self.attempts.push((attempt, retried));
+                    self.results.next().unwrap()
+                }
+                fn wait(&mut self, delay: u64) {
+                    self.waits.push(delay);
+                }
+            }
+            let script = |results: Vec<_>| Script {
+                attempts: vec![],
+                waits: vec![],
+                results: results.into_iter(),
+            };
+            let mut io = script(vec![
+                Ok(Response::Retry(250, true)),
+                Ok(Response::Retry(1000, false)),
+                Ok(Response::Saved),
+            ]);
+            assert!(matches!(
+                checkpoint_request(&mut io, 75000, "budget"),
+                Ok(Response::Saved)
+            ));
+            assert_eq!(io.waits, [250, 1000]);
+            assert_eq!(io.attempts, [(0, false), (0, true), (1, true)]);
+            for (ms, expected) in [(0, 0), (250, 0), (75000, 1)] {
+                let mut io = script(vec![
+                    Ok(Response::Retry(250, true)),
+                    Ok(Response::Retry(250, true)),
+                ]);
+                assert!(matches!(
+                    checkpoint_request(&mut io, ms, "budget"),
+                    Err("budget")
+                ));
+                assert_eq!(io.waits.len(), expected);
+            }
+            let mut io = script(vec![Err("denied")]);
+            assert!(matches!(
+                checkpoint_request(&mut io, 75000, "budget"),
+                Err("denied")
+            ));
+            assert!(io.waits.is_empty());
+            assert!(!sdk_key(" x", "x"));
         }
 
         #[test]
@@ -691,16 +907,6 @@ pub(crate) mod runtime {
         Ok(values)
     }
 
-    enum Response {
-        Match(String),
-        Miss,
-        NoServiceUrl,
-        Unconfirmed,
-        Saved,
-        Reserved,
-        Retry(Duration, bool),
-    }
-
     // run.mjs:32–34. Match the status of the current request, never an
     // earlier response quoted in a throttle diagnostic.
     // verus-boundary f92cf8cf6a617b7bfdcd60c80d95d07c25b9a9dedfb37737674587e092a3c4b5 Decode the current status and explicit service-denial text from the SDK wire diagnostic for auth_denied.
@@ -760,14 +966,18 @@ pub(crate) mod runtime {
         auth_denied(explicit, code)
     }
 
-    // verus-boundary d28f61e48eb009c39e42dc8e66ec335366e33616ae2e0366c3fa733039c47e49 Extract reset seconds and HTTP or network tokens from the SDK wire diagnostic for retry_hint.
-    fn retry_seconds(message: &str) -> Option<u64> {
+    // verus-boundary 8238fc35e0a679d6c71e0206d677df513a4dd22c2da7ad5dc07a0ab3f08ada9d Extract decimal reset seconds and status tokens from SDK text for retry_hint, retaining whether the reset actually parsed.
+    fn retry_seconds(message: &str) -> (Option<u64>, bool) {
         let reset = message
             .match_indices("rate limit will reset in ")
             .find_map(|(i, phrase)| {
                 let (seconds, unit) = message[i + phrase.len()..].split_once(' ')?;
-                if unit.starts_with("second") && seconds.bytes().all(|b| b.is_ascii_digit()) {
-                    return seconds.parse().ok();
+                if unit.starts_with("second")
+                    && !seconds.is_empty()
+                    && seconds.bytes().all(|b| b.is_ascii_digit())
+                {
+                    // A reset larger than u64 also exceeds the original 75s budget.
+                    return Some(seconds.parse().unwrap_or(u64::MAX));
                 }
                 None
             });
@@ -782,7 +992,7 @@ pub(crate) mod runtime {
                     "502" | "503" | "504" | "econnreset" | "etimedout" | "eai_again"
                 )
             });
-        retry_hint(reset, throttled, transient)
+        (retry_hint(reset, throttled, transient), reset.is_some())
     }
 
     struct Request<'a> {
@@ -796,7 +1006,7 @@ pub(crate) mod runtime {
     }
 
     impl Request<'_> {
-        // verus-boundary 131fba24f00478e1c35165ff9944d35fd8104045f2f89a83605faedc69e2e279 Decode the two action streams and command file, sample time and jitter, and transcribe record and decide results to SDK responses.
+        // verus-boundary 4dd6b3dfdb55f0a0b0c95c1496db785157a316ad5f1992b9a3c419e4367ea4f0 Decode the SDK streams and command file, passing their observations and clock samples to record_denial, record and decide.
         fn response(
             &self,
             success: bool,
@@ -828,17 +1038,20 @@ pub(crate) mod runtime {
                 if line.starts_with("Cache restore skipped: the effective cache-mode")
                     || line.starts_with("Cache save skipped: the effective cache-mode")
                 {
-                    diagnostics.denied = true;
+                    diagnostics = record_denial(diagnostics, true);
                     continue;
                 }
                 // The v2 SDK masks a failed reservation as a possible race.
                 // Do not create a second reservation after an explicit denial.
                 if let Some(detail) = line.strip_prefix("::debug::Failed to reserve cache: ") {
-                    diagnostics.denied |= denied_response(
-                        &detail
-                            .strip_prefix("Error: ")
-                            .unwrap_or(detail)
-                            .to_ascii_lowercase(),
+                    diagnostics = record_denial(
+                        diagnostics,
+                        denied_response(
+                            &detail
+                                .strip_prefix("Error: ")
+                                .unwrap_or(detail)
+                                .to_ascii_lowercase(),
+                        ),
                     );
                     continue;
                 }
@@ -870,12 +1083,13 @@ pub(crate) mod runtime {
                 ]
                 .iter()
                 .any(|v| text.contains(v));
+                let (wait, reset) = retry_seconds(&text);
                 diagnostics = record(
                     diagnostics,
                     self.catalog.is_some() && msg == "Failed to restore: ",
                     denied_response(&text),
-                    retry_seconds(&text),
-                    text.contains("rate limit will reset in "),
+                    wait,
+                    reset,
                     self.save && reservation,
                     text.contains("cache service url not found"),
                 );
@@ -936,7 +1150,7 @@ pub(crate) mod runtime {
             ) {
                 Decision::Denied => Err("Actions Cache access denied".into()),
                 Decision::Verify => Ok(Response::Unconfirmed),
-                Decision::RetryEmpty => Ok(Response::Retry(wait, true)),
+                Decision::RetryEmpty => Ok(Response::Retry(wait.as_millis().try_into()?, true)),
                 Decision::EmptyError => Err("empty Actions Cache restore diagnostic".into()),
                 Decision::Saved => Ok(Response::Saved),
                 Decision::InvalidSave => Err("inconsistent Actions Cache save receipt".into()),
@@ -944,7 +1158,7 @@ pub(crate) mod runtime {
                     matched.ok_or("missing Actions Cache match")?.into(),
                 )),
                 Decision::InvalidRestore => Err("invalid Actions Cache restore receipt".into()),
-                Decision::Retry => Ok(Response::Retry(wait, false)),
+                Decision::Retry => Ok(Response::Retry(wait.as_millis().try_into()?, false)),
                 Decision::Exhausted => Err("Actions Cache retry budget exhausted".into()),
                 Decision::NoService => Ok(Response::NoServiceUrl),
                 Decision::Failure => Err("Actions Cache SDK reported a failure".into()),
@@ -978,108 +1192,40 @@ pub(crate) mod runtime {
             })
         }
 
-        // verus-boundary 1fbe9bb993c60e74156f85119c6b1d407a725d6e3c57532195929c2d6fbddf0c Spawn and reap the pinned Node action with isolated files and an OS deadline, applying can_run, retry_budget, decide and advance.
+        // verus-boundary fae65eb4ba3609aef5da9a317456ca619176778f94107a1f27be0d6eecb20d0c Read the job environment, trim with the SDK string codec, check pinned dist files per prepare_request, then start the monotonic checkpoint_request budget.
         fn run(&mut self, request: Request<'_>) -> Result<Response> {
             let mode = env::var("ACTIONS_CACHE_MODE")
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase();
             let present = |key| env::var_os(key).is_some_and(|s| !s.is_empty());
-            if !can_run(
+            let (check_reader, seconds) = prepare_request(
                 request.save,
                 mode.as_str(),
                 present("ACTIONS_CACHE_SERVICE_V2"),
                 present("ACTIONS_RESULTS_URL"),
                 present("ACTIONS_RUNTIME_TOKEN"),
-            ) {
-                return Err(
-                    "Actions Cache must permit reads and, for saves, provide a writable v2 runtime"
-                        .into(),
-                );
-            }
-            // @actions/core trims inputs, so refuse an altered key before any request.
-            if request.key.trim() != request.key {
-                return Err("SDK would trim cache key".into());
-            }
-            if request.save {
+                request.key,
+                request.key.trim(),
+                request.lookup,
+                request.prefix.is_some(),
+            )?;
+            if check_reader {
                 sdk(false)?;
             }
             let program = sdk(request.save)?;
-            let budget = Instant::now()
-                + Duration::from_secs(retry_budget(request.lookup && request.prefix.is_some()));
-            let mut retried = false;
-            let mut attempt = 0;
-            loop {
-                if request.catalog.is_some() {
-                    self.remove(request.path)
-                        .map_err(|_| "failed to clear catalog")?;
-                }
-                let dir = &self.scratch.0;
-                let output = dir.join("output");
-                for file in ["output", "state", "environment", "path", "summary"] {
-                    fs::write(dir.join(file), b"")?;
-                }
-                let mut cmd = Command::new("node");
-                cmd.arg(&program)
-                    .current_dir(dir)
-                    .env("GITHUB_WORKSPACE", dir)
-                    .env("RUNNER_TEMP", dir)
-                    .env("TMPDIR", dir)
-                    .env("GITHUB_OUTPUT", &output)
-                    .env("GITHUB_STATE", dir.join("state"))
-                    .env("GITHUB_ENV", dir.join("environment"))
-                    .env("GITHUB_PATH", dir.join("path"))
-                    .env("GITHUB_STEP_SUMMARY", dir.join("summary"))
-                    .env_remove("NODE_OPTIONS")
-                    .env_remove("NODE_PATH")
-                    .env("INPUT_PATH", request.path)
-                    .env("INPUT_KEY", request.key)
-                    .env("INPUT_RESTORE-KEYS", request.prefix.unwrap_or(""))
-                    .env("INPUT_LOOKUP-ONLY", request.lookup.to_string())
-                    .env("INPUT_FAIL-ON-CACHE-MISS", "false")
-                    .env("INPUT_ENABLECROSSOSARCHIVE", "false")
-                    .env_remove("INPUT_UPLOAD-CHUNK-SIZE")
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let (success, stdout, stderr) = if let Some(end) = self.deadline {
-                    let remaining = end.saturating_duration_since(Instant::now());
-                    let out = if remaining.is_zero() {
-                        None
-                    } else {
-                        cmd.spawn()?
-                            .controlled_with_output()
-                            .time_limit(remaining)
-                            .terminate_for_timeout()
-                            .wait()?
-                    };
-                    let Some(out) = out else {
-                        self.timed_out = true;
-                        return Err("compiler cache GET timed out".into());
-                    };
-                    (out.status.success(), out.stdout, out.stderr)
-                } else {
-                    let out = cmd.output()?;
-                    (out.status.success(), out.stdout, out.stderr)
-                };
-                let reply = request.response(
-                    success,
-                    &String::from_utf8_lossy(&stdout),
-                    &String::from_utf8_lossy(&stderr),
-                    &fs::read_to_string(&output)?,
-                    attempt,
-                    retried,
-                    budget,
-                )?;
-                match reply {
-                    Response::Retry(wait, empty) => {
-                        (attempt, retried) = advance(attempt, retried, empty);
-                        eprintln!("Retrying Actions Cache request in {}ms", wait.as_millis());
-                        self.pause(wait);
-                    }
-                    result => return Ok(result),
-                }
-            }
+            let budget = Instant::now() + Duration::from_secs(seconds);
+            let mut io = Action {
+                sdk: self,
+                request,
+                program,
+                budget,
+            };
+            checkpoint_request(
+                &mut io,
+                seconds * 1000,
+                "Actions Cache retry budget exhausted".into(),
+            )
         }
 
         // verus-boundary f318c90f0608d5dc341081f2e7cb56ffd21abc95b7c7e29c2028b991a00cc590 Limit thread sleep to the remaining monotonic clock interval.
@@ -1087,6 +1233,87 @@ pub(crate) mod runtime {
             std::thread::sleep(self.deadline.map_or(delay, |d| {
                 delay.min(d.saturating_duration_since(Instant::now()))
             }));
+        }
+    }
+
+    struct Action<'a, 'b> {
+        sdk: &'a mut Sdk,
+        request: Request<'b>,
+        program: PathBuf,
+        budget: Instant,
+    }
+    impl RequestIo for Action<'_, '_> {
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary fbfaeda88479219a03b245a6d7fb2c5f0682ca89a2d378c28b8a4efd41f9a112 Clear private output files, spawn and reap one Node action with isolated environment and GET deadline, and read its streams and command file.
+        fn execute(&mut self, attempt: u32, retried: bool) -> Result<Response> {
+            let request = &self.request;
+            if request.catalog.is_some() {
+                self.sdk
+                    .remove(request.path)
+                    .map_err(|_| "failed to clear catalog")?;
+            }
+            let dir = &self.sdk.scratch.0;
+            let output = dir.join("output");
+            for file in ["output", "state", "environment", "path", "summary"] {
+                fs::write(dir.join(file), b"")?;
+            }
+            let mut cmd = Command::new("node");
+            cmd.arg(&self.program)
+                .current_dir(dir)
+                .env("GITHUB_WORKSPACE", dir)
+                .env("RUNNER_TEMP", dir)
+                .env("TMPDIR", dir)
+                .env("GITHUB_OUTPUT", &output)
+                .env("GITHUB_STATE", dir.join("state"))
+                .env("GITHUB_ENV", dir.join("environment"))
+                .env("GITHUB_PATH", dir.join("path"))
+                .env("GITHUB_STEP_SUMMARY", dir.join("summary"))
+                .env_remove("NODE_OPTIONS")
+                .env_remove("NODE_PATH")
+                .env("INPUT_PATH", request.path)
+                .env("INPUT_KEY", request.key)
+                .env("INPUT_RESTORE-KEYS", request.prefix.unwrap_or(""))
+                .env("INPUT_LOOKUP-ONLY", request.lookup.to_string())
+                .env("INPUT_FAIL-ON-CACHE-MISS", "false")
+                .env("INPUT_ENABLECROSSOSARCHIVE", "false")
+                .env_remove("INPUT_UPLOAD-CHUNK-SIZE")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let (success, stdout, stderr) = if let Some(end) = self.sdk.deadline {
+                let remaining = end.saturating_duration_since(Instant::now());
+                let out = if remaining.is_zero() {
+                    None
+                } else {
+                    cmd.spawn()?
+                        .controlled_with_output()
+                        .time_limit(remaining)
+                        .terminate_for_timeout()
+                        .wait()?
+                };
+                let Some(out) = out else {
+                    self.sdk.timed_out = true;
+                    return Err("compiler cache GET timed out".into());
+                };
+                (out.status.success(), out.stdout, out.stderr)
+            } else {
+                let out = cmd.output()?;
+                (out.status.success(), out.stdout, out.stderr)
+            };
+            request.response(
+                success,
+                &String::from_utf8_lossy(&stdout),
+                &String::from_utf8_lossy(&stderr),
+                &fs::read_to_string(&output)?,
+                attempt,
+                retried,
+                self.budget,
+            )
+        }
+        // verus-boundary 9a482de00ed2b5ed06454a5de074fe2ee202b6b4422b3320c6fc52e6a8f5aadc Report the requested milliseconds to stderr and pass them to the bounded OS sleep.
+        fn wait(&mut self, delay: u64) {
+            eprintln!("Retrying Actions Cache request in {delay}ms");
+            self.sdk.pause(Duration::from_millis(delay));
         }
     }
 

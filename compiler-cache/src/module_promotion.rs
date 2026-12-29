@@ -212,6 +212,109 @@ enum Transfer {
     Conflict,
 }
 
+// The original #347/#631 store_index loop operates on a single immutable
+// asset name. The JSON adapter projects only fields from that asset.
+struct IndexAsset<T> {
+    item: T,
+    named: bool,
+    starter: bool,
+    empty: bool,
+    uploaded: bool,
+    same_size: bool,
+    same_digest: bool,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (named && uploaded && same_size && same_digest)
+))]
+fn same_asset(named: bool, uploaded: bool, same_size: bool, same_digest: bool) -> bool {
+    named && uploaded && same_size && same_digest
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait IndexStore {
+    type Asset;
+    type Error;
+    spec fn uploads(&self) -> nat;
+    spec fn deleted(&self) -> Seq<IndexAsset<Self::Asset>>;
+    fn upload(&mut self) -> (r: Result<IndexAsset<Self::Asset>, Self::Error>)
+        ensures final(self).uploads() == old(self).uploads() + 1,
+            final(self).deleted() == old(self).deleted();
+    fn delete(&mut self, item: &IndexAsset<Self::Asset>) -> (r: Result<(), Self::Error>)
+        requires item.named && item.starter && item.empty,
+        ensures final(self).uploads() == old(self).uploads(),
+            final(self).deleted() == old(self).deleted().push(*item);
+    fn conflict(&self) -> Self::Error;
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait IndexStore {
+    type Asset;
+    type Error;
+    fn upload(&mut self) -> Result<IndexAsset<Self::Asset>, Self::Error>;
+    fn delete(&mut self, item: &IndexAsset<Self::Asset>) -> Result<(), Self::Error>;
+    fn conflict(&self) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    old(io).deleted().len() <= final(io).deleted().len() <= old(io).deleted().len() + 1,
+    final(io).deleted().len() > old(io).deleted().len() ==> {
+        let item = final(io).deleted().last();
+        item.named && item.starter && item.empty
+    },
+    final(io).uploads() <= old(io).uploads() + 1
+        + final(io).deleted().len() - old(io).deleted().len(),
+    out is Ok ==> {
+        let item = out->Ok_0;
+        item.named && !item.starter && item.uploaded && item.same_size && item.same_digest
+    },
+))]
+fn store_index<I: IndexStore>(
+    io: &mut I,
+    mut stored: Option<IndexAsset<I::Asset>>,
+) -> Result<IndexAsset<I::Asset>, I::Error> {
+    let mut recovered = false;
+    let mut uploaded = false;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            io.deleted().len() == old(io).deleted().len() + if recovered { 1int } else { 0int },
+            recovered ==> io.deleted().last().named && io.deleted().last().starter && io.deleted().last().empty,
+            io.uploads() <= old(io).uploads() + (if recovered { 1int } else { 0int })
+                + if uploaded { 1int } else { 0int },
+        decreases (if recovered { 0int } else { 2int }) + (if uploaded { 0int } else { 1int }),
+    ))]
+    loop {
+        let action = match &stored {
+            None => Transfer::Upload,
+            Some(item) => transfer(
+                true,
+                item.named,
+                item.starter,
+                item.empty,
+                recovered,
+                item.uploaded,
+                same_asset(item.named, item.uploaded, item.same_size, item.same_digest),
+            ),
+        };
+        match action {
+            Transfer::Upload if !uploaded => {
+                stored = Some(io.upload()?);
+                uploaded = true;
+            }
+            Transfer::Recover => {
+                io.delete(&stored.unwrap())?;
+                recovered = true;
+                uploaded = false;
+                stored = None;
+            }
+            Transfer::ReadBack => return Ok(stored.unwrap()),
+            _ => return Err(io.conflict()),
+        }
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (protected && addressed && checkout@ == source@ && source@.len() == 40)
 ))]
@@ -628,6 +731,7 @@ pub mod runtime {
     const CANDIDATE: &str = "candidate-index.json";
     const LIMIT: u64 = 128 * 1024 * 1024;
 
+    // verus-boundary 63b2ca7f07f72bfec0b95370a2649819beac6ab21522c0f4866b1ad2cd20c53d Return the child stdout for a successful process or expose its OS exit and stderr.
     fn checked(out: Output) -> Result<Vec<u8>> {
         if !out.status.success() {
             return Err(format!(
@@ -640,6 +744,7 @@ pub mod runtime {
         Ok(out.stdout)
     }
 
+    // verus-boundary 49d15d8403cb564cdd563e611e33068525f1059e38b14ea455c865572a2ab118 Construct the noninteractive GitHub CLI command with the original host.
     pub(crate) fn gh() -> Command {
         let mut command = Command::new("gh");
         command
@@ -648,6 +753,7 @@ pub mod runtime {
         command
     }
 
+    // verus-boundary 887ba5009d2166452460c42b7b5425245d9106cf62a091294c39e70973de1fda Format the endpoint for the installed repository and set the raw gh API arguments.
     pub(crate) fn api(path: &str) -> Command {
         let mut cmd = gh();
         cmd.args([
@@ -670,6 +776,7 @@ pub mod runtime {
         optional(path)?.ok_or_else(|| format!("missing {path}").into())
     }
 
+    // verus-boundary 7294cd33de31fc65c0d62793c963670570d246e0250381cb270c6e1e61322ca8 Decode a required string from a serde_json row, preserving the missing field diagnostic.
     pub(crate) fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
         row[key]
             .as_str()
@@ -696,6 +803,7 @@ pub mod runtime {
         Ok(output)
     }
 
+    // verus-boundary 429c23397178fa6f42c52587b300d5c093ce00b0bd81389162280810b4b37333 Obtain the SHA-256 digest from sha2 in lowercase hexadecimal.
     fn sha(data: &[u8]) -> String {
         format!("{:x}", Sha256::digest(data))
     }
@@ -809,6 +917,7 @@ pub mod runtime {
         Ok(pending)
     }
 
+    // verus-boundary 62a1af9002d67b289e256039035052631956cbefd1a944b13e2bb468ce6f73e6 Read the optional label string from the Release JSON.
     fn label(asset: &Value) -> &str {
         asset["label"].as_str().unwrap_or_default()
     }
@@ -926,6 +1035,7 @@ pub mod runtime {
             fs::DirBuilder::new().mode(0o700).create(&path)?;
             Ok(Self(path))
         }
+        // verus-boundary 802f1fb37226ffdb5043598a4d7c935cb3dae583ae1ae63afbefc463c3052c84 Run Git in the private scratch repository with the supplied arguments and decode stdout.
         fn git(&self, args: &[&str]) -> Result<String> {
             let output = Command::new("git")
                 .current_dir(&self.0)
@@ -937,6 +1047,7 @@ pub mod runtime {
         }
     }
     impl Drop for Scratch {
+        // verus-boundary d95ef87b26a3a2c072150e1a4f9996f7c3335e62fce947c0982d0e6598c2d654 Release this operation's private temporary directory when the scratch handle is dropped.
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
@@ -1942,15 +2053,14 @@ pub mod runtime {
         Ok(())
     }
 
+    // verus-boundary dfd5f7e6ced077d7c5a84510c26c8b0307d7fd125b6d51785ba8a0359285e472 Project four final asset JSON fields to the same_asset predicate used by store_index.
     fn matches(asset: &Value, data: &[u8], digest: &str) -> bool {
-        same_asset(asset, FINAL, data, digest)
-    }
-
-    fn same_asset(asset: &Value, name: &str, data: &[u8], digest: &str) -> bool {
-        asset["name"] == name
-            && asset["state"] == "uploaded"
-            && asset["size"] == data.len()
-            && asset["digest"] == digest
+        same_asset(
+            asset["name"] == FINAL,
+            asset["state"] == "uploaded",
+            asset["size"] == data.len(),
+            asset["digest"] == digest,
+        )
     }
 
     fn upload(tag: &str, name: &str, data: &[u8]) -> Result<Value> {
@@ -1973,6 +2083,54 @@ pub mod runtime {
         Err("missing uploaded index".into())
     }
 
+    struct ReleaseIndex<'a> {
+        tag: &'a str,
+        name: &'a str,
+        data: &'a [u8],
+        digest: &'a str,
+    }
+
+    impl ReleaseIndex<'_> {
+        // verus-boundary b73caa9ad150cb8c379e5565d2ad81ef15c230b91d4208e8bc5844a748085b02 Project the original serde_json field comparisons for this name, digest and payload length.
+        fn observe(&self, item: Value) -> IndexAsset<Value> {
+            IndexAsset {
+                named: item["name"] == self.name,
+                starter: item["state"] == "starter",
+                empty: item["size"] == 0,
+                uploaded: item["state"] == "uploaded",
+                same_size: item["size"] == self.data.len(),
+                same_digest: item["digest"] == self.digest,
+                item,
+            }
+        }
+    }
+
+    impl IndexStore for ReleaseIndex<'_> {
+        type Asset = Value;
+        type Error = Box<dyn Error>;
+
+        // verus-boundary 0cd3e42ea2db3d012c8dfde0c32fb5ca24ea9226b47d9325d6dfad4b3b5001e5 Forward the selected upload to the existing GitHub adapter and project its returned JSON.
+        fn upload(&mut self) -> Result<IndexAsset<Value>> {
+            upload(self.tag, self.name, self.data).map(|item| self.observe(item))
+        }
+
+        // verus-boundary bd35c972fdce56d692cb79e8abb88991ad5fd0773cab81a45e2c77199cdfa08a Decode the asset ID and execute the DELETE selected by store_index, propagating the command result.
+        fn delete(&mut self, item: &IndexAsset<Value>) -> Result<()> {
+            checked(
+                api(&format!("releases/assets/{}", identifier(&item.item)?))
+                    .args(["-X", "DELETE"])
+                    .output()?,
+            )?;
+            Ok(())
+        }
+
+        // verus-boundary 48be10394f36aa11255b358109d5b7f1fd0331865c6cc0dd9b63e9077811c5af Format the original diagnostic with the Release asset name.
+        fn conflict(&self) -> Self::Error {
+            format!("immutable Release asset conflicts: {}", self.name).into()
+        }
+    }
+
+    // verus-boundary 91b647fbcbe15240b965139b3e8d90cfaf6e6243a2700861354af8dcb71e00cc Supply the initial JSON catalog entry and return the selected asset to the caller for readback.
     fn store_index(
         release: &Value,
         tag: &str,
@@ -1980,38 +2138,9 @@ pub mod runtime {
         data: &[u8],
         digest: &str,
     ) -> Result<Value> {
-        let mut stored = assets(release)?.get(name).map(|asset| (*asset).clone());
-        let mut recovered = false;
-        let mut uploaded = false;
-        loop {
-            let item = stored.as_ref().unwrap_or(&Value::Null);
-            match transfer(
-                stored.is_some(),
-                item["name"] == name,
-                item["state"] == "starter",
-                item["size"] == 0,
-                recovered,
-                item["state"] == "uploaded",
-                same_asset(item, name, data, digest),
-            ) {
-                Transfer::Upload if !uploaded => {
-                    stored = Some(upload(tag, name, data)?);
-                    uploaded = true;
-                }
-                Transfer::Recover => {
-                    checked(
-                        api(&format!("releases/assets/{}", identifier(item)?))
-                            .args(["-X", "DELETE"])
-                            .output()?,
-                    )?;
-                    recovered = true;
-                    uploaded = false;
-                    stored = None;
-                }
-                Transfer::ReadBack => return Ok(stored.unwrap()),
-                _ => return Err(format!("immutable Release asset conflicts: {name}").into()),
-            }
-        }
+        let mut io = ReleaseIndex { tag, name, data, digest };
+        let stored = assets(release)?.get(name).map(|asset| io.observe((*asset).clone()));
+        Ok(super::store_index(&mut io, stored)?.item)
     }
 
     fn finalize(release: &Value, tag: &str, report: bool, data: &[u8], digest: &str) -> Result<()> {

@@ -38,7 +38,7 @@ The read-only option checks the published bytes and acceptance label without cha
 
 Run the writer from the host checkout so it can use the matching mathlib release in `lake-manifest.json` when shard filenames lack a version. It maintains download links and reused sources, keeping an exact historical page on retry. It removes only confirmed temporary shard labels and local split labels whose layout and recomputed group fingerprint match the verified index. A changed asset or inconsistent update response stops acceptance. [Host adoption](https://github.com/the-omega-institute/trureturing/issues/43701) tracks the protected workflow and rollback.
 
-The production predicates verify repository matching, digest agreement, history admission, all shard confirmations, transfer selection and final acceptance. They trust the protected runner environment, Git and GitHub CLI observations, Serde decoding, filesystem and SHA-256. The command uses the runner's GitHub authorization and Git installation. Run `cargo test --locked --test staged_compiler promote_verified_indexes_without_live_writes` for isolated transfer cases.
+The production predicates verify repository matching, digest agreement, history admission, all shard confirmations, transfer selection and final acceptance. They trust the protected runner environment, Git and GitHub CLI observations, Serde decoding, filesystem and SHA-256. The command uses the runner's GitHub authorization and Git installation. The registered `compiler_checkout` test exercises promotion with isolated Rust doubles for Git and the GitHub CLI.
 
 ## Module publication requests
 

@@ -912,3 +912,164 @@ fn ambiguous_dispatch_never_selects_the_first_row_or_dispatches_again() {
     assert_eq!(client.api.exec.calls.len(), 2);
     assert_eq!(client.api.exec.delays, [1]);
 }
+
+#[test]
+fn resume_output_persistence_follows_successful_reader_and_plan_write() {
+    let dir = Work::new("persist");
+    let input = dir.0.join("saved");
+    let pending = dir.0.join("pending.json");
+    let plan = dir.0.join("resume-plan.json");
+    let original = br#"{"units":["previous"]}"#;
+    let prepared = br#"{"pending":{"units":["waiting"]},"resume_plan":{"source":"saved"}}"#;
+    fs::write(&pending, original).unwrap();
+    let mut calls = 0;
+    fs::create_dir(&plan).unwrap();
+    let mut run = |command: &str, path: &Path, flags: &[&str]| -> Result<Vec<u8>> {
+        calls += 1;
+        assert_eq!(command, "compiler-pending-shards");
+        assert_eq!(path, input);
+        assert_eq!(flags, ["--resume"]);
+        Ok(prepared.to_vec())
+    };
+    assert!(
+        cache(
+            "compiler-pending-shards",
+            &input,
+            &pending,
+            Some(&plan),
+            &mut run
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&pending).unwrap(), original);
+    fs::remove_dir(&plan).unwrap();
+    fs::remove_file(&pending).unwrap();
+    fs::create_dir(&pending).unwrap();
+    assert!(
+        cache(
+            "compiler-pending-shards",
+            &input,
+            &pending,
+            Some(&plan),
+            &mut run
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&plan).unwrap(), br#"{"source":"saved"}"#);
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn only_missing_artifacts_are_retried_before_download() {
+    let work = Work::new("absent-result");
+    let row = json!({"id":133,"name":"compiler-result-2-1","expired":false});
+    for (rows, calls) in [
+        (json!([]), 4),
+        (json!([row, row]), 1),
+        (
+            json!([{"id":133,"name":"compiler-result-2-1","expired":true}]),
+            1,
+        ),
+    ] {
+        let list = json!({"artifacts":rows}).to_string();
+        let replies = (0..calls).map(|_| response(true, &list, "")).collect();
+        let mut client = GitHub::from_api(api(replies), 5, 2, 71);
+        let mut metadata = 0;
+        let result = client.result(91, 1, &work.0, |operation, request, archive, root| {
+            assert_eq!(operation, "compiler-result-artifact");
+            assert_eq!(root, work.0);
+            assert_eq!(
+                *request,
+                json!({"identifier":91,"attempt":2,"batch":1,"artifacts":rows})
+            );
+            assert!(archive.is_none());
+            metadata += 1;
+            // These are the original CLI's missing and rejected wire responses.
+            if rows == json!([]) {
+                Ok(Value::Null)
+            } else {
+                Err("child 91 has no unique live result artifact".into())
+            }
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("no unique live result")
+        );
+        assert_eq!(metadata, calls);
+        assert_eq!(client.api.exec.calls.len(), calls);
+        assert_eq!(client.api.exec.delays, [2u64, 4, 8][..calls - 1]);
+        assert!(!work.0.join("result.zip").exists());
+    }
+}
+
+#[test]
+fn result_download_checks_the_same_observation_before_acceptance() {
+    for rejected in [true, false] {
+        let work = Work::new(if rejected { "bad-archive" } else { "archive" });
+        let row = json!({"id":133,"name":"compiler-result-2-1","expired":false,
+            "workflow_run":{"id":91},"digest":format!("sha256:{}",key(1))});
+        let list = json!({"artifacts":[row]});
+        let archive = b"PK\x03\x04\xff\r\n\r\ncache";
+        let mut client = GitHub::from_api(
+            api(vec![
+                response(true, r#"{"artifacts":[]}"#, ""),
+                response(true, &list.to_string(), ""),
+                Some(Output {
+                    success: true,
+                    stdout: archive.to_vec(),
+                    stderr: vec![],
+                }),
+            ]),
+            5,
+            2,
+            71,
+        );
+        let mut observed = Vec::new();
+        let result = client.result(91, 1, &work.0, |cmd, req, zip, root| {
+            assert_eq!(cmd, "compiler-result-artifact");
+            assert_eq!(root, work.0);
+            observed.push(req.clone());
+            if let Some(zip) = zip {
+                assert_eq!(zip, root.join("result.zip"));
+                assert_eq!(fs::read(zip).unwrap(), archive);
+                if rejected {
+                    return Err("invalid child result digest".into());
+                }
+                return Ok(json!({"lanes":[0]}));
+            }
+            Ok(if req["artifacts"] == json!([]) {
+                Value::Null
+            } else {
+                json!(133)
+            })
+        });
+        if rejected {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "invalid child result digest"
+            )
+        } else {
+            assert_eq!(result.unwrap(), json!({"lanes":[0]}))
+        }
+        assert_eq!(observed.len(), 3);
+        assert_eq!(observed[1], observed[2]);
+        assert_eq!(
+            observed[2],
+            json!({"identifier":91,"attempt":2,"batch":1,"artifacts":[row]})
+        );
+        let calls = &client.api.exec.calls;
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0], calls[1]);
+        assert_eq!(
+            calls[0].1.last().unwrap(),
+            "repos/owner/repo/actions/runs/91/artifacts?name=compiler-result-2-1"
+        );
+        assert_eq!(
+            calls[2].1.last().unwrap(),
+            "repos/owner/repo/actions/artifacts/133/zip"
+        );
+        assert_eq!(client.api.exec.delays, [2]);
+    }
+}

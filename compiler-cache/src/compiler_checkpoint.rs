@@ -199,6 +199,144 @@ fn inventory_key<'a>(
     Ok(key)
 }
 
+// run.mjs: compilerEntries lists ascending physical pages. Delivery is
+// counted before filtering by ref, cache version, key or archive address.
+enum Page<Row> {
+    Rows(Vec<Row>),
+    Retry(u64),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Inventory {
+    type Row;
+    type Error;
+    spec fn received(&self) -> Seq<Self::Row>;
+    spec fn delivered(&self) -> Seq<Self::Row>;
+    spec fn pages(&self) -> Seq<(u64,usize)>;
+    spec fn requests(&self) -> Seq<(u64,u8)>;
+    fn read(&mut self, n:u64, attempt:u8) -> (r:Result<Page<Self::Row>,Self::Error>)
+        ensures
+            final(self).requests() == old(self).requests().push((n,attempt)),
+            final(self).delivered() == old(self).delivered(),
+            match r {
+                Ok(Page::Rows(rows)) =>
+                    final(self).received() == old(self).received() + rows@
+                    && final(self).pages() == old(self).pages().push((n,rows@.len() as usize)),
+                _ => final(self).received() == old(self).received() && final(self).pages() == old(self).pages(),
+            };
+    fn accept(&mut self, row:&Self::Row) -> (r:Result<(),Self::Error>)
+        ensures
+            final(self).requests() == old(self).requests(),
+            final(self).received() == old(self).received(),
+            final(self).pages() == old(self).pages(),
+            r is Ok ==> final(self).delivered() == old(self).delivered().push(*row);
+    fn wait(&self, n:u64, seconds:u64);
+    fn invalid(&self) -> Self::Error;
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Inventory {
+    type Row;
+    type Error;
+    fn read(&mut self, n: u64, attempt: u8) -> Result<Page<Self::Row>, Self::Error>;
+    fn accept(&mut self, row: &Self::Row) -> Result<(), Self::Error>;
+    fn wait(&self, n: u64, seconds: u64);
+    fn invalid(&self) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    1 <= final(io).requests().len() - old(io).requests().len() <= 4,
+    final(io).requests().last().0 == n,
+    final(io).requests().last().1 == final(io).requests().len() - old(io).requests().len() - 1,
+    final(io).delivered() == old(io).delivered(),
+    r matches Ok(rows) ==> final(io).received() == old(io).received() + rows@
+        && final(io).pages() == old(io).pages().push((n,rows@.len() as usize)),
+))]
+fn page<I: Inventory>(io: &mut I, n: u64) -> Result<Vec<I::Row>, I::Error> {
+    let mut attempt = 0u8;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            attempt <= 3,
+            io.requests().len() == old(io).requests().len()+attempt,
+            io.received() == old(io).received(), io.delivered() == old(io).delivered(),
+            io.pages() == old(io).pages(),
+        decreases 3-attempt,
+    ))]
+    loop {
+        match io.read(n, attempt)? {
+            Page::Rows(rows) => return Ok(rows),
+            Page::Retry(seconds) => {
+                if attempt == 3 {
+                    return Err(io.invalid());
+                }
+                io.wait(n, seconds);
+                attempt += 1;
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    final(io).received() == old(io).received(),
+    final(io).pages() == old(io).pages(),
+    final(io).requests() == old(io).requests(),
+    r is Ok ==> final(io).delivered() == old(io).delivered() + rows@,
+))]
+fn deliver<I: Inventory>(io: &mut I, rows: &[I::Row]) -> Result<(), I::Error> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= rows@.len(),
+            io.received() == old(io).received(),
+            io.pages() == old(io).pages(),
+            io.requests() == old(io).requests(),
+            io.delivered() == old(io).delivered() + rows@.take(i as int),
+        decreases rows@.len()-i,
+    ))]
+    while i < rows.len() {
+        io.accept(&rows[i])?;
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(io.delivered(), old(io).delivered() + rows@.take(i as int + 1));}
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(rows@.take(i as int) == rows@);}
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires old(io).delivered() == old(io).received(),
+    ensures
+    r is Ok ==> final(io).delivered() == final(io).received(),
+    r is Ok ==> forall|i:int| old(io).pages().len() <= i < final(io).pages().len()-1 ==>
+        (#[trigger] final(io).pages()[i]).0 == i+1-old(io).pages().len()
+        && final(io).pages()[i].1 >= 100,
+    r is Ok ==> final(io).pages().len() > old(io).pages().len()
+        && final(io).pages().last().1 < 100
+        && final(io).pages().last().0 == final(io).pages().len() - old(io).pages().len(),
+))]
+fn list<I: Inventory>(io: &mut I) -> Result<(), I::Error> {
+    let mut n = 1u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            n>0, io.pages().len() + 1 == old(io).pages().len()+n,
+            forall|i:int| old(io).pages().len() <= i < io.pages().len() ==>
+                (#[trigger] io.pages()[i]).0 == i+1-old(io).pages().len() && io.pages()[i].1 >= 100,
+            io.delivered() == io.received(),
+        decreases u64::MAX-n,
+    ))]
+    loop {
+        let rows = page(io, n)?;
+        deliver(io, rows.as_slice())?;
+        match next_page(rows.len(), n) {
+            Ok(Some(next)) => n = next,
+            Ok(None) => return Ok(()),
+            Err(()) => return Err(io.invalid()),
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -216,6 +354,64 @@ pub(crate) mod runtime {
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn inventory_exhaustion_is_not_an_empty_page() {
+        struct Pages {
+            retries: u8,
+            seen: Vec<u64>,
+            attempts: Vec<(u64, u8)>,
+        }
+        impl Inventory for Pages {
+            type Error = &'static str;
+            type Row = u64;
+            fn read(
+                &mut self,
+                n: u64,
+                attempt: u8,
+            ) -> std::result::Result<Page<Self::Row>, Self::Error> {
+                self.attempts.push((n, attempt));
+                Ok(if n == 1 {
+                    Page::Rows((0..100).collect())
+                } else if attempt < self.retries {
+                    Page::Retry(1)
+                } else {
+                    Page::Rows(vec![100])
+                })
+            }
+            fn wait(&self, n: u64, seconds: u64) {
+                assert_eq!((n, seconds), (2, 1));
+            }
+            fn invalid(&self) -> Self::Error {
+                "exhausted"
+            }
+            fn accept(&mut self, row: &u64) -> std::result::Result<(), Self::Error> {
+                self.seen.push(*row);
+                Ok(())
+            }
+        }
+        for retries in [3, 4] {
+            let mut pages = Pages {
+                retries,
+                seen: vec![],
+                attempts: vec![],
+            };
+            let result = list(&mut pages);
+            assert_eq!(
+                result,
+                if retries == 3 {
+                    Ok(())
+                } else {
+                    Err("exhausted")
+                }
+            );
+            assert_eq!(pages.attempts, [(1, 0), (2, 0), (2, 1), (2, 2), (2, 3)]);
+            assert_eq!(
+                pages.seen,
+                (0..if retries == 3 { 101 } else { 100 }).collect::<Vec<_>>()
+            );
+        }
+    }
 
     // verus-boundary 1dfc12a1f2038672fde6e2a3fafdfa016955ea1fca6d9dcba1326a3020d0c068 Bind the two installed workflow names and the protected ref to the admission crate's PublisherRefs.
     pub(crate) fn publisher(branch: &str) -> PublisherRefs<'_> {
@@ -289,11 +485,23 @@ pub(crate) mod runtime {
         )
     }
 
-    // verus-boundary 00ef2b2a5f116f1edda22642a1e20890316d990e62fe5d0317f08df1c5c918a5 Wait for gh, decode its headers and JSON, and sleep only for the delay chosen by inventory_wait.
-    fn page(endpoint: &str, n: u64) -> Result<Vec<Value>> {
-        for attempt in 0..=3 {
+    struct Listing<'a> {
+        query: String,
+        branch: &'a str,
+        refs: PublisherRefs<'a>,
+        version: &'a str,
+        kind: &'a str,
+        entries: Vec<Value>,
+    }
+
+    impl Inventory for Listing<'_> {
+        type Row = Value;
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary 6a0104c669fc9d4dbbcf6def39afdee242724a9080a4e1b6872535f8e5b1409d Wait for one gh invocation, parse its HTTP headers and JSON, and return the rows or inventory_wait delay to page.
+        fn read(&mut self, n: u64, attempt: u8) -> Result<Page<Value>> {
+            let endpoint = format!("{}&page={n}", self.query);
             let out = super::super::runtime::gh()
-                .args(["api", "--include", endpoint])
+                .args(["api", "--include", &endpoint])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -320,21 +528,57 @@ pub(crate) mod runtime {
                     )
                     .into());
                 };
-                eprintln!("Compiler inventory page {n} rate limited. Retrying in {seconds}s.");
-                std::thread::sleep(Duration::from_secs(seconds));
-                continue;
+                return Ok(Page::Retry(seconds));
             }
             let mut doc: Value =
                 serde_json::from_str(body.ok_or("missing compiler inventory response headers")?)?;
             let Some(Value::Array(rows)) = doc.get_mut("actions_caches").map(Value::take) else {
                 return Err("invalid compiler inventory page".into());
             };
-            return Ok(rows);
+
+            Ok(Page::Rows(rows))
         }
-        Err("compiler inventory failed".into())
+
+        // verus-boundary 568465fff4951410a92700f7407b01a27828040d3c1bf13331326089116b47c6 Log a GitHub rate limit and sleep for the seconds selected by inventory_wait.
+        fn wait(&self, n: u64, seconds: u64) {
+            eprintln!("Compiler inventory page {n} rate limited. Retrying in {seconds}s.");
+            std::thread::sleep(Duration::from_secs(seconds));
+        }
+        // verus-boundary e897873c4c92c5aa6189145f103172acbed5057fd6c361b4cba9de14ddabf1ad Box the CLI diagnostic for an invalid page counter or exhausted page attempts.
+        fn invalid(&self) -> Self::Error {
+            "invalid compiler inventory page".into()
+        }
+        // verus-boundary de7a58cda17e563559c0acf861f2f060a8f7c1c88453d9f8ad969e21cd5e40c9 Decode one JSON row and serialize the address accepted by inventory_key and transport::compiler_entry.
+        fn accept(&mut self, row: &Value) -> Result<()> {
+            let entry_ref = row["ref"].as_str().unwrap_or_default();
+            let entry_version = row["version"].as_str().unwrap_or_default();
+            let Some(key) = inventory_key(
+                row.is_null(),
+                entry_ref,
+                self.branch,
+                entry_version,
+                self.version,
+                row["key"].as_str(),
+            )?
+            else {
+                return Ok(());
+            };
+            if let Some((id, digest, bytes)) = compiler_entry(
+                &self.refs,
+                self.kind,
+                self.version,
+                entry_ref,
+                entry_version,
+                key.as_bytes(),
+            ) {
+                self.entries.push(json!({"id":std::str::from_utf8(id)?,"sha256":std::str::from_utf8(digest)?,"bytes":bytes}));
+            }
+
+            Ok(())
+        }
     }
 
-    // verus-boundary a8bf5b51b23f197bd03876c6fcba4ebd82ee6d448aad859d675f23c00b6e071e Read paged GitHub JSON and emit the entries selected by inventory_key, transport::compiler_entry and next_page.
+    // verus-boundary d23d7a1e8c71f72b48b1517368796f529b75e2a1ba9ef4d3382828a004806a7c Read the job identity, probe the compression version and encode the GitHub query, then serialize the completed list.
     pub(crate) fn compiler_entries(kind: &str) -> Result<Value> {
         let branch = format!("refs/heads/{BRANCH}");
         let refs = publisher(&branch);
@@ -344,40 +588,15 @@ pub(crate) mod runtime {
             "repos/{REPO}/actions/caches?sort=created_at&direction=asc&ref={}&per_page=100&key={prefix}",
             String::from_utf8(encoded(branch.as_bytes()))?
         );
-        let mut entries = Vec::new();
-        let mut n = 1u64;
-        loop {
-            let rows = page(&format!("{query}&page={n}"), n)?;
-            let count = rows.len();
-            for row in rows {
-                let entry_ref = row["ref"].as_str().unwrap_or_default();
-                let entry_version = row["version"].as_str().unwrap_or_default();
-                let Some(key) = inventory_key(
-                    row.is_null(),
-                    entry_ref,
-                    &branch,
-                    entry_version,
-                    &version,
-                    row["key"].as_str(),
-                )?
-                else {
-                    continue;
-                };
-                if let Some((id, digest, bytes)) = compiler_entry(
-                    &refs,
-                    kind,
-                    &version,
-                    entry_ref,
-                    entry_version,
-                    key.as_bytes(),
-                ) {
-                    entries.push(json!({"id":std::str::from_utf8(id)?,"sha256":std::str::from_utf8(digest)?,"bytes":bytes}));
-                }
-            }
-            match next_page(count, n).map_err(|_| "invalid compiler inventory page")? {
-                Some(page) => n = page,
-                None => return Ok(Value::Array(entries)),
-            }
-        }
+        let mut items = Listing {
+            query,
+            branch: &branch,
+            refs,
+            version: &version,
+            kind,
+            entries: Vec::new(),
+        };
+        list(&mut items)?;
+        Ok(Value::Array(items.entries))
     }
 }
