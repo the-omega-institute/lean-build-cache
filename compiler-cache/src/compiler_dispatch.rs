@@ -723,18 +723,19 @@ pub(crate) mod runtime {
         }
     }
 
-    // verus-boundary 787b73cba5a0551bb13428d0a5a7d8a2f70508c250b7f55444c124e6a97f0691 Print to the stream corresponding to the verified emit branch and return the platform ExitCode.
+    // verus-boundary dfdd9d49ce07b8dc018b4ce80fec376fabbca65b3ca4ac6bc13e7e332ed46a8b Print to the stream corresponding to the verified emit branch and return the platform ExitCode.
     pub fn run(args: &[OsString]) -> ExitCode {
-        match execute(args) {
-            Ok(value) => {
+        emit(
+            execute(args),
+            |value| {
                 println!("{value}");
                 ExitCode::SUCCESS
-            }
-            Err(error) => {
+            },
+            |error| {
                 eprintln!("{error}");
                 ExitCode::FAILURE
-            }
-        }
+            },
+        )
     }
     #[cfg(test)]
     mod tests {

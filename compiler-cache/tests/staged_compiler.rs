@@ -268,10 +268,16 @@ fn compiler_dispatch() {
         }
         let output = command.output().unwrap();
         if output.status.success() {
+            assert!(output.stderr.is_empty(), "{name}: {output:?}");
+            assert!(output.stdout.ends_with(b"\n"), "{name}: {output:?}");
             Some(serde_json::from_slice::<Value>(&output.stdout).unwrap())
         } else {
             assert_eq!(output.status.code(), Some(1));
             assert!(output.stdout.is_empty());
+            assert!(output.stderr.ends_with(b"\n"), "{name}: {output:?}");
+            if name == "check-compiler-release" {
+                assert_eq!(output.stderr, b"invalid pinned compiler release\n");
+            }
             None
         }
     };
