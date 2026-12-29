@@ -106,6 +106,19 @@ fn module_writes_reject_self_selected_publishers() {
             .output().unwrap();
         rejects(output, 1, &format!("shared cache writes require the protected {BRANCH} Release publisher"));
     }
+    // A dispatched child is allowed to execute assignments, never to plan.
+    for event in ["push", "schedule", "workflow_dispatch"] {
+        let output = module_cli("module-request", "module-plan")
+            .env("INPUT_KIND", "compiler")
+            .env("GITHUB_EVENT_NAME", event)
+            .env(
+                "GITHUB_WORKFLOW_REF",
+                format!("{REPO}/.github/workflows/ci-lean-generation-compile.yml@refs/heads/{BRANCH}"),
+            )
+            .output()
+            .unwrap();
+        rejects(output, 1, &format!("shared cache writes require the protected {BRANCH} Release publisher"));
+    }
 }
 
 #[test]
