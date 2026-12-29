@@ -61,5 +61,5 @@ repository: "the-omega-institute/lean-build-cache"
 required_check: check / pull_request
 roadmap_actions_lock: false
 strict_host_adapters: {}
-tool_install_channels: stable
+tool_install_channels: pinned
 tool_versions: {}

@@ -1,0 +1,12 @@
+[package]
+name = "lean-build-cache"
+version = "0.1.0"
+edition = "2024"
+description = "Read-only Lake build target inspection"
+
+[dependencies]
+process_control = "=5.2.0"
+vstd = "=0.0.0-2026-12-06-0432"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

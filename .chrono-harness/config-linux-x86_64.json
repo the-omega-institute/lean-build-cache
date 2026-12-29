@@ -308,6 +308,32 @@
           "tool:verus",
           "input:proof-verus-launcher"
         ]
+      },
+      {
+        "id": "execute-cache",
+        "consumer": "project:cache",
+        "kind": "runtime-input",
+        "inputs": [
+          "tool:cargo",
+          "tool:rustc",
+          "environment:PATH",
+          "environment:HOME",
+          "tool:verus",
+          "input:proof-verus-launcher"
+        ]
+      },
+      {
+        "id": "execute-cache-tests",
+        "consumer": "project:cache-tests",
+        "kind": "runtime-input",
+        "inputs": [
+          "tool:cargo",
+          "tool:rustc",
+          "environment:PATH",
+          "environment:HOME",
+          "tool:chrono-judge-registration",
+          "input:installed-registration"
+        ]
       }
     ]
   },
@@ -431,6 +457,22 @@
       "version_argv": [
         "--version"
       ]
+    },
+    {
+      "id": "cargo",
+      "program": "cargo",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ]
+    },
+    {
+      "id": "rustc",
+      "program": "rustc",
+      "resolution": "PATH-once",
+      "version_argv": [
+        "--version"
+      ]
     }
   ],
   "semantic_fields": [],
@@ -494,7 +536,8 @@
     "units": {
       "rust-proof-policy": {
         "tests": [
-          "test:rust-proof-policy-tests"
+          "test:rust-proof-policy-tests",
+          "test:cache-tests"
         ],
         "report_path": ".chrono-harness/state/rust-proof-policy/check.json"
       }
