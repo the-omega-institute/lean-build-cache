@@ -157,6 +157,95 @@ fn history_prefix<'a>(
     None
 }
 
+// Only the next relation comes from the Link header. Every request uses the
+// original endpoint, with no suffix on the first page.
+type Suffix = Option<(char, usize)>;
+type PageResult<T, E> = Result<Option<(T, bool)>, E>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PageReader {
+    type Body;
+    type Error;
+    spec fn reads(&self) -> Seq<(Suffix, PageResult<Self::Body, Self::Error>)>;
+    fn read(&mut self, suffix: Suffix) -> (r: PageResult<Self::Body, Self::Error>)
+        ensures final(self).reads() == old(self).reads().push((suffix, r));
+}
+
+spec fn request(query: bool, i: int) -> Suffix {
+    if i == 0 { None } else { Some((if query { '&' } else { '?' }, (i + 1) as usize)) }
+}
+
+spec fn continued<T, E>(reads: Seq<(Suffix, PageResult<T, E>)>, query: bool, n: int) -> bool {
+    0 <= n <= reads.len() && forall|i: int| 0 <= i < n ==> {
+        let row = #[trigger] reads[i];
+        row.0 == request(query, i) && row.1 is Ok && row.1->Ok_0 is Some
+            && row.1->Ok_0->Some_0.1
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PageReader {
+    type Body;
+    type Error;
+    fn read(&mut self, suffix: Suffix) -> PageResult<Self::Body, Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires old(reader).reads().len() == 0,
+        forall|s: &'static str| #[trigger] error.requires((s,)),
+    ensures ({
+        let reads = final(reader).reads();
+        let last = reads.len() - 1;
+        0 < reads.len() <= usize::MAX && continued(reads, query, last)
+            && reads[last].0 == request(query, last)
+            && match reads[last].1 {
+                Err(e) => out == Err(e),
+                Ok(None) => out is Err && error.ensures(("missing GitHub page",), out->Err_0),
+                Ok(Some((_, true))) => reads.len() == usize::MAX && out is Err
+                    && error.ensures(("GitHub page number overflow",), out->Err_0),
+                Ok(Some((_, false))) => out is Ok && out->Ok_0.len() == reads.len()
+                    && forall|i: int| 0 <= i < reads.len() ==>
+                        (#[trigger] out->Ok_0@[i]) == reads[i].1->Ok_0->Some_0.0,
+            }
+    }),
+))]
+fn collect_pages<R: PageReader>(
+    reader: &mut R,
+    query: bool,
+    error: impl Fn(&'static str) -> R::Error,
+) -> Result<Vec<R::Body>, R::Error> {
+    let mut pages = Vec::new();
+    let mut suffix = None;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            pages.len() < usize::MAX, reader.reads().len() == pages.len(),
+            suffix == request(query, pages.len() as int),
+            continued(reader.reads(), query, pages.len() as int),
+            forall|i: int| 0 <= i < pages.len() ==>
+                (#[trigger] pages@[i]) == reader.reads()[i].1->Ok_0->Some_0.0,
+            forall|s: &'static str| #[trigger] error.requires((s,)),
+        decreases usize::MAX - pages.len(),
+    ))]
+    loop {
+        let reply = reader.read(suffix);
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(continued(reader.reads(), query, pages.len() as int)); }
+        let Some((body, more)) = reply? else {
+            return Err(error("missing GitHub page"));
+        };
+        pages.push(body);
+        if !more {
+            return Ok(pages);
+        }
+        let Some(next) = pages.len().checked_add(1) else {
+            return Err(error("GitHub page number overflow"));
+        };
+        suffix = Some((if query { '&' } else { '?' }, next));
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{History, Reply, fetch_depth, has_next, history_plan, history_prefix, pin_wait, reply};
@@ -419,6 +508,22 @@ pub(crate) mod runtime {
         }
     }
 
+    struct Listing<'a> {
+        client: &'a Github,
+        endpoint: &'a str,
+    }
+
+    impl super::PageReader for Listing<'_> {
+        type Body = Value;
+        type Error = Box<dyn std::error::Error>;
+
+        // verus-boundary b0d3714fc2ddb665e7fd20d8efdd47614e692d67749cd0ceae76672fe2eddeb6 Format the supplied suffix on the original endpoint and issue exactly one required JSON observation.
+        fn read(&mut self, suffix: super::Suffix) -> PinResult<Option<(Value, bool)>> {
+            let url = suffix.map(|(sep, n)| format!("{}{sep}page={n}", self.endpoint));
+            self.client.json(url.as_deref().unwrap_or(self.endpoint), false)
+        }
+    }
+
     impl Reads for Github {
         // verus-boundary 3038925b40002db1e25c268155f09cd9ef8b4001700e168fbc894679539bcfcf Supply the body of a required GitHub JSON response, returning an error for absent data.
         fn api(&self, endpoint: &str) -> PinResult<Value> {
@@ -432,19 +537,10 @@ pub(crate) mod runtime {
             Ok(self.json(endpoint, true)?.map(|(body, _)| body))
         }
 
+        // verus-boundary bc483c9c3ab60c9496649c75ca98e96c3cbf7726a347d95a74fe9c5dd27e4f80 Supply the fixed endpoint, str::contains query flag and error conversion to collect_pages.
         fn pages(&self, endpoint: &str) -> PinResult<Vec<Value>> {
-            let mut pages = Vec::new();
-            let mut url = endpoint.to_owned();
-            loop {
-                let (body, more) = self.json(&url, false)?.ok_or("missing GitHub page")?;
-                pages.push(body);
-                if !more {
-                    return Ok(pages);
-                }
-                // Only follow the relation. Keep the endpoint bound to this repository.
-                let separator = if endpoint.contains('?') { '&' } else { '?' };
-                url = format!("{endpoint}{separator}page={}", pages.len() + 1);
-            }
+            let mut listing = Listing { client: self, endpoint };
+            super::collect_pages(&mut listing, endpoint.contains('?'), |s| s.into())
         }
 
         // verus-boundary 3fe1162b4761e30109e25cc635f50ae4307c5880edc9c984562eaab1393e51b9 Request the specified Release asset as an octet stream for the digest and length checks.
@@ -624,6 +720,40 @@ pub(crate) mod runtime {
             );
             assert_eq!(client.asset(7)?, b"HTTP/2 404\n\n\x00\xff");
             Ok(())
+        }
+
+        #[test]
+        fn listing_without_query_keeps_empty_middle_page_and_original_error() {
+            for fail in [true, false] {
+                let calls = Arc::new(Mutex::new(0));
+                let observed = calls.clone();
+                let client = mock(Path::new("."), move |program, args, seconds| {
+                    assert_eq!((program, seconds), ("gh", 120));
+                    let mut count = observed.lock().unwrap();
+                    *count += 1;
+                    let path = match *count {
+                        1 => "repos/owner/repo/tags",
+                        2 => "repos/owner/repo/tags?page=2",
+                        3 => "repos/owner/repo/tags?page=3",
+                        _ => panic!("unexpected request {args:?}"),
+                    };
+                    assert_eq!(args, ["api", "--include", path]);
+                    let more = "HTTP/2 200\nLink: <other>; rel=\"next\"\n\n";
+                    Ok(match *count {
+                        1 => output(0, format!("{more}[1]"), ""),
+                        2 => output(0, format!("{more}[]"), ""),
+                        _ if fail => return Err("last page interrupted".into()),
+                        _ => output(0, "HTTP/2 200\n\n[3]", ""),
+                    })
+                });
+                let result = client.pages("tags");
+                assert_eq!(*calls.lock().unwrap(), 3);
+                if fail {
+                    assert_eq!(result.unwrap_err().to_string(), "last page interrupted");
+                } else {
+                    assert_eq!(result.unwrap(), [json!([1]), json!([]), json!([3])]);
+                }
+            }
         }
 
         #[test]
