@@ -101,43 +101,256 @@ fn worker_layout(
     coherent && unique && completed <= assigned && assigned - completed == pending
 }
 
-#[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
+    #[cfg(not(verus_keep_ghost))]
     use crate::compiler_receipts::runtime::{
         Selected, assembly_rows, checked_results, complete_rows,
     };
+    #[cfg(not(verus_keep_ghost))]
     use crate::module_promotion::runtime::{
         checked_compiler_plan, coherent_units, expand, load_splits, recover_rows, unit_entries,
         verify_checkout,
     };
+    #[cfg(not(verus_keep_ghost))]
     use crate::staged_compiler::runtime::matches_plan;
+    #[cfg(not(verus_keep_ghost))]
     use serde_json::{Map, Value, json};
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        ffi::OsString,
-        io::Write,
-        process::ExitCode,
-    };
+    use std::collections::{BTreeMap, BTreeSet};
+    #[cfg(not(verus_keep_ghost))]
+    use std::{ffi::OsString, io::Write, process::ExitCode};
+    #[cfg(verus_keep_ghost)]
+    use vstd::{assert_sets_equal_internal, map::assert_maps_equal_internal};
 
+    #[cfg(not(verus_keep_ghost))]
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    #[cfg(not(verus_keep_ghost))]
     type Rows = Map<String, Value>;
+    #[cfg(not(verus_keep_ghost))]
     type Splits = BTreeMap<String, Value>;
+    type Owners<'a> = BTreeMap<&'a str, &'a str>;
+    type Checked<V, T> = std::result::Result<T, <V as PendingValue>::Fault>;
 
-    fn rows(v: &Value) -> Result<&Rows> {
-        v.as_object().ok_or_else(|| "expected compiler map".into())
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Name=Seq<char>;
+    type Owned=Map<Name,Name>;
+    type Items<'a,V>=Seq<(&'a String,&'a V)>;
+
+    trait PendingValue: Sized {
+        type Fault;
+        type Rows;
+        spec fn message(msg:Name)->Self::Fault;
+        spec fn as_rows(&self)->Option<&Self::Rows>;
+        spec fn as_name(&self)->Option<&str>;
+        spec fn as_list(&self)->Option<&[Self]>;
+        spec fn at(&self,key:Name)->&Self;
+        fn error(s:&'static str)->(r:Self::Fault) ensures r==Self::message(s@);
+        fn object(&self)->(r:Option<&Self::Rows>) ensures r==self.as_rows();
+        fn string(&self)->(r:Option<&str>) ensures r==self.as_name();
+        fn list(&self)->(r:Option<&[Self]>) ensures r==self.as_list();
+        fn field<'a>(&'a self,key:&str)->(r:&'a Self) ensures r==self.at(key@);
+        fn assign<'a>(owners:&mut Owners<'a>,name:&'a str,key:&'a str)->(r:Option<&'a str>)
+            ensures final(owners).deep_view()==old(owners).deep_view().insert(name@,key@),
+                (r is Some)==old(owners).deep_view().contains_key(name@);
+        spec fn table(rows:&Self::Rows)->Map<Name,Self>;
+        spec fn item(&self,key:Name)->Option<&Self>;
+        spec fn equal_json(&self,other:&Self)->bool;
+        spec fn string_value(value:Name)->Self;
+        fn new_map() -> (r: Self::Rows)
+            ensures Self::table(&r)==Map::<Name,Self>::empty();
+        fn lookup<'a>(&'a self,key:&str) -> (r: Option<&'a Self>)
+            ensures r==self.item(key@);
+        fn same(&self,other:&Self) -> (r: bool)
+            ensures r==self.equal_json(other);
+        fn archive_key(version:&str,asset:&str) -> (r: String)
+            ensures r@==version@ + "/"@ + asset@;
+        fn address(key:&String) -> (r: Self)
+            ensures r==Self::string_value(key@);
+        fn put(rows:&mut Self::Rows,key:&str,value:Self) -> (r: ())
+            ensures Self::table(final(rows))==Self::table(old(rows)).insert(key@,value);
+        fn or_insert(rows:&mut Self::Rows,key:&String,row:&Self) -> (r: ())
+            ensures Self::table(final(rows))==if Self::table(old(rows)).contains_key(key@){Self::table(old(rows))}else{Self::table(old(rows)).insert(key@,*row)};
     }
-    fn text(v: &Value) -> Result<&str> {
-        v.as_str().ok_or_else(|| "expected compiler name".into())
+    trait Entries<'a>:PendingValue+'a {
+        type Iter;
+        spec fn ordered(rows:&'a Self::Rows)->Items<'a,Self>;
+        spec fn remaining(it:&Self::Iter)->Items<'a,Self>;
+        fn entries(rows:&'a Self::Rows)->(r:Self::Iter)
+            ensures Self::remaining(&r)==Self::ordered(rows);
+        fn next(it:&mut Self::Iter)->(r:Option<(&'a String,&'a Self)>)
+            ensures match r {
+                None=>Self::remaining(old(it)).len()==0,
+                Some(pair)=>Self::remaining(old(it)).len()>0 && Self::remaining(old(it))[0]==pair &&
+                    Self::remaining(final(it))==Self::remaining(old(it)).drop_first(),
+            };
     }
-    fn names(v: &Value) -> Result<Vec<&str>> {
-        v.as_array()
-            .ok_or("expected compiler list")?
-            .iter()
-            .map(text)
-            .collect()
     }
 
+    #[cfg(not(verus_keep_ghost))]
+    trait PendingValue: Sized {
+        type Fault;
+        type Rows;
+        fn error(s: &'static str) -> Self::Fault;
+        fn object(&self) -> Option<&Self::Rows>;
+        fn string(&self) -> Option<&str>;
+        fn list(&self) -> Option<&[Self]>;
+        fn field<'a>(&'a self, key: &str) -> &'a Self;
+        fn assign<'a>(owners: &mut Owners<'a>, name: &'a str, key: &'a str) -> Option<&'a str>;
+        fn new_map() -> Self::Rows;
+        fn lookup<'a>(&'a self, key: &str) -> Option<&'a Self>;
+        fn same(&self, other: &Self) -> bool;
+        fn archive_key(version: &str, asset: &str) -> String;
+        fn address(key: &String) -> Self;
+        fn put(rows: &mut Self::Rows, key: &str, value: Self) -> ();
+        fn or_insert(rows: &mut Self::Rows, key: &String, row: &Self) -> ();
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait Entries<'a>: PendingValue + 'a {
+        type Iter;
+        fn entries(rows: &'a Self::Rows) -> Self::Iter;
+        fn next(it: &mut Self::Iter) -> Option<(&'a String, &'a Self)>;
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl PendingValue for Value {
+        type Fault = Box<dyn std::error::Error>;
+        type Rows = Rows;
+        // verus-boundary dfda9fa252e06dafd03178a56ad73123f7e60efbb28c895ce9e039caaa993e3a Box the original static diagnostic via the standard error conversion.
+        fn error(s: &'static str) -> Self::Fault {
+            s.into()
+        }
+        // verus-boundary 5f1af0a095063a3d7470691bf66b8a4bb7447d70b2b113d69fa9c453908357e3 Observe the optional borrowed serde_json object.
+        fn object(&self) -> Option<&Self::Rows> {
+            self.as_object()
+        }
+        // verus-boundary 5dfbbfc86e57d1566e500706a70516686a9be8c8cc6391468554f8edfe251f7b Observe the optional borrowed serde_json string.
+        fn string(&self) -> Option<&str> {
+            self.as_str()
+        }
+        // verus-boundary ce70ca97b46eb639dbd33a22b57f42b9da99b1e64733597348be4c035dbb5d62 Borrow the original serde_json array as a slice, preserving element order.
+        fn list(&self) -> Option<&[Self]> {
+            self.as_array().map(Vec::as_slice)
+        }
+        // verus-boundary 3fda317d82ca64cc3f51543a1659a0a958101109a76228b56d96f22318253150 Use serde_json string indexing, returning JSON null for a missing field.
+        fn field<'a>(&'a self, key: &str) -> &'a Self {
+            &self[key]
+        }
+        // verus-boundary eaa1fc26e403fa75e8668a7c3e57dd41cd9ad8b36e08618e6e9dc34579d394f3 Insert borrowed member and owner strings and return the previous std BTreeMap entry, if any.
+        fn assign<'a>(owners: &mut Owners<'a>, name: &'a str, key: &'a str) -> Option<&'a str> {
+            owners.insert(name, key)
+        }
+        // verus-boundary 23b9ae091451bf024def30aa3392e29d5844dd0c3506c61f2ea74e637ed8616e Construct the empty serde_json object map.
+        fn new_map() -> Self::Rows {
+            Rows::new()
+        }
+        // verus-boundary 9d8408f5632942a05efd489bc805c256f52da9ccc8cd83fdd4f9d4f94a32f835 Use serde_json get to distinguish a missing field from a present null.
+        fn lookup<'a>(&'a self, key: &str) -> Option<&'a Self> {
+            self.get(key)
+        }
+        // verus-boundary b8b9ef36ef01af937018873cdf15bbe7dfc1789968db8e592b8946fe1834412f Observe serde_json Value equality without a coercion.
+        fn same(&self, other: &Self) -> bool {
+            self == other
+        }
+        // verus-boundary b6650112f98bfef843aed512876b0766198e0aba24c40643c78f5730cdb2dd62 Format the recovered archive address with the original slash separator using std formatting.
+        fn archive_key(version: &str, asset: &str) -> String {
+            format!("{version}/{asset}")
+        }
+        // verus-boundary 5a0e202667d9442ef9c9a965fd8db19776438580158bb7306aa846c902d31128 Serialize a checked archive address as a serde_json string.
+        fn address(key: &String) -> Self {
+            json!(key)
+        }
+        // verus-boundary fb9adfcad693e4473fe98f2b160ded7b26a79ce9293ec5abed2e6842d58aef49 Store one supplied value under its owned String key in the serde_json object.
+        fn put(rows: &mut Self::Rows, key: &str, value: Self) -> () {
+            rows.insert(key.into(), value);
+        }
+        // verus-boundary 672e4065dab1c8b8008cf4ffc42aeeb1b840fe632dec52c22d922560a2742ab3 Use serde_json entry.or_insert_with to retain the first archive row under each address.
+        fn or_insert(rows: &mut Self::Rows, key: &String, row: &Self) -> () {
+            rows.entry(key.clone()).or_insert_with(|| row.clone());
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl<'a> Entries<'a> for Value {
+        type Iter = serde_json::map::Iter<'a>;
+        // verus-boundary 9fa1b3ee5605fc65558fa3ddd2558697fc5d4e346dce8178867d0b6d38ce36af Borrow the installed serde_json map iterator in its native key order.
+        fn entries(rows: &'a Self::Rows) -> Self::Iter {
+            rows.iter()
+        }
+        // verus-boundary 8d5788e22699561922fb22d496a37f2c411302eea222ced75f6e9332b162feaf Observe one pair and consume the head of the borrowed serde_json iterator.
+        fn next(it: &mut Self::Iter) -> Option<(&'a String, &'a Self)> {
+            it.next()
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        out==match v.as_rows(){Some(r)=>Ok(r),None=>Err(V::message("expected compiler map"@))},
+    ))]
+    fn rows<V: PendingValue>(v: &V) -> Checked<V, &V::Rows> {
+        match v.object() {
+            Some(r) => Ok(r),
+            None => Err(V::error("expected compiler map")),
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        out==match v.as_name(){Some(r)=>Ok(r),None=>Err(V::message("expected compiler name"@))},
+    ))]
+    fn text<V: PendingValue>(v: &V) -> Checked<V, &str> {
+        match v.string() {
+            Some(r) => Ok(r),
+            None => Err(V::error("expected compiler name")),
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn listed<V:PendingValue>(values:Seq<V>,prefix:Seq<&str>)->Result<Seq<&str>,V::Fault>
+        decreases values.len()
+    {
+        if values.len()==0 {Ok(prefix)}
+        else {match values[0].as_name() {
+            None=>Err(V::message("expected compiler name"@)),
+            Some(n)=>listed(values.drop_first(),prefix.push(n)),
+        }}
+    }
+
+    spec fn parsed<V:PendingValue>(v:&V)->Result<Seq<&str>,V::Fault> {
+        match v.as_list() {
+            None=>Err(V::message("expected compiler list"@)),
+            Some(l)=>listed(l@,Seq::empty()),
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        parsed(v)==match out {Ok(items)=>Ok(items@),Err(e)=>Err(e)},
+    ))]
+    fn names<V: PendingValue>(v: &V) -> Checked<V, Vec<&str>> {
+        let Some(values) = v.list() else {
+            return Err(V::error("expected compiler list"));
+        };
+        let mut result = Vec::with_capacity(values.len());
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(values@.skip(0)==values@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=values.len(), listed(values@.skip(i as int),result@)==parsed(v),
+            decreases values.len()-i,
+        ))]
+        while i < values.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(values@.skip(i as int)[0]==values@[i as int]);
+                assert(values@.skip(i as int).drop_first()==values@.skip(i+1));
+            }
+            result.push(text(&values[i])?);
+            i += 1;
+        }
+        Ok(result)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
     fn recover(plan: &mut Value, selected: Option<&Selected>) -> Result<(Splits, Rows)> {
         plan["source_only"] = json!(true);
         let original = if let Some(units) = selected {
@@ -196,31 +409,129 @@ pub(crate) mod runtime {
         Ok((splits, complete))
     }
 
-    fn recovered_seeds(plan: &Value, complete: &Rows) -> Result<(Rows, Rows)> {
-        let mut archives = Rows::new();
-        let mut owners = Rows::new();
-        for (group, row) in complete {
-            let key = format!("{}/{}", text(&row["version"])?, text(&row["asset"])?);
-            for name in names(&row["members"])? {
-                let target = &plan["targets"][name];
-                if target["shard"] != *group {
-                    return Err("invalid compiler shard assignment".into());
-                }
-                if target
-                    .get("compiler_input")
-                    .is_some_and(|v| v != &target["key"])
-                {
-                    continue;
-                }
-                archives.entry(key.clone()).or_insert_with(|| row.clone());
-                owners.insert(name.into(), json!(key));
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Seeds<V>=(Map<Name,V>,Map<Name,V>);
+    spec fn original_input<V:PendingValue>(target:&V)->bool {
+        match target.item("compiler_input"@) { None=>true,Some(value)=>value.equal_json(target.at("key"@)) }
+    }
+
+    spec fn assign_seeds<V:PendingValue>(plan:&V,row:&V,group:Name,key:Name,members:Seq<&str>,state:Seeds<V>)->Result<Seeds<V>,V::Fault>
+        decreases members.len()
+    {
+        if members.len()==0 {Ok(state)}
+        else {
+            let name=members[0]@;
+            let target=plan.at("targets"@).at(name);
+            if !(target.at("shard"@).as_name() matches Some(s) && s@==group) {
+                Err(V::message("invalid compiler shard assignment"@))
+            } else {
+                let archives=if state.0.contains_key(key) {state.0} else {state.0.insert(key,*row)};
+                let owners=state.1.insert(name,V::string_value(key));
+                let after=if original_input(target) {(archives,owners)} else {state};
+                assign_seeds(plan,row,group,key,members.drop_first(),after)
             }
         }
-        Ok((archives, owners))
+    }
+
+    spec fn restored<V:PendingValue>(plan:&V,items:Items<V>,state:Seeds<V>)->Result<Seeds<V>,V::Fault>
+        decreases items.len()
+    {
+        if items.len()==0 {Ok(state)}
+        else {
+            let (group,row)=items[0];
+            let version=row.at("version"@).as_name();
+            let asset=row.at("asset"@).as_name();
+            if version is None || asset is None {Err(V::message("expected compiler name"@))}
+            else {
+                let key=version->Some_0@ + "/"@ + asset->Some_0@;
+                match parsed(row.at("members"@)) {
+                    Err(e)=>Err(e),
+                    Ok(xs)=>match assign_seeds(plan,row,group@,key,xs,state) {
+                        Err(e)=>Err(e),
+                        Ok(next)=>restored(plan,items.drop_first(),next),
+                    }
+                }
+            }
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        assign_seeds(plan,row,group@,key@,members@,(V::table(old(archives)),V::table(old(owners))))==
+            match out {Ok(())=>Ok((V::table(final(archives)),V::table(final(owners)))),Err(e)=>Err(e)},
+    ))]
+    fn seed_members<V: PendingValue>(
+        plan: &V,
+        row: &V,
+        group: &String,
+        key: &String,
+        members: Vec<&str>,
+        archives: &mut V::Rows,
+        owners: &mut V::Rows,
+    ) -> Checked<V, ()> {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(members@.skip(0)==members@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=members.len(),
+                assign_seeds(plan,row,group@,key@,members@.skip(i as int),(V::table(archives),V::table(owners)))==
+                    assign_seeds(plan,row,group@,key@,members@,(V::table(old(archives)),V::table(old(owners)))),
+            decreases members.len()-i,
+        ))]
+        while i < members.len() {
+            let name = members[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(members@.skip(i as int)[0]==name);
+                assert(members@.skip(i as int).drop_first()==members@.skip(i+1));
+            }
+            let target = plan.field("targets").field(name);
+            if target.field("shard").string() != Some(group.as_str()) {
+                return Err(V::error("invalid compiler shard assignment"));
+            }
+            let keep = match target.lookup("compiler_input") {
+                Some(previous) => previous.same(target.field("key")),
+                None => true,
+            };
+            if keep {
+                V::or_insert(archives, key, row);
+                V::put(owners, name, V::address(key));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        restored(plan,V::ordered(complete),(Map::empty(),Map::empty()))==
+            match out {Ok((a,o))=>Ok((V::table(&a),V::table(&o))),Err(e)=>Err(e)},
+    ))]
+    fn recovered_seeds<'a, V: Entries<'a>>(
+        plan: &V,
+        complete: &'a V::Rows,
+    ) -> Checked<V, (V::Rows, V::Rows)> {
+        let mut archives = V::new_map();
+        let mut owners = V::new_map();
+        let mut it = V::entries(complete);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant restored(plan,V::remaining(&it),(V::table(&archives),V::table(&owners)))==
+                restored(plan,V::ordered(complete),(Map::empty(),Map::empty())),
+            decreases V::remaining(&it).len(),
+        ))]
+        loop {
+            let Some((group, row)) = V::next(&mut it) else {
+                return Ok((archives, owners));
+            };
+            let key = V::archive_key(text(row.field("version"))?, text(row.field("asset"))?);
+            let members = names(row.field("members"))?;
+            seed_members(plan, row, group, &key, members, &mut archives, &mut owners)?;
+        }
     }
 
     // Traverse breadth-first in dependency order so each retained unit's
     // list of direct successors follows the coordinator's original order.
+    #[cfg(not(verus_keep_ghost))]
     fn collapse(units: &Rows, warm: &Rows, resume: bool, coherent: bool) -> Result<Rows> {
         let mut reverse = BTreeMap::<&str, Vec<&str>>::new();
         let mut pending = BTreeMap::new();
@@ -287,18 +598,87 @@ pub(crate) mod runtime {
         Ok(kept)
     }
 
-    fn member_owners(remaining: &Rows) -> Result<BTreeMap<&str, &str>> {
-        let mut owners = BTreeMap::new();
-        for (key, row) in remaining {
-            for name in names(&row["members"])? {
-                if owners.insert(name, key.as_str()).is_some() {
-                    return Err("duplicate compiler owner".into());
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn claimed<V:PendingValue>(xs:Seq<&str>,key:Name,prior:Owned)->Result<Owned,V::Fault>
+        decreases xs.len()
+    {
+        if xs.len()==0 {Ok(prior)}
+        else if prior.contains_key(xs[0]@) {Err(V::message("duplicate compiler owner"@))}
+        else {claimed::<V>(xs.drop_first(),key,prior.insert(xs[0]@,key))}
+    }
+    spec fn owner_map<V:PendingValue>(items:Items<V>,prior:Owned)->Result<Owned,V::Fault>
+        decreases items.len()
+    {
+        if items.len()==0 {Ok(prior)}
+        else {
+            let row=items[0];
+            match parsed(row.1.at("members"@)) {
+                Err(e)=>Err(e),
+                Ok(xs)=>match claimed::<V>(xs,row.0@,prior) {
+                    Err(e)=>Err(e),
+                    Ok(next)=>owner_map(items.drop_first(),next),
                 }
             }
         }
-        Ok(owners)
+    }
     }
 
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        claimed::<V>(xs@,key@,old(owners).deep_view())==match out {Ok(())=>Ok(final(owners).deep_view()),Err(e)=>Err(e)},
+    ))]
+    fn claim_members<'a, V: PendingValue>(
+        owners: &mut Owners<'a>,
+        key: &'a str,
+        xs: Vec<&'a str>,
+    ) -> Checked<V, ()> {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(xs@.skip(0)==xs@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=xs.len(),
+                claimed::<V>(xs@.skip(i as int),key@,owners.deep_view())==claimed::<V>(xs@,key@,old(owners).deep_view()),
+            decreases xs.len()-i,
+        ))]
+        while i < xs.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(xs@.skip(i as int)[0]==xs@[i as int]);
+                assert(xs@.skip(i as int).drop_first()==xs@.skip(i+1));
+            }
+            if V::assign(owners, xs[i], key).is_some() {
+                return Err(V::error("duplicate compiler owner"));
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        owner_map(V::ordered(remaining),Map::empty())==match out {Ok(owners)=>Ok(owners.deep_view()),Err(e)=>Err(e)},
+    ))]
+    fn member_owners<'a, V: Entries<'a>>(remaining: &'a V::Rows) -> Checked<V, Owners<'a>> {
+        let mut owners = Owners::new();
+        let mut it = V::entries(remaining);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(owners);
+            vstd::assert_maps_equal!(owners.deep_view(),Map::<Name,Name>::empty());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant owner_map(V::remaining(&it),owners.deep_view())==owner_map(V::ordered(remaining),Map::empty()),
+            decreases V::remaining(&it).len(),
+        ))]
+        loop {
+            let Some((key, row)) = V::next(&mut it) else {
+                return Ok(owners);
+            };
+            let members = names(row.field("members"))?;
+            claim_members::<V>(&mut owners, key.as_str(), members)?;
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
     fn ancestors<'a>(units: &'a Rows, mut stack: Vec<&'a str>) -> Result<BTreeSet<&'a str>> {
         let mut needed = BTreeSet::new();
         while let Some(unit) = stack.pop() {
@@ -310,8 +690,9 @@ pub(crate) mod runtime {
         Ok(needed)
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn schedule(plan: &Value, remaining: &Rows, splits: &Splits, complete: &Rows) -> Result<Value> {
-        let owners = member_owners(remaining)?;
+        let owners = member_owners::<Value>(remaining)?;
         let mut lanes = Vec::new();
         let mut units = BTreeSet::new();
         let mut lane_units = Rows::new();
@@ -350,6 +731,7 @@ pub(crate) mod runtime {
         Ok(json!({"lanes":lanes,"units":units,"lane_units":lane_units}))
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn lane_layout(args: &[OsString], run: bool) -> Result<Value> {
         let [path, lane, receipts] = args else {
             return Err("usage: compiler-lane-layout PLAN LANE RECEIPTS".into());
@@ -482,6 +864,7 @@ pub(crate) mod runtime {
         )
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn execute(args: &[OsString]) -> Result<Value> {
         let (path, resume) = match args {
             [path] => (path, false),
@@ -534,10 +917,12 @@ pub(crate) mod runtime {
         }
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub fn run(args: &[OsString]) -> ExitCode {
         write_result(execute(args))
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn check_schedule(input: &Value) -> Result<()> {
         let (units, receipts) = checked_results(input)?;
         let pending = &input["pending"];
@@ -589,6 +974,7 @@ pub(crate) mod runtime {
         Ok(())
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub fn schedule_command(path: &OsString) -> ExitCode {
         let check = || check_schedule(&serde_json::from_slice(&std::fs::read(path)?)?);
         match check() {
@@ -600,6 +986,7 @@ pub(crate) mod runtime {
         }
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn receipt_scopes(input: &Value) -> Result<Value> {
         let units = rows(&input["units"])?;
         let receipts = names(&input["received"])?;
@@ -629,7 +1016,7 @@ pub(crate) mod runtime {
                     let lane = usize::try_from(value.as_u64().ok_or("invalid compiler lane")?)?;
                     distinct.insert(lane.to_string());
                     if owners.is_none() {
-                        owners = Some(member_owners(units)?);
+                        owners = Some(member_owners::<Value>(units)?);
                     }
                     let by_name = owners.as_ref().ok_or("missing compiler owners")?;
                     // Include assembled pieces: their receipts identify physical splits on retry.
@@ -656,20 +1043,25 @@ pub(crate) mod runtime {
         Ok(json!(scopes))
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub fn scope_command(path: &OsString) -> ExitCode {
         let select = || receipt_scopes(&serde_json::from_slice(&std::fs::read(path)?)?);
         write_result(select())
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub fn lane_command(args: &[OsString]) -> ExitCode {
         write_result(lane_layout(args, false))
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub fn worker_command(args: &[OsString]) -> ExitCode {
         write_result(lane_layout(args, true))
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn batch(args: &[OsString]) -> Result<Value> {
+        #[cfg(not(verus_keep_ghost))]
         use crate::module_promotion::runtime::Scratch;
         use std::{fs, path::Path, process::Command};
         let [path, assignment, receipts, result] = args else {
@@ -759,10 +1151,12 @@ pub(crate) mod runtime {
         Ok(receipt)
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub fn batch_command(args: &[OsString]) -> ExitCode {
         write_result(batch(args))
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn write_result(result: Result<Value>) -> ExitCode {
         match result.and_then(|data| {
             Ok(std::io::stdout()
@@ -773,6 +1167,120 @@ pub(crate) mod runtime {
             Err(e) => {
                 eprintln!("{e}");
                 ExitCode::FAILURE
+            }
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn seeds_check_shard_first_and_skip_only_changed_compiler_inputs() {
+            let mut plan = json!({"targets":{"A":{"shard":"x","key":"a"},"B":{"shard":"x","key":"b","compiler_input":"old"},
+                "C":{"shard":"y","key":"c","compiler_input":"c"}}});
+            let complete = json!({"x":{"version":"v","asset":"part","members":["A","B"]},
+                "y":{"version":"v","asset":"part","members":["C"]}});
+            let (archives, owners) = recovered_seeds(&plan, rows(&complete).unwrap()).unwrap();
+            assert_eq!(json!(archives), json!({"v/part":complete["x"]}));
+            assert_eq!(json!(owners), json!({"A":"v/part","C":"v/part"}));
+            plan["targets"]["B"]["shard"] = json!("y");
+            assert_eq!(
+                recovered_seeds(&plan, rows(&complete).unwrap())
+                    .unwrap_err()
+                    .to_string(),
+                "invalid compiler shard assignment"
+            );
+            for (bad, reason) in [
+                (
+                    json!({"x":{"version":null,"members":[false]}}),
+                    "expected compiler name",
+                ),
+                (
+                    json!({"x":{"version":"v","asset":"a","members":null}}),
+                    "expected compiler list",
+                ),
+                (
+                    json!({"x":{"version":"v","asset":"a","members":["B",1]}}),
+                    "expected compiler name",
+                ),
+            ] {
+                assert_eq!(
+                    recovered_seeds(&plan, rows(&bad).unwrap())
+                        .unwrap_err()
+                        .to_string(),
+                    reason
+                );
+            }
+        }
+
+        #[test]
+        fn owner_map_keeps_borrowed_keys_and_stops_on_the_first_bad_row() {
+            let units = json!({"b":{"members":["B","C"]},"a":{"members":["A"]},"z":{"members":[]}});
+            assert_eq!(
+                member_owners::<Value>(rows(&units).unwrap()).unwrap(),
+                BTreeMap::from([("A", "a"), ("B", "b"), ("C", "b")])
+            );
+            for (bad, expected) in [
+                (
+                    json!({"a":{"members":["A","A"]}}),
+                    "duplicate compiler owner",
+                ),
+                (
+                    json!({"a":{"members":["A"]},"b":{"members":["A"]}}),
+                    "duplicate compiler owner",
+                ),
+                (
+                    json!({"a":{"members":["A","A",false]}}),
+                    "expected compiler name",
+                ),
+                (
+                    json!({"a":{"members":["A","A"]},"b":{"members":false}}),
+                    "duplicate compiler owner",
+                ),
+                (json!({"a":{}}), "expected compiler list"),
+            ] {
+                assert_eq!(
+                    member_owners::<Value>(rows(&bad).unwrap())
+                        .unwrap_err()
+                        .to_string(),
+                    expected
+                );
+            }
+            assert_eq!(
+                rows(&json!([])).unwrap_err().to_string(),
+                "expected compiler map"
+            );
+        }
+
+        #[test]
+        fn resumed_lanes_skip_completed_children_and_keep_every_cold_parent() {
+            let dag = json!({"a":{"members":["A"],"deps":[]},"b":{"members":["B"],"deps":["a"]},"c":{"members":["C"],"deps":["b"]}});
+            let plan = json!({"lanes":[["done"],["parent"],["late"]],"shards":{
+                "left":{"members":["A"]},"right":{"members":["B","Seed"]},"late":{"members":["C"]}
+            }});
+            let splits = Splits::from([("parent".into(), json!({"left":{},"right":{}}))]);
+            let done = json!({"done":{},"left":{}});
+            let warm = json!({"B":"v/b"});
+            for (resume, coherent, omitted) in [
+                (false, false, false),
+                (true, false, true),
+                (true, true, false),
+            ] {
+                let remaining =
+                    collapse(rows(&dag).unwrap(), rows(&warm).unwrap(), resume, coherent).unwrap();
+                assert_eq!(!remaining.contains_key("b"), omitted);
+                let out = schedule(&plan, &remaining, &splits, rows(&done).unwrap()).unwrap();
+                if omitted {
+                    assert_eq!(
+                        out,
+                        json!({"lanes":[1,2],"units":["a","c"],"lane_units":{"1":[],"2":["a","c"]}})
+                    );
+                } else {
+                    assert_eq!(
+                        out,
+                        json!({"lanes":[1,2],"units":["a","b","c"],"lane_units":{"1":["a","b"],"2":["a","b","c"]}})
+                    );
+                }
             }
         }
     }
