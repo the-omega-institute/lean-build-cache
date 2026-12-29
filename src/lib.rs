@@ -1,4 +1,6 @@
 //! Ask Lake whether a single target can be used without a build or cache fetch.
+pub mod admission;
+
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
 #[cfg(verus_keep_ghost)]

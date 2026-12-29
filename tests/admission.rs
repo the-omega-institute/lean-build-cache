@@ -26,8 +26,16 @@ fn only_explicit_compiler_writes_add_push_to_generation_events() {
         ("schedule", Ok(()), Ok(())),
         ("workflow_dispatch", Ok(()), Ok(())),
         ("push", Err(PublisherRequired), Ok(())),
-        ("pull_request", Err(PublisherRequired), Err(PublisherRequired)),
-        ("workflow_run", Err(PublisherRequired), Err(PublisherRequired)),
+        (
+            "pull_request",
+            Err(PublisherRequired),
+            Err(PublisherRequired),
+        ),
+        (
+            "workflow_run",
+            Err(PublisherRequired),
+            Err(PublisherRequired),
+        ),
         ("", Err(PublisherRequired), Err(PublisherRequired)),
     ] {
         let env = PublisherEnv { event, ..ENV };
@@ -42,33 +50,88 @@ fn only_explicit_compiler_writes_add_push_to_generation_events() {
 
 #[test]
 fn assignment_requires_a_dispatched_compiler_child_even_for_a_valid_publisher() {
-    let parent = PublisherEnv { event: "workflow_dispatch", ..ENV };
-    let child = PublisherEnv { workflow_ref: REFS.child, ..parent };
-    assert_eq!(require_compiler_dispatch(&REFS, &parent, true), Err(CompilerChildRequired));
+    let parent = PublisherEnv {
+        event: "workflow_dispatch",
+        ..ENV
+    };
+    let child = PublisherEnv {
+        workflow_ref: REFS.child,
+        ..parent
+    };
+    assert_eq!(
+        require_compiler_dispatch(&REFS, &parent, true),
+        Err(CompilerChildRequired)
+    );
     assert_eq!(require_compiler_dispatch(&REFS, &child, true), Ok(()));
-    assert_eq!(require_compiler_dispatch(&REFS, &child, false), Err(PublisherRequired));
-    assert_eq!(require_publisher(&REFS, &child, None, true), Err(PublisherRequired));
+    assert_eq!(
+        require_compiler_dispatch(&REFS, &child, false),
+        Err(PublisherRequired)
+    );
+    assert_eq!(
+        require_publisher(&REFS, &child, None, true),
+        Err(PublisherRequired)
+    );
     for event in ["push", "schedule", "pull_request", "workflow_run"] {
         let wrong_event = PublisherEnv { event, ..child };
-        assert_eq!(require_compiler_dispatch(&REFS, &wrong_event, true), Err(PublisherRequired));
+        assert_eq!(
+            require_compiler_dispatch(&REFS, &wrong_event, true),
+            Err(PublisherRequired)
+        );
     }
 }
 
 #[test]
 fn protected_ref_exact_workflow_and_opt_in_are_all_required() {
     for env in [
-        PublisherEnv { ref_protected: "false", ..ENV },
-        PublisherEnv { ref_protected: "1", ..ENV },
-        PublisherEnv { cache_writes: "", ..ENV },
-        PublisherEnv { cache_writes: "True", ..ENV },
-        PublisherEnv { git_ref: "refs/heads/topic", ..ENV },
-        PublisherEnv { workflow_ref: "other/repo/.github/workflows/cache-release-publish.yml@refs/heads/dev", ..ENV },
-        PublisherEnv { workflow_ref: "owner/repo/.github/workflows/ci-current.yml@refs/heads/dev", ..ENV },
-        PublisherEnv { workflow_ref: "owner/repo/.github/workflows/cache-release-publish.yml@refs/heads/dev2", ..ENV },
-        PublisherEnv { workflow_ref: REFS.child, event: "workflow_dispatch", ref_protected: "false", ..ENV },
-        PublisherEnv { workflow_ref: REFS.child, event: "workflow_dispatch", cache_writes: "false", ..ENV },
+        PublisherEnv {
+            ref_protected: "false",
+            ..ENV
+        },
+        PublisherEnv {
+            ref_protected: "1",
+            ..ENV
+        },
+        PublisherEnv {
+            cache_writes: "",
+            ..ENV
+        },
+        PublisherEnv {
+            cache_writes: "True",
+            ..ENV
+        },
+        PublisherEnv {
+            git_ref: "refs/heads/topic",
+            ..ENV
+        },
+        PublisherEnv {
+            workflow_ref: "other/repo/.github/workflows/cache-release-publish.yml@refs/heads/dev",
+            ..ENV
+        },
+        PublisherEnv {
+            workflow_ref: "owner/repo/.github/workflows/ci-current.yml@refs/heads/dev",
+            ..ENV
+        },
+        PublisherEnv {
+            workflow_ref: "owner/repo/.github/workflows/cache-release-publish.yml@refs/heads/dev2",
+            ..ENV
+        },
+        PublisherEnv {
+            workflow_ref: REFS.child,
+            event: "workflow_dispatch",
+            ref_protected: "false",
+            ..ENV
+        },
+        PublisherEnv {
+            workflow_ref: REFS.child,
+            event: "workflow_dispatch",
+            cache_writes: "false",
+            ..ENV
+        },
     ] {
-        assert_eq!(require_publisher(&REFS, &env, Some("compiler"), true), Err(PublisherRequired));
+        assert_eq!(
+            require_publisher(&REFS, &env, Some("compiler"), true),
+            Err(PublisherRequired)
+        );
     }
 }
 
@@ -79,8 +142,18 @@ fn same_checks_apply_to_another_host_without_reusing_the_first_hosts_refs() {
         publisher: "org/project/.github/workflows/cache-release-publish.yml@refs/heads/main",
         child: "org/project/.github/workflows/ci-lean-generation-compile.yml@refs/heads/main",
     };
-    let env = PublisherEnv { git_ref: other.branch, workflow_ref: other.publisher, ..ENV };
+    let env = PublisherEnv {
+        git_ref: other.branch,
+        workflow_ref: other.publisher,
+        ..ENV
+    };
     assert_eq!(require_compiler_dispatch(&other, &env, false), Ok(()));
-    assert_eq!(require_compiler_dispatch(&REFS, &env, false), Err(PublisherRequired));
-    assert_eq!(require_compiler_dispatch(&other, &ENV, false), Err(PublisherRequired));
+    assert_eq!(
+        require_compiler_dispatch(&REFS, &env, false),
+        Err(PublisherRequired)
+    );
+    assert_eq!(
+        require_compiler_dispatch(&other, &ENV, false),
+        Err(PublisherRequired)
+    );
 }
