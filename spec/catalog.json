@@ -116,6 +116,24 @@
         "https://github.com/the-omega-institute/lean-build-cache/issues/9",
         "https://github.com/the-omega-institute/trureturing/actions/runs/52521946171"
       ]
+    },
+    {
+      "id": "cache/compiler-checkpoints",
+      "title": "Select compiler checkpoints and classify download results",
+      "behavior": "The publisher and its assigned workers identify reusable compiler units and catalogs in the host cache. They use the original keys, paths and download budgets.",
+      "acceptance": [
+        "Require the protected publisher for catalog access. Allow a dispatched compiler child to access unit checkpoints. Limit prefix probes to the protected default branch.",
+        "Select the requested ref and version. Match the original key or the compiler retry suffix and reject malformed receipts, unsafe lengths and conflicting catalog identities.",
+        "Distinguish a miss from failure. Retry the first GET timeout only with remaining time. Hand a regular file from a successful GET to the caller for size and digest checks."
+      ],
+      "requires": [
+        "template/default-rust-proofs",
+        "template/default-file-registration"
+      ],
+      "evidence": [
+        "https://github.com/the-omega-institute/lean-build-cache/issues/11",
+        "https://github.com/the-omega-institute/lean-build-cache/issues/11#issuecomment-8191251301"
+      ]
     }
   ],
   "deliveries": [
