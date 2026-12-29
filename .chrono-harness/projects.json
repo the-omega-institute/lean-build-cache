@@ -349,6 +349,7 @@
             "source_graph::runtime::tests::lean_headers_preserve_order_and_fail_closed",
             "source_graph::runtime::tests::inventory_preserves_overlay_and_selection_order",
             "source_graph::runtime::tests::header_graph_separates_local_and_external_imports",
+            "source_graph::runtime::tests::interface_binding_checks_selection_and_files",
             "compiler_keys::runtime::root_package_requires_the_declared_lake_name",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
