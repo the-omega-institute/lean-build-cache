@@ -35,19 +35,19 @@ pub enum Denied {
 }
 
 pub open spec fn compiler_child(refs: &PublisherRefs, env: &PublisherEnv) -> bool {
-    env.event == "workflow_dispatch" && env.workflow_ref == refs.child
+    env.event@ == "workflow_dispatch"@ && env.workflow_ref@ == refs.child@
 }
 
 pub open spec fn permitted(
     refs: &PublisherRefs, env: &PublisherEnv, kind: Option<&str>, allow_compiler_child: bool,
 ) -> bool {
-    (kind.is_none() || kind == Some("compiler"))
-    && env.git_ref == refs.branch
-    && env.ref_protected == "true" && env.cache_writes == "true"
-    && (env.event == "schedule" || env.event == "workflow_dispatch"
-        || (kind == Some("compiler") && env.event == "push"))
-    && (env.workflow_ref == refs.publisher
-        || (allow_compiler_child && kind == Some("compiler") && compiler_child(refs, env)))
+    (kind.is_none() || (kind is Some && kind->Some_0@ == "compiler"@))
+    && env.git_ref@ == refs.branch@
+    && env.ref_protected@ == "true"@ && env.cache_writes@ == "true"@
+    && (env.event@ == "schedule"@ || env.event@ == "workflow_dispatch"@
+        || ((kind is Some && kind->Some_0@ == "compiler"@) && env.event@ == "push"@))
+    && (env.workflow_ref@ == refs.publisher@
+        || (allow_compiler_child && (kind is Some && kind->Some_0@ == "compiler"@) && compiler_child(refs, env)))
 }
 
 /// The untyped generation write passes None. Only an explicit compiler write
