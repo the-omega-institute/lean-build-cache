@@ -5,6 +5,8 @@
 //! Retain the standalone lane and legacy worker cases from 0932320c.
 #[path = "fixtures/checkout.rs"]
 mod checkout;
+#[path = "fixtures/promotion.rs"]
+mod promotion;
 #[path = "fixtures/staged.rs"]
 mod staged;
 
@@ -2265,6 +2267,13 @@ fn restore_compiler_files() {
 fn main() {
     let argv: Vec<_> = env::args().collect();
     let args: Vec<_> = argv[1..].iter().map(String::as_str).collect();
+    if env::var_os("PROMOTION_FIXTURE").is_some() {
+        return match Path::new(&argv[0]).file_name().unwrap().to_str().unwrap() {
+            "git" => promotion::git(&args),
+            "gh" => promotion::gh(&args),
+            name => panic!("unexpected promotion command {name}"),
+        };
+    }
     if let Some(root) = env::var_os("STAGED_FIXTURE") {
         return match Path::new(&argv[0]).file_name().unwrap().to_str().unwrap() {
             "curl" => staged::curl(&args),
@@ -2302,6 +2311,7 @@ fn main() {
             pending_compiler_lanes();
             stage_candidate_before_final_publication();
             staged::protected_check_runs_through_publication_cli();
+            promotion::promote_verified_indexes_without_live_writes();
             println!("Staged compiler verification passed");
             println!("Compiler unit receipts, pending compiler lanes and candidate staging passed");
         }
