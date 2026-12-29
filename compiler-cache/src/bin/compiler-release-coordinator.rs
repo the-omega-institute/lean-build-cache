@@ -1618,6 +1618,195 @@ fn assignment_keys<T: WireKey>(
     Ok(rows)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ScopeWire:WireKey+Sized {
+    type Object;
+    spec fn entries(map:&Self::Object)->Map<Seq<char>,Self>;
+    spec fn items(&self)->Option<Seq<Self>>;
+    spec fn encoded(map:Map<Seq<char>,Self>)->Self;
+
+    fn list(&self)->(r:Option<&[Self]>)
+        ensures match r { Some(v)=>self.items()==Some(v@), None=>self.items() is None };
+    fn empty()->(m:Self::Object) ensures Self::entries(&m)==Map::empty();
+    fn has(m:&Self::Object,k:&str)->(ok:bool) ensures ok==Self::entries(m).contains_key(k@);
+    fn copy_one(dest:&mut Self::Object,source:&Self::Object,key:&str)
+        requires Self::entries(source).contains_key(key@),
+        ensures Self::entries(final(dest))==Self::entries(old(dest)).insert(key@,Self::entries(source)[key@]);
+    fn object(m:Self::Object)->(r:Self) ensures r==Self::encoded(Self::entries(&m));
+}
+
+spec fn scope_prefix<T:ScopeWire>(stock:Map<Seq<char>,T>,keys:Seq<T>,n:int)->Option<Map<Seq<char>,T>>
+    decreases n
+{
+    if 0<n<=keys.len() {
+        match (scope_prefix(stock,keys,n-1),keys[n-1].text()) {
+            (Some(m),Some(k))=>if stock.contains_key(k) && !m.contains_key(k) {
+                Some(m.insert(k,stock[k]))
+            }else {None},
+            _=>None,
+        }
+    }else{Some(Map::empty())}
+}
+spec fn scope_value<T:ScopeWire>(stock:Map<Seq<char>,T>,keys:&T)->Option<T> {
+    match keys.items() {
+        None=>None,
+        Some(v)=>match scope_prefix(stock,v,v.len() as int){
+            Some(m)=>Some(T::encoded(m)), None=>None,
+        },
+    }
+}
+proof fn poisoned_scope<T:ScopeWire>(stock:Map<Seq<char>,T>,keys:Seq<T>,i:int,n:int)
+    requires 0<=i<=n<=keys.len(),scope_prefix(stock,keys,i) is None,
+    ensures scope_prefix(stock,keys,n) is None,
+    decreases n-i,
+{
+    if i<n {poisoned_scope(stock,keys,i,n-1);}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ScopeWire: WireKey + Sized {
+    type Object;
+    fn list(&self) -> Option<&[Self]>;
+    fn empty() -> Self::Object;
+    fn has(map: &Self::Object, key: &str) -> bool;
+    fn copy_one(dest: &mut Self::Object, source: &Self::Object, key: &str);
+    fn object(m: Self::Object) -> Self;
+}
+
+// A scope is the exact projection of the original receipts, with no invented
+// entries and no duplicate keys, even when a duplicate has the same value.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures out==scope_value(T::entries(stock),keys),
+))]
+fn one_scope<T: ScopeWire>(stock: &T::Object, keys: &T) -> Option<T> {
+    let values = keys.list()?;
+    let mut projected = T::empty();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=values.len(), keys.items()==Some(values@),
+            scope_prefix(T::entries(stock),values@,i as int)==Some(T::entries(&projected)),
+        decreases values.len()-i,
+    ))]
+    while i < values.len() {
+        let Some(key) = values[i].unit_id() else {
+            #[cfg(verus_keep_ghost)]
+            proof! {poisoned_scope(T::entries(stock),values@,i+1,values.len() as int);}
+            return None;
+        };
+        if !valid_scope(T::has(stock, key), !T::has(&projected, key)) {
+            #[cfg(verus_keep_ghost)]
+            proof! {poisoned_scope(T::entries(stock),values@,i+1,values.len() as int);}
+            return None;
+        }
+        T::copy_one(&mut projected, stock, key);
+        i += 1;
+    }
+    Some(T::object(projected))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures match wire.items() {
+        None=>out==Err::<Vec<T>,&str>("incomplete compiler receipt scopes"),
+        Some(v)=> if v.len()!=expected {out==Err::<Vec<T>,&str>("incomplete compiler receipt scopes")}
+        else {match out {
+            Ok(rows)=> rows.len()==expected && forall|j:int|0<=j<expected ==>
+                scope_value(T::entries(stock),&v[j])==Some(#[trigger] rows@[j]),
+            Err(e)=> e=="invalid compiler receipt scope" && exists|j:int| #![trigger v[j]] 0<=j<expected &&
+                scope_value(T::entries(stock),&v[j]) is None,
+        }},
+    },
+))]
+fn project_chunk<T: ScopeWire>(
+    stock: &T::Object,
+    wire: &T,
+    expected: usize,
+) -> Result<Vec<T>, &'static str> {
+    let Some(scopes) = wire.list() else {
+        return Err("incomplete compiler receipt scopes");
+    };
+    if !complete_scopes(expected, scopes.len()) {
+        return Err("incomplete compiler receipt scopes");
+    }
+    let mut projected = Vec::with_capacity(expected);
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=expected,scopes.len()==expected,projected.len()==i,wire.items()==Some(scopes@),
+            forall|j:int| 0<=j<i ==> scope_value(T::entries(stock),&scopes@[j])==Some(#[trigger] projected@[j]),
+        decreases expected-i,
+    ))]
+    while i < expected {
+        let Some(row) = one_scope(stock, &scopes[i]) else {
+            return Err("invalid compiler receipt scope");
+        };
+        projected.push(row);
+        i += 1;
+    }
+    Ok(projected)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ScopeBatches {
+    type Row;
+    type Error;
+    spec fn total(&self)->nat;
+    spec fn result(&self)->Seq<Self::Row>;
+    spec fn ranges(&self)->Seq<(usize,usize)>;
+    fn read(&mut self,start:usize,end:usize)->(reply:Result<Vec<Self::Row>,Self::Error>)
+        requires start<end<=old(self).total(), end-start<=256,
+        ensures final(self).total()==old(self).total(),
+            final(self).ranges()==old(self).ranges().push((start,end)),
+            match reply {
+                Err(_)=>final(self).result()==old(self).result(),
+                Ok(v)=>v.len()==end-start && final(self).result()==old(self).result()+v@,
+            };
+}
+spec fn ordered_scope_reads(trace:Seq<(usize,usize)>,len:int)->bool {
+    forall|j:int| 0<=j<trace.len()==>{
+        let r=#[trigger] trace[j];
+        r.0==j*256 && r.0<r.1<=len && r.1==if len-r.0>256 {r.0+256} else {len}
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ScopeBatches {
+    type Row;
+    type Error;
+    fn read(&mut self, start: usize, end: usize) -> Result<Vec<Self::Row>, Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires old(io).ranges().len()==0,old(io).result().len()==0,old(io).total()==len,
+    ensures ordered_scope_reads(final(io).ranges(),len as int),
+        match out {
+            Ok(rows)=> rows.len()==len && final(io).result()==rows@ &&
+                final(io).ranges().len()==(len+255)/256,
+            Err(_)=>final(io).ranges().len()>0 &&
+                final(io).result().len()==(final(io).ranges().len()-1)*256,
+        },
+))]
+fn collect_scopes<T: ScopeBatches>(io: &mut T, len: usize) -> Result<Vec<T::Row>, T::Error> {
+    let mut rows = Vec::with_capacity(len);
+    let mut start = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant start<=len, io.total()==len, rows.len()==start,io.result()==rows@,
+            ordered_scope_reads(io.ranges(),len as int),
+            start<len ==> start==io.ranges().len()*256,
+            start==len ==> io.ranges().len()==(len+255)/256,
+        decreases len-start,
+    ))]
+    while start < len {
+        let end = if len - start > 256 { start + 256 } else { len };
+        let part = io.read(start, end);
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(ordered_scope_reads(io.ranges(),len as int));}
+        rows.append(&mut part?);
+        start = end;
+    }
+    Ok(rows)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1874,6 +2063,45 @@ pub mod runtime {
         }
     }
 
+    impl ScopeWire for Value {
+        type Object = Rows;
+        // verus-boundary b0f2d88aaea087f391640a97456b7a49a3541dc1c6fd4873654291c5affac17a Borrow a serde_json array as a slice for the verified scope decoder.
+        fn list(&self) -> Option<&[Self]> {
+            self.as_array().map(Vec::as_slice)
+        }
+        // verus-boundary 7b959f736bc7198eab577359aab60d3c144a3681a411e87ee67f972ea9799682 Allocate an empty serde_json object for the projected receipts.
+        fn empty() -> Rows {
+            Rows::new()
+        }
+        // verus-boundary 8d52d594f602e7a8ef1a3ad3686e36e859d3f458b9d4562f3454713200995161 Read exact string membership from a serde_json object.
+        fn has(map: &Rows, key: &str) -> bool {
+            map.contains_key(key)
+        }
+        // verus-boundary ec30551648966f7ff1d53753abd7ffdd3280eb10572022ee1e7b02ca39be69b9 Insert a clone of the existing JSON receipt under its original key after one_scope checks membership and uniqueness.
+        fn copy_one(dest: &mut Rows, source: &Rows, key: &str) {
+            dest.insert(key.to_owned(), source[key].clone());
+        }
+        // verus-boundary faabdf1cc139771e48e070d08a09063f6315bcc37cb627a5dc792b09d5fcaa82 Wrap the ordered receipt map as a JSON object without changing its entries.
+        fn object(m: Rows) -> Self {
+            Value::Object(m)
+        }
+    }
+    struct ScopeRequests<'a, 'q> {
+        groups: &'a [Group],
+        query: &'a mut Query<'q>,
+        stock: &'a Rows,
+        request: Value,
+    }
+    impl ScopeBatches for ScopeRequests<'_, '_> {
+        type Row = Value;
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary eb4791356a329e2638721994998d40a586b274c221903150afa164dcacc5a585 Send the selected range of groups to compiler-receipt-scopes. Bind its JSON reply and original inventory to project_chunk, preserving failure.
+        fn read(&mut self, start: usize, end: usize) -> Result<Vec<Value>> {
+            self.request["groups"] = json!(&self.groups[start..end]);
+            let scopes = (self.query)("compiler-receipt-scopes", &self.request)?;
+            Ok(project_chunk(self.stock, &scopes, end - start)?)
+        }
+    }
     pub struct Schedule<'a> {
         pub plan: &'a Value,
         units: &'a Rows,
@@ -1991,6 +2219,7 @@ pub mod runtime {
             }
         }
 
+        // verus-boundary b13125c314b9fc55258b0fea48ccbce9c2badd528ff54bb8f610becd8e805b51 Serialize the unit and optional shard metadata required by the publisher and bind its process callback to collect_scopes. Empty input makes no request.
         pub fn receipt_groups(
             &self,
             groups: &[Group],
@@ -2015,27 +2244,13 @@ pub mod runtime {
                         .collect(),
                 );
             }
-            let mut projected = Vec::with_capacity(groups.len());
-            for chunk in groups.chunks(256) {
-                request["groups"] = json!(chunk);
-                let scopes = query("compiler-receipt-scopes", &request)?;
-                let scopes = array(&scopes)?;
-                if !complete_scopes(chunk.len(), scopes.len()) {
-                    return Err("incomplete compiler receipt scopes".into());
-                }
-                for keys in scopes {
-                    let mut scope = Rows::new();
-                    for value in array(keys)? {
-                        let k = unit(value)?;
-                        if !valid_scope(self.receipts.contains_key(k), !scope.contains_key(k)) {
-                            return Err("invalid compiler receipt scope".into());
-                        }
-                        scope.insert(k.to_string(), self.receipts[k].clone());
-                    }
-                    projected.push(Value::Object(scope));
-                }
-            }
-            Ok(projected)
+            let mut io = ScopeRequests {
+                groups,
+                query,
+                stock: &self.receipts,
+                request,
+            };
+            collect_scopes(&mut io, groups.len())
         }
 
         // verus-boundary 1cb2ab4cfa21b1e0a3d67b68bd0cdd23f43021dc6ba3129e18fa3275e1676c42 Map the batch numbering diagnostics to CLI errors and apply each decoded key to its corresponding ordered set. The entire assignment_keys result is required before the first removal.

@@ -1767,3 +1767,65 @@ fn invalid_late_assignment_does_not_take_earlier_batches_from_waiting() {
         assert!(schedule.receipts.is_empty());
     }
 }
+
+#[test]
+fn projection_preserves_chunk_order_and_the_original_malformed_scope_errors() {
+    let (plan, pending) = example(&[&[], &[0], &[1]], &[&[2]]);
+    let receipts = json!({key(0):{"index":0},key(1):{"index":1}});
+    let schedule = Schedule::new(&plan, pending, receipts.clone(), &mut admit).unwrap();
+    let groups: Vec<Group> = (0..513)
+        .map(|i| ("units".to_owned(), vec![json!(key(i))]))
+        .collect();
+    let mut pos = 0;
+    let rows = schedule
+        .receipt_groups(&groups, &mut |cmd, req| {
+            assert_eq!(cmd, "compiler-receipt-scopes");
+            let end = (pos + 256).min(groups.len());
+            assert_eq!(req["groups"], json!(&groups[pos..end]));
+            let rows: Vec<_> = (pos..end).map(|i| vec![key(i % 2)]).collect();
+            pos = end;
+            Ok(json!(rows))
+        })
+        .unwrap();
+    assert_eq!(rows.len(), 513);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(*row, json!({key(i%2):{"index":i%2}}));
+    }
+    for (answer, expected) in [
+        (json!(null), "incomplete compiler receipt scopes"),
+        (json!([]), "incomplete compiler receipt scopes"),
+        (json!([[]]), "incomplete compiler receipt scopes"),
+        (json!([[], 42]), "invalid compiler receipt scope"),
+        (json!([[], [null]]), "invalid compiler receipt scope"),
+        (
+            json!([[], [key(0), key(0)]]),
+            "invalid compiler receipt scope",
+        ),
+        (json!([[], [key(2)]]), "invalid compiler receipt scope"),
+    ] {
+        let err = schedule
+            .receipt_groups(&groups[..2], &mut |_, _| Ok(answer.clone()))
+            .unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        assert_eq!(schedule.receipts, receipts.as_object().unwrap().clone());
+    }
+    let mut queries = 0;
+    let err = schedule
+        .receipt_groups(&groups, &mut |_, _| {
+            queries += 1;
+            if queries == 1 {
+                Ok(json!(vec![vec![key(1)]; 256]))
+            } else {
+                Err("missing second chunk".into())
+            }
+        })
+        .unwrap_err();
+    assert_eq!(queries, 2);
+    assert_eq!(err.to_string(), "missing second chunk");
+    assert!(
+        schedule
+            .receipt_groups(&[], &mut |_, _| panic!("empty group request"))
+            .unwrap()
+            .is_empty()
+    );
+}
