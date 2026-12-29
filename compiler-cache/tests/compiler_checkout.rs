@@ -114,7 +114,7 @@ fn check_action_inputs(d: &Fixture, compiler: &impl Fn() -> Command) {
     assert!(fs::read(d.0.join("outputs")).unwrap().is_empty());
 }
 
-fn replay_saved_compiler_plan(program: &str, op: &str) {
+fn replay_saved_compiler_plan(program: &str, op: &str) -> usize {
     let source = SOURCE;
     let tag = format!("lean-modules-{source}");
     let action = op == PLAN_ACTION;
@@ -159,6 +159,7 @@ fn replay_saved_compiler_plan(program: &str, op: &str) {
             ("no-newline", 0),
         ]);
     }
+    let mut passed = 0;
     for (case, code) in cases {
         let dir = fixture(&format!("replay-{case}"));
         let mut plan = json!({"schema":"lean-module-shards-v1","kind":"compiler",
@@ -347,7 +348,9 @@ fn replay_saved_compiler_plan(program: &str, op: &str) {
             }
         }
         assert!(!dir.0.join("writes").exists(), "{case}");
+        passed += 1;
     }
+    passed
 }
 
 fn cold_plan_action(program: &str) {
@@ -425,6 +428,21 @@ fn cold_plan_action(program: &str) {
         }
         fs::write(&host, config).unwrap();
         if miss == "no-asset" {
+            // A layout is not a usable checkpoint until its readback succeeds.
+            let corrupt = run().env("CORRUPT_LAYOUT_READBACK", "1").output().unwrap();
+            assert_eq!(corrupt.status.code(), Some(1), "{corrupt:?}");
+            assert!(
+                String::from_utf8_lossy(&corrupt.stderr)
+                    .contains("Release asset readback differs from metadata"),
+                "{corrupt:?}"
+            );
+            assert!(corrupt.stdout.is_empty() && read(&outputs).is_empty());
+            assert_eq!(read(&file), "old");
+            assert_eq!(read(&writes), "catalog\npublication-layout.json\n");
+            assert!(!d.0.join(PLAN).exists());
+            fs::remove_file(d.0.join(LAYOUT)).unwrap();
+            fs::write(&writes, "").unwrap();
+
             // The upload of the plan fails after the layout has been published.
             let interrupted = run().env("INTERRUPT", PLAN).output().unwrap();
             assert_eq!(interrupted.status.code(), Some(1), "{interrupted:?}");
@@ -2410,6 +2428,11 @@ fn cold_gh(args: &[&str]) {
                 assert!(tail.is_empty());
             }
             match path {
+                "releases/assets/1" if env::var_os("CORRUPT_LAYOUT_READBACK").is_some() => {
+                    let mut payload = fs::read(LAYOUT).unwrap();
+                    payload[0] ^= 1;
+                    io::stdout().write_all(&payload).unwrap();
+                }
                 "releases/assets/1" => send(LAYOUT),
                 "releases/assets/2" => send(PLAN),
                 _ if path == format!("git/matching-refs/tags/{tag}-part-") => print!("[]"),
@@ -2961,9 +2984,9 @@ fn main() {
         }
         name if name.starts_with("compiler_checkout-") => {
             cold_plan_action(PUBLISHER);
-            replay_saved_compiler_plan(PUBLISHER, "replay-compiler-plan");
-            replay_saved_compiler_plan(PUBLISHER, PLAN_ACTION);
-            println!("26 compiler replay and 32 module plan action cases passed");
+            let replayed = replay_saved_compiler_plan(PUBLISHER, "replay-compiler-plan");
+            let actions = replay_saved_compiler_plan(PUBLISHER, PLAN_ACTION);
+            println!("{replayed} compiler replay and {actions} module plan action cases passed");
             exact_restore();
             if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
                 restore_compiler_files();

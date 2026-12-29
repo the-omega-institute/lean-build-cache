@@ -359,6 +359,161 @@ fn store_index<I: IndexStore>(
     }
 }
 
+// A resumed plan must reuse its original Release and coordinates. Only a
+// newly composed layout can supply coordinates for a missing Release.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires create.requires(()), missing.requires(()),
+    ensures match observed {
+        Err(e) => out == Err(e),
+        Ok(Some(release)) => out == Ok(release),
+        Ok(None) => if fresh { create.ensures((), out) }
+            else { out is Err && missing.ensures((), out->Err_0) },
+    },
+))]
+fn compiler_release<T, E>(
+    observed: Result<Option<T>, E>,
+    fresh: bool,
+    create: impl FnOnce() -> Result<T, E>,
+    missing: impl FnOnce() -> E,
+) -> Result<T, E> {
+    match observed? {
+        Some(release) => Ok(release),
+        None if fresh => create(),
+        None => Err(missing()),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        forall|item:T| #[trigger] check_index.requires((item,)),
+        forall|item:T| #[trigger] check_layout.requires((item,)),
+        forall|msg:&str| #[trigger] error.requires((msg,)),
+    ensures
+        fresh ==> out == Ok(()),
+        !fresh && index is Some ==> check_index.ensures((index->Some_0,), out),
+        !fresh && index is None && out is Ok ==> layout is Some &&
+            check_layout.ensures((layout->Some_0,), Ok((true, true))),
+        !fresh && index is None && layout is None ==> out is Err &&
+            error.ensures(("missing prior compiler coordinates",), out->Err_0),
+))]
+fn prior_coordinates<T, E, I, L, F>(
+    fresh: bool,
+    index: Option<T>,
+    layout: Option<T>,
+    check_index: I,
+    check_layout: L,
+    error: F,
+) -> Result<(), E>
+where
+    I: FnOnce(T) -> Result<(), E>,
+    L: FnOnce(T) -> Result<(bool, bool), E>,
+    F: FnOnce(&'static str) -> E,
+{
+    if fresh {
+        return Ok(());
+    }
+    if let Some(item) = index {
+        return check_index(item);
+    }
+    let Some(item) = layout else {
+        return Err(error("missing prior compiler coordinates"));
+    };
+    let (capacity, base) = check_layout(item)?;
+    if !capacity || !base {
+        return Err(error("compiler checkpoint coordinates changed"));
+    }
+    Ok(())
+}
+
+// The observed readback belongs to the asset returned by store_index.
+// No later write may run before the byte comparison and tag recheck.
+#[cfg(verus_keep_ghost)]
+verus! {
+enum MetadataCall<E> {
+    Checkout(Result<(), E>),
+    Store(Seq<char>, Seq<u8>, Result<Vec<u8>, E>),
+    Tag(Result<(), E>),
+}
+trait MetadataStore {
+    type Error;
+    spec fn calls(&self) -> Seq<MetadataCall<Self::Error>>;
+    fn checkout(&mut self) -> (r: Result<(), Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(MetadataCall::Checkout(r));
+    fn store(&mut self, name: &str, bytes: &[u8]) -> (r: Result<Vec<u8>, Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(MetadataCall::Store(name@, bytes@, r));
+    fn tag(&mut self) -> (r: Result<(), Self::Error>)
+        ensures final(self).calls() == old(self).calls().push(MetadataCall::Tag(r));
+    fn mismatch(&self) -> Self::Error;
+}
+spec fn metadata_step<E>(
+    log: Seq<MetadataCall<E>>, i: int, name: &str, data: &[u8], out: Result<(), E>,
+) -> bool {
+    0 <= i < log.len() && match log[i] {
+        MetadataCall::Checkout(Err(e)) => log.len() == i+1 && out == Err(e),
+        MetadataCall::Checkout(Ok(())) => i+1 < log.len() && match log[i+1] {
+            MetadataCall::Store(asset, payload, reply) => asset == name@ && payload == data@ &&
+                match reply {
+                    Err(e) => log.len() == i+2 && out == Err(e),
+                    Ok(read) => if read@ != data@ { log.len() == i+2 && out is Err }
+                        else { log.len() == i+3 && log[i+2] == MetadataCall::Tag(out) },
+                },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait MetadataStore {
+    type Error;
+    fn checkout(&mut self) -> Result<(), Self::Error>;
+    fn store(&mut self, name: &str, bytes: &[u8]) -> Result<Vec<u8>, Self::Error>;
+    fn tag(&mut self) -> Result<(), Self::Error>;
+    fn mismatch(&self) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    metadata_step(final(io).calls(), old(io).calls().len() as int, name, bytes, out),
+    final(io).calls().take(old(io).calls().len() as int) == old(io).calls(),
+    out is Ok ==> final(io).calls().len() == old(io).calls().len() + 3,
+))]
+fn store_metadata_asset<I: MetadataStore>(
+    io: &mut I,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(), I::Error> {
+    io.checkout()?;
+    if !equal_bytes(&io.store(name, bytes)?, bytes) {
+        return Err(io.mismatch());
+    }
+    io.tag()
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures ({
+    let log = final(io).calls();
+    let start = old(io).calls().len() as int;
+    let plan = if layout is Some { start+3 } else { start };
+    (layout is Some && out is Err &&
+        metadata_step(log, start, "publication-layout.json", layout->Some_0, out))
+    || ((layout is None || metadata_step(log.take(plan), start,
+            "publication-layout.json", layout->Some_0, Ok(()))) &&
+        ((out is Err && metadata_step(log, plan, PLAN_ASSET, data, out))
+        || (log.len() == plan+4 && metadata_step(log.drop_last(), plan, PLAN_ASSET, data, Ok(()))
+            && log.last() == MetadataCall::Checkout(out))))
+})))]
+fn store_metadata<I: MetadataStore>(
+    io: &mut I,
+    layout: Option<&[u8]>,
+    data: &[u8],
+) -> Result<(), I::Error> {
+    if let Some(bytes) = layout {
+        store_metadata_asset(io, "publication-layout.json", bytes)?;
+    }
+    store_metadata_asset(io, PLAN_ASSET, data)?;
+    io.checkout()
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (protected && addressed && checkout@ == source@ && source@.len() == 40)
 ))]
@@ -3605,6 +3760,46 @@ pub mod runtime {
     }
 
     #[test]
+    fn resume_checks_the_original_coordinates() {
+        assert_eq!(compiler_release(Err("denied"), true, || Ok(1), || panic!()), Err("denied"));
+        assert_eq!(compiler_release(Ok(None), false, || Ok(1), || "missing"), Err("missing"));
+        assert_eq!(compiler_release(Ok(None), true, || Ok(1), || "missing"), Ok(1));
+        assert_eq!(
+            compiler_release(Ok(Some(7)), true, || panic!(), || "missing"),
+            Ok(7)
+        );
+        let absent = prior_coordinates(
+            false, None::<u8>, None, |_| panic!(), |_| panic!(), |error| error,
+        );
+        assert_eq!(absent, Err("missing prior compiler coordinates"));
+        let index = prior_coordinates(
+            false, Some(2), Some(3),
+            |id| {
+                assert_eq!(id, 2);
+                Err("index differs")
+            },
+            |_| panic!(),
+            |error| error,
+        );
+        assert_eq!(index, Err("index differs"));
+        for (capacity, base) in [(true, true), (false, true), (true, false), (false, false)] {
+            let result = prior_coordinates(
+                false, None, Some(3), |_| panic!(),
+                |id| {
+                    assert_eq!(id, 3);
+                    Ok((capacity, base))
+                },
+                |error| error,
+            );
+            if capacity && base {
+                assert_eq!(result, Ok(()));
+            } else {
+                assert_eq!(result, Err("compiler checkpoint coordinates changed"));
+            }
+        }
+    }
+
+    #[test]
     fn replay_stops_at_first_error() {
         let missing = optional_response::<(), &str, _, _, _>(
             false, || true, || panic!(), || panic!(),
@@ -6292,6 +6487,39 @@ pub mod runtime {
         Ok(source.to_owned())
     }
 
+    struct CompilerMetadata<'a> {
+        tag: &'a str,
+        source: &'a str,
+        release: &'a Value,
+    }
+
+    impl MetadataStore for CompilerMetadata<'_> {
+        type Error = Box<dyn Error>;
+
+        // verus-boundary ca84aa316c6a70d835be169b26153e6ac1c8ecfb6eaca69dc2d6bf27654a6c42 Forward the pinned source to the Git checkout observer.
+        fn checkout(&mut self) -> Result<()> {
+            verify_checkout(self.source)
+        }
+
+        // verus-boundary 060b41ba19a9b4fbb03ea10ccdde6075b5ed35f29780c481159947a95199691e Format sha2, call the immutable Release store and return the readback of that asset to store_metadata_asset.
+        fn store(&mut self, name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+            let digest = format!("sha256:{}", sha(bytes));
+            let stored = store_index(self.release, self.tag, name, bytes, &digest)?;
+            read_bytes(&stored)
+        }
+
+        // verus-boundary 79a07a7814852debed5fd050953944bf77d8e2458bf953d26b572e7980f727af Query the Release reference for the original tag and source.
+        fn tag(&mut self) -> Result<()> {
+            check_source(self.release, self.tag, self.source)
+        }
+
+        // verus-boundary 2db48acdc79afe72918d5dd6085cd06ae455bc2028c6709282788d1cefa1edb6 Box the original readback mismatch diagnostic.
+        fn mismatch(&self) -> Self::Error {
+            "stored compiler metadata differs from plan".into()
+        }
+    }
+
+    // verus-boundary 735d74e5bd3e1eb6dfbb91600a35878885439372db73f2081334a974dc0486a9 Supply the original Git observations, Release catalog and serde coordinates to compiler_release, prior_coordinates and store_metadata.
     pub(crate) fn store_compiler_metadata(
         plan: &Value,
         layout: Option<&[u8]>,
@@ -6300,44 +6528,34 @@ pub mod runtime {
         let tag = field(plan, "version")?;
         let source = field(plan, "source")?;
         verify_checkout(source)?;
-        let release = match optional(&format!("releases/tags/{tag}"))? {
-            Some(release) => release,
-            None if layout.is_some() => create_release(tag, source, false)?,
-            None => return Err("missing compiler publication".into()),
-        };
+        let release = compiler_release(
+            optional(&format!("releases/tags/{tag}")),
+            layout.is_some(),
+            || create_release(tag, source, false),
+            || "missing compiler publication".into(),
+        )?;
         check_source(&release, tag, source)?;
         let catalog = assets(&release)?;
-        if layout.is_none() {
-            if let Some(index) = catalog.get(FINAL).filter(|a| a["state"] == "uploaded") {
+        prior_coordinates(
+            layout.is_some(),
+            catalog.get(FINAL).copied().filter(|a| a["state"] == "uploaded"),
+            catalog.get("publication-layout.json").copied(),
+            |index| {
                 let saved: Value = serde_json::from_slice(&read_bytes(index)?)?;
-                check_index_identity(&saved, tag, source, "compiler")?;
-            } else {
-                let asset = catalog
-                    .get("publication-layout.json")
-                    .ok_or("missing prior compiler coordinates")?;
+                check_index_identity(&saved, tag, source, "compiler")
+            },
+            |asset| {
                 let saved: Value = serde_json::from_slice(&read_bytes(asset)?)?;
                 validate_layout(&saved, plan, tag)?;
-                if saved["capacity"] != plan["capacity"]
-                    || saved["base_version"] != plan["base_version"]
-                {
-                    return Err("compiler checkpoint coordinates changed".into());
-                }
-            }
-        }
-        for (name, bytes) in [
-            ("publication-layout.json", layout),
-            (PLAN_ASSET, Some(data)),
-        ] {
-            let Some(bytes) = bytes else { continue };
-            verify_checkout(source)?;
-            let digest = format!("sha256:{}", sha(bytes));
-            let stored = store_index(&release, tag, name, bytes, &digest)?;
-            if !equal_bytes(&read_bytes(&stored)?, bytes) {
-                return Err("stored compiler metadata differs from plan".into());
-            }
-            check_source(&release, tag, source)?;
-        }
-        verify_checkout(source)
+                Ok((
+                    saved["capacity"] == plan["capacity"],
+                    saved["base_version"] == plan["base_version"],
+                ))
+            },
+            |message| message.into(),
+        )?;
+        let mut io = CompilerMetadata { tag, source, release: &release };
+        store_metadata(&mut io, layout, data)
     }
 
     pub(crate) fn publish_report_layout(plan: &Value, layout: &Value) -> Result<()> {

@@ -431,6 +431,7 @@
             "module_promotion::runtime::cache_get_budget_and_retry",
             "module_promotion::runtime::release_and_catalog_readback",
             "module_promotion::runtime::replay_stops_at_first_error",
+            "module_promotion::runtime::resume_checks_the_original_coordinates",
             "catalog_transport::",
             "staged_asset::",
             "release_catalog::",
