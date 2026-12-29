@@ -780,6 +780,101 @@ where
     Ok(value)
 }
 
+// Both loops use the original sequence: member order for the target map,
+// sorted dependency order for checkpoint triples. No input may be skipped.
+#[cfg(verus_keep_ghost)]
+verus! {
+    #[verifier::prophetic]
+    spec fn folded<'a, T, E, F: Fn(T, &'a str) -> Result<T,E>>(
+        step: F, names: Seq<&'a str>, states: Seq<T>, count: nat,
+    ) -> bool {
+        states.len() == count + 1 && forall|j:int| 0 <= j < count ==>
+            step.ensures((states[j], names[j]), Ok(#[trigger] states[j+1]))
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall|prior:T, name: &str| #[trigger] step.requires((prior,name)),
+    ensures out matches Ok(value) ==> exists|states:Seq<T>|
+        #[trigger] folded::<T,E,F>(step, names@, states, names@.len()) &&
+        states[0] == initial && states[names.len() as int] == value,
+        out matches Err(e) ==> exists|prior:T, j:int| 0 <= j < names.len() &&
+            #[trigger] step.ensures((prior,names@[j]), Err(e)),
+))]
+fn collect_inputs<'a, T, E, F>(names: &[&'a str], initial: T, step: F) -> Result<T, E>
+where
+    F: Fn(T, &'a str) -> Result<T, E>,
+{
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(folded::<T,E,F>(step, names@, seq![initial], 0)); }
+    let mut rows = initial;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= names.len(),
+            forall|prior:T, name: &str| #[trigger] step.requires((prior,name)),
+            exists|states:Seq<T>| #[trigger] folded::<T,E,F>(step, names@, states, i as nat) &&
+                states[0] == initial && states[i as int] == rows,
+        decreases names.len() - i,
+    ))]
+    while i < names.len() {
+        let next = step(rows, names[i])?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let states = choose|s:Seq<T>| #[trigger] folded::<T,E,F>(step, names@, s, i as nat) &&
+                s[0] == initial && s[i as int] == rows;
+            assert(step.ensures((rows, names@[i as int]), Ok(next)));
+            assert(folded::<T,E,F>(step, names@, states.push(next), i as nat + 1));
+        }
+        rows = next;
+        i += 1;
+    }
+    Ok(rows)
+}
+
+// Unit identity uses context.is_null(); pending output uses key presence.
+// Explicit null therefore has a v2 identity but still gets a cache_id.
+#[cfg_attr(verus_keep_ghost, verus_spec(wire =>
+    requires v2.requires(()), v3.requires(()),
+    ensures context_null ==> v2.ensures((), wire), !context_null ==> v3.ensures((), wire),
+))]
+fn identity_wire<T>(context_null: bool, v2: impl FnOnce() -> T, v3: impl FnOnce() -> T) -> T {
+    if context_null { v2() } else { v3() }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires make.requires(()), invalid.requires(()),
+        forall|row:T| #[trigger] bind.requires((row,)),
+    ensures !eligible ==> out is Err,
+        out matches Ok(row) ==> eligible && (if context_present {
+            exists|base:T| #[trigger] bind.ensures((base,), Ok(row)) && make.ensures((), Ok(base))
+        } else { make.ensures((), Ok(row)) }),
+))]
+fn pending_output<T, E, M, B, F>(
+    eligible: bool,
+    context_present: bool,
+    make: M,
+    bind: B,
+    invalid: F,
+) -> Result<T, E>
+where
+    M: FnOnce() -> Result<T, E>,
+    B: FnOnce(T) -> Result<T, E>,
+    F: FnOnce() -> E,
+{
+    if !eligible {
+        return Err(invalid());
+    }
+    let row = make()?;
+    if context_present {
+        let updated = bind(row)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(bind.ensures((row,), Ok(updated))); }
+        Ok(updated)
+    } else {
+        Ok(row)
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -1165,30 +1260,34 @@ pub(crate) mod runtime {
         )
     }
 
+    // verus-boundary 5587d83a24abe51782a878d8726109e01b9557ae486c96f8ab7d031ca0c6510f Supply the serde target keys, native BTreeMap insertion, v2/v3 JSON arrays and fingerprint to collect_inputs and identity_wire.
     fn unit_identity(plan: &Value, unit: &Value) -> Result<String> {
-        let mut inputs = BTreeMap::new();
-        for name in strings(&unit["members"])? {
+        let names = strings(&unit["members"])?;
+        let inputs = collect_inputs(&names, BTreeMap::new(), |mut inputs, name| -> Result<_> {
             inputs.insert(name, field(&plan["targets"][name], "key")?);
-        }
+            Ok(inputs)
+        })?;
         let pairs: Vec<_> = inputs.iter().collect();
-        let identity = if unit["context"].is_null() {
-            json!(["lean-compiler-unit-v2", plan["mathlib"], pairs])
-        } else {
-            json!([
-                "lean-compiler-unit-v3",
-                plan["mathlib"],
-                pairs,
-                unit["context"]
-            ])
-        };
+        let identity = identity_wire(
+            unit["context"].is_null(),
+            || json!(["lean-compiler-unit-v2", plan["mathlib"], pairs]),
+            || {
+                json!([
+                    "lean-compiler-unit-v3",
+                    plan["mathlib"],
+                    pairs,
+                    unit["context"]
+                ])
+            },
+        );
         Ok(fingerprint(&identity)?)
     }
 
+    // verus-boundary 59a062c693fe916e3c6ee54537a7b1add0a1665f846623925b06a9b3faf42f10 Sort borrowed dependency names and serialize the original parent triples in the order checked by collect_inputs, then call fingerprint.
     fn checkpoint_id(unit: &Value, key: &str, rows: &Rows) -> Result<String> {
         let mut deps = strings(&unit["deps"])?;
         deps.sort_unstable();
-        let mut parents = Vec::new();
-        for dep in deps {
+        let parents = collect_inputs(&deps, Vec::new(), |mut parents, dep| -> Result<_> {
             let parent = rows
                 .get(dep)
                 .ok_or("missing compiler prerequisite receipt")?;
@@ -1197,7 +1296,8 @@ pub(crate) mod runtime {
                 field(parent, "cache_id")?,
                 field(parent, "sha256")?
             ]));
-        }
+            Ok(parents)
+        })?;
         Ok(fingerprint(&json!([
             "lean-compiler-checkpoint-v3",
             key,
@@ -1205,11 +1305,12 @@ pub(crate) mod runtime {
         ]))?)
     }
 
+    // verus-boundary 5656260b10fee9dbdee107a5c10614275b2b337f36d8e250c8bd973bbd4d53cf Project unit, receipts and context presence from JSON for pending and pending_output, supplying the original row and cache_id serializers.
     pub(crate) fn pending_unit(plan: &Value, receipts: &Value, key: &str) -> Result<Value> {
         let checked = checked(plan, receipts)?;
         let entries = checked.as_object().ok_or("invalid compiler receipts")?;
         let unit = units(plan)?.get(key).ok_or("unknown compiler unit")?;
-        if !pending(
+        let eligible = pending(
             entries.contains_key(key),
             key,
             || unit_identity(plan, unit),
@@ -1218,14 +1319,17 @@ pub(crate) mod runtime {
                     entries.contains_key(name)
                 }))
             },
-        )? {
-            return Err("unit is complete or differs from the assignment".into());
-        }
-        let mut row = unit_row(key, unit)?;
-        if unit.get("context").is_some() {
-            row["cache_id"] = json!(checkpoint_id(unit, key, entries)?);
-        }
-        Ok(row)
+        )?;
+        pending_output(
+            eligible,
+            unit.get("context").is_some(),
+            || unit_row(key, unit),
+            |mut row| {
+                row["cache_id"] = json!(checkpoint_id(unit, key, entries)?);
+                Ok(row)
+            },
+            || "unit is complete or differs from the assignment".into(),
+        )
     }
 
     // verus-boundary ae37064b76d1bde6341c9bd2171c5bc02c7cfb9eff4f5220f6cd40d45fcd628c Supply serde field equality, address bytes and version length to planned_fields, address and valid_result.
@@ -1609,6 +1713,71 @@ pub(crate) mod runtime {
         assert_eq!(
             restore(&[0], 0),
             Err("compiler restore scope exceeds module count".into())
+        );
+    }
+
+    #[test]
+    fn pending_preserves_context_presence_and_sorted_parent_bytes() {
+        use sha2::{Digest, Sha256};
+        let hash = |v: Value| format!("{:x}", Sha256::digest(serde_json::to_vec(&v).unwrap()));
+        let mut plan = json!({"mathlib":"M","targets":{"A":{"key":"a"},"B":{"key":"b"}},
+            "compiler_dag":{"units":{}}});
+        let mut unit = json!({"members":["B","A"],"deps":[]});
+        let v2 = hash(json!([
+            "lean-compiler-unit-v2",
+            "M",
+            [["A", "a"], ["B", "b"]]
+        ]));
+        let v3 = hash(json!([
+            "lean-compiler-unit-v3",
+            "M",
+            [["A", "a"], ["B", "b"]],
+            false
+        ]));
+        let pending = |plan: &mut Value, unit: &Value, key: &str| {
+            plan["compiler_dag"]["units"] = json!({(key):unit});
+            pending_unit(plan, &json!({}), key)
+        };
+        let legacy = pending(&mut plan, &unit, &v2).unwrap();
+        assert_eq!(legacy["members"], json!(["A", "B"]));
+        assert!(legacy.get("cache_id").is_none());
+        unit["context"] = Value::Null;
+        let explicit_null = pending(&mut plan, &unit, &v2).unwrap();
+        assert_eq!(
+            explicit_null["cache_id"],
+            hash(json!(["lean-compiler-checkpoint-v3", v2, []]))
+        );
+        unit["context"] = json!(false);
+        assert!(pending(&mut plan, &unit, &v2).is_err());
+        let current = pending(&mut plan, &unit, &v3).unwrap();
+        assert_eq!(
+            current["cache_id"],
+            hash(json!(["lean-compiler-checkpoint-v3", v3, []]))
+        );
+        unit["deps"] = json!(["Z", "Q"]);
+        assert!(pending(&mut plan, &unit, &v3).is_err());
+        let mut parents =
+            json!({"Q":{"cache_id":"id1","sha256":"q"},"Z":{"cache_id":"id2","sha256":"z"}});
+        let expected = hash(json!([
+            "lean-compiler-checkpoint-v3",
+            v3,
+            [["Q", "id1", "q"], ["Z", "id2", "z"]]
+        ]));
+        assert_eq!(
+            checkpoint_id(&unit, &v3, parents.as_object().unwrap()).unwrap(),
+            expected
+        );
+        parents["Z"]["sha256"] = json!("x");
+        assert_ne!(
+            checkpoint_id(&unit, &v3, parents.as_object().unwrap()).unwrap(),
+            expected
+        );
+        parents.as_object_mut().unwrap().remove("Q");
+        assert_eq!(
+            checkpoint_id(&unit, &v3, parents.as_object().unwrap())
+                .unwrap_err()
+                .to_string(),
+            "missing compiler prerequisite receipt"
         );
     }
 
