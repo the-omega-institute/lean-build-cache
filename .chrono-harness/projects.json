@@ -383,6 +383,7 @@
             "partial_compiler_receipts",
             "compiler_receipt_scopes",
             "ready_compiler_batches",
+            "schedule_compiler_units",
             "compose_compiler_matrix",
             "select_compiler_matrix",
             "--exact"
@@ -423,6 +424,7 @@
             "plan_action::",
             "compiler_writer::compiler_plan_limit_does_not_expand_layout_or_catalog",
             "compiler_ready::runtime::tests::",
+            "compiler_schedule::runtime::tests::",
             "publication_action::",
             "compiler_matrix::",
             "compiler_receipts::runtime::",
