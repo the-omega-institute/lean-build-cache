@@ -245,6 +245,7 @@ pub(crate) mod runtime {
 
     struct Publisher(PathBuf);
 
+    // verus-boundary 9355a9658585b1ceb754dc3d806975f374014d28634c3a0c2b06785ce08e1cb8 Forward a process, filesystem or JSON diagnostic to stderr and return the action failure code.
     fn failed(error: impl std::fmt::Display) -> i32 {
         eprintln!("module-plan: {error}");
         1
@@ -252,6 +253,7 @@ pub(crate) mod runtime {
 
     // execFileSync captures stdout only. Always close the pipe and join the child
     // before accepting any bytes or considering the replay-miss exit status.
+    // verus-boundary 3affc482b7a9a0588a20c14beb67f06fcf1dc719803562257361394d7a3baa36 Bound the child stdout pipe, reap the process and forward its exit status or I/O error. The caller decides whether status 3 is a replay miss.
     pub(crate) fn capture(command: &mut Command, limit: usize) -> Result<Vec<u8>, i32> {
         let mut process = command
             .stdin(Stdio::null())
@@ -282,6 +284,7 @@ pub(crate) mod runtime {
     impl PlanPublisher for Publisher {
         type Saved = Value;
 
+        // verus-boundary 2b2854e49313e014863b76d6630342c6bcf643cffa5a35d594f20d3e685928d8 Return the current executable's OS path as UTF-8 for the verified absolute-path check.
         fn which(&mut self, _: &str) -> Result<String, i32> {
             env::current_exe()
                 .map_err(failed)?
@@ -290,6 +293,7 @@ pub(crate) mod runtime {
                 .map_err(|_| failed("invalid publication binary path"))
         }
 
+        // verus-boundary 5c4bd9d6dcb4ab1414d1d1858ea80ae30f81176d9da0c5adc8f9ad012f8610a1 Invoke the pinned module-request process and decode its args and checkout fields for run_module_cache.
         fn module_request(
             &mut self,
             tool: &str,
@@ -304,6 +308,7 @@ pub(crate) mod runtime {
             Ok((args, planned["checkout"] == true))
         }
 
+        // verus-boundary 4fbeac102bcf04a2bbe9e925cacb91c7e0c94e873cb747a830123baef7e6aa9f Capture the pinned replay command's stdout and status with the supplied maximum buffer.
         fn replay_compiler_plan(
             &mut self,
             tool: &str,
@@ -318,10 +323,12 @@ pub(crate) mod runtime {
             )
         }
 
+        // verus-boundary b32e31db41aedf5bbc064085fec33024bbbb6b2fd3f1b238b594b9a240e7b4ea Deserialize the observed bytes through serde_json before any plan file operation.
         fn parse(&mut self, bytes: &[u8]) -> Result<Self::Saved, i32> {
             serde_json::from_slice(bytes).map_err(failed)
         }
 
+        // verus-boundary b273890210cffd974ce846e8780f6ffe5b62f114580ec43502c608114e415442 Decode the persisted JSON object and array lengths for the action output.
         fn counts(&mut self, saved: Self::Saved) -> Result<(usize, usize), i32> {
             let shards = saved["shards"]
                 .as_object()
@@ -332,14 +339,17 @@ pub(crate) mod runtime {
             Ok((shards.len(), lanes.len()))
         }
 
+        // verus-boundary 4b7ec2effc00cc9d3460c5bfec8b8897f11891c6489a5236db2adef977e02ab8 Write the supplied bytes to the runner temporary file selected by run_module_cache.
         fn write_file(&mut self, name: &str, data: &[u8]) -> Result<(), i32> {
             fs::write(self.0.join(name), data).map_err(failed)
         }
 
+        // verus-boundary 0d1be8d9559d75562306bcd7ea5b34dd781631fdbd143307077dbc7a8cf4d5cb Atomically rename the temporary plan in the runner directory and forward the OS result.
         fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
             fs::rename(self.0.join(from), self.0.join(to)).map_err(failed)
         }
 
+        // verus-boundary 42e61cfd933a6d5ac12aefe99c62707f0f9d42ba9a9d35897a2be156e2ba32d5 Run the pinned checkout command with the supplied environment and forward its exit status.
         fn plan_compiler_checkout(
             &mut self,
             tool: &str,
@@ -360,6 +370,7 @@ pub(crate) mod runtime {
         }
     }
 
+    // verus-boundary f6da605ef207c94d9b7e2ac691df9f07f6bc5ae15ba18ad29c67050d0eaf619d Adapt runner environment strings and print the verified run_module_cache return value as action output or exit code.
     pub(crate) fn job() -> ExitCode {
         let Some(temp) = env::var_os("RUNNER_TEMP") else {
             eprintln!("module-plan: missing runner temp");
@@ -380,7 +391,8 @@ pub(crate) mod runtime {
     }
 }
 
-#[cfg(all(test, not(verus_keep_ghost)))]
+#[cfg(test)]
+#[cfg(not(verus_keep_ghost))]
 mod tests {
     use super::*;
     // Copyright 2026 The Omega Institute. Apache-2.0.
