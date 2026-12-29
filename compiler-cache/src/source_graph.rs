@@ -1489,6 +1489,191 @@ impl<P: LakePath> SourcePrefixes<P> {
     }
 }
 
+type HeaderOutput<E> = Result<(bool, Vec<u8>), E>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+// Each input line uses the workspace-relative spelling from its own
+// inventory row, in exactly the order the caller will zip with the result.
+spec fn joined_lines(paths:Seq<&str>)->Seq<char>
+    decreases paths.len()
+{
+    if paths.len()==0 {Seq::empty()} else {(joined_lines(paths.drop_last())+paths.last()@).push('\n')}
+}
+
+#[verifier::prophetic]
+spec fn header_lines<'a,L:Fn(&String)->Option<&'a str>>(names:Seq<String>,lookup:&L,lines:Seq<char>)->bool {
+    exists|paths:Seq<&'a str>| paths.len()==names.len() && #[trigger] joined_lines(paths)==lines &&
+        (forall|i:int| 0<=i<names.len() ==> #[trigger] lookup.ensures((&names[i],),Some(paths[i])))
+}
+
+#[verifier::prophetic]
+spec fn header_reply<T,E,D:FnOnce(&Vec<u8>)->Result<Vec<T>,E>,B:Fn(&'static str)->E>(
+    count:usize, reply:HeaderOutput<E>, decode:D, bad:&B, out:Result<Vec<T>,E>
+)->bool {
+    match reply {
+        Err(e)=>out==Err::<Vec<T>,E>(e),
+        Ok((success,stdout))=>if !success {
+            out matches Err(e) && bad.ensures(("Lean header reader failed",),e)
+        } else {
+            exists|decoded:Result<Vec<T>,E>| #[trigger] decode.ensures((&stdout,),decoded) &&
+            match decoded {
+                Err(e)=>out==Err::<Vec<T>,E>(e),
+                Ok(readings)=>if 1<=count<=512 && readings.len()==count {out==Ok::<Vec<T>,E>(readings)}
+                    else {out matches Err(e) && bad.ensures(("wrong number of Lean headers",),e)},
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|n:&String| #[trigger] lookup.requires((n,)),
+        forall|s:&'static str| #[trigger] bad.requires((s,)),
+    ensures
+        out matches Ok(lines) ==> header_lines(names@,lookup,lines@),
+        out matches Err(e) ==> bad.ensures(("missing module source",),e) &&
+            exists|j:int| 0<=j<names.len() && #[trigger] lookup.ensures((&names@[j],),None),
+))]
+fn header_input<'a, L: Fn(&String) -> Option<&'a str>, E, B: Fn(&'static str) -> E>(
+    names: &[String],
+    lookup: &L,
+    bad: &B,
+) -> Result<String, E> {
+    let mut input = String::new();
+    #[cfg(verus_keep_ghost)]
+    let mut paths: Ghost<Seq<&'a str>> = verus_exec_expr!(Ghost(Seq::empty()));
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=names.len(),paths@.len()==i,joined_lines(paths@)==input@,
+            forall|j:int| 0<=j<i ==> #[trigger] lookup.ensures((&names@[j],),Some(paths@[j])),
+            forall|n:&String| #[trigger] lookup.requires((n,)),
+            forall|s:&'static str| #[trigger] bad.requires((s,)),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        let Some(path) = lookup(&names[i]) else {
+            return Err(bad("missing module source"));
+        };
+        input.push_str(path);
+        input.push('\n');
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_seqs_equal!(paths@.push(path).drop_last(),paths@);
+            assert(paths@.push(path).last()==path);
+            *paths.borrow_mut()=paths@.push(path);
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(header_lines(names@,lookup,input@));}
+    Ok(input)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|s:&'static str| #[trigger] bad.requires((s,)),
+        forall|data:&Vec<u8>| #[trigger] decode.requires((data,)),
+    ensures header_reply(count,reply,decode,bad,out),
+        out matches Ok(rows) ==> rows.len()==count && 1<=count<=512 && reply.is_ok() && reply->Ok_0.0,
+))]
+fn read_headers<T, E, D: FnOnce(&Vec<u8>) -> Result<Vec<T>, E>, B: Fn(&'static str) -> E>(
+    count: usize,
+    reply: HeaderOutput<E>,
+    decode: D,
+    bad: &B,
+) -> Result<Vec<T>, E> {
+    let (success, stdout) = reply?;
+    if !success {
+        return Err(bad("Lean header reader failed"));
+    }
+    let rows = decode(&stdout)?;
+    if !complete(count, rows.len()) {
+        return Err(bad("wrong number of Lean headers"));
+    }
+    Ok(rows)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|n:&String| #[trigger] lookup.requires((n,)),
+        forall|msg:&'static str| #[trigger] bad.requires((msg,)),
+        forall|data:&Vec<u8>| #[trigger] decode.requires((data,)),
+        forall|input:&str,args:[&str;2],cmd:&str| #[trigger] run.requires((cmd,args,input)),
+    ensures
+        out matches Ok(rows) ==> 1<=rows.len()<=512 && rows.len()==names.len(),
+        (out matches Err(e) && bad.ensures(("missing module source",),e) &&
+            exists|i:int| 0<=i<names.len() && #[trigger] lookup.ensures((&names@[i],),None))
+        || (exists|input:&str,args:[&str;2],reply:HeaderOutput<E>|
+            #[trigger] run.ensures(("lean",args,input),reply) &&
+            args[0]=="--deps-json" && args[1]=="--stdin" &&
+            header_lines(names@,&lookup,input@) && header_reply(names.len(),reply,decode,&bad,out)),
+))]
+fn query_headers<'a, T, E, L, R, D, B>(
+    names: &[String],
+    lookup: L,
+    run: R,
+    decode: D,
+    bad: B,
+) -> Result<Vec<T>, E>
+where
+    L: Fn(&String) -> Option<&'a str>,
+    R: FnOnce(&str, [&str; 2], &str) -> HeaderOutput<E>,
+    D: FnOnce(&Vec<u8>) -> Result<Vec<T>, E>,
+    B: Fn(&'static str) -> E,
+{
+    let input = header_input(names, &lookup, &bad)?;
+    let reply = run("lean", ["--deps-json", "--stdin"], &input);
+    read_headers(names.len(), reply, decode, &bad)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code =>
+    requires forall|data:V| #[trigger] stdout.requires((data,)),
+        forall|e:E| #[trigger] stderr.requires((e,)),
+    ensures match result {
+        Ok((data,_))=>code==0 && stdout.ensures((data,),()),
+        Err(e)=>code==1 && stderr.ensures((e,),()),
+    },
+))]
+fn emit<V, P, E, O: FnOnce(V), F: FnOnce(E)>(
+    result: Result<(V, P), E>,
+    stdout: O,
+    stderr: F,
+) -> u8 {
+    match result {
+        Ok((data, _)) => {
+            stdout(data);
+            0
+        }
+        Err(err) => {
+            stderr(err);
+            1
+        }
+    }
+}
+
+// Both std results have already been collected. A failed writer takes
+// precedence over a failed child wait, as in the original scoped join.
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    out==match write {Err(e)=>Err(e),Ok(())=>wait},
+))]
+fn joined_output<T, E>(write: Result<(), E>, wait: Result<T, E>) -> Result<T, E> {
+    write?;
+    wait
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    out==match declared {
+        Err(e)=>Err(e),
+        Ok(Some(dir))=>Ok(dir),
+        Ok(None)=>Ok(P::from_text(INTERFACE@)),
+    },
+))]
+fn interface_directory<P: LakePath>(declared: PathResult<P, Option<P>>) -> PathResult<P, P> {
+    match declared? {
+        Some(dir) => Ok(dir),
+        None => Ok(P::path_text(INTERFACE)),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1546,6 +1731,20 @@ pub mod runtime {
     #[cfg(test)]
     #[test]
     fn single_package_preserves_overlay_and_pin_failures() {
+        assert_eq!(
+            interface_directory::<PathBuf>(Ok(None)).unwrap(),
+            Path::new(INTERFACE)
+        );
+        assert_eq!(
+            interface_directory::<PathBuf>(Ok(Some("other".into()))).unwrap(),
+            Path::new("other")
+        );
+        assert_eq!(
+            interface_directory::<PathBuf>(Err("broken binding".into()))
+                .unwrap_err()
+                .to_string(),
+            "broken binding"
+        );
         let absent = |_: &str| Ok::<bool, &str>(false);
         assert_eq!(
             single_package(false, false, false, &absent, &|| false),
@@ -1697,6 +1896,7 @@ pub mod runtime {
         )
     }
 
+    // verus-boundary bc0f0922ebf898a59c0f300b496ea0f74049cb2510307846e4165da14b22ab92 Stream the std reader to sha2 via io::copy, propagate its read error and format the digest as lowercase hexadecimal.
     pub(crate) fn digest(mut reader: impl io::Read) -> Result<String> {
         let mut hash = Sha256::new();
         io::copy(&mut reader, &mut hash)?;
@@ -1722,8 +1922,9 @@ pub mod runtime {
         sources: Vec<PathBuf>,
     }
 
+    // verus-boundary f7e88187799bf14e09eee60c5a53730792c88f526d1421a6d0db2d38ab436762 Project the native binding result and its config_dir field to interface_directory, preserving lookup errors.
     pub(crate) fn interface_config(root: &Path) -> Result<PathBuf> {
-        Ok(interface_binding(root)?.map_or_else(|| PathBuf::from(INTERFACE), |b| b.config_dir))
+        interface_directory(interface_binding(root).map(|binding| binding.map(|b| b.config_dir)))
     }
 
     fn interface_binding(root: &Path) -> Result<Option<Binding>> {
@@ -2302,7 +2503,7 @@ pub mod runtime {
         Ok(Inventory {
             modules,
             release_roots,
-            config_dir: binding.map_or_else(|| PathBuf::from(INTERFACE), |b| b.config_dir),
+            config_dir: interface_directory(Ok(binding.map(|b| b.config_dir)))?,
         })
     }
 
@@ -2331,6 +2532,121 @@ pub mod runtime {
     mod tests {
         use super::*;
         use crate::module_promotion::runtime::Scratch;
+
+        #[test]
+        fn lean_headers_preserve_order_and_fail_closed() {
+            assert_eq!(
+                joined_output::<(), _>(Err("writer"), Err("wait")),
+                Err("writer")
+            );
+            assert_eq!(joined_output::<(), _>(Ok(()), Err("wait")), Err("wait"));
+            assert_eq!(joined_output(Ok::<(), &str>(()), Ok(37)), Ok(37));
+            let mut output = None;
+            assert_eq!(
+                emit(
+                    Ok::<_, &str>(("data", "config")),
+                    |data| output = Some(data),
+                    |_| panic!("unexpected stderr")
+                ),
+                0
+            );
+            assert_eq!(output, Some("data"));
+            let mut diagnostic = None;
+            assert_eq!(
+                emit(
+                    Err::<(&str, &str), _>("failure"),
+                    |_| panic!("unexpected stdout"),
+                    |e| diagnostic = Some(e)
+                ),
+                1
+            );
+            assert_eq!(diagnostic, Some("failure"));
+            let inventory = Inventory {
+                modules: BTreeMap::from([
+                    ("A".to_owned(), json!({"source":"../../src/A.lean"})),
+                    ("B".to_owned(), json!({"source":"src/B.lean"})),
+                    ("missing".to_owned(), json!({})),
+                ]),
+                release_roots: Names::new(),
+                config_dir: PathBuf::new(),
+            };
+            let names = ["B".to_owned(), "A".to_owned()];
+            let first = json!({"errors":[],"result":{"imports":[{"module":"A"}]}});
+            let second = json!({"errors":[],"result":{"imports":[]}});
+            let output = json!({"imports":[first,second]}).to_string().into_bytes();
+            let readings = headers(&names, &inventory, |cmd, args, stdin| {
+                assert_eq!(cmd, "lean");
+                assert_eq!(args, ["--deps-json", "--stdin"]);
+                assert_eq!(stdin, "src/B.lean\n../../src/A.lean\n");
+                Ok((true, output.clone()))
+            })
+            .unwrap();
+            assert_eq!(readings[0].result.as_ref().unwrap().imports[0].module, "A");
+            assert!(readings[1].result.as_ref().unwrap().imports.is_empty());
+            let err = |result: Result<Vec<Reading>>| {
+                result
+                    .err()
+                    .expect("unexpected header acceptance")
+                    .to_string()
+            };
+            assert_eq!(
+                err(headers(
+                    &["A".to_owned(), "missing".to_owned()],
+                    &inventory,
+                    |_, _, _| panic!("must not spawn with missing source")
+                )),
+                "missing module source"
+            );
+            assert_eq!(
+                err(headers(&names, &inventory, |_, _, _| Err(
+                    "mock pipe error".into()
+                ))),
+                "mock pipe error"
+            );
+            assert_eq!(
+                err(headers(&names, &inventory, |_, _, _| Ok((
+                    false,
+                    b"{".to_vec()
+                )))),
+                "Lean header reader failed"
+            );
+            let malformed = headers(&names, &inventory, |_, _, _| Ok((true, b"{".to_vec())))
+                .err()
+                .unwrap();
+            assert!(malformed.is::<serde_json::Error>());
+            assert_eq!(
+                err(headers(&names[..1], &inventory, |_, _, _| Ok((
+                    true,
+                    output.clone()
+                )))),
+                "wrong number of Lean headers"
+            );
+            assert_eq!(
+                err(headers(
+                    &[names[0].clone(), names[1].clone(), names[0].clone()],
+                    &inventory,
+                    |_, _, _| Ok((true, output.clone()))
+                )),
+                "wrong number of Lean headers"
+            );
+            for n in [1, 512, 513, 0] {
+                assert_eq!(batch_size(n), n.min(512));
+                let batch = vec!["B".to_owned(); n];
+                let data = json!({"imports":vec![second.clone();n]})
+                    .to_string()
+                    .into_bytes();
+                let result = headers(&batch, &inventory, |_, _, input| {
+                    assert_eq!(input, "src/B.lean\n".repeat(n));
+                    Ok((true, data))
+                });
+                if (1..=512).contains(&n) {
+                    assert_eq!(result.unwrap().len(), n);
+                } else {
+                    assert!(result.is_err(), "accepted {n} headers");
+                    assert_eq!(err(result), "wrong number of Lean headers");
+                }
+            }
+        }
 
         fn scan(
             root: &Path,
@@ -2362,6 +2678,21 @@ pub mod runtime {
             let top = dir.0.canonicalize().unwrap();
             let root = top.join("work/check");
             file(&top, "src/A.lean");
+            assert_eq!(
+                digest(fs::File::open(top.join("src/A.lean")).unwrap()).unwrap(),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            );
+            assert_eq!(
+                digest("abc".as_bytes()).unwrap(),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            );
+            struct ReadFailure;
+            impl io::Read for ReadFailure {
+                fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                    Err(io::Error::other("read failure"))
+                }
+            }
+            assert_eq!(digest(ReadFailure).unwrap_err().to_string(), "read failure");
             file(&top, "src/Outside.lean");
             file(&root, "src/A.lean");
             let config =
@@ -2608,18 +2939,25 @@ pub mod runtime {
         }
     }
 
-    fn headers(names: &[String], inventory: &Inventory) -> Result<Vec<Reading>> {
-        let mut input = String::new();
-        for name in names {
-            input.push_str(
-                inventory.modules[name]["source"]
-                    .as_str()
-                    .ok_or("missing module source")?,
-            );
-            input.push('\n');
-        }
-        let mut child = Command::new("lean")
-            .args(["--deps-json", "--stdin"])
+    // verus-boundary 25b41d64228f096f67621f05fabd836a830462d235902381544f1930635abe92 Supply BTreeMap and JSON source observations, the process handle and serde imports decoder to query_headers.
+    fn headers(
+        names: &[String],
+        inventory: &Inventory,
+        run: impl FnOnce(&str, [&str; 2], &str) -> Result<(bool, Vec<u8>)>,
+    ) -> Result<Vec<Reading>> {
+        query_headers(
+            names,
+            |name| inventory.modules[name]["source"].as_str(),
+            run,
+            |bytes| Ok(serde_json::from_slice::<Readings>(bytes)?.imports),
+            |msg| msg.into(),
+        )
+    }
+
+    // verus-boundary 5fe41de7deedc1bff5a27974fe9fb867edd6efb99aca93a1816a9f9d832665c9 Spawn the supplied command, write its piped stdin, join the scoped writer and wait for stdout and exit status. Route the two IO results through joined_output.
+    fn lean_output(cmd: &str, args: [&str; 2], input: &str) -> Result<(bool, Vec<u8>)> {
+        let mut child = Command::new(cmd)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -2627,19 +2965,13 @@ pub mod runtime {
         let output = std::thread::scope(|scope| -> Result<_> {
             let writer = scope.spawn(move || stdin.write_all(input.as_bytes()));
             let out = child.wait_with_output();
-            writer.join().map_err(|_| "header writer failed")??;
-            Ok(out?)
+            let write = writer.join().map_err(|_| "header writer failed")?;
+            Ok(joined_output(write, out)?)
         })?;
-        if !output.status.success() {
-            return Err("Lean header reader failed".into());
-        }
-        let data: Readings = serde_json::from_slice(&output.stdout)?;
-        if !complete(names.len(), data.imports.len()) {
-            return Err("wrong number of Lean headers".into());
-        }
-        Ok(data.imports)
+        Ok((output.status.success(), output.stdout))
     }
 
+    // verus-boundary 0be472295d04a0e4ae1ab4cf4e97740388ee37b6841a89dba189a1fb7c6c52cf Forward the native argument slice unchanged to graph_for in the original non-planning mode.
     pub(crate) fn graph(args: &[OsString]) -> Result<(Value, PathBuf)> {
         graph_for(args, false)
     }
@@ -2678,7 +3010,7 @@ pub mod runtime {
         while !pending.is_empty() {
             let wave: Vec<_> = std::mem::take(&mut pending).into_iter().collect();
             for batch in wave.chunks(batch_size(wave.len())) {
-                let readings = headers(batch, &inv)?;
+                let readings = headers(batch, &inv, lean_output)?;
                 for (name, header) in batch.iter().zip(readings) {
                     if !header.errors.is_empty() {
                         return Err(format!("invalid Lean header: {name}").into());
@@ -2713,16 +3045,12 @@ pub mod runtime {
         ))
     }
 
+    // verus-boundary 580d3748a1a45baada6d13ca139a5ccfb91c509be96193dd7bce66c6769df068 Connect the graph result and native output streams to emit and convert its verified status to ExitCode.
     pub fn run(args: &[OsString]) -> ExitCode {
-        match graph(args) {
-            Ok((data, _)) => {
-                println!("{data}");
-                ExitCode::SUCCESS
-            }
-            Err(err) => {
-                eprintln!("{err}");
-                ExitCode::FAILURE
-            }
-        }
+        ExitCode::from(emit(
+            graph(args),
+            |data| println!("{data}"),
+            |err| eprintln!("{err}"),
+        ))
     }
 }
