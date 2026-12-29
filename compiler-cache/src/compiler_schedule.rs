@@ -55,13 +55,11 @@ pub mod runtime {
 
     #[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
     #[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
-    struct Selection {
-        #[cfg(not(verus_keep_ghost))]
-        plan: Value,
+    struct Selection<V> {
+        plan: V,
         graph: Graph,
         cold: Names,
-        #[cfg(not(verus_keep_ghost))]
-        seeds: Value,
+        seeds: V,
         foundation: Names,
         basis: Names,
     }
@@ -69,7 +67,7 @@ pub mod runtime {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Request {
-        selection: Selection,
+        selection: Selection<Value>,
         modules: Rows,
         workers: usize,
     }
@@ -613,6 +611,7 @@ pub mod runtime {
     // Standard collections expose their values by String content. The verified
     // callers perform the edge checks, decrements and grouping decisions.
     trait ScheduleOps: Sized {
+        spec fn graph_names(graph:&Graph)->Seq<&String>;
         type Sorted;
         spec fn rest(it:&Self::Sorted)->Seq<Name>;
         spec fn ascending(keys:Set<Name>)->Seq<Name>;
@@ -664,6 +663,10 @@ pub mod runtime {
             ensures final(keys).deep_view()==old(keys).deep_view().union(other.deep_view());
         fn copy(keys:&Names) -> (r: Names)
             ensures r.deep_view()==keys.deep_view();
+        fn sorted_names(graph:&Graph) -> (r: Vec<&String>)
+            ensures names_of(r@)==graph.deep_view().dom(),unique(r@),r@==Self::graph_names(graph);
+        fn subset(left:&Names,right:&Names) -> (r: bool)
+            ensures r==left.deep_view().subset_of(right.deep_view());
     }
     }
 
@@ -693,6 +696,8 @@ pub mod runtime {
         fn remove(ready: &mut Names, key: &String) -> bool;
         fn extend(keys: &mut Names, other: Names) -> ();
         fn copy(keys: &Names) -> Names;
+        fn sorted_names(graph: &Graph) -> Vec<&String>;
+        fn subset(left: &Names, right: &Names) -> bool;
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -789,6 +794,14 @@ pub mod runtime {
         // verus-boundary a56f5a96f7138021f40e3ee37e4267d18962add07b38524c8be46a364c41926b Clone the std BTreeSet without changing its String keys.
         fn copy(keys: &Names) -> Names {
             keys.clone()
+        }
+        // verus-boundary 0b8948b648803fec9d6c27dd328940078c552f97616341f36c9ddeaa40a47dbc Collect all std BTreeMap String keys once in map order.
+        fn sorted_names(graph: &Graph) -> Vec<&String> {
+            graph.keys().collect()
+        }
+        // verus-boundary 8459f19e86fd9591e6628451a7b421ec246b1fe83401879eecdd9649e21e5c4e Observe the standard BTreeSet subset relation by String value.
+        fn subset(left: &Names, right: &Names) -> bool {
+            left.is_subset(right)
         }
     }
 
@@ -1152,7 +1165,7 @@ pub mod runtime {
         }
     }
 
-    spec fn grouped<T:ScheduleOps>(sel:&Selection,parents:&Graph,workers:usize,out:ScheduleResult<Vec<Names>>)->bool {
+    spec fn grouped<T:ScheduleOps,V>(sel:&Selection<V>,parents:&Graph,workers:usize,out:ScheduleResult<Vec<Names>>)->bool {
         let f=sel.foundation.deep_view().intersect(sel.cold.deep_view());
         let a=T::first_of(f);
         let g=collapse(T::ordered(&sel.cold),parents.deep_view(),f,a,Map::empty());
@@ -1242,10 +1255,10 @@ pub mod runtime {
 
     #[cfg_attr(verus_keep_ghost,verus_spec(out =>
         requires sel.cold.deep_view().subset_of(parents.deep_view().dom()),
-        ensures grouped::<T>(sel,parents,workers,out),
+        ensures grouped::<T,V>(sel,parents,workers,out),
     ))]
-    fn groups<T: ScheduleOps>(
-        sel: &Selection,
+    fn groups<T: ScheduleOps, V>(
+        sel: &Selection<V>,
         parents: &Graph,
         workers: usize,
     ) -> ScheduleResult<Vec<Names>> {
@@ -1353,6 +1366,312 @@ pub mod runtime {
         }
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait PlanValue: Sized {
+        type Fields;
+        spec fn object_view(&self)->Option<&Self::Fields>;
+        spec fn at(&self,key:Name)->&Self;
+        spec fn item(&self,key:Name)->Option<&Self>;
+        spec fn as_text(&self)->Option<&str>;
+        spec fn array_size(&self)->Option<usize>;
+        spec fn field_names(targets:&Self::Fields)->Set<Name>;
+        spec fn string_key(targets:&Self::Fields,n:Name)->bool;
+        spec fn module_at(modules:&BTreeMap<String,Self>,name:Name)->Option<&Self>;
+        fn object(&self) -> (r: Option<&Self::Fields>)
+            ensures r==self.object_view();
+        fn field<'a>(&'a self,key:&str) -> (r: &'a Self)
+            ensures r==self.at(key@);
+        fn lookup<'a>(&'a self,key:&str) -> (r: Option<&'a Self>)
+            ensures r==self.item(key@);
+        fn text(&self) -> (r: Option<&str>)
+            ensures r==self.as_text();
+        fn array_len(&self) -> (r: Option<usize>)
+            ensures r==self.array_size();
+        fn same_names(targets:&Self::Fields,graph:&Graph) -> (r: bool)
+            ensures r==(Self::field_names(targets)==graph.deep_view().dom());
+        fn key_is_string(targets:&Self::Fields,n:&String) -> (r: bool)
+            requires Self::field_names(targets).contains(n@), ensures r==Self::string_key(targets,n@);
+        fn module<'a>(modules:&'a BTreeMap<String,Self>,name:&String) -> (r: Option<&'a Self>)
+            ensures r==Self::module_at(modules,name@);
+    }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait PlanValue: Sized {
+        type Fields;
+        fn object(&self) -> Option<&Self::Fields>;
+        fn field<'a>(&'a self, key: &str) -> &'a Self;
+        fn lookup<'a>(&'a self, key: &str) -> Option<&'a Self>;
+        fn text(&self) -> Option<&str>;
+        fn array_len(&self) -> Option<usize>;
+        fn same_names(targets: &Self::Fields, graph: &Graph) -> bool;
+        fn key_is_string(targets: &Self::Fields, n: &String) -> bool;
+        fn module<'a>(modules: &'a BTreeMap<String, Self>, name: &String) -> Option<&'a Self>;
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl PlanValue for Value {
+        type Fields = serde_json::Map<String, Value>;
+        // verus-boundary 92bb66e0b8425d6cb983d6b03b80061fc8d85c3f75d4b2227daedc0bac98ea51 Observe serde_json object access, returning None for any other JSON type.
+        fn object(&self) -> Option<&Self::Fields> {
+            self.as_object()
+        }
+        // verus-boundary 3fda317d82ca64cc3f51543a1659a0a958101109a76228b56d96f22318253150 Use serde_json string indexing, which projects a missing field to JSON null.
+        fn field<'a>(&'a self, key: &str) -> &'a Self {
+            &self[key]
+        }
+        // verus-boundary 9d8408f5632942a05efd489bc805c256f52da9ccc8cd83fdd4f9d4f94a32f835 Observe serde_json get, distinguishing missing fields from an explicit JSON null.
+        fn lookup<'a>(&'a self, key: &str) -> Option<&'a Self> {
+            self.get(key)
+        }
+        // verus-boundary 1f5b57213b2f67e600a05d87a866be48001338d1fa65887283ab8ac22de3f865 Borrow a JSON string with serde_json as_str without converting any other type.
+        fn text(&self) -> Option<&str> {
+            self.as_str()
+        }
+        // verus-boundary 64e55daf673d287ac801be34869197f6c284646e9c508f9c3401c11c70d7a345 Observe the length of a serde_json array, preserving None on other input types.
+        fn array_len(&self) -> Option<usize> {
+            self.as_array().map(Vec::len)
+        }
+        // verus-boundary be9dea17b39728b9d53e1f8d0f6dabf48b3ddb0a8c99daf95b178252893381d8 Compare ordered keys using std Iterator::eq. The locked serde_json Map and BTreeMap both use String key order.
+        fn same_names(targets: &Self::Fields, graph: &Graph) -> bool {
+            targets.keys().eq(graph.keys())
+        }
+        // verus-boundary 98705cf590eb521199336a19235688e79def9c7749ee9be3d79f9fb9eda29819 Observe the serde_json type of the key field at a previously checked target name.
+        fn key_is_string(targets: &Self::Fields, n: &String) -> bool {
+            targets[n]["key"].is_string()
+        }
+        // verus-boundary 5b3f283bd3d759c8cd552848ab20d6ea4cbac01ab3ee74a50e3253f44041487e Return the optional std BTreeMap entry by exact String value.
+        fn module<'a>(modules: &'a BTreeMap<String, Self>, name: &String) -> Option<&'a Self> {
+            modules.get(name)
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn archive_value<V:PlanValue>(seeds:&V,key:Name)->ScheduleResult<Option<&str>> {
+        match seeds.at("owners"@).item(key) {
+            None=>Ok(None),
+            Some(owner)=>match owner.as_text() {
+                None=>Err("invalid seed address"),
+                Some(addr)=>match seeds.at("rows"@).at(addr@).at("sha256"@).as_text() {
+                    None=>Err("missing seed archive digest"),
+                    Some(digest)=>Ok(Some(digest)),
+                }
+            }
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==archive_value(seeds,key@)))]
+    fn seed_archive<'a, V: PlanValue>(
+        seeds: &'a V,
+        key: &String,
+    ) -> ScheduleResult<Option<&'a str>> {
+        if let Some(addr) = seeds.field("owners").lookup(key.as_str()) {
+            let Some(addr) = addr.text() else {
+                return Err("invalid seed address");
+            };
+            let Some(sha) = seeds.field("rows").field(addr).field("sha256").text() else {
+                return Err("missing seed archive digest");
+            };
+            Ok(Some(sha))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn module_ok<V:PlanValue>(targets:&V::Fields,modules:&BTreeMap<String,V>,name:Name)->bool {
+        V::module_at(modules,name) is Some && V::string_key(targets,name)
+    }
+    spec fn modules_ok<V:PlanValue>(targets:&V::Fields,modules:&BTreeMap<String,V>,names:Set<Name>)->bool {
+        forall |k:Name| #[trigger] names.contains(k) ==> module_ok::<V>(targets,modules,k)
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok =>
+        requires names_of(names@)==V::field_names(targets),
+        ensures ok==modules_ok::<V>(targets,modules,names_of(names@)),
+    ))]
+    fn modules_valid<V: PlanValue>(
+        names: &[&String],
+        targets: &V::Fields,
+        modules: &BTreeMap<String, V>,
+    ) -> bool {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(names@.skip(0)==names@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=names.len(),
+                names_of(names@)==V::field_names(targets),
+                names_of(names@.skip(i as int)).subset_of(names_of(names@)),
+                modules_ok::<V>(targets,modules,names_of(names@))==modules_ok::<V>(targets,modules,names_of(names@.skip(i as int))),
+            decreases names.len()-i,
+        ))]
+        while i < names.len() {
+            let n = names[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let prev=names@.skip(i as int);
+                let rest=names@.skip(i+1);
+                assert(prev[0]==n && prev.drop_first()==rest);
+                assert(names_of(prev)==names_of(rest).insert(n@));
+                assert(names_of(prev).contains(n@));
+                assert(names_of(rest).subset_of(names_of(prev)));
+                assert(modules_ok::<V>(targets,modules,names_of(prev)) ==
+                    (module_ok::<V>(targets,modules,n@) && modules_ok::<V>(targets,modules,names_of(rest)))) by {
+                    if module_ok::<V>(targets,modules,n@) && modules_ok::<V>(targets,modules,names_of(rest)) {
+                        assert forall |k:Name| #[trigger] names_of(prev).contains(k) implies module_ok::<V>(targets,modules,k) by {
+                            if k!=n@ {assert(names_of(rest).contains(k));}
+                        }
+                    }
+                }
+            }
+            if V::module(modules, n).is_none() || !V::key_is_string(targets, n) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok =>
+        ensures ok==cold.deep_view().subset_of(graph.deep_view().dom()),
+    ))]
+    fn cold_known<T: ScheduleOps>(cold: &Names, graph: &Graph) -> bool {
+        let mut it = T::keys(cold);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant
+                cold.deep_view().subset_of(graph.deep_view().dom())==names_of(it.remaining()).subset_of(graph.deep_view().dom()),
+            decreases it.remaining().len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<Seq<&String>> = verus_exec_expr!(Ghost(it.remaining()));
+            let Some(n) = it.next() else {
+                return true;
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let xs=names_of(before@);
+                let rest=names_of(it.remaining());
+                let all=graph.deep_view().dom();
+                assert(xs==rest.insert(n@));
+                assert(xs.contains(n@));
+                assert(xs.subset_of(all)==(all.contains(n@) && rest.subset_of(all)));
+            }
+            if !T::has(graph, n) {
+                return false;
+            }
+        }
+    }
+
+    type Inputs<'a, V> = (&'a <V as PlanValue>::Fields, &'a str, Vec<&'a String>);
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn accepted<V:PlanValue>(sel:&Selection<V>,modules:&BTreeMap<String,V>,workers:usize,targets:&V::Fields)->bool {
+        &&& workers>0
+        &&& (sel.plan.at("kind"@).as_text() matches Some(text) && text@=="compiler"@)
+        &&& V::field_names(targets)==sel.graph.deep_view().dom()
+        &&& modules_ok::<V>(targets,modules,sel.graph.deep_view().dom())
+        &&& sel.basis.deep_view().subset_of(sel.foundation.deep_view())
+        &&& sel.cold.deep_view().subset_of(sel.graph.deep_view().dom())
+    }
+
+    spec fn input_result<T:ScheduleOps,V:PlanValue>(sel:&Selection<V>,modules:&BTreeMap<String,V>,workers:usize,
+        out:ScheduleResult<Inputs<V>>)->bool {
+        match sel.plan.at("targets"@).object_view() {
+            None=>out==Err::<Inputs<V>,&str>("missing compiler targets"),
+            Some(targets)=>match sel.plan.at("mathlib"@).as_text() {
+                None=>out==Err::<Inputs<V>,&str>("missing mathlib"),
+                Some(mathlib)=>if accepted::<V>(sel,modules,workers,targets) {
+                    out is Ok && out->Ok_0.0==targets && out->Ok_0.1==mathlib &&
+                    out->Ok_0.2@==T::graph_names(&sel.graph) && names_of(out->Ok_0.2@)==sel.graph.deep_view().dom()
+                } else {out==Err::<Inputs<V>,&str>("invalid compiler schedule inputs")}
+            }
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        ensures input_result::<T,V>(sel,modules,workers,out),
+            out is Ok ==> sel.cold.deep_view().subset_of(sel.graph.deep_view().dom()),
+    ))]
+    fn inputs<'a, T: ScheduleOps, V: PlanValue>(
+        sel: &'a Selection<V>,
+        modules: &BTreeMap<String, V>,
+        workers: usize,
+    ) -> ScheduleResult<Inputs<'a, V>> {
+        let Some(targets) = sel.plan.field("targets").object() else {
+            return Err("missing compiler targets");
+        };
+        let Some(mathlib) = sel.plan.field("mathlib").text() else {
+            return Err("missing mathlib");
+        };
+        let names = T::sorted_names(&sel.graph);
+        if workers == 0
+            || !matches!(sel.plan.field("kind").text(), Some(kind) if kind == "compiler")
+            || !V::same_names(targets, &sel.graph)
+            || !modules_valid::<V>(&names, targets, modules)
+            || !T::subset(&sel.basis, &sel.foundation)
+            || !cold_known::<T>(&sel.cold, &sel.graph)
+        {
+            return Err("invalid compiler schedule inputs");
+        }
+        Ok((targets, mathlib, names))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn has_extra<V:PlanValue>(modules:&BTreeMap<String,V>,n:Name)->bool {
+        let m=V::module_at(modules,n);
+        m is Some && (m->Some_0.at("extra_builds"@).array_size() matches Some(k) && k>0)
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out =>
+        requires forall|n:Name| #[trigger] members.deep_view().contains(n) ==> V::module_at(modules,n) is Some,
+        ensures out == (exists|n:Name| #[trigger] members.deep_view().contains(n) && has_extra::<V>(modules,n)),
+    ))]
+    fn extra_builds<T: ScheduleOps, V: PlanValue>(
+        members: &Names,
+        modules: &BTreeMap<String, V>,
+    ) -> bool {
+        let mut it = T::keys(members);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant
+                names_of(it.remaining()).subset_of(members.deep_view()),
+                forall|n:Name| #[trigger] members.deep_view().contains(n) ==> V::module_at(modules,n) is Some,
+                forall|n:Name| #[trigger] members.deep_view().contains(n) && has_extra::<V>(modules,n) ==> names_of(it.remaining()).contains(n),
+            decreases it.remaining().len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<Seq<&String>> = verus_exec_expr!(Ghost(it.remaining()));
+            let Some(n) = it.next() else {
+                return false;
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(names_of(before@)==names_of(it.remaining()).insert(n@));
+                assert(names_of(before@).contains(n@));
+                assert(members.deep_view().contains(n@));
+            }
+            if let Some(len) = V::module(modules, n)
+                .unwrap()
+                .field("extra_builds")
+                .array_len()
+            {
+                if len > 0 {
+                    return true;
+                }
+            }
+        }
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub(crate) fn scheduled(selection: Value, modules: &Value, workers: usize) -> Result<Value> {
         schedule(Request {
@@ -1369,22 +1688,7 @@ pub mod runtime {
             modules,
             workers,
         } = req;
-        let targets = sel.plan["targets"]
-            .as_object()
-            .ok_or("missing compiler targets")?;
-        let mathlib = sel.plan["mathlib"].as_str().ok_or("missing mathlib")?;
-        let names: Vec<_> = sel.graph.keys().collect();
-        if workers == 0
-            || sel.plan["kind"] != "compiler"
-            || !targets.keys().eq(sel.graph.keys())
-            || names
-                .iter()
-                .any(|n| !modules.contains_key(*n) || !targets[*n]["key"].is_string())
-            || !sel.basis.is_subset(&sel.foundation)
-            || sel.cold.iter().any(|n| !sel.graph.contains_key(n))
-        {
-            return Err("invalid compiler schedule inputs".into());
-        }
+        let (targets, mathlib, names) = inputs::<Graph, _>(&sel, &modules, workers)?;
         let ordinal: BTreeMap<_, _> = names.iter().enumerate().map(|(i, n)| (*n, i)).collect();
         let mut closure = BTreeMap::<String, Mask>::new();
         let mut parents = Graph::new();
@@ -1403,16 +1707,7 @@ pub mod runtime {
                     cold.extend(parents[d].iter().cloned());
                 }
             }
-            let archive = if let Some(addr) = sel.seeds["owners"].get(&n) {
-                let addr = addr.as_str().ok_or("invalid seed address")?;
-                Some(
-                    sel.seeds["rows"][addr]["sha256"]
-                        .as_str()
-                        .ok_or("missing seed archive digest")?,
-                )
-            } else {
-                None
-            };
+            let archive = seed_archive(&sel.seeds, &n)?;
             let inputs: Vec<_> = sel.graph[&n].iter().map(|d| (d, &identities[d])).collect();
             let identity = fingerprint(&json!([targets[&n]["key"], archive, inputs]))?;
             identities.insert(n.clone(), identity);
@@ -1436,7 +1731,7 @@ pub mod runtime {
                 .map(|n| (n, &identities[n]))
                 .collect::<Vec<_>>()
         ))?;
-        let groups = groups::<Graph>(&sel, &parents, workers)?;
+        let groups = groups::<Graph, _>(&sel, &parents, workers)?;
         let mut units = Rows::new();
         let mut catalog = Rows::new();
         let mut keys = Vec::<String>::new();
@@ -1465,11 +1760,7 @@ pub mod runtime {
                 restore.merge(&scope);
             }
             let mut roots = members.clone();
-            let extra = members.iter().any(|n| {
-                modules[n]["extra_builds"]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty())
-            });
+            let extra = extra_builds::<Graph, _>(members, &modules);
             for n in members {
                 owners.insert(n, i);
                 restore.merge(&closure[n]);
@@ -1534,25 +1825,223 @@ pub mod runtime {
             json!({"coherent":true,"names":names,"units":units,"seeds":sel.seeds,"catalog":checkpoint}),
         )
     }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Console<V,E> {
+        spec fn writes(&self)->Seq<Result<V,E>>;
+        fn stdout(&mut self,plan:V)
+            ensures final(self).writes()==old(self).writes().push(Ok(plan));
+        fn stderr(&mut self,error:E)
+            ensures final(self).writes()==old(self).writes().push(Err(error));
+    }
+    }
+
     #[cfg(not(verus_keep_ghost))]
-    pub fn run(path: &OsStr) -> ExitCode {
-        let request = || -> Result<Value> { schedule(serde_json::from_slice(&fs::read(path)?)?) };
-        match request() {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
+    trait Console<V, E> {
+        fn stdout(&mut self, plan: V);
+        fn stderr(&mut self, error: E);
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Console<Value, Box<dyn Error>> for () {
+        // verus-boundary 95f2fdc3e3d8f044a8c287de1b4d7033a59edb4ee81d0d2516ab12bade146a2d Display the original serde_json value on stdout followed by one newline.
+        fn stdout(&mut self, plan: Value) {
+            println!("{plan}");
+        }
+        // verus-boundary 506c6cebfb2072e76f82881daa42ec31bf82a54617bd76b8fb765cf2c2be7ccf Print the original schedule diagnostic prefix and error to stderr.
+        fn stderr(&mut self, error: Box<dyn Error>) {
+            eprintln!("compiler schedule: {error}");
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(code => ensures
+        final(console).writes()==old(console).writes().push(result),
+        code==if result is Ok {0u8} else {1u8},
+    ))]
+    fn emit<V, E, C: Console<V, E>>(result: std::result::Result<V, E>, console: &mut C) -> u8 {
+        match result {
+            Ok(plan) => {
+                console.stdout(plan);
+                0
             }
-            Err(e) => {
-                eprintln!("compiler schedule: {e}");
-                ExitCode::FAILURE
+            Err(error) => {
+                console.stderr(error);
+                1
             }
         }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary d9cb30e9cc4389b48df6a212f5da154410a87e475137effc99a56c78b62e3ce5 Read the request file and decode the original serde_json Request, retaining OS and decoding errors.
+    fn read(path: &OsStr) -> Result<Request> {
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 7bd283c495e92ba54c5cc8f85807118060c80ecef43b0c8aa990abb23bbefc27 Bind OS file input to the schedule command and convert the verified emit result into the OS exit code.
+    pub fn run(path: &OsStr) -> ExitCode {
+        ExitCode::from(emit(read(path).and_then(schedule), &mut ()))
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
         use std::io::Read;
+
+        fn fixture() -> (Value, Value) {
+            (
+                json!({
+                    "plan":{"kind":"compiler","targets":{"A":{"key":"A"},"B":{"key":"B"}},"mathlib":"m"},
+                    "graph":{"A":[],"B":["A"]},"seeds":{"owners":{},"rows":{}},
+                    "cold":["A","B"],"basis":[],"foundation":[]
+                }),
+                json!({"A":{},"B":{"extra_builds":[]}}),
+            )
+        }
+
+        #[test]
+        fn success_emits_only_the_plan_and_failure_only_the_original_error() {
+            #[derive(Default)]
+            struct Capture(Vec<Value>, Vec<String>);
+            impl Console<Value, Box<dyn Error>> for Capture {
+                fn stdout(&mut self, plan: Value) {
+                    self.0.push(plan);
+                }
+                fn stderr(&mut self, error: Box<dyn Error>) {
+                    self.1.push(error.to_string());
+                }
+            }
+            let (sel, modules) = fixture();
+            let mut console = Capture::default();
+            let bad = scheduled(json!({"unexpected":true}), &Value::Null, 1);
+            let first = bad.unwrap_err().to_string();
+            assert!(first.contains("unexpected"));
+            assert_eq!(
+                emit(
+                    scheduled(json!({"unexpected":true}), &Value::Null, 1),
+                    &mut console
+                ),
+                1
+            );
+            assert_eq!(emit(scheduled(sel.clone(), &modules, 0), &mut console), 1);
+            assert!(console.0.is_empty());
+            assert_eq!(
+                console.1,
+                [first, "invalid compiler schedule inputs".to_owned()]
+            );
+            let expected = scheduled(sel.clone(), &modules, 1).unwrap();
+            assert_eq!(emit(scheduled(sel, &modules, 1), &mut console), 0);
+            assert_eq!(console.0, [expected]);
+            assert_eq!(console.1.len(), 2);
+        }
+
+        #[test]
+        fn validate_inputs_before_edges_and_preserve_first_error() {
+            let (sel, modules) = fixture();
+            let invalid = "invalid compiler schedule inputs";
+            for (path, v, why) in [
+                ("/plan/targets", json!(null), "missing compiler targets"),
+                ("/plan/mathlib", json!(0), "missing mathlib"),
+                ("/plan/kind", json!("report"), invalid),
+                (
+                    "/plan/targets",
+                    json!({"A":{"key":"A"},"C":{"key":"C"}}),
+                    invalid,
+                ),
+                ("/plan/targets/B/key", json!(42), invalid),
+                ("/basis", json!(["A"]), invalid),
+                ("/cold", json!(["A", "C"]), invalid),
+                (
+                    "/foundation",
+                    json!(["A"]),
+                    "compiler foundation differs from closure",
+                ),
+            ] {
+                let mut bad = sel.clone();
+                *bad.pointer_mut(path).unwrap() = v;
+                if why == invalid {
+                    bad["graph"]["A"] = json!(["unknown"]);
+                }
+                assert_eq!(
+                    scheduled(bad, &modules, 1).unwrap_err().to_string(),
+                    why,
+                    "{path}"
+                );
+            }
+            assert_eq!(
+                scheduled(sel.clone(), &json!({"A":{}}), 1)
+                    .unwrap_err()
+                    .to_string(),
+                invalid
+            );
+            assert_eq!(
+                scheduled(sel.clone(), &modules, 0).unwrap_err().to_string(),
+                invalid
+            );
+            let mut bad = sel;
+            bad["plan"] = json!({});
+            assert_eq!(
+                scheduled(bad, &modules, 0).unwrap_err().to_string(),
+                "missing compiler targets"
+            );
+        }
+
+        #[test]
+        fn seed_errors_follow_graph_validation_and_change_the_dependent_key() {
+            let (mut sel, modules) = fixture();
+            sel["cold"] = json!(["B"]);
+            let key = |s: &Value| {
+                let plan = scheduled(s.clone(), &modules, 1).unwrap();
+                let units = plan["units"].as_object().unwrap();
+                assert_eq!(units.len(), 1);
+                let (key, u) = units.iter().next().unwrap();
+                assert_eq!(u["members"], json!(["B"]));
+                assert_eq!(u["deps"], json!([]));
+                key.clone()
+            };
+            let empty = key(&sel);
+            sel["seeds"]["owners"]["A"] = json!(false);
+            let mut bad = sel.clone();
+            bad["graph"]["A"] = json!(["B"]);
+            assert_eq!(
+                scheduled(bad, &modules, 1).unwrap_err().to_string(),
+                "cyclic compiler schedule"
+            );
+            assert_eq!(
+                scheduled(sel.clone(), &modules, 1).unwrap_err().to_string(),
+                "invalid seed address"
+            );
+            sel["seeds"]["owners"]["A"] = json!("r");
+            assert_eq!(
+                scheduled(sel.clone(), &modules, 1).unwrap_err().to_string(),
+                "missing seed archive digest"
+            );
+            sel["seeds"]["rows"]["r"] = json!({"sha256":"a".repeat(64)});
+            let first = key(&sel);
+            assert_ne!(first, empty);
+            assert_eq!(first, key(&sel));
+            sel["seeds"]["rows"]["r"]["sha256"] = json!("b".repeat(64));
+            assert_ne!(first, key(&sel));
+        }
+
+        #[test]
+        fn only_nonempty_extra_builds_keep_every_member_as_a_root() {
+            let (sel, mut modules) = fixture();
+            for (extra, roots) in [
+                (json!([]), json!(["B"])),
+                (json!(true), json!(["B"])),
+                (json!(["x"]), json!(["A", "B"])),
+            ] {
+                modules["A"]["extra_builds"] = extra;
+                let plan = scheduled(sel.clone(), &modules, 1).unwrap();
+                let units = plan["units"].as_object().unwrap();
+                assert_eq!(units.len(), 1);
+                let u = units.values().next().unwrap();
+                assert_eq!(u["members"], json!(["A", "B"]));
+                assert_eq!(u["roots"], roots);
+            }
+        }
 
         fn names(xs: &[&str]) -> Names {
             xs.iter().map(|s| s.to_string()).collect()
@@ -1588,7 +2077,7 @@ pub mod runtime {
                 foundation,
                 basis: Names::new(),
             };
-            groups::<Graph>(&sel, parents, workers).unwrap()
+            groups::<Graph, _>(&sel, parents, workers).unwrap()
         }
 
         #[test]
