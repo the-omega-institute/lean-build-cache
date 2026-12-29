@@ -39,6 +39,45 @@ pub fn module_shard_valid(
     known_kind && known_mode && (!staged || (addressed && explicit_kind))
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(parsed => ensures
+    (parsed == Ok(true)) == (value@ == "true"@),
+    (parsed == Ok(false)) == (value@ == "false"@),
+    (parsed is Err) == (value@ != "true"@ && value@ != "false"@),
+))]
+fn boolean(value: &str) -> Result<bool, &'static str> {
+    if value == "true" {
+        Ok(true)
+    } else if value == "false" {
+        Ok(false)
+    } else {
+        Err("expected true or false")
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
+    ok == (entry@ == "restore"@ && kind@ == "compiler"@ && addressed && mode@ == "targets-file"@),
+))]
+fn exact_inputs(entry: &str, kind: &str, staged: bool, addressed: bool, mode: &str) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_strlit("compiler"); }
+    entry == "restore"
+        && addressed
+        && module_shard_valid(
+            staged,
+            addressed,
+            !kind.is_empty(),
+            kind == "compiler",
+            mode == "targets-file",
+        )
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(use_saved => ensures
+    use_saved == (dag && environment_matches),
+))]
+fn snapshot_available(dag: bool, environment_matches: bool) -> bool {
+    dag && environment_matches
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(kind => ensures
     (kind == 2) == v2,
     (kind == 1) == (!v2 && !verified && v1),
@@ -206,7 +245,7 @@ pub(crate) mod runtime {
     use serde_json::{Value, json};
     use std::{
         collections::{BTreeMap, BTreeSet},
-        ffi::{OsStr, OsString},
+        ffi::OsString,
         fs,
         path::Path,
         process::ExitCode,
@@ -217,6 +256,7 @@ pub(crate) mod runtime {
     // lean_module_remote.published accepts only a promoted Release. Keep
     // #631's label, marker, historical ref and source checks. The index cache
     // carries bytes only and never supplies the authoritative digest.
+    // verus-boundary ae5732d8436bbf637ec3558ea6b44c57585143c6689383381468bc0ef22bc7d7 Fetch #631 promotion evidence and the tag ref, then use the selected asset metadata for the #668 byte reader and check_index_identity.
     fn published_index(observer: &Observer, tag: &str) -> Result<Option<Value>> {
         let source = tag
             .get(13..53)
@@ -234,6 +274,7 @@ pub(crate) mod runtime {
         Ok(Some(index))
     }
 
+    // verus-boundary cc1cce1f1459d6eab68aa747eef8cf8b0ca887a97ec36c9e6f414bddb688d1a8 Map optional Release metadata and JSON size to the original missing_plan predicate.
     fn present(asset: Option<&Value>) -> bool {
         !missing_plan(
             asset.is_some(),
@@ -244,6 +285,7 @@ pub(crate) mod runtime {
 
     // lean_module_cache.checked_compiler_plan. A damaged v2 is an error,
     // never a reason to admit a legacy plan.
+    // verus-boundary 7f10feb2479d3b853991eb15f8bb3844ad1e6c970514edcf82484619d1087912 Read Release metadata and plan JSON, using compiler_plan for the selected asset and checked_plan for the five publication fields.
     fn checked_compiler_plan(observer: &mut Observer, index: &Value) -> Result<Option<Value>> {
         let catalog = observer.catalog(field(index, "version")?)?;
         let v2 = catalog.get("compiler-plan-v2.json");
@@ -279,13 +321,16 @@ pub(crate) mod runtime {
     impl Reader for Recovery<'_> {
         type Data = Value;
         type Error = Box<dyn std::error::Error>;
+        // verus-boundary 68d16e008d38c4f8dcf13b11e4cd7e1b7fc3f3f1c580577dd57dcd87cb66b555 Delegate to the #668 Release observer, including its optional Actions bytes and GitHub digest output.
         fn staged(&mut self) -> Result<Option<Value>> {
             staged_index(&mut self.observer, self.tag)
         }
+        // verus-boundary 6798b6de3890808c5a1e03cddf8fd16131a783a6dac004dae2d7374f2413c309 Pass the bound tag and Release observer to the published index adapter.
         fn published(&mut self) -> Result<Option<Value>> {
             published_index(&self.observer, self.tag)
         }
 
+        // verus-boundary e8eaea8223e4ff0c7c912de1cdfacdf39efd18e88c28d205b600a21350d19326 Read the Git head and status, then supply the validated index source and actual head to same_checkout.
         fn checkout(&mut self, index: &Value) -> Result<(String, bool)> {
             validate_base(index, "compiler")?;
             let head = restore_head()?;
@@ -297,17 +342,19 @@ pub(crate) mod runtime {
             Ok((head, same))
         }
 
+        // verus-boundary f1085f96cba9c2a777ecbef7c8ff2250b19fad110cfa78d5f3ce051d514d493b Read plan bytes, local toolchain and manifest, then decode the worker tuple and verify recorded files only for snapshot_available.
         fn snapshot(&mut self, index: &Value) -> Result<Option<Value>> {
             let Some(mut saved) = checked_compiler_plan(&mut self.observer, index)? else {
                 return Ok(None);
             };
             let dag = &saved["compiler_dag"];
-            if !truthy(dag)
-                || dag
+            let present = truthy(dag);
+            let compatible = present
+                && dag
                     .get("environment")
                     .ok_or("missing compiler environment")?
-                    != &json!(current_environment()?)
-            {
+                    == &json!(current_environment()?);
+            if !snapshot_available(present, compatible) {
                 return Ok(None);
             }
             let modules = checked_modules(dag)?;
@@ -315,10 +362,12 @@ pub(crate) mod runtime {
             Ok(Some(saved))
         }
 
+        // verus-boundary a1f824dc82de4ce288f49cb1055515c1aa0311e56c77b1495debf04e92fa959c Read local source headers via the checkout key reader for the supplied OS root names.
         fn keys(&mut self) -> Result<Value> {
             targets(self.roots)
         }
 
+        // verus-boundary 558e268fa46e44c6979ccb3e499b5ad2d0e7fed1f978d64d00b505c250ae7288 Decode dependency rows for dependency_order and import_closure, call the #631 installer, and serialize its restored intersection as JSON counts.
         fn install(
             &mut self,
             index: &Value,
@@ -328,10 +377,10 @@ pub(crate) mod runtime {
             let rows = checkout["targets"]
                 .as_object_mut()
                 .ok_or("missing compiler targets")?;
-            let mut graph = BTreeMap::<String, Vec<String>>::new();
-            for (name, row) in rows.iter() {
-                graph.insert(name.clone(), serde_json::from_value(row["deps"].clone())?);
-            }
+            let graph = rows
+                .iter()
+                .map(|(name, row)| Ok((name.clone(), serde_json::from_value(row["deps"].clone())?)))
+                .collect::<Result<BTreeMap<String, Vec<String>>>>()?;
             dependency_order(&graph)?;
             let requested: BTreeSet<_> = self
                 .roots
@@ -352,29 +401,19 @@ pub(crate) mod runtime {
         }
     }
 
-    fn boolean(value: &OsStr) -> Result<bool> {
-        match value.to_str() {
-            Some("true") => Ok(true),
-            Some("false") => Ok(false),
-            _ => Err("expected true or false".into()),
-        }
-    }
-
+    // verus-boundary a60300c4b3ab558d910a8c38effbdc70f7bb00bcaa08c2d8d20c2ea7443e76bd Decode OS arguments and target file text, apply boolean, exact_inputs and module_shard_forward, then open the Release observer.
     fn command(args: &[OsString]) -> Result<u8> {
         let [entry, kind, staged, version, mode, file] = args else {
             return Err("expected restore KIND STAGED VERSION MODE TARGETS".into());
         };
-        let staged = boolean(staged)?;
-        if entry != "restore"
-            || version.is_empty()
-            || !module_shard_valid(
-                staged,
-                !version.is_empty(),
-                !kind.is_empty(),
-                kind == "compiler",
-                mode == "targets-file",
-            )
-        {
+        let staged = boolean(staged.to_str().unwrap_or_default())?;
+        if !exact_inputs(
+            entry.to_str().unwrap_or_default(),
+            kind.to_str().unwrap_or_default(),
+            staged,
+            !version.is_empty(),
+            mode.to_str().unwrap_or_default(),
+        ) {
             return Err("invalid module shard restore inputs".into());
         }
         let names = fs::read_to_string(file)?;
@@ -394,6 +433,7 @@ pub(crate) mod runtime {
         restore_published(&mut io, staged)
     }
 
+    // verus-boundary 9b8b1d204a9eb483733f125b929eb23dbaa2e282a2fef702a90996a48f775db0 Write the CLI diagnostic to stderr and expose the reader status as a process exit code.
     pub(crate) fn run(args: &[OsString]) -> ExitCode {
         match command(args) {
             Ok(code) => ExitCode::from(code),
