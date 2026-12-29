@@ -198,7 +198,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 
 #[cfg(not(verus_keep_ghost))]
-const PLAN_ASSET: &str = "compiler-plan-v2.json";
+use publication_policy::PLAN_ASSET;
 #[cfg(not(verus_keep_ghost))]
 const INDEX_ASSET: &str = "index.json";
 #[cfg(not(verus_keep_ghost))]
