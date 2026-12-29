@@ -2482,6 +2482,293 @@ fn scan_headers<I: SourceIndex, R: Fn(&[String], &I) -> HeaderResult<I>>(
     Ok((state.roots, state.graph, state.external))
 }
 
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize, Debug))]
+struct InterfaceBinding<P> {
+    revision: String,
+    source_dir: P,
+    config_dir: P,
+    build: P,
+    sources: Vec<P>,
+}
+
+type SourceSet<'a, P> = std::collections::BTreeSet<&'a P>;
+#[cfg(verus_keep_ghost)]
+verus! {
+trait InterfacePath:LakePath + Ord {
+    spec fn canonical_path(&self)->PathResult<Self,Self>;
+    spec fn parent_of(&self)->Option<Self>;
+    spec fn decoded(bytes:Seq<u8>)->PathResult<Self,Self>;
+    spec fn reason(bytes:Seq<u8>)->Self::Fault;
+    spec fn parsed(bytes:Seq<u8>)->PathResult<Self,InterfaceBinding<Self>>;
+    fn real(&self)->(r:PathResult<Self,Self>) ensures r==self.canonical_path();
+    fn parent_path(&self)->(r:Option<Self>) ensures r==self.parent_of();
+    fn selected_binary(bytes:&Vec<u8>)->(r:PathResult<Self,Self>) ensures r==Self::decoded(bytes@);
+    fn inventory_failed(bytes:&Vec<u8>)->(r:Self::Fault) ensures r==Self::reason(bytes@);
+    fn decode_binding(bytes:&Vec<u8>)->(r:PathResult<Self,InterfaceBinding<Self>>) ensures r==Self::parsed(bytes@);
+    fn first<'a>(&'a self,seen:&mut SourceSet<'a,Self>)->(r:bool)
+        ensures r==!old(seen)@.contains(self), final(seen)@==old(seen)@.insert(self);
+    spec fn regular_here(&self)->bool;
+    fn file_here(&self)->(r:bool) ensures r==self.regular_here();
+}
+spec fn revision_bytes(b:Seq<u8>)->bool {
+    b.len()==40 && forall|i:int| 0<=i<b.len() ==>
+        (('0' as u8)<= (#[trigger] b[i]) <=('9' as u8) || ('a' as u8)<=b[i]<=('f' as u8))
+}
+spec fn declaration<P:InterfacePath>(b:&InterfaceBinding<P>)->PathResult<P,()> {
+    if b.source_dir.clean_result().is_err() {b.source_dir.clean_result()}
+    else if b.config_dir.clean_result().is_err() {b.config_dir.clean_result()}
+    else if b.build.clean_result().is_err() {b.build.clean_result()}
+    else if !revision_bytes(vstd::utf8::encode_utf8(b.revision@)) || b.sources.len()==0
+        || !b.build.under(&P::from_text("lean-inspector"@)) || b.source_dir.under(&P::from_text(INSPECTOR@))
+        {Err(P::diagnostic("invalid Reg interface package"@))}
+    else {Ok(())}
+}
+spec fn member_status<P:InterfacePath>(root:&P,b:&InterfaceBinding<P>,i:int)->PathResult<P,()> {
+    let p=b.sources@[i];
+    if p.under(&b.source_dir) && p.extension_lean() && p.not_lakefile() && !b.sources@.take(i).contains(p) {
+        checked_file(root,&p)
+    } else {Err(P::diagnostic("invalid Reg interface source"@))}
+}
+spec fn config_status<P:InterfacePath>(root:&P,b:&InterfaceBinding<P>)->PathResult<P,()> {
+    let dsl=b.config_dir.with_dir(&P::from_text("lakefile.lean"@));
+    if dsl.regular_here() {checked_file(root,&dsl)}
+    else {checked_file(root,&b.config_dir.with_dir(&P::from_text("lakefile.toml"@)))}
+}
+spec fn checked_members<P:InterfacePath>(root:&P,b:&InterfaceBinding<P>,n:int)->bool {
+    forall|j:int| 0<=j<n ==> #[trigger] member_status(root,b,j)==Ok::<(),P::Fault>(())
+}
+spec fn binding_status<P:InterfacePath>(root:&P,b:&InterfaceBinding<P>,out:PathResult<P,()>)->bool {
+    if declaration(b).is_err() {out==declaration(b)} else {
+        (checked_members(root,b,b.sources.len() as int) && out==config_status(root,b))
+        || exists|j:int| 0<=j<b.sources.len() && checked_members(root,b,j)
+            && (#[trigger] member_status(root,b,j)).is_err() && out==member_status(root,b,j)
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait InterfacePath: LakePath + Ord {
+    fn real(&self) -> PathResult<Self, Self>;
+    fn parent_path(&self) -> Option<Self>;
+    fn selected_binary(bytes: &Vec<u8>) -> PathResult<Self, Self>;
+    fn inventory_failed(bytes: &Vec<u8>) -> Self::Fault;
+    fn decode_binding(bytes: &Vec<u8>) -> PathResult<Self, InterfaceBinding<Self>>;
+    fn first<'a>(&'a self, seen: &mut SourceSet<'a, Self>) -> bool;
+    fn file_here(&self) -> bool;
+}
+
+impl<P: InterfacePath> InterfaceBinding<P> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==declaration(self)))]
+    fn check_package(&self) -> PathResult<P, ()> {
+        self.source_dir.clean()?;
+        self.config_dir.clean()?;
+        self.build.clean()?;
+        if !crate::publication_policy::commit_id(self.revision.as_str().as_bytes())
+            || self.sources.is_empty()
+            || !self.build.descends_from(&P::path_text("lean-inspector"))
+            || self.source_dir.descends_from(&P::path_text(INSPECTOR))
+        {
+            return Err(P::problem("invalid Reg interface package"));
+        }
+        Ok(())
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures binding_status(root,self,out)))]
+    fn check(&self, root: &P) -> PathResult<P, ()> {
+        self.check_package()?;
+        let mut seen = SourceSet::new();
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=self.sources.len(),declaration(self).is_ok(),
+                checked_members(root,self,i as int),
+                forall|p:&P| #[trigger] seen@.contains(p)==self.sources@.take(i as int).contains(*p),
+            decreases self.sources.len()-i,
+        ))]
+        while i < self.sources.len() {
+            let source = &self.sources[i];
+            if !interface_member(
+                source.descends_from(&self.source_dir),
+                lean_source(source.lean_extension(), source.source_name()),
+                !source.first(&mut seen),
+            ) {
+                return Err(P::problem("invalid Reg interface source"));
+            }
+            verify_source(root, source)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(member_status(root,self,i as int).is_ok());
+                let prev=self.sources@.take(i as int);
+                let next=self.sources@.take(i+1);
+                assert(next==prev.push(*source));
+                assert forall|p:&P| #[trigger] seen@.contains(p)==next.contains(*p) by {
+                    if next.contains(*p) {
+                        let j=choose|j:int| 0<=j<next.len() && next[j]==*p;
+                        if j<i {assert(prev[j]==*p); assert(prev.contains(*p));}
+                    } else if prev.contains(*p) {
+                        let j=choose|j:int| 0<=j<prev.len() && prev[j]==*p;
+                        assert(next[j]==*p);
+                    } else if *source==*p {assert(next[i as int]==*p);}
+                }
+            }
+            i += 1;
+        }
+        let dsl = self.config_dir.target_dir(&P::path_text("lakefile.lean"));
+        let config = if dsl.file_here() {
+            dsl
+        } else {
+            self.config_dir.target_dir(&P::path_text("lakefile.toml"))
+        };
+        verify_source(root, &config)
+    }
+}
+
+type InventoryOutput<P> = PathResult<P, (bool, Vec<u8>, Vec<u8>)>;
+const INTERFACE_PROFILE: &str = "reg-interface.toml";
+const INVENTORY_BIN: &str = "TRURETURING_INTERFACE_INVENTORY";
+const INVENTORY_CONFIG: &str = "TRURETURING_REG_CONFIG_DIR";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn resolved_binary<P:InterfacePath>(reply:InventoryOutput<P>)->PathResult<P,P> {
+    match reply {
+        Err(e)=>Err(e),
+        Ok((false,_,_))=>Err(P::diagnostic("cannot resolve the Reg inventory"@)),
+        Ok((true,stdout,_))=>P::decoded(stdout@),
+    }
+}
+#[verifier::prophetic]
+spec fn selected_config<P:InterfacePath,C:Fn(&P,&P,&str)->InventoryOutput<P>>(
+    config:P,select:&C,out:PathResult<P,P>)->bool {
+    match config.canonical_path() {
+        Err(e)=>out==Err::<P,P::Fault>(e),
+        Ok(dir)=>match dir.parent_of() {
+            None=>out==Err::<P,P::Fault>(P::diagnostic("missing config parent"@)),
+            Some(parent)=>exists|reply:InventoryOutput<P>|
+                #[trigger] select.ensures((&dir,&parent,INTERFACE_PROFILE),reply) && out==resolved_binary::<P>(reply)
+        }
+    }
+}
+#[verifier::prophetic]
+spec fn override_value<P:InterfacePath,F:Fn(&str)->Option<P>>(env:&F,key:&str,value:Option<P>)->bool {
+    match value {
+        Some(path)=>env.ensures((key,),Some(path)) && !path.empty(),
+        None=>env.ensures((key,),None) || exists|p:P| #[trigger] env.ensures((key,),Some(p)) && p.empty(),
+    }
+}
+#[verifier::prophetic]
+spec fn selected_inventory<P:InterfacePath,F:Fn(&str)->Option<P>,C:Fn(&P,&P,&str)->InventoryOutput<P>>(
+    default:P,env:&F,select:&C,out:PathResult<P,P>)->bool {
+    (out matches Ok(binary) && override_value(env,INVENTORY_BIN,Some(binary))) ||
+    (override_value(env,INVENTORY_BIN,None) && (
+        (override_value(env,INVENTORY_CONFIG,None) && selected_config(default,select,out))
+        || exists|config:P| #[trigger] override_value(env,INVENTORY_CONFIG,Some(config))
+            && selected_config(config,select,out)))
+}
+spec fn inventory_checked<P:InterfacePath>(root:&P,reply:InventoryOutput<P>,out:PathResult<P,Option<InterfaceBinding<P>>>)->bool {
+    match reply {
+        Err(e)=>out==Err::<Option<InterfaceBinding<P>>,P::Fault>(e),
+        Ok((false,_,stderr))=>out==Err::<Option<InterfaceBinding<P>>,P::Fault>(P::reason(stderr@)),
+        Ok((true,stdout,_))=>match P::parsed(stdout@) {
+            Err(e)=>out==Err::<Option<InterfaceBinding<P>>,P::Fault>(e),
+            Ok(binding)=>match out {
+                Err(e)=>binding_status(root,&binding,Err(e)),
+                Ok(value)=>value==Some(binding) && binding_status(root,&binding,Ok(())),
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires env.requires((key,)),
+    ensures override_value(env,key,out),
+))]
+fn inventory_override<P: InterfacePath, F: Fn(&str) -> Option<P>>(env: &F, key: &str) -> Option<P> {
+    match env(key) {
+        Some(value) if !value.empty_path() => Some(value),
+        _ => None,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires env.requires((INVENTORY_BIN,)),env.requires((INVENTORY_CONFIG,)),
+        forall|dir:&P,parent:&P| #[trigger] select.requires((dir,parent,INTERFACE_PROFILE)),
+    ensures selected_inventory(default,env,select,out),
+))]
+fn inventory_binary<
+    P: InterfacePath,
+    F: Fn(&str) -> Option<P>,
+    C: Fn(&P, &P, &str) -> InventoryOutput<P>,
+>(
+    default: P,
+    env: &F,
+    select: &C,
+) -> PathResult<P, P> {
+    if let Some(binary) = inventory_override(env, INVENTORY_BIN) {
+        return Ok(binary);
+    }
+    let config = match inventory_override(env, INVENTORY_CONFIG) {
+        Some(value) => value,
+        None => default,
+    };
+    let dir = config.real()?;
+    let Some(parent) = dir.parent_path() else {
+        return Err(P::problem("missing config parent"));
+    };
+    let (success, stdout, _) = select(&dir, &parent, INTERFACE_PROFILE)?;
+    if !success {
+        return Err(P::problem("cannot resolve the Reg inventory"));
+    }
+    P::selected_binary(&stdout)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures inventory_checked(root,reply,out)))]
+fn inventory_reply<P: InterfacePath>(
+    root: &P,
+    reply: InventoryOutput<P>,
+) -> PathResult<P, Option<InterfaceBinding<P>>> {
+    let (success, stdout, stderr) = reply?;
+    if !success {
+        return Err(P::inventory_failed(&stderr));
+    }
+    let binding = P::decode_binding(&stdout)?;
+    binding.check(root)?;
+    Ok(Some(binding))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires env.requires((INVENTORY_BIN,)),env.requires((INVENTORY_CONFIG,)),
+        forall|dir:&P,parent:&P| #[trigger] select.requires((dir,parent,INTERFACE_PROFILE)),
+        forall|binary:&P| #[trigger] run.requires((binary,root)),
+    ensures ({
+        let default=root.with_dir(&P::from_text(".config/mise/conf.d"@));
+        if !default.regular(&P::from_text(INTERFACE_PROFILE@)) {
+            out==Ok::<Option<InterfaceBinding<P>>,P::Fault>(None)
+        } else {
+            (out matches Err(e) && selected_inventory(default,env,select,Err(e)))
+            || exists|binary:P,reply:InventoryOutput<P>| selected_inventory(default,env,select,Ok(binary))
+                && #[trigger] run.ensures((&binary,root),reply) && inventory_checked(root,reply,out)
+        }
+    }),
+))]
+fn interface_input<P, F, C, R>(
+    root: &P,
+    env: &F,
+    select: &C,
+    run: &R,
+) -> PathResult<P, Option<InterfaceBinding<P>>>
+where
+    P: InterfacePath,
+    F: Fn(&str) -> Option<P>,
+    C: Fn(&P, &P, &str) -> InventoryOutput<P>,
+    R: Fn(&P, &P) -> InventoryOutput<P>,
+{
+    let default = root.target_dir(&P::path_text(".config/mise/conf.d"));
+    if !default.file(&P::path_text(INTERFACE_PROFILE)) {
+        return Ok(None);
+    }
+    let binary = inventory_binary(default, env, select)?;
+    inventory_reply(root, run(&binary, root))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2719,13 +3006,38 @@ pub mod runtime {
         )
     }
 
-    #[derive(Deserialize)]
-    struct Binding {
-        revision: String,
-        source_dir: PathBuf,
-        config_dir: PathBuf,
-        build: PathBuf,
-        sources: Vec<PathBuf>,
+    type Binding = InterfaceBinding<PathBuf>;
+    impl InterfacePath for PathBuf {
+        // verus-boundary 37a73166981794bf8ddc1563b5a9a17886274f576fd26397c81dc1e339ced9e5 Expose the canonical native configuration path or its filesystem error.
+        fn real(&self) -> PathResult<Self, Self> {
+            Ok(self.canonicalize()?)
+        }
+        // verus-boundary 4c92ec0df450cd1fa6c6678c638f778f364f63106b3dbc5f269593fcf15a3796 Observe the native parent component of the canonical configuration path.
+        fn parent_path(&self) -> Option<Self> {
+            self.as_path().parent().map(Path::to_owned)
+        }
+        // verus-boundary 232f49c96cf58ad6ca79f6237a9177270798d21f5d5b4351d1dbebc0dc89573f Decode the native selector stdout as UTF-8 with trailing LF bytes removed.
+        fn selected_binary(bytes: &Vec<u8>) -> PathResult<Self, Self> {
+            Ok(PathBuf::from(
+                std::str::from_utf8(bytes)?.trim_end_matches('\n'),
+            ))
+        }
+        // verus-boundary 3ca34e6e7ab227872eef0a0ebb8c40c25a43a00a2d99c57cc517dd1737e4fb84 Format the native inventory stderr in the existing error message.
+        fn inventory_failed(bytes: &Vec<u8>) -> Self::Fault {
+            format!("Reg inventory failed: {}", String::from_utf8_lossy(bytes)).into()
+        }
+        // verus-boundary 013e47014aa4ea2856191902c40221fd90dc3b329bea8b5db522049d593b6a60 Decode the original JSON inventory with serde and propagate parse errors.
+        fn decode_binding(bytes: &Vec<u8>) -> PathResult<Self, InterfaceBinding<Self>> {
+            Ok(serde_json::from_slice(bytes)?)
+        }
+        // verus-boundary da8b8e762dc2b8f2e0fb0bb85d6f6bdafac8818c92b81c148b02731ff3a056b2 Insert one native borrowed path in BTreeSet and return its original insertion flag.
+        fn first<'a>(&'a self, seen: &mut SourceSet<'a, Self>) -> bool {
+            seen.insert(self)
+        }
+        // verus-boundary 104b2471a6ff3a6345b294d6810c28f195b681d74a0bdf8091d948e580d9a406 Observe whether the given file is present relative to the process working directory.
+        fn file_here(&self) -> bool {
+            self.is_file()
+        }
     }
 
     // verus-boundary f7e88187799bf14e09eee60c5a53730792c88f526d1421a6d0db2d38ab436762 Project the native binding result and its config_dir field to interface_directory, preserving lookup errors.
@@ -2733,80 +3045,36 @@ pub mod runtime {
         interface_directory(interface_binding(root).map(|binding| binding.map(|b| b.config_dir)))
     }
 
+    // verus-boundary a476d1e54f74781a93b018c510af07583844a1707ee14b3b5f397ac3b983fd0b Build the original mise command with the chosen profile and native configuration paths.
+    fn inventory_query(dir: &PathBuf, parent: &PathBuf, profile: &str) -> Command {
+        let mut cmd = Command::new("mise");
+        cmd.arg("-C")
+            .arg(dir)
+            .args([
+                "which",
+                "trureturing-interface-inventory",
+                "--tool",
+                "http:trureturing-interface-inventory",
+            ])
+            .env("MISE_OVERRIDE_CONFIG_FILENAMES", profile)
+            .env("MISE_CEILING_PATHS", parent);
+        cmd
+    }
+
+    // verus-boundary ab7533ca39144809a63a93e0251aad3fa830431bf7f38bd05b3f9d25d295aaef Collect the native process status, stdout and stderr, propagating spawn errors.
+    fn inventory_process(command: &mut Command) -> InventoryOutput<PathBuf> {
+        let result = command.output()?;
+        Ok((result.status.success(), result.stdout, result.stderr))
+    }
+
+    // verus-boundary 2bcb254d44fd8a7faab4cbae92354832c4d8073744098f4db7df4c175d892003 Supply native environment and command adapters to interface_input with the checkout root.
     fn interface_binding(root: &Path) -> Result<Option<Binding>> {
-        let default = root.join(".config/mise/conf.d");
-        let profile = "reg-interface.toml";
-        if !default.join(profile).is_file() {
-            return Ok(None);
-        }
-        let binary = match env::var_os("TRURETURING_INTERFACE_INVENTORY").filter(|s| !s.is_empty())
-        {
-            Some(binary) => binary,
-            None => {
-                let config = env::var_os("TRURETURING_REG_CONFIG_DIR")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or(default)
-                    .canonicalize()?;
-                let selection = Command::new("mise")
-                    .arg("-C")
-                    .arg(&config)
-                    .args([
-                        "which",
-                        "trureturing-interface-inventory",
-                        "--tool",
-                        "http:trureturing-interface-inventory",
-                    ])
-                    .env("MISE_OVERRIDE_CONFIG_FILENAMES", profile)
-                    .env(
-                        "MISE_CEILING_PATHS",
-                        config.parent().ok_or("missing config parent")?,
-                    )
-                    .output()?;
-                if !selection.status.success() {
-                    return Err("cannot resolve the Reg inventory".into());
-                }
-                OsString::from(std::str::from_utf8(&selection.stdout)?.trim_end_matches('\n'))
-            }
-        };
-        let result = Command::new(binary).arg(root).output()?;
-        if !result.status.success() {
-            return Err(format!(
-                "Reg inventory failed: {}",
-                String::from_utf8_lossy(&result.stderr)
-            )
-            .into());
-        }
-        let binding: Binding = serde_json::from_slice(&result.stdout)?;
-        for dir in [&binding.source_dir, &binding.config_dir, &binding.build] {
-            clean_path(dir)?;
-        }
-        if !crate::publication_policy::commit_id(binding.revision.as_bytes())
-            || binding.sources.is_empty()
-            || !binding.build.starts_with("lean-inspector")
-            || binding.source_dir.starts_with(INSPECTOR)
-        {
-            return Err("invalid Reg interface package".into());
-        }
-        let mut seen = BTreeSet::new();
-        for source in &binding.sources {
-            if !interface_member(
-                source.starts_with(&binding.source_dir),
-                lean_file(source),
-                !seen.insert(source),
-            ) {
-                return Err("invalid Reg interface source".into());
-            }
-            installed(root, source)?;
-        }
-        let dsl = binding.config_dir.join("lakefile.lean");
-        let config = if dsl.is_file() {
-            dsl
-        } else {
-            binding.config_dir.join("lakefile.toml")
-        };
-        installed(root, &config)?;
-        Ok(Some(binding))
+        interface_input(
+            &root.to_owned(),
+            &|name| env::var_os(name).map(PathBuf::from),
+            &|dir, parent, profile| inventory_process(&mut inventory_query(dir, parent, profile)),
+            &|binary, root| inventory_process(Command::new(binary).arg(root)),
+        )
     }
 
     // verus-boundary bb14c821e95bc4ddf3f0e2247aee75752f063a150eb7b1e281d6a06ec572277f Read symlink metadata and expose regular file, absence or filesystem error to single_package.
@@ -3364,6 +3632,183 @@ pub mod runtime {
     mod tests {
         use super::*;
         use crate::module_promotion::runtime::Scratch;
+
+        #[test]
+        fn interface_binding_checks_selection_and_files() {
+            use std::os::unix::fs::symlink;
+            let dir = Scratch::named(&env::temp_dir(), "source-inventory").unwrap();
+            let root = dir.0.canonicalize().unwrap();
+            assert!(
+                interface_input(
+                    &root,
+                    &|_| panic!("no env"),
+                    &|_, _, _| panic!("no lookup"),
+                    &|_, _| panic!("no inventory")
+                )
+                .unwrap()
+                .is_none()
+            );
+            file(&root, ".config/mise/conf.d/reg-interface.toml");
+            file(&root, "pkg/Core.lean");
+            file(&root, "cfg/lakefile.toml");
+            let data = json!({"revision":"a".repeat(40),"source_dir":"pkg","config_dir":"cfg",
+                            "build":"lean-inspector/artifacts","sources":["pkg/Core.lean"]});
+            let chosen = |key: &str| {
+                assert_eq!(key, "TRURETURING_INTERFACE_INVENTORY");
+                Some(PathBuf::from("direct"))
+            };
+            let direct = |data: &Value| {
+                interface_input(
+                    &root,
+                    &chosen,
+                    &|_, _, _| panic!("explicit binary"),
+                    &|binary, checkout| {
+                        assert_eq!(binary, Path::new("direct"));
+                        assert_eq!(checkout, &root);
+                        Ok((true, serde_json::to_vec(data)?, vec![]))
+                    },
+                )
+            };
+            let selected = direct(&data).unwrap().unwrap();
+            assert_eq!(selected.sources, [PathBuf::from("pkg/Core.lean")]);
+            for custom in [true, false] {
+                let config = if custom {
+                    root.join("cfg")
+                } else {
+                    root.join(".config/mise/conf.d")
+                };
+                let vars = |key: &str| match key {
+                    "TRURETURING_INTERFACE_INVENTORY" => Some(PathBuf::new()),
+                    "TRURETURING_REG_CONFIG_DIR" => custom.then(|| config.clone()),
+                    _ => panic!("unexpected env"),
+                };
+                let lookup = |dir: &PathBuf, parent: &PathBuf, profile: &str| {
+                    assert_eq!(dir, &config);
+                    assert_eq!(parent, config.parent().unwrap());
+                    assert_eq!(profile, "reg-interface.toml");
+                    let cmd = inventory_query(dir, parent, profile);
+                    assert_eq!(cmd.get_program(), "mise");
+                    assert!(cmd.get_args().eq([
+                        "-C",
+                        dir.to_str().unwrap(),
+                        "which",
+                        "trureturing-interface-inventory",
+                        "--tool",
+                        "http:trureturing-interface-inventory"
+                    ]));
+                    let env: BTreeMap<_, _> = cmd.get_envs().collect();
+                    assert_eq!(
+                        env[std::ffi::OsStr::new("MISE_OVERRIDE_CONFIG_FILENAMES")],
+                        Some(std::ffi::OsStr::new(profile))
+                    );
+                    assert_eq!(
+                        env[std::ffi::OsStr::new("MISE_CEILING_PATHS")],
+                        Some(parent.as_os_str())
+                    );
+                    Ok((true, b"path with space\n\n".to_vec(), vec![]))
+                };
+                assert!(
+                    interface_input(&root, &vars, &lookup, &|binary, checkout| {
+                        assert_eq!(binary, Path::new("path with space"));
+                        assert_eq!(checkout, &root);
+                        Ok((true, serde_json::to_vec(&data)?, vec![]))
+                    })
+                    .unwrap()
+                    .is_some()
+                );
+            }
+            let error = interface_input(
+                &root,
+                &|_| None,
+                &|_, _, _| Ok((false, vec![255], vec![])),
+                &|_, _| panic!("failed selection"),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), "cannot resolve the Reg inventory");
+            let error = interface_input(&root, &chosen, &|_, _, _| panic!(), &|_, _| {
+                Ok((false, b"{".to_vec(), b"stop".to_vec()))
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "Reg inventory failed: stop");
+            assert!(
+                inventory_reply(&root, Ok((true, b"{".to_vec(), vec![])))
+                    .unwrap_err()
+                    .is::<serde_json::Error>()
+            );
+            for (field, value, expected) in [
+                (
+                    "revision",
+                    json!("B".repeat(40)),
+                    "invalid Reg interface package",
+                ),
+                (
+                    "revision",
+                    json!("a".repeat(39)),
+                    "invalid Reg interface package",
+                ),
+                (
+                    "build",
+                    json!("lean-inspector-other"),
+                    "invalid Reg interface package",
+                ),
+                (
+                    "source_dir",
+                    json!(INSPECTOR),
+                    "invalid Reg interface package",
+                ),
+                ("source_dir", json!("../pkg"), "invalid source path ../pkg"),
+                ("sources", json!([]), "invalid Reg interface package"),
+                (
+                    "sources",
+                    json!(["pkg/Core.lean", "pkg/Core.lean"]),
+                    "invalid Reg interface source",
+                ),
+                (
+                    "sources",
+                    json!(["pkgX/Core.lean"]),
+                    "invalid Reg interface source",
+                ),
+                (
+                    "sources",
+                    json!(["pkg/lakefile.lean"]),
+                    "invalid Reg interface source",
+                ),
+                (
+                    "sources",
+                    json!(["pkg/File.md"]),
+                    "invalid Reg interface source",
+                ),
+                (
+                    "sources",
+                    json!(["pkg/Missing.lean", "outside"]),
+                    "missing or redirected source pkg/Missing.lean",
+                ),
+            ] {
+                let mut changed = data.clone();
+                changed[field] = value;
+                assert_eq!(direct(&changed).unwrap_err().to_string(), expected);
+            }
+            let mut redirected = data.clone();
+            redirected["sources"] = json!(["pkg/Redirect.lean"]);
+            symlink("Core.lean", root.join("pkg/Redirect.lean")).unwrap();
+            assert_eq!(
+                direct(&redirected).unwrap_err().to_string(),
+                "missing or redirected source pkg/Redirect.lean"
+            );
+            // The published probe uses cwd for lakefile.lean and the
+            // configured checkout for validating the selected file.
+            file(&root, "cfg/lakefile.lean");
+            symlink("lakefile.lean", root.join("cfg/redirect.toml")).unwrap();
+            fs::rename(
+                root.join("cfg/redirect.toml"),
+                root.join("cfg/lakefile.toml"),
+            )
+            .unwrap();
+            assert_eq!(
+                direct(&data).unwrap_err().to_string(),
+                "missing or redirected source cfg/lakefile.toml"
+            );
+        }
 
         #[test]
         fn header_graph_separates_local_and_external_imports() {
