@@ -74,7 +74,7 @@ pub(crate) mod runtime {
 
     type Group = (u64, String, Vec<Value>, BTreeMap<String, Value>);
 
-    fn validate_values(phase: &str, values: &[Value]) -> Result<()> {
+    pub(crate) fn validate_values(phase: &str, values: &[Value]) -> Result<()> {
         let mut seen = BTreeSet::new();
         for value in values {
             let valid = if phase == "units" {
