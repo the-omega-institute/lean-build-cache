@@ -42,8 +42,15 @@ through the publisher with the real Actions environment and `INPUT_KIND=compiler
 | `module-shard-recovery restore compiler STAGED TAG targets-file FILE` | Pass `true` for a staged index and `false` for a published one. Use a clean checkout. A missing index returns 3. A partial restore returns 1. |
 | `module-promote` | Supply `INPUT_VERSION` and the independent verifier's `LEAN_COMPILER_VERIFIED_INDEX_SHA256` (64 lowercase hex digits). The protected publisher checks the staged bytes and shards, then reads back the final index before accepting its label. |
 
-Keep serialized plans within 128 MiB. `LEAN_COMPILER_WORKERS` affects the
-plan and physical lanes. `COMPILER_MAX_ACTIVE` separately limits concurrent
+The Release asset `compiler-plan-v2.json` accepts up to 1 GiB (1,073,741,824 bytes).
+The local `module-plan.json` can contain one additional trailing LF. The
+128 MiB limits on v1 plans, indexes, layouts, catalogs and shard manifests
+still apply. Upgrade all readers before publishing a plan over 128 MiB.
+Older readers reject it. A size or digest error stops replay and does
+not authorize cold planning.
+
+`LEAN_COMPILER_WORKERS` affects new plans and physical lanes. Replaying a
+saved plan preserves its lanes. `COMPILER_MAX_ACTIVE` separately limits concurrent
 dispatches. Use the [pinned external tools](SOURCES.md#compiler-publication-package).
 The first stage can omit the digest output. Verify the staged assets separately.
 The restore operation skips an empty file and counts the dependency closure

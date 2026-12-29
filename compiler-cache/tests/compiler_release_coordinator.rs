@@ -1233,3 +1233,35 @@ fn jobs_resolution_stops_on_untrusted_metadata_and_never_guesses_completion() {
         assert!(github.api.exec.replies.is_empty());
     }
 }
+
+#[test]
+fn numbering_failures_do_not_consume_waiting_units_or_lanes() {
+    let (plan, pending) = example(&[&[], &[]], &[&[]]);
+    let mut schedule = Schedule::new(&plan, pending, json!({}), &mut admit).unwrap();
+    let groups: Vec<Group> =
+        serde_json::from_value(json!([["units", [key(0)]], ["shards", [0]]])).unwrap();
+    let scopes = vec![json!({}), json!({key(1):{"cache":"x"}})];
+    let waiting = schedule.waiting.clone();
+    let lanes = schedule.lanes.clone();
+    for (serial, supplied, message) in [
+        (u64::MAX, vec![], "incomplete compiler receipt scopes"),
+        (u64::MAX - 1, scopes.clone(), "batch id overflow"),
+    ] {
+        let err = schedule
+            .assign(serial, groups.clone(), supplied)
+            .unwrap_err();
+        assert_eq!(err.to_string(), message);
+        assert_eq!(schedule.waiting, waiting);
+        assert_eq!(schedule.lanes, lanes);
+    }
+    let assigned = schedule
+        .assign(u64::MAX - 2, groups.clone(), scopes.clone())
+        .unwrap();
+    for (i, (number, phase, values, scope)) in assigned.into_iter().enumerate() {
+        assert_eq!(number, u64::MAX - 1 + i as u64);
+        assert_eq!((phase, values), groups[i]);
+        assert_eq!(scope, scopes[i]);
+    }
+    assert_eq!(schedule.waiting, [key(1)].into());
+    assert!(schedule.lanes.is_empty());
+}

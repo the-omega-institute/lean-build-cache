@@ -103,6 +103,60 @@ pub(crate) fn confirmation(
     }
 }
 
+use crate::publication_policy::{MAX_COMPILER_PLAN_BYTES, release_metadata_size};
+
+const MAX_INDEX: u64 = 128 * 1024 * 1024;
+
+// The #1116 checkout writes the v2 payload followed by one LF to
+// module-plan.json. Release bytes, v1 plans and indexes get no LF allowance.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (size is Some && 0 < size->Some_0 && (
+        size->Some_0 <= 134217728
+        || ((name@ == "compiler-plan-v2.json"@ || name@ == "module-plan.json"@)
+            && size->Some_0 <= 1073741824)
+        || (name@ == "module-plan.json"@ && size->Some_0 == 1073741825 && lf)
+    )),
+))]
+fn staged_plan_size(name: &str, size: Option<u64>, lf: bool) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! { crate::publication_policy::compiler_plan_limit(); }
+    let Some(size) = size else { return false };
+    if name == "module-plan.json" {
+        size > 0 && (size <= MAX_COMPILER_PLAN_BYTES || (size == MAX_COMPILER_PLAN_BYTES + 1 && lf))
+    } else {
+        release_metadata_size(name, size)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires forall|n: u64| #[trigger] read.requires((n,)),
+        invalid.requires(()),
+    ensures
+        out matches Ok(bytes) ==> size is Some && bytes@.len() == size->Some_0
+            && 0 < bytes@.len() <= 1073741825
+            && read.ensures(((size->Some_0 + 1) as u64,), Ok(bytes))
+            && (bytes@.len() > 134217728 ==> name@ == "compiler-plan-v2.json"@ || name@ == "module-plan.json"@)
+            && (bytes@.len() > 1073741824 ==> name@ == "module-plan.json"@ && bytes@.last() == 10),
+        size is None ==> out is Err,
+))]
+fn read_plan<E, R, F>(name: &str, size: Option<u64>, read: R, invalid: F) -> Result<Vec<u8>, E>
+where
+    R: FnOnce(u64) -> Result<Vec<u8>, E>,
+    F: FnOnce() -> E,
+{
+    // Allow space for the possible LF, then check the actual last byte.
+    if !staged_plan_size(name, size, true) {
+        return Err(invalid());
+    }
+    let length = size.unwrap();
+    let bytes = read(length + 1)?;
+    let n = bytes.len();
+    if n as u64 != length || !staged_plan_size(name, size, n > 0 && bytes[n - 1] == b'\n') {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -124,7 +178,6 @@ pub mod runtime {
     const SCHEMA: &str = "lean-module-shards-v1";
     const CANDIDATE: &str = "candidate-index.json";
     const INDEX: &str = "index.json";
-    const MAX_INDEX: u64 = 128 * 1024 * 1024;
 
     #[test]
     fn cache_and_release_require_exact_bounded_index_bytes() {
@@ -135,6 +188,8 @@ pub mod runtime {
         assert!(!index_matches(1, 2, true));
         assert!(!index_matches(2, 1, true));
         assert!(!index_matches(1, 1, false));
+        assert!(!same_index_asset(1, 1, 1, 1, false, true));
+        assert!(!same_index_asset(1, 1, MAX_INDEX + 1, MAX_INDEX + 1, true, true));
     }
     const SHARD_MISMATCH: &str = "staged module shards differ from indexed targets";
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -148,6 +203,72 @@ pub mod runtime {
             return Err("generation index exceeds size limit".into());
         }
         Ok(bytes)
+    }
+
+    // verus-boundary abf52addb4d387265bd7e1ac46edbff8635e0c2e436946c4a3335f5090c3f826 Supply the OS filename and regular-file length to read_plan and perform its capped file read, propagating allocation and I/O errors.
+    fn bounded_plan(path: &Path) -> Result<Vec<u8>> {
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        read_plan(
+            name,
+            metadata.is_file().then_some(metadata.len()),
+            |limit| {
+                let mut bytes = Vec::new();
+                bytes.try_reserve_exact(usize::try_from(limit)?)?;
+                file.take(limit).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            },
+            || "invalid staged compiler plan size".into(),
+        )
+    }
+
+    #[test]
+    fn staged_compiler_plan_crosses_the_original_index_limit() {
+        let scratch = Scratch::named(&env::temp_dir(), "staged-compiler-plan-boundary").unwrap();
+        let path = scratch.0.join("module-plan.json");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_INDEX + 1).unwrap();
+        drop(file);
+        assert_eq!(bounded_plan(&path).unwrap().len() as u64, MAX_INDEX + 1);
+    }
+
+    #[test]
+    fn staged_compiler_plan_exact_limit_and_local_lf() {
+        let release = "compiler-plan-v2.json";
+        let local = "module-plan.json";
+        let limit = 1_073_741_824;
+        for name in [release, local] {
+            for size in [131_762_649, MAX_INDEX + 1, limit] {
+                assert!(staged_plan_size(name, Some(size), false));
+            }
+            assert!(!staged_plan_size(name, Some(limit + 1), false));
+            assert!(!staged_plan_size(name, Some(limit + 2), true));
+        }
+        assert!(staged_plan_size(local, Some(limit + 1), true));
+        assert!(!staged_plan_size(release, Some(limit + 1), true));
+        for name in [
+            "compiler-plan-v1.json", "compiler-plan-v2.json.bak", "candidate-index.json",
+            "index.json", "publication-layout.json", "catalog.json",
+        ] {
+            assert!(staged_plan_size(name, Some(MAX_INDEX), false));
+            assert!(!staged_plan_size(name, Some(MAX_INDEX + 1), true));
+        }
+        for (name, size) in [
+            (release, None), (local, None), (local, Some(0)),
+            (release, Some(limit + 1)), (local, Some(limit + 2)), (local, Some(u64::MAX)),
+        ] {
+            assert_eq!(read_plan(name, size, |_| panic!("unexpected read"), || "size"), Err("size"));
+        }
+        let interrupted = read_plan(local, Some(limit + 1), |cap| {
+            assert_eq!(cap, limit + 2);
+            Err("interrupted")
+        }, || "size");
+        assert_eq!(interrupted, Err("interrupted"));
+        for changed in [b"{".to_vec(), b"{}\n".to_vec()] {
+            assert_eq!(read_plan(local, Some(2), |_| Ok(changed), || "size"), Err("size"));
+        }
+        assert_eq!(read_plan(local, Some(3), |_| Ok(b"{}\n".to_vec()), || "size").unwrap(), b"{}\n");
     }
 
     pub(crate) struct Observer<'a> {
@@ -668,7 +789,7 @@ pub mod runtime {
                 return Err("usage: check-staged-compiler --repository ROOT --plan PLAN".into());
             }
             let mut observer = Observer::start(Path::new(root))?;
-            let plan = decode(&bounded_read(Path::new(path))?)?;
+            let plan = decode(&bounded_plan(Path::new(path))?)?;
             let complete = check(&mut observer, &plan)?;
             write_output("staged_complete", if complete { "true" } else { "false" })
         }

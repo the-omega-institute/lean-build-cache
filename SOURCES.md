@@ -91,6 +91,13 @@ The local package uses one publication binary.
 | `src/source_graph.rs`, `src/compiler_keys.rs`, `src/module_page.rs`, `src/assigned_units.rs` | Bind the root Lake package and its declared targets. Accept an exact mathlib input revision only when it equals the resolved commit. Run the original batches of Lake targets in the prepared root. Omit the original host's report links for bound compiler releases. |
 | `tests/compiler_checkout.rs`, `tests/fixtures/` | Use the [upstream Rust doubles](https://github.com/the-omega-institute/trureturing-harness-lean/blob/d082fbc40245173028bf205046e9b2c0085e3449/compiler-cache/tests/compiler_checkout.rs) and [staged scenarios](https://github.com/the-omega-institute/trureturing-harness-lean/blob/1dd1368b5113f7c990177e7be35c3371b225f10b/compiler-cache/tests/staged_compiler.rs). Keep subprocess responses in Rust. |
 
+For [#19](https://github.com/the-omega-institute/lean-build-cache/issues/19)
+the port raises the original 128 MiB limit to 1 GiB for `compiler-plan-v2.json`
+alone. The writer, pin selector and Release reader share the exact name and
+size policy in [publication_policy.rs](compiler-cache/src/publication_policy.rs).
+The staged reader accounts for the LF appended by the checkout operation.
+The original asset format, length and digest checks are unchanged.
+
 The host supplies Git, gh, curl, the pinned Lean and Lake toolchain and the
 resolved package dependencies. Put [chrono-ci 0.2.0](https://github.com/the-omega-institute/trureturing/blob/22368a348c494f2659568ee1ad264788e1609cbf/Meta/publisher-dispatch/mise.toml)
 beside the two binaries for dispatch. Set `TRURETURING_COMPILER_SHARD_STAGER`

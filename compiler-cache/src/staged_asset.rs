@@ -853,6 +853,7 @@ pub(crate) mod runtime {
         #[test]
         fn rejects_invalid_identity_before_transport() {
             for size in [
+                json!(null),
                 json!(0),
                 json!(-1),
                 json!(true),
@@ -869,6 +870,7 @@ pub(crate) mod runtime {
                 );
             }
             let row = json!({"id":1,"size":1,"name":"index.json"});
+            assert!(Asset::new("a/b", "tag", &json!({"id":1, "name":"index.json"})).is_err());
             assert!(Asset::new("a/../b", "tag", &row).is_err());
             assert!(Asset::new("a/b", "../tag", &row).is_err());
         }
