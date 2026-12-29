@@ -78,19 +78,31 @@ pub fn commit_id(value: &[u8]) -> bool {
     lowercase_hex(value, 40)
 }
 
-/// The plan writer supplies the publication kind separately from the tag.
-/// A foreign publication cannot claim a compiler tag, even for the same source.
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == {
     let prefix = "lean-modules-".spec_bytes();
-    !foreign_kind && source@.len() == 40
+    let suffix = if report { "-report".spec_bytes() } else { "".spec_bytes() };
+    let rest = version@.subrange(prefix.len() as int, version@.len() as int);
+    source@.len() == 40
     && (forall|j: int| 0 <= j < source@.len() ==>
         (('0' as u8) <= (#[trigger] source@[j]) <= ('9' as u8) || ('a' as u8) <= source@[j] <= ('f' as u8)))
-    && version@.len() == prefix.len() + source@.len()
+    && prefix.len() <= version@.len()
     && version@.subrange(0, prefix.len() as int) == prefix
-    && version@.subrange(prefix.len() as int, version@.len() as int) == source@
+    && rest.len() == source@.len() + suffix.len()
+    && rest.subrange(0, source@.len() as int) == source@
+    && rest.subrange(source@.len() as int, rest.len() as int) == suffix
 }))]
-pub fn addressed_tag(version: &[u8], source: &[u8], foreign_kind: bool) -> bool {
-    !foreign_kind && commit_id(source) && joined(version, "lean-modules-".as_bytes(), source)
+pub fn addressed_tag(version: &[u8], source: &[u8], report: bool) -> bool {
+    let prefix = "lean-modules-".as_bytes();
+    if !commit_id(source) || version.len() < prefix.len() {
+        return false;
+    }
+    let suffix = if report {
+        "-report".as_bytes()
+    } else {
+        "".as_bytes()
+    };
+    equal_bytes(&version[0..prefix.len()], prefix)
+        && joined(&version[prefix.len()..version.len()], source, suffix)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
@@ -128,11 +140,15 @@ pub fn release_matches(version: &[u8], source: &[u8], release: &Release<'_>) -> 
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
     name@ == "index.json".spec_bytes()
-    && label@ == "verified-compiler-index".spec_bytes()
+    && label@ == if report { "verified-report-index".spec_bytes() } else { "verified-compiler-index".spec_bytes() }
 )))]
-pub fn verified_index(name: &[u8], label: &[u8]) -> bool {
-    equal_bytes(name, "index.json".as_bytes())
-        && equal_bytes(label, "verified-compiler-index".as_bytes())
+pub fn verified_index(name: &[u8], label: &[u8], report: bool) -> bool {
+    let expected = if report {
+        "verified-report-index"
+    } else {
+        "verified-compiler-index"
+    };
+    equal_bytes(name, "index.json".as_bytes()) && equal_bytes(label, expected.as_bytes())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
