@@ -6,16 +6,18 @@ use lean_build_cache::admission::{
     PublisherEnv, PublisherRefs, require_compiler_dispatch, require_publisher,
 };
 
+const CHILD: &str = "owner/repo/.github/workflows/ci-lean-generation-compile.yml@refs/heads/dev";
 const REFS: PublisherRefs<'static> = PublisherRefs {
     branch: "refs/heads/dev",
-    publisher: "owner/repo/.github/workflows/cache-release-publish.yml@refs/heads/dev",
-    child: "owner/repo/.github/workflows/ci-lean-generation-compile.yml@refs/heads/dev",
+    publisher: "cache-release-publish.yml",
+    child: "ci-lean-generation-compile.yml",
 };
 
 const ENV: PublisherEnv<'static> = PublisherEnv {
+    repository: "owner/repo",
     event: "push",
     git_ref: REFS.branch,
-    workflow_ref: REFS.publisher,
+    workflow_ref: "owner/repo/.github/workflows/cache-release-publish.yml@refs/heads/dev",
     ref_protected: "true",
     cache_writes: "true",
 };
@@ -55,7 +57,7 @@ fn assignment_requires_a_dispatched_compiler_child_even_for_a_valid_publisher() 
         ..ENV
     };
     let child = PublisherEnv {
-        workflow_ref: REFS.child,
+        workflow_ref: CHILD,
         ..parent
     };
     assert_eq!(
@@ -104,6 +106,10 @@ fn protected_ref_exact_workflow_and_opt_in_are_all_required() {
             ..ENV
         },
         PublisherEnv {
+            repository: "other/repo",
+            ..ENV
+        },
+        PublisherEnv {
             workflow_ref: "other/repo/.github/workflows/cache-release-publish.yml@refs/heads/dev",
             ..ENV
         },
@@ -116,13 +122,13 @@ fn protected_ref_exact_workflow_and_opt_in_are_all_required() {
             ..ENV
         },
         PublisherEnv {
-            workflow_ref: REFS.child,
+            workflow_ref: CHILD,
             event: "workflow_dispatch",
             ref_protected: "false",
             ..ENV
         },
         PublisherEnv {
-            workflow_ref: REFS.child,
+            workflow_ref: CHILD,
             event: "workflow_dispatch",
             cache_writes: "false",
             ..ENV
@@ -139,12 +145,12 @@ fn protected_ref_exact_workflow_and_opt_in_are_all_required() {
 fn same_checks_apply_to_another_host_without_reusing_the_first_hosts_refs() {
     let other = PublisherRefs {
         branch: "refs/heads/main",
-        publisher: "org/project/.github/workflows/cache-release-publish.yml@refs/heads/main",
-        child: "org/project/.github/workflows/ci-lean-generation-compile.yml@refs/heads/main",
+        ..REFS
     };
     let env = PublisherEnv {
+        repository: "org/project",
         git_ref: other.branch,
-        workflow_ref: other.publisher,
+        workflow_ref: "org/project/.github/workflows/cache-release-publish.yml@refs/heads/main",
         ..ENV
     };
     assert_eq!(require_compiler_dispatch(&other, &env, false), Ok(()));

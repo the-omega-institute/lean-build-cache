@@ -2,7 +2,7 @@
 //! Copyright 2026 The Omega Institute. Apache-2.0.
 //! Translated from .github/actions/lean-cache-shards/run.mjs:357–372,760–762,789–792
 //! at 22368a348c494f2659568ee1ad264788e1609cbf. The host supplies its protected
-//! branch and the two fully qualified workflow refs in place of JS interpolation.
+//! branch and workflow filenames. Only compiler and untyped operations enter here.
 //! This check runs in addition to the workflow's active parent verification.
 #[cfg(not(verus_keep_ghost))]
 use vstd::prelude::verus;
@@ -11,8 +11,7 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Trusted workflow configuration. Both workflow refs include the repository,
-/// the workflow path, and the exact @refs/heads/... suffix.
+/// Trusted branch ref and filenames from the host's workflow configuration.
 pub struct PublisherRefs<'a> {
     pub branch: &'a str,
     pub publisher: &'a str,
@@ -21,6 +20,7 @@ pub struct PublisherRefs<'a> {
 
 /// GitHub environment strings. Missing variables are empty, never truthy.
 pub struct PublisherEnv<'a> {
+    pub repository: &'a str,
     pub event: &'a str,
     pub git_ref: &'a str,
     pub workflow_ref: &'a str,
@@ -34,20 +34,37 @@ pub enum Denied {
     CompilerChildRequired,
 }
 
+pub open spec fn workflow_ref(repo: &str, file: &str, branch: &str) -> Seq<char> {
+    repo@ + "/.github/workflows/"@ + file@ + "@"@ + branch@
+}
+
+fn matches_workflow(env: &PublisherEnv, file: &str, branch: &str) -> (matches: bool)
+    ensures matches == (env.workflow_ref@ == workflow_ref(env.repository, file, branch)),
+{
+    let mut path = String::new();
+    path.push_str(env.repository);
+    path.push_str("/.github/workflows/");
+    path.push_str(file);
+    path.push_str("@");
+    path.push_str(branch);
+    env.workflow_ref == path.as_str()
+}
+
 pub open spec fn compiler_child(refs: &PublisherRefs, env: &PublisherEnv) -> bool {
-    env.event@ == "workflow_dispatch"@ && env.workflow_ref@ == refs.child@
+    env.event@ == "workflow_dispatch"@ && env.workflow_ref@ == workflow_ref(env.repository, refs.child, refs.branch)
 }
 
 pub open spec fn permitted(
     refs: &PublisherRefs, env: &PublisherEnv, kind: Option<&str>, allow_compiler_child: bool,
 ) -> bool {
-    (kind.is_none() || (kind is Some && kind->Some_0@ == "compiler"@))
+    let compiler = kind is Some && kind->Some_0@ == "compiler"@;
+    (kind.is_none() || compiler)
     && env.git_ref@ == refs.branch@
     && env.ref_protected@ == "true"@ && env.cache_writes@ == "true"@
     && (env.event@ == "schedule"@ || env.event@ == "workflow_dispatch"@
-        || ((kind is Some && kind->Some_0@ == "compiler"@) && env.event@ == "push"@))
-    && (env.workflow_ref@ == refs.publisher@
-        || (allow_compiler_child && (kind is Some && kind->Some_0@ == "compiler"@) && compiler_child(refs, env)))
+        || (compiler && env.event@ == "push"@))
+    && (env.workflow_ref@ == workflow_ref(env.repository, refs.publisher, refs.branch)
+        || (allow_compiler_child && compiler && compiler_child(refs, env)))
 }
 
 /// The untyped generation write passes None. Only an explicit compiler write
@@ -74,9 +91,9 @@ pub fn require_publisher(
     let event = env.event == "schedule" || env.event == "workflow_dispatch"
         || (compiler && env.event == "push");
     let worker = allow_compiler_child && compiler && env.event == "workflow_dispatch"
-        && env.workflow_ref == refs.child;
+        && matches_workflow(env, refs.child, refs.branch);
     if !event || env.git_ref != refs.branch || env.ref_protected != "true"
-        || env.cache_writes != "true" || (!worker && env.workflow_ref != refs.publisher) {
+        || env.cache_writes != "true" || (!worker && !matches_workflow(env, refs.publisher, refs.branch)) {
         return Err(Denied::PublisherRequired);
     }
     Ok(())
@@ -97,7 +114,7 @@ pub fn require_compiler_dispatch(
         },
 {
     require_publisher(refs, env, Some("compiler"), assigned)?;
-    if assigned && (env.event != "workflow_dispatch" || env.workflow_ref != refs.child) {
+    if assigned && (env.event != "workflow_dispatch" || !matches_workflow(env, refs.child, refs.branch)) {
         return Err(Denied::CompilerChildRequired);
     }
     Ok(())
