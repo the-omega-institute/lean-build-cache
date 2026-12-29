@@ -272,6 +272,10 @@ pub(crate) trait LakePath:Sized {
     spec fn ordered(entries:Seq<(Self,Vec<String>)>)->Seq<(Self,Vec<String>)>;
     spec fn current()->Self;
     spec fn with_dir(&self,dir:&Self)->Self;
+    spec fn from_text(s:Seq<char>)->Self;
+    spec fn empty(&self)->bool;
+        fn path_text(s:&str)->(r:Self) ensures r==Self::from_text(s@);
+        fn empty_path(&self)->(r:bool) ensures r==self.empty();
     spec fn collision(&self)->Self::Fault;
     spec fn relative_to(&self,path:&Self)->Self;
     spec fn outside(&self)->bool;
@@ -344,6 +348,8 @@ pub(crate) trait LakePath: Sized {
     fn grouped(entries: Vec<(Self, Vec<String>)>) -> Vec<(Self, Vec<String>)>;
     fn dot() -> Self;
     fn target_dir(&self, dir: &Self) -> Self;
+    fn path_text(s: &str) -> Self;
+    fn empty_path(&self) -> bool;
     fn ambiguous(&self) -> Self::Fault;
     fn relative(&self, path: &Self) -> Self;
     fn outer(&self) -> bool;
@@ -572,11 +578,7 @@ impl<P: LakePath> Layout<P> {
         ) {
             return Err(P::wrong_source(name));
         }
-        path.clean()?;
-        if !self.base.file(&path) || !self.base.same_file(&path)? {
-            return Err(path.missing_source());
-        }
-        Ok(())
+        verify_source(&self.base, &path)
     }
 }
 
@@ -1167,6 +1169,326 @@ impl<P: LakePath> LakePackage<P> {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn under_build<P:LakePath>(path:&P,prefix:&P)->PathResult<P,P> {
+    let invalid=P::diagnostic("invalid package build directory"@);
+    if path.rooted() {Err(invalid)} else {
+        match path.parts_of() {
+            None=>Err(invalid),
+            Some(pieces)=>match normalized(Seq::empty(),pieces) {
+                None=>Err(invalid),
+                Some(norm)=>match P::joined(norm).stripped(prefix) {
+                    Err(e)=>Err(e),
+                    Ok(rest)=>if rest.empty() {Ok(P::current())} else {Ok(rest)},
+                }
+            }
+        }
+    }
+}
+
+spec fn build_directory<P:LakePath>(dir:Seq<char>,build:Option<P>)->PathResult<P,P> {
+    let prefix=P::from_text(".lake/build"@);
+    under_build(&P::from_text(dir).with_dir(&match build {Some(p)=>p,None=>prefix}),&prefix)
+}
+}
+
+impl<P: LakePath> LakePackage<P> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==build_directory(dir@,self.build)))]
+    fn output(&self, dir: &str) -> PathResult<P, P> {
+        let prefix = P::path_text(".lake/build");
+        let build = match &self.build {
+            Some(path) => path,
+            None => &prefix,
+        };
+        let path = P::path_text(dir).target_dir(build);
+        if path.absolute() {
+            return Err(P::problem("invalid package build directory"));
+        }
+        let Some(pieces) = path.parts() else {
+            return Err(P::problem("invalid package build directory"));
+        };
+        let Some(parts) = normalize_source(Vec::new(), &pieces) else {
+            return Err(P::problem("invalid package build directory"));
+        };
+        let rel = P::join(parts).strip_base(&prefix)?;
+        Ok(if rel.empty_path() { P::dot() } else { rel })
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn rooted_name(prefix:Seq<u8>,name:Seq<u8>)->bool {
+    name.len()>=prefix.len() && name.take(prefix.len() as int)==prefix
+        && (name.len()==prefix.len() || name[prefix.len() as int]==46)
+}
+
+spec fn rooted_in(roots:Seq<String>,name:Seq<u8>)->bool {
+    exists|k:int| 0<=k<roots.len() && rooted_name(#[trigger] vstd::utf8::encode_utf8(roots[k]@),name)
+}
+
+spec fn owns_name<P>(lib:&Library<P>,name:Seq<char>)->bool {
+    let bytes=vstd::utf8::encode_utf8(name);
+    (match lib.roots {
+        None=>rooted_name(vstd::utf8::encode_utf8(lib.name@),bytes),
+        Some(roots)=>rooted_in(roots@,bytes),
+    }) || match lib.globs {
+        None=>false, Some(globs)=>matches_any(globs@,name),
+    }
+}
+
+spec fn executable<P>(items:Seq<Executable<P>>,name:Seq<char>)->bool {
+    exists|i:int| 0<=i<items.len() && exe_root(#[trigger] &items[i])==name
+}
+
+spec fn member<P>(items:Seq<Library<P>>,name:Seq<char>)->bool {
+    exists|i:int| 0<=i<items.len() && owns_name(#[trigger] &items[i],name)
+}
+}
+
+// A module prefix must end at a dot boundary. Literal roots need not be
+// converted into glob strings on each inspector source lookup.
+#[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
+    yes==rooted_name(prefix.spec_bytes(),name.spec_bytes()),
+))]
+fn root_member(prefix: &str, name: &str) -> bool {
+    let root = prefix.as_bytes();
+    let bytes = name.as_bytes();
+    let n = root.len();
+    bytes.len() >= n
+        && crate::publication_policy::equal_bytes(root, &bytes[..n])
+        && (bytes.len() == n || bytes[n] == b'.')
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
+    yes==rooted_in(roots@,name.spec_bytes()),
+))]
+fn in_roots(roots: &[String], name: &str) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=roots.len(),
+            forall|k:int| 0<=k<i ==> !rooted_name(#[trigger] vstd::utf8::encode_utf8(roots@[k]@),name.spec_bytes()),
+        decreases roots.len()-i,
+    ))]
+    while i < roots.len() {
+        if root_member(roots[i].as_str(), name) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+impl<P> Library<P> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures yes==owns_name(self,name@)))]
+    fn owns(&self, name: &str) -> bool {
+        let rooted = match &self.roots {
+            None => root_member(self.name.as_str(), name),
+            Some(roots) => in_roots(roots, name),
+        };
+        rooted
+            || match &self.globs {
+                None => false,
+                Some(globs) => declared(globs, name),
+            }
+    }
+}
+
+impl<P> LakePackage<P> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(yes => ensures
+        yes==(executable(self.lean_exe@,name@)||member(self.lean_lib@,name@)),
+    ))]
+    fn owns(&self, name: &str) -> bool {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=self.lean_exe.len(),
+                forall|k:int| 0<=k<i ==> exe_root(#[trigger] &self.lean_exe@[k])!=name@,
+            decreases self.lean_exe.len()-i,
+        ))]
+        while i < self.lean_exe.len() {
+            let exe = &self.lean_exe[i];
+            let root = match &exe.root {
+                Some(root) => root,
+                None => &exe.name,
+            };
+            if root.as_str() == name {
+                return true;
+            }
+            i += 1;
+        }
+        let mut j = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant j<=self.lean_lib.len(),!executable(self.lean_exe@,name@),
+                forall|k:int| 0<=k<j ==> !owns_name(#[trigger] &self.lean_lib@[k],name@),
+            decreases self.lean_lib.len()-j,
+        ))]
+        while j < self.lean_lib.len() {
+            if self.lean_lib[j].owns(name) {
+                return true;
+            }
+            j += 1;
+        }
+        false
+    }
+}
+
+// Both the inventory and the worker verify a regular, non-redirected file
+// under the selected checkout. The workspace-relative spelling is used only
+// after resolving ownership and checking that physical source.
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==checked_file(root,path)))]
+fn verify_source<P: LakePath>(root: &P, path: &P) -> PathResult<P, ()> {
+    path.clean()?;
+    if !root.file(path) || !root.same_file(path)? {
+        return Err(path.missing_source());
+    }
+    Ok(())
+}
+
+struct SourcePrefixes<P> {
+    direct: P,
+    src: P,
+    inspector: P,
+    interface: P,
+    reg: P,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn prefix_for<P:LakePath>(dirs:&SourcePrefixes<P>,single:bool,path:&P)->P {
+    if single {dirs.direct}
+    else if path.under(&dirs.src) {dirs.src}
+    else if path.under(&dirs.inspector) {dirs.inspector}
+    else if path.under(&dirs.interface) {dirs.interface}
+    else {dirs.direct}
+}
+
+spec fn located<P:LakePath>(root:&P,dirs:&SourcePrefixes<P>,single:bool,layout:&Option<Layout<P>>,p:P)
+    ->PathResult<P,Option<(P,String)>> {
+    if !p.extension_lean() || !p.not_lakefile() {Ok(None)}
+    else {match layout {
+        Some(scope)=>match p.clean_result() {
+            Err(e)=>Err(e),
+            Ok(())=>match resolve_module(scope.patterns@,&p,None) {
+                Err(e)=>Err(e),
+                Ok(None)=>Ok(None),
+                Ok(Some(name))=>match checked_file(&scope.base,&p) {
+                    Err(e)=>Err(e),
+                    Ok(())=>Ok(Some((scope.workspace.relative_to(&p),name))),
+                }
+            }
+        },
+        None=>match checked_file(root,&p) {
+            Err(e)=>Err(e),
+            Ok(())=>match prefix_for(dirs,single,&p).stem_of(&p) {
+                None=>Err(P::diagnostic("non-UTF8 source"@)),
+                Some(name)=>Ok(Some((p,name))),
+            }
+        }
+    }}
+}
+}
+
+impl<P: LakePath> SourcePrefixes<P> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures out==located(root,self,single,layout,p)))]
+    fn locate(
+        &self,
+        root: &P,
+        single: bool,
+        layout: &Option<Layout<P>>,
+        p: P,
+    ) -> PathResult<P, Option<(P, String)>> {
+        if !lean_source(p.lean_extension(), p.source_name()) {
+            return Ok(None);
+        }
+        if let Some(scope) = layout {
+            p.clean()?;
+            let Some(name) = scope.module(&p)? else {
+                return Ok(None);
+            };
+            verify_source(&scope.base, &p)?;
+            return Ok(Some((scope.workspace.relative(&p), name)));
+        }
+        verify_source(root, &p)?;
+        let prefix = if single {
+            &self.direct
+        } else if p.descends_from(&self.src) {
+            &self.src
+        } else if p.descends_from(&self.inspector) {
+            &self.inspector
+        } else if p.descends_from(&self.interface) {
+            &self.interface
+        } else {
+            &self.direct
+        };
+        let Some(name) = prefix.stem(&p) else {
+            return Err(P::problem("non-UTF8 source"));
+        };
+        Ok(Some((p, name)))
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    match scope {
+        None=>out==Ok::<Option<(&str,Vec<String>)>,P::Fault>(None),
+        Some(layout)=>if layout.workspace.empty() {
+            out==Ok::<Option<(&str,Vec<String>)>,P::Fault>(None)
+        } else { match layout.base.text() {
+            None=>out==Err::<Option<(&str,Vec<String>)>,P::Fault>(P::diagnostic("invalid compiler checkout root"@)),
+            Some(base)=>match patterns(&layout.workspace,layout.patterns@,false,Seq::empty()) {
+                Err(e)=>out==Err::<Option<(&str,Vec<String>)>,P::Fault>(e),
+                Ok(paths)=>out matches Ok(Some((dir,specs))) && dir==base && specs@==paths,
+            }
+        }}
+    },
+))]
+fn inventory_scope<P: LakePath>(
+    scope: &Option<Layout<P>>,
+) -> PathResult<P, Option<(&str, Vec<String>)>> {
+    if let Some(layout) = scope {
+        if !layout.workspace.empty_path() {
+            let Some(base) = layout.base.raw() else {
+                return Err(P::problem("invalid compiler checkout root"));
+            };
+            return Ok(Some((base, layout.paths(false)?)));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) const INSPECTOR: &str = "tools/lean-inspector";
+const INTERFACE: &str = "tools/lean-inspector-interface";
+pub(crate) const REG: &str = "tools/lean-inspector-reg";
+
+impl<P: LakePath> SourcePrefixes<P> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(owner =>
+        requires registered.requires(()),
+        ensures
+            single ==> owner==".",
+            !single && p.under(&self.inspector) ==> (registered.ensures((),true) && owner==REG)
+                || (registered.ensures((),false) && owner==INSPECTOR),
+            !single && !p.under(&self.inspector) ==> owner==if p.under(&self.interface) {INTERFACE}
+                else if p.under(&self.reg) {"Reg"} else {"."},
+    ))]
+    fn package_owner<F: FnOnce() -> bool>(
+        &self,
+        single: bool,
+        p: &P,
+        registered: F,
+    ) -> &'static str {
+        if single {
+            "."
+        } else if p.descends_from(&self.inspector) {
+            if registered() { REG } else { INSPECTOR }
+        } else if p.descends_from(&self.interface) {
+            INTERFACE
+        } else if p.descends_from(&self.reg) {
+            "Reg"
+        } else {
+            "."
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1187,9 +1509,7 @@ pub mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     type Names = BTreeSet<String>;
-    pub(crate) const INSPECTOR: &str = "tools/lean-inspector";
-    const INTERFACE: &str = "tools/lean-inspector-interface";
-    pub(crate) const REG: &str = "tools/lean-inspector-reg";
+    pub(crate) use super::{INSPECTOR, REG};
     const TEMPLATE: &str = "LeanInformationAudit.TemplateEnrollment";
 
     type Package = LakePackage<PathBuf>;
@@ -1199,45 +1519,6 @@ pub mod runtime {
             Ok(toml::from_str(&fs::read_to_string(
                 Path::new(dir).join("lakefile.toml"),
             )?)?)
-        }
-
-        fn output(&self, dir: &str) -> Result<PathBuf> {
-            let build = self.build.as_deref().unwrap_or(Path::new(".lake/build"));
-            let mut normalized = PathBuf::new();
-            for part in Path::new(dir).join(build).components() {
-                match part {
-                    Component::CurDir => {}
-                    Component::Normal(p) => normalized.push(p),
-                    Component::ParentDir if normalized.pop() => {}
-                    _ => return Err("invalid package build directory".into()),
-                }
-            }
-            let rel = normalized.strip_prefix(".lake/build")?;
-            Ok(if rel.as_os_str().is_empty() {
-                ".".into()
-            } else {
-                rel.to_owned()
-            })
-        }
-
-        fn owns(&self, name: &str) -> bool {
-            self.lean_exe
-                .iter()
-                .any(|e| e.root.as_ref().unwrap_or(&e.name) == name)
-                || self.lean_lib.iter().any(|lib| {
-                    let roots = lib
-                        .roots
-                        .as_deref()
-                        .unwrap_or(std::slice::from_ref(&lib.name));
-                    roots.iter().any(|r| {
-                        name == r || name.strip_prefix(r).is_some_and(|s| s.starts_with('.'))
-                    }) || lib
-                        .globs
-                        .as_deref()
-                        .unwrap_or_default()
-                        .iter()
-                        .any(|glob| matches_glob(glob, name))
-                })
         }
 
         // verus-boundary 27a6c57e3c22a0e9bcaba10e3e10b96bb44af32c909d24afb9286a0befe2fa24 Project the first matching TOML declarations for each default target and collect the verified release_patterns slices into the original ordered set.
@@ -1346,6 +1627,29 @@ pub mod runtime {
         "#,
         )
         .unwrap();
+        // Inventory owns descendants of declared library roots, but only the
+        // executable entry point. Empty root arrays never imply the label.
+        for name in [
+            "Lib.Entry",
+            "Lib.Root.Sub",
+            "Direct.More",
+            "B.X",
+            "NotSelected",
+            "Main",
+        ] {
+            assert!(package.owns(name), "{name}");
+        }
+        for name in [
+            "One",
+            "Empty",
+            "App",
+            "B",
+            "Main.More",
+            "Lib.Entry.Sub",
+            "Lib.Rooted",
+        ] {
+            assert!(!package.owns(name), "{name}");
+        }
         let globs = package.release_globs().unwrap();
         assert!(matches_glob("代数.*", "代数.群"));
         assert!(!matches_glob("代数.+", "代数"));
@@ -1613,6 +1917,14 @@ pub mod runtime {
     type SourceRoots = Layout<PathBuf>;
     impl LakePath for PathBuf {
         type Fault = Box<dyn Error>;
+        // verus-boundary 7b67457107f57722ae10bccc868262181fd5689421b9ba71c497bb7e5a5236db Convert a supplied UTF-8 directory string to a native std PathBuf.
+        fn path_text(s: &str) -> Self {
+            PathBuf::from(s)
+        }
+        // verus-boundary be3e3a8eb0daa7cbe9f14c31151227c0de069109a376b931f25d738ce5d7048b Observe whether the native std OsStr path is empty.
+        fn empty_path(&self) -> bool {
+            self.as_os_str().is_empty()
+        }
         // verus-boundary 8c7ce6b136b3738308cfae89d773e2cb78e11aa3d46f913be7c8597cb543c3bf Represent the current directory by the standard dot path.
         fn dot() -> Self {
             PathBuf::from(".")
@@ -1918,19 +2230,10 @@ pub mod runtime {
             None
         };
         let mut args = Vec::new();
-        let scoped;
-        if let Some(scope) = &layout {
-            if !scope.workspace.as_os_str().is_empty() {
-                args.extend([
-                    "-C",
-                    scope
-                        .base
-                        .to_str()
-                        .ok_or("invalid compiler checkout root")?,
-                ]);
-                scoped = scope.paths(false)?;
-                roots = scoped.iter().map(String::as_str).collect();
-            }
+        let scoped = inventory_scope(&layout)?;
+        if let Some((base, paths)) = &scoped {
+            args.extend(["-C", *base]);
+            roots = paths.iter().map(String::as_str).collect();
         }
         args.extend([
             "ls-files",
@@ -1952,49 +2255,19 @@ pub mod runtime {
         let globs = single
             .then(|| packages["."].0.release_globs())
             .transpose()?;
+        let checkout = root.to_owned();
+        let prefixes = SourcePrefixes {
+            direct: PathBuf::new(),
+            src: PathBuf::from("src"),
+            inspector: PathBuf::from(INSPECTOR),
+            interface: interface.to_owned(),
+            reg: PathBuf::from("Reg"),
+        };
         for p in sources {
-            if !lean_file(&p) {
+            let Some((p, name)) = prefixes.locate(&checkout, single, &layout, p)? else {
                 continue;
-            }
-            let (p, name) = if let Some(scope) = &layout {
-                clean_path(&p)?;
-                let Some(name) = scope.module(&p)? else {
-                    continue;
-                };
-                installed(&scope.base, &p)?;
-                (scope.workspace.relative(&p), name)
-            } else {
-                installed(root, &p)?;
-                let relative = if single {
-                    &p
-                } else {
-                    p.strip_prefix("src")
-                        .or_else(|_| p.strip_prefix(INSPECTOR))
-                        .or_else(|_| p.strip_prefix(interface))
-                        .unwrap_or(&p)
-                };
-                let name = relative
-                    .with_extension("")
-                    .to_str()
-                    .ok_or("non-UTF8 source")?
-                    .replace('/', ".");
-                (p, name)
             };
-            let owner = if single {
-                "."
-            } else if p.starts_with(INSPECTOR) {
-                if packages[REG].0.owns(&name) {
-                    REG
-                } else {
-                    INSPECTOR
-                }
-            } else if p.starts_with(interface) {
-                INTERFACE
-            } else if p.starts_with("Reg") {
-                "Reg"
-            } else {
-                "."
-            };
+            let owner = prefixes.package_owner(single, &p, || packages[REG].0.owns(&name));
             let (package, build) = if owner == INSPECTOR {
                 ("leanInspector", Path::new("lean-inspector/producer"))
             } else if let (INTERFACE, Some(binding)) = (owner, &binding) {
@@ -2238,6 +2511,34 @@ pub mod runtime {
                 "lean/bin/Cli/Main.lean"
             );
             assert_eq!(found.modules["Cli.Main"]["build"], ".");
+            // With no srcDir, keep the original single-package naming:
+            // "src" remains part of the module and lakefile.lean is ignored.
+            file(&root, "src/Raw.lean");
+            let direct = scan(&root, "name='plain'", |args| {
+                assert_eq!(args[0], "ls-files");
+                Ok("src/Raw.lean\0lakefile.lean\0README.md\0".into())
+            })
+            .unwrap();
+            assert_eq!(direct.modules.len(), 1);
+            assert_eq!(direct.modules["src.Raw"]["source"], "src/Raw.lean");
+            let mut package: Package = toml::from_str(config).unwrap();
+            // Build directories stay under the workspace's own .lake/build
+            // even when the package reads source files from elsewhere.
+            package.build = Some("../.lake/build/lib/../tool".into());
+            assert_eq!(package.output("part").unwrap(), Path::new("tool"));
+            assert_eq!(
+                package.output(".").unwrap_err().to_string(),
+                "invalid package build directory"
+            );
+            package.build = Some("/.lake/build".into());
+            assert_eq!(
+                package.output(".").unwrap_err().to_string(),
+                "invalid package build directory"
+            );
+            for bad in [".lake/building", ".lake/build/../other", "build"] {
+                package.build = Some(bad.into());
+                assert!(package.output(".").is_err(), "{bad}");
+            }
             assert_eq!(found.modules.len(), 3);
             assert_eq!(
                 found.release_roots,
