@@ -4,7 +4,9 @@
   "owners": [
     "host",
     "host-registrations",
-    "rust-proof-policy-tests"
+    "rust-proof-policy-tests",
+    "cache",
+    "cache-tests"
   ],
   "projects": [
     {
@@ -59,6 +61,78 @@
           "argv": [
             "rust-contracts",
             ".chrono-harness/config.json"
+          ]
+        }
+      }
+    },
+    {
+      "id": "cache",
+      "kind": "production",
+      "language": "rust",
+      "root": "src",
+      "test_project": "cache-tests",
+      "actions": {
+        "build": {
+          "operation": "build.cache",
+          "tool": "cargo",
+          "argv": [
+            "build",
+            "--locked",
+            "--target-dir",
+            ".chrono-harness/state/cache-target"
+          ]
+        },
+        "verify": {
+          "operation": "verify.cache",
+          "tool": "verus",
+          "argv": [
+            "--crate-type=lib",
+            "--no-cheating",
+            "--no-external-by-default",
+            "--num-threads",
+            "2",
+            "--output-json",
+            "--compile",
+            "--emit=link={operation_state}/verify.cache.rlib,dep-info={operation_state}/verify.cache.rlib.d",
+            "src/main.rs",
+            "-o",
+            "{operation_state}/verify.cache.rlib",
+            "-Zchecksum-hash-algorithm=sha256"
+          ],
+          "output_contract": {
+            "version": "0.2026.12.06.d8ac11a",
+            "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
+          }
+        }
+      }
+    },
+    {
+      "id": "cache-tests",
+      "kind": "test",
+      "language": "rust",
+      "root": "tests",
+      "tests_for": "cache",
+      "test_groups": {
+        "cache-tests": "unit"
+      },
+      "actions": {
+        "contracts": {
+          "operation": "validate.cache-contracts",
+          "tool": "chrono-judge-registration",
+          "argv": [
+            "rust-contracts",
+            ".chrono-harness/config.json",
+            "cache"
+          ]
+        },
+        "unit": {
+          "operation": "test.cache",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--target-dir",
+            ".chrono-harness/state/cache-target"
           ]
         }
       }

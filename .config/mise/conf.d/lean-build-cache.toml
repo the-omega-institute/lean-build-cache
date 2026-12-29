@@ -1,0 +1,3 @@
+[tasks.harness-check]
+description = "Check the committed candidate using the registered Chrono Harness profile"
+run = ".chrono-harness/bin/chrono-harness check"

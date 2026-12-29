@@ -1,34 +1,46 @@
-# Start a Chrono Harness repository
+# lean-build-cache
 
-For several repositories, choose a Worktree installer and pinned worker that support `--scope`. On a trusted primary, run `CHRONO_WORKTREE_SCOPE=/absolute/scope.json mise run harness-setup`. Keep the file local and under your control. With no selection a fresh installation maintains this clone alone.
+[简体中文](README.zh-CN.md) · [Roadmap](https://github.com/the-omega-institute/lean-build-cache/issues/1)
 
-Start with `{"schema":"chrono-worktree-scope/v1","roots":["/work/projects"],"owners":[]}` and replace the example directory. This records inventory only. To authorize maintenance, [register trusted primary checkouts](https://github.com/chrono-harness/chrono-harness-worktree#readme) and include their linked checkout locations. Review `maintenance_scope`, errors and each owner's original receipt. Uninstall before changing the scope or returning to single-clone maintenance.
+From a trusted Lake workspace with resolved dependencies, run the built
+`lean-build-cache Probe.Basic` to check one target. The CLI runs
+`lake build --no-cache --no-build Probe.Basic` with closed stdin and a
+300-second timeout. It never requests a download of build caches or a rebuild.
+Lake can still load project code and write diagnostic traces. Use a prepared
+workspace. This command provides no network sandbox or provenance check.
 
-[简体中文](README.zh-CN.md)
+The supported target is one or more nonempty dot-separated components made of
+ASCII letters, digits, underscores and apostrophes. Lake resolves the name and
+decides whether the target exists. Standard output is a status, a tab, and
+the target. Invalid input is escaped. Lake diagnostics go to standard error.
 
-Choose **Use this template → Create a new repository** on GitHub, clone your new repository and install mise. From the repository root, run:
+| Status | Exit | Meaning |
+| --- | --- | --- |
+| ready | 0 | Lake accepted this target without rebuilding. |
+| missing | 3 | Lake requires a rebuild. The target or a dependency may be missing or stale. |
+| invalid | 2 | No valid single target was supplied. Lake was never called. |
+| timeout | 124 | The command deadline expired. |
+| failed | 1 | I/O failed, Lake returned another error, or the process was interrupted. |
 
-```sh
-mise trust
-mise run harness-setup
+Rust callers can use the same local adapter or implement `Lake` to supply
+observations. The [external caller](tests/probe.rs) exercises both interfaces.
+
+```rust
+use lean_build_cache::{LocalLake, probe};
+let report = probe("Probe.Basic", &mut LocalLake);
+let (label, exit_code) = report.status();
 ```
 
-Setup installs a user timer on local primary checkouts. Every two hours, Worktree checks managed checkouts. Once a checkout has been idle for six hours and meets the other safety conditions, Worktree preserves changes on a local `retained/` branch before removing it. CI and linked checkouts skip installation.
+## Development
 
-Use `CHRONO_WORKTREE_TIMER=off mise run harness-setup` to skip timer installation. To stop an existing timer, run `mise exec -- chrono-worktree host-maintenance-uninstall --host-root . --label-prefix chrono.worktree` from the primary checkout. Keep the variable set on subsequent setup runs.
-
-When setup needs GitHub release metadata, it uses the supplied CI credentials or your existing `gh` login for github.com. Check it with `gh auth status --hostname github.com`. Without credentials, public queries share GitHub's anonymous rate limit. Keep tokens out of template answers and version files.
-
-Setup reads the GitHub repository and default branch from `origin`. Run `mise current` to see the installed tools. Open `AGENTS.md` or `CLAUDE.md` for this project's working instructions. The project starts in English. You can [switch the generated guides and GitHub forms to Simplified Chinese](.chrono-harness/TEMPLATE.md#language).
-
-On each setup, the template selects the latest public stable release for every selected Chrono command and verifies the download for your platform. You can save a different channel or an exact version per command. [Version selection](.chrono-harness/TEMPLATE.md#tool-versions) · [Component release roadmap](https://github.com/chrono-harness/chrono-harness-main/issues/15)
-
-A host can use a default branch such as `trunk`. The initial push reads the default branch from the GitHub event. Local setup generates case-sensitive branch filters for that branch, `dev` and `main`. On a new repository, start the registered worktree from the parentless default-branch commit and submit the generated workflow and host answers in its first pull request. Rerun setup after renaming the default branch. Pull requests check their merge commit. Landed pushes check the event's before and after commits.
-
-When adding your first source file, register its path, owner and affected checks in [FILEMAP.json](.chrono-harness/FILEMAP.json). Follow the example of `.chrono-harness/verification/template_setup.rs` in the [file registration guide](.chrono-harness/TEMPLATE.md#project-files).
-
-GitHub Actions dependencies receive daily update checks. [Configure Dependabot](.chrono-harness/TEMPLATE.md#dependency-updates)
-
-All components are selected by default. See the [template guide](.chrono-harness/TEMPLATE.md) for installation, local rules and the issue roadmap. Existing projects can use the [Copier template](https://github.com/chrono-harness/chrono-harness-copier). [Component index](https://github.com/chrono-harness/chrono-harness-main)
-
-Template maintainers update affected requirements in feature PRs. Find dependencies and release records by stable ID in the [product specification](spec/catalog.json) and [version policy](https://github.com/chrono-harness/chrono-harness-main/blob/dev/spec/versions.md).
+Install mise, then run `mise trust` and `mise run harness-setup`. The
+[recipe](.config/mise/conf.d/chrono-harness.toml) pins the tools used on
+macOS arm64 and Ubuntu x86_64. Use a registered worktree from `main`.
+Commit the candidate and run `mise run harness-check`. The CLI is in
+`.chrono-harness/state/cache-target/debug/`. Check the operation results in
+`.chrono-harness/state/report.json` and the original paths under
+`tests.executed`. The unit runs the registration check, strict Verus proof,
+locked build and Rust tests. Verus proves target validation, request formation,
+dispatch and status selection. OS execution, argument decoding, terminal I/O
+and Lake's answers are external. [Registration](.chrono-harness/FILEMAP.json)
+and [tool and maintenance guide](.chrono-harness/USAGE.md).

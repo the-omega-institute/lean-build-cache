@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "status": "active",
-  "target_branch": "integration/template-promotion",
+  "target_branch": "main",
   "feature_prefix": "feature/",
   "integration_prefix": "integration/",
   "staleness": {
@@ -18,7 +18,8 @@
   },
   "integration": {
     "tests": [
-      "rust-proof-policy-tests"
+      "rust-proof-policy-tests",
+      "cache-tests"
     ],
     "bind": [
       "base",
