@@ -456,9 +456,98 @@ fn inventory<T: Artifact>(fetched: Vec<T>, name: &str) -> Result<Inventory, T::E
     Ok(scan)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Workflow:Sized {
+type Row:Artifact<Error=Self::Error>;
+type Error;
+fn endpoint(run:&str)->(r:String) ensures r@=="actions/runs/"@+run@+"/artifacts?per_page=100"@;
+fn artifacts(&mut self,path:&str)->(r:Result<Vec<Self::Row>,Self::Error>) ensures (*final(self),r)==old(self).pages(path@),r matches Ok(v) ==> quantity(v@)<=usize::MAX;
+fn tip(&mut self)->(r:Result<String,Self::Error>) ensures (*final(self),r)==old(self).protected();
+fn prior(&mut self,run:&str)->(r:Result<bool,Self::Error>) ensures (*final(self),r)==old(self).record(run@);
+spec fn pages(self,path:Seq<char>)->(Self,Result<Vec<Self::Row>,Self::Error>);
+spec fn protected(self)->(Self,Result<String,Self::Error>);
+spec fn record(self,run:Seq<char>)->(Self,Result<bool,Self::Error>);
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Workflow: Sized {
+    type Row: Artifact<Error = Self::Error>;
+    type Error;
+    fn endpoint(run: &str) -> String;
+    fn artifacts(&mut self, path: &str) -> Result<Vec<Self::Row>, Self::Error>;
+    fn tip(&mut self) -> Result<String, Self::Error>;
+    fn prior(&mut self, run: &str) -> Result<bool, Self::Error>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Planned<E>=Result<(Start,String),E>;
+spec fn action(scan:Inventory,prior:bool,workflow:&str,tip:String)->Start{
+    if scan.expired || scan.matching>1 {Start::Reject}
+    else if scan.matching==1 {Start::Restore}
+    else if prior {Start::Reject}
+    else if workflow.spec_bytes()==vstd::utf8::encode_utf8(tip@){Start::Choose}
+    else{Start::Skip}
+}
+spec fn after_inventory<S:Workflow>(s:S,run:Seq<char>,retry:bool,workflow:&str,scan:Inventory)->(S,Planned<S::Error>){
+    let (s,tip)=s.protected();
+    match tip{Err(e)=>(s,Err(e)),Ok(tip)=>{
+        let (s,r)=if retry && !scan.any {s.record(run)}else{(s,Ok(retry && scan.any))};
+        (s,match r{Err(e)=>Err(e),Ok(work)=>Ok((action(scan,work,workflow,tip),tip))})
+    }}
+}
+spec fn planned<S:Workflow>(s:S,run:Seq<char>,retry:bool,workflow:&str,name:Seq<char>)->(S,Planned<S::Error>){
+    if !retry{after_inventory(s,run,false,workflow,empty_inventory())}
+    else{
+        let (s,r)=s.pages("actions/runs/"@+run+"/artifacts?per_page=100"@);
+        match r{Err(e)=>(s,Err(e)),Ok(pages)=>match inventory_of(pages@,name,empty_inventory()){
+            Err(e)=>(s,Err(e)),Ok(scan)=>after_inventory(s,run,true,workflow,scan)
+        }}
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==planned(*old(s),run@,retry,workflow,name@),
+))]
+fn plan<S: Workflow>(
+    s: &mut S,
+    run: &str,
+    retry: bool,
+    workflow: &str,
+    name: &str,
+) -> Result<(Start, String), S::Error> {
+    let Inventory {
+        any,
+        matching,
+        expired,
+    } = if retry {
+        let path = S::endpoint(run);
+        inventory(s.artifacts(path.as_str())?, name)?
+    } else {
+        Inventory {
+            any: false,
+            matching: 0,
+            expired: false,
+        }
+    };
+    let tip = s.tip()?;
+    let work = retry && (any || s.prior(run)?);
+    Ok((
+        start(
+            matching,
+            expired,
+            work,
+            workflow.as_bytes(),
+            tip.as_str().as_bytes(),
+        ),
+        tip,
+    ))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{Decision, Pin, Start, bind, decide, protected_tip, start, workflow_environment};
+    use super::{Decision, Pin, Start, bind, decide, protected_tip, workflow_environment};
     use crate::module_promotion::runtime::Scratch;
     use crate::publication_policy::commit_id;
     use serde_json::Value;
@@ -536,33 +625,30 @@ pub(crate) mod runtime {
         }
     }
 
+    struct Reader<'a, R>(&'a R);
+    impl<R: Reads> super::Workflow for Reader<'_, R> {
+        type Row = Value;
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary d9bf813d9d2b9bc030bfd982dabd31672a6e6f17e6ab6996b85c5bd48736bbfc Format the existing run artifacts endpoint.
+        fn endpoint(run: &str) -> String {
+            format!("actions/runs/{run}/artifacts?per_page=100")
+        }
+        // verus-boundary c9a57e7e50e6849b99dc561c9ecabcfdf1f7c8c5460616f43b573e12163a9409 Use the owned Vec<Value> returned together by pages. Each array row occupies distinct, nonzero storage while all pages coexist, so their total row count fits usize.
+        fn artifacts(&mut self, path: &str) -> Result<Vec<Self::Row>, Self::Error> {
+            self.0.pages(path)
+        }
+        // verus-boundary f6ddd29dbad367b3e95f5ce8f95bc2cf4e3692f1cd2ec09107c31b3063d83575 Forward the protected branch observation to dev_tip.
+        fn tip(&mut self) -> Result<String, Self::Error> {
+            dev_tip(self.0)
+        }
+        // verus-boundary d03868ddee24180bceb357a2013086606f6ffbd61efc9dcb72d78b1af18f8e6f Bind prior_work to the same reader and supplied run.
+        fn prior(&mut self, run: &str) -> Result<bool, Self::Error> {
+            prior_work(self.0, run)
+        }
+    }
+    // verus-boundary bab5c6d7bcbe28c417c5e4492ff26ffd30eb33f01a72ac3645d9620310451443 Supply the run fields and reader to the verified plan.
     fn plan(reads: &impl Reads, run: &Run<'_>, name: &str) -> PinResult<(Start, String)> {
-        let super::Inventory {
-            any,
-            matching,
-            expired,
-        } = if run.retry {
-            let path = format!("actions/runs/{}/artifacts?per_page=100", run.id);
-            super::inventory(reads.pages(&path)?, name)?
-        } else {
-            super::Inventory {
-                any: false,
-                matching: 0,
-                expired: false,
-            }
-        };
-        let tip = dev_tip(reads)?;
-        let work = run.retry && (any || prior_work(reads, run.id)?);
-        Ok((
-            start(
-                matching,
-                expired,
-                work,
-                run.workflow.as_bytes(),
-                tip.as_bytes(),
-            ),
-            tip,
-        ))
+        super::plan(&mut Reader(reads), run.id, run.retry, run.workflow, name)
     }
 
     fn restore(reads: &impl Reads, run: &Run<'_>, name: &str) -> PinResult<String> {
@@ -1235,6 +1321,99 @@ pub(crate) mod runtime {
                     expected
                 );
             }
+        }
+
+        #[derive(Default)]
+        struct ObservedRun {
+            calls: Vec<&'static str>,
+            pages: Vec<Value>,
+            fail_tip: bool,
+        }
+        impl super::super::Workflow for ObservedRun {
+            type Row = Value;
+            type Error = Box<dyn std::error::Error>;
+            fn endpoint(run: &str) -> String {
+                assert_eq!(run, "45");
+                "artifacts".into()
+            }
+            fn artifacts(&mut self, path: &str) -> PinResult<Vec<Value>> {
+                assert_eq!(path, "artifacts");
+                self.calls.push("artifacts");
+                Ok(std::mem::take(&mut self.pages))
+            }
+            fn tip(&mut self) -> PinResult<String> {
+                self.calls.push("tip");
+                if self.fail_tip {
+                    Err("branch unavailable".into())
+                } else {
+                    Ok(TIP.into())
+                }
+            }
+            fn prior(&mut self, run: &str) -> PinResult<bool> {
+                assert_eq!(run, "45");
+                self.calls.push("jobs");
+                Err("job lookup failed".into())
+            }
+        }
+        #[test]
+        fn plan_reads_tip_before_jobs_and_skips_jobs_for_any_artifact() {
+            let mut r = ObservedRun::default();
+            let name = "generation-pin-45";
+            assert!(matches!(
+                super::super::plan(&mut r, "45", false, TIP, name),
+                Ok((Start::Choose, _))
+            ));
+            assert_eq!(r.calls, ["tip"]);
+            r.calls.clear();
+            r.pages = vec![json!({"artifacts":[{"name":"other"}]})];
+            assert!(matches!(
+                super::super::plan(&mut r, "45", true, TIP, name),
+                Ok((Start::Reject, _))
+            ));
+            assert_eq!(r.calls, ["artifacts", "tip"]);
+            r.calls.clear();
+            r.pages = vec![json!({"artifacts":[]}), recorded()];
+            assert!(matches!(
+                super::super::plan(&mut r, "45", true, OLD, name),
+                Ok((Start::Restore, _))
+            ));
+            assert_eq!(r.calls, ["artifacts", "tip"]);
+        }
+        #[test]
+        fn plan_propagates_inventory_then_tip_then_job_errors() {
+            let name = "generation-pin-45";
+            let mut r = ObservedRun {
+                fail_tip: true,
+                pages: vec![recorded(), Value::Null],
+                ..Default::default()
+            };
+            assert_eq!(
+                super::super::plan(&mut r, "45", true, TIP, name)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "missing artifacts"
+            );
+            assert_eq!(r.calls, ["artifacts"]);
+            r.calls.clear();
+            assert_eq!(
+                super::super::plan(&mut r, "45", true, OLD, name)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "branch unavailable"
+            );
+            assert_eq!(r.calls, ["artifacts", "tip"]);
+            r.calls.clear();
+            r.fail_tip = false;
+            assert_eq!(
+                super::super::plan(&mut r, "45", true, OLD, name)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "job lookup failed"
+            );
+            assert_eq!(r.calls, ["artifacts", "tip", "jobs"]);
         }
     }
 }
