@@ -6042,6 +6042,246 @@ fn inspect_inventory<V: ReleaseRow, I: InventoryIo<V>>(
     io.inspect(&plan, key, &args[3], request, dest)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait OverlayWrite<V:ReleaseRow>:Sized {
+    spec fn copied(self)->(Self,RestoreResult<V,u64>);
+    spec fn permissions(self)->(Self,RestoreResult<V,()>);
+    spec fn times(self)->(Self,RestoreResult<V,()>);
+    spec fn renamed(self)->(Self,RestoreResult<V,()>);
+    spec fn removed(self)->Self;
+    fn copy(&mut self)->(r:RestoreResult<V,u64>) ensures (*final(self),r)==old(self).copied();
+    fn set_permissions(&mut self)->(r:RestoreResult<V,()>) ensures (*final(self),r)==old(self).permissions();
+    fn set_times(&mut self)->(r:RestoreResult<V,()>) ensures (*final(self),r)==old(self).times();
+    fn rename(&mut self)->(r:RestoreResult<V,()>) ensures (*final(self),r)==old(self).renamed();
+    fn cleanup(&mut self) ensures *final(self)==old(self).removed();
+}
+spec fn overlay_commit<V:ReleaseRow,W:OverlayWrite<V>>(out:W,size:u64)->(W,RestoreResult<V,()>){
+    let (after,r)=out.copied();
+    match r {
+        Err(e)=>(after,Err(e)),
+        Ok(n) if n!=size=>(after,Err(V::diagnostic("ordinary compiler output changed"@))),
+        Ok(_)=>{
+            let (next,r)=after.permissions();
+            match r {
+                Err(e)=>(next,Err(e)),
+                Ok(())=>{
+                    let (ready,r)=next.times();
+                    match r {
+                        Err(e)=>(ready,Err(e)),
+                        Ok(())=>ready.renamed(),
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn overlay_result<V:ReleaseRow,W:OverlayWrite<V>>(out:W,size:u64)->(W,RestoreResult<V,()>){
+    let (after,r)=overlay_commit(out,size);
+    (if r is Err {after.removed()} else {after},r)
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait OverlayWrite<V: ReleaseRow> {
+    fn copy(&mut self) -> RestoreResult<V, u64>;
+    fn set_permissions(&mut self) -> RestoreResult<V, ()>;
+    fn set_times(&mut self) -> RestoreResult<V, ()>;
+    fn rename(&mut self) -> RestoreResult<V, ()>;
+    fn cleanup(&mut self);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(file),out)==overlay_commit(*old(file),size)))]
+fn commit_overlay<V: ReleaseRow, W: OverlayWrite<V>>(file: &mut W, size: u64) -> RestoreResult<V, ()> {
+    if file.copy()? != size {
+        return Err(V::problem("ordinary compiler output changed"));
+    }
+    file.set_permissions()?;
+    file.set_times()?;
+    file.rename()
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(file),out)==overlay_result(*old(file),size)))]
+fn finish_overlay<V: ReleaseRow, W: OverlayWrite<V>>(file: &mut W, size: u64) -> RestoreResult<V, ()> {
+    let result = commit_overlay(file, size);
+    if let Err(_) = &result {
+        file.cleanup();
+    }
+    result
+}
+
+// Open only the destination's missing parents. A racing creator is harmless
+// only if the second NOFOLLOW open succeeds.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait OverlayDir<V:ReleaseRow>:LocalOutput<V> where Self::Part:Copy {
+    type Metadata;
+    type Pending: OverlayWrite<V>;
+    spec fn created(dir:&Self::Dir,part:&Self::Part)->Result<(),Self::OsError>;
+    spec fn present(e:&Self::OsError)->bool;
+    spec fn reopened(dir:&Self::Dir,part:Self::Part)->Result<Self::Dir,Self::OsError>;
+    spec fn attributes(input:&Self::File)->RestoreResult<V,(Self::Metadata,bool,u64)>;
+    spec fn allocated(dir:&Self::Dir,size:u64)->RestoreResult<V,()>;
+    spec fn pending(dir:Self::Dir,name:Self::Part,input:Self::File,meta:Self::Metadata)
+        ->RestoreResult<V,Self::Pending>;
+    fn create(dir:&Self::Dir,part:&Self::Part)->(r:Result<(),Self::OsError>)
+        ensures r==Self::created(dir,part);
+    fn exists(e:&Self::OsError)->(ok:bool) ensures ok==Self::present(e);
+    fn reopen(dir:&Self::Dir,part:Self::Part)->(r:Result<Self::Dir,Self::OsError>)
+        ensures r==Self::reopened(dir,part);
+    fn metadata(input:&Self::File)->(r:RestoreResult<V,(Self::Metadata,bool,u64)>)
+        ensures r==Self::attributes(input);
+    fn allocate(dir:&Self::Dir,size:u64)->(r:RestoreResult<V,()>)
+        ensures r==Self::allocated(dir,size);
+    fn begin(dir:Self::Dir,name:Self::Part,input:Self::File,meta:Self::Metadata)
+        ->(r:RestoreResult<V,Self::Pending>) ensures r==Self::pending(dir,name,input,meta);
+}
+
+spec fn overlay_walk<V:ReleaseRow,L:OverlayDir<V,Part:Copy>>(
+    dir:L::Dir,parts:Seq<L::Part>,create:bool,
+) -> RestoreResult<V,L::Dir> decreases parts.len() {
+    if parts.len()==0 {Ok(dir)}
+    else {
+        let part=parts[0];
+        let opened=match L::child(&dir,part) {
+            Err(e) if create && L::absent(&e)=>match L::created(&dir,&part) {
+                Err(e) if !L::present(&e)=>Err(e),
+                _=>L::reopened(&dir,part),
+            },
+            other=>other,
+        };
+        match opened {
+            Err(e)=>Err(L::raised(e)),
+            Ok(next)=>overlay_walk::<V,L>(next,parts.drop_first(),create),
+        }
+    }
+}
+spec fn overlay_parent<V:ReleaseRow,L:OverlayDir<V,Part:Copy>>(path:&L,create:bool) -> RestoreResult<V,L::Dir>{
+    match path.root() {
+        Err(e)=>Err(L::raised(e)),
+        Ok(dir)=>match path.parents(){
+            None=>Err(V::diagnostic("invalid compiler path"@)),
+            Some(it)=>overlay_walk::<V,L>(dir,L::remaining(&it),create),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait OverlayDir<V: ReleaseRow>: LocalOutput<V> where Self::Part: Copy {
+    type Metadata;
+    type Pending: OverlayWrite<V>;
+    fn create(dir: &Self::Dir, part: &Self::Part) -> Result<(), Self::OsError>;
+    fn exists(e: &Self::OsError) -> bool;
+    fn reopen(dir: &Self::Dir, part: Self::Part) -> Result<Self::Dir, Self::OsError>;
+    fn metadata(input: &Self::File) -> RestoreResult<V, (Self::Metadata, bool, u64)>;
+    fn allocate(dir: &Self::Dir, size: u64) -> RestoreResult<V, ()>;
+    fn begin(dir: Self::Dir, name: Self::Part, input: Self::File, meta: Self::Metadata)
+        -> RestoreResult<V, Self::Pending>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==overlay_parent::<V,L>(path,create)))]
+fn open_overlay<V: ReleaseRow, L: OverlayDir<V, Part: Copy>>(path: &L, create: bool) -> RestoreResult<V, L::Dir> {
+    let mut dir = match path.open_root() {
+        Ok(dir) => dir,
+        Err(e) => return Err(L::raise(e)),
+    };
+    let Some(mut it) = path.parts() else { return Err(V::problem("invalid compiler path")) };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant overlay_parent::<V,L>(path,create)==overlay_walk::<V,L>(dir,L::remaining(&it),create),
+        decreases L::remaining(&it).len(),
+    ))]
+    loop {
+        let Some(part) = L::next(&mut it) else { return Ok(dir) };
+        dir = match L::open_child(&dir, part) {
+            Ok(next) => next,
+            Err(e) => {
+                if !create || !L::not_found(&e) { return Err(L::raise(e)); }
+                if let Err(e) = L::create(&dir, &part) {
+                    if !L::exists(&e) { return Err(L::raise(e)); }
+                }
+                match L::reopen(&dir, part) {
+                    Ok(next) => next,
+                    Err(e) => return Err(L::raise(e)),
+                }
+            }
+        };
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn overlay_destination<V:ReleaseRow,L:OverlayDir<V,Part:Copy>>(
+    path:&L,input:L::File,meta:L::Metadata,size:u64,
+) -> RestoreResult<V,()> {
+    match overlay_parent::<V,L>(path,true) {
+        Err(e)=>Err(e),
+        Ok(dir)=>match path.base() {
+            None=>Err(V::diagnostic("missing overlay name"@)),
+            Some(name)=>{
+                let safe=match L::info(&dir,name) {
+                    Err(e)=>L::absent(&e),
+                    Ok(kind)=>L::regular(&kind),
+                };
+                if !safe {Err(V::diagnostic("unsafe shared compiler output"@))}
+                else {match L::allocated(&dir,size) {
+                    Err(e)=>Err(e),
+                    Ok(())=>match L::pending(dir,name,input,meta) {
+                        Err(e)=>Err(e),
+                        Ok(file)=>overlay_result::<V,L::Pending>(file,size).1,
+                    },
+                }}
+            }
+        }
+    }
+}
+spec fn overlay_copy<V:ReleaseRow,L:OverlayDir<V,Part:Copy>>(
+    source:&L,dest:&L,
+) -> RestoreResult<V,()> {
+    match overlay_parent::<V,L>(source,false) {
+        Err(e)=>Err(e),
+        Ok(dir)=>match source.base() {
+            None=>Err(V::diagnostic("missing source name"@)),
+            Some(name)=>match L::local(&dir,name) {
+                Err(e)=>Err(e),
+                Ok(input)=>match L::attributes(&input){
+                    Err(e)=>Err(e),
+                    Ok((meta,regular,size))=>if !regular {Err(V::diagnostic("invalid ordinary compiler output"@))}
+                        else {overlay_destination::<V,L>(dest,input,meta,size)},
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==overlay_copy::<V,L>(source,dest)))]
+fn copy_checked<V: ReleaseRow, L: OverlayDir<V, Part: Copy>>(
+    source: &L, dest: &L,
+) -> RestoreResult<V, ()> {
+    let input = {
+        let dir = open_overlay::<V, L>(source, false)?;
+        let Some(name) = source.basename() else { return Err(V::problem("missing source name")) };
+        L::open_file(&dir, name)?
+    };
+    let (meta, regular, size) = L::metadata(&input)?;
+    if !regular {
+        return Err(V::problem("invalid ordinary compiler output"));
+    }
+    let dir = open_overlay::<V, L>(dest, true)?;
+    let Some(name) = dest.basename() else { return Err(V::problem("missing overlay name")) };
+    let safe = match L::stat(&dir, &name) {
+        Ok(info) => L::is_regular(&info),
+        Err(e) => L::not_found(&e),
+    };
+    if !safe {
+        return Err(V::problem("unsafe shared compiler output"));
+    }
+    L::allocate(&dir, size)?;
+    let mut file = L::begin(dir, name, input, meta)?;
+    finish_overlay::<V, _>(&mut file, size)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -11266,79 +11506,253 @@ pub mod runtime {
         Ok(())
     }
 
+    struct OverlayFile<'a> {
+        input: fs::File,
+        out: fs::File,
+        meta: fs::Metadata,
+        dir: rustix::fd::OwnedFd,
+        name: &'a std::ffi::OsStr,
+        temp: String,
+    }
+    impl OverlayWrite<Value> for OverlayFile<'_> {
+        // verus-boundary 66c0a575e8440538397cb8cd4180a745961446ea39b941d2136d7e49376dcc96 Use std::io::copy between the two opened files and return the byte count.
+        fn copy(&mut self) -> Result<u64> {
+            Ok(std::io::copy(&mut self.input, &mut self.out)?)
+        }
+        // verus-boundary 3efc9bd013adbff2965bf2580f3df6954cbdca8f6b7d045135038731b1418ca8 Apply the original metadata permissions to the new descriptor.
+        fn set_permissions(&mut self) -> Result<()> {
+            Ok(self.out.set_permissions(self.meta.permissions())?)
+        }
+        // verus-boundary ab6f4d29c529a8bc6526112acb4e1c144d3b6202c040f790e3083b6060def2b1 Transfer the access and modification times via native file metadata and FileTimes.
+        fn set_times(&mut self) -> Result<()> {
+            Ok(self.out.set_times(
+                fs::FileTimes::new()
+                    .set_accessed(self.meta.accessed()?)
+                    .set_modified(self.meta.modified()?),
+            )?)
+        }
+        // verus-boundary ea39138a212ab0abe94f476c0d5e77a024ade3cbd5aa281f3a89b655aae8f614 Rename the temporary file inside the open destination directory.
+        fn rename(&mut self) -> Result<()> {
+            Ok(rustix::fs::renameat(
+                &self.dir,
+                self.temp.as_str(),
+                &self.dir,
+                self.name,
+            )?)
+        }
+        // verus-boundary 41f1baaed8bec1e7078f6b22c0d7df22657f8da696cc788ba8f69fa98d1fc0bb Attempt unlinkat for the temporary name without replacing the original error.
+        fn cleanup(&mut self) {
+            let _ =
+                rustix::fs::unlinkat(&self.dir, self.temp.as_str(), rustix::fs::AtFlags::empty());
+        }
+    }
+    impl<'a> OverlayDir<Value> for LocalPaths<'a> {
+        type Metadata = fs::Metadata;
+        type Pending = OverlayFile<'a>;
+        // verus-boundary cabe7b33c21c8f453694a3e01dab0100500d2c6a840114ff605a7798e2d4c8f4 Call mkdirat for a single component with the original mode.
+        fn create(dir: &Self::Dir, part: &Self::Part) -> std::result::Result<(), Self::OsError> {
+            rustix::fs::mkdirat(dir, *part, rustix::fs::Mode::from_raw_mode(0o777))
+        }
+        // verus-boundary 2f3b56c61df5856a9d9279359a5eafffa3658ef809937afd55f75a3109d484d9 Expose the rustix EXIST error code for concurrent directory creation.
+        fn exists(e: &Self::OsError) -> bool {
+            *e == rustix::io::Errno::EXIST
+        }
+        // verus-boundary 406610f67ab29c97e5357b286f06e43a559304044fdc9615dd9c45dad644bd9f Repeat the original NOFOLLOW open after mkdirat using the same parent descriptor.
+        fn reopen(
+            dir: &Self::Dir,
+            part: Self::Part,
+        ) -> std::result::Result<Self::Dir, Self::OsError> {
+            Self::open_child(dir, part)
+        }
+        // verus-boundary 51876bfd80b5e654922512cd432010f00f76aec91989c155ffdff5ad141cceaa Read one file metadata snapshot with its type and byte length.
+        fn metadata(input: &Self::File) -> Result<(fs::Metadata, bool, u64)> {
+            let meta = input.metadata()?;
+            let regular = meta.is_file();
+            let size = meta.len();
+            Ok((meta, regular, size))
+        }
+        // verus-boundary 1b58603159b6de9b5f2e659d2e3ea609b319be9af52cdea4a29a8f77f73bd3ac Pass the destination descriptor's fstatvfs result to check_allocation.
+        fn allocate(dir: &Self::Dir, size: u64) -> Result<()> {
+            check_allocation(rustix::fs::fstatvfs(dir)?, size)
+        }
+        // verus-boundary c05c377ac609a766f0018ab00c9da8fb763111ecaa5bdc2eae519a1b63c1220a Create the original process-local temporary name with exclusive openat and retain its handles.
+        fn begin(
+            dir: Self::Dir,
+            name: Self::Part,
+            input: Self::File,
+            meta: fs::Metadata,
+        ) -> Result<Self::Pending> {
+            use rustix::fs::{Mode, OFlags, openat};
+            let temp = format!(".shared-compiler-{}", std::process::id());
+            let out = fs::File::from(openat(
+                &dir,
+                temp.as_str(),
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )?);
+            Ok(OverlayFile {
+                input,
+                out,
+                meta,
+                dir,
+                name,
+                temp,
+            })
+        }
+    }
+
+    // verus-boundary bb4fd2a9dabc2511d397c4103f532e271b3b2dcdd39cb06b21e743ad47210826 Bind the two native directory and relative path pairs to the verified overlay copy.
     fn copy_overlay(
         source_root: &std::path::Path,
         dest: &std::path::Path,
         source: &std::path::Path,
         target: &std::path::Path,
     ) -> Result<()> {
-        use rustix::fs::{
-            AtFlags, FileType, Mode, OFlags, mkdirat, open, openat, renameat, statat, unlinkat,
-        };
-        use rustix::io::Errno;
-        let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let parent = |path: &std::path::Path, create: bool| -> Result<_> {
-            let mut dir = open(
-                if create { dest } else { source_root },
-                flags,
-                Mode::empty(),
-            )?;
-            for part in path.parent().ok_or("invalid compiler path")?.iter() {
-                dir = match openat(&dir, part, flags, Mode::empty()) {
-                    Err(Errno::NOENT) if create => {
-                        match mkdirat(&dir, part, Mode::from_raw_mode(0o777)) {
-                            Ok(()) | Err(Errno::EXIST) => (),
-                            Err(e) => return Err(e.into()),
-                        }
-                        openat(&dir, part, flags, Mode::empty())?
-                    }
-                    other => other?,
-                };
+        copy_checked::<Value, _>(
+            &LocalPaths {
+                dest: source_root,
+                stage: source_root,
+                relative: source,
+            },
+            &LocalPaths {
+                dest,
+                stage: source_root,
+                relative: target,
+            },
+        )
+    }
+
+    #[test]
+    fn worker_archive_copy_overlay_paths_and_metadata() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::path::Path;
+        let scratch = Scratch::named(&env::temp_dir(), "overlay-copy")?;
+        let src = scratch.0.join("input");
+        let dst = scratch.0.join("output");
+        fs::create_dir_all(src.join("lib"))?;
+        fs::create_dir_all(&dst)?;
+        let item = Path::new("lib/Ω.olean");
+        let target = Path::new("extra/lib/Ω.olean");
+        let copy = |p: &Path, t: &Path| copy_overlay(&src, &dst, p, t);
+        assert!(copy(item, target).is_err());
+        assert!(!dst.join("extra").exists());
+        assert_eq!(
+            copy(Path::new("lib"), target).unwrap_err().to_string(),
+            "invalid ordinary compiler output"
+        );
+        assert!(!dst.join("extra").exists());
+        fs::write(src.join(item), b"new bytes")?;
+        fs::set_permissions(src.join(item), fs::Permissions::from_mode(0o640))?;
+        let before = fs::metadata(src.join(item))?;
+        copy(item, target)?;
+        let after = fs::metadata(dst.join(target))?;
+        assert_eq!(after.permissions().mode(), before.permissions().mode());
+        assert_eq!(after.modified()?, before.modified()?);
+        assert_eq!(after.accessed()?, before.accessed()?);
+        assert_eq!(fs::read(dst.join(target))?, b"new bytes");
+        let temp = dst
+            .join("extra/lib")
+            .join(format!(".shared-compiler-{}", std::process::id()));
+        fs::write(&temp, b"other")?;
+        fs::write(src.join(item), b"replacement")?;
+        assert_eq!(
+            copy(item, target)
+                .unwrap_err()
+                .downcast_ref::<rustix::io::Errno>(),
+            Some(&rustix::io::Errno::EXIST)
+        );
+        assert_eq!(fs::read(&temp)?, b"other");
+        assert_eq!(fs::read(dst.join(target))?, b"new bytes");
+        fs::remove_file(&temp)?;
+        copy(item, target)?;
+        assert!(!temp.exists());
+        assert_eq!(fs::read(dst.join(target))?, b"replacement");
+        symlink(src.join(item), dst.join("linked"))?;
+        assert_eq!(
+            copy(item, Path::new("linked")).unwrap_err().to_string(),
+            "unsafe shared compiler output"
+        );
+        assert_eq!(
+            copy(item, Path::new("extra")).unwrap_err().to_string(),
+            "unsafe shared compiler output"
+        );
+        symlink(src.join("lib"), dst.join("alias"))?;
+        assert!(copy(item, Path::new("alias/new")).is_err());
+        assert!(!src.join("lib/new").exists());
+        symlink(src.join(item), src.join("linked"))?;
+        assert!(copy(Path::new("linked"), target).is_err());
+        assert_eq!(fs::read(dst.join(target))?, b"replacement");
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_copy_overlay_cleanup_order() -> Result<()> {
+        struct Writer {
+            events: Vec<&'static str>,
+            fail: usize,
+            count: u64,
+        }
+        impl Writer {
+            fn record(&mut self, s: &'static str) -> Result<()> {
+                self.events.push(s);
+                if self.events.len() == self.fail {
+                    Err(s.into())
+                } else {
+                    Ok(())
+                }
             }
-            Ok(dir)
-        };
-        let mut input = fs::File::from(openat(
-            parent(source, false)?,
-            source.file_name().ok_or("missing source name")?,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        )?);
-        let meta = input.metadata()?;
-        if !meta.is_file() {
-            return Err("invalid ordinary compiler output".into());
         }
-        let dir = parent(target, true)?;
-        let name = target.file_name().ok_or("missing overlay name")?;
-        match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(info) if FileType::from_raw_mode(info.st_mode) == FileType::RegularFile => (),
-            Err(Errno::NOENT) => (),
-            _ => return Err("unsafe shared compiler output".into()),
-        }
-        check_allocation(rustix::fs::fstatvfs(&dir)?, meta.len())?;
-        let temp = format!(".shared-compiler-{}", std::process::id());
-        let mut out = fs::File::from(openat(
-            &dir,
-            temp.as_str(),
-            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )?);
-        let copied = (|| -> Result<()> {
-            if std::io::copy(&mut input, &mut out)? != meta.len() {
-                return Err("ordinary compiler output changed".into());
+        impl OverlayWrite<Value> for Writer {
+            fn copy(&mut self) -> Result<u64> {
+                self.record("copy")?;
+                Ok(self.count)
             }
-            out.set_permissions(meta.permissions())?;
-            out.set_times(
-                fs::FileTimes::new()
-                    .set_accessed(meta.accessed()?)
-                    .set_modified(meta.modified()?),
-            )?;
-            renameat(&dir, temp.as_str(), &dir, name)?;
-            Ok(())
-        })();
-        if copied.is_err() {
-            let _ = unlinkat(&dir, temp.as_str(), AtFlags::empty());
+            fn set_permissions(&mut self) -> Result<()> {
+                self.record("mode")
+            }
+            fn set_times(&mut self) -> Result<()> {
+                self.record("time")
+            }
+            fn rename(&mut self) -> Result<()> {
+                self.record("rename")
+            }
+            fn cleanup(&mut self) {
+                self.events.push("unlink");
+            }
         }
-        copied
+        let order = ["copy", "mode", "time", "rename"];
+        for fail in 0..=order.len() {
+            let mut out = Writer {
+                events: vec![],
+                fail,
+                count: 7,
+            };
+            let r = finish_overlay::<Value, _>(&mut out, 7);
+            if fail == 0 {
+                r?;
+                assert_eq!(out.events, order);
+            } else {
+                assert_eq!(r.unwrap_err().to_string(), order[fail - 1]);
+                let mut prefix = order[..fail].to_vec();
+                prefix.push("unlink");
+                assert_eq!(out.events, prefix);
+            }
+        }
+        for count in [6, 8] {
+            let mut out = Writer {
+                events: vec![],
+                fail: 0,
+                count,
+            };
+            assert_eq!(
+                finish_overlay::<Value, _>(&mut out, 7)
+                    .unwrap_err()
+                    .to_string(),
+                "ordinary compiler output changed"
+            );
+            assert_eq!(out.events, ["copy", "unlink"]);
+        }
+        Ok(())
     }
 
     impl OverlayPaths for Value {
