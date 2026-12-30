@@ -1051,6 +1051,334 @@ fn prepare_sparse_entry<C: Prepare>(c: &mut C, args: &[C::Arg]) -> C::Code {
     }
 }
 
+const RELEASE_USAGE: &str = "usage: prepare-release-compiler DRIVER";
+const NO_SOURCE: &str = "verification requires GITHUB_REF and GITHUB_SHA";
+const MARKER: &str = ".lake/lean-release-sparse-plan.json";
+const PROFILE: &str = "Meta/verified-release-compiler";
+const PUBLISH: &str = "tools/scripts/worktree/lean-cache-publish.sh";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Release:Prepare{
+    type Io;
+    spec fn canonical_driver(&self,arg:&Self::Arg)->Result<Self::Path,Self::Error>;
+    spec fn cwd(&self)->Result<Self::Path,Self::Error>;
+    spec fn canonical(&self,p:&Self::Path)->Result<Self::Path,Self::Error>;
+    spec fn dir_ref(p:&Self::Path)->&Self::Dir;
+    spec fn borrowed(s:&String)->&str;
+    fn borrow(s:&String)->(r:&str) ensures r==Self::borrowed(s), r@==s@;
+    spec fn var(self,key:Seq<char>)->(Self,Result<String,Self::Error>);
+    spec fn metadata(self,p:&Self::Path)->(Self,Result<(),Self::Io>);
+    spec fn missing(e:&Self::Io)->bool;
+    spec fn converted(e:Self::Io)->Self::Error;
+    spec fn file(self,p:&Self::Path)->(Self,bool);
+    spec fn equivalent(a:&Self::Path,b:&Self::Path)->bool;
+    spec fn setting(c:Self::Cmd,key:&str,val:&str)->Self::Cmd;
+    spec fn exec_error(self,c:Self::Cmd)->(Self,Self::Error);
+
+    fn driver(&self,arg:&Self::Arg)->(r:Result<Self::Path,Self::Error>) ensures r==self.canonical_driver(arg);
+    fn current_dir(&self)->(r:Result<Self::Path,Self::Error>) ensures r==self.cwd();
+    fn canonicalize(&self,p:&Self::Path)->(r:Result<Self::Path,Self::Error>) ensures r==self.canonical(p);
+    fn dir(p:&Self::Path)->(d:&Self::Dir) ensures d==Self::dir_ref(p);
+    fn env(&mut self,key:&str)->(r:Result<String,Self::Error>) ensures (*final(self),r)==old(self).var(key@);
+    fn symlink(&mut self,p:&Self::Path)->(r:Result<(),Self::Io>) ensures (*final(self),r)==old(self).metadata(p);
+    fn not_found(e:&Self::Io)->(b:bool) ensures b==Self::missing(e);
+    fn convert(e:Self::Io)->(r:Self::Error) ensures r==Self::converted(e);
+    fn is_file(&mut self,p:&Self::Path)->(r:bool) ensures (*final(self),r)==old(self).file(p);
+    fn same(a:&Self::Path,b:&Self::Path)->(r:bool) ensures r==Self::equivalent(a,b);
+    fn set(c:&mut Self::Cmd,key:&str,val:&str) ensures *final(c)==Self::setting(*old(c),key,val);
+    // A successful Unix exec replaces this process. Only failure returns.
+    fn exec(&mut self,c:Self::Cmd)->(e:Self::Error) ensures (*final(self),e)==old(self).exec_error(c);
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Release: Prepare {
+    type Io;
+    fn driver(&self, arg: &Self::Arg) -> Result<Self::Path, Self::Error>;
+    fn current_dir(&self) -> Result<Self::Path, Self::Error>;
+    fn canonicalize(&self, p: &Self::Path) -> Result<Self::Path, Self::Error>;
+    fn dir(p: &Self::Path) -> &Self::Dir;
+    fn borrow(s: &String) -> &str;
+    fn env(&mut self, key: &str) -> Result<String, Self::Error>;
+    fn symlink(&mut self, p: &Self::Path) -> Result<(), Self::Io>;
+    fn not_found(e: &Self::Io) -> bool;
+    fn convert(e: Self::Io) -> Self::Error;
+    fn is_file(&mut self, p: &Self::Path) -> bool;
+    fn same(a: &Self::Path, b: &Self::Path) -> bool;
+    fn set(c: &mut Self::Cmd, key: &str, val: &str);
+    fn exec(&mut self, c: Self::Cmd) -> Self::Error;
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn verified_command<C:Release>(profile:&C::Path,checkout:&C::Path)->C::Cmd{
+    let cmd=C::setting(C::created("mise"),"MISE_ACTIVATE_AGGRESSIVE","1");
+    let cmd=C::added(C::extended(cmd,seq!["-C"]),profile);
+    let cmd=C::extended(cmd,seq!["exec","http:trureturing-compiled-judge-runtime","--","/usr/bin/env","-C"]);
+    let cmd=C::extended(C::added(cmd,checkout),seq!["trureturing-compiled-judge-runtime","--host-root"]);
+    C::extended(C::added(cmd,checkout),seq!["prepare-verified-release"])
+}
+spec fn publish_command<C:Release>(driver:&C::Path,mode:&str,source:Option<(&str,&str)>,indexed:bool)->C::Cmd{
+    let cmd=C::added(C::created("bash"),&C::joined(C::dir_ref(driver),PUBLISH@));
+    let cmd=C::extended(cmd,seq!["publish","--repository",".","--mode",mode,"--prepare-only"]);
+    let cmd=match source{
+        None=>cmd,
+        Some((reference,sha))=>C::extended(cmd,seq!["--source-ref",reference,"--source-commit",sha]),
+    };
+    if indexed{C::extended(cmd,seq!["--indexed"])}else{cmd}
+}
+spec fn with_env<C:Release>(cmd:C::Cmd)->C::Cmd{
+    C::setting(C::setting(C::setting(cmd,"FULL_BUILD","1"),"PYTHONUNBUFFERED","1"),"STRATALINT_ACCEPT_COLD_BUILD","1")
+}
+spec fn routed<C:Release>(c:C,driver:&C::Path,checkout:&C::Path,mode:&str,source:Option<(&str,&str)>,indexed:bool,marked:bool)->(C,C::Error){
+    let profile=C::joined(C::dir_ref(driver),PROFILE@);
+    let (after,pinned)=c.file(&C::joined(C::dir_ref(&profile),"mise.toml"@));
+    let r=if marked{sparse_cmd(&after,mode)}
+        else if mode@=="verification"@ && indexed && C::equivalent(checkout,driver) && pinned{
+            Ok(verified_command::<C>(&profile,checkout))
+        }else{Ok(publish_command::<C>(driver,mode,source,indexed))};
+    match r{
+        Err(e)=>(after,e),
+        Ok(command)=>after.exec_error(with_env::<C>(command)),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(c),out)==routed(*old(c),driver,checkout,mode,source,indexed,marked),
+))]
+fn launch<C: Release>(
+    c: &mut C,
+    driver: &C::Path,
+    checkout: &C::Path,
+    mode: &str,
+    source: Option<(&str, &str)>,
+    indexed: bool,
+    marked: bool,
+) -> C::Error {
+    let profile = C::join(C::dir(driver), PROFILE);
+    let mut command = match prepare_route(
+        marked,
+        mode == "verification",
+        indexed,
+        C::same(checkout, driver),
+        c.is_file(&C::join(C::dir(&profile), "mise.toml")),
+    ) {
+        PrepareRoute::Sparse => match sparse_command(c, mode) {
+            Ok(cmd) => cmd,
+            Err(e) => return e,
+        },
+        PrepareRoute::Verified => {
+            let mut cmd = C::command("mise");
+            C::set(&mut cmd, "MISE_ACTIVATE_AGGRESSIVE", "1");
+            let args = ["-C"];
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(args@==seq!["-C"]);}
+            C::args(&mut cmd, &args);
+            C::path(&mut cmd, &profile);
+            let args = [
+                "exec",
+                "http:trureturing-compiled-judge-runtime",
+                "--",
+                "/usr/bin/env",
+                "-C",
+            ];
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(args@==seq!["exec", "http:trureturing-compiled-judge-runtime", "--", "/usr/bin/env", "-C"]);}
+            C::args(&mut cmd, &args);
+            C::path(&mut cmd, checkout);
+            let args = ["trureturing-compiled-judge-runtime", "--host-root"];
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(args@==seq!["trureturing-compiled-judge-runtime", "--host-root"]);}
+            C::args(&mut cmd, &args);
+            C::path(&mut cmd, checkout);
+            let args = ["prepare-verified-release"];
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(args@==seq!["prepare-verified-release"]);}
+            C::args(&mut cmd, &args);
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(cmd==verified_command::<C>(&profile,checkout));}
+            cmd
+        }
+        PrepareRoute::Publisher => {
+            let mut cmd = C::command("bash");
+            C::path(&mut cmd, &C::join(C::dir(driver), PUBLISH));
+            let args = [
+                "publish",
+                "--repository",
+                ".",
+                "--mode",
+                mode,
+                "--prepare-only",
+            ];
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(args@==seq!["publish", "--repository", ".", "--mode", mode, "--prepare-only"]);}
+            C::args(&mut cmd, &args);
+            if let Some((reference, sha)) = source {
+                let args = ["--source-ref", reference, "--source-commit", sha];
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(args@==seq!["--source-ref", reference, "--source-commit", sha]);}
+                C::args(&mut cmd, &args);
+            }
+            if indexed {
+                let args = ["--indexed"];
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(args@==seq!["--indexed"]);}
+                C::args(&mut cmd, &args);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(cmd==publish_command::<C>(driver,mode,source,indexed));}
+            cmd
+        }
+    };
+    C::set(&mut command, "FULL_BUILD", "1");
+    C::set(&mut command, "PYTHONUNBUFFERED", "1");
+    C::set(&mut command, "STRATALINT_ACCEPT_COLD_BUILD", "1");
+    c.exec(command)
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn marked_release<C:Release>(c:C,driver:&C::Path,checkout:&C::Path,mode:&str,source:Option<(&str,&str)>)->(C,C::Error){
+    let indexed=match c.variable("LEAN_CACHE_INDEXED"@){Some(v)=>v.encoded()=="1".spec_bytes(),None=>false};
+    let configured=match c.variable("LEAN_CACHE_SPARSE_PLAN"@){Some(v)=>v.encoded().len()!=0,None=>false};
+    if configured{routed(c,driver,checkout,mode,source,indexed,true)}
+    else{
+        let (after,r)=c.metadata(&C::joined(C::dir_ref(checkout),MARKER@));
+        match r{
+            Ok(())=>routed(after,driver,checkout,mode,source,indexed,true),
+            Err(e)=>if C::missing(&e){routed(after,driver,checkout,mode,source,indexed,false)}
+                else{(after,C::converted(e))},
+        }
+    }
+}
+spec fn release_source<C:Release>(c:C,driver:&C::Path,checkout:&C::Path,mode:&str)->(C,C::Error){
+    if mode@!="verification"@{marked_release(c,driver,checkout,mode,None)}
+    else{
+        let (first,r)=c.var("GITHUB_REF"@);
+        match r{
+            Err(e)=>(first,e),
+            Ok(reference)=>{
+                let (second,s)=first.var("GITHUB_SHA"@);
+                match s{
+                    Err(e)=>(second,e),
+                    Ok(sha)=>if reference@.len()==0 || sha@.len()==0{(second,C::Reader::message(NO_SOURCE@))}
+                        else{marked_release(second,driver,checkout,mode,Some((C::borrowed(&reference),C::borrowed(&sha))))},
+                }
+            }
+        }
+    }
+}
+spec fn release_mode<C:Release>(c:C,driver:&C::Path,checkout:&C::Path)->(C,C::Error){
+    let (after,m)=c.var("LEAN_CACHE_MODE"@);
+    let mode=match m{Ok(s) if s@.len()!=0=>C::borrowed(&s),_=>"production"};
+    release_source(after,driver,checkout,mode)
+}
+spec fn release_result<C:Release>(c:C,args:Seq<C::Arg>)->(C,C::Error){
+    if args.len()!=1{(c,C::Reader::message(RELEASE_USAGE@))}
+    else{match c.canonical_driver(&args[0]){
+        Err(e)=>(c,e),
+        Ok(driver)=>match c.cwd(){
+            Err(e)=>(c,e),
+            Ok(current)=>match c.canonical(&current){
+                Err(e)=>(c,e),
+                Ok(checkout)=>release_mode(c,&driver,&checkout),
+            }
+        }
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(c),out)==marked_release(*old(c),driver,checkout,mode,source),
+))]
+fn prepare_marked<C: Release>(
+    c: &mut C,
+    driver: &C::Path,
+    checkout: &C::Path,
+    mode: &str,
+    source: Option<(&str, &str)>,
+) -> C::Error {
+    let indexed = match c.value("LEAN_CACHE_INDEXED") {
+        Some(v) => crate::publication_policy::equal_bytes(v.bytes(), "1".as_bytes()),
+        None => false,
+    };
+    let configured = match c.value("LEAN_CACHE_SPARSE_PLAN") {
+        Some(v) => !v.bytes().is_empty(),
+        None => false,
+    };
+    let marked = configured
+        || match c.symlink(&C::join(C::dir(checkout), MARKER)) {
+            Ok(()) => true,
+            Err(e) if C::not_found(&e) => false,
+            Err(e) => return C::convert(e),
+        };
+    launch(c, driver, checkout, mode, source, indexed, marked)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(c),out)==release_source(*old(c),driver,checkout,mode),
+))]
+fn prepare_source<C: Release>(
+    c: &mut C,
+    driver: &C::Path,
+    checkout: &C::Path,
+    mode: &str,
+) -> C::Error {
+    if mode == "verification" {
+        let reference = match c.env("GITHUB_REF") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let sha = match c.env("GITHUB_SHA") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if reference.is_empty() || sha.is_empty() {
+            return C::Reader::error(NO_SOURCE);
+        }
+        prepare_marked(
+            c,
+            driver,
+            checkout,
+            mode,
+            Some((C::borrow(&reference), C::borrow(&sha))),
+        )
+    } else {
+        prepare_marked(c, driver, checkout, mode, None)
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(c),out)==release_result(*old(c),args@),
+))]
+fn run_release<C: Release>(c: &mut C, args: &[C::Arg]) -> C::Error {
+    if args.len() != 1 {
+        return C::Reader::error(RELEASE_USAGE);
+    }
+    let driver = match c.driver(&args[0]) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let current = match c.current_dir() {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let checkout = match c.canonicalize(&current) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let value = c.env("LEAN_CACHE_MODE");
+    let mode = match &value {
+        Ok(s) if !s.is_empty() => C::borrow(s),
+        _ => "production",
+    };
+    prepare_source(c, &driver, &checkout, mode)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==C::exit_code(2u8),
+    *final(c)==release_result(*old(c),args@).0.error_line("prepare-release-compiler"@,release_result(*old(c),args@).1),
+))]
+fn release_entry<C: Release>(c: &mut C, args: &[C::Arg]) -> C::Code {
+    let e = run_release(c, args);
+    c.prepare_error("prepare-release-compiler", e);
+    C::exit(2)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{
     check_marker, install, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
@@ -1282,102 +1610,65 @@ mod runtime {
         super::prepare_sparse_entry(&mut Native, args)
     }
 
-    pub fn prepare_release(args: &[OsString]) -> ExitCode {
-        fn run(args: &[OsString]) -> Result<ExitCode> {
-            use super::PrepareRoute;
-            use std::{env, fs, io};
-
-            let [driver] = args else {
-                return Err("usage: prepare-release-compiler DRIVER".into());
-            };
-            let driver = fs::canonicalize(driver)?;
-            let checkout = env::current_dir()?.canonicalize()?;
-            let mode = env::var("LEAN_CACHE_MODE").unwrap_or_default();
-            let mode = if mode.is_empty() { "production" } else { &mode };
-            let verification = mode == "verification";
-            let source = if verification {
-                let reference = env::var("GITHUB_REF")?;
-                let sha = env::var("GITHUB_SHA")?;
-                if reference.is_empty() || sha.is_empty() {
-                    return Err("verification requires GITHUB_REF and GITHUB_SHA".into());
-                }
-                Some((reference, sha))
-            } else {
-                None
-            };
-            let indexed = env::var_os("LEAN_CACHE_INDEXED").is_some_and(|v| v == "1");
-            let configured = env::var_os("LEAN_CACHE_SPARSE_PLAN").is_some_and(|v| !v.is_empty());
-            let marked = configured
-                || match fs::symlink_metadata(checkout.join(".lake/lean-release-sparse-plan.json"))
-                {
-                    Ok(_) => true,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                    Err(error) => return Err(error.into()),
-                };
-            let profile = driver.join("Meta/verified-release-compiler");
-            let mut command = match super::prepare_route(
-                marked,
-                verification,
-                indexed,
-                checkout == driver,
-                profile.join("mise.toml").is_file(),
-            ) {
-                PrepareRoute::Sparse => super::sparse_command(&Native, mode)?,
-                PrepareRoute::Verified => {
-                    let mut command = Command::new("mise");
-                    command
-                        .env("MISE_ACTIVATE_AGGRESSIVE", "1")
-                        .arg("-C")
-                        .arg(profile)
-                        .args([
-                            "exec",
-                            "http:trureturing-compiled-judge-runtime",
-                            "--",
-                            "/usr/bin/env",
-                            "-C",
-                        ])
-                        .arg(&checkout)
-                        .args(["trureturing-compiled-judge-runtime", "--host-root"])
-                        .arg(&checkout)
-                        .arg("prepare-verified-release");
-                    command
-                }
-                PrepareRoute::Publisher => {
-                    let mut command = Command::new("bash");
-                    command
-                        .arg(driver.join("tools/scripts/worktree/lean-cache-publish.sh"))
-                        .args([
-                            "publish",
-                            "--repository",
-                            ".",
-                            "--mode",
-                            mode,
-                            "--prepare-only",
-                        ]);
-                    if let Some((reference, sha)) = source {
-                        command
-                            .arg("--source-ref")
-                            .arg(reference)
-                            .arg("--source-commit")
-                            .arg(sha);
-                    }
-                    if indexed {
-                        command.arg("--indexed");
-                    }
-                    command
-                }
-            };
-            Err(command
-                .env("FULL_BUILD", "1")
-                .env("PYTHONUNBUFFERED", "1")
-                .env("STRATALINT_ACCEPT_COLD_BUILD", "1")
-                .exec()
-                .into())
+    impl super::Release for Native {
+        type Io = std::io::Error;
+        // verus-boundary a1e316cafb27ff94895ed9135d806756dff9709dec68ea0385685d6bb1e9e1fc Canonicalize the supplied native driver path and return the OS result.
+        fn driver(&self, arg: &OsString) -> Result<PathBuf> {
+            Ok(std::fs::canonicalize(arg)?)
         }
-        run(args).unwrap_or_else(|error| {
-            eprintln!("prepare-release-compiler: {error}");
-            ExitCode::from(2)
-        })
+        // verus-boundary 3c3e599d4bc4b1ed18408391217bde0b3cc844f507a3232f6335b96bc532d808 Read the native working directory or OS error.
+        fn current_dir(&self) -> Result<PathBuf> {
+            Ok(std::env::current_dir()?)
+        }
+        // verus-boundary 6fd44eacacb4706371b3c5188b7870743ee38556fa2cd7e1d2432b719bbd85ae Observe the native path canonicalization result.
+        fn canonicalize(&self, path: &PathBuf) -> Result<PathBuf> {
+            Ok(path.canonicalize()?)
+        }
+        // verus-boundary 309e71d733d7806725d1153bf729208c499e85a9584c31caee098c3fd4f22393 Borrow the native PathBuf as a Path.
+        fn dir(p: &PathBuf) -> &std::path::Path {
+            p.as_path()
+        }
+        // verus-boundary 5a4ce47829e61596fb7d5717f4ada1e63651b012327d9f0d45a5e253a34a150f Borrow a String as a str, preserving its characters.
+        fn borrow(s: &String) -> &str {
+            s.as_str()
+        }
+        // verus-boundary 1b2881cd3ac892b119edb406ba42265c00842f1e79fb7c48da5515174e9bada0 Read the selected UTF-8 environment variable and its original error.
+        fn env(&mut self, key: &str) -> Result<String> {
+            Ok(std::env::var(key)?)
+        }
+        // verus-boundary 9555be8264ed1e205ab2295c453e4c5ec212da8289f208f692a57bd7de3c7916 Observe symlink_metadata without following the final link and return the OS result.
+        fn symlink(&mut self, path: &PathBuf) -> std::io::Result<()> {
+            std::fs::symlink_metadata(path)?;
+            Ok(())
+        }
+        // verus-boundary 57409b26f0d23d604cd5fde421c70ec305a9ae33d7207fe8c1122a2e5905b2b2 Observe whether the native IO error kind equals ErrorKind::NotFound.
+        fn not_found(e: &Self::Io) -> bool {
+            e.kind() == std::io::ErrorKind::NotFound
+        }
+        // verus-boundary ac1405746baf89db4532e5962d8c3d76655223372486341db61e12ad98a1df84 Convert the original IO error into a boxed error.
+        fn convert(e: Self::Io) -> Self::Error {
+            e.into()
+        }
+        // verus-boundary aeda3e984f3ff70ca30c652acfe3500621ff7c4b0a6e94af90b94fcf2a6f1463 Observe the original native Path::is_file result.
+        fn is_file(&mut self, p: &PathBuf) -> bool {
+            p.is_file()
+        }
+        // verus-boundary 820fe5540ce19ad5dd6e9be46b4595a9e4fc86e010bc63dbd45919a1dd0d915f Compare the native canonical paths using PathBuf equality.
+        fn same(a: &PathBuf, b: &PathBuf) -> bool {
+            a == b
+        }
+        // verus-boundary 4f7ec9db7e00cb9bdde7f75aa5da113ba0fa0ec0859e39c14545e9a011a06a4c Set the supplied environment key and value on the native command.
+        fn set(c: &mut Command, key: &str, val: &str) {
+            c.env(key, val);
+        }
+        // verus-boundary b6e6e4f8c308745424079a4b1bde0703fe5d515b230afafc1251227b15b30eaf Invoke Unix CommandExt::exec, which only returns on error.
+        fn exec(&mut self, mut cmd: Command) -> Self::Error {
+            cmd.exec().into()
+        }
+    }
+    // verus-boundary 6fb7b16710f1c99725a82778107e29be94829b7f4e6d48031962282eb485e1ec Forward the original arguments unchanged to release_entry with the native context.
+    pub fn prepare_release(args: &[OsString]) -> ExitCode {
+        super::release_entry(&mut Native, args)
     }
 
     // verus-boundary 1abfe9f1ea789716af393aa04887317b0791737fac14221bea983b0216e73623 Forward the original selector arguments and scope to select_unpacked.
@@ -1500,6 +1791,253 @@ mod runtime {
             args: Vec<String>,
             env: Vec<(String, String)>,
         }
+        impl crate::sparse_base::Release for Process {
+            type Io = std::io::Error;
+            fn driver(&self, arg: &Self::Arg) -> Result<Self::Path> {
+                assert_eq!(arg, "driver");
+                if self.failure == "driver" {
+                    return Err("bad driver".into());
+                }
+                Ok("/src".into())
+            }
+            fn current_dir(&self) -> Result<Self::Path> {
+                if self.failure == "cwd" {
+                    return Err("no cwd".into());
+                }
+                Ok("/working".into())
+            }
+            fn canonicalize(&self, p: &Self::Path) -> Result<Self::Path> {
+                assert_eq!(p, std::path::Path::new("/working"));
+                match self.failure {
+                    "canonical" => Err("no checkout".into()),
+                    "different" => Ok("/other".into()),
+                    _ => Ok("/src".into()),
+                }
+            }
+            fn dir(p: &Self::Path) -> &Self::Dir {
+                p.as_path()
+            }
+            fn borrow(s: &String) -> &str {
+                s.as_str()
+            }
+            fn env(&mut self, key: &str) -> Result<String> {
+                match key {
+                    "LEAN_CACHE_MODE" => {
+                        self.trace.push("mode");
+                        match self.failure {
+                            "default" => Err("unset".into()),
+                            "empty" => Ok(String::new()),
+                            "other-mode" => Ok("custom".into()),
+                            _ => Ok("verification".into()),
+                        }
+                    }
+                    "GITHUB_REF" => {
+                        self.trace.push("ref");
+                        match self.failure {
+                            "ref" => Err("missing ref".into()),
+                            "empty-ref" | "sha" => Ok(String::new()),
+                            _ => Ok("r".into()),
+                        }
+                    }
+                    "GITHUB_SHA" => {
+                        self.trace.push("sha");
+                        match self.failure {
+                            "sha" => Err("missing sha".into()),
+                            "empty-sha" => Ok(String::new()),
+                            _ => Ok("s".into()),
+                        }
+                    }
+                    _ => panic!("unexpected variable {key}"),
+                }
+            }
+            fn symlink(&mut self, p: &Self::Path) -> std::io::Result<()> {
+                self.trace.push("metadata");
+                assert!(p.ends_with(".lake/lean-release-sparse-plan.json"));
+                match self.failure {
+                    "configured" => panic!("configured path must short circuit"),
+                    "marked" => Ok(()),
+                    "denied" => Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "marker denied",
+                    )),
+                    _ => Err(std::io::ErrorKind::NotFound.into()),
+                }
+            }
+            fn not_found(e: &Self::Io) -> bool {
+                e.kind() == std::io::ErrorKind::NotFound
+            }
+            fn convert(e: Self::Io) -> Self::Error {
+                e.into()
+            }
+            fn is_file(&mut self, p: &Self::Path) -> bool {
+                self.trace.push("profile");
+                assert_eq!(
+                    p,
+                    std::path::Path::new("/src/Meta/verified-release-compiler/mise.toml")
+                );
+                self.failure != "unpinned"
+            }
+            fn same(a: &Self::Path, b: &Self::Path) -> bool {
+                a == b
+            }
+            fn set(c: &mut Launch, key: &str, val: &str) {
+                c.env.push((key.to_owned(), val.to_owned()));
+            }
+            fn exec(&mut self, c: Launch) -> Self::Error {
+                self.trace.push("exec");
+                let mut vars = Vec::new();
+                if c.args[0] == "mise" {
+                    vars.push(("MISE_ACTIVATE_AGGRESSIVE", "1"));
+                }
+                vars.extend([
+                    ("FULL_BUILD", "1"),
+                    ("PYTHONUNBUFFERED", "1"),
+                    ("STRATALINT_ACCEPT_COLD_BUILD", "1"),
+                ]);
+                assert_eq!(
+                    c.env
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str()))
+                        .collect::<Vec<_>>(),
+                    vars
+                );
+                self.args = c.args;
+                "exec failed".into()
+            }
+        }
+
+        #[test]
+        fn release_preparation_preserves_source_read_order_and_metadata_errors() {
+            let args = ["driver".into()];
+            for (failure, events, message) in [
+                ("usage", vec![], "usage: prepare-release-compiler DRIVER"),
+                ("driver", vec![], "bad driver"),
+                ("cwd", vec![], "no cwd"),
+                ("canonical", vec![], "no checkout"),
+                ("ref", vec!["mode", "ref"], "missing ref"),
+                ("sha", vec!["mode", "ref", "sha"], "missing sha"),
+                (
+                    "empty-ref",
+                    vec!["mode", "ref", "sha"],
+                    "verification requires GITHUB_REF and GITHUB_SHA",
+                ),
+                (
+                    "empty-sha",
+                    vec!["mode", "ref", "sha"],
+                    "verification requires GITHUB_REF and GITHUB_SHA",
+                ),
+                (
+                    "denied",
+                    vec!["mode", "ref", "sha", "metadata"],
+                    "marker denied",
+                ),
+            ] {
+                let mut p = Process::new(b"", failure);
+                let input = if failure == "usage" {
+                    &args[..0]
+                } else {
+                    &args[..]
+                };
+                assert_eq!(crate::sparse_base::release_entry(&mut p, input), 2);
+                assert_eq!(p.trace, [events, vec!["prepare error"]].concat());
+                assert_eq!(p.args, [format!("prepare-release-compiler: {message}")]);
+            }
+        }
+
+        #[test]
+        fn release_preparation_checks_profile_and_executes_only_the_selected_command() {
+            for case in [
+                "configured",
+                "marked",
+                "verified",
+                "unpinned",
+                "different",
+                "unindexed",
+                "default",
+                "empty",
+                "other-mode",
+            ] {
+                let mut p = Process::new(b"", case);
+                assert_eq!(
+                    crate::sparse_base::release_entry(&mut p, &["driver".into()]),
+                    2
+                );
+                assert_eq!(
+                    p.args.pop().unwrap(),
+                    "prepare-release-compiler: exec failed"
+                );
+                let mut events = vec!["mode"];
+                let verification = !matches!(case, "default" | "empty" | "other-mode");
+                if verification {
+                    events.extend(["ref", "sha"]);
+                }
+                if case != "configured" {
+                    events.push("metadata");
+                }
+                events.extend(["profile", "exec", "prepare error"]);
+                assert_eq!(p.trace, events);
+                match case {
+                    "configured" | "marked" => assert_eq!(
+                        p.args,
+                        [
+                            "python3",
+                            "-I",
+                            "-B",
+                            "-c",
+                            "observer",
+                            "prepare",
+                            "verification",
+                            "/prefix/bin/../lib/publication/tools/scripts/worktree",
+                            "/new/bin/publication"
+                        ]
+                    ),
+                    "verified" => assert_eq!(
+                        p.args,
+                        [
+                            "mise",
+                            "-C",
+                            "/src/Meta/verified-release-compiler",
+                            "exec",
+                            "http:trureturing-compiled-judge-runtime",
+                            "--",
+                            "/usr/bin/env",
+                            "-C",
+                            "/src",
+                            "trureturing-compiled-judge-runtime",
+                            "--host-root",
+                            "/src",
+                            "prepare-verified-release"
+                        ]
+                    ),
+                    _ => {
+                        let mode = if verification {
+                            "verification"
+                        } else if case == "other-mode" {
+                            "custom"
+                        } else {
+                            "production"
+                        };
+                        let mut args = vec![
+                            "bash",
+                            "/src/tools/scripts/worktree/lean-cache-publish.sh",
+                            "publish",
+                            "--repository",
+                            ".",
+                            "--mode",
+                            mode,
+                            "--prepare-only",
+                        ];
+                        if verification {
+                            args.extend(["--source-ref", "r", "--source-commit", "s"]);
+                        }
+                        if case != "unindexed" {
+                            args.push("--indexed");
+                        }
+                        assert_eq!(p.args, args);
+                    }
+                }
+            }
+        }
         impl crate::sparse_base::Prepare for Process {
             type Cmd = Launch;
             type Term = (Option<i32>, Option<i32>);
@@ -1608,6 +2146,26 @@ mod runtime {
             }
             type Arg = std::ffi::OsString;
             fn value(&self, key: &str) -> Option<Self::Arg> {
+                if key == "LEAN_CACHE_INDEXED" {
+                    return Some(
+                        if self.failure == "unindexed" {
+                            "01"
+                        } else {
+                            "1"
+                        }
+                        .into(),
+                    );
+                }
+                if key == "LEAN_CACHE_SPARSE_PLAN" {
+                    return Some(
+                        if self.failure == "configured" {
+                            "plan.json"
+                        } else {
+                            ""
+                        }
+                        .into(),
+                    );
+                }
                 assert_eq!(key, "LEAN_CACHE_RELEASE_SPARSE_ONLY");
                 match self.failure {
                     "named" => Some("1".into()),
