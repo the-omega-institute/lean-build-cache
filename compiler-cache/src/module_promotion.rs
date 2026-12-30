@@ -12936,6 +12936,145 @@ fn check_report_lineage<V: ReleaseRow, I: ReportAncestry<V>>(
     Ok(())
 }
 
+type PendingLabels<V> = std::collections::BTreeMap<u64, V>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait LabelRows:ReleaseRow {
+    type Iter;
+    spec fn entries(rows:Map<u64,Self>)->Seq<(u64,Self)>;
+    spec fn left(it:&Self::Iter)->Seq<(u64,Self)>;
+    fn by_id(rows:PendingLabels<Self>)->(it:Self::Iter)
+        ensures Self::left(&it)==Self::entries(rows@),
+            rows@.dom()==Self::left(&it).map_values(|x:(u64,Self)|x.0).to_set(),
+            forall|i:int| 0<=i<Self::left(&it).len() ==>
+                rows@[Self::left(&it)[i].0]==(#[trigger] Self::left(&it)[i]).1,
+            forall|i:int,j:int| 0<=i<j<Self::left(&it).len() ==>
+                (#[trigger] Self::left(&it)[i]).0 < (#[trigger] Self::left(&it)[j]).0;
+    fn next_label(it:&mut Self::Iter)->(r:Option<(u64,Self)>)
+        ensures match r {
+            None=>Self::left(old(it)).len()==0,
+            Some(row)=>Self::left(old(it)).len()>0 && Self::left(old(it))[0]==row
+                && Self::left(final(it))==Self::left(old(it)).drop_first(),
+        };
+}
+
+trait LabelIo<V:ReleaseRow>:Sized {
+    spec fn current_asset(self,id:u64)->(Self,RestoreResult<V,(String,V)>);
+    spec fn patched_label(self,path:PathText)->(Self,RestoreResult<V,V>);
+    fn read_label(&mut self,id:u64)->(r:RestoreResult<V,(String,V)>)
+        ensures (*final(self),r)==old(self).current_asset(id);
+    fn remove_label(&mut self,path:&str)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).patched_label(path@);
+}
+
+spec fn original_asset<V:ReleaseRow>(row:&V,asset:&V)->bool{
+    &&& row.at("id"@).equal_json(asset.at("id"@))
+    &&& row.at("name"@).equal_json(asset.at("name"@))
+    &&& row.at("size"@).equal_json(asset.at("size"@))
+    &&& row.at("digest"@).equal_json(asset.at("digest"@))
+    &&& row.at("state"@).equal_json(asset.at("state"@))
+}
+
+spec fn label_reply<V:ReleaseRow>(id:u64,asset:&V,updated:&V)->RestoreResult<V,()>{
+    let absent=updated.item("label"@).is_some() && updated.at("label"@).shape()==JsonShape::Null
+        || (updated.at("label"@).as_name() matches Some(s) && s@==""@);
+    if updated.number("id"@)==0 {Err(V::diagnostic("invalid GitHub id"@))}
+    else if updated.number("id"@)==id && original_asset(updated,asset) && absent {Ok(())}
+    else{Err(V::diagnostic("cleared label response differs from the release asset"@))}
+}
+
+spec fn label_step<V:ReleaseRow,I:LabelIo<V>>(io:I,id:u64,asset:&V)->(I,RestoreResult<V,()>){
+    match io.current_asset(id){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok((path,current)))=>if !original_asset(&current,asset){
+            (a,Err(V::diagnostic("release asset changed before label removal"@)))
+        }else if !current.at("label"@).equal_json(asset.at("label"@)){(a,Ok(()))}
+        else{match a.patched_label(path@){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(updated))=>(b,label_reply(id,asset,&updated)),
+        }},
+    }
+}
+
+spec fn label_sequence<V:ReleaseRow,I:LabelIo<V>>(io:I,rows:Seq<(u64,V)>)
+    ->(I,RestoreResult<V,()>) decreases rows.len(){
+    if rows.len()==0{(io,Ok(()))}
+    else{match label_step(io,rows[0].0,&rows[0].1){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(()))=>label_sequence(a,rows.drop_first()),
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait LabelRows: ReleaseRow {
+    type Iter;
+    fn by_id(rows: PendingLabels<Self>) -> Self::Iter;
+    fn next_label(it: &mut Self::Iter) -> Option<(u64, Self)>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait LabelIo<V: ReleaseRow> {
+    fn read_label(&mut self, id: u64) -> RestoreResult<V, (String, V)>;
+    fn remove_label(&mut self, path: &str) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==original_asset(row,asset)))]
+fn unchanged_asset<V: ReleaseRow>(row: &V, asset: &V) -> bool {
+    row.same_field(asset, "id")
+        && row.same_field(asset, "name")
+        && row.same_field(asset, "size")
+        && row.same_field(asset, "digest")
+        && row.same_field(asset, "state")
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==label_step(*old(io),id,asset),
+))]
+fn clear_one_label<V: ReleaseRow, I: LabelIo<V>>(
+    io: &mut I, id: u64, asset: &V,
+) -> RestoreResult<V, ()> {
+    let (path, current) = io.read_label(id)?;
+    if !unchanged_asset(&current, asset) {
+        return Err(V::problem("release asset changed before label removal"));
+    }
+    // A different publisher may already have completed or replaced this label.
+    if !current.same_field(asset, "label") {
+        return Ok(());
+    }
+    let updated = io.remove_label(&path)?;
+    let Some(actual) = github_id(updated.number_field("id")) else {
+        return Err(V::problem("invalid GitHub id"));
+    };
+    if !cleared(
+        actual == id,
+        unchanged_asset(&updated, asset),
+        (updated.has_field("label") && matches!(updated.get_field("label").json_shape(), JsonShape::Null))
+            || matches!(updated.text_field("label"), Some(s) if s == ""),
+    ) {
+        return Err(V::problem("cleared label response differs from the release asset"));
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==label_sequence(*old(io),V::entries(pending@)),
+))]
+fn clear_in_order<V: LabelRows, I: LabelIo<V>>(
+    io: &mut I, pending: PendingLabels<V>,
+) -> RestoreResult<V, ()> {
+    let mut it = V::by_id(pending);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant label_sequence(*old(io),V::entries(pending@))==label_sequence(*io,V::left(&it)),
+        decreases V::left(&it).len(),
+    ))]
+    loop {
+        let Some((id, asset)) = V::next_label(&mut it) else { return Ok(()) };
+        clear_one_label(io, id, &asset)?;
+    }
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -14027,34 +14166,169 @@ pub mod runtime {
         Ok(())
     }
 
-    fn clear_labels(pending: BTreeMap<u64, Value>) -> Result<()> {
-        for (id, asset) in pending {
-            let path = format!("releases/assets/{id}");
-            // A different publisher may already have completed or replaced this label.
-            let current = get(&path)?;
-            let unchanged = |item: &Value| {
-                ["id", "name", "size", "digest", "state"]
-                    .iter()
-                    .all(|key| item[*key] == asset[*key])
-            };
-            if !unchanged(&current) {
-                return Err("release asset changed before label removal".into());
-            }
-            if current["label"] != asset["label"] {
-                continue;
-            }
-            let updated: Value = serde_json::from_slice(&checked(
-                api(&path).args(["-X", "PATCH", "-f", "label="]).output()?,
-            )?)?;
-            if !cleared(
-                identifier(&updated)? == id,
-                unchanged(&updated),
-                matches!(updated.get("label"), Some(Value::Null)) || updated["label"] == "",
-            ) {
-                return Err("cleared label response differs from the release asset".into());
-            }
+    impl LabelRows for Value {
+        type Iter = std::collections::btree_map::IntoIter<u64, Value>;
+        // verus-boundary 7672985397748ce3f390eeba2beb4f2b64006fa38713d7ab71c7205d7ff397fe Consume the original BTreeMap in native ascending ID order, exactly once per pending asset.
+        fn by_id(rows: PendingLabels<Self>) -> Self::Iter {
+            rows.into_iter()
         }
+        // verus-boundary 788f57d3d4c9067e6d1fe60bfdd64e507349ab21626b94cadcf905554d70e2d9 Take one owned ID and JSON asset from the native BTreeMap iterator.
+        fn next_label(it: &mut Self::Iter) -> Option<(u64, Self)> {
+            it.next()
+        }
+    }
+
+    impl LabelIo<Value> for UnitReceipts {
+        // verus-boundary bbd943063c7e99f9ec77b01c843050893b54b9b11a0ad9fae87830774d93c30a Format the numeric GitHub asset path once and return it with the GET result for reuse by PATCH.
+        fn read_label(&mut self, id: u64) -> Result<(String, Value)> {
+            let path = format!("releases/assets/{id}");
+            let current = get(&path)?;
+            Ok((path, current))
+        }
+        // verus-boundary 97cb22108e4722fa03957092e06932d790a7c80ba97cb932fd3283996a2b4450 Send the empty label PATCH to that path and decode the checked GitHub response.
+        fn remove_label(&mut self, path: &str) -> Result<Value> {
+            Ok(serde_json::from_slice(&checked(
+                api(path).args(["-X", "PATCH", "-f", "label="]).output()?,
+            )?)?)
+        }
+    }
+
+    // verus-boundary 6f104f15b5d3b51b7782053a237c3286785e091df005aa65da13b7cb9bba8585 Supply the native GitHub reader and writer to clear_in_order.
+    fn clear_labels(pending: BTreeMap<u64, Value>) -> Result<()> {
+        clear_in_order(&mut UnitReceipts, pending)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct LabelProbe {
+        reads: BTreeMap<u64, Result<Value>>,
+        patches: BTreeMap<String, Result<Value>>,
+        calls: Vec<String>,
+    }
+    #[cfg(test)]
+    impl LabelIo<Value> for LabelProbe {
+        fn read_label(&mut self, id: u64) -> Result<(String, Value)> {
+            self.calls.push(format!("read {id}"));
+            Ok((format!("asset/{id}"), self.reads.remove(&id).unwrap()?))
+        }
+        fn remove_label(&mut self, path: &str) -> Result<Value> {
+            self.calls.push(format!("patch {path}"));
+            self.patches.remove(path).unwrap()
+        }
+    }
+
+    #[test]
+    fn worker_archive_clear_labels_order_and_first_error() -> Result<()> {
+        let mut pending = BTreeMap::new();
+        for id in [17, 3, 1] {
+            pending.insert(id, json!({"id":id,"label":"before"}));
+        }
+        let mut io = LabelProbe::default();
+        clear_in_order(&mut io, BTreeMap::new())?;
+        assert!(io.calls.is_empty());
+        let setup = || {
+            let mut io = LabelProbe::default();
+            io.reads
+                .insert(1, Ok(json!({"id":1,"label":"before","digest":null})));
+            io.patches
+                .insert("asset/1".into(), Ok(json!({"id":1,"label":null})));
+            io.reads.insert(3, Ok(json!({"id":3,"label":"elsewhere"})));
+            io.reads.insert(17, Ok(pending[&17].clone()));
+            io.patches
+                .insert("asset/17".into(), Ok(json!({"id":17,"label":""})));
+            io
+        };
+        let mut io = setup();
+        clear_in_order(&mut io, pending.clone())?;
+        assert_eq!(
+            io.calls,
+            [
+                "read 1",
+                "patch asset/1",
+                "read 3",
+                "read 17",
+                "patch asset/17"
+            ]
+        );
+        for (read, error) in [
+            (Err("fetch".into()), "fetch"),
+            (
+                Ok(json!({"id":3,"name":"changed"})),
+                "release asset changed before label removal",
+            ),
+        ] {
+            let mut io = setup();
+            io.reads.insert(3, read);
+            assert_eq!(
+                clear_in_order(&mut io, pending.clone())
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(io.calls, ["read 1", "patch asset/1", "read 3"]);
+        }
+        let mut io = setup();
+        io.patches.insert("asset/1".into(), Err("patch".into()));
+        assert_eq!(
+            clear_in_order(&mut io, pending).unwrap_err().to_string(),
+            "patch"
+        );
+        assert_eq!(io.calls, ["read 1", "patch asset/1"]);
         Ok(())
+    }
+
+    #[test]
+    fn worker_archive_clear_labels_fields_and_reply() {
+        let asset =
+            json!({"id":3,"name":"a","size":1,"digest":"d","state":"uploaded","label":null});
+        let run = |id, current, reply, want: &str, patch: bool| {
+            let mut io = LabelProbe::default();
+            io.reads.insert(id, Ok(current));
+            io.patches.insert(format!("asset/{id}"), Ok(reply));
+            let result = clear_one_label(&mut io, id, &asset).map_err(|e| e.to_string());
+            assert_eq!(
+                result,
+                if want.is_empty() {
+                    Ok(())
+                } else {
+                    Err(want.to_string())
+                }
+            );
+            assert_eq!(io.calls.len(), if patch { 2 } else { 1 });
+        };
+        let invalid = "cleared label response differs from the release asset";
+        let mut missing = asset.clone();
+        missing.as_object_mut().unwrap().remove("label");
+        run(3, missing.clone(), asset.clone(), "", true);
+        run(3, asset.clone(), missing, invalid, true);
+        run(5, asset.clone(), asset.clone(), invalid, true);
+        for key in ["id", "name", "size", "digest", "state"] {
+            let mut changed = asset.clone();
+            changed[key] = json!(7);
+            run(3, asset.clone(), changed.clone(), invalid, true);
+            changed["label"] = json!("other");
+            run(
+                3,
+                changed,
+                Value::Null,
+                "release asset changed before label removal",
+                false,
+            );
+        }
+        for label in [json!(0), json!(false), json!(" "), json!([]), json!({})] {
+            let mut reply = asset.clone();
+            reply["label"] = label;
+            run(3, asset.clone(), reply, invalid, true);
+        }
+        for id in [Value::Null, json!(0), json!(-1), json!("3")] {
+            run(
+                3,
+                asset.clone(),
+                json!({"id":id}),
+                "invalid GitHub id",
+                true,
+            );
+        }
     }
 
     pub(crate) struct Scratch(pub(crate) PathBuf);
