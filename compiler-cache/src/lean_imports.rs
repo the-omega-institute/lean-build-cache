@@ -563,10 +563,100 @@ fn next_import<'a, S: Lex>(src: &mut &'a str, first: &'a str) -> Scan<Option<Str
     Ok(Some(import_name::<S>(src)?))
 }
 
+use std::collections::BTreeSet;
+type Names = BTreeSet<String>;
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Collect:Lex{
+    fn remember(seen:&mut Names,name:String)->(fresh:bool)
+        ensures final(seen).deep_view()==old(seen).deep_view().insert(name@),
+            fresh==!old(seen).deep_view().contains(name@);
+}
+type Listing=Result<Seq<Text>,Text>;
+spec fn listed<S:Collect>(s:Text,w:Text,seen:Set<Text>,names:Seq<Text>)->Option<Listing>
+    decreases s.len()
+{
+    match entry::<S>(s,w){
+        None=>None,
+        Some(Err(e))=>Some(Err(e)),
+        Some(Ok(None))=>Some(Ok(names)),
+        Some(Ok(Some((rest,name))))=>match scanned::<S>(rest){
+            None=>None,
+            Some((_,Err(e)))=>Some(Err(e)),
+            Some((tail,Ok(next)))=>{
+                let out=if seen.contains(name){names}else{names.push(name)};
+                if tail.len()<s.len(){listed::<S>(tail,next,seen.insert(name),out)}else{None}
+            }
+        }
+    }
+}
+spec fn parsed<S:Collect>(s:Text,implicit:bool)->Option<Listing>{
+    match preamble::<S>(s,implicit){
+        None=>None,
+        Some(((_,Err(e)),_))=>Some(Err(e)),
+        Some(((rest,Ok(w)),init))=>{
+            let seen=if init{Set::empty().insert("Init"@)}else{Set::empty()};
+            let names=if init{seq!["Init"@]}else{Seq::empty()};
+            listed::<S>(rest,w,seen,names)
+        }
+    }
+}
+spec fn listing_view(r:Scan<Vec<String>>)->Listing{
+    match r{Err(e)=>Err(e@),Ok(names)=>Ok(names.deep_view())}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Collect: Lex {
+    fn remember(seen: &mut Names, name: String) -> bool;
+}
+
+// The model propagates an unrepresentable depth only along scans reached
+// before the first non-header command or failure. The unvisited body is free.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires parsed::<S>(input@,implicit_init).is_some(),
+    ensures parsed::<S>(input@,implicit_init)==Some(listing_view(out)),
+))]
+fn parse<S: Collect>(input: &str, implicit_init: bool) -> Scan<Vec<String>> {
+    let mut src = input;
+    let mut names = Vec::new();
+    let mut seen = Names::new();
+    let (mut word, init) = first_word::<S>(&mut src, implicit_init)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::assert_sets_equal!(seen.deep_view(),Set::<Text>::empty());
+        vstd::assert_seqs_equal!(names.deep_view(),Seq::<Text>::empty());
+    }
+    if init {
+        let mut name = String::new();
+        name.push_str("Init");
+        S::remember(&mut seen, name.clone());
+        names.push(name);
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(names.deep_view(),seq!["Init"@]);}
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant parsed::<S>(input@,implicit_init).is_some(),
+            parsed::<S>(input@,implicit_init)==listed::<S>(src@,word@,seen.deep_view(),names.deep_view()),
+        decreases src@.len(),
+    ))]
+    loop {
+        let Some(name) = next_import::<S>(&mut src, word)? else {
+            return Ok(names);
+        };
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<Seq<Text>> = verus_exec_expr!(Ghost(names.deep_view()));
+        if S::remember(&mut seen, name.clone()) {
+            names.push(name);
+            #[cfg(verus_keep_ghost)]
+            proof! {vstd::assert_seqs_equal!(names.deep_view(),prior@.push(name@));}
+        }
+        word = token::<S>(&mut src)?;
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::*;
-    use std::collections::BTreeSet;
     use unicode_general_category::get_general_category;
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -600,31 +690,21 @@ mod runtime {
             s.split_once(c)
         }
     }
+    impl Collect for Native {
+        // verus-boundary 5b0c6d39fc7078b2da6159eb2c0884d6a9186901ea82e48e63b01a7eb09f1361 Insert the exact normalized name into the native ordered set and return its freshness flag.
+        fn remember(seen: &mut Names, name: String) -> bool {
+            seen.insert(name)
+        }
+    }
+
+    // verus-boundary e2d3ee6222a8578972e4c358ecf00ae03bc065b8c3866c7c9f2308ce69592b1d Forward to the source parser and box its diagnostic. Scanned comment depths must fit i32.
     pub fn imports(src: &str) -> Result<Vec<String>> {
-        parse(src, false)
+        parse::<Native>(src, false).map_err(Into::into)
     }
 
+    // verus-boundary 93c73928cf72dde02b2f5297630ffa7d4fcd4a3e8a61d3aae91b4c4a430c423b Forward to the implicit Init parser and box its diagnostic. Scanned comment depths must fit i32.
     pub fn report_imports(src: &str) -> Result<Vec<String>> {
-        parse(src, true)
-    }
-
-    fn parse(mut src: &str, implicit_init: bool) -> Result<Vec<String>> {
-        let mut names = Vec::new();
-        let mut seen = BTreeSet::new();
-        let (mut word, init) = first_word::<Native>(&mut src, implicit_init)?;
-        if init {
-            seen.insert(String::from("Init"));
-            names.push(String::from("Init"));
-        }
-        loop {
-            let Some(name) = next_import::<Native>(&mut src, word)? else {
-                return Ok(names);
-            };
-            if seen.insert(name.clone()) {
-                names.push(name);
-            }
-            word = token::<Native>(&mut src)?;
-        }
+        parse::<Native>(src, true).map_err(Into::into)
     }
     #[cfg(test)]
     mod tests {
@@ -846,6 +926,36 @@ mod runtime {
                 imports("import A /-").unwrap_err().to_string(),
                 "unterminated comment"
             );
+        }
+        #[test]
+        fn imports_deduplicate_after_unquoting_in_first_seen_order() {
+            let src =
+                "import Z import «A» import all Z import A import «x.y» import x.y import «Z»";
+            assert_eq!(imports(src).unwrap(), ["Z", "A", "«x.y»", "x.y"]);
+            let init = "import X import «Init» import Init";
+            assert_eq!(report_imports(init).unwrap(), ["Init", "X"]);
+            assert_eq!(imports(init).unwrap(), ["X", "Init"]);
+            assert_eq!(
+                report_imports(&format!("prelude {init}")).unwrap(),
+                ["X", "Init"]
+            );
+        }
+        #[test]
+        fn duplicates_do_not_suppress_subsequent_errors_or_force_scanning_the_body() {
+            let src = "import A import «A» ";
+            assert_eq!(
+                imports(&format!("{src}import . /-"))
+                    .unwrap_err()
+                    .to_string(),
+                "expected import name"
+            );
+            assert_eq!(
+                report_imports(&format!("{src}] «"))
+                    .unwrap_err()
+                    .to_string(),
+                "unbalanced header"
+            );
+            assert_eq!(imports(&format!("{src}def x /-")).unwrap(), ["A"]);
         }
     }
 }
