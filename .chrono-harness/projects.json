@@ -389,6 +389,10 @@
             "compiler_keys::runtime::checkout_reports_rejects_extra_fields_before_consulting_modules",
             "compiler_keys::runtime::checkout_reports_forwards_only_checkout_inputs_and_registered_modules",
             "compiler_keys::runtime::report_commands_keep_scope_projection_first_error_and_exact_streams",
+            "compiler_keys::runtime::with_reports_stops_before_lookup_for_absent_empty_and_invalid_roots",
+            "compiler_keys::runtime::with_reports_missing_root_skips_scope_and_resolution_failure_warns_before_retry",
+            "compiler_keys::runtime::with_reports_preserves_compiler_keys_and_support_outside_requested_imports",
+            "compiler_keys::runtime::installed_projection_preserves_decode_and_path_error_order",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
             "--exact"
