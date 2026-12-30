@@ -210,6 +210,65 @@ fn inspect<S: Directories>(s: &mut S, dir: &S::Handle, name: &str) -> ResultOf<S
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Reader:Directories{
+    spec fn failure(msg:Text)->Self::Fault;
+    fn error(msg:&'static str)->(e:Self::Fault) ensures e==Self::failure(msg@);
+    spec fn opened(self,d:Self::Handle,n:Text)->(Self,ResultOf<Self,Self::Handle>);
+    fn open(&mut self,d:&Self::Handle,n:&str)->(r:ResultOf<Self,Self::Handle>) ensures (*final(self),r)==old(self).opened(*d,n@);
+    spec fn metadata(self,h:Self::Handle)->(Self,ResultOf<Self,bool>);
+    fn is_file(&mut self,h:&Self::Handle)->(r:ResultOf<Self,bool>) ensures (*final(self),r)==old(self).metadata(*h);
+    spec fn contents(self,h:Self::Handle)->(Self,ResultOf<Self,String>);
+    fn text(&mut self,h:Self::Handle)->(r:ResultOf<Self,String>) ensures (*final(self),r)==old(self).contents(h);
+}
+spec fn read_result<S:Reader>(s:S,dir:S::Handle,base:Text,take:bool,policy:bool)->(S,ResultOf<S,Option<String>>){
+    if !take && !policy{(s,Ok(None))}
+    else{
+        let (s,r)=s.opened(dir,base);
+        match r{
+            Err(e)=>(s,Err(e)),
+            Ok(h)=>{
+                let (s,r)=s.metadata(h);
+                match r{
+                    Err(e)=>(s,Err(e)),
+                    Ok(false)=>(s,Err(S::failure("invalid workspace source"@))),
+                    Ok(true)=>{
+                        let (s,r)=s.contents(h);
+                        (s,match r{Err(e)=>Err(e),Ok(text)=>Ok(if take{Some(text)}else{None})})
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Reader: Directories {
+    fn error(msg: &'static str) -> Self::Fault;
+    fn open(&mut self, d: &Self::Handle, n: &str) -> ResultOf<Self, Self::Handle>;
+    fn is_file(&mut self, h: &Self::Handle) -> ResultOf<Self, bool>;
+    fn text(&mut self, h: Self::Handle) -> ResultOf<Self, String>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(s),out)==read_result::<S>(*old(s),*dir,base@,take,policy)))]
+fn selected_text<S: Reader>(
+    s: &mut S,
+    dir: &S::Handle,
+    base: &str,
+    take: bool,
+    policy: bool,
+) -> ResultOf<S, Option<String>> {
+    if !take && !policy {
+        return Ok(None);
+    }
+    let file = s.open(dir, base)?;
+    if !s.is_file(&file)? {
+        return Err(S::error("invalid workspace source"));
+    }
+    let text = s.text(file)?;
+    Ok(if take { Some(text) } else { None })
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -283,6 +342,31 @@ pub mod runtime {
             code.into()
         }
     }
+    impl Reader for Native {
+        // verus-boundary d343ca18d69f9efc3928ccc7d1747c595c4870e81a59475412e0ce2cba16b5e0 Preserve the original error conversion for a static diagnostic.
+        fn error(msg: &'static str) -> Self::Fault {
+            msg.into()
+        }
+        // verus-boundary 06ba36bf010d32582c297ccc9b559abf60b0ea142356fcb476c52c3902e7b272 Open the original basename relative to the verified directory with no-follow nonblocking flags.
+        fn open(&mut self, d: &File, n: &str) -> Result<File> {
+            Ok(File::from(fs::openat(
+                d,
+                n,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?))
+        }
+        // verus-boundary 02a998fcaab7a270766288c6d30be30dafb3082cee9dd7ef8429049432c43003 Read metadata from the descriptor actually opened to detect a type change.
+        fn is_file(&mut self, h: &File) -> Result<bool> {
+            Ok(h.metadata()?.is_file())
+        }
+        // verus-boundary 602d941fa33dd9ac86b01275adbfa7e2b3ef830e8a85820839aaafb3388a5d14 Read the whole file as UTF-8 without newline conversion or error suppression.
+        fn text(&mut self, mut h: File) -> Result<String> {
+            let mut text = String::new();
+            h.read_to_string(&mut text)?;
+            Ok(text)
+        }
+    }
     fn capture(scoped: bool) -> Result<Sources> {
         let root = File::open(".")?;
         let mut files = Sources::new();
@@ -298,21 +382,7 @@ pub mod runtime {
                 continue;
             };
             let (take, policy) = admit::<Native>(&mut seen, regular, &path, prefix, base, scoped)?;
-            if !take && !policy {
-                continue;
-            }
-            let mut file = File::from(fs::openat(
-                dir,
-                base,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?);
-            if !file.metadata()?.is_file() {
-                return Err("invalid workspace source".into());
-            }
-            let mut text = String::new();
-            file.read_to_string(&mut text)?;
-            if take {
+            if let Some(text) = selected_text(&mut Native, dir, base, take, policy)? {
                 files.insert(path, text);
             }
         }
@@ -584,6 +654,78 @@ pub mod runtime {
                 s.calls,
                 ["stat 2 gone", "stat 2 link", "stat 2 item", "stat 2 denied"]
             );
+        }
+        impl Reader for Mock {
+            fn error(msg: &'static str) -> Self::Fault {
+                Native::error(msg)
+            }
+            fn open(&mut self, d: &usize, n: &str) -> Result<usize> {
+                self.calls.push(format!("open {d} {n}"));
+                if self.fail == Some("open") {
+                    Err(Errno::NOENT.into())
+                } else {
+                    Ok(*d + 1)
+                }
+            }
+            fn is_file(&mut self, h: &usize) -> Result<bool> {
+                self.calls.push(format!("metadata {h}"));
+                if self.fail == Some("metadata") {
+                    Err("metadata failed".into())
+                } else {
+                    Ok(self.fail != Some("changed"))
+                }
+            }
+            fn text(&mut self, h: usize) -> Result<String> {
+                self.calls.push(format!("read {h}"));
+                if self.fail == Some("read") {
+                    Err("read failed".into())
+                } else {
+                    Ok("text\r\n".into())
+                }
+            }
+        }
+        #[test]
+        fn meta_policy_is_read_but_never_stored_and_ignored_files_are_not_opened() {
+            let mut s = Mock::default();
+            assert_eq!(
+                selected_text(&mut s, &3, "other", false, false).unwrap(),
+                None
+            );
+            assert!(s.calls.is_empty());
+            assert_eq!(
+                selected_text(&mut s, &3, "FILEMAP.x.toml", false, true).unwrap(),
+                None
+            );
+            assert_eq!(s.calls, ["open 3 FILEMAP.x.toml", "metadata 4", "read 4"]);
+            assert_eq!(
+                selected_text(&mut s, &3, "A.lean", true, false)
+                    .unwrap()
+                    .as_deref(),
+                Some("text\r\n")
+            );
+        }
+        #[test]
+        fn policy_and_source_share_first_open_metadata_and_read_failures() {
+            for (stage, count, msg) in [
+                ("open", 1, ""),
+                ("metadata", 2, "metadata failed"),
+                ("changed", 2, "invalid workspace source"),
+                ("read", 3, "read failed"),
+            ] {
+                for take in [true, false] {
+                    let mut s = Mock {
+                        fail: Some(stage),
+                        ..Default::default()
+                    };
+                    let e = selected_text(&mut s, &0, "path", take, !take).unwrap_err();
+                    if stage == "open" {
+                        assert_eq!(e.downcast_ref::<Errno>(), Some(&Errno::NOENT))
+                    } else {
+                        assert_eq!(e.to_string(), msg);
+                    }
+                    assert_eq!(s.calls, ["open 0 path", "metadata 1", "read 1"][..count]);
+                }
+            }
         }
     }
 }
