@@ -45,6 +45,11 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn empty_object()->Self;
+    fn blank()->(r:Self) ensures r==Self::empty_object();
+    spec fn initial(source:Text,mathlib:Text,revision:Text,index:Self,capacity:u64,workers:u64,targets:Table<Self>,previous:Self)->Self;
+    fn request(source:&str,mathlib:&str,revision:&str,index:&Self,capacity:u64,workers:u64,targets:&Self::Rows,previous:&Self)
+        ->(r:Self) ensures r==Self::initial(source@,mathlib@,revision@,*index,capacity,workers,Self::table(targets),*previous);
     spec fn bound_request(request:Self)->Check<Self,Self>;
     fn bind(request:Self)->(r:Check<Self,Self>) ensures r==Self::bound_request(request);
     spec fn sorted_names(rows:Table<Self>)->Self;
@@ -159,6 +164,17 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn blank() -> Self;
+    fn request(
+        source: &str,
+        mathlib: &str,
+        revision: &str,
+        index: &Self,
+        capacity: u64,
+        workers: u64,
+        targets: &Self::Rows,
+        previous: &Self,
+    ) -> Self;
     fn bind(request: Self) -> Check<Self, Self>;
     fn names(rows: &Self::Rows) -> Self;
     fn digest(mathlib: &str, inputs: &Vec<Self>) -> Check<Self, String>;
@@ -303,15 +319,15 @@ spec fn done<V:ReportValue>(base:&V,source:Text,targets:&V::Rows)->bool{
         Some(prior)=>V::object_keys(prior)==V::keys(targets),None=>false,
     }
 }
-spec fn started<V:ReportValue>(workers:u64,capacity:u64,source:&str,base:&V,targets:&V::Rows,checkpoint:&V)
+spec fn started<V:ReportValue>(workers:u64,capacity:u64,source:Text,base:&V,targets:&V::Rows,checkpoint:&V)
     ->Check<V,(Text,bool,bool)>{
-    if !(1<=workers<=256 && capacity>0 && hex(source.spec_bytes(),40)){
+    if !(1<=workers<=256 && capacity>0 && hex(vstd::utf8::encode_utf8(source),40)){
         Err(V::error(BAD_LIMITS@))
     }else{match base.validated("report"@){
         Err(e)=>Err(e),
         Ok(())=>{
-            let finished=done(base,source@,targets);
-            Ok(("lean-modules-"@+source@+"-report"@,finished,!checkpoint.null() && !finished))
+            let finished=done(base,source,targets);
+            Ok(("lean-modules-"@+source+"-report"@,finished,!checkpoint.null() && !finished))
         }
     }}
 }
@@ -320,7 +336,7 @@ spec fn start_view<V:ReportValue>(r:Check<V,(String,bool,bool)>)->Check<V,(Text,
 }
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
-    start_view::<V>(r)==started(workers,capacity,source,base,targets,checkpoint)
+    start_view::<V>(r)==started(workers,capacity,source@,base,targets,checkpoint)
 ))]
 fn begin<V: ReportValue>(
     workers: u64,
@@ -545,7 +561,15 @@ trait Observations<V:ReportValue>:Sized{
     fn recover(&mut self,request:&V)->(r:Check<V,V>)
         ensures (*final(self),r)==old(self).recovered(*request);
 }
-spec fn observations<V:ReportValue,C:Observations<V>>(c:C,b:&Basis<'_,V>,live:bool,allocation:&V,initial:Evidence<V::Rows>)
+struct Context<'a,V>{
+    source:Text,version:Text,mathlib:Text,
+    base:&'a V,checkpoint:&'a V,previous:&'a V,finished:bool,resumed:bool,
+}
+spec fn context<'a,V>(b:&Basis<'a,V>)->Context<'a,V>{
+    Context{source:b.source@,version:b.version@,mathlib:b.mathlib@,base:b.base,checkpoint:b.checkpoint,
+        previous:b.previous,finished:b.finished,resumed:b.resumed}
+}
+spec fn observations<V:ReportValue,C:Observations<V>>(c:C,b:Context<'_,V>,live:bool,allocation:&V,initial:Evidence<V::Rows>)
     ->(C,Check<V,Evidence<V::Rows>>){
     if !live{(c,Ok(initial))}
     else{match allocation.at("shards"@).object(){
@@ -560,7 +584,7 @@ spec fn observations<V:ReportValue,C:Observations<V>>(c:C,b:&Basis<'_,V>,live:bo
                     let missing=missing_from::<V>(xs,&rows,Map::empty());
                     if missing.is_empty(){(c,Ok((rows,initial.1)))}
                     else{
-                        let request=V::recovery_json(b.version@,b.source@,b.mathlib@,missing,
+                        let request=V::recovery_json(b.version,b.source,b.mathlib,missing,
                             *b.base.at("version"@),b.finished || b.resumed);
                         let (c,response)=c.recovered(request);
                         (c,match response {
@@ -580,7 +604,7 @@ trait Observations<V: ReportValue> {
     fn recover(&mut self, request: &V) -> Check<V, V>;
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
-    (*final(c),r)==observations(*old(c),b,live,allocation,initial)
+    (*final(c),r)==observations(*old(c),context(b),live,allocation,initial)
 ))]
 fn observe_rows<V: ReportValue, C: Observations<V>>(
     c: &mut C,
@@ -676,7 +700,7 @@ struct Bound<R> {
 }
 #[cfg(verus_keep_ghost)]
 verus! {
-spec fn bind_rows<V:ReportValue>(xs:Pairs<V>,b:&Basis<'_,V>,confirmed:&V::Rows,partials:&V::Rows,acc:Bound<Table<V>>)
+spec fn bind_rows<V:ReportValue>(xs:Pairs<V>,b:Context<'_,V>,confirmed:&V::Rows,partials:&V::Rows,acc:Bound<Table<V>>)
     ->Check<V,Bound<Table<V>>> decreases xs.len(){
     if xs.len()==0{Ok(acc)}else{
         let (key,shard)=xs[0];
@@ -697,7 +721,7 @@ spec fn bind_rows<V:ReportValue>(xs:Pairs<V>,b:&Basis<'_,V>,confirmed:&V::Rows,p
         }
     }
 }
-spec fn distribution<V:ReportValue>(targets:Table<V>,allocation:&V,b:&Basis<'_,V>,confirmed:&V::Rows,partials:&V::Rows)
+spec fn distribution<V:ReportValue>(targets:Table<V>,allocation:&V,b:Context<'_,V>,confirmed:&V::Rows,partials:&V::Rows)
     ->Check<V,Bound<Table<V>>>{
     match allocation.at("shards"@).object(){
         None=>Err(V::error(NO_SHARDS@)),
@@ -714,7 +738,7 @@ spec fn bound_view<V:ReportValue>(r:Check<V,Bound<V::Rows>>)->Check<V,Bound<Tabl
 }
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
-    bound_view::<V>(r)==distribution(V::table(&initial),allocation,b,confirmed,partials)
+    bound_view::<V>(r)==distribution(V::table(&initial),allocation,context(b),confirmed,partials)
 ))]
 fn distribute<V: ReportValue>(
     initial: V::Rows,
@@ -732,8 +756,8 @@ fn distribute<V: ReportValue>(
     };
     let mut it = V::shards(fields);
     #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant distribution(V::table(&initial),allocation,b,confirmed,partials)==
-            bind_rows(V::rest(&it),b,confirmed,partials,bound::<V>(&targets,&groups,&inherited,&saved)),
+        invariant distribution(V::table(&initial),allocation,context(b),confirmed,partials)==
+            bind_rows(V::rest(&it),context(b),confirmed,partials,bound::<V>(&targets,&groups,&inherited,&saved)),
         decreases V::rest(&it).len(),
     ))]
     loop {
@@ -760,7 +784,7 @@ fn distribute<V: ReportValue>(
 
 #[cfg(verus_keep_ghost)]
 verus! {
-spec fn completed<V:ReportValue>(b:&Basis<'_,V>,mathlib_version:Text,inputs:Seq<V>,request:V,allocation:V,rows:Bound<Table<V>>)
+spec fn completed<V:ReportValue>(b:Context<'_,V>,mathlib_version:Text,inputs:Seq<V>,request:V,allocation:V,rows:Bound<Table<V>>)
     ->Check<V,V>{
     let (req,plan)=if rows.inherited.is_empty(){(request,Ok(allocation))}
         else{
@@ -773,21 +797,21 @@ spec fn completed<V:ReportValue>(b:&Basis<'_,V>,mathlib_version:Text,inputs:Seq<
             let capacity=*req.at("capacity"@);
             let base=*b.base.at("version"@);
             let layout=if !b.finished && !b.resumed{
-                match V::fingerprint(b.mathlib@,inputs){
+                match V::fingerprint(b.mathlib,inputs){
                     Err(e)=>Err(e),
-                    Ok(hash)=>Ok(V::layout_json(b.version@,mathlib_version,base,capacity,rows.saved,rows.groups,hash@)),
+                    Ok(hash)=>Ok(V::layout_json(b.version,mathlib_version,base,capacity,rows.saved,rows.groups,hash@)),
                 }
             }else{Ok(V::absent())};
             match layout{
                 Err(e)=>Err(e),
-                Ok(l)=>Ok(V::plan_json(b.source@,b.version@,b.mathlib@,mathlib_version,base,capacity,rows.targets,v,rows.inherited,l)),
+                Ok(l)=>Ok(V::plan_json(b.source,b.version,b.mathlib,mathlib_version,base,capacity,rows.targets,v,rows.inherited,l)),
             }
         }
     }
 }
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    out==completed(b,mathlib_version@,inputs@,request,allocation,bound::<V>(&rows.targets,&rows.groups,&rows.inherited,&rows.saved))
+    out==completed(context(b),mathlib_version@,inputs@,request,allocation,bound::<V>(&rows.targets,&rows.groups,&rows.inherited,&rows.saved))
 ))]
 fn finish<V: ReportValue>(
     b: &Basis<'_, V>,
@@ -829,6 +853,129 @@ fn finish<V: ReportValue>(
     ))
 }
 
+#[cfg_attr(
+    not(verus_keep_ghost),
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+struct Request<V, R> {
+    source: String,
+    mathlib: String,
+    mathlib_version: String,
+    capacity: u64,
+    workers: u64,
+    compiler_index: V,
+    targets: R,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    base: V,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    checkpoint: V,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    confirmed: R,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    partials: R,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn composed<V:ReportValue,C:Observations<V>>(c:C,p:Request<V,V::Rows>,live:bool)->(C,Check<V,V>){
+    match started(p.workers,p.capacity,p.source@,&p.base,&p.targets,&p.checkpoint){
+        Err(e)=>(c,Err(e)),
+        Ok((version,finished,resumed))=>match ordered::<V>(&p.targets){
+            Err(e)=>(c,Err(e)),
+            Ok(inputs)=>{
+                let previous=if p.base.null(){V::empty_object()}else{*p.base.at("shards"@)};
+                let request=V::initial(p.source@,p.mathlib@,p.mathlib_version@,p.compiler_index,p.capacity,
+                    p.workers,V::table(&p.targets),previous);
+                match restored(resumed,request,&p.checkpoint,&p.base,version){
+                    Err(e)=>(c,Err(e)),
+                    Ok(req)=>match V::bound_request(req){
+                        Err(e)=>(c,Err(e)),
+                        Ok(plan)=>{
+                            let b=Context{version,source:p.source@,mathlib:p.mathlib@,base:&p.base,
+                                checkpoint:&p.checkpoint,previous:&previous,finished,resumed};
+                            let (c,obs)=observations(c,b,live,&plan,(p.confirmed,p.partials));
+                            (c,match obs{
+                                Err(e)=>Err(e),
+                                Ok((confirmed,partials))=>match distribution(V::table(&p.targets),&plan,b,&confirmed,&partials){
+                                    Err(e)=>Err(e),
+                                    Ok(rows)=>completed(b,p.mathlib_version@,inputs,req,plan,rows),
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(c),r)==composed(*old(c),req,live)))]
+fn compose<V: ReportValue, C: Observations<V>>(
+    c: &mut C,
+    req: Request<V, V::Rows>,
+    live: bool,
+) -> Check<V, V> {
+    let Request {
+        source,
+        mathlib,
+        mathlib_version,
+        capacity,
+        workers,
+        compiler_index,
+        targets,
+        base,
+        checkpoint,
+        confirmed,
+        partials,
+    } = req;
+    let (version, finished, resumed) = begin(
+        workers,
+        capacity,
+        source.as_str(),
+        &base,
+        &targets,
+        &checkpoint,
+    )?;
+    let inputs = report_keys::<V>(&targets)?;
+    let previous = if base.is_json_null() {
+        V::blank()
+    } else {
+        base.field("shards").copy_json()
+    };
+    let request = V::request(
+        source.as_str(),
+        mathlib.as_str(),
+        mathlib_version.as_str(),
+        &compiler_index,
+        capacity,
+        workers,
+        &targets,
+        &previous,
+    );
+    let request = restore(resumed, request, &checkpoint, &base, version.as_str())?;
+    let allocation = V::bind(request.copy_json())?;
+    let basis = Basis {
+        version: version.as_str(),
+        source: source.as_str(),
+        mathlib: mathlib.as_str(),
+        base: &base,
+        checkpoint: &checkpoint,
+        previous: &previous,
+        finished,
+        resumed,
+    };
+    let (confirmed, partials) = observe_rows(c, &basis, live, &allocation, (confirmed, partials))?;
+    let rows = distribute(targets, &allocation, &basis, &confirmed, &partials)?;
+    finish(
+        &basis,
+        mathlib_version.as_str(),
+        &inputs,
+        request,
+        allocation,
+        rows,
+    )
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -840,27 +987,27 @@ pub mod runtime {
     use std::{collections::BTreeMap, error::Error, ffi::OsStr, fs, process::ExitCode};
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     type Rows = BTreeMap<String, Value>;
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Request {
-        source: String,
-        mathlib: String,
-        mathlib_version: String,
-        capacity: u64,
-        workers: u64,
-        compiler_index: Value,
-        targets: Rows,
-        #[serde(default)]
-        base: Value,
-        #[serde(default)]
-        checkpoint: Value,
-        #[serde(default)]
-        confirmed: Rows,
-        #[serde(default)]
-        partials: Rows,
-    }
+    type Request = super::Request<Value, Rows>;
 
     impl ReportValue for Value {
+        // verus-boundary d08636d44c5154c1e5624b2e7e61f9c22e471de106e45807e314ce0a78045809 Construct the empty previous-shards object in the absence of a base.
+        fn blank() -> Self {
+            json!({})
+        }
+        // verus-boundary 20153469cd57e6439ec45f255e58dd44242a119d3e0ce8add55e39e0aab32b4b Encode the initial report request in the existing serde_json field order.
+        fn request(
+            source: &str,
+            mathlib: &str,
+            revision: &str,
+            index: &Self,
+            capacity: u64,
+            workers: u64,
+            targets: &Rows,
+            previous: &Self,
+        ) -> Self {
+            json!({"source":source,"kind":"report","mathlib":mathlib,"mathlib_version":revision,
+        "compiler_index":index,"capacity":capacity,"workers":workers,"targets":targets,"previous":previous})
+        }
         // verus-boundary 5e578b5fa89d9914219f764bfb2ac1d2c162e393cbb917f15cd25a934dc9e862 Pass the unchanged request to the existing compiler-bound shard planner.
         fn bind(request: Self) -> Result<Self> {
             bind_report(request)
@@ -1050,53 +1197,6 @@ pub mod runtime {
             crate::module_promotion::runtime::recover_rows(request)
         }
     }
-    fn compose(req: Request, live: bool) -> Result<Value> {
-        let Request {
-            source,
-            mathlib,
-            mathlib_version,
-            capacity,
-            workers,
-            compiler_index,
-            targets,
-            base,
-            checkpoint,
-            confirmed,
-            partials,
-        } = req;
-        let (version, finished, resumed) =
-            begin(workers, capacity, &source, &base, &targets, &checkpoint)?;
-        let inputs = report_keys::<Value>(&targets)?;
-        let previous = if base.is_null() {
-            json!({})
-        } else {
-            base["shards"].clone()
-        };
-        let request = json!({"source":source,"kind":"report","mathlib":mathlib,"mathlib_version":mathlib_version,
-            "compiler_index":compiler_index,"capacity":capacity,"workers":workers,"targets":targets,"previous":previous});
-        let request = restore(resumed, request, &checkpoint, &base, &version)?;
-        let allocation = Value::bind(request.copy_json())?;
-        let basis = Basis {
-            version: &version,
-            source: &source,
-            mathlib: &mathlib,
-            base: &base,
-            checkpoint: &checkpoint,
-            previous: &previous,
-            finished,
-            resumed,
-        };
-        let (confirmed, partials) = observe_rows(
-            &mut Native,
-            &basis,
-            live,
-            &allocation,
-            (confirmed, partials),
-        )?;
-        let rows = distribute(targets, &allocation, &basis, &confirmed, &partials)?;
-        finish(&basis, &mathlib_version, &inputs, request, allocation, rows)
-    }
-
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Checkout {
@@ -1148,6 +1248,7 @@ pub mod runtime {
             publication_inputs(json!({"kind":"report","source":source,"mathlib":mathlib,
             "mathlib_version":mathlib_version,"capacity":capacity,"targets":targets,"base":base}))?;
         compose(
+            &mut Native,
             Request {
                 source,
                 mathlib,
@@ -1266,11 +1367,13 @@ pub mod runtime {
     }
 
     pub fn run(path: &OsStr) -> ExitCode {
-        output(
-            fs::read(path)
-                .map_err(Into::into)
-                .and_then(|data| compose(serde_json::from_slice(&data)?, false)),
-        )
+        output(fs::read(path).map_err(Into::into).and_then(|data| {
+            compose(
+                &mut Native,
+                serde_json::from_slice::<Request>(&data)?,
+                false,
+            )
+        }))
     }
 
     fn output(result: Result<Value>) -> ExitCode {
@@ -1835,6 +1938,108 @@ pub mod runtime {
             )
             .unwrap_err();
             assert_eq!(error.to_string(), expected);
+        }
+        fn proposal() -> Value {
+            let source = "a".repeat(40);
+            let version = format!("lean-modules-{source}");
+            json!({"source":source,"capacity":1024,"workers":2,"mathlib":"m","mathlib_version":"v1",
+        "targets":{"One":{"deps":[],"key":"r1","compiler_input":"c1","report_inputs":["One"]},
+                   "Two":{"deps":[],"key":"r2","compiler_input":"c2","report_inputs":["Two"]}},
+        "compiler_index":{"source":source,"version":version,"mathlib":"m","kind":"compiler","schema":"lean-module-shards-v1",
+            "targets":{"One":{"key":"c1","shard":"A"},"Two":{"key":"c2","shard":"B"}},
+            "shards":{"A":{"key":"ac","members":["One"]},"B":{"key":"bc","members":["Two"]}}}})
+        }
+        fn explicit(input: &Value) -> Result<Value> {
+            let mut reads = Reads::default();
+            let r = compose(
+                &mut reads,
+                serde_json::from_value::<Request>(input.clone())?,
+                false,
+            );
+            assert!(reads.calls.is_empty());
+            r
+        }
+        #[test]
+        fn compose_rebinds_partial_work_resumes_saved_capacity_and_elides_finished_layout() {
+            let mut input = proposal();
+            let cold = explicit(&input).unwrap();
+            assert_eq!(cold["plan"]["lanes"], json!([["A"], ["B"]]));
+            let mut partial = cold["plan"]["shards"]["A"].clone();
+            partial["bytes"] = json!(4000);
+            partial["version"] = cold["plan"]["version"].clone();
+            partial["sha256"] = json!("b".repeat(64));
+            input["partials"] = json!({"A":partial});
+            let mixed = explicit(&input).unwrap();
+            assert_eq!(mixed["plan"]["lanes"], json!([["B"]]));
+            assert_eq!(mixed["layout"]["partials"]["A"], partial);
+            input["partials"] = json!({});
+            input["checkpoint"] = mixed["layout"].clone();
+            input["capacity"] = json!(2048);
+            assert_eq!(
+                explicit(&input).unwrap()["plan"]["lanes"],
+                cold["plan"]["lanes"]
+            );
+            input["confirmed"] = json!({"A":partial});
+            let resumed = explicit(&input).unwrap();
+            assert_eq!(resumed["plan"], mixed["plan"]);
+            assert!(resumed["layout"].is_null());
+            input["base"] = cold["plan"].clone();
+            input["checkpoint"] = json!({"invalid":true});
+            let error = explicit(&input).unwrap_err();
+            assert!(
+                error.to_string().contains("missing field `bytes`"),
+                "{error}"
+            );
+            for group in ["A", "B"] {
+                input["base"]["shards"][group]["bytes"] = json!(8);
+                input["base"]["shards"][group]["version"] = cold["plan"]["version"].clone();
+                input["base"]["shards"][group]["sha256"] = json!("d".repeat(64));
+            }
+            let finished = explicit(&input).unwrap();
+            assert!(finished["layout"].is_null());
+            assert_eq!(finished["plan"]["capacity"], 2048);
+        }
+        #[test]
+        fn compose_live_ignores_supplied_confirmations_and_calls_recovery_after_binding() {
+            let mut input = proposal();
+            input["confirmed"] = json!({"unused":{"bytes":1}});
+            let mut reads = Reads {
+                reply: json!({}),
+                ..Reads::default()
+            };
+            let got = compose(
+                &mut reads,
+                serde_json::from_value::<Request>(input.clone()).unwrap(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(got, explicit(&input).unwrap());
+            assert_eq!(reads.calls.len(), 2);
+            assert_eq!(reads.calls[0], json!(["confirm", {}, true]));
+            assert_eq!(reads.calls[1][1]["shards"], got["plan"]["shards"]);
+        }
+        #[test]
+        fn compose_keeps_deserialization_and_first_planning_error_ahead_of_live_reads() {
+            let mut input = proposal();
+            input["surprise"] = json!(0);
+            assert!(
+                serde_json::from_value::<Request>(input.clone())
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("unknown field")
+            );
+            input.as_object_mut().unwrap().remove("surprise");
+            input["targets"]["One"]["key"] = Value::Null;
+            input["checkpoint"] = json!({});
+            input["compiler_index"] = Value::Null;
+            let mut reads = Reads::default();
+            let req = serde_json::from_value::<Request>(input).unwrap();
+            assert_eq!(
+                compose(&mut reads, req, true).unwrap_err().to_string(),
+                "report keys are required for every target"
+            );
+            assert!(reads.calls.is_empty());
         }
     }
 }
