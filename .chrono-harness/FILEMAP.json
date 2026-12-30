@@ -3427,6 +3427,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:tools/shared/scoped_install.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/compiler_archive.rs"
         },
         {
