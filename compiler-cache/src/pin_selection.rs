@@ -1294,6 +1294,96 @@ fn refresh<S: Scan>(
     Ok(rows)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Inspect:Scan {
+fn name(source:&str)->(r:String) ensures r@=="lean-modules-"@+source@;
+fn release(&mut self,tag:&str,source:&str,object:&Self::Row)->(r:Result<Catalog<Self::Row>,Self::Error>) ensures (*final(self),r)==old(self).exact(tag@,source@,*object);
+fn promoted(&mut self,tag:&str,source:&str,assets:&Catalog<Self::Row>,marker:Option<&str>,report:bool)->(r:Result<Option<Self::Row>,Self::Error>) ensures (*final(self),r)==old(self).index(tag@,source@,*assets,label(marker),report);
+fn decode(row:Self::Row)->(r:Document) ensures r==Self::decoded(row);
+fn pending(&mut self,assets:&Catalog<Self::Row>)->(r:Result<Snapshot,Self::Error>) ensures (*final(self),r)==old(self).plan(*assets);
+spec fn exact(self,tag:Seq<char>,source:Seq<char>,object:Self::Row)->(Self,Result<Catalog<Self::Row>,Self::Error>);
+spec fn index(self,tag:Seq<char>,source:Seq<char>,assets:Catalog<Self::Row>,marker:Option<Seq<char>>,report:bool)->(Self,Result<Option<Self::Row>,Self::Error>);
+spec fn decoded(row:Self::Row)->Document;
+spec fn plan(self,assets:Catalog<Self::Row>)->(Self,Result<Snapshot,Self::Error>);
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Inspect: Scan {
+    fn name(source: &str) -> String;
+    fn release(
+        &mut self,
+        tag: &str,
+        source: &str,
+        object: &Self::Row,
+    ) -> Result<Catalog<Self::Row>, Self::Error>;
+    fn promoted(
+        &mut self,
+        tag: &str,
+        source: &str,
+        assets: &Catalog<Self::Row>,
+        marker: Option<&str>,
+        report: bool,
+    ) -> Result<Option<Self::Row>, Self::Error>;
+    fn decode(row: Self::Row) -> Document;
+    fn pending(&mut self, assets: &Catalog<Self::Row>) -> Result<Snapshot, Self::Error>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn inspected<S:Inspect>(s:S,source:Seq<char>,publishing:bool,m:Option<Seq<char>>,object:S::Row)
+    ->(S,Result<Snapshot,S::Error>){
+    let tag="lean-modules-"@+source;
+    let (s,r)=s.exact(tag,source,object);
+    match r{
+        Err(e)=>(s,Err(e)),
+        Ok(assets)=>{
+            let (s,r)=s.index(tag,source,assets,if publishing{m}else{None},false);
+            match r{
+                Err(e)=>(s,Err(e)),
+                Ok(Some(v))=>(s,Ok(Some((Role::Published,S::decoded(v))))),
+                Ok(None)=>if publishing{(s,Ok(None))}else{s.plan(assets)}
+            }
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires counted(*old(current)),
+    ensures counted(*final(current)),{
+        let m=S::Row::entries(&old(current).tags);
+        let k=q.source@;
+        &&& S::Row::entries(&final(current).tags)==consumed(m,k)
+        &&& final(current).remaining as int==old(current).remaining as int-if unread(m).contains(k){1int}else{0int}
+        &&& (*final(s),r)==match claimed(m,k){
+            Err(e)=>(*old(s),Err(e)),
+            Ok(None)=>(*old(s),Ok(None)),
+            Ok(Some(v))=>inspected(*old(s),k,q.publishing,label(marker),v),
+        }
+    },
+))]
+fn observe<S: Inspect>(
+    s: &mut S,
+    current: &mut Listing<S::Row>,
+    marker: Option<&str>,
+    q: Query,
+) -> Result<Snapshot, S::Error> {
+    let Query { source, publishing } = q;
+    let Some(object) = current.claim(source)? else {
+        return Ok(None);
+    };
+    let tag = S::name(source.as_str());
+    let assets = s.release(tag.as_str(), source.as_str(), &object)?;
+    let mark = if publishing { marker } else { None };
+    if let Some(doc) = s.promoted(tag.as_str(), source.as_str(), &assets, mark, false)? {
+        Ok(Some((Role::Published, S::decode(doc))))
+    } else if publishing {
+        Ok(None)
+    } else {
+        s.pending(&assets)
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -1566,6 +1656,41 @@ pub(crate) mod runtime {
         }
     }
 
+    impl<R: Reads> super::Inspect for Reader<'_, R> {
+        // verus-boundary b2421a73c88b553d03d3dc80db893b53d933c0caa3e133b3d406554227f7f0fe Format the requested source as the original compiler tag.
+        fn name(source: &str) -> String {
+            format!("lean-modules-{source}")
+        }
+        // verus-boundary 3108be08bc17300fbcda50487afeeef206873de9c0acefd5dd8c4b1a97f48628 Forward the object and source to the verified exact release reader.
+        fn release(
+            &mut self,
+            tag: &str,
+            source: &str,
+            object: &Self::Row,
+        ) -> Result<Catalog<Self::Row>, Self::Error> {
+            exact_release(self.0, tag, source, object)
+        }
+        // verus-boundary 8c4601bf7279e2e795213feb89e8900eba743e96290041a3bceade46a684cebf Bind the supplied marker and mode to promoted_index.
+        fn promoted(
+            &mut self,
+            tag: &str,
+            source: &str,
+            assets: &Catalog<Self::Row>,
+            marker: Option<&str>,
+            report: bool,
+        ) -> Result<Option<Self::Row>, Self::Error> {
+            promoted_index(self.0, tag, source, assets, marker, report)
+        }
+        // verus-boundary 2ac32a8f2c6c750f471f3357a8227c844c41c1f54d26f301a26d7f0e0cc7322e Project the chosen JSON fields with the original document adapter.
+        fn decode(row: Self::Row) -> Document {
+            document(row)
+        }
+        // verus-boundary fd785dafebd6a94bcec0cc656d40e58ecb339eb625fcc195c1140b180c3cb9ca Supply this Release inventory to the original pending document reader.
+        fn pending(&mut self, assets: &Catalog<Self::Row>) -> Result<Snapshot, Self::Error> {
+            pending_plan(self.0, assets)
+        }
+    }
+
     pub(crate) fn select(
         reads: &impl Reads,
         tip: &str,
@@ -1591,20 +1716,13 @@ pub(crate) mod runtime {
                 )
             },
             |published| refresh(&mut Reader(reads), &mut *refs.borrow_mut(), tip, published),
-            |Query { source, publishing }| {
-                let Some(object) = refs.borrow_mut().claim(source)? else {
-                    return Ok(None);
-                };
-                let tag = format!("lean-modules-{source}");
-                let assets = exact_release(reads, &tag, source, &object)?;
-                let mark = if publishing { marker.as_deref() } else { None };
-                if let Some(doc) = promoted_index(reads, &tag, source, &assets, mark, false)? {
-                    Ok(Some((Role::Published, document(doc))))
-                } else if publishing {
-                    Ok(None)
-                } else {
-                    pending_plan(reads, &assets)
-                }
+            |q| {
+                observe(
+                    &mut Reader(reads),
+                    &mut *refs.borrow_mut(),
+                    marker.as_deref(),
+                    q,
+                )
             },
             |source, role| {
                 let tag = format!("lean-modules-{source}");
@@ -2442,6 +2560,67 @@ pub(crate) mod runtime {
             assert_eq!(current.remaining, 2);
             assert!(!current.tags.contains_key(TIP));
             assert!(mock.0.borrow().is_empty());
+        }
+
+        #[test]
+        fn only_publication_observation_may_use_the_marker() {
+            let data = plan(OLD).to_string().into_bytes();
+            let index = row(INDEX_ASSET, 1, &data);
+            let calls = [
+                release(OLD, json!([index])),
+                Asset(1, data.clone()),
+                release(OLD, json!([index])),
+                Asset(1, data),
+            ];
+            let mock = Mock(RefCell::new(calls.into()));
+            let source = OLD.to_owned();
+            for publishing in [true, false] {
+                let mut current = listing(BTreeMap::from([(
+                    source.clone(),
+                    Some(tag(OLD)["object"].clone()),
+                )]));
+                let got = observe(
+                    &mut Reader(&mock),
+                    &mut current,
+                    Some(OLD),
+                    Query {
+                        source: &source,
+                        publishing,
+                    },
+                )
+                .unwrap();
+                assert!(matches!(
+                    (publishing, got),
+                    (true, Some((Role::Published, _))) | (false, Some((Role::PendingIndex, _)))
+                ));
+                assert_eq!(current.remaining, 0);
+            }
+            assert!(mock.0.borrow().is_empty());
+        }
+        #[test]
+        fn failed_release_lookup_still_consumes_the_tag_before_the_error() {
+            let source = OLD.to_owned();
+            let mut current = listing(BTreeMap::from([(
+                source.clone(),
+                Some(tag(NEW)["object"].clone()),
+            )]));
+            let none = Mock(RefCell::new(VecDeque::new()));
+            for msg in [
+                format!("Release tag lean-modules-{OLD} differs from its protected source"),
+                "compiler tag already read in this listing".into(),
+            ] {
+                let result = observe(
+                    &mut Reader(&none),
+                    &mut current,
+                    None,
+                    Query {
+                        source: &source,
+                        publishing: true,
+                    },
+                );
+                assert_eq!(result.err().unwrap().to_string(), msg);
+                assert_eq!(current.remaining, 0);
+            }
         }
     }
 }
