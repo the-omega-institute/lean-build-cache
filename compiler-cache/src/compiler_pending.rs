@@ -141,6 +141,8 @@ pub(crate) mod runtime {
     trait PendingValue: Sized {
         type Fault;
         type Rows;
+        spec fn batch_json(completed:Seq<usize>)->Self;
+        fn completed_lanes(completed:&Vec<usize>)->(r:Self) ensures r==Self::batch_json(completed@);
         spec fn boolean(&self)->Option<bool>;
         fn as_mode(&self)->(r:Option<bool>) ensures r==self.boolean();
         fn requested_set(xs:&Vec<usize>)->(r:BTreeSet<usize>) ensures r@==xs@.to_set();
@@ -352,6 +354,7 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn completed_lanes(completed: &Vec<usize>) -> Self;
         fn as_mode(&self) -> Option<bool>;
         fn requested_set(xs: &Vec<usize>) -> BTreeSet<usize>;
         fn last_lane(keys: &BTreeSet<usize>) -> Option<usize>;
@@ -450,6 +453,10 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary 9544c8663ae7478329af2dfe2cababc45a61eb318481ed0353d8db4ed12813f8 Serialize the supplied lane sequence in its original order under the lanes field.
+        fn completed_lanes(completed: &Vec<usize>) -> Self {
+            json!({"lanes":completed})
+        }
         // verus-boundary 179b782fc99da7c21d3e1dce68592c31936c9cd77d09c7232977c243a936da06 Read serde_json's native boolean variant without coercion.
         fn as_mode(&self) -> Option<bool> {
             self.as_bool()
@@ -921,6 +928,11 @@ pub(crate) mod runtime {
         Metadata(Name,Checked<V,(bool,bool)>),
         Manifest(Name,Checked<V,V>),
         Stamp(Name,Checked<V,String>),
+        Absolute(Seq<u8>,Checked<V,Seq<u8>>),
+        Exists(Seq<u8>,Checked<V,bool>),
+        Scratch(Seq<u8>,Name,Checked<V,Seq<u8>>),
+        Write(Seq<u8>,V,Checked<V,()>),
+        Link(Seq<u8>,Seq<u8>,Checked<V,()>),
         Inventory(V,Checked<V,V>),
         Select(V,V,Seq<V>,V,Seq<V>,Checked<V,Selected>),
         Receipts(V,Selected,V,Seq<V>,Checked<V,V>),
@@ -4868,20 +4880,179 @@ pub(crate) mod runtime {
         Ok(())
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait ReceiptFiles<V:PendingValue>:Checkout<V>{
+        type Scratch;
+        spec fn parent_of(path:&Self::Arg)->Option<Self::Arg>;
+        spec fn folder(handle:&Self::Scratch)->Seq<u8>;
+        spec fn joined(handle:&Self::Scratch,file:Name)->Self::Arg;
+        fn absolute(&mut self,path:&Self::Arg)->(r:Checked<V,Self::Arg>)
+            ensures final(self).log()==old(self).log().push(Observation::Absolute(Self::raw(path),match r {Err(e)=>Err(e),Ok(p)=>Ok(Self::raw(&p))}));
+        fn exists(&mut self,path:&Self::Arg)->(r:Checked<V,bool>)
+            ensures final(self).log()==old(self).log().push(Observation::Exists(Self::raw(path),r));
+        fn parent(path:&Self::Arg)->(r:Option<Self::Arg>) ensures r==Self::parent_of(path);
+        fn scratch(&mut self,dir:&Self::Arg,name:&str)->(r:Checked<V,Self::Scratch>)
+            ensures final(self).log()==old(self).log().push(Observation::Scratch(Self::raw(dir),name@,match r {Err(e)=>Err(e),Ok(s)=>Ok(Self::folder(&s))}));
+        fn temporary(handle:&Self::Scratch,file:&str)->(r:Self::Arg)
+            ensures r==Self::joined(handle,file@);
+        fn write_receipt(&mut self,path:&Self::Arg,receipt:&V)->(r:Checked<V,()>)
+            ensures final(self).log()==old(self).log().push(Observation::Write(Self::raw(path),*receipt,r));
+        fn link(&mut self,from:&Self::Arg,to:&Self::Arg)->(r:Checked<V,()>)
+            ensures final(self).log()==old(self).log().push(Observation::Link(Self::raw(from),Self::raw(to),r));
+    }
+
+    spec fn receipt_open<V:PendingValue,C:ReceiptFiles<V>>(path:&C::Arg,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        out:Checked<V,(C::Arg,C::Scratch)>)->bool{
+        let i=prefix.len() as int;
+        prefix.is_prefix_of(log) && i<log.len() && match log[i]{
+            Observation::Absolute(a,r)=>a==C::raw(path) && match r{
+                Err(e)=>log.len()==i+1 && out==Err(e),
+                Ok(dest)=>log.len()>=i+2 && match log[i+1]{
+                    Observation::Exists(b,r)=>b==dest && match r{
+                        Err(e)=>log.len()==i+2 && out==Err(e),
+                        Ok(true)=>log.len()==i+2 && out==Err(V::message("compiler batch receipt already exists"@)),
+                        Ok(false)=>exists|result:C::Arg| #[trigger] C::raw(&result)==dest &&
+                            match C::parent_of(&result){
+                                None=>log.len()==i+2 && out==Err(V::message("missing receipt parent"@)),
+                                Some(dir)=>log.len()==i+3 && match log[i+2]{
+                                    Observation::Scratch(d,name,r)=>d==C::raw(&dir) && name=="batch"@ && match out {
+                                        Err(e)=>r==Err(e),
+                                        Ok((p,s))=>p==result && r==Ok(C::folder(&s)),
+                                    },
+                                    _=>false,
+                                }
+                            }
+                    },
+                    _=>false,
+                }
+            },
+            _=>false,
+        }
+    }
+
+    spec fn receipt_closed<V:PendingValue,C:ReceiptFiles<V>>(source:&String,requested:usize,completed:Seq<usize>,result:&C::Arg,
+        scratch:&C::Scratch,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,out:Checked<V,V>)->bool{
+        let i=prefix.len() as int;
+        let json=V::batch_json(completed);
+        let temp=C::raw(&C::joined(scratch,"result.json"@));
+        prefix.is_prefix_of(log) && i<log.len() && match log[i]{
+            Observation::Verify(s,r)=>s==source@ && match r{
+                Err(e)=>log.len()==i+1 && out==Err(e),
+                Ok(())=>if requested==0 || requested!=completed.len() {
+                    log.len()==i+1 && out==Err(V::message("incomplete compiler batch"@))
+                }else{
+                    log.len()>=i+2 && match log[i+1]{
+                        Observation::Write(p,v,r)=>p==temp && v==json && match r {
+                            Err(e)=>log.len()==i+2 && out==Err(e),
+                            Ok(())=>log.len()==i+3 && match log[i+2]{
+                                Observation::Link(from,to,r)=>from==temp && to==C::raw(result)
+                                    && out==match r{Err(e)=>Err(e),Ok(())=>Ok(json)},
+                                _=>false,
+                            }
+                        },
+                        _=>false,
+                    }
+                }
+            },
+            _=>false,
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait ReceiptFiles<V: PendingValue>: Checkout<V> {
+        type Scratch;
+        fn absolute(&mut self, path: &Self::Arg) -> Checked<V, Self::Arg>;
+        fn exists(&mut self, path: &Self::Arg) -> Checked<V, bool>;
+        fn parent(path: &Self::Arg) -> Option<Self::Arg>;
+        fn scratch(&mut self, dir: &Self::Arg, name: &str) -> Checked<V, Self::Scratch>;
+        fn temporary(handle: &Self::Scratch, file: &str) -> Self::Arg;
+        fn write_receipt(&mut self, path: &Self::Arg, receipt: &V) -> Checked<V, ()>;
+        fn link(&mut self, from: &Self::Arg, to: &Self::Arg) -> Checked<V, ()>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl ReceiptFiles<Value> for Published {
+        type Scratch = crate::module_promotion::runtime::Scratch;
+        // verus-boundary 7d06e9024525757cb2d9b981328f49bec1c3df870e6f3ce6d3a0b38c99722fc8 Forward std::path::absolute and preserve the native path bytes.
+        fn absolute(&mut self, path: &OsString) -> Result<OsString> {
+            Ok(std::path::absolute(path)?.into_os_string())
+        }
+        // verus-boundary 59adb599fff2faecf89467ba1f44d8c79afdd9beb674de42a80d6fdec40705a2 Observe std::path::Path::try_exists including errors. The caller decides whether to proceed.
+        fn exists(&mut self, path: &OsString) -> Result<bool> {
+            Ok(std::path::Path::new(path).try_exists()?)
+        }
+        // verus-boundary b775768b39e6757bd7328742399bb9d0ed2e421e8e0e0d782b36e710621c63c0 Borrow the native path parent and return its OS string, preserving missing parents.
+        fn parent(path: &OsString) -> Option<OsString> {
+            std::path::Path::new(path)
+                .parent()
+                .map(|p| p.as_os_str().to_owned())
+        }
+        // verus-boundary a5fb5456d809c61968b0629d54bae57b9aa8973248972dccbd0ce0a9be8c563c Forward Scratch::named with the supplied parent directory and prefix, keeping the scratch guard alive.
+        fn scratch(&mut self, dir: &OsString, name: &str) -> Result<Self::Scratch> {
+            Self::Scratch::named(std::path::Path::new(dir), name)
+        }
+        // verus-boundary 5a89ebe85bdc44901ca8fd559ecb019c2138609acea8f9a540d9b5a5d1374ad4 Join the scratch directory with the supplied temporary file name using native path semantics.
+        fn temporary(handle: &Self::Scratch, file: &str) -> OsString {
+            handle.0.join(file).into_os_string()
+        }
+        // verus-boundary 563a7b0a5f01dd076bb4c6aa07a3974a44d0b652872fde2146e7253486b8320d Serialize the supplied JSON with serde_json::to_vec and write the bytes to the supplied temporary path.
+        fn write_receipt(&mut self, path: &OsString, receipt: &Value) -> Result<()> {
+            Ok(std::fs::write(path, serde_json::to_vec(receipt)?)?)
+        }
+        // verus-boundary 03d817678b1335aea075c430162064f85a7cf03197c7cfb74df069f61e70b560 Forward std::fs::hard_link with the temporary and final paths and report any OS error.
+        fn link(&mut self, from: &OsString, to: &OsString) -> Result<()> {
+            Ok(std::fs::hard_link(from, to)?)
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        receipt_open::<V,C>(path,old(io).log(),final(io).log(),out),
+    ))]
+    fn begin_receipt<V: PendingValue, C: ReceiptFiles<V>>(
+        path: &C::Arg,
+        io: &mut C,
+    ) -> Checked<V, (C::Arg, C::Scratch)> {
+        let result = io.absolute(path)?;
+        if io.exists(&result)? {
+            return Err(V::error("compiler batch receipt already exists"));
+        }
+        let Some(dir) = C::parent(&result) else {
+            return Err(V::error("missing receipt parent"));
+        };
+        let scratch = io.scratch(&dir, "batch")?;
+        Ok((result, scratch))
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        receipt_closed::<V,C>(source,requested,completed@,result,scratch,old(io).log(),final(io).log(),out),
+    ))]
+    fn finish_receipt<V: PendingValue, C: ReceiptFiles<V>>(
+        source: &String,
+        requested: usize,
+        completed: &Vec<usize>,
+        result: &C::Arg,
+        scratch: &C::Scratch,
+        io: &mut C,
+    ) -> Checked<V, V> {
+        io.verify(source.as_str())?;
+        if !complete_batch(requested, completed.len()) {
+            return Err(V::error("incomplete compiler batch"));
+        }
+        let receipt = V::completed_lanes(completed);
+        let temporary = C::temporary(scratch, "result.json");
+        io.write_receipt(&temporary, &receipt)?;
+        io.link(&temporary, result)?;
+        Ok(receipt)
+    }
+
     #[cfg(not(verus_keep_ghost))]
     fn batch(args: &[OsString]) -> Result<Value> {
-        #[cfg(not(verus_keep_ghost))]
-        use crate::module_promotion::runtime::Scratch;
-        use std::{fs, path::Path, process::Command};
+        use std::{path::Path, process::Command};
         let (source, requested, coherent) = batch_input(args, &mut Published)?;
         let (path, receipts, result) = (&args[0], &args[2], &args[3]);
         let script = "tools/scripts/worktree/lean_module_cache.py";
         check_history(coherent, script, &mut Published)?;
-        let result = std::path::absolute(result)?;
-        if result.try_exists()? {
-            return Err("compiler batch receipt already exists".into());
-        }
-        let scratch = Scratch::named(result.parent().ok_or("missing receipt parent")?, "batch")?;
+        let (result, scratch) = begin_receipt(result, &mut Published)?;
         let mut completed = Vec::new();
         for lane in &requested {
             if coherent {
@@ -4911,15 +5082,14 @@ pub(crate) mod runtime {
             }
             completed.push(*lane);
         }
-        verify_checkout(&source)?;
-        if !complete_batch(requested.len(), completed.len()) {
-            return Err("incomplete compiler batch".into());
-        }
-        let receipt = json!({"lanes":completed});
-        let temporary = scratch.0.join("result.json");
-        fs::write(&temporary, serde_json::to_vec(&receipt)?)?;
-        fs::hard_link(temporary, result)?;
-        Ok(receipt)
+        finish_receipt(
+            &source,
+            requested.len(),
+            &completed,
+            &result,
+            &scratch,
+            &mut Published,
+        )
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -5625,6 +5795,11 @@ pub(crate) mod runtime {
         }
 
         enum Step {
+            Absolute(Result<&'static str>),
+            Exists(Result<bool>),
+            Scratch(Result<()>),
+            Write(Value, Result<()>),
+            Link(Result<()>),
             Kind(&'static str, Result<(bool, bool)>),
             Manifest(Result<Value>),
             Stamp(Result<String>),
@@ -6198,6 +6373,131 @@ pub(crate) mod runtime {
                     .unwrap_err()
                     .to_string(),
                 "stamp read"
+            );
+        }
+
+        impl ReceiptFiles<Value> for Script {
+            type Scratch = OsString;
+            fn absolute(&mut self, path: &OsString) -> Result<OsString> {
+                assert_eq!(path, "result");
+                let Some(Step::Absolute(r)) = self.0.pop_front() else {
+                    panic!("unexpected absolute path")
+                };
+                Ok(r?.into())
+            }
+            fn exists(&mut self, path: &OsString) -> Result<bool> {
+                assert!(path == "/out/result" || path == "/");
+                let Some(Step::Exists(r)) = self.0.pop_front() else {
+                    panic!("unexpected existence check")
+                };
+                r
+            }
+            fn parent(path: &OsString) -> Option<OsString> {
+                Published::parent(path)
+            }
+            fn scratch(&mut self, dir: &OsString, name: &str) -> Result<OsString> {
+                assert_eq!(dir, "/out");
+                assert_eq!(name, "batch");
+                let Some(Step::Scratch(r)) = self.0.pop_front() else {
+                    panic!("unexpected scratch")
+                };
+                r?;
+                Ok("/out/batch-1".into())
+            }
+            fn temporary(handle: &OsString, file: &str) -> OsString {
+                std::path::Path::new(handle).join(file).into_os_string()
+            }
+            fn write_receipt(&mut self, path: &OsString, receipt: &Value) -> Result<()> {
+                assert_eq!(path, "/out/batch-1/result.json");
+                let Some(Step::Write(expected, r)) = self.0.pop_front() else {
+                    panic!("unexpected receipt")
+                };
+                assert_eq!(receipt, &expected);
+                r
+            }
+            fn link(&mut self, from: &OsString, to: &OsString) -> Result<()> {
+                assert_eq!(from, "/out/batch-1/result.json");
+                assert_eq!(to, "/out/result");
+                let Some(Step::Link(r)) = self.0.pop_front() else {
+                    panic!("unexpected receipt link")
+                };
+                r
+            }
+        }
+        #[test]
+        fn batch_receipt_does_not_make_scratch_if_path_is_unusable_or_already_exists() {
+            use Step::*;
+            let begin = |steps: Vec<Step>| {
+                let mut io = Script(steps.into());
+                let r = begin_receipt(&OsString::from("result"), &mut io);
+                assert!(io.0.is_empty());
+                r
+            };
+            let good = || Absolute(Ok("/out/result"));
+            for (steps, expected) in [
+                (vec![Absolute(Err("path".into()))], "path"),
+                (vec![good(), Exists(Err("access".into()))], "access"),
+                (
+                    vec![good(), Exists(Ok(true))],
+                    "compiler batch receipt already exists",
+                ),
+                (
+                    vec![Absolute(Ok("/")), Exists(Ok(false))],
+                    "missing receipt parent",
+                ),
+                (
+                    vec![good(), Exists(Ok(false)), Scratch(Err("scratch".into()))],
+                    "scratch",
+                ),
+            ] {
+                assert_eq!(begin(steps).unwrap_err().to_string(), expected);
+            }
+            assert_eq!(
+                begin(vec![good(), Exists(Ok(false)), Scratch(Ok(()))]).unwrap(),
+                (
+                    OsString::from("/out/result"),
+                    OsString::from("/out/batch-1")
+                )
+            );
+        }
+        #[test]
+        fn batch_receipt_verifies_checkout_and_count_before_write_then_links_without_replacing() {
+            use Step::*;
+            let finish = |count: usize, steps: Vec<Step>| {
+                let mut io = Script(steps.into());
+                let r = finish_receipt(
+                    &"source".into(),
+                    count,
+                    &vec![1, 0],
+                    &"/out/result".into(),
+                    &"/out/batch-1".into(),
+                    &mut io,
+                );
+                assert!(io.0.is_empty());
+                r
+            };
+            let receipt = json!({"lanes":[1,0]});
+            let verify = || Verify(Ok(()));
+            let wrote = || Write(receipt.clone(), Ok(()));
+            for (count, steps, error) in [
+                (3, vec![Verify(Err("changed".into()))], "changed"),
+                (3, vec![verify()], "incomplete compiler batch"),
+                (
+                    2,
+                    vec![verify(), Write(receipt.clone(), Err("write".into()))],
+                    "write",
+                ),
+                (
+                    2,
+                    vec![verify(), wrote(), Link(Err("exists".into()))],
+                    "exists",
+                ),
+            ] {
+                assert_eq!(finish(count, steps).unwrap_err().to_string(), error);
+            }
+            assert_eq!(
+                finish(2, vec![verify(), wrote(), Link(Ok(()))]).unwrap(),
+                receipt
             );
         }
 
