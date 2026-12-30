@@ -2160,6 +2160,14 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/git_inventory.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/lean_imports.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
