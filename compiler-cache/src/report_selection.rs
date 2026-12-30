@@ -1097,6 +1097,85 @@ fn index<S: Index>(paths: Found) -> Read<S, Modules> {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+type Selection<S>=Option<(S,Read<S,Option<Table>>)>;
+spec fn as_selection<S:Index>(r:Read<S,Option<Modules>>)->Read<S,Option<Table>>{
+    match r{Err(e)=>Err(e),Ok(None)=>Ok(None),Ok(Some(m))=>Ok(Some(m.deep_view()))}
+}
+spec fn projected<S:Index>(s:S,root:S::Handle,m:Manifest)->Selection<S>{
+    match expansion::<S>(s,root,m.report_modules){
+        None=>None,
+        Some((t,Err(e)))=>Some((t,Err(e))),
+        Some((t,Ok(paths)))=>Some((t,match indexed::<S>(S::ordered(paths),Map::empty()){
+            Err(e)=>Err(e),Ok(rows)=>Ok(Some(rows))
+        })),
+    }
+}
+spec fn selected<S:Index>(s:S,root:S::Handle,m:Manifest,required:bool)->Selection<S>{
+    match validated::<S>(m){
+        Err(e)=>Some((s,Err(e))),
+        Ok(())=>match configured::<S>(s,root,m,required){
+            None=>None,
+            Some((t,Err(e)))=>Some((t,Err(e))),
+            Some((t,Ok(())))=>match inputs::<S>(t,root,m,required){
+                None=>None,
+                Some((u,Err(e)))=>Some((u,Err(e))),
+                Some((u,Ok(())))=>projected::<S>(u,root,m),
+            }
+        }
+    }
+}
+spec fn registration_result<S:Index>(s:S,required:bool)->Selection<S>{
+    let (t,r)=s.rooted();
+    match r{
+        Err(e)=>Some((t,Err(e))),
+        Ok(root)=>{
+            let (u,r)=loaded::<S>(t,root);
+            match r{
+                Err(e)=>Some((u,Err(e))),
+                Ok(None)=>Some((u,Ok(None))),
+                Ok(Some(m))=>selected::<S>(u,root,m,required),
+            }
+        }
+    }
+}
+spec fn execution_result<S:Index>(s:S)->Validation<S>{
+    match registration_result::<S>(s,true){
+        None=>None,
+        Some((t,r))=>Some((t,match r{
+            Err(e)=>Err(e),
+            Ok(None)=>Err(S::failure("missing report registration"@)),
+            Ok(Some(_))=>Ok(()),
+        }))
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    Some((*final(s),as_selection::<S>(r)))==registration_result::<S>(*old(s),require_execution)
+))]
+fn registered<S: Index>(s: &mut S, require_execution: bool) -> Read<S, Option<Modules>> {
+    let root = s.root()?;
+    let Some(data) = load(s, &root)? else {
+        return Ok(None);
+    };
+    data.validate::<S>()?;
+    data.configure(s, &root, require_execution)?;
+    data.inputs(s, &root, require_execution)?;
+    Ok(Some(index::<S>(data.report_modules.expand(s, &root)?)?))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures Some((*final(s),as_selection::<S>(r)))==registration_result::<S>(*old(s),false)))]
+fn read_modules<S: Index>(s: &mut S) -> Read<S, Option<Modules>> {
+    registered(s, false)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures Some((*final(s),r))==execution_result::<S>(*old(s))))]
+fn require<S: Index>(s: &mut S) -> Read<S, ()> {
+    match registered(s, true)? {
+        None => Err(S::error("missing report registration")),
+        Some(_) => Ok(()),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1294,24 +1373,13 @@ pub mod runtime {
         }
     }
 
+    // verus-boundary 45272b66d1f12f96738014b876c79f65036972a4e4074fe686deb99216c47ffe Forward the publication and compiler key request to the verified optional module reader.
     pub(crate) fn modules() -> Result<Option<BTreeMap<String, String>>> {
-        registered(false)
+        read_modules(&mut Native)
     }
+    // verus-boundary 61d7ceaafa70fa03ffa10b0b057d2c91c5e6c57ebf504d96e64c6cb8424033bf Forward the historical checkpoint key request to the verified execution mode.
     pub(crate) fn require_execution() -> Result<()> {
-        registered(true)?.ok_or("missing report registration")?;
-        Ok(())
-    }
-    fn registered(require_execution: bool) -> Result<Option<BTreeMap<String, String>>> {
-        let root = Native.root()?;
-        let Some(data) = load(&mut Native, &root)? else {
-            return Ok(None);
-        };
-        data.validate::<Native>()?;
-        data.configure(&mut Native, &root, require_execution)?;
-        data.inputs(&mut Native, &root, require_execution)?;
-        Ok(Some(index::<Native>(
-            data.report_modules.expand(&mut Native, &root)?,
-        )?))
+        require(&mut Native)
     }
     pub fn run() -> ExitCode {
         use std::io::Write;
@@ -2212,6 +2280,118 @@ pub mod runtime {
                     format!("invalid or duplicate Lean module {want}")
                 );
             }
+        }
+        fn reader(data: serde_json::Value) -> Disk {
+            Disk {
+                kind: Some(Ok(FileType::RegularFile)),
+                data: Some(data),
+                ..Default::default()
+            }
+        }
+        fn complete() -> serde_json::Value {
+            let mut v = manifest();
+            v["config_inputs"]["include"] = json!([{"pattern":"lean-toolchain","optional":false}]);
+            v["report_execution"] = json!({"toolchain":"lean-toolchain","tools":["lake","lean"],"platform":["system","machine"],
+                "environment":["LEAN_PATH","LEAN_SRC_PATH","LEAN_SYSROOT","ELAN_TOOLCHAIN","LEAN_OPTS"]});
+            v["report_modules"]["include"] = json!([{"pattern":"X/A.lean","optional":false}]);
+            v["inspector_sources"]["include"] =
+                json!([{"pattern":"Inspect.lean","optional":false}]);
+            v["dependency_sources"] =
+                json!({"include":[{"pattern":"Dep.lean","optional":false}],"exclude":[]});
+            v
+        }
+        #[test]
+        fn registered_readers_distinguish_missing_registration_from_an_empty_inventory() {
+            let mut s = Disk {
+                kind: Some(Err(Errno::NOENT)),
+                ..Default::default()
+            };
+            assert_eq!(read_modules(&mut s).unwrap(), None);
+            assert_eq!(
+                require(&mut s).unwrap_err().to_string(),
+                "missing report registration"
+            );
+            assert_eq!(
+                read_modules(&mut reader(manifest())).unwrap(),
+                Some(Modules::new())
+            );
+            assert_eq!(
+                require(&mut reader(manifest())).unwrap_err().to_string(),
+                "missing report execution contract"
+            );
+            let mut s = Disk {
+                fail: Some("root"),
+                ..Default::default()
+            };
+            assert_eq!(read_modules(&mut s).unwrap_err().to_string(), "root failed");
+            assert_eq!(s.calls, ["root"]);
+        }
+        #[test]
+        fn registered_execution_checks_inputs_before_modules_while_keys_skip_extra_reads() {
+            let mut basic = reader(complete());
+            let selected = read_modules(&mut basic).unwrap().unwrap();
+            assert_eq!(selected, Modules::from([("X.A".into(), "X/A.lean".into())]));
+            assert_eq!(
+                basic.calls,
+                [
+                    "root",
+                    "stat 0 lean-report-inputs.json",
+                    "declaration",
+                    "metadata",
+                    "decode",
+                    "clone 0",
+                    "stat 1 lean-toolchain",
+                    "clone 0",
+                    "open 1 X",
+                    "stat 2 A.lean"
+                ]
+            );
+            let mut all = reader(complete());
+            require(&mut all).unwrap();
+            assert_eq!(
+                all.calls
+                    .iter()
+                    .filter(|s| s.starts_with("stat "))
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                [
+                    "stat 0 lean-report-inputs.json",
+                    "stat 1 lean-toolchain",
+                    "stat 1 lean-report-inputs.json",
+                    "stat 4 lean-report-selection.py",
+                    "stat 1 Inspect.lean",
+                    "stat 1 Dep.lean",
+                    "stat 2 A.lean"
+                ]
+            );
+            let mut fail = reader(complete());
+            fail.kinds
+                .insert((1, "Inspect.lean".into()), Err(Errno::NOENT));
+            assert_eq!(
+                require(&mut fail).unwrap_err().to_string(),
+                "missing required registration Inspect.lean"
+            );
+            assert_eq!(fail.calls.last().unwrap(), "stat 1 Inspect.lean");
+        }
+        #[test]
+        fn registered_validation_precedes_configuration_and_both_modes_check_the_modules() {
+            let mut data = complete();
+            data["producer_scopes"]["scribe-content"]["exclude"] = json!(["?"]);
+            data["report_execution"]["toolchain"] = json!("wrong");
+            assert_eq!(
+                require(&mut reader(data)).unwrap_err().to_string(),
+                "unsafe report_modules pattern \"?\""
+            );
+            let mut data = complete();
+            data["report_modules"]["include"][0]["pattern"] = json!("bad.txt");
+            let err = "invalid or duplicate Lean module bad.txt";
+            assert_eq!(
+                read_modules(&mut reader(data.clone()))
+                    .unwrap_err()
+                    .to_string(),
+                err
+            );
+            assert_eq!(require(&mut reader(data)).unwrap_err().to_string(), err);
         }
     }
 }
