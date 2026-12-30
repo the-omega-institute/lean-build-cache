@@ -141,6 +141,18 @@ pub(crate) mod runtime {
     trait PendingValue: Sized {
         type Fault;
         type Rows;
+        spec fn with_edges(&self,parents:Set<Name>)->Self;
+        spec fn successors(&self)->Option<Seq<Name>>;
+        spec fn appended(&self,key:Name)->Self;
+        fn parents_of<'a,'b>(seen:&'b Forwarded<'a>,dep:&str)->(r:Option<&'b Needed<'a>>) ensures match r {Some(s)=>seen.deep_view().contains_key(dep@) && s.deep_view()==seen.deep_view()[dep@],None=>!seen.deep_view().contains_key(dep@)};
+        fn extend_parents<'a>(parents:&mut Needed<'a>,more:&Needed<'a>)->(r:()) ensures final(parents).deep_view()==old(parents).deep_view().union(more.deep_view());
+        fn forward<'a>(seen:&mut Forwarded<'a>,key:&'a str,parents:Needed<'a>)->(r:()) ensures final(seen).deep_view()==old(seen).deep_view().insert(key@,parents.deep_view());
+        fn reset_edges(&self,parents:&Needed<'_>)->(r:Self) ensures r==self.with_edges(parents.deep_view()),r.successors()==Some(Seq::empty());
+        fn parent_mut<'a>(kept:&'a mut Self::Rows,key:&str)->(r:Option<&'a mut Self>) ensures match r {Some(v)=>Self::table(old(kept)).contains_key(key@) && *v==Self::table(old(kept))[key@]
+                   && Self::table(final(kept))==Self::table(old(kept)).insert(key@,*final(v)),None=>!Self::table(old(kept)).contains_key(key@)};
+        fn append_next(&mut self,key:&str)->(r:Option<()>) ensures match r {Some(())=>old(self).successors().is_some() && *final(self)==old(self).appended(key@)
+                     && final(self).successors()==Some(old(self).successors().unwrap().push(key@)), None=>old(self).successors().is_none()};
+        fn self_parent<'a>(key:&'a str)->(r:Needed<'a>) ensures r.deep_view()==Set::<Name>::empty().insert(key@);
         spec fn queued(queue:&Ready<'_>)->Seq<Name>;
         fn connect<'a>(rev:&mut Reverse<'a>,dep:&'a str,key:&'a str)->(r:()) ensures final(rev).deep_view()==connected(old(rev).deep_view(),dep@,key@);
         fn degree<'a>(degrees:&mut Counts<'a>,key:&'a str,count:usize)->(r:()) ensures final(degrees).deep_view()==old(degrees).deep_view().insert(key@,count);
@@ -258,6 +270,13 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn parents_of<'a, 'b>(seen: &'b Forwarded<'a>, dep: &str) -> Option<&'b Needed<'a>>;
+        fn extend_parents<'a>(parents: &mut Needed<'a>, more: &Needed<'a>) -> ();
+        fn forward<'a>(seen: &mut Forwarded<'a>, key: &'a str, parents: Needed<'a>) -> ();
+        fn reset_edges(&self, parents: &Needed<'_>) -> Self;
+        fn parent_mut<'a>(kept: &'a mut Self::Rows, key: &str) -> Option<&'a mut Self>;
+        fn append_next(&mut self, key: &str) -> Option<()>;
+        fn self_parent<'a>(key: &'a str) -> Needed<'a>;
         fn connect<'a>(rev: &mut Reverse<'a>, dep: &'a str, key: &'a str) -> ();
         fn degree<'a>(degrees: &mut Counts<'a>, key: &'a str, count: usize) -> ();
         fn empty_queue<'a>() -> Ready<'a>;
@@ -310,6 +329,39 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary 628f4e9b58ce62ee582067e9585144c95240b1cbf2f8a3d571e78b60156e5040 Borrow the previously forwarded parent set for the supplied key from the native map.
+        fn parents_of<'a, 'b>(seen: &'b Forwarded<'a>, dep: &str) -> Option<&'b Needed<'a>> {
+            seen.get(dep)
+        }
+        // verus-boundary a8822cb8d90d72c2dd10dc6a0d73d8382b48d1db1b8656f48892483ecf96f3f3 Copy borrowed keys into the original ordered parent set.
+        fn extend_parents<'a>(parents: &mut Needed<'a>, more: &Needed<'a>) -> () {
+            parents.extend(more.iter().copied());
+        }
+        // verus-boundary 17f69f2d17796f46c03ed959bd37f7507f85d9d638eaa2a90c041f34326ba8a5 Insert the supplied parent set at the supplied borrowed key in the native BTreeMap.
+        fn forward<'a>(seen: &mut Forwarded<'a>, key: &'a str, parents: Needed<'a>) -> () {
+            seen.insert(key, parents);
+        }
+        // verus-boundary 1f084ffb396bff41270da31e0f0ea5aa2400df696f6c7f9e779897a646c29d0b Serialize the ordered parents and an empty JSON successor array into the original cloned unit.
+        fn reset_edges(&self, parents: &Needed<'_>) -> Self {
+            let mut row = self.clone();
+            row["deps"] = json!(parents);
+            row["next"] = json!([]);
+            row
+        }
+        // verus-boundary 777900e36937687a13c780cdc76d5b6656ea620ac4bcfbae0de676fc1ea19d20 Borrow the previous JSON row by key from the retained serde map.
+        fn parent_mut<'a>(kept: &'a mut Self::Rows, key: &str) -> Option<&'a mut Self> {
+            kept.get_mut(key)
+        }
+        // verus-boundary 1cef244fbf864f225adc93eed5addedb4a99795d9e15440dd36b33dd25ae107e Append one string to the native next array when present, exposing serde's array observation.
+        fn append_next(&mut self, key: &str) -> Option<()> {
+            self["next"]
+                .as_array_mut()
+                .map(|next| next.push(json!(key)))
+        }
+        // verus-boundary f1bc0fb4d706918fa5a8940bbd50129385bb38fac74245df43be4880319cd300 Construct the native singleton ordered set of one borrowed key.
+        fn self_parent<'a>(key: &'a str) -> Needed<'a> {
+            Needed::from([key])
+        }
         // verus-boundary 7864f447a23efd77aab92122b02075efa94bf694bfcc5b7b61476e238dc9e516 Append a borrowed successor to the std map entry, creating the initial vector on the first use.
         fn connect<'a>(rev: &mut Reverse<'a>, dep: &'a str, key: &'a str) -> () {
             rev.entry(dep).or_default().push(key);
@@ -889,6 +941,140 @@ pub(crate) mod runtime {
         Ok(omit_unit(resume, coherent, members.len(), count))
     }
 
+    type Forwarded<'a> = BTreeMap<&'a str, Needed<'a>>;
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Bypass=Map<Name,Set<Name>>;
+    type Retained<V>=(Map<Name,V>,Bypass);
+    spec fn forwarded_parents<V:PendingValue>(deps:Seq<&str>,prior:Bypass,parents:Set<Name>)
+        ->Result<Set<Name>,V::Fault> decreases deps.len()
+    {
+        if deps.len()==0 {Ok(parents)}
+        else if !prior.contains_key(deps[0]@) {Err(V::message("missing compiler prerequisite"@))}
+        else {forwarded_parents::<V>(deps.drop_first(),prior,parents.union(prior[deps[0]@]))}
+    }
+    spec fn parent_set<V:PendingValue>(unit:&V,prior:Bypass)->Result<Set<Name>,V::Fault> {
+        match parsed(unit.at("deps"@)) {
+            Err(e)=>Err(e),
+            Ok(deps)=>forwarded_parents::<V>(deps,prior,Set::empty()),
+        }
+    }
+    spec fn linked_parents<V:PendingValue>(parents:Seq<Name>,key:Name,kept:Map<Name,V>)
+        ->Result<Map<Name,V>,V::Fault> decreases parents.len()
+    {
+        if parents.len()==0 {Ok(kept)}
+        else if !kept.contains_key(parents[0]) {Err(V::message("unknown compiler parent"@))}
+        else if kept[parents[0]].successors().is_none() {Err(V::message("missing successors"@))}
+        else {linked_parents(parents.drop_first(),key,kept.insert(parents[0],kept[parents[0]].appended(key)))}
+    }
+    spec fn reduced<V:PendingValue>(unit:&V,key:Name,warm:Map<Name,V>,resume:bool,coherent:bool,state:Retained<V>)
+        ->Result<Retained<V>,V::Fault>
+    {
+        match parent_set(unit,state.1) {
+            Err(e)=>Err(e),
+            Ok(parents)=>match parsed(unit.at("members"@)) {
+                Err(e)=>Err(e),
+                Ok(xs)=>if xs.len()==0 {Err(V::message("empty compiler unit"@))}
+                else if resume && !coherent && recovered_count(xs,warm)==xs.len() {
+                    Ok((state.0,state.1.insert(key,parents)))
+                } else {match linked_parents(V::sorted_units(parents),key,state.0) {
+                    Err(e)=>Err(e),
+                    Ok(kept)=>Ok((kept.insert(key,unit.with_edges(parents)),state.1.insert(key,Set::empty().insert(key)))),
+                }}
+            }
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        parent_set(unit,prior.deep_view())==match out {Ok(s)=>Ok(s.deep_view()),Err(e)=>Err(e)},
+    ))]
+    fn inherited_parents<'a, V: PendingValue>(
+        unit: &V,
+        prior: &Forwarded<'a>,
+    ) -> Checked<V, Needed<'a>> {
+        let deps = names(unit.field("deps"))?;
+        let mut parents = Needed::new();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_sets_equal!(parents.deep_view(),Set::<Name>::empty());
+            assert(deps@.skip(0)==deps@);
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=deps.len(),parent_set(unit,prior.deep_view())==
+                forwarded_parents::<V>(deps@.skip(i as int),prior.deep_view(),parents.deep_view()),
+            decreases deps.len()-i,
+        ))]
+        while i < deps.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(deps@.skip(i as int)[0]==deps@[i as int]);
+                assert(deps@.skip(i as int).drop_first()==deps@.skip(i+1));
+            }
+            let Some(more) = V::parents_of(prior, deps[i]) else {
+                return Err(V::error("missing compiler prerequisite"));
+            };
+            V::extend_parents(&mut parents, more);
+            i += 1;
+        }
+        Ok(parents)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        linked_parents(V::sorted_units(parents.deep_view()),key@,V::table(old(kept)))==
+            match out {Ok(())=>Ok(V::table(final(kept))),Err(e)=>Err(e)},
+    ))]
+    fn append_successors<V: PendingValue>(
+        parents: &Needed<'_>,
+        key: &str,
+        kept: &mut V::Rows,
+    ) -> Checked<V, ()> {
+        let mut it = V::unit_iter(parents);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant linked_parents(V::sorted_units(parents.deep_view()),key@,V::table(old(kept)))==
+                linked_parents(V::unseen(&it),key@,V::table(kept)),
+            decreases V::unseen(&it).len(),
+        ))]
+        loop {
+            let Some(parent) = V::next_unit(&mut it) else {
+                return Ok(());
+            };
+            let Some(row) = V::parent_mut(kept, parent) else {
+                return Err(V::error("unknown compiler parent"));
+            };
+            if row.append_next(key).is_none() {
+                return Err(V::error("missing successors"));
+            }
+        }
+    }
+
+    // A fully restored unit forwards its retained parents. A partially
+    // restored unit remains and later children must refer to that unit.
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        reduced(unit,key@,V::table(warm),resume,coherent,(V::table(old(kept)),old(forwarded).deep_view()))==
+            match out {Ok(())=>Ok((V::table(final(kept)),final(forwarded).deep_view())),Err(e)=>Err(e)},
+    ))]
+    fn forward_unit<'a, V: PendingValue>(
+        unit: &V,
+        key: &'a str,
+        warm: &V::Rows,
+        resume: bool,
+        coherent: bool,
+        kept: &mut V::Rows,
+        forwarded: &mut Forwarded<'a>,
+    ) -> Checked<V, ()> {
+        let parents = inherited_parents(unit, forwarded)?;
+        if recovered_unit(unit, warm, resume, coherent)? {
+            V::forward(forwarded, key, parents);
+        } else {
+            let row = unit.reset_edges(&parents);
+            append_successors::<V>(&parents, key, kept)?;
+            V::put(kept, key.to_string(), row);
+            V::forward(forwarded, key, V::self_parent(key));
+        }
+        Ok(())
+    }
+
     // Traverse breadth-first in dependency order so each retained unit's
     // list of direct successors follows the coordinator's original order.
     #[cfg(not(verus_keep_ghost))]
@@ -897,32 +1083,15 @@ pub(crate) mod runtime {
         let mut kept = Rows::new();
         let mut forwarded = BTreeMap::<&str, BTreeSet<&str>>::new();
         while let Some(key) = queue.pop_front() {
-            let unit = &units[key];
-            let mut parents = BTreeSet::new();
-            for dep in names(&unit["deps"])? {
-                parents.extend(
-                    forwarded
-                        .get(dep)
-                        .ok_or("missing compiler prerequisite")?
-                        .iter()
-                        .copied(),
-                );
-            }
-            if recovered_unit(unit, warm, resume, coherent)? {
-                forwarded.insert(key, parents);
-            } else {
-                let mut row = unit.clone();
-                row["deps"] = json!(parents);
-                row["next"] = json!([]);
-                for parent in parents {
-                    kept.get_mut(parent).ok_or("unknown compiler parent")?["next"]
-                        .as_array_mut()
-                        .ok_or("missing successors")?
-                        .push(json!(key));
-                }
-                kept.insert(key.into(), row);
-                forwarded.insert(key, BTreeSet::from([key]));
-            }
+            forward_unit(
+                &units[key],
+                key,
+                warm,
+                resume,
+                coherent,
+                &mut kept,
+                &mut forwarded,
+            )?;
             for &child in reverse.get(key).into_iter().flatten() {
                 let n = pending.get_mut(child).ok_or("unknown dependent")?;
                 *n -= 1;
@@ -2359,6 +2528,36 @@ pub(crate) mod runtime {
             let kept = collapse(units, rows(&partial).unwrap(), true, false).unwrap();
             assert!(kept.contains_key("b"));
             assert_eq!(kept["d"]["deps"], json!(["a", "b"]));
+        }
+
+        #[test]
+        fn collapse_requires_forwarded_prerequisites_and_retained_successors() {
+            let missing = json!({"deps":["unknown"],"members":[]});
+            assert_eq!(
+                inherited_parents(&missing, &Forwarded::new())
+                    .unwrap_err()
+                    .to_string(),
+                "missing compiler prerequisite"
+            );
+            let parents = Needed::from(["a", "z"]);
+            let mut kept = Rows::new();
+            let check = |table: &mut Rows| {
+                append_successors::<Value>(&parents, "k", table)
+                    .unwrap_err()
+                    .to_string()
+            };
+            assert_eq!(check(&mut kept), "unknown compiler parent");
+            kept.insert("a".into(), json!({"next":["earlier"]}));
+            kept.insert("z".into(), json!({"next":null}));
+            assert_eq!(check(&mut kept), "missing successors");
+            assert_eq!(kept["a"]["next"], json!(["earlier", "k"]));
+            let units = json!({"a":{"members":["A"],"deps":[]},"b":{"members":["B"],"deps":["a"]}});
+            let warm = json!({"A":"x","B":"y"});
+            assert!(
+                collapse(rows(&units).unwrap(), rows(&warm).unwrap(), true, false)
+                    .unwrap()
+                    .is_empty()
+            );
         }
 
         #[test]
