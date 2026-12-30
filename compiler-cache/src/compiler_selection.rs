@@ -62,6 +62,127 @@ fn address<V: IndexFields>(row: &V) -> Result<String, String> {
     Ok(key)
 }
 
+use crate::compiler_schedule::runtime::{ScheduleOps, fronts};
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
+
+type Names = BTreeSet<String>;
+type Graph = BTreeMap<String, Names>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Name = Seq<char>;
+type Imports = Map<Name,Set<Name>>;
+
+// A module needs rebuilding if it was already marked or an import changed.
+// The schedule visits each import in an earlier level than its consumers.
+spec fn marked(g:Imports, rest:Seq<Name>, cold:Set<Name>) -> Set<Name>
+    decreases rest.len()
+{
+    if rest.len()==0 {cold}
+    else {
+        let n=rest[0];
+        let changed=cold.contains(n) || !g[n].disjoint(cold);
+        marked(g,rest.drop_first(),if changed {cold.insert(n)} else {cold})
+    }
+}
+
+spec fn propagated<T:ScheduleOps>(g:Imports, levels:Seq<Names>, cold:Set<Name>) -> Set<Name>
+    decreases levels.len()
+{
+    if levels.len()==0 {cold}
+    else {
+        let next=marked(g,T::ascending(levels[0].deep_view()),cold);
+        propagated::<T>(g,levels.drop_first(),next)
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(
+    requires level.deep_view().subset_of(graph.deep_view().dom()),
+    ensures final(cold).deep_view()==marked(graph.deep_view(),T::ascending(level.deep_view()),old(cold).deep_view()),
+))]
+fn mark_level<T: ScheduleOps>(graph: &Graph, level: Names, cold: &mut Names) {
+    let mut it = T::into_keys(level);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            T::rest(&it).to_set().subset_of(graph.deep_view().dom()),
+            marked(graph.deep_view(),T::rest(&it),cold.deep_view())==
+                marked(graph.deep_view(),T::ascending(level.deep_view()),old(cold).deep_view()),
+        decreases T::rest(&it).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let prev: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(T::rest(&it)));
+        let Some(name) = T::next_name(&mut it) else {
+            return;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(prev@.to_set().contains(name@));
+            assert(T::rest(&it).to_set().subset_of(prev@.to_set()));
+        }
+        if propagate(
+            T::contains(cold, &name),
+            !T::disjoint(T::parents(graph, &name), cold),
+        ) {
+            T::insert_owned(cold, name);
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match out {
+        Err(e) => e=="cyclic compiler imports" && *final(cold)==*old(cold) &&
+            exists |reason:&'static str| #[trigger] crate::compiler_schedule::runtime::result_for(
+                graph.deep_view(),Err::<Vec<Names>,&'static str>(reason)),
+        Ok(()) => exists |levels:Vec<Names>| #[trigger] crate::compiler_schedule::runtime::result_for(
+                graph.deep_view(),Ok::<Vec<Names>,&'static str>(levels)) &&
+            final(cold).deep_view()==propagated::<T>(graph.deep_view(),levels@,old(cold).deep_view()),
+    },
+))]
+fn invalidate<T: ScheduleOps>(graph: &Graph, cold: &mut Names) -> Result<(), &'static str> {
+    let levels = match fronts::<T>(graph) {
+        Err(_reason) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(crate::compiler_schedule::runtime::result_for(
+                    graph.deep_view(),Err::<Vec<Names>,&'static str>(_reason)));
+            }
+            return Err("cyclic compiler imports");
+        }
+        Ok(levels) => levels,
+    };
+    let mut it = levels.into_iter();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            crate::compiler_schedule::runtime::result_for(graph.deep_view(),Ok::<Vec<Names>,&'static str>(levels)),
+            forall|i:int| 0<=i<it.remaining().len() ==>
+                (#[trigger] it.remaining()[i]).deep_view().subset_of(graph.deep_view().dom()),
+            propagated::<T>(graph.deep_view(),it.remaining(),cold.deep_view())==
+                propagated::<T>(graph.deep_view(),levels@,old(cold).deep_view()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Seq<Names>> = verus_exec_expr!(Ghost(it.remaining()));
+        let Some(level) = it.next() else {
+            return Ok(());
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(before@[0]==level);
+            assert(before@.drop_first()==it.remaining());
+            assert forall|i:int| 0<=i<it.remaining().len() implies
+                (#[trigger] it.remaining()[i]).deep_view().subset_of(graph.deep_view().dom()) by {
+                assert(it.remaining()[i]==before@[i+1]);
+            }
+        }
+        mark_level::<T>(graph, level, cold);
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -71,7 +192,6 @@ pub mod runtime {
     use serde::Deserialize;
     use serde_json::{Value, json};
     use std::{
-        collections::{BTreeMap, BTreeSet},
         env,
         error::Error,
         ffi::OsStr,
@@ -82,8 +202,6 @@ pub mod runtime {
     };
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     type Rows = BTreeMap<String, Value>;
-    type Names = BTreeSet<String>;
-    type Graph = BTreeMap<String, Names>;
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -132,41 +250,6 @@ pub mod runtime {
                 .extend(basis.iter().cloned());
         }
         Ok((graph, basis, foundation))
-    }
-
-    fn invalidate(graph: &Graph, cold: &mut Names) -> Result<()> {
-        let mut remaining = BTreeMap::new();
-        let mut ready = Vec::new();
-        let mut children: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (name, deps) in graph {
-            remaining.insert(name, deps.len());
-            if deps.is_empty() {
-                ready.push(name);
-            }
-            for d in deps {
-                children.entry(d).or_default().push(name);
-            }
-        }
-        let mut visited = 0;
-        while let Some(n) = ready.pop() {
-            if propagate(cold.contains(n), graph[n].iter().any(|d| cold.contains(d))) {
-                cold.insert(n.clone());
-            }
-            visited += 1;
-            if let Some(next) = children.get(n) {
-                for child in next {
-                    let count = remaining.get_mut(child).ok_or("missing compiler node")?;
-                    *count -= 1;
-                    if *count == 0 {
-                        ready.push(*child);
-                    }
-                }
-            }
-        }
-        if visited != graph.len() {
-            return Err("cyclic compiler imports".into());
-        }
-        Ok(())
     }
 
     struct Scratch(PathBuf);
@@ -325,7 +408,7 @@ pub mod runtime {
                 cold.extend(serde_json::from_value::<Names>(evidence[k].clone())?);
             }
         }
-        invalidate(&graph, &mut cold)?;
+        invalidate::<Graph>(&graph, &mut cold)?;
         if !base.is_null() && base["mathlib"] == plan["mathlib"] {
             for name in &cold {
                 if owners.contains_key(name) {
@@ -435,6 +518,82 @@ pub mod runtime {
         assert_eq!(run(path.as_os_str()), ExitCode::SUCCESS);
         drop(scratch);
         assert!(!dir.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn invalidation_matches_reachability_for_every_four_node_dag_and_seed_set() {
+        // Consumer names are deliberately out of dependency order.
+        let nodes = ["X", "A", "Z", "B"].map(String::from);
+        for edges in 0u8..64 {
+            let mut graph = Graph::new();
+            let mut bit = 1;
+            for (i, name) in nodes.iter().enumerate() {
+                let mut deps = Names::new();
+                for dep in &nodes[..i] {
+                    if edges & bit != 0 {
+                        deps.insert(dep.clone());
+                    }
+                    bit <<= 1;
+                }
+                graph.insert(name.clone(), deps);
+            }
+            for seeds in 0u8..16 {
+                let mut cold = Names::from(["unrelated".to_owned()]);
+                for (i, name) in nodes.iter().enumerate() {
+                    if seeds & (1 << i) != 0 {
+                        cold.insert(name.clone());
+                    }
+                }
+                // Compute the least closed set without using the production schedule.
+                let mut expected = cold.clone();
+                loop {
+                    let old = expected.clone();
+                    for (name, deps) in &graph {
+                        if deps.iter().any(|d| old.contains(d)) {
+                            expected.insert(name.clone());
+                        }
+                    }
+                    if old == expected {
+                        break;
+                    }
+                }
+                assert_eq!(invalidate::<Graph>(&graph, &mut cold), Ok(()));
+                assert_eq!(cold, expected, "edges={edges}, seeds={seeds}");
+            }
+        }
+    }
+
+    #[test]
+    fn invalidation_keeps_cycle_diagnostic_and_selection_checks_unknown_imports_first() -> Result<()> {
+        for input in [
+            json!({"A":["A"]}),
+            json!({"A":[],"B":["A"],"C":["D"],"D":["C"]}),
+            json!({"A":["missing"]}),
+        ] {
+            let graph: Graph = serde_json::from_value(input)?;
+            let mut cold = Names::from(["A".to_owned()]);
+            assert_eq!(
+                invalidate::<Graph>(&graph, &mut cold),
+                Err("cyclic compiler imports")
+            );
+            assert_eq!(cold, Names::from(["A".to_owned()]));
+        }
+        let modules = json!({"A":{},"B":{}});
+        let mut plan = json!({"kind":"compiler","targets":{"A":{"deps":["A"]},"B":{"deps":["missing"]}},"inherited":{}});
+        assert_eq!(
+            selection(plan.clone(), Value::Null, &modules)
+                .unwrap_err()
+                .to_string(),
+            "unknown compiler dependency"
+        );
+        plan["targets"]["B"]["deps"] = json!([]);
+        assert_eq!(
+            selection(plan, Value::Null, &modules)
+                .unwrap_err()
+                .to_string(),
+            "cyclic compiler imports"
+        );
         Ok(())
     }
 }
