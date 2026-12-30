@@ -495,6 +495,12 @@
             "report_matrix::runtime::tests::layout_error_precedes_wrong_base_and_nonresume_ignores_both",
             "report_matrix::runtime::tests::live_candidates_use_plan_identity_before_receipt_metadata_is_confirmed",
             "report_matrix::runtime::tests::live_missing_keeps_planned_shards_for_absent_or_ineligible_confirmations",
+            "observer_io::tests::each_reply_ends_in_one_line_feed_before_its_flush",
+            "observer_io::tests::short_json_and_line_feed_writes_stop_before_flush_and_keep_error_types",
+            "observer_io::tests::non_string_log_is_an_observation_and_later_input_stays_unread",
+            "observer_io::tests::receive_stops_on_the_first_line_or_json_error_and_preserves_eof",
+            "observer_io::tests::each_text_log_including_empty_is_printed_and_flushed_before_the_observation",
+            "observer_io::tests::a_failed_log_flush_prevents_even_reading_the_next_line",
             "tests::uses_the_producer_glob_grammar",
             "tests::enforces_manifest_ownership_and_checkout_selection",
             "tests::falls_back_only_for_a_missing_companion_release",
@@ -980,6 +986,7 @@
             "trureturing-compiler-cache",
             "--",
             "module_settings::tests::",
+            "observer_io::tests::",
             "legacy_seed::"
           ]
         },
