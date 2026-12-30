@@ -450,6 +450,8 @@
             "compiler_selection::runtime::address_requires_version_before_asset_and_keeps_literal_paths",
             "compiler_selection::runtime::selection_keeps_empty_plan_and_decodes_modules_before_plan_validation",
             "compiler_selection::runtime::selection_cli_rejects_invalid_requests_and_cleans_its_scratch_directory",
+            "compiler_selection::runtime::invalidation_matches_reachability_for_every_four_node_dag_and_seed_set",
+            "compiler_selection::runtime::invalidation_keeps_cycle_diagnostic_and_selection_checks_unknown_imports_first",
             "compiler_imports::runtime::tests::classify_compiler_imports",
             "compiler_imports::runtime::tests::record_checks_lake_hash_width_modes_and_field_types",
             "compiler_imports::runtime::tests::exports_preserve_lake_order_mode_visibility_and_empty_transitives",

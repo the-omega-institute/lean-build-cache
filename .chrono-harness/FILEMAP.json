@@ -2362,6 +2362,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/compiler_schedule.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/staged_compiler.rs"
         },
         {
@@ -3441,6 +3445,10 @@
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/compiler_workers.rs"
+        },
         {
           "kind": "runtime-input",
           "to": "file:tools/shared/scoped_install.rs"
