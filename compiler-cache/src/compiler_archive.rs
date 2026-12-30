@@ -1056,6 +1056,205 @@ fn unpack_entries<A: Members>(archive: &A, pending: A::Iter) -> TarResult<A, A::
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn matching<V:Trace>(expected:Seq<V>,hashes:Seq<String>,i:int)->bool{
+    &&& expected[i].string() is Some
+    &&& expected[i].string().unwrap().spec_bytes()==vstd::utf8::encode_utf8(hashes[i]@)
+}
+spec fn all_match<V:Trace>(expected:Seq<V>,hashes:Seq<String>,n:int)->bool{
+    forall |j:int|0<=j<n ==> #[trigger] matching(expected,hashes,j)
+}
+}
+
+// A mismatch invalidates this module but its other readings must not be
+// reassigned to the next module. Match the original zip consumption.
+#[cfg_attr(verus_keep_ghost, verus_spec(out=>ensures
+    out.0 == if expected.len()<hashes.len(){expected.len()}else{hashes.len()},
+    out.1 == (status.spec_bytes()=="valid".spec_bytes() && expected.len()>0 &&
+        expected.len()<=hashes.len() && all_match(expected@,hashes@,expected.len() as int)),
+))]
+fn confirm<V: Trace>(expected: &[V], hashes: &[String], status: &str) -> (usize, bool) {
+    let mut verified = 0;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i<=expected.len(), i<=hashes.len(), verified<=i,
+            (verified==i)==all_match(expected@,hashes@,i as int),
+        decreases expected.len()-i,
+    ))]
+    while i < expected.len() && i < hashes.len() {
+        let same = match expected[i].text() {
+            Some(hash) => equal_bytes(hash.as_bytes(), hashes[i].as_str().as_bytes()),
+            None => false,
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(same==matching(expected@,hashes@,i as int));
+            assert(all_match(expected@,hashes@,i+1)==(all_match(expected@,hashes@,i as int)&&same));
+        }
+        if same {
+            verified += 1;
+        }
+        i += 1;
+    }
+    let valid = equal_bytes(status.as_bytes(), "valid".as_bytes());
+    (i, verified_module(valid, expected.len(), verified))
+}
+
+const MISSING_PARTS: &str = "missing parts";
+const MISSING_HASH: &str = "missing hash";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+// Files are the numbered outputs in this invocation's private directory.
+// Reads model their observed bytes (or I/O errors), not the archive paths.
+trait Local: Sized {
+    type Doc:Document;
+    type File;
+    type Error;
+    spec fn by_name(&self,name:Seq<char>,suffix:Seq<char>)->Option<&Self::File>;
+    spec fn observed(path:&Self::File)->Result<Vec<u8>,Self::Error>;
+    spec fn parsed(bytes:Seq<u8>)->Option<Self::Doc>;
+    spec fn diagnostic(reason:Seq<char>)->Self::Error;
+    fn get_file<'a>(&'a self,name:&str,suffix:&str)->(f:Option<&'a Self::File>)
+        ensures f==self.by_name(name@,suffix@);
+    fn read_file(path:&Self::File)->(r:Result<Vec<u8>,Self::Error>)
+        ensures r==Self::observed(path);
+    fn parse(data:&[u8])->(d:Option<Self::Doc>) ensures d==Self::parsed(data@);
+    fn problem(reason:&'static str)->(e:Self::Error) ensures e==Self::diagnostic(reason@);
+}
+
+spec fn checked_parts<'a,F:Local>(files:&'a F,name:Seq<char>,hashes:Seq<F::Doc>,i:int,found:Seq<&'a F::File>)
+    ->Result<Option<Seq<&'a F::File>>,F::Error>
+    decreases 5-i
+{
+    if i<0 || i>=5 || i>=hashes.len(){ Ok(Some(found)) }
+    else{
+        let suffix=PARTS@[i]@;
+        match (files.by_name(name,suffix),files.by_name(name,suffix+".hash"@)){
+            (Some(product),Some(sidecar))=>match F::observed(sidecar){
+                Err(e)=>Err(e),
+                Ok(bytes)=>match hashes[i].string(){
+                    None=>Err(F::diagnostic(MISSING_HASH@)),
+                    Some(h)=>if bytes@==h.spec_bytes(){
+                        checked_parts(files,name,hashes,i+1,found.push(product))
+                    }else{Ok(None)},
+                }
+            },
+            _=>Ok(None),
+        }
+    }
+}
+
+spec fn module_files<'a,F:Local>(files:&'a F,name:Seq<char>,plugin:bool,conditional:bool,extra:usize)
+    ->Result<Option<(&'a F::File,F::Doc,Seq<&'a F::File>)>,F::Error>
+{
+    match files.by_name(name,"trace"@){
+        None=>Ok(None),
+        Some(trace)=>match F::observed(trace){
+            Err(e)=>Err(e),
+            Ok(bytes)=>match F::parsed(bytes@){
+                None=>Ok(None),
+                Some(doc)=>match archived(&doc,plugin,conditional,extra){
+                    None=>Ok(None),
+                    Some(row)=>match row.at("parts"@).children(){
+                        None=>Err(F::diagnostic(MISSING_PARTS@)),
+                        Some(hashes)=>match checked_parts(files,name,hashes@,0,Seq::empty()){
+                            Err(e)=>Err(e), Ok(None)=>Ok(None),
+                            Ok(Some(products))=>Ok(Some((trace,row,products))),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Local: Sized {
+    type Doc: Document;
+    type File;
+    type Error;
+    fn get_file<'a>(&'a self, name: &str, suffix: &str) -> Option<&'a Self::File>;
+    fn read_file(path: &Self::File) -> Result<Vec<u8>, Self::Error>;
+    fn parse(data: &[u8]) -> Option<Self::Doc>;
+    fn problem(reason: &'static str) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    checked_parts(files,name@,hashes@,0,Seq::empty())==match out{
+        Err(e)=>Err(e),Ok(None)=>Ok(None),Ok(Some(parts))=>Ok(Some(parts@)),
+    },
+))]
+fn matching_parts<'a, F: Local>(
+    files: &'a F,
+    name: &str,
+    hashes: &[F::Doc],
+) -> Result<Option<Vec<&'a F::File>>, F::Error> {
+    let mut parts = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            i<=hashes.len(), i<=5,
+            checked_parts(files,name@,hashes@,0,Seq::empty())==
+                checked_parts(files,name@,hashes@,i as int,parts@),
+        decreases 5-i,
+    ))]
+    while i < hashes.len() && i < 5 {
+        let ext = suffix(2 * i + 2);
+        let (Some(product), Some(sidecar)) = (
+            files.get_file(name, PARTS[i]),
+            files.get_file(name, ext.as_str()),
+        ) else {
+            return Ok(None);
+        };
+        let bytes = F::read_file(sidecar)?;
+        let Some(hash) = hashes[i].text() else {
+            return Err(F::problem(MISSING_HASH));
+        };
+        if !equal_bytes(bytes.as_slice(), hash.as_bytes()) {
+            return Ok(None);
+        }
+        parts.push(product);
+        i += 1;
+    }
+    Ok(Some(parts))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    module_files(files,name@,plugin,conditional,extra)==match out{
+        Err(e)=>Err(e),Ok(None)=>Ok(None),
+        Ok(Some((trace,row,parts)))=>Ok(Some((trace,row,parts@))),
+    },
+))]
+fn candidate<'a, F: Local>(
+    files: &'a F,
+    name: &str,
+    plugin: bool,
+    conditional: bool,
+    extra: usize,
+) -> Result<Option<(&'a F::File, F::Doc, Vec<&'a F::File>)>, F::Error> {
+    let Some(trace) = files.get_file(name, "trace") else {
+        return Ok(None);
+    };
+    let bytes = F::read_file(trace)?;
+    let Some(doc) = F::parse(&bytes) else {
+        return Ok(None);
+    };
+    let Some(row) = record(&doc, plugin, conditional, extra) else {
+        return Ok(None);
+    };
+    let Some(hashes) = row.field("parts").array() else {
+        return Err(F::problem(MISSING_PARTS));
+    };
+    let Some(parts) = matching_parts(files, name, hashes)? else {
+        return Ok(None);
+    };
+    Ok(Some((trace, row, parts)))
+}
+
 const FAILED_READER: &str = "Lake hash reader failed";
 const INCOMPLETE: &str = "incomplete Lake readings";
 const NO_INPUT: &str = "missing Lean reader input";
@@ -1532,6 +1731,28 @@ pub mod runtime {
         super::readings(&mut Session { dir, launch: Lean }, files, traces)
     }
 
+    impl Local for Files {
+        type Doc = Value;
+        type File = PathBuf;
+        type Error = Box<dyn Error>;
+        // verus-boundary 6ca1c25b022275dcf52ba5b1c9bc325113914bd0b86b40ff6ba66d9d16f5decb Read the numbered output path from the native map by module and suffix.
+        fn get_file<'a>(&'a self, name: &str, suffix: &str) -> Option<&'a PathBuf> {
+            self.get(&(name.to_owned(), suffix.to_owned()))
+        }
+        // verus-boundary 4e893bc960b7cefc074b4bd7dd78464bf5f00f466c097f1ad44e5d06427a7177 Read all bytes of the supplied scratch file, propagating native filesystem errors.
+        fn read_file(path: &PathBuf) -> Result<Vec<u8>> {
+            Ok(fs::read(path)?)
+        }
+        // verus-boundary 2932e2364ce3a1355f123d0d122a58d8d4d965344f0403670b3e44b13bd3d965 Deserialize a JSON value with serde_json, using Option for the native parse result.
+        fn parse(data: &[u8]) -> Option<Value> {
+            serde_json::from_slice(data).ok()
+        }
+        // verus-boundary 5989a3fe92b540c59bbb53fc1df0cff3a36485da97efad47fd19823e8f4a4269 Convert the supplied diagnostic to the native CLI error type.
+        fn problem(reason: &'static str) -> Box<dyn Error> {
+            reason.into()
+        }
+    }
+
     pub(crate) fn inspect(request: Value) -> Result<Value> {
         read(serde_json::from_value(request)?)
     }
@@ -1547,37 +1768,13 @@ pub mod runtime {
         let mut pending = Vec::new();
         let mut products = Vec::new();
         let mut traces = Vec::new();
-        'modules: for (name, module) in &req.modules {
+        for (name, module) in &req.modules {
             result.insert(name, Value::Null);
-            let file = |s: &str| files.get(&(name.clone(), s.to_owned()));
-            let Some(path) = file("trace") else { continue };
-            let Ok(doc) = serde_json::from_slice::<Value>(&fs::read(path)?) else {
+            let Some((path, row, parts)) = candidate(
+                &files, name, module.plugin_input, module.conditional_backends, module.extra_builds.len()
+            )? else {
                 continue;
             };
-            let Some(row) = record(
-                &doc,
-                module.plugin_input,
-                module.conditional_backends,
-                module.extra_builds.len(),
-            ) else {
-                continue;
-            };
-            let mut parts = Vec::new();
-            for (hash, suffix) in row["parts"]
-                .as_array()
-                .ok_or("missing parts")?
-                .iter()
-                .zip(PARTS)
-            {
-                let (Some(f), Some(sidecar)) = (file(suffix), file(&format!("{suffix}.hash")))
-                else {
-                    continue 'modules;
-                };
-                if fs::read(sidecar)? != hash.as_str().ok_or("missing hash")?.as_bytes() {
-                    continue 'modules;
-                }
-                parts.push(f);
-            }
             products.extend(parts);
             traces.push(path);
             pending.push((name, row));
@@ -1585,15 +1782,12 @@ pub mod runtime {
         if !pending.is_empty() {
             let actual = readings(&dir.0, &products, &traces)?;
             let (hashes, statuses) = actual.split_at(products.len());
-            let mut hashes = hashes.iter();
+            let mut hashes = hashes;
             for ((name, row), status) in pending.into_iter().zip(statuses) {
                 let expected = row["parts"].as_array().ok_or("missing parts")?;
-                let verified = expected
-                    .iter()
-                    .zip(hashes.by_ref())
-                    .filter(|(a, b)| a.as_str() == Some(b.as_str()))
-                    .count();
-                if verified_module(status == "valid", expected.len(), verified) {
+                let (used, valid) = confirm(expected, hashes, status);
+                hashes = &hashes[used..];
+                if valid {
                     result.insert(name, row);
                 }
             }
@@ -2203,5 +2397,85 @@ pub mod runtime {
         let r = write_request(&scratch.0, &bytes[..bytes.len() - 4])?;
         assert!(extract(&r, &scratch.0).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn local_trace_requires_a_decodable_document_and_every_exact_sidecar() -> Result<()> {
+        let scratch = working_dir()?;
+        let trace = scratch.0.join("trace");
+        let mut files = Files::new();
+        let read = |f: &Files| {
+            candidate(f, "A", false, false, 0)
+                .map(|r| r.map(|(_, row, parts)| (row, parts.into_iter().cloned().collect::<Vec<_>>())))
+        };
+        assert!(read(&files)?.is_none());
+        files.insert(("A".into(), "trace".into()), trace.clone());
+        assert!(read(&files).is_err());
+        for doc in [b"{".as_slice(), b"null", b"{}"] {
+            fs::write(&trace, doc)?;
+            assert!(read(&files)?.is_none());
+        }
+        fs::write(&trace, serde_json::to_vec(&trace_doc(true))?)?;
+        let mut paths = Vec::new();
+        for (i, suffix) in ["olean", "olean.server", "olean.private", "ir.sig", "ir"]
+            .iter()
+            .enumerate()
+        {
+            let path = scratch.0.join(suffix);
+            let sidecar = scratch.0.join(format!("{suffix}.hash"));
+            let key = ("A".to_owned(), suffix.to_string());
+            let value = format!("{:016x}", i + 1);
+            paths.push(path.clone());
+            files.insert(key.clone(), path.clone());
+            assert!(read(&files)?.is_none());
+            files.insert(("A".to_string(), format!("{suffix}.hash")), sidecar.clone());
+            assert!(read(&files).is_err());
+            files.remove(&key);
+            assert!(read(&files)?.is_none());
+            files.insert(key, path);
+            for bad in [
+                format!("{value}\n"),
+                value[..15].to_string(),
+                NIL.to_string(),
+            ] {
+                fs::write(&sidecar, bad)?;
+                assert!(read(&files)?.is_none());
+            }
+            fs::write(&sidecar, value)?;
+        }
+        let (row, products) = read(&files)?.unwrap();
+        assert_eq!(paths, products);
+        assert_eq!(row["parts"].as_array().unwrap().len(), 5);
+        // No access to later files once an earlier part fails its byte check.
+        fs::write(scratch.0.join("olean.hash"), "bad")?;
+        fs::remove_file(scratch.0.join("ir.hash"))?;
+        assert!(read(&files)?.is_none());
+        fs::write(&trace, serde_json::to_vec(&trace_doc(false))?)?;
+        fs::write(scratch.0.join("olean.hash"), "0000000000000001")?;
+        assert_eq!(read(&files)?.unwrap().1, paths[..1]);
+        Ok(())
+    }
+    #[test]
+    fn lake_mismatch_consumes_the_whole_module_before_the_next_result() {
+        let readings = ["a", "b", "c", "d", "e", "next"].map(str::to_owned);
+        let expected = ["a", "b", "c", "d", "e"].map(Value::from);
+        assert_eq!(confirm(&expected, &readings, "valid"), (5, true));
+        for i in 0..5 {
+            for bad in [json!("other"), Value::Null] {
+                let mut row = expected.clone();
+                row[i] = bad;
+                let (used, ok) = confirm(&row, &readings, "valid");
+                assert_eq!((used, ok), (5, false));
+                assert_eq!(
+                    confirm(&[json!("next")], &readings[used..], "valid"),
+                    (1, true)
+                );
+            }
+        }
+        for status in ["invalid", "Valid", "valid\n", ""] {
+            assert_eq!(confirm(&expected, &readings, status), (5, false));
+        }
+        assert_eq!(confirm(&expected, &readings[..3], "valid"), (3, false));
+        assert_eq!(confirm::<Value>(&[], &readings, "valid"), (0, false));
     }
 }
