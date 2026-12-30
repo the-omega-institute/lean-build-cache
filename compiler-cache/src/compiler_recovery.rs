@@ -666,7 +666,7 @@ type Cold<'a> = std::collections::BTreeMap<String, &'a str>;
 
 #[cfg(verus_keep_ghost)]
 verus! {
-type Targets = Map<Seq<char>,Seq<char>>;
+type Targets = Map<Seq<char>,Seq<u8>>;
 
 trait Inputs:Catalog {
     spec fn object(&self)->bool;
@@ -678,7 +678,7 @@ trait Inputs:Catalog {
     fn start_cold<'a>()->(cold:Cold<'a>) ensures Self::keys(&cold)==Targets::empty();
     fn add<'a>(cold:&mut Cold<'a>,name:&str,key:&'a str)->(duplicate:bool)
         ensures duplicate==Self::keys(old(cold)).contains_key(name@),
-            Self::keys(final(cold))==Self::keys(old(cold)).insert(name@,key@);
+            Self::keys(final(cold))==Self::keys(old(cold)).insert(name@,key.spec_bytes());
 }
 spec fn requested<V:Inputs>(plan:&V, members:Seq<V>,cold:Targets)->(Targets,Decoded<V,()>)
     decreases members.len()
@@ -690,7 +690,7 @@ spec fn requested<V:Inputs>(plan:&V, members:Seq<V>,cold:Targets)->(Targets,Deco
             Some(name)=>match plan.field("targets"@).field(name@).field("key"@).text() {
                 None=>(cold,Err(V::message("missing compiler input"@))),
                 Some(key)=>{
-                    let next=cold.insert(name@,key@);
+                    let next=cold.insert(name@,key.spec_bytes());
                     if cold.contains_key(name@) {(next,Err(V::message("duplicate compiler member"@)))}
                     else {requested(plan,members.drop_first(),next)}
                 }
@@ -896,6 +896,158 @@ fn emit<T, E, F: FnOnce(T), G: FnOnce(E)>(result: Result<T, E>, success: F, fail
             failure(e);
             1
         }
+    }
+}
+
+type Taken = std::collections::BTreeSet<String>;
+struct Claims<V: Catalog> {
+    seeds: V,
+    taken: Taken,
+    fallbacks: V::Table,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Owners:Inputs {
+    spec fn prior(&self,name:Seq<char>)->&Self;
+    spec fn replaced(&self,name:Seq<char>,owner:Seq<char>)->Self;
+    spec fn seen(taken:&Taken)->Set<Seq<char>>;
+    fn wanted<'a>(cold:&Cold<'a>,name:&String)->(s:Option<&'a str>)
+        ensures (s is Some)==Self::keys(cold).contains_key(name@),
+            s is Some ==> s.unwrap().spec_bytes()==Self::keys(cold)[name@];
+    fn previous<'a>(&'a self,name:&String)->(v:&'a Self) ensures v==self.prior(name@);
+    fn taken(taken:&Taken,name:&String)->(b:bool) ensures b==Self::seen(taken).contains(name@);
+    fn remember(taken:&mut Taken,name:&String)
+        ensures Self::seen(final(taken))==Self::seen(old(taken)).insert(name@);
+    fn copy_value(&self)->(v:Self) ensures v==*self;
+    fn own(&mut self,name:&String,owner:&str)
+        ensures *final(self)==old(self).replaced(name@,owner@);
+}
+
+struct Saved<V>{
+    seeds:V,
+    taken:Set<Seq<char>>,
+    fallbacks:Map<Seq<char>,V>,
+}
+
+spec fn state<V:Owners>(claims:&Claims<V>)->Saved<V> {
+    Saved{seeds:claims.seeds,taken:V::seen(&claims.taken),fallbacks:V::view_map(&claims.fallbacks)}
+}
+
+spec fn accept<V:Owners>(name:Seq<char>,input:&V,cold:Targets,coherent:bool,owner:Seq<char>,s:Saved<V>)->(Saved<V>,Decoded<V,bool>){
+    if !cold.contains_key(name) {(s,Ok(false))}
+    else {match input.text(){
+        None=>(s,Err(V::message("invalid compiler input"@))),
+        Some(key)=>{
+            let prior=s.seeds.prior(name);
+            let existing=prior.text() is Some && prior.text().unwrap().spec_bytes().len()!=0;
+            if s.taken.contains(name) || cold[name]!=key.spec_bytes() || (existing && !coherent) {(s,Ok(false))}
+            else {(Saved{
+                seeds:s.seeds.replaced(name,owner),
+                taken:s.taken.insert(name),
+                fallbacks:if existing {s.fallbacks.insert(name,*prior)}else{s.fallbacks}
+            },Ok(true))}
+        }
+    }}
+}
+
+spec fn claim_entries<V:Owners>(entries:Entries<V>,cold:Targets,coherent:bool,owner:Seq<char>,s:Saved<V>,used:bool)->(Saved<V>,Decoded<V,bool>)
+    decreases entries.len()
+{
+    if entries.len()==0 {(s,Ok(used))}
+    else {
+        let (key,row)=entries[0];
+        match accept(key@,row,cold,coherent,owner,s){
+            (after,Err(e))=>(after,Err(e)),
+            (after,Ok(took))=>claim_entries(entries.drop_first(),cold,coherent,owner,after,used || took),
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Owners: Inputs {
+    fn wanted<'a>(cold: &Cold<'a>, name: &String) -> Option<&'a str>;
+    fn previous<'a>(&'a self, name: &String) -> &'a Self;
+    fn taken(taken: &Taken, name: &String) -> bool;
+    fn remember(taken: &mut Taken, name: &String);
+    fn copy_value(&self) -> Self;
+    fn own(&mut self, name: &String, owner: &str);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (state(final(claims)),out)==accept(name@,input,V::keys(cold),coherent,owner@,state(old(claims))),
+))]
+fn claim_member<V: Owners>(
+    name: &String,
+    input: &V,
+    cold: &Cold,
+    coherent: bool,
+    owner: &str,
+    claims: &mut Claims<V>,
+) -> Decoded<V, bool> {
+    let Some(wanted) = V::wanted(cold, name) else {
+        return Ok(false);
+    };
+    let Some(input) = input.string() else {
+        return Err(V::error("invalid compiler input"));
+    };
+    let previous = claims.seeds.previous(name);
+    let existing = match previous.string() {
+        Some(s) => !s.as_bytes().is_empty(),
+        None => false,
+    };
+    let accepted = eligible(
+        wanted.as_bytes(),
+        input.as_bytes(),
+        V::taken(&claims.taken, name),
+        existing,
+        coherent,
+    );
+    if fallback(accepted, existing, coherent) {
+        V::write(&mut claims.fallbacks, name, previous.copy_value());
+    }
+    if accepted {
+        V::remember(&mut claims.taken, name);
+        claims.seeds.own(name, owner);
+    }
+    Ok(accepted)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (state(final(claims)),out)==match (if coherent {unit.field("inputs"@)}else{unit}).entries(){
+        None=>(state(old(claims)),Err(V::message("invalid checkpoint inputs"@))),
+        Some(items)=>claim_entries(items,V::keys(cold),coherent,owner@,state(old(claims)),false),
+    },
+))]
+fn claim_members<'a, V: Owners + CatalogIter<'a>>(
+    unit: &'a V,
+    cold: &Cold,
+    coherent: bool,
+    owner: &str,
+    claims: &mut Claims<V>,
+) -> Decoded<V, bool> {
+    let inputs = if coherent {
+        unit.get_field("inputs")
+    } else {
+        unit
+    };
+    let Some(mut it) = inputs.iter_rows() else {
+        return Err(V::error("invalid checkpoint inputs"));
+    };
+    let mut used = false;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant inputs.entries() is Some,
+          inputs==if coherent {unit.field("inputs"@)}else{unit},
+          claim_entries(V::remaining(&it),V::keys(cold),coherent,owner@,state(claims),used)==
+          claim_entries(inputs.entries().unwrap(),V::keys(cold),coherent,owner@,state(old(claims)),false),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((name, input)) = V::next(&mut it) else {
+            return Ok(used);
+        };
+        let took = claim_member(name, input, cold, coherent, owner, claims)?;
+        used = used || took;
     }
 }
 
@@ -1206,11 +1358,42 @@ pub(crate) mod runtime {
         resume(schedule, read, apply_sources)
     }
 
+    impl Owners for Value {
+        // verus-boundary c51cf1775af8d24762baba3f387e44892dfda8c9e8d6056810c4deb2bbef9571 Look up the requested borrowed key in the standard map by member name.
+        fn wanted<'a>(cold: &Cold<'a>, name: &String) -> Option<&'a str> {
+            cold.get(name).copied()
+        }
+        // verus-boundary d7a6b1122607c724f880af4ba40f7b9321a625ef4d50842b07fdb86cf647f6b1 Borrow the previous owner by JSON member name with null on absence.
+        fn previous<'a>(&'a self, name: &String) -> &'a Self {
+            &self["owners"][name]
+        }
+        // verus-boundary be6cd832addd60439762d8b8a2e23a9d7c8f8a99122c0859a799275c784226c6 Observe standard set membership by string content.
+        fn taken(taken: &Taken, name: &String) -> bool {
+            taken.contains(name)
+        }
+        // verus-boundary f8e09386883f8262779ff07ebd67092177924aec900c170214a8140c7e171874 Insert the original member name into the standard set.
+        fn remember(taken: &mut Taken, name: &String) {
+            taken.insert(name.clone());
+        }
+        // verus-boundary 01daf8382d86ac81a66ac10a6ec7da70cd7ba4bc64a3fdb8914a0410b82c8c6b Clone the JSON value without modification.
+        fn copy_value(&self) -> Self {
+            self.clone()
+        }
+        // verus-boundary 7a956b36f96d181eeeeac0c7603ae98e632b4e77209c4ad577f54c616c991bc2 Assign the owner string to the named entry in the JSON owners object.
+        fn own(&mut self, name: &String, owner: &str) {
+            self["owners"][name] = json!(owner);
+        }
+    }
+
     fn apply_sources(
         mut schedule: Value,
         (mathlib, cold, mut sources): (&str, Cold<'_>, Sources),
     ) -> Result<Value> {
-        let seeds = &mut schedule["seeds"];
+        let mut claims = Claims {
+            seeds: schedule["seeds"].take(),
+            taken: BTreeSet::new(),
+            fallbacks: Rows::new(),
+        };
         sources.catalogs.sort_by_key(|c| c["format"] != V3);
         let cache = sources
             .archives
@@ -1221,8 +1404,7 @@ pub(crate) mod runtime {
                     .then(|| (id.clone(), sha.to_owned()))
             })
             .collect();
-        let mut taken = BTreeSet::new();
-        let mut fallbacks = Rows::new();
+
         for catalog in sources.catalogs {
             if catalog["mathlib"]
                 .as_str()
@@ -1241,32 +1423,7 @@ pub(crate) mod runtime {
                 let asset = format!("compiler-unit-{key}.tar.gz");
                 let owner = format!("{version}/{asset}");
                 let unit = &catalog["units"][&key];
-                let inputs = if coherent { &unit["inputs"] } else { unit };
-                let mut used = false;
-                for (name, input) in inputs.as_object().ok_or("invalid checkpoint inputs")? {
-                    let Some(wanted) = cold.get(name) else {
-                        continue;
-                    };
-                    let input = input.as_str().ok_or("invalid compiler input")?;
-                    let previous = &seeds["owners"][name];
-                    let existing = previous.as_str().is_some_and(|s| !s.is_empty());
-                    let accepted = eligible(
-                        wanted.as_bytes(),
-                        input.as_bytes(),
-                        taken.contains(name),
-                        existing,
-                        coherent,
-                    );
-                    if fallback(accepted, existing, coherent) {
-                        fallbacks.insert(name.clone(), previous.clone());
-                    }
-                    if accepted {
-                        used = true;
-                        taken.insert(name.clone());
-                        seeds["owners"][name] = json!(owner);
-                    }
-                }
-                if used {
+                if claim_members(unit, &cold, coherent, &owner, &mut claims)? {
                     let mut row = archive.clone();
                     row["key"] = json!(asset);
                     row["asset"] = json!(asset);
@@ -1276,13 +1433,19 @@ pub(crate) mod runtime {
                     if coherent {
                         row["cache_id"] = json!(id);
                     }
-                    seeds["rows"][&owner] = row;
+                    claims.seeds["rows"][&owner] = row;
                 }
             }
         }
+        let Claims {
+            mut seeds,
+            fallbacks,
+            ..
+        } = claims;
         if !fallbacks.is_empty() {
             seeds["fallbacks"] = Value::Object(fallbacks);
         }
+        schedule["seeds"] = seeds;
         Ok(schedule)
     }
 
@@ -1298,6 +1461,191 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn member_selection_checks_only_wanted_inputs_and_retains_first_owner() {
+            let cold = Cold::from([("B".to_owned(), "b"), ("Z".to_owned(), "z")]);
+            let mut claims = Claims {
+                seeds: json!({"owners":{"B":"prior"},"rows":{}}),
+                fallbacks: Rows::new(),
+                taken: Taken::new(),
+            };
+            let coherent = json!({"inputs":{"A":34,"B":"b"}});
+            assert!(
+                !claim_members(&json!({"B":"b"}), &cold, false, "legacy", &mut claims).unwrap()
+            );
+            assert!(claim_members(&coherent, &cold, true, "first", &mut claims).unwrap());
+            assert!(!claim_members(&coherent, &cold, true, "later", &mut claims).unwrap());
+            assert_eq!(claims.seeds["owners"], json!({"B":"first"}));
+            assert_eq!(claims.fallbacks["B"], "prior");
+            assert_eq!(claims.taken, Taken::from(["B".to_owned()]));
+            for (row, message) in [
+                (json!({}), "invalid checkpoint inputs"),
+                (json!({"inputs":{"B":null}}), "invalid compiler input"),
+            ] {
+                assert_eq!(
+                    claim_members(&row, &cold, true, "bad", &mut claims)
+                        .unwrap_err()
+                        .to_string(),
+                    message
+                );
+            }
+        }
+
+        #[test]
+        fn middle_eviction_keeps_unrelated_and_prior_receipts() {
+            use sha2::{Digest, Sha256};
+            let hash = |wire: Value| format!("{:x}", Sha256::digest(wire.to_string().as_bytes()));
+            let context = "c".repeat(64);
+            let sha = "d".repeat(64);
+            let mut units = Rows::new();
+            let mut archives = BTreeMap::new();
+            let mut keys = Vec::new();
+            let mut ids = Vec::new();
+            let mut targets = Rows::new();
+            for (name, parent) in [
+                ("A", None),
+                ("B", Some(0usize)),
+                ("C", Some(1)),
+                ("D", None),
+            ] {
+                let input = name.to_lowercase();
+                targets.insert(name.into(), json!({"key":input}));
+                let key = hash(json!([
+                    "lean-compiler-unit-v3",
+                    "m",
+                    [[name, input]],
+                    context
+                ]));
+                let deps = parent.map(|p| json!([keys[p]])).unwrap_or(json!([]));
+                let parents = parent
+                    .map(|p| json!([[keys[p], ids[p], sha]]))
+                    .unwrap_or(json!([]));
+                let id = hash(json!(["lean-compiler-checkpoint-v3", key, parents]));
+                archives.insert(
+                    id.clone(),
+                    json!({"version":"actions-cache","bytes":1,"sha256":sha}),
+                );
+                units.insert(
+                    key.clone(),
+                    json!({"inputs":{(name):input},"context":context,"deps":deps}),
+                );
+                keys.push(key);
+                ids.push(id);
+            }
+            let catalog = json!({"mathlib":"m","format":V3,"units":units});
+            let mut request = json!({"plan":{"mathlib":"m","targets":targets},
+                "schedule":{"units":{"unit":{"members":["A","B","C","D"]}},
+                    "seeds":{"owners":{"B":"old/b"},"rows":{"old/b":{"prior":true}}},"done":["shard"]}});
+            for case in [
+                "complete",
+                "missing",
+                "bad-size",
+                "bad-digest",
+                "different-input",
+            ] {
+                let mut candidates = archives.clone();
+                match case {
+                    "missing" => {
+                        candidates.remove(&ids[1]);
+                    }
+                    "bad-size" => candidates.get_mut(&ids[1]).unwrap()["bytes"] = json!(0),
+                    "bad-digest" => {
+                        candidates.get_mut(&ids[1]).unwrap()["sha256"] = json!("X".repeat(64))
+                    }
+                    "different-input" => request["plan"]["targets"]["B"]["key"] = json!("changed"),
+                    _ => {}
+                }
+                let schedule = recover_from(request.clone(), |_| {
+                    Ok(Sources {
+                        catalogs: vec![catalog.clone()],
+                        archives: candidates,
+                    })
+                })
+                .unwrap();
+                assert_eq!(schedule["units"], request["schedule"]["units"]);
+                assert_eq!(schedule["done"], json!(["shard"]));
+                let seeds = &schedule["seeds"];
+                assert_eq!(seeds["rows"]["old/b"], json!({"prior":true}));
+                for (i, name) in ["A", "B", "C", "D"].iter().enumerate() {
+                    let owner = format!("actions-cache/compiler-unit-{}.tar.gz", keys[i]);
+                    let present = match i {
+                        1 => case == "complete",
+                        2 => case == "complete" || case == "different-input",
+                        _ => true,
+                    };
+                    if present {
+                        assert_eq!(seeds["owners"][*name], owner);
+                        assert_eq!(seeds["rows"][&owner]["cache_id"], ids[i]);
+                        assert_eq!(seeds["rows"][&owner]["members"], json!([name]));
+                    } else {
+                        assert!(seeds["rows"].get(&owner).is_none());
+                        assert_eq!(
+                            seeds["owners"][*name],
+                            if i == 1 { json!("old/b") } else { Value::Null }
+                        );
+                    }
+                }
+                if case == "complete" {
+                    assert_eq!(seeds["fallbacks"], json!({"B":"old/b"}));
+                } else {
+                    assert!(seeds.get("fallbacks").is_none());
+                }
+            }
+        }
+
+        #[test]
+        fn coherent_precedes_legacy_without_replacing_an_earlier_winner() {
+            let mut archives = BTreeMap::new();
+            let mut catalogs = vec![json!({"mathlib":"other","units":false})];
+            let mut owners = Vec::new();
+            for (n, context) in ["", "1", "2"].into_iter().enumerate() {
+                let pairs = json!([["A", "a"], ["B", "b"], ["C", "c"]]);
+                let inputs = json!({"A":"a","B":"b","C":"c"});
+                let (key, id, row) = if context.is_empty() {
+                    let key = fingerprint(&json!(["lean-compiler-unit-v2", "m", pairs])).unwrap();
+                    (key.clone(), key, inputs)
+                } else {
+                    let ctx = context.repeat(64);
+                    let key =
+                        fingerprint(&json!(["lean-compiler-unit-v3", "m", pairs, ctx])).unwrap();
+                    let id = fingerprint(&json!(["lean-compiler-checkpoint-v3", key, []])).unwrap();
+                    (key, id, json!({"context":ctx,"deps":[],"inputs":inputs}))
+                };
+                let version = format!("r{n}");
+                owners.push(format!("{version}/compiler-unit-{key}.tar.gz"));
+                archives.insert(
+                    id,
+                    json!({"version":version,"bytes":2,"sha256":"a".repeat(64)}),
+                );
+                catalogs.push(json!({"format":if n==0 {"legacy"} else {V3},"mathlib":"m","units":{(key):row}}));
+            }
+            let req = json!({"plan":{"mathlib":"m","targets":{"A":{"key":"a"},"B":{"key":"b"},"C":{"key":"different"}}},
+                "schedule":{"units":{"u":{"members":["A","B","C"]}},"seeds":{"owners":{"B":"old"},"rows":{"old":{}}}}});
+            for last in [2, 4] {
+                let got = recover_from(req.clone(), |_| {
+                    Ok(Sources {
+                        catalogs: catalogs[..last].to_vec(),
+                        archives: archives.clone(),
+                    })
+                })
+                .unwrap();
+                let seeds = &got["seeds"];
+                let winner = &owners[usize::from(last == 4)];
+                assert_eq!(seeds["owners"]["A"], *winner);
+                assert_eq!(seeds["rows"].as_object().unwrap().len(), 2);
+                assert_eq!(seeds["rows"][winner]["members"], json!(["A", "B", "C"]));
+                assert_eq!(seeds["rows"][winner].get("cache_id").is_some(), last == 4);
+                assert!(seeds["owners"]["C"].is_null());
+                if last == 4 {
+                    assert_eq!(seeds["owners"]["B"], *winner);
+                    assert_eq!(seeds["fallbacks"], json!({"B":"old"}));
+                } else {
+                    assert_eq!(seeds["owners"]["B"], "old");
+                    assert!(seeds["fallbacks"].is_null());
+                }
+            }
+        }
+
         #[test]
         fn actions_then_release_stop_at_the_first_failure() {
             let mut seen = Vec::new();
