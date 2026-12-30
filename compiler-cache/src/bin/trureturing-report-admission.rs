@@ -3026,6 +3026,121 @@ fn inspect<
     )
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Staging:Inspector {
+    type Codec:Matching<Error=Self::Fault>;
+    type File:Seekable<Error=Self::Fault>;
+    spec fn opened(self,dir:Self::Path,name:Seq<char>) -> (Self,Check<Self,Self::File>);
+    spec fn verified(self,dir:Self::Path,file:Self::File,bytes:u64,sha:Seq<char>,module:Seq<char>,members:Seq<String>,unpacked:Unpacked)
+        -> (Self,Check<Self,[String;3]>);
+    spec fn declaration(self,root:Self::Path,name:Seq<char>)->(Self,Check<Self,ReportSelection>);
+    fn open_file(&mut self,dir:&Self::Path,name:&str)->(r:Check<Self,Self::File>)
+        ensures (*final(self),r)==old(self).opened(*dir,name@);
+    fn verify_archive(&mut self,dir:&Self::Path,file:Self::File,bytes:u64,sha:&str,module:&str,members:&[String],unpacked:&Unpacked)->(r:Check<Self,[String;3]>)
+        ensures (*final(self),r)==old(self).verified(*dir,file,bytes,sha@,module@,members@,*unpacked);
+    fn selection(&mut self,root:&Self::Path,name:&str)->(r:Check<Self,ReportSelection>)
+        ensures (*final(self),r)==old(self).declaration(*root,name@);
+}
+spec fn staging_result<I:Staging+Input<Unpacked,Error=I::Fault>+Input<Observations,Error=I::Fault>,O:Output<Record=I::Message,Error=I::Fault>>(
+    io:I,output:O,dir:I::Path,root:I::Path,module:Seq<char>,source:Seq<char>,members:Seq<String>,bytes:u64,sha:Seq<char>)->(I,O,Check<I,()>){
+    match received::<Unpacked,I>(io){
+        (a,Err(e))=>(a,output,Err(e)),
+        (a,Ok(info))=>match a.opened(dir,"report.tar.gz"@){
+            (b,Err(e))=>(b,output,Err(e)),
+            (b,Ok(file))=>match b.verified(dir,file,bytes,sha,module,members,info){
+                (c,Err(e))=>(c,output,Err(e)),
+                (c,Ok(owned))=>match c.declaration(root,"lean-report-inputs.json"@){
+                    (d,Err(e))=>(d,output,Err(e)),
+                    (d,Ok(s))=>match evaluated::<I::Codec>(s.report_modules.include@,s.report_modules.exclude@,source,Seq::empty(),Seq::empty()){
+                        Err(e)=>(d,output,Err(e)),
+                        Ok(())=>inspecting(d,output,dir,root,module,source,owned),
+                    },
+                }
+            },
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Staging: Inspector {
+    type Codec: Matching<Error = Self::Fault>;
+    type File: Seekable<Error = Self::Fault>;
+    fn open_file(&mut self, dir: &Self::Path, name: &str) -> Check<Self, Self::File>;
+    fn verify_archive(
+        &mut self,
+        dir: &Self::Path,
+        file: Self::File,
+        bytes: u64,
+        sha: &str,
+        module: &str,
+        members: &[String],
+        unpacked: &Unpacked,
+    ) -> Check<Self, [String; 3]>;
+    fn selection(&mut self, root: &Self::Path, name: &str) -> Check<Self, ReportSelection>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<I: BufRead> Staging for I {
+    type Codec = Native;
+    type File = File;
+    // verus-boundary cb09fad798b6f459c4d59ae1fedbb46ff687e364acb774679ddf35e4f90a231c Forward the supplied directory and relative filename to the verified regular file opener.
+    fn open_file(&mut self, dir: &PathBuf, name: &str) -> Result<File> {
+        regular(location(dir, Path::new(name)))
+    }
+    // verus-boundary f019a048d98976f50da98e2919426b7f2de015924b348b5dbed149966e57a992 Bind the native archive directory to the verified unpack checker with the same descriptor and metadata.
+    fn verify_archive(
+        &mut self,
+        dir: &PathBuf,
+        file: File,
+        bytes: u64,
+        sha: &str,
+        module: &str,
+        members: &[String],
+        unpacked: &Unpacked,
+    ) -> Result<[String; 3]> {
+        verify_unpack(
+            file,
+            bytes,
+            sha,
+            &mut Staged(dir),
+            module,
+            members,
+            unpacked,
+        )
+    }
+    // verus-boundary aa9b0e6152afcf4d2dada6266900a7c326f7f2cdb1b615c04d51da9105962c40 Forward the checkout root and supplied relative path to the verified JSON reader.
+    fn selection(&mut self, root: &PathBuf, name: &str) -> Result<ReportSelection> {
+        read(location(root, Path::new(name)))
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),*final(output),r)==staging_result(*old(io),*old(output),*dir,*root,module@,source@,members@,bytes,sha@)
+))]
+fn accept_staged<
+    I: Staging + Input<Unpacked, Error = I::Fault> + Input<Observations, Error = I::Fault>,
+    O: Output<Record = I::Message, Error = I::Fault>,
+>(
+    io: &mut I,
+    output: &mut O,
+    dir: &I::Path,
+    root: &I::Path,
+    module: &str,
+    source: &str,
+    members: &[String],
+    bytes: u64,
+    sha: &str,
+) -> Check<I, ()> {
+    let unpacked: Unpacked = receive(io)?;
+    let file = io.open_file(dir, "report.tar.gz")?;
+    let owned = io.verify_archive(dir, file, bytes, sha, module, members, &unpacked)?;
+    let selection = io.selection(root, "lean-report-inputs.json");
+    select_module::<I::Codec>(selection, source)?;
+    inspect(io, output, dir, root, module, source, owned)
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: JsonRequest = receive(input)?;
@@ -3056,31 +3171,16 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
         }}),
     )?;
 
-    let unpacked: Unpacked = receive(input)?;
-    let owned = verify_unpack(
-        regular(location(&request.work, Path::new("report.tar.gz")))?,
-        bytes,
-        sha,
-        &mut Staged(&request.work),
-        &request.module,
-        &shard.members,
-        &unpacked,
-    )?;
-    select_module::<Native>(
-        read(location(
-            &request.root,
-            Path::new("lean-report-inputs.json"),
-        )),
-        &request.source,
-    )?;
-    inspect(
+    accept_staged(
         input,
         output,
         &request.work,
         &request.root,
         &request.module,
         &request.source,
-        owned,
+        &shard.members,
+        bytes,
+        sha,
     )
 }
 
@@ -5043,6 +5143,90 @@ mod admission_tests {
             fs::remove_file(dir.join("inspection/raw-lean-report.json")).unwrap();
             fs::remove_dir(dir.join("inspection")).unwrap();
             fs::remove_file(dir.join("M.lean")).unwrap();
+        });
+    }
+
+    #[test]
+    fn unpack_response_is_consumed_before_open_and_before_reading_the_selection() {
+        let dir = std::env::temp_dir().join(format!("unpacked-absent-{}", std::process::id()));
+        let mut output = Vec::new();
+        let check = |input: &mut std::io::Cursor<String>, out: &mut Vec<u8>| {
+            accept_staged(
+                input,
+                out,
+                &dir,
+                &dir,
+                "M",
+                "M.lean",
+                &["M".to_owned()],
+                4,
+                "sha",
+            )
+            .unwrap_err()
+        };
+        let mut broken = std::io::Cursor::new("null\nnext".to_owned());
+        assert!(check(&mut broken, &mut output).is::<serde_json::Error>());
+        assert_eq!(broken.position(), 5);
+        let first = format!("{}\n", json!({"members":4,"inspector_available":false}));
+        let mut valid = std::io::Cursor::new(format!("{first}next"));
+        assert_eq!(
+            check(&mut valid, &mut output)
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(valid.position(), first.len() as u64);
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn staged_response_uses_checkout_selection_only_after_verifying_work_files() {
+        inspection_files(|dir, _, _, _| {
+            let root = dir.join("checkout");
+            fs::create_dir(&root).unwrap();
+            let manifest = dir.join("report/shard-members.json");
+            fs::write(
+                &manifest,
+                json!({"M":{"report":true,"paths":paths("M")}}).to_string(),
+            )
+            .unwrap();
+            let tar = dir.join("report.tar.gz");
+            fs::write(&tar, b"data").unwrap();
+            let sha = format!("{:x}", Sha256::digest(b"data"));
+            let selection = root.join("lean-report-inputs.json");
+            let run = |available: bool, expected: &str, fallback: bool| {
+                let first = format!("{}\n", json!({"members":4,"inspector_available":available}));
+                let mut input = std::io::Cursor::new(format!("{first}next"));
+                let mut output = vec![];
+                let e = accept_staged(
+                    &mut input,
+                    &mut output,
+                    dir,
+                    &root,
+                    "M",
+                    "M.lean",
+                    &["M".to_owned()],
+                    4,
+                    &sha,
+                )
+                .unwrap_err();
+                assert_eq!(e.is::<Unsupported>(), fallback);
+                assert!(e.to_string().contains(expected), "{e}");
+                assert_eq!(input.position(), first.len() as u64);
+                assert!(output.is_empty());
+            };
+            fs::write(&selection, b"null").unwrap();
+            run(false, "the independent Inspector is required", true);
+            run(true, "null", false);
+            fs::write(&selection,json!({"report_modules":{"include":[{"pattern":"M","optional":false}],"exclude":[]}}).to_string()).unwrap();
+            run(true, "outside the checkout report selection", true);
+            fs::write(&tar, b"bad!").unwrap();
+            run(false, "length or digest differs", false);
+            fs::remove_file(tar).unwrap();
+            fs::remove_file(selection).unwrap();
+            fs::remove_file(manifest).unwrap();
+            fs::remove_dir(root).unwrap();
         });
     }
 }
