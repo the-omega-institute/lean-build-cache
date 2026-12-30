@@ -523,6 +523,46 @@ fn first_word<'a, S: Lex>(src: &mut &'a str, implicit: bool) -> Scan<(&'a str, b
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+type Entry=Result<Option<(Text,Text)>,Text>;
+spec fn entry<S:Lex>(s:Text,word:Text)->Option<Entry>{
+    let public=through::<S>(Some((s,Ok(word))),"public"@);
+    match through::<S>(public,"meta"@){
+        None=>None,
+        Some((_,Err(e)))=>Some(Err(e)),
+        Some((rest,Ok(next)))=>if next!="import"@{Some(Ok(None))}
+        else{match named::<S>(rest){
+            None=>None,
+            Some(Err(e))=>Some(Err(e)),
+            Some(Ok(v))=>Some(Ok(Some(v))),
+        }},
+    }
+}
+spec fn entry_view(s:Text,result:Scan<Option<String>>)->Entry{
+    match result{Err(e)=>Err(e@),Ok(None)=>Ok(None),Ok(Some(n))=>Ok(Some((s,n@)))}
+}
+}
+// Only a recognized import reads its name. Stop before any later commands.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires entry::<S>((*old(src))@,first@).is_some(),
+    ensures entry::<S>((*old(src))@,first@)==Some(entry_view((*final(src))@,out)),
+        out.is_ok() && out.unwrap().is_some() ==> (*final(src))@.len()<(*old(src))@.len(),
+))]
+fn next_import<'a, S: Lex>(src: &mut &'a str, first: &'a str) -> Scan<Option<String>> {
+    let mut word = first;
+    if word == "public" {
+        word = token::<S>(src)?;
+    }
+    if word == "meta" {
+        word = token::<S>(src)?;
+    }
+    if word != "import" {
+        return Ok(None);
+    }
+    Ok(Some(import_name::<S>(src)?))
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::*;
@@ -577,15 +617,9 @@ mod runtime {
             names.push(String::from("Init"));
         }
         loop {
-            for modifier in ["public", "meta"] {
-                if word == modifier {
-                    word = token::<Native>(&mut src)?
-                }
-            }
-            if word != "import" {
+            let Some(name) = next_import::<Native>(&mut src, word)? else {
                 return Ok(names);
-            }
-            let name = import_name::<Native>(&mut src)?;
+            };
             if seen.insert(name.clone()) {
                 names.push(name);
             }
@@ -778,6 +812,38 @@ mod runtime {
             );
             assert_eq!(
                 report_imports("module prelude /-").unwrap_err().to_string(),
+                "unterminated comment"
+            );
+        }
+        #[test]
+        fn import_modifiers_are_consumed_once_in_public_then_meta_order() {
+            let src = "public meta import A meta import B public import C import D";
+            assert_eq!(imports(src).unwrap(), ["A", "B", "C", "D"]);
+            for prefix in [
+                "meta public",
+                "public public",
+                "meta meta",
+                "Public",
+                "public meta public",
+            ] {
+                assert_eq!(
+                    imports(&format!("import A {prefix} import B ]")).unwrap(),
+                    ["A"]
+                );
+            }
+        }
+        #[test]
+        fn first_non_header_command_hides_later_imports_and_lexical_failures() {
+            for command in ["def", "\"import X\"", "@", "public def", "meta def"] {
+                let s = format!("import A {command} import Later /-");
+                assert_eq!(imports(&s).unwrap(), ["A"]);
+            }
+            assert_eq!(
+                imports("public meta } /-").unwrap_err().to_string(),
+                "unbalanced header"
+            );
+            assert_eq!(
+                imports("import A /-").unwrap_err().to_string(),
                 "unterminated comment"
             );
         }
