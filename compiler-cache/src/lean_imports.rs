@@ -272,6 +272,53 @@ fn skip<S: Lex>(input: &str) -> Option<&str> {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn suffix(s:Text,t:Text)->bool{
+    t.len()<=s.len() && t==s.skip(s.len()-t.len())
+}
+proof fn whole(s:Text) ensures suffix(s,s){
+    assert(s =~= s.skip(0));
+}
+proof fn advance(s:Text,t:Text,u:Text)
+    requires suffix(s,t),suffix(t,u),
+    ensures suffix(s,u),
+{
+    assert(u =~= s.skip(s.len()-u.len()));
+}
+spec fn string_end(s:Text,escaped:bool)->Option<Text> decreases s.len(){
+    if s.len()==0 {None}
+    else if s[0]=='"' && !escaped {Some(s.drop_first())}
+    else {string_end(s.drop_first(),!escaped && s[0]=='\\')}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures tail_view(out)==string_end(input@,false),
+        out.is_some() ==> suffix(input@,out.unwrap()@),
+))]
+fn string_tail<S: Lex>(input: &str) -> Option<&str> {
+    let mut s = input;
+    #[cfg(verus_keep_ghost)]
+    proof! {whole(input@);}
+    let mut escaped = false;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant suffix(input@,s@), string_end(input@,false)==string_end(s@,escaped),
+        decreases s@.len(),
+    ))]
+    loop {
+        let Some((c, t)) = S::head(s) else {
+            return None;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {advance(input@,s@,t@);}
+        if c == '"' && !escaped {
+            return Some(t);
+        }
+        escaped = !escaped && c == '\\';
+        s = t;
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::*;
@@ -312,19 +359,13 @@ mod runtime {
             return Err("unterminated comment".into());
         };
         *src = input;
-        let Some(first) = input.chars().next() else {
+        let Some((first, tail)) = Native::head(input) else {
             return Ok("");
         };
         if first == '"' {
-            let mut escaped = false;
-            for (i, c) in input.char_indices().skip(1) {
-                if c == '"' && !escaped {
-                    *src = &input[i + 1..];
-                    return Ok(&input[..i + 1]);
-                }
-                escaped = !escaped && c == '\\';
-            }
-            return Err("unterminated string".into());
+            let after = string_tail::<Native>(tail).ok_or("unterminated string")?;
+            *src = after;
+            return Ok(&input[..input.len() - after.len()]);
         }
         if matches!(first, ')' | '}' | ']') {
             return Err("unbalanced header".into());
@@ -464,6 +505,26 @@ mod runtime {
                 assert_eq!(skip::<Native>(text), Some(text));
             }
             assert_eq!(skip::<Native>("-- x\n/- ) \" «"), None);
+        }
+        #[test]
+        fn strings_close_only_after_an_even_run_of_backslashes() {
+            for quoted in ["\"\"", "\"α\\\"β\"", "\"𐐀\\\\\"", "\"/-\n--\""] {
+                let source = format!("{quoted}import B");
+                let mut s = source.as_str();
+                assert_eq!(token(&mut s).unwrap(), quoted);
+                assert_eq!(s, "import B");
+            }
+        }
+        #[test]
+        fn unclosed_strings_leave_the_cursor_at_the_opening_quote() {
+            for mut s in ["  \"", "--\n \"x\\\"", "/-b-/\"\\"] {
+                let expected = &s[s.find('"').unwrap()..];
+                assert_eq!(
+                    token(&mut s).unwrap_err().to_string(),
+                    "unterminated string"
+                );
+                assert_eq!(s, expected);
+            }
         }
     }
 }
