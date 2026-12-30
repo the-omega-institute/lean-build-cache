@@ -1834,6 +1834,17 @@ fn checkout_plan<V: ReportValue, C: Storage<V> + Actions<V> + CheckoutIo<V>>(
     Ok(V::job_summary(shards, lanes))
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures ({
+    let (next,result)=planned_checkout::<V,C>(*old(c));
+    (*final(c),code)==displayed::<V,V,C>(next,result,"report publication"@)
+})))]
+fn job<V: ReportValue, C: Storage<V> + Actions<V> + CheckoutIo<V> + Console<V, V>>(
+    c: &mut C,
+) -> u8 {
+    let result = checkout_plan::<V, _>(c);
+    output::<V, _, _>(c, result, "report publication")
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2257,8 +2268,9 @@ pub mod runtime {
             write_matrix(file, indices, work)
         }
     }
+    // verus-boundary db3ca6d6a76c6cafa2a1e284bc262935e4f5927bcb873e0ac407eec9d6e498b5 Convert the verified checkout job status to the platform ExitCode.
     pub fn job() -> ExitCode {
-        output(checkout_plan::<Value, _>(&mut Native))
+        ExitCode::from(super::job::<Value, _>(&mut Native))
     }
 
     impl PlanFile<Value, &OsStr> for Native {
@@ -2281,14 +2293,6 @@ pub mod runtime {
         fn diagnostic(&mut self, prefix: &str, e: &Box<dyn Error>) {
             eprintln!("{prefix}: {e}");
         }
-    }
-    // verus-boundary 9cad5978038fc2ff3670c9346d8eb04225664a435bd08f67007155bffcd103b2 Forward the native result with the CLI label and convert the verified status to ExitCode.
-    fn output(result: Result<Value>) -> ExitCode {
-        ExitCode::from(super::output::<Value, _, _>(
-            &mut Native,
-            result,
-            "report publication",
-        ))
     }
 
     #[cfg(test)]
@@ -3831,6 +3835,32 @@ pub mod runtime {
                     matches!(failure, "open output" | "append")
                 );
                 assert_eq!(called("cleanup"), failure == "rename");
+            }
+        }
+        #[test]
+        fn job_displays_only_the_summary_after_a_successful_checkout() {
+            let mut w = Workspace::new();
+            assert_eq!(super::super::job::<Value, _>(&mut w), 0);
+            let summary = json!({"shards":2,"lanes":2});
+            assert_eq!(w.events.last().unwrap(), &format!("out {summary}\n"));
+            assert_eq!(
+                &w.events[w.events.len() - 3..w.events.len() - 1],
+                ["rename", "GITHUB_OUTPUT"]
+            );
+            assert!(w.lines.is_empty());
+        }
+        #[test]
+        fn job_reports_the_first_failure_with_the_original_report_prefix() {
+            for failure in ["capacity", "verify after", "append"] {
+                let mut w = Workspace::new();
+                w.fail = Some(failure);
+                w.output_path = Some(" out ".into());
+                assert_eq!(super::super::job::<Value, _>(&mut w), 1);
+                assert_eq!(
+                    w.events.last().unwrap(),
+                    &format!("err report publication: {failure}\n")
+                );
+                assert!(!w.events.iter().any(|e| e.starts_with("out ")));
             }
         }
     }
