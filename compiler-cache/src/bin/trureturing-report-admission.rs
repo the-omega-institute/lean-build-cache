@@ -1443,17 +1443,98 @@ fn select_module(root: &Path, source: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn receive<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<T> {
-    let mut line = String::new();
-    input.read_line(&mut line)?;
-    Ok(serde_json::from_str(&line)?)
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Input<T>:Sized {
+    type Error;
+    spec fn line(self) -> (Self,Result<String, Self::Error>);
+    spec fn parsed(text:Seq<char>) -> Result<T,Self::Error>;
+    fn read_record(&mut self) -> (r:Result<String,Self::Error>)
+        ensures (*final(self),r) == old(self).line();
+    fn parse_record(text:&str) -> (r:Result<T,Self::Error>)
+        ensures r == Self::parsed(text@);
+}
+
+trait Output:Sized {
+    type Record;
+    type Error;
+    spec fn written(self, record:Self::Record) -> (Self,Result<(),Self::Error>);
+    spec fn flushed(self) -> (Self,Result<(),Self::Error>);
+    fn write_record(&mut self, record:Self::Record) -> (r:Result<(),Self::Error>)
+        ensures (*final(self),r) == old(self).written(record);
+    fn flush_record(&mut self) -> (r:Result<(),Self::Error>)
+        ensures (*final(self),r) == old(self).flushed();
+}
+
+spec fn received<T,I:Input<T>>(input:I) -> (I,Result<T,I::Error>) {
+    let (next,line)=input.line();
+    (next,match line {Ok(text) => I::parsed(text@), Err(e) => Err(e)})
+}
+
+spec fn sent<O:Output>(output:O,record:O::Record) -> (O,Result<(),O::Error>) {
+    let (next,result) = output.written(record);
+    match result { Ok(()) => next.flushed(), Err(e) => (next,Err(e)) }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn send(output: &mut impl Write, record: Value) -> Result<()> {
-    writeln!(output, "{record}")?;
-    Ok(output.flush()?)
+trait Input<T> {
+    type Error;
+    fn read_record(&mut self) -> std::result::Result<String, Self::Error>;
+    fn parse_record(text: &str) -> std::result::Result<T, Self::Error>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Output {
+    type Record;
+    type Error;
+    fn write_record(&mut self, record: Self::Record) -> std::result::Result<(), Self::Error>;
+    fn flush_record(&mut self) -> std::result::Result<(), Self::Error>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<I: BufRead, T: DeserializeOwned> Input<T> for I {
+    type Error = Box<dyn Error>;
+    // verus-boundary 298b015594465bd65cf1562af4cdbe9710c196ee23fe15dfe07ed8ab00ad4171 Read a single line with the original BufRead UTF-8 and EOF behavior.
+    fn read_record(&mut self) -> Result<String> {
+        let mut line = String::new();
+        self.read_line(&mut line)?;
+        Ok(line)
+    }
+    // verus-boundary 6f2b55dcf6182d70d6dfa10c0c78c54f8ce93650c7daf55c4d2e7c4ff1974960 Deserialize precisely the supplied line using serde_json.
+    fn parse_record(text: &str) -> Result<T> {
+        Ok(serde_json::from_str(text)?)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<O: Write> Output for O {
+    type Record = Value;
+    type Error = Box<dyn Error>;
+    // verus-boundary fa58fbfbf6f26731f996fe70bb0c5ce1637dfda97fe21a25e13c4ca0cd52997d Forward one compact JSON value and LF using the native formatted writer.
+    fn write_record(&mut self, record: Value) -> Result<()> {
+        Ok(writeln!(self, "{record}")?)
+    }
+    // verus-boundary 44f8a1982dd5b745305b171e0951dbade5718c3b8e2c8ea9728a6b881511323c Forward the native output flush result.
+    fn flush_record(&mut self) -> Result<()> {
+        Ok(self.flush()?)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(input),r) == received::<T,I>(*old(input)),
+))]
+fn receive<T, I: Input<T>>(input: &mut I) -> std::result::Result<T, I::Error> {
+    let line = input.read_record()?;
+    I::parse_record(line.as_str())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(output),r) == sent(*old(output),record),
+))]
+fn send<O: Output>(output: &mut O, record: O::Record) -> std::result::Result<(), O::Error> {
+    output.write_record(record)?;
+    output.flush_record()
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1477,7 +1558,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     send(output, json!({"index_asset": index.id}))?;
 
     // The next observation is sent after the index download has completed.
-    receive::<()>(input)?;
+    receive::<(), _>(input)?;
     let mut index_file = regular(location(&request.work, Path::new("report-index.json")))?;
     authenticate(&mut index_file, index.size, index_sha)?;
     io::Seek::rewind(&mut index_file)?;
@@ -2227,5 +2308,93 @@ mod admission_tests {
                 ["next", "dir", "peek", "next", "leaf", "peek", "open"]
             );
         }
+    }
+
+    #[test]
+    fn receive_consumes_only_one_line_and_preserves_io_and_json_errors() {
+        let mut input = io::Cursor::new(b"null\r\n[]\n{\ntrue");
+        receive::<(), _>(&mut input).unwrap();
+        assert_eq!(input.position(), 6);
+        assert_eq!(receive::<Value, _>(&mut input).unwrap(), json!([]));
+        assert!(
+            receive::<Value, _>(&mut input)
+                .unwrap_err()
+                .is::<serde_json::Error>()
+        );
+        assert!(receive::<bool, _>(&mut input).unwrap());
+        let eof = receive::<Value, _>(&mut input).unwrap_err();
+        assert!(eof.downcast_ref::<serde_json::Error>().unwrap().is_eof());
+        let mut binary = io::Cursor::new(b"\xff\nnull\n");
+        let e = receive::<Value, _>(&mut binary).unwrap_err();
+        assert_eq!(
+            e.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        receive::<(), _>(&mut binary).unwrap();
+    }
+
+    #[derive(Default)]
+    struct Pipe {
+        bytes: Vec<u8>,
+        flushed: Vec<usize>,
+        stop: Option<usize>,
+        fail_flush: bool,
+    }
+    impl Write for Pipe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let remaining = self.stop.unwrap_or(usize::MAX) - self.bytes.len();
+            if remaining == 0 {
+                return Err(io::Error::other("write"));
+            }
+            let used = remaining.min(bytes.len());
+            self.bytes.extend_from_slice(&bytes[..used]);
+            Ok(used)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushed.push(self.bytes.len());
+            if self.fail_flush {
+                Err(io::Error::other("flush"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn send_preserves_escape_bytes_and_flushes_each_complete_line_once() {
+        let mut pipe = Pipe::default();
+        send(&mut pipe, json!({"error":"A\n\"α\""})).unwrap();
+        let line = "{\"error\":\"A\\n\\\"α\\\"\"}\n";
+        assert_eq!(pipe.bytes, line.as_bytes());
+        send(&mut pipe, json!(null)).unwrap();
+        assert_eq!(pipe.flushed, [line.len(), line.len() + 5]);
+        assert_eq!(&pipe.bytes[line.len()..], b"null\n");
+    }
+
+    #[test]
+    fn send_preserves_partial_bytes_and_never_flushes_after_failed_writes() {
+        for stop in 0..5 {
+            let mut pipe = Pipe {
+                stop: Some(stop),
+                fail_flush: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                send(&mut pipe, json!(null)).unwrap_err().to_string(),
+                "write"
+            );
+            assert_eq!(pipe.bytes, &b"null\n"[..stop]);
+            assert!(pipe.flushed.is_empty());
+        }
+        let mut pipe = Pipe {
+            fail_flush: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            send(&mut pipe, json!(null)).unwrap_err().to_string(),
+            "flush"
+        );
+        assert_eq!(pipe.bytes, b"null\n");
+        assert_eq!(pipe.flushed, [5]);
     }
 }
