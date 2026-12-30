@@ -8082,6 +8082,218 @@ fn make_manifest<'a, V: PackedValue + ArchiveRow<'a>, I: PackIo<V>>(
     Ok(manifest)
 }
 
+// The byte counter is sampled after the manifest and after each module.
+// Unit archives do not flush at these boundaries.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ArchiveSink<V:OverlayPaths>:Sized {
+    type File;
+    type Sizes;
+    type Encoder;
+    spec fn encoded(manifest:&Materialized<V>)->RestoreResult<V,Vec<u8>>;
+    spec fn header(self,name:PathText,mode:u32,bytes:Seq<u8>)->(Self,RestoreResult<V,()>);
+    spec fn opened(self,name:PathText)->(Self,RestoreResult<V,(Self::File,u64,u32)>);
+    spec fn appended(self,name:PathText,file:Self::File,len:u64,mode:u32)->(Self,RestoreResult<V,()>);
+    spec fn flushed(self)->(Self,RestoreResult<V,()>);
+    spec fn length(self)->(Self,RestoreResult<V,u64>);
+    spec fn charged(s:Self::Sizes,name:PathText,bytes:u64)->Self::Sizes;
+    spec fn counts(s:&Self::Sizes)->Map<PathText,u64>;
+    spec fn closed(self)->RestoreResult<V,Self::Encoder>;
+    spec fn ended(encoder:Self::Encoder)->RestoreResult<V,()>;
+
+    fn encode(manifest:&Materialized<V>)->(r:RestoreResult<V,Vec<u8>>)
+        ensures r==Self::encoded(manifest);
+    fn manifest(&mut self,name:&str,mode:u32,bytes:&[u8])->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).header(name@,mode,bytes@);
+    fn open(&mut self,name:&str)->(r:RestoreResult<V,(Self::File,u64,u32)>)
+        ensures (*final(self),r)==old(self).opened(name@);
+    fn append(&mut self,name:&str,file:Self::File,len:u64,mode:u32)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).appended(name@,file,len,mode);
+    fn flush(&mut self)->(r:RestoreResult<V,()>) ensures (*final(self),r)==old(self).flushed();
+    fn bytes(&mut self)->(r:RestoreResult<V,u64>) ensures (*final(self),r)==old(self).length();
+    fn charge(s:&mut Self::Sizes,name:&String,bytes:u64)
+        ensures *final(s)==Self::charged(*old(s),name@,bytes),
+            Self::counts(final(s))==Self::counts(old(s)).insert(name@,bytes);
+    fn close(self)->(r:RestoreResult<V,Self::Encoder>) ensures r==self.closed();
+    fn finish(encoder:Self::Encoder)->(r:RestoreResult<V,()>) ensures r==Self::ended(encoder);
+}
+
+spec fn emitted_files<V:OverlayPaths,W:ArchiveSink<V>>(io:W,items:Seq<V>)
+    ->(W,RestoreResult<V,()>) decreases items.len() {
+    if items.len()==0 {(io,Ok(()))}
+    else {match items[0].text() {
+        None=>(io,Err(V::diagnostic("invalid file name"@))),
+        Some(name)=>match io.opened(name@){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok((file,len,mode)))=>match a.appended(name@,file,len,mode&0o777u32) {
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(()))=>emitted_files(b,items.drop_first()),
+            }
+        }
+    }}
+}
+
+spec fn measured_size<V:OverlayPaths,W:ArchiveSink<V>>(io:W)->(W,RestoreResult<V,u64>){
+    match io.flushed() {(a,Err(e))=>(a,Err(e)),(a,Ok(()))=>a.length()}
+}
+
+spec fn emitted_rows<V:OverlayPaths,W:ArchiveSink<V>>(
+    io:W,rows:ManifestRows<V>,sizes:Option<W::Sizes>,previous:u64,
+)->(W,Option<W::Sizes>,RestoreResult<V,()>) decreases rows.len() {
+    if rows.len()==0 {(io,sizes,Ok(()))}
+    else {
+        let (module,entry)=rows[0];
+        match entry.at("paths"@).list() {
+            None=>(io,sizes,Err(V::diagnostic("missing paths"@))),
+            Some(paths)=>match emitted_files(io,paths@) {
+                (a,Err(e))=>(a,sizes,Err(e)),
+                (a,Ok(()))=>match sizes {
+                    None=>emitted_rows(a,rows.drop_first(),None,previous),
+                    Some(s)=>match measured_size(a) {
+                        (b,Err(e))=>(b,sizes,Err(e)),
+                        (b,Ok(n))=>if n<previous {
+                            (b,sizes,Err(V::diagnostic("compiler archive shrank"@)))
+                        }else {
+                            let next=W::charged(s,module@,(n-previous) as u64);
+                            emitted_rows(b,rows.drop_first(),Some(next),n)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+spec fn emitted_body<V:OverlayPaths,W:ArchiveSink<V>>(
+    io:W,manifest:&Materialized<V>,sizes:Option<W::Sizes>,
+)->(W,Option<W::Sizes>,RestoreResult<V,()>) {
+    match W::encoded(manifest) {
+        Err(e)=>(io,sizes,Err(e)),
+        Ok(data)=>if data.len()==0 || data.len()>134217728 {
+            (io,sizes,Err(V::diagnostic("compiler manifest exceeds limit"@)))
+        }else {match io.header("shard-members.json"@,0o644,data@) {
+            (a,Err(e))=>(a,sizes,Err(e)),
+            (a,Ok(()))=>{
+                let (b,r)=if sizes is Some {measured_size(a)}else{(a,Ok(0u64))};
+                match r {
+                    Err(e)=>(b,sizes,Err(e)),
+                    Ok(n)=>emitted_rows(b,V::members(manifest),sizes,n),
+                }
+            }
+        }}
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ArchiveSink<V: OverlayPaths> {
+    type File;
+    type Sizes;
+    type Encoder;
+    fn encode(manifest: &Materialized<V>) -> RestoreResult<V, Vec<u8>>;
+    fn manifest(&mut self, name: &str, mode: u32, bytes: &[u8]) -> RestoreResult<V, ()>;
+    fn open(&mut self, name: &str) -> RestoreResult<V, (Self::File, u64, u32)>;
+    fn append(&mut self, name: &str, file: Self::File, len: u64, mode: u32) -> RestoreResult<V, ()>;
+    fn flush(&mut self) -> RestoreResult<V, ()>;
+    fn bytes(&mut self) -> RestoreResult<V, u64>;
+    fn charge(s: &mut Self::Sizes, name: &String, bytes: u64);
+    fn close(self) -> RestoreResult<V, Self::Encoder>;
+    fn finish(encoder: Self::Encoder) -> RestoreResult<V, ()>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==emitted_files(*old(io),paths@),
+))]
+fn emit_files<V: OverlayPaths, W: ArchiveSink<V>>(
+    io: &mut W, paths: &[V],
+) -> RestoreResult<V, ()> {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(paths@.skip(0)==paths@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=paths.len(),
+            emitted_files(*old(io),paths@)==emitted_files(*io,paths@.skip(i as int)),
+        decreases paths.len()-i,
+    ))]
+    while i < paths.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=paths@.skip(i as int);
+            assert(left[0]==paths@[i as int]);
+            assert(left.drop_first()==paths@.skip(i as int+1));
+        }
+        let Some(name) = paths[i].as_text() else { return Err(V::problem("invalid file name")) };
+        let (file, len, mode) = io.open(name)?;
+        io.append(name, file, len, mode & 0o777)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==measured_size(*old(io)),
+))]
+fn measure_archive<V: OverlayPaths, W: ArchiveSink<V>>(io: &mut W) -> RestoreResult<V, u64> {
+    io.flush()?;
+    io.bytes()
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),*final(sizes),out)==emitted_rows(*old(io),V::members(rows),*old(sizes),initial),
+))]
+fn emit_rows<V: OverlayPaths, W: ArchiveSink<V>>(
+    io: &mut W, rows: &Materialized<V>, sizes: &mut Option<W::Sizes>, initial: u64,
+) -> RestoreResult<V, ()> {
+    let mut it = V::manifest_rows(rows);
+    let mut previous = initial;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant emitted_rows(*old(io),V::members(rows),*old(sizes),initial)
+            ==emitted_rows(*io,V::remaining(&it),*sizes,previous),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((module, entry)) = V::member(&mut it) else { return Ok(()) };
+        let Some(paths) = entry.get_field("paths").array() else { return Err(V::problem("missing paths")) };
+        emit_files(io, paths)?;
+        if let Some(table) = sizes.as_mut() {
+            let current = measure_archive(io)?;
+            let Some(delta) = current.checked_sub(previous) else {
+                return Err(V::problem("compiler archive shrank"));
+            };
+            W::charge(table, module, delta);
+            previous = current;
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),*final(sizes),out)==emitted_body(*old(io),rows,*old(sizes)),
+))]
+fn emit_body<V: OverlayPaths, W: ArchiveSink<V>>(
+    io: &mut W, rows: &Materialized<V>, sizes: &mut Option<W::Sizes>,
+) -> RestoreResult<V, ()> {
+    let data = W::encode(rows)?;
+    if !crate::compiler_receipts::manifest_allowed(true, true, data.len() as u64) {
+        return Err(V::problem("compiler manifest exceeds limit"));
+    }
+    io.manifest("shard-members.json", 0o644, &data)?;
+    let initial = if sizes.is_some() { measure_archive(io)? } else { 0 };
+    emit_rows(io, rows, sizes, initial)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures ({
+    let (next,after,r)=emitted_body(io,rows,*old(sizes));
+    &&& *final(sizes)==after
+    &&& out==match r {Err(e)=>Err(e),Ok(())=>match next.closed() {Err(e)=>Err(e),Ok(z)=>W::ended(z)}}
+})))]
+fn emit_archive<V: OverlayPaths, W: ArchiveSink<V>>(
+    io: W, rows: &Materialized<V>, sizes: &mut Option<W::Sizes>,
+) -> RestoreResult<V, ()> {
+    let mut writer = io;
+    emit_body(&mut writer, rows, sizes)?;
+    W::finish(writer.close()?)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -11703,7 +11915,7 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary e117c4c1a9b94e9e921df24e289f39861d36aa89a0806ea46161a8e7e528127d Supply the native DLL extension and box errors from the checked member fields and inventory.
+    #[cfg(test)]
     fn declared_paths(
         name: &str,
         member: &Value,
@@ -16696,66 +16908,318 @@ pub mod runtime {
         Ok(())
     }
 
+    struct CompilerTar<'a> {
+        scratch: &'a Scratch,
+        tar: tar::Builder<flate2::write::GzEncoder<fs::File>>,
+    }
+    // verus-boundary d06e56f7ca39157c65f2dbfa2dfe264152d15ed597915d5feaecc0376a233767 Initialize the native GNU tar header with the supplied size and mode and zero mtime.
+    fn output_header(size: u64, mode: u32) -> tar::Header {
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(mode);
+        h.set_size(size);
+        h.set_mtime(0);
+        h
+    }
+    impl<'a> ArchiveSink<Value> for CompilerTar<'a> {
+        type File = fs::File;
+        type Encoder = flate2::write::GzEncoder<fs::File>;
+        type Sizes = &'a mut BTreeMap<String, u64>;
+        // verus-boundary cd06c682d6d984d30dbdc2c91182d9c7c5b82455b21c9f1533ba327b0e8afaf6 Serialize the original ordered manifest through serde_json.
+        fn encode(manifest: &Materialized<Value>) -> Result<Vec<u8>> {
+            Ok(serde_json::to_vec(manifest)?)
+        }
+        // verus-boundary 0623ea5128ade4901f790fa15ffa1fe6b5ca6dd531b3bed8c5abb8f113c760ec Append the supplied manifest bytes to the native tar writer.
+        fn manifest(&mut self, name: &str, mode: u32, bytes: &[u8]) -> Result<()> {
+            Ok(self
+                .tar
+                .append_data(&mut output_header(bytes.len() as u64, mode), name, bytes)?)
+        }
+        // verus-boundary ff1415797983cb46545829941a7c892f6a29be29765a926938b18762d412ec1e Open the private snapshot and read the file size and Unix mode.
+        fn open(&mut self, name: &str) -> Result<(fs::File, u64, u32)> {
+            use std::os::unix::fs::PermissionsExt;
+            let file = fs::File::open(self.scratch.0.join("files").join(name))?;
+            let info = file.metadata()?;
+            Ok((file, info.len(), info.permissions().mode()))
+        }
+        // verus-boundary 5cb5ee2a112c9bfacdb0b017f0792955af519bff896ff4aeda5d89c94041ef7e Append the opened file to the native tar writer with the selected size and mode.
+        fn append(&mut self, name: &str, file: fs::File, len: u64, mode: u32) -> Result<()> {
+            Ok(self
+                .tar
+                .append_data(&mut output_header(len, mode), name, file)?)
+        }
+        // verus-boundary 0bdcf9bb9d8704701159fbf3853ec321fb5f3aa6e4084fcb5dd38c1a50c04ac1 Flush the native gzip stream before measuring it.
+        fn flush(&mut self) -> Result<()> {
+            use std::io::Write;
+            Ok(self.tar.get_mut().flush()?)
+        }
+        // verus-boundary e326615e13cd7584b7e4d4f8c6f27ecfcb301222990fda97f3f00ee24495f646 Read the current length of the compressed output file.
+        fn bytes(&mut self) -> Result<u64> {
+            Ok(self.tar.get_mut().get_ref().metadata()?.len())
+        }
+        // verus-boundary 27ca5b6f58a12d7aa0a6624ae535fe28792b2cfe0fd577271076addd3b036bb2 Insert the measured byte delta under the original module key.
+        fn charge(s: &mut Self::Sizes, name: &String, bytes: u64) {
+            s.insert(name.clone(), bytes);
+        }
+        // verus-boundary 044a9c4e695d09386cbd3c84866aee72fc5121047b3636c08695a98a1bc08f5e Close the native tar stream and return its gzip encoder.
+        fn close(self) -> Result<Self::Encoder> {
+            Ok(self.tar.into_inner()?)
+        }
+        // verus-boundary 2fbc60a95d33f8aae858f1c758c52d6fce492f6c50e8dbad1848ae54b170b36e Finish the native gzip stream and propagate the trailer write error.
+        fn finish(encoder: Self::Encoder) -> Result<()> {
+            encoder.finish()?;
+            Ok(())
+        }
+    }
+    // verus-boundary a57119b5c5d618030fee4b86486c1760ba01290bef8ccda289b2e2526aba950b Open outputs.gz exclusively with the original filename, zero mtime and fast compression, then bind the optional size map to emit_archive.
     fn write_compiler_archive(
         scratch: &Scratch,
         manifest: &BTreeMap<String, Value>,
         key: &str,
         mut sizes: Option<&mut BTreeMap<String, u64>>,
     ) -> Result<PathBuf> {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
         let path = scratch.0.join("outputs.gz");
         let writer = flate2::GzBuilder::new()
             .filename(key)
             .mtime(0)
             .write(fs::File::create_new(&path)?, flate2::Compression::fast());
-        let mut tar = tar::Builder::new(writer);
-        let header = |size, mode| {
-            let mut h = tar::Header::new_gnu();
-            h.set_mode(mode);
-            h.set_size(size);
-            h.set_mtime(0);
-            h
+        let target = CompilerTar {
+            scratch,
+            tar: tar::Builder::new(writer),
         };
-        let data = serde_json::to_vec(manifest)?;
-        if !crate::compiler_receipts::manifest_allowed(true, true, data.len() as u64) {
-            return Err("compiler manifest exceeds limit".into());
-        }
-        tar.append_data(
-            &mut header(data.len() as u64, 0o644),
-            "shard-members.json",
-            data.as_slice(),
-        )?;
-        let mut previous = 0;
-        if sizes.is_some() {
-            tar.get_mut().flush()?;
-            previous = tar.get_mut().get_ref().metadata()?.len();
-        }
-        for (module, entry) in manifest {
-            for path in entry["paths"].as_array().ok_or("missing paths")? {
-                let name = path.as_str().ok_or("invalid file name")?;
-                let file = fs::File::open(scratch.0.join("files").join(name))?;
-                let info = file.metadata()?;
-                tar.append_data(
-                    &mut header(info.len(), info.permissions().mode() & 0o777),
-                    name,
-                    file,
-                )?;
-            }
-            if let Some(sizes) = sizes.as_deref_mut() {
-                tar.get_mut().flush()?;
-                let current = tar.get_mut().get_ref().metadata()?.len();
-                sizes.insert(
-                    module.clone(),
-                    current
-                        .checked_sub(previous)
-                        .ok_or("compiler archive shrank")?,
-                );
-                previous = current;
-            }
-        }
-        tar.into_inner()?.finish()?;
+        emit_archive(target, manifest, &mut sizes.as_deref_mut())?;
         Ok(path)
+    }
+
+    #[test]
+    fn worker_archive_writer_format_and_sizes() -> Result<()> {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let manifest = BTreeMap::from([
+            ("Z".into(), json!({"paths":["z"]})),
+            ("A".into(), json!({"paths":["b","a"]})),
+        ]);
+        for measure in [false, true] {
+            let dir = Scratch::named(&env::temp_dir(), "writer-format")?;
+            let files = dir.0.join("files");
+            fs::create_dir(&files)?;
+            for name in ["z", "a", "b"] {
+                fs::write(files.join(name), name)?;
+                fs::set_permissions(files.join(name), fs::Permissions::from_mode(0o1750))?;
+            }
+            let mut sizes = BTreeMap::from([("keep".to_string(), 7)]);
+            let path =
+                write_compiler_archive(&dir, &manifest, "key", measure.then_some(&mut sizes))?;
+            assert_eq!(path, dir.0.join("outputs.gz"));
+            assert_eq!(sizes["keep"], 7);
+            if measure {
+                assert_eq!(sizes.len(), 3);
+                assert!(sizes["A"] > 0 && sizes["Z"] > 0);
+                assert!(sizes["A"] + sizes["Z"] < fs::metadata(&path)?.len());
+            } else {
+                assert_eq!(sizes.len(), 1);
+            }
+            let raw = fs::read(&path)?;
+            let decoder = flate2::read::GzDecoder::new(raw.as_slice());
+            let header = decoder.header().unwrap();
+            assert_eq!(header.filename(), Some(b"key".as_slice()));
+            assert_eq!(header.mtime(), 0);
+            let mut tar = tar::Archive::new(decoder);
+            let mut rows = Vec::new();
+            for item in tar.entries()? {
+                let mut e = item?;
+                let name = e.path()?.into_owned();
+                assert_eq!(e.header().mtime()?, 0);
+                assert_eq!(
+                    e.header().mode()?,
+                    if rows.is_empty() { 0o644 } else { 0o750 }
+                );
+                let mut bytes = Vec::new();
+                e.read_to_end(&mut bytes)?;
+                assert_eq!(bytes.len() as u64, e.header().size()?);
+                rows.push((name, bytes));
+            }
+            assert_eq!(
+                rows,
+                vec![
+                    (
+                        PathBuf::from("shard-members.json"),
+                        serde_json::to_vec(&manifest)?
+                    ),
+                    ("b".into(), vec![b'b']),
+                    ("a".into(), vec![b'a']),
+                    ("z".into(), vec![b'z'])
+                ]
+            );
+            assert_eq!(
+                write_compiler_archive(&dir, &manifest, "key", None)
+                    .unwrap_err()
+                    .downcast_ref::<std::io::Error>()
+                    .unwrap()
+                    .kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(fs::read(&path)?, raw);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_writer_partial_sizes_and_paths() -> Result<()> {
+        for (bad, reason) in [
+            (json!({}), "missing paths"),
+            (json!({"paths":[false]}), "invalid file name"),
+            (json!({"paths":["missing",false]}), "missing"),
+        ] {
+            let scratch = Scratch::named(&env::temp_dir(), "writer-partial")?;
+            let manifest = BTreeMap::from([
+                ("A".to_string(), json!({"paths":[]})),
+                ("B".to_string(), bad),
+                ("C".to_string(), json!({"paths":[]})),
+            ]);
+            let mut sizes = BTreeMap::new();
+            let err =
+                write_compiler_archive(&scratch, &manifest, "key", Some(&mut sizes)).unwrap_err();
+            if reason == "missing" {
+                assert_eq!(
+                    err.downcast_ref::<std::io::Error>().unwrap().kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            } else {
+                assert_eq!(err.to_string(), reason);
+            }
+            assert_eq!(sizes.keys().collect::<Vec<_>>(), ["A"]);
+            assert!(scratch.0.join("outputs.gz").is_file());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_writer_first_error_and_measurement() -> Result<()> {
+        use std::collections::VecDeque;
+        struct Sink<'a> {
+            calls: &'a mut Vec<&'static str>,
+            fail: usize,
+            counts: VecDeque<u64>,
+        }
+        impl Sink<'_> {
+            fn log(&mut self, step: &'static str) -> Result<()> {
+                self.calls.push(step);
+                if self.calls.len() == self.fail {
+                    return Err(step.into());
+                }
+                Ok(())
+            }
+        }
+        impl ArchiveSink<Value> for Sink<'_> {
+            type File = String;
+            type Encoder = Self;
+            type Sizes = BTreeMap<String, u64>;
+            fn encode(m: &Materialized<Value>) -> Result<Vec<u8>> {
+                if m.is_empty() {
+                    Ok(vec![])
+                } else {
+                    Ok(vec![5])
+                }
+            }
+            fn manifest(&mut self, name: &str, mode: u32, bytes: &[u8]) -> Result<()> {
+                assert_eq!(
+                    (name, mode, bytes),
+                    ("shard-members.json", 0o644, [5].as_slice())
+                );
+                self.log("header")
+            }
+            fn open(&mut self, name: &str) -> Result<(String, u64, u32)> {
+                self.log("open")?;
+                Ok((name.to_owned(), 84, 0o100754))
+            }
+            fn append(&mut self, name: &str, file: String, len: u64, mode: u32) -> Result<()> {
+                assert_eq!(name, file);
+                assert_eq!((len, mode), (84, 0o754));
+                self.log("append")
+            }
+            fn flush(&mut self) -> Result<()> {
+                self.log("flush")
+            }
+            fn bytes(&mut self) -> Result<u64> {
+                self.log("bytes")?;
+                Ok(self.counts.pop_front().unwrap())
+            }
+            fn charge(s: &mut Self::Sizes, name: &String, bytes: u64) {
+                s.insert(name.clone(), bytes);
+            }
+            fn close(mut self) -> Result<Self> {
+                self.log("tar")?;
+                Ok(self)
+            }
+            fn finish(mut encoder: Self) -> Result<()> {
+                encoder.log("finish")
+            }
+        }
+        let rows = BTreeMap::from([
+            ("A".into(), json!({"paths":["a"]})),
+            ("B".into(), json!({"paths":[]})),
+        ]);
+        let expected = [
+            "header", "flush", "bytes", "open", "append", "flush", "bytes", "flush", "bytes",
+            "tar", "finish",
+        ];
+        for fail in 1..=expected.len() + 1 {
+            let mut calls = Vec::new();
+            let mut sizes = Some(BTreeMap::new());
+            let sink = Sink {
+                calls: &mut calls,
+                fail,
+                counts: VecDeque::from([17, 40, 40]),
+            };
+            let result = emit_archive(sink, &rows, &mut sizes);
+            if fail <= expected.len() {
+                assert_eq!(result.unwrap_err().to_string(), expected[fail - 1]);
+                assert_eq!(calls, expected[..fail]);
+            } else {
+                result?;
+                assert_eq!(calls, expected);
+            }
+            let table = sizes.unwrap();
+            assert_eq!(table.get("A").copied(), (fail > 7).then_some(23));
+            assert_eq!(table.get("B").copied(), (fail > 9).then_some(0));
+        }
+        let mut calls = Vec::new();
+        let mut sizes = Some(BTreeMap::new());
+        let sink = Sink {
+            calls: &mut calls,
+            fail: 0,
+            counts: VecDeque::from([17, 40, 39]),
+        };
+        assert_eq!(
+            emit_archive(sink, &rows, &mut sizes)
+                .unwrap_err()
+                .to_string(),
+            "compiler archive shrank"
+        );
+        assert_eq!(calls, expected[..9]);
+        assert_eq!(sizes.unwrap(), BTreeMap::from([("A".into(), 23)]));
+        calls.clear();
+        let sink = Sink {
+            calls: &mut calls,
+            fail: 0,
+            counts: VecDeque::new(),
+        };
+        emit_archive(sink, &rows, &mut None)?;
+        assert_eq!(calls, ["header", "open", "append", "tar", "finish"]);
+        calls.clear();
+        let sink = Sink {
+            calls: &mut calls,
+            fail: 0,
+            counts: VecDeque::new(),
+        };
+        assert_eq!(
+            emit_archive(sink, &BTreeMap::new(), &mut None)
+                .unwrap_err()
+                .to_string(),
+            "compiler manifest exceeds limit"
+        );
+        assert!(calls.is_empty());
+        Ok(())
     }
 
     fn pack_unit(args: &[OsString], publish: bool) -> Result<Value> {
