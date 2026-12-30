@@ -6535,6 +6535,794 @@ fn manifest_files<'a,V: ManifestValue + ArchiveRow<'a>>(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+type TraceMap = Map<Seq<u8>,TraceOutputs>;
+trait InventoryStream<V:ManifestValue>:Sized {
+    type Entry;
+    type Limited;
+    type Traces:TraceIndex;
+    spec fn left(&self)->Seq<RestoreResult<V,Self::Entry>>;
+    spec fn file(e:&Self::Entry)->bool;
+    spec fn key(e:&Self::Entry)->Seq<u8>;
+    spec fn bytes(e:&Self::Entry)->u64;
+    spec fn decoded(e:Self::Entry)->RestoreResult<V,Materialized<V>>;
+    spec fn limited(e:Self::Entry,n:u64)->Self::Limited;
+    spec fn probed(s:Self::Limited)->(Self::Limited,Option<TraceOutputs>);
+    spec fn drained(s:Self::Limited)->RestoreResult<V,u64>;
+    fn next_item(&mut self)->(r:Option<RestoreResult<V,Self::Entry>>)
+        ensures match r {
+            None=>old(self).left().len()==0,
+            Some(item)=>old(self).left().len()>0 && item==old(self).left()[0]
+                && final(self).left()==old(self).left().drop_first(),
+        };
+    fn regular(e:&Self::Entry)->(ok:bool) ensures ok==Self::file(e);
+    fn named(e:&Self::Entry,name:&[u8])->(ok:bool) ensures ok==(Self::key(e)==name@);
+    fn ends(e:&Self::Limited,suffix:&[u8])->(ok:bool) ensures
+        ok==(Self::stream_key(e).len()>=suffix.len() && Self::stream_key(e).skip(Self::stream_key(e).len()-suffix.len())==suffix@);
+    fn size(e:&Self::Entry)->(n:u64) ensures n==Self::bytes(e);
+    fn decode(e:Self::Entry)->(r:RestoreResult<V,Materialized<V>>) ensures r==Self::decoded(e);
+    fn remove(e:&Self::Entry,paths:&mut ArchiveFiles)->(ok:bool)
+        ensures ok==old(paths).deep_view().contains(Self::key(e)),
+            final(paths).deep_view()==old(paths).deep_view().remove(Self::key(e));
+    fn empty(paths:&ArchiveFiles)->(ok:bool) ensures ok==(paths.deep_view()==Set::empty());
+    fn traces()->(m:Self::Traces) ensures m.data()==Map::empty();
+    fn limit(e:Self::Entry,n:u64)->(s:Self::Limited) ensures s==Self::limited(e,n), Self::stream_key(&s)==Self::key(&e);
+    fn probe(s:&mut Self::Limited)->(t:Option<TraceOutputs>)
+        ensures (*final(s),t)==Self::probed(*old(s)), Self::stream_key(final(s))==Self::stream_key(old(s));
+    fn record(m:&mut Self::Traces,s:&Self::Limited,t:TraceOutputs)
+        ensures final(m).data()==old(m).data().insert(Self::stream_key(s),t);
+    spec fn stream_key(s:&Self::Limited)->Seq<u8>;
+    fn drain(s:Self::Limited)->(r:RestoreResult<V,u64>) ensures r==Self::drained(s);
+}
+
+spec fn process_item<V:ManifestValue,S:InventoryStream<V>>(entry:S::Entry,verify:bool,traces:TraceMap)
+    ->RestoreResult<V,TraceMap> {
+    let path=S::key(&entry);
+    let stream=S::limited(entry,S::bytes(&entry));
+    let suffix=".trace".spec_bytes();
+    let (after,next)=if verify && path.len()>=suffix.len() && path.skip(path.len()-suffix.len())==suffix{
+        let (s,t)=S::probed(stream);
+        (s,match t {None=>traces,Some(desc)=>traces.insert(path,desc)})
+    } else {(stream,traces)};
+    match S::drained(after){
+        Err(e)=>Err(e),
+        Ok(n)=>if n!=0 {Err(V::diagnostic("truncated compiler archive"@))} else {Ok(next)},
+    }
+}
+spec fn walked<V:ManifestValue,S:InventoryStream<V>>(
+    items:Seq<RestoreResult<V,S::Entry>>,paths:Set<Seq<u8>>,verify:bool,traces:TraceMap,
+)->RestoreResult<V,TraceMap> decreases items.len() {
+    if items.len()==0 {
+        if paths==Set::empty(){Ok(traces)}else{Err(V::diagnostic("missing compiler archive entries"@))}
+    } else {match items[0] {
+        Err(e)=>Err(e),
+        Ok(entry)=>{
+            let key=S::key(&entry);
+            if !S::file(&entry) || !paths.contains(key){Err(V::diagnostic("invalid compiler archive entry"@))}
+            else {match process_item::<V,S>(entry,verify,traces) {
+                Err(e)=>Err(e),
+                Ok(next)=>walked::<V,S>(items.drop_first(),paths.remove(key),verify,next),
+            }}
+        }
+    }}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait InventoryStream<V: ManifestValue>: Sized {
+    type Entry;
+    type Limited;
+    type Traces: TraceIndex;
+    fn next_item(&mut self) -> Option<RestoreResult<V, Self::Entry>>;
+    fn regular(e: &Self::Entry) -> bool;
+    fn named(e: &Self::Entry, name: &[u8]) -> bool;
+    fn ends(e: &Self::Limited, suffix: &[u8]) -> bool;
+    fn size(e: &Self::Entry) -> u64;
+    fn decode(e: Self::Entry) -> RestoreResult<V, Materialized<V>>;
+    fn remove(e: &Self::Entry, paths: &mut ArchiveFiles<'_>) -> bool;
+    fn empty(paths: &ArchiveFiles<'_>) -> bool;
+    fn traces() -> Self::Traces;
+    fn limit(e: Self::Entry, n: u64) -> Self::Limited;
+    fn probe(s: &mut Self::Limited) -> Option<TraceOutputs>;
+    fn record(m: &mut Self::Traces, s: &Self::Limited, t: TraceOutputs);
+    fn drain(s: Self::Limited) -> RestoreResult<V, u64>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    process_item::<V,S>(entry,check,prior.data())==match out {Err(e)=>Err(e),Ok(m)=>Ok(m.data())},
+))]
+fn read_inventory_item<V: ManifestValue, S: InventoryStream<V>>(
+    entry: S::Entry, check: bool, prior: S::Traces,
+) -> RestoreResult<V, S::Traces> {
+    let size = S::size(&entry);
+    let mut stream = S::limit(entry, size);
+    let mut traces = prior;
+    if check && S::ends(&stream, ".trace".as_bytes()) {
+        // Unusable output metadata only affects a selected module. Still drain this entry.
+        if let Some(outputs) = S::probe(&mut stream) {
+            S::record(&mut traces, &stream, outputs);
+        }
+    }
+    if S::drain(stream)? != 0 {
+        return Err(V::problem("truncated compiler archive"));
+    }
+    Ok(traces)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    walked::<V,S>(reader.left(),files.deep_view(),check,Map::empty())==
+        match out {Err(e)=>Err(e),Ok(m)=>Ok(m.data())},
+))]
+fn check_inventory_entries<V: ManifestValue, S: InventoryStream<V>>(
+    reader: S, files: ArchiveFiles<'_>, check: bool,
+) -> RestoreResult<V, S::Traces> {
+    let mut entries = reader;
+    let mut paths = files;
+    let mut traces = S::traces();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant walked::<V,S>(reader.left(),files.deep_view(),check,Map::empty())==
+            walked::<V,S>(entries.left(),paths.deep_view(),check,traces.data()),
+        decreases entries.left().len(),
+    ))]
+    loop {
+        let Some(next) = entries.next_item() else {
+            if !S::empty(&paths) {
+                return Err(V::problem("missing compiler archive entries"));
+            }
+            return Ok(traces);
+        };
+        let entry = next?;
+        if !inventory_entry(S::regular(&entry), S::remove(&entry, &mut paths)) {
+            return Err(V::problem("invalid compiler archive entry"));
+        }
+        traces = read_inventory_item::<V, S>(entry, check, traces)?;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn inventory_check<V:ManifestValue,S:InventoryStream<V>>(
+    items:Seq<RestoreResult<V,S::Entry>>,row:&V,combined:bool,host:PathText,dest:bool,request:Option<bool>,
+)->RestoreResult<V,(Materialized<V>,bool,TraceMap)> {
+    if items.len()==0 {Err(V::diagnostic("missing shard manifest"@))}
+    else {match items[0] {
+        Err(e)=>Err(e),
+        Ok(first)=>if !S::file(&first) || S::key(&first)!="shard-members.json".spec_bytes()
+            || S::bytes(&first)==0 || S::bytes(&first)>134217728 {Err(V::diagnostic("invalid shard manifest"@))}
+        else {match S::decoded(first){
+            Err(e)=>Err(e),
+            Ok(m)=>{
+                let rows=V::members(&m);
+                let check=match identity_result(row,rows) {
+                    Err(e)=>Err(e),
+                    Ok(())=>archive_inventory(Set::empty(),rows,combined,host),
+                };
+                match check {
+                    Err(e)=>Err(e),
+                    Ok(paths)=>if dest && request is None {Err(V::diagnostic("missing stage request"@))}
+                    else {
+                        let verify=dest || request==Some(true);
+                        match walked::<V,S>(items.drop_first(),paths,verify,Map::empty()){
+                            Err(e)=>Err(e),
+                            Ok(t)=>Ok((m,verify,t)),
+                        }
+                    },
+                }
+            }
+        }},
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    inventory_check::<V,S>(reader.left(),row,combined,host@,dest,request)==
+        match out {Err(e)=>Err(e),Ok((m,v,t))=>Ok((m,v,t.data()))},
+))]
+fn scan_inventory<V: ManifestValue + for<'a> ArchiveRow<'a>, S: InventoryStream<V>>(
+    reader: S, row: &V, combined: bool, host: &str, dest: bool, request: Option<bool>,
+) -> RestoreResult<V, (Materialized<V>, bool, S::Traces)> {
+    let mut entries = reader;
+    let Some(first) = entries.next_item() else { return Err(V::problem("missing shard manifest")) };
+    let first = first?;
+    if !crate::compiler_receipts::manifest_allowed(
+        S::regular(&first), S::named(&first, "shard-members.json".as_bytes()), S::size(&first),
+    ) {
+        return Err(V::problem("invalid shard manifest"));
+    }
+    let manifest = S::decode(first)?;
+    let paths = manifest_files(row, &manifest, combined, host)?;
+    let verify = inspect_verification::<V>(dest, request)?;
+    let traces = check_inventory_entries::<V, S>(entries, paths, verify)?;
+    Ok((manifest, verify, traces))
+}
+
+// Only parse the private copy whose complete compressed digest was checked.
+struct PrivateCopy<'a,V,P,W> {
+    row: &'a V,
+    digest: &'a str,
+    combined: bool,
+    restore: bool,
+    destination: Option<P>,
+    stage: W,
+    copy: P,
+}
+type CheckedCopy<'a,V,I> = PrivateCopy<'a,V,<I as CopyIo<V>>::Location,<I as CopyIo<V>>::Scratch>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait CopyIo<V:ManifestValue>: Sized {
+    type Arg;
+    type Location;
+    type Scratch;
+    type Parent: ?Sized;
+    spec fn stat(self)->(Self,RestoreResult<V,(bool,u64)>);
+    spec fn absolute(self,path:&Self::Arg)->(Self,RestoreResult<V,Self::Location>);
+    spec fn exists(self,path:&Self::Location)->(Self,RestoreResult<V,bool>);
+    spec fn parent(path:&Self::Location)->Option<&Self::Parent>;
+    spec fn created(self,path:Option<&Self::Parent>)->(Self,RestoreResult<V,Self::Scratch>);
+    spec fn allocated(self,stage:&Self::Scratch,size:u64)->(Self,RestoreResult<V,()>);
+    spec fn copied(self,stage:&Self::Scratch,limit:u64)->(Self,RestoreResult<V,Self::Location>);
+    spec fn verified(self,copy:&Self::Location,size:u64,digest:&str)->(Self,RestoreResult<V,bool>);
+    spec fn unit_fields(row:&V)->ArchiveFields;
+    spec fn header(self,copy:&Self::Location,fp:&str)->(Self,RestoreResult<V,()>);
+    fn metadata(&mut self)->(r:RestoreResult<V,(bool,u64)>) ensures (*final(self),r)==old(self).stat();
+    fn resolve(&mut self,path:&Self::Arg)->(r:RestoreResult<V,Self::Location>)
+        ensures (*final(self),r)==old(self).absolute(path);
+    fn present(&mut self,path:&Self::Location)->(r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==old(self).exists(path);
+    fn parent_dir(path:&Self::Location)->(dir:Option<&Self::Parent>) ensures dir==Self::parent(path);
+    fn in_directory(&mut self,path:&Self::Parent)->(r:RestoreResult<V,Self::Scratch>)
+        ensures (*final(self),r)==old(self).created(Some(path));
+    fn temporary(&mut self)->(r:RestoreResult<V,Self::Scratch>)
+        ensures (*final(self),r)==old(self).created(None);
+    fn space(&mut self,stage:&Self::Scratch,size:u64)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).allocated(stage,size);
+    fn duplicate(&mut self,stage:&Self::Scratch,limit:u64)->(r:RestoreResult<V,Self::Location>)
+        ensures (*final(self),r)==old(self).copied(stage,limit);
+    fn matches(&mut self,copy:&Self::Location,size:u64,digest:&str)->(r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==old(self).verified(copy,size,digest);
+    fn identity<'a>(row:&'a V)->(r:RestoreResult<V,Option<&'a str>>)
+        ensures r==match expected_unit(&Self::unit_fields(row)) {
+            Err(e)=>Err(V::diagnostic(e@)),Ok(fp)=>Ok(fp),
+        };
+    fn check_header(&mut self,copy:&Self::Location,fp:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).header(copy,fp);
+}
+spec fn resolve_stage<V:ManifestValue,I:CopyIo<V>>(io:I,dest:Option<(&I::Arg,bool)>)
+    ->(I,RestoreResult<V,(Option<I::Location>,bool)>) {
+    match dest {
+        None=>(io,Ok((None,false))),
+        Some((path,restore))=>{
+            let (after,r)=io.absolute(path);
+            match r {
+                Err(e)=>(after,Err(e)),
+                Ok(dir)=>{
+                    let (next,q)=if restore {(after,Ok(false))}else{after.exists(&dir)};
+                    (next,match q {
+                        Err(e)=>Err(e),
+                        Ok(true)=>Err(V::diagnostic("compiler staging destination exists"@)),
+                        Ok(false)=>Ok((Some(dir),restore)),
+                    })
+                }
+            }
+        }
+    }
+}
+spec fn private_bytes<V:ManifestValue,I:CopyIo<V>>(
+    io:I,stage:&I::Scratch,row:&V,size:u64,digest:&str,
+)->(I,RestoreResult<V,I::Location>) {
+    let (after,r)=io.copied(stage,if size==u64::MAX{size}else{(size+1) as u64});
+    match r {
+        Err(e)=>(after,Err(e)),
+        Ok(copy)=>{
+            let (next,v)=after.verified(&copy,size,digest);
+            match v {
+                Err(e)=>(next,Err(e)),
+                Ok(false)=>(next,Err(V::diagnostic("compiler archive digest mismatch"@))),
+                Ok(true)=>match expected_unit(&I::unit_fields(row)){
+                    Err(e)=>(next,Err(V::diagnostic(e@))),
+                    Ok(None)=>(next,Ok(copy)),
+                    Ok(Some(fp))=>{
+                        let (end,r)=next.header(&copy,fp);
+                        (end,match r {Err(e)=>Err(e),Ok(())=>Ok(copy)})
+                    },
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait CopyIo<V: ManifestValue>: Sized {
+    type Arg;
+    type Location;
+    type Scratch;
+    type Parent: ?Sized;
+    fn metadata(&mut self) -> RestoreResult<V, (bool, u64)>;
+    fn resolve(&mut self, path: &Self::Arg) -> RestoreResult<V, Self::Location>;
+    fn present(&mut self, path: &Self::Location) -> RestoreResult<V, bool>;
+    fn parent_dir(path: &Self::Location) -> Option<&Self::Parent>;
+    fn in_directory(&mut self, path: &Self::Parent) -> RestoreResult<V, Self::Scratch>;
+    fn temporary(&mut self) -> RestoreResult<V, Self::Scratch>;
+    fn space(&mut self, stage: &Self::Scratch, size: u64) -> RestoreResult<V, ()>;
+    fn duplicate(&mut self, stage: &Self::Scratch, limit: u64) -> RestoreResult<V, Self::Location>;
+    fn matches(&mut self, copy: &Self::Location, size: u64, digest: &str) -> RestoreResult<V, bool>;
+    fn identity(row: &V) -> RestoreResult<V, Option<&str>>;
+    fn check_header(&mut self, copy: &Self::Location, fp: &str) -> RestoreResult<V, ()>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==resolve_stage::<V,I>(*old(io),dest),
+))]
+fn resolve_destination<V: ManifestValue, I: CopyIo<V>>(
+    io: &mut I, dest: Option<(&I::Arg, bool)>,
+) -> RestoreResult<V, (Option<I::Location>, bool)> {
+    let Some((path, restore)) = dest else { return Ok((None, false)) };
+    let dir = io.resolve(path)?;
+    if !restore && io.present(&dir)? {
+        return Err(V::problem("compiler staging destination exists"));
+    }
+    Ok((Some(dir), restore))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==private_bytes(*old(io),stage,row,size,digest),
+))]
+fn duplicate_archive<V: ManifestValue, I: CopyIo<V>>(
+    io: &mut I, stage: &I::Scratch, row: &V, size: u64, digest: &str,
+) -> RestoreResult<V, I::Location> {
+    let copy = io.duplicate(stage, size.saturating_add(1))?;
+    if !io.matches(&copy, size, digest)? {
+        return Err(V::problem("compiler archive digest mismatch"));
+    }
+    if let Some(fp) = I::identity(row)? {
+        io.check_header(&copy, fp)?;
+    }
+    Ok(copy)
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn prepared_data<'a,V:ManifestValue,I:CopyIo<V>>(
+    io:I,row:&'a V,size:u64,digest:&'a str,combined:bool,dest:Option<(&I::Arg,bool)>,
+)->(I,RestoreResult<V,CheckedCopy<'a,V,I>>) {
+    let (after,loc)=resolve_stage::<V,I>(io,dest);
+    match loc {
+        Err(e)=>(after,Err(e)),
+        Ok((destination,restore))=>{
+            let (next,tmp)=match destination {
+                None=>after.created(None),
+                Some(dir)=>match I::parent(&dir) {
+                    None=>(after,Err(V::diagnostic("missing compiler staging parent"@))),
+                    Some(p)=>after.created(Some(p)),
+                },
+            };
+            match tmp {
+                Err(e)=>(next,Err(e)),
+                Ok(stage)=>{
+                    let (ready,r)=if destination is Some {next.allocated(&stage,size)} else {(next,Ok(()))};
+                    match r {
+                        Err(e)=>(ready,Err(e)),
+                        Ok(())=>{
+                            let (end,bytes)=private_bytes(ready,&stage,row,size,digest);
+                            (end,match bytes {
+                                Err(e)=>Err(e),
+                                Ok(copy)=>Ok(PrivateCopy{row,digest,combined,restore,destination,stage,copy}),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn prepared_archive<'a,V:ManifestValue,I:CopyIo<V>>(
+    io:I,rows:&'a V,key:&str,dest:Option<(&I::Arg,bool)>,
+)->(I,RestoreResult<V,CheckedCopy<'a,V,I>>) {
+    if rows.item(key@) is None {(io,Err(V::diagnostic("unknown archive owner"@)))}
+    else {
+        let row=rows.at(key@);
+        match row.byte_count(){
+            None=>(io,Err(V::diagnostic("missing archive size"@))),
+            Some(size)=>match row.at("sha256"@).text() {
+                None=>(io,Err(V::diagnostic("invalid sha256"@))),
+                Some(digest)=>{
+                    let kind=row.at("artifact_kind"@).text();
+                    let combined=row.item("artifact_kind"@) is None ||
+                        (kind is Some && kind.unwrap()@=="combined"@);
+                    let (next,r)=io.stat();
+                    match r {
+                        Err(e)=>(next,Err(e)),
+                        Ok((regular,len))=>if !(combined || (kind is Some && kind.unwrap()@=="compiler"@)) || !regular ||
+                            size==0 || size!=len || !archive_hex(digest) {
+                            (next,Err(V::diagnostic("invalid compiler archive metadata"@)))
+                        } else {prepared_data(next,row,size,digest,combined,dest)},
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==prepared_data(*old(io),row,size,digest,combined,dest),
+))]
+fn prepare_data<'a, V: ManifestValue, I: CopyIo<V>>(
+    io: &mut I, row: &'a V, size: u64, digest: &'a str, combined: bool, dest: Option<(&I::Arg, bool)>,
+) -> RestoreResult<V, CheckedCopy<'a, V, I>> {
+    let (destination, restore) = resolve_destination::<V, I>(io, dest)?;
+    let stage = match &destination {
+        Some(dir) => {
+            let Some(parent) = I::parent_dir(dir) else {
+                return Err(V::problem("missing compiler staging parent"));
+            };
+            io.in_directory(parent)?
+        }
+        None => io.temporary()?,
+    };
+    if destination.is_some() {
+        io.space(&stage, size)?;
+    }
+    let copy = duplicate_archive(io, &stage, row, size, digest)?;
+    Ok(PrivateCopy { row, digest, combined, restore, destination, stage, copy })
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==prepared_archive(*old(io),rows,key,dest),
+))]
+fn prepare_archive<'a, V: ManifestValue, I: CopyIo<V>>(
+    io: &mut I, rows: &'a V, key: &str, dest: Option<(&I::Arg, bool)>,
+) -> RestoreResult<V, CheckedCopy<'a, V, I>> {
+    if !rows.has_field(key) {
+        return Err(V::problem("unknown archive owner"));
+    }
+    let row = rows.get_field(key);
+    let Some(size) = row.archive_size() else { return Err(V::problem("missing archive size")) };
+    let Some(digest) = row.get_field("sha256").as_text() else { return Err(V::problem("invalid sha256")) };
+    let kind = if row.has_field("artifact_kind") {
+        row.get_field("artifact_kind").as_text()
+    } else {
+        Some("combined")
+    };
+    let (regular, len) = io.metadata()?;
+    let combined = matches!(kind, Some(value) if value == "combined");
+    if !archive_allowed(combined || matches!(kind, Some(value) if value == "compiler"), regular, size, len)
+        || !receipt_metadata(true, size, digest.as_bytes())
+    {
+        return Err(V::problem("invalid compiler archive metadata"));
+    }
+    prepare_data(io, row, size, digest, combined, dest)
+}
+
+type ReportFiles<'a> = std::collections::BTreeMap<&'a str, [String; 3]>;
+type ReportIter<'a> = std::collections::btree_set::Iter<'a, &'a str>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReportValue:ManifestValue {
+    spec fn left_names<'a>(it:&ReportIter<'a>)->Seq<&'a str>;
+    spec fn selected_reports(files:&ReportFiles)->Self;
+    spec fn members_receipt(files:&ReportFiles)->Self;
+    spec fn archive_receipt(digest:PathText,manifest:&Materialized<Self>)->Self;
+    spec fn row<'a>(manifest:&'a Materialized<Self>,name:&str)->Option<&'a Self>;
+    fn report_names<'a>(names:&'a BuildRoots<'a>)->(it:ReportIter<'a>)
+        ensures Self::left_names(&it)==Self::ordered(names@),Self::left_names(&it).to_set()==names@;
+    fn next_name<'a>(it:&mut ReportIter<'a>)->(r:Option<&'a str>)
+        ensures match r {
+            None=>Self::left_names(old(it)).len()==0,
+            Some(name)=>Self::left_names(old(it)).len()>0 && name==Self::left_names(old(it))[0] &&
+                Self::left_names(final(it))==Self::left_names(old(it)).drop_first(),
+        };
+    fn lookup_member<'a>(manifest:&'a Materialized<Self>,name:&str)->(r:Option<&'a Self>)
+        ensures r==Self::row(manifest,name);
+    fn remember_report<'a>(files:&mut ReportFiles<'a>,name:&'a str,paths:[String;3])
+        ensures final(files)@==old(files)@.insert(name,paths);
+    fn selection(files:&ReportFiles)->(v:Self) ensures v==Self::selected_reports(files);
+    fn proof_list(files:&ReportFiles)->(v:Self) ensures v==Self::members_receipt(files);
+    fn inventory(digest:&str,manifest:&Materialized<Self>)->(v:Self) ensures v==Self::archive_receipt(digest@,manifest);
+}
+trait ReportStage<V:ReportValue>:InstallIo<V> {
+    spec fn staged(self,copy:&Self::Dir,root:&Self::Dir,selection:&V,verify:bool)->(Self,RestoreResult<V,()>);
+    fn stage_reports(&mut self,copy:&Self::Dir,root:&Self::Dir,selection:&V,verify:bool)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).staged(copy,root,selection,verify);
+}
+
+spec fn report_triplet(name:&str,paths:[String;3])->bool {
+    let zip="lean-inspector/modules/"@+name@+".zip"@;
+    paths[0]@==zip && paths[1]@==zip+".hash"@ && paths[2]@==zip+".trace"@
+}
+spec fn report_ok<V:ReportValue>(m:&Materialized<V>,combined:bool,name:&str)->bool {
+    combined && match V::row(m,name){
+        None=>false,
+        Some(row)=>row.at("report"@).shape()==JsonShape::Bool(true),
+    }
+}
+spec fn all_reports<V:ReportValue>(m:&Materialized<V>,combined:bool,names:Set<&str>)->bool {
+    forall|name:&str| names.contains(name) ==> report_ok(m,combined,name)
+}
+spec fn correct_reports(files:&ReportFiles,names:Set<&str>)->bool {
+    files@.dom()==names && forall|name:&str| names.contains(name) ==> report_triplet(name,files@[name])
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ReportValue: ManifestValue {
+    fn report_names<'a>(names: &'a BuildRoots<'a>) -> ReportIter<'a>;
+    fn next_name<'a>(it: &mut ReportIter<'a>) -> Option<&'a str>;
+    fn lookup_member<'a>(manifest: &'a Materialized<Self>, name: &str) -> Option<&'a Self>;
+    fn remember_report<'a>(files: &mut ReportFiles<'a>, name: &'a str, paths: [String; 3]);
+    fn selection(files: &ReportFiles<'_>) -> Self;
+    fn proof_list(files: &ReportFiles<'_>) -> Self;
+    fn inventory(digest: &str, manifest: &Materialized<Self>) -> Self;
+}
+#[cfg(not(verus_keep_ghost))]
+trait ReportStage<V: ReportValue>: InstallIo<V> {
+    fn stage_reports(&mut self, copy: &Self::Dir, root: &Self::Dir, selection: &V, verify: bool) -> RestoreResult<V, ()>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match out {
+        Ok(files)=>all_reports(manifest,combined,names@) && correct_reports(&files,names@),
+        Err(e)=>!all_reports(manifest,combined,names@) && e==V::diagnostic("missing combined report member"@),
+    },
+))]
+fn report_files<'a, V: ReportValue>(
+    manifest: &Materialized<V>, combined: bool, names: &'a BuildRoots<'a>,
+) -> RestoreResult<V, ReportFiles<'a>> {
+    let mut files = ReportFiles::new();
+    let mut it = V::report_names(names);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant names@==files@.dom().union(V::left_names(&it).to_set()),
+            correct_reports(&files,files@.dom()), all_reports(manifest,combined,files@.dom()),
+        decreases V::left_names(&it).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<Seq<&str>> = verus_exec_expr!(Ghost(V::left_names(&it)));
+        let Some(name) = V::next_name(&mut it) else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_seqs_equal!(prior@,Seq::<&str>::empty());
+                vstd::assert_sets_equal!(names@,files@.dom());
+            }
+            return Ok(files);
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest=V::left_names(&it);
+            vstd::assert_seqs_equal!(prior@,seq![name]+rest);
+            vstd::assert_sets_equal!(prior@.to_set(),rest.to_set().insert(name));
+            assert(names@.contains(name));
+        }
+        if !combined || !matches!(V::lookup_member(manifest, name), Some(m)
+            if matches!(m.get_field("report").json_shape(), JsonShape::Bool(true))) {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(!report_ok(manifest,combined,name)); }
+            return Err(V::problem("missing combined report member"));
+        }
+        // The manifest check required this triplet before report extraction.
+        let mut zip = with_suffix("lean-inspector/modules/", name);
+        zip.push_str(".zip");
+        let hash = with_suffix(&zip, ".hash");
+        let trace = with_suffix(&zip, ".trace");
+        V::remember_report(&mut files, name, [zip, hash, trace]);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn completed_report<V:ReportValue,I:ReportStage<V>>(
+    io:I,files:&ReportFiles,copy:&I::Dir,root:&I::Dir,source:&str,
+)->(I,RestoreResult<V,V>) {
+    let (next,r)=io.staged(copy,root,&V::selected_reports(files),true);
+    match r {
+        Err(e)=>(next,Err(e)),
+        Ok(())=>{
+            let (after,r)=next.verified(source);
+            (after,match r {Err(e)=>Err(e),Ok(())=>Ok(V::members_receipt(files))})
+        }
+    }
+}
+spec fn report_result<V:ReportValue,I:ReportStage<V>>(
+    io:I,manifest:&Materialized<V>,digest:&str,combined:bool,copy:&I::Dir,source:&str,
+    reports:Option<(&BuildRoots,&I::Dir)>,after:I,out:RestoreResult<V,V>,
+)->bool {
+    match reports {
+        None=>{
+            let (next,r)=io.verified(source);
+            after==next && out==match r {Err(e)=>Err(e),Ok(())=>Ok(V::archive_receipt(digest@,manifest))}
+        }
+        Some((names,root))=>if all_reports(manifest,combined,names@) {
+            exists|files:ReportFiles| correct_reports(&files,names@)
+                && (after,out)==completed_report::<V,I>(io,&files,copy,root,source)
+        } else {after==io && out==Err(V::diagnostic("missing combined report member"@))},
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==completed_report::<V,I>(*old(io),files,copy,root,source),
+))]
+fn submit_report<V: ReportValue, I: ReportStage<V>>(
+    io: &mut I, files: &ReportFiles<'_>, copy: &I::Dir, root: &I::Dir, source: &str,
+) -> RestoreResult<V, V> {
+    io.stage_reports(copy, root, &V::selection(files), true)?;
+    io.checkout(source)?;
+    Ok(V::proof_list(files))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    report_result(*old(io),manifest,digest,combined,copy,source,reports,*final(io),out),
+))]
+fn reports_or_members<V: ReportValue, I: ReportStage<V>>(
+    io: &mut I, manifest: &Materialized<V>, digest: &str, combined: bool, copy: &I::Dir,
+    source: &str, reports: Option<(&BuildRoots<'_>, &I::Dir)>,
+) -> RestoreResult<V, V> {
+    if let Some((names, root)) = reports {
+        let files = report_files(manifest, combined, names)?;
+        return submit_report(io, &files, copy, root, source);
+    }
+    let result = V::inventory(digest, manifest);
+    io.checkout(source)?;
+    Ok(result)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ArchiveInput<V:ReportValue>:CopyIo<V> {
+    type Decoder;
+    type Traces:TraceIndex;
+    spec fn stage_path(stage:&Self::Scratch)->&Self::Location;
+    fn stage_dir(stage:&Self::Scratch)->(path:&Self::Location) ensures path==Self::stage_path(stage);
+    spec fn opened(copy:&Self::Location)->RestoreResult<V,Self::Decoder>;
+    spec fn finished(d:Self::Decoder)->RestoreResult<V,()>;
+    fn open_copy(copy:&Self::Location)->(r:RestoreResult<V,Self::Decoder>)
+        ensures r==Self::opened(copy);
+    fn finish(d:Self::Decoder)->(r:RestoreResult<V,()>) ensures r==Self::finished(d);
+}
+trait BorrowEntries<'a,V:ReportValue>:ArchiveInput<V> {
+    type Stream:InventoryStream<V,Traces=Self::Traces>;
+    spec fn borrowed(d:Self::Decoder)->(Self::Decoder,RestoreResult<V,Self::Stream>);
+    fn entries(d:&'a mut Self::Decoder)->(r:RestoreResult<V,Self::Stream>)
+        ensures (*final(d),r)==Self::borrowed(*old(d));
+}
+spec fn private_inventory<'a,V:ReportValue,I:BorrowEntries<'a,V>>(
+    p:&CheckedCopy<V,I>,host:&str,request:Option<bool>,
+)->RestoreResult<V,(Materialized<V>,bool,TraceMap)> {
+    match I::opened(&p.copy){
+        Err(e)=>Err(e),
+        Ok(d)=>{
+            let (end,r)=I::borrowed(d);
+            match r {
+                Err(e)=>Err(e),
+                Ok(stream)=>match inventory_check::<V,I::Stream>(
+                    stream.left(),p.row,p.combined,host@,p.destination is Some,request,
+                ){
+                    Err(e)=>Err(e),
+                    Ok(data)=>match I::finished(end){Err(e)=>Err(e),Ok(())=>Ok(data)},
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ArchiveInput<V: ReportValue>: CopyIo<V> {
+    type Decoder;
+    type Traces: TraceIndex;
+    fn stage_dir(stage: &Self::Scratch) -> &Self::Location;
+    fn open_copy(copy: &Self::Location) -> RestoreResult<V, Self::Decoder>;
+    fn finish(d: Self::Decoder) -> RestoreResult<V, ()>;
+}
+#[cfg(not(verus_keep_ghost))]
+trait BorrowEntries<'a, V: ReportValue>: ArchiveInput<V> {
+    type Stream: InventoryStream<V, Traces = Self::Traces>;
+    fn entries(d: &'a mut Self::Decoder) -> RestoreResult<V, Self::Stream>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    private_inventory::<V,I>(p,host,request)==match out {
+        Err(e)=>Err(e),Ok((m,v,t))=>Ok((m,v,t.data())),
+    },
+))]
+fn read_private<V: ReportValue + for<'a> ArchiveRow<'a>, I: for<'a> BorrowEntries<'a, V>>(
+    p: &CheckedCopy<'_, V, I>, host: &str, request: Option<bool>,
+) -> RestoreResult<V, (Materialized<V>, bool, I::Traces)> {
+    let mut decoder = I::open_copy(&p.copy)?;
+    let data = scan_inventory(
+        I::entries(&mut decoder)?, p.row, p.combined, host, p.destination.is_some(), request,
+    )?;
+    I::finish(decoder)?;
+    Ok(data)
+}
+
+struct InspectionPlan<'a, V> {
+    rows: &'a V,
+    owner: &'a str,
+    source: &'a str,
+    dag: &'a V,
+    owners: &'a V,
+    fallbacks: &'a V,
+    host: &'a str,
+}
+struct InspectionRequest<'a> {
+    members: &'a [String],
+    candidates: bool,
+    lake_seeds: &'a MemberNames,
+    verify_outputs: bool,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn inspect_result<'a,V:ReportValue+ArchiveRow<'a>,I:BorrowEntries<'a,V>,J:ReportStage<V>+Inspection<V,Stage=I::Location>>(
+    start:I,io:J,plan:&InspectionPlan<V>,request:Option<InspectionRequest>,
+    dest:Option<(&I::Arg,bool)>,reports:Option<(&BuildRoots,&J::Dir)>,end:I,after:J,out:RestoreResult<V,V>,
+)->bool {
+    let (ready,r)=prepared_archive(start,plan.rows,plan.owner,dest);
+    end==ready && match r {
+        Err(e)=>after==io && out==Err(e),
+        Ok(p)=>{
+            let flags=match request {None=>None,Some(q)=>Some(q.verify_outputs)};
+            match private_inventory::<V,I>(&p,plan.host,flags){
+                Err(e)=>after==io && out==Err(e),
+                Ok((manifest,verify,trace_map))=>{
+                    let copy=J::path(&p.copy);
+                    match (reports,request){
+                        (None,Some(q))=>exists|traces:I::Traces| #[trigger] traces.data()==trace_map && {
+                            let target=match p.destination{None=>None,Some(dir)=>Some(J::path(&dir))};
+                            let query=ArchiveQuery {
+                                candidates:q.candidates,verify,seeds:q.lake_seeds,traces:&traces,
+                                manifest:&manifest,owners:plan.owners,fallbacks:plan.fallbacks,
+                                owner:plan.owner,host:plan.host,
+                            };
+                            (after,out)==inspection_result(io,&query,plan.dag,q.members@,p.digest@,plan.source,
+                                copy,J::path(I::stage_path(&p.stage)),target,p.restore)
+                        },
+                        _=>report_result(io,&manifest,p.digest,p.combined,copy,plan.source,reports,after,out),
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    inspect_result(*old(input),*old(io),plan,request,dest,reports,*final(input),*final(io),out),
+))]
+fn inspect_contents<
+    V: ReportValue + for<'a> ArchiveRow<'a>, I: for<'a> BorrowEntries<'a, V>,
+    J: ReportStage<V> + Inspection<V, Stage = I::Location>,
+>(
+    input: &mut I, io: &mut J, plan: &InspectionPlan<'_, V>, request: Option<InspectionRequest<'_>>,
+    dest: Option<(&I::Arg, bool)>, reports: Option<(&BuildRoots<'_>, &J::Dir)>,
+) -> RestoreResult<V, V> {
+    let p = prepare_archive(input, plan.rows, plan.owner, dest)?;
+    let flags = match &request { None => None, Some(q) => Some(q.verify_outputs) };
+    let (manifest, verify, traces) = read_private::<V, I>(&p, plan.host, flags)?;
+    let copy = J::root(&p.copy);
+    // Exact report projection takes precedence even if there is a selection.
+    let (None, Some(q)) = (reports, request) else {
+        return reports_or_members(io, &manifest, p.digest, p.combined, copy, plan.source, reports);
+    };
+    let target = match &p.destination { None => None, Some(dir) => Some(J::root(dir)) };
+    selected_files(
+        io,
+        &ArchiveQuery {
+            candidates: q.candidates,
+            verify,
+            seeds: q.lake_seeds,
+            traces: &traces,
+            manifest: &manifest,
+            owners: plan.owners,
+            fallbacks: plan.fallbacks,
+            owner: plan.owner,
+            host: plan.host,
+        },
+        plan.dag, q.members, p.digest, plan.source, copy, J::root(I::stage_dir(&p.stage)), target,
+        p.restore,
+    )
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -12331,6 +13119,18 @@ pub mod runtime {
                 install_files(self, "live", "stage", result, manifest, modules, "source")
             }
         }
+        impl ReportStage<Value> for InstallLog {
+            fn stage_reports(
+                &mut self,
+                copy: &str,
+                root: &str,
+                selection: &Value,
+                verify: bool,
+            ) -> Result<()> {
+                assert_eq!((copy, root, verify), ("copy", "reports", true));
+                self.record(format!("reports {selection}"))
+            }
+        }
         impl InstallIo<Value> for InstallLog {
             type Dir = str;
             fn compare(
@@ -13055,6 +13855,526 @@ pub mod runtime {
         Ok(())
     }
 
+    impl<'a, R: std::io::Read> InventoryStream<Value> for tar::Entries<'a, R> {
+        type Entry = tar::Entry<'a, R>;
+        type Limited = std::io::Take<Self::Entry>;
+        type Traces = BTreeMap<Vec<u8>, TraceOutputs>;
+        // verus-boundary 154ebcdd348b01b947de2bef8525f84f9b8bcd26dad235eb63890a82f4486afc Advance the tar iterator once and box its I/O error.
+        fn next_item(&mut self) -> Option<Result<Self::Entry>> {
+            self.next().map(|r| r.map_err(Into::into))
+        }
+        // verus-boundary 14deea7ce9c813704afcf21ed1bb1b93e81af872c9ebe2aedadb6e76091885c9 Read the tar entry type's native regular-file flag.
+        fn regular(e: &Self::Entry) -> bool {
+            e.header().entry_type().is_file()
+        }
+        // verus-boundary 8faf13ee8cac6102962f2aa54b158962bad842b3e80c25703ac497344990282b Compare the raw tar path bytes against the supplied byte string.
+        fn named(e: &Self::Entry, name: &[u8]) -> bool {
+            e.path_bytes().as_ref() == name
+        }
+        // verus-boundary cce12f2ff176d921468409a47335c7ccc02cc98b339572b53d36b7bd375b4edc Apply the byte slice suffix operation to the current tar path without decoding text.
+        fn ends(e: &Self::Limited, suffix: &[u8]) -> bool {
+            e.get_ref().path_bytes().ends_with(suffix)
+        }
+        // verus-boundary dd3bd1678a01e027e19b5fba07f34e5d629a7ef58cfa4b27f24611f7e1419e19 Read the size recorded by tar for this entry.
+        fn size(e: &Self::Entry) -> u64 {
+            e.size()
+        }
+        // verus-boundary a5f0e2f56075a50d6a1c2c0e0e9b74732d5d83e5f06122d653dccc81536f4805 Deserialize the first tar entry with the original serde_json reader.
+        fn decode(mut e: Self::Entry) -> Result<Materialized<Value>> {
+            Ok(serde_json::from_reader(&mut e)?)
+        }
+        // verus-boundary 6e5f0db93aef09f75117bb8dbbff935bca130ba883cba50966a0749002902b39 Use the borrowed raw tar path as a BTreeSet removal key.
+        fn remove(e: &Self::Entry, paths: &mut ArchiveFiles<'_>) -> bool {
+            paths.remove(e.path_bytes().as_ref())
+        }
+        // verus-boundary b71a526fae057b852925c0a8eb733ee4095f8b0881c318d4a59289ef488c57d1 Expose the empty flag of the native pending file set.
+        fn empty(paths: &ArchiveFiles<'_>) -> bool {
+            paths.is_empty()
+        }
+        // verus-boundary fefcbbc9736f6ee6068b5e7f61a1d9fd9885866e1313ab58a5a2a01cc8b5933a Allocate the empty trace output map.
+        fn traces() -> Self::Traces {
+            BTreeMap::new()
+        }
+        // verus-boundary c8048db96a25df68b878131ba54dea0c6063c2b29cd8830c6bf8d564dc061f92 Wrap this entry in the standard bounded reader with the supplied limit.
+        fn limit(e: Self::Entry, n: u64) -> Self::Limited {
+            std::io::Read::take(e, n)
+        }
+        // verus-boundary d17b52cadd6bc125d463ac0829c099ce19008fd87f9fc112e64d560b21bc77c9 Forward the bounded reader to TraceOutputs::read.
+        fn probe(s: &mut Self::Limited) -> Option<TraceOutputs> {
+            TraceOutputs::read(s)
+        }
+        // verus-boundary b4066bcb01382f753b559bf9a469a2811ca58517695405c33a4253c5dfce2d12 Insert the decoded trace under its native tar path bytes.
+        fn record(m: &mut Self::Traces, s: &Self::Limited, t: TraceOutputs) {
+            m.insert(s.get_ref().path_bytes().into_owned(), t);
+        }
+        // verus-boundary a6deb9071e491c7be5cc38dab5e9eae8cac93009bb9c13047c8b058b46e346e5 Drain the bounded reader to the sink and expose the remaining byte count.
+        fn drain(mut s: Self::Limited) -> Result<u64> {
+            std::io::copy(&mut s, &mut std::io::sink())?;
+            Ok(s.limit())
+        }
+    }
+
+    #[cfg(test)]
+    fn inventory_tar(rows: &[(&str, &str, bool)]) -> Result<Vec<u8>> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for &(path, body, file) in rows {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(body.len() as u64);
+            h.set_mode(0o600);
+            if !file {
+                h.set_entry_type(tar::EntryType::Directory);
+            }
+            h.set_cksum();
+            builder.append_data(&mut h, path, body.as_bytes())?;
+        }
+        Ok(builder.into_inner()?)
+    }
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_tar_first_error() -> Result<()> {
+        let json = r#"{"A":{"build":".","paths":["ir/A.c"]}}"#;
+        let head = ("shard-members.json", json, true);
+        let file = ("ir/A.c", "unit", true);
+        let read = |bytes: &[u8], dest, request| -> Result<()> {
+            let mut tar = tar::Archive::new(bytes);
+            scan_inventory(
+                tar.entries()?,
+                &json!({"members":["A"]}),
+                false,
+                env::consts::DLL_EXTENSION,
+                dest,
+                request,
+            )?;
+            Ok(())
+        };
+        for (rows, error) in [
+            (vec![], "missing shard manifest"),
+            (
+                vec![("shard-members.json", "", true)],
+                "invalid shard manifest",
+            ),
+            (
+                vec![("shard-members.json", json, false)],
+                "invalid shard manifest",
+            ),
+            (
+                vec![("shard-members.jsonx", "{", true)],
+                "invalid shard manifest",
+            ),
+            (vec![head], "missing compiler archive entries"),
+            (
+                vec![head, ("ir/A.c", "", false)],
+                "invalid compiler archive entry",
+            ),
+            (
+                vec![head, ("ir/B.c", "", true)],
+                "invalid compiler archive entry",
+            ),
+            (vec![head, file, file], "invalid compiler archive entry"),
+        ] {
+            assert_eq!(
+                read(&inventory_tar(&rows)?, false, None)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+        }
+        let mut bytes = inventory_tar(&[head, file])?;
+        read(&bytes, false, None)?;
+        assert_eq!(
+            read(&bytes, true, None).unwrap_err().to_string(),
+            "missing stage request"
+        );
+        // The manifest and its padding take two blocks. Keep only one payload byte.
+        bytes.truncate(3 * 512 + 1);
+        assert_eq!(
+            read(&bytes, false, None).unwrap_err().to_string(),
+            "truncated compiler archive"
+        );
+        let bad = inventory_tar(&[("shard-members.json", "{}", true)])?;
+        assert_eq!(
+            read(&bad, true, None).unwrap_err().to_string(),
+            "wrong compiler archive members"
+        );
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_tar_trace_and_drain() -> Result<()> {
+        let json = r#"{"A":{"build":".","paths":["lib/lean/A.trace","ir/A.c"]}}"#;
+        let data = r#"{"outputs":{"o":["x"],"i":"y","c":"z","r":0}}"#;
+        let broken = "!".repeat(32768);
+        for (dest, request, trace, want) in [
+            (false, None, data, false),
+            (false, Some(false), data, false),
+            (false, Some(true), data, true),
+            (true, Some(false), data, true),
+            (true, Some(true), broken.as_str(), false),
+        ] {
+            let bytes = inventory_tar(&[
+                ("shard-members.json", json, true),
+                ("lib/lean/A.trace", trace, true),
+                ("ir/A.c", data, true),
+            ])?;
+            let mut tar = tar::Archive::new(bytes.as_slice());
+            let (mf, verify, traces) = scan_inventory(
+                tar.entries()?,
+                &json!({"members":["A"]}),
+                true,
+                env::consts::DLL_EXTENSION,
+                dest,
+                request,
+            )?;
+            assert_eq!(mf["A"]["build"], ".");
+            assert_eq!(verify, dest || request == Some(true));
+            assert_eq!(traces.len(), usize::from(want));
+            assert_eq!(
+                traces.get(b"lib/lean/A.trace".as_slice()).map(|t| t.ir),
+                want.then_some(true)
+            );
+        }
+        // A valid compressed digest must not mask a malformed gzip trailer.
+        use std::io::Write;
+        let dir = Scratch::named(&env::temp_dir(), "inventory-gzip")?;
+        let archive = dir.0.join("copy");
+        let read = |bytes: &[u8]| -> Result<()> {
+            fs::write(&archive, bytes)?;
+            let rows = json!({"a":{"asset":"ordinary","version":"release","bytes":bytes.len(),
+                "sha256":sha(bytes),"members":["A"]}});
+            let prepared = prepare_archive(&mut LocalCopy(&archive), &rows, "a", None)?;
+            read_private::<Value, LocalCopy<'_>>(&prepared, env::consts::DLL_EXTENSION, None)?;
+            Ok(())
+        };
+        for complete in [true, false] {
+            let mut items = vec![("shard-members.json", json, true), ("lib/lean/A.trace", data, true)];
+            if complete {
+                items.push(("ir/A.c", data, true));
+            }
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gzip.write_all(&inventory_tar(&items)?)?;
+            let mut bytes = gzip.finish()?;
+            if complete {
+                read(&bytes)?;
+            }
+            let trailer = bytes.len() - 8;
+            bytes[trailer] ^= 1;
+            let err = read(&bytes).unwrap_err();
+            if complete {
+                assert!(err.downcast_ref::<std::io::Error>().is_some());
+            } else {
+                assert_eq!(err.to_string(), "missing compiler archive entries");
+            }
+        }
+        Ok(())
+    }
+
+    struct LocalCopy<'a>(&'a std::path::Path);
+    impl CopyIo<Value> for LocalCopy<'_> {
+        type Arg = OsString;
+        type Location = PathBuf;
+        type Scratch = Scratch;
+        type Parent = std::path::Path;
+        // verus-boundary 8bbb3e97835ae20f8f3155eda383741fab12cefa36a952429f4ac0236dbaabee Read symlink_metadata and expose the original regular-file flag and length.
+        fn metadata(&mut self) -> Result<(bool, u64)> {
+            let info = fs::symlink_metadata(self.0)?;
+            Ok((info.is_file(), info.len()))
+        }
+        // verus-boundary 9006f16148b4dd1c3fc6daad2713f6413696f87afffc87d81724b8cbbbf88862 Apply the host absolute-path operation to the native argument.
+        fn resolve(&mut self, path: &OsString) -> Result<PathBuf> {
+            Ok(std::path::absolute(path)?)
+        }
+        // verus-boundary cab3ff5c7776c69de0dad9f1632c3efd10f8068fb1f4c79f8335ba1247a4fdf0 Use Path::try_exists and preserve its I/O error.
+        fn present(&mut self, path: &PathBuf) -> Result<bool> {
+            Ok(path.try_exists()?)
+        }
+        // verus-boundary 32c0adaa3c10196462b1a647eb57698510197de6096aa2165b9ce05f815ab666 Borrow the parent directory from the absolute destination path.
+        fn parent_dir(path: &PathBuf) -> Option<&std::path::Path> {
+            path.parent()
+        }
+        // verus-boundary 1df03f0c96f96203db39038aaedd19125d37a24478ba664c64064f6bb22d662a Allocate a Scratch directory in the resolved parent.
+        fn in_directory(&mut self, parent: &std::path::Path) -> Result<Scratch> {
+            Scratch::in_directory(parent)
+        }
+        // verus-boundary 113294a468b464c538daebae90440816d0b1532ec0834170e7f9a80794fedde0 Allocate a Scratch directory in the default temporary location.
+        fn temporary(&mut self) -> Result<Scratch> {
+            Scratch::new()
+        }
+        // verus-boundary 761a0af644a4c8ffee36158025b04260f3d1c5c06c2cad212f1785f611f771a1 Invoke check_space for the supplied scratch directory and byte count.
+        fn space(&mut self, stage: &Scratch, size: u64) -> Result<()> {
+            check_space(&stage.0, size)
+        }
+        // verus-boundary f24f33a511f5c27a85b1e4130fce8075baf4050380a176ec02a19edbde978678 Create the private file exclusively, stream the original up to the given bound and close the output.
+        fn duplicate(&mut self, stage: &Scratch, limit: u64) -> Result<PathBuf> {
+            use std::io::Read;
+            let copy = stage.0.join("archive");
+            let mut output = fs::File::create_new(&copy)?;
+            std::io::copy(&mut fs::File::open(self.0)?.take(limit), &mut output)?;
+            drop(output);
+            Ok(copy)
+        }
+        // verus-boundary cad16623655faf4d32b3244d71d900afd088e5380425dfd50d5102a7388e9cfa Verify the private copy with the existing length and SHA-256 reader.
+        fn matches(&mut self, copy: &PathBuf, size: u64, digest: &str) -> Result<bool> {
+            verified_payload(copy, size, digest)
+        }
+        // verus-boundary b798bbb5b21ebcbb2abee4485033cf4070cb0394a57f53f38bf9583507c2e786 Delegate the JSON row to archive_unit and its verified identity check.
+        fn identity(row: &Value) -> Result<Option<&str>> {
+            archive_unit(row)
+        }
+        // verus-boundary d556831e99aab0fa8e322d8b5a418f02e905d5b6b8fef47f91f03b13c42e5511 Forward the private file and requested fingerprint to check_unit_header.
+        fn check_header(&mut self, copy: &PathBuf, fp: &str) -> Result<()> {
+            check_unit_header(copy, fp)
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_private_metadata_and_order() -> Result<()> {
+        let temp = Scratch::named(&env::temp_dir(), "inventory-meta")?;
+        let path = temp.0.join("payload");
+        let fail = |rows: &Value, path: &std::path::Path| {
+            prepare_archive(&mut LocalCopy(path), rows, "a", None)
+                .err()
+                .unwrap()
+        };
+        for (input, err) in [
+            (json!({}), "unknown archive owner"),
+            (json!({"a":{"bytes":-1}}), "missing archive size"),
+            (json!({"a":{"bytes":0,"sha256":1}}), "invalid sha256"),
+        ] {
+            assert_eq!(fail(&input, &path).to_string(), err);
+        }
+        let mut rows = json!({"a":{"bytes":1,"sha256":"x","artifact_kind":null}});
+        // The symlink_metadata error precedes kind, length and hash rejection.
+        assert_eq!(
+            fail(&rows, &path)
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        fs::write(&path, b"x")?;
+        let link = temp.0.join("link");
+        std::os::unix::fs::symlink(&path, &link)?;
+        for (size, kind, digest) in [
+            (1, Value::Null, sha(b"x")),
+            (1, json!("other"), sha(b"x")),
+            (2, json!("combined"), sha(b"x")),
+            (1, json!("compiler"), "A".repeat(64)),
+        ] {
+            rows = json!({"a":{"bytes":size,"artifact_kind":kind,"sha256":digest}});
+            assert_eq!(
+                fail(&rows, &path).to_string(),
+                "invalid compiler archive metadata"
+            );
+        }
+        rows = json!({"a":{"bytes":fs::symlink_metadata(&link)?.len(),"sha256":sha(b"x")}});
+        assert_eq!(
+            fail(&rows, &link).to_string(),
+            "invalid compiler archive metadata"
+        );
+        rows = json!({"a":{"bytes":1,"sha256":sha(b"y")}});
+        assert_eq!(
+            fail(&rows, &path).to_string(),
+            "compiler archive digest mismatch"
+        );
+        rows["a"]["sha256"] = json!(sha(b"x"));
+        assert_eq!(fail(&rows, &path).to_string(), "invalid asset");
+        rows["a"]["asset"] = json!("regular");
+        rows["a"]["version"] = json!("actions-cache");
+        assert_eq!(
+            fail(&rows, &path).to_string(),
+            "missing compiler unit fingerprint"
+        );
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_private_copy_and_header() -> Result<()> {
+        let temp = Scratch::named(&env::temp_dir(), "inventory-unit")?;
+        let path = temp.0.join("payload");
+        let dest = temp.0.join("live");
+        fs::create_dir(&dest)?;
+        let fp = "b".repeat(64);
+        let mut bytes = [0u8; 75];
+        bytes[..4].copy_from_slice(&[0x1f, 0x8b, 8, 8]);
+        bytes[10..74].copy_from_slice(fp.as_bytes());
+        fs::write(&path, bytes)?;
+        let mut rows = json!({"a":{"asset":format!("compiler-unit-{fp}.tar.gz"),"fingerprint":fp,"bytes":75,"sha256":sha(&bytes)}});
+        let target = dest.clone().into_os_string();
+        assert_eq!(
+            prepare_archive(&mut LocalCopy(&path), &rows, "a", Some((&target, false)))
+                .err()
+                .unwrap()
+                .to_string(),
+            "compiler staging destination exists"
+        );
+        let prepared = prepare_archive(&mut LocalCopy(&path), &rows, "a", Some((&target, true)))?;
+        assert!(prepared.restore && prepared.combined);
+        assert_eq!(prepared.destination.as_ref(), Some(&dest));
+        assert_eq!(prepared.stage.0.parent(), Some(temp.0.as_path()));
+        fs::write(&path, b"changed")?;
+        assert_eq!(fs::read(&prepared.copy)?, bytes);
+        drop(prepared);
+        bytes[10] = b'c';
+        fs::write(&path, bytes)?;
+        rows["a"]["sha256"] = json!(sha(&bytes));
+        assert_eq!(
+            prepare_archive(&mut LocalCopy(&path), &rows, "a", None)
+                .err()
+                .unwrap()
+                .to_string(),
+            "compiler unit header differs from requested inputs"
+        );
+        rows["a"] = json!({"asset":"ordinary","version":"release","artifact_kind":"compiler","bytes":75,"sha256":sha(&bytes)});
+        let prepared = prepare_archive(&mut LocalCopy(&path), &rows, "a", None)?;
+        assert!(!prepared.restore && !prepared.combined && prepared.destination.is_none());
+        Ok(())
+    }
+
+    impl ReportValue for Value {
+        // verus-boundary 41b9c687a7a5771d8ef94213f8b408e1fd7e06ced4e12993180c2e4147807da8 Iterate the requested report names in their original BTreeSet order.
+        fn report_names<'a>(names: &'a BuildRoots<'a>) -> ReportIter<'a> {
+            names.iter()
+        }
+        // verus-boundary 766395ffabac9f60c8a2ebec77b5dcfaa5fe22daacc9eef159a31d98df7894c6 Advance the borrowed native set iterator once.
+        fn next_name<'a>(it: &mut ReportIter<'a>) -> Option<&'a str> {
+            it.next().copied()
+        }
+        // verus-boundary b6b414dd413954c8575c336c71de7f1604da09bad31986e119763ee8e1bd51ec Borrow a manifest entry by the exact string key from the native map.
+        fn lookup_member<'a>(manifest: &'a Materialized<Self>, name: &str) -> Option<&'a Self> {
+            manifest.get(name)
+        }
+        // verus-boundary 03f99a8dbf2c66f0d6826c156d36fbb8b8d01f913565201db3fbbe77a5a40c98 Insert the already constructed report triplet under the borrowed member key.
+        fn remember_report<'a>(files: &mut ReportFiles<'a>, name: &'a str, paths: [String; 3]) {
+            files.insert(name, paths);
+        }
+        // verus-boundary 200fa652134bbde15c95e4f17dbb791e01e27ef10ef4b6ac8196b30fe72130a2 Serialize the verified report map under the selected field.
+        fn selection(files: &ReportFiles<'_>) -> Self {
+            json!({"selected":files})
+        }
+        // verus-boundary 51db132c84bfa4af16476f898a63ec3d3781594b70f719afd938e4eecd5b617a Serialize the report members with the original empty proofs object.
+        fn proof_list(files: &ReportFiles<'_>) -> Self {
+            json!({"members":files,"proofs":{}})
+        }
+        // verus-boundary 7b367aa9e84e77b08d56c8ec15e8b865167af312042174b4e7b23fa3d5249ed2 Serialize the supplied digest and manifest as the original inventory JSON.
+        fn inventory(digest: &str, manifest: &Materialized<Self>) -> Self {
+            json!({"sha256":digest,"members":manifest})
+        }
+    }
+    impl ReportStage<Value> for LocalInstall {
+        // verus-boundary 52e79b4ba0c13de817c5cced9d5f0094db9c8c5da4b118b59e0d41f975375880 Invoke stage_selected at the requested report root with the verified selection.
+        fn stage_reports(
+            &mut self,
+            copy: &Self::Dir,
+            root: &Self::Dir,
+            selection: &Value,
+            verify: bool,
+        ) -> Result<()> {
+            stage_selected(copy, root, selection, verify)
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_combined_reports_and_checkout() -> Result<()> {
+        use install_fixture::InstallLog;
+        let a = [
+            "lean-inspector/modules/A.zip",
+            "lean-inspector/modules/A.zip.hash",
+            "lean-inspector/modules/A.zip.trace",
+        ];
+        let m = BTreeMap::from([
+            ("A".to_owned(), json!({"report":true})),
+            ("B".into(), json!({"report":"true"})),
+        ]);
+        let exact = BTreeSet::from(["A"]);
+        let mut io = InstallLog::default();
+        let run = |io: &mut InstallLog, combined: bool, names: &BTreeSet<&str>| {
+            reports_or_members(
+                io,
+                &m,
+                "digest",
+                combined,
+                "copy",
+                "source",
+                Some((names, "reports")),
+            )
+        };
+        for (combined, names) in [
+            (false, exact.clone()),
+            (true, BTreeSet::from(["A", "B"])),
+            (true, BTreeSet::from(["unknown"])),
+        ] {
+            assert_eq!(
+                run(&mut io, combined, &names).unwrap_err().to_string(),
+                "missing combined report member"
+            );
+            assert!(io.calls.is_empty());
+        }
+        let staging = format!("reports {}", json!({"selected":{"A":a}}));
+        for (position, first) in [(1, staging.as_str()), (2, "checkout source")] {
+            let mut fail = InstallLog {
+                fail_at: Some(position),
+                ..InstallLog::default()
+            };
+            assert_eq!(
+                run(&mut fail, true, &exact).unwrap_err().to_string(),
+                format!("stopped at {first}")
+            );
+            assert_eq!(
+                fail.calls,
+                [staging.as_str(), "checkout source"][..position]
+            );
+        }
+        assert_eq!(
+            run(&mut io, true, &exact)?,
+            json!({"members":{"A":a},"proofs":{}})
+        );
+        assert_eq!(io.calls, [staging.as_str(), "checkout source"]);
+        io.calls.clear();
+        assert_eq!(
+            run(&mut io, false, &BTreeSet::new())?,
+            json!({"members":{},"proofs":{}})
+        );
+        assert_eq!(io.calls, ["reports {\"selected\":{}}", "checkout source"]);
+        io.calls.clear();
+        assert_eq!(
+            reports_or_members(&mut io, &m, "digest", false, "copy", "source", None)?,
+            json!({"sha256":"digest","members":m})
+        );
+        assert_eq!(io.calls, ["checkout source"]);
+        Ok(())
+    }
+
+    impl<'a> BorrowEntries<'a, Value> for LocalCopy<'_> {
+        type Stream = tar::Entries<'a, PrivateArchive>;
+        // verus-boundary 6ea11d941e095f76bd97f4fa3adbb4f4310c49e5032f65c7f56a65a861ae9a74 Borrow the native tar entry iterator from this decoder, preserving its I/O error.
+        fn entries(d: &'a mut Self::Decoder) -> Result<Self::Stream> {
+            Ok(d.entries()?)
+        }
+    }
+
+    impl ArchiveInput<Value> for LocalCopy<'_> {
+        type Decoder = tar::Archive<PrivateArchive>;
+        type Traces = BTreeMap<Vec<u8>, TraceOutputs>;
+        // verus-boundary 40fb811a4c1a52dfd254849ffe733494d67c5780db94bf639d61e3b411f4031f Borrow the directory held by the native Scratch handle.
+        fn stage_dir(stage: &Scratch) -> &PathBuf {
+            &stage.0
+        }
+        // verus-boundary c09d68830ada97b57b85048954fa7934a86ec57092ff0cb595d3f1c05aee5178 Open the private file and construct the gzip and tar readers.
+        fn open_copy(copy: &PathBuf) -> Result<Self::Decoder> {
+            Ok(tar::Archive::new(flate2::read::GzDecoder::new(
+                fs::File::open(copy)?,
+            )))
+        }
+
+        // verus-boundary 9d7780cd7888f304e5a2c22ee7a0b63144a7deb704ae48cbf30b7ceedc30fef7 Drain the underlying gzip decoder to the sink, forwarding any trailing read error.
+        fn finish(d: Self::Decoder) -> Result<()> {
+            std::io::copy(&mut d.into_inner(), &mut std::io::sink())?;
+            Ok(())
+        }
+    }
+
+    // verus-boundary 84e27a95d87a2e2dd4f12994f71dca462bd6305f963acedea8d717b35446c1cb Bind the original JSON plan, borrowed request, native archive path and host DLL extension to inspect_contents.
     fn inspect_archive(
         resolved: &ArchivePlan,
         key: &str,
@@ -13063,145 +14383,26 @@ pub mod runtime {
         destination: Option<(&OsString, bool)>,
         reports: Option<(&BTreeSet<&str>, &std::path::Path)>,
     ) -> Result<Value> {
-        use std::io::Read;
-        let row = resolved.rows.get(key).ok_or("unknown archive owner")?;
-        let size = row["bytes"].as_u64().ok_or("missing archive size")?;
-        let digest = field(row, "sha256")?;
-        let kind = row
-            .get("artifact_kind")
-            .map_or(Some("combined"), Value::as_str);
-        let info = fs::symlink_metadata(archive)?;
-        if !archive_allowed(
-            matches!(kind, Some("combined" | "compiler")),
-            info.is_file(),
-            size,
-            info.len(),
-        ) || !receipt_metadata(true, size, digest.as_bytes())
-        {
-            return Err("invalid compiler archive metadata".into());
-        }
-        // Only parse the private copy whose complete compressed digest was checked.
-        let restore = destination.is_some_and(|(_, restore)| restore);
-        let destination = destination
-            .map(|(path, _)| std::path::absolute(path))
-            .transpose()?;
-        let stage = match destination.as_deref() {
-            Some(dest) => {
-                if !restore && dest.try_exists()? {
-                    return Err("compiler staging destination exists".into());
-                }
-                Scratch::in_directory(dest.parent().ok_or("missing compiler staging parent")?)?
-            }
-            None => Scratch::new()?,
-        };
-        if destination.is_some() {
-            check_space(&stage.0, size)?;
-        }
-        let copy = stage.0.join("archive");
-        let mut output = fs::File::create_new(&copy)?;
-        std::io::copy(
-            &mut fs::File::open(archive)?.take(size.saturating_add(1)),
-            &mut output,
-        )?;
-        drop(output);
-        if !verified_payload(&copy, size, digest)? {
-            return Err("compiler archive digest mismatch".into());
-        }
-        if let Some(fp) = archive_unit(row)? {
-            check_unit_header(&copy, fp)?;
-        }
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(&copy)?));
-        let mut entries = tar.entries()?;
-        let mut first = entries.next().ok_or("missing shard manifest")??;
-        if !crate::compiler_receipts::manifest_allowed(
-            first.header().entry_type().is_file(),
-            first.path_bytes().as_ref() == b"shard-members.json",
-            first.size(),
-        ) {
-            return Err("invalid shard manifest".into());
-        }
-        let manifest: BTreeMap<String, Value> = serde_json::from_reader(&mut first)?;
-        let mut paths = manifest_files(
-            row,
-            &manifest,
-            kind == Some("combined"),
-            env::consts::DLL_EXTENSION,
-        )?;
-        let verify = inspect_verification::<Value>(
-            destination.is_some(),
-            request.as_ref().map(|r| r.verify_outputs),
-        )?;
-        let mut traces = BTreeMap::new();
-        for entry in entries {
-            let mut entry = entry?;
-            if !inventory_entry(
-                entry.header().entry_type().is_file(),
-                paths.remove(entry.path_bytes().as_ref()),
-            ) {
-                return Err("invalid compiler archive entry".into());
-            }
-            let size = entry.size();
-            let mut stream = (&mut entry).take(size);
-            if verify && stream.get_ref().path_bytes().ends_with(b".trace") {
-                // Bad output metadata only affects a selected module. Always drain the entry.
-                if let Some(outputs) = TraceOutputs::read(&mut stream) {
-                    traces.insert(stream.get_ref().path_bytes().into_owned(), outputs);
-                }
-            }
-            std::io::copy(&mut stream, &mut std::io::sink())?;
-            if stream.limit() != 0 {
-                return Err("truncated compiler archive".into());
-            }
-        }
-        if !paths.is_empty() {
-            return Err("missing compiler archive entries".into());
-        }
-        std::io::copy(&mut tar.into_inner(), &mut std::io::sink())?;
-        if let Some((names, root)) = reports {
-            let mut files = BTreeMap::new();
-            for &name in names {
-                // declared_paths already required the report triplet for this member.
-                if kind != Some("combined")
-                    || manifest.get(name).is_none_or(|m| m["report"] != true)
-                {
-                    return Err("missing combined report member".into());
-                }
-                files.insert(
-                    name,
-                    ["zip", "zip.hash", "zip.trace"]
-                        .map(|ext| format!("lean-inspector/modules/{name}.{ext}")),
-                );
-            }
-            stage_selected(&copy, root, &json!({"selected": files}), true)?;
-            verify_checkout(&resolved.source)?;
-            return Ok(json!({"members":files,"proofs":{}}));
-        }
-        let Some(request) = request else {
-            let result = json!({"sha256":digest,"members":manifest});
-            verify_checkout(&resolved.source)?;
-            return Ok(result);
-        };
-        selected_files(
+        inspect_contents(
+            &mut LocalCopy(archive),
             &mut LocalInstall,
-            &ArchiveQuery {
-                candidates: request.candidates,
-                verify,
-                seeds: &request.lake_seeds,
-                traces: &traces,
-                manifest: &manifest,
+            &InspectionPlan {
+                rows: &resolved.rows,
+                owner: key,
+                source: &resolved.source,
+                dag: &resolved.dag,
                 owners: &resolved.owners,
                 fallbacks: &resolved.fallbacks,
-                owner: key,
                 host: env::consts::DLL_EXTENSION,
             },
-            &resolved.dag,
-            &request.members,
-            digest,
-            &resolved.source,
-            &copy,
-            &stage.0,
-            destination.as_deref(),
-            restore,
+            request.as_ref().map(|q| InspectionRequest {
+                members: &q.members,
+                candidates: q.candidates,
+                lake_seeds: &q.lake_seeds,
+                verify_outputs: q.verify_outputs,
+            }),
+            destination,
+            reports,
         )
     }
 
