@@ -1015,9 +1015,204 @@ fn pin<S: Attempt>(s: &mut S, id: &str, preferred: Option<&str>) -> Result<(), S
     publish_pin(s, source, tip.as_str(), selected.as_str(), marker, upload)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Environment:Sized {
+type Error;
+type Location;
+type Native;
+type Client;
+fn path(&mut self,k:&str)->(r:Option<Self::Location>) ensures (*final(self),r)==old(self).location(k@);
+fn var(&mut self,k:&str)->(r:Result<String,Self::Error>) ensures (*final(self),r)==old(self).text(k@);
+fn number(s:&str)->(r:Result<u64,Self::Error>) ensures r==Self::parsed(s@);
+fn absolute(p:&Self::Location)->(r:bool) ensures r==Self::rooted(*p);
+fn client(&mut self,repo:&str,server:&str,temp:&Self::Location)->(r:Self::Client) ensures (*final(self),r)==old(self).connected(repo@,server@,*temp);
+fn native(&mut self,k:&str)->(r:Option<Self::Native>) ensures (*final(self),r)==old(self).os(k@);
+fn utf8(v:&Self::Native)->(r:Option<&str>) ensures r==Self::string(v);
+fn run(&mut self,client:&Self::Client,id:&str,retry:bool,workflow:&str,preferred:Option<&str>,temp:&Self::Location,output:&Self::Location)->(r:Result<(),Self::Error>) ensures (*final(self),r)==old(self).called(*client,id@,retry,workflow@,optional(preferred),*temp,*output);
+fn failure(reason:&'static str)->(r:Self::Error) ensures r==Self::error(reason@);
+spec fn location(self,key:Seq<char>)->(Self,Option<Self::Location>);
+spec fn text(self,key:Seq<char>)->(Self,Result<String,Self::Error>);
+spec fn parsed(s:Seq<char>)->Result<u64,Self::Error>;
+spec fn rooted(p:Self::Location)->bool;
+spec fn connected(self,repo:Seq<char>,server:Seq<char>,temp:Self::Location)->(Self,Self::Client);
+spec fn os(self,key:Seq<char>)->(Self,Option<Self::Native>);
+spec fn string(val:&Self::Native)->Option<&str>;
+spec fn called(self,c:Self::Client,id:Seq<char>,retry:bool,workflow:Seq<char>,preferred:Option<Seq<char>>,temp:Self::Location,output:Self::Location)->(Self,Result<(),Self::Error>);
+spec fn error(reason:Seq<char>)->Self::Error;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Environment: Sized {
+    type Error;
+    type Location;
+    type Native;
+    type Client;
+    fn path(&mut self, k: &str) -> Option<Self::Location>;
+    fn var(&mut self, k: &str) -> Result<String, Self::Error>;
+    fn number(s: &str) -> Result<u64, Self::Error>;
+    fn absolute(p: &Self::Location) -> bool;
+    fn client(&mut self, repo: &str, server: &str, temp: &Self::Location) -> Self::Client;
+    fn native(&mut self, k: &str) -> Option<Self::Native>;
+    fn utf8(v: &Self::Native) -> Option<&str>;
+    fn run(
+        &mut self,
+        client: &Self::Client,
+        id: &str,
+        retry: bool,
+        workflow: &str,
+        preferred: Option<&str>,
+        temp: &Self::Location,
+        output: &Self::Location,
+    ) -> Result<(), Self::Error>;
+    fn failure(reason: &'static str) -> Self::Error;
+}
+
+const TEMP_ERROR: &str = "missing RUNNER_TEMP";
+const OUTPUT_ERROR: &str = "missing GITHUB_OUTPUT";
+const ENV_ERROR: &str = "invalid compiler workflow environment";
+const REPO_ERROR: &str = "unexpected compiler repository";
+const RESUME_ERROR: &str = "invalid compiler resume source";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Executed<S>=(S,Result<(),<S as Environment>::Error>);
+spec fn with_client<S:Environment>(s:S,c:S::Client,id:Seq<char>,attempt:u64,temp:S::Location,output:S::Location)->Executed<S>{
+    let (s,raw)=s.os("COMPILER_RESUME_SOURCE"@);
+    let pref=match raw{
+        None=>Ok(None),
+        Some(v)=>match S::string(&v){Some(hint)=>Ok(Some(hint@)),None=>Err(S::error(RESUME_ERROR@))},
+    };
+    match pref{
+        Err(e)=>(s,Err(e)),
+        Ok(hint)=>{
+            let (s,w)=s.text("GITHUB_WORKFLOW_SHA"@);
+            match w{Err(e)=>(s,Err(e)),Ok(workflow)=>s.called(c,id,attempt>1,workflow@,hint,temp,output)}
+        }
+    }
+}
+spec fn configured<S:Environment>(s:S,expected:Seq<char>,id:Seq<char>,attempt:u64,temp:S::Location,output:S::Location)->Executed<S>{
+    let (s,r)=s.text("GITHUB_REPOSITORY"@);
+    match r{Err(e)=>(s,Err(e)),Ok(repo)=>if repo@!=expected{(s,Err(S::error(REPO_ERROR@)))}
+    else{
+        let (s,r)=s.text("GITHUB_SERVER_URL"@);
+        match r{Err(e)=>(s,Err(e)),Ok(server)=>{
+            let (s,c)=s.connected(repo@,server@,temp);
+            with_client(s,c,id,attempt,temp,output)
+        }}
+    }}
+}
+spec fn numbered<S:Environment>(id:String,attempt:u64,temp:S::Location,output:S::Location)->Result<(),S::Error>{
+    if !(forall|i:int|0<=i<vstd::utf8::encode_utf8(id@).len() ==> 48<=#[trigger] vstd::utf8::encode_utf8(id@)[i]<=57){Err(S::error(ENV_ERROR@))}
+    else{match S::parsed(id@){
+        Err(e)=>Err(e),
+        Ok(n)=>if n>0 && attempt>0 && S::rooted(temp) && S::rooted(output){Ok(())}else{Err(S::error(ENV_ERROR@))}
+    }}
+}
+spec fn identified<S:Environment>(s:S,expected:Seq<char>,temp:S::Location,output:S::Location)->Executed<S>{
+    let (s,r)=s.text("GITHUB_RUN_ID"@);
+    match r{Err(e)=>(s,Err(e)),Ok(id)=>{
+        let (s,r)=s.text("GITHUB_RUN_ATTEMPT"@);
+        match r{Err(e)=>(s,Err(e)),Ok(raw)=>match S::parsed(raw@){
+            Err(e)=>(s,Err(e)),Ok(attempt)=>match numbered::<S>(id,attempt,temp,output){
+                Err(e)=>(s,Err(e)),Ok(())=>configured(s,expected,id@,attempt,temp,output)
+            }
+        }}
+    }}
+}
+spec fn executed<S:Environment>(s:S,expected:Seq<char>)->Executed<S>{
+    let (s,t)=s.location("RUNNER_TEMP"@);
+    match t{None=>(s,Err(S::error(TEMP_ERROR@))),Some(temp)=>{
+        let (s,o)=s.location("GITHUB_OUTPUT"@);
+        match o{None=>(s,Err(S::error(OUTPUT_ERROR@))),Some(output)=>identified(s,expected,temp,output)}
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==with_client(*old(s),*client,id@,attempt,*temp,*output),
+))]
+fn invoke<S: Environment>(
+    s: &mut S,
+    client: &S::Client,
+    id: &str,
+    attempt: u64,
+    temp: &S::Location,
+    output: &S::Location,
+) -> Result<(), S::Error> {
+    let raw = s.native("COMPILER_RESUME_SOURCE");
+    let preferred = match &raw {
+        None => None,
+        Some(v) => match S::utf8(v) {
+            Some(hint) => Some(hint),
+            None => return Err(S::failure(RESUME_ERROR)),
+        },
+    };
+    let workflow = s.var("GITHUB_WORKFLOW_SHA")?;
+    s.run(
+        client,
+        id,
+        attempt > 1,
+        workflow.as_str(),
+        preferred,
+        temp,
+        output,
+    )
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==configured(*old(s),expected@,id@,attempt,*temp,*output),
+))]
+fn configured_run<S: Environment>(
+    s: &mut S,
+    expected: &str,
+    id: &str,
+    attempt: u64,
+    temp: &S::Location,
+    output: &S::Location,
+) -> Result<(), S::Error> {
+    let repo = s.var("GITHUB_REPOSITORY")?;
+    if repo.as_str() != expected {
+        return Err(S::failure(REPO_ERROR));
+    }
+    let server = s.var("GITHUB_SERVER_URL")?;
+    let client = s.client(repo.as_str(), server.as_str(), temp);
+    invoke(s, &client, id, attempt, temp, output)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==numbered::<S>(*id,attempt,*temp,*output)))]
+fn validate_run<S: Environment>(
+    id: &String,
+    attempt: u64,
+    temp: &S::Location,
+    output: &S::Location,
+) -> Result<(), S::Error> {
+    if !crate::utility_inputs::digits_only(id.as_str().as_bytes())
+        || !workflow_environment(
+            S::number(id.as_str())?,
+            attempt,
+            S::absolute(temp),
+            S::absolute(output),
+        )
+    {
+        return Err(S::failure(ENV_ERROR));
+    }
+    Ok(())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(s),r)==executed(*old(s),expected@)))]
+fn execute<S: Environment>(s: &mut S, expected: &str) -> Result<(), S::Error> {
+    let Some(temp) = s.path("RUNNER_TEMP") else {
+        return Err(S::failure(TEMP_ERROR));
+    };
+    let Some(output) = s.path("GITHUB_OUTPUT") else {
+        return Err(S::failure(OUTPUT_ERROR));
+    };
+    let id = s.var("GITHUB_RUN_ID")?;
+    let attempt = S::number(s.var("GITHUB_RUN_ATTEMPT")?.as_str())?;
+    validate_run::<S>(&id, attempt, &temp, &output)?;
+    configured_run(s, expected, id.as_str(), attempt, &temp, &output)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{Decision, Start, protected_tip, workflow_environment};
+    use super::{Decision, Start, protected_tip};
     use crate::module_promotion::runtime::Scratch;
     use serde_json::Value;
 
@@ -1345,39 +1540,71 @@ pub(crate) mod runtime {
         super::pin(&mut Current { reads, run }, run.id, run.preferred)
     }
 
+    struct Actions;
+    impl super::Environment for Actions {
+        type Error = Box<dyn std::error::Error>;
+        type Location = PathBuf;
+        type Native = std::ffi::OsString;
+        type Client = crate::pin_transport::runtime::Github;
+        // verus-boundary a2a8c3869605c98f1f8528cd217c42e26bb3105a515d1f21e27e08e8233ba6fc Read the native path variable as an optional PathBuf.
+        fn path(&mut self, k: &str) -> Option<Self::Location> {
+            env::var_os(k).map(PathBuf::from)
+        }
+        // verus-boundary 4f85e4d081ccc627a814327dc16de291c347b05bc8e0924823c2c78699677415 Read the required UTF-8 variable and propagate the native error.
+        fn var(&mut self, k: &str) -> Result<String, Self::Error> {
+            Ok(env::var(k)?)
+        }
+        // verus-boundary 97bc5592597d0c1c2a4d7e9df9ce87f2a6f6e122bb1115e4fe7526c14f8ddc6b Use the original u64 parser and preserve its parse error.
+        fn number(s: &str) -> Result<u64, Self::Error> {
+            Ok(s.parse::<u64>()?)
+        }
+        // verus-boundary 91f5c450d8879bf120691be941d76d3686d36d66e44600b1854bfb73d4168302 Observe whether this native path is absolute.
+        fn absolute(p: &Self::Location) -> bool {
+            p.is_absolute()
+        }
+        // verus-boundary b06ffb58baf8287b3055628a72570061958ffd157e5c85adc16019294fb999b8 Construct the original GitHub reader with the supplied repository, server URL and temp path.
+        fn client(&mut self, repo: &str, server: &str, temp: &Self::Location) -> Self::Client {
+            crate::pin_transport::runtime::Github::new(repo, server, temp)
+        }
+        // verus-boundary a1aa0f5a077b3801a8d0711f44474f91c5c67e4e2b1f7ec8d7c90f40efb65cb6 Read the original optional OS variable without lossy conversion.
+        fn native(&mut self, k: &str) -> Option<Self::Native> {
+            env::var_os(k)
+        }
+        // verus-boundary 95bfc83029d6b5f02b3727ca5e3e8190dbf6e7df72361ec89c4524742405c211 Borrow the OS value as UTF-8 only if representable.
+        fn utf8(v: &Self::Native) -> Option<&str> {
+            v.to_str()
+        }
+        // verus-boundary 9e19e354a4f7812889a28e6cca73775d676f5913c612d5ed638edfe530a1695b Bind the verified invocation to the existing run structure and pin entry.
+        fn run(
+            &mut self,
+            client: &Self::Client,
+            id: &str,
+            retry: bool,
+            workflow: &str,
+            preferred: Option<&str>,
+            temp: &Self::Location,
+            output: &Self::Location,
+        ) -> Result<(), Self::Error> {
+            pin(
+                client,
+                &Run {
+                    id,
+                    retry,
+                    workflow,
+                    preferred,
+                    temp,
+                    output,
+                },
+            )
+        }
+        // verus-boundary 7a48ff344ad050be3e5e229c277e50d51adf200610a8f359ff568d4b969cc173 Box the original environment diagnostic.
+        fn failure(reason: &'static str) -> Self::Error {
+            reason.into()
+        }
+    }
+    // verus-boundary 04d7c6ff88082b2c153dcb3ad6523b034d147064eb193c8843749f1a0c5c222b Bind the original process environment and configured repository to execute.
     fn execute() -> PinResult<()> {
-        let temp = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or("missing RUNNER_TEMP")?);
-        let output = PathBuf::from(env::var_os("GITHUB_OUTPUT").ok_or("missing GITHUB_OUTPUT")?);
-        let id = env::var("GITHUB_RUN_ID")?;
-        let attempt = env::var("GITHUB_RUN_ATTEMPT")?.parse::<u64>()?;
-        if !crate::utility_inputs::digits_only(id.as_bytes())
-            || !workflow_environment(id.parse::<u64>()?, attempt, temp.is_absolute(), output.is_absolute())
-        {
-            return Err("invalid compiler workflow environment".into());
-        }
-        let repository = env::var("GITHUB_REPOSITORY")?;
-        if repository != crate::publication_policy::REPO {
-            return Err("unexpected compiler repository".into());
-        }
-        let reads = crate::pin_transport::runtime::Github::new(
-            &repository,
-            &env::var("GITHUB_SERVER_URL")?,
-            &temp,
-        );
-        let preferred = env::var_os("COMPILER_RESUME_SOURCE");
-        let preferred = preferred
-            .as_deref()
-            .map(|v| v.to_str().ok_or("invalid compiler resume source"))
-            .transpose()?;
-        let run = Run {
-            id: &id,
-            retry: attempt > 1,
-            workflow: &env::var("GITHUB_WORKFLOW_SHA")?,
-            preferred,
-            temp: &temp,
-            output: &output,
-        };
-        pin(&reads, &run)
+        super::execute(&mut Actions, crate::publication_policy::REPO)
     }
 
     // verus-boundary 4774bb86abfdc33b31639fb2160122925aa00f060d742aebe3d2f5ba7d0bf6ba Forward the pin operation's result to stderr and the process exit status.
@@ -1393,7 +1620,7 @@ pub(crate) mod runtime {
 
     #[cfg(test)]
     mod tests {
-        use super::super::decide;
+        use super::super::{decide, workflow_environment};
         use super::*;
         use serde_json::json;
 
@@ -2400,6 +2627,263 @@ pub(crate) mod runtime {
                 if io.calls.len() == 2 {
                     assert_eq!(io.calls, ["plan", "emit"]);
                 }
+            }
+        }
+
+        struct Vars {
+            missing: &'static str,
+            id: &'static str,
+            attempt: &'static str,
+            repo: &'static str,
+            resume: Option<Option<&'static str>>,
+            calls: Vec<String>,
+            retries: Vec<bool>,
+        }
+        impl Default for Vars {
+            fn default() -> Self {
+                Self {
+                    missing: "",
+                    id: "0045",
+                    attempt: "1",
+                    repo: "owner/repo",
+                    resume: None,
+                    calls: Vec::new(),
+                    retries: Vec::new(),
+                }
+            }
+        }
+        impl super::super::Environment for Vars {
+            type Error = &'static str;
+            type Location = String;
+            type Native = Option<&'static str>;
+            type Client = usize;
+            fn path(&mut self, k: &str) -> Option<String> {
+                self.calls.push(k.into());
+                (self.missing != k).then(|| format!("/{k}"))
+            }
+            fn var(&mut self, k: &str) -> Result<String, Self::Error> {
+                self.calls.push(k.into());
+                if self.missing == k {
+                    return Err("missing variable");
+                }
+                Ok(match k {
+                    "GITHUB_RUN_ID" => self.id,
+                    "GITHUB_RUN_ATTEMPT" => self.attempt,
+                    "GITHUB_REPOSITORY" => self.repo,
+                    "GITHUB_SERVER_URL" => "server",
+                    "GITHUB_WORKFLOW_SHA" => TIP,
+                    _ => panic!("unexpected variable {k}"),
+                }
+                .into())
+            }
+            fn number(s: &str) -> Result<u64, Self::Error> {
+                s.parse().map_err(|_| "invalid number")
+            }
+            fn absolute(p: &String) -> bool {
+                p.starts_with('/')
+            }
+            fn client(&mut self, repo: &str, server: &str, temp: &String) -> usize {
+                assert_eq!(
+                    (repo, server, temp.as_str()),
+                    ("owner/repo", "server", "/RUNNER_TEMP")
+                );
+                self.calls.push("client".into());
+                45
+            }
+            fn native(&mut self, k: &str) -> Option<Self::Native> {
+                assert_eq!(k, "COMPILER_RESUME_SOURCE");
+                self.calls.push(k.into());
+                self.resume
+            }
+            fn utf8(v: &Self::Native) -> Option<&str> {
+                *v
+            }
+            fn run(
+                &mut self,
+                client: &usize,
+                id: &str,
+                retry: bool,
+                workflow: &str,
+                preferred: Option<&str>,
+                temp: &String,
+                output: &String,
+            ) -> Result<(), Self::Error> {
+                assert_eq!(
+                    (
+                        *client,
+                        id,
+                        workflow,
+                        preferred,
+                        temp.as_str(),
+                        output.as_str()
+                    ),
+                    (
+                        45,
+                        "0045",
+                        TIP,
+                        self.resume.flatten(),
+                        "/RUNNER_TEMP",
+                        "/GITHUB_OUTPUT"
+                    )
+                );
+                self.retries.push(retry);
+                self.calls.push("pin".into());
+                if self.missing == "pin" {
+                    Err("pin failure")
+                } else {
+                    Ok(())
+                }
+            }
+            fn failure(reason: &'static str) -> Self::Error {
+                reason
+            }
+        }
+        #[test]
+        fn execute_preserves_run_id_resume_and_retry_threshold() {
+            let expected = [
+                "RUNNER_TEMP",
+                "GITHUB_OUTPUT",
+                "GITHUB_RUN_ID",
+                "GITHUB_RUN_ATTEMPT",
+                "GITHUB_REPOSITORY",
+                "GITHUB_SERVER_URL",
+                "client",
+                "COMPILER_RESUME_SOURCE",
+                "GITHUB_WORKFLOW_SHA",
+                "pin",
+            ];
+            for (attempt, retry, resume) in [
+                ("1", false, None),
+                ("2", true, Some(Some(OLD))),
+                ("0003", true, Some(Some(""))),
+            ] {
+                let mut io = Vars {
+                    attempt,
+                    resume,
+                    ..Vars::default()
+                };
+                super::super::execute(&mut io, "owner/repo").unwrap();
+                assert_eq!(io.calls, expected);
+                assert_eq!(io.retries, [retry]);
+            }
+        }
+        #[test]
+        fn execute_preserves_environment_error_precedence_before_pin() {
+            let expected = [
+                "RUNNER_TEMP",
+                "GITHUB_OUTPUT",
+                "GITHUB_RUN_ID",
+                "GITHUB_RUN_ATTEMPT",
+                "GITHUB_REPOSITORY",
+                "GITHUB_SERVER_URL",
+                "client",
+                "COMPILER_RESUME_SOURCE",
+                "GITHUB_WORKFLOW_SHA",
+                "pin",
+            ];
+            for (mut io, n, error) in [
+                (
+                    Vars {
+                        missing: "RUNNER_TEMP",
+                        ..Vars::default()
+                    },
+                    1,
+                    "missing RUNNER_TEMP",
+                ),
+                (
+                    Vars {
+                        missing: "GITHUB_OUTPUT",
+                        ..Vars::default()
+                    },
+                    2,
+                    "missing GITHUB_OUTPUT",
+                ),
+                (
+                    Vars {
+                        missing: "GITHUB_RUN_ID",
+                        ..Vars::default()
+                    },
+                    3,
+                    "missing variable",
+                ),
+                (
+                    Vars {
+                        id: "+1",
+                        attempt: "bad",
+                        ..Vars::default()
+                    },
+                    4,
+                    "invalid number",
+                ),
+                (
+                    Vars {
+                        id: "+1",
+                        ..Vars::default()
+                    },
+                    4,
+                    "invalid compiler workflow environment",
+                ),
+                (
+                    Vars {
+                        id: "",
+                        ..Vars::default()
+                    },
+                    4,
+                    "invalid number",
+                ),
+                (
+                    Vars {
+                        attempt: "0",
+                        ..Vars::default()
+                    },
+                    4,
+                    "invalid compiler workflow environment",
+                ),
+                (
+                    Vars {
+                        repo: "another",
+                        missing: "GITHUB_SERVER_URL",
+                        ..Vars::default()
+                    },
+                    5,
+                    "unexpected compiler repository",
+                ),
+                (
+                    Vars {
+                        missing: "GITHUB_SERVER_URL",
+                        ..Vars::default()
+                    },
+                    6,
+                    "missing variable",
+                ),
+                (
+                    Vars {
+                        resume: Some(None),
+                        missing: "GITHUB_WORKFLOW_SHA",
+                        ..Vars::default()
+                    },
+                    8,
+                    "invalid compiler resume source",
+                ),
+                (
+                    Vars {
+                        missing: "GITHUB_WORKFLOW_SHA",
+                        ..Vars::default()
+                    },
+                    9,
+                    "missing variable",
+                ),
+                (
+                    Vars {
+                        missing: "pin",
+                        ..Vars::default()
+                    },
+                    10,
+                    "pin failure",
+                ),
+            ] {
+                assert_eq!(super::super::execute(&mut io, "owner/repo"), Err(error));
+                assert_eq!(io.calls, expected[..n]);
             }
         }
     }
