@@ -14125,6 +14125,518 @@ fn check_publication_layout<'a, V: LayoutRow + Selection<'a>, I: SplitSource<V>>
     check_layout_groups(layout, &positions, count)
 }
 
+// The request owns its base. The remaining fields and their iteration order
+// must be those seen by the layout checker after the removal.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PublicationRow:LayoutRow+StageItem+SplitCleanup{
+    spec fn without_base(&self)->Self;
+    spec fn nil()->Self;
+    spec fn size_field(&self)->Option<u64>;
+    spec fn response(base:&Self,layout:&Self,finished:bool,historical:bool,capacity:&Self,legacy:&Self)->Self;
+    fn detach_base(&mut self)->(v:Option<Self>)
+        requires old(self).object(),
+        ensures *final(self)==old(self).without_base(),
+            final(self).item("base"@).is_none(),
+            v==match old(self).item("base"@){None=>None,Some(b)=>Some(*b)};
+    fn no_input()->(v:Self) ensures v==Self::nil(),v.shape()==JsonShape::Null;
+    fn layout_size(&self)->(n:Option<u64>) ensures n==self.size_field();
+    fn input_value(base:&Self,layout:&Self,finished:bool,historical:bool,capacity:&Self,legacy:&Self)->(v:Self)
+        ensures v==Self::response(base,layout,finished,historical,capacity,legacy);
+}
+
+trait PublicationReader<V:PublicationRow>:PromotionCommand<V>+SplitSource<V>{
+    fn read_pinned(&mut self,tag:&str,kind:&str)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==original_publication(*old(self),tag,kind,"index.json"@);
+    fn index_hash(bytes:&[u8])->(hash:String) ensures hash==Self::digest(bytes@);
+}
+
+spec fn input_source(s:&str)->bool{
+    let b=s.spec_bytes();
+    &&& b.len()==40
+    &&& forall|i:int| 0<=i<b.len() ==> 48<=(#[trigger] b[i])<=57 || 97<=b[i]<=102
+}
+
+spec fn publication_request<'a,V:PublicationRow>(req:&'a V,base:&V)->RestoreResult<V,(&'a str,&'a str,PathText)>{
+    match req.at("kind"@).as_name(){
+        None=>Err(V::diagnostic("invalid kind"@)),
+        Some(kind)=>if kind@!="compiler"@ && kind@!="report"@ {Err(V::diagnostic("invalid module kind"@))}
+        else{match req.at("source"@).as_name(){
+            None=>Err(V::diagnostic("invalid source"@)),
+            Some(source)=>if !input_source(source) || req.number("capacity"@)==0 {
+                Err(V::diagnostic("invalid publication inputs"@))
+            }else if !req.at("targets"@).object(){Err(V::diagnostic("missing targets"@))}
+            else if req.at("mathlib"@).as_name().is_none(){Err(V::diagnostic("invalid mathlib"@))}
+            else if req.at("mathlib_version"@).as_name().is_none(){Err(V::diagnostic("invalid mathlib_version"@))}
+            else{match publication_base(base,kind){
+                Err(e)=>Err(e),
+                Ok(())=>Ok((kind,source,"lean-modules-"@+source@+if kind@=="report"@{"-report"@}else{""@})),
+            }},
+        }},
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PublicationRow: LayoutRow + StageItem + SplitCleanup {
+    fn detach_base(&mut self) -> Option<Self>;
+    fn no_input() -> Self;
+    fn layout_size(&self) -> Option<u64>;
+    fn input_value(base: &Self, layout: &Self, finished: bool, historical: bool, capacity: &Self, legacy: &Self) -> Self;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PublicationReader<V: PublicationRow>: PromotionCommand<V> + SplitSource<V> {
+    fn read_pinned(&mut self, tag: &str, kind: &str) -> RestoreResult<V, V>;
+    fn index_hash(bytes: &[u8]) -> String;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    publication_request(req,base)==match out {Err(e)=>Err(e),Ok((k,s,t))=>Ok((k,s,t@))},
+))]
+fn check_input_request<'a, V: PublicationRow>(
+    req: &'a V, base: &V,
+) -> RestoreResult<V, (&'a str, &'a str, String)> {
+    let Some(kind) = req.text_field("kind") else { return Err(V::problem("invalid kind")) };
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_strlit("compiler"); reveal_strlit("report"); }
+    let suffix = if kind == "compiler" { "" } else if kind == "report" { "-report" }
+        else { return Err(V::problem("invalid module kind")) };
+    let Some(source) = req.text_field("source") else { return Err(V::problem("invalid source")) };
+    if !crate::publication_policy::commit_id(source.as_bytes()) || req.number_field("capacity") == 0 {
+        return Err(V::problem("invalid publication inputs"));
+    }
+    if !req.get_field("targets").is_map() {
+        return Err(V::problem("missing targets"));
+    }
+    if req.text_field("mathlib").is_none() {
+        return Err(V::problem("invalid mathlib"));
+    }
+    if req.text_field("mathlib_version").is_none() {
+        return Err(V::problem("invalid mathlib_version"));
+    }
+    check_publication_base(base, kind)?;
+    let mut tag = "lean-modules-".to_string();
+    tag.push_str(source);
+    tag.push_str(suffix);
+    Ok((kind, source, tag))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn same_target_names<V>(left:ManifestRows<V>,right:ManifestRows<V>)->bool decreases left.len(){
+    if left.len()==0 {right.len()==0}
+    else{right.len()>0 && left[0].0@==right[0].0@ && same_target_names(left.drop_first(),right.drop_first())}
+}
+
+spec fn complete_input<'a,V:Selection<'a>>(index:&'a V,req:&'a V,source:&str)->bool{
+    &&& index.at("source"@).as_name() matches Some(s) && s@==source@
+    &&& match (index.at("targets"@).selected_rows(),req.at("targets"@).selected_rows()){
+        (Some(a),Some(b))=>same_target_names(a,b), _=>false,
+    }
+}
+
+spec fn mixed_input<V:ReleaseRow>(index:&V,source:&str,kind:&str)->bool{
+    &&& kind@=="compiler"@
+    &&& index.at("source"@).as_name() matches Some(s) && s@==source@
+    &&& index.item("kind"@).is_none()
+}
+
+spec fn historical_keys<V:PublicationRow>(rows:ManifestRows<V>,targets:&V)->bool decreases rows.len(){
+    if rows.len()==0 {true}
+    else {
+        let (name,row)=rows[0];
+        let input=if row.item("compiler_input"@).is_some(){row.at("compiler_input"@)}else{row.at("key"@)};
+        input.text().is_some() && input.equal_json(targets.at(name@).at("key"@))
+            && historical_keys(rows.drop_first(),targets)
+    }
+}
+
+spec fn historical_input<'a,V:PublicationRow+Selection<'a>>(base:&'a V,req:&V)->RestoreResult<V,()>{
+    match base.at("targets"@).selected_rows(){
+        None=>Err(V::diagnostic("missing historical targets"@)),
+        Some(rows)=>if historical_keys(rows,req.at("targets"@)){Ok(())}else{
+            Err(V::diagnostic("historical module publication differs from current compiler inputs"@))
+        },
+    }
+}
+}
+
+// Completion compares ordered names only. Historical compiler inputs are
+// checked separately, even if both indices name exactly the same targets.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==complete_input(index,req,source)))]
+fn input_complete<'a, V: Selection<'a>>(index: &'a V, req: &'a V, source: &str) -> bool {
+    if !matches!(index.text_field("source"), Some(s) if s == source) {
+        return false;
+    }
+    let Some(mut old) = index.get_field("targets").selected_entries() else { return false };
+    let Some(mut current) = req.get_field("targets").selected_entries() else { return false };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant complete_input(index,req,source)==same_target_names(V::unread(&old),V::unread(&current)),
+        decreases V::unread(&old).len(),
+    ))]
+    loop {
+        match (V::next_selected(&mut old), V::next_selected(&mut current)) {
+            (None, None) => return true,
+            (Some((a, _)), Some((b, _))) if a.as_str() == b.as_str() => {}
+            _ => return false,
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==mixed_input(index,source,kind)))]
+fn input_historical<V: ReleaseRow>(index: &V, source: &str, kind: &str) -> bool {
+    kind == "compiler" && matches!(index.text_field("source"), Some(s) if s == source)
+        && !index.has_field("kind")
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==historical_input(base,req)))]
+fn check_historical_keys<'a, V: PublicationRow + Selection<'a>>(base: &'a V, req: &V) -> RestoreResult<V, ()> {
+    let Some(mut rows) = base.get_field("targets").selected_entries() else {
+        return Err(V::problem("missing historical targets"));
+    };
+    let targets = req.get_field("targets");
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant historical_input(base,req)==if historical_keys(V::unread(&rows),targets){Ok(())}else{
+            Err(V::diagnostic("historical module publication differs from current compiler inputs"@))
+        },
+        decreases V::unread(&rows).len(),
+    ))]
+    loop {
+        let Some((name, row)) = V::next_selected(&mut rows) else { return Ok(()) };
+        let input = row.get_field(if row.has_field("compiler_input") { "compiler_input" } else { "key" });
+        if input.as_text().is_none() || !input.matches_list(targets.get_field(name.as_str()).get_field("key")) {
+            return Err(V::problem("historical module publication differs from current compiler inputs"));
+        }
+    }
+}
+
+type InputAssets<'a, V> = (Option<&'a V>, Option<&'a V>);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn input_assets<'a,V:PublicationRow,I:PublicationReader<V>>(
+    io:I,release:Option<&'a V>,tag:&str,source:&str,same:bool,names:(&str,&str),
+)->(I,RestoreResult<V,InputAssets<'a,V>>){
+    match release{
+        None=>(io,Ok((None,None))),
+        Some(row)=>match io.origin(row,tag@,source@){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(()))=>match row.indexed(){
+                Err(e)=>(a,Err(e)),
+                Ok(files)=>{
+                    let candidate=stage_uploaded(stage_named(files,names.0@));
+                    let promoted=stage_uploaded(stage_named(files,names.1@));
+                    let index=if same{None}else if candidate.is_some(){candidate}else{promoted};
+                    (a,Ok((index,stage_named(files,"publication-layout.json"@))))
+                }
+            },
+        }
+    }
+}
+
+spec fn downloaded_input<V:PublicationRow,I:PublicationReader<V>>(
+    io:I,base:V,asset:Option<&V>,tag:&str,source:&str,kind:&str,
+)->(I,RestoreResult<V,(V,Option<String>)>){
+    match asset{
+        None=>(io,Ok((base,None))),
+        Some(row)=>match <I as SplitSource<V>>::downloaded(io,row){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(data))=>match <I as SplitSource<V>>::decoded(a,data@){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(index))=>match published_identity(&index,tag,source,kind){
+                    Err(e)=>(b,Err(e)),
+                    Ok(())=>match publication_base(&index,kind){
+                        Err(e)=>(b,Err(e)),
+                        Ok(())=>(b,Ok((index,Some(I::digest(data@))))),
+                    },
+                },
+            },
+        },
+    }
+}
+}
+
+// Equal versions still allow layout recovery, but never a replacement
+// index from the catalog. Only uploaded indices are eligible.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==input_assets(*old(io),release,tag,source,same,names),
+))]
+fn select_input_assets<'a, V: PublicationRow, I: PublicationReader<V>>(
+    io: &mut I, release: Option<&'a V>, tag: &str, source: &str, same: bool, names: (&str, &str),
+) -> RestoreResult<V, InputAssets<'a, V>> {
+    let Some(row) = release else { return Ok((None, None)) };
+    io.verify_origin(row, tag, source)?;
+    let files = row.unit_assets()?;
+    let candidate = uploaded_asset(&files, names.0);
+    let promoted = uploaded_asset(&files, names.1);
+    let index = match choose_index(same, candidate.is_some(), promoted.is_some()) {
+        IndexChoice::Base => None,
+        IndexChoice::Candidate => candidate,
+        IndexChoice::Final => promoted,
+    };
+    Ok((index, V::by_name(&files, "publication-layout.json")))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==downloaded_input(*old(io),base,asset,tag,source,kind),
+))]
+fn read_input_index<V: PublicationRow, I: PublicationReader<V>>(
+    io: &mut I, base: V, asset: Option<&V>, tag: &str, source: &str, kind: &str,
+) -> RestoreResult<V, (V, Option<String>)> {
+    let Some(row) = asset else { return Ok((base, None)) };
+    let bytes = io.split_bytes(row)?;
+    let index = io.split_json(&bytes)?;
+    check_published_identity(&index, tag, source, kind)?;
+    check_publication_base(&index, kind)?;
+    Ok((index, Some(I::index_hash(&bytes))))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn pinned_input<V:PublicationRow,I:PublicationReader<V>>(
+    io:I,layout:&V,base:V,kind:&str,
+)->(I,RestoreResult<V,V>){
+    let original=layout.at("base_version"@);
+    if layout.item("base_version"@).is_none(){(io,Err(V::diagnostic("missing layout base"@)))}
+    else if original.equal_json(base.at("version"@)){(io,Ok(base))}
+    else if original.shape()==JsonShape::Null{(io,Ok(V::nil()))}
+    else{match original.text(){
+        None=>(io,Err(V::diagnostic("invalid layout base"@))),
+        Some(tag)=>original_publication(io,tag,kind,"index.json"@),
+    }}
+}
+
+spec fn resumed_input<V:PublicationRow+for<'a> Selection<'a>,I:PublicationReader<V>>(
+    io:I,asset:&V,req:&V,base:V,tag:&str,kind:&str,
+)->(I,RestoreResult<V,(V,V)>){
+    match asset.size_field(){
+        None=>(io,Err(V::diagnostic("invalid layout size"@))),
+        Some(size)=>if size==0 && (asset.at("state"@).as_name() matches Some(s) && s@=="starter"@){
+            (io,Ok((base,V::nil())))
+        }else{match <I as SplitSource<V>>::downloaded(io,asset){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(data))=>match <I as SplitSource<V>>::decoded(a,data@){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(layout))=>match publication_layout(b,&layout,req,tag){
+                    (c,Err(e))=>(c,Err(e)),
+                    (c,Ok(()))=>match pinned_input(c,&layout,base,kind){
+                        (d,Err(e))=>(d,Err(e)),
+                        (d,Ok(original))=>(d,Ok((original,layout))),
+                    },
+                },
+            },
+        }},
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==pinned_input(*old(io),layout,base,kind),
+))]
+fn pin_input_base<V: PublicationRow, I: PublicationReader<V>>(
+    io: &mut I, layout: &V, base: V, kind: &str,
+) -> RestoreResult<V, V> {
+    if !layout.has_field("base_version") {
+        return Err(V::problem("missing layout base"));
+    }
+    let original = layout.get_field("base_version");
+    if original.matches_list(base.get_field("version")) {
+        return Ok(base);
+    }
+    if matches!(original.json_shape(), JsonShape::Null) {
+        return Ok(V::no_input());
+    }
+    let Some(version) = original.as_text() else { return Err(V::problem("invalid layout base")) };
+    io.read_pinned(version, kind)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==resumed_input(*old(io),asset,req,base,tag,kind),
+))]
+fn resume_input_layout<V: PublicationRow + for<'a> Selection<'a>, I: PublicationReader<V>>(
+    io: &mut I, asset: &V, req: &V, base: V, tag: &str, kind: &str,
+) -> RestoreResult<V, (V, V)> {
+    let starter = matches!(asset.text_field("state"), Some(s) if s == "starter");
+    let Some(size) = asset.layout_size() else { return Err(V::problem("invalid layout size")) };
+    if missing_plan(true, starter, size) {
+        return Ok((base, V::no_input()));
+    }
+    let bytes = io.split_bytes(asset)?;
+    let layout = io.split_json(&bytes)?;
+    check_publication_layout(io, &layout, req, tag)?;
+    let original = pin_input_base(io, &layout, base, kind)?;
+    Ok((original, layout))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn input_settings<V:PublicationRow+for<'a> Selection<'a>,I:PublicationReader<V>>(
+    io:I,asset:Option<&V>,req:&V,base:V,tag:&str,kind:&str,done:bool,historical:bool,
+)->(I,RestoreResult<V,(V,V)>){
+    if historical {match historical_input(&base,req){
+        Err(e)=>(io,Err(e)), Ok(())=>(io,Ok((base,V::nil()))),
+    }}else{match asset{
+        Some(row) if !done=>resumed_input(io,row,req,base,tag,kind),
+        _=>(io,Ok((base,V::nil()))),
+    }}
+}
+
+spec fn input_receipt<V:PublicationRow,I:PublicationReader<V>>(io:I,digest:Option<String>)
+    ->(I,RestoreResult<V,()>){
+    match digest{
+        None=>(io.output().0,Ok(())),
+        Some(hash)=>stage_lines::<V,I>(io,true,false,hash@),
+    }
+}
+
+spec fn input_result<V:PublicationRow+for<'a> Selection<'a>,I:PublicationReader<V>>(
+    io:I,asset:Option<&V>,req:&V,index:V,tag:&str,source:&str,kind:&str,digest:Option<String>,
+)->(I,RestoreResult<V,V>){
+    let done=complete_input(&index,req,source);
+    let historical=mixed_input(&index,source,kind);
+    match input_settings(io,asset,req,index,tag,kind,done,historical){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok((base,layout)))=>{
+            let settings=if layout.shape()==JsonShape::Null {req}else{&layout};
+            let value=V::response(&base,&layout,done,historical,settings.at("capacity"@),settings.at("legacy"@));
+            match input_receipt::<V,I>(a,digest){
+                (b,Err(e))=>(b,Err(e)), (b,Ok(()))=>(b,Ok(value)),
+            }
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==input_settings(*old(io),asset,req,base,tag,kind,done,historical),
+))]
+fn restore_input_settings<V: PublicationRow + for<'a> Selection<'a>, I: PublicationReader<V>>(
+    io: &mut I, asset: Option<&V>, req: &V, base: V, tag: &str, kind: &str, done: bool, historical: bool,
+) -> RestoreResult<V, (V, V)> {
+    if historical {
+        check_historical_keys(&base, req)?;
+    } else if let Some(row) = asset {
+        if !done {
+            return resume_input_layout(io, row, req, base, tag, kind);
+        }
+    }
+    Ok((base, V::no_input()))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==input_receipt::<V,I>(*old(io),digest),
+))]
+fn write_input_digest<V: PublicationRow, I: PublicationReader<V>>(
+    io: &mut I, digest: Option<String>,
+) -> RestoreResult<V, ()> {
+    if let Some(hash) = digest {
+        return write_stage(io, true, false, hash.as_str());
+    }
+    // Evaluate the second tuple operand even when there is nothing to write.
+    if let Some(path) = io.output_path() {
+        let _ = I::is_empty(&path);
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==input_result(*old(io),asset,req,index,tag,source,kind,digest),
+))]
+fn finish_inputs<V: PublicationRow + for<'a> Selection<'a>, I: PublicationReader<V>>(
+    io: &mut I, asset: Option<&V>, req: &V, index: V, tag: &str, source: &str, kind: &str, digest: Option<String>,
+) -> RestoreResult<V, V> {
+    // The flags and digest describe the selected index, even if the layout
+    // points at a different base for resuming the publication.
+    let finished = input_complete(&index, req, source);
+    let historical = input_historical(&index, source, kind);
+    let (base, layout) = restore_input_settings(io, asset, req, index, tag, kind, finished, historical)?;
+    let settings = if matches!(layout.json_shape(), JsonShape::Null) { req } else { &layout };
+    let value = V::input_value(
+        &base, &layout, finished, historical, settings.get_field("capacity"), settings.get_field("legacy"),
+    );
+    write_input_digest(io, digest)?;
+    Ok(value)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn publication_read<V:PublicationRow+for<'a> Selection<'a>,I:PublicationReader<V>>(
+    io:I,req:&V,base:V,tag:&str,source:&str,kind:&str,names:(&str,&str),
+)->(I,RestoreResult<V,V>){
+    let same=base.at("version"@).as_name() matches Some(v) && v@==tag@;
+    let skip=same && (complete_input(&base,req,source) || mixed_input(&base,source,kind));
+    match if skip {(io,Ok(None))}else{io.released(tag@)}{
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(release))=>match input_assets(a,match release{None=>None,Some(r)=>Some(&r)},tag,source,same,names){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok((asset,layout)))=>match downloaded_input(b,base,asset,tag,source,kind){
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok((index,hash)))=>input_result(c,layout,req,index,tag,source,kind,hash),
+            },
+        },
+    }
+}
+
+spec fn publication_recovery<V:PublicationRow+for<'a> Selection<'a>,I:PublicationReader<V>>(
+    io:I,request:V,names:(&str,&str),result:(I,RestoreResult<V,V>),
+)->bool{
+    if !request.object(){result==(io,Err(V::diagnostic("invalid request"@)))}
+    else{
+        let req=request.without_base();
+        let base=match request.item("base"@){Some(b)=>*b,None=>V::nil()};
+        match publication_request(&req,&base){
+            Err(e)=>result==(io,Err(e)),
+            Ok((kind,src,name))=>exists|tag:&str| #[trigger] tag@==name
+                && result==publication_read(io,&req,base,tag,src,kind,names),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==publication_read(*old(io),req,base,tag,source,kind,names),
+))]
+fn read_publication<V: PublicationRow + for<'a> Selection<'a>, I: PublicationReader<V>>(
+    io: &mut I, req: &V, base: V, tag: &str, source: &str, kind: &str, names: (&str, &str),
+) -> RestoreResult<V, V> {
+    let same = matches!(base.text_field("version"), Some(v) if v == tag);
+    let release = if same && (input_complete(&base, req, source) || input_historical(&base, source, kind)) {
+        None
+    } else {
+        io.lookup(tag)?
+    };
+    let (asset, layout) = select_input_assets(io, release.as_ref(), tag, source, same, names)?;
+    let (index, digest) = read_input_index(io, base, asset, tag, source, kind)?;
+    finish_inputs(io, layout, req, index, tag, source, kind, digest)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    publication_recovery(*old(io),request,names,(*final(io),out)),
+))]
+fn restore_publication<V: PublicationRow + for<'a> Selection<'a>, I: PublicationReader<V>>(
+    io: &mut I, request: V, names: (&str, &str),
+) -> RestoreResult<V, V> {
+    let mut req = request;
+    if !req.is_map() {
+        return Err(V::problem("invalid request"));
+    }
+    let base = match req.detach_base() { Some(v) => v, None => V::no_input() };
+    let (kind, source, tag) = check_input_request(&req, &base)?;
+    #[cfg(verus_keep_ghost)]
+    let start: Ghost<I> = verus_exec_expr!(Ghost(*io));
+    let name = tag.as_str();
+    let result = read_publication(io, &req, base, name, source, kind, names);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(name@==tag@);
+        assert((*io,result)==publication_read(start@,&req,base,name,source,kind,names));
+        assert(exists|t:&str| #[trigger] t@==tag@
+            && (*io,result)==publication_read(start@,&req,base,t,source,kind,names));
+    }
+    result
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -16865,110 +17377,423 @@ pub mod runtime {
         check(&req, json!({}))
     }
 
-    pub(crate) fn publication_inputs(mut req: Value) -> Result<Value> {
-        let mut base = req
-            .as_object_mut()
-            .ok_or("invalid request")?
-            .remove("base")
-            .unwrap_or_default();
-        let kind = field(&req, "kind")?;
-        let suffix = match kind {
-            "compiler" => "",
-            "report" => "-report",
-            _ => return Err("invalid module kind".into()),
-        };
-        let source = field(&req, "source")?;
-        if !commit_id(source.as_bytes()) || !req["capacity"].as_u64().is_some_and(|n| n > 0) {
-            return Err("invalid publication inputs".into());
+    impl PublicationRow for Value {
+        // verus-boundary e7cf90bab221a5426a435040442b99dde721448c94fe0d15a961dc943480f2fc Remove the base entry from the checked serde_json object, returning the original optional value.
+        fn detach_base(&mut self) -> Option<Value> {
+            self.as_object_mut().unwrap().remove("base")
         }
-        let targets = req["targets"].as_object().ok_or("missing targets")?;
-        field(&req, "mathlib")?;
-        field(&req, "mathlib_version")?;
-        validate_base(&base, kind)?;
-        let tag = format!("lean-modules-{source}{suffix}");
-        let same = base["version"] == tag;
-        let complete = |index: &Value| {
-            index["source"] == source
-                && index["targets"]
-                    .as_object()
-                    .is_some_and(|old| old.keys().eq(targets.keys()))
-        };
-        let mixed = |index: &Value| {
-            kind == "compiler" && index["source"] == source && index.get("kind").is_none()
-        };
-        let release = if same && (complete(&base) || mixed(&base)) {
-            None
-        } else {
-            optional(&format!("releases/tags/{tag}"))?
-        };
-        let catalog = if let Some(release) = &release {
-            check_source(release, &tag, source)?;
-            assets(release)?
-        } else {
-            BTreeMap::new()
-        };
-        let uploaded = |name: &str| catalog.get(name).is_some_and(|a| a["state"] == "uploaded");
-        let selected = match choose_index(same, uploaded(CANDIDATE), uploaded(FINAL)) {
-            IndexChoice::Base => None,
-            IndexChoice::Candidate => Some(CANDIDATE),
-            IndexChoice::Final => Some(FINAL),
-        };
-        let mut digest = None;
-        if let Some(name) = selected {
-            let bytes = read_bytes(catalog[name])?;
-            base = serde_json::from_slice(&bytes)?;
-            check_index_identity(&base, &tag, source, kind)?;
-            validate_base(&base, kind)?;
-            digest = Some(sha(&bytes));
+        // verus-boundary d61f04097b3f95eb86709db9615397d470e95901c6c40893764a6f27109f4e07 Construct the native JSON null for an absent base or layout.
+        fn no_input() -> Value {
+            Value::Null
         }
-        let finished = complete(&base);
-        let historical = mixed(&base);
-        let mut layout = Value::Null;
-        if historical {
-            for (name, row) in base["targets"]
-                .as_object()
-                .ok_or("missing historical targets")?
-            {
-                let input = row.get("compiler_input").unwrap_or(&row["key"]);
-                if input.as_str().is_none() || input != &req["targets"][name]["key"] {
-                    return Err(
-                        "historical module publication differs from current compiler inputs".into(),
-                    );
-                }
+        // verus-boundary 427c1712f8b5592b23c460199c8020fcb5af5074fefd077a678d6de5def1329d Read the optional unsigned size without coercing invalid or absent values to zero.
+        fn layout_size(&self) -> Option<u64> {
+            self["size"].as_u64()
+        }
+        // verus-boundary fe6f880cc55ca32b98e333d202e74a8ece676fbb6c247a4b9a8ecfb445fd6691 Assemble the six supplied fields into the original JSON response without changing their values.
+        fn input_value(
+            base: &Value, layout: &Value, finished: bool, historical: bool, capacity: &Value, legacy: &Value,
+        ) -> Value {
+            json!({"base":base,"layout":layout,"finished":finished,"historical_index":historical,
+                "capacity":capacity,"legacy":legacy})
+        }
+    }
+
+    impl PublicationReader<Value> for UnitReceipts {
+        // verus-boundary adbd19cf82b37c2d496d06968344e1514833a1327117194bcadd85d3a230a401 Forward the supplied original version and kind to the required final index reader.
+        fn read_pinned(&mut self, tag: &str, kind: &str) -> Result<Value> {
+            original_index(tag, kind)
+        }
+        // verus-boundary f623791e109a59007b20dd437c34d6197673753ac9ab34e0089dbe62a4bfd74e Reuse the stage SHA-256 implementation on the unmodified downloaded bytes.
+        fn index_hash(bytes: &[u8]) -> String {
+            Self::hash(bytes)
+        }
+    }
+
+    // verus-boundary f75977648c406350cc83514e8b0612a31a5e1ffb09f01b2d9ac1822a076340aa Bind the request to the Release reader and the original candidate and final index names.
+    pub(crate) fn publication_inputs(req: Value) -> Result<Value> {
+        restore_publication(&mut UnitReceipts, req, (CANDIDATE, FINAL))
+    }
+
+    #[cfg(test)]
+    impl SplitSource<Value> for StageProbe {
+        fn split_hash(&mut self, key: &Value) -> Result<String> {
+            assert_eq!(
+                key,
+                &json!([
+                    ["lean-module-shards-v1", self.plan["kind"]],
+                    "lib",
+                    [["A", "a"], ["β", "b"]]
+                ])
+            );
+            self.trace.hit("hash")?;
+            Ok("expected".into())
+        }
+        fn split_tags(&mut self, _: &Value) -> Result<Vec<String>> {
+            panic!("unexpected tag scan")
+        }
+        fn split_bytes(&mut self, asset: &Value) -> Result<Vec<u8>> {
+            if asset["name"] == "publication-layout.json" {
+                self.trace.hit("layout")?;
+                return Ok(self.body.clone());
             }
-        } else if let Some(asset) = catalog.get("publication-layout.json").filter(|_| !finished) {
-            if !missing_plan(
-                true,
-                asset["state"] == "starter",
-                asset["size"].as_u64().ok_or("invalid layout size")?,
-            ) {
-                layout = serde_json::from_slice(&read_bytes(asset)?)?;
-                validate_layout(&layout, &req, &tag)?;
-                let original = layout.get("base_version").ok_or("missing layout base")?;
-                if original != &base["version"] {
-                    base = if original.is_null() {
-                        Value::Null
-                    } else {
-                        original_index(original.as_str().ok_or("invalid layout base")?, kind)?
-                    };
-                }
+            self.download(asset)
+        }
+        fn split_json(&mut self, bytes: &[u8]) -> Result<Value> {
+            if bytes == self.body {
+                self.trace.hit("decode layout")?;
+                return UnitReceipts.decode(bytes);
             }
+            self.decode(bytes)
         }
-        let settings = if layout.is_null() { &req } else { &layout };
-        let value = json!({"base":base,"layout":layout,"finished":finished,"historical_index":historical,
-            "capacity":settings["capacity"],"legacy":settings["legacy"]});
-        if let (Some(digest), Some(path)) = (
-            digest,
-            env::var_os("GITHUB_OUTPUT").filter(|p| !p.is_empty()),
-        ) {
-            use std::io::Write;
-            let mut file = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?;
-            writeln!(file, "candidate_sha256={digest}")?;
+    }
+    #[cfg(test)]
+    impl PublicationReader<Value> for StageProbe {
+        fn read_pinned(&mut self, tag: &str, kind: &str) -> Result<Value> {
+            assert_eq!(kind, self.plan["kind"]);
+            assert_eq!(tag, "pinned");
+            self.trace.hit("original")?;
+            Ok(self.trace.result.clone().unwrap())
         }
-        Ok(value)
+        fn index_hash(bytes: &[u8]) -> String {
+            assert_eq!(bytes.first(), Some(&b' '));
+            assert_eq!(bytes.last(), Some(&b'\n'));
+            format!("digest-{}", bytes.len())
+        }
+    }
+    #[cfg(test)]
+    impl StageProbe {
+        fn publication(&mut self, extra: Value) -> Result<Value> {
+            self.trace.calls.clear();
+            self.lines.clear();
+            let mut req = json!({"kind":self.plan["kind"],"source":self.plan["source"],"mathlib":"lib",
+           "mathlib_version":"M","targets":{"A":{"key":"a"},"β":{"key":"b"}},"capacity":3,"legacy":false});
+            req.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            restore_publication(self, req, (CANDIDATE, FINAL))
+        }
+        fn publication_index(&self) -> Value {
+            let mut v = self.plan.clone();
+            v["targets"] = json!({"A":{"key":"a"}});
+            v["shards"] = json!({});
+            v
+        }
+        fn publication_layout(&self) -> Value {
+            json!({"kind":self.plan["kind"],"version":self.plan["version"],"mathlib_version":"M","capacity":8,
+            "legacy":true,"partials":{},"fingerprint":"expected","groups":{"A":["A","β"]},"base_version":"pinned"})
+        }
+    }
+
+    #[test]
+    fn worker_archive_publication_inputs_request_order() -> Result<()> {
+        let mut io = StageProbe::new(false);
+        assert_eq!(
+            restore_publication(&mut io, Value::Null, (CANDIDATE, FINAL))
+                .unwrap_err()
+                .to_string(),
+            "invalid request"
+        );
+        for (delta, msg) in [
+            (json!({"kind":null,"source":false}), "invalid kind"),
+            (
+                json!({"kind":"other","source":false}),
+                "invalid module kind",
+            ),
+            (json!({"source":null,"capacity":0}), "invalid source"),
+            (
+                json!({"source":"A".repeat(40)}),
+                "invalid publication inputs",
+            ),
+            (
+                json!({"source":"f".repeat(39)}),
+                "invalid publication inputs",
+            ),
+            (
+                json!({"capacity":0,"targets":null}),
+                "invalid publication inputs",
+            ),
+            (json!({"capacity":1.5}), "invalid publication inputs"),
+            (json!({"targets":[],"mathlib":null}), "missing targets"),
+            (
+                json!({"mathlib":false,"mathlib_version":null}),
+                "invalid mathlib",
+            ),
+            (
+                json!({"mathlib_version":null,"base":{}}),
+                "invalid mathlib_version",
+            ),
+            (json!({"base":{}}), "invalid source"),
+        ] {
+            assert_eq!(io.publication(delta).unwrap_err().to_string(), msg);
+            assert!(io.trace.calls.is_empty());
+        }
+        let got = io.publication(json!({"mathlib":"","mathlib_version":"","base":null}))?;
+        assert_eq!(
+            got,
+            json!({"base":null,"layout":null,"capacity":3,"legacy":false,"finished":false,"historical_index":false})
+        );
+        assert_eq!(io.trace.calls, ["lookup", "output"]);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_publication_inputs_equal_version_and_history() -> Result<()> {
+        let mut io = StageProbe::new(false);
+        let mut base = io.publication_index();
+        io.prior = Some(json!({"assets":[{"name":CANDIDATE,"state":"uploaded"}]}));
+        let result = io.publication(json!({"base":base}))?;
+        assert_eq!(result["base"], base);
+        assert_eq!(result["finished"], false);
+        assert_eq!(io.trace.calls, ["lookup", "prior", "output"]);
+        base["targets"]["β"] = json!({"key":"different"});
+        assert_eq!(io.publication(json!({"base":base}))?["finished"], true);
+        assert_eq!(io.trace.calls, ["output"]);
+        assert_eq!(
+            io.publication(json!({"base":base,"targets":{"A":{},"C":{}}}))?["finished"],
+            false
+        );
+        assert_eq!(io.trace.calls, ["lookup", "prior", "output"]);
+        base.as_object_mut().unwrap().remove("kind");
+        let mismatch = "historical module publication differs from current compiler inputs";
+        assert_eq!(
+            io.publication(json!({"base":base}))
+                .unwrap_err()
+                .to_string(),
+            mismatch
+        );
+        assert!(io.trace.calls.is_empty());
+        base["targets"]["β"]["compiler_input"] = json!("b");
+        let got = io.publication(json!({"base":base}))?;
+        assert_eq!(got["historical_index"], true);
+        assert_eq!(got["finished"], true);
+        assert_eq!(io.trace.calls, ["output"]);
+        base["targets"].as_object_mut().unwrap().remove("β");
+        let got = io.publication(json!({"base":base}))?;
+        assert_eq!(got["finished"], false);
+        assert_eq!(got["historical_index"], true);
+        assert_eq!(io.trace.calls, ["output"]);
+        for bad in [Value::Null, json!(5), json!("b")] {
+            base["targets"]["A"]["compiler_input"] = bad;
+            assert_eq!(
+                io.publication(json!({"base":base}))
+                    .unwrap_err()
+                    .to_string(),
+                mismatch
+            );
+            assert!(io.trace.calls.is_empty());
+        }
+        assert_eq!(
+            check_historical_keys(&json!({}), &json!({}))
+                .unwrap_err()
+                .to_string(),
+            "missing historical targets"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_publication_inputs_selection_and_output() -> Result<()> {
+        for report in [false, true] {
+            let mut io = StageProbe::new(report);
+            let mut index = io.publication_index();
+            index["targets"]["β"] = json!({});
+            io.data = format!(" {index}\n").into_bytes();
+            let line = format!("candidate_sha256=digest-{}\n", io.data.len());
+            for (first, second, read) in [
+                ("uploaded", "uploaded", "candidate"),
+                ("starter", "uploaded", "final"),
+                ("uploaded", "starter", "candidate"),
+            ] {
+                io.prior = Some(
+                    json!({"assets":[{"name":FINAL,"state":second},{"name":CANDIDATE,"state":first},{"name":"publication-layout.json"}]}),
+                );
+                let got = io.publication(json!({}))?;
+                assert_eq!(
+                    got,
+                    json!({"base":index,"layout":null,"finished":true,"historical_index":false,"capacity":3,"legacy":false})
+                );
+                assert_eq!(
+                    io.trace.calls,
+                    ["lookup", "prior", read, "index", "output", "open", "first"]
+                );
+                assert_eq!(io.lines, [line.as_str()]);
+            }
+            for path in [None, Some(OsString::new())] {
+                io.output = path;
+                io.publication(json!({}))?;
+                assert!(io.lines.is_empty());
+                assert_eq!(
+                    io.trace.calls,
+                    ["lookup", "prior", "candidate", "index", "output"]
+                );
+            }
+            io.prior = Some(json!({"assets":[{"name":FINAL,"state":"new"},{"name":CANDIDATE}]}));
+            assert!(io.publication(json!({}))?["base"].is_null());
+            assert_eq!(io.trace.calls, ["lookup", "prior", "output"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_publication_inputs_resume_and_pin() -> Result<()> {
+        let mut io = StageProbe::new(true);
+        let index = io.publication_index();
+        io.data = format!(" {index}\n").into_bytes();
+        let mut layout = io.publication_layout();
+        let mut restored = index.clone();
+        restored["targets"]["β"] = json!({});
+        io.trace.result = Some(restored.clone());
+        let mut files = json!({"assets":[{"name":FINAL,"state":"uploaded"},{"name":"publication-layout.json","state":"starter","size":0}]});
+        io.prior = Some(files.clone());
+        assert_eq!(io.publication(json!({}))?["base"], index);
+        assert_eq!(
+            io.trace.calls,
+            [
+                "lookup", "prior", "final", "index", "output", "open", "first"
+            ]
+        );
+        files["assets"][1]["state"] = json!("other");
+        io.prior = Some(files.clone());
+        io.body = serde_json::to_vec(&layout)?;
+        let got = io.publication(json!({}))?;
+        assert_eq!(
+            got,
+            json!({"base":restored,"layout":layout,"finished":false,"historical_index":false,"capacity":8,"legacy":true})
+        );
+        assert_eq!(
+            io.lines,
+            [format!("candidate_sha256=digest-{}\n", io.data.len())]
+        );
+        assert_eq!(
+            io.trace.calls,
+            [
+                "lookup",
+                "prior",
+                "final",
+                "index",
+                "layout",
+                "decode layout",
+                "hash",
+                "original",
+                "output",
+                "open",
+                "first"
+            ]
+        );
+        files["assets"][1]["state"] = json!("starter");
+        files["assets"][1]["size"] = json!(1);
+        io.prior = Some(files);
+        for (pin, want) in [
+            (io.plan["version"].clone(), index.clone()),
+            (Value::Null, Value::Null),
+        ] {
+            layout["base_version"] = pin;
+            io.body = serde_json::to_vec(&layout)?;
+            assert_eq!(io.publication(json!({"base":index}))?["base"], want);
+            assert_eq!(
+                io.trace.calls,
+                [
+                    "lookup",
+                    "prior",
+                    "layout",
+                    "decode layout",
+                    "hash",
+                    "output"
+                ]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_publication_inputs_first_error() -> Result<()> {
+        let mut io = StageProbe::new(false);
+        io.prior = Some(
+            json!({"assets":[{"name":CANDIDATE,"state":"uploaded"},{"name":"publication-layout.json","size":1}]}),
+        );
+        let index = io.publication_index();
+        io.data = format!(" {index}\n").into_bytes();
+        let mut layout = io.publication_layout();
+        io.body = serde_json::to_vec(&layout)?;
+        io.trace.result = Some(json!({"original":true}));
+        let steps = [
+            "lookup",
+            "prior",
+            "candidate",
+            "index",
+            "layout",
+            "decode layout",
+            "hash",
+            "original",
+            "output",
+            "open",
+            "first",
+        ];
+        for (i, step) in steps.iter().enumerate() {
+            if *step == "output" {
+                continue;
+            }
+            io.trace.fail = Some(step);
+            assert_eq!(io.publication(json!({})).unwrap_err().to_string(), *step);
+            assert_eq!(io.trace.calls, &steps[..=i]);
+            assert!(io.lines.is_empty());
+        }
+        io.trace.fail = None;
+        for (value, why) in [
+            (Some(json!(true)), "invalid layout base"),
+            (None, "missing layout base"),
+        ] {
+            layout.as_object_mut().unwrap().remove("base_version");
+            if let Some(v) = value {
+                layout["base_version"] = v
+            }
+            io.body = serde_json::to_vec(&layout)?;
+            assert_eq!(io.publication(json!({})).unwrap_err().to_string(), why);
+            assert_eq!(io.trace.calls, &steps[..7]);
+        }
+        layout["groups"] = json!({});
+        io.body = serde_json::to_vec(&layout)?;
+        assert_eq!(
+            io.publication(json!({})).unwrap_err().to_string(),
+            "incomplete or overlapping publication groups"
+        );
+        assert_eq!(io.trace.calls, &steps[..7]);
+        for (row, why) in [
+            (Value::Null, "published index identity differs from version"),
+            (
+                json!({"schema":"lean-module-shards-v1","source":io.plan["source"],"version":io.plan["version"],"kind":null}),
+                "published index identity differs from version",
+            ),
+            (
+                json!({"schema":"lean-module-shards-v1","source":io.plan["source"],"version":io.plan["version"]}),
+                "invalid publication base",
+            ),
+        ] {
+            io.data = serde_json::to_vec(&row)?;
+            assert_eq!(io.publication(json!({})).unwrap_err().to_string(), why);
+            assert_eq!(io.trace.calls, &steps[..4]);
+        }
+        for (files, why) in [
+            (json!({}), "missing release assets"),
+            (
+                json!({"assets":[{"name":FINAL},{"name":FINAL}]}),
+                "duplicate release asset",
+            ),
+            (
+                json!({"assets":[{"name":"publication-layout.json","state":"starter"}]}),
+                "invalid layout size",
+            ),
+            (
+                json!({"assets":[{"name":"publication-layout.json","size":"0"}]}),
+                "invalid layout size",
+            ),
+        ] {
+            io.prior = Some(files);
+            assert_eq!(io.publication(json!({})).unwrap_err().to_string(), why);
+            assert_eq!(io.trace.calls, ["lookup", "prior"]);
+        }
+        Ok(())
     }
 
     pub fn recover_layout(request: &std::ffi::OsStr) -> ExitCode {
