@@ -365,10 +365,11 @@ spec fn wires(xs:Seq<(String,String)>,d:Seq<Text>,l:Seq<Text>)->Wires
             if k!="runtime"@{l.push(w)}else{l})
     }
 }
+spec fn address_keys(a:Addresses)->Keys{(a.prefix@,a.snapshot_prefix@,match a.legacy_prefix{None=>None,Some(p)=>Some(p@)})}
 spec fn addresses_view(r:Result<Addresses,&'static str>)->Result<Keys,Text>{
     match r{
         Err(s)=>Err(s@),
-        Ok(a)=>Ok((a.prefix@,a.snapshot_prefix@,match a.legacy_prefix{None=>None,Some(p)=>Some(p@)})),
+        Ok(a)=>Ok(address_keys(a)),
     }
 }
 spec fn expected<W:Wire>(b:&Binding)->Result<Keys,Text>{
@@ -894,16 +895,229 @@ fn snapshot_key<S: Snapshot>(i: &Index) -> Result<String, &'static str> {
     ))
 }
 
+const PYTHON: &str = "python3";
+struct Reply {
+    success: bool,
+    code: Option<i32>,
+    out: Vec<u8>,
+    err: Vec<u8>,
+}
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct Observation {
+    binding: Binding,
+    owner: Owner,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Codec:Snapshot{
+    type Fault;
+    spec fn error(s:Text)->Self::Fault;
+    spec fn lossy(e:Seq<u8>)->Self::Fault;
+    spec fn identity(b:Seq<u8>)->Result<Observation,Self::Fault>;
+    spec fn parsed_index(b:Seq<u8>)->Result<Index,Self::Fault>;
+    spec fn parsed_plan(b:Seq<u8>)->Result<PlanInputs,Self::Fault>;
+    spec fn encoded(k:Keys,o:Owner)->Result<String,Self::Fault>;
+    spec fn json(m:Members)->Result<String,Self::Fault>;
+    fn failure(s:&'static str)->(e:Self::Fault) ensures e==Self::error(s@);
+    fn stderr(b:&[u8])->(e:Self::Fault) ensures e==Self::lossy(b@);
+    fn decode_id(b:&[u8])->(r:Result<Observation,Self::Fault>) ensures r==Self::identity(b@);
+    fn decode_index(b:&[u8])->(r:Result<Index,Self::Fault>) ensures r==Self::parsed_index(b@);
+    fn decode_plan(b:&[u8])->(r:Result<PlanInputs,Self::Fault>) ensures r==Self::parsed_plan(b@);
+    fn encode_id(a:Addresses,o:Owner)->(r:Result<String,Self::Fault>) ensures r==Self::encoded(address_keys(a),o);
+    fn encode_plan(m:&Entries)->(r:Result<String,Self::Fault>) ensures r==Self::json(Self::members(m));
+}
+trait Driver<P>:Sized{
+    type File;
+    type Data:Codec;
+    spec fn program(self)->(Self,Result<Self::File,<Self::Data as Codec>::Fault>);
+    spec fn read_file(self,program:Text,argv:Seq<&str>,path:P)->(Self,Result<Reply,<Self::Data as Codec>::Fault>);
+    spec fn response(self,program:Text,argv:Seq<&str>,exe:Self::File,root:P,state:P,args:Seq<Self::File>)->(Self,Result<Reply,<Self::Data as Codec>::Fault>);
+    spec fn logged(self,b:Seq<u8>)->Self;
+    spec fn printed(self,s:Text)->Self;
+    fn exe(&mut self)->(r:Result<Self::File,<Self::Data as Codec>::Fault>) ensures (*final(self),r)==old(self).program();
+    fn read(&mut self,program:&str,argv:[&str;4],file:P)->(r:Result<Reply,<Self::Data as Codec>::Fault>)
+        ensures (*final(self),r)==old(self).read_file(program@,argv@,file);
+    fn observe(&mut self,program:&str,argv:[&str;4],exe:Self::File,root:P,state:P,args:&[Self::File])->(r:Result<Reply,<Self::Data as Codec>::Fault>)
+        ensures (*final(self),r)==old(self).response(program@,argv@,exe,root,state,args@);
+    fn diagnostic(&mut self,b:&[u8]) ensures *final(self)==old(self).logged(b@);
+    fn line(&mut self,s:&str) ensures *final(self)==old(self).printed(s@);
+}
+spec fn switches(script:&str)->Seq<&str>{seq!["-I","-B","-c",script]}
+spec fn checkout<P,D:Driver<P>>(d:D,script:&str,root:P,state:P,args:Seq<D::File>)->(D,Result<Reply,<D::Data as Codec>::Fault>){
+    let (next,r)=d.program();
+    match r{
+        Err(e)=>(next,Err(e)),
+        Ok(path)=>next.response(PYTHON@,switches(script),path,root,state,args),
+    }
+}
+spec fn identify<C:Codec>(r:Result<Reply,C::Fault>)->Result<String,C::Fault>{
+    match r{
+        Err(e)=>Err(e),
+        Ok(o)=>if !o.success{Err(C::lossy(o.err@))}else{
+            match C::identity(o.out@){
+                Err(e)=>Err(e),
+                Ok(v)=>match expected::<C>(&v.binding){Err(s)=>Err(C::error(s)),Ok(k)=>C::encoded(k,v.owner)}
+            }
+        }
+    }
+}
+spec fn text_result<E>(r:Result<String,E>)->Result<Text,E>{match r{Ok(s)=>Ok(s@),Err(e)=>Err(e)}}
+spec fn validate_result<C:Codec>(r:Result<Reply,C::Fault>)->Result<Text,C::Fault>{
+    match r{
+        Err(e)=>Err(e),
+        Ok(o)=>if !o.success{Err(C::lossy(o.err@))}else{
+            match C::parsed_index(o.out@){
+                Err(e)=>Err(e),
+                Ok(i)=>match snapshot::<C>(&i){Err(s)=>Err(C::error(s)),Ok(k)=>Ok(k)}
+            }
+        }
+    }
+}
+spec fn plan_result<P,D:Driver<P>>(d:D,r:Result<Reply,<D::Data as Codec>::Fault>)->(D,Result<u8,<D::Data as Codec>::Fault>){
+    match r{
+        Err(e)=>(d,Err(e)),
+        Ok(o)=>if !o.success{(d.logged(o.err@),Ok(if o.code==Some(2i32){2}else{1}))}else{
+            match D::Data::parsed_plan(o.out@){
+                Err(e)=>(d,Err(e)),
+                Ok(p)=>match D::Data::json(plan_view::<D::Data>(&p)){
+                    Err(e)=>(d,Err(e)),
+                    Ok(s)=>(d.printed(s@),Ok(0)),
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Codec: Snapshot {
+    type Fault;
+    fn failure(s: &'static str) -> Self::Fault;
+    fn stderr(b: &[u8]) -> Self::Fault;
+    fn decode_id(b: &[u8]) -> Result<Observation, Self::Fault>;
+    fn decode_index(b: &[u8]) -> Result<Index, Self::Fault>;
+    fn decode_plan(b: &[u8]) -> Result<PlanInputs, Self::Fault>;
+    fn encode_id(a: Addresses, o: Owner) -> Result<String, Self::Fault>;
+    fn encode_plan(m: &Entries) -> Result<String, Self::Fault>;
+}
+#[cfg(not(verus_keep_ghost))]
+trait Driver<P>: Sized {
+    type File;
+    type Data: Codec;
+    fn exe(&mut self) -> Result<Self::File, <Self::Data as Codec>::Fault>;
+    fn read(
+        &mut self,
+        program: &str,
+        argv: [&str; 4],
+        file: P,
+    ) -> Result<Reply, <Self::Data as Codec>::Fault>;
+    fn observe(
+        &mut self,
+        program: &str,
+        argv: [&str; 4],
+        exe: Self::File,
+        root: P,
+        state: P,
+        args: &[Self::File],
+    ) -> Result<Reply, <Self::Data as Codec>::Fault>;
+    fn diagnostic(&mut self, b: &[u8]);
+    fn line(&mut self, s: &str);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(a=>ensures a@==switches(script)))]
+fn argv(script: &str) -> [&str; 4] {
+    ["-I", "-B", "-c", script]
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(d),r)==checkout::<P,D>(*old(d),script,root,state,args@),
+))]
+fn observe<P, D: Driver<P>>(
+    d: &mut D,
+    script: &str,
+    root: P,
+    state: P,
+    args: &[D::File],
+) -> Result<Reply, <D::Data as Codec>::Fault> {
+    let exe = d.exe()?;
+    d.observe(PYTHON, argv(script), exe, root, state, args)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures ({
+    let (after,response)=checkout::<P,D>(*old(d),script,root,state,Seq::empty());
+    *final(d)==after && r==identify::<D::Data>(response)
+})))]
+fn checkout_identity<P, D: Driver<P>>(
+    d: &mut D,
+    script: &str,
+    root: P,
+    state: P,
+) -> Result<String, <D::Data as Codec>::Fault> {
+    let args: &[D::File] = &[];
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(args@,Seq::<D::File>::empty());}
+    let reply = observe(d, script, root, state, args)?;
+    if !reply.success {
+        return Err(D::Data::stderr(&reply.err));
+    }
+    let v = D::Data::decode_id(&reply.out)?;
+    let a = match addresses::<D::Data>(&v.binding) {
+        Err(s) => return Err(D::Data::failure(s)),
+        Ok(a) => a,
+    };
+    D::Data::encode_id(a, v.owner)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures ({
+    let (after,response)=old(d).read_file(PYTHON@,switches(script),path);
+    *final(d)==after && text_result(r)==validate_result::<D::Data>(response)
+})))]
+fn validate<P, D: Driver<P>>(
+    d: &mut D,
+    script: &str,
+    path: P,
+) -> Result<String, <D::Data as Codec>::Fault> {
+    let reply = d.read(PYTHON, argv(script), path)?;
+    if !reply.success {
+        return Err(D::Data::stderr(&reply.err));
+    }
+    let index = D::Data::decode_index(&reply.out)?;
+    match snapshot_key::<D::Data>(&index) {
+        Ok(k) => Ok(k),
+        Err(s) => Err(D::Data::failure(s)),
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures ({
+    let (after,response)=checkout::<P,D>(*old(d),script,root,state,args@);
+    (*final(d),r)==plan_result::<P,D>(after,response)
+})))]
+fn checkout_plan<P, D: Driver<P>>(
+    d: &mut D,
+    script: &str,
+    root: P,
+    state: P,
+    args: &[D::File],
+) -> Result<u8, <D::Data as Codec>::Fault> {
+    let o = observe(d, script, root, state, args)?;
+    if !o.success {
+        d.diagnostic(&o.err);
+        return Ok(match o.code {
+            Some(2) => 2,
+            _ => 1,
+        });
+    }
+    let p = D::Data::decode_plan(&o.out)?;
+    let selected = select::<D::Data>(p);
+    let json = D::Data::encode_plan(&selected)?;
+    d.line(json.as_str());
+    Ok(0)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
-        Addresses, Binding, Entries, Fields, Group, Index, Names, Owner, PlanInputs, Rows, SNAP,
-        Scope, Seed, Selection, Snapshot, Wire, identity_wire_reader, installation,
-        plan_wire_reader, wire_reader,
+        Addresses, Codec, Driver, Entries, Fields, Group, Index, Names, Observation, Owner,
+        PlanInputs, Reply, Rows, SNAP, Scope, Seed, Selection, Snapshot, Wire,
+        identity_wire_reader, installation, plan_wire_reader, wire_reader,
     };
 
     use crate::observer_io::{receive, send};
-    use serde::{Deserialize, Serialize};
+    use serde::Serialize;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
@@ -948,39 +1162,108 @@ pub(super) mod runtime {
             format!("{p}{SNAP}{h}-")
         }
     }
+    #[cfg(test)]
+    use super::Binding;
+    #[cfg(test)]
     impl Binding {
-        // verus-boundary 7e6d87222e02ffc413e4697262fb94331a8e8652e164f9849bf0b2e3ecf25783 Bind the native field iterator and formatting operations and convert the original static error to a boxed error.
         fn addresses(&self) -> Result<Addresses, Box<dyn Error>> {
             Ok(super::addresses::<Native>(self)?)
         }
     }
-
+    impl Codec for Native {
+        type Fault = Box<dyn Error>;
+        // verus-boundary 5d1926682e71e7b291e6f9120893c24ebebf2efddb069b9b6f6ad0e65a1676e2 Box a supplied static error without changing its message.
+        fn failure(s: &'static str) -> Self::Fault {
+            s.into()
+        }
+        // verus-boundary 1cea42d036ba7f035d42f48a031cd6e955f62cf77c6f76634b5395b726255a41 Convert the original stderr bytes to an owned lossy UTF-8 error.
+        fn stderr(b: &[u8]) -> Self::Fault {
+            String::from_utf8_lossy(b).into_owned().into()
+        }
+        // verus-boundary 0c9155eb8be8378ab11f332b3e46d402c70b3c6b9fa9228cfca4ec1f2829f786 Use serde to decode the supplied checkout observation bytes.
+        fn decode_id(b: &[u8]) -> Result<Observation, Self::Fault> {
+            Ok(serde_json::from_slice(b)?)
+        }
+        // verus-boundary 59d7ed5c158d7dfcaa9cb48b06f4104440088be20c55894f44dac5e21d07d67a Use serde to decode the original index wire and enforce the existing fields.
+        fn decode_index(b: &[u8]) -> Result<Index, Self::Fault> {
+            Ok(serde_json::from_slice(b)?)
+        }
+        // verus-boundary 3394f090e6643b7a33084429df6e52f6b6f3b9bceacc5a13f8730227f72f01e4 Use serde to decode the supplied plan bytes.
+        fn decode_plan(b: &[u8]) -> Result<PlanInputs, Self::Fault> {
+            Ok(serde_json::from_slice(b)?)
+        }
+        // verus-boundary 464d94525e1eb4074ae94f57124cca3b512b315dbe69f56a054dc5c5137789c0 Serialize the original flattened address and observed owner via serde.
+        fn encode_id(address: Addresses, owner: Owner) -> Result<String, Self::Fault> {
+            #[derive(Serialize)]
+            struct Identity {
+                #[serde(flatten)]
+                address: Addresses,
+                owner: Owner,
+            }
+            Ok(serde_json::to_string(&Identity { address, owner })?)
+        }
+        // verus-boundary d9f3bae3961d046b1b26e74f208fe530cebf2899537545449dd3cc2b4221d392 Serialize the supplied selected entries through serde.
+        fn encode_plan(m: &Entries) -> Result<String, Self::Fault> {
+            Ok(serde_json::to_string(m)?)
+        }
+    }
+    // verus-boundary ee2cda84bb72e30c2e137946ecca10d187ef4fc8086f25ba6fea6f613af23a9b Read the native success status, exit code, stdout and stderr.
+    fn reply(o: std::process::Output) -> Reply {
+        Reply {
+            success: o.status.success(),
+            code: o.status.code(),
+            out: o.stdout,
+            err: o.stderr,
+        }
+    }
+    impl<'a> Driver<&'a Path> for Native {
+        type File = std::path::PathBuf;
+        type Data = Native;
+        // verus-boundary 6033a5e9873e2b3149a4a88e24f26ad46c0b4aee8241062713e8494bbc34a672 Forward the current executable path or its native I/O error.
+        fn exe(&mut self) -> Result<Self::File, Box<dyn Error>> {
+            Ok(std::env::current_exe()?)
+        }
+        // verus-boundary ff99ebc08762c0b87a3f8df22634324cf77c1a42598937e3689af805deca3969 Execute the supplied program, arguments and index path and capture native output.
+        fn read(
+            &mut self,
+            program: &str,
+            argv: [&str; 4],
+            file: &'a Path,
+        ) -> Result<Reply, Box<dyn Error>> {
+            Ok(reply(Command::new(program).args(argv).arg(file).output()?))
+        }
+        // verus-boundary 10edb84c1b60409507aac17e34d67279049c49fa4d9830a2626b45468a762c16 Execute the supplied observer, executable, paths and argument tail and capture native output.
+        fn observe(
+            &mut self,
+            program: &str,
+            argv: [&str; 4],
+            exe: Self::File,
+            root: &'a Path,
+            state: &'a Path,
+            args: &[Self::File],
+        ) -> Result<Reply, Box<dyn Error>> {
+            Ok(reply(
+                Command::new(program)
+                    .args(argv)
+                    .arg(exe)
+                    .arg(root)
+                    .arg(state)
+                    .args(args)
+                    .output()?,
+            ))
+        }
+        // verus-boundary fb728cf908da78692a64482bf28baf1047d6cccbf4032936e243f6a29f52438c Write lossy UTF-8 bytes to stderr without adding a newline.
+        fn diagnostic(&mut self, b: &[u8]) {
+            eprint!("{}", String::from_utf8_lossy(b))
+        }
+        // verus-boundary a0c8d5303c314ac2392d82063d7b84f8f0f5ddeeac36e5fd3e18cef16d8b830b Write a single supplied string and line terminator to stdout.
+        fn line(&mut self, s: &str) {
+            println!("{s}")
+        }
+    }
+    // verus-boundary b4a0839791dcb4a4fe402b97c947dd7e6b1ac82f8050656a1fec0d3c0042fdae Bind the embedded identity input and original native paths to the verified observer.
     pub(crate) fn checkout_identity(root: &Path, state: &Path) -> Result<String, Box<dyn Error>> {
-        #[derive(Deserialize)]
-        struct Observation {
-            binding: Binding,
-            owner: Owner,
-        }
-        #[derive(Serialize)]
-        struct Identity {
-            #[serde(flatten)]
-            address: Addresses,
-            owner: Owner,
-        }
-        let output = Command::new("python3")
-            .args(["-I", "-B", "-c", identity_wire_reader()])
-            .arg(std::env::current_exe()?)
-            .arg(root)
-            .arg(state)
-            .output()?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
-        }
-        let observed: Observation = serde_json::from_slice(&output.stdout)?;
-        Ok(serde_json::to_string(&Identity {
-            address: observed.binding.addresses()?,
-            owner: observed.owner,
-        })?)
+        super::checkout_identity(&mut Native, identity_wire_reader(), root, state)
     }
 
     impl Selection for Native {
@@ -1021,32 +1304,19 @@ pub(super) mod runtime {
         }
     }
 
+    // verus-boundary ba110c40c43badbe7647c146d0679acd4288f6a8459e7c2aaf3f1ae4c9376011 Bind the embedded plan input and convert the verified status to ExitCode.
     pub(crate) fn checkout_plan(
         root: &Path,
         state: &Path,
         args: &[std::path::PathBuf],
     ) -> Result<std::process::ExitCode, Box<dyn Error>> {
-        let output = Command::new("python3")
-            .args(["-I", "-B", "-c", plan_wire_reader()])
-            .arg(std::env::current_exe()?)
-            .arg(root)
-            .arg(state)
-            .args(args)
-            .output()?;
-        if !output.status.success() {
-            eprint!("{}", String::from_utf8_lossy(&output.stderr));
-            return Ok(std::process::ExitCode::from(
-                if output.status.code() == Some(2) {
-                    2
-                } else {
-                    1
-                },
-            ));
-        }
-        let observed: PlanInputs = serde_json::from_slice(&output.stdout)?;
-        let selected = observed.select();
-        println!("{}", serde_json::to_string(&selected)?);
-        Ok(std::process::ExitCode::SUCCESS)
+        Ok(ExitCode::from(super::checkout_plan(
+            &mut Native,
+            plan_wire_reader(),
+            root,
+            state,
+            args,
+        )?))
     }
 
     fn authorize_install(
@@ -1160,24 +1430,16 @@ pub(super) mod runtime {
             format!("{p}{run}-{a}")
         }
     }
+    #[cfg(test)]
     impl Index {
-        // verus-boundary 39ef2c167dd45b6cd305d7880ed0e7ffdc666f29db40674f80fd39984cb5af9b Bind the native index operations and box the original static failure.
         fn snapshot_key(&self) -> Result<String, Box<dyn Error>> {
             Ok(super::snapshot_key::<Native>(self)?)
         }
     }
-
+    // verus-boundary 966f75153978f0d4df6070a3ee8fcb5a6ae57d1991a0828590e315cc0f8bce35 Bind the embedded index reader and native path to the verified validator.
     pub(crate) fn validate(path: &Path) -> Result<String, Box<dyn Error>> {
-        // The legacy wire format specifies Python JSON encoding (including Unicode and numeric values).
-        let decoded = Command::new("python3")
-            .args(["-I", "-B", "-c", wire_reader()])
-            .arg(path)
-            .output()?;
-        if !decoded.status.success() {
-            return Err(String::from_utf8_lossy(&decoded.stderr).into_owned().into());
-        }
-        let index: Index = serde_json::from_slice(&decoded.stdout)?;
-        index.snapshot_key()
+        // Python JSON encoding (including Unicode and numeric values) is part of the wire format.
+        super::validate(&mut Native, wire_reader(), path)
     }
     #[cfg(test)]
     mod tests {
@@ -1472,6 +1734,177 @@ pub(super) mod runtime {
             assert_eq!(
                 index.snapshot_key().unwrap_err().to_string(),
                 "invalid complete Actions shard index"
+            );
+        }
+        struct Mock {
+            code: Option<i32>,
+            stdout: Vec<u8>,
+            events: Vec<String>,
+            broken: Option<&'static str>,
+        }
+        impl Mock {
+            fn reply(v: Value) -> Self {
+                Self {
+                    code: Some(0),
+                    stdout: v.to_string().into_bytes(),
+                    events: vec![],
+                    broken: None,
+                }
+            }
+            fn respond(&mut self) -> Result<Reply, Box<dyn Error>> {
+                if self.broken == Some("output") {
+                    return Err("output".into());
+                }
+                Ok(Reply {
+                    code: self.code,
+                    success: self.code == Some(0),
+                    out: self.stdout.clone(),
+                    err: b"first\xff\n".to_vec(),
+                })
+            }
+        }
+        impl<'a> Driver<&'a Path> for Mock {
+            type File = std::path::PathBuf;
+            type Data = Native;
+            fn exe(&mut self) -> Result<Self::File, Box<dyn Error>> {
+                self.events.push("exe".into());
+                if self.broken == Some("exe") {
+                    return Err("exe".into());
+                }
+                Ok("program path".into())
+            }
+            fn read(
+                &mut self,
+                program: &str,
+                argv: [&str; 4],
+                file: &'a Path,
+            ) -> Result<Reply, Box<dyn Error>> {
+                assert_eq!(program, "python3");
+                assert_eq!(argv, ["-I", "-B", "-c", wire_reader()]);
+                assert_eq!(file, Path::new("seed file"));
+                self.events.push("seed".into());
+                self.respond()
+            }
+            fn observe(
+                &mut self,
+                program: &str,
+                argv: [&str; 4],
+                exe: Self::File,
+                root: &'a Path,
+                state: &'a Path,
+                args: &[Self::File],
+            ) -> Result<Reply, Box<dyn Error>> {
+                assert_eq!(program, "python3");
+                assert_eq!(&argv[..3], ["-I", "-B", "-c"]);
+                assert_eq!(exe, Path::new("program path"));
+                assert_eq!(root, Path::new("checkout root"));
+                assert_eq!(state, Path::new("resume"));
+                if argv[3] == identity_wire_reader() {
+                    assert!(args.is_empty());
+                    self.events.push("identity".into());
+                } else {
+                    assert_eq!(argv[3], plan_wire_reader());
+                    assert_eq!(args, [std::path::PathBuf::from("--target"), "M.A".into()]);
+                    self.events.push("plan".into());
+                }
+                self.respond()
+            }
+            fn diagnostic(&mut self, b: &[u8]) {
+                self.events
+                    .push(format!("stderr {}", String::from_utf8_lossy(b)))
+            }
+            fn line(&mut self, s: &str) {
+                self.events.push(format!("stdout {s}\n"))
+            }
+        }
+        fn observed(d: &mut Mock) -> Result<String, Box<dyn Error>> {
+            super::super::checkout_identity(
+                d,
+                identity_wire_reader(),
+                Path::new("checkout root"),
+                Path::new("resume"),
+            )
+        }
+        fn planned(d: &mut Mock) -> Result<u8, Box<dyn Error>> {
+            super::super::checkout_plan(
+                d,
+                plan_wire_reader(),
+                Path::new("checkout root"),
+                Path::new("resume"),
+                &["--target".into(), "M.A".into()],
+            )
+        }
+        fn validated(d: &mut Mock) -> Result<String, Box<dyn Error>> {
+            super::super::validate(d, wire_reader(), Path::new("seed file"))
+        }
+        #[test]
+        fn identity_and_seed_validate_keep_their_distinct_paths_and_payloads() {
+            let mut wire = seed_value();
+            wire["owner"]["run"] = json!("0");
+            let mut d = Mock::reply(wire.clone());
+            let p = format!("lean-shard-index-v1-{}-", sha("{}"));
+            let identity = observed(&mut d).unwrap();
+            let expected = format!(
+                r#"{{"prefix":"{p}","snapshot_prefix":"{p}snapshot-","legacy_prefix":null,"owner":{}}}"#,
+                serde_json::to_string(&seed(wire).owner).unwrap()
+            );
+            assert_eq!(identity, expected);
+            assert_eq!(
+                validated(&mut d).unwrap_err().to_string(),
+                "invalid complete Actions shard index"
+            );
+            assert_eq!(d.events, ["exe", "identity", "seed"]);
+            let mut d = Mock::reply(seed_value());
+            assert_eq!(validated(&mut d).unwrap(), format!("{p}snapshot-23-4"));
+            assert_eq!(d.events, ["seed"]);
+        }
+        #[test]
+        fn plan_command_preserves_arguments_lossy_diagnostics_and_exit_two() {
+            let mut d = Mock::reply(plan(json!(["A"])));
+            assert_eq!(planned(&mut d).unwrap(), 0);
+            assert_eq!(
+                d.events,
+                ["exe", "plan", "stdout {\"a\":\"1\",\"extras\":\"3\"}\n"]
+            );
+            for status in [None, Some(1), Some(2), Some(9)] {
+                let mut d = Mock::reply(Value::Null);
+                d.code = status;
+                assert_eq!(
+                    planned(&mut d).unwrap(),
+                    if status == Some(2) { 2 } else { 1 }
+                );
+                assert_eq!(d.events, ["exe", "plan", "stderr first�\n"]);
+                assert_eq!(observed(&mut d).unwrap_err().to_string(), "first�\n");
+                assert_eq!(validated(&mut d).unwrap_err().to_string(), "first�\n");
+                assert_eq!(d.events.len(), 6);
+            }
+        }
+        #[test]
+        fn commands_stop_at_executable_output_deserialization_or_binding_failure() {
+            let mut d = Mock::reply(Value::Null);
+            d.broken = Some("exe");
+            assert_eq!(observed(&mut d).unwrap_err().to_string(), "exe");
+            assert_eq!(planned(&mut d).unwrap_err().to_string(), "exe");
+            assert_eq!(d.events, ["exe", "exe"]);
+            d.broken = Some("output");
+            assert_eq!(planned(&mut d).unwrap_err().to_string(), "output");
+            assert_eq!(validated(&mut d).unwrap_err().to_string(), "output");
+            d.broken = None;
+            d.stdout = b"{".to_vec();
+            assert!(planned(&mut d).unwrap_err().to_string().contains("EOF"));
+            assert!(validated(&mut d).unwrap_err().to_string().contains("EOF"));
+            assert!(observed(&mut d).unwrap_err().to_string().contains("EOF"));
+            assert!(
+                !d.events
+                    .iter()
+                    .any(|x| x.starts_with("stdout") || x.starts_with("stderr"))
+            );
+            let mut bad = seed_value();
+            bad["binding"]["has_runtime"] = json!(true);
+            let mut d = Mock::reply(bad);
+            assert_eq!(
+                observed(&mut d).unwrap_err().to_string(),
+                "missing runtime binding field"
             );
         }
         #[test]
