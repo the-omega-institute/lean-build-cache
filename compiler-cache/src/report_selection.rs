@@ -95,6 +95,128 @@ fn exact(values: &[String], expected: &[&str]) -> bool {
     true
 }
 
+use std::collections::BTreeSet;
+type Found = BTreeSet<String>;
+type Read<S, T> = std::result::Result<T, <S as Rules>::Error>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Rules:Sized{
+    type Error;
+    type Kind;
+    spec fn invalid(p:Name)->Self::Error;
+    spec fn unsafe_input(p:Name)->Self::Error;
+    spec fn is_file(k:Self::Kind)->bool;
+    fn matches(p:&str,x:&str)->(r:Read<Self,bool>) ensures r==match crate::report_glob::recognized(vstd::utf8::encode_utf8(p@),vstd::utf8::encode_utf8(x@)){
+        Some(b)=>Ok(b),None=>Err(Self::invalid(p@)),
+    };
+    fn regular(k:&Self::Kind)->(r:bool) ensures r==Self::is_file(*k);
+    fn reject(p:&str)->(e:Self::Error) ensures e==Self::unsafe_input(p@);
+    fn insert(set:&mut Found,p:String) ensures final(set).deep_view()==old(set).deep_view().insert(p@);
+}
+spec fn matched<S:Rules>(p:Name,x:Name)->Read<S,bool>{
+    match crate::report_glob::recognized(vstd::utf8::encode_utf8(p),vstd::utf8::encode_utf8(x)){
+        Some(b)=>Ok(b),None=>Err(S::invalid(p)),
+    }
+}
+spec fn checked<S:Rules>(inc:Seq<Item>,exc:Seq<String>)->Read<S,()>
+    decreases inc.len()+exc.len()
+{
+    if inc.len()>0{
+        match matched::<S>(inc[0].pattern@,""@){Err(e)=>Err(e),Ok(_)=>checked::<S>(inc.drop_first(),exc)}
+    }else if exc.len()>0{
+        match matched::<S>(exc[0]@,""@){Err(e)=>Err(e),Ok(_)=>checked::<S>(inc,exc.drop_first())}
+    }else{Ok(())}
+}
+spec fn excluded_by<S:Rules>(ps:Seq<String>,name:Name)->Read<S,bool>
+    decreases ps.len()
+{
+    if ps.len()==0{Ok(false)}else{
+        match matched::<S>(ps[0]@,name){
+            Ok(false)=>excluded_by::<S>(ps.drop_first(),name),
+            r=>r,
+        }
+    }
+}
+spec fn added<S:Rules>(names:Set<Name>,path:Name,kind:S::Kind)->(Set<Name>,Read<S,()>){
+    match matched::<S>(path,""@){
+        Err(e)=>(names,Err(e)),
+        Ok(_)=>if S::is_file(kind){(names.insert(path),Ok(()))}else{(names,Err(S::unsafe_input(path)))},
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Rules: Sized {
+    type Error;
+    type Kind;
+    fn matches(p: &str, x: &str) -> Read<Self, bool>;
+    fn regular(k: &Self::Kind) -> bool;
+    fn reject(p: &str) -> Self::Error;
+    fn insert(set: &mut Found, p: String);
+}
+impl Paths {
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==checked::<S>(self.include@,self.exclude@)))]
+    fn check<S: Rules>(&self) -> Read<S, ()> {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(self.include@.skip(0)==self.include@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=self.include.len(),checked::<S>(self.include@,self.exclude@)==checked::<S>(self.include@.skip(i as int),self.exclude@),
+            decreases self.include.len()-i,
+        ))]
+        while i < self.include.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(self.include@.skip(i as int).drop_first()==self.include@.skip(i+1));}
+            S::matches(self.include[i].pattern.as_str(), "")?;
+            i += 1;
+        }
+        let mut j = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(self.include@.skip(i as int)==Seq::<Item>::empty());assert(self.exclude@.skip(0)==self.exclude@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant j<=self.exclude.len(),checked::<S>(self.include@,self.exclude@)==checked::<S>(Seq::empty(),self.exclude@.skip(j as int)),
+            decreases self.exclude.len()-j,
+        ))]
+        while j < self.exclude.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(self.exclude@.skip(j as int).drop_first()==self.exclude@.skip(j+1));}
+            S::matches(self.exclude[j].as_str(), "")?;
+            j += 1;
+        }
+        Ok(())
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==excluded_by::<S>(self.exclude@,path@)))]
+    fn excluded<S: Rules>(&self, path: &str) -> Read<S, bool> {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(self.exclude@.skip(0)==self.exclude@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=self.exclude.len(),excluded_by::<S>(self.exclude@,path@)==excluded_by::<S>(self.exclude@.skip(i as int),path@),
+            decreases self.exclude.len()-i,
+        ))]
+        while i < self.exclude.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(self.exclude@.skip(i as int).drop_first()==self.exclude@.skip(i+1));}
+            if S::matches(self.exclude[i].as_str(), path)? {
+                return Ok(true);
+            }
+            i += 1;
+        }
+        Ok(false)
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (final(found).deep_view(),r)==added::<S>(old(found).deep_view(),path@,kind),
+))]
+fn add<S: Rules>(found: &mut Found, path: String, kind: S::Kind) -> Read<S, ()> {
+    S::matches(path.as_str(), "")?;
+    if !S::regular(&kind) {
+        return Err(S::reject(path.as_str()));
+    }
+    S::insert(found, path);
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -173,30 +295,29 @@ pub mod runtime {
         }
     }
 
-    fn add(found: &mut BTreeSet<String>, path: String, kind: FileType) -> Result<()> {
-        matches_glob(&path, "")?;
-        if kind != FileType::RegularFile {
-            return Err(format!("unsafe registered input {path}").into());
+    struct Native;
+    impl Rules for Native {
+        type Error = Box<dyn Error>;
+        type Kind = FileType;
+        // verus-boundary a89e458e812c9872060e79387aff98f928321e1ffd5e3a7b77517923c0f6761d Forward native string slices to the shared verified report glob reader, retaining its quoted diagnostic.
+        fn matches(p: &str, x: &str) -> Result<bool> {
+            matches_glob(p, x)
         }
-        found.insert(path);
-        Ok(())
+        // verus-boundary 6191ebd8afedf472b44c63d67d09ec98c83863401067e5bd9447b85346970a9e Compare the observed rustix file type to its regular-file discriminant.
+        fn regular(k: &FileType) -> bool {
+            *k == FileType::RegularFile
+        }
+        // verus-boundary 56e96679045c876cade291fda65d773cf4753c3134d6b1e9c3d088c939e3d525 Format the original registered input diagnostic.
+        fn reject(p: &str) -> Self::Error {
+            format!("unsafe registered input {p}").into()
+        }
+        // verus-boundary df18301cd005c2d2a050049ce3e5e1f338f4fe633f38063518482f0ab0d9364f Insert the owned path in the native ordered set.
+        fn insert(set: &mut Found, p: String) {
+            set.insert(p);
+        }
     }
 
     impl Paths {
-        fn check(&self) -> Result<()> {
-            for pattern in self.include.iter().map(|x| &x.pattern).chain(&self.exclude) {
-                matches_glob(pattern, "")?;
-            }
-            Ok(())
-        }
-        fn excluded(&self, path: &str) -> Result<bool> {
-            for p in &self.exclude {
-                if matches_glob(p, path)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
         fn walk(
             &self,
             dir: &File,
@@ -219,12 +340,12 @@ pub mod runtime {
                     continue;
                 };
                 if kind == FileType::Directory {
-                    if !self.excluded(&format!("{path}/"))? {
+                    if !self.excluded::<Native>(&format!("{path}/"))? {
                         let next = File::from(fs::openat(dir, name, DIRECTORY, Mode::empty())?);
                         self.walk(&next, &path, pattern, found)?;
                     }
-                } else if matches_glob(pattern, &path)? && !self.excluded(&path)? {
-                    add(found, path, kind)?;
+                } else if matches_glob(pattern, &path)? && !self.excluded::<Native>(&path)? {
+                    add::<Native>(found, path, kind)?;
                 }
             }
             Ok(())
@@ -239,11 +360,11 @@ pub mod runtime {
                     if let Some(dir) = directory(root, prefix)? {
                         self.walk(&dir, prefix, pattern, &mut found)?;
                     }
-                } else if !self.excluded(pattern)? {
+                } else if !self.excluded::<Native>(pattern)? {
                     let (prefix, name) = pattern.rsplit_once('/').unwrap_or(("", pattern));
                     if let Some(dir) = directory(root, prefix)? {
                         if let Some(kind) = file_type(&dir, name)? {
-                            add(&mut found, pattern.clone(), kind)?;
+                            add::<Native>(&mut found, pattern.clone(), kind)?;
                         }
                     }
                 }
@@ -294,7 +415,7 @@ pub mod runtime {
         .into_iter()
         .chain(data.dependency_sources.as_ref())
         {
-            paths.check()?;
+            paths.check::<Native>()?;
         }
         if let Some(execution) = data.report_execution {
             if execution.toolchain != "lean-toolchain"
@@ -417,6 +538,49 @@ pub mod runtime {
                     .dependency_sources
                     .is_some()
             );
+        }
+        #[test]
+        fn check_visits_includes_before_excludes_and_rejects_bad_optional_patterns() {
+            let p = paths(&[("**", false), ("../optional", true)], &["excluded?"]);
+            assert_eq!(
+                p.check::<Native>().unwrap_err().to_string(),
+                "unsafe report_modules pattern \"../optional\""
+            );
+            let p = paths(&[("ok", true)], &["**", "excluded?"]);
+            assert_eq!(
+                p.check::<Native>().unwrap_err().to_string(),
+                "unsafe report_modules pattern \"excluded?\""
+            );
+            assert!(p.excluded::<Native>("ok").unwrap());
+            let p = paths(&[], &["a/**", "?"]);
+            assert!(p.excluded::<Native>("a/").unwrap());
+            assert!(p.excluded::<Native>("A/").is_err());
+            assert!(!paths(&[], &[]).excluded::<Native>("a").unwrap());
+        }
+        #[test]
+        fn add_checks_path_before_kind_and_preserves_prior_inputs_on_failure() {
+            let mut set = Found::from(["old".to_owned()]);
+            for (path, kind, error) in [
+                (
+                    "../a",
+                    FileType::Symlink,
+                    "unsafe report_modules pattern \"../a\"",
+                ),
+                ("a", FileType::Symlink, "unsafe registered input a"),
+                ("b", FileType::Directory, "unsafe registered input b"),
+            ] {
+                assert_eq!(
+                    add::<Native>(&mut set, path.into(), kind)
+                        .unwrap_err()
+                        .to_string(),
+                    error
+                );
+                assert_eq!(set.len(), 1);
+            }
+            for _ in 0..2 {
+                add::<Native>(&mut set, "X".into(), FileType::RegularFile).unwrap();
+            }
+            assert_eq!(set, Found::from(["old".to_owned(), "X".to_owned()]));
         }
     }
 }
