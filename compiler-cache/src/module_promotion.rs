@@ -3976,6 +3976,484 @@ fn check_overlays<V: OverlayPaths>(
     }
 }
 
+// The same checks precede both writers. A snapshot reads ordinary files
+// from its private copy. Restoration reads them from the installed tree.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait OverlayOutput: OverlayPaths + RestoreJson {
+    type Copies;
+    spec fn ordered_pairs(paths:OverlayMap) -> Seq<(Self::Target,Self::Target)>;
+    spec fn copies(it:&Self::Copies) -> Seq<(Self::Target,Self::Target)>;
+    spec fn native_before(left:&Self::Target,right:&Self::Target) -> bool;
+    spec fn source_text(path:&Self::Target) -> PathText;
+    spec fn empty_extra() -> Self;
+    spec fn receipt_value(self,restored:Map<String,Self>,conflicts:Set<PathText>) -> Self;
+    fn empty_paths() -> (p:Self::Paths) ensures Self::mappings(&p)==Map::empty();
+    fn sorted_pairs(paths:Self::Paths) -> (it:Self::Copies)
+        ensures Self::copies(&it)==Self::ordered_pairs(Self::mappings(&paths)),
+            Self::mappings(&paths).dom()==Self::copies(&it).map_values(
+                |pair:(Self::Target,Self::Target)| Self::target_key(&pair.0)).to_set(),
+            forall|i:int| 0<=i<Self::copies(&it).len() ==>
+                Self::mappings(&paths)[Self::target_key(&(#[trigger] Self::copies(&it)[i]).0)]
+                    ==Self::source_text(&Self::copies(&it)[i].1),
+            forall|i:int,j:int| 0<=i<j<Self::copies(&it).len() ==>
+                Self::target_key(&(#[trigger] Self::copies(&it)[i]).0)
+                    !=Self::target_key(&(#[trigger] Self::copies(&it)[j]).0)
+                && Self::native_before(&Self::copies(&it)[i].0,&Self::copies(&it)[j].0);
+    fn next_pair(it:&mut Self::Copies) -> (r:Option<(Self::Target,Self::Target)>)
+        ensures match r {
+            None=>Self::copies(old(it)).len()==0,
+            Some(pair)=>Self::copies(old(it)).len()>0 && Self::copies(old(it))[0]==pair
+                && Self::copies(final(it))==Self::copies(old(it)).drop_first(),
+        };
+    fn extra_field(&self) -> (r:Option<Self>) ensures
+        r==match self.item("extra_builds"@) {None=>None,Some(v)=>Some(*v)};
+    fn default_extra() -> (v:Self) ensures v==Self::empty_extra(), v.list() is Some, v.list().unwrap().len()==0;
+    fn manifest_entry<'a>(manifest:&'a Materialized<Self>,name:&String) -> (v:&'a Self)
+        requires manifest@.contains_key(*name),
+        ensures *v==manifest@[*name];
+    fn include(names:&mut MemberNames,more:MemberNames)
+        ensures final(names).deep_view()==old(names).deep_view().union(more.deep_view());
+    fn record(restored:&mut Materialized<Self>,name:&String,extra:Self)
+        ensures final(restored)@==old(restored)@.insert(*name,extra);
+    fn updated(self,restored:Materialized<Self>,conflicts:MemberNames) -> (v:Self)
+        ensures v==self.receipt_value(restored@,conflicts.deep_view());
+}
+trait InstallIo<V:OverlayOutput>:Sized {
+    type Dir: ?Sized;
+    spec fn read(self,dest:&Self::Dir,stage:&Self::Dir,path:&str,trace:bool)
+        -> (Self,RestoreResult<V,Option<bool>>);
+    spec fn verified(self,source:&str) -> (Self,RestoreResult<V,()>);
+    spec fn installed(self,dest:&Self::Dir,stage:&Self::Dir,paths:Set<PathText>)
+        -> (Self,RestoreResult<V,()>);
+    spec fn copied(self,from:&Self::Dir,dest:&Self::Dir,source:&V::Target,target:&V::Target)
+        -> (Self,RestoreResult<V,()>);
+    fn compare(&mut self,dest:&Self::Dir,stage:&Self::Dir,path:&str,trace:bool)
+        -> (r:RestoreResult<V,Option<bool>>) ensures (*final(self),r)==old(self).read(dest,stage,path,trace);
+    fn checkout(&mut self,source:&str) -> (r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).verified(source);
+    fn install(&mut self,dest:&Self::Dir,stage:&Self::Dir,paths:&MemberNames) -> (r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).installed(dest,stage,paths.deep_view());
+    fn copy(&mut self,from:&Self::Dir,dest:&Self::Dir,source:&V::Target,target:&V::Target)
+        -> (r:RestoreResult<V,()>) ensures (*final(self),r)==old(self).copied(from,dest,source,target);
+}
+spec fn copied_pairs<V:OverlayOutput,I:InstallIo<V>>(
+    io:I,from:&I::Dir,dest:&I::Dir,items:Seq<(V::Target,V::Target)>,
+) -> (I,RestoreResult<V,()>) decreases items.len() {
+    if items.len()==0 {(io,Ok(()))}
+    else {
+        let (after,r)=io.copied(from,dest,&items[0].1,&items[0].0);
+        match r {
+            Err(e)=>(after,Err(e)),
+            Ok(())=>copied_pairs::<V,I>(after,from,dest,items.drop_first()),
+        }
+    }
+}
+spec fn snapshot_map<V:OverlayOutput>(
+    prior:OverlayMap,modules:&V,entries:ManifestRows<V>,
+) -> RestoreResult<V,OverlayMap> decreases entries.len() {
+    if entries.len()==0 {Ok(prior)}
+    else {
+        let (next,r)=mapped_module(prior,modules.at(entries[0].0@),entries[0].1.at("paths"@));
+        match r {
+            Err(e)=>Err(e), Ok(())=>snapshot_map(next,modules,entries.drop_first()),
+        }
+    }
+}
+spec fn snapshot_result<V:OverlayOutput,I:InstallIo<V>>(
+    io:I,root:&I::Dir,files:&I::Dir,modules:&V,manifest:&Materialized<V>,
+) -> (I,RestoreResult<V,()>) {
+    match snapshot_map(Map::empty(),modules,V::members(manifest)) {
+        Err(e)=>(io,Err(e)),
+        Ok(paths)=>match checked_overlays(paths,manifest) {
+            Err(e)=>(io,Err(e)),
+            Ok(())=>copied_pairs::<V,I>(io,files,root,V::ordered_pairs(paths)),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait OverlayOutput: OverlayPaths + RestoreJson {
+    type Copies;
+    fn empty_paths() -> Self::Paths;
+    fn sorted_pairs(paths: Self::Paths) -> Self::Copies;
+    fn next_pair(it: &mut Self::Copies) -> Option<(Self::Target, Self::Target)>;
+    fn extra_field(&self) -> Option<Self>;
+    fn default_extra() -> Self;
+    fn manifest_entry<'a>(manifest: &'a Materialized<Self>, name: &String) -> &'a Self;
+    fn include(names: &mut MemberNames, more: MemberNames);
+    fn record(restored: &mut Materialized<Self>, name: &String, extra: Self);
+    fn updated(self, restored: Materialized<Self>, conflicts: MemberNames) -> Self;
+}
+#[cfg(not(verus_keep_ghost))]
+trait InstallIo<V: OverlayOutput> {
+    type Dir: ?Sized;
+    fn compare(&mut self, dest: &Self::Dir, stage: &Self::Dir, path: &str, trace: bool)
+        -> RestoreResult<V, Option<bool>>;
+    fn checkout(&mut self, source: &str) -> RestoreResult<V, ()>;
+    fn install(&mut self, dest: &Self::Dir, stage: &Self::Dir, paths: &MemberNames)
+        -> RestoreResult<V, ()>;
+    fn copy(&mut self, from: &Self::Dir, dest: &Self::Dir, source: &V::Target, target: &V::Target)
+        -> RestoreResult<V, ()>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==copied_pairs::<V,I>(*old(io),from,dest,V::ordered_pairs(V::mappings(&paths))),
+))]
+fn copy_outputs<V: OverlayOutput, I: InstallIo<V>>(
+    io: &mut I, from: &I::Dir, dest: &I::Dir, paths: V::Paths,
+) -> RestoreResult<V, ()> {
+    let mut pairs = V::sorted_pairs(paths);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant copied_pairs::<V,I>(*old(io),from,dest,V::ordered_pairs(V::mappings(&paths)))
+            ==copied_pairs::<V,I>(*io,from,dest,V::copies(&pairs)),
+        decreases V::copies(&pairs).len(),
+    ))]
+    loop {
+        let Some((target, source)) = V::next_pair(&mut pairs) else { return Ok(()) };
+        io.copy(from, dest, &source, &target)?;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    snapshot_map(Map::empty(),modules,V::members(manifest))==match out {
+        Err(e)=>Err(e),Ok(paths)=>Ok(V::mappings(&paths)),
+    },
+))]
+fn snapshot_paths<V: OverlayOutput>(
+    modules: &V, manifest: &Materialized<V>,
+) -> RestoreResult<V, V::Paths> {
+    let mut overlays = V::empty_paths();
+    let mut members = V::manifest_rows(manifest);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant snapshot_map(Map::empty(),modules,V::members(manifest))
+            ==snapshot_map(V::mappings(&overlays),modules,V::remaining(&members)),
+        decreases V::remaining(&members).len(),
+    ))]
+    loop {
+        let Some((name, member)) = V::member(&mut members) else { return Ok(overlays) };
+        add_overlays(&mut overlays, modules.get_field(name.as_str()), member.get_field("paths"))?;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==snapshot_result(*old(io),root,files,modules,manifest),
+))]
+fn share_files<V: OverlayOutput, I: InstallIo<V>>(
+    io: &mut I, root: &I::Dir, files: &I::Dir, modules: &V, manifest: &Materialized<V>,
+) -> RestoreResult<V, ()> {
+    let overlays = snapshot_paths(modules, manifest)?;
+    check_overlays(&overlays, manifest)?;
+    copy_outputs::<V, I>(io, files, root, overlays)
+}
+
+use crate::staged_compiler::JsonShape;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn trace_requested<V:OverlayOutput>(path:&str,extra:&V,module:&V) -> bool {
+    let bytes=path.spec_bytes();
+    &&& bytes.len()>=6
+    &&& bytes.skip(bytes.len()-6)==".trace".spec_bytes()
+    &&& ((extra.list() is Some && extra.list().unwrap().len()>0)
+        || module.at("conditional_backends"@).shape()==JsonShape::Bool(true)
+        || module.at("plugin_input"@).shape()==JsonShape::Bool(true))
+}
+
+spec fn read_outputs<V:OverlayOutput,I:InstallIo<V>>(
+    io:I,dest:&I::Dir,stage:&I::Dir,extra:&V,module:&V,items:Seq<V>,missing:Set<PathText>,blocked:nat,
+) -> (I,RestoreResult<V,(Set<PathText>,nat)>) decreases items.len() {
+    if items.len()==0 {(io,Ok((missing,blocked)))}
+    else {match items[0].text() {
+        None=>(io,Err(V::diagnostic("invalid staged path"@))),
+        Some(path)=>{
+            let (after,r)=io.read(dest,stage,path,trace_requested(path,extra,module));
+            match r {
+                Err(e)=>(after,Err(e)),
+                Ok(hit)=>read_outputs(after,dest,stage,extra,module,items.drop_first(),
+                    if hit is None {missing.insert(path@)} else {missing},
+                    if hit==Some(false) {blocked+1} else {blocked}),
+            }
+        }
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==trace_requested(path,extra,module)))]
+fn use_trace<V: OverlayOutput>(path: &str, extra: &V, module: &V) -> bool {
+    let bytes = path.as_bytes();
+    let trace = bytes.len() >= 6 && equal_bytes(&bytes[bytes.len() - 6..], ".trace".as_bytes());
+    let has_extra = match extra.array() {
+        Some(items) => !items.is_empty(),
+        None => false,
+    };
+    compare_trace(
+        trace, has_extra,
+        matches!(module.get_field("conditional_backends").json_shape(), JsonShape::Bool(true)),
+        matches!(module.get_field("plugin_input").json_shape(), JsonShape::Bool(true)),
+    )
+}
+
+// Continue past conflicts: a later unreadable path is still the first error.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    read_outputs(*old(io),dest,stage,extra,module,items@,Set::empty(),0)
+        ==(*final(io),match out {Err(e)=>Err(e),Ok((missing,n))=>Ok((missing.deep_view(),n as nat))}),
+))]
+fn check_selected_files<V: OverlayOutput, I: InstallIo<V>>(
+    io: &mut I, dest: &I::Dir, stage: &I::Dir, extra: &V, module: &V, items: &[V],
+) -> RestoreResult<V, (MemberNames, usize)> {
+    let mut missing = MemberNames::new();
+    let mut blocked = 0usize;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(items@.skip(0)==items@); assert(missing.deep_view()==Set::<PathText>::empty()); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant blocked<=i<=items.len(),
+            read_outputs(*old(io),dest,stage,extra,module,items@,Set::empty(),0)
+                ==read_outputs(*io,dest,stage,extra,module,items@.skip(i as int),missing.deep_view(),blocked as nat),
+        decreases items.len()-i,
+    ))]
+    while i < items.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=items@.skip(i as int);
+            assert(left[0]==items@[i as int]);
+            assert(left.drop_first()==items@.skip(i as int+1));
+        }
+        let Some(path) = items[i].as_text() else { return Err(V::problem("invalid staged path")) };
+        match io.compare(dest, stage, path, use_trace(path, extra, module))? {
+            None => { V::remember(&mut missing, path.to_string()); }
+            Some(false) => blocked += 1,
+            Some(true) => (),
+        }
+        i += 1;
+    }
+    Ok((missing, blocked))
+}
+
+struct Installation<V: OverlayOutput> {
+    install: MemberNames,
+    restored: Materialized<V>,
+    conflicts: MemberNames,
+    overlays: V::Paths,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+struct InstallPlan<V> {
+    install:Set<PathText>,
+    restored:Map<String,V>,
+    conflicts:Set<PathText>,
+    overlays:OverlayMap,
+}
+impl<V:OverlayOutput> Installation<V> {
+    spec fn plan(&self) -> InstallPlan<V> {
+        InstallPlan {
+            install:self.install.deep_view(), restored:self.restored@,
+            conflicts:self.conflicts.deep_view(), overlays:V::mappings(&self.overlays),
+        }
+    }
+}
+spec fn empty_plan<V>() -> InstallPlan<V> {
+    InstallPlan {install:Set::empty(),restored:Map::empty(),conflicts:Set::empty(),overlays:Map::empty()}
+}
+spec fn module_installation<V:OverlayOutput,I:InstallIo<V>>(
+    io:I,dest:&I::Dir,stage:&I::Dir,prior:InstallPlan<V>,module:&V,name:&String,entry:&V,files:&V,
+) -> (I,RestoreResult<V,InstallPlan<V>>) {
+    let extra=match entry.item("extra_builds"@) {None=>V::empty_extra(),Some(v)=>*v};
+    match files.list() {
+        None=>(io,Err(V::diagnostic("missing staged paths"@))),
+        Some(items)=>{
+            let (after,r)=read_outputs(io,dest,stage,&extra,module,items@,Set::empty(),0);
+            (after,match r {
+                Err(e)=>Err(e),
+                Ok((missing,n))=>if n>0 {
+                    Ok(InstallPlan {conflicts:prior.conflicts.insert(name@),..prior})
+                } else {
+                    let (paths,check)=mapped_module(prior.overlays,module,files);
+                    match check {
+                        Err(e)=>Err(e),
+                        Ok(())=>Ok(InstallPlan {
+                            install:prior.install.union(missing),
+                            restored:prior.restored.insert(*name,extra),
+                            conflicts:prior.conflicts,overlays:paths,
+                        }),
+                    }
+                }
+            })
+        }
+    }
+}
+trait Selection<'a>:OverlayOutput+'a {
+    type Cursor;
+    spec fn selected_rows(&'a self) -> Option<ManifestRows<'a,Self>>;
+    spec fn unread(it:&Self::Cursor) -> ManifestRows<'a,Self>;
+    fn selected_entries(&'a self) -> (r:Option<Self::Cursor>)
+        ensures self.selected_rows()==match r {None=>None,Some(it)=>Some(Self::unread(&it))};
+    fn next_selected(it:&mut Self::Cursor) -> (r:Option<(&'a String,&'a Self)>)
+        ensures match r {
+            None=>Self::unread(old(it)).len()==0,
+            Some(row)=>Self::unread(old(it)).len()>0 && row==Self::unread(old(it))[0]
+                && Self::unread(final(it))==Self::unread(old(it)).drop_first(),
+        };
+}
+spec fn in_manifest<V>(members:ManifestRows<V>,manifest:&Materialized<V>) -> bool {
+    forall|i:int| 0<=i<members.len() ==> manifest@.contains_key(*(#[trigger] members[i]).0)
+}
+spec fn has_entries<'a,V:Selection<'a>>(result:&'a V,manifest:&Materialized<V>) -> bool {
+    match result.at("selected"@).selected_rows() {
+        None=>true,Some(items)=>in_manifest(items,manifest),
+    }
+}
+spec fn selection_results<V:OverlayOutput,I:InstallIo<V>>(
+    io:I,dest:&I::Dir,stage:&I::Dir,prior:InstallPlan<V>,manifest:&Materialized<V>,
+    modules:&V,items:ManifestRows<V>,
+) -> (I,RestoreResult<V,InstallPlan<V>>) decreases items.len() {
+    if items.len()==0 {(io,Ok(prior))}
+    else {
+        let (name,files)=items[0];
+        let (after,r)=module_installation(io,dest,stage,prior,modules.at(name@),name,&manifest@[*name],files);
+        match r {
+            Err(e)=>(after,Err(e)),
+            Ok(next)=>selection_results(after,dest,stage,next,manifest,modules,items.drop_first()),
+        }
+    }
+}
+spec fn selected_plan<'a,V:Selection<'a>,I:InstallIo<V>>(
+    io:I,dest:&I::Dir,stage:&I::Dir,result:&'a V,manifest:&Materialized<V>,modules:&V,
+) -> (I,RestoreResult<V,InstallPlan<V>>) {
+    match result.at("selected"@).selected_rows() {
+        None=>(io,Err(V::diagnostic("missing staged selection"@))),
+        Some(items)=>selection_results(io,dest,stage,empty_plan(),manifest,modules,items),
+    }
+}
+spec fn completed_plan<V:OverlayOutput,I:InstallIo<V>>(
+    io:I,dest:&I::Dir,stage:&I::Dir,result:V,manifest:&Materialized<V>,source:&str,p:InstallPlan<V>,
+) -> (I,RestoreResult<V,V>) {
+    match checked_overlays(p.overlays,manifest) {
+        Err(e)=>(io,Err(e)),
+        Ok(())=>{
+            let receipt=result.receipt_value(p.restored,p.conflicts);
+            let (checked,r)=io.verified(source);
+            match r {
+                Err(e)=>(checked,Err(e)),
+                Ok(())=>{
+                    let (written,installed)=checked.installed(dest,stage,p.install);
+                    match installed {
+                        Err(e)=>(written,Err(e)),
+                        Ok(())=>{
+                            let (done,copies)=copied_pairs::<V,I>(written,dest,dest,V::ordered_pairs(p.overlays));
+                            (done,match copies {Err(e)=>Err(e),Ok(())=>Ok(receipt)})
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Selection<'a>: OverlayOutput + 'a {
+    type Cursor;
+    fn selected_entries(&'a self) -> Option<Self::Cursor>;
+    fn next_selected(it: &mut Self::Cursor) -> Option<(&'a String, &'a Self)>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    module_installation(*old(io),dest,stage,initial.plan(),module,name,entry,files)
+        ==(*final(io),match out {Err(e)=>Err(e),Ok(p)=>Ok(p.plan())}),
+))]
+fn select_module<V: OverlayOutput, I: InstallIo<V>>(
+    io: &mut I, dest: &I::Dir, stage: &I::Dir, initial: Installation<V>, module: &V,
+    name: &String, entry: &V, files: &V,
+) -> RestoreResult<V, Installation<V>> {
+    let mut plan = initial;
+    let extra = match entry.extra_field() {
+        Some(extra) => extra,
+        None => V::default_extra(),
+    };
+    let Some(items) = files.array() else { return Err(V::problem("missing staged paths")) };
+    let (missing, blocked) = check_selected_files(io, dest, stage, &extra, module, items)?;
+    if restore_module(blocked) {
+        add_overlays(&mut plan.overlays, module, files)?;
+        V::include(&mut plan.install, missing);
+        V::record(&mut plan.restored, name, extra);
+    } else {
+        V::remember(&mut plan.conflicts, name.clone());
+    }
+    Ok(plan)
+}
+
+// selected_files checks manifest membership before adding a name. Preserve
+// that input precondition at the original manifest[name] lookup.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires has_entries(result,manifest), ensures
+    selected_plan(*old(io),dest,stage,result,manifest,modules)
+        ==(*final(io),match out {Err(e)=>Err(e),Ok(p)=>Ok(p.plan())}),
+))]
+fn select_installation<'a, V: Selection<'a>, I: InstallIo<V>>(
+    io: &mut I, dest: &I::Dir, stage: &I::Dir, result: &'a V, manifest: &Materialized<V>, modules: &V,
+) -> RestoreResult<V, Installation<V>> {
+    let mut plan = Installation::<V> {
+        install: MemberNames::new(), restored: Materialized::new(),
+        conflicts: MemberNames::new(), overlays: V::empty_paths(),
+    };
+    let Some(mut it) = result.get_field("selected").selected_entries() else {
+        return Err(V::problem("missing staged selection"));
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(plan.install.deep_view()==Set::<PathText>::empty());
+        assert(plan.conflicts.deep_view()==Set::<PathText>::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant in_manifest(V::unread(&it),manifest),
+            selected_plan(*old(io),dest,stage,result,manifest,modules)
+                ==selection_results(*io,dest,stage,plan.plan(),manifest,modules,V::unread(&it)),
+        decreases V::unread(&it).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let left: Ghost<ManifestRows<'a, V>> = verus_exec_expr!(Ghost(V::unread(&it)));
+        let Some((name, files)) = V::next_selected(&mut it) else { return Ok(plan) };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let remaining=left@;
+            assert(remaining[0].0==name);
+            assert forall|i:int| 0<=i<V::unread(&it).len() implies
+                manifest@.contains_key(*(#[trigger] V::unread(&it)[i]).0) by {
+                assert(V::unread(&it)[i]==remaining[i+1]);
+            }
+        }
+        let module = modules.get_field(name.as_str());
+        let entry = V::manifest_entry(manifest, name);
+        plan = select_module(io, dest, stage, plan, module, name, entry, files)?;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires has_entries(&result,manifest), ensures
+    (*final(io),out)==({
+        let (after,r)=selected_plan(*old(io),dest,stage,&result,manifest,modules);
+        match r {
+            Err(e)=>(after,Err(e)),
+            Ok(p)=>completed_plan(after,dest,stage,result,manifest,source,p),
+        }
+    }),
+))]
+fn install_files<V: for<'a> Selection<'a>, I: InstallIo<V>>(
+    io: &mut I, dest: &I::Dir, stage: &I::Dir, result: V,
+    manifest: &Materialized<V>, modules: &V, source: &str,
+) -> RestoreResult<V, V> {
+    let plan = select_installation(io, dest, stage, &result, manifest, modules)?;
+    check_overlays(&plan.overlays, manifest)?;
+    let result = result.updated(plan.restored, plan.conflicts);
+    io.checkout(source)?;
+    io.install(dest, stage, &plan.install)?;
+    copy_outputs::<V, I>(io, dest, dest, plan.overlays)?;
+    Ok(result)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -8869,79 +9347,362 @@ pub mod runtime {
         Ok(())
     }
 
+    type OverlayPairs = std::collections::btree_map::IntoIter<PathBuf, PathBuf>;
+    impl OverlayOutput for Value {
+        type Copies = OverlayPairs;
+        // verus-boundary 706f29cc212bc9ee11c90d46ae28cdc3466c46fb3d1d9f7409b70c43fa49f78d Create the original empty native shared path map.
+        fn empty_paths() -> Self::Paths {
+            BTreeMap::new()
+        }
+        // verus-boundary daa1f037956c2faf376582117da6fcfee6265796d09b9ec093846b161917a977 Consume the BTreeMap in native target path order, preserving each mapped source.
+        fn sorted_pairs(paths: Self::Paths) -> OverlayPairs {
+            paths.into_iter()
+        }
+        // verus-boundary 9268eb6a4068ca28f31a4f07a7fddd8467c7ce1cb642a136c73980c1499da595 Expose one target and source from the native BTreeMap iterator.
+        fn next_pair(it: &mut OverlayPairs) -> Option<(PathBuf, PathBuf)> {
+            it.next()
+        }
+        // verus-boundary 1504b77a5f3ca623efd90e151ccf605d9f57e92832c82734e80d97ddff125494 Clone an optional serde_json extra_builds value without conflating absent and null.
+        fn extra_field(&self) -> Option<Value> {
+            self.get("extra_builds").cloned()
+        }
+        // verus-boundary 1600c17ee298eee498da73b73b61b3222efcad826796752934348dce0962b0bf Construct the empty serde_json array for a missing extra_builds field.
+        fn default_extra() -> Value {
+            json!([])
+        }
+        // verus-boundary 47486e1a4ef216a57b5b572454ebdf1e934cde055fe1eda35efd923e291ecd86 Borrow the original manifest entry indexed by a name checked by selected_files.
+        fn manifest_entry<'a>(manifest: &'a Materialized<Value>, name: &String) -> &'a Value {
+            &manifest[name]
+        }
+        // verus-boundary d3834fd5277b5816be1dcee5b55a315588f3f39eee8af18c31fe96ed6fcccf8e Move the module's missing names into the native sorted installation set.
+        fn include(names: &mut MemberNames, more: MemberNames) {
+            names.extend(more);
+        }
+        // verus-boundary 26c3aabb567550a1ef8ffadcfab1b5bc639bbec4ed5a581e77fd32b911787033 Insert the selected name and its extra_builds into the native receipt map.
+        fn record(restored: &mut Materialized<Value>, name: &String, extra: Value) {
+            restored.insert(name.clone(), extra);
+        }
+        // verus-boundary 419ec6b75d1cbc7a2d6ad66c78fbbad979b445e208f17aa6961749e67ade3827 Serialize the computed restored map and conflicts set into the original JSON result.
+        fn updated(mut self, restored: Materialized<Value>, conflicts: MemberNames) -> Value {
+            self["restored"] = json!(restored);
+            self["conflicts"] = json!(conflicts);
+            self
+        }
+    }
+
+    impl<'a> Selection<'a> for Value {
+        type Cursor = serde_json::map::Iter<'a>;
+        // verus-boundary ec67440b9707e6f8a012b90d8d3fbd6de2657f8fb9f3cc74ee428d15204c8d55 Borrow the serde_json object iterator if the selected entry is an object.
+        fn selected_entries(&'a self) -> Option<Self::Cursor> {
+            self.as_object().map(|rows| rows.iter())
+        }
+        // verus-boundary 244a92b3b6948aa9ada2160017bc401569670b4aebc841bd81a6325bb3b314db Read one borrowed name and path list in serde_json iteration order.
+        fn next_selected(it: &mut Self::Cursor) -> Option<(&'a String, &'a Value)> {
+            it.next()
+        }
+    }
+
+    struct LocalInstall;
+    impl InstallIo<Value> for LocalInstall {
+        type Dir = std::path::Path;
+        // verus-boundary 2f0974ff988d212e6e8a1926f7814fae27f9a4ebff144b14e0a75e70a10eb77a Forward the exact staged path and trace comparison flag to local_match.
+        fn compare(
+            &mut self,
+            dest: &Self::Dir,
+            stage: &Self::Dir,
+            path: &str,
+            trace: bool,
+        ) -> Result<Option<bool>> {
+            local_match(dest, stage, path, trace)
+        }
+        // verus-boundary 042c54f78bcd13a07d1a1761f604964e8cb2010d8348f9a31ac9b4b6726599b8 Invoke the existing source checkout verifier and forward its error.
+        fn checkout(&mut self, source: &str) -> Result<()> {
+            verify_checkout(source)
+        }
+        // verus-boundary f7322c1f2dac49217f764506e32de124adfa1d3a4e0012bba7382f85777cb186 Call the original scoped installer with the selected missing files and box its I/O error.
+        fn install(
+            &mut self,
+            dest: &Self::Dir,
+            stage: &Self::Dir,
+            paths: &MemberNames,
+        ) -> Result<()> {
+            crate::scoped_install::install(dest, stage, paths)?;
+            Ok(())
+        }
+        // verus-boundary 2a847a61d58a54a16ce39477926c734fbaa4eb2a8422fd3c68fe762808d912c7 Call the original shared output copier with the supplied directories and pair.
+        fn copy(
+            &mut self,
+            from: &Self::Dir,
+            dest: &Self::Dir,
+            source: &PathBuf,
+            target: &PathBuf,
+        ) -> Result<()> {
+            copy_overlay(from, dest, source, target)
+        }
+    }
+
+    // verus-boundary 99ec9fc006dd6dc9f27b86ac4476792f50e5d54e92436c5734d6177bdc1f0e3e Bind the snapshot and destination directories to the verified share_files pass.
     pub(crate) fn share_snapshot(
         root: &std::path::Path,
         files: &std::path::Path,
         modules: &Value,
         manifest: &BTreeMap<String, Value>,
     ) -> Result<()> {
-        let mut overlays = BTreeMap::new();
-        for (name, member) in manifest {
-            add_overlays(&mut overlays, &modules[name], &member["paths"])?;
-        }
-        check_overlays(&overlays, manifest)?;
-        for (target, source) in overlays {
-            copy_overlay(files, root, &source, &target)?;
-        }
-        Ok(())
+        share_files(&mut LocalInstall, root, files, modules, manifest)
     }
 
+    // verus-boundary d8c778a984a82ce4a094cce365391b3e65a2e9e4d9fc11dfc59878234836942c Pass the checked selected_files result and native paths to install_files.
     fn install_selected(
         dest: &std::path::Path,
         stage: &std::path::Path,
-        mut result: Value,
+        result: Value,
         manifest: &BTreeMap<String, Value>,
         modules: &Value,
         source: &str,
     ) -> Result<Value> {
-        let mut install = BTreeSet::new();
-        let mut restored = BTreeMap::new();
-        let mut conflicts = BTreeSet::new();
-        let mut overlays = BTreeMap::new();
-        for (name, files) in result["selected"]
-            .as_object()
-            .ok_or("missing staged selection")?
-        {
-            let module = &modules[name];
-            let extra = manifest[name]
-                .get("extra_builds")
-                .cloned()
-                .unwrap_or_else(|| json!([]));
-            let mut missing = BTreeSet::new();
-            let mut blocked = 0;
-            for item in files.as_array().ok_or("missing staged paths")? {
-                let path = item.as_str().ok_or("invalid staged path")?;
-                let trace = compare_trace(
-                    path.ends_with(".trace"),
-                    extra.as_array().is_some_and(|v| !v.is_empty()),
-                    module["conditional_backends"] == true,
-                    module["plugin_input"] == true,
-                );
-                match local_match(dest, stage, path, trace)? {
-                    None => {
-                        missing.insert(path.to_owned());
-                    }
-                    Some(false) => blocked += 1,
-                    Some(true) => (),
+        install_files(
+            &mut LocalInstall,
+            dest,
+            stage,
+            result,
+            manifest,
+            modules,
+            source,
+        )
+    }
+
+    #[cfg(test)]
+    mod install_fixture {
+        use super::*;
+
+        #[derive(Default)]
+        pub(super) struct InstallLog {
+            pub(super) calls: Vec<String>,
+            pub(super) fail_at: Option<usize>,
+        }
+        impl InstallLog {
+            fn record(&mut self, event: String) -> Result<()> {
+                self.calls.push(event);
+                if self.fail_at == Some(self.calls.len()) {
+                    return Err(format!("stopped at {}", self.calls.last().unwrap()).into());
                 }
+                Ok(())
             }
-            if restore_module(blocked) {
-                add_overlays(&mut overlays, module, files)?;
-                install.extend(missing);
-                restored.insert(name.clone(), extra);
-            } else {
-                conflicts.insert(name.clone());
+            pub(super) fn run(
+                &mut self,
+                result: Value,
+                manifest: &Materialized<Value>,
+                modules: &Value,
+            ) -> Result<Value> {
+                install_files(self, "live", "stage", result, manifest, modules, "source")
             }
         }
-        check_overlays(&overlays, manifest)?;
-        result["restored"] = json!(restored);
-        result["conflicts"] = json!(conflicts);
-        verify_checkout(source)?;
-        crate::scoped_install::install(dest, stage, &install)?;
-        for (target, source) in overlays {
-            copy_overlay(dest, dest, &source, &target)?;
+        impl InstallIo<Value> for InstallLog {
+            type Dir = str;
+            fn compare(
+                &mut self,
+                dest: &str,
+                stage: &str,
+                path: &str,
+                trace: bool,
+            ) -> Result<Option<bool>> {
+                assert_eq!((dest, stage), ("live", "stage"));
+                self.record(format!("read {path} {trace}"))?;
+                Ok(match path {
+                    "conflict" => Some(false),
+                    "present" => Some(true),
+                    _ => None,
+                })
+            }
+            fn checkout(&mut self, source: &str) -> Result<()> {
+                self.record(format!("checkout {source}"))
+            }
+            fn install(&mut self, dest: &str, stage: &str, paths: &MemberNames) -> Result<()> {
+                assert_eq!((dest, stage), ("live", "stage"));
+                self.record(format!("install {}", serde_json::to_string(paths)?))
+            }
+            fn copy(
+                &mut self,
+                from: &str,
+                dest: &str,
+                source: &PathBuf,
+                target: &PathBuf,
+            ) -> Result<()> {
+                self.record(format!(
+                    "copy {from} {dest} {} {}",
+                    source.display(),
+                    target.display()
+                ))
+            }
         }
-        Ok(result)
+    }
+
+    #[test]
+    fn worker_archive_install_local_selection() -> Result<()> {
+        use install_fixture::InstallLog;
+        let mut io = InstallLog::default();
+        let modules = json!({
+            "A":{"build":".","shared_builds":["z","a"]},
+            "B":{},
+            "C":{"build":".","shared_builds":[],"conditional_backends":true},
+            "D":{"build":".","shared_builds":[],"plugin_input":true},
+            "E":{"build":".","shared_builds":[],"plugin_input":"true","conditional_backends":1},
+        });
+        let manifest = BTreeMap::from([
+            (
+                "A".to_string(),
+                json!({"paths":["x.trace","present"],"extra_builds":["more"]}),
+            ),
+            ("B".to_string(), json!({"paths":["conflict","other"]})),
+            ("C".to_string(), json!({"paths":[".trace","短"]})),
+            (
+                "D".to_string(),
+                json!({"paths":["路径.trace","αtrace"],"extra_builds":null}),
+            ),
+            (
+                "E".to_string(),
+                json!({"paths":["ordinary.trace"],"extra_builds":[]}),
+            ),
+        ]);
+        let result = json!({"selected":{
+        "A":["x.trace","present"],"B":["conflict","other"],
+        "C":[".trace","短"],"D":["路径.trace","αtrace"],"E":["ordinary.trace"]},
+        "skipped":["unrelated"],"restored":1,"conflicts":2});
+        let after = io.run(result.clone(), &manifest, &modules)?;
+        assert_eq!(after["selected"], result["selected"]);
+        assert_eq!(after["skipped"], result["skipped"]);
+        assert_eq!(
+            after["restored"],
+            json!({"A":["more"],"C":[],"D":null,"E":[]})
+        );
+        assert_eq!(after["conflicts"], json!(["B"]));
+        assert_eq!(
+            io.calls,
+            [
+                "read x.trace true",
+                "read present false",
+                "read conflict false",
+                "read other false",
+                "read .trace true",
+                "read 短 false",
+                "read 路径.trace true",
+                "read αtrace false",
+                "read ordinary.trace false",
+                "checkout source",
+                r#"install [".trace","ordinary.trace","x.trace","αtrace","短","路径.trace"]"#,
+                "copy live live present a/present",
+                "copy live live x.trace a/x.trace",
+                "copy live live present z/present",
+                "copy live live x.trace z/x.trace",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_install_first_error() -> Result<()> {
+        use install_fixture::InstallLog;
+        let modules = json!({"A":{"build":".","shared_builds":["z","a"]},"B":{}});
+        let mut manifest = BTreeMap::from([
+            ("A".to_string(), json!({"paths":["x"]})),
+            ("B".to_string(), json!({"paths":["conflict","other"]})),
+        ]);
+        let result = json!({"selected":{"A":["x"],"B":["conflict","other"]}});
+        let expected = [
+            "read x false",
+            "read conflict false",
+            "read other false",
+            "checkout source",
+            r#"install ["x"]"#,
+            "copy live live x a/x",
+            "copy live live x z/x",
+        ];
+        for n in 1..=expected.len() {
+            let mut io = InstallLog {
+                fail_at: Some(n),
+                ..Default::default()
+            };
+            let err = io.run(result.clone(), &manifest, &modules).unwrap_err();
+            assert_eq!(err.to_string(), format!("stopped at {}", expected[n - 1]));
+            assert_eq!(io.calls, &expected[..n]);
+        }
+        manifest.get_mut("B").unwrap()["paths"] = json!(["a/x"]);
+        let mut io = InstallLog::default();
+        let err = io.run(result, &manifest, &modules).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "shared target is an ordinary compiler output"
+        );
+        assert_eq!(io.calls, &expected[..3]);
+        for (selection, reason, reads) in [
+            (Value::Null, "missing staged selection", 0),
+            (json!({"A":false}), "missing staged paths", 0),
+            (json!({"A":["x",false]}), "invalid staged path", 1),
+            (
+                json!({"A":["x","x"]}),
+                "overlapping shared compiler outputs",
+                2,
+            ),
+        ] {
+            let mut io = InstallLog::default();
+            let err = io
+                .run(json!({"selected":selection}), &manifest, &modules)
+                .unwrap_err();
+            assert_eq!(err.to_string(), reason);
+            assert_eq!(io.calls, vec!["read x false"; reads]);
+        }
+        let mut io = InstallLog::default();
+        let row = io.run(json!({"selected":{}}), &manifest, &modules)?;
+        assert_eq!(row, json!({"selected":{},"restored":{},"conflicts":[]}));
+        assert_eq!(io.calls, ["checkout source", "install []"]);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_shared_snapshot_copies() -> Result<()> {
+        use install_fixture::InstallLog;
+        let modules = json!({"A":{"build":"app","shared_builds":["z","a"]},"B":{"build":".","shared_builds":[]}});
+        let mut manifest = BTreeMap::from([
+            ("A".to_string(), json!({"paths":["app/z","app/b"]})),
+            ("B".to_string(), json!({"paths":["keep"]})),
+        ]);
+        let expected = [
+            "copy snapshot root app/b a/b",
+            "copy snapshot root app/z a/z",
+            "copy snapshot root app/b z/b",
+            "copy snapshot root app/z z/z",
+        ];
+        let mut io = InstallLog::default();
+        share_files(&mut io, "root", "snapshot", &modules, &manifest)?;
+        assert_eq!(io.calls, expected);
+        for n in 1..=expected.len() {
+            let mut io = InstallLog {
+                fail_at: Some(n),
+                ..Default::default()
+            };
+            let err = share_files(&mut io, "root", "snapshot", &modules, &manifest).unwrap_err();
+            assert_eq!(err.to_string(), format!("stopped at {}", expected[n - 1]));
+            assert_eq!(io.calls, &expected[..n]);
+        }
+        let mut io = InstallLog::default();
+        manifest.get_mut("B").unwrap()["paths"] = json!(["a/b"]);
+        let err = share_files(&mut io, "root", "snapshot", &modules, &manifest).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "shared target is an ordinary compiler output"
+        );
+        assert!(io.calls.is_empty());
+        let err = share_files(
+            &mut io,
+            "root",
+            "snapshot",
+            &json!({"A":modules["A"]}),
+            &manifest,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "invalid build");
+        assert!(io.calls.is_empty());
+        Ok(())
     }
 
     fn inventory_archive(
