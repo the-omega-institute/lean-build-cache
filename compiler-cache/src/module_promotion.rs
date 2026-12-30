@@ -12691,6 +12691,180 @@ fn promote_index<V: PromotionValue, I: PromotionIo<V>>(
     complete_promotion(io, row, p, &catalog, names.1, &data, &index)
 }
 
+// Audit skips writer authorization, not release identity or digest checks.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PromotionCommand<V:StageItem>:StageIo<V>{
+    spec fn arg(s:&Self::Arg)->Option<&str>;
+    spec fn slice(s:&str,start:usize,end:usize)->Option<&str>;
+    spec fn expected(self,name:PathText)->(Self,RestoreResult<V,String>);
+    spec fn required(self,tag:PathText)->(Self,RestoreResult<V,V>);
+    spec fn promoted(self,row:&V,tag:PathText,source:PathText,kind:PathText,report:bool,audit:bool,digest:PathText)
+        ->(Self,RestoreResult<V,V>);
+    fn text(s:&Self::Arg)->(v:Option<&str>) ensures v==Self::arg(s);
+    fn range(s:&str,start:usize,end:usize)->(v:Option<&str>) ensures v==Self::slice(s,start,end),
+        v matches Some(t) ==> start<=end<=s.spec_bytes().len() && t.spec_bytes()==s.spec_bytes().subrange(start as int,end as int);
+    fn expected_hash(&mut self,name:&str)->(r:RestoreResult<V,String>)
+        ensures (*final(self),r)==old(self).expected(name@);
+    fn require_release(&mut self,tag:&str)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).required(tag@);
+    fn apply_promotion(&mut self,row:&V,p:&Promotion)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).promoted(row,p.tag@,p.source@,p.kind@,p.report,p.audit,p.expected@);
+}
+
+spec fn promotion_writer<V:StageItem,I:PromotionCommand<V>>(io:I,repo:&str,report:bool,audit:bool)
+    ->(I,RestoreResult<V,()>){
+    if audit {(io,Ok(()))}else{match io.repository(){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(actual))=>{
+            let (b,allowed)=a.publisher(report);
+            if allowed is Ok && vstd::utf8::encode_utf8(actual@)==repo.spec_bytes(){(b,Ok(()))}
+            else{(b,Err(V::diagnostic("only the protected generation publisher can promote a module index"@)))}
+        }
+    }}
+}
+
+spec fn promotion_source<V:StageItem,I:PromotionCommand<V>>(tag:&str,report:bool)->RestoreResult<V,&str>{
+    match I::slice(tag,13,53){
+        Some(s) if partial_tag(tag,s,report)=>Ok(s),
+        _=>Err(V::diagnostic("invalid staged module version"@)),
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PromotionCommand<V: StageItem>: StageIo<V> {
+    fn text(s: &Self::Arg) -> Option<&str>;
+    fn range(s: &str, start: usize, end: usize) -> Option<&str>;
+    fn expected_hash(&mut self, name: &str) -> RestoreResult<V, String>;
+    fn require_release(&mut self, tag: &str) -> RestoreResult<V, V>;
+    fn apply_promotion(&mut self, row: &V, p: &Promotion) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==promotion_writer::<V,I>(*old(io),repo,report,audit),
+))]
+fn authorize_promotion<V: StageItem, I: PromotionCommand<V>>(
+    io: &mut I, repo: &str, report: bool, audit: bool,
+) -> RestoreResult<V, ()> {
+    if !audit {
+        let actual = io.repo()?;
+        if !writer(actual.as_str().as_bytes(), repo.as_bytes(), io.authorize(report).is_ok()) {
+            return Err(V::problem("only the protected generation publisher can promote a module index"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==promotion_source::<V,I>(tag,report),
+    out matches Ok(s) ==> s.spec_bytes()==tag.spec_bytes().subrange(13,53) && partial_tag(tag,s,report),
+))]
+fn promotion_commit<V: StageItem, I: PromotionCommand<V>>(tag: &str, report: bool) -> RestoreResult<V, &str> {
+    if let Some(source) = I::range(tag, 13, 53) {
+        if crate::publication_policy::addressed_tag(tag.as_bytes(), source.as_bytes(), report) {
+            return Ok(source);
+        }
+    }
+    Err(V::problem("invalid staged module version"))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn digest_text(text:PathText)->bool{
+    let bytes=vstd::utf8::encode_utf8(text);
+    bytes.len()==64 && forall|i:int| 0<=i<bytes.len() ==>
+        48<=(#[trigger] bytes[i])<=57 || 97<=bytes[i]<=102
+}
+
+spec fn promotion_lookup<V:StageItem,I:PromotionCommand<V>>(io:I,kind:&str,report:bool,audit:bool,tag:&str)
+    ->(I,RestoreResult<V,V>){
+    match promotion_source::<V,I>(tag,report){
+        Err(e)=>(io,Err(e)),
+        Ok(source)=>{
+            let name=if report {"LEAN_REPORT_VERIFIED_INDEX_SHA256"@}else{"LEAN_COMPILER_VERIFIED_INDEX_SHA256"@};
+            match io.expected(name){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(hash))=>{
+                    if !digest_text(hash@){
+                        (a,Err(V::diagnostic("invalid verified index digest"@)))
+                    }else{match a.required(tag@){
+                        (b,Err(e))=>(b,Err(e)),
+                        (b,Ok(row))=>match b.origin(&row,tag@,source@){
+                            (c,Err(e))=>(c,Err(e)),
+                            (c,Ok(()))=>c.promoted(&row,tag@,source@,kind@,report,audit,hash@),
+                        }
+                    }}
+                }
+            }
+        }
+    }
+}
+
+spec fn promotion_invocation<V:StageItem,I:PromotionCommand<V>>(io:I,args:Seq<I::Arg>,repo:&str)
+    ->(I,RestoreResult<V,V>){
+    let audit=args.len()==3 && (I::arg(&args[0]) matches Some(s) && s@=="--check-published"@);
+    if !audit && args.len()!=2 {(io,Err(V::diagnostic("expected [--check-published] compiler|report VERSION"@)))}
+    else{
+        let offset=if audit {1int}else{0int};
+        match I::arg(&args[offset]){
+            Some(kind) if kind@=="compiler"@ || kind@=="report"@=>{
+                let report=kind@=="report"@;
+                match promotion_writer::<V,I>(io,repo,report,audit){
+                    (a,Err(e))=>(a,Err(e)),
+                    (a,Ok(()))=>match I::arg(&args[offset+1]){
+                        None=>(a,Err(V::diagnostic("invalid module version"@))),
+                        Some(tag)=>promotion_lookup(a,kind,report,audit,tag),
+                    }
+                }
+            }
+            _=>(io,Err(V::diagnostic("invalid publication kind"@))),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==promotion_lookup(*old(io),kind,report,audit,tag),
+))]
+fn promote_version<V: StageItem, I: PromotionCommand<V>>(
+    io: &mut I, kind: &str, report: bool, audit: bool, tag: &str,
+) -> RestoreResult<V, V> {
+    let source = promotion_commit::<V, I>(tag, report)?;
+    let expected = io.expected_hash(if report {
+        "LEAN_REPORT_VERIFIED_INDEX_SHA256"
+    } else {
+        "LEAN_COMPILER_VERIFIED_INDEX_SHA256"
+    })?;
+    if !lowercase_hex(expected.as_str().as_bytes(), 64) {
+        return Err(V::problem("invalid verified index digest"));
+    }
+    let row = io.require_release(tag)?;
+    io.verify_origin(&row, tag, source)?;
+    io.apply_promotion(&row, &Promotion { tag, source, kind, report, audit, expected: &expected })
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==promotion_invocation::<V,I>(*old(io),args@,repo),
+))]
+fn execute_promotion<V: StageItem, I: PromotionCommand<V>>(
+    io: &mut I, args: &[I::Arg], repo: &str,
+) -> RestoreResult<V, V> {
+    let audit = args.len() == 3 && matches!(I::text(&args[0]), Some(s) if s == "--check-published");
+    if !audit && args.len() != 2 {
+        return Err(V::problem("expected [--check-published] compiler|report VERSION"));
+    }
+    let offset = if audit { 1 } else { 0 };
+    let Some(kind) = I::text(&args[offset]) else { return Err(V::problem("invalid publication kind")) };
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_strlit("compiler"); reveal_strlit("report"); }
+    let report = if kind == "report" { true } else if kind == "compiler" { false }
+        else { return Err(V::problem("invalid publication kind")) };
+    authorize_promotion(io, repo, report, audit)?;
+    let Some(tag) = I::text(&args[offset + 1]) else { return Err(V::problem("invalid module version")) };
+    promote_version(io, kind, report, audit, tag)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -27440,44 +27614,232 @@ pub mod runtime {
         }
     }
 
+    impl PromotionCommand<Value> for UnitReceipts {
+        // verus-boundary 4b14f4ac5e8f0e52123e2542ff9bbce5f7e1872501f5c5b7cf63a5108fa2a8f0 Borrow valid Unicode from the OS argument without lossy conversion.
+        fn text(s: &OsString) -> Option<&str> {
+            s.to_str()
+        }
+        // verus-boundary 068bd3adb4d7db5abe62860c4f83096b829cb8db7474bd148fa1f26c5c9f4a1e Use the supplied byte range with str::get, returning None for invalid UTF-8 boundaries.
+        fn range(s: &str, start: usize, end: usize) -> Option<&str> {
+            s.get(start..end)
+        }
+        // verus-boundary 8622576522bc2a24bc098e6a83297d7b5d05c0f27304824eaef370745394a4d1 Read the selected environment variable with native Unicode and missing-variable errors.
+        fn expected_hash(&mut self, name: &str) -> Result<String> {
+            Ok(env::var(name)?)
+        }
+        // verus-boundary 97733ba91f2d76885d3077f7039eaff9bce2ed667be08049f7814e3f95c7a145 Forward the required Release URL to get without treating a missing Release as optional.
+        fn require_release(&mut self, tag: &str) -> Result<Value> {
+            get(&format!("releases/tags/{tag}"))
+        }
+        // verus-boundary 33b5350ce2fa0a5a0ffd4fd2e1599c136482ceb9a19f0898c1350a0d8b7f1686 Pass all seven unmodified inputs to the original promote interface.
+        fn apply_promotion(&mut self, row: &Value, p: &Promotion) -> Result<Value> {
+            promote(row, p.tag, p.source, p.kind, p.report, p.audit, p.expected)
+        }
+    }
+    // verus-boundary 82afbb4cdfacd198cd5a3b1b56f14d76258e212d2368163bca8ffed2422ccbbc Supply OS arguments and the configured repository to execute_promotion.
     fn execute(args: &[OsString]) -> Result<Value> {
-        let (kind, version, audit) = match args {
-            [kind, version] => (kind, version, false),
-            [opt, kind, version] if opt == "--check-published" => (kind, version, true),
-            _ => return Err("expected [--check-published] compiler|report VERSION".into()),
-        };
-        let kind = kind.to_str().ok_or("invalid publication kind")?;
-        let report = match kind {
-            "report" => true,
-            "compiler" => false,
-            _ => return Err("invalid publication kind".into()),
-        };
-        if !audit
-            && !writer(
-                env::var("GITHUB_REPOSITORY")?.as_bytes(),
-                REPO.as_bytes(),
-                check_publisher(report).is_ok(),
-            )
-        {
-            return Err(
-                "only the protected generation publisher can promote a module index".into(),
+        execute_promotion(&mut UnitReceipts, args, REPO)
+    }
+
+    #[cfg(test)]
+    impl PromotionCommand<Value> for StageProbe {
+        fn text(s: &OsString) -> Option<&str> {
+            UnitReceipts::text(s)
+        }
+        fn range(s: &str, start: usize, end: usize) -> Option<&str> {
+            UnitReceipts::range(s, start, end)
+        }
+        fn expected_hash(&mut self, name: &str) -> Result<String> {
+            assert_eq!(
+                name,
+                if self.report() {
+                    "LEAN_REPORT_VERIFIED_INDEX_SHA256"
+                } else {
+                    "LEAN_COMPILER_VERIFIED_INDEX_SHA256"
+                }
+            );
+            self.trace.hit("digest")?;
+            Ok(self.plan["expected"].as_str().unwrap().into())
+        }
+        fn require_release(&mut self, tag: &str) -> Result<Value> {
+            assert_eq!(tag, self.plan["version"]);
+            self.trace.hit("get")?;
+            Ok(self.prior.clone().unwrap())
+        }
+        fn apply_promotion(&mut self, row: &Value, p: &Promotion) -> Result<Value> {
+            assert_eq!(self.prior.as_ref(), Some(row));
+            self.address(p.tag, p.source);
+            assert_eq!(p.report, self.report());
+            assert_eq!(p.kind, self.plan["kind"]);
+            assert_eq!(p.expected, self.plan["expected"]);
+            self.trace.hit("promote")?;
+            Ok(json!({"audit":p.audit,"kind":p.kind}))
+        }
+    }
+
+    #[cfg(test)]
+    fn promotion_arguments(report: bool, audit: bool) -> (StageProbe, Vec<OsString>) {
+        let mut io = StageProbe::new(report);
+        io.prior = Some(json!("release"));
+        io.plan["expected"] = json!("b".repeat(64));
+        let mut args = vec![];
+        if audit {
+            args.push("--check-published".into())
+        }
+        args.push(io.plan["kind"].as_str().unwrap().into());
+        args.push(io.plan["version"].as_str().unwrap().into());
+        (io, args)
+    }
+
+    #[test]
+    fn worker_archive_promote_arguments_and_writer() {
+        let mut io = StageProbe::new(false);
+        let usage = "expected [--check-published] compiler|report VERSION";
+        for args in [
+            vec![],
+            vec!["compiler".into()],
+            vec!["other".into(), "compiler".into(), "v".into()],
+            vec![
+                "--check-published".into(),
+                "compiler".into(),
+                "v".into(),
+                "x".into(),
+            ],
+        ] {
+            assert_eq!(
+                execute_promotion(&mut io, &args, REPO)
+                    .unwrap_err()
+                    .to_string(),
+                usage
             );
         }
-        let tag = version.to_str().ok_or("invalid module version")?;
-        let source = tag
-            .get(13..53)
-            .filter(|s| addressed_tag(tag.as_bytes(), s.as_bytes(), report))
-            .ok_or("invalid staged module version")?;
-        let expected = env::var(format!(
-            "LEAN_{}_VERIFIED_INDEX_SHA256",
-            kind.to_ascii_uppercase()
-        ))?;
-        if !lowercase_hex(expected.as_bytes(), 64) {
-            return Err("invalid verified index digest".into());
+        for kind in ["--check-published", "Compiler", ""] {
+            assert_eq!(
+                execute_promotion(&mut io, &[kind.into(), "bad".into()], REPO)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid publication kind"
+            );
         }
-        let release = get(&format!("releases/tags/{tag}"))?;
-        check_source(&release, tag, source)?;
-        promote(&release, tag, source, kind, report, audit, &expected)
+        assert!(io.trace.calls.is_empty());
+        let denied = "only the protected generation publisher can promote a module index";
+        for foreign in [true, false] {
+            let (mut io, mut args) = promotion_arguments(true, false);
+            args[1] = "bad".into();
+            if foreign {
+                io.repo.push('!')
+            } else {
+                io.trace.fail = Some("publisher")
+            }
+            assert_eq!(
+                execute_promotion(&mut io, &args, REPO)
+                    .unwrap_err()
+                    .to_string(),
+                denied
+            );
+            assert_eq!(io.trace.calls, ["repo", "publisher"]);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = OsString::from_vec(vec![255]);
+            assert_eq!(
+                execute_promotion(&mut io, &[bad.clone(), "v".into()], REPO)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid publication kind"
+            );
+            assert!(io.trace.calls.is_empty());
+            assert_eq!(
+                execute_promotion(&mut io, &["compiler".into(), bad], REPO)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid module version"
+            );
+            assert_eq!(io.trace.calls, ["repo", "publisher"]);
+        }
+    }
+
+    #[test]
+    fn worker_archive_promote_version_and_digest() {
+        let (mut io, mut args) = promotion_arguments(false, true);
+        let tag = io.plan["version"].as_str().unwrap();
+        for version in [
+            "".into(),
+            format!("{tag}-part-2"),
+            format!("{tag}-report"),
+            format!("lean-modules-{}", "A".repeat(40)),
+            format!("{}λ{}", "a".repeat(12), "a".repeat(40)),
+            format!("lean-modules-{}λ", "a".repeat(39)),
+            format!("wrong-prefix-{}", "a".repeat(40)),
+        ] {
+            args[2] = version.into();
+            assert_eq!(
+                execute_promotion(&mut io, &args, REPO)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid staged module version"
+            );
+            assert!(io.trace.calls.is_empty());
+        }
+        let (mut io, mut args) = promotion_arguments(true, false);
+        args[1] = format!("lean-modules-{}", "a".repeat(40)).into();
+        assert_eq!(
+            execute_promotion(&mut io, &args, REPO)
+                .unwrap_err()
+                .to_string(),
+            "invalid staged module version"
+        );
+        assert_eq!(io.trace.calls, ["repo", "publisher"]);
+        for digest in [
+            "a".repeat(63),
+            "a".repeat(65),
+            "B".repeat(64),
+            "g".repeat(64),
+        ] {
+            let (mut io, args) = promotion_arguments(true, true);
+            io.plan["expected"] = json!(digest);
+            assert_eq!(
+                execute_promotion(&mut io, &args, REPO)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid verified index digest"
+            );
+            assert_eq!(io.trace.calls, ["digest"]);
+        }
+    }
+
+    #[test]
+    fn worker_archive_promote_audit_and_first_error() -> Result<()> {
+        for report in [false, true] {
+            for audit in [false, true] {
+                let (mut io, args) = promotion_arguments(report, audit);
+                if audit {
+                    io.repo.push('!');
+                    io.trace.fail = Some("publisher")
+                }
+                let result = execute_promotion(&mut io, &args, REPO)?;
+                assert_eq!(result, json!({"audit":audit,"kind":io.plan["kind"]}));
+                let steps = &["repo", "publisher", "digest", "get", "prior", "promote"]
+                    [if audit { 2 } else { 0 }..];
+                assert_eq!(io.trace.calls, steps);
+                for (n, &step) in steps.iter().enumerate() {
+                    if step == "publisher" {
+                        continue;
+                    }
+                    io.trace.calls.clear();
+                    io.trace.fail = Some(step);
+                    assert_eq!(
+                        execute_promotion(&mut io, &args, REPO)
+                            .unwrap_err()
+                            .to_string(),
+                        step
+                    );
+                    assert_eq!(io.trace.calls, steps[..=n]);
+                }
+            }
+        }
+        Ok(())
     }
 
     // verus-boundary a085266a811029e77d85b8c72efb75810ecda4678e9b5c14eb0001ab4b92e4f8 Read the addressed ref and decode Release and tag metadata for release_matches, converting failure to the CLI diagnostic.
