@@ -142,6 +142,16 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
 
+        fn copy_json(&self)->(r:Self) ensures r==*self;
+        // Contract of the existing staged_compiler::matches_plan dependency.
+        spec fn fits(&self,shard:&Self,report:bool)->bool {
+            self.at("members"@).equal_json(shard.at("members"@))
+            && self.at("fingerprint"@).equal_json(shard.at("fingerprint"@))
+            && (shard.item("assembly"@).is_none() || self.at("assembly"@).equal_json(shard.at("assembly"@)))
+            && (!report || (shard.at("key"@).as_name().is_some() && self.at("key"@).equal_json(shard.at("key"@))))
+        }
+        fn matches(&self,shard:&Self,report:bool)->(r:bool) ensures r==self.fits(shard,report);
+
         fn count_mut<'a,'b>(pending:&'b mut Counts<'a>,child:&str)->(r:Option<&'b mut usize>) ensures match r {Some(n)=>old(pending).deep_view().contains_key(child@) && *n==old(pending).deep_view()[child@] && final(pending).deep_view()==old(pending).deep_view().insert(child@,*final(n)),None=>!old(pending).deep_view().contains_key(child@)};
         fn downstream<'a,'b>(reverse:&'b Reverse<'a>,key:&str)->(r:&'b [&'a str]) ensures r.deep_view()==children(reverse.deep_view(),key@);
         fn dequeue<'a>(queue:&mut Ready<'a>)->(r:Option<&'a str>) ensures match r {Some(k)=>Self::queued(old(queue)).len()>0 && k@==Self::queued(old(queue))[0] && Self::queued(final(queue))==Self::queued(old(queue)).drop_first(), None=>Self::queued(old(queue)).len()==0};
@@ -277,6 +287,8 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn copy_json(&self) -> Self;
+        fn matches(&self, shard: &Self, report: bool) -> bool;
         fn count_mut<'a, 'b>(pending: &'b mut Counts<'a>, child: &str) -> Option<&'b mut usize>;
         fn downstream<'a, 'b>(reverse: &'b Reverse<'a>, key: &str) -> &'b [&'a str];
         fn dequeue<'a>(queue: &mut Ready<'a>) -> Option<&'a str>;
@@ -340,6 +352,14 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary a9e29afb1f886813f62c86d380361c4a3425332ba2ba39c9463077c0dbfa8cd1 Clone the original serde_json value without changing its contents.
+        fn copy_json(&self) -> Self {
+            self.clone()
+        }
+        // verus-boundary efdad667ccdb5d378a813072a51c2f543c9526eac6edba74eabeb1d90b858fb2 Forward the supplied arguments to staged_compiler::matches_plan. Its field observations and equality contract are checked separately at that module boundary.
+        fn matches(&self, shard: &Self, report: bool) -> bool {
+            matches_plan(self, shard, report)
+        }
         // verus-boundary 59fa951ee2013b40ab13f703a5c28082a8a4d5c19a5ae12fb878c2b3f8075f28 Borrow the dependent count for one existing native map entry, exposing absence.
         fn count_mut<'a, 'b>(pending: &'b mut Counts<'a>, child: &str) -> Option<&'b mut usize> {
             pending.get_mut(child)
@@ -630,6 +650,71 @@ pub(crate) mod runtime {
         Ok(result)
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn inherited_hit<V:PendingValue>(prior:Map<Name,V>,key:Name,shard:&V)->bool {
+        prior.contains_key(key) && prior[key].fits(shard,false)
+    }
+
+    spec fn applied_rows<V:PendingValue>(items:Items<V>,scope:Option<&V>,result:Map<Name,V>)->Map<Name,V>
+        decreases items.len()
+    {
+        if items.len()==0 { result }
+        else {
+            let (key,row)=items[0];
+            let take=match scope {None=>true,Some(shards)=>row.fits(shards.at(key@),false)};
+            applied_rows(items.drop_first(),scope,if take {result.insert(key@,*row)} else {result})
+        }
+    }
+    }
+
+    // serde_json::Map::retain passes each original entry once. Only a matching
+    // inherited receipt removes that shard from the subsequent lookup.
+    #[cfg_attr(verus_keep_ghost,verus_spec(keep => ensures
+        keep==!inherited_hit(V::table(inherited),name@,shard),
+        V::table(final(complete))==if keep {V::table(old(complete))} else {
+            V::table(old(complete)).insert(name@,V::table(inherited)[name@])},
+    ))]
+    fn retain_pending<V: PendingValue>(
+        name: &String,
+        shard: &V,
+        inherited: &V::Rows,
+        complete: &mut V::Rows,
+    ) -> bool {
+        if let Some(row) = V::row(inherited, name.as_str()) {
+            if row.matches(shard, false) {
+                V::put(complete, name.clone(), row.copy_json());
+                return false;
+            }
+        }
+        true
+    }
+
+    // Ready assembly rows overwrite the original scope. Readback rows must
+    // additionally match the exact shard used for that lookup.
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        V::table(final(result))==applied_rows(V::ordered(items),scope,V::table(old(result))),
+    ))]
+    fn apply_rows<'a, V: Entries<'a>>(items: &'a V::Rows, scope: Option<&V>, result: &mut V::Rows) {
+        let mut it = V::entries(items);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant applied_rows(V::remaining(&it),scope,V::table(result))==
+                applied_rows(V::ordered(items),scope,V::table(old(result))),
+            decreases V::remaining(&it).len(),
+        ))]
+        loop {
+            let Some((key, row)) = V::next(&mut it) else {
+                return;
+            };
+            if let Some(shards) = scope {
+                if !row.matches(shards.field(key.as_str()), false) {
+                    continue;
+                }
+            }
+            V::put(result, key.clone(), row.copy_json());
+        }
+    }
+
     #[cfg(not(verus_keep_ghost))]
     fn recover(plan: &mut Value, selected: Option<&Selected>) -> Result<(Splits, Rows)> {
         plan["source_only"] = json!(true);
@@ -659,31 +744,16 @@ pub(crate) mod runtime {
             let scoped = plan["shards"]
                 .as_object_mut()
                 .ok_or("missing compiler shards")?;
-            for (group, row) in rows(&ready)? {
-                scoped.insert(group.clone(), row.clone());
-            }
+            apply_rows::<Value>(rows(&ready)?, None, scoped);
         }
         let mut complete = Rows::new();
         let inherited = rows(&plan["inherited"])?;
         let remaining = ready.as_object_mut().ok_or("missing compiler shards")?;
-        remaining.retain(|name, shard| {
-            if let Some(row) = inherited
-                .get(name)
-                .filter(|r| matches_plan(r, shard, false))
-            {
-                complete.insert(name.clone(), row.clone());
-                return false;
-            }
-            true
-        });
+        remaining.retain(|name, shard| retain_pending(name, shard, inherited, &mut complete));
         if !remaining.is_empty() {
             let all = std::mem::replace(&mut plan["shards"], ready);
             let recovered = recover_rows(plan)?;
-            for (name, row) in rows(&recovered)? {
-                if matches_plan(row, &plan["shards"][name], false) {
-                    complete.insert(name.clone(), row.clone());
-                }
-            }
+            apply_rows(rows(&recovered)?, Some(&plan["shards"]), &mut complete);
             plan["shards"] = all;
         }
         Ok((splits, complete))
@@ -2948,6 +3018,56 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn recovery_keeps_mismatched_inherited_receipts_pending_and_checks_readback() {
+            let shard = json!({"members":["A","B"],"fingerprint":"p","assembly":"bound","key":"x"});
+            let hit = json!({"members":["A","B"],"fingerprint":"p","assembly":"bound","key":"another","origin":"prior"});
+            let mut plan = json!({"ok":shard,"order":shard,"digest":shard,"assembly":shard,"missing":shard,"unbound":shard});
+            plan["unbound"].as_object_mut().unwrap().remove("assembly");
+            let mut prior = json!({"ok":hit,"order":hit,"digest":hit,"assembly":hit,"unbound":hit,"unplanned":hit});
+            prior["order"]["members"] = json!(["B", "A"]);
+            prior["digest"]["fingerprint"] = json!("old");
+            prior["assembly"]["assembly"] = json!("wrong");
+            let mut complete = Rows::new();
+            plan.as_object_mut()
+                .unwrap()
+                .retain(|k, v| retain_pending(k, v, rows(&prior).unwrap(), &mut complete));
+            assert_eq!(
+                Value::Object(complete.clone()),
+                json!({"ok":hit,"unbound":hit})
+            );
+            assert_eq!(
+                plan,
+                json!({"order":shard,"assembly":shard,"digest":shard,"missing":shard})
+            );
+
+            let mut readback = prior;
+            readback["digest"] = hit.clone();
+            readback["digest"]["origin"] = json!("new");
+            readback["ok"]["origin"] = json!("unexpected");
+            apply_rows(rows(&readback).unwrap(), Some(&plan), &mut complete);
+            assert_eq!(
+                Value::Object(complete),
+                json!({"ok":hit,"unbound":hit,"digest":readback["digest"]})
+            );
+        }
+
+        #[test]
+        fn recovery_overlays_ready_groups_without_replacing_unassembled_children() {
+            let mut current = json!({"unready":{"members":["X"]},"changed":{"members":["Y"]}});
+            let ready =
+                json!({"changed":{"members":["Y"],"assembly":"bound"},"new":{"members":["Z"]}});
+            apply_rows::<Value>(
+                rows(&ready).unwrap(),
+                None,
+                current.as_object_mut().unwrap(),
+            );
+            assert_eq!(
+                current,
+                json!({"unready":{"members":["X"]},"changed":ready["changed"],"new":ready["new"]})
+            );
+        }
 
         #[test]
         fn collapse_keeps_breadth_first_successor_order_through_warm_diamonds() {
