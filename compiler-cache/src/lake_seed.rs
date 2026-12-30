@@ -437,8 +437,294 @@ fn source_pin<S: Installed>(
     Ok(Some(pin))
 }
 
+const INSPECT: &str = "tools/lean-inspector";
+const REGISTRY: &str = "tools/lean-inspector-reg";
+const INTERFACE: &str = "tools/lean-inspector-interface";
+const CONFIG: &str = ".config/mise/conf.d/reg-interface.toml";
+struct Reply {
+    ok: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+struct Location<'a, S: Seed> {
+    root: &'a S::Path,
+    package: &'a S::Path,
+    standalone: bool,
+    explicit: bool,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Inventory:Seed {
+type Files;
+fn git(&mut self,program:&str,dir:&Self::Path,args:&[&str])->(r:Result<Reply,Self::Fault>) ensures (*final(self),r)==old(self).inventory(program@,*dir,args.deep_view());
+fn git_error(err:&[u8])->(r:Self::Fault) ensures r==Self::failed(err@);
+fn exists(&mut self,p:&Self::Path)->(r:bool) ensures (*final(self),r)==old(self).inspected(*p);
+fn empty_files()->(r:Self::Files) ensures Self::entries(&r)==Map::empty();
+fn insert_file(m:&mut Self::Files,k:&str,p:Self::Path) ensures Self::entries(final(m))==Self::entries(old(m)).insert(k@,p);
+fn bad_input(k:&str)->(r:Self::Fault) ensures r==Self::damaged(k@);
+spec fn inventory(self,program:Text,dir:Self::Path,args:Seq<Text>)->(Self,Result<Reply,Self::Fault>);
+spec fn failed(b:Seq<u8>)->Self::Fault;
+spec fn inspected(self,p:Self::Path)->(Self,bool);
+spec fn entries(m:&Self::Files)->Map<Text,Self::Path>;
+spec fn damaged(k:Text)->Self::Fault;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Inventory: Seed {
+    type Files;
+    fn git(&mut self, program: &str, dir: &Self::Path, args: &[&str])
+    -> Result<Reply, Self::Fault>;
+    fn git_error(err: &[u8]) -> Self::Fault;
+    fn exists(&mut self, p: &Self::Path) -> bool;
+    fn empty_files() -> Self::Files;
+    fn insert_file(m: &mut Self::Files, k: &str, p: Self::Path);
+    fn bad_input(k: &str) -> Self::Fault;
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Names<'a> {
+type Set;
+fn names(out:&'a [u8])->(r:Self::Set) ensures Self::listed(&r)==Self::separated(out@);
+fn contains(names:&Self::Set,name:&[u8])->(r:bool) ensures r==Self::listed(names).contains(name@);
+spec fn listed(names:&Self::Set)->Set<Seq<u8>>;
+spec fn separated(out:Seq<u8>)->Set<Seq<u8>>;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Names<'a> {
+    type Set;
+    fn names(out: &'a [u8]) -> Self::Set;
+    fn contains(names: &Self::Set, name: &[u8]) -> bool;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Nameset=Set<Seq<u8>>;
+type Files<S>=Map<Text,<S as Seed>::Path>;
+type Projected<S>=(S,Result<Files<S>,<S as Seed>::Fault>);
+spec fn inventory_args()->Seq<Text>{
+    seq!["ls-files"@,"-z"@,"--cached"@,"--others"@,"--exclude-standard"@,"--"@,INSPECT@,REGISTRY@,INTERFACE@]
+}
+spec fn member<S:Seed>(name:Text,standalone:bool)->bool{
+    (S::starts(name,INSPECT@) || S::starts(name,REGISTRY@) || S::starts(name,INTERFACE@))
+        && !(standalone && S::starts(name,INTERFACE@))
+}
+spec fn choice<S:Inventory>(s:S,loc:&Location<S>,k:Text,listed:bool)->(S,Option<S::Path>){
+    let host=S::joined(*loc.root,k);
+    let (s,skip)=if listed{s.inspected(host)}else{(s,false)};
+    if skip{(s,None)}else{
+        let (s,exists)=s.inspected(host);
+        (s,Some(if loc.explicit && exists{host}else{S::joined(*loc.package,k)}))
+    }
+}
+spec fn projected_row<S:Inventory>(s:S,loc:&Location<S>,git:Nameset,row:&str,m:Files<S>)->Projected<S>{
+    match parsed::<S>(row,false){
+        Err(e)=>(s,Err(e)),Ok((d,n))=>if !member::<S>(n@,loc.standalone){(s,Ok(m))}else{
+            let (s,p)=choice(s,loc,n@,git.contains(n.spec_bytes()));
+            match p{None=>(s,Ok(m)),Some(file)=>{
+                let (s,r)=checked(s,file);
+                match r{Err(e)=>(s,Err(e)),Ok(b)=>if S::digest(b@)==d@{(s,Ok(m.insert(n@,file)))}else{(s,Err(S::damaged(n@)))}}
+            }}
+        }
+    }
+}
+spec fn projected<S:Inventory>(s:S,loc:&Location<S>,git:Nameset,rows:Seq<&str>,m:Files<S>)->Projected<S>
+    decreases rows.len()
+{
+    if rows.len()==0{(s,Ok(m))}else{
+        let (s,r)=projected_row(s,loc,git,rows[0],m);
+        match r{Err(e)=>(s,Err(e)),Ok(next)=>projected(s,loc,git,rows.drop_first(),next)}
+    }
+}
+spec fn project_result<S:Inventory+for<'a> Rows<'a>+for<'b> Names<'b>>(s:S,root:&S::Path,package:&S::Path,issuer:Text,installed:bool,explicit:bool)->Projected<S>{
+    if installed{(s,Ok(Map::empty()))}else{
+        let (s,r)=s.inventory("git"@,*root,inventory_args());
+        match r{Err(e)=>(s,Err(e)),Ok(reply)=>if !reply.ok{(s,Err(S::failed(reply.stderr@)))}else{
+            let (s,standalone)=if issuer==CURRENT@{s.inspected(S::joined(*root,CONFIG@))}else{(s,false)};
+            let (s,r)=s.read_text(S::joined(*package,COPY@));
+            match r{Err(e)=>(s,Err(e)),Ok(text)=>projected(s,&Location{root,package,standalone,explicit},S::separated(reply.stdout@),S::rows(text@),Map::empty())}
+        }}
+    }
+}
+spec fn projection<S:Inventory>(s:S,r:Result<S::Files,S::Fault>)->Projected<S>{
+    (s,match r{Err(e)=>Err(e),Ok(m)=>Ok(S::entries(&m))})
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==member::<S>(name@,standalone)))]
+fn inspector<S: Seed>(name: &str, standalone: bool) -> bool {
+    (S::under(name, INSPECT) || S::under(name, REGISTRY) || S::under(name, INTERFACE))
+        && !(standalone && S::under(name, INTERFACE))
+}
+// A listed file can disappear between the two native observations.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(s),r)==choice(*old(s),loc,name@,listed)))]
+fn input_file<S: Inventory>(
+    s: &mut S,
+    loc: &Location<S>,
+    name: &str,
+    listed: bool,
+) -> Option<S::Path> {
+    let host = S::join(loc.root, name);
+    if listed && s.exists(&host) {
+        return None;
+    }
+    if use_ignored_host_copy(loc.explicit, s.exists(&host)) {
+        Some(host)
+    } else {
+        Some(S::join(loc.package, name))
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    projected_row(*old(s),loc,S::listed(git),line,S::entries(old(m)))==
+        (*final(s),match r{Err(e)=>Err(e),Ok(())=>Ok(S::entries(final(m)))}),
+))]
+fn inspect_row<'a, S: Inventory + Names<'a>>(
+    s: &mut S,
+    loc: &Location<S>,
+    git: &S::Set,
+    line: &str,
+    m: &mut S::Files,
+) -> Result<(), S::Fault> {
+    let (d, name) = parse_row::<S>(line, false)?;
+    if use_packaged_input(false, inspector::<S>(name, loc.standalone)) {
+        let Some(file) = input_file(s, loc, name, S::contains(git, name.as_bytes())) else {
+            return Ok(());
+        };
+        let bytes = checked_bytes(s, &file)?;
+        if !S::equal(S::sha(&bytes).as_str(), d) {
+            return Err(S::bad_input(name));
+        }
+        S::insert_file(m, name, file);
+    }
+    Ok(())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    projection(*final(s),r)==projected(*old(s),loc,S::listed(git),S::rows(text@),S::entries(&files)),
+))]
+fn inspect_rows<'a, 'b, S: Inventory + Names<'a> + Rows<'b>>(
+    s: &mut S,
+    loc: &Location<S>,
+    git: &S::Set,
+    text: &'b str,
+    files: S::Files,
+) -> Result<S::Files, S::Fault> {
+    let mut it = S::lines(text);
+    let mut m = files;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant projected(*s,loc,S::listed(git),S::left(&it),S::entries(&m))
+            ==projected(*old(s),loc,S::listed(git),S::rows(text@),S::entries(&files)),
+        decreases S::left(&it).len(),
+    ))]
+    loop {
+        let Some(row) = S::line(&mut it) else {
+            return Ok(m);
+        };
+        inspect_row(s, loc, git, row, &mut m)?;
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    projection(*final(s),r)==project_result(*old(s),root,package,issuer@,installed,explicit),
+))]
+fn inputs<S: Inventory + for<'a> Rows<'a> + for<'b> Names<'b>>(
+    s: &mut S,
+    root: &S::Path,
+    package: &S::Path,
+    issuer: &str,
+    installed: bool,
+    explicit: bool,
+) -> Result<S::Files, S::Fault> {
+    let files = S::empty_files();
+    if installed {
+        return Ok(files);
+    }
+    let args: &[&str] = &[
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--",
+        INSPECT,
+        REGISTRY,
+        INTERFACE,
+    ];
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(args.deep_view(),inventory_args());}
+    let git = s.git("git", root, args)?;
+    if !git.ok {
+        return Err(S::git_error(&git.stderr));
+    }
+    let sources = S::names(&git.stdout);
+    let standalone = S::equal(issuer, CURRENT) && s.exists(&S::join(root, CONFIG));
+    let manifest = s.text(&S::join(package, COPY))?;
+    inspect_rows(
+        s,
+        &Location {
+            root,
+            package,
+            standalone,
+            explicit,
+        },
+        &sources,
+        manifest.as_str(),
+        files,
+    )
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
+    impl<T: Disk> Inventory for T {
+        type Files = BTreeMap<String, PathBuf>;
+        // verus-boundary 764385777bbc7ca01788246e3f9bdfb2685d02fd5ebef10603c54be330b6ecca Capture process status and both streams for the supplied inventory command.
+        fn git(
+            &mut self,
+            program: &str,
+            dir: &Self::Path,
+            args: &[&str],
+        ) -> Result<Reply, Self::Fault> {
+            let o = self.output_of(Command::new(program).current_dir(dir).args(args))?;
+            Ok(Reply {
+                ok: o.status.success(),
+                stdout: o.stdout,
+                stderr: o.stderr,
+            })
+        }
+        // verus-boundary 3a197f2fcaeed8ab35fb6c2c2fc91a78e9f310c6b129c18ae15a9b32129bb7a1 Decode native stderr with the original lossy conversion.
+        fn git_error(err: &[u8]) -> Self::Fault {
+            format!(
+                "Git Inspector inventory failed: {}",
+                String::from_utf8_lossy(err)
+            )
+            .into()
+        }
+        // verus-boundary cfd49cad7d190dba72cf2fd4d78b28b40d6d7a420e9af073efbae9a69bad28ca Observe Path::is_file, including symlink following and error semantics.
+        fn exists(&mut self, p: &Self::Path) -> bool {
+            self.is_file(p)
+        }
+        // verus-boundary 68719371b311e25d7efd3c9b9de4076758206d3f3b56f7e7f26899d8d6dad574 Start with an empty native path map.
+        fn empty_files() -> Self::Files {
+            BTreeMap::new()
+        }
+        // verus-boundary 02cb7cdaf8eca8ac88391e529a5839a639cacf2b5a50d5c0f372d316040f7424 Replace the native path for the supplied manifest name.
+        fn insert_file(m: &mut Self::Files, k: &str, p: Self::Path) {
+            m.insert(k.to_owned(), p);
+        }
+        // verus-boundary cb36be43e1af65474b03372a8e3335a37a711c3150d9090c8f0c3627f3b007f0 Format the original Inspector digest failure.
+        fn bad_input(k: &str) -> Self::Fault {
+            format!("Inspector file differs from reader manifest: {k}").into()
+        }
+    }
+    impl<'a, T: Disk> Names<'a> for T {
+        type Set = BTreeSet<&'a [u8]>;
+        // verus-boundary 7fc6f61d175df4a0084e9b3e02ca93f4ffd7f795dd3fd991716a25f0fb41311e Collect NUL-separated Git stdout into the original borrowed set without UTF-8 conversion.
+        fn names(out: &'a [u8]) -> Self::Set {
+            out.split(|&b| b == 0).collect()
+        }
+        // verus-boundary 5fda406758dad3b9ae04c0b358f52bbfcc1e14eca98828acda347845498ca0c4 Observe exact byte membership without path normalization.
+        fn contains(names: &Self::Set, name: &[u8]) -> bool {
+            names.contains(name)
+        }
+    }
+
     impl<T: Disk> Installed for T {
         type Io = io::Error;
         // verus-boundary 8c7adfc22a318de9c040da9d37bdedb4f35816eda98e6054ba8f89d384c6e151 Read native bytes while keeping the original io::Error.
@@ -470,6 +756,8 @@ pub mod runtime {
     use super::*;
     type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
     trait Disk {
+        fn is_file(&mut self, p: &Path) -> bool;
+        fn output_of(&mut self, c: &mut Command) -> io::Result<std::process::Output>;
         fn manifest_dir(&mut self) -> Result<PathBuf>;
         fn current_dir(&mut self) -> Result<PathBuf>;
         fn create(&mut self, p: &Path) -> Result<()>;
@@ -481,6 +769,14 @@ pub mod runtime {
     }
     struct Native;
     impl Disk for Native {
+        // verus-boundary eea6d3b00322fc549104462ce6e3b88abf08ce15bb3ee8da7aa647acddbad36b Observe the native following file test on the supplied path.
+        fn is_file(&mut self, p: &Path) -> bool {
+            p.is_file()
+        }
+        // verus-boundary 11750b45e51c0a0606b293a3bbb672fadcd78018e5c914abd3f8805481917309 Capture the command output with stdin closed by std::process.
+        fn output_of(&mut self, c: &mut Command) -> io::Result<std::process::Output> {
+            c.output()
+        }
         // verus-boundary 78c29a1b55353f642015b2b56485a9e64beb74060ada65a3043ac28bd1396cd9 Canonicalize the original crate manifest directory.
         fn manifest_dir(&mut self) -> Result<PathBuf> {
             Ok(Path::new(env!("CARGO_MANIFEST_DIR")).canonicalize()?)
@@ -644,91 +940,6 @@ pub mod runtime {
     use std::path::{Component, Path, PathBuf};
     use std::process::{Command, ExitCode};
 
-    const INSPECTOR: &[&str] = &[
-        "tools/lean-inspector",
-        "tools/lean-inspector-reg",
-        "tools/lean-inspector-interface",
-    ];
-
-    fn inputs(
-        root: &Path,
-        package: &Path,
-        issuer: &str,
-        installed: bool,
-        explicit_issuer: bool,
-    ) -> Result<BTreeMap<String, PathBuf>, Box<dyn std::error::Error>> {
-        let mut inputs = BTreeMap::new();
-        if installed {
-            return Ok(inputs);
-        }
-        let git = Command::new("git")
-            .current_dir(root)
-            .args([
-                "ls-files",
-                "-z",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                "--",
-            ])
-            .args(INSPECTOR)
-            .output()?;
-        if !git.status.success() {
-            return Err(format!(
-                "Git Inspector inventory failed: {}",
-                String::from_utf8_lossy(&git.stderr)
-            )
-            .into());
-        }
-        let sources: BTreeSet<_> = git.stdout.split(|&byte| byte == 0).collect();
-        // When the independent interface is configured, the issuer's own
-        // interface inventory selects its manifest and config paths.
-        let standalone_interface = issuer == CURRENT
-            && root
-                .join(".config/mise/conf.d/reg-interface.toml")
-                .is_file();
-        for row in fs::read_to_string(package.join("INPUTS.sha256"))?.lines() {
-            let (digest, name) = row.split_once("  ").ok_or("invalid reader manifest row")?;
-            let path = Path::new(name);
-            if !path
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-            {
-                return Err(format!("invalid reader input path: {name}").into());
-            }
-            let inspector_member = INSPECTOR
-                .iter()
-                .any(|directory| path.starts_with(directory))
-                && !(standalone_interface && path.starts_with(INSPECTOR[2]));
-            if use_packaged_input(installed, inspector_member) {
-                let host = root.join(path);
-                if sources.contains(name.as_bytes()) && host.is_file() {
-                    // The original Git query already lists this workspace input.
-                    continue;
-                }
-                // The default reader owns extra inputs outside the Git inventory.
-                // An explicit issuer can also use its matching installed copy.
-                let file = if use_ignored_host_copy(explicit_issuer, host.is_file()) {
-                    host
-                } else {
-                    package.join(path)
-                };
-                if !fs::symlink_metadata(&file)?.is_file() {
-                    return Err(
-                        format!("reader input must be a regular file: {}", file.display()).into(),
-                    );
-                }
-                if format!("{:x}", Sha256::digest(fs::read(&file)?)) != digest {
-                    return Err(
-                        format!("Inspector file differs from reader manifest: {name}").into(),
-                    );
-                }
-                inputs.insert(name.to_owned(), file);
-            }
-        }
-        Ok(inputs)
-    }
-
     // verus-boundary 3e0fa0364d6dcfaa11dc5e42a8d2691588f5696e0ef1e39e947aa1a8199828b8 Bind native operations to the verified packaging entry with the original arguments.
     pub fn package(args: &[OsString]) -> Result<()> {
         super::package(&mut Native, args)
@@ -813,6 +1024,7 @@ pub mod runtime {
                     .join(issuer)
                     .canonicalize()?;
                 let inputs = inputs(
+                    &mut Native,
                     &repository,
                     &package,
                     issuer,
@@ -854,6 +1066,8 @@ pub mod runtime {
         use std::process::ExitStatus;
         #[derive(Default)]
         struct Mock {
+            git_out: Vec<u8>,
+            probes: std::collections::VecDeque<bool>,
             manifests: BTreeMap<PathBuf, String>,
             files: BTreeMap<PathBuf, Vec<u8>>,
             actions: Vec<String>,
@@ -885,6 +1099,36 @@ pub mod runtime {
             }
         }
         impl Disk for Mock {
+            fn is_file(&mut self, p: &Path) -> bool {
+                self.actions.push(format!("probe {}", p.display()));
+                self.probes
+                    .pop_front()
+                    .unwrap_or_else(|| self.files.contains_key(p))
+            }
+            fn output_of(&mut self, c: &mut Command) -> io::Result<std::process::Output> {
+                assert_eq!(c.get_program(), "git");
+                assert_eq!(c.get_current_dir(), Some(Path::new("root")));
+                assert!(
+                    c.get_args().eq([
+                        "ls-files",
+                        "-z",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                        "--",
+                        "tools/lean-inspector",
+                        "tools/lean-inspector-reg",
+                        "tools/lean-inspector-interface"
+                    ]
+                    .map(OsStr::new))
+                );
+                self.log("git".into())?;
+                Ok(std::process::Output {
+                    status: ExitStatus::from_raw(self.status << 8),
+                    stdout: self.git_out.clone(),
+                    stderr: b"bad\xff".to_vec(),
+                })
+            }
             fn manifest_dir(&mut self) -> Result<PathBuf> {
                 self.log("dir".into())?;
                 Ok("/manifest".into())
@@ -1088,6 +1332,118 @@ pub mod runtime {
             assert_eq!(
                 (p.source_sha, p.sha256),
                 (CURRENT.to_owned(), "x".to_owned())
+            );
+        }
+        const INS: &str = "tools/lean-inspector/a";
+        const REG: &str = "tools/lean-inspector-reg/b";
+        const API: &str = "tools/lean-inspector-interface/c";
+        impl Mock {
+            fn inventory_mock(names: &[&str]) -> Self {
+                let mut m = Self::default();
+                let mut text = String::new();
+                for name in names {
+                    text.push_str(&format!("{:x}  {name}\n", Sha256::digest(b"abc")));
+                    m.files.insert(Path::new("pkg").join(name), b"abc".to_vec());
+                }
+                m.manifests.insert("pkg/INPUTS.sha256".into(), text);
+                m
+            }
+            fn projected(
+                &mut self,
+                issuer: &str,
+                installed: bool,
+                explicit: bool,
+            ) -> Result<BTreeMap<String, PathBuf>> {
+                inputs(
+                    self,
+                    &PathBuf::from("root"),
+                    &PathBuf::from("pkg"),
+                    issuer,
+                    installed,
+                    explicit,
+                )
+            }
+        }
+        #[test]
+        fn installed_skips_git_and_git_errors_precede_manifest_reads() {
+            let mut m = Mock::default();
+            m.status = 1;
+            assert!(m.projected(CURRENT, true, true).unwrap().is_empty());
+            assert!(m.actions.is_empty());
+            assert_eq!(
+                m.projected(CURRENT, false, false).unwrap_err().to_string(),
+                "Git Inspector inventory failed: bad�"
+            );
+            m.stop = Some(2);
+            assert_eq!(
+                m.projected(CURRENT, false, true).unwrap_err().to_string(),
+                "injected"
+            );
+            assert_eq!(m.actions, ["git", "git"]);
+        }
+        #[test]
+        fn inspector_projection_preserves_inventory_and_issuer_specific_paths() {
+            for issuer in [CURRENT, HISTORICAL] {
+                for explicit in [true, false] {
+                    let mut m = Mock::inventory_mock(&[
+                        INS,
+                        REG,
+                        API,
+                        "tools/lean-inspector-old/d",
+                        "lib/x",
+                    ]);
+                    m.git_out = format!("other\0{INS}\0").into_bytes();
+                    m.files
+                        .insert("root/.config/mise/conf.d/reg-interface.toml".into(), vec![]);
+                    m.files
+                        .insert(Path::new("root").join(INS), b"changed".to_vec());
+                    m.files.insert(Path::new("root").join(REG), b"abc".to_vec());
+                    let r = m.projected(issuer, false, explicit).unwrap();
+                    assert_eq!(r.len(), if issuer == CURRENT { 1 } else { 2 });
+                    assert_eq!(
+                        r[REG],
+                        Path::new(if explicit { "root" } else { "pkg" }).join(REG)
+                    );
+                    assert_eq!(r.contains_key(API), issuer == HISTORICAL);
+                    assert!(!r.contains_key(INS));
+                    assert_eq!(
+                        m.actions.iter().any(|a| a.contains("reg-interface.toml")),
+                        issuer == CURRENT
+                    );
+                }
+            }
+        }
+        #[test]
+        fn inspector_rechecks_listed_missing_host_and_stops_at_first_invalid_row() {
+            let mut m = Mock::inventory_mock(&[INS, "../x"]);
+            m.git_out = INS.as_bytes().to_vec();
+            m.probes.extend([false, true]);
+            m.files.insert(Path::new("root").join(INS), vec![1]);
+            assert_eq!(
+                m.projected(HISTORICAL, false, true)
+                    .unwrap_err()
+                    .to_string(),
+                format!("Inspector file differs from reader manifest: {INS}")
+            );
+            assert_eq!(
+                m.actions.iter().filter(|a| a.starts_with("probe")).count(),
+                2
+            );
+            let mut bad = Mock::inventory_mock(&["../x", INS]);
+            assert_eq!(
+                bad.projected(CURRENT, false, false)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid reader input path: ../x"
+            );
+            let mut absent = Mock::inventory_mock(&[INS]);
+            absent.files.clear();
+            assert_eq!(
+                absent
+                    .projected(HISTORICAL, false, true)
+                    .unwrap_err()
+                    .to_string(),
+                format!("reader input must be a regular file: pkg/{INS}")
             );
         }
     }
