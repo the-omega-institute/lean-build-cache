@@ -76,37 +76,159 @@ fn array_rows<'a, V: Json>(v: &'a V, field: &str) -> Checked<V, &'a [V]> {
 pub(crate) fn rows<'a>(value: &'a Value, field: &str) -> Result<&'a [Value]> {
     array_rows(value, field)
 }
-#[cfg(not(verus_keep_ghost))]
-fn library_owns(lib: &Value, name: &str) -> Result<bool> {
-    let fallback = [lib["name"].clone()];
-    let roots = lib
-        .get("roots")
-        .map(|r| r.as_array().ok_or("invalid Lake roots"))
-        .transpose()?
-        .map_or(fallback.as_slice(), |v| v.as_slice());
-    for root in roots {
-        let prefix = root.as_str().ok_or("invalid Lake library root")?;
-        if name == prefix || name.starts_with(&format!("{prefix}.")) {
-            return Ok(true);
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Selector:Json{
+    spec fn text(&self)->Option<&str>;
+    fn string(&self)->(s:Option<&str>) ensures s==self.text();
+    spec fn field(&self,k:Text)->&Self;
+    fn at<'a>(&'a self,k:&str)->(v:&'a Self) ensures v==self.field(k@);
+    fn copy(&self)->(v:Self) ensures v==*self;
+}
+spec fn matches_component(p:Seq<u8>,name:Seq<u8>,glob:bool)->bool{
+    let n=p.len() as int;
+    let tail=glob && n>=2 && p[n-2]==46 && (p[n-1]==42 || p[n-1]==43);
+    let k=if tail{n-2}else{n};
+    &&& name.len()>=k
+    &&& name.take(k)==p.take(k)
+    &&& if name.len()==k{!tail || p[n-1]==42}
+        else{(!glob || tail) && name[k]==46}
+}
+spec fn selected<V:Selector>(xs:Seq<V>,n:Seq<u8>,glob:bool)->Checked<V,bool>
+    decreases xs.len()
+{
+    if xs.len()==0{Ok(false)}
+    else{match xs[0].text(){
+        None=>Err(V::failure(if glob{"invalid Lake library selector"@}else{"invalid Lake library root"@})),
+        Some(p)=>if matches_component(p.spec_bytes(),n,glob){Ok(true)}else{selected(xs.drop_first(),n,glob)},
+    }}
+}
+spec fn owns<V:Selector>(lib:&V,n:Seq<u8>)->Checked<V,bool>{
+    let roots=match lib.member("roots"@){
+        None=>Some(seq![*lib.field("name"@)]),
+        Some(v)=>v.items(),
+    };
+    match roots{
+        None=>Err(V::failure("invalid Lake roots"@)),
+        Some(rs)=>match selected(rs,n,false){
+            Ok(false)=>match elements(lib,"globs"@){
+                Err(e)=>Err(e),Ok(gs)=>selected(gs,n,true),
+            },
+            r=>r,
         }
     }
-    for entry in rows(lib, "globs")? {
-        let glob = entry.as_str().ok_or("invalid Lake library selector")?;
-        let (prefix, select_root) = if let Some(p) = glob.strip_suffix(".*") {
-            (p, true)
-        } else if let Some(p) = glob.strip_suffix(".+") {
-            (p, false)
-        } else {
-            if glob == name {
-                return Ok(true);
-            }
-            continue;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Selector: Json {
+    fn string(&self) -> Option<&str>;
+    fn at<'a>(&'a self, k: &str) -> &'a Self;
+    fn copy(&self) -> Self;
+}
+#[cfg(not(verus_keep_ghost))]
+impl Selector for Value {
+    // verus-boundary 5dfbbfc86e57d1566e500706a70516686a9be8c8cc6391468554f8edfe251f7b Return the borrowed JSON string without converting any other JSON kind.
+    fn string(&self) -> Option<&str> {
+        self.as_str()
+    }
+    // verus-boundary da0f87dfcf5e617a98b7efbbdb60ae9fb96fe31d9690db587451ca74233f6377 Use serde_json indexing to preserve the null fallback for a missing name.
+    fn at<'a>(&'a self, k: &str) -> &'a Self {
+        &self[k]
+    }
+    // verus-boundary 86369f413e14f9cd5a9a6ebb565fe53bf03f35452526c81bbd29c283715037f0 Copy the exact native JSON value into the original owned configuration.
+    fn copy(&self) -> Self {
+        self.clone()
+    }
+}
+
+// Roots include descendants. A literal glob selects only itself, and .+ excludes the root.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==matches_component(p@,name@,glob)))]
+fn component(p: &[u8], name: &[u8], glob: bool) -> bool {
+    let n = p.len();
+    let suffix = glob && n >= 2 && p[n - 2] == b'.' && (p[n - 1] == b'*' || p[n - 1] == b'+');
+    let k = if suffix { n - 2 } else { n };
+    if name.len() < k {
+        return false;
+    }
+    if name.len() == k {
+        if suffix && p[n - 1] == b'+' {
+            return false;
+        }
+    } else if (glob && !suffix) || name[k] != b'.' {
+        return false;
+    }
+    prefix_equal(p, name, k)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>
+    requires k<=p.len(), k<=name.len(),
+    ensures ok==(p@.take(k as int)==name@.take(k as int)),
+))]
+fn prefix_equal(p: &[u8], name: &[u8], k: usize) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=k,k<=p.len(),k<=name.len(),
+            forall|j:int|0<=j<i ==> #[trigger] p@[j]==name@[j],
+        decreases k-i,
+    ))]
+    while i < k {
+        if p[i] != name[i] {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(p@.take(k as int)[i as int]!=name@.take(k as int)[i as int]);assert(p@.take(k as int)!=name@.take(k as int));}
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(p@.take(k as int),name@.take(k as int));}
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==selected(xs@,name.spec_bytes(),glob)))]
+fn matches_any<V: Selector>(xs: &[V], name: &str, glob: bool) -> Checked<V, bool> {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(xs@.skip(0)==xs@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=xs.len(),selected(xs@,name.spec_bytes(),glob)==selected(xs@.skip(i as int),name.spec_bytes(),glob),
+        decreases xs.len()-i,
+    ))]
+    while i < xs.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(xs@.skip(i as int).drop_first()==xs@.skip(i+1));}
+        let Some(pattern) = xs[i].string() else {
+            return Err(V::error(if glob {
+                "invalid Lake library selector"
+            } else {
+                "invalid Lake library root"
+            }));
         };
-        if (select_root && name == prefix) || name.starts_with(&format!("{prefix}.")) {
+        if component(pattern.as_bytes(), name.as_bytes(), glob) {
             return Ok(true);
         }
+        i += 1;
     }
     Ok(false)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==owns(lib,name.spec_bytes())))]
+fn library_owns<V: Selector>(lib: &V, name: &str) -> Checked<V, bool> {
+    let fallback: &[V] = &[lib.at("name").copy()];
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(fallback@==seq![*lib.field("name"@)]);}
+    let roots = match lib.entry("roots") {
+        None => fallback,
+        Some(value) => match value.array() {
+            None => return Err(V::error("invalid Lake roots")),
+            Some(xs) => xs,
+        },
+    };
+    if matches_any(roots, name, false)? {
+        return Ok(true);
+    }
+    matches_any(array_rows(lib, "globs")?, name, true)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -201,5 +323,54 @@ mod tests {
                 "expected Lake configuration array"
             );
         }
+    }
+    #[test]
+    fn library_roots_override_fallback_and_stop_at_first_match() {
+        let lib = json!({"name":"O","roots":["A",false],"globs":1});
+        assert!(library_owns(&lib, "A").unwrap());
+        assert!(library_owns(&lib, "A.B").unwrap());
+        assert_eq!(
+            library_owns(&lib, "O").unwrap_err().to_string(),
+            "invalid Lake library root"
+        );
+        assert!(!library_owns(&json!({"name":"O","roots":[]}), "O").unwrap());
+        let fallback = json!({"name":"O"});
+        assert!(library_owns(&fallback, "O.N").unwrap());
+        assert!(!library_owns(&fallback, "Other").unwrap());
+    }
+    #[test]
+    fn globs_distinguish_star_plus_literal_and_component_boundaries() {
+        for (pattern, root, child) in [
+            ("α.*", true, true),
+            ("α.+", false, true),
+            ("α", true, false),
+        ] {
+            let lib = json!({"roots":[],"globs":[pattern]});
+            assert_eq!(library_owns(&lib, "α").unwrap(), root);
+            assert_eq!(library_owns(&lib, "α.X").unwrap(), child);
+            assert!(!library_owns(&lib, "αβ.X").unwrap());
+        }
+        let lib = json!({"roots":[],"globs":[".*"]});
+        assert!(library_owns(&lib, "").unwrap());
+        assert!(library_owns(&lib, ".X").unwrap());
+        assert!(!library_owns(&lib, "X").unwrap());
+    }
+    #[test]
+    fn library_reports_the_first_invalid_root_or_glob() {
+        for (lib, error) in [
+            (json!({"roots":null,"globs":null}), "invalid Lake roots"),
+            (json!({"globs":["A"]}), "invalid Lake library root"),
+            (
+                json!({"roots":[],"globs":42}),
+                "expected Lake configuration array",
+            ),
+            (
+                json!({"roots":[],"globs":[null,"A"]}),
+                "invalid Lake library selector",
+            ),
+        ] {
+            assert_eq!(library_owns(&lib, "A").unwrap_err().to_string(), error);
+        }
+        assert!(library_owns(&json!({"roots":[],"globs":["A",null]}), "A").unwrap());
     }
 }
