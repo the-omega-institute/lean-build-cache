@@ -6,7 +6,6 @@ mod report_policy;
 #[path = "../report_glob.rs"]
 mod report_glob;
 
-#[cfg(not(verus_keep_ghost))]
 use report_policy::bind_archive_members;
 use report_policy::{bind_archive, bind_fields, missing_report_release, selected};
 #[cfg(not(verus_keep_ghost))]
@@ -337,8 +336,7 @@ struct Request<P, T, S, L> {
     release_lookup: L,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct ManifestRow {
     report: bool,
     paths: [String; 3],
@@ -1386,32 +1384,199 @@ fn paths(module: &str) -> [String; 3] {
     [zip, hash, trace]
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn archive_paths(work: &Path, module: &str, shard: &Shard, count: u64) -> Result<[String; 3]> {
-    let manifest: BTreeMap<String, ManifestRow> =
-        read(location(work, Path::new("report/shard-members.json")))?;
-    if !bind_archive_members(shard.members.len(), manifest.len(), count) {
-        return Err("report archive members differ from the index".into());
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Archive: Sized {
+    type Manifest;
+    type Error;
+    spec fn loaded(self, path:Seq<char>) -> (Self,Result<Self::Manifest,Self::Error>);
+    spec fn size(rows:Self::Manifest) -> nat;
+    spec fn member(rows:Self::Manifest, name:Seq<char>) -> Option<ManifestRow>;
+    spec fn ordered(row:ManifestRow) -> Seq<Seq<char>>;
+    spec fn visited(self, root:Seq<char>, file:Seq<char>) -> (Self,Result<(),Self::Error>);
+    spec fn rejected(reason:Seq<char>) -> Self::Error;
+
+    fn load(&mut self, path:&str)->(r:Result<Self::Manifest,Self::Error>)
+        ensures (*final(self),r) == old(self).loaded(path@);
+    fn count(rows:&Self::Manifest)->(n:usize) ensures n == Self::size(*rows);
+    fn get<'a>(rows:&'a Self::Manifest, name:&str)->(r:Option<&'a ManifestRow>)
+        ensures (match r { Some(row) => Some(*row), None => None }) == Self::member(*rows,name@);
+    fn sorted(row:&ManifestRow)->(r:[&str;3])
+        ensures seq![r@[0]@,r@[1]@,r@[2]@] == Self::ordered(*row);
+    fn visit(&mut self,root:&str,path:&str)->(r:Result<(),Self::Error>)
+        ensures (*final(self),r) == old(self).visited(root@,path@);
+    fn reject(reason:&'static str)->(r:Self::Error)
+        ensures r == Self::rejected(reason@);
+}
+
+spec fn owner_files(module:Seq<char>) -> Seq<Seq<char>> {
+    let zip="lean-inspector/modules/"@ + module + ".zip"@;
+    seq![zip,zip+".hash"@,zip+".trace"@]
+}
+spec fn checked_files<A:Archive>(io:A, name:Seq<char>, row:Option<ManifestRow>) -> (A,Result<(),A::Error>) {
+    let files = owner_files(name);
+    match row {
+        None => (io,Err(A::rejected("report archive members differ from the index"@))),
+        Some(r) if !r.report || A::ordered(r) != files =>
+            (io,Err(A::rejected("report archive paths differ from module ownership"@))),
+        Some(_) => match io.visited("report"@,files[0]) {
+            (a,Err(e)) => (a,Err(e)),
+            (a,Ok(())) => match a.visited("report"@,files[1]) {
+                (b,Err(e)) => (b,Err(e)),
+                (b,Ok(())) => b.visited("report"@,files[2]),
+            },
+        }
     }
-    for name in &shard.members {
-        let row = manifest
-            .get(name)
-            .ok_or("report archive members differ from the index")?;
-        let expected = paths(name);
+}
+
+spec fn checked_members<A:Archive>(io:A,rows:A::Manifest,names:Seq<String>,target:Seq<char>)
+    -> (A,Result<Seq<Seq<char>>,A::Error>)
+    decreases names.len(),
+{
+    if names.len() == 0 {
+        (io, match A::member(rows,target) {
+            None => Err(A::rejected("requested module absent from report archive"@)),
+            Some(row) => Ok(seq![row.paths@[0]@,row.paths@[1]@,row.paths@[2]@]),
+        })
+    } else {
+        match checked_files(io,names[0]@,A::member(rows,names[0]@)) {
+            (next,Err(e)) => (next,Err(e)),
+            (next,Ok(())) => checked_members(next,rows,names.drop_first(),target),
+        }
+    }
+}
+
+spec fn checked_archive<A:Archive>(io:A,names:Seq<String>,target:Seq<char>,count:u64)
+    -> (A,Result<Seq<Seq<char>>,A::Error>) {
+    match io.loaded("report/shard-members.json"@) {
+        (next, Err(e)) => (next,Err(e)),
+        (next, Ok(rows)) if A::size(rows) != names.len() || count != 1+3*names.len() =>
+            (next,Err(A::rejected("report archive members differ from the index"@))),
+        (next, Ok(rows)) => checked_members(next,rows,names,target),
+    }
+}
+
+spec fn returned_files<E>(r:Result<[String;3],E>) -> Result<Seq<Seq<char>>,E> {
+    match r { Err(e) => Err(e), Ok(p) => Ok(seq![p@[0]@,p@[1]@,p@[2]@]) }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Archive {
+    type Manifest;
+    type Error;
+    fn load(&mut self, path: &str) -> std::result::Result<Self::Manifest, Self::Error>;
+    fn count(rows: &Self::Manifest) -> usize;
+    fn get<'a>(rows: &'a Self::Manifest, name: &str) -> Option<&'a ManifestRow>;
+    fn sorted(row: &ManifestRow) -> [&str; 3];
+    fn visit(&mut self, root: &str, path: &str) -> std::result::Result<(), Self::Error>;
+    fn reject(reason: &'static str) -> Self::Error;
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct Staged<'a>(&'a Path);
+
+#[cfg(not(verus_keep_ghost))]
+impl Archive for Staged<'_> {
+    type Manifest = BTreeMap<String, ManifestRow>;
+    type Error = Box<dyn Error>;
+    // verus-boundary 1e0bce1fc76b1d5fdc85da4cabee52f117acc94bac7699884616df1001fcf142 Pass the original manifest location to the verified regular file JSON reader.
+    fn load(&mut self, path: &str) -> Result<Self::Manifest> {
+        read(location(self.0, Path::new(path)))
+    }
+    // verus-boundary 913bf794d6a564e11e4825085bc43b9ba6f2744020aa22118debffd406e5edaf Return the exact native BTreeMap entry count.
+    fn count(rows: &Self::Manifest) -> usize {
+        rows.len()
+    }
+    // verus-boundary d78a649ae6f07f4046a032349358474c3dac6e76c4418bbdb68c5379d1db9dea Borrow the original manifest row by its exact module name.
+    fn get<'a>(rows: &'a Self::Manifest, name: &str) -> Option<&'a ManifestRow> {
+        rows.get(name)
+    }
+    // verus-boundary 5ab252a8656d9ad5e7f6b79e9ec2d9e5cde2b3883f6ff2c17bfbe9d9c2eb25bd Project the three borrowed manifest strings in the original Rust str sort order.
+    fn sorted(row: &ManifestRow) -> [&str; 3] {
         let mut actual = row.paths.each_ref().map(String::as_str);
         actual.sort_unstable();
-        if !row.report || !bound(&expected.each_ref().map(String::as_str), &actual) {
-            return Err("report archive paths differ from module ownership".into());
-        }
-        for path in expected {
-            regular(location(work, &Path::new("report").join(path)))?;
+        actual
+    }
+    // verus-boundary 79b530fd0280472321fbbb1b392003a3c4e375535bcde5c99df72e41f6da75bf Forward the joined report path to regular and discard the opened handle on success.
+    fn visit(&mut self, root: &str, path: &str) -> Result<()> {
+        regular(location(self.0, &Path::new(root).join(path)))?;
+        Ok(())
+    }
+    // verus-boundary c0652af4da7e3804bf4c05d2cfc2141494f7872b6695ea597f8d00c6931f8558 Box the original archive diagnostic unchanged.
+    fn reject(reason: &'static str) -> Self::Error {
+        reason.into()
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r) == checked_files(*old(io),name@,A::member(*rows,name@)),
+))]
+fn check_files<A: Archive>(
+    io: &mut A,
+    rows: &A::Manifest,
+    name: &str,
+) -> std::result::Result<(), A::Error> {
+    let Some(row) = A::get(rows, name) else {
+        return Err(A::reject("report archive members differ from the index"));
+    };
+    let expected = paths(name);
+    let actual = A::sorted(row);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if actual@[0]@ == expected@[0]@ && actual@[1]@ == expected@[1]@ && actual@[2]@ == expected@[2]@ {
+            vstd::assert_seqs_equal!(A::ordered(*row),owner_files(name@));
         }
     }
-    Ok(manifest
-        .get(module)
-        .ok_or("requested module absent from report archive")?
-        .paths
-        .clone())
+    if !row.report
+        || expected[0].as_str() != actual[0]
+        || expected[1].as_str() != actual[1]
+        || expected[2].as_str() != actual[2]
+    {
+        return Err(A::reject(
+            "report archive paths differ from module ownership",
+        ));
+    }
+    io.visit("report", expected[0].as_str())?;
+    io.visit("report", expected[1].as_str())?;
+    io.visit("report", expected[2].as_str())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),returned_files(r)) == checked_archive(*old(io),names@,module@,count),
+))]
+fn archive_paths<A: Archive>(
+    io: &mut A,
+    module: &str,
+    names: &[String],
+    count: u64,
+) -> std::result::Result<[String; 3], A::Error> {
+    let manifest = io.load("report/shard-members.json")?;
+    if !bind_archive_members(names.len(), A::count(&manifest), count) {
+        return Err(A::reject("report archive members differ from the index"));
+    }
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(names@.skip(0) == names@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i <= names.len(),
+            checked_archive(*old(io),names@,module@,count) == checked_members(*io,manifest,names@.skip(i as int),module@),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(names@.skip(i as int).drop_first()==names@.skip(i+1));}
+        check_files(io, &manifest, names[i].as_str())?;
+        i += 1;
+    }
+    let Some(row) = A::get(&manifest, module) else {
+        return Err(A::reject("requested module absent from report archive"));
+    };
+    Ok([
+        row.paths[0].clone(),
+        row.paths[1].clone(),
+        row.paths[2].clone(),
+    ])
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1690,7 +1855,12 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
         bytes,
         sha,
     )?;
-    let owned = archive_paths(&request.work, &request.module, &shard, unpacked.members)?;
+    let owned = archive_paths(
+        &mut Staged(&request.work),
+        &request.module,
+        &shard.members,
+        unpacked.members,
+    )?;
     if !unpacked.inspector_available {
         return Err(Unsupported("the independent Inspector is required for paired reports").into());
     }
@@ -2544,5 +2714,128 @@ mod admission_tests {
                 "module is outside the checkout report selection"
             );
         }
+    }
+
+    struct ArchiveProbe {
+        rows: BTreeMap<String, ManifestRow>,
+        checked: Vec<String>,
+        stop: Option<usize>,
+    }
+
+    impl Archive for ArchiveProbe {
+        type Error = &'static str;
+        type Manifest = BTreeMap<String, ManifestRow>;
+        fn load(&mut self, file: &str) -> std::result::Result<Self::Manifest, Self::Error> {
+            assert_eq!(file, "report/shard-members.json");
+            if self.stop == Some(0) {
+                return Err("manifest");
+            }
+            Ok(std::mem::take(&mut self.rows))
+        }
+        fn count(rows: &Self::Manifest) -> usize {
+            Staged::count(rows)
+        }
+        fn get<'a>(rows: &'a Self::Manifest, name: &str) -> Option<&'a ManifestRow> {
+            Staged::get(rows, name)
+        }
+        fn sorted(row: &ManifestRow) -> [&str; 3] {
+            Staged::sorted(row)
+        }
+        fn visit(&mut self, root: &str, path: &str) -> std::result::Result<(), Self::Error> {
+            assert_eq!(root, "report");
+            self.checked.push(path.into());
+            if self.stop == Some(self.checked.len()) {
+                Err("open")
+            } else {
+                Ok(())
+            }
+        }
+        fn reject(reason: &'static str) -> Self::Error {
+            reason
+        }
+    }
+
+    fn staging(stop: Option<usize>) -> ArchiveProbe {
+        let rows = ["Z", "A"]
+            .into_iter()
+            .map(|name| {
+                let [zip, hash, trace] = paths(name);
+                (
+                    name.into(),
+                    ManifestRow {
+                        paths: [trace, zip, hash],
+                        report: true,
+                    },
+                )
+            })
+            .collect();
+        ArchiveProbe {
+            rows,
+            checked: vec![],
+            stop,
+        }
+    }
+
+    #[test]
+    fn archive_visits_members_in_index_order_but_returns_original_manifest_order() {
+        let expected: Vec<_> = ["Z", "A"].into_iter().flat_map(paths).collect();
+        for stop in 0..=7 {
+            let mut io = staging(Some(stop));
+            let want = io.rows["Z"].paths.clone();
+            let out = archive_paths(&mut io, "Z", &["Z".into(), "A".into()], 7);
+            assert_eq!(io.checked, &expected[..stop.min(6)]);
+            assert_eq!(
+                out,
+                match stop {
+                    0 => Err("manifest"),
+                    7 => Ok(want),
+                    _ => Err("open"),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn archive_flags_and_ownership_precede_opening_each_triple() {
+        for change in 0..3 {
+            let mut io = staging(None);
+            let second = io.rows.get_mut("A").unwrap();
+            match change {
+                0 => second.report = false,
+                1 => second.paths[1] = second.paths[0].clone(),
+                _ => second.paths = paths("Z"),
+            }
+            let result = archive_paths(&mut io, "Z", &["Z".into(), "A".into()], 7);
+            assert_eq!(
+                result,
+                Err("report archive paths differ from module ownership")
+            );
+            assert_eq!(io.checked, paths("Z"));
+        }
+    }
+
+    #[test]
+    fn archive_requires_three_files_per_member_plus_manifest_before_target_lookup() {
+        let names = ["A".into(), "Z".into()];
+        for n in [0, 6, 8, u64::MAX] {
+            let mut io = staging(None);
+            assert_eq!(
+                archive_paths(&mut io, "unknown", &names, n),
+                Err("report archive members differ from the index")
+            );
+            assert!(io.checked.is_empty());
+        }
+        let mut io = staging(None);
+        assert_eq!(
+            archive_paths(&mut io, "A", &["Z".into(), "missing".into()], 7),
+            Err("report archive members differ from the index")
+        );
+        assert_eq!(io.checked, paths("Z"));
+        let mut io = staging(None);
+        assert_eq!(
+            archive_paths(&mut io, "unknown", &names, 7),
+            Err("requested module absent from report archive")
+        );
+        assert_eq!(io.checked.len(), 6);
     }
 }
