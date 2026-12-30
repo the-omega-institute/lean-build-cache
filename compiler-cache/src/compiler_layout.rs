@@ -22,7 +22,7 @@ fn measured(resumed: bool, unmatched: bool) -> bool {
 }
 
 use crate::compiler_recovery::CatalogIter;
-use crate::staged_compiler::{ReleaseRow, matches_plan};
+use crate::staged_compiler::{JsonShape, ReleaseRow, matches_plan};
 use crate::compiler_schedule::runtime::ScheduleOps;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -526,6 +526,451 @@ fn cold<V: Layout + for<'a> CatalogIter<'a>, I: Splits<V>>(
     observe(plan, previous, existing, io)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Allocation:Layout {
+    spec fn updated(&self,key:Name,row:Self)->Self;
+    fn set_field(&mut self,key:&str,row:&Self)
+        ensures *final(self)==old(self).updated(key@,*row);
+    spec fn object_of(values:Table<Self>)->Self;
+    spec fn owned(&self,group:Name)->Self;
+    fn wrap(values:Self::Assets)->(r:Self) ensures r==Self::object_of(Self::table(&values));
+    fn owner(rows:&mut Records<Self>,key:&str,group:&str)->(found:bool)
+        ensures found==Self::rows(old(rows)).contains_key(key@),
+            Self::rows(final(rows))==if found {
+                Self::rows(old(rows)).insert(key@,Self::rows(old(rows))[key@].owned(group@))
+            } else {Self::rows(old(rows))};
+}
+
+spec fn by_group<V:Allocation>(items:Pairs<V>,groups:Table<V>)->Table<V>
+    decreases items.len()
+{
+    if items.len()==0 {groups}
+    else {
+        let (name,row)=items[0];
+        by_group(items.drop_first(),groups.insert(name@,*row.at("members"@)))
+    }
+}
+
+spec fn starting_groups<'a,V:Allocation+CatalogIter<'a>>(prior:&'a V,checkpoint:&V,finished:bool)->Read<V,V>{
+    if !finished { Ok(*checkpoint.at("groups"@)) }
+    else { match prior.entries(){
+        None=>Err(V::diagnostic("invalid prior groups"@)),
+        Some(items)=>Ok(V::object_of(by_group(items,Map::empty()))),
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Allocation: Layout {
+    fn set_field(&mut self, key: &str, row: &Self);
+    fn wrap(values: Self::Assets) -> Self;
+    fn owner(rows: &mut Records<Self>, key: &str, group: &str) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==starting_groups(prior,checkpoint,finished)))]
+fn groups<'a, V: Allocation + CatalogIter<'a>>(
+    prior: &'a V, checkpoint: &V, finished: bool,
+) -> Read<V, V> {
+    if !finished {
+        return Ok(ReleaseRow::get_field(checkpoint, "groups").copy_row());
+    }
+    let Some(mut it) = prior.iter_rows() else {
+        return Err(V::problem("invalid prior groups"));
+    };
+    let mut result = V::new_assets();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            finished,
+            prior.entries() is Some,
+            by_group(V::remaining(&it),V::table(&result))==by_group(prior.entries().unwrap(),Map::empty()),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((name, row)) = V::next(&mut it) else {
+            return Ok(V::wrap(result));
+        };
+        V::register(&mut result, name.as_str(), ReleaseRow::get_field(row, "members"));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Assignment<V>=(Table<V>,Read<V,()>);
+
+spec fn assigned<V:Allocation+for<'a> CatalogIter<'a>>(names:Seq<V>,group:Name,targets:Table<V>)
+    ->Assignment<V> decreases names.len() {
+    if names.len()==0 {(targets,Ok(()))}
+    else {match names[0].text(){
+        None=>(targets,Err(V::diagnostic("invalid member"@))),
+        Some(key)=>if targets.contains_key(key@) {
+            assigned(names.drop_first(),group,targets.insert(key@,targets[key@].owned(group)))
+        } else {(targets,Err(V::diagnostic("unknown member"@)))},
+    }}
+}
+
+spec fn assigned_groups<V:Allocation+for<'a> CatalogIter<'a>>(items:Pairs<V>,targets:Table<V>)
+    ->Assignment<V> decreases items.len() {
+    if items.len()==0 {(targets,Ok(()))}
+    else {
+        let (name,row)=items[0];
+        match row.at("members"@).list(){
+            None=>(targets,Err(V::diagnostic("missing members"@))),
+            Some(names)=>match assigned(names@,name@,targets){
+                (next,Err(e))=>(next,Err(e)),
+                (next,Ok(()))=>assigned_groups(items.drop_first(),next),
+            },
+        }
+    }
+}
+
+spec fn assignment<V:Allocation+for<'a> CatalogIter<'a>>(allocation:&V,targets:Table<V>)->Assignment<V>{
+    match allocation.at("shards"@).entries(){
+        None=>(targets,Err(V::diagnostic("missing allocated groups"@))),
+        Some(items)=>assigned_groups(items,targets),
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (V::rows(final(targets)),out)==assigned(input@,group@,V::rows(old(targets))),
+))]
+fn assign_members<V: Allocation + for<'a> CatalogIter<'a>>(
+    input: &[V], group: &str, targets: &mut Records<V>,
+) -> Read<V, ()> {
+    let mut names = input;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant assigned(names@,group@,V::rows(targets))==
+            assigned(input@,group@,V::rows(old(targets))),
+        decreases names.len(),
+    ))]
+    loop {
+        let Some((item, rest)) = names.split_first() else {
+            return Ok(());
+        };
+        let Some(key) = item.string() else {
+            return Err(V::problem("invalid member"));
+        };
+        if !V::owner(targets, key, group) {
+            return Err(V::problem("unknown member"));
+        }
+        names = rest;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (V::rows(final(targets)),out)==assignment(allocation,V::rows(old(targets))),
+))]
+fn assign<V: Allocation + for<'a> CatalogIter<'a>>(
+    allocation: &V, targets: &mut Records<V>,
+) -> Read<V, ()> {
+    let Some(mut it) = ReleaseRow::get_field(allocation, "shards").iter_rows() else {
+        return Err(V::problem("missing allocated groups"));
+    };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant assigned_groups(V::remaining(&it),V::rows(targets))==
+            assignment(allocation,V::rows(old(targets))),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((name, row)) = V::next(&mut it) else { return Ok(()); };
+        let Some(members) = ReleaseRow::get_field(row, "members").array() else {
+            return Err(V::problem("missing members"));
+        };
+        assign_members(members, name.as_str(), targets)?;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn overlay<V:Allocation>(items:Pairs<V>,prior:V)->V decreases items.len(){
+    if items.len()==0 {prior}
+    else {
+        let (key,row)=items[0];
+        overlay(items.drop_first(),prior.updated(key@,*row))
+    }
+}
+
+spec fn prior_rows<'a,V:Allocation+CatalogIter<'a>>(previous:&V,checkpoint:&'a V,resumed:bool)->Read<V,V>{
+    if !resumed {Ok(*previous)}
+    else {match checkpoint.at("partials"@).entries(){
+        None=>Err(V::diagnostic("missing checkpoint partials"@)),
+        Some(rows)=>Ok(overlay(rows,*previous)),
+    }}
+}
+
+spec fn mismatched<V:Allocation>(items:Pairs<V>,previous:&V)->bool decreases items.len(){
+    items.len()>0 && (!same(previous.at(items[0].0@),items[0].1) || mismatched(items.drop_first(),previous))
+}
+
+spec fn changed<'a,V:Allocation+CatalogIter<'a>>(plan:&'a V,previous:&V)->Read<V,bool>{
+    match plan.at("shards"@).entries(){
+        None=>Err(V::diagnostic("missing shards"@)),
+        Some(rows)=>Ok(mismatched(rows,previous)),
+    }
+}
+
+spec fn report_version<V:Allocation>(plan:V,base:&V)->V{
+    let version=if base.item("kind"@).is_none(){base.at("version"@)}
+        else{base.at("combined_report_version"@)};
+    if version.as_name().is_some(){plan.updated("combined_report_version"@,*version)}
+    else{plan}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==prior_rows(previous,checkpoint,resumed)))]
+fn partials<'a, V: Allocation + CatalogIter<'a>>(
+    previous: &V, checkpoint: &'a V, resumed: bool,
+) -> Read<V, V> {
+    let mut prior = previous.copy_row();
+    if !resumed {
+        return Ok(prior);
+    }
+    let Some(mut it) = ReleaseRow::get_field(checkpoint, "partials").iter_rows() else {
+        return Err(V::problem("missing checkpoint partials"));
+    };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant prior_rows(previous,checkpoint,resumed)==Ok(overlay(V::remaining(&it),prior)),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((key, row)) = V::next(&mut it) else { return Ok(prior); };
+        prior.set_field(key.as_str(), row);
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==changed(plan,previous)))]
+fn unmatched<'a, V: Allocation + CatalogIter<'a>>(
+    plan: &'a V, previous: &V,
+) -> Read<V, bool> {
+    let Some(mut it) = ReleaseRow::get_field(plan, "shards").iter_rows() else {
+        return Err(V::problem("missing shards"));
+    };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant changed(plan,previous)==Ok(mismatched(V::remaining(&it),previous)),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((key, row)) = V::next(&mut it) else { return Ok(false); };
+        if !matches_plan(ReleaseRow::get_field(previous, key.as_str()), row, false) {
+            return Ok(true);
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ensures *final(plan)==report_version(*old(plan),base)))]
+fn inherit_report<V: Allocation>(plan: &mut V, base: &V) {
+    let key = if !base.has_field("kind") { "version" } else { "combined_report_version" };
+    let combined = ReleaseRow::get_field(base, key);
+    if base.string_field(key) {
+        plan.set_field("combined_report_version", combined);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn replayed<V:Allocation+for<'a> CatalogIter<'a>,I:Splits<V>>(
+    plan:V,previous:&V,resumed:bool,io:I,
+)->Applied<V,I>{
+    match changed(&plan,previous) {
+        Err(e)=>(io,plan,Err(e)),
+        Ok(different)=>if !resumed && !different {(io,plan,Ok(()))}
+            else {match io.loaded(&plan){
+                (after,Err(e))=>(after,plan,Err(e)),
+                (after,Ok(rows))=>after.expanded(plan,V::rows(&rows)),
+            }},
+    }
+}
+
+spec fn inherited<V:Allocation+for<'a> CatalogIter<'a>,I:Splits<V>>(
+    plan:V,previous:&V,checkpoint:&V,finished:bool,resumed:bool,io:I,
+)->(I,V,Read<V,Table<V>>) {
+    match replayed(plan,previous,resumed,io) {
+        (first,next,Err(e))=>(first,next,Err(e)),
+        (first,next,Ok(()))=>match prior_rows(previous,checkpoint,resumed){
+            Err(e)=>(first,next,Err(e)),
+            Ok(prior)=>match observed(&next,&prior,Map::empty(),first){
+                (second,_,Err(e))=>(second,next,Err(e)),
+                (second,known,Ok(()))=>match cold_result(next,finished,resumed,previous,known,second){
+                    (end,p,_,Err(e))=>(end,p,Err(e)),
+                    (end,p,rows,Ok(()))=>(end,p,Ok(rows)),
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),*final(plan),out)==replayed(*old(plan),previous,resumed,*old(io)),
+))]
+fn replay<V: Allocation + for<'a> CatalogIter<'a>, I: Splits<V>>(
+    plan: &mut V, previous: &V, resumed: bool, io: &mut I,
+) -> Read<V, ()> {
+    if measured(resumed, unmatched(plan, previous)?) {
+        let splits = io.load(plan)?;
+        io.expand(plan, splits)?;
+    }
+    Ok(())
+}
+
+// Partials are checked against the resumed plan. A new cold split uses the original base.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),*final(plan),match out {Err(e)=>Err(e),Ok(rows)=>Ok(V::rows(&rows))})==
+        inherited(*old(plan),previous,checkpoint,finished,resumed,*old(io)),
+))]
+fn receipts<V: Allocation + for<'a> CatalogIter<'a>, I: Splits<V>>(
+    plan: &mut V, previous: &V, checkpoint: &V, finished: bool, resumed: bool, io: &mut I,
+) -> Read<V, Records<V>> {
+    replay(plan, previous, resumed, io)?;
+    let prior = partials(previous, checkpoint, resumed)?;
+    let mut existing = V::blank();
+    observe(plan, &prior, &mut existing, io)?;
+    cold(plan, finished, resumed, previous, &mut existing, io)?;
+    Ok(existing)
+}
+
+struct Source<V> {
+    source: String,
+    mathlib: String,
+    mathlib_version: String,
+    capacity: u64,
+    base: V,
+    legacy: V,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Planning:Allocation {
+    spec fn historical(base:&Self,previous:Self)->Self;
+    spec fn draft(source:&Source<Self>,targets:Table<Self>,capacity:&Self,shards:&Self,version:&Self,source_only:bool)->Self;
+    spec fn packed(plan:Self,rows:Table<Self>,finished:bool,resumed:bool,sizes:&Self,legacy:&Self,base:&Self)->Self;
+
+    fn history(base:&Self,previous:Self)->(r:Self)
+        ensures r==Self::historical(base,previous);
+    fn assemble(source:&Source<Self>,targets:&Records<Self>,capacity:&Self,shards:&Self,version:&Self,source_only:bool)->(r:Self)
+        ensures r==Self::draft(source,Self::rows(targets),capacity,shards,version,source_only);
+    fn pack(plan:Self,rows:Records<Self>,finished:bool,resumed:bool,sizes:&Self,legacy:&Self,base:&Self)->(r:Self)
+        ensures r==Self::packed(plan,Self::rows(&rows),finished,resumed,sizes,legacy,base);
+}
+
+trait Planner<V:Planning>:Splits<V> {
+    spec fn inputs(&self,source:&Source<V>,targets:Table<V>)->(Self,Read<V,V>);
+    spec fn allocated(&self,source:&Source<V>,targets:Table<V>,capacity:&V,legacy:&V,previous:&V,groups:V)->(Self,Read<V,V>);
+    fn read(&mut self,source:&Source<V>,targets:&Records<V>)->(r:Read<V,V>)
+        ensures (*final(self),r)==old(self).inputs(source,V::rows(targets));
+    fn allocate(&mut self,source:&Source<V>,targets:&Records<V>,capacity:&V,legacy:&V,previous:&V,groups:V)->(r:Read<V,V>)
+        ensures (*final(self),r)==old(self).allocated(source,V::rows(targets),capacity,legacy,previous,groups);
+}
+
+spec fn planned<V:Planning+for<'a> CatalogIter<'a>,I:Planner<V>>(
+    source:&Source<V>,targets:Table<V>,inputs:&V,previous:&V,allocation:&V,finished:bool,resumed:bool,io:I,
+)->(I,Read<V,V>) {
+    let base=inputs.at("base"@);
+    match assignment(allocation,targets) {
+        (_,Err(e))=>(io,Err(e)),
+        (rows,Ok(()))=>{
+            let plan=V::draft(source,rows,inputs.at("capacity"@),allocation.at("shards"@),
+                base.at("version"@),finished || resumed);
+            match inherited(report_version(plan,base),previous,inputs.at("layout"@),finished,resumed,io) {
+                (end,_,Err(e))=>(end,Err(e)),
+                (end,p,Ok(confirmed))=>(end,Ok(V::packed(p,confirmed,finished,resumed,
+                    allocation.at("sizes"@),inputs.at("legacy"@),base))),
+            }
+        }
+    }
+}
+
+spec fn resolved<V:Planning+for<'a> CatalogIter<'a>,I:Planner<V>>(
+    source:&Source<V>,targets:Table<V>,inputs:&V,io:I,
+)->(I,Read<V,V>) {
+    let base=inputs.at("base"@);
+    let previous=if base.shape()==JsonShape::Null {V::object_of(Map::empty())} else {*base.at("shards"@)};
+    let finished=inputs.at("finished"@).shape()==JsonShape::Bool(true);
+    let checkpoint=inputs.at("layout"@);
+    let resumed=checkpoint.shape()!=JsonShape::Null;
+    if inputs.at("historical_index"@).shape()==JsonShape::Bool(true) {
+        (io,Ok(V::historical(base,previous)))
+    } else {match starting_groups(&previous,checkpoint,finished) {
+        Err(e)=>(io,Err(e)),
+        Ok(groups)=>match io.allocated(source,targets,inputs.at("capacity"@),inputs.at("legacy"@),&previous,groups){
+            (after,Err(e))=>(after,Err(e)),
+            (after,Ok(allocation))=>planned(source,targets,inputs,&previous,&allocation,finished,resumed,after),
+        }
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Planning: Allocation {
+    fn history(base: &Self, previous: Self) -> Self;
+    fn assemble(source: &Source<Self>, targets: &Records<Self>, capacity: &Self, shards: &Self,
+        version: &Self, source_only: bool) -> Self;
+    fn pack(plan: Self, rows: Records<Self>, finished: bool, resumed: bool,
+        sizes: &Self, legacy: &Self, base: &Self) -> Self;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Planner<V: Planning>: Splits<V> {
+    fn read(&mut self, source: &Source<V>, targets: &Records<V>) -> Read<V, V>;
+    fn allocate(&mut self, source: &Source<V>, targets: &Records<V>, capacity: &V, legacy: &V,
+        previous: &V, groups: V) -> Read<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==planned(source,V::rows(&targets),inputs,previous,allocation,finished,resumed,*old(io)),
+))]
+fn materialize<V: Planning + for<'a> CatalogIter<'a>, I: Planner<V>>(
+    source: &Source<V>, mut targets: Records<V>, inputs: &V, previous: &V,
+    allocation: &V, finished: bool, resumed: bool, io: &mut I,
+) -> Read<V, V> {
+    assign(allocation, &mut targets)?;
+    let base = ReleaseRow::get_field(inputs, "base");
+    let mut plan = V::assemble(
+        source, &targets, ReleaseRow::get_field(inputs, "capacity"),
+        ReleaseRow::get_field(allocation, "shards"), ReleaseRow::get_field(base, "version"),
+        finished || resumed,
+    );
+    inherit_report(&mut plan, base);
+    let existing = receipts(
+        &mut plan, previous, ReleaseRow::get_field(inputs, "layout"), finished, resumed, io,
+    )?;
+    Ok(V::pack(
+        plan, existing, finished, resumed, ReleaseRow::get_field(allocation, "sizes"),
+        ReleaseRow::get_field(inputs, "legacy"), base,
+    ))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==match old(io).inputs(source,V::rows(&targets)) {
+        (first,Err(e))=>(first,Err(e)),
+        (first,Ok(inputs))=>resolved(source,V::rows(&targets),&inputs,first),
+    },
+))]
+fn recover<V: Planning + for<'a> CatalogIter<'a>, I: Planner<V>>(
+    source: &Source<V>, targets: Records<V>, io: &mut I,
+) -> Read<V, V> {
+    let inputs = io.read(source, &targets)?;
+    let base = ReleaseRow::get_field(&inputs, "base");
+    let previous = if matches!(base.json_shape(), JsonShape::Null) {
+        V::wrap(V::new_assets())
+    } else {
+        ReleaseRow::get_field(base, "shards").copy_row()
+    };
+    let finished = matches!(ReleaseRow::get_field(&inputs, "finished").json_shape(), JsonShape::Bool(true));
+    let checkpoint = ReleaseRow::get_field(&inputs, "layout");
+    let resumed = !matches!(checkpoint.json_shape(), JsonShape::Null);
+    if matches!(ReleaseRow::get_field(&inputs, "historical_index").json_shape(), JsonShape::Bool(true)) {
+        return Ok(V::history(base, previous));
+    }
+    let groups = groups(&previous, checkpoint, finished)?;
+    let allocation = io.allocate(
+        source, &targets, ReleaseRow::get_field(&inputs, "capacity"),
+        ReleaseRow::get_field(&inputs, "legacy"), &previous, groups,
+    )?;
+    materialize(source, targets, &inputs, &previous, &allocation, finished, resumed, io)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -557,6 +1002,25 @@ pub mod runtime {
         base: Value,
         #[serde(default)]
         legacy: Value,
+    }
+
+    impl Allocation for Value {
+        // verus-boundary f6a381de012fd46ed967820cc8470d9b70bba21f1f0e32550ba25849c2d37bc4 Write the supplied serde_json field without interpreting its value.
+        fn set_field(&mut self, key: &str, row: &Self) {
+            self[key] = row.clone();
+        }
+
+        // verus-boundary da7d73c6cfb9ae08e457016c099b797d5642215ae363d0f449724e1d09d1255d Convert the existing serde_json map directly to a JSON object.
+        fn wrap(values: Self::Assets) -> Self {
+            Value::Object(values)
+        }
+
+        // verus-boundary 1ac326c71ab62a978e8b9c31b4d81f6907f012579935a93d7986057bb4182e35 Use BTreeMap::get_mut and serde_json indexing to set the shard string on an existing target and report whether it was present.
+        fn owner(rows: &mut Rows, key: &str, group: &str) -> bool {
+            let Some(target) = rows.get_mut(key) else { return false; };
+            target["shard"] = json!(group);
+            true
+        }
     }
 
     impl Layout for Value {
@@ -633,123 +1097,86 @@ pub mod runtime {
         }
     }
 
-    pub(crate) fn layout(req: Value) -> Result<Value> {
-        recover(serde_json::from_value(req)?)
+    impl Planner<Value> for Published {
+        // verus-boundary ed7f25050f18d0c9f4cf7c4bce3dfb85d799160b5628781d1c3587cbe632e737 Encode the compiler request with serde_json and forward the existing publication input lookup and its errors.
+        fn read(&mut self, source: &Source<Value>, targets: &Rows) -> Result<Value> {
+            publication_inputs(json!({"kind":"compiler","source":source.source,"mathlib":source.mathlib,
+                "mathlib_version":source.mathlib_version,"capacity":source.capacity,"targets":targets,
+                "base":source.base,"legacy":source.legacy}))
+        }
+
+        // verus-boundary cdd7352730088fbe149c52084fd68b03946fa1b56d3fb7ec3496c1c070c40bdc Encode the one-worker compiler grouping request with the recovered capacity and legacy rows and forward the allocator result.
+        fn allocate(
+            &mut self, source: &Source<Value>, targets: &Rows, capacity: &Value, legacy: &Value,
+            previous: &Value, groups: Value,
+        ) -> Result<Value> {
+            compiler_groups(json!({"kind":"compiler","mathlib":source.mathlib,
+                "mathlib_version":source.mathlib_version,"capacity":capacity,"workers":1,"legacy":legacy,
+                "previous":previous,"targets":targets,"groups":groups}))
+        }
     }
 
-    fn recover(req: Request) -> Result<Value> {
-        let Request {
-            source,
-            mathlib,
-            mathlib_version,
-            capacity,
-            mut targets,
-            base,
-            legacy,
-        } = req;
-        let version = format!("lean-modules-{source}");
-        let recovered = publication_inputs(
-            json!({"kind":"compiler","source":source,"mathlib":mathlib,
-            "mathlib_version":mathlib_version,"capacity":capacity,"targets":targets,"base":base,"legacy":legacy}),
-        )?;
-        let base = &recovered["base"];
-        let previous = if base.is_null() {
-            json!({})
-        } else {
-            base["shards"].clone()
-        };
-        let finished = recovered["finished"] == true;
-        let checkpoint = &recovered["layout"];
-        let resumed = !checkpoint.is_null();
-        if recovered["historical_index"] == true {
+    impl Planning for Value {
+        // verus-boundary a65c11ff86523b4d2f29f56a6b08012d5dff0c13db26589eed03607c4ea7ddc4 Serialize the historical compiler envelope with inherited shards, empty lanes, finished true and resumed false.
+        fn history(base: &Value, previous: Value) -> Value {
             let mut plan = base.clone();
             plan["kind"] = json!("compiler");
             plan["historical_index"] = json!(true);
             plan["lanes"] = json!([]);
             plan["inherited"] = previous;
-            return Ok(json!({"plan":plan,"finished":true,"resumed":false,"base":base}));
+            json!({"plan":plan,"finished":true,"resumed":false,"base":base})
         }
-        let groups = if finished {
-            let mut groups = Rows::new();
-            for (name, row) in previous.as_object().ok_or("invalid prior groups")? {
-                groups.insert(name.clone(), row["members"].clone());
-            }
-            json!(groups)
-        } else {
-            checkpoint["groups"].clone()
-        };
-        let allocation = compiler_groups(
-            json!({"kind":"compiler","mathlib":mathlib,"mathlib_version":mathlib_version,
-            "capacity":recovered["capacity"],"workers":1,"legacy":recovered["legacy"],"previous":previous,
-            "targets":targets,"groups":groups}),
-        )?;
-        for (name, row) in allocation["shards"]
-            .as_object()
-            .ok_or("missing allocated groups")?
-        {
-            for member in row["members"].as_array().ok_or("missing members")? {
-                targets
-                    .get_mut(member.as_str().ok_or("invalid member")?)
-                    .ok_or("unknown member")?["shard"] = json!(name);
-            }
+
+        // verus-boundary 20c728b8a48481dfc7c9bae88cb804a0a86381a7deeb864b80779fb7896b44d2 Serialize the lean-module-shards-v1 plan with the source tag and the exact assigned targets, groups and source-only flag.
+        fn assemble(
+            source: &Source<Value>, targets: &Rows, capacity: &Value, shards: &Value,
+            version: &Value, source_only: bool,
+        ) -> Value {
+            json!({"schema":"lean-module-shards-v1","kind":"compiler","source":source.source,
+                "version":format!("lean-modules-{}",source.source),"mathlib":source.mathlib,
+                "mathlib_version":source.mathlib_version,"capacity":capacity,"targets":targets,
+                "shards":shards,"base_version":version,"source_only":source_only})
         }
-        let mut plan = json!({"schema":"lean-module-shards-v1","kind":"compiler","source":source,"version":version,
-            "mathlib":mathlib,"mathlib_version":mathlib_version,"capacity":recovered["capacity"],"targets":targets,
-            "shards":allocation["shards"],"base_version":base["version"],"source_only":finished||resumed});
-        let combined = if base.get("kind").is_none() {
-            &base["version"]
-        } else {
-            &base["combined_report_version"]
-        };
-        if combined.is_string() {
-            plan["combined_report_version"] = combined.clone();
+
+        // verus-boundary eb42ce8cb527fab1c68e202f357e45226032c35530b4810b55e1ec93fba9d17a Write the confirmed rows to the plan and serialize the supplied status, sizes, legacy and base fields.
+        fn pack(
+            mut plan: Value, rows: Rows, finished: bool, resumed: bool,
+            sizes: &Value, legacy: &Value, base: &Value,
+        ) -> Value {
+            plan["inherited"] = json!(rows);
+            json!({"plan":plan,"finished":finished,"resumed":resumed,"sizes":sizes,
+                "legacy":legacy,"base":base})
         }
-        let unmatched = plan["shards"]
-            .as_object()
-            .ok_or("missing shards")?
-            .iter()
-            .any(|(name, row)| !matches_plan(&previous[name], row, false));
-        if measured(resumed, unmatched) {
-            let splits = load_splits(&plan)?;
-            expand(&mut plan, splits)?;
-        }
-        let mut prior = previous.clone();
-        if resumed {
-            for (name, row) in checkpoint["partials"]
-                .as_object()
-                .ok_or("missing checkpoint partials")?
-            {
-                prior[name] = row.clone();
-            }
-        }
-        let mut existing = Rows::new();
-        observe(&plan, &prior, &mut existing, &mut Published)?;
-        cold(&mut plan, finished, resumed, &previous, &mut existing, &mut Published)?;
-        plan["inherited"] = json!(existing);
-        Ok(
-            json!({"plan":plan,"finished":finished,"resumed":resumed,"sizes":allocation["sizes"],
-            "legacy":recovered["legacy"],"base":base}),
-        )
     }
 
-    pub fn run(path: &OsStr) -> ExitCode {
-        let outcome = fs::read(path)
-            .map_err(Into::into)
-            .and_then(|bytes| recover(serde_json::from_slice(&bytes)?));
-        match outcome {
-            Ok(value) => {
-                println!("{value}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("compiler layout: {e}");
-                ExitCode::FAILURE
-            }
-        }
+    // verus-boundary 20592b2186ff1ab8f18394269e5175b29bdc356f7293f6f6104db1cda4394587 Unpack the native serde request fields and connect the verified recovery function to the Release reader.
+    fn decode(req: Request) -> Result<Value> {
+        let Request { source, mathlib, mathlib_version, capacity, targets, base, legacy } = req;
+        let origin = Source { source, mathlib, mathlib_version, capacity, base, legacy };
+        super::recover(&origin, targets, &mut Published)
     }
+
+    // verus-boundary f41d49a951015507eb1bc2ce831bcf31b3a427833118ab5f6226f30ddb53bb9a Decode the checkout request with serde_json and forward the typed layout result.
+    pub(crate) fn layout(req: Value) -> Result<Value> {
+        decode(serde_json::from_value(req)?)
+    }
+
+    // verus-boundary 902d4af27112baf0f305a877c4003beaeeda170d2c95f9e9de87a614bdbd3fb6 Connect file and JSON decoding to recovery and the verified worker result handler with the original layout streams.
+    pub fn run(path: &OsStr) -> ExitCode {
+        let request = || -> Result<Value> { decode(serde_json::from_slice(&fs::read(path)?)?) };
+        ExitCode::from(crate::compiler_workers::finish(
+            request(),
+            |value| println!("{value}"),
+            |err| eprintln!("compiler layout: {err}"),
+        ))
+    }
+
     #[cfg(test)]
     #[derive(Default)]
     struct Catalogs {
+        inputs: Value,
+        allocation: Value,
+        requests: Vec<Value>,
         confirmations: Vec<Value>,
         lookups: Vec<Value>,
         confirmed: Rows,
@@ -963,5 +1390,198 @@ pub mod runtime {
         assert_eq!(add_children(&json!(false), &mut Names::new()).unwrap_err().to_string(), "invalid cold groups");
         assert_eq!(load_children(&mut json!({}), &mut Catalogs::default(), &Names::new()).unwrap_err().to_string(),
             "missing children");
+    }
+
+    #[cfg(test)]
+    impl Planner<Value> for Catalogs {
+        fn read(&mut self, source: &Source<Value>, targets: &Rows) -> Result<Value> {
+            self.requests.push(json!([source.source, source.capacity, source.base, source.legacy, targets]));
+            if self.fail == Some("read") {
+                return Err("read".into());
+            }
+            Ok(self.inputs.clone())
+        }
+
+        fn allocate(
+            &mut self, _: &Source<Value>, targets: &Rows, capacity: &Value, legacy: &Value,
+            previous: &Value, groups: Value,
+        ) -> Result<Value> {
+            self.requests.push(json!([capacity, legacy, previous, groups, targets]));
+            if self.fail == Some("allocate") {
+                return Err("allocate".into());
+            }
+            Ok(self.allocation.clone())
+        }
+    }
+
+    #[cfg(test)]
+    fn origin() -> Source<Value> {
+        Source {
+            source: "test".into(), mathlib: "m".into(), mathlib_version: "v".into(),
+            capacity: 99, base: json!("request"), legacy: json!("old"),
+        }
+    }
+
+    #[test]
+    fn layout_groups_select_finished_members_or_checkpoint_groups() -> Result<()> {
+        let prior = json!({"a":{"members":["A"],"fingerprint":"x"},"b":{}});
+        let checkpoint = json!({"groups":{"c":["C"]}});
+        assert_eq!(groups(&prior, &checkpoint, true)?, json!({"a":["A"],"b":null}));
+        assert_eq!(groups(&Value::Null, &checkpoint, false)?, checkpoint["groups"]);
+        assert_eq!(groups(&prior, &Value::Null, false)?, Value::Null);
+        assert_eq!(groups(&json!([]), &checkpoint, true).unwrap_err().to_string(), "invalid prior groups");
+        Ok(())
+    }
+
+    #[test]
+    fn layout_assign_keeps_prior_writes_and_reports_the_first_bad_member() -> Result<()> {
+        let original = json!({"A":{"key":"raw","shard":"old"},"B":{}});
+        for (allocation, err, wrote) in [
+            (json!({}), "missing allocated groups", false),
+            (json!({"shards":{"g":{}}}), "missing members", false),
+            (json!({"shards":{"g":{"members":["A",null,"unknown","B"]}}}), "invalid member", true),
+            (json!({"shards":{"g":{"members":["A","unknown",null,"B"]}}}), "unknown member", true),
+        ] {
+            let mut targets = serde_json::from_value(original.clone())?;
+            assert_eq!(assign(&allocation, &mut targets).unwrap_err().to_string(), err);
+            let mut expected = original.clone();
+            if wrote {
+                expected["A"]["shard"] = json!("g");
+            }
+            assert_eq!(json!(targets), expected);
+        }
+        let mut targets = serde_json::from_value(original)?;
+        assign(&json!({"shards":{"g":{"members":["A","B"]},"h":{"members":["A"]}}}), &mut targets)?;
+        assert_eq!(json!(targets), json!({"A":{"key":"raw","shard":"h"},"B":{"shard":"g"}}));
+        Ok(())
+    }
+
+    #[test]
+    fn layout_combined_reports_distinguish_absent_kind_from_null_and_reject_non_strings() {
+        for (base, expected) in [
+            (json!({"version":"old","combined_report_version":"new"}), "old"),
+            (json!({"kind":null,"version":"old","combined_report_version":"new"}), "new"),
+            (json!({"kind":"compiler","version":"old"}), "keep"),
+            (json!({"kind":"compiler","combined_report_version":5}), "keep"),
+            (json!({"version":null}), "keep"),
+        ] {
+            let mut plan = json!({"combined_report_version":"keep"});
+            inherit_report(&mut plan, &base);
+            assert_eq!(plan, json!({"combined_report_version":expected}));
+        }
+    }
+
+    #[test]
+    fn layout_partials_overlay_only_on_resume_and_check_the_planned_assembly() -> Result<()> {
+        let prior = json!({"g":{"assembly":"old","members":["A"]},"h":{}});
+        let checkpoint = json!({"partials":{"g":{"assembly":"new","members":["A"]},"i":false}});
+        let merged = partials(&prior, &checkpoint, true)?;
+        assert_eq!(merged, json!({"g":checkpoint["partials"]["g"],"h":{},"i":false}));
+        assert_eq!(partials(&prior, &Value::Null, false)?, prior);
+        assert_eq!(unmatched(&Value::Null, &prior).unwrap_err().to_string(), "missing shards");
+        let plan = json!({"shards":{"g":merged["g"]}});
+        assert!(unmatched(&plan, &prior)?);
+        assert!(!unmatched(&plan, &merged)?);
+        assert!(!unmatched(&json!({"shards":{"g":{"members":["A"]}}}), &prior)?);
+        Ok(())
+    }
+
+    #[test]
+    fn layout_history_returns_the_original_base_without_grouping_or_fetches() -> Result<()> {
+        let base = json!({"version":"old","lanes":[["g"]],"shards":{"g":{"members":["A"]}}});
+        let mut io = Catalogs {
+            inputs: json!({"historical_index":true,"base":base,"layout":{},"finished":false}),
+            fail: Some("allocate"),
+            ..Default::default()
+        };
+        let out = super::recover(&origin(), Rows::new(), &mut io)?;
+        assert_eq!(out, json!({"finished":true,"resumed":false,"base":base,"plan":{
+            "version":"old","kind":"compiler","historical_index":true,"shards":base["shards"],
+            "lanes":[],"inherited":base["shards"]}}));
+        assert_eq!(io.requests, [json!(["test",99,"request","old",{}])]);
+        assert!(io.confirmations.is_empty() && io.lookups.is_empty() && io.queries.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn layout_resume_confirms_partials_after_replaying_the_same_plan() -> Result<()> {
+        let row = json!({"members":["A"],"fingerprint":"x"});
+        let previous = json!({"g":row});
+        let partials = json!({"g":{"members":["A"],"fingerprint":"x","asset":"live"}});
+        let base = json!({"version":"prior","shards":previous});
+        let targets = json!({"A":{"key":"target"}});
+        let groups = json!({"g":["A"]});
+        let mut io = Catalogs {
+            inputs: json!({"historical_index":1,"finished":"true","base":base,"capacity":72,
+                "layout":{"partials":partials,"groups":groups},"legacy":"from-base"}),
+            allocation: json!({"shards":previous,"sizes":{"A":8}}),
+            confirmed: serde_json::from_value(partials.clone())?,
+            fail: Some("recover"),
+            ..Default::default()
+        };
+        let out = super::recover(&origin(), serde_json::from_value(targets.clone())?, &mut io)?;
+        let mut plan = json!({"schema":"lean-module-shards-v1","kind":"compiler","source":"test",
+            "version":"lean-modules-test","mathlib":"m","mathlib_version":"v","capacity":72,
+            "targets":{"A":{"key":"target","shard":"g"}},"shards":previous,
+            "base_version":"prior","source_only":true,"combined_report_version":"prior"});
+        assert_eq!(io.requests, [
+            json!(["test",99,"request","old",targets]), json!([72,"from-base",previous,groups,targets]),
+        ]);
+        assert_eq!(io.queries, [plan.clone()]);
+        assert_eq!(io.expansions, [json!({})]);
+        assert_eq!(io.confirmations, [partials.clone()]);
+        assert!(io.lookups.is_empty());
+        plan["inherited"] = partials;
+        assert_eq!(out, json!({"plan":plan,"finished":false,"resumed":true,"base":base,
+            "legacy":"from-base","sizes":{"A":8}}));
+        Ok(())
+    }
+
+    #[test]
+    fn layout_unchanged_finished_and_fresh_runs_avoid_unneeded_split_lookups() -> Result<()> {
+        for finished in [false, true] {
+            let shards = json!({"g":{"members":["A"],"fingerprint":"x"}});
+            let mut io = Catalogs {
+                inputs: json!({"base":{"kind":"compiler","shards":shards},"finished":finished}),
+                allocation: json!({"shards":shards}),
+                confirmed: serde_json::from_value(shards.clone())?,
+                fail: Some("load"),
+                ..Default::default()
+            };
+            let out = super::recover(&origin(), serde_json::from_value(json!({"A":{}}))?, &mut io)?;
+            assert_eq!(out["finished"], finished);
+            assert_eq!(out["resumed"], false);
+            assert_eq!(out["plan"]["source_only"], finished);
+            assert_eq!(out["plan"]["inherited"], shards);
+            assert_eq!(io.requests[1][3], if finished { json!({"g":["A"]}) } else { Value::Null });
+            assert!(io.queries.is_empty() && io.expansions.is_empty() && io.lookups.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn layout_recovery_stops_in_input_allocation_split_and_partial_order() {
+        for (fail, err, requests, queries, expansions) in [
+            (Some("read"), "read", 1, 0, 0),
+            (Some("allocate"), "allocate", 2, 0, 0),
+            (Some("load"), "load", 2, 1, 0),
+            (Some("before"), "before", 2, 1, 1),
+            (None, "missing checkpoint partials", 2, 1, 1),
+        ] {
+            let mut io = Catalogs {
+                inputs: json!({"base":null,"layout":false}),
+                allocation: json!({"shards":{}}),
+                fail,
+                ..Default::default()
+            };
+            let error = super::recover(&origin(), Rows::new(), &mut io).unwrap_err();
+            assert_eq!(error.to_string(), err);
+            assert_eq!((io.requests.len(), io.queries.len(), io.expansions.len()),
+                (requests, queries, expansions));
+            if requests == 2 {
+                assert_eq!(io.requests[1][2], json!({}));
+            }
+            assert!(io.confirmations.is_empty() && io.lookups.is_empty());
+        }
     }
 }
