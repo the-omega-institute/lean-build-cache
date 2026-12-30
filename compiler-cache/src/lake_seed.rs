@@ -670,8 +670,330 @@ fn inputs<S: Inventory + for<'a> Rows<'a> + for<'b> Names<'b>>(
     )
 }
 
+const READER: &str = "import pathlib, runpy, sys; sys.argv.pop(0); sys.path.insert(0, str(pathlib.Path(sys.argv[0]).parent)); runpy.run_path(sys.argv[0], run_name='__main__')";
+const ENTRY: &str = "tools/scripts/worktree/lean_module_cache.py";
+const PACKAGES: &str = "../lib/lake-seed";
+const BAD_ISSUER: &str = "expected a full tools issuer SHA";
+const NO_READER: &str = "unsupported Lake seed reader issuer without an installed archive";
+const NO_BINARY: &str = "missing binary directory";
+const NOT_UTILITY: &str = "utility reader must be a regular file";
+const ENV_INPUTS: &str = "COMPILER_CACHE_INSPECTOR_INPUTS";
+const ENV_HELPER: &str = "COMPILER_CACHE_UTILITY_READER";
+const ENV_COMPONENT: &str = "TRURETURING_COMPILER_CACHE_COMPONENT";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Launch:Build+Inventory+Installed {
+type Cmd;
+fn argument(arg:&Self::Arg)->(r:Option<&str>) ensures r==Self::utf(arg);
+fn canonical(&mut self,arg:&Self::Arg)->(r:Result<Self::Path,Self::Fault>) ensures (*final(self),r)==old(self).absolute(*arg);
+fn binary(&mut self)->(r:Result<Self::Path,Self::Fault>) ensures (*final(self),r)==old(self).executable();
+fn resolve_dir(&mut self,p:&Self::Path)->(r:Result<Self::Path,Self::Fault>) ensures (*final(self),r)==old(self).resolved(*p);
+fn json(m:&Self::Files)->(r:Result<String,Self::Fault>) ensures r==Self::serialized(Self::entries(m));
+fn command(program:&str,flags:&[&str],entry:&Self::Path,option:&str,repo:&Self::Path,action:&[&str],targets:&Self::Arg)->(r:Self::Cmd) ensures r==Self::built(program@,flags.deep_view(),*entry,option@,*repo,action.deep_view(),*targets);
+fn variable(c:&mut Self::Cmd,name:&str,value:String) ensures *final(c)==Self::assigned(*old(c),name@,value@);
+fn remove(c:&mut Self::Cmd,name:&str) ensures *final(c)==Self::removed(*old(c),name@);
+fn version(c:&mut Self::Cmd,name:&str,value:&Self::Arg) ensures *final(c)==Self::appended(*old(c),name@,*value);
+fn utility(c:&mut Self::Cmd,name:&str,value:Self::Path) ensures *final(c)==Self::utility_path(*old(c),name@,value);
+fn execute(&mut self,c:Self::Cmd)->(r:Self::Fault) ensures (*final(self),r)==old(self).executed(c);
+spec fn utf(arg:&Self::Arg)->Option<&str>;
+spec fn absolute(self,arg:Self::Arg)->(Self,Result<Self::Path,Self::Fault>);
+spec fn resolved(self,p:Self::Path)->(Self,Result<Self::Path,Self::Fault>);
+spec fn executable(self)->(Self,Result<Self::Path,Self::Fault>);
+spec fn serialized(m:Files<Self>)->Result<String,Self::Fault>;
+spec fn built(program:Text,flags:Seq<Text>,entry:Self::Path,option:Text,repo:Self::Path,action:Seq<Text>,targets:Self::Arg)->Self::Cmd;
+spec fn assigned(c:Self::Cmd,name:Text,v:Text)->Self::Cmd;
+spec fn removed(c:Self::Cmd,name:Text)->Self::Cmd;
+spec fn appended(c:Self::Cmd,name:Text,v:Self::Arg)->Self::Cmd;
+spec fn utility_path(c:Self::Cmd,name:Text,p:Self::Path)->Self::Cmd;
+spec fn executed(self,c:Self::Cmd)->(Self,Self::Fault);
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Launch: Build + Inventory + Installed {
+    type Cmd;
+    fn argument(arg: &Self::Arg) -> Option<&str>;
+    fn canonical(&mut self, arg: &Self::Arg) -> Result<Self::Path, Self::Fault>;
+    fn binary(&mut self) -> Result<Self::Path, Self::Fault>;
+    fn resolve_dir(&mut self, p: &Self::Path) -> Result<Self::Path, Self::Fault>;
+    fn json(m: &Self::Files) -> Result<String, Self::Fault>;
+    fn command(
+        program: &str,
+        flags: &[&str],
+        entry: &Self::Path,
+        option: &str,
+        repo: &Self::Path,
+        action: &[&str],
+        targets: &Self::Arg,
+    ) -> Self::Cmd;
+    fn variable(c: &mut Self::Cmd, name: &str, value: String);
+    fn remove(c: &mut Self::Cmd, name: &str);
+    fn version(c: &mut Self::Cmd, name: &str, value: &Self::Arg);
+    fn utility(c: &mut Self::Cmd, name: &str, value: Self::Path);
+    fn execute(&mut self, c: Self::Cmd) -> Self::Fault;
+}
+
+struct Reader<S: Launch> {
+    entry: S::Path,
+    files: S::Files,
+    packaged: bool,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+type Plan<S>=(<S as Seed>::Path,Files<S>,bool);
+type Choice<S>=(S,Result<Plan<S>,<S as Seed>::Fault>);
+spec fn valid_issuer(t:&str)->bool{
+    t.spec_bytes().len()==40 && forall|i:int|0<=i<40 ==> (48<=#[trigger] t.spec_bytes()[i]<=57 || 97<=t.spec_bytes()[i]<=102)
+}
+spec fn requested<S:Launch>(arg:Option<&S::Arg>)->Result<&str,S::Fault>{
+    match (match arg{None=>Some(CURRENT),Some(a)=>S::utf(a)}){
+        Some(t) if valid_issuer(t)=>Ok(t),_=>Err(S::message(BAD_ISSUER@)),
+    }
+}
+spec fn planned<S:Launch>(s:S,r:Result<Reader<S>,S::Fault>)->Choice<S>{
+    (s,match r{Err(e)=>Err(e),Ok(reader)=>Ok((reader.entry,S::entries(&reader.files),reader.packaged))})
+}
+spec fn reader_package<S:Launch>(s:S,issuer:Text)->(S,Result<S::Path,S::Fault>){
+    let (s,r)=s.executable();
+    match r{Err(e)=>(s,Err(e)),Ok(bin)=>match S::folder(bin){
+        None=>(s,Err(S::message(NO_BINARY@))),Some(p)=>s.resolved(S::joined(S::joined(p,PACKAGES@),issuer)),
+    }}
+}
+spec fn chosen<S:Launch+for<'a> Rows<'a>+for<'b> Names<'b>>(s:S,root:&S::Path,issuer:Text,explicit:bool)->Choice<S>{
+    let (s,r)=if explicit{pin_result(s,*root,issuer)}else{(s,Ok(None))};
+    match r{
+        Err(e)=>(s,Err(e)),
+        Ok(pin)=>if issuer==CURRENT@ || issuer==HISTORICAL@{
+            let (s,r)=reader_package(s,issuer);
+            match r{Err(e)=>(s,Err(e)),Ok(pkg)=>{
+                let (s,r)=project_result(s,root,&pkg,issuer,pin.is_some(),explicit);
+                match r{Err(e)=>(s,Err(e)),Ok(m)=>(s,Ok((S::joined(pkg,ENTRY@),m,true)))}
+            }}
+        }else if pin.is_some(){(s,Ok((S::joined(*root,ENTRY@),Map::empty(),false)))}
+        else{(s,Err(S::message(NO_READER@)))}
+    }
+}
+spec fn flags()->Seq<Text>{seq!["-I"@,"-B"@,"-c"@,READER@]}
+spec fn action()->Seq<Text>{seq!["restore"@,"--lake-seed"@,"--targets-file"@]}
+spec fn configured<S:Launch>(reader:Plan<S>,root:S::Path,targets:S::Arg,version:Option<&S::Arg>)->Result<S::Cmd,S::Fault>{
+    let c=S::built("python3"@,flags(),reader.0,"--repository"@,root,action(),targets);
+    match S::serialized(reader.1){
+        Err(e)=>Err(e),
+        Ok(json)=>{
+            let c=S::removed(S::assigned(c,ENV_INPUTS@,json@),ENV_HELPER@);
+            let c=if reader.2{S::removed(c,ENV_COMPONENT@)}else{c};
+            Ok(match version{Some(v)=>S::appended(c,"--version"@,*v),None=>c})
+        }
+    }
+}
+spec fn launched<S:Launch>(s:S,c:S::Cmd,utility:Option<&S::Arg>)->Done<S>{
+    let (s,r)=match utility{
+        None=>(s,Ok(c)),Some(u)=>{
+            let (s,r)=s.absolute(*u);
+            match r{
+                Err(e)=>(s,Err(e)),Ok(p)=>{
+                    let (s,regular)=s.inspected(p);
+                    if regular{(s,Ok(S::utility_path(c,ENV_HELPER@,p)))}else{(s,Err(S::message(NOT_UTILITY@)))}
+                }
+            }
+        }
+    };
+    match r{Err(e)=>(s,Err(e)),Ok(cmd)=>{let (s,e)=s.executed(cmd);(s,Err(e))}}
+}
+spec fn restored<S:Launch+for<'a> Rows<'a>+for<'b> Names<'b>>(s:S,root:&S::Arg,targets:&S::Arg,req:Option<&S::Arg>,u:Option<&S::Arg>,v:Option<&S::Arg>)->Done<S>{
+    match requested::<S>(req){
+        Err(e)=>(s,Err(e)),Ok(issuer)=>{
+            let (s,r)=s.absolute(*root);
+            match r{Err(e)=>(s,Err(e)),Ok(repo)=>{
+                let (s,r)=chosen(s,&repo,issuer@,req.is_some());
+                match r{Err(e)=>(s,Err(e)),Ok(reader)=>match configured::<S>(reader,repo,*targets,v){
+                    Err(e)=>(s,Err(e)),Ok(c)=>launched(s,c,u),
+                }}
+            }}
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==requested::<S>(arg)))]
+fn issuer<S: Launch>(arg: Option<&S::Arg>) -> Result<&str, S::Fault> {
+    let raw = match arg {
+        Some(v) => S::argument(v),
+        None => Some(CURRENT),
+    };
+    if let Some(t) = raw {
+        if crate::publication_policy::commit_id(t.as_bytes()) {
+            return Ok(t);
+        }
+    }
+    Err(S::reason(BAD_ISSUER))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(s),r)==reader_package(*old(s),issuer@)))]
+fn packaged_directory<S: Launch>(s: &mut S, issuer: &str) -> Result<S::Path, S::Fault> {
+    let binary = s.binary()?;
+    let Some(dir) = S::parent(&binary) else {
+        return Err(S::reason(NO_BINARY));
+    };
+    s.resolve_dir(&S::join(&S::join(&dir, PACKAGES), issuer))
+}
+// A pinned built-in reader keeps the packaged entry but needs no projected files.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures planned(*final(s),r)==chosen(*old(s),root,issuer@,explicit)))]
+fn reader<S: Launch + for<'a> Rows<'a> + for<'b> Names<'b>>(
+    s: &mut S,
+    root: &S::Path,
+    issuer: &str,
+    explicit: bool,
+) -> Result<Reader<S>, S::Fault> {
+    let installed = explicit && source_pin(s, root, issuer)?.is_some();
+    match select_issuer(
+        S::equal(issuer, CURRENT),
+        S::equal(issuer, HISTORICAL),
+        installed,
+    ) {
+        Issuer::Unsupported => Err(S::reason(NO_READER)),
+        Issuer::Installed => Ok(Reader {
+            entry: S::join(root, ENTRY),
+            files: S::empty_files(),
+            packaged: false,
+        }),
+        Issuer::Current | Issuer::Historical => {
+            let package = packaged_directory(s, issuer)?;
+            let files = inputs(s, root, &package, issuer, installed, explicit)?;
+            Ok(Reader {
+                entry: S::join(&package, ENTRY),
+                files,
+                packaged: true,
+            })
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r==configured::<S>((reader.entry,S::entries(&reader.files),reader.packaged),*repo,*targets,version),
+))]
+fn configure<S: Launch>(
+    reader: Reader<S>,
+    repo: &S::Path,
+    targets: &S::Arg,
+    version: Option<&S::Arg>,
+) -> Result<S::Cmd, S::Fault> {
+    let args: &[&str] = &["-I", "-B", "-c", READER];
+    let options: &[&str] = &["restore", "--lake-seed", "--targets-file"];
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(args.deep_view(),flags());vstd::assert_seqs_equal!(options.deep_view(),action());}
+    let mut c = S::command(
+        "python3",
+        args,
+        &reader.entry,
+        "--repository",
+        repo,
+        options,
+        targets,
+    );
+    S::variable(&mut c, ENV_INPUTS, S::json(&reader.files)?);
+    S::remove(&mut c, ENV_HELPER);
+    if reader.packaged {
+        S::remove(&mut c, ENV_COMPONENT);
+    }
+    if let Some(v) = version {
+        S::version(&mut c, "--version", v);
+    }
+    Ok(c)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(s),r)==launched(*old(s),command,utility)))]
+fn launch<S: Launch>(s: &mut S, command: S::Cmd, utility: Option<&S::Arg>) -> Result<(), S::Fault> {
+    let mut c = command;
+    if let Some(u) = utility {
+        let file = s.canonical(u)?;
+        if !s.exists(&file) {
+            return Err(S::reason(NOT_UTILITY));
+        }
+        S::utility(&mut c, ENV_HELPER, file);
+    }
+    Err(s.execute(c))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==restored(*old(s),root,targets,requested_issuer,utility,version),
+))]
+fn restore<S: Launch + for<'a> Rows<'a> + for<'b> Names<'b>>(
+    s: &mut S,
+    root: &S::Arg,
+    targets: &S::Arg,
+    requested_issuer: Option<&S::Arg>,
+    utility: Option<&S::Arg>,
+    version: Option<&S::Arg>,
+) -> Result<(), S::Fault> {
+    let id = issuer::<S>(requested_issuer)?;
+    let repo = s.canonical(root)?;
+    let choice = reader(s, &repo, id, requested_issuer.is_some())?;
+    let command = configure(choice, &repo, targets, version)?;
+    launch(s, command, utility)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
+    impl<T: Disk> Launch for T {
+        type Cmd = Command;
+        // verus-boundary a65a6f4cdbfb36d91344b8c408068a1e6cc023263578bb74284531a6c0d971a5 Borrow native argument text only when valid UTF-8.
+        fn argument(arg: &Self::Arg) -> Option<&str> {
+            arg.to_str()
+        }
+        // verus-boundary 1baa6369e74d5e1d53a1f0ed2d919cf879e6f1a256ee9cc994f2b390ef3d8816 Canonicalize the original native argument.
+        fn canonical(&mut self, arg: &Self::Arg) -> Result<Self::Path, Self::Fault> {
+            self.resolve(Path::new(arg))
+        }
+        // verus-boundary f8d19d28e99110d18f7bf21619986c9eed466b316346457fcacd53fe9d557827 Read and canonicalize the native current executable.
+        fn binary(&mut self) -> Result<Self::Path, Self::Fault> {
+            let p = self.executable_file()?;
+            self.resolve(&p)
+        }
+        // verus-boundary 5aaccb7e0eac7d3688396fd58757222fbfac6fd02b2ae6c7510d0e628f7d5527 Canonicalize the joined reader package location.
+        fn resolve_dir(&mut self, p: &Self::Path) -> Result<Self::Path, Self::Fault> {
+            self.resolve(p)
+        }
+        // verus-boundary 6766ca6adbf449700279cb4ea366baf5dc4694c423bf34fb35dd91a516061cf0 Serialize the BTreeMap of selected paths with serde_json and preserve failures.
+        fn json(m: &Self::Files) -> Result<String, Self::Fault> {
+            Ok(serde_json::to_string(m)?)
+        }
+        // verus-boundary c87534144189403a5324caeb71018366d2c8510960d84cecdb9b7b26b7a7951b Bind the supplied process name and append arguments in native order without interpreting the reader.
+        fn command(
+            program: &str,
+            flags: &[&str],
+            entry: &Self::Path,
+            option: &str,
+            repo: &Self::Path,
+            action: &[&str],
+            targets: &Self::Arg,
+        ) -> Self::Cmd {
+            let mut c = Command::new(program);
+            c.args(flags)
+                .arg(entry)
+                .arg(option)
+                .arg(repo)
+                .args(action)
+                .arg(targets);
+            c
+        }
+        // verus-boundary 6f31eb37ab9489def0c20e99048b377c0449db6d83f395a003e3efe2857729ce Set the supplied command environment entry.
+        fn variable(c: &mut Self::Cmd, name: &str, value: String) {
+            c.env(name, value);
+        }
+        // verus-boundary 95de87d4b34a8ef06cdf5e7d3d3ff76aa2345ab2b2ca70c73190eff27d1b5f6c Remove the supplied command environment entry.
+        fn remove(c: &mut Self::Cmd, name: &str) {
+            c.env_remove(name);
+        }
+        // verus-boundary f019d3c117d056c52632348c62c86eea82099c9e1f53fdf30d3640a47d41f0ed Append a native argument pair without UTF-8 conversion.
+        fn version(c: &mut Self::Cmd, name: &str, value: &Self::Arg) {
+            c.arg(name).arg(value);
+        }
+        // verus-boundary 0cf1637c96e41f81b7bdf79733a9409f610dcf554d23b94073934a85609603ee Set the utility path in the supplied command environment.
+        fn utility(c: &mut Self::Cmd, name: &str, value: Self::Path) {
+            c.env(name, value);
+        }
+        // verus-boundary 3337dc7949d0f8c4c7efdc0e36217d025ff375e4b698077b5c8af81d8baf9f18 Forward exec and preserve the returned I/O error. Success replaces the process.
+        fn execute(&mut self, c: Self::Cmd) -> Self::Fault {
+            self.replace(c).into()
+        }
+    }
+
     impl<T: Disk> Inventory for T {
         type Files = BTreeMap<String, PathBuf>;
         // verus-boundary 764385777bbc7ca01788246e3f9bdfb2685d02fd5ebef10603c54be330b6ecca Capture process status and both streams for the supplied inventory command.
@@ -756,6 +1078,9 @@ pub mod runtime {
     use super::*;
     type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
     trait Disk {
+        fn resolve(&mut self, p: &Path) -> Result<PathBuf>;
+        fn executable_file(&mut self) -> Result<PathBuf>;
+        fn replace(&mut self, c: Command) -> io::Error;
         fn is_file(&mut self, p: &Path) -> bool;
         fn output_of(&mut self, c: &mut Command) -> io::Result<std::process::Output>;
         fn manifest_dir(&mut self) -> Result<PathBuf>;
@@ -769,6 +1094,18 @@ pub mod runtime {
     }
     struct Native;
     impl Disk for Native {
+        // verus-boundary e24c7c181989e50cdf836d6204ed03f6c8aef54f9aaca0c745f2a918fa272f21 Canonicalize the given native path.
+        fn resolve(&mut self, p: &Path) -> Result<PathBuf> {
+            Ok(p.canonicalize()?)
+        }
+        // verus-boundary 6b816b261736e14fd6d21689227ec954c414b0a66ee4a86d717e08f0ba8d8697 Read the original executable file path.
+        fn executable_file(&mut self) -> Result<PathBuf> {
+            Ok(env::current_exe()?)
+        }
+        // verus-boundary 226f5c19e313253679a9ce446924a76105d02d1ac1b516366fd4e954b63cf430 Replace this process and return the native error only on failure.
+        fn replace(&mut self, mut c: Command) -> io::Error {
+            c.exec()
+        }
         // verus-boundary eea6d3b00322fc549104462ce6e3b88abf08ce15bb3ee8da7aa647acddbad36b Observe the native following file test on the supplied path.
         fn is_file(&mut self, p: &Path) -> bool {
             p.is_file()
@@ -933,7 +1270,9 @@ pub mod runtime {
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     use std::env;
-    use std::ffi::{OsStr, OsString};
+    #[cfg(test)]
+    use std::ffi::OsStr;
+    use std::ffi::OsString;
     use std::fs;
     use std::io;
     use std::os::unix::process::CommandExt;
@@ -957,18 +1296,16 @@ pub mod runtime {
         let mut options = options.chunks_exact(2);
         for pair in &mut options {
             match pair[0].to_str() {
-                Some("--issuer") if issuer.is_none() => issuer = Some(pair[1].as_os_str()),
-                Some("--utility-reader") if utility.is_none() => {
-                    utility = Some(pair[1].as_os_str())
-                }
-                Some("--version") if version.is_none() => version = Some(pair[1].as_os_str()),
+                Some("--issuer") if issuer.is_none() => issuer = Some(&pair[1]),
+                Some("--utility-reader") if utility.is_none() => utility = Some(&pair[1]),
+                Some("--version") if version.is_none() => version = Some(&pair[1]),
                 _ => return usage(),
             }
         }
         if !options.remainder().is_empty() {
             return usage();
         }
-        match restore(root, targets, issuer, utility, version) {
+        match restore(&mut Native, root, targets, issuer, utility, version) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Lake seed restore: {error}");
@@ -984,81 +1321,6 @@ pub mod runtime {
         ExitCode::from(2)
     }
 
-    fn restore(
-        root: &OsStr,
-        targets: &OsStr,
-        requested_issuer: Option<&OsStr>,
-        utility: Option<&OsStr>,
-        version: Option<&OsStr>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let issuer = requested_issuer
-            .unwrap_or_else(|| OsStr::new(CURRENT))
-            .to_str()
-            .filter(|sha| {
-                sha.len() == 40
-                    && sha
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-            .ok_or("expected a full tools issuer SHA")?;
-        let repository = Path::new(root).canonicalize()?;
-        // An explicit issuer identifies the selected tools checkout. The default
-        // uses this release's reader even when measuring a different historical tree.
-        let installed =
-            requested_issuer.is_some() && source_pin(&mut Native, &repository, issuer)?.is_some();
-        let source = select_issuer(issuer == CURRENT, issuer == HISTORICAL, installed);
-        let entry = Path::new("tools/scripts/worktree/lean_module_cache.py");
-        let (entry, projected_inputs) = match source {
-            Issuer::Unsupported => {
-                return Err(
-                    "unsupported Lake seed reader issuer without an installed archive".into(),
-                );
-            }
-            Issuer::Installed => (repository.join(entry), BTreeMap::new()),
-            Issuer::Current | Issuer::Historical => {
-                let binary = env::current_exe()?.canonicalize()?;
-                let package = binary
-                    .parent()
-                    .ok_or("missing binary directory")?
-                    .join("../lib/lake-seed")
-                    .join(issuer)
-                    .canonicalize()?;
-                let inputs = inputs(
-                    &mut Native,
-                    &repository,
-                    &package,
-                    issuer,
-                    installed,
-                    requested_issuer.is_some(),
-                )?;
-                (package.join(entry), inputs)
-            }
-        };
-        let mut command = Command::new("python3");
-        command
-            .args(["-I", "-B", "-c", "import pathlib, runpy, sys; sys.argv.pop(0); sys.path.insert(0, str(pathlib.Path(sys.argv[0]).parent)); runpy.run_path(sys.argv[0], run_name='__main__')"])
-            .arg(entry)
-            .arg("--repository")
-            .arg(&repository)
-            .args(["restore", "--lake-seed", "--targets-file"])
-            .arg(targets)
-            .env("COMPILER_CACHE_INSPECTOR_INPUTS", serde_json::to_string(&projected_inputs)?)
-            .env_remove("COMPILER_CACHE_UTILITY_READER");
-        if source != Issuer::Installed {
-            command.env_remove("TRURETURING_COMPILER_CACHE_COMPONENT");
-        }
-        if let Some(version) = version {
-            command.arg("--version").arg(version);
-        }
-        if let Some(utility) = utility {
-            let utility = Path::new(utility).canonicalize()?;
-            if !utility.is_file() {
-                return Err("utility reader must be a regular file".into());
-            }
-            command.env("COMPILER_CACHE_UTILITY_READER", utility);
-        }
-        Err(command.exec().into())
-    }
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1066,6 +1328,7 @@ pub mod runtime {
         use std::process::ExitStatus;
         #[derive(Default)]
         struct Mock {
+            command: Option<Command>,
             git_out: Vec<u8>,
             probes: std::collections::VecDeque<bool>,
             manifests: BTreeMap<PathBuf, String>,
@@ -1099,6 +1362,19 @@ pub mod runtime {
             }
         }
         impl Disk for Mock {
+            fn resolve(&mut self, p: &Path) -> Result<PathBuf> {
+                self.log(format!("resolve {}", p.display()))?;
+                Ok(p.into())
+            }
+            fn executable_file(&mut self) -> Result<PathBuf> {
+                self.log("binary".to_owned())?;
+                Ok("/bin/cache".into())
+            }
+            fn replace(&mut self, c: Command) -> io::Error {
+                self.actions.push("exec".into());
+                assert!(self.command.replace(c).is_none());
+                io::Error::other("exec error")
+            }
             fn is_file(&mut self, p: &Path) -> bool {
                 self.actions.push(format!("probe {}", p.display()));
                 self.probes
@@ -1445,6 +1721,148 @@ pub mod runtime {
                     .to_string(),
                 format!("reader input must be a regular file: pkg/{INS}")
             );
+        }
+        fn restore_mock(
+            m: &mut Mock,
+            issuer: Option<&str>,
+            utility: Option<&str>,
+            version: Option<&str>,
+        ) -> String {
+            restore(
+                m,
+                &"root".into(),
+                &"targets".into(),
+                issuer.map(OsString::from).as_ref(),
+                utility.map(OsString::from).as_ref(),
+                version.map(OsString::from).as_ref(),
+            )
+            .unwrap_err()
+            .to_string()
+        }
+        impl Mock {
+            fn pinned(issuer: &str) -> Self {
+                let mut m = Self::default();
+                m.files.insert(
+                    "root/Meta/tools-release.json".into(),
+                    serde_json::to_vec(&serde_json::json!({"source_sha":issuer,"sha256":"abc"}))
+                        .unwrap(),
+                );
+                m.manifests
+                    .insert("root/tools/.release-sha256".into(), "abc".into());
+                m
+            }
+        }
+        #[test]
+        fn restore_rejects_bad_issuer_before_paths_and_unknown_without_pin() {
+            for issuer in [
+                "x".repeat(40),
+                "A".repeat(40),
+                "f".repeat(39),
+                "f".repeat(41),
+            ] {
+                let mut m = Mock::default();
+                assert_eq!(
+                    restore_mock(&mut m, Some(&issuer), None, None),
+                    "expected a full tools issuer SHA"
+                );
+                assert!(m.actions.is_empty());
+            }
+            let mut m = Mock::default();
+            assert_eq!(
+                restore_mock(&mut m, Some(&"d".repeat(40)), None, None),
+                "unsupported Lake seed reader issuer without an installed archive"
+            );
+            assert_eq!(
+                m.actions,
+                ["resolve root", "read root/Meta/tools-release.json"]
+            );
+            m.stop = Some(3);
+            assert_eq!(restore_mock(&mut m, None, None, None), "injected");
+        }
+        #[test]
+        fn pinned_builtin_uses_package_but_installed_issuer_preserves_component() {
+            let other = "b".repeat(40);
+            for issuer in [CURRENT, HISTORICAL, other.as_str()] {
+                let mut m = Mock::pinned(issuer);
+                m.files.insert("helper".into(), vec![]);
+                assert_eq!(
+                    restore_mock(&mut m, Some(issuer), Some("helper"), Some("v7")),
+                    "exec error"
+                );
+                assert!(!m.actions.iter().any(|a| a == "git"));
+                let c = m.command.unwrap();
+                let expected = if issuer == other {
+                    PathBuf::from("root")
+                } else {
+                    PathBuf::from(format!("/bin/../lib/lake-seed/{issuer}"))
+                };
+                assert_eq!(c.get_program(), "python3");
+                let args = c.get_args().collect::<Vec<_>>();
+                assert_eq!(&args[..4], ["-I", "-B", "-c", READER].map(OsStr::new));
+                assert_eq!(
+                    args[4],
+                    expected
+                        .join("tools/scripts/worktree/lean_module_cache.py")
+                        .as_os_str()
+                );
+                assert_eq!(
+                    &args[5..],
+                    [
+                        "--repository",
+                        "root",
+                        "restore",
+                        "--lake-seed",
+                        "--targets-file",
+                        "targets",
+                        "--version",
+                        "v7"
+                    ]
+                    .map(OsStr::new)
+                );
+                let vars: BTreeMap<_, _> = c.get_envs().collect();
+                assert_eq!(
+                    vars[OsStr::new("COMPILER_CACHE_INSPECTOR_INPUTS")],
+                    Some(OsStr::new("{}"))
+                );
+                assert_eq!(
+                    vars[OsStr::new("COMPILER_CACHE_UTILITY_READER")],
+                    Some(OsStr::new("helper"))
+                );
+                assert_eq!(
+                    vars.get(OsStr::new("TRURETURING_COMPILER_CACHE_COMPONENT")),
+                    if issuer == other { None } else { Some(&None) }
+                );
+            }
+        }
+        #[test]
+        fn implicit_reader_projects_inputs_before_optional_utility_check() {
+            let mut m = Mock::pinned(HISTORICAL);
+            let pkg = PathBuf::from(format!("/bin/../lib/lake-seed/{CURRENT}"));
+            m.manifests.insert(
+                pkg.join("INPUTS.sha256"),
+                format!("{:x}  {REG}\n", Sha256::digest(b"r")),
+            );
+            m.files.insert(pkg.join(REG), b"r".to_vec());
+            assert_eq!(
+                restore_mock(&mut m, None, Some("missing"), None),
+                "utility reader must be a regular file"
+            );
+            assert!(m.command.is_none());
+            assert!(!m.actions.iter().any(|a| a.contains("tools-release.json")));
+            assert_eq!(m.actions.last().unwrap(), "probe missing");
+            assert_eq!(restore_mock(&mut m, None, None, None), "exec error");
+            let c = m.command.unwrap();
+            let vars: BTreeMap<_, _> = c.get_envs().collect();
+            assert_eq!(vars[OsStr::new("COMPILER_CACHE_UTILITY_READER")], None);
+            let actual: serde_json::Value = serde_json::from_str(
+                vars[OsStr::new("COMPILER_CACHE_INSPECTOR_INPUTS")]
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(actual, serde_json::json!({(REG):pkg.join(REG)}));
+            assert_eq!(c.get_args().count(), 11);
         }
     }
 }
