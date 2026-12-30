@@ -513,23 +513,80 @@ pub mod runtime {
         }
         Ok(0)
     }
-    #[cfg(not(verus_keep_ghost))]
-    pub fn run(args: &[OsString]) -> ExitCode {
-        let [flag, consumer] = args else {
-            eprintln!("usage: cold-compiler-support --sparse-consumer SHA");
-            return ExitCode::from(2);
-        };
-        if flag != "--sparse-consumer" {
-            eprintln!("usage: cold-compiler-support --sparse-consumer SHA");
-            return ExitCode::from(2);
-        }
-        match support(&mut Native, consumer.as_encoded_bytes()) {
-            Ok(code) => ExitCode::from(code),
-            Err(error) => {
-                eprintln!("cold-compiler-support: {error}");
-                ExitCode::FAILURE
+
+    const USAGE: &str = "usage: cold-compiler-support --sparse-consumer SHA";
+    const PREFIX: &str = "cold-compiler-support: ";
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Console:Checkout + Remote<Error=Self::Fault> {
+        type Arg;
+        spec fn bytes(a:&Self::Arg)->Seq<u8>;
+        spec fn usage_sent(self,text:Seq<char>)->Self;
+        spec fn reported(self,prefix:Seq<char>,error:Self::Fault)->Self;
+        fn encoded(a:&Self::Arg)->(b:&[u8]) ensures b@==Self::bytes(a);
+        fn usage(&mut self,text:&str) ensures *final(self)==old(self).usage_sent(text@);
+        fn report(&mut self,prefix:&str,error:Self::Fault) ensures *final(self)==old(self).reported(prefix@,error);
+    }
+
+    spec fn completed<C:Console>(io:C,args:Seq<C::Arg>)->(C,u8) {
+        if args.len()!=2 || C::bytes(&args[0])!="--sparse-consumer".spec_bytes() {
+            (io.usage_sent(USAGE@),2u8)
+        } else {
+            match supported(io,C::bytes(&args[1])) {
+                (out,Ok(code))=>(out,code),
+                (out,Err(e))=>(out.reported(PREFIX@,e),1u8),
             }
         }
+    }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait Console: Checkout + Remote<Error = Self::Fault> {
+        type Arg;
+        fn encoded(a: &Self::Arg) -> &[u8];
+        fn usage(&mut self, text: &str);
+        fn report(&mut self, prefix: &str, error: Self::Fault);
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Console for Native {
+        type Arg = OsString;
+        // verus-boundary be9d530982ac191b84157eeceb7ae1f2f22ec923a63850c79ff51bfdfe369621 Borrow the OS argument encoding on Unix without replacing non-UTF-8 bytes.
+        fn encoded(a: &OsString) -> &[u8] {
+            a.as_encoded_bytes()
+        }
+        // verus-boundary b759ed73f3074b1ba16af6a5e4d98e3b7b889f181538cf85ac02b16ba3ee7ecc Print the supplied usage line to the existing standard error stream.
+        fn usage(&mut self, text: &str) {
+            eprintln!("{text}");
+        }
+        // verus-boundary 07eaf750a6faacc82609799844f7469a4f13f05df2b4374e851093936caa94af Print the supplied diagnostic prefix and native I/O error on one standard error line.
+        fn report(&mut self, prefix: &str, error: io::Error) {
+            eprintln!("{prefix}{error}");
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(rc=>ensures
+        (*final(io),rc)==completed(*old(io),args@)
+    ))]
+    fn command<C: Console>(io: &mut C, args: &[C::Arg]) -> u8 {
+        if args.len() != 2 || !equal_bytes(C::encoded(&args[0]), "--sparse-consumer".as_bytes()) {
+            io.usage(USAGE);
+            return 2;
+        }
+        match support(io, C::encoded(&args[1])) {
+            Ok(code) => code,
+            Err(error) => {
+                io.report(PREFIX, error);
+                1
+            }
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 503caca0985651cf058c88b010c62635c6b5f7aeb9cbc865d5cd3b7b0df86a7f Supply native services and the original argument slice, then convert the verified byte directly to a platform exit code.
+    pub fn run(args: &[OsString]) -> ExitCode {
+        ExitCode::from(command(&mut Native, args))
     }
 
     #[cfg(test)]
@@ -654,6 +711,7 @@ pub mod runtime {
 
         #[derive(Debug)]
         enum Event {
+            Diagnostic(&'static str),
             Repository(io::Result<String>),
             Capture(
                 &'static str,
@@ -969,6 +1027,70 @@ pub mod runtime {
                 assert_eq!(support(&mut s, CONSUMER).unwrap(), want);
                 s.done();
             }
+        }
+
+        impl Console for Script {
+            type Arg = OsString;
+            fn encoded(a: &OsString) -> &[u8] {
+                Native::encoded(a)
+            }
+            fn usage(&mut self, text: &str) {
+                let Event::Diagnostic(expected) = self.take() else {
+                    panic!("expected usage")
+                };
+                assert_eq!(text, expected);
+            }
+            fn report(&mut self, prefix: &str, error: io::Error) {
+                let Event::Diagnostic(expected) = self.take() else {
+                    panic!("expected diagnostic")
+                };
+                assert_eq!(format!("{prefix}{error}"), expected);
+            }
+        }
+        #[test]
+        fn wrong_arity_or_flag_prints_usage_once_without_observing_the_checkout() {
+            use std::os::unix::ffi::OsStringExt;
+            for args in [
+                vec![],
+                vec!["--sparse-consumer".into()],
+                vec!["--sparse-consumer".into(), "a".into(), "b".into()],
+                vec!["--sparse-Consumer".into(), "a".into()],
+                vec![OsString::from_vec(vec![255]), "a".into()],
+            ] {
+                let mut s = Script(
+                    [Event::Diagnostic(
+                        "usage: cold-compiler-support --sparse-consumer SHA",
+                    )]
+                    .into(),
+                );
+                assert_eq!(command(&mut s, &args), 2);
+                s.done();
+            }
+        }
+        #[test]
+        fn command_preserves_success_and_child_status_and_reports_only_io_failures() {
+            let args = [
+                OsString::from("--sparse-consumer"),
+                String::from_utf8(CONSUMER.to_vec()).unwrap().into(),
+            ];
+            let mut s = selected(0, CONSUMER);
+            enable(&mut s, Ok(()));
+            assert_eq!(command(&mut s, &args), 0);
+            s.done();
+            let mut s = selected(47, b"bad");
+            assert_eq!(command(&mut s, &args), 47);
+            s.done();
+            let mut s = checkout(true);
+            s.0.extend([
+                Event::Capture(
+                    "git",
+                    &["rev-parse", "HEAD"],
+                    Err(io::Error::other("read head")),
+                ),
+                Event::Diagnostic("cold-compiler-support: read head"),
+            ]);
+            assert_eq!(command(&mut s, &args), 1);
+            s.done();
         }
     }
 }
