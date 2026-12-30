@@ -11275,6 +11275,311 @@ fn read_splits<V: SplitRow + for<'a> ArchiveRow<'a>, I: SplitSource<V>>(
     Ok(splits)
 }
 
+// IndexMut can materialize a missing field even when the next check fails.
+// Keep the resulting plan in every outcome, including the first error.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Expansion:SplitRow+ManifestValue {
+    type Groups;
+    spec fn group_order(rows:Map<String,Self>)->Seq<(String,Self)>;
+    spec fn groups_left(it:&Self::Groups)->Seq<(String,Self)>;
+    spec fn set_json(&self,key:PathText,value:Self)->Self;
+    spec fn without(&self,key:PathText)->Self;
+    spec fn string_value(value:PathText)->Self;
+    spec fn hash_input(schema:&Self,kind:PathText,lib:&Self,inputs:Seq<Self>)->Self;
+    spec fn shard_value(names:Seq<&str>,fp:PathText,key:PathText,kind:PathText)->Self;
+    fn split_groups(rows:Materialized<Self>)->(it:Self::Groups)
+        ensures Self::groups_left(&it)==Self::group_order(rows@),
+            rows@.dom()==Self::groups_left(&it).map_values(|p:(String,Self)| p.0).to_set(),
+            forall|i:int| 0<=i<Self::groups_left(&it).len() ==>
+                rows@[(#[trigger] Self::groups_left(&it)[i]).0]==Self::groups_left(&it)[i].1,
+            forall|i:int,j:int| 0<=i<j<Self::groups_left(&it).len() ==>
+                (#[trigger] Self::groups_left(&it)[i]).0@!=(#[trigger] Self::groups_left(&it)[j]).0@ &&
+                crate::compiler_keys::runtime::before(Self::groups_left(&it)[i].0@,Self::groups_left(&it)[j].0@);
+    fn next_group(it:&mut Self::Groups)->(out:Option<(String,Self)>)
+        ensures match out {
+            None=>Self::groups_left(old(it)).len()==0,
+            Some(pair)=>Self::groups_left(old(it)).len()>0 && pair==Self::groups_left(old(it))[0]
+                && Self::groups_left(final(it))==Self::groups_left(old(it)).drop_first(),
+        };
+    fn edit<'a>(&'a mut self,key:&str)->(r:&'a mut Self)
+        ensures *r==*old(self).at(key@),*final(self)==old(self).set_json(key@,*final(r));
+    fn remove_group(&mut self,group:&str)->(r:Option<bool>)
+        ensures r==if old(self).object(){Some(old(self).item(group@).is_some())}else{None},
+            *final(self)==if r==Some(true){old(self).without(group@)}else{*old(self)};
+    fn json_name(value:&str)->(s:Self) ensures s==Self::string_value(value@);
+    fn child_input(schema:&Self,kind:&str,lib:&Self,inputs:Vec<Self>)->(v:Self)
+        ensures v==Self::hash_input(schema,kind@,lib,inputs@);
+    fn child_row(names:&[&str],fp:&str,key:&str,kind:&str)->(v:Self)
+        ensures v==Self::shard_value(names@,fp@,key@,kind@);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Expansion: SplitRow + ManifestValue {
+    type Groups;
+    fn split_groups(rows: Materialized<Self>) -> Self::Groups;
+    fn next_group(it: &mut Self::Groups) -> Option<(String, Self)>;
+    fn edit<'a>(&'a mut self, key: &str) -> &'a mut Self;
+    fn remove_group(&mut self, group: &str) -> Option<bool>;
+    fn json_name(value: &str) -> Self;
+    fn child_input(schema: &Self, kind: &str, lib: &Self, inputs: Vec<Self>) -> Self;
+    fn child_row(names: &[&str], fp: &str, key: &str, kind: &str) -> Self;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn child_key(version:PathText,child:PathText)->PathText{
+    version+"-"@+child+".tar.gz"@
+}
+spec fn child_members<'a,V:Expansion>(plan:&V,version:PathText,child:PathText,list:&'a V)
+    ->RestoreResult<V,(Seq<&'a str>,PathText)>{
+    match list.list(){
+        None=>Err(V::diagnostic("invalid shard members"@)),
+        Some(items)=>match module_strings(Seq::empty(),items@){
+            None=>Err(V::diagnostic("invalid member"@)),
+            Some(raw)=>{
+                let names=V::sorted_modules(raw);
+                let key=child_key(version,child);
+                if names.len()>0 && child.len()>0 && !split_duplicate(names)
+                    && plan.at("shards"@).item(child) is None && key.len()<=512 {
+                    Ok((names,key))
+                }else{Err(V::diagnostic("invalid child shard "@+child))}
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    child_members(plan,version@,child@,list)==match out{Ok((ns,k))=>Ok((ns@,k@)),Err(e)=>Err(e)},
+))]
+fn checked_child<'a, V: Expansion + ArchiveRow<'a>>(
+    plan: &V, version: &str, child: &str, list: &'a V,
+) -> RestoreResult<V, (Vec<&'a str>, String)> {
+    let Some(items) = list.array() else { return Err(V::problem("invalid shard members")) };
+    let mut names = Vec::new();
+    if !append_modules(&mut names, items) {
+        return Err(V::problem("invalid member"));
+    }
+    V::order_modules(&mut names);
+    let mut key = version.to_string();
+    key.push_str("-");
+    key.push_str(child);
+    key.push_str(".tar.gz");
+    if !child_allowed(
+        !names.is_empty() && !child.is_empty(),
+        repeated_module(&names),
+        plan.get_field("shards").has_field(child),
+        key.chars().count(),
+    ) {
+        return Err(V::named_error("invalid child shard ", child));
+    }
+    Ok((names, key))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn member_write<V:Expansion>(
+    plan:V,group:PathText,child:PathText,name:PathText,
+)->(V,RestoreResult<V,V>){
+    let targets=plan.at("targets"@);
+    let target=targets.at(name);
+    let touched=plan.set_json("targets"@,targets.set_json(name,*target));
+    if !(target.at("shard"@).as_name() matches Some(s) && s@==group){
+        (touched,Err(V::diagnostic("split target belongs to another group"@)))
+    }else{match target.at("key"@).as_name(){
+        None=>(touched,Err(V::diagnostic("invalid key"@))),
+        Some(key)=>{
+            let updated=target.set_json("shard"@,V::string_value(child));
+            (plan.set_json("targets"@,targets.set_json(name,updated)),Ok(V::pair(name,key@)))
+        }
+    }}
+}
+
+spec fn member_writes<V:Expansion>(
+    plan:V,group:PathText,child:PathText,pairs:Seq<V>,left:Seq<&str>,
+)->(V,RestoreResult<V,Seq<V>>) decreases left.len(){
+    if left.len()==0{(plan,Ok(pairs))}
+    else{match member_write(plan,group,child,left[0]@){
+        (p,Err(e))=>(p,Err(e)),
+        (p,Ok(pair))=>member_writes(p,group,child,pairs.push(pair),left.drop_first()),
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match member_write(*old(plan),group@,child@,name@) {
+        (p,Ok(pair))=>*final(plan)==p && out==Ok(()) && final(inputs)@==old(inputs)@.push(pair),
+        (p,Err(e))=>*final(plan)==p && out==Err(e) && final(inputs)@==old(inputs)@,
+    },
+))]
+fn assign_member<V: Expansion>(
+    plan: &mut V, group: &str, child: &str, name: &str, inputs: &mut Vec<V>,
+) -> RestoreResult<V, ()> {
+    let target = plan.edit("targets").edit(name);
+    if !matches!(target.text_field("shard"), Some(owner) if owner == group) {
+        return Err(V::problem("split target belongs to another group"));
+    }
+    let Some(key) = target.text_field("key") else { return Err(V::problem("invalid key")) };
+    inputs.push(V::split_key(name, key));
+    *target.edit("shard") = V::json_name(child);
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(plan),match out{Err(e)=>Err(e),Ok(pairs)=>Ok(pairs@)})
+        ==member_writes(*old(plan),group@,child@,Seq::empty(),names@),
+))]
+fn assign_members<V: Expansion>(
+    plan: &mut V, group: &str, child: &str, names: &[&str],
+) -> RestoreResult<V, Vec<V>> {
+    let mut inputs = Vec::new();
+    let mut left = names;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant member_writes(*old(plan),group@,child@,Seq::empty(),names@)
+            ==member_writes(*plan,group@,child@,inputs@,left@),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        assign_member(plan, group, child, left[0], &mut inputs)?;
+        left = &left[1..];
+    }
+    Ok(inputs)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn expanded_child<V:Expansion,I:SplitSource<V>>(
+    io:I,plan:V,version:PathText,group:PathText,child:PathText,list:&V,
+)->(I,V,RestoreResult<V,()>){
+    match child_members(&plan,version,child,list){
+        Err(e)=>(io,plan,Err(e)),
+        Ok((names,key))=>match member_writes(plan,group,child,Seq::empty(),names){
+            (p,Err(e))=>(io,p,Err(e)),
+            (p,Ok(inputs))=>match io.hashed(&V::hash_input(
+                p.at("schema"@),"compiler"@,p.at("mathlib"@),inputs,
+            )){
+                (a,Err(e))=>(a,p,Err(e)),
+                (a,Ok(fp))=>{
+                    let row=V::shard_value(names,fp@,key,"compiler"@);
+                    let shards=p.at("shards"@).set_json(child,row);
+                    (a,p.set_json("shards"@,shards),Ok(()))
+                }
+            }
+        }
+    }
+}
+
+spec fn expanded_children<V:Expansion,I:SplitSource<V>>(
+    io:I,plan:V,version:PathText,group:PathText,left:ManifestRows<V>,
+)->(I,V,RestoreResult<V,()>) decreases left.len(){
+    if left.len()==0{(io,plan,Ok(()))}
+    else{match expanded_child(io,plan,version,group,left[0].0@,left[0].1){
+        (a,p,Err(e))=>(a,p,Err(e)),
+        (a,p,Ok(()))=>expanded_children(a,p,version,group,left.drop_first()),
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),*final(plan),out)==expanded_child(*old(io),*old(plan),version@,group@,child@,list),
+))]
+fn expand_child<'a, V: Expansion + ArchiveRow<'a>, I: SplitSource<V>>(
+    io: &mut I, plan: &mut V, version: &str, group: &str, child: &str, list: &'a V,
+) -> RestoreResult<V, ()> {
+    let (names, key) = checked_child(plan, version, child, list)?;
+    let inputs = assign_members(plan, group, child, &names)?;
+    let fp = io.split_hash(&V::child_input(
+        plan.get_field("schema"), "compiler", plan.get_field("mathlib"), inputs,
+    ))?;
+    *plan.edit("shards").edit(child) = V::child_row(&names, fp.as_str(), key.as_str(), "compiler");
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn expanded_group<V:Expansion+for<'a> ArchiveRow<'a>,I:SplitSource<V>>(
+    io:I,plan:V,version:PathText,group:PathText,layout:&V,
+)->(I,V,RestoreResult<V,()>){
+    let shards=plan.at("shards"@);
+    let touched=plan.set_json("shards"@,*shards);
+    if !shards.object(){(io,touched,Err(V::diagnostic("invalid shards"@)))}
+    else if shards.item(group) is None{(io,touched,Err(V::diagnostic("missing split group"@)))}
+    else{
+        let p=plan.set_json("shards"@,shards.without(group));
+        match layout.selected_rows(){
+            None=>(io,p,Err(V::diagnostic("invalid split layout"@))),
+            Some(rows)=>expanded_children(io,p,version,group,rows),
+        }
+    }
+}
+
+spec fn expanded_groups<V:Expansion+for<'a> ArchiveRow<'a>,I:SplitSource<V>>(
+    io:I,plan:V,version:PathText,left:Seq<(String,V)>,
+)->(I,V,RestoreResult<V,()>) decreases left.len(){
+    if left.len()==0{(io,plan,Ok(()))}
+    else{match expanded_group(io,plan,version,left[0].0@,&left[0].1){
+        (a,p,Err(e))=>(a,p,Err(e)),
+        (a,p,Ok(()))=>expanded_groups(a,p,version,left.drop_first()),
+    }}
+}
+
+spec fn expansion<V:Expansion+for<'a> ArchiveRow<'a>,I:SplitSource<V>>(
+    io:I,plan:V,splits:Map<String,V>,
+)->(I,V,RestoreResult<V,()>){
+    let field=if plan.item("mathlib_version"@) is Some{"mathlib_version"@}else{"mathlib"@};
+    match plan.at(field).as_name(){
+        None=>(io,plan,Err(V::diagnostic("missing mathlib version"@))),
+        Some(version)=>expanded_groups(io,plan,version@,V::group_order(splits)),
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),*final(plan),out)==expanded_group(*old(io),*old(plan),version@,group@,layout),
+))]
+fn expand_group<V: Expansion + for<'a> ArchiveRow<'a>, I: SplitSource<V>>(
+    io: &mut I, plan: &mut V, version: &str, group: &str, layout: &V,
+) -> RestoreResult<V, ()> {
+    match plan.edit("shards").remove_group(group) {
+        None => return Err(V::problem("invalid shards")),
+        Some(false) => return Err(V::problem("missing split group")),
+        Some(true) => {}
+    }
+    let Some(mut rows) = layout.selected_entries() else { return Err(V::problem("invalid split layout")) };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant expanded_group(*old(io),*old(plan),version@,group@,layout)
+            ==expanded_children(*io,*plan,version@,group@,V::unread(&rows)),
+        decreases V::unread(&rows).len(),
+    ))]
+    loop {
+        let Some((child, list)) = V::next_selected(&mut rows) else { return Ok(()) };
+        expand_child(io, plan, version, group, child.as_str(), list)?;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),*final(plan),out)==expansion(*old(io),*old(plan),splits@),
+))]
+fn expand_splits<V: Expansion + for<'a> ArchiveRow<'a>, I: SplitSource<V>>(
+    io: &mut I, plan: &mut V, splits: Materialized<V>,
+) -> RestoreResult<V, ()> {
+    let field = if plan.has_field("mathlib_version") { "mathlib_version" } else { "mathlib" };
+    let Some(version) = plan.text_field(field) else { return Err(V::problem("missing mathlib version")) };
+    let version = version.to_string();
+    let mut groups = V::split_groups(splits);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant expansion(*old(io),*old(plan),splits@)
+            ==expanded_groups(*io,*plan,version@,V::groups_left(&groups)),
+        decreases V::groups_left(&groups).len(),
+    ))]
+    loop {
+        let Some((group, layout)) = V::next_group(&mut groups) else { return Ok(()) };
+        expand_group(io, plan, version.as_str(), group.as_str(), &layout)?;
+    }
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -15517,55 +15822,267 @@ pub mod runtime {
         Ok(())
     }
 
+    impl Expansion for Value {
+        type Groups = std::collections::btree_map::IntoIter<String, Value>;
+
+        // verus-boundary 88736ab8359c04ea3da160433890be62aebd3f7dd0278c779ce1d7ff5014c563 Consume the original BTreeMap using its native ascending, unique-key iterator.
+        fn split_groups(rows: Materialized<Value>) -> Self::Groups {
+            rows.into_iter()
+        }
+        // verus-boundary 1fe5f7437a6fd8960bf0f5f3d55242e70981ca038a78874f46e29febbbcb5e37 Advance the owned BTreeMap iterator by one group and layout.
+        fn next_group(it: &mut Self::Groups) -> Option<(String, Value)> {
+            it.next()
+        }
+        // verus-boundary 19325f391385240258941531bc623615b3c9eab6d2f237fb9caa65511b531058 Expose serde_json mutable string indexing, including insertion of null for an absent key.
+        fn edit<'a>(&'a mut self, key: &str) -> &'a mut Value {
+            &mut self[key]
+        }
+        // verus-boundary f9dbeedef0b9ad8d1091004c38cd724f1498cfdff18fa2c61b9343ceb33e8cbf Observe the native object and the presence of its removed entry, including a stored null.
+        fn remove_group(&mut self, group: &str) -> Option<bool> {
+            self.as_object_mut().map(|rows| rows.remove(group).is_some())
+        }
+        // verus-boundary 50046f886201d89400454ec3d3aea9ea5d00893ea522d7f24f3536810fd93100 Encode the supplied shard name as a JSON string.
+        fn json_name(value: &str) -> Value {
+            json!(value)
+        }
+        // verus-boundary a1f9d0e8132d5ed7611235a361919f717139e9746c5f23a3da1694b9552d665a Construct the original nested fingerprint input from the supplied domain fields and ordered pairs.
+        fn child_input(schema: &Value, kind: &str, lib: &Value, inputs: Vec<Value>) -> Value {
+            json!([[schema, kind], lib, inputs])
+        }
+        // verus-boundary c77bf965f1cb96fb7aa504dbeb63d7220a2c6a9908786f24122abfc94e65d50b Encode the supplied members, fingerprint, asset key in both slots, and artifact kind in the shard JSON.
+        fn child_row(names: &[&str], fp: &str, key: &str, kind: &str) -> Value {
+            json!({"members":names,"fingerprint":fp,"asset":key,"key":key,"artifact_kind":kind})
+        }
+    }
+
+    // verus-boundary fd93ad4c67c7e0ad4b027fb001ee18aaf78569f6a1c751d0f75d7e5efa50d8fc Forward the original mutable plan and owned layouts to expand_splits with the native fingerprint provider.
     pub(crate) fn expand(plan: &mut Value, splits: BTreeMap<String, Value>) -> Result<()> {
-        use crate::staged_compiler::runtime::fingerprint;
-        let version = plan
-            .get("mathlib_version")
-            .unwrap_or(&plan["mathlib"])
-            .as_str()
-            .ok_or("missing mathlib version")?
-            .to_owned();
-        for (group, layout) in splits {
-            plan["shards"]
-                .as_object_mut()
-                .ok_or("invalid shards")?
-                .remove(&group)
-                .ok_or("missing split group")?;
-            for (child, list) in layout.as_object().ok_or("invalid split layout")? {
-                let mut names = list
-                    .as_array()
-                    .ok_or("invalid shard members")?
-                    .iter()
-                    .map(|n| n.as_str().ok_or("invalid member"))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                names.sort_unstable();
-                let key = format!("{version}-{child}.tar.gz");
-                if !child_allowed(
-                    !names.is_empty() && !child.is_empty(),
-                    names.windows(2).any(|pair| pair[0] == pair[1]),
-                    plan["shards"].get(child).is_some(),
-                    key.chars().count(),
-                ) {
-                    return Err(format!("invalid child shard {child}").into());
-                }
-                let mut inputs = Vec::new();
-                for name in &names {
-                    let target = &mut plan["targets"][*name];
-                    if target["shard"] != group {
-                        return Err("split target belongs to another group".into());
-                    }
-                    inputs.push(json!([name, field(target, "key")?]));
-                    target["shard"] = json!(child);
-                }
-                let fp = fingerprint(&json!([
-                    [plan["schema"], "compiler"],
-                    plan["mathlib"],
-                    inputs
-                ]))?;
-                plan["shards"][child] = json!({"members":names,"fingerprint":fp,"asset":key,"key":key,"artifact_kind":"compiler"});
+        expand_splits(&mut UnitReceipts, plan, splits)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct ExpansionProbe {
+        inputs: Vec<Value>,
+        fail_at: Option<usize>,
+    }
+
+    #[cfg(test)]
+    impl ExpansionProbe {
+        fn plan() -> Value {
+            json!({"schema":3,"mathlib":"rev","mathlib_version":"v",
+            "shards":{"P":{},"Q":null},
+            "targets":{"A":{"key":"a","shard":"P"},"B":{"key":"b","shard":"P"},"C":{"key":"c","shard":"Q"}}})
+        }
+        fn groups(layout: Value) -> Materialized<Value> {
+            BTreeMap::from([("P".to_owned(), layout)])
+        }
+    }
+
+    #[cfg(test)]
+    impl UnitReleases<Value> for ExpansionProbe {
+        fn lookup(&mut self, _: &str) -> Result<Option<Value>> {
+            panic!("unexpected release lookup")
+        }
+    }
+
+    #[cfg(test)]
+    impl SplitSource<Value> for ExpansionProbe {
+        fn split_hash(&mut self, key: &Value) -> Result<String> {
+            self.inputs.push(key.clone());
+            if self.fail_at == Some(self.inputs.len()) {
+                return Err("fingerprint failed".into());
             }
+            Ok(format!("fp{}", self.inputs.len()))
+        }
+        fn split_tags(&mut self, _: &Value) -> Result<Vec<String>> {
+            panic!("unexpected tag lookup")
+        }
+        fn split_bytes(&mut self, _: &Value) -> Result<Vec<u8>> {
+            panic!("unexpected download")
+        }
+        fn split_json(&mut self, _: &[u8]) -> Result<Value> {
+            panic!("unexpected decoding")
+        }
+    }
+
+    #[test]
+    fn worker_archive_expand_versions_and_order() -> Result<()> {
+        let mut plan = ExpansionProbe::plan();
+        let mut groups = ExpansionProbe::groups(json!({"x":["B","A"]}));
+        groups.insert("Q".to_owned(), json!({"q":["C"]}));
+        groups.insert("x".to_owned(), json!({"z":["A"]}));
+        let mut io = ExpansionProbe::default();
+        expand_splits(&mut io, &mut plan, groups)?;
+        assert_eq!(
+            io.inputs,
+            vec![
+                json!([[3, "compiler"], "rev", [["A", "a"], ["B", "b"]]]),
+                json!([[3, "compiler"], "rev", [["C", "c"]]]),
+                json!([[3, "compiler"], "rev", [["A", "a"]]]),
+            ]
+        );
+        assert_eq!(
+            plan["targets"],
+            json!({"A":{"key":"a","shard":"z"},"B":{"key":"b","shard":"x"},"C":{"key":"c","shard":"q"}})
+        );
+        assert_eq!(
+            plan["shards"],
+            json!({
+                "q":{"members":["C"],"fingerprint":"fp2","asset":"v-q.tar.gz","key":"v-q.tar.gz","artifact_kind":"compiler"},
+                "z":{"members":["A"],"fingerprint":"fp3","asset":"v-z.tar.gz","key":"v-z.tar.gz","artifact_kind":"compiler"}
+            })
+        );
+        let mut plan = ExpansionProbe::plan();
+        plan.as_object_mut().unwrap().remove("mathlib_version");
+        expand(&mut plan, ExpansionProbe::groups(json!({"P":["B","A"]})))?;
+        let input = json!([[3, "compiler"], "rev", [["A", "a"], ["B", "b"]]]);
+        let fp = crate::staged_compiler::runtime::fingerprint(&input)?;
+        assert_eq!(
+            plan["shards"]["P"],
+            json!({"members":["A","B"],"fingerprint":fp,"asset":"rev-P.tar.gz","key":"rev-P.tar.gz","artifact_kind":"compiler"})
+        );
+        for invalid in [Value::Null, json!(0)] {
+            plan["mathlib_version"] = invalid;
+            let before = plan.clone();
+            assert_eq!(
+                expand(&mut plan, BTreeMap::new()).unwrap_err().to_string(),
+                "missing mathlib version"
+            );
+            assert_eq!(plan, before);
         }
         Ok(())
+    }
+
+    #[test]
+    fn worker_archive_expand_group_and_member_errors() {
+        let mut io = ExpansionProbe::default();
+        let mut plan = json!({"mathlib":"rev"});
+        assert_eq!(
+            expand_splits(&mut io, &mut plan, ExpansionProbe::groups(Value::Null))
+                .unwrap_err()
+                .to_string(),
+            "invalid shards"
+        );
+        assert_eq!(plan, json!({"mathlib":"rev","shards":null}));
+        plan["shards"] = json!({});
+        assert_eq!(
+            expand_splits(&mut io, &mut plan, ExpansionProbe::groups(Value::Null))
+                .unwrap_err()
+                .to_string(),
+            "missing split group"
+        );
+        for (layout, error) in [
+            (Value::Null, "invalid split layout"),
+            (json!({"x":false}), "invalid shard members"),
+            (json!({"Q":["A","A",42]}), "invalid member"),
+            (json!({"x":[]}), "invalid child shard x"),
+            (json!({"":["A"]}), "invalid child shard "),
+            (json!({"x":["A","B","A"]}), "invalid child shard x"),
+            (json!({"Q":["A"]}), "invalid child shard Q"),
+        ] {
+            let mut plan = ExpansionProbe::plan();
+            let mut expected = plan.clone();
+            expected["shards"] = json!({"Q":null});
+            assert_eq!(
+                expand_splits(&mut io, &mut plan, ExpansionProbe::groups(layout))
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(plan, expected);
+        }
+        assert!(io.inputs.is_empty());
+    }
+
+    #[test]
+    fn worker_archive_expand_unicode_key_limit() -> Result<()> {
+        let mut io = ExpansionProbe::default();
+        let mut plan = ExpansionProbe::plan();
+        let child = "甲".repeat(503);
+        let key = format!("v-{child}.tar.gz");
+        assert_eq!(key.chars().count(), 512);
+        expand_splits(
+            &mut io,
+            &mut plan,
+            ExpansionProbe::groups(json!({(&child):["A"]})),
+        )?;
+        assert_eq!(plan["shards"][&child]["asset"], key);
+        let mut plan = ExpansionProbe::plan();
+        let long = format!("{child}甲");
+        let err = expand_splits(
+            &mut io,
+            &mut plan,
+            ExpansionProbe::groups(json!({(&long):["A"]})),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), format!("invalid child shard {long}"));
+        assert_eq!(plan["shards"], json!({"Q":null}));
+        assert_eq!(plan["targets"]["A"]["shard"], "P");
+        assert_eq!(io.inputs.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_expand_partial_writes_and_hash_failure() {
+        let mut io = ExpansionProbe::default();
+        let mut plan = json!({"mathlib":"rev","shards":{"P":null}});
+        let owner_error = "split target belongs to another group";
+        assert_eq!(
+            expand_splits(
+                &mut io,
+                &mut plan,
+                ExpansionProbe::groups(json!({"x":["D"]}))
+            )
+            .unwrap_err()
+            .to_string(),
+            owner_error
+        );
+        assert_eq!(
+            plan,
+            json!({"mathlib":"rev","shards":{},"targets":{"D":null}})
+        );
+        for (owner, error) in [("Q", owner_error), ("P", "invalid key")] {
+            let mut plan = ExpansionProbe::plan();
+            plan["targets"]["B"] = json!({"key":null,"shard":owner});
+            let mut expected = plan.clone();
+            expected["shards"] = json!({"Q":null});
+            expected["targets"]["A"]["shard"] = json!("x");
+            assert_eq!(
+                expand_splits(
+                    &mut io,
+                    &mut plan,
+                    ExpansionProbe::groups(json!({"x":["B","A"],"y":[]}))
+                )
+                .unwrap_err()
+                .to_string(),
+                error
+            );
+            assert_eq!(plan, expected);
+        }
+        assert!(io.inputs.is_empty());
+        let mut plan = ExpansionProbe::plan();
+        io.fail_at = Some(2);
+        let groups = ExpansionProbe::groups(json!({"y":["B"],"x":["A"],"z":[]}));
+        assert_eq!(
+            expand_splits(&mut io, &mut plan, groups)
+                .unwrap_err()
+                .to_string(),
+            "fingerprint failed"
+        );
+        assert_eq!(
+            io.inputs,
+            vec![
+                json!([[3, "compiler"], "rev", [["A", "a"]]]),
+                json!([[3, "compiler"], "rev", [["B", "b"]]])
+            ]
+        );
+        assert_eq!(
+            plan["shards"],
+            json!({"Q":null,"x":{"members":["A"],"fingerprint":"fp1","asset":"v-x.tar.gz","key":"v-x.tar.gz","artifact_kind":"compiler"}})
+        );
+        assert_eq!(plan["targets"]["A"]["shard"], "x");
+        assert_eq!(plan["targets"]["B"]["shard"], "y");
     }
 
     struct AssetRange {
