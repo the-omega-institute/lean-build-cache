@@ -44,19 +44,32 @@ pub fn source_attempt(
     same_run && same_attempt && pr_event && same_head && same_workflow
 }
 
-#[cfg(not(verus_keep_ghost))]
 pub mod runtime {
+    #[cfg(not(verus_keep_ghost))]
     use super::{PrState, pr_state, source_attempt};
-    use crate::{git, policy};
+    #[cfg(not(verus_keep_ghost))]
+    use crate::git;
+    use crate::publication_policy::{commit_id, equal_bytes};
+    #[cfg(not(verus_keep_ghost))]
     use serde_json::{Value, json};
+    #[cfg(not(verus_keep_ghost))]
     use std::env;
+    #[cfg(not(verus_keep_ghost))]
     use std::error::Error;
+    #[cfg(not(verus_keep_ghost))]
     use std::ffi::OsStr;
+    #[cfg(not(verus_keep_ghost))]
     use std::path::Path;
+    #[cfg(not(verus_keep_ghost))]
     use std::process::Command;
+    #[cfg(verus_keep_ghost)]
+    use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
+    #[cfg(not(verus_keep_ghost))]
     type Outcome<T> = Result<T, Box<dyn Error>>;
+    #[cfg(not(verus_keep_ghost))]
     const WORKFLOW: &str = ".github/workflows/lean-cache-publish.yml";
+    #[cfg(not(verus_keep_ghost))]
     const SOURCE_FIELDS: [&str; 8] = [
         "repository",
         "pr",
@@ -68,6 +81,7 @@ pub mod runtime {
         "target_ref",
     ];
 
+    #[cfg(not(verus_keep_ghost))]
     fn require(value: bool, diagnostic: &'static str) -> Outcome<()> {
         if value {
             Ok(())
@@ -76,6 +90,7 @@ pub mod runtime {
         }
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub(crate) fn check_source(source: &Value) -> Outcome<()> {
         let fields = source.as_object().ok_or("invalid source identity fields")?;
         require(
@@ -128,10 +143,56 @@ pub mod runtime {
         require(check.status.success(), "invalid target ref")
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn revision(bytes:Seq<u8>)->bool{
+        bytes.len()==40 && (forall|i:int| 0<=i<bytes.len()==> (48<=#[trigger] bytes[i]<=57||97<=bytes[i]<=102))
+    }
+    spec fn nonzero(bytes:Seq<u8>)->bool{
+        revision(bytes) && exists|i:int| 0<=i<bytes.len() && #[trigger] bytes[i]!=48
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==nonzero(value.spec_bytes()),))]
     fn nonzero_oid(value: &str) -> bool {
-        policy::commit_id(value.as_bytes()) && value.bytes().any(|b| b != b'0')
+        let bytes = value.as_bytes();
+        if !commit_id(bytes) {
+            return false;
+        }
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=bytes.len(), bytes@==value.spec_bytes(),revision(bytes@),
+                forall|j:int|0<=j<i ==> #[trigger] bytes@[j]==48,
+            decreases bytes.len()-i,
+        ))]
+        while i < bytes.len() {
+            if bytes[i] != b'0' {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(nonzero(bytes@));}
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>
+        ensures
+            ok==((text matches Some(s) && s.spec_bytes()==expected.spec_bytes()) ||
+                 (digits matches Some(n) && n@==expected@)),
+    ))]
+    fn id_matches(text: Option<&str>, expected: &str, digits: Option<String>) -> bool {
+        if let Some(s) = text {
+            if equal_bytes(s.as_bytes(), expected.as_bytes()) {
+                return true;
+            }
+        }
+        match digits {
+            Some(n) => n.as_str() == expected,
+            None => false,
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
     fn api(repo: &str, path: &str) -> Outcome<Value> {
         // Keep the historical one-minute budget on each gh request. Python only supervises
         // the external process and inherits its streams. Rust parses and checks the response.
@@ -147,6 +208,7 @@ pub mod runtime {
         Ok(serde_json::from_slice(&child.stdout)?)
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn require_ancestor(
         repo: &str,
         ancestor: &str,
@@ -171,11 +233,17 @@ pub mod runtime {
         require(comparison["merge_base_commit"]["sha"] == ancestor, reason)
     }
 
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 424210666b1d1d11d8b27eb15b43d0780437284ef4afcefc13f58ea47154998e Forward the serde string and optional unsigned decimal representation to id_matches. The two JSON types are disjoint.
     pub(crate) fn same_id(value: &Value, expected: &str) -> bool {
-        value.as_str() == Some(expected)
-            || value.as_u64().is_some_and(|n| n.to_string() == expected)
+        id_matches(
+            value.as_str(),
+            expected,
+            value.as_u64().map(|n| n.to_string()),
+        )
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub fn context(root: &Path, mode: &OsStr) -> Outcome<Value> {
         let packing = mode == "pack";
         require(packing || mode == "prepare", "expected prepare or pack")?;
@@ -231,7 +299,7 @@ pub mod runtime {
         )?;
         let target_head = target["commit"]["sha"]
             .as_str()
-            .filter(|v| policy::commit_id(v.as_bytes()))
+            .filter(|v| commit_id(v.as_bytes()))
             .ok_or("protected target has no commit identity")?;
         require_ancestor(
             repo,
@@ -296,5 +364,48 @@ pub mod runtime {
             json!({"source":source,"runtime":{"ref":reference,"sha":sha,"workflow_ref":workflow_ref,
             "workflow_sha":sha,"run":env::var("GITHUB_RUN_ID")?,"attempt":env::var("GITHUB_RUN_ATTEMPT")?}}),
         )
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn commit_names_require_exactly_forty_lowercase_hex_digits_and_a_nonzero_byte() {
+            for i in 0..40 {
+                let mut v = "0".repeat(40);
+                v.replace_range(i..i + 1, "f");
+                assert!(nonzero_oid(&v));
+                v.replace_range(i..i + 1, "F");
+                assert!(!nonzero_oid(&v));
+            }
+            for s in [
+                "0".repeat(40),
+                "9".repeat(39),
+                "1".repeat(41),
+                "g".repeat(40),
+                "λ".repeat(20),
+            ] {
+                assert!(!nonzero_oid(&s));
+            }
+        }
+        #[test]
+        fn identity_accepts_literal_strings_or_the_exact_unsigned_decimal_representation() {
+            for (value, expected, ok) in [
+                (json!("01"), "01", true),
+                (json!(""), "", true),
+                (json!("α"), "α", true),
+                (json!("001"), "1", false),
+                (json!(1), "01", false),
+                (json!(1), "1", true),
+                (json!(u64::MAX), "18446744073709551615", true),
+                (json!(0), "0", true),
+                (json!(1.0), "1", false),
+                (json!(-1), "-1", false),
+                (Value::Null, "", false),
+                (json!(true), "true", false),
+                (json!([1]), "1", false),
+            ] {
+                assert_eq!(same_id(&value, expected), ok, "{value}");
+            }
+        }
     }
 }
