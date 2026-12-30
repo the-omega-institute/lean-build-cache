@@ -1150,25 +1150,256 @@ fn receipt(record: Value) {
     println!("LEAN_CACHE_FETCH {record}");
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn compatibility(component: &Path, args: &[OsString], legacy: bool) -> io::Result<ExitCode> {
-    if Path::new("Meta/tools-release.json").is_file() && Path::new("Makefile").is_file() {
-        let install = Command::new("make").arg("install-tools").status()?;
-        if !install.success() {
-            return Ok(ExitCode::from(install.code().unwrap_or(1) as u8));
+const COMPONENT: &str = "TRURETURING_COMPILER_CACHE_COMPONENT";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Legacy:Install {
+    type Dir;
+    type Command;
+    spec fn file(self,name:Text)->(Self,bool);
+    spec fn status(self,program:Text,target:Text)->(Self,Result<(bool,Option<i32>),Self::Error>);
+    spec fn command(program:Text,entry:Text,action:Text,args:Seq<Self::Arg>)->Self::Command;
+    spec fn component(cmd:Self::Command,key:Text,path:Option<Self::Dir>)->Self::Command;
+    spec fn executed(self,cmd:Self::Command)->(Self,Self::Error);
+
+    fn is_file(&mut self,name:&str)->(r:bool) ensures (*final(self),r)==old(self).file(name@);
+    fn make(&mut self,program:&str,target:&str)->(r:Result<(bool,Option<i32>),Self::Error>)
+        ensures (*final(self),r)==old(self).status(program@,target@);
+    fn reader(program:&str,entry:&str,action:&str,args:&[Self::Arg])->(cmd:Self::Command)
+        ensures cmd==Self::command(program@,entry@,action@,args@);
+    fn clear(cmd:&mut Self::Command,key:&str)
+        ensures *final(cmd)==Self::component(*old(cmd),key@,None);
+    fn set(cmd:&mut Self::Command,key:&str,path:&Self::Dir)
+        ensures *final(cmd)==Self::component(*old(cmd),key@,Some(*path));
+    fn exec(&mut self,cmd:Self::Command)->(e:Self::Error)
+        ensures (*final(self),e)==old(self).executed(cmd);
+}
+
+spec fn fallback<I:Legacy>(io:I,dir:I::Dir,args:Seq<I::Arg>,legacy:bool)->(I,Result<u8,I::Error>) {
+    let (a,manifest)=io.file("Meta/tools-release.json"@);
+    let (b,makefile)=if manifest {a.file("Makefile"@)} else {(a,false)};
+    let (c,status)=if makefile {b.status("make"@,"install-tools"@)} else {(b,Ok((true,None)))};
+    match status{
+        Err(e)=>(c,Err(e)),
+        Ok((false,code))=>(c,Ok(match code{Some(n)=>n as u8,None=>1u8})),
+        Ok((true,_))=>{
+            let cmd=I::command("/bin/bash"@,"tools/scripts/worktree/lean-cache-publish.sh"@,"fetch"@,args);
+            let path=if legacy {None} else {Some(dir)};
+            let (end,error)=c.executed(I::component(cmd,COMPONENT@,path));
+            (end,Err(error))
         }
     }
-    let mut reader = Command::new("/bin/bash");
-    reader
-        .arg("tools/scripts/worktree/lean-cache-publish.sh")
-        .arg("fetch")
-        .args(args);
-    if legacy {
-        reader.env_remove("TRURETURING_COMPILER_CACHE_COMPONENT");
-    } else {
-        reader.env("TRURETURING_COMPILER_CACHE_COMPONENT", component);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Legacy: Install {
+    type Dir;
+    type Command;
+    fn is_file(&mut self, name: &str) -> bool;
+    fn make(&mut self, program: &str, target: &str) -> Result<(bool, Option<i32>), Self::Error>;
+    fn reader(program: &str, entry: &str, action: &str, args: &[Self::Arg]) -> Self::Command;
+    fn clear(cmd: &mut Self::Command, key: &str);
+    fn set(cmd: &mut Self::Command, key: &str, path: &Self::Dir);
+    fn exec(&mut self, cmd: Self::Command) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==fallback(*old(io),*component,args@,legacy),
+))]
+fn compatibility<I: Legacy>(
+    io: &mut I,
+    component: &I::Dir,
+    args: &[I::Arg],
+    legacy: bool,
+) -> Result<u8, I::Error> {
+    if io.is_file("Meta/tools-release.json") && io.is_file("Makefile") {
+        let (success, code) = io.make("make", "install-tools")?;
+        if !success {
+            return Ok(match code {
+                Some(n) => n as u8,
+                None => 1,
+            });
+        }
     }
-    Err(reader.exec())
+    let mut reader = I::reader(
+        "/bin/bash",
+        "tools/scripts/worktree/lean-cache-publish.sh",
+        "fetch",
+        args,
+    );
+    if legacy {
+        I::clear(&mut reader, COMPONENT);
+    } else {
+        I::set(&mut reader, COMPONENT, component);
+    }
+    Err(io.exec(reader))
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Legacy for Native {
+    type Dir = PathBuf;
+    type Command = Command;
+    // verus-boundary 5126e79e8caedafb57b1b3f4f9c154791f6deb6e69f64178c1f0b2a999dac804 Forward the filesystem regular-file query.
+    fn is_file(&mut self, name: &str) -> bool {
+        Path::new(name).is_file()
+    }
+    // verus-boundary 04d0be261a81321fe68a24ca9ef8c67a8934dc3a4a8ef1e0b8147d5615b765c1 Run the supplied install command and return its raw process status and code.
+    fn make(&mut self, program: &str, target: &str) -> io::Result<(bool, Option<i32>)> {
+        let status = Command::new(program).arg(target).status()?;
+        Ok((status.success(), status.code()))
+    }
+    // verus-boundary 707eec87fd17b36507240c8de4e7d341f8855b597203c3c1eba7dde2dbb79a00 Construct the process command with the unmodified native arguments.
+    fn reader(program: &str, entry: &str, action: &str, args: &[OsString]) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.arg(entry).arg(action).args(args);
+        cmd
+    }
+    // verus-boundary 7aff3de5f5588207f03c59efa9adc4f9985993d109a15bb27d49f462f8f82fee Remove the named variable on the child command.
+    fn clear(cmd: &mut Command, key: &str) {
+        cmd.env_remove(key);
+    }
+    // verus-boundary 594663b8a21b384c7c6dca5b78a4c6901d7478c7dd7dddc393c820ddac397504 Assign the supplied component path to the child command.
+    fn set(cmd: &mut Command, key: &str, path: &PathBuf) {
+        cmd.env(key, path);
+    }
+    // verus-boundary a7958ab5461b378bc72a2b94e0dfc8450c3f41f41c691fc06af7bb2032c7b7a2 Replace this process, returning only the OS failure.
+    fn exec(&mut self, mut cmd: Command) -> io::Error {
+        cmd.exec()
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[derive(Default)]
+    struct Host {
+        files: Vec<bool>,
+        seen: Vec<String>,
+        make: Option<io::Result<(bool, Option<i32>)>>,
+        command: Option<Command>,
+    }
+    impl Install for Host {
+        type Arg = OsString;
+        type Error = io::Error;
+        fn write(&mut self, _: &OsString, _: &str, _: &[u8]) -> io::Result<()> {
+            panic!("unexpected write")
+        }
+    }
+    impl Legacy for Host {
+        type Dir = PathBuf;
+        type Command = Command;
+        fn is_file(&mut self, name: &str) -> bool {
+            self.seen.push(name.into());
+            self.files.remove(0)
+        }
+        fn make(&mut self, program: &str, target: &str) -> io::Result<(bool, Option<i32>)> {
+            assert_eq!((program, target), ("make", "install-tools"));
+            self.make.take().unwrap()
+        }
+        fn reader(program: &str, entry: &str, action: &str, args: &[OsString]) -> Command {
+            Native::reader(program, entry, action, args)
+        }
+        fn clear(cmd: &mut Command, key: &str) {
+            Native::clear(cmd, key);
+        }
+        fn set(cmd: &mut Command, key: &str, path: &PathBuf) {
+            Native::set(cmd, key, path);
+        }
+        fn exec(&mut self, cmd: Command) -> io::Error {
+            assert!(self.command.replace(cmd).is_none());
+            io::Error::other("exec failed")
+        }
+    }
+    #[test]
+    fn missing_tools_metadata_or_makefile_skips_install_and_preserves_arguments() {
+        let component = PathBuf::from(OsString::from_vec(vec![0xff]));
+        let target = OsString::from_vec(vec![0xfe]);
+        for files in [vec![false], vec![true, false]] {
+            let mut io = Host {
+                files: files.clone(),
+                ..Host::default()
+            };
+            let args = ["--target".into(), target.clone()];
+            assert_eq!(
+                compatibility(&mut io, &component, &args, false)
+                    .unwrap_err()
+                    .to_string(),
+                "exec failed"
+            );
+            assert_eq!(
+                io.seen,
+                ["Meta/tools-release.json", "Makefile"][..files.len()]
+            );
+            let cmd = io.command.unwrap();
+            assert_eq!(cmd.get_program(), "/bin/bash");
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                [
+                    OsStr::new("tools/scripts/worktree/lean-cache-publish.sh"),
+                    OsStr::new("fetch"),
+                    OsStr::new("--target"),
+                    target.as_os_str()
+                ]
+            );
+            assert_eq!(
+                cmd.get_envs().collect::<Vec<_>>(),
+                [(
+                    OsStr::new("TRURETURING_COMPILER_CACHE_COMPONENT"),
+                    Some(component.as_os_str())
+                )]
+            );
+        }
+    }
+    #[test]
+    fn install_failure_and_signal_return_before_exec() {
+        for (code, expected) in [(None, 1), (Some(7), 7), (Some(260), 4)] {
+            let mut io = Host {
+                files: vec![true, true],
+                make: Some(Ok((false, code))),
+                ..Host::default()
+            };
+            assert_eq!(
+                compatibility(&mut io, &"bin".into(), &[], true).unwrap(),
+                expected
+            );
+            assert!(io.command.is_none());
+        }
+        let mut io = Host {
+            files: vec![true, true],
+            make: Some(Err(io::ErrorKind::PermissionDenied.into())),
+            ..Host::default()
+        };
+        assert_eq!(
+            compatibility(&mut io, &"bin".into(), &[], false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(io.command.is_none());
+    }
+    #[test]
+    fn bundle_removes_the_component_only_after_successful_install() {
+        let mut io = Host {
+            files: vec![true, true],
+            make: Some(Ok((true, Some(0)))),
+            ..Host::default()
+        };
+        assert_eq!(
+            compatibility(&mut io, &"bin".into(), &[], true)
+                .unwrap_err()
+                .to_string(),
+            "exec failed"
+        );
+        assert!(io.make.is_none());
+        assert_eq!(
+            io.command.unwrap().get_envs().collect::<Vec<_>>(),
+            [(OsStr::new("TRURETURING_COMPILER_CACHE_COMPONENT"), None)]
+        );
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1181,15 +1412,16 @@ fn run() -> io::Result<ExitCode> {
     let executable = std::env::current_exe()?;
     let component = executable
         .parent()
-        .ok_or_else(|| io::Error::other("missing installation directory"))?;
+        .ok_or_else(|| io::Error::other("missing installation directory"))?
+        .to_path_buf();
     if args
         .first()
         .is_some_and(|arg| arg == "--compatibility-reader")
     {
-        return compatibility(component, &args[1..], false);
+        return compatibility(&mut Native, &component, &args[1..], false).map(ExitCode::from);
     }
     if std::env::var_os("LEAN_COMPILER_CACHE").as_deref() == Some(OsStr::new("bundle")) {
-        return compatibility(component, &args, true);
+        return compatibility(&mut Native, &component, &args, true).map(ExitCode::from);
     }
     let request = parse(&args);
     if let Some(req) = request.as_ref() {
@@ -1215,11 +1447,13 @@ fn run() -> io::Result<ExitCode> {
                 .exec());
         }
         if req.approved {
-            return compatibility(component, &args, false);
+            return compatibility(&mut Native, &component, &args, false).map(ExitCode::from);
         }
     }
     match route(&mut Native, request.as_ref())? {
-        Route::Compatibility => return compatibility(component, &args, false),
+        Route::Compatibility => {
+            return compatibility(&mut Native, &component, &args, false).map(ExitCode::from);
+        }
         Route::SkipCi => {
             receipt(json!({"status":"skipped", "reason":"CI does not consume Release seeds"}))
         }
