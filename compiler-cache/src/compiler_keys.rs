@@ -378,7 +378,7 @@ pub mod runtime {
         spec fn rest<'a>(it:&GraphIter<'a>)->GraphRows<'a>;
         fn missing(key:&String)->(e:Self::Fault) ensures e==Self::missing_error(key@);
         fn rows(&self)->(it:GraphIter<'_>) ensures Self::rest(&it)==self.sorted(),
-            row_names(self.sorted()).to_set()==self.imports().dom(),
+            row_names(self.sorted()).to_set()==self.imports().dom(),row_names(self.sorted()).no_duplicates(),
             forall|i:int| 0<=i<self.sorted().len() ==> self.imports()[(#[trigger] self.sorted()[i]).0@]==self.sorted()[i].1.deep_view();
         fn next<'a>(it:&mut GraphIter<'a>)->(r:Option<(&'a String,&'a Vec<String>)>)
             ensures match r {
@@ -391,6 +391,122 @@ pub mod runtime {
             ensures final(ready).deep_view()==old(ready).deep_view().insert(key@);
         fn link<'a>(links:&mut Reverse<'a>,key:&'a str,child:&'a str)
             ensures final(links).deep_view()==old(links).deep_view().insert(key@,children(old(links).deep_view(),key@).push(child@));
+    }
+
+    // A dependency can appear more than once in the same header. Match
+    // multiplicities, not just set membership, in the reverse index.
+    spec fn times(xs:Seq<Name>,x:Name)->nat
+        decreases xs.len()
+    {
+        if xs.len()==0 {0} else {times(xs.drop_first(),x)+if xs[0]==x {1nat}else{0nat}}
+    }
+    proof fn appended(xs:Seq<Name>,x:Name,n:Name)
+        ensures times(xs.push(x),n)==times(xs,n)+if x==n {1nat}else{0nat},
+        decreases xs.len()
+    {
+        if xs.len()>0{
+            appended(xs.drop_first(),x,n);
+            assert(xs.push(x).drop_first()==xs.drop_first().push(x));
+        }else{assert(xs.push(x)[0]==x);assert(times(xs.push(x).drop_first(),n)==0);}
+    }
+
+    spec fn waiting(xs:Seq<Name>,done:Set<Name>)->nat
+        decreases xs.len()
+    {
+        if xs.len()==0 {0} else {waiting(xs.drop_first(),done)+if done.contains(xs[0]){0nat}else{1nat}}
+    }
+    proof fn waits(xs:Seq<Name>,done:Set<Name>,x:Name)
+        ensures !done.contains(x) ==> waiting(xs,done.insert(x))+times(xs,x)==waiting(xs,done),
+            done.len()==0 ==> waiting(xs,done)==xs.len(),
+            waiting(xs,done)==0 ==> xs.to_set().subset_of(done),
+        decreases xs.len()
+    {
+        if xs.len()>0{
+            waits(xs.drop_first(),done,x);
+            if waiting(xs,done)==0 {
+                assert forall|n:Name| #[trigger] xs.to_set().contains(n) implies done.contains(n) by {
+                    let i=choose|i:int| 0<=i<xs.len() && xs[i]==n;
+                    if i>0{assert(xs.drop_first()[i-1]==n);assert(xs.drop_first().to_set().contains(n));}
+                }
+            }
+        }
+    }
+    proof fn linked_times<G:OrderGraph>(g:Imports,child:Name,deps:Seq<Name>,r:Imports,end:Imports,n:Name,c:Name)
+        requires incoming::<G>(g,child,deps,r)==Ok(end),
+        ensures times(children(end,n),c)==times(children(r,n),c)+if c==child {times(deps,n)}else{0nat},
+        decreases deps.len()
+    {
+        if deps.len()>0{
+            let h=deps[0];
+            let next=r.insert(h,children(r,h).push(child));
+            linked_times::<G>(g,child,deps.drop_first(),next,end,n,c);
+            if n==h {appended(children(r,h),child,c);}
+        }
+    }
+
+    spec fn reverse_counts(g:Imports,done:Set<Name>,r:Imports)->bool{
+        forall|n:Name,c:Name| #[trigger] times(children(r,n),c)==if done.contains(c){times(g[c],n)}else{0nat}
+    }
+    spec fn indexing(g:Imports,rows:GraphRows,state:Index)->bool{
+        let rest=row_names(rows);
+        let seen=state.0.dom();
+        &&& rest.no_duplicates()
+        &&& seen.disjoint(rest.to_set())
+        &&& seen.union(rest.to_set())==g.dom()
+        &&& forall|i:int| 0<=i<rows.len() ==> g[(#[trigger] rows[i]).0@]==rows[i].1.deep_view()
+        &&& forall|c:Name| #[trigger] seen.contains(c) ==> state.0[c]==g[c].len()
+        &&& state.2==seen.filter(|c:Name| state.0[c]==0)
+        &&& reverse_counts(g,seen,state.1)
+    }
+    proof fn prepared_index<G:OrderGraph>(g:Imports,xs:GraphRows,state:Index,end:Index)
+        requires indexing(g,xs,state),prepare::<G>(g,xs,state)==Ok(end),
+        ensures indexing(g,Seq::empty(),end),
+        decreases xs.len()
+    {
+        if xs.len()>0{
+            let key=xs[0].0@;
+            let deps=xs[0].1.deep_view();
+            let links=incoming::<G>(g,key,deps,state.1)->Ok_0;
+            let pending=state.0.insert(key,deps.len() as usize);
+            let ready=if deps.len()==0 {state.2.insert(key)} else {state.2};
+            let next=(pending,links,ready);
+            let tail=xs.drop_first();
+            let names=row_names(xs);
+            let rest=row_names(tail);
+            assert(names[0]==key);
+            assert(names.to_set().contains(key));
+            assert(!state.0.dom().contains(key));
+            assert(g[key]==deps);
+            assert(deps.len()==xs[0].1.len());
+            assert(rest==names.drop_first());
+            assert(!rest.contains(key)) by {
+                if rest.contains(key){
+                    let i=choose|i:int| 0<=i<rest.len() && rest[i]==key;
+                    assert(names[i+1]==key);
+                }
+            }
+            vstd::assert_sets_equal!(names.to_set(),rest.to_set().insert(key),n=>{
+                if names.contains(n){
+                    let i=choose|i:int| 0<=i<names.len() && names[i]==n;
+                    if i>0 {assert(rest[i-1]==n);}
+                }else if rest.contains(n){
+                    let i=choose|i:int| 0<=i<rest.len() && rest[i]==n;
+                    assert(names[i+1]==n);
+                }
+            });
+            assert(rest.no_duplicates());
+            vstd::assert_sets_equal!(pending.dom().union(rest.to_set()),g.dom());
+            vstd::assert_sets_equal!(ready,pending.dom().filter(|c:Name|pending[c]==0));
+            assert forall|i:int| 0<=i<tail.len() implies g[(#[trigger] tail[i]).0@]==tail[i].1.deep_view() by {
+                assert(tail[i]==xs[i+1]);
+            }
+            assert forall|n:Name,c:Name| #[trigger] times(children(links,n),c)==
+                (if pending.dom().contains(c){times(g[c],n)}else{0nat}) by {
+                linked_times::<G>(g,key,deps,state.1,links,n,c);
+            }
+            assert(indexing(g,tail,next));
+            prepared_index::<G>(g,tail,next,end);
+        } else {assert(xs==Seq::<(&String,&Vec<String>)>::empty());assert(end==state);}
     }
 
     spec fn incoming<G:OrderGraph>(g:Imports,child:Name,deps:Seq<Name>,links:Imports)->Derived<G,Imports>
@@ -528,6 +644,7 @@ pub mod runtime {
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
         initialized(graph)==match out{Err(e)=>Err(e),Ok((p,r,q))=>Ok((p.deep_view(),r.deep_view(),q.deep_view()))},
         out.is_ok()==>all_known(graph.imports()),
+        out matches Ok((p,r,q)) ==> indexing(graph.imports(),Seq::empty(),(p.deep_view(),r.deep_view(),q.deep_view())),
     ))]
     fn index_imports<G: OrderGraph>(graph: &G) -> Derived<G, Indexed<'_>> {
         let mut pending = Counts::new();
@@ -544,7 +661,7 @@ pub mod runtime {
         }
         #[cfg_attr(verus_keep_ghost,verus_spec(
             invariant prepare::<G>(graph.imports(),G::rest(&it),(pending.deep_view(),reverse.deep_view(),ready.deep_view()))==initialized(graph),
-                row_names(graph.sorted()).to_set()==graph.imports().dom(),
+                row_names(graph.sorted()).to_set()==graph.imports().dom(),row_names(graph.sorted()).no_duplicates(),
                 forall|i:int| 0<=i<graph.sorted().len() ==> graph.imports()[(#[trigger] graph.sorted()[i]).0@]==graph.sorted()[i].1.deep_view(),
             decreases G::rest(&it).len(),
         ))]
@@ -553,6 +670,14 @@ pub mod runtime {
                 #[cfg(verus_keep_ghost)]
                 proof! {
                     checked_rows::<G>(graph.imports(),graph.sorted(),(Map::empty(),Map::empty(),Set::empty()));
+                    let empty=(Degrees::empty(),Imports::empty(),Set::<Name>::empty());
+                    assert forall|n:Name,c:Name| #[trigger] times(children(empty.1,n),c)==0 by {
+                        assert(children(empty.1,n).len()==0);
+                    }
+                    vstd::assert_sets_equal!(empty.0.dom().union(row_names(graph.sorted()).to_set()),graph.imports().dom());
+                    vstd::assert_sets_equal!(empty.2,empty.0.dom().filter(|c:Name|empty.0[c]==0));
+                    assert(indexing(graph.imports(),graph.sorted(),empty));
+                    prepared_index::<G>(graph.imports(),graph.sorted(),empty,(pending.deep_view(),reverse.deep_view(),ready.deep_view()));
                     assert forall|x:Name| #[trigger] graph.imports().contains_key(x) implies graph.imports()[x].to_set().subset_of(graph.imports().dom()) by {
                         let xs=graph.sorted();
                         assert(row_names(xs).to_set().contains(x));
@@ -575,7 +700,7 @@ pub mod runtime {
     pub(crate) open spec fn before(left:Name,right:Name)->bool{
         let a=vstd::utf8::encode_utf8(left);
         let b=vstd::utf8::encode_utf8(right);
-        a.is_prefix_of(b) || exists|i:int| 0<=i<a.len() && i<b.len() && a.take(i)==b.take(i) && a[i]<b[i]
+        a.is_prefix_of(b) || exists|i:int| 0<=i<a.len() && i<b.len() && (#[trigger] a.take(i))==b.take(i) && a[i]<b[i]
     }
     pub(crate) trait ReadyGraph:OrderGraph{
         spec fn message(s:Name)->Self::Fault;
@@ -637,6 +762,84 @@ pub mod runtime {
                 vstd::assert_sets_equal!(blocked(d2),blocked(d));
             }
         }
+    }
+
+    proof fn counts_after<G:ReadyGraph>(d:Degrees,q:Set<Name>,xs:Seq<Name>,end:Queue,c:Name)
+        requires forwarded::<G>(d,q,xs)==Ok(end),
+        ensures end.0.dom()==d.dom(),
+            d.contains_key(c) ==> end.0[c]+times(xs,c)==d[c],
+            end.1.contains(c)==(q.contains(c) || (d.contains_key(c) && d[c]>0 && end.0[c]==0)),
+        decreases xs.len()
+    {
+        if xs.len()>0{
+            let x=xs[0];
+            let d2=d.insert(x,(d[x]-1) as usize);
+            let q2=if d[x]==1 {q.insert(x)}else{q};
+            counts_after::<G>(d2,q2,xs.drop_first(),end,c);
+            vstd::assert_sets_equal!(d2.dom(),d.dom());
+        }
+    }
+    // This condition justifies each targets[dependency] in keyed_targets.
+    pub(crate) open spec fn precedence(g:Imports,names:Seq<Name>)->bool {
+        &&& names.no_duplicates()
+        &&& forall|i:int| 0<=i<names.len() ==> {
+            let n=#[trigger] names[i];
+            g.contains_key(n) && g[n].to_set().subset_of(names.take(i).to_set())
+        }
+    }
+    spec fn progress(g:Imports,d:Degrees,q:Set<Name>,order:Seq<Name>)->bool{
+        let done=order.to_set();
+        &&& d.dom()==g.dom()
+        &&& done.subset_of(d.dom())
+        &&& precedence(g,order)
+        &&& q==d.dom().filter(|n:Name| d[n]==0 && !done.contains(n))
+        &&& forall|n:Name| #[trigger] d.contains_key(n) ==> d[n]==waiting(g[n],done) && (done.contains(n) ==> d[n]==0)
+    }
+
+    proof fn order_start(g:Imports,d:Degrees,r:Imports,q:Set<Name>)
+        requires indexing(g,Seq::empty(),(d,r,q)),
+        ensures progress(g,d,q,Seq::empty()),reverse_counts(g,g.dom(),r),
+    {
+        vstd::assert_sets_equal!(d.dom(),g.dom());
+        let empty=Seq::<Name>::empty();
+        empty.unique_seq_to_set();
+        vstd::assert_sets_equal!(q,d.dom().filter(|n:Name| d[n]==0 && !empty.to_set().contains(n)));
+        assert forall|n:Name| #[trigger] d.contains_key(n) implies d[n]==waiting(g[n],empty.to_set()) by {
+            assert(empty.to_set().len()==0);
+            waits(g[n],empty.to_set(),n);
+        }
+    }
+    proof fn order_step<G:ReadyGraph>(g:Imports,d:Degrees,links:Imports,q:Set<Name>,order:Seq<Name>,x:Name,end:Queue)
+        requires progress(g,d,q,order),reverse_counts(g,g.dom(),links),q.contains(x),
+            forwarded::<G>(d,q.remove(x),children(links,x))==Ok(end),
+        ensures progress(g,end.0,end.1,order.push(x)),
+    {
+        let done=order.to_set();
+        assert(d.contains_key(x) && d[x]==0 && !done.contains(x));
+        waits(g[x],done,x);
+        order.lemma_push_to_set_commute(x);
+        let next=order.push(x);
+        assert(next.no_duplicates());
+        assert forall|i:int| 0<=i<next.len() implies {
+            let n=#[trigger] next[i];
+            g.contains_key(n) && g[n].to_set().subset_of(next.take(i).to_set())
+        } by {
+            if i<order.len(){assert(next.take(i)==order.take(i));assert(next[i]==order[i]);}
+            else{assert(next[i]==x);assert(next.take(i)==order);}
+        }
+        let row=children(links,x);
+        counts_after::<G>(d,q.remove(x),row,end,x);
+        assert forall|n:Name| #[trigger] end.0.contains_key(n) implies end.0[n]==waiting(g[n],next.to_set()) &&
+            (next.to_set().contains(n) ==> end.0[n]==0) by {
+            counts_after::<G>(d,q.remove(x),row,end,n);
+            assert(d.contains_key(n));
+            assert(times(row,n)==times(g[n],x));
+            waits(g[n],done,x);
+        }
+        vstd::assert_sets_equal!(end.1,end.0.dom().filter(|n:Name|end.0[n]==0 && !next.to_set().contains(n)),n=>{
+            counts_after::<G>(d,q.remove(x),row,end,n);
+            if done.contains(n){assert(d.contains_key(n) && d[n]==0);}
+        });
     }
 
     spec fn drained<G:ReadyGraph>(links:Imports,expected:nat,d:Degrees,q:Set<Name>,order:Seq<Name>)->Derived<G,Seq<Name>>
@@ -742,22 +945,33 @@ pub mod runtime {
 
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
         derived(graph)==match out{Err(e)=>Err(e),Ok(xs)=>Ok(xs.deep_view())},
-        out matches Ok(xs) ==> all_known(graph.imports()) && xs@.len()==graph.imports().dom().len(),
+        out matches Ok(xs) ==> all_known(graph.imports()) && xs@.len()==graph.imports().dom().len()
+            && precedence(graph.imports(),xs.deep_view()) && xs.deep_view().to_set()==graph.imports().dom(),
     ))]
     pub(crate) fn dependency_order<G: ReadyGraph>(graph: &G) -> Derived<G, Vec<&str>> {
         let (mut pending, reverse, mut ready) = index_imports(graph)?;
         let mut order = Vec::with_capacity(graph.size());
         #[cfg(verus_keep_ghost)]
-        proof! {assert(order.deep_view()==Seq::<Name>::empty());}
+        proof! {assert(order.deep_view()==Seq::<Name>::empty());
+        order_start(graph.imports(),pending.deep_view(),reverse.deep_view(),ready.deep_view());}
         #[cfg_attr(verus_keep_ghost,verus_spec(
-            invariant all_known(graph.imports()),
+            invariant all_known(graph.imports()),progress(graph.imports(),pending.deep_view(),ready.deep_view(),order.deep_view()),
+                reverse_counts(graph.imports(),graph.imports().dom(),reverse.deep_view()),
                 drained::<G>(reverse.deep_view(),graph.imports().dom().len(),pending.deep_view(),ready.deep_view(),order.deep_view())==derived(graph),
             decreases work(pending.deep_view(),ready.deep_view()),
         ))]
         loop {
+            #[cfg(verus_keep_ghost)]
+            let state: Ghost<Queue> =
+                verus_exec_expr!(Ghost((pending.deep_view(), ready.deep_view())));
             let Some(name) = G::pop(&mut ready) else {
                 if !closed(graph.size(), order.len()) {
                     return Err(G::error("cycle in compiler dependencies"));
+                }
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    order.deep_view().unique_seq_to_set();
+                    vstd::set_lib::lemma_subset_equality(order.deep_view().to_set(),graph.imports().dom());
                 }
                 return Ok(order);
             };
@@ -767,6 +981,8 @@ pub mod runtime {
             #[cfg(verus_keep_ghost)]
             proof! {vstd::assert_seqs_equal!(order.deep_view(),prior@.push(name@));}
             forward_imports::<G>(&mut pending, &mut ready, G::successors(&reverse, name))?;
+            #[cfg(verus_keep_ghost)]
+            proof! {order_step::<G>(graph.imports(),state@.0,reverse.deep_view(),state@.1,prior@,name@,(pending.deep_view(),ready.deep_view()));}
         }
     }
 
