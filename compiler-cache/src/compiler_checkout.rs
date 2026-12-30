@@ -651,6 +651,59 @@ fn allocate<S: Layout<V>, V: Document>(
     Ok((modules, request))
 }
 
+struct Prepared<D, V> {
+    info: Start<D>,
+    keys: V,
+    modules: V,
+    request: V,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn prepared<S:Layout<V>,V:Document>(s:S,missed:Option<String>)->(S,Checked<S,Prepared<S::Dir,V>>){
+    let (s,start)=started(s,missed);
+    match start{
+        Err(e)=>(s,Err(e)),
+        Ok(info)=>{
+            let (s,input)=inputs::<S,V>(s);
+            match input{
+                Err(e)=>(s,Err(e)),
+                Ok((keys,interface,base))=>{
+                    let (s,history)=historical(s,base,keys,interface,info.source@);
+                    match history{
+                        Err(e)=>(s,Err(e)),
+                        Ok(legacy)=>{
+                            let (s,keys,result)=allocated(s,info,keys,base,legacy);
+                            (s,match result{
+                                Err(e)=>Err(e),
+                                Ok((modules,request))=>Ok(Prepared{info,keys,modules,request}),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==prepared::<S,V>(*old(s),missed)
+))]
+fn prepare<S: Layout<V>, V: Document>(
+    s: &mut S,
+    missed: Option<String>,
+) -> Checked<S, Prepared<S::Dir, V>> {
+    let info = start(s, missed)?;
+    let (mut keys, interface, base) = read_inputs::<S, V>(s)?;
+    let legacy = history(s, &base, &keys, &interface, info.source.as_str())?;
+    let (modules, request) = allocate(s, &info, &mut keys, &base, &legacy)?;
+    Ok(Prepared {
+        info,
+        keys,
+        modules,
+        request,
+    })
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -793,10 +846,12 @@ pub(crate) mod runtime {
     }
 
     fn checkout(missed: Option<String>) -> Result<Value> {
-        let info = start(&mut Native, missed)?;
-        let (mut keys, interface, base) = read_inputs::<_, Value>(&mut Native)?;
-        let legacy = history(&mut Native, &base, &keys, &interface, &info.source)?;
-        let (modules, mut request) = allocate(&mut Native, &info, &mut keys, &base, &legacy)?;
+        let Prepared {
+            info,
+            keys,
+            modules,
+            mut request,
+        } = prepare::<_, Value>(&mut Native, missed)?;
         let Start {
             source,
             workers,
@@ -1316,6 +1371,85 @@ pub(crate) mod runtime {
                     .to_string(),
                 "layout"
             );
+        }
+        #[test]
+        fn checkout_passes_the_complete_empty_hit_distinct_from_an_empty_object_or_null() {
+            for legacy in [
+                json!({"source":"pinned","targets":{},"volumes":{}}),
+                json!({}),
+                Value::Null,
+            ] {
+                let mut h = Host::new();
+                h.observed = legacy.clone();
+                let prepared = prepare(&mut h, Some("pinned".into())).unwrap();
+                assert_eq!(
+                    h.calls,
+                    [
+                        "limits",
+                        "verify",
+                        "directory",
+                        "lock",
+                        "targets",
+                        "base",
+                        "derive",
+                        "discover",
+                        "layout"
+                    ]
+                );
+                assert!(h.warnings.is_empty());
+                assert_eq!(prepared.request, h.request);
+                assert_eq!(prepared.info.source, "pinned");
+                assert_eq!(prepared.modules, h.keys["modules"]);
+                assert_eq!(prepared.keys["environment"], h.keys["environment"]);
+                let sent = h.layout_input.unwrap();
+                assert_eq!(sent.get("legacy"), Some(&legacy));
+                assert_eq!(sent.get("base"), Some(&Value::Null));
+            }
+        }
+        #[test]
+        fn checkout_downgrades_only_lookup_errors_before_layout_and_stops_on_bad_inputs() {
+            for failure in ["derive", "discover"] {
+                let mut h = Host::new();
+                h.fail = Some(failure);
+                prepare(&mut h, None).unwrap();
+                assert_eq!(
+                    h.warnings,
+                    [format!(
+                        "Compiler checkpoints unavailable; continuing with Lake: {failure}"
+                    )]
+                );
+                assert_eq!(
+                    &h.calls[h.calls.len() - 3..],
+                    [failure, "warning", "layout"]
+                );
+                assert_eq!(h.layout_input.unwrap().get("legacy"), Some(&Value::Null));
+            }
+            let mut h = Host::new();
+            h.keys = json!({});
+            h.baseline = Some(b"broken".to_vec());
+            let err = prepare(&mut h, None).err().unwrap();
+            assert!(err.downcast_ref::<serde_json::Error>().is_some());
+            assert_eq!(
+                h.calls,
+                [
+                    "limits",
+                    "publisher",
+                    "directory",
+                    "lock",
+                    "targets",
+                    "base"
+                ]
+            );
+            h.baseline = Some(b"{}".to_vec());
+            assert_eq!(
+                prepare(&mut h, None).err().unwrap().to_string(),
+                "missing targets"
+            );
+            h.keys = json!({"targets":{"A":{}}});
+            h.fail = Some("layout");
+            assert_eq!(prepare(&mut h, None).err().unwrap().to_string(), "layout");
+            assert!(h.warnings.is_empty());
+            assert_eq!(h.calls.last(), Some(&"layout"));
         }
     }
 }
