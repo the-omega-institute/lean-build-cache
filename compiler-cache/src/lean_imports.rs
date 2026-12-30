@@ -71,6 +71,96 @@ fn part<S: Alphabet>(c: char) -> bool {
         )
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Lex:Alphabet{
+    fn head(s:&str)->(r:Option<(char,&str)>) ensures match r{
+        None=>s@.len()==0,
+        Some((c,t))=>s@.len()>0 && c==s@[0] && t@==s@.drop_first(),
+    };
+    spec fn split(s:Text,c:char)->Option<(Text,Text)>;
+    fn cut(s:&str,c:char)->(r:Option<(&str,&str)>) ensures match r{
+        None=>Self::split(s@,c)==None,
+        Some((a,b))=>Self::split(s@,c)==Some((a@,b@)) && s@==a@.push(c)+b@ && !a@.contains(c) && b@.len()<s@.len(),
+    };
+}
+spec fn simple<S:Lex>(s:Text,first:bool)->bool decreases s.len(){
+    if s.len()==0{!first}
+    else{(if first{initial::<S>(s[0])}else{continuation::<S>(s[0])}) && simple::<S>(s.drop_first(),false)}
+}
+spec fn expanded<S:Lex>(s:Text,out:Text)->Text decreases s.len(){
+    match S::split(s,'«'){
+        None=>out+s,
+        Some((before,tail))=>match S::split(tail,'»'){
+            Some((segment,after)) if after.len()<s.len()=>{
+                let prefix=out+before;
+                let next=if simple::<S>(segment,true){prefix+segment}
+                    else{(prefix.push('«')+segment).push('»')};
+                expanded::<S>(after,next)
+            },
+            _=>out+s,
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Lex: Alphabet {
+    fn head(s: &str) -> Option<(char, &str)>;
+    fn cut(s: &str, c: char) -> Option<(&str, &str)>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==simple::<S>(segment@,true)))]
+fn bare<S: Lex>(segment: &str) -> bool {
+    let mut s = segment;
+    let mut first = true;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant simple::<S>(segment@,true)==simple::<S>(s@,first),
+        decreases s@.len(),
+    ))]
+    loop {
+        let Some((c, t)) = S::head(s) else {
+            return !first;
+        };
+        if first {
+            if !start::<S>(c) {
+                return false;
+            }
+        } else if !part::<S>(c) {
+            return false;
+        }
+        first = false;
+        s = t;
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==expanded::<S>(input@,Seq::empty())))]
+fn unquote<S: Lex>(input: &str) -> String {
+    let mut s = input;
+    let mut result = String::new();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant expanded::<S>(input@,Seq::empty())==expanded::<S>(s@,result@),
+        ensures expanded::<S>(input@,Seq::empty())==result@+s@,
+        decreases s@.len(),
+    ))]
+    loop {
+        let Some((before, tail)) = S::cut(s, '«') else {
+            break;
+        };
+        let Some((segment, after)) = S::cut(tail, '»') else {
+            break;
+        };
+        result.push_str(before);
+        if bare::<S>(segment) {
+            result.push_str(segment);
+        } else {
+            result.push('«');
+            result.push_str(segment);
+            result.push('»');
+        }
+        s = after;
+    }
+    result.push_str(s);
+    result
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::*;
@@ -83,6 +173,17 @@ mod runtime {
         // verus-boundary e391b11dc30d34ae295bd3b08f45be4cfcc3263c5839601cac36869e557b8d02 Look up the pinned Unicode general category for the supplied scalar.
         fn category(c: char) -> GeneralCategory {
             get_general_category(c)
+        }
+    }
+    impl Lex for Native {
+        // verus-boundary 6dfb0dc7577d12e9e97237be0c9660a81504039d3ca0837fd7e0fecf724e23e2 Borrow the next native Unicode scalar and the exact UTF-8 suffix from the same iterator.
+        fn head(s: &str) -> Option<(char, &str)> {
+            let mut it = s.chars();
+            Some((it.next()?, it.as_str()))
+        }
+        // verus-boundary fe91f6c60d3d9254f65786a013a6f507a9d29654dfebc26effc385eb3d60d384 Borrow the left and right slices from the first occurrence of the supplied delimiter.
+        fn cut(s: &str, c: char) -> Option<(&str, &str)> {
+            s.split_once(c)
         }
     }
     // Stop after the first non-header command. Later quotations are not imports.
@@ -145,26 +246,6 @@ mod runtime {
         Ok(&input[..input.len() - src.len()])
     }
 
-    fn unquote(mut s: &str) -> String {
-        let mut result = String::new();
-        while let Some((before, tail)) = s.split_once('\u{ab}') {
-            let Some((segment, after)) = tail.split_once('\u{bb}') else {
-                break;
-            };
-            result.push_str(before);
-            if segment.starts_with(start::<Native>) && segment.chars().all(part::<Native>) {
-                result.push_str(segment)
-            } else {
-                result.push('\u{ab}');
-                result.push_str(segment);
-                result.push('\u{bb}');
-            }
-            s = after;
-        }
-        result.push_str(s);
-        result
-    }
-
     pub fn imports(src: &str) -> Result<Vec<String>> {
         parse(src, false)
     }
@@ -202,7 +283,7 @@ mod runtime {
             if !word.starts_with(start::<Native>) && !word.starts_with('\u{ab}') {
                 return Err("expected import name".into());
             }
-            let name = unquote(word);
+            let name = unquote::<Native>(word);
             if seen.insert(name.clone()) {
                 names.push(name);
             }
@@ -228,6 +309,22 @@ mod runtime {
             for c in ['.', '?', '!', '«', '»', '\u{20dd}', '-', ' '] {
                 assert!(!start::<Native>(c) && !part::<Native>(c), "{c:?}");
             }
+        }
+        #[test]
+        fn unquote_removes_only_simple_identifier_quotes() {
+            for (input, expected) in [
+                ("A.«Foo».«β'».«_0»", "A.Foo.β'._0"),
+                ("«Ⅷ».«𐐀».«x\u{301}»", "Ⅷ.𐐀.x\u{301}"),
+                ("«».«9».«x.y».«Foo!».«a b»", "«».«9».«x.y».«Foo!».«a b»"),
+            ] {
+                assert_eq!(unquote::<Native>(input), expected);
+            }
+        }
+        #[test]
+        fn unquote_keeps_unclosed_tails_and_uses_the_first_closing_quote() {
+            assert_eq!(unquote::<Native>("pre«A»x«B.abc"), "preAx«B.abc");
+            assert_eq!(unquote::<Native>("«a«b»c»«D»"), "«a«b»c»D");
+            assert_eq!(unquote::<Native>("plain"), "plain");
         }
     }
 }
