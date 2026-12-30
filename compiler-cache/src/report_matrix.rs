@@ -1369,6 +1369,59 @@ fn observe<V: ReportValue, P, C: PlanFile<V, P> + CheckoutIo<V> + Console<V, V>>
     output::<V, _, _>(c, result, "report publication")
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Publisher<V:ReportValue>:Sized {
+    spec fn published(self,plan:V,layout:V)->(Self,Check<V,()>);
+    spec fn serialized(self,plan:V)->(Self,Check<V,String>);
+    fn publish_layout(&mut self,plan:&V,layout:&V)->(r:Check<V,()>)
+        ensures (*final(self),r)==old(self).published(*plan,*layout);
+    fn wire(&mut self,plan:&V)->(r:Check<V,String>) ensures (*final(self),r)==old(self).serialized(*plan);
+}
+spec fn publish_result<V:ReportValue,P,C:PlanFile<V,P>+CheckoutIo<V>+Publisher<V>>(c:C,path:P)
+    ->(C,Check<V,String>){
+    let (c,result)=file_observation::<V,P,C>(c,path);
+    match result{
+        Err(e)=>(c,Err(e)),
+        Ok(v)=>{
+            let plan=*v.at("plan"@);
+            let (c,written)=c.published(plan,*v.at("layout"@));
+            match written{Err(e)=>(c,Err(e)),Ok(())=>c.serialized(plan)}
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Publisher<V: ReportValue> {
+    fn publish_layout(&mut self, plan: &V, layout: &V) -> Check<V, ()>;
+    fn wire(&mut self, plan: &V) -> Check<V, String>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(c),r)==publish_result::<V,P,C>(*old(c),path)))]
+fn publish_plan<V: ReportValue, P, C: PlanFile<V, P> + CheckoutIo<V> + Publisher<V>>(
+    c: &mut C,
+    path: P,
+) -> Check<V, String> {
+    let v = read_checkout::<V, _, _>(c, path)?;
+    let plan = v.field("plan");
+    c.publish_layout(plan, v.field("layout"))?;
+    c.wire(plan)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures ({
+    let (next,result)=publish_result::<V,P,C>(*old(c),path);
+    (*final(c),code)==displayed::<V,String,C>(next,result,"publish report plan"@)
+})))]
+fn publish<
+    V: ReportValue,
+    P,
+    C: PlanFile<V, P> + CheckoutIo<V> + Publisher<V> + Console<V, String>,
+>(
+    c: &mut C,
+    path: P,
+) -> u8 {
+    let result = publish_plan::<V, _, _>(c, path);
+    output::<V, _, _>(c, result, "publish report plan")
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1675,24 +1728,19 @@ pub mod runtime {
         ExitCode::from(super::observe::<Value, _, _>(&mut Native, path))
     }
 
-    pub fn publish(path: &OsStr) -> ExitCode {
-        let result = (|| -> Result<String> {
-            let observed =
-                observed::<Value, _>(&mut Native, serde_json::from_slice(&fs::read(path)?)?)?;
-            let plan = &observed["plan"];
-            crate::module_promotion::runtime::publish_report_layout(plan, &observed["layout"])?;
-            crate::staged_compiler::runtime::wire_json(plan)
-        })();
-        match result {
-            Ok(plan) => {
-                println!("{plan}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("publish report plan: {e}");
-                ExitCode::FAILURE
-            }
+    impl Publisher<Value> for Native {
+        // verus-boundary 4ab444cd527dc0a91689d7378fb312f754a1e0f26e2779aa9f8e37fe29d46933 Send the observed plan and layout to the existing report layout publisher.
+        fn publish_layout(&mut self, plan: &Value, layout: &Value) -> Result<()> {
+            crate::module_promotion::runtime::publish_report_layout(plan, layout)
         }
+        // verus-boundary 918efb9c9146e61c158297d233d2a60934d69c843b6ce5f88bbd694a68e0c4bf Delegate compact ASCII JSON encoding to the existing wire encoder.
+        fn wire(&mut self, plan: &Value) -> Result<String> {
+            crate::staged_compiler::runtime::wire_json(plan)
+        }
+    }
+    // verus-boundary 0cc3f82b59a00496350ab5ce64945fe1f9642a478d9d164d6056e5db1953f85f Forward the original path and convert the verified publication status.
+    pub fn publish(path: &OsStr) -> ExitCode {
+        ExitCode::from(super::publish::<Value, _, _>(&mut Native, path))
     }
 
     fn checkout_plan() -> Result<Value> {
@@ -2644,6 +2692,9 @@ pub mod runtime {
             compiler: Vec<u8>,
             recovered: Option<Value>,
             publication: Value,
+            fail: Option<&'static str>,
+            published: Value,
+            encoded: Value,
         }
         impl Workspace {
             fn new() -> Self {
@@ -2656,6 +2707,9 @@ pub mod runtime {
                     events: vec![],
                     recovered: Some(json!({"base":null,"layout":null})),
                     publication: Value::Null,
+                    fail: None,
+                    published: Value::Null,
+                    encoded: Value::Null,
                 }
             }
             fn request(&self) -> Checkout {
@@ -2903,6 +2957,71 @@ pub mod runtime {
                     w.events[1].starts_with(&format!("err report publication: {reason}")),
                     "{:?}",
                     w.events
+                );
+            }
+        }
+        impl Workspace {
+            fn event(&mut self, name: &'static str) -> Result<()> {
+                self.events.push(name.into());
+                if self.fail == Some(name) {
+                    return Err(name.into());
+                }
+                Ok(())
+            }
+        }
+        impl Publisher<Value> for Workspace {
+            fn publish_layout(&mut self, plan: &Value, layout: &Value) -> Result<()> {
+                self.published = json!({"plan":plan,"layout":layout});
+                self.event("publish")
+            }
+            fn wire(&mut self, plan: &Value) -> Result<String> {
+                self.encoded = plan.clone();
+                self.event("wire")?;
+                Ok(r#"{"key":"\u03ba"}"#.into())
+            }
+        }
+        #[test]
+        fn publish_sends_the_layout_before_encoding_only_the_plan() {
+            let mut w = Workspace::new();
+            w.file = Some(checkout_file());
+            let expected = explicit(&w.input).unwrap();
+            assert_eq!(super::super::publish::<Value, _, _>(&mut w, "input"), 0);
+            assert_eq!(w.published, expected);
+            assert_eq!(w.encoded, expected["plan"]);
+            assert_eq!(
+                &w.events[7..],
+                ["recover", "publish", "wire", "out {\"key\":\"\\u03ba\"}\n"]
+            );
+        }
+        #[test]
+        fn publish_keeps_the_first_error_and_never_encodes_after_publication_failure() {
+            for failure in ["read failed", "restore failed", "publish", "wire"] {
+                let mut w = Workspace::new();
+                if failure != "read failed" {
+                    w.file = Some(checkout_file())
+                }
+                if failure == "restore failed" {
+                    w.recovered = None
+                }
+                w.fail = Some(failure);
+                assert_eq!(super::super::publish::<Value, _, _>(&mut w, "in"), 1);
+                assert_eq!(
+                    w.events.last().unwrap(),
+                    &format!("err publish report plan: {failure}\n")
+                );
+                let end = w.events.len() - 2;
+                assert_eq!(
+                    w.events[end],
+                    match failure {
+                        "read failed" => "read in",
+                        "restore failed" => "restore",
+                        _ => failure,
+                    }
+                );
+                assert_eq!(!w.encoded.is_null(), failure == "wire");
+                assert_eq!(
+                    !w.published.is_null(),
+                    matches!(failure, "publish" | "wire")
                 );
             }
         }
