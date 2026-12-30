@@ -4714,8 +4714,16 @@ trait ArchiveRow<'a>:Selection<'a>+RestoreFields {
     spec fn receipt_json(digest:PathText,p:Picked) -> Self;
     fn inventory_has(set:&Self::Inventory,path:&str) -> (ok:bool)
         ensures ok==set.names().contains(path@);
+    spec fn plugin_order(paths:Set<PathText>) -> Seq<String>;
     fn ordered_plugin(set:Self::Inventory) -> (files:Vec<String>)
-        ensures files.deep_view().to_set()==set.names();
+        ensures files.deep_view().to_set()==set.names(), files@==Self::plugin_order(set.names()),
+            forall|i:int,j:int| 0<=i<j<files.len() ==>
+                (#[trigger] files@[i])@!=(#[trigger] files@[j])@ &&
+                crate::compiler_keys::runtime::before(files@[i]@,files@[j]@);
+    fn discard(p:&mut Self::Files,path:&str) -> (removed:bool)
+        ensures removed==old(p).outputs().contains(path@),
+            final(p).outputs()==old(p).outputs().remove(path@);
+    fn no_files(p:&Self::Files) -> (empty:bool) ensures empty==(p.outputs()==Set::empty());
     fn paths() -> (p:Self::Files) ensures p.outputs()==Set::empty();
     fn keep(p:&mut Self::Files,path:&'a str)
         ensures final(p).outputs()==old(p).outputs().insert(path@);
@@ -4785,6 +4793,8 @@ trait ArchiveRow<'a>: Selection<'a> + RestoreFields {
     type Decisions;
     fn inventory_has(set: &Self::Inventory, path: &str) -> bool;
     fn ordered_plugin(set: Self::Inventory) -> Vec<String>;
+    fn discard(p: &mut Self::Files, path: &str) -> bool;
+    fn no_files(p: &Self::Files) -> bool;
     fn paths() -> Self::Files;
     fn keep(files: &mut Self::Files, path: &'a str);
     fn find_entry(manifest: &'a Materialized<Self>, name: &String) -> Option<&'a Self>;
@@ -5132,11 +5142,17 @@ fn choose_archive<'a, V: ArchiveRow<'a>, T: TraceIndex>(
 verus! {
 trait BackendIo<V:ReleaseRow>: Sized {
     type Root: ?Sized;
-    spec fn stripped<'a>(text:&'a str,tail:PathText) -> Option<&'a str>;
+    spec fn stripped<'a>(text:PathText,tail:PathText) -> Option<&'a str>;
     spec fn sidecar(self,root:&Self::Root,path:PathText) -> (Self,RestoreResult<V,Vec<u8>>);
     spec fn recorded(self,root:&Self::Root,path:PathText,digest:PathText) -> Self;
+    spec fn trace(self,root:&Self::Root,path:PathText) -> (Self,RestoreResult<V,V>);
+    spec fn traced(self,root:&Self::Root,path:PathText) -> Self;
+    fn read_trace(&mut self,root:&Self::Root,path:&str) -> (r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).trace(root,path@);
+    fn record_plugin(&mut self,root:&Self::Root,path:&str)
+        ensures *final(self)==old(self).traced(root,path@);
     fn strip<'a>(text:&'a str,tail:&str) -> (r:Option<&'a str>)
-        ensures r==Self::stripped(text,tail@),
+        ensures r==Self::stripped(text@,tail@),
             (r is Some)==(text@.len()>=tail@.len() && text@.skip(text@.len()-tail@.len())==tail@),
             r is Some ==> text@==r.unwrap()@+tail@;
     fn read_sidecar(&mut self,root:&Self::Root,path:&str) -> (r:RestoreResult<V,Vec<u8>>)
@@ -5154,7 +5170,7 @@ spec fn claimed<'a,V:ArchiveRow<'a>,B:BackendIo<V>>(
     io:B,root:&B::Root,path:PathText,suffix:PathText,value:&V,
 ) -> (B,RestoreResult<V,()>) {
     let descriptor=match value.text() {
-        None=>None, Some(s)=>B::stripped(s,"."@+suffix),
+        None=>None, Some(s)=>B::stripped(s@,"."@+suffix),
     };
     if descriptor is None || !lake_digest(descriptor.unwrap()) {
         (io,Err(V::diagnostic("invalid Lake output descriptor for "@+path)))
@@ -5176,6 +5192,8 @@ trait BackendIo<V: ReleaseRow>: Sized {
     type Root: ?Sized;
     fn strip<'a>(text: &'a str, tail: &str) -> Option<&'a str>;
     fn read_sidecar(&mut self, root: &Self::Root, path: &str) -> RestoreResult<V, Vec<u8>>;
+    fn read_trace(&mut self, root: &Self::Root, path: &str) -> RestoreResult<V, V>;
+    fn record_plugin(&mut self, root: &Self::Root, path: &str);
     fn record_hash(&mut self, root: &Self::Root, path: &str, digest: &str);
 }
 
@@ -5329,6 +5347,387 @@ fn verify_backend<B: LakeBatch>(batch: B) -> Result<(), B::Error> {
         matching_traces(&lines, n),
     ) {
         return Err(B::different());
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type BackendStep<V,B> = (B, RestoreResult<V,Set<PathText>>);
+spec fn staged_paths<V:MemberFile+ReleaseRow>(items:Seq<V>, paths:Set<PathText>)
+    -> RestoreResult<V,Set<PathText>> decreases items.len()
+{
+    if items.len()==0 {Ok(paths)}
+    else {match items[0].text(){
+        None=>Err(V::diagnostic("invalid staged path"@)),
+        Some(p)=>staged_paths(items.drop_first(),paths.insert(p@)),
+    }}
+}
+
+spec fn plugin_claim<'a,V:ArchiveRow<'a>,B:BackendIo<V>>(
+    io:B,root:&B::Root,paths:Set<PathText>,path:PathText,host:&str,
+) -> BackendStep<V,B> {
+    if !paths.contains(path) {
+        (io,Err(V::diagnostic("missing native plugin output "@+path)))
+    } else {match B::stripped(path,".trace"@) {
+        None=>(io,Ok(paths.remove(path))),
+        Some(file)=>{
+            let suffix=if B::stripped(file@,".c.o.export"@) is Some {"o"} else {host};
+            let (after,r)=io.trace(root,path);
+            match r {
+                Err(e)=>(after,Err(e)),
+                Ok(doc)=>{
+                    let (saved,r)=claimed(after,root,file@,suffix@,doc.at("outputs"@));
+                    match r {
+                        Err(e)=>(saved,Err(e)),
+                        Ok(())=>(saved.traced(root,path),Ok(paths.remove(path))),
+                    }
+                }
+            }
+        }
+    }}
+}
+
+spec fn plugin_claims<'a,V:ArchiveRow<'a>,B:BackendIo<V>>(
+    io:B,root:&B::Root,paths:Set<PathText>,needed:Seq<String>,host:&str,
+) -> BackendStep<V,B> decreases needed.len() {
+    if needed.len()==0 {(io,Ok(paths))}
+    else {
+        let (after,r)=plugin_claim(io,root,paths,needed[0]@,host);
+        match r {
+            Err(e)=>(after,Err(e)),
+            Ok(left)=>plugin_claims(after,root,left,needed.drop_first(),host),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    staged_paths(items@,Set::empty())==match out {
+        Err(e)=>Err(e), Ok(paths)=>Ok(paths.outputs()),
+    },
+))]
+fn backend_paths<'a, V: ArchiveRow<'a>>(items: &'a [V]) -> RestoreResult<V, V::Files> {
+    let mut paths = V::paths();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(items@.skip(0)==items@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=items.len(),
+            staged_paths(items@,Set::empty())==staged_paths(items@.skip(i as int),paths.outputs()),
+        decreases items.len()-i,
+    ))]
+    while i < items.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=items@.skip(i as int);
+            assert(left[0]==items@[i as int]);
+            assert(left.drop_first()==items@.skip(i as int+1));
+        }
+        let Some(path) = items[i].as_text() else {
+            return Err(V::problem("invalid staged path"));
+        };
+        V::keep(&mut paths, path);
+        i += 1;
+    }
+    Ok(paths)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    plugin_claims(*old(io),root,initial.outputs(),needed@,host)==
+        (*final(io),match out {Err(e)=>Err(e), Ok(p)=>Ok(p.outputs())}),
+))]
+fn collect_plugins<'a, V: ArchiveRow<'a>, B: BackendIo<V>>(
+    io: &mut B, root: &B::Root, initial: V::Files, needed: Vec<String>, host: &str,
+) -> RestoreResult<V, V::Files> {
+    let mut paths = initial;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(needed@.skip(0)==needed@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=needed.len(),
+            plugin_claims(*old(io),root,initial.outputs(),needed@,host)
+                ==plugin_claims(*io,root,paths.outputs(),needed@.skip(i as int),host),
+        decreases needed.len()-i,
+    ))]
+    while i < needed.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=needed@.skip(i as int);
+            assert(left[0]==needed@[i as int]);
+            assert(left.drop_first()==needed@.skip(i as int+1));
+        }
+        let path = needed[i].as_str();
+        if !V::discard(&mut paths, path) {
+            return Err(V::named_error("missing native plugin output ", path));
+        }
+        if let Some(file) = B::strip(path, ".trace") {
+            let suffix = if B::strip(file, ".c.o.export").is_some() { "o" } else { host };
+            let metadata = io.read_trace(root, path)?;
+            claim_output(io, root, file, suffix, metadata.get_field("outputs"))?;
+            io.record_plugin(root, path);
+        }
+        i += 1;
+    }
+    Ok(paths)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn output_at<'b,V:ReleaseRow>(o:&'b V,libs:&'b [V],i:int) -> Option<(&'static str,&'b V)> {
+    if i<3 {
+        if i<0 || i>=libs.len() { None }
+        else {Some((if i==0 {"olean"} else if i==1 {"olean.server"} else {"olean.private"},&libs@[i]))}
+    } else if i==3 {Some(("ilean",o.at("i"@)))}
+    else if i==4 {Some(("c",o.at("c"@)))}
+    else if i==5 && o.item("rs"@) is Some {Some(("ir.sig",o.at("rs"@)))}
+    else if i==6 && o.item("r"@) is Some {Some(("ir",o.at("r"@)))}
+    else if i==7 && o.item("b"@) is Some {Some(("bc",o.at("b"@)))}
+    else {None}
+}
+spec fn output_claims<'a,V:ArchiveRow<'a>,B:BackendIo<V>>(
+    io:B,root:&B::Root,files:Set<PathText>,lib:PathText,ir:PathText,o:&V,libs:&[V],i:int,
+) -> BackendStep<V,B> decreases 8-i {
+    if i>=8 {(io,Ok(files))}
+    else { match output_at(o,libs,i) {
+        None=>output_claims(io,root,files,lib,ir,o,libs,i+1),
+        Some((suffix,item))=>{
+            let base=if suffix@=="c"@ || suffix@=="bc"@ {ir} else {lib};
+            let path=base+"."@+suffix@;
+            let hash=path+".hash"@;
+            if !files.contains(path) || !files.remove(path).contains(hash) {
+                (io,Err(V::diagnostic("missing staged compiler output "@+path)))
+            } else {
+                let (after,r)=claimed(io,root,path,suffix@,item);
+                match r {
+                    Err(e)=>(after,Err(e)),
+                    Ok(())=>output_claims(after,root,files.remove(path).remove(hash),lib,ir,o,libs,i+1),
+                }
+            }
+        }
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==output_at(o,libs,i as int)))]
+fn output_descriptor<'b, V: ReleaseRow>(
+    o: &'b V, libs: &'b [V], i: usize,
+) -> Option<(&'static str, &'b V)> {
+    if i < 3 {
+        if i >= libs.len() { return None; }
+        let suffix = if i == 0 { "olean" } else if i == 1 { "olean.server" } else { "olean.private" };
+        return Some((suffix, &libs[i]));
+    }
+    match i {
+        3 => Some(("ilean", o.get_field("i"))),
+        4 => Some(("c", o.get_field("c"))),
+        5 if o.has_field("rs") => Some(("ir.sig", o.get_field("rs"))),
+        6 if o.has_field("r") => Some(("ir", o.get_field("r"))),
+        7 if o.has_field("b") => Some(("bc", o.get_field("b"))),
+        _ => None,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    output_claims(*old(io),root,initial.outputs(),lib@,ir@,o,libs,0)==
+        (*final(io),match out {Err(e)=>Err(e),Ok(p)=>Ok(p.outputs())}),
+))]
+fn collect_descriptors<'a, V: ArchiveRow<'a>, B: BackendIo<V>>(
+    io: &mut B, root: &B::Root, initial: V::Files, lib: &str, ir: &str, o: &V, libs: &[V],
+) -> RestoreResult<V, V::Files> {
+    let mut paths = initial;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=8,
+            output_claims(*old(io),root,initial.outputs(),lib@,ir@,o,libs,0)
+                ==output_claims(*io,root,paths.outputs(),lib@,ir@,o,libs,i as int),
+        decreases 8-i,
+    ))]
+    while i < 8 {
+        if let Some((suffix, item)) = output_descriptor(o, libs, i) {
+            let dir = if suffix == "c" || suffix == "bc" { ir } else { lib };
+            let mut path = with_suffix(dir, ".");
+            path.push_str(suffix);
+            if !V::discard(&mut paths, &path) || !V::discard(&mut paths, &with_suffix(&path, ".hash")) {
+                return Err(V::named_error("missing staged compiler output ", &path));
+            }
+            claim_output(io, root, &path, suffix, item)?;
+        }
+        i += 1;
+    }
+    Ok(paths)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn backend_build<'a,V:ArchiveRow<'a>,B:BackendIo<V>>(
+    io:B,root:&B::Root,paths:Set<PathText>,stem:PathText,build:&V,
+) -> BackendStep<V,B> {
+    match build.text() {
+        None=>(io,Err(V::diagnostic("invalid build"@))),
+        Some(build_root)=>{
+            let prefix=path_prefix(build_root@);
+            let lib=prefix+"lib/lean/"@+stem;
+            let ir=prefix+"ir/"@+stem;
+            let trace=lib+".trace"@;
+            let (after,r)=io.trace(root,trace);
+            match r {
+                Err(e)=>(after,Err(e)),
+                Ok(doc)=>{
+                    let o=doc.at("outputs"@);
+                    match o.at("o"@).list() {
+                        None=>(after,Err(V::diagnostic("missing olean outputs"@))),
+                        Some(libs)=>output_claims(after,root,paths.remove(trace),lib,ir,o,libs,0),
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn backend_extras<'a,V:ArchiveRow<'a>,B:BackendIo<V>>(
+    io:B,root:&B::Root,paths:Set<PathText>,stem:PathText,extra:Seq<V>,
+) -> BackendStep<V,B> decreases extra.len() {
+    if extra.len()==0 {(io,Ok(paths))}
+    else {
+        let (after,r)=backend_build(io,root,paths,stem,&extra[0]);
+        match r {
+            Err(e)=>(after,Err(e)),
+            Ok(left)=>backend_extras(after,root,left,stem,extra.drop_first()),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    backend_build(*old(io),root,initial.outputs(),stem@,build)==
+        (*final(io),match out {Err(e)=>Err(e), Ok(p)=>Ok(p.outputs())}),
+))]
+fn collect_build<'a, V: ArchiveRow<'a>, B: BackendIo<V>>(
+    io: &mut B, root: &B::Root, initial: V::Files, stem: &str, build: &V,
+) -> RestoreResult<V, V::Files> {
+    let Some(build_root) = build.as_text() else { return Err(V::problem("invalid build")) };
+    let prefix = build_prefix(build_root);
+    let mut lib = with_suffix(&prefix, "lib/lean/");
+    lib.push_str(stem);
+    let trace = with_suffix(&lib, ".trace");
+    let mut paths = initial;
+    // The original metadata read is unconditional, even if the set lacked the trace.
+    V::discard(&mut paths, &trace);
+    let metadata = io.read_trace(root, &trace)?;
+    let o = metadata.get_field("outputs");
+    let Some(libs) = o.get_field("o").array() else {
+        return Err(V::problem("missing olean outputs"));
+    };
+    let mut ir = with_suffix(&prefix, "ir/");
+    ir.push_str(stem);
+    collect_descriptors(io, root, paths, &lib, &ir, o, libs)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    backend_extras(*old(io),root,initial.outputs(),stem@,extra@)==
+        (*final(io),match out {Err(e)=>Err(e), Ok(p)=>Ok(p.outputs())}),
+))]
+fn collect_variants<'a, V: ArchiveRow<'a>, B: BackendIo<V>>(
+    io: &mut B, root: &B::Root, initial: V::Files, stem: &str, extra: &[V],
+) -> RestoreResult<V, V::Files> {
+    let mut paths = initial;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(extra@.skip(0)==extra@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=extra.len(), backend_extras(*old(io),root,initial.outputs(),stem@,extra@)
+            ==backend_extras(*io,root,paths.outputs(),stem@,extra@.skip(i as int)),
+        decreases extra.len()-i,
+    ))]
+    while i < extra.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=extra@.skip(i as int);
+            assert(left[0]==extra@[i as int]);
+            assert(left.drop_first()==extra@.skip(i as int+1));
+        }
+        paths = collect_build(io, root, paths, stem, &extra[i])?;
+        i += 1;
+    }
+    Ok(paths)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn staged_backends<'a,V:ArchiveRow<'a>,B:BackendIo<V>>(
+    io:B,root:&B::Root,name:PathText,member:&V,conditional:bool,paths:&V,host:&str,
+) -> (B, RestoreResult<V,()>) {
+    let plugin=member.at("plugin_input"@).shape()==JsonShape::Bool(true);
+    let extra=match member.at("extra_builds"@).list() {None=>Seq::empty(),Some(items)=>items@};
+    if !plugin && extra.len()==0 && !conditional {(io,Ok(()))}
+    else { match member.at("build"@).text() {
+        None=>(io,Err(V::diagnostic("invalid build"@))),
+        Some(primary)=>match paths.list() {
+            None=>(io,Err(V::diagnostic("missing staged paths"@))),
+            Some(items)=>match staged_paths(items@,Set::empty()){
+                Err(e)=>(io,Err(e)),
+                Ok(files)=>{
+                    let (after,r)=if plugin {
+                        let needed=plugin_files(Set::empty(),name,primary@,false,host@);
+                        plugin_claims(io,root,files,V::plugin_order(needed),host)
+                    } else {(io,Ok(files))};
+                    match r {
+                        Err(e)=>(after,Err(e)),
+                        Ok(left)=>if extra.len()==0 && !conditional {(after,Ok(()))}
+                        else {
+                            let stem=path_stem(name);
+                            let (next,r)=backend_build(after,root,left,stem,member.at("build"@));
+                            match r {
+                                Err(e)=>(next,Err(e)),
+                                Ok(rest)=>{
+                                    let (last,r)=backend_extras(next,root,rest,stem,extra);
+                                    match r {
+                                        Err(e)=>(last,Err(e)),
+                                        Ok(tail)=>if tail==Set::empty() {(last,Ok(()))}
+                                            else {(last,Err(V::diagnostic("untraced compiler outputs for "@+name)))},
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==staged_backends(*old(io),root,name@,member,conditional,paths,host),
+))]
+fn collect_backend<'a, V: ArchiveRow<'a>, B: BackendIo<V>>(
+    io: &mut B, root: &B::Root, name: &str, member: &V, conditional: bool, paths: &'a V, host: &str,
+) -> RestoreResult<V, ()> {
+    let plugin = matches!(member.get_field("plugin_input").json_shape(), JsonShape::Bool(true));
+    let extra: &[V] = match member.get_field("extra_builds").array() {
+        Some(items) => items,
+        None => &[],
+    };
+    if !backend_required(plugin, !extra.is_empty(), conditional) {
+        return Ok(());
+    }
+    let primary = member.build_path()?;
+    let Some(items) = paths.array() else {
+        return Err(V::problem("missing staged paths"));
+    };
+    let mut remaining = backend_paths(items)?;
+    if plugin {
+        let required = plugin_inventory::<V::Inventory>(name, primary, false, host);
+        remaining = collect_plugins(io, root, remaining, V::ordered_plugin(required), host)?;
+    }
+    if extra.is_empty() && !conditional {
+        return Ok(());
+    }
+    let stem = module_stem(name);
+    remaining = collect_build(io, root, remaining, &stem, member.get_field("build"))?;
+    remaining = collect_variants(io, root, remaining, &stem, extra)?;
+    if !V::no_files(&remaining) {
+        return Err(V::named_error("untraced compiler outputs for ", name));
     }
     Ok(())
 }
@@ -9287,6 +9686,14 @@ pub mod runtime {
         fn ordered_plugin(set: Self::Inventory) -> Vec<String> {
             set.into_iter().collect()
         }
+        // verus-boundary 6fd17228af362b44787e905cfd3e80a1e950b095f6566c5ae8edab98bc7ec25b Remove one borrowed path from the native BTreeSet and return its membership result.
+        fn discard(p: &mut Self::Files, path: &str) -> bool {
+            p.remove(path)
+        }
+        // verus-boundary 4599529cfe03a0f8d424dbe790165be741647260837def6ec96478e4897e034b Query whether the native set of remaining files is empty.
+        fn no_files(p: &Self::Files) -> bool {
+            p.is_empty()
+        }
         // verus-boundary a55b4220a067eafbf39c7273df8b3d43ae5a5325751de186531b98b0ed706009 Create the native empty set for borrowed member files.
         fn paths() -> Self::Files {
             BTreeSet::new()
@@ -9586,17 +9993,7 @@ pub mod runtime {
     }
 
     impl BackendChecks {
-        // verus-boundary b0e0056f34451a8469e4aa5e298b65f15405d2fdafeeacaa9b9bda4c1cb25b25 Pass the original JSON descriptor and host root into the checked sidecar claim.
-        fn claim(
-            &mut self,
-            root: &std::path::Path,
-            file: &str,
-            suffix: &str,
-            value: &Value,
-        ) -> Result<()> {
-            claim_output(self, root, file, suffix, value)
-        }
-
+        // verus-boundary 8b77e9783f3dae3d7b7d0994ce26d5cdf2763b1bed1df8fb9e3d652d8fbcebf5 Supply the native stage root, JSON rows and host DLL extension to collect_backend.
         fn collect(
             &mut self,
             root: &std::path::Path,
@@ -9605,81 +10002,216 @@ pub mod runtime {
             conditional: bool,
             paths: &Value,
         ) -> Result<()> {
-            let plugin = member["plugin_input"] == true;
-            let extra = member["extra_builds"].as_array().filter(|v| !v.is_empty());
-            if !backend_required(plugin, extra.is_some(), conditional) {
-                return Ok(());
-            }
-            let primary = field(member, "build")?;
-            let mut remaining = paths
-                .as_array()
-                .ok_or("missing staged paths")?
-                .iter()
-                .map(|p| p.as_str().ok_or("invalid staged path"))
-                .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-            if plugin {
-                for path in plugin_paths(name, primary, false) {
-                    if !remaining.remove(path.as_str()) {
-                        return Err(format!("missing native plugin output {path}").into());
-                    }
-                    if let Some(file) = path.strip_suffix(".trace") {
-                        let suffix = if file.ends_with(".c.o.export") {
-                            "o"
-                        } else {
-                            env::consts::DLL_EXTENSION
-                        };
-                        let trace = root.join(&path);
-                        let metadata: Value = serde_json::from_slice(&fs::read(&trace)?)?;
-                        self.claim(root, file, suffix, &metadata["outputs"])?;
-                        self.plugins.push(trace);
-                    }
-                }
-            }
-            if extra.is_none() && !conditional {
-                return Ok(());
-            }
-            let stem = name.replace('.', "/");
-            for build in std::iter::once(&member["build"]).chain(extra.into_iter().flatten()) {
-                let build = build.as_str().ok_or("invalid build")?;
-                let prefix = if build == "." {
-                    String::new()
-                } else {
-                    format!("{build}/")
-                };
-                let trace = format!("{prefix}lib/lean/{stem}.trace");
-                remaining.remove(trace.as_str());
-                let metadata: Value = serde_json::from_slice(&fs::read(root.join(&trace))?)?;
-                let outputs = &metadata["outputs"];
-                let libraries = outputs["o"].as_array().ok_or("missing olean outputs")?;
-                let descriptors = ["olean", "olean.server", "olean.private"]
-                    .into_iter()
-                    .zip(libraries)
-                    .chain([("ilean", &outputs["i"]), ("c", &outputs["c"])])
-                    .chain(
-                        [("rs", "ir.sig"), ("r", "ir"), ("b", "bc")]
-                            .into_iter()
-                            .filter_map(|(key, suffix)| outputs.get(key).map(|v| (suffix, v))),
-                    );
-                for (suffix, description) in descriptors {
-                    let dir = if matches!(suffix, "c" | "bc") {
-                        "ir"
-                    } else {
-                        "lib/lean"
-                    };
-                    let file = format!("{prefix}{dir}/{stem}.{suffix}");
-                    if !remaining.remove(file.as_str())
-                        || !remaining.remove(format!("{file}.hash").as_str())
-                    {
-                        return Err(format!("missing staged compiler output {file}").into());
-                    }
-                    self.claim(root, &file, suffix, description)?;
-                }
-            }
-            if !remaining.is_empty() {
-                return Err(format!("untraced compiler outputs for {name}").into());
-            }
-            Ok(())
+            collect_backend(self, root, name, member, conditional, paths, env::consts::DLL_EXTENSION)
         }
+    }
+
+    #[test]
+    fn worker_archive_backend_plugin_order() -> Result<()> {
+        let scratch = Scratch::named(&env::temp_dir(), "backend-plugins")?;
+        let root = &scratch.0;
+        let mut checks = BackendChecks::default();
+        checks.collect(root, "Ω", &json!({"extra_builds":[]}), false, &Value::Null)?;
+        checks.collect(
+            root,
+            "Ω",
+            &json!({"extra_builds":1,"plugin_input":"true"}),
+            false,
+            &Value::Null,
+        )?;
+        for (member, paths, reason) in [
+            (json!({}), Value::Null, "invalid build"),
+            (json!({"build":"."}), Value::Null, "missing staged paths"),
+            (
+                json!({"build":".","plugin_input":true}),
+                json!(["unknown", 4]),
+                "invalid staged path",
+            ),
+            (
+                json!({"build":".","plugin_input":true}),
+                json!([]),
+                "missing native plugin output ir/Ω.c.o.export",
+            ),
+        ] {
+            assert_eq!(
+                checks
+                    .collect(root, "Ω", &member, true, &paths)
+                    .unwrap_err()
+                    .to_string(),
+                reason
+            );
+        }
+        let member = json!({"build":"pkg","plugin_input":true});
+        let name = "OmegaChecks.InitCompiler";
+        let mut paths = plugin_paths(name, "pkg", false);
+        let mut traces = Vec::new();
+        for path in paths.iter().filter(|p| p.ends_with(".trace")) {
+            let file = path.strip_suffix(".trace").unwrap();
+            let suffix = if file.ends_with(".c.o.export") {
+                "o"
+            } else {
+                env::consts::DLL_EXTENSION
+            };
+            fs::create_dir_all(root.join(path).parent().unwrap())?;
+            fs::write(
+                root.join(path),
+                json!({"outputs":format!("fedcba9876543210.{suffix}")}).to_string(),
+            )?;
+            fs::write(root.join(format!("{file}.hash")), "fedcba9876543210")?;
+            traces.push(root.join(path));
+        }
+        let first = paths.first().unwrap().clone();
+        let mut missing = paths.clone();
+        missing.remove(&first);
+        assert_eq!(
+            checks
+                .collect(root, name, &member, false, &json!(missing))
+                .unwrap_err()
+                .to_string(),
+            format!("missing native plugin output {first}")
+        );
+        assert!(checks.hashes.is_empty() && checks.plugins.is_empty());
+        paths.insert("extra".into());
+        checks.collect(root, name, &member, false, &json!(paths))?;
+        assert_eq!(checks.plugins, traces);
+        assert_eq!(checks.hashes.len(), traces.len());
+        let mut checks = BackendChecks::default();
+        fs::write(&traces[0], r#"{"outputs":"bad"}"#)?;
+        assert!(
+            checks
+                .collect(root, name, &member, false, &json!(paths))
+                .unwrap_err()
+                .to_string()
+                .starts_with("invalid Lake output descriptor for ")
+        );
+        assert!(checks.hashes.is_empty() && checks.plugins.is_empty());
+        fs::write(&traces[0], "{")?;
+        assert!(
+            checks
+                .collect(root, name, &member, false, &json!(paths))
+                .unwrap_err()
+                .downcast_ref::<serde_json::Error>()
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_backend_variants_and_first_error() -> Result<()> {
+        let scratch = Scratch::named(&env::temp_dir(), "backend-variants")?;
+        let root = &scratch.0;
+        let mut paths = Vec::new();
+        let mut descriptors = json!({"o":[]});
+        let hash = "0123456789abcdef";
+        let items = [
+            ("o", "olean"),
+            ("o", "olean.server"),
+            ("o", "olean.private"),
+            ("i", "ilean"),
+            ("c", "c"),
+            ("rs", "ir.sig"),
+            ("r", "ir"),
+            ("b", "bc"),
+        ];
+        for (key, suffix) in items {
+            let digest = json!(format!("{hash}.{suffix}"));
+            if key == "o" {
+                descriptors[key].as_array_mut().unwrap().push(digest)
+            } else {
+                descriptors[key] = digest;
+            }
+        }
+        // The original zip consumes at most three entries, even on an unchecked input.
+        descriptors["o"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("unchecked"));
+        for prefix in ["", "nested/"] {
+            let trace = format!("{prefix}lib/lean/A/B.trace");
+            fs::create_dir_all(root.join(&trace).parent().unwrap())?;
+            fs::write(
+                root.join(&trace),
+                json!({"outputs":descriptors}).to_string(),
+            )?;
+            paths.push(trace);
+            for (_, suffix) in items {
+                let dir = if matches!(suffix, "c" | "bc") {
+                    "ir"
+                } else {
+                    "lib/lean"
+                };
+                let file = format!("{prefix}{dir}/A/B.{suffix}");
+                let sidecar = format!("{file}.hash");
+                fs::create_dir_all(root.join(&sidecar).parent().unwrap())?;
+                fs::write(root.join(&sidecar), hash)?;
+                paths.extend([file, sidecar]);
+            }
+        }
+        let both = json!({"build":".","extra_builds":["nested"]});
+        let mut checks = BackendChecks::default();
+        checks.collect(root, "A.B", &both, false, &json!(paths))?;
+        assert_eq!(checks.hashes.len(), 16);
+        assert!(checks.plugins.is_empty());
+        let plain = json!({"build":"."});
+        for i in 0..items.len() {
+            for delta in [1, 2] {
+                let mut missing = paths.clone();
+                missing.remove(2 * i + delta);
+                let mut checks = BackendChecks::default();
+                let error = checks
+                    .collect(root, "A.B", &both, false, &json!(missing))
+                    .unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("missing staged compiler output {}", paths[2 * i + 1])
+                );
+                assert_eq!(checks.hashes.len(), i);
+            }
+        }
+        assert_eq!(
+            checks
+                .collect(root, "A.B", &plain, true, &json!(paths))
+                .unwrap_err()
+                .to_string(),
+            "untraced compiler outputs for A.B"
+        );
+        let mut primary = paths[1..17].to_vec();
+        primary.push(paths[1].clone());
+        checks.collect(root, "A.B", &plain, true, &json!(primary))?;
+        assert_eq!(
+            checks
+                .collect(
+                    root,
+                    "A.B",
+                    &json!({"build":".","extra_builds":[false]}),
+                    false,
+                    &json!(primary)
+                )
+                .unwrap_err()
+                .to_string(),
+            "invalid build"
+        );
+        fs::write(root.join(&paths[0]), r#"{"outputs":{"o":null}}"#)?;
+        assert_eq!(
+            checks
+                .collect(root, "A.B", &plain, true, &json!([]))
+                .unwrap_err()
+                .to_string(),
+            "missing olean outputs"
+        );
+        descriptors["rs"] = Value::Null;
+        fs::write(
+            root.join(&paths[0]),
+            json!({"outputs":descriptors}).to_string(),
+        )?;
+        assert_eq!(
+            checks
+                .collect(root, "A.B", &plain, true, &json!(primary))
+                .unwrap_err()
+                .to_string(),
+            "invalid Lake output descriptor for lib/lean/A/B.ir.sig"
+        );
+        Ok(())
     }
 
     impl BackendIo<Value> for BackendChecks {
@@ -9691,6 +10223,14 @@ pub mod runtime {
         // verus-boundary 0a60b1ba311f50ad9ee91806c24dee88ba472fb5377aadc9a712d827388084fe Read the supplied sidecar path as raw bytes and preserve filesystem errors.
         fn read_sidecar(&mut self, root: &Self::Root, path: &str) -> Result<Vec<u8>> {
             Ok(fs::read(root.join(path))?)
+        }
+        // verus-boundary de0d9a0ba61cc383324b960e6628749e079e3b9fa64e10bcf9053ad8b9bde384 Read the named file and deserialize its JSON, preserving filesystem and parser errors.
+        fn read_trace(&mut self, root: &Self::Root, path: &str) -> Result<Value> {
+            Ok(serde_json::from_slice(&fs::read(root.join(path))?)?)
+        }
+        // verus-boundary 551dcf45c5170deab7234cb1e111ecaa64e4e7a9150c04b719c2385a5335e018 Append the accepted native path to the plugin trace list.
+        fn record_plugin(&mut self, root: &Self::Root, path: &str) {
+            self.plugins.push(root.join(path));
         }
         // verus-boundary 573f6f58ef0a8aa85a0a2330ed3a7d7334dce840fb862890f9db8de13e002bc3 Insert or replace the native PathBuf key with the accepted digest.
         fn record_hash(&mut self, root: &Self::Root, path: &str, digest: &str) {
@@ -9778,14 +10318,13 @@ pub mod runtime {
             json!("0123456789abcdπ.ir.sig"),
         ] {
             assert_eq!(
-                checks
-                    .claim(root, file, suffix, &v)
+                claim_output(&mut checks, root, file, suffix, &v)
                     .unwrap_err()
                     .to_string(),
                 "invalid Lake output descriptor for Ω.ir.sig"
             );
         }
-        let err = checks.claim(root, file, suffix, &label).unwrap_err();
+        let err = claim_output(&mut checks, root, file, suffix, &label).unwrap_err();
         assert_eq!(
             err.downcast_ref::<std::io::Error>().unwrap().kind(),
             std::io::ErrorKind::NotFound
@@ -9793,8 +10332,7 @@ pub mod runtime {
         for wrong in ["", "0123456789abcdef\n", "0123456789abcde0"] {
             fs::write(&sidecar, wrong)?;
             assert_eq!(
-                checks
-                    .claim(root, file, suffix, &label)
+                claim_output(&mut checks, root, file, suffix, &label)
                     .unwrap_err()
                     .to_string(),
                 "Lake sidecar differs for Ω.ir.sig"
@@ -9802,12 +10340,12 @@ pub mod runtime {
         }
         assert!(checks.hashes.is_empty());
         fs::write(&sidecar, "0123456789abcdef")?;
-        checks.claim(root, file, suffix, &label)?;
+        claim_output(&mut checks, root, file, suffix, &label)?;
         let replacement = json!("fedcba9876543210.ir.sig");
-        assert!(checks.claim(root, file, suffix, &replacement).is_err());
+        assert!(claim_output(&mut checks, root, file, suffix, &replacement).is_err());
         assert_eq!(checks.hashes[&root.join(file)], "0123456789abcdef");
         fs::write(&sidecar, "fedcba9876543210")?;
-        checks.claim(root, file, suffix, &replacement)?;
+        claim_output(&mut checks, root, file, suffix, &replacement)?;
         assert_eq!(
             checks.hashes,
             BTreeMap::from([(root.join(file), "fedcba9876543210".to_string())])
