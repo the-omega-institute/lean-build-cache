@@ -5202,6 +5202,15 @@ pub mod runtime {
         let headers = data.field("external").decode()?;
         let names = dependency_order(&graph)?;
         let targets = build_keys(env, &data, &dir, &graph, &headers, &names, io)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            // The table returned by build_keys witnesses the successful graph result.
+            let table = V::target_map(&targets);
+            assert(key_rows::<V, S>(env, &data, &dir, graph.imports(), headers.imports(),
+                names.deep_view(), old(io).log(), io.log(), Ok(table)));
+            assert(graph_keys::<V, S>(env, &data, &dir, old(io).log(), io.log(),
+                Ok((data.with_keys(*env, table), dir))));
+        }
         Ok((data.finish(env, &targets), dir))
     }
 
