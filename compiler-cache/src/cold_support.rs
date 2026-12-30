@@ -46,7 +46,7 @@ pub mod runtime {
     #[cfg(not(verus_keep_ghost))]
     use std::env;
     #[cfg(not(verus_keep_ghost))]
-    use std::ffi::{OsStr, OsString};
+    use std::ffi::OsString;
     #[cfg(not(verus_keep_ghost))]
     use std::fs::OpenOptions;
     #[cfg(not(verus_keep_ghost))]
@@ -442,42 +442,77 @@ pub mod runtime {
         Ok(Pin::Compared(exit == 0 && equal_bytes(&local, &upstream)))
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn support(consumer: &OsStr) -> io::Result<u8> {
-        if let Some(exit) = probe(&mut Native)? {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn finish_sparse<C:Output>(io:C,enabled:bool) -> (C,Result<u8,C::Fault>) {
+        if enabled {
+            match emitted(io,"sparse=true\n".spec_bytes()) {
+                (out,Err(e))=>(out,Err(e)),
+                (out,Ok(()))=>(out,Ok(0u8)),
+            }
+        } else { (io,Ok(0u8)) }
+    }
+    spec fn sparse<C:Checkout+Remote<Error=C::Fault>>(io:C,consumer:Seq<u8>) -> (C,Result<u8,C::Fault>) {
+        if !hex_digits(consumer,40) {
+            (io,Err(C::fault("expected a full sparse consumer commit SHA"@)))
+        } else {
+            match observed(io,"git",seq!["rev-parse","HEAD"]) {
+                (next,Err(e))=>(next,Err(e)),
+                (next,Ok((exit,head)))=>if exit!=0 { (next,Ok(exit)) }
+                else if !hex_digits(head,40) { (next,Err(C::fault("expected a full selected-source commit SHA"@))) }
+                else if head == consumer { finish_sparse(next,true) }
+                else {
+                    match pins(next,consumer) {
+                        (out,Err(e))=>(out,Err(e)),
+                        (out,Ok(Pin::Exit(rc)))=>(out,Ok(rc)),
+                        (out,Ok(Pin::Compared(same)))=>finish_sparse(out,same),
+                    }
+                },
+            }
+        }
+    }
+    spec fn supported<C:Checkout+Remote<Error=C::Fault>>(io:C,consumer:Seq<u8>) -> (C,Result<u8,C::Fault>) {
+        match probed(io) {
+            (out,Err(e))=>(out,Err(e)),
+            (out,Ok(Some(exit)))=>(out,Ok(exit)),
+            (out,Ok(None))=>sparse(out,consumer),
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(io),r)==supported(*old(io),consumer@)
+    ))]
+    fn support<C: Checkout + Remote<Error = C::Fault>>(
+        io: &mut C,
+        consumer: &[u8],
+    ) -> Result<u8, C::Fault> {
+        if let Some(exit) = probe(io)? {
             return Ok(exit);
         }
-        let has_preparer = true;
-        if !commit_id(consumer.as_encoded_bytes()) {
-            return Err(io::Error::other(
-                "expected a full sparse consumer commit SHA",
-            ));
+        if !commit_id(consumer) {
+            return Err(C::error("expected a full sparse consumer commit SHA"));
         }
-        let (exit, selected) = observe(&mut Native, "git", &["rev-parse", "HEAD"])?;
+        let (exit, selected) = observe(io, "git", &["rev-parse", "HEAD"])?;
         if exit != 0 {
             return Ok(exit);
         }
         if !commit_id(&selected) {
-            return Err(io::Error::other(
-                "expected a full selected-source commit SHA",
-            ));
+            return Err(C::error("expected a full selected-source commit SHA"));
         }
-        let same_checkout = equal_bytes(&selected, consumer.as_encoded_bytes());
-        let (valid_pin, matching_pin) = match sparse_route(has_preparer, same_checkout) {
-            SparseRoute::CompareAggregate => {
-                match compare(&mut Native, consumer.as_encoded_bytes())? {
-                    Pin::Exit(code) => return Ok(code),
-                    Pin::Compared(same) => (true, same),
-                }
-            }
+        let same_checkout = equal_bytes(&selected, consumer);
+        let (valid_pin, matching_pin) = match sparse_route(true, same_checkout) {
+            SparseRoute::CompareAggregate => match compare(io, consumer)? {
+                Pin::Exit(code) => return Ok(code),
+                Pin::Compared(same) => (true, same),
+            },
             _ => (false, false),
         };
-        if sparse_supported(has_preparer, same_checkout, valid_pin, matching_pin) {
-            emit(&mut Native, b"sparse=true\n")?;
+        if sparse_supported(true, same_checkout, valid_pin, matching_pin) {
+            emit(io, "sparse=true\n".as_bytes())?;
         }
         Ok(0)
     }
-
     #[cfg(not(verus_keep_ghost))]
     pub fn run(args: &[OsString]) -> ExitCode {
         let [flag, consumer] = args else {
@@ -488,7 +523,7 @@ pub mod runtime {
             eprintln!("usage: cold-compiler-support --sparse-consumer SHA");
             return ExitCode::from(2);
         }
-        match support(consumer) {
+        match support(&mut Native, consumer.as_encoded_bytes()) {
             Ok(code) => ExitCode::from(code),
             Err(error) => {
                 eprintln!("cold-compiler-support: {error}");
@@ -582,7 +617,7 @@ pub mod runtime {
                 }
             }
             for value in [None, Some(OsString::new()), Some(" ".into())] {
-                let exists = value.as_deref() == Some(OsStr::new(" "));
+                let exists = value.as_deref() == Some(std::ffi::OsStr::new(" "));
                 let mut out = Sink(value, 0, 0);
                 let error = emit(&mut out, b"supported=true\n").unwrap_err();
                 assert_eq!(
@@ -857,6 +892,83 @@ pub mod runtime {
             s.0.push_back(Event::Capture("jq", QUERY, Err(io::Error::other("jq"))));
             assert_eq!(compare(&mut s, CONSUMER).unwrap_err().to_string(), "jq");
             s.done();
+        }
+
+        fn selected(code: i32, head: &[u8]) -> Script {
+            let mut s = checkout(true);
+            s.0.push_back(Event::Capture(
+                "git",
+                &["rev-parse", "HEAD"],
+                response(code, head),
+            ));
+            s
+        }
+        fn enable(s: &mut Script, result: io::Result<()>) {
+            s.0.extend([Event::Path, Event::Write(b"sparse=true\n", result)]);
+        }
+
+        #[test]
+        fn consumer_and_selected_commits_are_checked_in_order_only_with_a_preparer() {
+            let mut s = checkout(false);
+            assert_eq!(support(&mut s, b"\xff").unwrap(), 0);
+            s.done();
+            for value in [
+                &b"\xff"[..],
+                &CONSUMER[..39],
+                &CONSUMER.to_ascii_uppercase(),
+            ] {
+                let mut s = checkout(true);
+                assert_eq!(
+                    support(&mut s, value).unwrap_err().to_string(),
+                    "expected a full sparse consumer commit SHA"
+                );
+                s.done();
+            }
+            let mut s = selected(12, b"bad");
+            assert_eq!(support(&mut s, CONSUMER).unwrap(), 12);
+            s.done();
+            let mut s = selected(0, &[CONSUMER, b"\r\n"].concat());
+            assert_eq!(
+                support(&mut s, CONSUMER).unwrap_err().to_string(),
+                "expected a full selected-source commit SHA"
+            );
+            s.done();
+        }
+
+        #[test]
+        fn same_checkout_appends_sparse_without_a_repository_and_keeps_second_write_failure() {
+            let mut s = selected(0, &[CONSUMER, b"\n\n"].concat());
+            enable(&mut s, Ok(()));
+            assert_eq!(support(&mut s, CONSUMER).unwrap(), 0);
+            s.done();
+            let mut s = selected(0, CONSUMER);
+            enable(&mut s, Err(io::Error::other("sparse")));
+            assert_eq!(support(&mut s, CONSUMER).unwrap_err().to_string(), "sparse");
+            s.done();
+        }
+
+        #[test]
+        fn different_checkout_requires_an_exact_successful_pin_match_to_append_sparse() {
+            for (exit, local, enabled) in [
+                (0, UPSTREAM, true),
+                (0, &b"different"[..], false),
+                (1, UPSTREAM, false),
+            ] {
+                let mut s = selected(0, &[b'a'; 40]);
+                s.0.extend(remote(0, UPSTREAM).0);
+                s.0.push_back(Event::Capture("jq", QUERY, response(exit, local)));
+                if enabled {
+                    enable(&mut s, Ok(()));
+                }
+                assert_eq!(support(&mut s, CONSUMER).unwrap(), 0);
+                s.done();
+            }
+            for (rc, want) in [(0, 1), (9, 9)] {
+                let mut s = selected(0, &[b'a'; 40]);
+                s.0.extend(remote(rc, b"invalid").0);
+                assert_eq!(support(&mut s, CONSUMER).unwrap(), want);
+                s.done();
+            }
         }
     }
 }
