@@ -125,6 +125,103 @@ fn strings<V: Field>(v: &V) -> Option<Vec<&str>> {
     Some(values)
 }
 
+const LIMIT: u64 = 128 * 1024 * 1024;
+const CHECKPOINT: &str = "generation checkpoint: ";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Input<P>:Sized{
+    type Item:Field;
+    type Reader;
+    spec fn opened(self,path:P)->(Self,Result<Self::Reader,<Self::Item as Field>::Error>);
+    spec fn parsed(self,r:Self::Reader,n:u64)->(Self,Result<Self::Item,<Self::Item as Field>::Error>);
+    spec fn bytes(self,r:Self::Reader,n:u64)->(Self,Result<Vec<u8>,<Self::Item as Field>::Error>);
+    spec fn checked(self,m:Self::Item,b:Seq<u8>)->(Self,Result<Option<Self::Item>,<Self::Item as Field>::Error>);
+    spec fn printed(self,v:Option<Self::Item>)->Self;
+    spec fn diagnostic(self,p:Seq<char>,e:<Self::Item as Field>::Error)->Self;
+    fn open(&mut self,path:P)->(r:Result<Self::Reader,<Self::Item as Field>::Error>)
+        ensures (*final(self),r)==old(self).opened(path);
+    fn metadata(&mut self,r:Self::Reader,n:u64)->(x:Result<Self::Item,<Self::Item as Field>::Error>)
+        ensures (*final(self),x)==old(self).parsed(r,n);
+    fn read(&mut self,r:Self::Reader,n:u64)->(x:Result<Vec<u8>,<Self::Item as Field>::Error>)
+        ensures (*final(self),x)==old(self).bytes(r,n);
+    fn check(&mut self,m:&Self::Item,b:&[u8])->(r:Result<Option<Self::Item>,<Self::Item as Field>::Error>)
+        ensures (*final(self),r)==old(self).checked(*m,b@);
+    fn output(&mut self,v:Option<Self::Item>) ensures *final(self)==old(self).printed(v);
+    fn failure(&mut self,p:&str,e:<Self::Item as Field>::Error)
+        ensures *final(self)==old(self).diagnostic(p@,e);
+}
+spec fn verification<P,I:Input<P>>(io:I,descriptor:P,path:P)->(I,Result<Option<I::Item>,<I::Item as Field>::Error>){
+    let (a,r)=io.opened(descriptor);
+    match r{
+        Err(e)=>(a,Err(e)),
+        Ok(f)=>{
+            let (b,r)=a.parsed(f,134217729);
+            match r{
+                Err(e)=>(b,Err(e)),
+                Ok(m)=>{
+                    let (c,r)=b.opened(path);
+                    match r{
+                        Err(e)=>(c,Err(e)),
+                        Ok(g)=>{
+                            let (d,r)=c.bytes(g,134217729);
+                            match r{Err(e)=>(d,Err(e)),Ok(payload)=>d.checked(m,payload@)}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn command<P,I:Input<P>>(io:I,descriptor:P,path:P)->(I,u8){
+    let (after,r)=verification(io,descriptor,path);
+    match r{Ok(v)=>(after.printed(v),0u8),Err(e)=>(after.diagnostic(CHECKPOINT@,e),1u8)}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Input<P>: Sized {
+    type Item: Field;
+    type Reader;
+    fn open(&mut self, path: P) -> Result<Self::Reader, <Self::Item as Field>::Error>;
+    fn metadata(
+        &mut self,
+        r: Self::Reader,
+        n: u64,
+    ) -> Result<Self::Item, <Self::Item as Field>::Error>;
+    fn read(&mut self, r: Self::Reader, n: u64) -> Result<Vec<u8>, <Self::Item as Field>::Error>;
+    fn check(
+        &mut self,
+        m: &Self::Item,
+        b: &[u8],
+    ) -> Result<Option<Self::Item>, <Self::Item as Field>::Error>;
+    fn output(&mut self, v: Option<Self::Item>);
+    fn failure(&mut self, p: &str, e: <Self::Item as Field>::Error);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==verification(*old(io),descriptor,path)))]
+fn verify<P, I: Input<P>>(
+    descriptor: P,
+    path: P,
+    io: &mut I,
+) -> Result<Option<I::Item>, <I::Item as Field>::Error> {
+    let f = io.open(descriptor)?;
+    let meta = io.metadata(f, LIMIT + 1)?;
+    let g = io.open(path)?;
+    let bytes = io.read(g, LIMIT + 1)?;
+    io.check(&meta, &bytes)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures (*final(io),code)==command(*old(io),descriptor,path)))]
+fn run<P, I: Input<P>>(descriptor: P, path: P, io: &mut I) -> u8 {
+    match verify(descriptor, path, io) {
+        Ok(v) => {
+            io.output(v);
+            0
+        }
+        Err(e) => {
+            io.failure(CHECKPOINT, e);
+            1
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -144,7 +241,6 @@ pub(crate) mod runtime {
         process::ExitCode,
     };
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    const LIMIT: u64 = 128 * 1024 * 1024;
 
     // serde_json::Value alone keeps the last duplicate. Enforce uniqueness
     // even in extension objects that are not used by this reader.
@@ -369,25 +465,40 @@ pub(crate) mod runtime {
         }
         Ok(Some(index))
     }
-    fn verify(descriptor: &OsStr, path: &OsStr) -> Result<Option<Value>> {
-        let Unique(meta) = serde_json::from_reader(fs::File::open(descriptor)?.take(LIMIT + 1))?;
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(LIMIT + 1)
-            .read_to_end(&mut bytes)?;
-        read_index(&meta, &bytes, |_, _| Ok(meta["run"].clone()))
-    }
-    pub fn run(descriptor: &OsStr, path: &OsStr) -> ExitCode {
-        match verify(descriptor, path) {
-            Ok(v) => {
-                println!("{}", json!(v));
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("generation checkpoint: {e}");
-                ExitCode::FAILURE
-            }
+    struct Native;
+    impl Input<&OsStr> for Native {
+        type Item = Value;
+        type Reader = fs::File;
+        // verus-boundary bed5cd7084e77aa3803758fe64ddedcb28e0df3b2662fdacc59e5a0ec54f1012 Open the supplied native path and preserve the file error.
+        fn open(&mut self, path: &OsStr) -> Result<fs::File> {
+            Ok(fs::File::open(path)?)
         }
+        // verus-boundary 8e542647e7a5333b5c9861540ce688257dc5f73649faf4357c54e274d4ab8e7f Apply the given read limit and deserialize the original unique-key descriptor via serde.
+        fn metadata(&mut self, file: fs::File, n: u64) -> Result<Value> {
+            Ok(serde_json::from_reader::<_, Unique>(file.take(n))?.0)
+        }
+        // verus-boundary b4ff709de6697e693443730a0f22bee07399c4e239280005699480d1db37ddec Read to the supplied limit with std::io and preserve the I/O error.
+        fn read(&mut self, file: fs::File, n: u64) -> Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            file.take(n).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
+        // verus-boundary 57de1426dd16b8ed42f20a58ad715458aedb29c457e99f68b9c046edf4c3455c Delegate to read_index using the original descriptor run as the local lookup.
+        fn check(&mut self, m: &Value, b: &[u8]) -> Result<Option<Value>> {
+            read_index(m, b, |_, _| Ok(m["run"].clone()))
+        }
+        // verus-boundary f2daeb718a5bce53ccc7cdab48fb041d9c7f0199803e2a9e64a1e58df300827e Write the serde JSON option, including null, with a trailing newline.
+        fn output(&mut self, v: Option<Value>) {
+            println!("{}", json!(v));
+        }
+        // verus-boundary 5c0a8b2d481893bf79ab7c5c6ef6057dc38ef2d0040310734f20d5ab55ceba05 Write the supplied diagnostic prefix and native error to stderr with a newline.
+        fn failure(&mut self, prefix: &str, e: Box<dyn Error>) {
+            eprintln!("{prefix}{e}");
+        }
+    }
+    // verus-boundary 500e41c77d1a5be843915ab4576753ce422ba4bfc0295603ba730e5825443545 Bind the original native OS paths and convert the verified exit byte to ExitCode.
+    pub fn run(descriptor: &OsStr, path: &OsStr) -> ExitCode {
+        ExitCode::from(super::run(descriptor, path, &mut Native))
     }
     #[cfg(test)]
     mod tests {
@@ -441,6 +552,105 @@ pub(crate) mod runtime {
                     "invalid checkpoint producer"
                 );
             }
+        }
+        struct Files {
+            descriptor: Result<Vec<u8>>,
+            payload: Result<Vec<u8>>,
+            events: Vec<String>,
+        }
+        impl Input<&OsStr> for Files {
+            type Item = Value;
+            type Reader = std::io::Cursor<Vec<u8>>;
+            fn open(&mut self, path: &OsStr) -> Result<Self::Reader> {
+                let p = path.to_str().unwrap();
+                self.events.push(format!("open {p}"));
+                let bytes = match p {
+                    "meta" => &mut self.descriptor,
+                    "payload" => &mut self.payload,
+                    _ => panic!("unexpected path"),
+                };
+                std::mem::replace(bytes, Err("reopened".into())).map(std::io::Cursor::new)
+            }
+            fn metadata(&mut self, file: Self::Reader, n: u64) -> Result<Value> {
+                self.events.push(format!("metadata {n}"));
+                Ok(serde_json::from_reader::<_, Unique>(file.take(n))?.0)
+            }
+            fn read(&mut self, file: Self::Reader, n: u64) -> Result<Vec<u8>> {
+                self.events.push(format!("read {n}"));
+                Ok(file.take(n).bytes().collect::<std::io::Result<_>>()?)
+            }
+            fn check(&mut self, m: &Value, b: &[u8]) -> Result<Option<Value>> {
+                self.events.push("check".into());
+                read_index(m, b, |_, _| Ok(m["run"].clone()))
+            }
+            fn output(&mut self, v: Option<Value>) {
+                self.events.push(format!("stdout {}\n", json!(v)))
+            }
+            fn failure(&mut self, prefix: &str, e: Box<dyn Error>) {
+                self.events.push(format!("stderr {prefix}{e}\n"))
+            }
+        }
+        fn invoke_files(
+            descriptor: Result<Vec<u8>>,
+            payload: Result<Vec<u8>>,
+        ) -> (u8, Vec<String>) {
+            let mut files = Files {
+                descriptor,
+                payload,
+                events: vec![],
+            };
+            let code = super::super::run(OsStr::new("meta"), OsStr::new("payload"), &mut files);
+            (code, files.events)
+        }
+        #[test]
+        fn receipt_cli_never_reads_the_payload_after_a_descriptor_failure() {
+            let (code, events) = invoke_files(
+                Err("missing descriptor".into()),
+                Err("missing payload".into()),
+            );
+            assert_eq!(code, 1);
+            assert_eq!(
+                events,
+                [
+                    "open meta",
+                    "stderr generation checkpoint: missing descriptor\n"
+                ]
+            );
+            let (code, events) = invoke_files(
+                Ok(br#"{"run":1,"run":}"#.to_vec()),
+                Err("missing payload".into()),
+            );
+            assert_eq!(code, 1);
+            assert_eq!(&events[..2], ["open meta", "metadata 134217729"]);
+            assert_eq!(events.len(), 3);
+            assert!(events[2].starts_with("stderr generation checkpoint: duplicate index field"));
+        }
+        #[test]
+        fn receipt_cli_bounds_both_reads_and_distinguishes_miss_from_io_failure() {
+            let (code, events) = invoke_files(Ok(b"{}".to_vec()), Err("unreadable".into()));
+            assert_eq!(code, 1);
+            assert_eq!(
+                events,
+                [
+                    "open meta",
+                    "metadata 134217729",
+                    "open payload",
+                    "stderr generation checkpoint: unreadable\n"
+                ]
+            );
+            let (code, events) = invoke_files(Ok(b"{}".to_vec()), Ok(b"not json".to_vec()));
+            assert_eq!(code, 0);
+            assert_eq!(
+                events,
+                [
+                    "open meta",
+                    "metadata 134217729",
+                    "open payload",
+                    "read 134217729",
+                    "check",
+                    "stdout null\n"
+                ]
+            );
         }
         #[test]
         fn unique_rejects_decoded_duplicate_names_before_reading_the_second_value() {
