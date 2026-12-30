@@ -466,6 +466,199 @@ fn limits<I: PlanInputs>(io: &mut I) -> Result<(u64, usize), I::Error> {
     Ok((bytes, workers))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait RestoreInputs: PlanInputs {
+    spec fn loaded(&self,file:Text)->(Self,Result<Vec<u8>,Self::Error>);
+    spec fn lossy(data:Seq<u8>)->Text;
+    spec fn split(text:Text)->Arguments;
+    fn contents(&mut self,file:&str)->(r:Result<Vec<u8>,Self::Error>)
+        ensures (*final(self),r)==old(self).loaded(file@);
+    fn blank(data:&[u8])->(b:bool)
+        ensures b==(<Self::Codec as Numbers>::trimmed(Self::lossy(data@)).len()==0);
+    fn words(text:&str)->(w:Vec<String>) ensures w.deep_view()==Self::split(text@);
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait RestoreInputs: PlanInputs {
+    fn contents(&mut self, file: &str) -> Result<Vec<u8>, Self::Error>;
+    fn blank(data: &[u8]) -> bool;
+    fn words(text: &str) -> Vec<String>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Selection<I> = Result<Option<Arguments>, <I as PlanInputs>::Error>;
+spec fn selected<I:PlanInputs>(r:Result<Option<Vec<String>>,I::Error>)->Selection<I> {
+    match r {Err(e)=>Err(e), Ok(None)=>Ok(None), Ok(Some(args))=>Ok(Some(args.deep_view()))}
+}
+spec fn target_source<I:RestoreInputs>(io:I)->(I,Selection<I>) {
+    match io.get("INPUT_TARGETS-FILE"@) {
+        (next,Err(e))=>(next,Err(e)),
+        (next,Ok(path))=>if path@.len()!=0 {
+            match next.loaded(path@) {
+                (end,Err(e))=>(end,Err(e)),
+                (end,Ok(data))=>if <I::Codec as Numbers>::trimmed(I::lossy(data@)).len()==0 {
+                    (end,Ok(None))
+                } else {(end,Ok(Some(seq!["--targets-file"@,path@])))},
+            }
+        } else {
+            match next.get("INPUT_TARGETS"@) {
+                (end,Err(e))=>(end,Err(e)),
+                (end,Ok(raw))=>{
+                    let names=I::split(raw@);
+                    (end,Ok(Some(if names.len()==0 {seq![]} else {seq!["--targets"@]+names})))
+                },
+            }
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures (*final(io),selected::<I>(out))==target_source(*old(io)),
+))]
+fn targets<I: RestoreInputs>(io: &mut I) -> Result<Option<Vec<String>>, I::Error> {
+    let path = io.read("INPUT_TARGETS-FILE")?;
+    let mut args = Vec::new();
+    if !path.as_str().is_empty() {
+        if I::blank(&io.contents(&path)?) {
+            return Ok(None);
+        }
+        args.push("--targets-file".to_owned());
+        args.push(path);
+        #[cfg(verus_keep_ghost)]
+        proof! { vstd::assert_seqs_equal!(args.deep_view(),seq!["--targets-file"@,path@]); }
+    } else {
+        let raw = io.read("INPUT_TARGETS")?;
+        let mut names = I::words(&raw);
+        #[cfg(verus_keep_ghost)]
+        proof! { vstd::assert_seqs_equal!(args.deep_view(),Seq::<Text>::empty()); }
+        if !names.is_empty() {
+            args.push("--targets".to_owned());
+            args.append(&mut names);
+            #[cfg(verus_keep_ghost)]
+            proof! { vstd::assert_seqs_equal!(args.deep_view(),seq!["--targets"@]+I::split(raw@)); }
+        }
+    }
+    Ok(Some(args))
+}
+
+const BAD_STAGED: &str = "--staged requires --kind and --version";
+const BAD_SEED: &str = "--lake-seed requires a normal published restore with --targets or --targets-file";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn report_suffix(bytes:Seq<u8>)->bool {
+    let n="-report".spec_bytes().len();
+    bytes.len()>=n && bytes.subrange(bytes.len()-n,bytes.len() as int)=="-report".spec_bytes()
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==report_suffix(version.spec_bytes())))]
+fn report_version(version: &str) -> bool {
+    let bytes = version.as_bytes();
+    let suffix = "-report".as_bytes();
+    bytes.len() >= suffix.len()
+        && crate::publication_policy::equal_bytes(&bytes[bytes.len()-suffix.len()..bytes.len()], suffix)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn restore_options(kind:Text,version:Text,staged:bool,seed:bool)->Arguments {
+    let a=seq!["restore"@];
+    let b=if kind.len()>0 {a.push("--kind"@).push(kind)} else {a};
+    let c=if staged {b.push("--staged"@)} else {b};
+    let d=if version.len()>0 {c.push("--version"@).push(version)} else {c};
+    if seed {d.push("--lake-seed"@)} else {d}
+}
+
+spec fn restore_choice<I:RestoreInputs>(kind:Text,version:Text,targets:Arguments,
+    staged:bool,job:Text,requested:bool,pr:bool)->Selection<I> {
+    let omega=job=="omega-batch"@;
+    let seed=requested && pr && (job=="current"@ || omega) && kind!="report"@ && !staged
+        && (version.len()==0 || (omega && kind.len()==0));
+    if staged && (kind.len()==0 || version.len()==0) {Err(I::fault(BAD_STAGED@))}
+    else if seed && (targets.len()==0 || kind.len()>0 || report_suffix(vstd::utf8::encode_utf8(version))) {
+        Err(I::fault(BAD_SEED@))
+    } else {Ok(Some(restore_options(kind,version,staged,seed)+targets))}
+}
+
+spec fn restored<I:RestoreInputs>(io:I,kind:Text,version:Text)->(I,Selection<I>) {
+    match target_source(io) {
+        (end,Err(e))=>(end,Err(e)),
+        (end,Ok(None))=>(end,Ok(None)),
+        (start,Ok(Some(targets)))=>match start.get("INPUT_STAGED"@) {
+            (end,Err(e))=>(end,Err(e)),
+            (a,Ok(stage))=>match a.get("GITHUB_JOB"@) {
+                (end,Err(e))=>(end,Err(e)),
+                (b,Ok(job))=>match b.get("INPUT_LAKE-SEED"@) {
+                    (end,Err(e))=>(end,Err(e)),
+                    (c,Ok(requested))=>match c.get("GITHUB_EVENT_NAME"@) {
+                        (end,Err(e))=>(end,Err(e)),
+                        (end,Ok(event))=>(end,restore_choice::<I>(kind,version,targets,
+                            stage@=="true"@,job@,requested@=="true"@,event@=="pull_request"@)),
+                    },
+                },
+            },
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures (*final(io),selected::<I>(out))==restored(*old(io),kind@,version@),
+))]
+fn restore<I: RestoreInputs>(
+    io: &mut I, kind: &str, version: &str,
+) -> Result<Option<Vec<String>>, I::Error> {
+    let mut names = match targets(io)? {
+        None => return Ok(None),
+        Some(args) => args,
+    };
+    let staged = io.read("INPUT_STAGED")?.as_str() == "true";
+    let job = io.read("GITHUB_JOB")?;
+    let seed = lake_seed(
+        io.read("INPUT_LAKE-SEED")?.as_str() == "true",
+        io.read("GITHUB_EVENT_NAME")?.as_str() == "pull_request",
+        job.as_str() == "current",
+        job.as_str() == "omega-batch",
+        kind == "report",
+        staged,
+        !version.is_empty(),
+        !kind.is_empty(),
+    );
+    if !restore_inputs(
+        staged, !kind.is_empty(), !version.is_empty(), seed, !names.is_empty(), report_version(version),
+    ) {
+        return Err(I::failure(if staged { BAD_STAGED } else { BAD_SEED }));
+    }
+    let mut args = Vec::new();
+    args.push("restore".to_owned());
+    if !kind.is_empty() {
+        args.push("--kind".to_owned());
+        args.push(kind.to_owned());
+    }
+    if staged {
+        args.push("--staged".to_owned());
+    }
+    if !version.is_empty() {
+        args.push("--version".to_owned());
+        args.push(version.to_owned());
+    }
+    if seed {
+        args.push("--lake-seed".to_owned());
+    }
+    #[cfg(verus_keep_ghost)]
+    let original: Ghost<Arguments> = verus_exec_expr!(Ghost(names.deep_view()));
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(args.deep_view(),restore_options(kind@,version@,staged,seed)); }
+    args.append(&mut names);
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(args.deep_view(),restore_options(kind@,version@,staged,seed)+original@); }
+    Ok(Some(args))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -577,67 +770,21 @@ pub mod runtime {
         }
     }
 
-    fn restore(kind: &str, version: &str) -> Result<Option<Vec<String>>> {
-        let file = input("INPUT_TARGETS-FILE")?;
-        let mut targets = Vec::new();
-        if !file.is_empty() {
-            if String::from_utf8_lossy(&fs::read(&file)?)
-                .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
-                .is_empty()
-            {
-                return Ok(None);
-            }
-            targets.extend(["--targets-file".to_string(), file]);
-        } else {
-            let raw = input("INPUT_TARGETS")?;
-            let mut names = raw.split_whitespace().peekable();
-            if names.peek().is_some() {
-                targets.push("--targets".to_string());
-                targets.extend(names.map(String::from));
-            }
+    impl RestoreInputs for Native {
+        // verus-boundary 2692d03ac8996c398102bbaf3bb27eb5d246dddeb480a4b603b446ca5b1b62f4 Read the selected targets file as native bytes and retain the filesystem error.
+        fn contents(&mut self, file: &str) -> Result<Vec<u8>> {
+            Ok(fs::read(file)?)
         }
-        let staged = input("INPUT_STAGED")? == "true";
-        let job = input("GITHUB_JOB")?;
-        let seed = lake_seed(
-            input("INPUT_LAKE-SEED")? == "true",
-            input("GITHUB_EVENT_NAME")? == "pull_request",
-            job == "current",
-            job == "omega-batch",
-            kind == "report",
-            staged,
-            !version.is_empty(),
-            !kind.is_empty(),
-        );
-        if !restore_inputs(
-            staged,
-            !kind.is_empty(),
-            !version.is_empty(),
-            seed,
-            !targets.is_empty(),
-            version.ends_with("-report"),
-        ) {
-            return Err(if staged {
-                "--staged requires --kind and --version"
-            } else {
-                "--lake-seed requires a normal published restore with --targets or --targets-file"
-            }
-            .into());
+
+        // verus-boundary 615255633cccbaf34c02b33e9ebd5589a71f91b7be5573fa40ea587b6bbcf9f3 Decode invalid UTF-8 lossily and test for an empty Unicode and BOM trimmed view.
+        fn blank(data: &[u8]) -> bool {
+            Native::trim(&String::from_utf8_lossy(data)).is_empty()
         }
-        let mut args = vec!["restore".to_string()];
-        if !kind.is_empty() {
-            args.extend(["--kind".into(), kind.into()]);
+
+        // verus-boundary 4e8c47b029b934f7156dbf9204cee9820f6d19e90da7fc36b53af75d63b51c79 Collect the native whitespace iterator in order with duplicates.
+        fn words(text: &str) -> Vec<String> {
+            text.split_whitespace().map(String::from).collect()
         }
-        if staged {
-            args.push("--staged".into());
-        }
-        if !version.is_empty() {
-            args.extend(["--version".into(), version.into()]);
-        }
-        if seed {
-            args.push("--lake-seed".into());
-        }
-        args.extend(targets);
-        Ok(Some(args))
     }
 
     // verus-boundary 1c3bdbca64201e39d0bfc0a26966cbd181fd81716e56b5f70aaf01d92d52dd5d Supply the native environment to the verified report capacity path.
@@ -669,7 +816,7 @@ pub mod runtime {
 
     fn request(op: &str, kind: &str, version: &str) -> Result<Option<Vec<String>>> {
         if op == "restore-published" {
-            return restore(kind, version);
+            return restore(&mut Native, kind, version);
         }
         if op == "module-plan" {
             return Ok(Some(plan_args(&mut Native, kind)?));
@@ -932,6 +1079,106 @@ pub mod runtime {
             io.words[0].1=Ok("compiler");
             io.words[4].1=Ok("9007199254740991");
             admit(&mut io)?;
+            io.finished();
+            Ok(())
+        }
+
+        impl RestoreInputs for Inputs {
+            fn contents(&mut self, file: &str) -> Result<Vec<u8>> {
+                Ok(self.step(file)?.into_bytes())
+            }
+
+            fn blank(data: &[u8]) -> bool {
+                Native::blank(data)
+            }
+
+            fn words(text: &str) -> Vec<String> {
+                Native::words(text)
+            }
+        }
+
+        const RESTORE: [(&str, &str); 6] = [
+            ("INPUT_TARGETS-FILE", ""), ("INPUT_TARGETS", "\n A　B A \t"),
+            ("INPUT_STAGED", "false"), ("GITHUB_JOB", "omega-batch"),
+            ("INPUT_LAKE-SEED", "true"), ("GITHUB_EVENT_NAME", "pull_request"),
+        ];
+
+        #[test]
+        fn targets_file_preempts_inline_names_and_blank_contents_short_circuit() -> Result<()> {
+            for blank in ["", " \u{feff}\r\n"] {
+                let mut io = Inputs::new([("INPUT_TARGETS-FILE", "a b"), ("a b", blank)]);
+                assert!(restore(&mut io, "compiler", "")?.is_none());
+                io.finished();
+            }
+            let mut io = Inputs::new([("INPUT_TARGETS-FILE", "a b"), ("a b", "A")]);
+            io.words[1].1 = Err("unreadable");
+            assert_eq!(restore(&mut io, "", "").unwrap_err().to_string(), "unreadable");
+            io.finished();
+            let mut io = Inputs::new([
+                ("INPUT_TARGETS-FILE", "a b"), ("a b", "A"),
+                ("INPUT_STAGED", "true"), ("GITHUB_JOB", "current"),
+                ("INPUT_LAKE-SEED", "true"), ("GITHUB_EVENT_NAME", "pull_request"),
+            ]);
+            assert_eq!(restore(&mut io, "compiler", "v")?.unwrap(),
+                ["restore", "--kind", "compiler", "--staged", "--version", "v", "--targets-file", "a b"]);
+            io.finished();
+            assert!(!Native::blank(&[0xff]));
+            Ok(())
+        }
+
+        #[test]
+        fn restore_preserves_duplicate_targets_and_only_eligible_pr_jobs_use_lake_seed() -> Result<()> {
+            for (job, kind, version, event, seed) in [
+                ("omega-batch", "", "v", "pull_request", true),
+                ("current", "", "v", "pull_request", false),
+                ("current", "", "", "pull_request", true),
+                ("current", "report", "", "pull_request", false),
+                ("omega-batch", "compiler", "v", "pull_request", false),
+                ("omega-batch", "", "", "push", false),
+                ("other", "", "", "pull_request", false),
+                ("omega-batch", "", "Ω-reports", "pull_request", true),
+            ] {
+                let mut io = Inputs::new(RESTORE);
+                io.words[3].1 = Ok(job);
+                io.words[5].1 = Ok(event);
+                let mut expected = vec!["restore"];
+                if !kind.is_empty() { expected.extend(["--kind", kind]); }
+                if !version.is_empty() { expected.extend(["--version", version]); }
+                if seed { expected.push("--lake-seed"); }
+                expected.extend(["--targets", "A", "B", "A"]);
+                assert_eq!(restore(&mut io, kind, version)?.unwrap(), expected);
+                io.finished();
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn restore_rejects_staging_and_seed_conflicts_after_ordered_reads() -> Result<()> {
+            for i in 0..RESTORE.len() {
+                let mut io = Inputs::new(RESTORE);
+                io.words[i].1 = Err("read failed");
+                assert_eq!(restore(&mut io, "", "").unwrap_err().to_string(), "read failed");
+                assert_eq!(io.words.len(), RESTORE.len() - i - 1);
+            }
+            for (staged, kind, version, targets) in [
+                ("true", "", "v", "A"), ("true", "report", "", "A"),
+                ("", "", "Ω-report", "A"), ("", "compiler", "", "A"), ("", "", "", " "),
+            ] {
+                let mut io = Inputs::new(RESTORE);
+                io.words[2].1 = Ok(staged);
+                io.words[1].1 = Ok(targets);
+                let message = if staged == "true" {
+                    "--staged requires --kind and --version"
+                } else {
+                    "--lake-seed requires a normal published restore with --targets or --targets-file"
+                };
+                assert_eq!(restore(&mut io, kind, version).unwrap_err().to_string(), message);
+                io.finished();
+            }
+            let mut io = Inputs::new(RESTORE);
+            io.words[1].1 = Ok("   ");
+            io.words[4].1 = Ok("True");
+            assert_eq!(restore(&mut io, "", "")?.unwrap(), ["restore"]);
             io.finished();
             Ok(())
         }
