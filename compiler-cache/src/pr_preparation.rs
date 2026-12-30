@@ -1156,20 +1156,55 @@ pub mod runtime {
                 "workflow_sha":sha,"run":run,"attempt":attempt}})
         }
     }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn bound<C:Checkout+Routes+Output>(io:C,root:&C::Root,source:&C::Json,src:&Identity,repo:&str,packing:bool)
+        ->(C,Result<C::Json,C::Error>) where C::Json:History+PullJson+DispatchJson
+    {
+        match dispatched(io,src,repo){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok((sha,workflow)))=>match local(a,root,src,repo){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(()))=>match origin(b,src,repo,packing,C::borrowed(&sha)){
+                    (c,Err(e))=>(c,Err(e)),
+                    (c,Ok(()))=>recorded(c,source,src.reference,&sha,&workflow),
+                }
+            }
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==bound(*old(io),root,source,src,repo,packing),))]
+    fn bind<C: Checkout + Routes + Output>(
+        io: &mut C,
+        root: &C::Root,
+        source: &C::Json,
+        src: &Identity,
+        repo: &str,
+        packing: bool,
+    ) -> Result<C::Json, C::Error>
+    where
+        C::Json: History + PullJson + DispatchJson,
+    {
+        let (sha, workflow) = dispatch(io, src, repo)?;
+        checkout(io, root, src, repo)?;
+        verify_origin(io, src, repo, packing, C::borrow(&sha))?;
+        finish(io, source, src.reference, &sha, &workflow)
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub fn context(root: &Path, mode: &OsStr) -> Outcome<Value> {
         let packing = mode == "pack";
         require(packing || mode == "prepare", "expected prepare or pack")?;
         let source: Value = serde_json::from_str(&env::var("PR_SOURCE")?)?;
         check_source(&source)?;
-        // check_source established all eight string fields.
-        let field = |k: &str| source[k].as_str().unwrap();
-        let reference = field("target_ref");
-        let repo = field("repository");
-        let (sha, workflow_ref) = dispatch(&mut Native, &identity(&source), repo)?;
-        checkout(&mut Native, root, &identity(&source), repo)?;
-        verify_origin(&mut Native, &identity(&source), repo, packing, &sha)?;
-        finish(&mut Native, &source, reference, &sha, &workflow_ref)
+        bind(
+            &mut Native,
+            root,
+            &source,
+            &identity(&source),
+            source["repository"].as_str().unwrap(),
+            packing,
+        )
     }
     #[cfg(test)]
     mod tests {
@@ -2010,6 +2045,75 @@ pub mod runtime {
                     "variable unavailable"
                 );
                 assert_eq!(io.received.len(), i + 1);
+            }
+        }
+        fn binding_service() -> Service {
+            let mut io = Service::new(&chain());
+            let mut local = checkout_service();
+            io.variables = dispatched_service().variables;
+            io.git = local.git;
+            io.variables.append(&mut local.variables);
+            io.variables.append(&mut recorded_service().variables);
+            io
+        }
+        fn binding(io: &mut Service, packing: bool) -> Outcome<Value> {
+            let s = source();
+            bind(
+                io,
+                Path::new("/mock"),
+                &s,
+                &identity(&s),
+                "A-b/._P",
+                packing,
+            )
+        }
+
+        #[test]
+        fn runtime_metadata_follows_dispatch_checkout_and_the_last_ancestry_response() {
+            let mut io = binding_service();
+            let record = binding(&mut io, false).unwrap();
+            assert_eq!(
+                record,
+                json!({"source":source(),"runtime":{
+                    "ref":"refs/heads/integration-q/s","sha":"e".repeat(40),"workflow_sha":"e".repeat(40),
+                    "workflow_ref":"A-b/._P/.github/workflows/lean-cache-publish.yml@refs/heads/integration-q/s",
+                    "run":"001","attempt":"2 "
+                }})
+            );
+            assert_eq!(io.received.len(), 19);
+            assert_eq!(
+                &io.received[7..11],
+                [
+                    "rev-parse HEAD",
+                    "show -s --format=%P HEAD",
+                    "GITHUB_REPOSITORY",
+                    "repos/A-b/._P/branches/integration-q%2Fs"
+                ]
+            );
+            assert_eq!(&io.received[17..], ["GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"]);
+        }
+
+        #[test]
+        fn earlier_failures_prevent_later_checkout_remote_or_runtime_reads() {
+            for (stage, n, msg) in [
+                (0, 1, SCOPE),
+                (1, 8, "git error"),
+                (2, 17, "last comparison"),
+                (3, 18, "runtime run"),
+            ] {
+                let mut io = binding_service();
+                io.variables[8].1 = Err("runtime run".into());
+                if stage < 3 {
+                    io.replies[6] = Err("last comparison".into());
+                }
+                if stage < 2 {
+                    io.git[0] = Err("git error".into());
+                }
+                if stage == 0 {
+                    io.variables[0].1 = Ok("push".into());
+                }
+                assert_eq!(binding(&mut io, true).unwrap_err().to_string(), msg);
+                assert_eq!(io.received.len(), n);
             }
         }
     }
