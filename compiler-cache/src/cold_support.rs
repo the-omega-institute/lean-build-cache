@@ -58,7 +58,7 @@ pub mod runtime {
     #[cfg(not(verus_keep_ghost))]
     use std::process::{Command, ExitCode, ExitStatus, Stdio};
     #[cfg(verus_keep_ghost)]
-    use vstd::prelude::*;
+    use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
     const ACTION: &str = ".github/actions/lean-compile-layer/action.yml";
     const DRIVER: &str = "tools/scripts/worktree/lean_compile_layers.py";
@@ -261,28 +261,94 @@ pub mod runtime {
         }
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Checkout: Output {
+        type Install: Termination;
+        spec fn file(self,path:Seq<char>) -> (Self,bool);
+        spec fn installed(self,program:Seq<char>,arg:Seq<char>) -> (Self,Result<Self::Install,Self::Fault>);
+        spec fn completed(s:&Self::Install) -> bool;
+
+        fn is_file(&mut self,path:&str) -> (b:bool) ensures (*final(self),b)==old(self).file(path@);
+        fn install(&mut self,program:&str,arg:&str) -> (r:Result<Self::Install,Self::Fault>)
+            ensures (*final(self),r)==old(self).installed(program@,arg@);
+        fn success(s:&Self::Install) -> (b:bool) ensures b==Self::completed(s);
+    }
+    spec fn probed<C:Checkout>(io:C) -> (C,Result<Option<u8>,C::Fault>) {
+        let (checked,present)=io.file(ACTION@);
+        if !present { (checked,Ok(Some(0u8))) }
+        else {
+            match checked.installed("python3"@,".github/scripts/install-tools.py"@) {
+                (after,Err(e)) => (after,Err(e)),
+                (after,Ok(s)) => if !C::completed(&s) { (after,Ok(Some(exit_byte(&s)))) }
+                else {
+                    let (driver,exists)=after.file(DRIVER@);
+                    if !exists { (driver,Ok(Some(1u8))) }
+                    else {
+                        match emitted(driver,"supported=true\n".spec_bytes()) {
+                            (out,Err(e)) => (out,Err(e)),
+                            (out,Ok(())) => {
+                                let (next,preparer)=out.file(PREPARER@);
+                                (next,Ok(if preparer { None } else { Some(0u8) }))
+                            },
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Checkout: Output {
+        type Install: Termination;
+        fn is_file(&mut self, path: &str) -> bool;
+        fn install(&mut self, program: &str, arg: &str) -> Result<Self::Install, Self::Fault>;
+        fn success(s: &Self::Install) -> bool;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Checkout for Native {
+        type Install = ExitStatus;
+        // verus-boundary 0f19a66ec2f3179703a550bdc3a786493715f2dbc9257a9d68584c2eee66161b Observe whether the supplied native path is a file, preserving Path::is_file behavior on inaccessible paths.
+        fn is_file(&mut self, path: &str) -> bool {
+            Path::new(path).is_file()
+        }
+        // verus-boundary 5a126696a98beef489517a76678b021f052a514cd70ca6b55cfde53b9c32dddf Run the specified installer and argument via Command::status with inherited streams and return its native wait status or I/O error.
+        fn install(&mut self, program: &str, arg: &str) -> io::Result<ExitStatus> {
+            Command::new(program).arg(arg).status()
+        }
+        // verus-boundary 3f9dcc73f97f1d5dea80f7229df22d80288c76c0305a751a885995a572ba9aca Read the success flag of the original wait status before converting any failure to an exit byte.
+        fn success(s: &ExitStatus) -> bool {
+            s.success()
+        }
+    }
+
+    // A returned exit byte ends the command. Only a present preparer
+    // after the first successful append proceeds to sparse admission.
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(io),r)==probed(*old(io))
+    ))]
+    fn probe<C: Checkout>(io: &mut C) -> Result<Option<u8>, C::Fault> {
+        if !io.is_file(ACTION) {
+            return Ok(Some(0));
+        }
+        // The selected source owns aggregate installation and its archive checks.
+        let installed = io.install("python3", ".github/scripts/install-tools.py")?;
+        if !C::success(&installed) {
+            return Ok(Some(code(installed)));
+        }
+        if !io.is_file(DRIVER) {
+            return Ok(Some(1));
+        }
+        emit(io, "supported=true\n".as_bytes())?;
+        Ok(if io.is_file(PREPARER) { None } else { Some(0) })
+    }
+
     #[cfg(not(verus_keep_ghost))]
     fn support(consumer: &OsStr) -> io::Result<u8> {
-        if !Path::new(ACTION).is_file() {
-            return Ok(0);
+        if let Some(exit) = probe(&mut Native)? {
+            return Ok(exit);
         }
-
-        // The selected source owns aggregate installation and its archive checks.
-        let installed = Command::new("python3")
-            .arg(".github/scripts/install-tools.py")
-            .status()?;
-        if !installed.success() {
-            return Ok(code(installed));
-        }
-        if !Path::new(DRIVER).is_file() {
-            return Ok(1);
-        }
-        emit(&mut Native, b"supported=true\n")?;
-
-        let has_preparer = Path::new(PREPARER).is_file();
-        if !has_preparer {
-            return Ok(0);
-        }
+        let has_preparer = true;
         if !commit_id(consumer.as_encoded_bytes()) {
             return Err(io::Error::other(
                 "expected a full sparse consumer commit SHA",
@@ -469,6 +535,147 @@ pub mod runtime {
             assert!(Native.append(dir.clone().into_os_string(), b"x").is_err());
             fs::remove_file(path).unwrap();
             fs::remove_dir(dir).unwrap();
+        }
+
+        use std::collections::VecDeque;
+
+        #[derive(Debug)]
+        enum Event {
+            File(&'static str, bool),
+            Install(io::Result<ExitStatus>),
+            Path,
+            Write(&'static [u8], io::Result<()>),
+        }
+
+        #[derive(Default)]
+        struct Script(VecDeque<Event>);
+        impl Script {
+            fn take(&mut self) -> Event {
+                self.0.pop_front().expect("unexpected operation")
+            }
+            fn done(&self) {
+                assert!(self.0.is_empty(), "{:?}", self.0);
+            }
+        }
+        impl Output for Script {
+            type Path = OsString;
+            type Fault = io::Error;
+            fn path(&mut self, key: &str) -> Option<OsString> {
+                assert_eq!(key, "GITHUB_OUTPUT");
+                assert!(matches!(self.take(), Event::Path));
+                Some("result".into())
+            }
+            fn is_empty(path: &OsString) -> bool {
+                Native::is_empty(path)
+            }
+            fn error(msg: &'static str) -> io::Error {
+                Native::error(msg)
+            }
+            fn append(&mut self, path: OsString, line: &[u8]) -> io::Result<()> {
+                assert_eq!(path, "result");
+                let Event::Write(expected, res) = self.take() else {
+                    panic!("expected append")
+                };
+                assert_eq!(line, expected);
+                res
+            }
+        }
+        impl Checkout for Script {
+            type Install = ExitStatus;
+            fn is_file(&mut self, path: &str) -> bool {
+                let Event::File(expected, found) = self.take() else {
+                    panic!("expected file observation")
+                };
+                assert_eq!(path, expected);
+                found
+            }
+            fn install(&mut self, program: &str, arg: &str) -> io::Result<ExitStatus> {
+                assert_eq!(
+                    (program, arg),
+                    ("python3", ".github/scripts/install-tools.py")
+                );
+                let Event::Install(res) = self.take() else {
+                    panic!("expected install")
+                };
+                res
+            }
+            fn success(status: &ExitStatus) -> bool {
+                Native::success(status)
+            }
+        }
+        const LAYER: &str = ".github/actions/lean-compile-layer/action.yml";
+        const SCRIPT: &str = "tools/scripts/worktree/lean_compile_layers.py";
+        const SEED: &str = ".github/actions/lean-cache-release-seed/prepare-compiler.sh";
+
+        fn installed() -> Script {
+            Script(
+                [
+                    Event::File(LAYER, true),
+                    Event::Install(Ok(ExitStatus::from_raw(0))),
+                ]
+                .into(),
+            )
+        }
+        fn checkout(preparer: bool) -> Script {
+            let mut s = installed();
+            s.0.extend([
+                Event::File(SCRIPT, true),
+                Event::Path,
+                Event::Write(b"supported=true\n", Ok(())),
+                Event::File(SEED, preparer),
+            ]);
+            s
+        }
+
+        #[test]
+        fn absent_action_failed_installer_and_missing_driver_stop_before_any_output() {
+            let mut missing = Script([Event::File(LAYER, false)].into());
+            assert_eq!(probe(&mut missing).unwrap(), Some(0));
+            missing.done();
+            for (raw, exit) in [(12 << 8, 12), (9, 137)] {
+                let mut s = Script(
+                    [
+                        Event::File(LAYER, true),
+                        Event::Install(Ok(ExitStatus::from_raw(raw))),
+                    ]
+                    .into(),
+                );
+                assert_eq!(probe(&mut s).unwrap(), Some(exit));
+                s.done();
+            }
+            let mut s = Script(
+                [
+                    Event::File(LAYER, true),
+                    Event::Install(Err(io::Error::other("installer"))),
+                ]
+                .into(),
+            );
+            assert_eq!(probe(&mut s).unwrap_err().to_string(), "installer");
+            s.done();
+            let mut s = installed();
+            s.0.push_back(Event::File(SCRIPT, false));
+            assert_eq!(probe(&mut s).unwrap(), Some(1));
+            s.done();
+        }
+
+        #[test]
+        fn supported_is_appended_before_examining_the_preparer_even_when_absent() {
+            for preparer in [false, true] {
+                let mut s = checkout(preparer);
+                assert_eq!(
+                    probe(&mut s).unwrap(),
+                    if preparer { None } else { Some(0) }
+                );
+                s.done();
+            }
+            let mut s = installed();
+            s.0.extend([
+                Event::File(SCRIPT, true),
+                Event::Path,
+                Event::Write(b"supported=true\n", Err(io::Error::other("first append"))),
+            ]);
+            assert_eq!(probe(&mut s).unwrap_err().to_string(), "first append");
+            s.done();
         }
     }
 }
