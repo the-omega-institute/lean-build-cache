@@ -191,6 +191,160 @@ fn checked<V: Metadata>(asset: &V, digest: &str, expected: u64) -> Option<u64> {
     }
 }
 
+const ADDRESS: &str = "invalid generation address";
+const EXHAUSTED: &str = "generation bucket address exhausted";
+const ROOT: &str = "lean-cache-objects-v1";
+#[cfg(verus_keep_ghost)]
+verus! {
+type Contents<V>=Option<Map<Name,V>>;
+spec fn hex(s:Seq<u8>,width:int)->bool{
+    s.len()==width && forall|i:int|0<=i<s.len()==>(48<=#[trigger] s[i]<=57 || 97<=s[i]<=102)
+}
+spec fn key_name(d:Name,index:bool)->Name{if index{"checkpoint-"@+d}else{d}}
+spec fn object_tag(d:Name,n:int)->Name{if n==0{ROOT@}else{"lean-cache-objects-v1-"@+d.take(n)}}
+spec fn snapshot<V:Metadata>(b:Option<Bucket<V>>)->Contents<V>{
+    match b{None=>None,Some(t)=>Some(V::objects(&t))}
+}
+trait Store:Sized{
+    type Item:Metadata<Error=Self::Fault>;
+    type Fault;
+    spec fn cache(&self)->Map<Name,Contents<Self::Item>>;
+    spec fn observed(self,path:Name)->(Self,Result<Option<Self::Item>,Self::Fault>);
+    spec fn saved(self,tag:Name,objects:Contents<Self::Item>)->Self;
+    fn contains(&self,tag:&str)->(b:bool) ensures b==self.cache().contains_key(tag@);
+    fn assets(&self,tag:&str)->(b:Option<&Bucket<Self::Item>>)
+        requires self.cache().contains_key(tag@),
+        ensures self.cache()[tag@]==match b{None=>None,Some(t)=>Some(Self::Item::objects(t))};
+    fn lookup<'a>(b:&'a Bucket<Self::Item>,name:&str)->(r:Option<&'a Self::Item>)
+        ensures r==if Self::Item::objects(b).contains_key(name@){Some(&Self::Item::objects(b)[name@])}else{None};
+    fn count(b:&Bucket<Self::Item>)->(r:usize) ensures r==Self::Item::objects(b).dom().len();
+    fn save(&mut self,tag:&str,b:Option<Bucket<Self::Item>>)
+        ensures *final(self)==old(self).saved(tag@,snapshot(b)),
+            final(self).cache()==old(self).cache().insert(tag@,snapshot(b));
+    fn optional(&mut self,path:&str)->(r:Result<Option<Self::Item>,Self::Fault>)
+        ensures (*final(self),r)==old(self).observed(path@),final(self).cache()==old(self).cache();
+    fn tag(d:&str,depth:usize)->(tag:String)
+        requires hex(d.spec_bytes(),64),1<=depth<=64,
+        ensures tag@==object_tag(d@,depth as int);
+    fn checkpoint(d:&str)->(s:String) ensures s@=="checkpoint-"@+d@;
+    fn release(tag:&str)->(p:String) ensures p@=="releases/tags/"@+tag@;
+}
+spec fn load<S:Store>(s:S,tag:Name)->(S,Result<(),S::Fault>){
+    if s.cache().contains_key(tag){(s,Ok(()))}
+    else{
+        let (after,r)=s.observed("releases/tags/"@+tag);
+        match r{
+            Err(e)=>(after,Err(e)),
+            Ok(row)=>match bucket_result(tag,row){
+                Err(e)=>(after,Err(e)),
+                Ok(entries)=>(after.saved(tag,entries),Ok(())),
+            }
+        }
+    }
+}
+spec fn probe<S:Store>(s:S,d:Name,name:Name,n:int)->(S,Result<Option<S::Item>,S::Fault>)
+    decreases 65-n
+{
+    if n>=65{(s,Err(S::Item::reason(EXHAUSTED@)))}
+    else{
+        let tag=object_tag(d,n);
+        let (after,r)=load(s,tag);
+        match r{
+            Err(e)=>(after,Err(e)),
+            Ok(())=>match after.cache()[tag]{
+                None=>(after,Ok(None)),
+                Some(b)=>{
+                    let found=b.contains_key(name);
+                    if (found && is_text(b[name].field("state"@),"starter"@) && b[name].field("size"@).number()==Some(0u64))
+                        || (!found && b.dom().len()>=980){
+                        probe(after,d,name,n+1)
+                    }else{(after,Ok(if found{Some(b[name])}else{None}))}
+                }
+            }
+        }
+    }
+}
+spec fn located<S:Store>(s:S,d:&str,index:bool)->(S,Result<Option<S::Item>,S::Fault>){
+    if hex(d.spec_bytes(),64){probe(s,d@,key_name(d@,index),0)}
+    else{(s,Err(S::Item::reason(ADDRESS@)))}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Store: Sized {
+    type Item: Metadata<Error = Self::Fault>;
+    type Fault;
+    fn contains(&self, tag: &str) -> bool;
+    fn assets(&self, tag: &str) -> Option<&Bucket<Self::Item>>;
+    fn lookup<'a>(b: &'a Bucket<Self::Item>, name: &str) -> Option<&'a Self::Item>;
+    fn count(b: &Bucket<Self::Item>) -> usize;
+    fn save(&mut self, tag: &str, b: Option<Bucket<Self::Item>>);
+    fn optional(&mut self, path: &str) -> Result<Option<Self::Item>, Self::Fault>;
+    fn tag(d: &str, depth: usize) -> String;
+    fn checkpoint(d: &str) -> String;
+    fn release(tag: &str) -> String;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(remote),out)==load(*old(remote),tag@),
+    out.is_ok() ==> final(remote).cache().contains_key(tag@),
+))]
+fn load_bucket<S: Store>(remote: &mut S, tag: &str) -> Result<(), S::Fault> {
+    if !remote.contains(tag) {
+        let release = remote.optional(S::release(tag).as_str())?;
+        let entries = fetch_bucket(tag, release)?;
+        remote.save(tag, entries);
+    }
+    Ok(())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    located(*old(remote),digest,index)==(*final(remote),match out{
+        Ok(Some(v))=>Ok(Some(*v)),Ok(None)=>Ok(None),Err(e)=>Err(e)
+    }),
+))]
+fn locate<'a, S: Store>(
+    remote: &'a mut S,
+    digest: &str,
+    index: bool,
+) -> Result<Option<&'a S::Item>, S::Fault> {
+    if !lowercase_hex(digest.as_bytes(), 64) {
+        return Err(S::Item::error(ADDRESS));
+    }
+    let name = if index {
+        S::checkpoint(digest)
+    } else {
+        S::Item::owned(digest)
+    };
+    let mut tag = S::Item::owned(ROOT);
+    let mut depth = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant depth<=65,hex(digest.spec_bytes(),64),depth==0 ==> tag@==ROOT@,
+            name@==key_name(digest@,index),
+            probe(*remote,digest@,name@,depth as int)==located(*old(remote),digest,index),
+        decreases 65-depth,
+    ))]
+    while depth <= 64 {
+        if depth > 0 {
+            tag = S::tag(digest, depth);
+        }
+        load_bucket(remote, tag.as_str())?;
+        let Some(assets) = remote.assets(tag.as_str()) else {
+            return Ok(None);
+        };
+        let asset = S::lookup(assets, name.as_str());
+        let reserved = match asset {
+            Some(v) => text_is(v.at("state"), "starter") && v.at("size").unsigned() == Some(0),
+            None => false,
+        };
+        if !descend(reserved, asset.is_some(), S::count(assets)) {
+            let Some(found) = remote.assets(tag.as_str()) else {
+                return Ok(None);
+            };
+            return Ok(S::lookup(found, name.as_str()));
+        }
+        depth += 1;
+    }
+    Err(S::Item::error(EXHAUSTED))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -254,47 +408,56 @@ pub(crate) mod runtime {
     }
 
     type Volumes = BTreeMap<String, u64>;
-    #[derive(Default)]
-    struct Remote {
+    struct Remote<F> {
         buckets: BTreeMap<String, Option<Bucket<Value>>>,
         runs: BTreeMap<String, Value>,
+        get: F,
     }
-    impl Remote {
-        fn locate(&mut self, digest: &str, index: bool) -> Result<Option<&Value>> {
-            if !lowercase_hex(digest.as_bytes(), 64) {
-                return Err("invalid generation address".into());
-            }
-            let name = if index {
-                format!("checkpoint-{digest}")
-            } else {
-                digest.to_owned()
-            };
-            let mut tag = "lean-cache-objects-v1".to_owned();
-            for depth in 0..=64 {
-                if depth > 0 {
-                    tag = format!("lean-cache-objects-v1-{}", &digest[..depth])
-                }
-                if !self.buckets.contains_key(&tag) {
-                    self.buckets.insert(
-                        tag.clone(),
-                        fetch_bucket(&tag, optional(&format!("releases/tags/{tag}"))?)?,
-                    );
-                }
-                let Some(assets) = &self.buckets[&tag] else {
-                    return Ok(None);
-                };
-                let asset = assets.get(&name);
-                let reserved = asset.is_some_and(|v| v["state"] == "starter" && v["size"] == 0);
-                if !descend(reserved, asset.is_some(), assets.len()) {
-                    return Ok(self.buckets[&tag].as_ref().and_then(|b| b.get(&name)));
-                }
-            }
-            Err("generation bucket address exhausted".into())
+    impl<F: FnMut(&str) -> Result<Option<Value>>> Store for Remote<F> {
+        type Item = Value;
+        type Fault = Box<dyn Error>;
+        // verus-boundary f28499713bee48ac7c083c47f53bfa9ce8aa18b039805ef245f22c2a81d8e608 Read native bucket cache membership.
+        fn contains(&self, tag: &str) -> bool {
+            self.buckets.contains_key(tag)
         }
+        // verus-boundary 1a32f12a9da593bbd6aed7a0e6b26186c1e7142344f66a1f53d2ea1f1b960c99 Borrow the cached optional asset map for a known tag.
+        fn assets(&self, tag: &str) -> Option<&Bucket<Value>> {
+            self.buckets[tag].as_ref()
+        }
+        // verus-boundary cd3c7ae3a34667b253d4f23b5ce9fb9f50f135d7415ce4d9a708b5a51a8af4cf Observe native BTreeMap lookup by asset name.
+        fn lookup<'a>(b: &'a Bucket<Value>, name: &str) -> Option<&'a Value> {
+            b.get(name)
+        }
+        // verus-boundary 45b530619bfe21f3d28e1dc38594a3289d2983fef5b724b1e8e7f9beb88f45c1 Read the native BTreeMap length.
+        fn count(b: &Bucket<Value>) -> usize {
+            b.len()
+        }
+        // verus-boundary 102faa9e217897a52017de40e3d3a6e4a04060042cd46dc323dab5a4d960a4d0 Insert a cached bucket or cached absence under the supplied tag.
+        fn save(&mut self, tag: &str, b: Option<Bucket<Value>>) {
+            self.buckets.insert(tag.to_owned(), b);
+        }
+        // verus-boundary 82e212316b907d85fd8201405493213e2885089f2aaf2bac9cbadff04fd6852e Forward the endpoint to module_promotion::optional or the injected reader unchanged.
+        fn optional(&mut self, path: &str) -> Result<Option<Value>> {
+            (self.get)(path)
+        }
+        // verus-boundary 4664c707f91893e67209a0ee2c1459e4bec7198ddebd924a5deb1b0f16014557 Format the original bucket tag using a validated ASCII prefix of depth 1 through 64.
+        fn tag(d: &str, depth: usize) -> String {
+            format!("lean-cache-objects-v1-{}", &d[..depth])
+        }
+        // verus-boundary a1a6767eb3f9be0564df2877d6332333ba6957df9f39a61fa19d800c42538d51 Format the original index asset name.
+        fn checkpoint(d: &str) -> String {
+            format!("checkpoint-{d}")
+        }
+        // verus-boundary 832eab32d4d67967c3d5a5470183d68f6029ca7425ee394938105cef342a551e Format the Release tag endpoint.
+        fn release(tag: &str) -> String {
+            format!("releases/tags/{tag}")
+        }
+    }
+    impl<F: FnMut(&str) -> Result<Option<Value>>> Remote<F> {
         fn confirm(&mut self, sizes: &Volumes) -> Result<Volumes> {
             let mut confirmed = Volumes::new();
             for (digest, &size) in sizes {
-                let Some(asset) = self.locate(digest, false)? else {
+                let Some(asset) = locate(self, digest, false)? else {
                     continue;
                 };
                 checked(asset, digest, size).ok_or("changed generation volume")?;
@@ -315,7 +478,7 @@ pub(crate) mod runtime {
             let digest = metadata["digest"]
                 .as_str()
                 .ok_or("missing receipt address")?;
-            let Some(asset) = self.locate(digest, true)? else {
+            let Some(asset) = locate(self, digest, true)? else {
                 return Ok(None);
             };
             let Some(size) = asset["size"].as_u64().filter(|s| index_length(*s)) else {
@@ -395,7 +558,11 @@ pub(crate) mod runtime {
             .filter(|s| lowercase_hex(s.as_bytes(), 64))
             .ok_or("invalid checkpoint domain")?;
         let prefix = format!("lean-checkpoint-v1-{domain}-");
-        let mut remote = Remote::default();
+        let mut remote = Remote {
+            buckets: BTreeMap::new(),
+            runs: BTreeMap::new(),
+            get: optional,
+        };
         let mut snapshots = Vec::new();
         let wanted = req["targets"]
             .as_object()
@@ -456,6 +623,87 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+        fn remote<F: FnMut(&str) -> Result<Option<Value>>>(get: F) -> Remote<F> {
+            Remote {
+                buckets: BTreeMap::new(),
+                runs: BTreeMap::new(),
+                get,
+            }
+        }
+        fn release(tag: &str, assets: Vec<Value>) -> Value {
+            json!({"tag_name":tag,"id":42,"draft":false,"assets":assets})
+        }
+        #[test]
+        fn locate_descends_only_for_occupied_or_reserved_tags_and_caches_misses() {
+            let digest = "5".repeat(64);
+            let name = format!("checkpoint-{digest}");
+            for (size, reserved, depth) in [(979, false, 1), (980, false, 2), (0, true, 2)] {
+                let mut calls = Vec::new();
+                let mut r = remote(|path| {
+                    calls.push(path.to_owned());
+                    if path == "releases/tags/lean-cache-objects-v1" {
+                        let mut assets: Vec<Value> =
+                            (0..size).map(|i| json!({"name":i.to_string()})).collect();
+                        if reserved {
+                            assets.push(json!({"name":name,"state":"starter","size":0}));
+                        }
+                        Ok(Some(release(ROOT, assets)))
+                    } else {
+                        assert_eq!(path, "releases/tags/lean-cache-objects-v1-5");
+                        Ok(None)
+                    }
+                });
+                assert!(locate(&mut r, &digest, true).unwrap().is_none());
+                assert!(locate(&mut r, &digest, true).unwrap().is_none());
+                assert_eq!(calls.len(), depth);
+            }
+            for bytes in [json!(1), json!("0"), Value::Null] {
+                let asset = json!({"name":digest,"state":"starter","size":bytes});
+                let mut r = remote(|path| {
+                    assert_eq!(path, "releases/tags/lean-cache-objects-v1");
+                    Ok(Some(release(ROOT, vec![asset.clone()])))
+                });
+                assert_eq!(locate(&mut r, &digest, false).unwrap(), Some(&asset));
+            }
+        }
+
+        #[test]
+        fn locate_preserves_65_probes_and_stops_at_the_first_read_error() {
+            let key = "e".repeat(64);
+            let mut reads = 0usize;
+            let mut r = remote(|path| {
+                let tag = if reads == 0 {
+                    ROOT.to_string()
+                } else {
+                    format!("{ROOT}-{}", &key[..reads])
+                };
+                assert_eq!(path, format!("releases/tags/{tag}"));
+                reads += 1;
+                Ok(Some(release(
+                    &tag,
+                    vec![json!({"name":key,"state":"starter","size":0})],
+                )))
+            });
+            assert_eq!(
+                locate(&mut r, &"E".repeat(64), false)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid generation address"
+            );
+            assert!(r.buckets.is_empty());
+            assert_eq!(
+                locate(&mut r, &key, false).unwrap_err().to_string(),
+                "generation bucket address exhausted"
+            );
+            assert_eq!(r.buckets.len(), 65);
+            assert_eq!(reads, 65);
+            let mut r = remote(|_| Err("first read".into()));
+            assert_eq!(
+                locate(&mut r, &key, false).unwrap_err().to_string(),
+                "first read"
+            );
+            assert!(r.buckets.is_empty());
+        }
         #[test]
         fn bucket_preserves_release_and_asset_first_errors() {
             let release =
