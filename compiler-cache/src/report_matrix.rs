@@ -1422,6 +1422,129 @@ fn publish<
     output::<V, _, _>(c, result, "publish report plan")
 }
 
+const NO_TEMP: &str = "missing runner temp";
+const BAD_TEMP: &str = "expected an absolute runner temp directory";
+const NO_MANIFEST: &str = "missing mathlib manifest";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Runner<V:ReportValue>:Sized {
+    type Path;
+    spec fn capacity_result(self)->(Self,Check<V,u64>);
+    spec fn source_result(self)->(Self,Check<V,String>);
+    spec fn variable(self,key:Text)->(Self,Option<Self::Path>);
+    spec fn absolute(path:Self::Path)->bool;
+    spec fn directory(self,path:Self::Path)->(Self,bool);
+    spec fn manifest(self)->(Self,Check<V,Option<(String,String)>>);
+    spec fn checkout_targets(self)->(Self,Check<V,V>);
+    fn capacity(&mut self)->(r:Check<V,u64>) ensures (*final(self),r)==old(self).capacity_result();
+    fn source(&mut self)->(r:Check<V,String>) ensures (*final(self),r)==old(self).source_result();
+    fn path(&mut self,key:&str)->(r:Option<Self::Path>) ensures (*final(self),r)==old(self).variable(key@);
+    fn is_absolute(path:&Self::Path)->(r:bool) ensures r==Self::absolute(*path);
+    fn is_dir(&mut self,path:&Self::Path)->(r:bool) ensures (*final(self),r)==old(self).directory(*path);
+    fn mathlib(&mut self)->(r:Check<V,Option<(String,String)>>) ensures (*final(self),r)==old(self).manifest();
+    fn targets(&mut self)->(r:Check<V,V>) ensures (*final(self),r)==old(self).checkout_targets();
+}
+spec fn runner_dir<V:ReportValue,C:Runner<V>>(c:C)->(C,Check<V,C::Path>){
+    let (c,path)=c.variable("RUNNER_TEMP"@);
+    match path{
+        None=>(c,Err(V::error(NO_TEMP@))),
+        Some(dir)=>if !C::absolute(dir){(c,Err(V::error(BAD_TEMP@)))}else{
+            let (c,exists)=c.directory(dir);
+            (c,if exists{Ok(dir)}else{Err(V::error(BAD_TEMP@))})
+        }
+    }
+}
+spec fn runner_request<V:ReportValue,C:Runner<V>>(c:C,capacity:u64)->(C,Check<V,Checkout<V::Rows>>){
+    let (c,manifest)=c.manifest();
+    match manifest{
+        Err(e)=>(c,Err(e)),
+        Ok(None)=>(c,Err(V::error(NO_MANIFEST@))),
+        Ok(Some((mathlib,mathlib_version)))=>{
+            let (c,document)=c.checkout_targets();
+            (c,match document{
+                Err(e)=>Err(e),
+                Ok(v)=>match V::decoded(v.taken("targets"@).1){
+                    Err(e)=>Err(e),
+                    Ok(targets)=>Ok(Checkout{mathlib,mathlib_version,targets,base_version:None,capacity,workers:20})
+                }
+            })
+        }
+    }
+}
+spec fn job_input<V:ReportValue,C:Runner<V>>(c:C)->(C,Check<V,(String,C::Path,Checkout<V::Rows>)>){
+    let (c,capacity)=c.capacity_result();
+    match capacity{
+        Err(e)=>(c,Err(e)),
+        Ok(limit)=>{
+            let (c,source)=c.source_result();
+            match source{
+                Err(e)=>(c,Err(e)),
+                Ok(head)=>{
+                    let (c,dir)=runner_dir::<V,C>(c);
+                    match dir{
+                        Err(e)=>(c,Err(e)),
+                        Ok(temp)=>{
+                            let (c,request)=runner_request::<V,C>(c,limit);
+                            (c,match request{Err(e)=>Err(e),Ok(req)=>Ok((head,temp,req))})
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Runner<V: ReportValue> {
+    type Path;
+    fn capacity(&mut self) -> Check<V, u64>;
+    fn source(&mut self) -> Check<V, String>;
+    fn path(&mut self, key: &str) -> Option<Self::Path>;
+    fn is_absolute(path: &Self::Path) -> bool;
+    fn is_dir(&mut self, path: &Self::Path) -> bool;
+    fn mathlib(&mut self) -> Check<V, Option<(String, String)>>;
+    fn targets(&mut self) -> Check<V, V>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(c),r)==runner_dir::<V,C>(*old(c))))]
+fn temp_dir<V: ReportValue, C: Runner<V>>(c: &mut C) -> Check<V, C::Path> {
+    let Some(dir) = c.path("RUNNER_TEMP") else {
+        return Err(V::failure(NO_TEMP));
+    };
+    if !C::is_absolute(&dir) || !c.is_dir(&dir) {
+        return Err(V::failure(BAD_TEMP));
+    }
+    Ok(dir)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(c),r)==runner_request::<V,C>(*old(c),capacity)))]
+fn checkout_request<V: ReportValue, C: Runner<V>>(
+    c: &mut C,
+    capacity: u64,
+) -> Check<V, Checkout<V::Rows>> {
+    let Some((mathlib, mathlib_version)) = c.mathlib()? else {
+        return Err(V::failure(NO_MANIFEST));
+    };
+    let mut document = c.targets()?;
+    let targets = V::decode(document.take_field("targets"))?;
+    Ok(Checkout {
+        mathlib,
+        mathlib_version,
+        targets,
+        base_version: None,
+        capacity,
+        workers: 20,
+    })
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(c),r)==job_input::<V,C>(*old(c))))]
+fn checkout_input<V: ReportValue, C: Runner<V>>(
+    c: &mut C,
+) -> Check<V, (String, C::Path, Checkout<V::Rows>)> {
+    let capacity = c.capacity()?;
+    let source = c.source()?;
+    let dir = temp_dir::<V, _>(c)?;
+    let input = checkout_request::<V, _>(c, capacity)?;
+    Ok((source, dir, input))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1743,31 +1866,42 @@ pub mod runtime {
         ExitCode::from(super::publish::<Value, _, _>(&mut Native, path))
     }
 
-    fn checkout_plan() -> Result<Value> {
-        use crate::module_promotion::runtime::{
-            publish_report_layout, report_source, verify_checkout,
-        };
-        use std::{env, io::Write, path::PathBuf};
-        let capacity = crate::module_publication::runtime::report_capacity()?;
-        let source = report_source()?;
-        let dir = PathBuf::from(env::var_os("RUNNER_TEMP").ok_or("missing runner temp")?);
-        if !dir.is_absolute() || !dir.is_dir() {
-            return Err("expected an absolute runner temp directory".into());
+    impl Runner<Value> for Native {
+        type Path = std::path::PathBuf;
+        // verus-boundary da79a454f948d0faacec9204c610a5673dcd0209e326980cc88c8cd0cf1c6c5a Use the existing report capacity reader without changing units or fallback.
+        fn capacity(&mut self) -> Result<u64> {
+            crate::module_publication::runtime::report_capacity()
         }
-        let (mathlib, mathlib_version) =
-            crate::module_page::runtime::mathlib()?.ok_or("missing mathlib manifest")?;
-        let targets = crate::compiler_keys::runtime::checkout_targets()?.0["targets"].take();
-        let result = observed::<Value, _>(
-            &mut Native,
-            Checkout {
-                mathlib,
-                mathlib_version,
-                targets: serde_json::from_value(targets)?,
-                base_version: None,
-                capacity,
-                workers: 20,
-            },
-        )?;
+        // verus-boundary c9b7db6abec14d5076930d1abb7fa066706d71d227be39db4643c470f9c9c6c6 Delegate publisher and checkout identification to the original report source reader.
+        fn source(&mut self) -> Result<String> {
+            crate::module_promotion::runtime::report_source()
+        }
+        // verus-boundary 1e62327beb796f080a547940326fecfceb85e3022d1a90881f8e8f7ebae5f7e0 Read the named OS variable without Unicode conversion.
+        fn path(&mut self, key: &str) -> Option<Self::Path> {
+            std::env::var_os(key).map(Self::Path::from)
+        }
+        // verus-boundary e5395d90c0f57bf105cb891a59788dfc856cace8d2bf7d8c2be587dfe54b1f85 Use the platform definition of an absolute path.
+        fn is_absolute(path: &Self::Path) -> bool {
+            path.is_absolute()
+        }
+        // verus-boundary 41e02ad1e76031f7fba2b9b63740783ce02374234dca732e028fd5b6d5d6f74f Preserve native is_dir metadata and failure semantics.
+        fn is_dir(&mut self, path: &Self::Path) -> bool {
+            path.is_dir()
+        }
+        // verus-boundary 32d7c7a0915a87c618d4eadd026d1282b11715b929c7272459c4dec2f8134d3f Delegate to the existing mathlib manifest reader.
+        fn mathlib(&mut self) -> Result<Option<(String, String)>> {
+            crate::module_page::runtime::mathlib()
+        }
+        // verus-boundary 83424dc2d85ed703df6a05f6b2763088661a480c4ea58772cdaf92b691910c5f Extract the checkout document from the original target reader.
+        fn targets(&mut self) -> Result<Value> {
+            Ok(crate::compiler_keys::runtime::checkout_targets()?.0)
+        }
+    }
+    fn checkout_plan() -> Result<Value> {
+        use crate::module_promotion::runtime::{publish_report_layout, verify_checkout};
+        use std::{env, io::Write};
+        let (source, dir, input) = checkout_input::<Value, _>(&mut Native)?;
+        let result = observed::<Value, _>(&mut Native, input)?;
         let plan = &result["plan"];
         let lanes = plan["lanes"]
             .as_array()
@@ -2693,6 +2827,10 @@ pub mod runtime {
             recovered: Option<Value>,
             publication: Value,
             fail: Option<&'static str>,
+            temp: Option<String>,
+            output_path: Option<String>,
+            document: Value,
+            manifest: Option<(String, String)>,
             published: Value,
             encoded: Value,
         }
@@ -2708,6 +2846,10 @@ pub mod runtime {
                     recovered: Some(json!({"base":null,"layout":null})),
                     publication: Value::Null,
                     fail: None,
+                    temp: Some("/tmp/job".into()),
+                    output_path: None,
+                    document: json!({"targets":{}}),
+                    manifest: Some(("m".into(), "v1".into())),
                     published: Value::Null,
                     encoded: Value::Null,
                 }
@@ -3024,6 +3166,117 @@ pub mod runtime {
                     matches!(failure, "publish" | "wire")
                 );
             }
+        }
+        impl Runner<Value> for Workspace {
+            type Path = String;
+            fn capacity(&mut self) -> Result<u64> {
+                self.event("capacity")?;
+                Ok(1024)
+            }
+            fn source(&mut self) -> Result<String> {
+                self.event("source")?;
+                Ok(self.input["source"].as_str().unwrap().to_owned())
+            }
+            fn path(&mut self, key: &str) -> Option<String> {
+                self.events.push(key.into());
+                match key {
+                    "RUNNER_TEMP" => self.temp.clone(),
+                    "GITHUB_OUTPUT" => self.output_path.clone(),
+                    _ => panic!("{key}"),
+                }
+            }
+            fn is_absolute(path: &String) -> bool {
+                path.starts_with('/')
+            }
+            fn is_dir(&mut self, path: &String) -> bool {
+                self.events.push(format!("stat {path}"));
+                path == "/tmp/job"
+            }
+            fn mathlib(&mut self) -> Result<Option<(String, String)>> {
+                self.event("mathlib")?;
+                Ok(self.manifest.clone())
+            }
+            fn targets(&mut self) -> Result<Value> {
+                self.event("targets")?;
+                Ok(self.document.clone())
+            }
+        }
+        fn input_failure(w: &mut Workspace) -> String {
+            checkout_input::<Value, _>(w).err().unwrap().to_string()
+        }
+        #[test]
+        fn checkout_reads_capacity_and_source_before_validating_the_temp_directory() {
+            for (fail, count) in [("capacity", 1), ("source", 2)] {
+                let mut w = Workspace::new();
+                w.fail = Some(fail);
+                w.temp = None;
+                assert_eq!(input_failure(&mut w), fail);
+                assert_eq!(w.events, ["capacity", "source"][..count]);
+            }
+            for (path, error, stat) in [
+                (None, "missing runner temp", false),
+                (
+                    Some(""),
+                    "expected an absolute runner temp directory",
+                    false,
+                ),
+                (
+                    Some("job"),
+                    "expected an absolute runner temp directory",
+                    false,
+                ),
+                (
+                    Some("/missing"),
+                    "expected an absolute runner temp directory",
+                    true,
+                ),
+            ] {
+                let mut w = Workspace::new();
+                w.temp = path.map(str::to_owned);
+                assert_eq!(input_failure(&mut w), error);
+                assert_eq!(&w.events[..3], ["capacity", "source", "RUNNER_TEMP"]);
+                if stat {
+                    assert_eq!(&w.events[3..], ["stat /missing"])
+                } else {
+                    assert_eq!(w.events.len(), 3)
+                }
+            }
+        }
+        #[test]
+        fn checkout_requires_mathlib_then_decodes_targets_and_sets_twenty_workers() {
+            let mut w = Workspace::new();
+            w.manifest = None;
+            w.fail = Some("targets");
+            assert_eq!(input_failure(&mut w), "missing mathlib manifest");
+            assert_eq!(w.events.last().unwrap(), "mathlib");
+            w.manifest = Some(("abc".into(), "v2".into()));
+            assert_eq!(input_failure(&mut w), "targets");
+            w.fail = None;
+            w.document = json!({"targets":42});
+            assert!(input_failure(&mut w).contains("expected a map"));
+            w.document = json!({"targets":{"N":123},"ignored":1});
+            w.events.clear();
+            let (head, path, req) = checkout_input::<Value, _>(&mut w).unwrap();
+            assert_eq!(
+                w.events,
+                [
+                    "capacity",
+                    "source",
+                    "RUNNER_TEMP",
+                    "stat /tmp/job",
+                    "mathlib",
+                    "targets"
+                ]
+            );
+            assert_eq!(head, "a".repeat(40));
+            assert_eq!(path, "/tmp/job");
+            assert_eq!(req.mathlib, "abc");
+            assert_eq!(req.mathlib_version, "v2");
+            assert_eq!(req.targets, Rows::from([("N".to_owned(), json!(123))]));
+            assert_eq!(
+                (req.base_version, req.capacity, req.workers),
+                (None, 1024, 20)
+            );
         }
     }
 }
