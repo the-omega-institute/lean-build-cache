@@ -179,6 +179,293 @@ fn promotion(same: bool, published: bool, superseded: bool) -> Promotion {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Numbers {
+    spec fn trimmed(text:Seq<char>)->Seq<char>;
+    spec fn digits(text:Seq<u8>,radix:u32)->Option<u64>;
+    spec fn integer(text:Seq<char>)->Option<u64>;
+    fn trim(raw:&str)->(out:&str) ensures out@==Self::trimmed(raw@);
+    fn unsigned(text:&str,radix:u32)->(out:Option<u64>)
+        requires text.spec_bytes().len()>=2, text.spec_bytes()[0]<128, text.spec_bytes()[1]<128,
+            radix==2 || radix==8 || radix==16,
+        ensures out==Self::digits(text.spec_bytes().skip(2),radix);
+    fn numeric(text:&str)->(out:Option<u64>) ensures out==Self::integer(text@);
+}
+
+spec fn base(s:Seq<u8>)->u32 {
+    if s.len()<2 || s[0]!=48 {0}
+    else if s[1]==120 || s[1]==88 {16}
+    else if s[1]==111 || s[1]==79 {8}
+    else if s[1]==98 || s[1]==66 {2}
+    else {0}
+}
+
+spec fn decoded<C:Numbers>(raw:Seq<char>)->u64 {
+    let text=C::trimmed(raw);
+    let s=vstd::utf8::encode_utf8(text);
+    let radix=base(s);
+    let result=if radix==0 {C::integer(text)}
+        else if s.len()>2 && s[2]==43 {None}
+        else {C::digits(s.skip(2),radix)};
+    match result {Some(n)=>n,None=>0}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Numbers {
+    fn trim(raw: &str) -> &str;
+    fn unsigned(text: &str, radix: u32) -> Option<u64>;
+    fn numeric(text: &str) -> Option<u64>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(n=>ensures n==decoded::<C>(raw@)))]
+fn action_number<C: Numbers>(raw: &str) -> u64 {
+    let text = C::trim(raw);
+    let s = text.as_bytes();
+    let radix = if s.len() < 2 || s[0] != b'0' {
+        0
+    } else if s[1] == b'x' || s[1] == b'X' {
+        16
+    } else if s[1] == b'o' || s[1] == b'O' {
+        8
+    } else if s[1] == b'b' || s[1] == b'B' {
+        2
+    } else {
+        0
+    };
+    let parsed = if radix == 0 {
+        C::numeric(text)
+    } else if s.len() > 2 && s[2] == b'+' {
+        None
+    } else {
+        C::unsigned(text, radix)
+    };
+    match parsed {
+        Some(n) => n,
+        None => 0,
+    }
+}
+
+const SHARD_MIB: &str = "SHARD_MIB";
+const WORKERS: &str = "LEAN_COMPILER_WORKERS";
+const BAD_CAPACITY: &str = "shard_mib must be between 1 and 2047";
+const BAD_WORKERS: &str = "LEAN_COMPILER_WORKERS must be a positive safe integer";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Text = Seq<char>;
+type Arguments = Seq<Text>;
+trait PlanInputs:Sized {
+    type Error;
+    type Folder;
+    spec fn get(&self,k:Text)->(Self,Result<String,Self::Error>);
+    spec fn checked(&self,report:bool)->(Self,Result<(),Self::Error>);
+    spec fn temporary(&self)->(Self,Result<Self::Folder,Self::Error>);
+    type Codec: Numbers;
+    spec fn joined(folder:&Self::Folder,leaf:Text)->Text;
+    spec fn formatted(n:u64)->Text;
+    spec fn converted(n:u64)->Result<usize,Self::Error>;
+    spec fn fault(msg:Text)->Self::Error;
+    fn read(&mut self,key:&str)->(r:Result<String,Self::Error>)
+        ensures (*final(self),r)==old(self).get(key@);
+    fn publisher(&mut self,report:bool)->(r:Result<(),Self::Error>)
+        ensures (*final(self),r)==old(self).checked(report);
+    fn folder(&mut self)->(r:Result<Self::Folder,Self::Error>)
+        ensures (*final(self),r)==old(self).temporary();
+    fn path(dir:&Self::Folder,name:&str)->(s:String) ensures s@==Self::joined(dir,name@);
+    fn decimal(n:u64)->(s:String) ensures s@==Self::formatted(n);
+    fn convert(n:u64)->(out:Result<usize,Self::Error>)
+        ensures out==Self::converted(n),out matches Ok(v) ==> v==n,
+            out.is_ok()==(n<=usize::MAX);
+    fn failure(msg:&'static str)->(e:Self::Error) ensures e==Self::fault(msg@);
+}
+
+spec fn setting<I:PlanInputs>(io:I,k:Text,default:u64)->(I,Result<u64,I::Error>) {
+    match io.get(k) {
+        (end,Err(e))=>(end,Err(e)),
+        (end,Ok(s))=>(end,Ok(if s@.len()==0 {default} else {decoded::<I::Codec>(s@)})),
+    }
+}
+
+spec fn scaled<I:PlanInputs>(io:I,error:Text)->(I,Result<u64,I::Error>) {
+    match setting(io,SHARD_MIB@,256) {
+        (end,Err(e))=>(end,Err(e)),
+        (end,Ok(mib))=>if 1<=mib<2048 {(end,Ok((mib*1048576) as u64))}
+            else {(end,Err(I::fault(error)))},
+    }
+}
+
+spec fn expected_report<I:PlanInputs>(io:I)->(I,Result<u64,I::Error>){
+    match io.get("INPUT_KIND"@) {
+        (end,Err(e))=>(end,Err(e)),
+        (next,Ok(k))=>if k@!="report"@ {(next,Err(I::fault("expected a report publication"@)))}
+            else {match next.checked(true) {
+                (end,Err(e))=>(end,Err(e)),
+                (checked,Ok(()))=>scaled(checked,BAD_CAPACITY@),
+            }},
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PlanInputs: Sized {
+    type Error;
+    type Folder;
+    fn read(&mut self, key: &str) -> Result<String, Self::Error>;
+    fn publisher(&mut self, report: bool) -> Result<(), Self::Error>;
+    fn folder(&mut self) -> Result<Self::Folder, Self::Error>;
+    type Codec: Numbers;
+    fn path(dir: &Self::Folder, name: &str) -> String;
+    fn decimal(n: u64) -> String;
+    fn convert(n: u64) -> Result<usize, Self::Error>;
+    fn failure(msg: &'static str) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures (*final(io),out)==setting(*old(io),key@,default),
+))]
+fn number<I: PlanInputs>(io: &mut I, key: &str, default: u64) -> Result<u64, I::Error> {
+    let raw = io.read(key)?;
+    Ok(if raw.as_str().is_empty() { default } else { action_number::<I::Codec>(&raw) })
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures (*final(io),out)==scaled(*old(io),msg@),
+))]
+fn shard_bytes<I: PlanInputs>(io: &mut I, msg: &'static str) -> Result<u64, I::Error> {
+    match capacity(number(io, SHARD_MIB, 256)?) {
+        Some(bytes) => Ok(bytes),
+        None => Err(I::failure(msg)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==expected_report(*old(io))))]
+fn report_limit<I: PlanInputs>(io: &mut I) -> Result<u64, I::Error> {
+    if io.read("INPUT_KIND")?.as_str() != "report" {
+        return Err(I::failure("expected a report publication"));
+    }
+    io.publisher(true)?;
+    shard_bytes(io, BAD_CAPACITY)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn options<I:PlanInputs>(dir:&I::Folder,kind:Text,size:u64)->Arguments {
+    let publication=if kind.len()==0 {"compiler"@} else {kind};
+    seq!["plan"@,"--kind"@,publication,"--capacity"@,I::formatted(size),"--output"@,
+        I::joined(dir,"module-plan.json"@),"--prepare-release"@]
+}
+spec fn requested<I:PlanInputs>(io:I,kind:Text)->(I,Result<Arguments,I::Error>) {
+    match io.checked(kind=="report"@) {
+        (end,Err(e))=>(end,Err(e)),
+        (validated,Ok(()))=>match validated.temporary() {
+            (end,Err(e))=>(end,Err(e)),
+            (ready,Ok(dir))=>match scaled(ready,BAD_CAPACITY@) {
+                (end,Err(e))=>(end,Err(e)),
+                (sized,Ok(bytes))=>{
+                    let args=options::<I>(&dir,kind,bytes);
+                    if kind.len()>0 && kind!="compiler"@ {(sized,Ok(args))}
+                    else {match setting(sized,WORKERS@,500) {
+                        (end,Err(e))=>(end,Err(e)),
+                        (end,Ok(n))=>if 1<=n<=9007199254740991 {
+                            (end,Ok(args.push("--compiler-dag"@).push("--legacy-checkpoints"@)
+                                .push("--workers"@).push(I::formatted(n))))
+                        } else {(end,Err(I::fault(BAD_WORKERS@)))},
+                    }}
+                },
+            },
+        },
+    }
+}
+spec fn admitted<I:PlanInputs>(io:I)->(I,Result<(),I::Error>) {
+    match io.get("INPUT_KIND"@) {
+        (end,Err(e))=>(end,Err(e)),
+        (next,Ok(k))=>if k@.len()>0 && k@!="compiler"@ {(next,Err(I::fault("expected compiler plan"@)))}
+            else {match requested(next,"compiler"@) {
+                (end,Err(e))=>(end,Err(e)),
+                (end,Ok(_))=>(end,Ok(())),
+            }},
+    }
+}
+spec fn observed_limits<I:PlanInputs>(io:I)->(I,Result<(u64,usize),I::Error>) {
+    match admitted(io) {
+        (end,Err(e))=>(end,Err(e)),
+        (next,Ok(()))=>match scaled(next,"invalid shard size"@) {
+            (end,Err(e))=>(end,Err(e)),
+            (ready,Ok(bytes))=>match setting(ready,WORKERS@,500) {
+                (end,Err(e))=>(end,Err(e)),
+                (end,Ok(n))=>(end,match I::converted(n) {
+                    Err(e)=>Err(e), Ok(workers)=>Ok((bytes,workers)),
+                }),
+            },
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures (*final(io),match out {Ok(args)=>Ok(args.deep_view()),Err(e)=>Err(e)})==
+        requested(*old(io),kind@),
+))]
+fn plan_args<I: PlanInputs>(io: &mut I, kind: &str) -> Result<Vec<String>, I::Error> {
+    io.publisher(kind == "report")?;
+    let dir = io.folder()?;
+    let plan = I::path(&dir, "module-plan.json");
+    let bytes = shard_bytes(io, BAD_CAPACITY)?;
+    let publication = if kind.is_empty() { "compiler" } else { kind };
+    let mut args = Vec::new();
+    args.push("plan".to_owned());
+    args.push("--kind".to_owned());
+    args.push(publication.to_owned());
+    args.push("--capacity".to_owned());
+    args.push(I::decimal(bytes));
+    args.push("--output".to_owned());
+    args.push(plan);
+    args.push("--prepare-release".to_owned());
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::assert_seqs_equal!(args.deep_view(),options::<I>(&dir,kind@,bytes));
+    }
+    if publication == "compiler" {
+        let workers = number(io, WORKERS, 500)?;
+        if !valid_workers(workers) {
+            return Err(I::failure(BAD_WORKERS));
+        }
+        args.push("--compiler-dag".to_owned());
+        args.push("--legacy-checkpoints".to_owned());
+        args.push("--workers".to_owned());
+        args.push(I::decimal(workers));
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_seqs_equal!(args.deep_view(),options::<I>(&dir,kind@,bytes)
+                .push("--compiler-dag"@).push("--legacy-checkpoints"@)
+                .push("--workers"@).push(I::formatted(workers)));
+        }
+    }
+    Ok(args)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==admitted(*old(io))))]
+fn admit<I: PlanInputs>(io: &mut I) -> Result<(), I::Error> {
+    let kind = io.read("INPUT_KIND")?;
+    if !kind.as_str().is_empty() && kind.as_str() != "compiler" {
+        return Err(I::failure("expected compiler plan"));
+    }
+    plan_args(io, "compiler")?;
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==observed_limits(*old(io))))]
+fn limits<I: PlanInputs>(io: &mut I) -> Result<(u64, usize), I::Error> {
+    admit(io)?;
+    let bytes = shard_bytes(io, "invalid shard size")?;
+    let workers = I::convert(number(io, WORKERS, 500)?)?;
+    Ok((bytes, workers))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -231,34 +518,63 @@ pub mod runtime {
         Ok(())
     }
 
-    // The action accepts integer-valued Number inputs, including e.g. "1e2".
-    // verus-boundary 2cd580fda33e5ea4a1126732f9daf2fdc0b8f38e0510af78713b88523e743582 Decode the action's Number text using Rust radix and floating point parsers. Capacity and worker limits are checked by capacity and valid_workers.
-    fn number(key: &str, default: u64) -> Result<u64> {
-        let raw = input(key)?;
-        if raw.is_empty() {
-            return Ok(default);
+    struct Native;
+    impl Numbers for Native {
+        // verus-boundary b0961720dc7a724e892530cb41112609fcb84825bf9f3126d49b72e970337dfb Use native Unicode whitespace and BOM trimming for Actions numbers.
+        fn trim(raw: &str) -> &str {
+            raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
         }
-        let text = raw.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
-        for (prefix, radix) in [
-            ("0x", 16),
-            ("0X", 16),
-            ("0o", 8),
-            ("0O", 8),
-            ("0b", 2),
-            ("0B", 2),
-        ] {
-            if let Some(digits) = text.strip_prefix(prefix) {
-                return Ok(if digits.starts_with('+') {
-                    0
-                } else {
-                    u64::from_str_radix(digits, radix).unwrap_or(0)
-                });
-            }
+
+        // verus-boundary c981e3a3920d357f9481095c667d56c918a5148e3c359af1e7f068ddb420b0f4 Parse the digits after the verified two-byte ASCII prefix with Rust's unsigned radix parser.
+        fn unsigned(text: &str, radix: u32) -> Option<u64> {
+            u64::from_str_radix(&text[2..], radix).ok()
         }
-        Ok(match text.parse::<f64>() {
-            Ok(n) if n.fract() == 0.0 => n as u64,
-            _ => 0,
-        })
+
+        // verus-boundary d9ead71676d0febec9bc75ebdfc3b5ca9bf23b961e8cda32c2b853adb7adb619 Use Rust f64 parsing, integral-value filtering and the saturating u64 cast for decimal Actions numbers.
+        fn numeric(text: &str) -> Option<u64> {
+            text.parse::<f64>().ok().filter(|n| n.fract() == 0.0).map(|n| n as u64)
+        }
+    }
+
+    impl PlanInputs for Native {
+        type Error = Box<dyn Error>;
+        type Folder = PathBuf;
+        type Codec = Native;
+
+        // verus-boundary 04c0f121586a3e6834194b4b02351d974d6cf6feb12187305d1cdae68ac8dd58 Forward one named input to the Actions environment decoder.
+        fn read(&mut self, key: &str) -> Result<String> {
+            input(key)
+        }
+
+        // verus-boundary 78f39d2b6477ab409052374bb1501925a4539b684b030e404b6762f4c78edcc1 Forward the selected publisher role to the existing writer environment reader.
+        fn publisher(&mut self, report: bool) -> Result<()> {
+            check_publisher(report)
+        }
+
+        // verus-boundary 1358af3efe8efb645f51e04b36a71cffed8a7097a435d8a252349d3413c6acf0 Decode the runner's temporary directory and retain the native path.
+        fn folder(&mut self) -> Result<PathBuf> {
+            Ok(PathBuf::from(env::var("RUNNER_TEMP")?))
+        }
+
+        // verus-boundary be81934c132acf0a9f4d47d00f795963b6d7462513593f8d7804f5ccc9de42fe Join the requested leaf with PathBuf and return the lossy Unicode path.
+        fn path(dir: &PathBuf, name: &str) -> String {
+            dir.join(name).to_string_lossy().into_owned()
+        }
+
+        // verus-boundary 0936056d6c30d42052ebb8d6ea14f454748cc08e66699ef21210114fe16cd95c Use the standard decimal formatting of u64.
+        fn decimal(n: u64) -> String {
+            n.to_string()
+        }
+
+        // verus-boundary 4d5118a6667dda6cf7e0bee260d2a895de18cfec85b0cd9fa7916727251d71f8 Use the checked u64 to usize conversion and preserve its native error.
+        fn convert(n: u64) -> Result<usize> {
+            Ok(usize::try_from(n)?)
+        }
+
+        // verus-boundary 897905e752ae455fab852935aac577ba1a60b33abeeb9d91702d0081477c52f7 Box a static diagnostic for the native CLI.
+        fn failure(msg: &'static str) -> Self::Error {
+            msg.into()
+        }
     }
 
     fn restore(kind: &str, version: &str) -> Result<Option<Vec<String>>> {
@@ -324,13 +640,9 @@ pub mod runtime {
         Ok(Some(args))
     }
 
+    // verus-boundary 1c3bdbca64201e39d0bfc0a26966cbd181fd81716e56b5f70aaf01d92d52dd5d Supply the native environment to the verified report capacity path.
     pub(crate) fn report_capacity() -> Result<u64> {
-        if input("INPUT_KIND")? != "report" {
-            return Err("expected a report publication".into());
-        }
-        check_publisher(true)?;
-        capacity(number("SHARD_MIB", 256)?)
-            .ok_or_else(|| "shard_mib must be between 1 and 2047".into())
+        report_limit(&mut Native)
     }
 
     // verus-boundary 7f47cc2498280160246c6d3892be72b0a63cfb7d7d2d93229571540b09055d49 Project CLI strings, build-time binding and workspace file metadata into checkout_capable.
@@ -345,57 +657,28 @@ pub mod runtime {
         )
     }
 
+    // verus-boundary eaa4f94474e346463129b0d39187b15a2abbc75b3780f745b3e9fa61e94a3235 Supply the native environment to the verified compiler admission path.
     pub(crate) fn admit_compiler_plan() -> Result<()> {
-        if !matches!(input("INPUT_KIND")?.as_str(), "" | "compiler") {
-            return Err("expected compiler plan".into());
-        }
-        request("module-plan", "compiler", "")?;
-        Ok(())
+        admit(&mut Native)
     }
 
+    // verus-boundary ba1a09af9cae4a67d2cc8f2b4e00afdfc62db420910faa24fae164c75b9729b7 Supply the native environment to the verified checkout limits path.
     pub(crate) fn compiler_limits() -> Result<(u64, usize)> {
-        admit_compiler_plan()?;
-        let bytes = capacity(number("SHARD_MIB", 256)?).ok_or("invalid shard size")?;
-        let workers = usize::try_from(number("LEAN_COMPILER_WORKERS", 500)?)?;
-        Ok((bytes, workers))
+        limits(&mut Native)
     }
 
     fn request(op: &str, kind: &str, version: &str) -> Result<Option<Vec<String>>> {
         if op == "restore-published" {
             return restore(kind, version);
         }
+        if op == "module-plan" {
+            return Ok(Some(plan_args(&mut Native, kind)?));
+        }
         check_publisher(kind == "report")?;
         let temp = PathBuf::from(env::var("RUNNER_TEMP")?);
         let plan = temp.join("module-plan.json").to_string_lossy().into_owned();
         let mut args = Vec::<String>::new();
         match op {
-            "module-plan" => {
-                let mib = number("SHARD_MIB", 256)?;
-                let bytes = capacity(mib).ok_or("shard_mib must be between 1 and 2047")?;
-                let publication = if kind.is_empty() { "compiler" } else { kind };
-                args.extend([
-                    "plan".into(),
-                    "--kind".into(),
-                    publication.into(),
-                    "--capacity".into(),
-                    bytes.to_string(),
-                    "--output".into(),
-                    plan,
-                    "--prepare-release".into(),
-                ]);
-                if publication == "compiler" {
-                    let workers = number("LEAN_COMPILER_WORKERS", 500)?;
-                    if !valid_workers(workers) {
-                        return Err("LEAN_COMPILER_WORKERS must be a positive safe integer".into());
-                    }
-                    args.extend([
-                        "--compiler-dag".into(),
-                        "--legacy-checkpoints".into(),
-                        "--workers".into(),
-                        workers.to_string(),
-                    ]);
-                }
-            }
             "module-stage" => {
                 args.extend([
                     "finish".into(),
@@ -519,5 +802,138 @@ pub mod runtime {
             eprintln!("{error}");
             ExitCode::FAILURE
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::collections::VecDeque;
+
+        struct Inputs {
+            words: VecDeque<(&'static str, std::result::Result<&'static str, &'static str>)>,
+        }
+
+        impl Inputs {
+            fn new<const N: usize>(entries: [(&'static str, &'static str); N]) -> Self {
+                Self { words: entries.into_iter().map(|(k,v)|(k,Ok(v))).collect() }
+            }
+            fn step(&mut self, key: &str) -> Result<String> {
+                let (expected, value) = self.words.pop_front().expect("unexpected read");
+                assert_eq!(key, expected);
+                Ok(value?.to_string())
+            }
+            fn finished(&self) {
+                assert!(self.words.is_empty(), "{:?}",self.words);
+            }
+        }
+
+        impl PlanInputs for Inputs {
+            type Error = Box<dyn Error>;
+            type Folder = PathBuf;
+
+            fn read(&mut self, key: &str) -> Result<String> {
+                self.step(key)
+            }
+            fn publisher(&mut self, report: bool) -> Result<()> {
+                self.step(if report { "report" } else { "compiler" }).map(drop)
+            }
+            fn folder(&mut self) -> Result<PathBuf> {
+                self.step("RUNNER_TEMP").map(PathBuf::from)
+            }
+            type Codec = Native;
+            fn path(dir: &PathBuf, name: &str) -> String {
+                Native::path(dir, name)
+            }
+            fn decimal(n: u64) -> String {
+                Native::decimal(n)
+            }
+            fn convert(n: u64) -> Result<usize> {
+                Native::convert(n)
+            }
+            fn failure(msg: &'static str) -> Self::Error {
+                msg.into()
+            }
+        }
+
+        const ADMIT: [(&str, &str); 5] = [
+            ("INPUT_KIND",""), ("compiler","ok"), ("RUNNER_TEMP","/path to files"),
+            ("SHARD_MIB",""), ("LEAN_COMPILER_WORKERS",""),
+        ];
+
+        #[test]
+        fn compiler_admission_rejects_wrong_kind_and_preserves_each_first_read_error() {
+            let mut io=Inputs::new([("INPUT_KIND","report")]);
+            assert_eq!(admit(&mut io).unwrap_err().to_string(),"expected compiler plan");
+            io.finished();
+            for i in 0..ADMIT.len() {
+                let mut io=Inputs::new(ADMIT);
+                io.words[i].1=Err("original read error");
+                assert_eq!(admit(&mut io).unwrap_err().to_string(),"original read error");
+                assert_eq!(io.words.len(),ADMIT.len()-i-1);
+            }
+        }
+
+        #[test]
+        fn checkout_limits_read_again_after_admission_and_preserve_the_second_values() -> Result<()> {
+            let mut io=Inputs::new(ADMIT);
+            io.words.extend([("SHARD_MIB",Ok("0x2")),("LEAN_COMPILER_WORKERS",Ok("7e0"))]);
+            assert_eq!(limits(&mut io)?,(2 * 1048576,7));
+            io.finished();
+            let mut io=Inputs::new(ADMIT);
+            io.words.push_back(("SHARD_MIB",Ok("2048")));
+            assert_eq!(limits(&mut io).unwrap_err().to_string(),"invalid shard size");
+            io.finished();
+            let mut io=Inputs::new(ADMIT);
+            io.words.extend([("SHARD_MIB",Ok("")),("LEAN_COMPILER_WORKERS",Err("second worker read"))]);
+            assert_eq!(limits(&mut io).unwrap_err().to_string(),"second worker read");
+            io.finished();
+            Ok(())
+        }
+
+        #[test]
+        fn plan_arguments_match_default_and_explicit_compiler_but_report_skips_workers() -> Result<()> {
+            for kind in ["","compiler"] {
+                let mut io=Inputs::new([("compiler","ok"),("RUNNER_TEMP","/path to files"),
+                                        ("SHARD_MIB",""),("LEAN_COMPILER_WORKERS","")]);
+                assert_eq!(plan_args(&mut io,kind)?,[
+                    "plan","--kind","compiler","--capacity","268435456","--output",
+                    "/path to files/module-plan.json","--prepare-release","--compiler-dag",
+                    "--legacy-checkpoints","--workers","500"
+                ]);
+                io.finished();
+            }
+            let mut io=Inputs::new([("report","ok"),("RUNNER_TEMP","/tmp"),("SHARD_MIB","2047")]);
+            assert_eq!(plan_args(&mut io,"report")?,["plan","--kind","report","--capacity",
+                "2146435072","--output","/tmp/module-plan.json","--prepare-release"]);
+            io.finished();
+            Ok(())
+        }
+
+        #[test]
+        fn action_numbers_retain_radix_trimming_integrality_and_worker_bounds() -> Result<()> {
+            for text in ["0x1","0X1","1e0","\u{feff}1 ","0b1","0B1","0o1","0O1"] {
+                let mut io=Inputs::new([("INPUT_KIND","report"),("report","ok"),("SHARD_MIB",text)]);
+                assert_eq!(report_limit(&mut io)?,1048576);
+                io.finished();
+            }
+            for text in ["0","2048","0x+1","0.5","NaN","-1"," ","0b","0O8"] {
+                let mut io=Inputs::new([("INPUT_KIND","report"),("report","ok"),("SHARD_MIB",text)]);
+                assert_eq!(report_limit(&mut io).unwrap_err().to_string(),"shard_mib must be between 1 and 2047");
+                io.finished();
+            }
+            for text in ["0","1.1","9007199254740992"] {
+                let mut io=Inputs::new(ADMIT);
+                io.words[4].1=Ok(text);
+                assert_eq!(admit(&mut io).unwrap_err().to_string(),
+                           "LEAN_COMPILER_WORKERS must be a positive safe integer");
+                io.finished();
+            }
+            let mut io=Inputs::new(ADMIT);
+            io.words[0].1=Ok("compiler");
+            io.words[4].1=Ok("9007199254740991");
+            admit(&mut io)?;
+            io.finished();
+            Ok(())
+        }
     }
 }
