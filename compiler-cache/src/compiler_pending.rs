@@ -141,6 +141,10 @@ pub(crate) mod runtime {
     trait PendingValue: Sized {
         type Fault;
         type Rows;
+        spec fn set_json(&self,name:Name,value:Self)->Self;
+        spec fn flag(value:bool)->Self;
+        fn source_only(&mut self,flag:bool)->(r:()) ensures *final(self)==old(self).set_json("source_only"@,Self::flag(flag));
+        fn replace_shards(&mut self,value:Self)->(r:Self) ensures r==*old(self).at("shards"@),*final(self)==old(self).set_json("shards"@,value);
 
         fn copy_json(&self)->(r:Self) ensures r==*self;
         // Contract of the existing staged_compiler::matches_plan dependency.
@@ -287,6 +291,8 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn source_only(&mut self, flag: bool) -> ();
+        fn replace_shards(&mut self, value: Self) -> Self;
         fn copy_json(&self) -> Self;
         fn matches(&self, shard: &Self, report: bool) -> bool;
         fn count_mut<'a, 'b>(pending: &'b mut Counts<'a>, child: &str) -> Option<&'b mut usize>;
@@ -352,6 +358,14 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary ae504d9aff41f8a1299083a90503d85972c75bcc9294228a56967df3ecd7d8a3 Set the original serde_json source_only field to the caller-supplied Boolean.
+        fn source_only(&mut self, flag: bool) -> () {
+            self["source_only"] = json!(flag);
+        }
+        // verus-boundary 3d826e26ce5acf7cc2dcd7443c220738746942907e1860ce7c54d0d1d9d289f9 Exchange the caller-supplied shard value with the previous serde_json field by move.
+        fn replace_shards(&mut self, value: Self) -> Self {
+            std::mem::replace(&mut self["shards"], value)
+        }
         // verus-boundary a9e29afb1f886813f62c86d380361c4a3425332ba2ba39c9463077c0dbfa8cd1 Clone the original serde_json value without changing its contents.
         fn copy_json(&self) -> Self {
             self.clone()
@@ -715,28 +729,152 @@ pub(crate) mod runtime {
         }
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Selected=BTreeMap<String,(String,String)>;
+    enum Observation<V:PendingValue> {
+        Assembly(V,Selected,bool,Checked<V,V>),
+        Load(V,Checked<V,BTreeMap<String,V>>),
+        Expand(V,BTreeMap<String,V>,V,Checked<V,()>),
+        Read(V,Checked<V,V>),
+    }
+
+    trait Recovery<V:PendingValue> {
+        spec fn log(&self)->Seq<Observation<V>>;
+        fn assemble(&mut self,plan:&V,units:&Selected,partial:bool)->(r:Checked<V,V>)
+            ensures final(self).log()==old(self).log().push(Observation::Assembly(*plan,*units,partial,r));
+        fn load(&mut self,plan:&V)->(r:Checked<V,BTreeMap<String,V>>)
+            ensures final(self).log()==old(self).log().push(Observation::Load(*plan,r));
+        fn expand(&mut self,plan:&mut V,splits:&BTreeMap<String,V>)->(r:Checked<V,()>)
+            ensures final(self).log()==old(self).log().push(Observation::Expand(*old(plan),*splits,*final(plan),r));
+        fn read(&mut self,plan:&V)->(r:Checked<V,V>)
+            ensures final(self).log()==old(self).log().push(Observation::Read(*plan,r));
+    }
+    }
+
     #[cfg(not(verus_keep_ghost))]
-    fn recover(plan: &mut Value, selected: Option<&Selected>) -> Result<(Splits, Rows)> {
-        plan["source_only"] = json!(true);
+    trait Recovery<V: PendingValue> {
+        fn assemble(&mut self, plan: &V, units: &Selected, partial: bool) -> Checked<V, V>;
+        fn load(&mut self, plan: &V) -> Checked<V, BTreeMap<String, V>>;
+        fn expand(&mut self, plan: &mut V, splits: &BTreeMap<String, V>) -> Checked<V, ()>;
+        fn read(&mut self, plan: &V) -> Checked<V, V>;
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    struct Published;
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Recovery<Value> for Published {
+        // verus-boundary cffb4ea3695457b6b1a07a2951be84a5d5ef4afc0de2e2cb7fa3ed3ed551270e Forward the exact plan, selection and partial flag to compiler_receipts::assembly_rows. Recovery observes its success or error.
+        fn assemble(&mut self, plan: &Value, units: &Selected, partial: bool) -> Result<Value> {
+            assembly_rows(plan, units, partial)
+        }
+        // verus-boundary 5b2ae9051d75b6d2288215a86bb659bcb57a49ad3a0e0fe32b6bfde127517d5c Forward the requested plan to module_promotion::load_splits and expose the original lookup result.
+        fn load(&mut self, plan: &Value) -> Result<Splits> {
+            load_splits(plan)
+        }
+        // verus-boundary 326a41b6a656d349b2490cf7b6698dc1309cfa5823765de32266ca773544c0d3 Pass the original plan and a clone of the returned split map to module_promotion::expand, exposing plan mutations even on failure.
+        fn expand(&mut self, plan: &mut Value, splits: &Splits) -> Result<()> {
+            expand(plan, splits.clone())
+        }
+        // verus-boundary 9e0991ea47c0a84a28f9e0e6e08f872183c7cdefb4ddbe16816b8c0a008e1f1c Forward the already scoped plan to module_promotion::recover_rows and expose its native result.
+        fn read(&mut self, plan: &Value) -> Result<Value> {
+            recover_rows(plan)
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    // Follow only the responses obtained from the original dependencies.
+    // In particular, a load failure leaves the temporary shard scope in place.
+    spec fn expansion<V:PendingValue>(p:&V,original:Option<V>,splits:BTreeMap<String,V>,log:Seq<Observation<V>>,i:int,
+            end:&V,out:Checked<V,BTreeMap<String,V>>)->bool {
+        let full=match original {None=>*p,Some(v)=>p.set_json("shards"@,v)};
+        &&& log.len()==i+1
+        &&& match log[i] {
+            Observation::Expand(before,s,after,r)=>before==full && s==splits && after==*end &&
+                out==match r {Ok(())=>Ok(splits),Err(e)=>Err(e)},
+            _=>false,
+        }
+    }
+
+    spec fn split_request<V:PendingValue>(p:&V,original:Option<V>,log:Seq<Observation<V>>,i:int,
+            end:&V,out:Checked<V,BTreeMap<String,V>>)->bool {
+        match p.at("shards"@).as_rows() {
+            None=>log.len()==i && *p==*end && out==Err(V::message("expected compiler map"@)),
+            Some(ready)=>if V::table(ready).len()==0 {
+                i<log.len() && match log[i] {
+                    Observation::Expand(_,s,_,_)=>s@.len()==0 && expansion(p,original,s,log,i,end,out),
+                    _=>false,
+                }
+            } else {
+                i<log.len() && match log[i] {
+                    Observation::Load(query,r)=>query==*p && match r {
+                        Err(e)=>log.len()==i+1 && *end==*p && out==Err(e),
+                        Ok(s)=>expansion(p,original,s,log,i+1,end,out),
+                    },
+                    _=>false,
+                }
+            }
+        }
+    }
+
+    spec fn split_phase<V:PendingValue>(before:&V,selected:Option<&Selected>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+            end:&V,out:Checked<V,BTreeMap<String,V>>)->bool {
+        let p=before.set_json("source_only"@,V::flag(true));
+        let i=prefix.len() as int;
+        &&& prefix.is_prefix_of(log)
+        &&& match selected {
+            None=>split_request(&p,None,log,i,end,out),
+            Some(u)=>i<log.len() && match log[i] {
+                Observation::Assembly(query,units,partial,r)=>query==p && units==*u && partial && match r {
+                    Err(e)=>log.len()==i+1 && *end==p && out==Err(e),
+                    Ok(ready)=>split_request(&p.set_json("shards"@,ready),Some(*p.at("shards"@)),log,i+1,end,out),
+                },
+                _=>false,
+            },
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        split_phase(old(plan),selected,old(io).log(),final(io).log(),final(plan),out),
+    ))]
+    fn expand_ready<V: PendingValue, R: Recovery<V>>(
+        plan: &mut V,
+        selected: Option<&Selected>,
+        io: &mut R,
+    ) -> Checked<V, BTreeMap<String, V>> {
+        plan.source_only(true);
         let original = if let Some(units) = selected {
-            let ready = assembly_rows(plan, units, true)?;
-            Some(std::mem::replace(&mut plan["shards"], ready))
+            let ready = io.assemble(plan, units, true)?;
+            Some(plan.replace_shards(ready))
         } else {
             None
         };
-        let splits = if rows(&plan["shards"])?.is_empty() {
-            Splits::new()
+        let splits = if V::length(rows(plan.field("shards"))?) == 0 {
+            BTreeMap::new()
         } else {
-            load_splits(plan)?
+            io.load(plan)?
         };
         if let Some(original) = original {
-            plan["shards"] = original;
+            plan.replace_shards(original);
         }
-        expand(plan, splits.clone())?;
+        io.expand(plan, &splits)?;
+        Ok(splits)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    fn recover<R: Recovery<Value>>(
+        plan: &mut Value,
+        selected: Option<&Selected>,
+        io: &mut R,
+    ) -> Result<(Splits, Rows)> {
+        let splits = expand_ready(plan, selected, io)?;
         // An unassembled child still belongs to a pending lane, but has no
         // content address to look up until its inputs are known.
         let mut ready = if let Some(units) = selected {
-            assembly_rows(plan, units, true)?
+            io.assemble(plan, units, true)?
         } else {
             plan["shards"].clone()
         };
@@ -752,7 +890,7 @@ pub(crate) mod runtime {
         remaining.retain(|name, shard| retain_pending(name, shard, inherited, &mut complete));
         if !remaining.is_empty() {
             let all = std::mem::replace(&mut plan["shards"], ready);
-            let recovered = recover_rows(plan)?;
+            let recovered = io.read(plan)?;
             apply_rows(rows(&recovered)?, Some(&plan["shards"]), &mut complete);
             plan["shards"] = all;
         }
@@ -2101,7 +2239,7 @@ pub(crate) mod runtime {
             }
         }
         let all = std::mem::replace(&mut plan["shards"], Value::Object(scoped));
-        let (splits, complete) = recover(&mut plan, coherent.then_some(&selected))?;
+        let (splits, complete) = recover(&mut plan, coherent.then_some(&selected), &mut Published)?;
         let mut assigned = Vec::new();
         for group in &groups {
             if let Some(split) = splits.get(group) {
@@ -2219,7 +2357,7 @@ pub(crate) mod runtime {
         } else {
             None
         };
-        let (splits, complete) = recover(&mut plan, selected.as_ref())?;
+        let (splits, complete) = recover(&mut plan, selected.as_ref(), &mut Published)?;
         let (archives, warm) = recovered_seeds(&plan, &complete)?;
         let empty = Rows::new();
         let units = plan["compiler_dag"]
@@ -3018,6 +3156,185 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        enum Step {
+            Assemble(Value, Result<Value>),
+            Load(Value, Result<Splits>),
+            Expand(Value, Splits, Value, Result<()>),
+            Read(Value, Result<Value>),
+        }
+
+        // Every step names the exact shard scope the original dependency must receive.
+        // No Release, filesystem or network access in recovery tests.
+        struct Script(std::collections::VecDeque<Step>);
+        impl Script {
+            fn step(&mut self, plan: &Value) -> Step {
+                assert_eq!(plan["source_only"], true);
+                self.0.pop_front().expect("unexpected recovery call")
+            }
+        }
+        impl Recovery<Value> for Script {
+            fn assemble(&mut self, plan: &Value, units: &Selected, partial: bool) -> Result<Value> {
+                assert!(partial);
+                assert_eq!(units, &selection());
+                let Step::Assemble(shards, result) = self.step(plan) else {
+                    panic!("unexpected assembly")
+                };
+                assert_eq!(plan["shards"], shards);
+                result
+            }
+            fn load(&mut self, plan: &Value) -> Result<Splits> {
+                let Step::Load(shards, result) = self.step(plan) else {
+                    panic!("unexpected split query")
+                };
+                assert_eq!(plan["shards"], shards);
+                result
+            }
+            fn expand(&mut self, plan: &mut Value, splits: &Splits) -> Result<()> {
+                let Step::Expand(shards, expected, expanded, result) = self.step(plan) else {
+                    panic!("unexpected expansion")
+                };
+                assert_eq!(plan["shards"], shards);
+                assert_eq!(splits, &expected);
+                plan["shards"] = expanded;
+                result
+            }
+            fn read(&mut self, plan: &Value) -> Result<Value> {
+                let Step::Read(shards, result) = self.step(plan) else {
+                    panic!("unexpected readback")
+                };
+                assert_eq!(plan["shards"], shards);
+                result
+            }
+        }
+        fn selection() -> Selected {
+            Selected::from([("unit".into(), ("cache".into(), "receipt".into()))])
+        }
+
+        #[test]
+        fn recovery_expands_all_groups_but_only_queries_addressable_missing_children() {
+            use Step::*;
+            let initial = json!({"group":{"members":["A","B"]},"late":{"members":["C"]}});
+            let parent = json!({"group":{"members":["A","B"],"assembly":"parent"}});
+            let splits = Splits::from([("group".into(), json!({"left":["A"],"right":["B"]}))]);
+            let expanded =
+                json!({"left":{"members":["A"]},"right":{"members":["B"]},"late":initial["late"]});
+            let ready = json!({"left":{"members":["A"],"fingerprint":"aa","assembly":"old"},
+                             "right":{"members":["B"],"fingerprint":"bb","assembly":"new"}});
+            let right = json!({"right":ready["right"]});
+            let mut plan = json!({"shards":initial,"inherited":{"left":ready["left"]}});
+            let mut io = Script(
+                [
+                    Assemble(initial.clone(), Ok(parent.clone())),
+                    Load(parent, Ok(splits.clone())),
+                    Expand(initial, splits.clone(), expanded.clone(), Ok(())),
+                    Assemble(expanded.clone(), Ok(ready.clone())),
+                    Read(right.clone(), Ok(right)),
+                ]
+                .into(),
+            );
+            let (loaded, complete) = recover(&mut plan, Some(&selection()), &mut io).unwrap();
+            assert!(io.0.is_empty());
+            assert_eq!(loaded, splits);
+            assert_eq!(Value::Object(complete), ready);
+            assert_eq!(
+                plan["shards"],
+                json!({"left":ready["left"],"right":ready["right"],"late":expanded["late"]})
+            );
+        }
+
+        #[test]
+        fn recovery_empty_selection_skips_load_and_full_inheritance_skips_readback() {
+            use Step::*;
+            let initial = json!({"group":{"members":["A"]}});
+            let mut plan = json!({"shards":initial,"inherited":initial});
+            let mut io = Script(
+                [
+                    Assemble(initial.clone(), Ok(json!({}))),
+                    Expand(initial.clone(), Splits::new(), initial.clone(), Ok(())),
+                    Assemble(initial.clone(), Ok(json!({}))),
+                ]
+                .into(),
+            );
+            let (loaded, complete) = recover(&mut plan, Some(&selection()), &mut io).unwrap();
+            assert!(io.0.is_empty() && loaded.is_empty() && complete.is_empty());
+            assert_eq!(plan["shards"], initial);
+            let mut io = Script(
+                [
+                    Load(initial.clone(), Ok(Splits::new())),
+                    Expand(initial.clone(), Splits::new(), initial.clone(), Ok(())),
+                ]
+                .into(),
+            );
+            let (_, complete) = recover(&mut plan, None, &mut io).unwrap();
+            assert!(io.0.is_empty());
+            assert_eq!(Value::Object(complete), initial);
+        }
+
+        #[test]
+        fn recovery_preserves_the_failing_scope_and_stops_before_the_next_callback() {
+            use Step::*;
+            let all = json!({"ready":{"members":["A"]},"waiting":{"members":["B"]}});
+            let one = json!({"ready":all["ready"]});
+            let fail = |steps: Vec<Step>, expected: &str, shards: &Value| {
+                let mut plan = json!({"shards":all,"inherited":{}});
+                let mut io = Script(steps.into());
+                assert_eq!(
+                    recover(&mut plan, Some(&selection()), &mut io)
+                        .unwrap_err()
+                        .to_string(),
+                    expected
+                );
+                assert!(io.0.is_empty());
+                assert_eq!(&plan["shards"], shards);
+            };
+            fail(
+                vec![Assemble(all.clone(), Err("no assembly".into()))],
+                "no assembly",
+                &all,
+            );
+            fail(
+                vec![Assemble(all.clone(), Ok(json!(false)))],
+                "expected compiler map",
+                &json!(false),
+            );
+            fail(
+                vec![
+                    Assemble(all.clone(), Ok(one.clone())),
+                    Load(one.clone(), Err("split request".into())),
+                ],
+                "split request",
+                &one,
+            );
+            fail(
+                vec![
+                    Assemble(all.clone(), Ok(json!({}))),
+                    Expand(
+                        all.clone(),
+                        Splits::new(),
+                        one.clone(),
+                        Err("expansion".into()),
+                    ),
+                ],
+                "expansion",
+                &one,
+            );
+            for (response, message) in [
+                (Err("read".into()), "read"),
+                (Ok(json!(false)), "expected compiler map"),
+            ] {
+                fail(
+                    vec![
+                        Assemble(all.clone(), Ok(json!({}))),
+                        Expand(all.clone(), Splits::new(), all.clone(), Ok(())),
+                        Assemble(all.clone(), Ok(one.clone())),
+                        Read(one.clone(), response),
+                    ],
+                    message,
+                    &one,
+                );
+            }
+        }
 
         #[test]
         fn recovery_keeps_mismatched_inherited_receipts_pending_and_checks_readback() {
