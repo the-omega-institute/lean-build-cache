@@ -1,5 +1,8 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 #[path = "../operation_budget.rs"]
 mod operation_budget;
 #[path = "../route_policy.rs"]
@@ -24,39 +27,174 @@ use std::process::{Command, ExitCode};
 const TIMEOUT: &str = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS";
 
 // CI installs these exact adapter sources beside the native executables.
+type Scripts = [(&'static str, &'static [u8]); 7];
+
+// include_bytes! supplies the build inputs. The installer verifies each write against this table.
 #[cfg_attr(verus_keep_ghost, verifier::external)]
-fn package_scripts(destination: &std::path::Path) -> std::io::Result<()> {
-    let scripts: &[(&str, &[u8])] = &[
-        ("fetch.py", include_bytes!("../../fetch.py")),
-        ("approved_seed.py", include_bytes!("../../approved_seed.py")),
-        (
-            "approved_seed_inputs.py",
-            include_bytes!("../../approved_seed_inputs.py"),
-        ),
-        ("exact.py", include_bytes!("../../exact.py")),
-        ("restore.py", include_bytes!("../../restore.py")),
-        ("report.py", include_bytes!("../../report.py")),
-        (
-            "ModuleArtifactHashes.lean",
-            include_bytes!("../../ModuleArtifactHashes.lean"),
-        ),
-    ];
-    for (name, bytes) in scripts {
-        std::fs::write(destination.join(name), bytes)?;
-    }
-    Ok(())
+const SCRIPTS: Scripts = [
+    ("fetch.py", include_bytes!("../../fetch.py")),
+    ("approved_seed.py", include_bytes!("../../approved_seed.py")),
+    (
+        "approved_seed_inputs.py",
+        include_bytes!("../../approved_seed_inputs.py"),
+    ),
+    ("exact.py", include_bytes!("../../exact.py")),
+    ("restore.py", include_bytes!("../../restore.py")),
+    ("report.py", include_bytes!("../../report.py")),
+    (
+        "ModuleArtifactHashes.lean",
+        include_bytes!("../../ModuleArtifactHashes.lean"),
+    ),
+];
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Install: Sized {
+    type Arg;
+    type Error;
+
+    spec fn written(self, dest: Self::Arg, name: Seq<char>, data: Seq<u8>)
+        -> (Self, Result<(), Self::Error>);
+    fn write(&mut self, dest: &Self::Arg, name: &str, data: &[u8]) -> (r: Result<(), Self::Error>)
+        ensures (*final(self), r) == old(self).written(*dest, name@, data@);
 }
 
-#[cfg(any(test, verus_keep_ghost))]
-#[cfg_attr(verus_keep_ghost, verifier::external)]
-fn route_fixtures() -> &'static str {
-    include_str!("../../tests/route.py")
+spec fn installed<I: Install>(io: I, dest: I::Arg, files: Scripts, n: nat)
+    -> (I, Result<(), I::Error>)
+    decreases n,
+{
+    if n == 0 { (io, Ok(())) }
+    else {
+        let (prior, status) = installed(io, dest, files, (n-1) as nat);
+        let (name, data) = files@[n-1];
+        match status {
+            Err(e) => (prior, Err(e)),
+            Ok(()) => prior.written(dest, name@, data@),
+        }
+    }
 }
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Install {
+    type Arg;
+    type Error;
+    fn write(&mut self, dest: &Self::Arg, name: &str, data: &[u8]) -> Result<(), Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    (*final(io), r) == installed(*old(io), *dest, *files, 7),
+))]
+fn package_scripts<I: Install>(io: &mut I, dest: &I::Arg, files: &Scripts) -> Result<(), I::Error> {
+    let mut i = 0;
+    let mut result = Ok(());
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= 7, (*io, result) == installed(*old(io), *dest, *files, i as nat),
+        decreases 7 - i,
+    ))]
+    while i < files.len() {
+        if result.is_ok() {
+            let (name, bytes) = files[i];
+            result = io.write(dest, name, bytes);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(installed, 2); }
+        i += 1;
+    }
+    result
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct Native;
+
+#[cfg(not(verus_keep_ghost))]
+impl Install for Native {
+    type Arg = OsString;
+    type Error = io::Error;
+
+    // verus-boundary bc1d75ab24adea4ebef4832a3fd215c7f84d360d45fa22fe1a82d3432df406b6 Join the native path and forward the filesystem write result.
+    fn write(&mut self, dest: &OsString, name: &str, data: &[u8]) -> io::Result<()> {
+        std::fs::write(Path::new(dest).join(name), data)
+    }
+}
+
+#[cfg(test)]
+mod package_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Directory {
+        writes: Vec<(PathBuf, Vec<u8>)>,
+        fail_at: Option<usize>,
+    }
+
+    impl Install for Directory {
+        type Arg = OsString;
+        type Error = usize;
+
+        fn write(&mut self, dest: &OsString, name: &str, data: &[u8]) -> Result<(), usize> {
+            let index = self.writes.len();
+            self.writes
+                .push((Path::new(dest).join(name), data.to_owned()));
+            if self.fail_at == Some(index) {
+                Err(index)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn installs_exact_adapter_names_bytes_and_order() {
+        use std::os::unix::ffi::OsStringExt;
+        let dest = OsString::from_vec(b"build/\xff".to_vec());
+        let mut io = Directory::default();
+        package_scripts(&mut io, &dest, &SCRIPTS).unwrap();
+        let expected: [(&str, &[u8]); 7] = [
+            ("fetch.py", include_bytes!("../../fetch.py")),
+            ("approved_seed.py", include_bytes!("../../approved_seed.py")),
+            (
+                "approved_seed_inputs.py",
+                include_bytes!("../../approved_seed_inputs.py"),
+            ),
+            ("exact.py", include_bytes!("../../exact.py")),
+            ("restore.py", include_bytes!("../../restore.py")),
+            ("report.py", include_bytes!("../../report.py")),
+            (
+                "ModuleArtifactHashes.lean",
+                include_bytes!("../../ModuleArtifactHashes.lean"),
+            ),
+        ];
+        assert_eq!(io.writes.len(), expected.len());
+        for ((path, bytes), (name, data)) in io.writes.iter().zip(expected) {
+            assert_eq!(*path, Path::new(&dest).join(name));
+            assert!(bytes == data, "incorrect content for {name}");
+        }
+    }
+
+    #[test]
+    fn returns_the_first_write_error_without_attempting_later_files() {
+        let dest = OsString::from("bin");
+        for i in 0..SCRIPTS.len() {
+            let mut io = Directory {
+                fail_at: Some(i),
+                ..Directory::default()
+            };
+            assert_eq!(package_scripts(&mut io, &dest, &SCRIPTS), Err(i));
+            assert_eq!(io.writes.len(), i + 1);
+            assert_eq!(io.writes[i].0, Path::new(&dest).join(SCRIPTS[i].0));
+        }
+    }
+}
+
+// Keep the original test input visible to the registered route proof root.
+#[cfg(any(test, verus_keep_ghost))]
+const ROUTE_FIXTURES: &str = include_str!("../../tests/route.py");
 
 #[cfg(test)]
 #[test]
 fn checks_the_tag_and_checkout_before_addressed_routing() {
-    let sources = route_fixtures()
+    let sources = ROUTE_FIXTURES
         .lines()
         .find_map(|line| line.strip_prefix("COMPATIBILITY_SOURCES = "))
         .expect("missing route fixtures");
@@ -256,7 +394,7 @@ fn compatibility(component: &Path, args: &[OsString], legacy: bool) -> io::Resul
 fn run() -> io::Result<ExitCode> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 2 && args[0] == "--package-scripts" {
-        package_scripts(Path::new(&args[1]))?;
+        package_scripts(&mut Native, &args[1], &SCRIPTS)?;
         return Ok(ExitCode::SUCCESS);
     }
     let executable = std::env::current_exe()?;
