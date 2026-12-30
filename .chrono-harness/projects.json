@@ -663,6 +663,7 @@
             "legacy_discovery::runtime::tests::",
             "legacy_receipt::runtime::tests::",
             "compiler_legacy::runtime::tests::",
+            "lake_seed::runtime::tests::",
             "plan_action::",
             "compiler_writer::compiler_plan_limit_does_not_expand_layout_or_catalog",
             "compiler_ready::runtime::tests::",
