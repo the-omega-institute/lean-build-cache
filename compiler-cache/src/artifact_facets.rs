@@ -18,6 +18,12 @@ enum Step {
     Compare,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mode {
+    Stage,
+    Restore,
+}
+
 // Both tables are decoded from ordered maps, with one entry per path.
 type DigestTable = Vec<(String, String)>;
 
@@ -139,6 +145,22 @@ spec fn restored_steps(history: Seq<(Step, u8)>, checked: u8, imported: u8, repl
             continue_with(history.push((Step::Replay, replay)), replay, Step::Compare, code)
         }
     }
+}
+
+spec fn stage_result(prior: Seq<(Step, u8)>, next: Seq<(Step, u8)>, code: u8) -> bool {
+    exists |build: u8, checked: u8, staged: u8|
+        next == #[trigger] staged_steps(prior, build, checked, staged, code) &&
+        (build != 0 ==> code == build) &&
+        (build == 0 && checked != 0 ==> code == checked) &&
+        (build == 0 && checked == 0 && staged != 0 ==> code == staged)
+}
+
+spec fn restore_result(prior: Seq<(Step, u8)>, next: Seq<(Step, u8)>, code: u8) -> bool {
+    exists |checked: u8, imported: u8, replay: u8|
+        next == #[trigger] restored_steps(prior, checked, imported, replay, code) &&
+        (checked != 0 ==> code == checked) &&
+        (checked == 0 && imported != 0 ==> code == imported) &&
+        (checked == 0 && imported == 0 && replay != 0 ==> code == replay)
 }
 
 }
@@ -446,11 +468,7 @@ fn after<P: Process>(p: &mut P, code: u8, next: Step) -> u8 {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
-    exists |build: u8, checked: u8, staged: u8|
-        history(final(p)) == #[trigger] staged_steps(history(old(p)), build, checked, staged, code) &&
-        (build != 0 ==> code == build) &&
-        (build == 0 && checked != 0 ==> code == checked) &&
-        (build == 0 && checked == 0 && staged != 0 ==> code == staged),
+    stage_result(history(old(p)), history(final(p)), code),
 ))]
 fn stage<P: Process>(p: &mut P) -> u8 {
     let build = execute_step(p, Step::Build);
@@ -465,11 +483,7 @@ fn stage<P: Process>(p: &mut P) -> u8 {
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
-    exists |checked: u8, imported: u8, replay: u8|
-        history(final(p)) == #[trigger] restored_steps(history(old(p)), checked, imported, replay, code) &&
-        (checked != 0 ==> code == checked) &&
-        (checked == 0 && imported != 0 ==> code == imported) &&
-        (checked == 0 && imported == 0 && replay != 0 ==> code == replay),
+    restore_result(history(old(p)), history(final(p)), code),
 ))]
 fn restore<P: Process>(p: &mut P) -> u8 {
     let checked = execute_step(p, Step::CheckTargets);
@@ -481,6 +495,39 @@ fn restore<P: Process>(p: &mut P) -> u8 {
         assert(history(p) == restored_steps(history(old(p)), checked, imported, replay, code));
     }
     code
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    result == (if target_count == 0 {
+        Err(2u8)
+    } else {
+        match verb {
+            Some(name) if name@ == "stage"@ => Ok(Mode::Stage),
+            Some(name) if name@ == "restore"@ => Ok(Mode::Restore),
+            _ => Err(2u8),
+        }
+    }),
+))]
+fn request_mode(verb: Option<&str>, target_count: usize) -> Result<Mode, u8> {
+    if target_count == 0 {
+        return Err(2);
+    }
+    match verb {
+        Some(name) if name == "stage" => Ok(Mode::Stage),
+        Some(name) if name == "restore" => Ok(Mode::Restore),
+        _ => Err(2),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures match mode {
+    Mode::Stage => stage_result(history(old(p)), history(final(p)), code),
+    Mode::Restore => restore_result(history(old(p)), history(final(p)), code),
+}))]
+fn run_mode<P: Process>(mode: Mode, p: &mut P) -> u8 {
+    match mode {
+        Mode::Stage => stage(p),
+        Mode::Restore => restore(p),
+    }
 }
 
 // Only the replay is eligible for Lake's missing or stale exit.
@@ -655,7 +702,7 @@ mod runtime {
         })
     }
 
-    // verus-boundary 6f7d04fd34ef775bd28f8c131724023327d254c90b5a9b85452251bd9eb4e706 Read UTF-8 mapping and decode the first line and every data line without sorting or dropping duplicates.
+    // verus-boundary 6f7d04fd34ef775bd28f8c131724023327d254c90b5a9b85452251bd9eb4e706 Read the trusted Lake JSONL as UTF-8 lines. Preserve blank lines and duplicates. Lake supplies format validation.
     fn read_mapping(path: &Path) -> io::Result<Mapping> {
         let text = fs::read_to_string(path)?;
         let mut lines = text.lines();
@@ -677,7 +724,7 @@ mod runtime {
         }
     }
 
-    // verus-boundary 82795680018ede0312dc7b788f3419fe9b43ff468ec9d7a8a7d78018897cc5ab Decode OS arguments, reserve the caller's scratch cache and forward the verified stage or restore result to the process exit code.
+    // verus-boundary 2cfd963b64e2095e98c8b43cf7701d0a4c35c4083c28afe9cfe4d4c068daf1b8 Decode OS arguments, reserve the caller's scratch directory and forward the verified request and mode results.
     pub(crate) fn run(args: &[OsString]) -> ExitCode {
         let [verb, package, scratch, staged, targets @ ..] = args else {
             eprintln!("{USAGE}");
@@ -695,10 +742,13 @@ mod runtime {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         };
-        if targets.is_empty() || (verb != "stage" && verb != "restore") {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+        let mode = match request_mode(verb.to_str(), targets.len()) {
+            Ok(mode) => mode,
+            Err(code) => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(code);
+            }
+        };
         let paths = std::path::absolute(scratch).and_then(|cache| {
             let stage = std::path::absolute(staged)?;
             fs::create_dir(&cache)?;
@@ -717,11 +767,7 @@ mod runtime {
             staged,
             targets,
         };
-        ExitCode::from(if verb == "stage" {
-            stage(&mut workspace)
-        } else {
-            restore(&mut workspace)
-        })
+        ExitCode::from(run_mode(mode, &mut workspace))
     }
 
     #[cfg(test)]
@@ -766,6 +812,18 @@ mod runtime {
 
         #[test]
         fn facet_targets_and_restore_arguments() {
+            for (verb, count, expected) in [
+                (Some("stage"), 1, Ok(Mode::Stage)),
+                (Some("restore"), 1, Ok(Mode::Restore)),
+                (Some("stage"), 0, Err(2)),
+                (Some("restore"), 0, Err(2)),
+                (Some(""), 1, Err(2)),
+                (Some("RESTORE"), 1, Err(2)),
+                (Some("unknown"), 1, Err(2)),
+                (None, 1, Err(2)),
+            ] {
+                assert_eq!(request_mode(verb, count), expected, "{verb:?}, {count}");
+            }
             let package = "facet_fixture";
             let targets = [
                 ("+Facet:o", "@facet_fixture/+Facet:o"),
@@ -830,6 +888,8 @@ mod runtime {
 
         #[test]
         fn facet_steps_stop_at_first_failure() {
+            let writer = request_mode(Some("stage"), 1).unwrap();
+            let reader = request_mode(Some("restore"), 1).unwrap();
             let matching = || receipt(&["@pkg/Lib:shared", "@pkg/exe:exe"], "first", &["row"]);
             let cases = [
                 (
@@ -854,11 +914,11 @@ mod runtime {
             ];
             for (sequence, expected) in cases {
                 let mut fake = Fake(sequence.into());
-                assert_eq!(restore(&mut fake), expected);
+                assert_eq!(run_mode(reader, &mut fake), expected);
                 assert!(fake.0.is_empty());
             }
             let mut fake = Fake([(Step::Build, Observation::Command(Some(1)))].into());
-            assert_eq!(stage(&mut fake), 1);
+            assert_eq!(run_mode(writer, &mut fake), 1);
             assert!(fake.0.is_empty());
             let mut fake = Fake(
                 [
@@ -870,7 +930,7 @@ mod runtime {
                 ]
                 .into(),
             );
-            assert_eq!(stage(&mut fake), 1);
+            assert_eq!(run_mode(writer, &mut fake), 1);
             assert!(fake.0.is_empty());
             let mut fake = Fake(
                 [
@@ -884,7 +944,7 @@ mod runtime {
                 ]
                 .into(),
             );
-            assert_eq!(stage(&mut fake), 0);
+            assert_eq!(run_mode(writer, &mut fake), 0);
             assert!(fake.0.is_empty());
             assert_eq!(exit_code(Step::Replay, None), 1);
         }
