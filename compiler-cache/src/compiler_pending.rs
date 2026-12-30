@@ -141,6 +141,11 @@ pub(crate) mod runtime {
     trait PendingValue: Sized {
         type Fault;
         type Rows;
+        spec fn queued(queue:&Ready<'_>)->Seq<Name>;
+        fn connect<'a>(rev:&mut Reverse<'a>,dep:&'a str,key:&'a str)->(r:()) ensures final(rev).deep_view()==connected(old(rev).deep_view(),dep@,key@);
+        fn degree<'a>(degrees:&mut Counts<'a>,key:&'a str,count:usize)->(r:()) ensures final(degrees).deep_view()==old(degrees).deep_view().insert(key@,count);
+        fn empty_queue<'a>()->(r:Ready<'a>) ensures Self::queued(&r)==Seq::<Name>::empty();
+        fn enqueue<'a>(queue:&mut Ready<'a>,key:&'a str)->(r:()) ensures Self::queued(final(queue))==Self::queued(old(queue)).push(key@);
         spec fn message(msg:Name)->Self::Fault;
         spec fn as_rows(&self)->Option<&Self::Rows>;
         spec fn as_name(&self)->Option<&str>;
@@ -253,6 +258,10 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn connect<'a>(rev: &mut Reverse<'a>, dep: &'a str, key: &'a str) -> ();
+        fn degree<'a>(degrees: &mut Counts<'a>, key: &'a str, count: usize) -> ();
+        fn empty_queue<'a>() -> Ready<'a>;
+        fn enqueue<'a>(queue: &mut Ready<'a>, key: &'a str) -> ();
         fn object(&self) -> Option<&Self::Rows>;
         fn string(&self) -> Option<&str>;
         fn list(&self) -> Option<&[Self]>;
@@ -301,6 +310,22 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary 7864f447a23efd77aab92122b02075efa94bf694bfcc5b7b61476e238dc9e516 Append a borrowed successor to the std map entry, creating the initial vector on the first use.
+        fn connect<'a>(rev: &mut Reverse<'a>, dep: &'a str, key: &'a str) -> () {
+            rev.entry(dep).or_default().push(key);
+        }
+        // verus-boundary be6632471e6c5a6a6a4bc28bc60b128944073d238fdc8704c6593cf8bb700dbb Associate the borrowed unit key with its dependency count in the native BTreeMap.
+        fn degree<'a>(degrees: &mut Counts<'a>, key: &'a str, count: usize) -> () {
+            degrees.insert(key, count);
+        }
+        // verus-boundary 1d1402de8c5b98950bd0732d617a0c13aa3c9f4a94f83c7b286c80802004bdd9 Construct the original empty std VecDeque.
+        fn empty_queue<'a>() -> Ready<'a> {
+            Ready::new()
+        }
+        // verus-boundary 1c23f117889969b8bb9cf067fef3bf9a545a0f7bd8316741f7331188435f1f5b Append a borrowed name to the back of the native VecDeque.
+        fn enqueue<'a>(queue: &mut Ready<'a>, key: &'a str) -> () {
+            queue.push_back(key);
+        }
         // verus-boundary dfda9fa252e06dafd03178a56ad73123f7e60efbb28c895ce9e039caaa993e3a Box the original static diagnostic via the standard error conversion.
         fn error(s: &'static str) -> Self::Fault {
             s.into()
@@ -705,27 +730,170 @@ pub(crate) mod runtime {
         }
     }
 
+    type Reverse<'a> = BTreeMap<&'a str, Vec<&'a str>>;
+    type Counts<'a> = BTreeMap<&'a str, usize>;
+    type Ready<'a> = std::collections::VecDeque<&'a str>;
+    type Initial<'a> = (Reverse<'a>, Counts<'a>, Ready<'a>);
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Incoming=Map<Name,Seq<Name>>;
+    type Degrees=Map<Name,usize>;
+    type Links=(Incoming,Degrees,Seq<Name>);
+
+    spec fn connected(reverse:Incoming,dep:Name,key:Name)->Incoming {
+        reverse.insert(dep,if reverse.contains_key(dep) {reverse[dep].push(key)} else {seq![key]})
+    }
+    spec fn reverse_edges<V:PendingValue>(known:Map<Name,V>,key:Name,deps:Seq<&str>,seen:Set<Name>,rev:Incoming)
+        ->Result<Incoming,V::Fault> decreases deps.len()
+    {
+        if deps.len()==0 {Ok(rev)}
+        else if !known.contains_key(deps[0]@) || seen.contains(deps[0]@) {Err(V::message("invalid compiler dependency"@))}
+        else {reverse_edges(known,key,deps.drop_first(),seen.insert(deps[0]@),connected(rev,deps[0]@,key))}
+    }
+    spec fn indexed_units<V:PendingValue>(known:Map<Name,V>,items:Items<V>,state:Links)
+        ->Result<Links,V::Fault> decreases items.len()
+    {
+        if items.len()==0 {Ok(state)}
+        else {
+            let key=items[0].0@;
+            match parsed(items[0].1.at("deps"@)) {
+                Err(e)=>Err(e),
+                Ok(deps)=>match reverse_edges(known,key,deps,Set::empty(),state.0) {
+                    Err(e)=>Err(e),
+                    Ok(edges)=>indexed_units(known,items.drop_first(),(edges,state.1.insert(key,deps.len() as usize),
+                        if deps.len()==0 {state.2.push(key)} else {state.2})),
+                }
+            }
+        }
+    }
+    spec fn recovered_count<V:PendingValue>(names:Seq<&str>,warm:Map<Name,V>)->nat
+        decreases names.len()
+    {
+        if names.len()==0 {0} else {
+            recovered_count(names.drop_last(),warm)+if warm.contains_key(names.last()@) {1nat} else {0nat}
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        reverse_edges(V::table(units),key@,deps@,Set::empty(),old(reverse).deep_view())==
+            match out {Ok(())=>Ok(final(reverse).deep_view()),Err(e)=>Err(e)},
+    ))]
+    fn link_unit<'a, V: PendingValue>(
+        units: &V::Rows,
+        key: &'a str,
+        deps: &[&'a str],
+        reverse: &mut Reverse<'a>,
+    ) -> Checked<V, ()> {
+        let mut unique = Needed::new();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(deps@.skip(0)==deps@);
+            vstd::assert_sets_equal!(unique.deep_view(),Set::<Name>::empty());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=deps.len(),reverse_edges(V::table(units),key@,deps@,Set::empty(),old(reverse).deep_view())==
+                reverse_edges(V::table(units),key@,deps@.skip(i as int),unique.deep_view(),reverse.deep_view()),
+            decreases deps.len()-i,
+        ))]
+        while i < deps.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(deps@.skip(i as int)[0]==deps@[i as int]);
+                assert(deps@.skip(i as int).drop_first()==deps@.skip(i+1));
+            }
+            let dep = deps[i];
+            if !V::has(units, dep) || !V::visit(&mut unique, dep) {
+                return Err(V::error("invalid compiler dependency"));
+            }
+            V::connect(reverse, dep, key);
+            i += 1;
+        }
+        Ok(())
+    }
+
+    // Index every edge before entering the breadth-first loop, so even an
+    // unreachable row with a malformed dependency fails before member checks.
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        indexed_units(V::table(units),V::ordered(units),(Map::empty(),Map::empty(),Seq::empty()))==
+          match out {Ok((r,d,q))=>Ok((r.deep_view(),d.deep_view(),V::queued(&q))),Err(e)=>Err(e)},
+    ))]
+    fn index_units<'a, V: Entries<'a>>(units: &'a V::Rows) -> Checked<V, Initial<'a>> {
+        let mut reverse = Reverse::new();
+        let mut pending = Counts::new();
+        let mut queue = V::empty_queue();
+        let mut it = V::entries(units);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(reverse);
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(pending);
+            vstd::assert_maps_equal!(reverse.deep_view(),Incoming::empty());
+            vstd::assert_maps_equal!(pending.deep_view(),Degrees::empty());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant indexed_units(V::table(units),V::ordered(units),(Map::empty(),Map::empty(),Seq::empty()))==
+                indexed_units(V::table(units),V::remaining(&it),(reverse.deep_view(),pending.deep_view(),V::queued(&queue))),
+            decreases V::remaining(&it).len(),
+        ))]
+        loop {
+            let Some((key, unit)) = V::next(&mut it) else {
+                return Ok((reverse, pending, queue));
+            };
+            let deps = names(unit.field("deps"))?;
+            link_unit::<V>(units, key.as_str(), &deps, &mut reverse)?;
+            if deps.len() == 0 {
+                V::enqueue(&mut queue, key.as_str());
+            }
+            V::degree(&mut pending, key.as_str(), deps.len());
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        match parsed(unit.at("members"@)) {
+            Err(e)=>out==Err::<bool,V::Fault>(e),
+            Ok(xs)=>if xs.len()==0 {out==Err::<bool,V::Fault>(V::message("empty compiler unit"@))}
+                else {out==Ok::<bool,V::Fault>(resume && !coherent && recovered_count(xs,V::table(warm))==xs.len())},
+        },
+    ))]
+    fn recovered_unit<V: PendingValue>(
+        unit: &V,
+        warm: &V::Rows,
+        resume: bool,
+        coherent: bool,
+    ) -> Checked<V, bool> {
+        let members = names(unit.field("members"))?;
+        if members.len() == 0 {
+            return Err(V::error("empty compiler unit"));
+        }
+        let mut count = 0;
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=members.len(),count<=i,count==recovered_count(members@.take(i as int),V::table(warm)),
+            decreases members.len()-i,
+        ))]
+        while i < members.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(members@.take(i+1).drop_last()==members@.take(i as int));
+                assert(members@.take(i+1).last()==members@[i as int]);
+            }
+            if V::has(warm, members[i]) {
+                count += 1;
+            }
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(members@.take(i as int)==members@);}
+        Ok(omit_unit(resume, coherent, members.len(), count))
+    }
+
     // Traverse breadth-first in dependency order so each retained unit's
     // list of direct successors follows the coordinator's original order.
     #[cfg(not(verus_keep_ghost))]
     fn collapse(units: &Rows, warm: &Rows, resume: bool, coherent: bool) -> Result<Rows> {
-        let mut reverse = BTreeMap::<&str, Vec<&str>>::new();
-        let mut pending = BTreeMap::new();
-        let mut queue = std::collections::VecDeque::new();
-        for (key, unit) in units {
-            let deps = names(&unit["deps"])?;
-            let mut unique = BTreeSet::new();
-            for dep in &deps {
-                if !units.contains_key(*dep) || !unique.insert(*dep) {
-                    return Err("invalid compiler dependency".into());
-                }
-                reverse.entry(dep).or_default().push(key);
-            }
-            if deps.is_empty() {
-                queue.push_back(key.as_str())
-            }
-            pending.insert(key.as_str(), deps.len());
-        }
+        let (reverse, mut pending, mut queue) = index_units::<Value>(units)?;
         let mut kept = Rows::new();
         let mut forwarded = BTreeMap::<&str, BTreeSet<&str>>::new();
         while let Some(key) = queue.pop_front() {
@@ -740,12 +908,7 @@ pub(crate) mod runtime {
                         .copied(),
                 );
             }
-            let members = names(&unit["members"])?;
-            if members.is_empty() {
-                return Err("empty compiler unit".into());
-            }
-            let count = members.iter().filter(|m| warm.contains_key(**m)).count();
-            if omit_unit(resume, coherent, members.len(), count) {
+            if recovered_unit(unit, warm, resume, coherent)? {
                 forwarded.insert(key, parents);
             } else {
                 let mut row = unit.clone();
@@ -2171,6 +2334,50 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn collapse_keeps_breadth_first_successor_order_through_warm_diamonds() {
+            let graph = json!({"a":{"members":["A"],"deps":[],"next":["stale"]},
+                "b":{"members":["B","B2"],"deps":["a"]},
+                "c":{"members":["C"],"deps":["a"]},
+                "d":{"members":["D"],"deps":["b","c"]},
+                "z":{"members":["Z"],"deps":["a"]}});
+            let warm = json!({"B":"x","B2":"x","C":"y"});
+            let units = rows(&graph).unwrap();
+            let result = collapse(units, rows(&warm).unwrap(), true, false).unwrap();
+            assert_eq!(result.len(), 3);
+            assert_eq!(result["a"]["next"], json!(["z", "d"]));
+            assert_eq!(result["d"]["deps"], json!(["a"]));
+            assert_eq!(result["d"]["next"], json!([]));
+            for (resume, coherent) in [(true, true), (false, false)] {
+                let result = collapse(units, rows(&warm).unwrap(), resume, coherent).unwrap();
+                assert_eq!(result.len(), 5);
+                assert_eq!(result["a"]["next"], json!(["b", "c", "z"]));
+                assert_eq!(result["d"]["deps"], json!(["b", "c"]));
+            }
+            let partial = json!({"B":"x","C":"y"});
+            let kept = collapse(units, rows(&partial).unwrap(), true, false).unwrap();
+            assert!(kept.contains_key("b"));
+            assert_eq!(kept["d"]["deps"], json!(["a", "b"]));
+        }
+
+        #[test]
+        fn collapse_rejects_bad_edges_before_empty_members_and_unprocessed_cycles() {
+            let check = |v: Value| {
+                collapse(rows(&v).unwrap(), &Rows::new(), true, false)
+                    .unwrap_err()
+                    .to_string()
+            };
+            let mut graph =
+                json!({"a":{"members":[],"deps":[]},"b":{"members":["B"],"deps":["a","a"]}});
+            assert_eq!(check(graph.clone()), "invalid compiler dependency");
+            graph["b"]["deps"] = json!(["missing"]);
+            assert_eq!(check(graph.clone()), "invalid compiler dependency");
+            graph["b"]["deps"] = json!(["b"]);
+            assert_eq!(check(graph.clone()), "empty compiler unit");
+            graph["a"]["members"] = json!(["A"]);
+            assert_eq!(check(graph), "compiler dependency cycle");
+        }
 
         #[test]
         fn receipt_scopes_validate_owners_only_after_the_first_valid_lane_number() {
