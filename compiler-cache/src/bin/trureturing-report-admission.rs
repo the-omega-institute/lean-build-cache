@@ -1675,7 +1675,9 @@ verus! {
 trait Matching: LookupCodec {
     spec fn invalid(pattern: Seq<char>) -> Self::Error;
     fn matches(pattern:&str,source:&str) -> (r:Result<bool,Self::Error>)
-        ensures r == matched::<Self>(pattern@, source@);
+        ensures r == match crate::report_glob::recognized(vstd::utf8::encode_utf8(pattern@), vstd::utf8::encode_utf8(source@)) {
+            Some(b) => Ok(b), None => Err(Self::invalid(pattern@)),
+        };
 }
 
 spec fn matched<C:Matching>(p:Seq<char>,source:Seq<char>) -> Result<bool,C::Error> {
