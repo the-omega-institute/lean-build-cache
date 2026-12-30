@@ -2145,6 +2145,11 @@ pub mod runtime {
     type ReportPairs<'a>=Seq<(&'a String,&'a String)>;
     type InputPairs<'a,V>=Seq<(&'a String,&'a V)>;
     trait ScopeData:KeyData{
+        fn path_inputs<'a>(inputs:&'a ScopeInputs,reported:&Reported,name:&String)->(r:Option<&'a Roots>) requires reported.deep_view().contains_key(name@), ensures match r{None=>!inputs.deep_view().contains_key(reported.deep_view()[name@]),Some(xs)=>inputs.deep_view().contains_key(reported.deep_view()[name@]) && xs.deep_view()==inputs.deep_view()[reported.deep_view()[name@]]};
+        fn extend_scope(scope:&mut Roots,extra:&Roots)->(r:()) ensures final(scope).deep_view()==old(scope).deep_view().union(extra.deep_view());
+        fn extend_wanted(wanted:&mut Roots,extra:Roots)->(r:()) ensures final(wanted).deep_view()==old(wanted).deep_view().union(extra.deep_view());
+        fn roots_empty(roots:&Roots)->(r:bool) ensures r==(roots.deep_view()==Set::<Name>::empty());
+        fn clear_reports(rows:&mut Reported)->(r:()) ensures final(rows).deep_view()==Map::empty() && final(rows)@==Map::empty();
         fn claim_row<'a>(utilities:&'a RowMap<Self>,path:&String)->(r:Option<&'a Self>) ensures r==Self::row_at(utilities,path@);
         fn has_dependency(graph:&Self::Graph,claim:&str)->(r:bool) ensures r==graph.imports().contains_key(claim@);
         fn drop_name(rows:&mut Reported,key:&String)->(r:()) ensures final(rows).deep_view()==old(rows).deep_view().remove(key@);
@@ -2198,6 +2203,15 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     trait ScopeData: KeyData {
+        fn path_inputs<'a>(
+            inputs: &'a ScopeInputs,
+            reported: &Reported,
+            name: &String,
+        ) -> Option<&'a Roots>;
+        fn extend_scope(scope: &mut Roots, extra: &Roots) -> ();
+        fn extend_wanted(wanted: &mut Roots, extra: Roots) -> ();
+        fn roots_empty(roots: &Roots) -> bool;
+        fn clear_reports(rows: &mut Reported) -> ();
         fn claim_row<'a>(utilities: &'a RowMap<Self>, path: &String) -> Option<&'a Self>;
         fn has_dependency(graph: &Self::Graph, claim: &str) -> bool;
         fn drop_name(rows: &mut Reported, key: &String) -> ();
@@ -2222,6 +2236,30 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     impl ScopeData for Value {
+        // verus-boundary 1f4db82d987eca7e8297e8703137450faea83e0bbedd7e53d559c5de3898063b Look up the input set for the registered report path in the two original native maps.
+        fn path_inputs<'a>(
+            inputs: &'a ScopeInputs,
+            reported: &Reported,
+            name: &String,
+        ) -> Option<&'a Roots> {
+            inputs.get(&reported[name])
+        }
+        // verus-boundary ed1941a407b1162e600c20e79f247e23c0ff8f0e7cb48b3f270050800db44d3f Extend an ordered set with cloned entries from the supplied native set.
+        fn extend_scope(scope: &mut Roots, extra: &Roots) -> () {
+            scope.extend(extra.iter().cloned());
+        }
+        // verus-boundary 9ca8d392e87fc4517ad8ed061a861304d85026dd041a6f1484842662c0402131 Move the members of a native set into the original ordered set.
+        fn extend_wanted(wanted: &mut Roots, extra: Roots) -> () {
+            wanted.extend(extra);
+        }
+        // verus-boundary cc1ad4fe2035a38b39c91c6ee6f411e02bc4d05dfa23407ac49d819219a4e057 Observe emptiness of the native ordered set.
+        fn roots_empty(roots: &Roots) -> bool {
+            roots.is_empty()
+        }
+        // verus-boundary 82824ccf5dd21a2318a2aae315576cc69192dd7004b750a18567c33c97d8ff48 Clear the supplied native map, preserving the original restore-only operation.
+        fn clear_reports(rows: &mut Reported) -> () {
+            rows.clear();
+        }
         // verus-boundary 952f0a2508ca54d64a854d45c4e2167d34e2b42ddc21f8f4649f21f4bf9bd9d1 Observe a borrowed utility at the original selected report path, returning None for absence.
         fn claim_row<'a>(utilities: &'a RowMap<Self>, path: &String) -> Option<&'a Self> {
             utilities.get(path)
@@ -2322,6 +2360,19 @@ pub mod runtime {
             Ok(names)=>report_graph_rows(rows.drop_first(),g.insert(rows[0].0@,names.deep_view())),
         }}
     }
+    proof fn chosen_keys(rows:ReportPairs,wanted:Set<Name>,selected:Map<Name,Name>,registered:Map<Name,Name>)
+        requires selected.dom().subset_of(registered.dom()),
+            forall|i:int| 0<=i<rows.len() ==> registered.contains_key((#[trigger] rows[i]).0@),
+        ensures chosen_rows(rows,wanted,selected).dom().subset_of(registered.dom()),
+        decreases rows.len()
+    {
+        if rows.len()>0{
+            let (n,p)=rows[0];
+            assert forall|i:int| 0<=i<rows.drop_first().len() implies registered.contains_key((#[trigger] rows.drop_first()[i]).0@)
+                by {assert(rows.drop_first()[i]==rows[i+1]);}
+            chosen_keys(rows.drop_first(),wanted,if wanted.contains(n@){selected.insert(n@,p@)}else{selected},registered);
+        }
+    }
     spec fn all_reported(rows:ReportPairs,g:Imports)->bool
         decreases rows.len()
     {
@@ -2373,12 +2424,16 @@ pub mod runtime {
     }
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
         out.deep_view()==chosen_rows(V::report_pairs(rows),wanted.deep_view(),Map::empty()),
+        out.deep_view().dom().subset_of(rows.deep_view().dom()),
     ))]
     fn select_reports<V: ScopeData>(rows: &Reported, wanted: &Roots) -> Reported {
         let mut selected = V::empty_reports();
         let mut it = V::reports(rows);
+        #[cfg(verus_keep_ghost)]
+        proof! {chosen_keys(V::report_pairs(rows),wanted.deep_view(),Map::empty(),rows.deep_view());}
         #[cfg_attr(verus_keep_ghost,verus_spec(
-            invariant chosen_rows(V::reports_left(&it),wanted.deep_view(),selected.deep_view())==chosen_rows(V::report_pairs(rows),wanted.deep_view(),Map::empty()),
+            invariant chosen_rows(V::report_pairs(rows),wanted.deep_view(),Map::empty()).dom().subset_of(rows.deep_view().dom()),
+                chosen_rows(V::reports_left(&it),wanted.deep_view(),selected.deep_view())==chosen_rows(V::report_pairs(rows),wanted.deep_view(),Map::empty()),
             decreases V::reports_left(&it).len(),
         ))]
         loop {
@@ -2742,12 +2797,173 @@ pub mod runtime {
         }
         Ok(())
     }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type ExtraNames=Map<Name,Set<Name>>;
+    spec fn path_set(name:Name,paths:Map<Name,Name>,inputs:ExtraNames)->Set<Name>{
+        if inputs.contains_key(paths[name]){inputs[paths[name]]}else{Set::empty()}
+    }
+    spec fn adds(roots:Set<Name>,paths:Map<Name,Name>,inputs:ExtraNames,x:Name)->bool{
+        exists|n:Name| roots.contains(n) && #[trigger] path_set(n,paths,inputs).contains(x)
+    }
+    spec fn extended(before:Set<Name>,after:Set<Name>,roots:Set<Name>,paths:Map<Name,Name>,inputs:ExtraNames)->bool{
+        forall|x:Name| #[trigger] after.contains(x)==(before.contains(x)||adds(roots,paths,inputs,x))
+    }
+    proof fn add_path(rest:Set<Name>,name:Name,paths:Map<Name,Name>,inputs:ExtraNames)
+        ensures forall|x:Name| #[trigger] adds(rest.insert(name),paths,inputs,x)==(adds(rest,paths,inputs,x)||path_set(name,paths,inputs).contains(x)),
+    {assert(rest.insert(name).contains(name));}
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        requires roots.deep_view().subset_of(reported.deep_view().dom()),
+        ensures extended(old(scope).deep_view(),final(scope).deep_view(),roots.deep_view(),reported.deep_view(),inputs.deep_view()),
+    ))]
+    fn extend_paths<V: ScopeData>(
+        scope: &mut Roots,
+        roots: &Roots,
+        reported: &Reported,
+        inputs: &ScopeInputs,
+    ) {
+        let mut it = V::Graph::roots(roots);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant refs(V::Graph::remaining(&it)).to_set().subset_of(reported.deep_view().dom()),
+                forall|x:Name| (#[trigger] scope.deep_view().contains(x)||adds(refs(V::Graph::remaining(&it)).to_set(),reported.deep_view(),inputs.deep_view(),x))==
+                    (old(scope).deep_view().contains(x)||adds(roots.deep_view(),reported.deep_view(),inputs.deep_view(),x)),
+            decreases V::Graph::remaining(&it).len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<(Seq<Name>, Set<Name>)> =
+                verus_exec_expr!(Ghost((refs(V::Graph::remaining(&it)), scope.deep_view())));
+            let Some(name) = V::Graph::next_root(&mut it) else {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let rest=prev@.0.to_set();
+                    vstd::assert_sets_equal!(rest,Set::<Name>::empty());
+                    assert forall|x:Name| ! #[trigger] adds(rest,reported.deep_view(),inputs.deep_view(),x) by {}
+                }
+                return;
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let rest=refs(V::Graph::remaining(&it));
+                broadcast use vstd::seq_lib::lemma_seq_concat_contains_all_elements;
+                assert(prev@.0.drop_first()==rest);
+                assert(prev@.0[0]==name@);
+                assert(prev@.0==seq![name@]+rest);
+                vstd::assert_sets_equal!(prev@.0.to_set(),rest.to_set().insert(name@));
+                assert(reported.deep_view().contains_key(name@));
+                add_path(rest.to_set(),name@,reported.deep_view(),inputs.deep_view());
+            }
+            if let Some(extra) = V::path_inputs(inputs, reported, name) {
+                V::extend_scope(scope, extra);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let rest=refs(V::Graph::remaining(&it)).to_set();
+                let paths=reported.deep_view();
+                let extras=inputs.deep_view();
+                vstd::assert_sets_equal!(scope.deep_view(),prev@.1.union(path_set(name@,paths,extras)));
+                assert forall|x:Name| (#[trigger] scope.deep_view().contains(x)||adds(rest,paths,extras,x))==(prev@.1.contains(x)||adds(prev@.0.to_set(),paths,extras,x)) by {}
+            }
+        }
+    }
+    struct Selection {
+        wanted: Roots,
+        selected: Reported,
+        scope_roots: Option<Roots>,
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn expanded<V:ScopeData>(graph:&V::Graph,reported:&Reported,roots:&Roots,inputs:&ScopeInputs,
+                               initial:Selection,out:Selection)->bool{
+        if roots.deep_view()==Set::<Name>::empty() || initial.scope_roots.is_none(){out==initial}
+        else{
+            let updated=out.scope_roots.unwrap().deep_view();
+            let start=updated.intersect(graph.imports().dom());
+            &&& out.scope_roots.is_some() && extended(initial.scope_roots.unwrap().deep_view(),updated,roots.deep_view(),reported.deep_view(),inputs.deep_view())
+            &&& exists|added:Set<Name>| #[trigger] covers(graph.imports(),start,added) &&
+                    minimal(graph.imports(),start,added) && out.wanted.deep_view()==initial.wanted.deep_view().union(added)
+            &&& out.selected.deep_view()==chosen_rows(V::report_pairs(reported),out.wanted.deep_view(),Map::empty())
+        }
+    }
+    spec fn selection_result<V:ScopeData>(graph:&V::Graph,reported:&Reported,roots:&Roots,inputs:&ScopeInputs,
+                               initial:Selection,utilities:&RowMap<V>,failed:bool,restore:bool,out:KeyResult<V,Selection>)->bool{
+        if initial.selected@.len()==0{out==Ok(initial)}
+        else if failed{
+            if !restore{out==Err(V::Graph::message("report utility inputs unavailable"@))}
+            else{out matches Ok(s) && s.wanted==initial.wanted && s.scope_roots==initial.scope_roots &&
+                s.selected.deep_view()==Map::empty() && s.selected@==Map::empty()}
+        }else{
+            exists|mid:Selection| #[trigger] expanded::<V>(graph,reported,roots,inputs,initial,mid) &&
+              match allowed_claims(&mid.selected,utilities,graph.imports(),restore){
+                Err(e)=>out==Err(e),
+                Ok(rows)=>out matches Ok(s) && s.wanted==mid.wanted && s.scope_roots==mid.scope_roots && s.selected.deep_view()==rows,
+              }
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires all_known(graph.imports()),roots.deep_view().subset_of(reported.deep_view().dom()),
+        ensures expanded::<V>(graph,reported,roots,inputs,initial,out),
+    ))]
+    fn expand_reports<V: ScopeData>(
+        graph: &V::Graph,
+        reported: &Reported,
+        roots: &Roots,
+        inputs: &ScopeInputs,
+        initial: Selection,
+    ) -> Selection {
+        if V::roots_empty(roots) {
+            return initial;
+        }
+        let Some(mut scope) = initial.scope_roots else {
+            return initial;
+        };
+        extend_paths::<V>(&mut scope, roots, reported, inputs);
+        let mut wanted = initial.wanted;
+        let extra = import_closure(graph, &scope);
+        V::extend_wanted(&mut wanted, extra);
+        let selected = select_reports::<V>(reported, &wanted);
+        Selection {
+            wanted,
+            selected,
+            scope_roots: Some(scope),
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires all_known(graph.imports()),roots.deep_view().subset_of(reported.deep_view().dom()),
+        ensures selection_result::<V>(graph,reported,roots,inputs,initial,utilities,failed,restore,out),
+    ))]
+    fn check_selection<V: ScopeData>(
+        graph: &V::Graph,
+        reported: &Reported,
+        roots: &Roots,
+        inputs: &ScopeInputs,
+        mut initial: Selection,
+        utilities: &RowMap<V>,
+        failed: bool,
+        restore: bool,
+    ) -> KeyResult<V, Selection> {
+        if V::report_count(&initial.selected) == 0 {
+            return Ok(initial);
+        }
+        if failed {
+            if report_failure(restore, true, false) {
+                return Err(V::Graph::error("report utility inputs unavailable"));
+            }
+            V::clear_reports(&mut initial.selected);
+            return Ok(initial);
+        }
+        let mut mid = expand_reports::<V>(graph, reported, roots, inputs, initial);
+        check_claims(&mut mid.selected, utilities, graph, restore)?;
+        Ok(mid)
+    }
     #[cfg(not(verus_keep_ghost))]
     fn resolve_scope(mut req: Scope<Value>, checkout: bool) -> Result<Value> {
         let reported = req.reported.unwrap_or_default();
         let graph = report_graph(&req.targets)?;
-        let mut wanted = wanted_reports::<Value>(&graph, &reported, &req.requested)?;
-        let mut selected = select_reports::<Value>(&reported, &wanted);
+        let wanted = wanted_reports::<Value>(&graph, &reported, &req.requested)?;
+        let selected = select_reports::<Value>(&reported, &wanted);
         let roots = match &req.requested {
             Some(names) => selected_roots::<Value>(names, &selected),
             None => Roots::new(),
@@ -2778,24 +2994,24 @@ pub mod runtime {
             output["reported"] = json!(reported);
             output["utilities"] = json!(utilities);
         }
-        let mut scope_roots = req.scope_roots;
-        if !selected.is_empty() && req.utility_error {
-            if report_failure(req.restore_only, true, false) {
-                return Err("report utility inputs unavailable".into());
-            }
-            selected.clear();
-        } else if !selected.is_empty() {
-            if let Some(scope) = scope_roots.as_mut().filter(|_| !roots.is_empty()) {
-                for name in &roots {
-                    if let Some(extra) = req.scope_inputs.get(&reported[name]) {
-                        scope.extend(extra.iter().cloned());
-                    }
-                }
-                wanted.extend(import_closure(&graph, scope));
-                selected = select_reports::<Value>(&reported, &wanted);
-            }
-            check_claims(&mut selected, &utilities, &graph, req.restore_only)?;
-        }
+        let Selection {
+            wanted,
+            selected,
+            scope_roots,
+        } = check_selection(
+            &graph,
+            &reported,
+            &roots,
+            &req.scope_inputs,
+            Selection {
+                wanted,
+                selected,
+                scope_roots: req.scope_roots,
+            },
+            &utilities,
+            req.utility_error,
+            req.restore_only,
+        )?;
         let mut rows = req.targets;
         let mut projected =
             project_reports(json!({"targets":rows,"selected":selected,"utilities":utilities}))?;
@@ -5079,5 +5295,60 @@ pub mod runtime {
             scope_input(bad).unwrap_err().to_string(),
             "report utility inputs unavailable"
         );
+    }
+    #[cfg(test)]
+    #[test]
+    fn scope_expands_only_registered_requested_roots_before_projecting_claims() {
+        let input = report_scope_fixture();
+        let full = scope_input(input.clone()).unwrap();
+        assert_eq!(full["subset"], json!(["A", "B"]));
+        assert_eq!(full["roots"], json!(["A"]));
+        assert_eq!(full["wanted"], json!(["A", "B", "C"]));
+        assert_eq!(full["supporting"], json!(["D"]));
+        assert_eq!(full["scope_roots"], json!(["A", "C", "absent"]));
+        assert_eq!(
+            full["selected"],
+            json!({"A":"A.lean","B":"B.lean","C":"C.lean"})
+        );
+        assert_eq!(full["targets"]["A"]["report_inputs"], json!(["A", "D"]));
+        assert_eq!(
+            full["targets"]["E"],
+            json!({"key":null,"deps":[],"compiler_input":"e","report_inputs":[]})
+        );
+        assert_eq!(full["targets"]["D"], input["targets"]["D"]);
+        let mut more = input;
+        more["requested"] = json!(["A", "B", "C"]);
+        more["targets"]["E"]["deps"] = json!(["D"]);
+        let both = scope_input(more).unwrap();
+        assert_eq!(both["scope_roots"], json!(["A", "C", "E", "absent"]));
+        assert_eq!(both["wanted"], json!(["A", "B", "C", "D", "E"]));
+        assert_eq!(both["supporting"], json!([]));
+    }
+    #[cfg(test)]
+    #[test]
+    fn scope_skips_expansion_without_scope_or_active_report_roots() {
+        let mut input = report_scope_fixture();
+        input["scope_roots"] = Value::Null;
+        let none = scope_input(input.clone()).unwrap();
+        assert_eq!(none["scope_roots"], Value::Null);
+        assert_eq!(none["wanted"], json!(["A", "B"]));
+        input["scope_roots"] = json!(["E"]);
+        input["targets"]["D"]["deps"] = json!(["B"]);
+        input["requested"] = json!(["D"]);
+        let ignored = scope_input(input.clone()).unwrap();
+        assert_eq!(ignored["roots"], json!([]));
+        assert_eq!(ignored["scope_roots"], json!(["E"]));
+        assert_eq!(ignored["wanted"], json!(["B", "D"]));
+        assert_eq!(ignored["selected"], json!({"B":"B.lean"}));
+        input["requested"] = json!([]);
+        input["utility_error"] = json!(true);
+        let empty = scope_input(input.clone()).unwrap();
+        assert_eq!(empty["selected"], json!({}));
+        assert_eq!(empty["wanted"], json!([]));
+        input["utility_error"] = json!(false);
+        input["requested"] = Value::Null;
+        let all = scope_input(input).unwrap();
+        assert_eq!(all["selected"].as_object().unwrap().len(), 4);
+        assert!(all["subset"].is_null());
     }
 }
