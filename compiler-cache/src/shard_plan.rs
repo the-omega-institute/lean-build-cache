@@ -467,7 +467,7 @@ trait Measurements:Planner {
             forall|i:int|0<i<r.remaining().len() ==> alphabetic(r.remaining()[i-1].0@, (#[trigger] r.remaining()[i]).0@);
     fn measurement(rows:&Legacy,name:&String)->(out:Option<u64>)
         ensures out==prior_bytes(rows,name@);
-    fn record(sizes:&mut Sizes,name:&String,value:u64)->(r:Option<u64>)
+    fn record(sizes:&mut Sizes,name:&str,value:u64)->(r:Option<u64>)
         ensures final(sizes).deep_view()==old(sizes).deep_view().insert(name@,value),
             r==if old(sizes).deep_view().contains_key(name@) {Some(old(sizes).deep_view()[name@])} else {None};
     fn entry<'a>(sizes:&'a mut Sizes,name:&String)->(out:Option<&'a mut u64>)
@@ -532,7 +532,7 @@ spec fn estimated<T:Measurements>(req:&Request)->Check<Estimates> {
 trait Measurements: Planner {
     fn iter<V>(rows: &BTreeMap<String, V>) -> Iter<'_, String, V>;
     fn measurement(rows: &Legacy, name: &String) -> Option<u64>;
-    fn record(sizes: &mut Sizes, name: &String, value: u64) -> Option<u64>;
+    fn record(sizes: &mut Sizes, name: &str, value: u64) -> Option<u64>;
     fn entry<'a>(sizes: &'a mut Sizes, name: &String) -> Option<&'a mut u64>;
     fn remember<'a>(seen: &mut Seen<'a>, name: &'a String) -> bool;
 }
@@ -1597,6 +1597,171 @@ fn measured<T: Ranking + for<'a> Slots<'a>>(
     repartition::<T>(parent, adjusted, measured_limit(capacity, total))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Member:Sized {
+    spec fn name(&self)->Option<&str>;
+    fn label(&self)->(r:Option<&str>) ensures r==self.name();
+}
+
+spec fn cold_sizes<V:Member>(members:Seq<V>,sizes:Estimates)->Check<Estimates>
+    decreases members.len()
+{
+    if members.len()==0 {Ok(sizes)}
+    else {
+        match members[0].name() {
+            None=>Err("invalid cold member"),
+            Some(name)=>if sizes.contains_key(name@) {Err("duplicate cold member")}
+                else {cold_sizes(members.drop_first(),sizes.insert(name@,1u64))},
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Member: Sized {
+    fn label(&self) -> Option<&str>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures match cold_sizes(members@,Map::empty()) {
+        Err(e)=>out==Err::<Groups,&str>(e),
+        Ok(input)=>exists|sizes:Sizes| #[trigger] sizes.deep_view()==input &&
+            layout_for::<T>(&sizes,capacity,&History::Owner(owner))==Some(match out {
+                Ok(groups)=>Ok(groups.deep_view()),Err(e)=>Err(e),
+            }),
+    },
+))]
+fn cold<T: Ranking, V: Member>(owner: &str, members: &[V], capacity: u64) -> Check<Groups> {
+    let mut sizes = Sizes::new();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(sizes);
+        vstd::assert_maps_equal!(sizes.deep_view(),Estimates::empty());
+        vstd::assert_seqs_equal!(members@.skip(0),members@);
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(),
+            cold_sizes(members@.skip(i as int),sizes.deep_view())==cold_sizes(members@,Map::empty()),
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest=members@.skip(i as int);
+            assert(rest[0]==members@[i as int]);
+            assert(rest.drop_first()==members@.skip(i+1));
+        }
+        let Some(name) = members[i].label() else { return Err("invalid cold member") };
+        if T::record(&mut sizes, name, 1).is_some() {
+            return Err("duplicate cold member");
+        }
+        i += 1;
+    }
+    partition::<T>(&sizes, capacity, History::Owner(owner))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PlanMap:Ranking {
+    spec fn confirmed(names:&BTreeSet<String>)->Seq<&String>;
+    fn keys(names:&BTreeSet<String>)->(it:std::collections::btree_set::Iter<'_,String>)
+        ensures it.remaining()==Self::confirmed(names),
+            it.remaining().unref().to_set()==names@,it.remaining().len()==names@.len();
+    fn has(groups:&Groups,name:&String)->(b:bool)
+        ensures b==groups.deep_view().contains_key(name@);
+}
+
+spec fn header<T:Measurements>(req:&Request)->Check<(bool,Estimates)> {
+    let report=req.kind@=="report"@;
+    if !report && req.kind@!="compiler"@ {Err("invalid publication kind")}
+    else if req.capacity==0 || req.workers==0 {Err("invalid planning limits")}
+    else {
+        match estimated::<T>(req) {
+            Err(e)=>Err(e),
+            Ok(rows)=>Ok((report,rows)),
+        }
+    }
+}
+
+spec fn recognized(names:Seq<&String>,groups:Layout)->bool decreases names.len() {
+    names.len()==0 || (groups.contains_key(names[0]@) && recognized(names.drop_first(),groups))
+}
+
+spec fn selection<T:PlanMap>(req:&Request,sizes:&Sizes,saved:Option<Groups>,report:bool)
+    ->Option<Check<Layout>>
+{
+    let decision=match saved {
+        Some(g)=>Some(Ok(g.deep_view())),
+        None=>if report {Some(Err("missing compiler groups"))}
+            else {layout_for::<T>(sizes,req.capacity,&History::Index(&req.previous))},
+    };
+    match decision {
+        Some(Ok(groups))=>if recognized(T::confirmed(&req.confirmed),groups) {decision}
+            else {Some(Err("unknown confirmed group"))},
+        _=>decision,
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PlanMap: Ranking {
+    fn keys(names: &BTreeSet<String>) -> std::collections::btree_set::Iter<'_, String>;
+    fn has(groups: &Groups, name: &String) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures header::<T>(req)==match out {
+        Ok((report,sizes))=>Ok((report,sizes.deep_view())),Err(e)=>Err(e),
+    },
+))]
+fn planning_inputs<T: Measurements>(req: &Request) -> Check<(bool, Sizes)> {
+    let report = if req.kind.as_str() == "compiler" {
+        false
+    } else if req.kind.as_str() == "report" {
+        true
+    } else {
+        return Err("invalid publication kind");
+    };
+    if req.capacity == 0 || req.workers == 0 {
+        return Err("invalid planning limits");
+    }
+    Ok((report, estimates::<T>(req)?))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures selection::<T>(req,sizes,saved,report)==Some(match out {
+        Ok(groups)=>Ok(groups.deep_view()),Err(e)=>Err(e),
+    }),
+))]
+fn select_groups<T: PlanMap>(
+    req: &Request,
+    sizes: &Sizes,
+    saved: Option<Groups>,
+    report: bool,
+) -> Check<Groups> {
+    let groups = match saved {
+        Some(g) => g,
+        None if report => return Err("missing compiler groups"),
+        None => partition::<T>(sizes, req.capacity, History::Index(&req.previous))?,
+    };
+    let mut keys = T::keys(&req.confirmed);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            selection::<T>(req,sizes,saved,report)==Some(
+                if recognized(keys.remaining(),groups.deep_view()) {Ok(groups.deep_view())}
+                else {Err("unknown confirmed group")}),
+        decreases keys.remaining().len(),
+    ))]
+    loop {
+        let Some(key) = keys.next() else { return Ok(groups) };
+        if !T::has(&groups, key) {
+            return Err("unknown confirmed group");
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1650,9 +1815,9 @@ pub mod runtime {
             rows.targets.get(name).map(|row| row.bytes)
         }
 
-        // verus-boundary d9856be0c309626e114f98cfcd396f96fa4a49c55b874eb06bb8bec2467d5cb8 Insert the copied module key and byte count in the native ordered map, returning the replaced size if present.
-        fn record(sizes: &mut Sizes, name: &String, value: u64) -> Option<u64> {
-            sizes.insert(name.clone(), value)
+        // verus-boundary b00db87431e8ba286327cdca12a7e892c52e33d5fe8d33934fe3bb4aff8ad5d6 Insert the copied module key and byte count in the native ordered map, returning the replaced size if present.
+        fn record(sizes: &mut Sizes, name: &str, value: u64) -> Option<u64> {
+            sizes.insert(name.to_owned(), value)
         }
 
         // verus-boundary 1c033233b6d4b66f836bab0b65a7e3b112bdc89e0654d0d6a0703f1453286a90 Borrow the exact byte slot for an existing module by native BTreeMap lookup.
@@ -2042,24 +2207,74 @@ pub mod runtime {
         assert!(measured_children("A", overflow, u64::MAX).is_err());
     }
 
+    impl PlanMap for Native {
+        // verus-boundary 9fc9fa5ce74921fbe7125a4cdf16a2ccc41685c1579dfe08148addaa943d4df1 Borrow the native confirmed key iterator in ascending order.
+        fn keys(names: &BTreeSet<String>) -> std::collections::btree_set::Iter<'_, String> {
+            names.iter()
+        }
+
+        // verus-boundary d02f735c870636138c0ffb4b1b4e21ed29165f9ed4fd1d183d7b9348291951bc Test exact group membership by native ordered map lookup.
+        fn has(groups: &Groups, name: &String) -> bool {
+            groups.contains_key(name)
+        }
+    }
+
+    #[test]
+    fn plan_validates_kind_and_limits_before_estimating_or_reading_saved_groups() {
+        let mut input = json!({
+            "kind":"invalid","capacity":0,"workers":0,"mathlib":"rev","mathlib_version":"v",
+            "targets":{"A..B":{"key":"k"}}
+        });
+        let failure = |value: &Value| compiler_groups(value.clone()).unwrap_err().to_string();
+        assert_eq!(failure(&input), "invalid publication kind");
+        input["kind"] = json!("report");
+        assert_eq!(failure(&input), "invalid planning limits");
+        input["workers"] = json!(1);
+        assert_eq!(failure(&input), "invalid planning limits");
+        input["capacity"] = json!(1);
+        assert_eq!(failure(&input), "invalid module name");
+        input["targets"] = json!({});
+        assert_eq!(failure(&input), "missing compiler groups");
+    }
+
+    #[test]
+    fn plan_checks_all_confirmations_before_processing_group_members() -> Result<()> {
+        let mut input = json!({
+            "kind":"compiler","capacity":1,"workers":1,"mathlib":"rev","mathlib_version":"v",
+            "targets":{"B.B":{"key":"b"},"A.A":{"key":"a"}},"groups":{"Chosen":[]},
+            "confirmed":["Chosen","Z"]
+        });
+        assert_eq!(compiler_groups(input.clone()).unwrap_err().to_string(), "unknown confirmed group");
+        input["confirmed"] = json!(["Chosen"]);
+        assert_eq!(compiler_groups(input.clone()).unwrap_err().to_string(), "invalid shard group");
+        input["groups"] = json!({"Chosen":["B.B","A.A"]});
+        let saved = compiler_groups(input.clone())?;
+        assert_eq!(saved["lanes"], json!([]));
+        assert_eq!(saved["shards"]["Chosen"]["members"], json!(["A.A","B.B"]));
+        input["groups"] = Value::Null;
+        assert_eq!(compiler_groups(input).unwrap_err().to_string(), "unknown confirmed group");
+        Ok(())
+    }
+
+    #[test]
+    fn plan_reuses_report_layout_and_omits_only_confirmed_work() -> Result<()> {
+        let input = json!({
+            "kind":"report","capacity":2,"workers":4,"mathlib":"rev","mathlib_version":"v",
+            "targets":{"A":{"key":"a"},"B":{"key":"b"}},
+            "groups":{"X":["A"],"Y":["B"]},"confirmed":["X"],
+            "compiler_keys":{"X":"first","Y":"second"}
+        });
+        let plan = compiler_groups(input)?;
+        assert_eq!(plan["lanes"], json!([["Y"]]));
+        assert_eq!(plan["shards"]["X"]["key"], "first-report");
+        assert_eq!(plan["shards"]["Y"]["asset"], "second-report");
+        Ok(())
+    }
+
     fn plan(mut req: Request) -> Result<Value> {
-        let report = match req.kind.as_str() {
-            "compiler" => false,
-            "report" => true,
-            _ => return Err("invalid publication kind".into()),
-        };
-        if req.capacity == 0 || req.workers == 0 {
-            return Err("invalid planning limits".into());
-        }
-        let sizes = estimates::<Native>(&req)?;
-        let groups = match req.groups.take() {
-            Some(g) => g,
-            None if report => return Err("missing compiler groups".into()),
-            None => partition::<Native>(&sizes, req.capacity, History::Index(&req.previous))?,
-        };
-        if !req.confirmed.iter().all(|g| groups.contains_key(g)) {
-            return Err("unknown confirmed group".into());
-        }
+        let (report, sizes) = planning_inputs::<Native>(&req)?;
+        let saved = req.groups.take();
+        let groups = select_groups::<Native>(&req, &sizes, saved, report)?;
         let mut covered = BTreeSet::new();
         let mut shards = BTreeMap::new();
         let mut missing = Vec::new();
@@ -2113,15 +2328,47 @@ pub mod runtime {
         plan(serde_json::from_value(request)?)
     }
 
-    pub(crate) fn cold_groups(owner: &str, members: &[Value], capacity: u64) -> Result<Value> {
-        let mut sizes = Sizes::new();
-        for member in members {
-            let name = member.as_str().ok_or("invalid cold member")?;
-            if sizes.insert(name.to_string(), 1).is_some() {
-                return Err("duplicate cold member".into());
-            }
+    #[test]
+    fn cold_member_type_and_duplicate_errors_follow_original_order() {
+        let run = |members: Value| cold_groups("A", members.as_array().unwrap(), 2)
+            .unwrap_err().to_string();
+        assert_eq!(run(json!(["A","A",false])), "duplicate cold member");
+        assert_eq!(run(json!(["A",null,"A"])), "invalid cold member");
+        assert_eq!(run(json!([7])), "invalid cold member");
+    }
+
+    #[test]
+    fn cold_keeps_the_exact_owner_and_groups_siblings_by_their_first_segment() -> Result<()> {
+        let members = json!(["A.Beta","A.B.Z","A.B","X.C","X.B"]);
+        let rows = members.as_array().unwrap();
+        assert_eq!(cold_groups("A.B", rows, 2)?,
+            json!({"A":["A.Beta"],"A.B":["A.B","A.B.Z"],"X":["X.B","X.C"]}));
+        assert_eq!(cold_groups("A.B", &[], 2)?, json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn cold_counts_one_per_member_and_does_not_expand_the_existing_limit() -> Result<()> {
+        let members: Vec<_> = (0..251).map(|i| json!(format!("A.K{i:03}"))).collect();
+        let full = cold_groups("A", &members[..250], 250)?;
+        assert_eq!(full.as_object().unwrap().len(), 1);
+        assert_eq!(full["A"].as_array().unwrap().len(), 250);
+        assert_eq!(full, json!({"A":&members[..250]}));
+        let split = cold_groups("A", &members, 250)?;
+        assert_eq!(split, json!({"A":&members[1..],"A.K000":["A.K000"]}));
+        Ok(())
+    }
+
+    impl Member for Value {
+        // verus-boundary 992e5363afb70779e7ae78c487cbc49c329ce23f177366384740ef8ffdbcfbc2 Borrow a JSON string if present, without coercing other JSON values.
+        fn label(&self) -> Option<&str> {
+            self.as_str()
         }
-        Ok(json!(partition::<Native>(&sizes, capacity, History::Owner(owner))?))
+    }
+
+    // verus-boundary a88cefab0ea97d7cd14697eb406de1eca72de3210ac76433925b4a704ceb9915 Serialize the checked group map as JSON, boxing the original static error on failure.
+    pub(crate) fn cold_groups(owner: &str, members: &[Value], capacity: u64) -> Result<Value> {
+        Ok(json!(cold::<Native, Value>(owner, members, capacity)?))
     }
 
     pub(crate) fn bind_report(request: Value) -> Result<Value> {
