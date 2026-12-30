@@ -2283,6 +2283,7 @@ pub mod runtime {
     verus! {
     enum ReportStep<V:KeyData>{
         Modules(KeyResult<V,Option<Reported>>),
+        Compiler(usize,KeyResult<V,V>),
         Resolve(Scope<V>,bool,KeyResult<V,V>),
         Project(V,KeyResult<V,V>),
     }
@@ -2602,53 +2603,303 @@ pub mod runtime {
         keyed_targets(args, false, &mut Native).map(|(data, _)| data)
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait InstallReader<V:KeyData>:ReportReader<V>{
+        type Arg;
+        spec fn as_root(arg:&Self::Arg)->Option<&str>;
+        fn root_name(arg:&Self::Arg)->(name:Option<&str>) ensures name==Self::as_root(arg);
+        fn compiler(&mut self,args:&[Self::Arg])->(out:KeyResult<V,V>)
+            ensures final(self).steps()==old(self).steps().push(ReportStep::Compiler(args.len(),out));
+    }
+    spec fn decoded_roots<V:KeyData,S:InstallReader<V>>(args:Seq<S::Arg>,names:Set<Name>)->KeyResult<V,Set<Name>>
+        decreases args.len()
+    {
+        if args.len()==0{Ok(names)}
+        else{match S::as_root(&args[0]){
+            None=>Err(V::Graph::message("invalid root"@)),
+            Some(s)=>decoded_roots::<V,S>(args.drop_first(),names.insert(s@)),
+        }}
+    }
+    spec fn contains_all<V:KeyData>(data:&V,names:Set<Name>)->bool{
+        forall|name:Name| #[trigger] names.contains(name) ==> data.member(name).is_some()
+    }
+    }
     #[cfg(not(verus_keep_ghost))]
-    fn with_reports(args: &[OsString]) -> Result<Option<Value>> {
-        let Some(reported) = crate::report_selection::runtime::modules()? else {
-            return Ok(None);
+    trait InstallReader<V: KeyData>: ReportReader<V> {
+        type Arg;
+        fn root_name(arg: &Self::Arg) -> Option<&str>;
+        fn compiler(&mut self, args: &[Self::Arg]) -> KeyResult<V, V>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl InstallReader<Value> for Native {
+        type Arg = OsString;
+        // verus-boundary ead6555e60cab066345f93affaf59c39079ec9d4f1d611bbdbef8e92874c6739 Borrow a native argument as UTF-8 with OsStr::to_str, preserving absence on invalid encoding.
+        fn root_name(arg: &OsString) -> Option<&str> {
+            arg.to_str()
+        }
+        // verus-boundary b4678a3718e6af2781a2c265f4be84ab88a9587f75c603e5d5a96e033cc9b87c Pass through the supplied native arguments to the original compiler targets reader.
+        fn compiler(&mut self, args: &[OsString]) -> Result<Value> {
+            targets(args)
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        decoded_roots::<V,S>(args@,Set::empty())==match out{Err(e)=>Err(e),Ok(xs)=>Ok(xs.deep_view())},
+    ))]
+    fn restore_roots<V: KeyData, S: InstallReader<V>>(args: &[S::Arg]) -> KeyResult<V, Roots> {
+        let mut roots = Roots::new();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(args@.skip(0)==args@);vstd::assert_sets_equal!(roots.deep_view(),Set::<Name>::empty());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=args.len(),decoded_roots::<V,S>(args@.skip(i as int),roots.deep_view())==decoded_roots::<V,S>(args@,Set::empty()),
+            decreases args.len()-i,
+        ))]
+        while i < args.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(args@.skip(i as int)[0]==args@[i as int]);
+                assert(args@.skip(i as int).drop_first()==args@.skip(i+1));
+            }
+            let Some(root) = S::root_name(&args[i]) else {
+                return Err(V::Graph::error("invalid root"));
+            };
+            V::store_root(&mut roots, root);
+            i += 1;
+        }
+        Ok(roots)
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==contains_all(data,roots.deep_view())))]
+    fn all_roots<V: KeyData>(data: &V, roots: &Roots) -> bool {
+        let mut iter = V::Graph::roots(roots);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant contains_all(data,refs(V::Graph::remaining(&iter)).to_set())==contains_all(data,roots.deep_view()),
+            decreases V::Graph::remaining(&iter).len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<Seq<&String>> = verus_exec_expr!(Ghost(V::Graph::remaining(&iter)));
+            let Some(name) = V::Graph::next_root(&mut iter) else {
+                return true;
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let rest=refs(V::Graph::remaining(&iter));
+                assert(refs(prev@).drop_first()==rest);
+                assert(refs(prev@)[0]==name@);
+                broadcast use vstd::seq_lib::lemma_seq_concat_contains_all_elements;
+                assert(refs(prev@)==seq![name@]+rest);
+                vstd::assert_sets_equal!(refs(prev@).to_set(),rest.to_set().insert(name@));
+                let total=refs(prev@).to_set();
+                if contains_all(data,total){
+                    assert(total.contains(name@));
+                    assert forall|k:Name| #[trigger] rest.to_set().contains(k) implies data.member(k).is_some() by {assert(total.contains(k));}
+                }else if contains_all(data,rest.to_set()) && data.member(name@).is_some(){
+                    assert forall|k:Name| #[trigger] total.contains(k) implies data.member(k).is_some() by {
+                        if k!=name@{assert(rest.to_set().contains(k));}
+                    }
+                }
+                assert(contains_all(data,refs(prev@).to_set())==(contains_all(data,rest.to_set()) && data.member(name@).is_some()));
+            }
+            if data.entry(name.as_str()).is_none() {
+                return false;
+            }
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn applied<V:KeyData>(data:V,projection:&V,names:Seq<Name>)->KeyResult<V,V>
+        decreases names.len()
+    {
+        if names.len()==0{Ok(data)}
+        else{
+            let name=names[0];
+            let with_report=data.with_report(name,*projection.at("targets"@).at(name));
+            match projection.at("selected"@).at(name).as_name(){
+                None=>Err(V::Graph::message("invalid report path"@)),
+                Some(p)=>applied(with_report.with_utility(name,*projection.at("utilities"@).at(p@)),projection,names.drop_first())
+            }
+        }
+    }
+    spec fn install_rows<V:KeyData>(data:V,projection:&V)->KeyResult<V,V>{
+        match projection.at("selected"@).object_keys(){
+            None=>Err(V::Graph::message("invalid report scope"@)),
+            Some(xs)=>applied(data,projection,xs),
+        }
+    }
+    spec fn keep_original<V:KeyData>(data:V,projection:&V)->KeyResult<V,V>{
+        match projection.at("wanted"@).as_name_set(){
+            Err(e)=>Err(e),
+            Ok(wanted)=>match projection.at("supporting"@).as_name_set(){
+                Err(e)=>Err(e),
+                Ok(support)=>match install_rows(data,projection){
+                    Err(e)=>Err(e),
+                    Ok(all)=>if !all.target_object(){Err(V::Graph::message("missing compiler targets"@))}
+                        else{Ok(all.filtered(wanted.deep_view().union(support.deep_view())))}
+                }
+            }
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==install_rows(data,projection)))]
+    fn apply_reports<V: KeyData>(data: V, projection: &V) -> KeyResult<V, V> {
+        let mut current = data;
+        let selected = projection.field("selected");
+        let Some(mut it) = selected.fields() else {
+            return Err(V::Graph::error("invalid report scope"));
         };
-        if reported.is_empty() {
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant selected==projection.at("selected"@),applied(current,projection,V::remaining(&it))==install_rows(data,projection),
+            decreases V::remaining(&it).len(),
+        ))]
+        loop {
+            let Some(name) = V::next_field(&mut it) else {
+                return Ok(current);
+            };
+            current.report_row(name, projection.field("targets").field(name));
+            let Some(path) = selected.field(name).label() else {
+                return Err(V::Graph::error("invalid report path"));
+            };
+            current.utility_row(name, projection.field("utilities").field(path));
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==keep_original(data,projection)))]
+    fn installed_projection<V: KeyData>(data: V, projection: &V) -> KeyResult<V, V> {
+        let wanted = projection.field("wanted").name_set()?;
+        let supporting = projection.field("supporting").name_set()?;
+        let mut out = apply_reports(data, projection)?;
+        // Projected keys also bind report inputs. Retain the original compiler rows.
+        if out.filter_targets(&wanted, &supporting).is_none() {
+            return Err(V::Graph::error("missing compiler targets"));
+        }
+        Ok(out)
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Restored<V>=KeyResult<V,Option<V>>;
+    spec fn restore_request<V>(rows:BTreeMap<String,V>,reports:Reported,roots:Set<Name>,req:Scope<V>)->bool{
+        &&& req.targets==rows
+        &&& req.reported==Some(reports)
+        &&& req.requested matches Some(r) && r.deep_view()==roots
+        &&& req.scope_roots==req.requested
+        &&& req.restore_only
+        &&& req.scope_inputs@==Map::empty()
+        &&& req.utilities.is_none()
+        &&& !req.utility_error
+    }
+    spec fn selected_projection<V:KeyData>(data:V,req:Scope<V>,prior:ReportLog<V>,end:ReportLog<V>,out:Restored<V>)->bool{
+        (out matches Err(e) && end==prior.push(ReportStep::Resolve(req,true,Err(e)))) ||
+        exists|projection:V| end==#[trigger] prior.push(ReportStep::Resolve(req,true,Ok(projection)))
+            && out==match keep_original(data,&projection){Err(e)=>Err(e),Ok(value)=>Ok(Some(value))}
+    }
+    spec fn restore_from<V:KeyData>(data:V,reported:Reported,names:Set<Name>,prior:ReportLog<V>,end:ReportLog<V>,out:Restored<V>)->bool{
+        let targets=data.at("targets"@);
+        if !contains_all(targets,names){end==prior && out==Ok(None)}
+        else{match targets.as_compiler_rows(){
+            Err(e)=>end==prior && out==Err(e),
+            Ok(rows)=>exists|req:Scope<V>| #[trigger] restore_request(rows,reported,names,req) &&
+                selected_projection(data,req,prior,end,out),
+        }}
+    }
+    spec fn observed_targets<V:KeyData>(data:V,reported:Reported,names:Set<Name>,prior:ReportLog<V>,end:ReportLog<V>,out:Restored<V>)->bool{
+        restore_from(data,reported,names,prior.push(ReportStep::Compiler(0,Ok(data))),end,out)
+    }
+    spec fn after_roots<V:KeyData>(reported:Reported,names:Set<Name>,prior:ReportLog<V>,end:ReportLog<V>,out:Restored<V>)->bool{
+        (out matches Err(e) && end==prior.push(ReportStep::Compiler(0,Err(e)))) ||
+        exists|data:V| #[trigger] observed_targets(data,reported,names,prior,end,out)
+    }
+    spec fn from_registration<V:KeyData,S:InstallReader<V>>(args:Seq<S::Arg>,reported:Reported,prior:ReportLog<V>,end:ReportLog<V>,out:Restored<V>)->bool{
+        if reported@.len()==0{end==prior && out==Ok(None)}
+        else{match decoded_roots::<V,S>(args,Set::empty()){
+            Err(e)=>end==prior && out==Err(e),
+            Ok(names)=>after_roots(reported,names,prior,end,out),
+        }}
+    }
+    proof fn used_targets<V:KeyData,S:InstallReader<V>>(args:Seq<S::Arg>,reported:Reported,names:Set<Name>,data:V,prior:ReportLog<V>,end:ReportLog<V>,out:Restored<V>)
+        requires reported@.len()>0, decoded_roots::<V,S>(args,Set::empty())==Ok(names),
+            observed_targets(data,reported,names,prior,end,out),
+        ensures from_registration::<V,S>(args,reported,prior,end,out)
+    {
+        assert(after_roots(reported,names,prior,end,out));
+    }
+    spec fn installed_reports<V:KeyData,S:InstallReader<V>>(args:Seq<S::Arg>,prior:ReportLog<V>,end:ReportLog<V>,out:Restored<V>)->bool{
+        (out matches Err(e) && end==prior.push(ReportStep::Modules(Err(e)))) ||
+        (out==Ok(None) && end==prior.push(ReportStep::Modules(Ok(None)))) ||
+        exists|reported:Reported| #[trigger] from_registration::<V,S>(args,reported,prior.push(ReportStep::Modules(Ok(Some(reported)))),end,out)
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        selected_projection(data,req,old(io).steps(),final(io).steps(),out),
+    ))]
+    fn restore_projection<V: KeyData, S: ReportReader<V>>(
+        data: V,
+        req: Scope<V>,
+        io: &mut S,
+    ) -> KeyResult<V, Option<V>> {
+        let projection = io.resolve(req, true)?;
+        Ok(Some(installed_projection(data, &projection)?))
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        restore_from(data,reported,roots.deep_view(),old(io).steps(),final(io).steps(),out),
+    ))]
+    fn restore_reports<V: KeyData, S: ReportReader<V>>(
+        data: V,
+        reported: Reported,
+        roots: Roots,
+        io: &mut S,
+    ) -> KeyResult<V, Option<V>> {
+        let targets = data.field("targets");
+        if !all_roots(targets, &roots) {
             return Ok(None);
         }
-        let roots: BTreeSet<String> = args
-            .iter()
-            .map(|s| s.to_str().map(str::to_owned).ok_or("invalid root"))
-            .collect::<std::result::Result<_, _>>()?;
-        // Utility claims can point outside the compiler imports of the requested roots.
-        let mut data = targets(&[])?;
-        if !roots.iter().all(|root| data["targets"].get(root).is_some()) {
-            return Ok(None);
-        }
-        let projection = resolve_scope(
-            Scope {
-                targets: serde_json::from_value(data["targets"].clone())?,
-                reported: Some(reported),
-                requested: Some(roots.clone()),
+        let rows = targets.compiler_rows()?;
+        let req = checkout_scope(
+            Checkout {
+                targets: rows,
+                requested: Some(V::copy_roots(&roots)),
                 scope_roots: Some(roots),
                 restore_only: true,
-                scope_inputs: BTreeMap::new(),
-                utilities: None,
-                utility_error: false,
             },
-            true,
-        )?;
-        let wanted: BTreeSet<String> = serde_json::from_value(projection["wanted"].clone())?;
-        let supporting: BTreeSet<String> =
-            serde_json::from_value(projection["supporting"].clone())?;
-        for (name, path) in projection["selected"]
-            .as_object()
-            .ok_or("invalid report scope")?
-        {
-            data["reports"][name] = projection["targets"][name].clone();
-            data["modules"][name]["report_utility"] =
-                projection["utilities"][path.as_str().ok_or("invalid report path")?].clone();
+            Some(reported),
+        );
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(restore_request(rows,reported,roots.deep_view(),req));}
+        restore_projection(data, req, io)
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        from_registration::<V,S>(args@,reported,old(io).steps(),final(io).steps(),out),
+    ))]
+    fn registered_reports<V: KeyData, S: InstallReader<V>>(
+        args: &[S::Arg],
+        reported: Reported,
+        io: &mut S,
+    ) -> KeyResult<V, Option<V>> {
+        if V::report_count(&reported) == 0 {
+            return Ok(None);
         }
-        // Keep the original compiler keys. Projected keys also bind the report inputs.
-        data["targets"]
-            .as_object_mut()
-            .ok_or("missing compiler targets")?
-            .retain(|name, _| restore_target(wanted.contains(name), supporting.contains(name)));
-        Ok(Some(data))
+        let roots = restore_roots::<V, S>(args)?;
+        // Utility claims can point outside the compiler imports of the requested roots.
+        let data = io.compiler(&[])?;
+        let result = restore_reports(data, reported, roots, io);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(restore_from(data,reported,roots.deep_view(),old(io).steps().push(ReportStep::Compiler(0,Ok(data))),io.steps(),result));
+            assert(decoded_roots::<V,S>(args@,Set::empty())==Ok(roots.deep_view()));
+            used_targets::<V,S>(args@,reported,roots.deep_view(),data,old(io).steps(),io.steps(),result);
+        }
+        result
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        installed_reports::<V,S>(args@,old(io).steps(),final(io).steps(),out),
+    ))]
+    fn with_reports<V: KeyData, S: InstallReader<V>>(
+        args: &[S::Arg],
+        io: &mut S,
+    ) -> KeyResult<V, Option<V>> {
+        let Some(reported) = io.modules()? else {
+            return Ok(None);
+        };
+        registered_reports(args, reported, io)
     }
 
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
@@ -2679,9 +2930,9 @@ pub mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary 1af08bb877a6524b33fb304374c10a83a6584712f535c597bd27145f5119c795 Pass the native report result, original OS argument slice and its streams to verified restore_selection. The with_reports implementation remains a separate proof obligation.
+    // verus-boundary 9eb95908ec894e02bbc8540a5a3e4d90d00f1151f97b6152f26927616c5d6600 Bind the original native roots and streams to verified with_reports and restore_selection.
     pub(crate) fn restore_targets(args: &[OsString]) -> Result<Value> {
-        restore_selection(args, with_reports(args), &mut Native)
+        restore_selection(args, with_reports(args, &mut Native), &mut Native)
     }
 
     type Targets<'a, V> = BTreeMap<&'a str, V>;
@@ -2697,6 +2948,14 @@ pub mod runtime {
     }
     trait KeyData:Family{
         type Graph:ReadyGraph;
+        fn report_row(&mut self,name:&str,row:&Self)->(r:()) ensures *final(self)==old(self).with_report(name@,*row);
+        fn utility_row(&mut self,name:&str,row:&Self)->(r:()) ensures *final(self)==old(self).with_utility(name@,*row);
+        fn filter_targets(&mut self,wanted:&Roots,support:&Roots)->(r:Option<()>) ensures match r{None=>!old(self).target_object(),Some(())=>old(self).target_object() && *final(self)==old(self).filtered(wanted.deep_view().union(support.deep_view()))};
+        fn copy_roots(xs:&Roots)->(r:Roots) ensures r==*xs;
+        fn store_root(xs:&mut Roots,name:&str)->(r:()) ensures final(xs).deep_view()==old(xs).deep_view().insert(name@);
+        fn compiler_rows(&self)->(r:KeyResult<Self,BTreeMap<String,Self>>) ensures r==self.as_compiler_rows();
+        fn name_set(&self)->(r:KeyResult<Self,Roots>) ensures r==self.as_name_set();
+        fn report_count(reported:&Reported)->(r:usize) ensures r==reported@.len();
         fn empty_object()->(r:Self) ensures r==Self::empty_lock();
         fn unknown_package(name:&str)->(r:<Self::Graph as OrderGraph>::Fault) ensures r==Self::unknown(name@);
         fn lake_rows<'a>(&'a self,field:&str)->(r:KeyResult<Self,&'a [Self]>) ensures match r{Err(e)=>self.lake_entries(field@)==Err(e),Ok(xs)=>self.lake_entries(field@)==Ok(xs@)};
@@ -2737,6 +2996,12 @@ pub mod runtime {
         spec fn with_keys(&self,env:Env,targets:TargetMap<Self>)->Self;
         spec fn at(&self,key:Name)->&Self;
         spec fn as_name(&self)->Option<&str>;
+        spec fn with_report(&self,name:Name,row:Self)->Self;
+        spec fn with_utility(&self,name:Name,row:Self)->Self;
+        spec fn target_object(&self)->bool;
+        spec fn filtered(&self,names:Set<Name>)->Self;
+        spec fn as_compiler_rows(&self)->KeyResult<Self,BTreeMap<String,Self>>;
+        spec fn as_name_set(&self)->KeyResult<Self,Roots>;
         spec fn empty_lock()->Self;
         spec fn unknown(name:Name)-><Self::Graph as OrderGraph>::Fault;
         spec fn lake_entries(&self,field:Name)->KeyResult<Self,Seq<Self>>;
@@ -2812,6 +3077,14 @@ pub mod runtime {
     #[cfg(not(verus_keep_ghost))]
     trait KeyData: Family {
         type Graph: ReadyGraph;
+        fn report_row(&mut self, name: &str, row: &Self) -> ();
+        fn utility_row(&mut self, name: &str, row: &Self) -> ();
+        fn filter_targets(&mut self, wanted: &Roots, support: &Roots) -> Option<()>;
+        fn copy_roots(xs: &Roots) -> Roots;
+        fn store_root(xs: &mut Roots, name: &str) -> ();
+        fn compiler_rows(&self) -> KeyResult<Self, BTreeMap<String, Self>>;
+        fn name_set(&self) -> KeyResult<Self, Roots>;
+        fn report_count(reported: &Reported) -> usize;
         fn empty_object() -> Self;
         fn unknown_package(name: &str) -> <Self::Graph as OrderGraph>::Fault;
         fn lake_rows<'a>(&'a self, field: &str) -> KeyResult<Self, &'a [Self]>;
@@ -2858,6 +3131,41 @@ pub mod runtime {
     #[cfg(not(verus_keep_ghost))]
     impl KeyData for Value {
         type Graph = BTreeMap<String, Vec<String>>;
+        // verus-boundary 3cf3c2dba4a490f1f13e4d66eb3a038cee79ceee234641e090d7fe6d0cbc8208 Copy the supplied report row into the native JSON reports object.
+        fn report_row(&mut self, name: &str, row: &Self) -> () {
+            self["reports"][name] = row.clone();
+        }
+        // verus-boundary e3a693455aacf47282acaf30d057db3964d81e93b01d1dea8e99b2f380d08614 Copy the original utility value into the named module in native JSON.
+        fn utility_row(&mut self, name: &str, row: &Self) -> () {
+            self["modules"][name]["report_utility"] = row.clone();
+        }
+        // verus-boundary 7360a4a6eed8cfd51d68aec2ea9fe676da5fe647349bd1b3e7c39c18165b4770 Use serde_json Map::retain with the verified restore_target callback. Assume a single visit per key and byte-preserving retention of the existing values.
+        fn filter_targets(&mut self, wanted: &Roots, support: &Roots) -> Option<()> {
+            self["targets"]
+                .as_object_mut()?
+                .retain(|name, _| restore_target(wanted.contains(name), support.contains(name)));
+            Some(())
+        }
+        // verus-boundary bee93c769a2c5ae48e3774ba6f1c7b2ee0dacb391a10662f9f54b3acb491a0ce Clone the original BTreeSet of requested names for the two checkout fields.
+        fn copy_roots(xs: &Roots) -> Roots {
+            xs.clone()
+        }
+        // verus-boundary 3ccdd9fa4312b7744bfe7045b4253600216e02f07d5805191d669b72b5cd1121 Insert one decoded root into the original native ordered set.
+        fn store_root(xs: &mut Roots, name: &str) -> () {
+            xs.insert(name.to_owned());
+        }
+        // verus-boundary 0164ac1a259f1c28912f612ee29e6f7f1e2dd723c4e22f4df3adc3712a51ec94 Decode the supplied target object into the original native owned row map.
+        fn compiler_rows(&self) -> KeyResult<Self, BTreeMap<String, Self>> {
+            Ok(serde_json::from_value(self.clone())?)
+        }
+        // verus-boundary fb006a27fb951759def41dfbfc4d566cc02eee8ce6d659f726932d1d4b66e1a3 Deserialize the supplied JSON name array as the original sorted set.
+        fn name_set(&self) -> KeyResult<Self, Roots> {
+            Ok(serde_json::from_value(self.clone())?)
+        }
+        // verus-boundary ed0df83345964d37c8c05a7cd52faefe6b09d4814b6be6bfa7e351c224ec5f87 Read the size of the registered report map.
+        fn report_count(reported: &Reported) -> usize {
+            reported.len()
+        }
         // verus-boundary f10b6fae2e443f7118ab6492640b01a1e1f6dd5ca6ef00c3a6df885133252e03 Construct the original empty JSON object for absent manifests.
         fn empty_object() -> Self {
             json!({})
@@ -3730,6 +4038,7 @@ pub mod runtime {
     #[cfg(test)]
     #[derive(Default)]
     struct ReportMock {
+        compiler: Option<Result<Value>>,
         modules: Option<Result<Option<Reported>>>,
         request: Option<(Scope<Value>, bool)>,
         project: Option<Value>,
@@ -3855,5 +4164,144 @@ pub mod runtime {
             console.calls,
             vec![KeyCall::Stdout("{\"subset\":[\"A\",\"B\"]}\n".into())]
         );
+    }
+    #[cfg(test)]
+    impl InstallReader<Value> for ReportMock {
+        type Arg = OsString;
+        fn root_name(arg: &OsString) -> Option<&str> {
+            arg.to_str()
+        }
+        fn compiler(&mut self, args: &[OsString]) -> Result<Value> {
+            assert!(args.is_empty());
+            assert!(self.modules.is_none());
+            self.compiler.take().expect("unexpected compiler lookup")
+        }
+    }
+    #[cfg(test)]
+    fn install_reader() -> ReportMock {
+        ReportMock {
+            modules: Some(Ok(Some(Reported::from([("A".into(), "A.lean".into())])))),
+            ..Default::default()
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn with_reports_stops_before_lookup_for_absent_empty_and_invalid_roots() {
+        #[cfg(unix)]
+        let invalid = <OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![255]);
+        #[cfg(not(unix))]
+        let invalid = OsString::from("unknown");
+        let args = vec![OsString::from("A"), invalid];
+        for reports in [None, Some(Reported::new())] {
+            let mut io = ReportMock {
+                modules: Some(Ok(reports)),
+                ..Default::default()
+            };
+            assert!(with_reports(&args, &mut io).unwrap().is_none());
+            assert!(io.modules.is_none());
+        }
+        let mut io = ReportMock {
+            modules: Some(Err("unsafe report declaration".into())),
+            ..Default::default()
+        };
+        assert_eq!(
+            with_reports(&args, &mut io).unwrap_err().to_string(),
+            "unsafe report declaration"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            with_reports(&args, &mut install_reader())
+                .unwrap_err()
+                .to_string(),
+            "invalid root"
+        );
+    }
+    #[cfg(test)]
+    #[test]
+    fn with_reports_missing_root_skips_scope_and_resolution_failure_warns_before_retry() {
+        let args = vec!["A".into(), "X".into(), "A".into()];
+        let mut io = install_reader();
+        io.compiler = Some(Err("broken graph".into()));
+        assert_eq!(
+            with_reports(&args, &mut io).unwrap_err().to_string(),
+            "broken graph"
+        );
+        let mut io = install_reader();
+        io.compiler = Some(Ok(json!({"targets":{"A":{"key":"a"}}})));
+        let out = with_reports(&args, &mut io).unwrap();
+        assert!(out.is_none());
+        assert!(io.request.is_none() && io.compiler.is_none());
+        let mut io = install_reader();
+        io.compiler = Some(Ok(json!({"targets":{"A":{},"X":{}}})));
+        io.answer = Some(Err("missing claim module".into()));
+        let mut console = KeyMock {
+            answer: Some(Err("original import error".into())),
+            ..Default::default()
+        };
+        let first = with_reports(&args, &mut io);
+        let err = restore_selection(&args, first, &mut console).unwrap_err();
+        assert_eq!(err.to_string(), "original import error");
+        assert_eq!(
+            console.calls,
+            vec![
+                KeyCall::Stderr(
+                    "Report scope unavailable; restoring compiler imports: missing claim module\n"
+                        .into()
+                ),
+                KeyCall::Lookup(args)
+            ]
+        );
+    }
+    #[cfg(test)]
+    #[test]
+    fn with_reports_preserves_compiler_keys_and_support_outside_requested_imports() {
+        let data = json!({"targets":{"A":{"key":"a","deps":["B"]},"B":{"key":"b"},"C":{"key":"c"},"D":{"key":"d"},"E":{"key":"e"}},
+            "modules":{"A":{"source":"A.lean"},"C":{"source":"C.lean"}},"environment":["lean"]});
+        let projection = json!({"targets":{"A":{"key":"report","compiler_input":"a"},"C":{"key":"extra"}},"selected":{"A":"A.lean","C":"C.lean"},
+            "utilities":{"A.lean":{"claimModule":"D"}},"wanted":["A","B","C"],"supporting":["D"]});
+        let mut io = install_reader();
+        io.compiler = Some(Ok(data.clone()));
+        io.answer = Some(Ok(projection.clone()));
+        let out = with_reports(&["A".into(), "A".into()], &mut io)
+            .unwrap()
+            .unwrap();
+        let (req, checkout) = io.request.unwrap();
+        assert!(req.restore_only && checkout);
+        assert_eq!(req.requested, Some(Roots::from(["A".into()])));
+        assert_eq!(req.scope_roots, req.requested);
+        assert_eq!(req.reported.unwrap()["A"], "A.lean");
+        assert!(req.utilities.is_none() && req.scope_inputs.is_empty() && !req.utility_error);
+        assert_eq!(req.targets.len(), 5);
+        let mut expected = data;
+        expected["targets"].as_object_mut().unwrap().remove("E");
+        expected["reports"] = projection["targets"].clone();
+        expected["modules"]["A"]["report_utility"] = json!({"claimModule":"D"});
+        expected["modules"]["C"]["report_utility"] = Value::Null;
+        assert_eq!(out, expected);
+    }
+    #[cfg(test)]
+    #[test]
+    fn installed_projection_preserves_decode_and_path_error_order() {
+        let mut projection = json!({"wanted":"bad","supporting":false,"selected":false});
+        let error = |p: &Value| installed_projection(json!({}), p).unwrap_err().to_string();
+        assert_eq!(
+            error(&projection),
+            serde_json::from_value::<Roots>(json!("bad"))
+                .unwrap_err()
+                .to_string()
+        );
+        projection["wanted"] = json!([]);
+        assert_eq!(
+            error(&projection),
+            serde_json::from_value::<Roots>(json!(false))
+                .unwrap_err()
+                .to_string()
+        );
+        projection["supporting"] = json!([]);
+        assert_eq!(error(&projection), "invalid report scope");
+        projection["selected"] = json!({"A":42});
+        assert_eq!(error(&projection), "invalid report path");
+        projection["selected"] = json!({});
+        assert_eq!(error(&projection), "missing compiler targets");
     }
 }
