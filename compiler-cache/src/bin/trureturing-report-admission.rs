@@ -2623,6 +2623,68 @@ fn inspection_document<F: Seekable, D: Document<F, F::Error>>(
     Ok((digest, D::from_file(document.rewind()?)?))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait AdmissionError:Sized {
+    spec fn fallback(message:Seq<char>)->Self;
+    fn unavailable(message:&'static str)->(e:Self) ensures e==Self::fallback(message@);
+}
+
+spec fn unpacked_paths<F:Payload,A:Archive<Error=F::Error>>(file:F,bytes:u64,sha:Seq<u8>,io:A,module:Seq<char>,members:Seq<String>,unpacked:Unpacked)
+    -> (A,Result<Seq<Seq<char>>,F::Error>) where F::Error:AdmissionError
+{
+    match authenticated(file,bytes,sha).1{
+        Err(e)=>(io,Err(e)),
+        Ok(())=>match checked_archive(io,members,module,unpacked.members) {
+            (after,Ok(paths)) if !unpacked.inspector_available=>
+                (after,Err(F::Error::fallback("the independent Inspector is required for paired reports"@))),
+            admitted=>admitted,
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait AdmissionError: Sized {
+    fn unavailable(message: &'static str) -> Self;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl AdmissionError for Box<dyn Error> {
+    // verus-boundary dc99d1c5c304fa0f3f27d03026178ef58500eeb7b540462afb0904700a5f99a5 Convert the supplied fallback text to the existing boxed Unsupported type.
+    fn unavailable(message: &'static str) -> Self {
+        Unsupported(message).into()
+    }
+}
+
+// Chrono verifies the descriptor during unpacking. Admission also measures the
+// staged archive itself before inspecting the manifest or requesting Inspector.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),returned_files(r))==unpacked_paths(file,bytes,sha.spec_bytes(),*old(io),module@,members@,*unpacked),
+))]
+fn verify_unpack<F: Payload, A: Archive<Error = F::Error>>(
+    file: F,
+    bytes: u64,
+    sha: &str,
+    io: &mut A,
+    module: &str,
+    members: &[String],
+    unpacked: &Unpacked,
+) -> std::result::Result<[String; 3], F::Error>
+where
+    F::Error: AdmissionError,
+{
+    let mut body = file;
+    authenticate(&mut body, bytes, sha)?;
+    let owned = archive_paths(io, module, members, unpacked.members)?;
+    if !unpacked.inspector_available {
+        return Err(F::Error::unavailable(
+            "the independent Inspector is required for paired reports",
+        ));
+    }
+    Ok(owned)
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: JsonRequest = receive(input)?;
@@ -2654,22 +2716,15 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     )?;
 
     let unpacked: Unpacked = receive(input)?;
-    // Chrono verifies this descriptor when unpacking. Measure the staged archive
-    // here as well so native admission checks the digest against actual bytes.
-    authenticate(
-        &mut regular(location(&request.work, Path::new("report.tar.gz")))?,
+    let owned = verify_unpack(
+        regular(location(&request.work, Path::new("report.tar.gz")))?,
         bytes,
         sha,
-    )?;
-    let owned = archive_paths(
         &mut Staged(&request.work),
         &request.module,
         &shard.members,
-        unpacked.members,
+        &unpacked,
     )?;
-    if !unpacked.inspector_available {
-        return Err(Unsupported("the independent Inspector is required for paired reports").into());
-    }
     select_module::<Native>(
         read(location(
             &request.root,
@@ -4386,5 +4441,85 @@ mod admission_tests {
         let mut bad = seek_probe(vec!["unseekable"]);
         bad.copied = Err("read");
         assert_eq!(parse(bad), Err("read"));
+    }
+
+    impl AdmissionError for &'static str {
+        fn unavailable(message: &'static str) -> Self {
+            assert_eq!(
+                message,
+                "the independent Inspector is required for paired reports"
+            );
+            "fallback"
+        }
+    }
+
+    #[test]
+    fn staged_digest_and_manifest_errors_precede_inspector_availability() {
+        let names = ["Z".to_owned(), "A".to_owned()];
+        let unpacked = Unpacked {
+            members: 7,
+            inspector_available: false,
+        };
+        let mut archive = staging(None);
+        assert_eq!(
+            verify_unpack(
+                seek_probe(vec![]),
+                4,
+                &"b".repeat(64),
+                &mut archive,
+                "A",
+                &names,
+                &unpacked
+            ),
+            Err("report asset length or digest differs from the publication")
+        );
+        assert_eq!(archive.rows.len(), 2);
+        for (stop, error) in [(0, "manifest"), (2, "open"), (6, "open")] {
+            let mut archive = staging(Some(stop));
+            assert_eq!(
+                verify_unpack(
+                    seek_probe(vec![]),
+                    4,
+                    &"a".repeat(64),
+                    &mut archive,
+                    "A",
+                    &names,
+                    &unpacked
+                ),
+                Err(error)
+            );
+            assert_eq!(archive.checked.len(), stop);
+        }
+    }
+
+    #[test]
+    fn staged_archive_only_falls_back_after_opening_every_manifest_path() {
+        let names = ["Z".to_owned(), "A".to_owned()];
+        for available in [false, true] {
+            let mut archive = staging(None);
+            let info = Unpacked {
+                members: 7,
+                inspector_available: available,
+            };
+            let actual = verify_unpack(
+                seek_probe(vec![]),
+                4,
+                &"a".repeat(64),
+                &mut archive,
+                "A",
+                &names,
+                &info,
+            );
+            let [zip, hash, trace] = paths("A");
+            assert_eq!(
+                actual,
+                if available {
+                    Ok([trace, zip, hash])
+                } else {
+                    Err("fallback")
+                }
+            );
+            assert_eq!(archive.checked.len(), 6);
+        }
     }
 }
