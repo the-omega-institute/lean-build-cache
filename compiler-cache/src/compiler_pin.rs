@@ -326,6 +326,136 @@ fn prior_work<T: Page, F: FnOnce(&str) -> Result<Vec<T>, T::Error>>(
     Ok(false)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Artifact:Page {
+fn flag(&self,key:&str)->(r:Option<bool>) ensures r==self.boolean(key@);
+spec fn boolean(&self,key:Seq<char>)->Option<bool>;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Artifact: Page {
+    fn flag(&self, key: &str) -> Option<bool>;
+}
+
+const NO_ARTIFACTS: &str = "missing artifacts";
+const NO_NAME: &str = "missing artifact name";
+const NO_EXPIRY: &str = "missing pin expiry";
+
+struct Inventory {
+    any: bool,
+    matching: usize,
+    expired: bool,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn quantity<T:Page>(pages:Seq<T>)->nat
+    decreases pages.len()
+{
+    if pages.len()==0{0}else{
+        let n=match pages[0].array("artifacts"@){None=>0,Some(xs)=>xs.len()};
+        n+quantity(pages.drop_first())
+    }
+}
+spec fn tally<T:Artifact>(rows:Seq<T>,name:Seq<char>,prior:Inventory)->Result<Inventory,T::Error>
+    decreases rows.len()
+{
+    if rows.len()==0{Ok(prior)}else{
+        match rows[0].string("name"@){
+            None=>Err(T::failure(NO_NAME@)),
+            Some(k)=>if k@==name{
+                match rows[0].boolean("expired"@){
+                    None=>Err(T::failure(NO_EXPIRY@)),
+                    Some(expired)=>tally(rows.drop_first(),name,Inventory{any:true,matching:(prior.matching+1) as usize,expired:prior.expired||expired}),
+                }
+            }else{tally(rows.drop_first(),name,Inventory{any:true,..prior})},
+        }
+    }
+}
+spec fn inventory_of<T:Artifact>(pages:Seq<T>,name:Seq<char>,prior:Inventory)->Result<Inventory,T::Error>
+    decreases pages.len()
+{
+    if pages.len()==0{Ok(prior)}else{match pages[0].array("artifacts"@){
+        None=>Err(T::failure(NO_ARTIFACTS@)),
+        Some(rows)=>match tally(rows,name,prior){Err(e)=>Err(e),Ok(next)=>inventory_of(pages.drop_first(),name,next)}
+    }}
+}
+spec fn empty_inventory()->Inventory{Inventory{any:false,matching:0,expired:false}}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires prior.matching as int+rows.len()<=usize::MAX,
+    ensures r==tally(rows@,name@,prior),r matches Ok(after) ==> after.matching<=prior.matching as int +rows.len(),
+))]
+fn count_artifacts<T: Artifact>(
+    rows: &[T],
+    name: &str,
+    prior: Inventory,
+) -> Result<Inventory, T::Error> {
+    let mut scan = prior;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(rows@.skip(0)==rows@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(),prior.matching as int+rows.len()<=usize::MAX,scan.matching<=prior.matching as int+i,
+            tally(rows@.skip(i as int),name@,scan)==tally(rows@,name@,prior),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(rows@.skip(i as int)[0]==rows@[i as int]);
+            assert(rows@.skip(i as int).drop_first()==rows@.skip(i+1));
+        }
+        let item = &rows[i];
+        scan.any = true;
+        let Some(key) = item.text("name") else {
+            return Err(T::problem(NO_NAME));
+        };
+        if key == name {
+            scan.matching += 1;
+            let Some(expired) = item.flag("expired") else {
+                return Err(T::problem(NO_EXPIRY));
+            };
+            scan.expired |= expired;
+        }
+        i += 1;
+    }
+    Ok(scan)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires quantity(fetched@)<=usize::MAX,
+    ensures r==inventory_of(fetched@,name@,empty_inventory()),
+))]
+fn inventory<T: Artifact>(fetched: Vec<T>, name: &str) -> Result<Inventory, T::Error> {
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(fetched@.skip(0)==fetched@);}
+    let mut pages = fetched;
+    let mut scan = Inventory {
+        any: false,
+        matching: 0,
+        expired: false,
+    };
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=pages.len(),scan.matching as int+quantity(pages@.skip(i as int))<=usize::MAX,
+            inventory_of(pages@.skip(i as int),name@,scan)==inventory_of(fetched@,name@,empty_inventory()),
+        decreases pages.len()-i,
+    ))]
+    while i < pages.len() {
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<Seq<T>> = verus_exec_expr!(Ghost(pages@.skip(i as int)));
+        let page = T::take(&mut pages[i]);
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(prior@.drop_first()==pages@.skip(i+1));assert(prior@[0]==page);}
+        let Some(rows) = page.rows("artifacts") else {
+            return Err(T::problem(NO_ARTIFACTS));
+        };
+        scan = count_artifacts(rows, name, scan)?;
+        i += 1;
+    }
+    Ok(scan)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{Decision, Pin, Start, bind, decide, protected_tip, start, workflow_environment};
@@ -399,22 +529,28 @@ pub(crate) mod runtime {
         Ok(tip.to_owned())
     }
 
-    fn plan(reads: &impl Reads, run: &Run<'_>, name: &str) -> PinResult<(Start, String)> {
-        let mut any = false;
-        let mut matching = 0;
-        let mut expired = false;
-        if run.retry {
-            let path = format!("actions/runs/{}/artifacts?per_page=100", run.id);
-            for page in reads.pages(&path)? {
-                for item in page["artifacts"].as_array().ok_or("missing artifacts")? {
-                    any = true;
-                    if item["name"].as_str().ok_or("missing artifact name")? == name {
-                        matching += 1;
-                        expired |= item["expired"].as_bool().ok_or("missing pin expiry")?;
-                    }
-                }
-            }
+    impl super::Artifact for Value {
+        // verus-boundary 05c89fb9ccc549299e8d0eaac4dc52a5313ad1252511038b86dcb0b275a6a9cf Observe the JSON boolean without coercion.
+        fn flag(&self, key: &str) -> Option<bool> {
+            self[key].as_bool()
         }
+    }
+
+    fn plan(reads: &impl Reads, run: &Run<'_>, name: &str) -> PinResult<(Start, String)> {
+        let super::Inventory {
+            any,
+            matching,
+            expired,
+        } = if run.retry {
+            let path = format!("actions/runs/{}/artifacts?per_page=100", run.id);
+            super::inventory(reads.pages(&path)?, name)?
+        } else {
+            super::Inventory {
+                any: false,
+                matching: 0,
+                expired: false,
+            }
+        };
         let tip = dev_tip(reads)?;
         let work = run.retry && (any || prior_work(reads, run.id)?);
         Ok((
@@ -1051,6 +1187,54 @@ pub(crate) mod runtime {
             })
             .unwrap_err();
             assert_eq!(err.to_string(), "jobs unavailable");
+        }
+
+        #[test]
+        fn artifacts_keep_expiry_across_pages_and_only_read_matching_expiry() {
+            let name = "generation-pin-45";
+            let pages = vec![
+                json!({"artifacts":[{"name":"unknown"},{"name":name,"expired":true}]}),
+                json!({"artifacts":[]}),
+                recorded(),
+            ];
+            let scan = super::super::inventory(pages, name).unwrap();
+            assert!(scan.any && scan.expired);
+            assert_eq!(scan.matching, 2);
+            let unrelated = super::super::inventory(
+                vec![json!({"artifacts":[{"name":"other","expired":"bad"}]})],
+                name,
+            )
+            .unwrap();
+            assert!(unrelated.any && !unrelated.expired);
+            assert_eq!(unrelated.matching, 0);
+        }
+        #[test]
+        fn artifact_pages_do_not_hide_missing_fields_after_an_expired_duplicate() {
+            let name = "generation-pin-45";
+            for (bad, expected) in [
+                (Value::Null, "missing artifacts"),
+                (
+                    json!({"artifacts":[{"name":null},{"name":name}]}),
+                    "missing artifact name",
+                ),
+                (
+                    json!({"artifacts":[{"name":name,"expired":"true"},{}]}),
+                    "missing pin expiry",
+                ),
+            ] {
+                let pages = vec![
+                    recorded(),
+                    json!({"artifacts":[{"name":name,"expired":true}]}),
+                    bad,
+                ];
+                assert_eq!(
+                    super::super::inventory(pages, name)
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    expected
+                );
+            }
         }
     }
 }
