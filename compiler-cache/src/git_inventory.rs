@@ -227,6 +227,52 @@ fn record<S: Entries>(paths: &mut Paths, row: &str, indexed: bool, links: bool) 
     Ok(())
 }
 
+const UNTERMINATED: &str = "git emitted an unterminated entry";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn framed(bytes:Seq<u8>)->bool{bytes.len()==0 || bytes.last()==0}
+spec fn folded<S:Entries>(paths:Table,s:Text,indexed:bool,links:bool)->(Table,Checked<S,()>)
+    decreases s.len(){
+    match S::split(s,'\0'){
+        Some((row,rest)) if rest.len()<s.len()=>{
+            let (next,r)=recorded::<S>(paths,row,indexed,links);
+            match r{Err(e)=>(next,Err(e)),Ok(())=>folded::<S>(next,rest,indexed,links)}
+        }
+        _=>(paths,Ok(()))
+    }
+}
+spec fn parsed<S:Entries>(paths:Table,s:Text,indexed:bool,links:bool)->(Table,Checked<S,()>){
+    if framed(vstd::utf8::encode_utf8(s)){folded::<S>(paths,s,indexed,links)}
+    else{(paths,Err(S::message(UNTERMINATED@)))}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (final(paths).deep_view(),r)==parsed::<S>(old(paths).deep_view(),rows@,indexed,links)
+))]
+fn read_rows<S: Entries>(
+    paths: &mut Paths,
+    rows: &str,
+    indexed: bool,
+    links: bool,
+) -> Checked<S, ()> {
+    let bytes = rows.as_bytes();
+    if bytes.len() != 0 && bytes[bytes.len() - 1] != 0 {
+        return Err(S::error(UNTERMINATED));
+    }
+    let mut left = rows;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant parsed::<S>(old(paths).deep_view(),rows@,indexed,links)==folded::<S>(paths.deep_view(),left@,indexed,links),
+        decreases left@.len(),
+    ))]
+    loop {
+        let Some((row, rest)) = S::cut(left, '\0') else {
+            return Ok(());
+        };
+        record::<S>(paths, row, indexed, links)?;
+        left = rest;
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub fn inventory(
     patterns: &[&str],
@@ -254,12 +300,7 @@ pub fn inventory(
             return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
         }
         let rows = std::str::from_utf8(&output.stdout)?;
-        if !rows.is_empty() && !rows.ends_with('\0') {
-            return Err("git emitted an unterminated entry".into());
-        }
-        for row in rows.split_terminator('\0') {
-            record::<Native>(&mut paths, row, indexed, allow_links)?;
-        }
+        read_rows::<Native>(&mut paths, rows, indexed, allow_links)?;
     }
     Ok(paths)
 }
@@ -380,5 +421,43 @@ mod tests {
             "invalid Git path"
         );
         assert_eq!(paths.into_keys().collect::<Vec<_>>(), ["A", "B", "a", "z"]);
+    }
+    #[test]
+    fn rows_validate_the_last_nul_before_parsing_any_record() {
+        let mut paths = Paths::new();
+        for tracked in [true, false] {
+            read_rows::<Native>(&mut paths, "", tracked, false).unwrap();
+            for rows in ["bad", "bad\0tail", "100644 h 0\tA\0tail", "é\n"] {
+                assert_eq!(
+                    read_rows::<Native>(&mut paths, rows, tracked, false)
+                        .unwrap_err()
+                        .to_string(),
+                    "git emitted an unterminated entry"
+                );
+                assert!(paths.is_empty());
+            }
+        }
+    }
+    #[test]
+    fn rows_keep_interior_empty_entries_and_only_the_successful_prefix_on_error() {
+        let mut paths = Paths::new();
+        let error = read_rows::<Native>(
+            &mut paths,
+            "100644 h 0\tA\0\x00100755 h 0\tB\0",
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "invalid Git entry");
+        assert_eq!(paths.keys().map(String::as_str).collect::<Vec<_>>(), ["A"]);
+        assert_eq!(
+            read_rows::<Native>(&mut paths, "中\0\0", false, false)
+                .unwrap_err()
+                .to_string(),
+            "invalid Git path"
+        );
+        assert!(paths.contains_key("中"));
+        read_rows::<Native>(&mut paths, "B\0C\0", false, false).unwrap();
+        assert_eq!(paths.into_keys().collect::<Vec<_>>(), ["A", "B", "C", "中"]);
     }
 }
