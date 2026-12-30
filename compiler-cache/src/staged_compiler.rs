@@ -906,6 +906,192 @@ fn finish<E, F: FnOnce(E)>(result: Result<(), E>, stderr: F) -> u8 {
     }
 }
 
+const BAD_READBACK: &str = "Release asset readback differs from metadata";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait IndexSource:Sized {
+    type Data;
+    type Fault;
+    spec fn advertised(asset:&Self::Data)->Option<u64>;
+    spec fn use_cache(&self)->bool;
+    spec fn key(tag:Seq<char>)->Seq<char>;
+    spec fn cache(&self,key:Seq<char>,sha:Seq<char>)->Result<Option<Vec<u8>>,Self::Fault>;
+    spec fn release(&self,tag:Seq<char>,asset:&Self::Data)->Result<Vec<u8>,Self::Fault>;
+    spec fn hash(bytes:Seq<u8>)->Seq<char>;
+    spec fn parsed(bytes:Seq<u8>)->Result<Self::Data,Self::Fault>;
+    spec fn message(reason:Seq<char>)->Self::Fault;
+
+    fn size(asset:&Self::Data)->(n:Option<u64>) ensures n==Self::advertised(asset);
+    fn enabled(&self)->(yes:bool) ensures yes==self.use_cache();
+    fn index_key(tag:&str)->(name:String) ensures name@==Self::key(tag@);
+    fn cached(&self,key:&str,sha:&str)->(out:Result<Option<Vec<u8>>,Self::Fault>) ensures out==self.cache(key@,sha@);
+    fn download(&self,tag:&str,asset:&Self::Data)->(out:Result<Vec<u8>,Self::Fault>) ensures out==self.release(tag@,asset);
+    fn checksum(bytes:&[u8])->(hash:String) ensures hash@==Self::hash(bytes@);
+    fn decode(bytes:&[u8])->(out:Result<Self::Data,Self::Fault>) ensures out==Self::parsed(bytes@);
+    fn invalid(reason:&'static str)->(e:Self::Fault) ensures e==Self::message(reason@);
+}
+
+spec fn verified_bytes<S:IndexSource>(bytes:Seq<u8>,size:u64,sha:&str)->bool {
+    0<size<=134217728 && bytes.len()==size && S::hash(bytes)==sha@
+}
+spec fn from_release<S:IndexSource>(io:&S,tag:&str,asset:&S::Data,size:u64,sha:&str)->Result<S::Data,S::Fault>{
+    match io.release(tag@,asset){
+        Err(e)=>Err(e),
+        Ok(bytes)=>if verified_bytes::<S>(bytes@,size,sha) { S::parsed(bytes@) }
+            else{Err(S::message(BAD_READBACK@))},
+    }
+}
+spec fn from_store<S:IndexSource>(io:&S,tag:&str,asset:&S::Data,sha:&str)->Result<S::Data,S::Fault>{
+    match S::advertised(asset){
+        None=>Err(S::message("invalid index size"@)),
+        Some(size)=>{
+            let result=if io.use_cache(){io.cache(S::key(tag@),sha@)}else{Ok(None)};
+            match result {
+                Ok(Some(bytes)) if verified_bytes::<S>(bytes@,size,sha)=>S::parsed(bytes@),
+                _=>from_release(io,tag,asset,size,sha),
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait IndexSource: Sized {
+    type Data;
+    type Fault;
+    fn size(asset: &Self::Data) -> Option<u64>;
+    fn enabled(&self) -> bool;
+    fn index_key(tag: &str) -> String;
+    fn cached(&self, key: &str, sha: &str) -> Result<Option<Vec<u8>>, Self::Fault>;
+    fn download(&self, tag: &str, asset: &Self::Data) -> Result<Vec<u8>, Self::Fault>;
+    fn checksum(bytes: &[u8]) -> String;
+    fn decode(bytes: &[u8]) -> Result<Self::Data, Self::Fault>;
+    fn invalid(reason: &'static str) -> Self::Fault;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==verified_bytes::<S>(bytes@,size,sha)))]
+fn valid_index_bytes<S: IndexSource>(bytes: &[u8], size: u64, sha: &str) -> bool {
+    index_matches(bytes.len() as u64, size, S::checksum(bytes).as_str() == sha)
+}
+
+// Only a cache miss, transport failure or byte mismatch can fall back.
+// Parsing is terminal once the exact bytes have been found in either store.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires forall|key:&str,e:S::Fault| #[trigger] warn.requires((key,e)),
+    ensures out==from_store(io,tag,asset,sha),
+        S::advertised(asset) is Some && io.use_cache() && io.cache(S::key(tag@),sha@) is Err ==>
+          exists|key:&str| key@==S::key(tag@) &&
+            #[trigger] warn.ensures((key,io.cache(S::key(tag@),sha@)->Err_0),()),
+))]
+fn read_asset<S: IndexSource, F: FnOnce(&str, S::Fault)>(
+    io: &S,
+    tag: &str,
+    asset: &S::Data,
+    sha: &str,
+    warn: F,
+) -> Result<S::Data, S::Fault> {
+    let Some(size) = S::size(asset) else {
+        return Err(S::invalid("invalid index size"));
+    };
+    if io.enabled() {
+        let key = S::index_key(tag);
+        match io.cached(key.as_str(), sha) {
+            Ok(Some(bytes)) => {
+                if valid_index_bytes::<S>(&bytes, size, sha) {
+                    return S::decode(&bytes);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => warn(key.as_str(), error),
+        }
+    }
+    let bytes = io.download(tag, asset)?;
+    if !valid_index_bytes::<S>(&bytes, size, sha) {
+        return Err(S::invalid(BAD_READBACK));
+    }
+    S::decode(&bytes)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires forall|n:u64| #[trigger] read.requires((n,)), too_large.requires(()),
+    ensures match out{
+        Ok(bytes)=>bytes@.len()<=134217728 && read.ensures((134217729u64,),Ok(bytes)),
+        Err(e)=>read.ensures((134217729u64,),Err(e)) ||
+            (too_large.ensures((),e) && exists|bytes:Vec<u8>| bytes@.len()>134217728 && #[trigger] read.ensures((134217729u64,),Ok(bytes))),
+    },
+))]
+fn capped_index<E, R: FnOnce(u64) -> Result<Vec<u8>, E>, F: FnOnce() -> E>(
+    read: R,
+    too_large: F,
+) -> Result<Vec<u8>, E> {
+    let bytes = read(MAX_INDEX + 1)?;
+    if bytes.len() as u64 > MAX_INDEX {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+#[verifier::prophetic]
+spec fn read_regular<E,M:FnOnce()->Result<bool,E>,R:FnOnce()->Result<Vec<u8>,E>>(meta:M,read:R,out:Result<Option<Vec<u8>>,E>)->bool{
+    match out {
+        Ok(None)=>meta.ensures((),Ok(false)),
+        Ok(Some(bytes))=>meta.ensures((),Ok(true)) && read.ensures((),Ok(bytes)),
+        Err(e)=>meta.ensures((),Err(e)) || meta.ensures((),Ok(true)) && read.ensures((),Err(e)),
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires sdk.requires(()),process.requires(()),meta.requires(()),read.requires(()),
+        forall|s:T| #[trigger] diagnostic.requires((s,)),
+    ensures if bound {
+        exists|r:Result<(),E>| #[trigger] sdk.ensures((),r) &&
+            if r is Ok {read_regular(meta,read,out)} else {out==Ok(None)}
+    } else {
+        exists|r:Result<(Option<i32>,T),E>| #[trigger] process.ensures((),r) &&
+            match r {
+                Err(e)=>out==Err(e),
+                Ok((Some(0),_))=>read_regular(meta,read,out),
+                Ok((Some(4),_))=>out==Ok(None),
+                Ok((_,status))=>out is Err && diagnostic.ensures((status,),out->Err_0),
+            }
+    },
+))]
+fn cache_file<E, T, S, P, D, M, R>(
+    bound: bool,
+    sdk: S,
+    process: P,
+    diagnostic: D,
+    meta: M,
+    read: R,
+) -> Result<Option<Vec<u8>>, E>
+where
+    S: FnOnce() -> Result<(), E>,
+    P: FnOnce() -> Result<(Option<i32>, T), E>,
+    D: FnOnce(T) -> E,
+    M: FnOnce() -> Result<bool, E>,
+    R: FnOnce() -> Result<Vec<u8>, E>,
+{
+    if bound {
+        if sdk().is_err() {
+            return Ok(None);
+        }
+    } else {
+        let (code, status) = process()?;
+        match code {
+            Some(0) => {}
+            Some(4) => return Ok(None),
+            _ => return Err(diagnostic(status)),
+        }
+    }
+    if !meta()? {
+        return Ok(None);
+    }
+    Ok(Some(read()?))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     pub(crate) use super::matches_plan;
@@ -925,6 +1111,180 @@ pub mod runtime {
     use std::process::{Command, ExitCode};
 
     pub(crate) use super::staged_index;
+
+    #[test]
+    fn optional_module_get_preserves_miss_status_and_file_errors() {
+        use std::cell::RefCell;
+        let bytes = vec![1, 2];
+        for (bound, case, expected, events) in [
+            (true, "hit", Ok(Some(bytes.clone())), "sdk meta read"),
+            (false, "hit", Ok(Some(bytes.clone())), "process meta read"),
+            (true, "unavailable", Ok(None), "sdk"),
+            (false, "unavailable", Err("deadline"), "process"),
+            (false, "miss", Ok(None), "process"),
+            (false, "failed", Err("exit status: 1"), "process diagnostic"),
+            (false, "signal", Err("signal: 9"), "process diagnostic"),
+            (true, "link", Ok(None), "sdk meta"),
+            (false, "link", Ok(None), "process meta"),
+            (true, "metadata-error", Err("no file"), "sdk meta"),
+            (false, "metadata-error", Err("no file"), "process meta"),
+            (true, "read-error", Err("truncated"), "sdk meta read"),
+            (false, "read-error", Err("truncated"), "process meta read"),
+        ] {
+            let log = RefCell::new(vec![]);
+            let observed = cache_file(
+                bound,
+                || {
+                    log.borrow_mut().push("sdk");
+                    if case == "unavailable" {
+                        Err("transport")
+                    } else {
+                        Ok(())
+                    }
+                },
+                || {
+                    log.borrow_mut().push("process");
+                    match case {
+                        "unavailable" => Err("deadline"),
+                        "miss" => Ok((Some(4), "miss")),
+                        "failed" => Ok((Some(1), "exit status: 1")),
+                        "signal" => Ok((None, "signal: 9")),
+                        _ => Ok((Some(0), "success")),
+                    }
+                },
+                |status| {
+                    log.borrow_mut().push("diagnostic");
+                    status
+                },
+                || {
+                    log.borrow_mut().push("meta");
+                    if case == "metadata-error" {
+                        Err("no file")
+                    } else {
+                        Ok(case != "link")
+                    }
+                },
+                || {
+                    log.borrow_mut().push("read");
+                    if case == "read-error" {
+                        Err("truncated")
+                    } else {
+                        Ok(bytes.clone())
+                    }
+                },
+            );
+            assert_eq!(observed, expected, "{bound} {case}");
+            assert_eq!(log.into_inner().join(" "), events, "{bound} {case}");
+        }
+        let capped = capped_index(
+            |cap| {
+                assert_eq!(cap, 134217729);
+                Ok(vec![0; cap as usize])
+            },
+            || "too large",
+        );
+        assert_eq!(capped.unwrap_err(), "too large");
+        assert_eq!(
+            capped_index(|_| Err("read"), || "limit").unwrap_err(),
+            "read"
+        );
+    }
+
+    #[test]
+    fn index_cache_can_fall_back_only_before_decoding_verified_bytes() {
+        use std::cell::RefCell;
+        struct Store {
+            case: &'static str,
+            log: RefCell<Vec<&'static str>>,
+            tag: String,
+            sha: String,
+        }
+        impl IndexSource for Store {
+            type Data = Value;
+            type Fault = Box<dyn Error>;
+            fn size(asset: &Value) -> Option<u64> {
+                Observer::size(asset)
+            }
+            fn enabled(&self) -> bool {
+                self.case != "off"
+            }
+            fn index_key(tag: &str) -> String {
+                Observer::index_key(tag)
+            }
+            fn cached(&self, key: &str, sha: &str) -> Result<Option<Vec<u8>>> {
+                assert_eq!(key, format!("lean-module-index-{}", "a".repeat(40)));
+                assert_eq!(sha, self.sha);
+                self.log.borrow_mut().push("cache");
+                Ok(match self.case {
+                    "cache-error" => return Err("deadline".into()),
+                    "malformed" => Some(b"xx".to_vec()),
+                    "hit" | "wrong-length" => Some(b"{}".to_vec()),
+                    "short" => Some(b"{".to_vec()),
+                    "wrong-sha" => Some(b"[]".to_vec()),
+                    _ => None,
+                })
+            }
+            fn download(&self, tag: &str, asset: &Value) -> Result<Vec<u8>> {
+                self.log.borrow_mut().push("release");
+                assert_eq!(tag, self.tag);
+                assert_eq!(asset["id"], 8);
+                match self.case {
+                    "download-error" => Err("transport".into()),
+                    "damaged" => Ok(b"[]".to_vec()),
+                    _ => Ok(b"{}".to_vec()),
+                }
+            }
+            fn checksum(bytes: &[u8]) -> String {
+                Observer::checksum(bytes)
+            }
+            fn decode(bytes: &[u8]) -> Result<Value> {
+                Observer::decode(bytes)
+            }
+            fn invalid(reason: &'static str) -> Self::Fault {
+                reason.into()
+            }
+        }
+        let mismatch = "Release asset readback differs from metadata";
+        for (case, expected, calls) in [
+            ("invalid", "invalid index size", ""),
+            ("off", "", "release"),
+            ("hit", "", "cache"),
+            ("evicted", "", "cache release"),
+            ("cache-error", "", "cache warn release"),
+            ("wrong-sha", "", "cache release"),
+            ("short", "", "cache release"),
+            ("wrong-length", mismatch, "cache release"),
+            ("damaged", mismatch, "cache release"),
+            ("download-error", "transport", "cache release"),
+            ("malformed", "expected value at line 1 column 1", "cache"),
+        ] {
+            let mut asset = json!({"size":2,"id":8});
+            if case == "invalid" {
+                asset["size"] = json!("2");
+            }
+            if case == "wrong-length" {
+                asset["size"] = json!(3);
+            }
+            let raw = if case == "malformed" { b"xx" } else { b"{}" };
+            let io = Store {
+                case,
+                log: RefCell::new(vec![]),
+                tag: format!("lean-modules-{}", "a".repeat(40)),
+                sha: format!("{:x}", Sha256::digest(raw)),
+            };
+            let result = read_asset(&io, &io.tag, &asset, &io.sha, |key, err| {
+                assert_eq!(key, format!("lean-module-index-{}", "a".repeat(40)));
+                assert_eq!(err.to_string(), "deadline");
+                io.log.borrow_mut().push("warn");
+            });
+            assert_eq!(io.log.into_inner().join(" "), calls, "{case}");
+            if expected.is_empty() {
+                assert_eq!(result.unwrap(), json!({}), "{case}");
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), expected, "{case}");
+            }
+        }
+    }
 
     #[cfg(test)]
     mod shard_tests {
@@ -1453,15 +1813,16 @@ pub mod runtime {
     const SHARD_MISMATCH: &str = "staged module shards differ from indexed targets";
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+    // verus-boundary ea643e3c8c16f97cdf48d2b637d5f3e209ec20070c513371366009c8ab369ba7 Open the selected cache file and cap the OS read at the limit supplied by capped_index.
     fn bounded_read(path: &Path) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        File::open(path)?
-            .take(MAX_INDEX + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_INDEX {
-            return Err("generation index exceeds size limit".into());
-        }
-        Ok(bytes)
+        capped_index(
+            |limit| {
+                let mut bytes = Vec::new();
+                File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            },
+            || "generation index exceeds size limit".into(),
+        )
     }
 
     // verus-boundary abf52addb4d387265bd7e1ac46edbff8635e0c2e436946c4a3335f5090c3f826 Supply the OS filename and regular-file length to read_plan and perform its capped file read, propagating allocation and I/O errors.
@@ -1571,69 +1932,86 @@ pub mod runtime {
             Ok(self.catalogs.entry(tag.into()).or_insert(assets))
         }
 
+        // verus-boundary 3a83c43b3cae7e16733eda1b51d94b1d2bbceaf4cf978583e5dbd28bca0d2849 Pass the observed Release metadata to read_asset and print a cache transport warning to standard error.
+        pub(crate) fn index(&self, tag: &str, asset: &Value, digest: &str) -> Result<Value> {
+            read_asset(self, tag, asset, digest, |key, error| {
+                eprintln!("Actions cache get unavailable for {key}: {error}")
+            })
+        }
+    }
+
+    impl IndexSource for Observer<'_> {
+        type Data = Value;
+        type Fault = Box<dyn Error>;
+        // verus-boundary 8664eeb861ae46b8aa58323a2091dcf9cbc47218a0ae45324f0b00dd4160b396 Observe an optional unsigned size in the advertised JSON metadata.
+        fn size(asset: &Value) -> Option<u64> {
+            asset["size"].as_u64()
+        }
+        // verus-boundary f568dd4ee09b19008c8e85fb2b579feb95fd65aee8af342cd71871b1aa3b1f47 Read the exact LEAN_MODULE_ACTIONS_CACHE environment switch.
+        fn enabled(&self) -> bool {
+            env::var_os("LEAN_MODULE_ACTIONS_CACHE").as_deref() == Some("1".as_ref())
+        }
+        // verus-boundary 217a92fbe4634f58f9b7d98ae0b789caa4224ae1ae9d3871febe55f9a3997c04 Format the original module index key from the Release tag using the standard string prefix operation.
+        fn index_key(tag: &str) -> String {
+            format!(
+                "lean-module-index-{}",
+                tag.trim_start_matches("lean-modules-")
+            )
+        }
+        // verus-boundary 414b6e7b72abf06a8d7f8f61adb385174a6be0099a3803edc52d1de37e017b4c Create a scratch file path, bind cache_file to the SDK or original process with its deadline and byte streams, and expose file metadata and bounded reads.
         fn cached(&self, key: &str, digest: &str) -> Result<Option<Vec<u8>>> {
             let stage = Scratch::named(
                 &env::temp_dir(),
                 &format!("staged-{}", uuid::Uuid::new_v4()),
             )?;
             let path = stage.0.join("index.json");
-            if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
-                // The optional module-get is verified again by index() against
-                // the selected Release asset, including the exact encoded size.
-                return if crate::module_promotion::checkpoint_sdk::runtime::module_get_until(
-                    key, digest, &path, self.github.deadline(),
-                ).is_ok() && path.symlink_metadata()?.is_file() {
-                    Ok(Some(bounded_read(&path)?))
-                } else {
-                    Ok(None)
-                };
-            }
-            let output = crate::operation_budget::output_until(
-                Command::new("node")
-                    .current_dir(self.root)
-                    .args([
-                        ".github/actions/lean-cache-shards/run.mjs",
-                        "module-get",
+            cache_file(
+                option_env!("LEAN_CACHE_REPOSITORY").is_some(),
+                || {
+                    crate::module_promotion::checkpoint_sdk::runtime::module_get_until(
                         key,
                         digest,
-                    ])
-                    .arg(&path),
-                self.github.deadline(),
-            )?;
-            io::stderr().write_all(&output.stdout)?;
-            io::stderr().write_all(&output.stderr)?;
-            match output.status.code() {
-                Some(0) if path.symlink_metadata()?.is_file() => Ok(Some(bounded_read(&path)?)),
-                Some(0 | 4) => Ok(None),
-                _ => Err(output.status.to_string().into()),
-            }
+                        &path,
+                        self.github.deadline(),
+                    )
+                },
+                || {
+                    let output = crate::operation_budget::output_until(
+                        Command::new("node")
+                            .current_dir(self.root)
+                            .args([
+                                ".github/actions/lean-cache-shards/run.mjs",
+                                "module-get",
+                                key,
+                                digest,
+                            ])
+                            .arg(&path),
+                        self.github.deadline(),
+                    )?;
+                    io::stderr().write_all(&output.stdout)?;
+                    io::stderr().write_all(&output.stderr)?;
+                    Ok((output.status.code(), output.status))
+                },
+                |status| status.to_string().into(),
+                || Ok(path.symlink_metadata()?.is_file()),
+                || bounded_read(&path),
+            )
         }
-
-        pub(crate) fn index(&self, tag: &str, asset: &Value, digest: &str) -> Result<Value> {
-            let size = asset["size"].as_u64().ok_or("invalid index size")?;
-            let matches = |bytes: &[u8]| {
-                index_matches(
-                    bytes.len() as u64,
-                    size,
-                    format!("{:x}", Sha256::digest(bytes)) == digest,
-                )
-            };
-            if env::var_os("LEAN_MODULE_ACTIONS_CACHE").as_deref() == Some("1".as_ref()) {
-                let key = format!(
-                    "lean-module-index-{}",
-                    tag.trim_start_matches("lean-modules-")
-                );
-                match self.cached(&key, digest) {
-                    Ok(Some(bytes)) if matches(&bytes) => return decode(&bytes),
-                    Ok(_) => {}
-                    Err(error) => eprintln!("Actions cache get unavailable for {key}: {error}"),
-                }
-            }
-            let bytes = self.github.download(tag, asset)?;
-            if !matches(&bytes) {
-                return Err("Release asset readback differs from metadata".into());
-            }
-            decode(&bytes)
+        // verus-boundary 227b06d283a18c62ce4f0f50c8adfb22b0f473e746a04add77d24212bffb6467 Request the selected Release asset from the existing catalog transport.
+        fn download(&self, tag: &str, asset: &Value) -> Result<Vec<u8>> {
+            self.github.download(tag, asset)
+        }
+        // verus-boundary 9804d0fbeda0864b540220d9f610d479e882c0cd97a2e1d079bf19b7aa075411 Encode the SHA-256 library result as lowercase hexadecimal.
+        fn checksum(bytes: &[u8]) -> String {
+            format!("{:x}", Sha256::digest(bytes))
+        }
+        // verus-boundary d44bb250998b164eb401d509e1494c904d72d54e01f861a1d04a876fd338d108 Pass verified bytes to the original strict JSON decoder.
+        fn decode(bytes: &[u8]) -> Result<Value> {
+            decode(bytes)
+        }
+        // verus-boundary 6e18ec1242dae1576deb591fc021a58a456642add82fadfe7fe5fb028bd6f22a Convert the supplied static diagnostic into a boxed error.
+        fn invalid(reason: &'static str) -> Self::Fault {
+            reason.into()
         }
     }
 
