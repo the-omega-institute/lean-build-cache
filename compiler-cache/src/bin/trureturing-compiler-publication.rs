@@ -214,7 +214,7 @@ const INPUT_PATHS: &[&str] = &[
 ];
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 enum PublicationFailure<E> {
     Unsupported(String),
@@ -286,13 +286,11 @@ fn finish_publication<T, E, O: FnOnce(T), U: FnOnce(String), R: FnOnce(E)>(
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
 type Environment = (String, Vec<String>, String);
 #[cfg(not(verus_keep_ghost))]
 type Assets = BTreeMap<String, Value>;
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct Platform {
     system: String,
     machine: String,
@@ -319,54 +317,285 @@ struct Manifest {
     packages: Vec<Package>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct Package {
     name: String,
     rev: Option<String>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn environment(root: &Path, platform: Platform) -> Result<Environment> {
-    let overrides = ["LEAN_PATH", "LEAN_SRC_PATH", "LEAN_SYSROOT", "LEAN_OPTS"]
-        .map(|name| std::env::var_os(name).unwrap_or_default());
-    let [path, src_path, sysroot, opts] =
-        overrides.each_ref().map(|value| value.as_encoded_bytes());
-    if !policy::unoverridden(path, src_path, sysroot, opts) {
-        return Err("overridden compiler environment".into());
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn unique_mathlib(rows: Seq<Package>, i: int) -> bool {
+    &&& 0 <= i < rows.len()
+    &&& vstd::utf8::encode_utf8(rows[i].name@) == "mathlib".spec_bytes()
+    &&& forall|j: int| 0 <= j < rows.len() && j != i ==>
+        vstd::utf8::encode_utf8((#[trigger] rows[j]).name@) != "mathlib".spec_bytes()
+}
+
+spec fn package_rev(rows: Seq<Package>) -> Option<Seq<char>> {
+    if exists |i:int| unique_mathlib(rows, i) {
+        let i = choose |i:int| unique_mathlib(rows, i);
+        match rows[i].rev { Some(s) => Some(s@), None => None }
+    } else { None }
+}
+
+spec fn host_partitions(rev: Seq<char>, os: Seq<char>, arch: Seq<char>) -> Seq<Seq<char>> {
+    let machine = if arch == "aarch64"@ { "arm64"@ }
+        else if arch == "x86_64"@ || arch == "amd64"@ { "x64"@ } else { arch };
+    let host = os + "-"@ + machine;
+    if host == "darwin-arm64"@ || host == "linux-arm64"@ {
+        seq![rev + "/darwin-arm64"@, rev + "/linux-arm64"@]
+    } else { seq![rev + "/"@ + host] }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (match out { Some(s) => Some(s@), None => None }) == package_rev(packages@),
+))]
+fn manifest_revision(packages: &[Package]) -> Option<&str> {
+    let mut names = Vec::with_capacity(packages.len());
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= packages.len(), names.len() == i,
+            forall|k:int| 0 <= k < i ==> (#[trigger] names@[k])@
+                == vstd::utf8::encode_utf8(packages@[k].name@),
+        decreases packages.len() - i,
+    ))]
+    while i < packages.len() {
+        names.push(packages[i].name.as_str().as_bytes());
+        i += 1;
     }
-    let manifest: Manifest = read(&root.join("lake-manifest.json"))?;
-    let names: Vec<_> = manifest
-        .packages
-        .iter()
-        .map(|p| p.name.as_bytes())
-        .collect();
-    let standalone = module_page::runtime::standalone_partition(root, true, Some(names.len()))?;
-    let resolved =
-        policy::resolved_mathlib(&names).and_then(|i| manifest.packages[i].rev.as_deref());
-    let revision = module_page::compiler_revision(standalone, resolved)?;
-    let machine = platform.machine.to_lowercase();
-    let machine = match machine.as_str() {
-        "aarch64" => "arm64",
-        "x86_64" | "amd64" => "x64",
-        machine => machine,
+    match publication_policy::resolved_mathlib(&names) {
+        Some(index) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|j:int| 0 <= j < packages.len() && j != index implies
+                    vstd::utf8::encode_utf8((#[trigger] packages@[j]).name@) != "mathlib".spec_bytes() by {
+                    assert(names@[j]@ != "mathlib".spec_bytes());
+                }
+                assert(unique_mathlib(packages@, index as int));
+                let k = choose |k:int| unique_mathlib(packages@, k);
+                assert(k == index);
+            }
+            match &packages[index].rev {
+                Some(rev) => Some(rev.as_str()),
+                None => None,
+            }
+        }
+        None => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|k:int| !unique_mathlib(packages@, k) by {
+                    if unique_mathlib(packages@, k) {
+                        assert(names@[k]@ == "mathlib".spec_bytes());
+                        let other = choose|j:int| 0 <= j < names.len() && j != k
+                            && (#[trigger] names@[j])@ == "mathlib".spec_bytes();
+                        assert(vstd::utf8::encode_utf8(packages@[other].name@) == "mathlib".spec_bytes());
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.deep_view() == host_partitions(revision@, system@, machine@),
+))]
+fn environment_partitions(revision: &str, system: &str, machine: &str) -> Vec<String> {
+    let machine = if machine == "aarch64" {
+        "arm64"
+    } else if machine == "x86_64" || machine == "amd64" {
+        "x64"
+    } else {
+        machine
     };
-    let host = format!("{}-{machine}", platform.system.to_lowercase());
-    let partitions = match host.as_str() {
-        "darwin-arm64" | "linux-arm64" => vec![
-            format!("{revision}/darwin-arm64"),
-            format!("{revision}/linux-arm64"),
-        ],
-        _ => vec![format!("{revision}/{host}")],
+    let mut host = system.to_string();
+    host.push_str("-");
+    host.push_str(machine);
+    let mut partitions = Vec::new();
+    let mut first = revision.to_string();
+    if host.as_str() == "darwin-arm64" || host.as_str() == "linux-arm64" {
+        first.push_str("/darwin-arm64");
+        partitions.push(first);
+        let mut second = revision.to_string();
+        second.push_str("/linux-arm64");
+        partitions.push(second);
+    } else {
+        first.push_str("/");
+        first.push_str(host.as_str());
+        partitions.push(first);
+    }
+    partitions
+}
+
+// Every variable and file is sampled once per environment. Checkout and recheck
+// use separate observations, including separate toolchain and manifest reads.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait EnvironmentSource {
+    type Error;
+    type Variable;
+    spec fn observed(&self, name: Seq<char>) -> Self::Variable;
+    spec fn encoded(v: Self::Variable) -> Seq<u8>;
+    spec fn decoded(v: Self::Variable) -> Option<String>;
+    spec fn packages(&self, name: Seq<char>) -> Result<Vec<Package>, Self::Error>;
+    spec fn key(&self, compiler: bool, count: Option<usize>) -> Result<Option<&'static str>, Self::Error>;
+    spec fn trimmed(&self, name: Seq<char>) -> Result<String, Self::Error>;
+    spec fn lowercase(value: Seq<char>) -> String;
+    spec fn failure(message: Seq<char>) -> Self::Error;
+    fn variable(&self, name: &str) -> (v: Self::Variable) ensures v == self.observed(name@);
+    fn bytes(v: &Self::Variable) -> (s: &[u8]) ensures s@ == Self::encoded(*v);
+    fn text(v: Self::Variable) -> (s: Option<String>) ensures s == Self::decoded(v);
+    fn manifest(&self, name: &str) -> (r: Result<Vec<Package>, Self::Error>) ensures r == self.packages(name@);
+    fn standalone(&self, compiler: bool, count: Option<usize>) -> (r: Result<Option<&'static str>, Self::Error>)
+        ensures r == self.key(compiler, count);
+    fn toolchain(&self, name: &str) -> (r: Result<String, Self::Error>) ensures r == self.trimmed(name@);
+    fn lower(s: &str) -> (r: String) ensures r == Self::lowercase(s@);
+    fn error(message: &'static str) -> (e: Self::Error) ensures e == Self::failure(message@);
+}
+
+spec fn env_revision<I: EnvironmentSource>(io: &I) -> Result<Seq<char>, I::Error> {
+    if I::encoded(io.observed("LEAN_PATH"@)).len() != 0
+        || I::encoded(io.observed("LEAN_SRC_PATH"@)).len() != 0
+        || I::encoded(io.observed("LEAN_SYSROOT"@)).len() != 0
+        || I::encoded(io.observed("LEAN_OPTS"@)).len() != 0 {
+        Err(I::failure("overridden compiler environment"@))
+    } else {
+        match io.packages("lake-manifest.json"@) {
+            Err(e) => Err(e),
+            Ok(rows) => match io.key(true, Some(rows.len())) {
+                Err(e) => Err(e),
+                Ok(Some(key)) => Ok(key@),
+                Ok(None) => match package_rev(rows@) {
+                    Some(rev) if module_page::revision(vstd::utf8::encode_utf8(rev)) => Ok(rev),
+                    _ => Err(I::failure("invalid resolved mathlib revision"@)),
+                },
+            },
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait EnvironmentSource {
+    type Error;
+    type Variable;
+    fn variable(&self, name: &str) -> Self::Variable;
+    fn bytes(v: &Self::Variable) -> &[u8];
+    fn text(v: Self::Variable) -> Option<String>;
+    fn manifest(&self, name: &str) -> std::result::Result<Vec<Package>, Self::Error>;
+    fn standalone(
+        &self,
+        compiler: bool,
+        count: Option<usize>,
+    ) -> std::result::Result<Option<&'static str>, Self::Error>;
+    fn toolchain(&self, name: &str) -> std::result::Result<String, Self::Error>;
+    fn lower(s: &str) -> String;
+    fn error(message: &'static str) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    match env_revision(io) {
+        Err(e) => out == Err::<Environment, I::Error>(e),
+        Ok(rev) => match io.trimmed("lean-toolchain"@) {
+            Err(e) => out == Err::<Environment, I::Error>(e),
+            Ok(tool) => match I::decoded(io.observed("ELAN_TOOLCHAIN"@)) {
+                None => out == Err::<Environment, I::Error>(I::failure("invalid ELAN_TOOLCHAIN"@)),
+                Some(elan) => out matches Ok((t, parts, e)) && t == tool && e == elan
+                    && parts.deep_view() == host_partitions(rev, I::lowercase(platform.system@)@,
+                        I::lowercase(platform.machine@)@),
+            },
+        },
+    },
+))]
+fn read_environment<I: EnvironmentSource>(
+    io: &I,
+    platform: Platform,
+) -> std::result::Result<Environment, I::Error> {
+    let path = io.variable("LEAN_PATH");
+    let src = io.variable("LEAN_SRC_PATH");
+    let root = io.variable("LEAN_SYSROOT");
+    let opts = io.variable("LEAN_OPTS");
+    if !publication_policy::unoverridden(
+        I::bytes(&path),
+        I::bytes(&src),
+        I::bytes(&root),
+        I::bytes(&opts),
+    ) {
+        return Err(I::error("overridden compiler environment"));
+    }
+    let packages = io.manifest("lake-manifest.json")?;
+    let key = io.standalone(true, Some(packages.len()))?;
+    let resolved = manifest_revision(&packages);
+    let revision = match module_page::compiler_revision(key, resolved) {
+        Ok(rev) => rev,
+        Err(message) => return Err(I::error(message)),
     };
-    let elan = std::env::var_os("ELAN_TOOLCHAIN").unwrap_or_default();
-    Ok((
-        fs::read_to_string(root.join("lean-toolchain"))?
-            .trim()
-            .to_owned(),
-        partitions,
-        elan.into_string().map_err(|_| "invalid ELAN_TOOLCHAIN")?,
-    ))
+    let machine = I::lower(platform.machine.as_str());
+    let system = I::lower(platform.system.as_str());
+    let partitions = environment_partitions(revision, system.as_str(), machine.as_str());
+    let elan = io.variable("ELAN_TOOLCHAIN");
+    let toolchain = io.toolchain("lean-toolchain")?;
+    match I::text(elan) {
+        Some(name) => Ok((toolchain, partitions, name)),
+        None => Err(I::error("invalid ELAN_TOOLCHAIN")),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct CheckoutFiles<'a>(&'a Path);
+
+#[cfg(not(verus_keep_ghost))]
+impl EnvironmentSource for CheckoutFiles<'_> {
+    type Error = Failure;
+    type Variable = OsString;
+
+    // verus-boundary 080584a603ec03eca5c2da0b4eda399ac73b5aad10a9018084ce867cb731b881 Read one OS variable, treating an unset value as the original empty OsString.
+    fn variable(&self, name: &str) -> OsString {
+        std::env::var_os(name).unwrap_or_default()
+    }
+
+    // verus-boundary a4624be50ce586ce58c6134efa3af4f143b0ea3a1f3834716e5dedc650b7acc1 Borrow the platform encoding of the observed OsString without loss.
+    fn bytes(v: &OsString) -> &[u8] {
+        v.as_encoded_bytes()
+    }
+
+    // verus-boundary bc164acd88031f123cb16f5efe5ba23596ea959c3042fbac29b33d34a34509ea Convert the saved ELAN_TOOLCHAIN value to Unicode with the native OsString conversion.
+    fn text(v: OsString) -> Option<String> {
+        v.into_string().ok()
+    }
+
+    // verus-boundary 97c1face88db11c9ee1573a74693113b9c6c713486d19df687e90df739b88ef6 Read the named manifest at the checkout root using the existing serde schema and return its package rows.
+    fn manifest(&self, name: &str) -> Result<Vec<Package>> {
+        Ok(read::<Manifest>(&self.0.join(name))?.packages)
+    }
+
+    // verus-boundary fae2d4cd663ad49e65997205c861d9ee1576dc6329219b6bac4dce68b45bdc7b Forward the same checkout root, compiler flag and package count to the existing Lake standalone check.
+    fn standalone(&self, compiler: bool, count: Option<usize>) -> Result<Option<&'static str>> {
+        Ok(module_page::runtime::standalone_partition(self.0, compiler, count)?)
+    }
+
+    // verus-boundary 5efee7872cea9ff0eaa7d98ca9a467f0d8ed3dc2b89914896b07ac96ff4b53cc Read the named UTF-8 file relative to the checkout and apply standard whitespace trimming.
+    fn toolchain(&self, name: &str) -> Result<String> {
+        Ok(fs::read_to_string(self.0.join(name))?.trim().to_owned())
+    }
+
+    // verus-boundary 0b77fde0ff08d2b383b0631f5e81bda681ac654315af7b4be19a1205f4dfccfe Apply the standard library Unicode lowercase conversion.
+    fn lower(s: &str) -> String {
+        s.to_lowercase()
+    }
+
+    // verus-boundary 2db49768f0048f27b0b955966f6ccf40bcbcdab44e43f6dc146596a57c5da2bd Box the supplied native error message through the existing refusal conversion.
+    fn error(message: &'static str) -> Failure {
+        message.into()
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 4695f06381ab2994d52f7aff8be47d670d2afe8cca4f6da0bedbca17881cad17 Bind the given checkout root and platform to read_environment, preserving the complete result.
+fn environment(root: &Path, platform: Platform) -> Result<Environment> {
+    read_environment(&CheckoutFiles(root), platform)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -1578,6 +1807,195 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Settings {
+        events: std::cell::RefCell<Vec<String>>,
+        rows: Vec<(&'static str, Option<&'static str>)>,
+        overridden: &'static str,
+        fail: &'static str,
+        invalid_elan: bool,
+    }
+
+    impl EnvironmentSource for Settings {
+        type Error = &'static str;
+        type Variable = Vec<u8>;
+
+        fn variable(&self, name: &str) -> Vec<u8> {
+            self.events.borrow_mut().push(name.to_owned());
+            match name {
+                "ELAN_TOOLCHAIN" if self.invalid_elan => vec![0xff],
+                "ELAN_TOOLCHAIN" => b"custom".to_vec(),
+                key if key == self.overridden => vec![0xff],
+                _ => Vec::new(),
+            }
+        }
+
+        fn bytes(v: &Vec<u8>) -> &[u8] {
+            v
+        }
+
+        fn text(v: Vec<u8>) -> Option<String> {
+            String::from_utf8(v).ok()
+        }
+
+        fn manifest(&self, name: &str) -> std::result::Result<Vec<Package>, Self::Error> {
+            self.events.borrow_mut().push(name.to_owned());
+            if self.fail == "manifest" {
+                return Err("manifest");
+            }
+            Ok(self
+                .rows
+                .iter()
+                .map(|&(name, rev)| Package {
+                    name: name.into(),
+                    rev: rev.map(String::from),
+                })
+                .collect())
+        }
+
+        fn standalone(
+            &self,
+            compiler: bool,
+            count: Option<usize>,
+        ) -> std::result::Result<Option<&'static str>, Self::Error> {
+            assert_eq!((compiler, count), (true, Some(self.rows.len())));
+            self.events.borrow_mut().push("standalone".into());
+            if self.fail == "standalone" {
+                return Err("standalone");
+            }
+            Ok(self.rows.is_empty().then_some("no-packages"))
+        }
+
+        fn toolchain(&self, name: &str) -> std::result::Result<String, Self::Error> {
+            self.events.borrow_mut().push(name.to_owned());
+            if self.fail == "toolchain" {
+                return Err("toolchain");
+            }
+            Ok("lean".to_owned())
+        }
+
+        fn lower(s: &str) -> String {
+            s.to_lowercase()
+        }
+
+        fn error(message: &'static str) -> Self::Error {
+            message
+        }
+    }
+
+    fn platform(system: &str, machine: &str) -> Platform {
+        Platform {
+            system: system.into(),
+            machine: machine.into(),
+        }
+    }
+
+    #[test]
+    fn environment_preserves_partition_order_and_requires_unique_mathlib() {
+        for (os, cpu, expected) in [
+            ("Linux", "AArch64", vec!["darwin-arm64", "linux-arm64"]),
+            ("Darwin", "ARM64", vec!["darwin-arm64", "linux-arm64"]),
+            ("Windows", "AMD64", vec!["windows-x64"]),
+            ("Darwin", "X86_64", vec!["darwin-x64"]),
+            ("Other", "ARM64", vec!["other-arm64"]),
+            ("Linux", "S390x", vec!["linux-s390x"]),
+        ] {
+            let parts = expected
+                .iter()
+                .map(|p| format!("no-packages/{p}"))
+                .collect();
+            assert_eq!(
+                read_environment(&Settings::default(), platform(os, cpu)),
+                Ok(("lean".into(), parts, "custom".into()))
+            );
+        }
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        let valid = ("mathlib", Some(rev));
+        let run = |rows| {
+            read_environment(
+                &Settings {
+                    rows,
+                    ..Settings::default()
+                },
+                platform("Linux", "AMD64"),
+            )
+        };
+        assert_eq!(
+            run(vec![("other", None), valid]),
+            Ok((
+                "lean".into(),
+                vec![format!("{rev}/linux-x64")],
+                "custom".into()
+            ))
+        );
+        for rows in [
+            vec![("other", Some(rev))],
+            vec![valid, valid],
+            vec![("mathlib", None)],
+            vec![("mathlib", Some("invalid"))],
+        ] {
+            assert_eq!(run(rows), Err("invalid resolved mathlib revision"));
+        }
+    }
+
+    #[test]
+    fn environment_rejects_overrides_before_manifest_and_stops_on_standalone_error() {
+        let vars = ["LEAN_PATH", "LEAN_SRC_PATH", "LEAN_SYSROOT", "LEAN_OPTS"];
+        for overridden in vars {
+            let io = Settings {
+                overridden,
+                fail: "manifest",
+                ..Settings::default()
+            };
+            assert_eq!(
+                read_environment(&io, platform("", "")),
+                Err("overridden compiler environment")
+            );
+            assert_eq!(io.events.into_inner(), vars);
+        }
+        for fail in ["manifest", "standalone"] {
+            let io = Settings {
+                fail,
+                ..Settings::default()
+            };
+            assert_eq!(read_environment(&io, platform("", "")), Err(fail));
+            let mut expected = vars.to_vec();
+            expected.push("lake-manifest.json");
+            if fail == "standalone" {
+                expected.push("standalone");
+            }
+            assert_eq!(io.events.into_inner(), expected);
+        }
+    }
+
+    #[test]
+    fn environment_reads_toolchain_before_rejecting_invalid_elan() {
+        for (fail, expected) in [("toolchain", "toolchain"), ("", "invalid ELAN_TOOLCHAIN")] {
+            let io = Settings {
+                fail,
+                invalid_elan: true,
+                ..Settings::default()
+            };
+            assert_eq!(
+                read_environment(&io, platform("Darwin", "arm64")),
+                Err(expected)
+            );
+            assert_eq!(
+                io.events.into_inner(),
+                [
+                    "LEAN_PATH",
+                    "LEAN_SRC_PATH",
+                    "LEAN_SYSROOT",
+                    "LEAN_OPTS",
+                    "lake-manifest.json",
+                    "standalone",
+                    "ELAN_TOOLCHAIN",
+                    "lean-toolchain",
+                ]
+            );
+        }
+    }
 
     struct Script {
         start_error: bool,
