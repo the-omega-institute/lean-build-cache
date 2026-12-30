@@ -236,15 +236,18 @@ trait Directory:Rules{
     fn missing(code:&Self::Code)->(b:bool) ensures b==(*code==Self::noent());
     spec fn boxed(code:Self::Code)->Self::Error;
     fn errno(code:Self::Code)->(e:Self::Error) ensures e==Self::boxed(code);
+    // Finite native enumeration across all nested cursors. Metadata and opening
+    // a handle do not increase the remaining number of successful next calls.
+    spec fn remaining(self)->nat;
     spec fn duplicate(self,root:Self::Handle)->(Self,Read<Self,Self::Handle>);
     fn copy_root(&mut self,root:&Self::Handle)->(r:Read<Self,Self::Handle>)
         ensures (*final(self),r)==old(self).duplicate(*root);
     spec fn opened(self,d:Self::Handle,n:Name)->(Self,Result<Self::Handle,Self::Code>);
     fn open_dir(&mut self,d:&Self::Handle,n:&str)->(r:Result<Self::Handle,Self::Code>)
-        ensures (*final(self),r)==old(self).opened(*d,n@);
+        ensures (*final(self),r)==old(self).opened(*d,n@),final(self).remaining()<=old(self).remaining();
     spec fn observed(self,d:Self::Handle,n:Name)->(Self,Result<Self::Kind,Self::Code>);
     fn stat(&mut self,d:&Self::Handle,n:&str)->(r:Result<Self::Kind,Self::Code>)
-        ensures (*final(self),r)==old(self).observed(*d,n@);
+        ensures (*final(self),r)==old(self).observed(*d,n@),final(self).remaining()<=old(self).remaining();
 }
 spec fn lookup<S:Directory,T>(r:Result<T,S::Code>)->Read<S,Option<T>>{
     match r{
@@ -332,9 +335,132 @@ fn resolve<S: Directory>(s: &mut S, root: &S::Handle, prefix: &str) -> Read<S, O
     }
     Ok(Some(dir))
 }
-#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(s),out)==inspected::<S>(*old(s),*dir,name@)))]
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(s),out)==inspected::<S>(*old(s),*dir,name@),final(s).remaining()<=old(s).remaining()))]
 fn inspect<S: Directory>(s: &mut S, dir: &S::Handle, name: &str) -> Read<S, Option<S::Kind>> {
     optional::<S, S::Kind>(s.stat(dir, name))
+}
+
+type Child<S> = Option<(<S as Directory>::Handle, String)>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Entry:Directory{
+    spec fn directory(kind:Self::Kind)->bool;
+    fn join(prefix:&str,name:&str)->(path:String) ensures path@==prefix@+"/"@+name@;
+    fn is_dir(k:&Self::Kind)->(b:bool) ensures b==Self::directory(*k);
+}
+type Next<S>=Read<S,Option<(<S as Directory>::Handle,Name)>>;
+type Step<S>=(S,Set<Name>,Next<S>);
+spec fn child_view<S:Entry>(r:Read<S,Child<S>>)->Next<S>{
+    match r{Err(e)=>Err(e),Ok(None)=>Ok(None),Ok(Some((h,p)))=>Ok(Some((h,p@)))}
+}
+spec fn entry_path(prefix:Name,name:Name)->Name{
+    if prefix==""@{name}else{prefix+"/"@+name}
+}
+spec fn candidate<S:Entry>(names:Set<Name>,path:Name,k:S::Kind,p:Name,exclude:Seq<String>)->(Set<Name>,Read<S,()>){
+    match matched::<S>(p,path){
+        Err(e)=>(names,Err(e)),
+        Ok(false)=>(names,Ok(())),
+        Ok(true)=>match excluded_by::<S>(exclude,path){
+            Err(e)=>(names,Err(e)),
+            Ok(true)=>(names,Ok(())),
+            Ok(false)=>added::<S>(names,path,k),
+        }
+    }
+}
+spec fn visited<S:Entry>(s:S,d:S::Handle,name:Name,prefix:Name,p:Name,exc:Seq<String>,names:Set<Name>)->Step<S>{
+    if name=="."@ || name==".."@{(s,names,Ok(None))}
+    else{
+        let path=entry_path(prefix,name);
+        let (s,r)=inspected::<S>(s,d,name);
+        match r{
+            Err(e)=>(s,names,Err(e)),
+            Ok(None)=>(s,names,Ok(None)),
+            Ok(Some(k))=>if S::directory(k){
+                match excluded_by::<S>(exc,path+"/"@){
+                    Err(e)=>(s,names,Err(e)),
+                    Ok(true)=>(s,names,Ok(None)),
+                    Ok(false)=>{
+                        let (s,r)=s.opened(d,name);
+                        (s,names,match r{
+                            Err(e)=>Err(S::boxed(e)),
+                            Ok(child)=>Ok(Some((child,path))),
+                        })
+                    }
+                }
+            }else{
+                let (names,r)=candidate::<S>(names,path,k,p,exc);
+                (s,names,match r{Err(e)=>Err(e),Ok(())=>Ok(None)})
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Entry: Directory {
+    fn join(prefix: &str, name: &str) -> String;
+    fn is_dir(k: &Self::Kind) -> bool;
+}
+
+impl Paths {
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (final(found).deep_view(),r)==candidate::<S>(old(found).deep_view(),path@,kind,pattern@,self.exclude@)))]
+    fn consider<S: Entry>(
+        &self,
+        found: &mut Found,
+        path: String,
+        kind: S::Kind,
+        pattern: &str,
+    ) -> Read<S, ()> {
+        if S::matches(pattern, path.as_str())? && !self.excluded::<S>(path.as_str())? {
+            add::<S>(found, path, kind)?;
+        }
+        Ok(())
+    }
+    // Unlike a missing stat entry, failure to open an observed child is fatal.
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(s),final(found).deep_view(),child_view::<S>(r))==visited::<S>(*old(s),*dir,name@,prefix@,pattern@,self.exclude@,old(found).deep_view()),
+        final(s).remaining()<=old(s).remaining(),
+    ))]
+    fn visit<S: Entry>(
+        &self,
+        s: &mut S,
+        dir: &S::Handle,
+        name: &str,
+        prefix: &str,
+        pattern: &str,
+        found: &mut Found,
+    ) -> Read<S, Child<S>> {
+        if name == "." || name == ".." {
+            return Ok(None);
+        }
+        let path = if prefix == "" {
+            name.to_owned()
+        } else {
+            S::join(prefix, name)
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(path@==entry_path(prefix@,name@));
+        }
+        let Some(kind) = inspect(s, dir, name)? else {
+            return Ok(None);
+        };
+        if S::is_dir(&kind) {
+            let nested = S::join(path.as_str(), "");
+            #[cfg(verus_keep_ghost)]
+            proof! {reveal_strlit(""); vstd::assert_seqs_equal!(nested@,path@+"/"@);}
+            if !self.excluded::<S>(nested.as_str())? {
+                let child = match s.open_dir(dir, name) {
+                    Ok(d) => d,
+                    Err(e) => return Err(S::errno(e)),
+                };
+                return Ok(Some((child, path)));
+            }
+        } else {
+            self.consider::<S>(found, path, kind, pattern)?;
+        }
+        Ok(None)
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -455,6 +581,17 @@ pub mod runtime {
         }
     }
 
+    impl Entry for Native {
+        // verus-boundary 992b8f8034fef3ed9801a3a69920114ac50a863e2713a266b90320e45009235c Compare the observed no-follow file type with the rustix directory discriminant.
+        fn is_dir(k: &FileType) -> bool {
+            *k == FileType::Directory
+        }
+        // verus-boundary fc00495e718d0250ea536db7117a4ecacaaf142efbd74309803f4dca280e9bce Format the relative path with the original slash, including the trailing directory marker.
+        fn join(prefix: &str, name: &str) -> String {
+            format!("{prefix}/{name}")
+        }
+    }
+
     impl Paths {
         fn walk(
             &self,
@@ -466,24 +603,10 @@ pub mod runtime {
             for entry in Dir::read_from(dir)? {
                 let entry = entry?;
                 let name = entry.file_name().to_str()?;
-                if matches!(name, "." | "..") {
-                    continue;
-                }
-                let path = if prefix.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{prefix}/{name}")
-                };
-                let Some(kind) = file_type(dir, name)? else {
-                    continue;
-                };
-                if kind == FileType::Directory {
-                    if !self.excluded::<Native>(&format!("{path}/"))? {
-                        let next = File::from(fs::openat(dir, name, DIRECTORY, Mode::empty())?);
-                        self.walk(&next, &path, pattern, found)?;
-                    }
-                } else if matches_glob(pattern, &path)? && !self.excluded::<Native>(&path)? {
-                    add::<Native>(found, path, kind)?;
+                if let Some((next, path)) =
+                    self.visit(&mut Native, dir, name, prefix, pattern, found)?
+                {
+                    self.walk(&next, &path, pattern, found)?;
                 }
             }
             Ok(())
@@ -843,6 +966,96 @@ pub mod runtime {
                 Some(&Errno::ACCESS)
             );
             assert_eq!(s.calls, ["stat 4 entry"; 5]);
+        }
+        impl Entry for Disk {
+            fn is_dir(k: &FileType) -> bool {
+                Native::is_dir(k)
+            }
+            fn join(prefix: &str, name: &str) -> String {
+                Native::join(prefix, name)
+            }
+        }
+        #[test]
+        fn visited_directory_checks_trailing_slash_and_propagates_open_noent() {
+            let mut s = Disk {
+                kind: Some(Ok(FileType::Directory)),
+                open_error: Some(Errno::NOENT),
+                ..Default::default()
+            };
+            let mut found = Found::new();
+            let paths = paths(&[], &["A/omit/**", "A/skip"]);
+            assert_eq!(
+                paths
+                    .visit(&mut s, &5, "omit", "A", "?", &mut found)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                paths
+                    .visit(&mut s, &5, "skip", "A", "?", &mut found)
+                    .unwrap(),
+                Some((6, "A/skip".into()))
+            );
+            let e = paths
+                .visit(&mut s, &5, "bad", "A", "?", &mut found)
+                .unwrap_err();
+            assert_eq!(e.downcast_ref::<Errno>(), Some(&Errno::NOENT));
+            assert_eq!(
+                s.calls,
+                [
+                    "stat 5 omit",
+                    "stat 5 skip",
+                    "open 5 skip",
+                    "stat 5 bad",
+                    "open 5 bad"
+                ]
+            );
+            assert!(found.is_empty());
+        }
+        #[test]
+        fn visited_files_skip_dots_and_disappeared_entries_before_glob_matching() {
+            let mut s = Disk::default();
+            let p = paths(&[], &[]);
+            let mut found = Found::new();
+            for name in [".", ".."] {
+                assert_eq!(
+                    p.visit(&mut s, &2, name, "", "?", &mut found).unwrap(),
+                    None
+                );
+            }
+            assert!(s.calls.is_empty());
+            s.kind = Some(Err(Errno::NOENT));
+            assert_eq!(
+                p.visit(&mut s, &2, "gone", "", "?", &mut found).unwrap(),
+                None
+            );
+            s.kind = Some(Ok(FileType::RegularFile));
+            for (prefix, pattern) in [("", "*.lean"), ("X", "**/*.lean")] {
+                assert_eq!(
+                    p.visit(&mut s, &2, "A.lean", prefix, pattern, &mut found)
+                        .unwrap(),
+                    None
+                );
+            }
+            assert_eq!(found, Found::from(["A.lean".into(), "X/A.lean".into()]));
+        }
+        #[test]
+        fn visited_symlink_is_rejected_only_after_match_and_exclusion() {
+            let mut s = Disk {
+                kind: Some(Ok(FileType::Symlink)),
+                ..Default::default()
+            };
+            let mut found = Found::new();
+            for (pattern, exclude) in [("B", &["?"][..]), ("**", &["A"]), ("**", &[])] {
+                let r = paths(&[], exclude).visit(&mut s, &1, "A", "", pattern, &mut found);
+                if exclude.is_empty() {
+                    assert_eq!(r.unwrap_err().to_string(), "unsafe registered input A")
+                } else {
+                    assert_eq!(r.unwrap(), None);
+                }
+            }
+            assert_eq!(s.calls, ["stat 1 A"; 3]);
+            assert!(found.is_empty());
         }
     }
 }
