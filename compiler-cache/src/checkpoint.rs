@@ -466,9 +466,173 @@ fn matches<R: Records>(record: &R::Value, binding: &R::Value, owner: &R::Value) 
         && R::same(R::field(record, "owner"), owner)
 }
 
+const SOURCE: &str = "checkpoint source observation mismatch";
+const DIFFERENT: &str = "cold Release checkpoint has a different run or attempt";
+const MISSING_RUN: &str = "missing previous run";
+const MISSING_ATTEMPT: &str = "missing previous attempt";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait History: Records {
+    spec fn nil(v: Self::Value) -> bool;
+    spec fn yes(v: Self::Value) -> bool;
+    spec fn verification(scenario: Text, run: Text) -> Self::Value;
+    spec fn put(v: Self::Value, key: Text, value: Self::Value) -> Self::Value;
+    spec fn quoted(value: Text) -> Self::Value;
+
+    fn is_null(v: &Self::Value) -> (ok: bool) ensures ok == Self::nil(*v);
+    fn is_true(v: &Self::Value) -> (ok: bool) ensures ok == Self::yes(*v);
+    fn verify_object(scenario: &str, run: &str) -> (v: Self::Value)
+        ensures v == Self::verification(scenario@, run@);
+    fn duplicate(v: &Self::Value) -> (x: Self::Value) ensures x == *v;
+    fn replace(v: &mut Self::Value, key: &str, value: &str)
+        ensures *final(v) == Self::put(*old(v), key@, Self::quoted(value@));
+    fn replace_in(v: &mut Self::Value, key: &str, nested: &str, value: &str)
+        ensures *final(v) == Self::put(*old(v), key@,
+            Self::put(Self::property(*old(v), key@), nested@, Self::quoted(value@)));
+    fn size(map: &Entries) -> (n: usize) ensures n == Self::ordered(map).len();
+}
+
+spec fn current<R: History>(identity: R::Value, owner: R::Value,
+    reference: Text, scenario: Text, run: Text, attempt: Text) -> bool
+{
+    R::property(identity, "verification"@) == R::verification(scenario, run)
+        && R::string(R::property(owner, "run"@)) == Some(run)
+        && R::string(R::property(owner, "attempt"@)) == Some(attempt)
+        && R::string(R::property(owner, "ref"@)) == Some(reference)
+        && R::property(owner, "commit"@) == R::property(identity, "source_commit"@)
+}
+
+spec fn accepted_prior<R: History>(previous: R::Value, identity: R::Value, owner: R::Value,
+    run: Text, attempt: Text, prev_run: Text, prev_attempt: Text, manual: bool)
+    -> Result<(), R::Error>
+{
+    let prior_binding = R::put(identity, "verification"@,
+        R::put(R::property(identity, "verification"@), "run"@, R::quoted(prev_run)));
+    let prior_owner = R::put(R::put(owner, "run"@, R::quoted(prev_run)),
+        "attempt"@, R::quoted(prev_attempt));
+    let digits = vstd::utf8::encode_utf8(prev_attempt);
+    let now = vstd::utf8::encode_utf8(attempt);
+    let older = precedes(digits, now.skip(first_nonzero(now)));
+    match selection::<R>(previous, false) {
+        Err(e) => Err(e),
+        Ok(map) => if positive(vstd::utf8::encode_utf8(prev_run)) && positive(digits)
+            && original::<R>(previous, prior_binding, prior_owner)
+            && R::ordered(&map).len() > 0
+            && ((run == prev_run && older) || (run != prev_run && manual)) {
+            Ok(())
+        } else { Err(R::message(DIFFERENT@)) },
+    }
+}
+
+spec fn lineage<R: History>(request: R::Value, reference: Text, scenario: Text, run: Text,
+    attempt: Text, manual: bool, restoring: bool) -> Result<(), R::Error>
+{
+    let identity = R::property(request, "binding"@);
+    let owner = R::property(request, "owner"@);
+    let prior = R::property(request, "previous"@);
+    if !current::<R>(identity, owner, reference, scenario, run, attempt) {
+        Err(R::message(SOURCE@))
+    } else if R::nil(prior) {
+        if restoring || R::yes(R::property(request, "has_previous"@)) {
+            Err(R::message(DIFFERENT@))
+        } else { Ok(()) }
+    } else {
+        match R::string(R::property(request, "previous_run"@)) {
+            None => Err(R::message(MISSING_RUN@)),
+            Some(pr) => match R::string(R::property(request, "previous_attempt"@)) {
+                None => Err(R::message(MISSING_ATTEMPT@)),
+                Some(pa) => accepted_prior::<R>(prior, identity, owner, run, attempt, pr, pa, manual),
+            },
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait History: Records {
+    fn is_null(v: &Self::Value) -> bool;
+    fn is_true(v: &Self::Value) -> bool;
+    fn verify_object(scenario: &str, run: &str) -> Self::Value;
+    fn duplicate(v: &Self::Value) -> Self::Value;
+    fn replace(v: &mut Self::Value, key: &str, value: &str);
+    fn replace_in(v: &mut Self::Value, key: &str, nested: &str, value: &str);
+    fn size(map: &Entries) -> usize;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (R::string(R::property(*v, key@)) == Some(expected@)),
+))]
+fn has_text<R: Records>(v: &R::Value, key: &str, expected: &str) -> bool {
+    match R::text(R::field(v, key)) {
+        None => false,
+        Some(s) => s == expected,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == accepted_prior::<R>(*prior, *identity, *owner, run@, attempt@, prev_run@, prev_attempt@, manual),
+))]
+fn previous<R: History>(
+    prior: &R::Value, identity: &R::Value, owner: &R::Value, run: &str, attempt: &str,
+    prev_run: &str, prev_attempt: &str, manual: bool,
+) -> Result<(), R::Error> {
+    let mut prior_binding = R::duplicate(identity);
+    R::replace_in(&mut prior_binding, "verification", "run", prev_run);
+    let mut prior_owner = R::duplicate(owner);
+    R::replace(&mut prior_owner, "run", prev_run);
+    R::replace(&mut prior_owner, "attempt", prev_attempt);
+    // Even if the identity differs, the original digest error takes precedence.
+    if !predecessor(
+        decimal(prev_run) && decimal(prev_attempt),
+        R::same(R::field(prior, "owner"), &prior_owner),
+        has_text::<R>(prior, "state", "resume")
+            && R::same(R::field(prior, "binding"), &prior_binding),
+        R::size(&entries::<R>(prior, false)?) > 0,
+        prev_run == run,
+        earlier(prev_attempt, attempt),
+        manual,
+    ) {
+        return Err(R::error(DIFFERENT));
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == lineage::<R>(*request, reference@, scenario@, run@, attempt@, manual, restoring),
+))]
+fn check_history<R: History>(
+    request: &R::Value, reference: &str, scenario: &str, run: &str, attempt: &str,
+    manual: bool, restoring: bool,
+) -> Result<(), R::Error> {
+    let identity = R::field(request, "binding");
+    let owner = R::field(request, "owner");
+    if !R::same(R::field(identity, "verification"), &R::verify_object(scenario, run))
+        || !has_text::<R>(owner, "run", run)
+        || !has_text::<R>(owner, "attempt", attempt)
+        || !has_text::<R>(owner, "ref", reference)
+        || !R::same(R::field(owner, "commit"), R::field(identity, "source_commit"))
+    {
+        return Err(R::error(SOURCE));
+    }
+    let prior = R::field(request, "previous");
+    if !R::is_null(prior) {
+        let Some(prev_run) = R::text(R::field(request, "previous_run")) else {
+            return Err(R::error(MISSING_RUN));
+        };
+        let Some(prev_attempt) = R::text(R::field(request, "previous_attempt")) else {
+            return Err(R::error(MISSING_ATTEMPT));
+        };
+        previous::<R>(prior, identity, owner, run, attempt, prev_run, prev_attempt, manual)?;
+    } else if restoring || R::is_true(R::field(request, "has_previous")) {
+        return Err(R::error(DIFFERENT));
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{Entries, Environment, Records, Rows, authorize_run, commit, decimal, earlier, entries, env, matches, observer, predecessor};
+    use super::{Entries, Environment, History, Records, Rows, authorize_run, check_history, commit, entries, env, matches, observer};
     use crate::observer_io::{receive, send};
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
@@ -533,6 +697,37 @@ pub mod runtime {
         }
     }
 
+    impl History for Native {
+        // verus-boundary 733866e4763a538378d8fe958b5b6bd0a1e206885571dece70de2e5d04fd52e4 Read the JSON null discriminator.
+        fn is_null(v: &Value) -> bool {
+            v.is_null()
+        }
+        // verus-boundary 22744bc398bbfed09619183822a90da6dd208e383aabe5ecbef582799bd79a6c Compare a serde_json value with boolean true.
+        fn is_true(v: &Value) -> bool {
+            v == true
+        }
+        // verus-boundary 1e6114df2472d37feb55bbfcc558ad9b25e78711473ecf30bc93453b91fbe192 Serialize the observed scenario and run in the original JSON object.
+        fn verify_object(scenario: &str, run: &str) -> Value {
+            json!({"scenario": scenario, "run": run})
+        }
+        // verus-boundary 6e38c40d1175f52a066406d91a751839df55f8f30fa1fcb76cb4e462df475af1 Clone the entire native JSON record.
+        fn duplicate(v: &Value) -> Value {
+            v.clone()
+        }
+        // verus-boundary 7d1359223ef06a3e7533bb533d6a50af00fd963bb989cecd7aa422b4846f636f Assign one native JSON string field using the supplied key.
+        fn replace(v: &mut Value, key: &str, value: &str) {
+            v[key] = json!(value);
+        }
+        // verus-boundary 52ac34e26dca2561b6844c52979ef3d87d0863e7c1e2cdfcf8b5d65677b95e21 Assign one nested native JSON string using the two supplied keys.
+        fn replace_in(v: &mut Value, key: &str, nested: &str, value: &str) {
+            v[key][nested] = json!(value);
+        }
+        // verus-boundary 94827e7af9724ebcc4de336cc74763e4358d84a0a5f1cb8449e47a1021038844 Read the length of the native ordered map.
+        fn size(map: &Entries) -> usize {
+            map.len()
+        }
+    }
+
     fn sequence(
         reader: &mut impl BufRead,
         writer: &mut impl Write,
@@ -551,41 +746,8 @@ pub mod runtime {
         let owner = &request["owner"];
         let run = env(&mut io, "GITHUB_RUN_ID");
         let attempt = env(&mut io, "GITHUB_RUN_ATTEMPT");
-        if identity["verification"] != json!({"scenario": scenario, "run": run})
-            || owner["run"] != run
-            || owner["attempt"] != attempt
-            || owner["ref"] != reference
-            || owner["commit"] != identity["source_commit"]
-        {
-            return Err("checkpoint source observation mismatch".into());
-        }
+        check_history::<Native>(&request, &reference, &scenario, &run, &attempt, manual, restoring)?;
         let prior = &request["previous"];
-        if !prior.is_null() {
-            let previous_run = request["previous_run"]
-                .as_str()
-                .ok_or("missing previous run")?;
-            let previous_attempt = request["previous_attempt"]
-                .as_str()
-                .ok_or("missing previous attempt")?;
-            let mut prior_binding = identity.clone();
-            prior_binding["verification"]["run"] = json!(previous_run);
-            let mut prior_owner = owner.clone();
-            prior_owner["run"] = json!(previous_run);
-            prior_owner["attempt"] = json!(previous_attempt);
-            if !predecessor(
-                decimal(previous_run) && decimal(previous_attempt),
-                prior["owner"] == prior_owner,
-                prior["state"] == "resume" && prior["binding"] == prior_binding,
-                !entries::<Native>(prior, false)?.is_empty(),
-                previous_run == run,
-                earlier(previous_attempt, &attempt),
-                manual,
-            ) {
-                return Err("cold Release checkpoint has a different run or attempt".into());
-            }
-        } else if restoring || request["has_previous"] == true {
-            return Err("cold Release checkpoint has a different run or attempt".into());
-        }
         let selection = if restoring {
             entries::<Native>(prior, true)?
         } else {
@@ -675,7 +837,7 @@ pub mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use super::super::{branch_suffix, hex, manual};
+        use super::super::{branch_suffix, decimal, earlier, hex, manual};
 
         #[test]
         fn reference_uses_one_nonempty_ascii_segment_between_fixed_parts() {
@@ -868,6 +1030,76 @@ pub mod runtime {
             }
             assert!(!matches::<Native>(&json!({"state":"RESUME"}), &Value::Null, &Value::Null));
             assert!(matches::<Native>(&json!({"state":"resume"}), &Value::Null, &Value::Null));
+        }
+
+        fn request(run: &str, attempt: &str) -> Value {
+            let owner = json!({"run":"17","attempt":"0003","ref":REF,"commit":SHA,"other":5});
+            let binding = json!({"source_commit":SHA,"verification":{"run":"17","scenario":"release-none"},"x":1});
+            let mut prior = json!({"owner":owner,"binding":binding,"state":"resume","entries":{"a":"1".repeat(64)}});
+            prior["owner"]["run"] = json!(run);
+            prior["owner"]["attempt"] = json!(attempt);
+            prior["binding"]["verification"]["run"] = json!(run);
+            json!({"owner":owner,"binding":binding,"previous":prior,"previous_run":run,"previous_attempt":attempt})
+        }
+
+        fn check(req: &Value, manual: bool, restoring: bool) -> std::result::Result<(), String> {
+            check_history::<Native>(req, REF, "release-none", "17", "0003", manual, restoring)
+                .map_err(|e| e.to_string())
+        }
+
+        #[test]
+        fn history_requires_earlier_same_run_or_validated_manual_cross_run() {
+            for (run, attempt, manual, ok) in [
+                ("17", "2", false, true), ("17", "3", true, false), ("17", "4", false, false),
+                ("17", "02", false, false), ("17", "0", true, false), ("017", "1", true, false),
+                ("18", "9", false, false), ("18", "9", true, true), ("0", "1", true, false),
+            ] {
+                let req = request(run, attempt);
+                for restore in [true, false] {
+                    assert_eq!(check(&req, manual, restore).is_ok(), ok, "{run} {attempt} {manual}");
+                }
+            }
+            let mut req = request("17", "1");
+            req["previous"] = Value::Null;
+            assert!(check(&req, false, false).is_ok());
+            assert!(check(&req, true, true).is_err());
+            req["has_previous"] = json!(true);
+            assert!(check(&req, false, false).is_err());
+            req["has_previous"] = json!("true");
+            assert!(check(&req, false, false).is_ok());
+        }
+
+        #[test]
+        fn history_keeps_current_source_errors_before_missing_prior_fields_and_bad_digests() {
+            let mut req = request("17", "2");
+            req["previous_attempt"] = Value::Null;
+            req["previous_run"] = Value::Null;
+            req["previous"]["owner"] = Value::Null;
+            req["previous"]["entries"]["a"] = json!("?");
+            for path in ["/binding/verification/scenario", "/binding/verification/run",
+                "/owner/run", "/owner/attempt", "/owner/ref", "/owner/commit", "/binding/source_commit"] {
+                let mut bad = req.clone();
+                *bad.pointer_mut(path).unwrap() = json!("other");
+                assert_eq!(check(&bad, false, true).unwrap_err(), "checkpoint source observation mismatch");
+            }
+            assert_eq!(check(&req, false, true).unwrap_err(), "missing previous run");
+            req["previous_run"] = json!("17");
+            assert_eq!(check(&req, false, true).unwrap_err(), "missing previous attempt");
+            req["previous_attempt"] = json!("2");
+            assert_eq!(check(&req, false, true).unwrap_err(), "invalid checkpoint digest");
+        }
+
+        #[test]
+        fn previous_rewrites_only_run_and_attempt_and_requires_nonempty_entries() {
+            let req = request("7", "1");
+            assert!(check(&req, true, true).is_ok());
+            for path in ["/binding/x", "/binding/source_commit", "/binding/verification/run",
+                "/owner/run", "/owner/attempt", "/owner/other", "/state", "/entries"] {
+                let mut bad = req.clone();
+                *bad["previous"].pointer_mut(path).unwrap() = json!({});
+                assert_eq!(check(&bad, true, true).unwrap_err(),
+                    "cold Release checkpoint has a different run or attempt", "{path}");
+            }
         }
     }
 }
