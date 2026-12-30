@@ -658,6 +658,75 @@ impl Paths {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Inventory:Pattern{
+    spec fn absent(pattern:Name)->Self::Error;
+    fn unregistered(pattern:&str)->(e:Self::Error) ensures e==Self::absent(pattern@);
+    fn count(names:&Found)->(n:usize) ensures n==names.deep_view().len(),(n>0)==(names.deep_view()!=Set::<Name>::empty());
+    fn extend(names:&mut Found,more:Found) ensures final(names).deep_view()==old(names).deep_view().union(more.deep_view());
+}
+type InventoryResult<S>=(S,Read<S,Set<Name>>);
+spec fn expanded<S:Inventory>(s:S,root:S::Handle,items:Seq<Item>,exc:Seq<String>,names:Set<Name>)->Option<InventoryResult<S>>
+    decreases items.len()
+{
+    if items.len()==0{Some((s,Ok(names)))}
+    else{
+        let item=items[0];
+        match searched::<S>(s,root,item.pattern@,exc){
+            None=>None,
+            Some((t,_,Err(e)))=>Some((t,Err(e))),
+            Some((t,found,Ok(())))=>if !item.optional && found==Set::<Name>::empty(){
+                Some((t,Err(S::absent(item.pattern@))))
+            }else{expanded::<S>(t,root,items.drop_first(),exc,names.union(found))}
+        }
+    }
+}
+spec fn expansion<S:Inventory>(s:S,root:S::Handle,paths:Paths)->Option<InventoryResult<S>>{
+    expanded::<S>(s,root,paths.include@,paths.exclude@,Set::empty())
+}
+spec fn inventory_view<S:Inventory>(r:Read<S,Found>)->Read<S,Set<Name>>{
+    match r{Err(e)=>Err(e),Ok(names)=>Ok(names.deep_view())}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Inventory: Pattern {
+    fn unregistered(pattern: &str) -> Self::Error;
+    fn count(names: &Found) -> usize;
+    fn extend(names: &mut Found, more: Found);
+}
+impl Paths {
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        Some((*final(s),inventory_view::<S>(r)))==expansion::<S>(*old(s),*root,*self)
+    ))]
+    fn expand<S: Inventory>(&self, s: &mut S, root: &S::Handle) -> Read<S, Found> {
+        let mut result = Found::new();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_sets_equal!(result.deep_view(),Set::<Name>::empty());
+        assert(self.include@.skip(0)==self.include@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=self.include.len(),expansion::<S>(*old(s),*root,*self)==expanded::<S>(*s,*root,self.include@.skip(i as int),self.exclude@,result.deep_view()),
+            decreases self.include.len()-i,
+        ))]
+        while i < self.include.len() {
+            let item = &self.include[i];
+            let mut found = Found::new();
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(self.include@.skip(i as int).drop_first()==self.include@.skip(i+1));}
+            #[cfg(verus_keep_ghost)]
+            proof! {vstd::assert_sets_equal!(found.deep_view(),Set::<Name>::empty());}
+            self.search(s, root, &item.pattern, &mut found)?;
+            if !registration(item.optional, S::count(&found)) {
+                return Err(S::unregistered(item.pattern.as_str()));
+            }
+            S::extend(&mut result, found);
+            i += 1;
+        }
+        Ok(result)
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -667,12 +736,7 @@ pub mod runtime {
         io::Errno,
     };
     use serde::{Deserialize, Deserializer};
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        error::Error,
-        fs::File,
-        process::ExitCode,
-    };
+    use std::{collections::BTreeMap, error::Error, fs::File, process::ExitCode};
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     const MANIFEST: &str = "lean-report-inputs.json";
     const LOADER: &str = "tools/scripts/report/lean-report-selection.py";
@@ -813,19 +877,18 @@ pub mod runtime {
             p.rsplit_once('/')
         }
     }
-    impl Paths {
-        fn expand(&self, root: &File) -> Result<BTreeSet<String>> {
-            let mut result = BTreeSet::new();
-            for item in &self.include {
-                let mut found = BTreeSet::new();
-                let pattern = &item.pattern;
-                self.search(&mut Native, root, pattern, &mut found)?;
-                if !registration(item.optional, found.len()) {
-                    return Err(format!("missing required registration {pattern}").into());
-                }
-                result.extend(found);
-            }
-            Ok(result)
+    impl Inventory for Native {
+        // verus-boundary 3386133e1b25723fa4538e20369266b5670c541fb8e81f4158df7b7c6b479249 Format the missing authored pattern in the original registration diagnostic.
+        fn unregistered(pattern: &str) -> Self::Error {
+            format!("missing required registration {pattern}").into()
+        }
+        // verus-boundary 545c0c51382bcc9dc2db5903ac140277e27c2221fa9feacbb532b2d8ac80ac2e Read the cardinality of this native ordered set.
+        fn count(names: &Found) -> usize {
+            names.len()
+        }
+        // verus-boundary 4360e762d132c32f878be7eb72b95a63488b024bc4352e12f1c9c939e7773c07 Merge the current match set using the original BTreeSet ownership transfer.
+        fn extend(names: &mut Found, more: Found) {
+            names.extend(more);
         }
     }
 
@@ -872,7 +935,10 @@ pub mod runtime {
         if let Some(execution) = data.report_execution {
             if execution.toolchain != "lean-toolchain"
                 || !data.config_inputs.required("lean-toolchain")
-                || !data.config_inputs.expand(&root)?.contains("lean-toolchain")
+                || !data
+                    .config_inputs
+                    .expand(&mut Native, &root)?
+                    .contains("lean-toolchain")
                 || !exact(&execution.tools, &["lake", "lean"])
                 || !exact(&execution.platform, &["system", "machine"])
                 || !exact(
@@ -892,11 +958,11 @@ pub mod runtime {
             return Err("missing report execution contract".into());
         }
         if require_execution {
-            report.expand(&root)?;
-            data.inspector_sources.expand(&root)?;
+            report.expand(&mut Native, &root)?;
+            data.inspector_sources.expand(&mut Native, &root)?;
             if let Some(paths) = &data.dependency_sources {
                 if paths
-                    .expand(&root)?
+                    .expand(&mut Native, &root)?
                     .iter()
                     .any(|path| !path.ends_with(".lean"))
                 {
@@ -905,7 +971,7 @@ pub mod runtime {
             }
         }
         let mut modules = BTreeMap::new();
-        for path in data.report_modules.expand(&root)? {
+        for path in data.report_modules.expand(&mut Native, &root)? {
             let stem = path.strip_suffix(".lean");
             let name = stem.unwrap_or_default().replace('/', ".");
             if !unique_module(stem.is_some(), modules.contains_key(&name)) {
@@ -1402,6 +1468,59 @@ pub mod runtime {
             p.search(&mut s, &0, &"D*/A/*.lean".into(), &mut found)
                 .unwrap();
             assert_eq!(s.calls, ["clone 0", "list 1", "next"]);
+        }
+        impl Inventory for Disk {
+            fn unregistered(pattern: &str) -> Self::Error {
+                Native::unregistered(pattern)
+            }
+            fn count(names: &Found) -> usize {
+                Native::count(names)
+            }
+            fn extend(names: &mut Found, more: Found) {
+                Native::extend(names, more)
+            }
+        }
+        #[test]
+        fn expansion_requires_each_nonoptional_pattern_even_after_prior_matches() {
+            let mut s = Disk {
+                kind: Some(Ok(FileType::RegularFile)),
+                ..Default::default()
+            };
+            let p = paths(
+                &[("A", false), ("B", true), ("B", false), ("C", false)],
+                &["B"],
+            );
+            assert_eq!(
+                p.expand(&mut s, &0).unwrap_err().to_string(),
+                "missing required registration B"
+            );
+            assert_eq!(s.calls, ["clone 0", "stat 1 A"]);
+            s.calls.clear();
+            s.kind = Some(Err(Errno::NOENT));
+            let p = paths(&[("A", true), ("B", false), ("C", false)], &[]);
+            assert_eq!(
+                p.expand(&mut s, &0).unwrap_err().to_string(),
+                "missing required registration B"
+            );
+            assert_eq!(s.calls, ["clone 0", "stat 1 A", "clone 0", "stat 1 B"]);
+        }
+        #[test]
+        fn expansion_unions_overlaps_and_propagates_optional_lookup_errors() {
+            let mut s = Disk::default();
+            assert!(paths(&[], &[]).expand(&mut s, &0).unwrap().is_empty());
+            s.kind = Some(Ok(FileType::RegularFile));
+            s.rows
+                .push_back(Ok(vec![Ok(b"B".to_vec()), Ok(b"A".to_vec())]));
+            let p = paths(&[("A", false), ("*", false), ("B", false)], &[]);
+            let found = p.expand(&mut s, &0).unwrap();
+            assert_eq!(found.into_iter().collect::<Vec<_>>(), ["A", "B"]);
+            s.kind = Some(Err(Errno::ACCESS));
+            let p = paths(&[("X", true), ("Y", false)], &[]);
+            assert_eq!(
+                p.expand(&mut s, &0).unwrap_err().downcast_ref::<Errno>(),
+                Some(&Errno::ACCESS)
+            );
+            assert_eq!(s.calls.last().unwrap(), "stat 1 X");
         }
     }
 }
