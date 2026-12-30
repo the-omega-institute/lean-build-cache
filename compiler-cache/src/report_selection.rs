@@ -830,6 +830,49 @@ fn load<S: Declaration>(s: &mut S, root: &S::Handle) -> Read<S, Option<Manifest>
     Ok(Some(s.decode(file)?))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn path_check<S:Rules>(paths:Paths)->Read<S,()>{
+    checked::<S>(paths.include@,paths.exclude@)
+}
+spec fn first_error<E>(a:Result<(),E>,b:Result<(),E>)->Result<(),E>{
+    match a{Err(e)=>Err(e),Ok(())=>b}
+}
+spec fn validated<S:Declaration>(m:Manifest)->Read<S,()>{
+    let report=m.producer_scopes.lean_report;
+    if m.schema_version!=1 || !wanted(report.include@,MANIFEST@) || !wanted(report.include@,LOADER@){
+        Err(S::failure("invalid report declaration or producer registrations"@))
+    }else{
+        let a=path_check::<S>(m.report_modules);
+        let b=first_error(a,path_check::<S>(m.inspector_sources));
+        let c=first_error(b,path_check::<S>(m.config_inputs));
+        let d=first_error(c,path_check::<S>(report));
+        let e=first_error(d,path_check::<S>(m.producer_scopes.scribe_content));
+        match m.dependency_sources{Some(paths)=>first_error(e,path_check::<S>(paths)),None=>e}
+    }
+}
+}
+impl Manifest {
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==validated::<S>(*self)))]
+    fn validate<S: Declaration>(&self) -> Read<S, ()> {
+        let report = &self.producer_scopes.lean_report;
+        if self.schema_version != 1 || !report.required(MANIFEST) || !report.required(LOADER) {
+            return Err(S::error(
+                "invalid report declaration or producer registrations",
+            ));
+        }
+        self.report_modules.check::<S>()?;
+        self.inspector_sources.check::<S>()?;
+        self.config_inputs.check::<S>()?;
+        report.check::<S>()?;
+        self.producer_scopes.scribe_content.check::<S>()?;
+        if let Some(paths) = &self.dependency_sources {
+            paths.check::<S>()?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1001,21 +1044,7 @@ pub mod runtime {
             return Ok(None);
         };
         let report = &data.producer_scopes.lean_report;
-        if data.schema_version != 1 || !report.required(MANIFEST) || !report.required(LOADER) {
-            return Err("invalid report declaration or producer registrations".into());
-        }
-        for paths in [
-            &data.report_modules,
-            &data.inspector_sources,
-            &data.config_inputs,
-            report,
-            &data.producer_scopes.scribe_content,
-        ]
-        .into_iter()
-        .chain(data.dependency_sources.as_ref())
-        {
-            paths.check::<Native>()?;
-        }
+        data.validate::<Native>()?;
         if let Some(execution) = data.report_execution {
             if execution.toolchain != "lean-toolchain"
                 || !data.config_inputs.required("lean-toolchain")
@@ -1714,6 +1743,67 @@ pub mod runtime {
                     ][..n]
                 );
             }
+        }
+        fn declared() -> Manifest {
+            serde_json::from_value(manifest()).unwrap()
+        }
+        #[test]
+        fn producer_must_register_both_exact_names_before_any_glob_validation() {
+            let mut m = declared();
+            m.report_modules = paths(&[("?", false)], &[]);
+            for report in [
+                paths(&[(MANIFEST, false), (LOADER, true)], &[]),
+                paths(&[(MANIFEST, true), (LOADER, false)], &[]),
+                paths(&[("**", false)], &[]),
+            ] {
+                m.producer_scopes.lean_report = report;
+                assert_eq!(
+                    m.validate::<Native>().unwrap_err().to_string(),
+                    "invalid report declaration or producer registrations"
+                );
+            }
+            m.producer_scopes.lean_report = declared().producer_scopes.lean_report;
+            m.schema_version = 2;
+            assert_eq!(
+                m.validate::<Native>().unwrap_err().to_string(),
+                "invalid report declaration or producer registrations"
+            );
+        }
+        #[test]
+        fn declaration_checks_all_six_sections_in_authored_priority_order() {
+            let mut m = declared();
+            assert!(m.validate::<Native>().is_ok());
+            m.report_modules.exclude.push("modules?".into());
+            m.inspector_sources.exclude.push("inspector?".into());
+            m.config_inputs.exclude.push("config?".into());
+            m.producer_scopes.lean_report.exclude.push("report?".into());
+            m.producer_scopes
+                .scribe_content
+                .exclude
+                .push("scribe?".into());
+            m.dependency_sources = Some(paths(&[], &["dependency?"]));
+            for field in [
+                "modules",
+                "inspector",
+                "config",
+                "report",
+                "scribe",
+                "dependency",
+            ] {
+                assert_eq!(
+                    m.validate::<Native>().unwrap_err().to_string(),
+                    format!("unsafe report_modules pattern \"{field}?\"")
+                );
+                match field {
+                    "modules" => m.report_modules.exclude.clear(),
+                    "inspector" => m.inspector_sources.exclude.clear(),
+                    "config" => m.config_inputs.exclude.clear(),
+                    "report" => m.producer_scopes.lean_report.exclude.clear(),
+                    "scribe" => m.producer_scopes.scribe_content.exclude.clear(),
+                    _ => m.dependency_sources = Some(paths(&[], &[])),
+                }
+            }
+            assert!(m.validate::<Native>().is_ok());
         }
     }
 }
