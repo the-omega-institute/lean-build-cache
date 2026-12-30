@@ -46,6 +46,12 @@ type Reply<P, T> = Result<T, <P as Port>::Error>;
 verus! {
 trait Port:Sized{
     type Error;
+    spec fn written(self,text:Seq<char>)->(Self,Reply<Self,()>);
+    spec fn flushed(self)->(Self,Reply<Self,()>);
+    fn write_line(&mut self,command:&str)->(r:Reply<Self,()>)
+        ensures (*final(self),r)==old(self).written(command@.push('\n'));
+    fn flush(&mut self)->(r:Reply<Self,()>)
+        ensures (*final(self),r)==old(self).flushed();
     spec fn line(self)->(Self,Reply<Self,(usize,String)>);
     spec fn decoded(text:Seq<char>)->Reply<Self,Observation>;
     spec fn message(text:Seq<char>)->Self::Error;
@@ -64,6 +70,8 @@ spec fn received<P:Port>(p:P)->(P,Reply<P,Observation>){
 #[cfg(not(verus_keep_ghost))]
 trait Port: Sized {
     type Error;
+    fn write_line(&mut self, command: &str) -> Reply<Self, ()>;
+    fn flush(&mut self) -> Reply<Self, ()>;
     fn read(&mut self) -> Reply<Self, (usize, String)>;
     fn decode(text: &str) -> Reply<Self, Observation>;
     fn error(text: &'static str) -> Self::Error;
@@ -78,6 +86,23 @@ fn receive<P: Port>(p: &mut P) -> Reply<P, Observation> {
         return Err(P::error(LOST));
     }
     P::decode(line.as_str())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn sent<P:Port>(p:P,command:Seq<char>)->(P,Reply<P,()>){
+    let (p,r)=p.written(command.push('\n'));
+    match r{
+        Err(e)=>(p,Err(e)),
+        Ok(())=>p.flushed(),
+    }
+}
+}
+// Commands are bare lines. Each must reach the peer before we read again.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(p),r)==sent(*old(p),command@)))]
+fn send<P: Port>(p: &mut P, command: &str) -> Reply<P, ()> {
+    p.write_line(command)?;
+    p.flush()
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -108,11 +133,14 @@ pub mod runtime {
         fn error(text: &'static str) -> Self::Error {
             text.into()
         }
-    }
-
-    fn send(output: &mut impl Write, command: &str) -> io::Result<()> {
-        writeln!(output, "{command}")?;
-        output.flush()
+        // verus-boundary 3e1b91139496bf37cc8df2a5321a0e5297ff91d171819ce9ebe7297e44a0f360 Write one literal command and one LF through the original writeln! call.
+        fn write_line(&mut self, command: &str) -> Reply<Self, ()> {
+            Ok(writeln!(self.output, "{command}")?)
+        }
+        // verus-boundary 3d7f19c951b7c85fd681e04da108ce1630175d843c7e812dac0f13607ef7317d Forward the output stream's flush result without retrying.
+        fn flush(&mut self) -> Reply<Self, ()> {
+            Ok(self.output.flush()?)
+        }
     }
 
     fn sequence() -> Result<(), Box<dyn std::error::Error>> {
@@ -131,7 +159,7 @@ pub mod runtime {
         if tag.is_empty() || archive == 0 {
             return Err("empty staged verification snapshot".into());
         }
-        send(&mut wire.output, "upload-draft")?;
+        send(&mut wire, "upload-draft")?;
         let Observation::Draft {
             id,
             tag: actual,
@@ -144,7 +172,7 @@ pub mod runtime {
         if !identified {
             return Err("uploaded Release draft identity is unavailable".into());
         }
-        send(&mut wire.output, "restore-scoped")?;
+        send(&mut wire, "restore-scoped")?;
         let Observation::Scoped {
             modules,
             bytes,
@@ -159,14 +187,14 @@ pub mod runtime {
         if !identical {
             return Err("scoped restore bytes differ from the producer".into());
         }
-        send(&mut wire.output, "restore-full")?;
+        send(&mut wire, "restore-full")?;
         let Observation::Restored { installed } = receive(&mut wire)? else {
             return Err("expected the full verification restore".into());
         };
         if !promote_verification(identified, modules, bytes, archive, identical, installed) {
             return Err("native verification did not install the remote build".into());
         }
-        send(&mut wire.output, "promote")?;
+        send(&mut wire, "promote")?;
         let Observation::Published {
             tag: actual,
             draft,
@@ -188,7 +216,7 @@ pub mod runtime {
             physical,
             previous.as_bytes(),
         );
-        send(&mut wire.output, if retire { "retire" } else { "finish" })?;
+        send(&mut wire, if retire { "retire" } else { "finish" })?;
         Ok(())
     }
 
@@ -275,6 +303,63 @@ pub mod runtime {
                 err.downcast_ref::<io::Error>().unwrap().kind(),
                 io::ErrorKind::InvalidData
             );
+        }
+        #[derive(Default)]
+        struct Output {
+            bytes: Vec<u8>,
+            flushes: Vec<usize>,
+            write_fail: bool,
+            flush_fail: Option<usize>,
+        }
+        impl Write for Output {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.write_fail {
+                    return Err(io::Error::other("write failed"));
+                }
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.flushes.push(self.bytes.len());
+                if self.flush_fail == Some(self.flushes.len()) {
+                    return Err(io::Error::other("flush failed"));
+                }
+                Ok(())
+            }
+        }
+        fn stream(input: &[u8]) -> Wire<&[u8], Output> {
+            Wire {
+                input,
+                output: Output::default(),
+            }
+        }
+        #[test]
+        fn send_writes_bare_commands_with_one_lf_and_flushes_each_line() {
+            let mut io = stream(b"unread");
+            send(&mut io, "upload-draft").unwrap();
+            send(&mut io, "restore-scoped").unwrap();
+            assert_eq!(io.output.bytes, b"upload-draft\nrestore-scoped\n");
+            assert_eq!(io.output.flushes, [13, 28]);
+            assert_eq!(io.input, b"unread");
+        }
+        #[test]
+        fn send_never_flushes_a_failed_write_and_returns_the_first_flush_error() {
+            let mut io = stream(b"");
+            io.output.write_fail = true;
+            io.output.flush_fail = Some(1);
+            assert_eq!(
+                send(&mut io, "promote").unwrap_err().to_string(),
+                "write failed"
+            );
+            assert!(io.output.flushes.is_empty());
+            assert!(io.output.bytes.is_empty());
+            io.output.write_fail = false;
+            assert_eq!(
+                send(&mut io, "promote").unwrap_err().to_string(),
+                "flush failed"
+            );
+            assert_eq!(io.output.bytes, b"promote\n");
+            assert_eq!(io.output.flushes, [8]);
         }
     }
 }
