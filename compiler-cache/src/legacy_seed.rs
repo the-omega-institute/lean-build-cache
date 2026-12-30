@@ -2,7 +2,8 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary aa5b82d1a2ef36504372040d437dd44605732535187588ae4a2904f7ea4cfd8b Embed the original index observer and its call with include_str! and concat!.
 fn wire_reader() -> &'static str {
     concat!(
         include_str!("python_json_wire.py"),
@@ -10,7 +11,8 @@ fn wire_reader() -> &'static str {
     )
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 13ac4f5c7bd7a321bc83b04bf782e9314139793f3135ac3bed7676a93ad14314 Embed the original checkout observer and its call with include_str! and concat!.
 fn identity_wire_reader() -> &'static str {
     concat!(
         include_str!("python_json_wire.py"),
@@ -18,7 +20,8 @@ fn identity_wire_reader() -> &'static str {
     )
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary a8e6df907944fa76e5a1997eb7c05a4c870b7b91215b4b22179071ef95f74750 Embed the original restore planner and its call with include_str! and concat!.
 fn plan_wire_reader() -> &'static str {
     concat!(
         include_str!("python_json_wire.py"),
@@ -26,7 +29,8 @@ fn plan_wire_reader() -> &'static str {
     )
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 1b1dee1e244ed250a638460c7762009369109bb9057837e5fbfe74fa56e845af Embed the original installer and planner with include_str! and concat!.
 fn install_reader() -> &'static str {
     concat!(
         include_str!("actions_install.py"),
@@ -130,6 +134,7 @@ fn scoped_and_unscoped_restore_membership() {
 
 #[cfg(any(test, verus_keep_ghost))]
 #[cfg_attr(verus_keep_ghost, verifier::external)]
+// verus-boundary 0adf69785a356069456d11b23d60130f784b8a9930ab3d2eaa904b91b55bebd9 Embed the original command suite as test data via include_str!.
 fn seed_fixtures() -> &'static str {
     include_str!("../tests/legacy_seed.py")
 }
@@ -148,10 +153,166 @@ fn command_layout_sizes_match_seed_policy() {
 }
 
 #[cfg(not(verus_keep_ghost))]
+use serde::{Deserialize, Serialize};
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize, Serialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+struct Owner {
+    commit: String,
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "ref"))]
+    reference: String,
+    run: String,
+    attempt: String,
+}
+const DEV: &str = "refs/heads/dev";
+const INTEGRATION: &str = "refs/heads/integration-";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn positive(b:Seq<u8>)->bool{b.len()>0 && b[0]!=48 && forall|i:int|0<=i<b.len()==>48<=#[trigger]b[i]<=57}
+spec fn allowed(c:u8)->bool{
+    48<=c<=57 || 65<=c<=90 || 97<=c<=122 || c==46 || c==95 || c==47 || c==45
+}
+spec fn reference_view(t:Seq<char>)->bool{
+    let b=vstd::utf8::encode_utf8(t);
+    let p=INTEGRATION.spec_bytes();
+    t==DEV@ || (p.is_prefix_of(b) && p.len()<b.len() &&
+        forall |i:int|p.len()<=i<b.len()==>allowed(#[trigger] b[i]))
+}
+spec fn lower_hex(b:Seq<u8>,n:int)->bool{
+    b.len()==n && forall|i:int|0<=i<b.len()==>(48<=#[trigger] b[i]<=57 || 97<=b[i]<=102)
+}
+spec fn owned(o:&Owner)->bool{
+    lower_hex(vstd::utf8::encode_utf8(o.commit@),40) && reference_view(o.reference@)
+    && positive(vstd::utf8::encode_utf8(o.run@)) && positive(vstd::utf8::encode_utf8(o.attempt@))
+}
+spec fn segment(b:Seq<u8>,start:int,end:int)->bool{
+    start<end && !(end==start+1 && b[start]==46) && !(end==start+2 && b[start]==46 && b[start+1]==46)
+}
+// Read one byte at a time. A slash ends the current component, including
+// an empty one. At end of input the final component is checked the same way.
+spec fn components(b:Seq<u8>,start:int,i:int)->bool decreases b.len()-i{
+    if i>=b.len(){segment(b,start,i)}
+    else if b[i]==47{segment(b,start,i) && components(b,i+1,i+1)}
+    else{components(b,start,i+1)}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==positive(value.spec_bytes())))]
+fn decimal(value: &str) -> bool {
+    let b = value.as_bytes();
+    if b.is_empty() || b[0] == b'0' {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant b@==value.spec_bytes(),i<=b.len(),forall|j:int|0<=j<i==>48<=#[trigger]b@[j]<=57,
+        decreases b.len()-i,
+    ))]
+    while i < b.len() {
+        if b[i] < b'0' || b[i] > b'9' {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(!positive(b@));}
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==lower_hex(b@,n as int)))]
+fn hexadecimal(b: &[u8], n: usize) -> bool {
+    if b.len() != n {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=b.len(),forall |j:int|0<=j<i==>(48<=#[trigger] b@[j]<=57 || 97<=b@[j]<=102),
+        decreases b.len()-i,
+    ))]
+    while i < b.len() {
+        let c = b[i];
+        if !((c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==allowed(c)))]
+fn suffix_byte(c: u8) -> bool {
+    c >= b'0' && c <= b'9'
+        || c >= b'A' && c <= b'Z'
+        || c >= b'a' && c <= b'z'
+        || c == b'.'
+        || c == b'_'
+        || c == b'/'
+        || c == b'-'
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==reference_view(s@)))]
+fn valid_reference(s: &str) -> bool {
+    if s == DEV {
+        return true;
+    }
+    let p = INTEGRATION.as_bytes();
+    let b = s.as_bytes();
+    if b.len() <= p.len() || !b.starts_with(p) {
+        return false;
+    }
+    let mut i = p.len();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant s@!=DEV@,b@==s.spec_bytes(),p@==INTEGRATION.spec_bytes(),p.len()<=i<=b.len(),forall|j:int|p.len()<=j<i==>allowed(#[trigger] b@[j]),
+        decreases b.len()-i,
+    ))]
+    while i < b.len() {
+        if !suffix_byte(b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==owned(owner)))]
+fn valid_owner(owner: &Owner) -> bool {
+    let reference = valid_reference(owner.reference.as_str());
+    hexadecimal(owner.commit.as_str().as_bytes(), 40)
+        && reference
+        && decimal(owner.run.as_str())
+        && decimal(owner.attempt.as_str())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>requires start<=end<=b.len(),ensures ok==segment(b@,start as int,end as int)))]
+fn valid_segment(b: &[u8], start: usize, end: usize) -> bool {
+    start < end
+        && !(end - start == 1 && b[start] == b'.')
+        && !(end - start == 2 && b[start] == b'.' && b[start + 1] == b'.')
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==components(path.spec_bytes(),0,0)))]
+fn valid_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant b@==path.spec_bytes(),start<=i<=b.len(),components(b@,start as int,i as int)==components(b@,0,0),
+        decreases b.len()-i,
+    ))]
+    while i < b.len() {
+        if b[i] == b'/' {
+            if !valid_segment(b, start, i) {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(!components(path.spec_bytes(),0,0));}
+                return false;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    valid_segment(b, start, i)
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
-        address_membership, complete_seed, identity_wire_reader, installation, plan_wire_reader,
-        restore_entry, seed_group, seed_shard, wire_reader,
+        Owner, address_membership, complete_seed, identity_wire_reader, installation,
+        plan_wire_reader, restore_entry, seed_group, seed_shard, valid_owner, valid_path,
+        wire_reader,
     };
     use crate::digest;
     use crate::observer_io::{receive, send};
@@ -165,16 +326,6 @@ pub(super) mod runtime {
     use std::process::{Command, ExitCode, Stdio};
 
     type Fields<T> = BTreeMap<String, T>;
-
-    #[derive(Deserialize, Serialize)]
-    #[serde(deny_unknown_fields)]
-    struct Owner {
-        commit: String,
-        #[serde(rename = "ref")]
-        reference: String,
-        run: String,
-        attempt: String,
-    }
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -196,6 +347,7 @@ pub(super) mod runtime {
         has_runtime: bool,
     }
 
+    // verus-boundary 27bc38631c4a12002f65f898f93e123a4fab7278fd2a9bfb074cc5de70cc45db Compute SHA-256 of the supplied canonical UTF-8 bytes with sha2 and lowercase hex formatting.
     fn sha(text: &str) -> String {
         format!("{:x}", Sha256::digest(text.as_bytes()))
     }
@@ -425,40 +577,6 @@ pub(super) mod runtime {
         Ok(ExitCode::SUCCESS)
     }
 
-    fn decimal(value: &str) -> bool {
-        value
-            .as_bytes()
-            .first()
-            .is_some_and(|b| matches!(b, b'1'..=b'9'))
-            && value.bytes().all(|b| b.is_ascii_digit())
-    }
-
-    fn valid_owner(owner: &Owner) -> bool {
-        let reference = owner.reference == "refs/heads/dev"
-            || owner
-                .reference
-                .strip_prefix("refs/heads/integration-")
-                .is_some_and(|suffix| {
-                    !suffix.is_empty()
-                        && suffix
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
-                });
-        owner.commit.len() == 40
-            && owner
-                .commit
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            && reference
-            && decimal(&owner.run)
-            && decimal(&owner.attempt)
-    }
-
-    fn valid_path(path: &str) -> bool {
-        path.split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
-    }
-
     impl Index {
         fn module_inventory(&self) -> Option<BTreeSet<&str>> {
             let mut modules = BTreeSet::new();
@@ -529,5 +647,72 @@ pub(super) mod runtime {
         }
         let index: Index = serde_json::from_slice(&decoded.stdout)?;
         index.snapshot_key()
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn owner() -> Owner {
+            Owner {
+                commit: "a".repeat(40),
+                reference: "refs/heads/dev".to_string(),
+                run: "23".into(),
+                attempt: "4".into(),
+            }
+        }
+        #[test]
+        fn owner_uses_the_original_dev_or_nonempty_integration_reference_and_exact_commit() {
+            let mut o = owner();
+            assert!(valid_owner(&o));
+            for suffix in ["x", "a/B_9-1.0", "/", ".."] {
+                o.reference = format!("refs/heads/integration-{suffix}");
+                assert!(valid_owner(&o), "{suffix}");
+            }
+            for bad in [
+                "refs/heads/main",
+                "refs/pull/2/merge",
+                "refs/heads/integration-",
+                "refs/heads/integration-a b",
+                "refs/heads/integration-Ω",
+                "refs/heads/developer",
+            ] {
+                o.reference = bad.into();
+                assert!(!valid_owner(&o), "{bad}");
+            }
+            o.reference = "refs/heads/dev".into();
+            for bad in [
+                "0".repeat(39),
+                "a".repeat(41),
+                "A".repeat(40),
+                "g".repeat(40),
+            ] {
+                o.commit = bad;
+                assert!(!valid_owner(&o));
+            }
+        }
+        #[test]
+        fn owner_rejects_non_decimal_and_leading_zero_attempts_without_integer_conversion() {
+            for bad in ["", "0", "01", " 2", "1x", "２", "3\n"] {
+                let mut o = owner();
+                o.run = bad.into();
+                assert!(!valid_owner(&o));
+                let mut o = owner();
+                o.attempt = bad.into();
+                assert!(!valid_owner(&o));
+            }
+            let mut o = owner();
+            o.attempt = "9".repeat(100);
+            assert!(valid_owner(&o));
+        }
+        #[test]
+        fn required_paths_reject_empty_and_dot_segments_only() {
+            for path in [
+                "", "/", "./A", "A//B", "B/.", "A/..", "../lib", "x/", "x/../y",
+            ] {
+                assert!(!valid_path(path), "{path}");
+            }
+            for path in ["lib/lean/A.olean", "α/..b", ".cache/Ω", "...", "a\\b"] {
+                assert!(valid_path(path), "{path}");
+            }
+        }
     }
 }
