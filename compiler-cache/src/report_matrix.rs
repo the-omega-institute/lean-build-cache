@@ -45,6 +45,14 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn target_bytes(rows:Table<Self>)->Check<Self,Vec<u8>>;
+    fn encode_targets(rows:&Self::Rows)->(r:Check<Self,Vec<u8>>) ensures r==Self::target_bytes(Self::table(rows));
+    spec fn taken(self,key:Text)->(Self,Self);
+    fn take_field(&mut self,key:&str)->(r:Self) ensures (*final(self),r)==old(self).taken(key@);
+    spec fn retained(rows:Self::Rows)->Self::Rows;
+    fn retain_reports(rows:&mut Self::Rows) ensures *final(rows)==Self::retained(*old(rows)),
+        Self::table(final(rows))==Self::table(old(rows)).restrict(
+            Self::table(old(rows)).dom().filter(|key:Text|Self::table(old(rows))[key].item("report_inputs"@).is_some()));
     spec fn trimmed(bytes:Seq<u8>)->Check<Self,String>;
     fn decode_head(bytes:&Vec<u8>)->(r:Check<Self,String>) ensures r==Self::trimmed(bytes@);
     spec fn empty_object()->Self;
@@ -166,6 +174,9 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn encode_targets(rows: &Self::Rows) -> Check<Self, Vec<u8>>;
+    fn take_field(&mut self, key: &str) -> Self;
+    fn retain_reports(rows: &mut Self::Rows);
     fn decode_head(bytes: &Vec<u8>) -> Check<Self, String>;
     fn blank() -> Self;
     fn request(
@@ -1032,6 +1043,47 @@ fn read_head<V: ReportValue, C: Head<V>>(
     Ok(source)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Projection<V:ReportValue>:Sized{
+    spec fn projected(self,data:Seq<u8>)->(Self,Check<V,V>);
+    fn project(&mut self,data:&Vec<u8>)->(r:Check<V,V>) ensures (*final(self),r)==old(self).projected(data@);
+}
+spec fn projection<V:ReportValue,C:Projection<V>>(c:C,rows:Table<V>)->(C,Check<V,V::Rows>){
+    match V::target_bytes(rows){
+        Err(e)=>(c,Err(e)),
+        Ok(bytes)=>{
+            let (c,r)=c.projected(bytes@);
+            (c,match r{
+                Err(e)=>Err(e),
+                Ok(value)=>match V::decoded(value.taken("targets"@).1){
+                    Err(e)=>Err(e),Ok(rows)=>Ok(V::retained(rows)),
+                }
+            })
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Projection<V: ReportValue> {
+    fn project(&mut self, data: &Vec<u8>) -> Check<V, V>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==row.item("report_inputs"@).is_some()))]
+fn has_inputs<V: ReportValue>(row: &V) -> bool {
+    row.get_field("report_inputs").is_some()
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(c),r)==projection::<V,C>(*old(c),V::table(rows))))]
+fn project_targets<V: ReportValue, C: Projection<V>>(
+    c: &mut C,
+    rows: &V::Rows,
+) -> Check<V, V::Rows> {
+    let bytes = V::encode_targets(rows)?;
+    let mut projected = c.project(&bytes)?;
+    let mut targets = V::decode(projected.take_field("targets"))?;
+    V::retain_reports(&mut targets);
+    Ok(targets)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1046,6 +1098,18 @@ pub mod runtime {
     type Request = super::Request<Value, Rows>;
 
     impl ReportValue for Value {
+        // verus-boundary 0d93008ba19cb65fb592c41e3e7a1a1e6b54bc5dfe433b35110165d7eacaab61 Use the existing serde_json codec for the checkout target envelope.
+        fn encode_targets(rows: &Rows) -> Result<Vec<u8>> {
+            serde_json::to_vec(&json!({"targets":rows})).map_err(Into::into)
+        }
+        // verus-boundary 9316df51a48f6d6595df2a0fd5e8310adc8d61fa17627dfc2db720741c6bb64e Move a native JSON field out, replacing it with null as in Value::take.
+        fn take_field(&mut self, key: &str) -> Self {
+            self[key].take()
+        }
+        // verus-boundary 25cd2d494882cdc27a9a907f7db0b80805ad326084237c6d1d98332792a96e51 Apply the verified presence predicate in the native ordered table retain operation.
+        fn retain_reports(rows: &mut Rows) {
+            rows.retain(|_, row| has_inputs(row));
+        }
         // verus-boundary 9946b641b635582a19fde0d4bc22a686a05e8e31ba93876bac72108e712ebb91 Decode stdout strictly as UTF-8 and trim Unicode whitespace, preserving the native decoding error.
         fn decode_head(bytes: &Vec<u8>) -> Result<String> {
             Ok(std::str::from_utf8(bytes)?.trim().to_owned())
@@ -1282,8 +1346,13 @@ pub mod runtime {
             Ok((head.status.success(), head.stdout))
         }
     }
+    impl Projection<Value> for Native {
+        // verus-boundary 4352ac73c156c14b78f89a1621bd29dac7acbd8e95dbe58828ba6097575724e0 Forward the encoded target envelope to the existing checkout report reader.
+        fn project(&mut self, data: &Vec<u8>) -> Result<Value> {
+            crate::compiler_keys::runtime::checkout_reports(data)
+        }
+    }
     fn observed(input: Checkout) -> Result<Value> {
-        use crate::compiler_keys::runtime::checkout_reports;
         use crate::module_promotion::runtime::{baseline, publication_inputs};
         let Checkout {
             targets,
@@ -1294,9 +1363,7 @@ pub mod runtime {
             capacity,
         } = input;
         let source = read_head::<Value, _>(&mut Native, workers, capacity)?;
-        let mut projected = checkout_reports(&serde_json::to_vec(&json!({"targets":targets}))?)?;
-        let mut targets: Rows = serde_json::from_value(projected["targets"].take())?;
-        targets.retain(|_, row| row.get("report_inputs").is_some());
+        let targets = project_targets::<Value, _>(&mut Native, &targets)?;
         let compiler = baseline(&["compiler".into(), format!("lean-modules-{source}").into()])?
             .ok_or("missing published compiler index for checkout")?;
         let mut args = vec!["report".into()];
@@ -2168,6 +2235,62 @@ pub mod runtime {
             }
             git.output = Some((true, format!("\u{2003}{source}\r\n").into_bytes()));
             assert_eq!(read_head::<Value, _>(&mut git, 256, 1).unwrap(), source);
+        }
+        struct Reader {
+            reply: Option<Value>,
+            bytes: Vec<u8>,
+        }
+        impl Projection<Value> for Reader {
+            fn project(&mut self, data: &Vec<u8>) -> Result<Value> {
+                self.bytes = data.clone();
+                self.reply.take().ok_or_else(|| "projection failed".into())
+            }
+        }
+        #[test]
+        fn projection_preserves_null_and_wrong_type_inputs_until_target_validation() {
+            let rows = Rows::from([("A".into(), json!({"key":"a"}))]);
+            let reply = json!({"targets":{"A":{},"B":{"report_inputs":null},"C":{"report_inputs":0},"D":{"report_inputs":[]}}});
+            let mut reader = Reader {
+                reply: Some(reply),
+                bytes: vec![],
+            };
+            let projected = project_targets::<Value, _>(&mut reader, &rows).unwrap();
+            assert_eq!(reader.bytes, br#"{"targets":{"A":{"key":"a"}}}"#);
+            assert_eq!(
+                projected.keys().map(String::as_str).collect::<Vec<_>>(),
+                ["B", "C", "D"]
+            );
+            assert!(projected["B"]["report_inputs"].is_null());
+            assert_eq!(
+                report_keys::<Value>(&projected).unwrap_err().to_string(),
+                "report keys are required for every target"
+            );
+        }
+        #[test]
+        fn projection_errors_and_shape_failures_do_not_produce_empty_successes() {
+            let mut reader = Reader {
+                reply: None,
+                bytes: vec![],
+            };
+            assert_eq!(
+                project_targets::<Value, _>(&mut reader, &Rows::new())
+                    .unwrap_err()
+                    .to_string(),
+                "projection failed"
+            );
+            reader.reply = Some(json!({"targets":[]}));
+            assert!(
+                project_targets::<Value, _>(&mut reader, &Rows::new())
+                    .unwrap_err()
+                    .to_string()
+                    .starts_with("invalid type: sequence")
+            );
+            reader.reply = Some(json!({"targets":{}}));
+            assert!(
+                project_targets::<Value, _>(&mut reader, &Rows::new())
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 }
