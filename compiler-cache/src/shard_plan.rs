@@ -364,15 +364,280 @@ fn distribute<T: Planner>(missing: T::Work, workers: usize) -> Check<Assignments
     }
 }
 
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct Previous {
+    members: Vec<String>,
+    bytes: u64,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    module_sizes: Sizes,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct Target {
+    key: String,
+    compiler_input: Option<String>,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct CompilerTarget {
+    shard: String,
+    key: String,
+    compiler_input: Option<String>,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct CompilerShard {
+    key: String,
+    members: Vec<String>,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct CompilerIndex {
+    schema: String,
+    kind: Option<String>,
+    version: String,
+    source: String,
+    mathlib: String,
+    targets: BTreeMap<String, CompilerTarget>,
+    shards: BTreeMap<String, CompilerShard>,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct ReportRequest {
+    source: String,
+    compiler_index: CompilerIndex,
+    #[cfg_attr(not(verus_keep_ghost), serde(flatten))]
+    request: Request,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct Measured {
+    bytes: u64,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct Legacy {
+    targets: BTreeMap<String, Measured>,
+}
+
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct Request {
+    kind: String,
+    capacity: u64,
+    workers: usize,
+    mathlib: String,
+    mathlib_version: String,
+    targets: BTreeMap<String, Target>,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    previous: BTreeMap<String, Previous>,
+    legacy: Option<Legacy>,
+    groups: Option<Groups>,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    compiler_keys: BTreeMap<String, String>,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    confirmed: BTreeSet<String>,
+}
+
+#[cfg(verus_keep_ghost)]
+use vstd::{std_specs::iter::IteratorSpec, map::assert_maps_equal_internal, assert_sets_equal_internal};
+use std::collections::{btree_map::Iter, BTreeSet};
+
+type Seen<'a> = BTreeSet<&'a String>;
+type Groups = BTreeMap<String, Vec<String>>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Entries<'a,V> = Seq<(&'a String,&'a V)>;
+type Estimates = Map<Name,u64>;
+
+spec fn prior_bytes(rows:&Legacy,name:Name)->Option<u64> {
+
+    if exists|k:String|#[trigger] rows.targets@.contains_key(k) && k@==name {
+        let k=choose|k:String|#[trigger] rows.targets@.contains_key(k) && k@==name;
+        Some(rows.targets@[k].bytes)
+    } else {None}
+}
+
+trait Measurements:Planner {
+    spec fn entries<V>(rows:&BTreeMap<String,V>)->Entries<'_,V>;
+    fn iter<V>(rows:&BTreeMap<String,V>)->(r:Iter<'_,String,V>)
+        ensures r.remaining()==Self::entries(rows), r.remaining().unref().to_set()==rows@.kv_pairs(),
+            r.remaining().len()==rows@.len(),
+            forall|i:int|0<i<r.remaining().len() ==> alphabetic(r.remaining()[i-1].0@, (#[trigger] r.remaining()[i]).0@);
+    fn measurement(rows:&Legacy,name:&String)->(out:Option<u64>)
+        ensures out==prior_bytes(rows,name@);
+    fn record(sizes:&mut Sizes,name:&String,value:u64)->(r:Option<u64>)
+        ensures final(sizes).deep_view()==old(sizes).deep_view().insert(name@,value),
+            r==if old(sizes).deep_view().contains_key(name@) {Some(old(sizes).deep_view()[name@])} else {None};
+    fn entry<'a>(sizes:&'a mut Sizes,name:&String)->(out:Option<&'a mut u64>)
+        ensures match out {
+            None=> !old(sizes).deep_view().contains_key(name@) && final(sizes).deep_view()==old(sizes).deep_view(),
+            Some(n)=>old(sizes).deep_view().contains_key(name@) && *n==old(sizes).deep_view()[name@]
+                && final(sizes).deep_view()==old(sizes).deep_view().insert(name@,*final(n)),
+        };
+    fn remember<'a>(seen:&mut Seen<'a>,name:&'a String)->(ok:bool)
+        ensures ok==!old(seen).deep_view().contains(name@),
+            final(seen).deep_view()==old(seen).deep_view().insert(name@);
+}
+
+spec fn defaults<T:Measurements>(items:Entries<Target>,legacy:&Option<Legacy>,sizes:Estimates)
+    ->Check<Estimates> decreases items.len()
+{
+    if items.len()==0 {Ok(sizes)} else {
+        let name=items[0].0@;
+        let old=match legacy {None=>None,Some(data)=>prior_bytes(data,name)};
+        if !module_name(vstd::utf8::encode_utf8(name)) {Err("invalid module name")}
+        else {defaults::<T>(items.drop_first(),legacy,sizes.insert(name,match old {Some(n)=>n,None=>712650}))}
+    }
+}
+
+spec fn overlay(names:Seq<Name>,prior:Estimates,average:u64,sizes:Estimates,seen:Set<Name>)
+    -> Check<(Estimates,Set<Name>)> decreases names.len()
+{
+    if names.len()==0 {Ok((sizes,seen))}
+    else if !sizes.contains_key(names[0]) {overlay(names.drop_first(),prior,average,sizes,seen)}
+    else if seen.contains(names[0]) {Err("overlapping prior shards")}
+    else {
+        let bytes=if prior.contains_key(names[0]) {prior[names[0]]} else {average};
+        overlay(names.drop_first(),prior,average,sizes.insert(names[0],bytes),seen.insert(names[0]))
+    }
+}
+
+spec fn estimate_rows(items:Entries<Previous>,sizes:Estimates,seen:Set<Name>)
+    ->Check<Estimates> decreases items.len()
+{
+    if items.len()==0 {Ok(sizes)} else {
+        let row=items[0].1;
+        let count=row.members.len() as u64;
+        if count==0 {Err("empty prior shard")} else {
+            let avg=(row.bytes/count) as u64;
+            match overlay(row.members.deep_view(),row.module_sizes.deep_view(),if avg==0{1}else{avg},sizes,seen){
+                Err(e)=>Err(e),
+                Ok((next,covered))=>estimate_rows(items.drop_first(),next,covered),
+            }
+        }
+    }
+}
+
+spec fn estimated<T:Measurements>(req:&Request)->Check<Estimates> {
+    match defaults::<T>(T::entries(&req.targets),&req.legacy,Map::empty()) {
+        Err(e)=>Err(e),
+        Ok(sizes)=>estimate_rows(T::entries(&req.previous),sizes,Set::empty()),
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Measurements: Planner {
+    fn iter<V>(rows: &BTreeMap<String, V>) -> Iter<'_, String, V>;
+    fn measurement(rows: &Legacy, name: &String) -> Option<u64>;
+    fn record(sizes: &mut Sizes, name: &String, value: u64) -> Option<u64>;
+    fn entry<'a>(sizes: &'a mut Sizes, name: &String) -> Option<&'a mut u64>;
+    fn remember<'a>(seen: &mut Seen<'a>, name: &'a String) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    defaults::<T>(T::entries(&req.targets),&req.legacy,Map::empty())==
+        match out {Ok(table)=>Ok(table.deep_view()),Err(e)=>Err(e)},
+))]
+fn initial_sizes<T: Measurements>(req: &Request) -> Check<Sizes> {
+    let mut sizes = Sizes::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(sizes);
+        vstd::assert_maps_equal!(sizes.deep_view(),Estimates::empty());
+    }
+    let mut targets = T::iter(&req.targets);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant defaults::<T>(targets.remaining(),&req.legacy,sizes.deep_view())==
+            defaults::<T>(T::entries(&req.targets),&req.legacy,Map::empty()),
+        decreases targets.remaining().len(),
+    ))]
+    loop {
+        let Some((name, _)) = targets.next() else {
+            return Ok(sizes);
+        };
+        if !valid_name(name) {
+            return Err("invalid module name");
+        }
+        let measurement = match &req.legacy {
+            None => None,
+            Some(old) => T::measurement(old, name),
+        };
+        let bytes = match measurement { Some(n) => n, None => 712650 };
+        T::record(&mut sizes, name, bytes);
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    overlay(row.members.deep_view(),row.module_sizes.deep_view(),average,old(sizes).deep_view(),old(seen).deep_view())
+        ==match out {Err(e)=>Err(e),Ok(())=>Ok((final(sizes).deep_view(),final(seen).deep_view()))},
+))]
+fn apply_previous<'a, T: Measurements>(
+    row: &'a Previous, average: u64, sizes: &mut Sizes, seen: &mut Seen<'a>,
+) -> Check<()> {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(row.members.deep_view().skip(0),row.members.deep_view()); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=row.members.len(),
+            overlay(row.members.deep_view().skip(i as int),row.module_sizes.deep_view(),average,sizes.deep_view(),seen.deep_view())==
+                overlay(row.members.deep_view(),row.module_sizes.deep_view(),average,old(sizes).deep_view(),old(seen).deep_view()),
+        decreases row.members.len()-i,
+    ))]
+    while i < row.members.len() {
+        let member = &row.members[i];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let tail=row.members.deep_view().skip(i as int);
+            assert(tail[0]==member@);
+            assert(tail.drop_first()==row.members.deep_view().skip(i+1));
+        }
+        if let Some(value) = T::entry(sizes, member) {
+            if !T::remember(seen, member) {
+                return Err("overlapping prior shards");
+            }
+            *value = match T::lookup(&row.module_sizes, member) {
+                Some(n) => n,
+                None => average,
+            };
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    estimated::<T>(req)==match out {Err(e)=>Err(e),Ok(table)=>Ok(table.deep_view())},
+))]
+fn estimates<T: Measurements>(req: &Request) -> Check<Sizes> {
+    let mut sizes = initial_sizes::<T>(req)?;
+    let mut seen = Seen::new();
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_sets_equal!(seen.deep_view(),Set::<Name>::empty()); }
+    let mut previous = T::iter(&req.previous);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant estimate_rows(previous.remaining(),sizes.deep_view(),seen.deep_view())==estimated::<T>(req),
+        decreases previous.remaining().len(),
+    ))]
+    loop {
+        let Some((_, row)) = previous.next() else { return Ok(sizes) };
+        let n = row.members.len() as u64;
+        if n == 0 {
+            return Err("empty prior shard");
+        }
+        let average = row.bytes / n;
+        apply_previous::<T>(row, if average == 0 { 1 } else { average }, &mut sizes, &mut seen)?;
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
     use crate::staged_compiler::runtime::fingerprint;
-    use serde::Deserialize;
     use serde_json::{Value, json};
     use std::{
         cmp::Reverse,
-        collections::{BTreeMap, BTreeSet},
         error::Error,
         ffi::OsStr,
         fs,
@@ -380,7 +645,6 @@ pub mod runtime {
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    type Groups = BTreeMap<String, Vec<String>>;
     struct Native;
 
     impl Planner for Native {
@@ -409,78 +673,31 @@ pub mod runtime {
         }
     }
 
-    #[derive(Deserialize)]
-    struct Previous {
-        members: Vec<String>,
-        bytes: u64,
-        #[serde(default)]
-        module_sizes: Sizes,
-    }
+    impl Measurements for Native {
+        // verus-boundary 2b700520be1b55adc187e4058ce33d9042269e9ae4ea861f2de9532c6eafb028 Borrow native BTreeMap entries in key order without duplicating keys or values.
+        fn iter<V>(rows: &BTreeMap<String, V>) -> Iter<'_, String, V> {
+            rows.iter()
+        }
 
-    #[derive(Deserialize)]
-    struct Target {
-        key: String,
-        compiler_input: Option<String>,
-    }
+        // verus-boundary 76423679a74cb93413db017fe6ac958bbee71c10db01189486693933b8ee0a53 Query the optional byte field in the legacy ordered target map with the unchanged module name.
+        fn measurement(rows: &Legacy, name: &String) -> Option<u64> {
+            rows.targets.get(name).map(|row| row.bytes)
+        }
 
-    #[derive(Deserialize)]
-    struct CompilerTarget {
-        shard: String,
-        key: String,
-        compiler_input: Option<String>,
-    }
+        // verus-boundary d9856be0c309626e114f98cfcd396f96fa4a49c55b874eb06bb8bec2467d5cb8 Insert the copied module key and byte count in the native ordered map, returning the replaced size if present.
+        fn record(sizes: &mut Sizes, name: &String, value: u64) -> Option<u64> {
+            sizes.insert(name.clone(), value)
+        }
 
-    #[derive(Deserialize)]
-    struct CompilerShard {
-        key: String,
-        members: Vec<String>,
-    }
+        // verus-boundary 1c033233b6d4b66f836bab0b65a7e3b112bdc89e0654d0d6a0703f1453286a90 Borrow the exact byte slot for an existing module by native BTreeMap lookup.
+        fn entry<'a>(sizes: &'a mut Sizes, name: &String) -> Option<&'a mut u64> {
+            sizes.get_mut(name)
+        }
 
-    #[derive(Deserialize)]
-    struct CompilerIndex {
-        schema: String,
-        kind: Option<String>,
-        version: String,
-        source: String,
-        mathlib: String,
-        targets: BTreeMap<String, CompilerTarget>,
-        shards: BTreeMap<String, CompilerShard>,
-    }
-
-    #[derive(Deserialize)]
-    struct ReportRequest {
-        source: String,
-        compiler_index: CompilerIndex,
-        #[serde(flatten)]
-        request: Request,
-    }
-
-    #[derive(Deserialize)]
-    struct Measured {
-        bytes: u64,
-    }
-
-    #[derive(Deserialize)]
-    struct Legacy {
-        targets: BTreeMap<String, Measured>,
-    }
-
-    #[derive(Deserialize)]
-    struct Request {
-        kind: String,
-        capacity: u64,
-        workers: usize,
-        mathlib: String,
-        mathlib_version: String,
-        targets: BTreeMap<String, Target>,
-        #[serde(default)]
-        previous: BTreeMap<String, Previous>,
-        legacy: Option<Legacy>,
-        groups: Option<Groups>,
-        #[serde(default)]
-        compiler_keys: BTreeMap<String, String>,
-        #[serde(default)]
-        confirmed: BTreeSet<String>,
+        // verus-boundary 60cd68829a326dbc0153ba1e47cfb55f1ff4d73488f86c592ec98744f9ceab67 Record a borrowed module name using BTreeSet insertion and return whether its contents are new.
+        fn remember<'a>(seen: &mut Seen<'a>, name: &'a String) -> bool {
+            seen.insert(name)
+        }
     }
 
     pub(crate) use super::valid_name;
@@ -533,32 +750,61 @@ pub mod runtime {
         Ok(())
     }
 
-    fn estimates(req: &Request) -> Result<Sizes> {
-        let mut sizes = Sizes::new();
-        for name in req.targets.keys() {
-            if !valid_name(name) {
-                return Err("invalid module name".into());
-            }
-            let measurement = req.legacy.as_ref().and_then(|l| l.targets.get(name));
-            sizes.insert(name.clone(), measurement.map_or(712650, |row| row.bytes));
+    #[cfg(test)]
+    fn estimate_request(targets: Value, previous: Value, legacy: Value) -> Request {
+        serde_json::from_value(json!({
+            "kind":"compiler", "capacity":1, "workers":2, "mathlib":"m",
+            "mathlib_version":"v", "targets":targets, "previous":previous, "legacy":legacy,
+        })).unwrap()
+    }
+
+    #[test]
+    fn estimates_prefer_explicit_prior_members_then_average_then_legacy_or_default() {
+        let targets = json!({
+            "A":{"key":"a"}, "B":{"key":"b"}, "C":{"key":"c"},
+            "D":{"key":"d"}, "E":{"key":"e"}, "F":{"key":"f"},
+        });
+        let previous = json!({
+            "first":{"members":["A","B","Gone"],"bytes":17,"module_sizes":{"A":0,"C":66}},
+            "second":{"members":["C","Gone"],"bytes":0}
+        });
+        let legacy = json!({"targets":{
+            "A":{"bytes":81}, "B":{"bytes":75}, "C":{"bytes":91},
+            "D":{"bytes":0}, "E":{"bytes":u64::MAX}, "Old":{"bytes":1}
+        }});
+        let request = estimate_request(targets, previous, legacy);
+        assert_eq!(estimates::<Native>(&request), Ok(Sizes::from([
+            ("A".into(), 0), ("B".into(), 5), ("C".into(), 1),
+            ("D".into(), 0), ("E".into(), u64::MAX), ("F".into(), 712650)
+        ])));
+    }
+
+    #[test]
+    fn estimates_check_names_before_empty_or_overlapping_history() {
+        let groups = json!({
+            "a":{"members":[],"bytes":0},
+            "b":{"members":["Target","Target"],"bytes":42}
+        });
+        let bad = estimate_request(json!({"Bad..Name":{"key":"k"}}), groups.clone(), Value::Null);
+        assert_eq!(estimates::<Native>(&bad), Err("invalid module name"));
+        let empty = estimate_request(json!({"Target":{"key":"k"}}), groups, Value::Null);
+        assert_eq!(estimates::<Native>(&empty), Err("empty prior shard"));
+    }
+
+    #[test]
+    fn estimates_reject_overlap_only_for_current_members_in_prior_order() {
+        let targets = json!({"A.B":{"key":"k"}});
+        for first in [json!(["A.B","A.B"]), json!(["A.B","Old"])] {
+            let groups = json!({
+                "a":{"members":first,"bytes":10},
+                "b":{"members":["A.B"],"bytes":12},
+                "c":{"members":[],"bytes":99}
+            });
+            let req = estimate_request(targets.clone(), groups, Value::Null);
+            assert_eq!(estimates::<Native>(&req), Err("overlapping prior shards"));
         }
-        let mut seen = BTreeSet::new();
-        for row in req.previous.values() {
-            let average = row
-                .bytes
-                .checked_div(row.members.len() as u64)
-                .ok_or("empty prior shard")?
-                .max(1);
-            for member in &row.members {
-                if let Some(value) = sizes.get_mut(member) {
-                    if !seen.insert(member) {
-                        return Err("overlapping prior shards".into());
-                    }
-                    *value = row.module_sizes.get(member).copied().unwrap_or(average);
-                }
-            }
-        }
-        Ok(sizes)
+        let req = estimate_request(targets, json!({"a":{"members":["Old","Old"],"bytes":7}}), Value::Null);
+        assert_eq!(estimates::<Native>(&req), Ok(Sizes::from([("A.B".to_owned(),712650)])));
     }
 
     fn partition(sizes: &Sizes, capacity: u64, previous: impl Fn(&str) -> bool) -> Result<Groups> {
@@ -672,7 +918,7 @@ pub mod runtime {
         if req.capacity == 0 || req.workers == 0 {
             return Err("invalid planning limits".into());
         }
-        let sizes = estimates(&req)?;
+        let sizes = estimates::<Native>(&req)?;
         let groups = match req.groups.take() {
             Some(g) => g,
             None if report => return Err("missing compiler groups".into()),
