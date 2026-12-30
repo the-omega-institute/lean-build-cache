@@ -530,6 +530,20 @@ fn run_mode<P: Process>(mode: Mode, p: &mut P) -> u8 {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(flags => ensures
+    if step is Replay {
+        flags@.len() == 1 && flags@[0]@ == "--no-build"@
+    } else {
+        flags@.len() == 0
+    },
+))]
+fn build_flags(step: Step) -> &'static [&'static str] {
+    match step {
+        Step::Replay => &["--no-build"],
+        _ => &[],
+    }
+}
+
 // Only the replay is eligible for Lake's missing or stale exit.
 #[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
     code == command_exit(step, raw),
@@ -574,9 +588,10 @@ mod runtime {
     }
 
     impl Process for Workspace<'_> {
-        // verus-boundary 648fd2bae0274961c2d9ed621bd4c05f212f8fc25917b4b1a3b30a445d43d461 Read raw files or run one external Lake command and return its observation.
+        // verus-boundary 17506a7a907f35befb06717e790c2e1e4d80d5154113ac0b290002e63b9b148e Read raw files or run one external Lake command and return its observation.
         fn observe(&mut self, step: Step) -> Observation {
-            read_step(self, step).unwrap_or_else(|error| Observation::Error(error.to_string()))
+            read_step(self, step, |mut command| Ok(command.status()?.code()))
+                .unwrap_or_else(|error| Observation::Error(error.to_string()))
         }
 
         // verus-boundary c18aaacd0300353f9d6f98a5d5d6276c89e534b1c857c8987b0c9447748755d9 Forward a diagnostic to standard error.
@@ -585,14 +600,16 @@ mod runtime {
         }
     }
 
-    // verus-boundary c1127ab2ae68cb3a34fef57678dab39b60ea157ccbe363e25d29fe33a1b4695e Select the external file or process operation and transcribe its result without accepting or rejecting the facet.
-    fn read_step(workspace: &Workspace<'_>, step: Step) -> io::Result<Observation> {
+    // verus-boundary fddd1d54a166a2aff54d4345a540a26da1c855ef58bbd9751534366e39b95b5e Select the external file or process operation and transcribe its result without accepting or rejecting the facet.
+    fn read_step(
+        workspace: &Workspace<'_>,
+        step: Step,
+        run_build: impl FnOnce(Command) -> io::Result<Option<i32>>,
+    ) -> io::Result<Observation> {
         Ok(match step {
-            Step::Build | Step::Replay => Observation::Command(
-                lake_build(workspace, matches!(step, Step::Replay))
-                    .status()?
-                    .code(),
-            ),
+            Step::Build | Step::Replay => {
+                Observation::Command(run_build(lake_build(workspace, step))?)
+            }
             Step::CheckStage => {
                 Observation::StageRows(read_mapping(&workspace.scratch.join(MAPPING))?)
             }
@@ -629,13 +646,11 @@ mod runtime {
         command
     }
 
-    // verus-boundary 22c80f7e596c0b247810594a909821a2ceed54473e946eb7a5fab77d7de4ef86 Pass the package, ordered target list, and mapping path to the Lake command.
-    fn lake_build(workspace: &Workspace<'_>, no_build: bool) -> Command {
+    // verus-boundary bbee10884f1eee84bfd83e611e97cd2e8ff2e2cc2e26c175235d989987fb1f9e Pass the verified step flags, package, mapping path and ordered targets to the Lake command.
+    fn lake_build(workspace: &Workspace<'_>, step: Step) -> Command {
         let mut command = lake(workspace);
-        if no_build {
-            command.arg("--no-build");
-        }
         command
+            .args(build_flags(step))
             .args(["build", "--package", workspace.package, "-o"])
             .arg(workspace.scratch.join(MAPPING))
             .args(&workspace.targets);
@@ -854,36 +869,40 @@ mod runtime {
                 staged: "/private/test stage".into(),
                 targets: qualified,
             };
-            let command = lake_build(&workspace, true);
-            assert_eq!(command.get_program(), "lake");
-            let observed: Vec<_> = command.get_args().collect();
-            assert_eq!(
-                observed,
-                [
-                    "--no-cache",
-                    "--no-build",
-                    "build",
-                    "--package",
-                    package,
-                    "-o",
-                    "/private/test cache/outputs.jsonl",
-                    "@facet_fixture/+Facet:o",
-                    "@facet_fixture/Facet:static",
-                    "@facet_fixture/Facet:shared",
-                    "@facet_fixture/probe:exe",
-                ]
-            );
-            assert_eq!(
-                command.get_envs().collect::<Vec<_>>(),
-                [
-                    ("LAKE_ARTIFACT_CACHE".as_ref(), Some("true".as_ref())),
-                    (
-                        "LAKE_CACHE_DIR".as_ref(),
-                        Some("/private/test cache".as_ref())
-                    ),
-                    ("LAKE_RESTORE_ARTIFACTS".as_ref(), Some("true".as_ref())),
-                ]
-            );
+            for (step, flag) in [(Step::Build, None), (Step::Replay, Some("--no-build"))] {
+                let observation = read_step(&workspace, step, |command| {
+                    assert_eq!(command.get_program(), "lake");
+                    let observed: Vec<_> = command.get_args().collect();
+                    let mut expected = vec!["--no-cache"];
+                    expected.extend(flag);
+                    expected.extend([
+                        "build",
+                        "--package",
+                        package,
+                        "-o",
+                        "/private/test cache/outputs.jsonl",
+                        "@facet_fixture/+Facet:o",
+                        "@facet_fixture/Facet:static",
+                        "@facet_fixture/Facet:shared",
+                        "@facet_fixture/probe:exe",
+                    ]);
+                    assert_eq!(observed, expected, "{step:?}");
+                    assert_eq!(
+                        command.get_envs().collect::<Vec<_>>(),
+                        [
+                            ("LAKE_ARTIFACT_CACHE".as_ref(), Some("true".as_ref())),
+                            (
+                                "LAKE_CACHE_DIR".as_ref(),
+                                Some("/private/test cache".as_ref())
+                            ),
+                            ("LAKE_RESTORE_ARTIFACTS".as_ref(), Some("true".as_ref())),
+                        ]
+                    );
+                    Ok(Some(0))
+                })
+                .unwrap();
+                assert!(matches!(observation, Observation::Command(Some(0))));
+            }
         }
 
         #[test]
