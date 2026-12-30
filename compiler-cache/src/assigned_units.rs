@@ -730,6 +730,307 @@ fn late_address<V: Address, L: Lookup<V>>(
     Ok(Some(apply_address(row, &data)?))
 }
 
+const NO_DEP: &str = "missing dependency hash";
+const NO_OUTPUT: &str = "missing trace outputs";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Traces<V:ReleaseRow>:Sized {
+    type Path;
+    spec fn build(module:&V)->Result<&str,V::Fault>;
+    spec fn roots(value:&V)->Result<Vec<String>,V::Fault>;
+    spec fn regular(dir:Seq<char>,stem:Seq<char>)->Self::Path;
+    spec fn filename(name:Seq<char>)->Seq<char>;
+    spec fn outputs(name:Seq<char>,root:Seq<char>,portable:bool)->Seq<String>;
+    spec fn from_string(name:Seq<char>)->Self::Path;
+    spec fn read_at(self,path:Self::Path)->(Self,Result<V,V::Fault>);
+    spec fn put(self,path:Self::Path,hash:V,outputs:V)->Self;
+    spec fn contents(&self)->Map<Self::Path,(V,V)>;
+
+    fn root(module:&V)->(r:Result<&str,V::Fault>) ensures r==Self::build(module);
+    fn shared(value:&V)->(r:Result<Vec<String>,V::Fault>) ensures r==Self::roots(value);
+    fn stem(name:&str)->(r:String) ensures r@==Self::filename(name@);
+    fn lean(dir:&str,stem:&str)->(r:Self::Path) ensures r==Self::regular(dir@,stem@);
+    fn plugins(name:&str,root:&str,portable:bool)->(v:Vec<String>) ensures v@==Self::outputs(name@,root@,portable);
+    fn file(path:&str)->(r:Self::Path) ensures r==Self::from_string(path@);
+    fn read(&mut self,path:&Self::Path)->(r:Result<V,V::Fault>) ensures
+        (*final(self),r)==old(self).read_at(*path),
+        final(self).contents()==old(self).contents();
+    fn record(&mut self,path:&Self::Path,hash:&V,outputs:&V) ensures
+        *final(self)==old(self).put(*path,*hash,*outputs),
+        final(self).contents()==old(self).contents().insert(*path,(*hash,*outputs));
+}
+spec fn trace_suffix(bytes:Seq<u8>)->bool{
+    bytes.len()>=6 && bytes.skip(bytes.len()-6)==".trace".spec_bytes()
+}
+spec fn libraries<V:ReleaseRow,T:Traces<V>>(root:Seq<char>,dirs:Seq<String>,stem:Seq<char>)->Seq<T::Path>
+    decreases dirs.len()
+{
+    if dirs.len()==0{seq![T::regular(root,stem)]}
+    else{libraries::<V,T>(root,dirs.drop_last(),stem).push(T::regular(dirs.last()@,stem))}
+}
+spec fn extensions<V:ReleaseRow,T:Traces<V>>(start:Seq<T::Path>,paths:Seq<String>)->Seq<T::Path>
+    decreases paths.len()
+{
+    if paths.len()==0{start}
+    else{
+        let previous=extensions::<V,T>(start,paths.drop_last());
+        if trace_suffix(vstd::utf8::encode_utf8(paths.last()@)){previous.push(T::from_string(paths.last()@))}
+        else{previous}
+    }
+}
+spec fn paths_for<V:ReleaseRow,T:Traces<V>>(module:&V,name:Seq<char>)->Result<Seq<T::Path>,V::Fault>{
+    match T::build(module){
+        Err(e)=>Err(e),
+        Ok(root)=>match T::roots(module.at("shared_builds"@)){
+            Err(e)=>Err(e),
+            Ok(dirs)=>{
+                let base=libraries::<V,T>(root@,dirs@,T::filename(name));
+                if module.at("plugin_input"@).shape()==JsonShape::Bool(true){
+                    Ok(extensions::<V,T>(base,T::outputs(name,root@,false)))
+                }else{Ok(base)}
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Traces<V: ReleaseRow>: Sized {
+    type Path;
+    fn root(module: &V) -> Result<&str, V::Fault>;
+    fn shared(value: &V) -> Result<Vec<String>, V::Fault>;
+    fn stem(name: &str) -> String;
+    fn lean(dir: &str, stem: &str) -> Self::Path;
+    fn plugins(name: &str, root: &str, portable: bool) -> Vec<String>;
+    fn file(path: &str) -> Self::Path;
+    fn read(&mut self, path: &Self::Path) -> Result<V, V::Fault>;
+    fn record(&mut self, path: &Self::Path, hash: &V, outputs: &V);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==trace_suffix(path.spec_bytes())))]
+fn is_trace(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 6
+        && crate::publication_policy::equal_bytes(&bytes[bytes.len() - 6..], ".trace".as_bytes())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match out{
+        Err(e)=>paths_for::<V,T>(module,name@)==Err(e),
+        Ok(paths)=>paths_for::<V,T>(module,name@)==Ok(paths@),
+    }
+))]
+fn trace_paths<V: ReleaseRow, T: Traces<V>>(
+    module: &V,
+    name: &str,
+) -> Result<Vec<T::Path>, V::Fault> {
+    let root = T::root(module)?;
+    let shared = T::shared(module.get_field("shared_builds"))?;
+    let stem = T::stem(name);
+    let mut paths = Vec::new();
+    paths.push(T::lean(root, stem.as_str()));
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=shared.len(),paths@==libraries::<V,T>(root@,shared@.take(i as int),stem@),
+        decreases shared.len()-i,
+    ))]
+    while i < shared.len() {
+        paths.push(T::lean(shared[i].as_str(), stem.as_str()));
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let next=shared@.take(i+1);
+            assert(next.last()==shared@[i as int]);
+            vstd::assert_seqs_equal!(next.drop_last(),shared@.take(i as int));
+            assert(paths@==libraries::<V,T>(root@,next,stem@));
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(shared@.take(i as int),shared@);}
+    if plugin_input(module) {
+        let files = T::plugins(name, root, false);
+        let mut j = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant j<=files.len(),
+                paths@==extensions::<V,T>(libraries::<V,T>(root@,shared@,stem@),files@.take(j as int)),
+            decreases files.len()-j,
+        ))]
+        while j < files.len() {
+            if is_trace(files[j].as_str()) {
+                paths.push(T::file(files[j].as_str()));
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let next=files@.take(j+1);
+                assert(next.last()==files@[j as int]);
+                vstd::assert_seqs_equal!(next.drop_last(),files@.take(j as int));
+                assert(paths@==extensions::<V,T>(libraries::<V,T>(root@,shared@,stem@),next));
+            }
+            j += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(files@.take(j as int),files@);}
+    }
+    Ok(paths)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn path_failure<V:ReleaseRow,T:Traces<V>>(io:T,items:Seq<T::Path>,k:int)
+    requires 0<=k<=items.len(), all_traces::<V,T>(io,items.take(k)).1 is Err
+    ensures all_traces::<V,T>(io,items)==all_traces::<V,T>(io,items.take(k))
+    decreases items.len()-k
+{
+    if k<items.len(){
+        let next=items.take(k+1);
+        vstd::assert_seqs_equal!(next.drop_last(),items.take(k));
+        assert(all_traces::<V,T>(io,items.take(k+1))==all_traces::<V,T>(io,items.take(k)));
+        path_failure::<V,T>(io,items,k+1);
+    }else{vstd::assert_seqs_equal!(items.take(k),items);}
+}
+proof fn scope_failure<V:ReleaseRow,T:Traces<V>>(io:T,modules:&V,items:Seq<String>,k:int)
+    requires 0<=k<=items.len(), identities(io,modules,items.take(k)).1 is Err
+    ensures identities(io,modules,items)==identities(io,modules,items.take(k))
+    decreases items.len()-k
+{
+    if k<items.len(){
+        let next=items.take(k+1);
+        vstd::assert_seqs_equal!(next.drop_last(),items.take(k));
+        assert(identities(io,modules,items.take(k+1))==identities(io,modules,items.take(k)));
+        scope_failure::<V,T>(io,modules,items,k+1);
+    }else{vstd::assert_seqs_equal!(items.take(k),items);}
+}
+spec fn one_trace<V:ReleaseRow,T:Traces<V>>(io:T,path:T::Path)->(T,Result<(),V::Fault>){
+    let (after,r)=io.read_at(path);
+    match r{
+        Err(e)=>(after,Err(e)),
+        Ok(data)=>if data.item("depHash"@) is None{(after,Err(V::diagnostic(NO_DEP@)))}
+            else if data.item("outputs"@) is None{(after,Err(V::diagnostic(NO_OUTPUT@)))}
+            else{(after.put(path,*data.at("depHash"@),*data.at("outputs"@)),Ok(()))},
+    }
+}
+spec fn all_traces<V:ReleaseRow,T:Traces<V>>(io:T,paths:Seq<T::Path>)->(T,Result<(),V::Fault>)
+    decreases paths.len()
+{
+    if paths.len()==0{(io,Ok(()))}else{
+        let prior=all_traces::<V,T>(io,paths.drop_last());
+        if prior.1 is Err{prior}else{one_trace::<V,T>(prior.0,paths.last())}
+    }
+}
+spec fn identities<V:ReleaseRow,T:Traces<V>>(io:T,modules:&V,scope:Seq<String>)->(T,Result<(),V::Fault>)
+    decreases scope.len()
+{
+    if scope.len()==0{(io,Ok(()))}else{
+        let prior=identities(io,modules,scope.drop_last());
+        if prior.1 is Err{prior}else{
+            let name=scope.last()@;
+            match paths_for::<V,T>(modules.at(name),name){
+                Err(e)=>(prior.0,Err(e)),
+                Ok(paths)=>all_traces::<V,T>(prior.0,paths),
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==one_trace::<V,T>(*old(io),*path),
+    out is Err ==> final(io).contents()==old(io).contents(),
+    out is Ok ==> old(io).read_at(*path).1 is Ok &&
+        final(io).contents()==old(io).contents().insert(*path,(
+            *(old(io).read_at(*path).1->Ok_0).at("depHash"@),
+            *(old(io).read_at(*path).1->Ok_0).at("outputs"@))),
+))]
+fn read_trace<V: ReleaseRow, T: Traces<V>>(io: &mut T, path: &T::Path) -> Result<(), V::Fault> {
+    let data = io.read(path)?;
+    if !data.has_field("depHash") {
+        return Err(V::problem(NO_DEP));
+    }
+    if !data.has_field("outputs") {
+        return Err(V::problem(NO_OUTPUT));
+    }
+    io.record(path, data.get_field("depHash"), data.get_field("outputs"));
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==all_traces::<V,T>(*old(io),paths@),
+))]
+fn read_traces<V: ReleaseRow, T: Traces<V>>(io: &mut T, paths: &[T::Path]) -> Result<(), V::Fault> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=paths.len(),
+            (*io,Ok(()))==all_traces::<V,T>(*old(io),paths@.take(i as int)),
+        decreases paths.len()-i,
+    ))]
+    while i < paths.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let next=paths@.take(i+1);
+            assert(next.last()==paths@[i as int]);
+            vstd::assert_seqs_equal!(next.drop_last(),paths@.take(i as int));
+            assert(all_traces::<V,T>(*old(io),next)==one_trace::<V,T>(*io,paths@[i as int]));
+        }
+        if let Err(e) = read_trace::<V, T>(io, &paths[i]) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                path_failure::<V,T>(*old(io),paths@,i+1);
+            }
+            return Err(e);
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(paths@.take(i as int),paths@);}
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==identities(*old(io),modules,scope@),
+))]
+fn collect_traces<V: ReleaseRow, T: Traces<V>>(
+    io: &mut T,
+    modules: &V,
+    scope: &[String],
+) -> Result<(), V::Fault> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=scope.len(),
+            (*io,Ok(()))==identities(*old(io),modules,scope@.take(i as int)),
+        decreases scope.len()-i,
+    ))]
+    while i < scope.len() {
+        let name = scope[i].as_str();
+        let module = modules.get_field(name);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let next=scope@.take(i+1);
+            assert(next.last()==scope@[i as int]);
+            vstd::assert_seqs_equal!(next.drop_last(),scope@.take(i as int));
+            assert(identities(*old(io),modules,next)==match paths_for::<V,T>(module,name@){
+                Err(e)=>(*io,Err(e)),
+                Ok(paths)=>all_traces::<V,T>(*io,paths),
+            });
+        }
+        let result = match trace_paths::<V, T>(module, name) {
+            Err(e) => Err(e),
+            Ok(paths) => read_traces::<V, T>(io, paths.as_slice()),
+        };
+        if let Err(e) = result {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                scope_failure::<V,T>(*old(io),modules,scope@,i+1);
+            }
+            return Err(e);
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(scope@.take(i as int),scope@);}
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -874,37 +1175,178 @@ pub mod runtime {
         }
     }
 
-    fn trace_identities(modules: &Value, scope: &[String]) -> Result<BTreeMap<PathBuf, Value>> {
-        let mut traces = BTreeMap::new();
-        for name in scope {
-            let root = field(&modules[name], "build")?;
-            let shared = names(&modules[name]["shared_builds"])?;
-            let stem = name.replace('.', "/") + ".trace";
-            let mut paths: Vec<_> = std::iter::once(root)
-                .chain(shared.iter().map(String::as_str))
-                .map(|dir| PathBuf::from(dir).join("lib/lean").join(&stem))
-                .collect();
-            if modules[name]["plugin_input"] == true {
-                paths.extend(
-                    plugin_paths(name, root, false)
-                        .into_iter()
-                        .filter(|p| p.ends_with(".trace"))
-                        .map(PathBuf::from),
-                );
-            }
-            for relative in paths {
-                let path = PathBuf::from(".lake/build").join(relative);
-                let data: Value = serde_json::from_reader(fs::File::open(&path)?)?;
-                traces.insert(
-                    path,
-                    json!([
-                        data.get("depHash").ok_or("missing dependency hash")?,
-                        data.get("outputs").ok_or("missing trace outputs")?
-                    ]),
-                );
-            }
+    struct TraceFiles<F> {
+        open: F,
+        values: BTreeMap<PathBuf, Value>,
+    }
+
+    impl<F, R> Traces<Value> for TraceFiles<F>
+    where
+        F: FnMut(&std::path::Path) -> std::io::Result<R>,
+        R: std::io::Read,
+    {
+        type Path = PathBuf;
+        // verus-boundary a6623e06562af0fa986034aafcaeaeaffeb1adeeca5173b17012bc6e7982b8f1 Read the required build directory from the module JSON through field.
+        fn root(module: &Value) -> Result<&str> {
+            field(module, "build")
         }
-        Ok(traces)
+        // verus-boundary 26dc5818191a505d57486c20c318bc047de805be50cc23a3a84773e8d7a751f2 Decode the original shared_builds array through names.
+        fn shared(value: &Value) -> Result<Vec<String>> {
+            names(value)
+        }
+        // verus-boundary 595beb5954b85536842133c2cc577e83164c9047a311bc6220f24116985eeebf Format the native Lean trace stem by replacing module dots with path separators.
+        fn stem(name: &str) -> String {
+            name.replace('.', "/") + ".trace"
+        }
+        // verus-boundary 8950ba4af72bafa5d79de9eeda230570da17178eedf3ec1f74c1700df74c04c8 Join one output directory and Lean trace stem under the Lake build directory using PathBuf.
+        fn lean(dir: &str, stem: &str) -> PathBuf {
+            PathBuf::from(".lake/build").join(PathBuf::from(dir).join("lib/lean").join(stem))
+        }
+        // verus-boundary e44103b99992a0ee2affd42796781bc833788b95cec7b362e819bf932db2b186 Borrow the existing platform plugin output enumeration in its BTreeSet traversal order.
+        fn plugins(name: &str, root: &str, portable: bool) -> Vec<String> {
+            plugin_paths(name, root, portable).into_iter().collect()
+        }
+        // verus-boundary 4c577c564023c81a861c4bac6315ada5eafec9cd757d231f7a4cb65e15baf489 Join a selected plugin trace path under the Lake build directory.
+        fn file(path: &str) -> PathBuf {
+            PathBuf::from(".lake/build").join(path)
+        }
+        // verus-boundary a1bbe386cb813953a92eda2a543ecbf6a8b55f726a54882c9d6b2ebc641df144 Open the requested trace and parse one JSON value, forwarding native failures.
+        fn read(&mut self, path: &PathBuf) -> Result<Value> {
+            Ok(serde_json::from_reader((self.open)(path)?)?)
+        }
+        // verus-boundary fdaddec2d31156f94c468f396a4cf352ee327629d68e18e898ce21078388bfcc Write the selected pair into the native path map with the original JSON array encoding.
+        fn record(&mut self, path: &PathBuf, hash: &Value, outputs: &Value) {
+            self.values.insert(path.clone(), json!([hash, outputs]));
+        }
+    }
+
+    // verus-boundary 9cf1e96ae1c53d0a5946d5220ffa4fb93e8482e790b7f0e5c01d7bed00d11113 Bind the trace reader and an empty native map to collect_traces, returning the collected map on success.
+    fn traces_from<R: std::io::Read>(
+        modules: &Value,
+        scope: &[String],
+        open: impl FnMut(&std::path::Path) -> std::io::Result<R>,
+    ) -> Result<BTreeMap<PathBuf, Value>> {
+        let mut io = TraceFiles {
+            open,
+            values: BTreeMap::new(),
+        };
+        collect_traces(&mut io, modules, scope)?;
+        Ok(io.values)
+    }
+
+    // verus-boundary 58f049bb50ed48cc56cf423bdcfe3bababf9e4481727241b8efa8ca7ad872d82 Bind the original native File opener to the trace reader.
+    fn trace_identities(modules: &Value, scope: &[String]) -> Result<BTreeMap<PathBuf, Value>> {
+        traces_from(modules, scope, |path| fs::File::open(path))
+    }
+
+    #[test]
+    fn trace_reads_primaries_shared_roots_and_only_plugin_traces_in_order() {
+        use std::io::Cursor;
+        let modules = json!({
+            "A.B":{"build":".","shared_builds":["z","x","z"],"plugin_input":true},
+            "Side":{"build":"private","shared_builds":[],"plugin_input":1}
+        });
+        let mut paths = Vec::new();
+        let ids = traces_from(&modules, &["A.B".to_owned(), "Side".to_owned()], |path| {
+            paths.push(path.to_owned());
+            let n = paths.len();
+            Ok(Cursor::new(
+                json!({"depHash":n,"outputs":[n,{"x":false}],"other":n}).to_string(),
+            ))
+        })
+        .unwrap();
+        let expected = [
+            ".lake/build/./lib/lean/A/B.trace",
+            ".lake/build/z/lib/lean/A/B.trace",
+            ".lake/build/x/lib/lean/A/B.trace",
+            ".lake/build/z/lib/lean/A/B.trace",
+            ".lake/build/ir/A/B.c.o.export.trace",
+            ".lake/build/private/lib/lean/Side.trace",
+        ]
+        .map(PathBuf::from);
+        assert_eq!(paths, expected);
+        assert_eq!(ids.len(), 5);
+        for (path, n) in expected.iter().zip([1, 4, 3, 4, 5, 6]) {
+            assert_eq!(ids[path], json!([n,[n,{"x":false}]]));
+        }
+        let init = "OmegaChecks.InitCompiler";
+        let modules = json!({(init):{"build":"root","shared_builds":[],"plugin_input":true}});
+        let mut paths = Vec::new();
+        let result = traces_from(&modules, &[init.into()], |path| {
+            paths.push(path.to_owned());
+            Ok(Cursor::new(br#"{"depHash":null,"outputs":null}"#))
+        })
+        .unwrap();
+        let mut expected = vec![
+            PathBuf::from(".lake/build/root/lib/lean/OmegaChecks/InitCompiler.trace"),
+            PathBuf::from(".lake/build/root/ir/OmegaChecks/InitCompiler.c.o.export.trace"),
+        ];
+        let ext = std::env::consts::DLL_EXTENSION;
+        if matches!(ext, "so" | "dylib" | "dll") {
+            let prefix = if ext == "dll" { "" } else { "lib" };
+            expected.push(PathBuf::from(format!(
+                ".lake/build/root/lib/{prefix}trureturing_OmegaChecks_InitCompiler.{ext}.trace"
+            )));
+        }
+        assert_eq!(paths, expected);
+        assert!(result.values().all(|id| *id == json!([null, null])));
+        for (file, expected) in [
+            ("x.trace", true),
+            (".trace", true),
+            ("trace", false),
+            ("x.trace.hash", false),
+            ("x.otrace", false),
+            ("é.trace", true),
+        ] {
+            assert_eq!(is_trace(file), expected, "{file}");
+        }
+    }
+
+    #[test]
+    fn trace_failure_stops_before_later_inputs_and_preserves_the_first_diagnostic() {
+        use std::io::Cursor;
+        let modules = json!({"A":{"build":".","shared_builds":["first","last"]},"B":{"build":"."}});
+        let no_open = |_: &std::path::Path| -> std::io::Result<Cursor<Vec<u8>>> {
+            panic!("unexpected trace open")
+        };
+        assert!(traces_from(&modules, &[], no_open).unwrap().is_empty());
+        assert_eq!(
+            traces_from(&modules, &["Unknown".into()], no_open)
+                .unwrap_err()
+                .to_string(),
+            "invalid build"
+        );
+        assert!(
+            traces_from(&modules, &["B".into()], no_open)
+                .unwrap_err()
+                .to_string()
+                .starts_with("invalid type: null")
+        );
+        for (data, expected) in [
+            (None, "access denied"),
+            (Some("!"), "expected value"),
+            (Some("{}"), "missing dependency hash"),
+            (Some(r#"{"outputs":[]}"#), "missing dependency hash"),
+            (Some(r#"{"depHash":"d"}"#), "missing trace outputs"),
+        ] {
+            let mut count = 0;
+            let err = traces_from(&modules, &["A".into(), "Unknown".into()], |path| {
+                count += 1;
+                if count == 1 {
+                    return Ok(Cursor::new(r#"{"depHash":"first","outputs":[]}"#));
+                }
+                assert_eq!(
+                    path,
+                    std::path::Path::new(".lake/build/first/lib/lean/A.trace")
+                );
+                data.map(Cursor::new)
+                    .ok_or_else(|| std::io::Error::other("access denied"))
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(err.starts_with(expected), "{err}");
+            assert_eq!(count, 2);
+        }
     }
 
     #[cfg(test)]
