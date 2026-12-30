@@ -444,6 +444,50 @@ fn token<'a, S: Lex>(src: &mut &'a str) -> Scan<&'a str> {
     Ok(S::prefix(input, *src))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn through<S:Lex>(step:Option<Step>,flag:Text)->Option<Step>{
+    match step {
+        Some((s,Ok(w))) if w==flag=>scanned::<S>(s),
+        _=>step,
+    }
+}
+spec fn named<S:Lex>(input:Text)->Option<Result<(Text,Text),Text>>{
+    match through::<S>(scanned::<S>(input),"all"@){
+        None=>None,
+        Some((_,Err(e)))=>Some(Err(e)),
+        Some((s,Ok(word)))=>{
+            if word.len()==0 || (!initial::<S>(word[0]) && word[0]!='«'){
+                Some(Err("expected import name"@))
+            }else{
+                Some(Ok((s,expanded::<S>(word,Seq::empty()))))
+            }
+        }
+    }
+}
+spec fn name_view(s:Text,r:Scan<String>)->Result<(Text,Text),Text>{
+    match r { Ok(v)=>Ok((s,v@)),Err(e)=>Err(e@) }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires named::<S>((*old(src))@).is_some(),
+    ensures named::<S>((*old(src))@)==Some(name_view((*final(src))@,out)),
+        out.is_ok() ==> (*final(src))@.len()<(*old(src))@.len(),
+))]
+fn import_name<S: Lex>(src: &mut &str) -> Scan<String> {
+    let mut word = token::<S>(src)?;
+    if word == "all" {
+        word = token::<S>(src)?;
+    }
+    let Some((first, _)) = S::head(word) else {
+        return Err("expected import name");
+    };
+    if !start::<S>(first) && first != '«' {
+        return Err("expected import name");
+    }
+    Ok(unquote::<S>(word))
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::*;
@@ -511,14 +555,7 @@ mod runtime {
             if word != "import" {
                 return Ok(names);
             }
-            word = token::<Native>(&mut src)?;
-            if word == "all" {
-                word = token::<Native>(&mut src)?
-            }
-            if !word.starts_with(start::<Native>) && !word.starts_with('\u{ab}') {
-                return Err("expected import name".into());
-            }
-            let name = unquote::<Native>(word);
+            let name = import_name::<Native>(&mut src)?;
             if seen.insert(name.clone()) {
                 names.push(name);
             }
@@ -654,6 +691,38 @@ mod runtime {
                 let before = s;
                 assert_eq!(token::<Native>(&mut s), Err("unbalanced header"));
                 assert_eq!(s, before);
+            }
+        }
+        #[test]
+        fn import_name_skips_one_exact_all_and_normalizes_only_simple_segments() {
+            for (text, name) in [
+                ("all «Foo».«a.b»", "Foo.«a.b»"),
+                ("all all", "all"),
+                ("All", "All"),
+                ("«all»", "all"),
+            ] {
+                let input = format!("import {text}");
+                assert_eq!(imports(&input).unwrap(), [name]);
+            }
+        }
+        #[test]
+        fn import_name_distinguishes_missing_names_from_prior_lexical_failures() {
+            for tail in ["", "all", "all -- empty", "9 /-", "\"string\"", "? ]"] {
+                assert_eq!(
+                    imports(&format!("import {tail}")).unwrap_err().to_string(),
+                    "expected import name"
+                );
+            }
+            for (tail, err) in [
+                ("all ]", "unbalanced header"),
+                ("all «x", "unterminated identifier"),
+                ("/-", "unterminated comment"),
+                ("\"", "unterminated string"),
+            ] {
+                assert_eq!(
+                    imports(&format!("import {tail}")).unwrap_err().to_string(),
+                    err
+                );
             }
         }
     }
