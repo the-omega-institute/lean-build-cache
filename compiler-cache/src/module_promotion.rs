@@ -9446,6 +9446,244 @@ fn part_digest<V: UnitPart>(raw: &str) -> &str {
     }
 }
 
+// Recovery streams assets in service order. A sorted asset map would change
+// which catalog wins, and pre-indexing would mask earlier visitor failures.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait RecoverySource<V:UnitPart>:UnitReleases<V> {
+    spec fn queried(self,version:PathText,base:&V,source_only:bool,report:bool)
+        ->(Self,RestoreResult<V,Vec<String>>);
+    spec fn visited(self,tag:PathText,name:PathText,asset:&V)->(Self,RestoreResult<V,()>);
+    fn candidates(&mut self,version:&str,base:&V,source_only:bool,report:bool)
+        ->(r:RestoreResult<V,Vec<String>>)
+        ensures (*final(self),r)==old(self).queried(version@,base,source_only,report);
+    fn visit(&mut self,tag:&str,name:&str,asset:&V)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).visited(tag@,name@,asset);
+}
+
+type VisitResult<V,I> = (I,RestoreResult<V,()>);
+
+spec fn visit_assets<V:UnitPart,I:RecoverySource<V>>(
+    io:I,tag:PathText,seen:Set<&str>,left:Seq<V>,
+)->VisitResult<V,I> decreases left.len(){
+    if left.len()==0 {(io,Ok(()))}
+    else {match left[0].at("name"@).as_name(){
+        None=>(io,Err(V::diagnostic("invalid name"@))),
+        Some(name)=>if seen.contains(name){(io,Err(V::diagnostic("duplicate release asset"@)))}
+        else{
+            let step=if left[0].at("state"@).as_name() matches Some(s) && s@=="uploaded"@ {
+                io.visited(tag,name@,&left[0])
+            }else{(io,Ok(()))};
+            match step {
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(()))=>visit_assets(a,tag,seen.insert(name),left.drop_first()),
+            }
+        },
+    }}
+}
+
+spec fn visit_release<V:UnitPart,I:RecoverySource<V>>(io:I,tag:PathText)->VisitResult<V,I>{
+    match io.released(tag){
+        (a,Err(e))=>(a,Err(e)),(a,Ok(None))=>(a,Ok(())),
+        (a,Ok(Some(release)))=>if (release.at("tag_name"@).as_name() matches Some(t) && t@==tag)
+            && release.at("draft"@).shape()==JsonShape::Bool(false) {
+            match release.at("assets"@).list(){
+                None=>(a,Err(V::diagnostic("missing release assets"@))),
+                Some(rows)=>visit_assets(a,tag,Set::empty(),rows@),
+            }
+        }else{(a,Err(V::diagnostic("unexpected compiler release"@)))}
+    }
+}
+
+spec fn visit_tags<V:UnitPart,I:RecoverySource<V>>(io:I,left:Seq<String>)
+    ->VisitResult<V,I> decreases left.len(){
+    if left.len()==0 {(io,Ok(()))}
+    else{match visit_release(io,left[0]@){
+        (a,Err(e))=>(a,Err(e)),(a,Ok(()))=>visit_tags(a,left.drop_first()),
+    }}
+}
+
+spec fn recovery_root(tag:Seq<u8>)->bool {
+    physical_tag(tag,false) &&
+        !(exists|i:int| 0<=i && i+6<=tag.len() && #[trigger] tag.subrange(i,i+6)=="-part-".spec_bytes())
+}
+
+// A physical compiler tag has a fixed prefix and 40 hex bytes. Only the
+// optional part suffix can contain "-part-".
+proof fn recovery_root_length(tag:Seq<u8>)
+    ensures recovery_root(tag)==(physical_tag(tag,false) && tag.len()==53)
+{
+    reveal_strlit("-part-");
+    reveal_strlit("lean-modules-");
+    vstd::string::is_ascii_spec_bytes("-part-");
+    vstd::string::is_ascii_spec_bytes("lean-modules-");
+    if physical_tag(tag,false) {
+        if tag.len()>53 {
+            assert(crate::staged_compiler::valid_part(tag.skip(53)));
+            assert(tag.len()>59);
+            assert(tag.skip(53).take(6)==tag.subrange(53,59));
+            assert(tag.subrange(53,53int+6)=="-part-".spec_bytes());
+            assert(!recovery_root(tag));
+        } else {
+            assert forall|i:int| 0<=i && i+6<=tag.len() implies
+                #[trigger] tag.subrange(i,i+6)!="-part-".spec_bytes() by {
+                assert(tag.subrange(i,i+6)[1]==tag[i+1]);
+                if i+1<13 {
+                    assert(tag.take(13)[i+1]==tag[i+1]);
+                    assert forall|j:int| 0<=j<13 implies #[trigger] "lean-modules-".spec_bytes()[j]!=112u8 by {}
+                } else {
+                    assert(48<=tag[i+1]<=57 || 97<=tag[i+1]<=102);
+                }
+            }
+        }
+    }
+}
+
+spec fn recovery_visits<V:UnitPart,I:RecoverySource<V>>(io:I,plan:&V)->VisitResult<V,I>{
+    match plan.at("version"@).as_name() {
+        None=>(io,Err(V::diagnostic("invalid version"@))),
+        Some(v)=>if (plan.at("kind"@).as_name() matches Some(k) && k@=="compiler"@)
+            && recovery_root(v.spec_bytes()){
+            match io.queried(v@,plan.at("base_version"@),false,false){
+                (a,Err(e))=>(a,Err(e)),(a,Ok(tags))=>visit_tags(a,tags@),
+            }
+        }else{(io,Err(V::diagnostic("invalid compiler recovery version"@)))}
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait RecoverySource<V: UnitPart>: UnitReleases<V> {
+    fn candidates(&mut self, version: &str, base: &V, source_only: bool, report: bool)
+        -> RestoreResult<V, Vec<String>>;
+    fn visit(&mut self, tag: &str, name: &str, asset: &V) -> RestoreResult<V, ()>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==visit_release(*old(io),tag@),
+))]
+fn visit_compiler_release<V: UnitPart + MemberFile, I: RecoverySource<V>>(
+    io: &mut I, tag: &str,
+) -> RestoreResult<V, ()> {
+    let Some(release) = io.lookup(tag)? else { return Ok(()) };
+    if !matches!(release.text_field("tag_name"), Some(t) if t == tag)
+        || !matches!(release.get_field("draft").json_shape(), JsonShape::Bool(false))
+    {
+        return Err(V::problem("unexpected compiler release"));
+    }
+    let Some(mut rows) = release.get_field("assets").array() else {
+        return Err(V::problem("missing release assets"));
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant visit_release(*old(io),tag@)==visit_assets(*io,tag@,seen@,rows@),
+        decreases rows.len(),
+    ))]
+    while !rows.is_empty() {
+        let asset = &rows[0];
+        let Some(name) = asset.text_field("name") else { return Err(V::problem("invalid name")) };
+        if !V::insert_root(&mut seen, name) {
+            return Err(V::problem("duplicate release asset"));
+        }
+        if matches!(asset.text_field("state"), Some(s) if s == "uploaded") {
+            io.visit(tag, name, asset)?;
+        }
+        rows = &rows[1..];
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==recovery_visits(*old(io),plan),
+))]
+fn visit_compiler_assets<V: UnitPart + MemberFile, I: RecoverySource<V>>(
+    io: &mut I, plan: &V,
+) -> RestoreResult<V, ()> {
+    let Some(version) = plan.text_field("version") else { return Err(V::problem("invalid version")) };
+    #[cfg(verus_keep_ghost)]
+    proof! { recovery_root_length(version.spec_bytes()); }
+    if !matches!(plan.text_field("kind"), Some(k) if k == "compiler")
+        || !shard_owner(version, false) || version.as_bytes().len() != 53
+    {
+        return Err(V::problem("invalid compiler recovery version"));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(recovery_root(version.spec_bytes())); }
+    let tags = io.candidates(version, plan.get_field("base_version"), false, false)?;
+    let mut rest = tags.as_slice();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant recovery_visits(*old(io),plan)==visit_tags(*io,rest@),
+        decreases rest.len(),
+    ))]
+    while !rest.is_empty() {
+        visit_compiler_release(io, rest[0].as_str())?;
+        rest = &rest[1..];
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait HeaderRange<V:ReleaseRow>:Sized {
+    spec fn downloaded(self,id:u64,range:PathText)->(Self,RestoreResult<V,Vec<u8>>);
+    fn download(&mut self,id:u64,range:&str)->(r:RestoreResult<V,Vec<u8>>)
+        ensures (*final(self),r)==old(self).downloaded(id,range@);
+}
+
+spec fn header_matches(bytes:Seq<u8>,fp:Seq<u8>)->bool {
+    bytes.len()==75 && bytes[0]==0x1f && bytes[1]==0x8b && bytes[2]==8 && bytes[3]==8
+        && bytes[74]==0 && bytes.subrange(10,74)==fp
+}
+
+spec fn checkpoint_match<V:ReleaseRow,I:HeaderRange<V>>(io:I,asset:&V,fp:&str)
+    ->(I,RestoreResult<V,bool>){
+    let label=asset.at("label"@).as_name();
+    if label matches Some(s) && s@.len()>0 {(io,Ok(label.unwrap()@==fp@))}
+    else if asset.number("size"@)<75 {(io,Ok(false))}
+    else if asset.number("id"@)==0 {(io,Err(V::diagnostic("invalid GitHub id"@)))}
+    else{match io.downloaded(asset.number("id"@),"Range: bytes=0-74"@){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(bytes))=>(a,Ok(header_matches(bytes@,fp.spec_bytes()))),
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait HeaderRange<V: ReleaseRow> {
+    fn download(&mut self, id: u64, range: &str) -> RestoreResult<V, Vec<u8>>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==checkpoint_match(*old(io),asset,fp),
+))]
+fn read_checkpoint_header<V: ReleaseRow, I: HeaderRange<V>>(
+    io: &mut I, asset: &V, fp: &str,
+) -> RestoreResult<V, bool> {
+    if let Some(label) = asset.text_field("label") {
+        if !label.is_empty() {
+            return Ok(label == fp);
+        }
+    }
+    if asset.number_field("size") < 75 {
+        return Ok(false);
+    }
+    let Some(id) = github_id(asset.number_field("id")) else {
+        return Err(V::problem("invalid GitHub id"));
+    };
+    let bytes = io.download(id, "Range: bytes=0-74")?;
+    if bytes.len() != 75 {
+        return Ok(false);
+    }
+    let (a, b, c, d) = (bytes[0], bytes[1], bytes[2], bytes[3]);
+    let magic = ((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | d as u32;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(((((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | d as u32)==0x1f8b0808)
+            ==(a==0x1f && b==0x8b && c==8 && d==8)) by (bit_vector);
+    }
+    Ok(unit_header(magic, bytes[74], &bytes[10..74], fp.as_bytes()))
+}
+
 // Historical units are keyed by their reservation, not their physical
 // overflow part. Repeated reservations retain the last key in plan order.
 type Reservations<'a> = std::collections::BTreeMap<(u64, &'a str), &'a String>;
@@ -12266,66 +12504,294 @@ pub mod runtime {
         assert_eq!(ordinary_tags(Err("first")), Err("first"));
     }
 
+    struct RecoveryTransport<Q, R, F> {
+        tags: Q,
+        read: R,
+        visit: F,
+    }
+
+    impl<Q, R, F> UnitReleases<Value> for RecoveryTransport<Q, R, F>
+    where
+        R: FnMut(&str) -> Result<Option<Value>>,
+    {
+        // verus-boundary ecbc6ed57cbb60ccf48a4b467011a5db0c6b53395ee471939aa2238a414629b9 Read the supplied physical tag with the original optional Release endpoint and retain the transport error.
+        fn lookup(&mut self, tag: &str) -> Result<Option<Value>> {
+            (self.read)(&format!("releases/tags/{tag}"))
+        }
+    }
+
+    impl<Q, R, F> RecoverySource<Value> for RecoveryTransport<Q, R, F>
+    where
+        Q: FnMut(&Value, bool) -> Result<Vec<String>>,
+        R: FnMut(&str) -> Result<Option<Value>>,
+        F: FnMut(&str, &str, &Value) -> Result<()>,
+    {
+        // verus-boundary db11c762bf97d323d57467c57b42f0d768f0b3d11ba4691c60946e5848b695b4 Serialize exactly the supplied version, base and source-only switch for the ordered tag reader.
+        fn candidates(
+            &mut self,
+            version: &str,
+            base: &Value,
+            source_only: bool,
+            report: bool,
+        ) -> Result<Vec<String>> {
+            (self.tags)(
+                &json!({"version":version,"base_version":base,"source_only":source_only}),
+                report,
+            )
+        }
+
+        // verus-boundary 3551fa6e6830887945aa30dd5bcdfd5fc18bed484ec4c28ba06177a1353e4733 Invoke the recovery callback on the original tag, name and unmodified JSON asset, forwarding its result.
+        fn visit(&mut self, tag: &str, name: &str, asset: &Value) -> Result<()> {
+            (self.visit)(tag, name, asset)
+        }
+    }
+
+    // verus-boundary 2b026c915c8259d9f31d250c13ed252b1b1050e7f5147e50a35754ecf4d46d56 Bind visit_compiler_assets to all_candidate_tags, optional and the caller-supplied asset visitor.
     pub(crate) fn compiler_assets(
         plan: &Value,
-        mut visit: impl FnMut(&str, &str, &Value) -> Result<()>,
+        visit: impl FnMut(&str, &str, &Value) -> Result<()>,
     ) -> Result<()> {
-        let version = field(plan, "version")?;
-        if plan["kind"] != "compiler" || !shard_owner(version, false) || version.contains("-part-")
-        {
-            return Err("invalid compiler recovery version".into());
+        let mut io = RecoveryTransport {
+            tags: all_candidate_tags,
+            read: optional,
+            visit,
+        };
+        visit_compiler_assets(&mut io, plan)
+    }
+
+    struct HeaderTransport<F>(F);
+
+    impl<F: FnMut(Command) -> Result<Vec<u8>>> HeaderRange<Value> for HeaderTransport<F> {
+        // verus-boundary 29cf9f65aa10ab09801eb20f95bf26d462e594836bf4d3a688cd58e806a50073 Pass the supplied id and range with the binary Accept header to the checked GitHub CLI transport.
+        fn download(&mut self, id: u64, range: &str) -> Result<Vec<u8>> {
+            let mut cmd = api(&format!("releases/assets/{id}"));
+            cmd.args(["-H", "Accept: application/octet-stream", "-H", range]);
+            (self.0)(cmd)
         }
-        let query =
-            json!({"version":version,"base_version":plan["base_version"],"source_only":false});
-        for tag in all_candidate_tags(&query, false)? {
-            let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
-                continue;
+    }
+
+    // verus-boundary 706a514042bdc27c6710a82a4f0362ec5fe7540abc49a7c23639ac599be57d56 Bind read_checkpoint_header to the original checked GitHub range reader.
+    fn checkpoint_header(asset: &Value, fp: &str) -> Result<bool> {
+        let mut io = HeaderTransport(|mut cmd: Command| checked(cmd.output()?));
+        read_checkpoint_header(&mut io, asset, fp)
+    }
+
+    #[test]
+    fn worker_archive_recovery_release_order() -> Result<()> {
+        let version = format!("lean-modules-{}", "a".repeat(40));
+        let part = format!("{version}-part-10000000");
+        let plan = json!({"kind":"compiler","version":version,"source_only":true,"base_version":7});
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut io = RecoveryTransport {
+            tags: |q: &Value, report: bool| {
+                assert_eq!(
+                    q,
+                    &json!({"version":version,"base_version":7,"source_only":false})
+                );
+                assert!(!report);
+                Ok(vec![version.clone(), "absent".into(), part.clone()])
+            },
+            read: |path: &str| {
+                events.borrow_mut().push(path.to_owned());
+                let tag = path.strip_prefix("releases/tags/").unwrap();
+                if tag == "absent" {
+                    return Ok(None);
+                }
+                Ok(Some(
+                    json!({"tag_name":tag,"draft":false,"prerelease":true,"assets":[
+                        {"name":"z","state":"uploaded","id":1},
+                        {"name":"skip","state":"new"},
+                        {"name":"a","state":"uploaded","id":2}
+                    ]}),
+                ))
+            },
+            visit: |tag: &str, name: &str, asset: &Value| {
+                events
+                    .borrow_mut()
+                    .push(format!("{tag}:{name}:{}", asset["id"]));
+                Ok(())
+            },
+        };
+        visit_compiler_assets(&mut io, &plan)?;
+        assert_eq!(
+            events.into_inner(),
+            [
+                format!("releases/tags/{version}"),
+                format!("{version}:z:1"),
+                format!("{version}:a:2"),
+                "releases/tags/absent".into(),
+                format!("releases/tags/{part}"),
+                format!("{part}:z:1"),
+                format!("{part}:a:2"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_recovery_version_and_first_error() {
+        let version = format!("lean-modules-{}", "b".repeat(40));
+        let mut io = RecoveryTransport {
+            tags: |_: &Value, _: bool| Err("list failed".into()),
+            read: |_: &str| panic!("unexpected release lookup"),
+            visit: |_: &str, _: &str, _: &Value| panic!("unexpected asset"),
+        };
+        let plan = json!({"kind":"compiler","version":version});
+        let invalid = "invalid compiler recovery version";
+        for (row, error) in [
+            (json!({}), "invalid version"),
+            (json!({"kind":"compiler","version":0}), "invalid version"),
+            (json!({"kind":"report","version":version}), invalid),
+            (
+                json!({"kind":"compiler","version":version.to_uppercase()}),
+                invalid,
+            ),
+            (
+                json!({"kind":"compiler","version":format!("{version}-part-2")}),
+                invalid,
+            ),
+            (
+                json!({"kind":"compiler","version":format!("{version}-report")}),
+                invalid,
+            ),
+            (plan.clone(), "list failed"),
+        ] {
+            assert_eq!(
+                visit_compiler_assets(&mut io, &row)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+        }
+
+        let uploaded = json!({"name":"x","state":"uploaded"});
+        let pending = json!({"name":"x"});
+        let release = |assets: Value| json!({"tag_name":"first","draft":false,"assets":assets});
+        for (entry, visits, error) in [
+            (Err("lookup failed".into()), 0, "lookup failed"),
+            (
+                Ok(json!({"tag_name":"other","draft":false})),
+                0,
+                "unexpected compiler release",
+            ),
+            (
+                Ok(json!({"tag_name":"first","draft":0})),
+                0,
+                "unexpected compiler release",
+            ),
+            (Ok(release(Value::Null)), 0, "missing release assets"),
+            (Ok(release(json!([{}]))), 0, "invalid name"),
+            (
+                Ok(release(json!([pending, uploaded]))),
+                0,
+                "duplicate release asset",
+            ),
+            (
+                Ok(release(json!([uploaded, pending]))),
+                1,
+                "duplicate release asset",
+            ),
+            (Ok(release(json!([uploaded, {}]))), 1, "visit failed"),
+        ] {
+            let mut response = Some(entry);
+            let mut count = 0;
+            let mut io = RecoveryTransport {
+                tags: |_: &Value, _: bool| Ok(vec!["first".into(), "later".into()]),
+                read: |path: &str| {
+                    assert_eq!(path, "releases/tags/first");
+                    response.take().unwrap().map(Some)
+                },
+                visit: |tag: &str, name: &str, asset: &Value| {
+                    assert_eq!((tag, name, asset), ("first", "x", &uploaded));
+                    count += 1;
+                    if error == "visit failed" {
+                        Err(error.into())
+                    } else {
+                        Ok(())
+                    }
+                },
             };
-            if release["tag_name"] != tag || release["draft"] != false {
-                return Err("unexpected compiler release".into());
-            }
-            // Preserve release order for competing catalogs with matching inputs.
-            let mut seen = BTreeSet::new();
-            for asset in release["assets"]
-                .as_array()
-                .ok_or("missing release assets")?
-            {
-                let name = field(asset, "name")?;
-                if !seen.insert(name) {
-                    return Err("duplicate release asset".into());
-                }
-                if asset["state"] == "uploaded" {
-                    visit(&tag, name, asset)?;
-                }
-            }
+            assert_eq!(
+                visit_compiler_assets(&mut io, &plan)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert!(response.is_none());
+            assert_eq!(count, visits);
+        }
+    }
+
+    #[test]
+    fn worker_archive_checkpoint_label_and_size() -> Result<()> {
+        let mut io = HeaderTransport(|_: Command| panic!("unexpected range"));
+        let fp = "a".repeat(64);
+        assert!(read_checkpoint_header(&mut io, &json!({"label":fp}), &fp)?);
+        assert!(!read_checkpoint_header(
+            &mut io,
+            &json!({"label":" ","size":75,"id":1}),
+            &fp
+        )?);
+        for row in [json!({}), json!({"size":"75"}), json!({"size":74,"id":1})] {
+            assert!(!read_checkpoint_header(&mut io, &row, &fp)?);
+        }
+        for id in [json!(0), json!(-1), json!("9"), Value::Null] {
+            let row = json!({"label":"","size":75,"id":id});
+            assert_eq!(
+                read_checkpoint_header(&mut io, &row, &fp)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid GitHub id"
+            );
         }
         Ok(())
     }
 
-    fn checkpoint_header(asset: &Value, fp: &str) -> Result<bool> {
-        if !label(asset).is_empty() {
-            return Ok(label(asset) == fp);
-        }
-        if asset["size"].as_u64().unwrap_or(0) < 75 {
-            return Ok(false);
-        }
-        let bytes = checked(
-            api(&format!("releases/assets/{}", identifier(asset)?))
-                .args([
+    #[test]
+    fn worker_archive_checkpoint_range_and_bytes() -> Result<()> {
+        let fp = "a".repeat(64);
+        let mut header = vec![0; 75];
+        header[..4].copy_from_slice(&0x1f8b0808u32.to_be_bytes());
+        header[9] = 1;
+        header[10..74].copy_from_slice(fp.as_bytes());
+        let read = |size: u64, reply: Result<Vec<u8>>, name: &str| {
+            let mut answer = Some(reply);
+            let mut io = HeaderTransport(|cmd: Command| {
+                assert_eq!(cmd.get_program(), "gh");
+                assert!(cmd.get_args().eq([
+                    "api",
+                    "--allow-escape-sequences",
+                    &format!("repos/{REPO}/releases/assets/17"),
                     "-H",
                     "Accept: application/octet-stream",
                     "-H",
                     "Range: bytes=0-74",
-                ])
-                .output()?,
-        )?;
-        Ok(bytes.len() == 75
-            && unit_header(
-                u32::from_be_bytes(bytes[..4].try_into()?),
-                bytes[74],
-                &bytes[10..74],
-                fp.as_bytes(),
-            ))
+                ]));
+                answer.take().expect("second range request")
+            });
+            let row = json!({"id":17,"size":size,"label":false});
+            let result = read_checkpoint_header(&mut io, &row, name);
+            assert!(answer.is_none());
+            result
+        };
+        assert!(read(75, Ok(header.clone()), &fp)?);
+        assert!(read(u64::MAX, Ok(header.clone()), &fp)?);
+        assert!(!read(75, Ok(header.clone()), &fp[1..])?);
+        assert!(!read(75, Ok(header[..74].to_vec()), &fp)?);
+        for offset in [0, 1, 2, 3, 10, 73, 74] {
+            let mut wrong = header.clone();
+            wrong[offset] ^= 1;
+            assert!(!read(75, Ok(wrong), &fp)?);
+        }
+        header.push(0);
+        assert!(!read(76, Ok(header), &fp)?);
+        assert_eq!(
+            read(75, Err("download failed".into()), &fp)
+                .unwrap_err()
+                .to_string(),
+            "download failed"
+        );
+        Ok(())
     }
 
     fn recover_bytes(args: &[OsString]) -> Result<Vec<u8>> {
