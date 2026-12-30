@@ -704,6 +704,54 @@ fn prepare<S: Layout<V>, V: Document>(
     })
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Schedule<V:Document>:Layout<V>{
+    spec fn selection(self,plan:V,base:V,modules:V)->(Self,Checked<Self,V>);
+    spec fn scheduling(self,selection:V,modules:V,workers:usize)->(Self,Checked<Self,V>);
+    fn select(&mut self,plan:V,base:V,modules:&V)->(r:Checked<Self,V>)
+        ensures (*final(self),r)==old(self).selection(plan,base,*modules);
+    fn schedule(&mut self,selection:V,modules:&V,workers:usize)->(r:Checked<Self,V>)
+        ensures (*final(self),r)==old(self).scheduling(selection,*modules,workers);
+}
+spec fn scheduled<S:Schedule<V>,V:Document>(s:S,request:V,modules:V,workers:usize)->(S,V,Checked<S,(V,V)>){
+    let rest=request.taken("plan"@);
+    let (s,r)=s.selection(request.member("plan"@),rest.member("base"@),modules);
+    match r{
+        Err(e)=>(s,rest,Err(e)),
+        Ok(selection)=>{
+            let (s,r)=s.scheduling(selection,modules,workers);
+            (s,rest,match r{
+                Err(e)=>Err(e),
+                Ok(schedule)=>Ok((selection.member("plan"@),schedule)),
+            })
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Schedule<V: Document>: Layout<V> {
+    fn select(&mut self, plan: V, base: V, modules: &V) -> Checked<Self, V>;
+    fn schedule(&mut self, selection: V, modules: &V, workers: usize) -> Checked<Self, V>;
+}
+// Reading imports can invalidate an inherited shard. Retain the plan returned
+// by selection so both scheduling and the writer see those removals.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),*final(request),r)==scheduled(*old(s),*old(request),*modules,workers)
+))]
+fn schedule<S: Schedule<V>, V: Document>(
+    s: &mut S,
+    request: &mut V,
+    modules: &V,
+    workers: usize,
+) -> Checked<S, (V, V)> {
+    let plan = request.extract("plan");
+    let selection = s.select(plan, request.field("base").duplicate(), modules)?;
+    let plan = selection.field("plan").duplicate();
+    let schedule = s.schedule(selection, modules, workers)?;
+    Ok((plan, schedule))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -845,6 +893,17 @@ pub(crate) mod runtime {
         }
     }
 
+    impl Schedule<Value> for Native {
+        // verus-boundary 3b0ce332081da1efb0ab3112f40fb8098c93fd4ab674d8a6cc9fcc7e64d8e034 Forward the original plan, cloned layout base and borrowed module inventory.
+        fn select(&mut self, plan: Value, base: Value, modules: &Value) -> Result<Value> {
+            crate::compiler_selection::runtime::selection(plan, base, modules)
+        }
+        // verus-boundary 1c1cc21a74dbb42817844a7f311975bd2ec4503fe4432ace51e45db0c0c23061 Bind the compiler scheduler to the supplied selection and worker count.
+        fn schedule(&mut self, selection: Value, modules: &Value, workers: usize) -> Result<Value> {
+            crate::compiler_schedule::runtime::scheduled(selection, modules, workers)
+        }
+    }
+
     fn checkout(missed: Option<String>) -> Result<Value> {
         let Prepared {
             info,
@@ -858,15 +917,7 @@ pub(crate) mod runtime {
             dir,
             ..
         } = info;
-        // Selection can invalidate an inherited shard after reading its imports.
-        // The writer must see that filtered plan, not the original allocation.
-        let selection = crate::compiler_selection::runtime::selection(
-            request["plan"].take(),
-            request["base"].clone(),
-            &modules,
-        )?;
-        let plan = selection["plan"].clone();
-        let schedule = crate::compiler_schedule::runtime::scheduled(selection, &modules, workers)?;
+        let (plan, schedule) = schedule(&mut Native, &mut request, &modules, workers)?;
         let recovered =
             crate::compiler_recovery::runtime::recover(json!({"plan":plan,"schedule":schedule}))?;
         let snapshot = crate::compiler_workers::runtime::capture(
@@ -1046,6 +1097,7 @@ pub(crate) mod runtime {
         struct Host {
             calls: Vec<&'static str>,
             fail: Option<&'static str>,
+            selection: Value,
             request: Value,
             layout_input: Option<Value>,
             warnings: Vec<String>,
@@ -1060,6 +1112,7 @@ pub(crate) mod runtime {
                 Self {
                     calls: vec![],
                     fail: None,
+                    selection: json!({"plan":{"source":"pinned","shards":{"fresh":{}}},"removed":["stale"]}),
                     request: json!({"plan":{"source":"unfiltered"},"base":{"old":1}}),
                     layout_input: None,
                     warnings: vec![],
@@ -1450,6 +1503,56 @@ pub(crate) mod runtime {
             assert_eq!(prepare(&mut h, None).err().unwrap().to_string(), "layout");
             assert!(h.warnings.is_empty());
             assert_eq!(h.calls.last(), Some(&"layout"));
+        }
+        impl Schedule<Value> for Host {
+            fn select(&mut self, plan: Value, base: Value, modules: &Value) -> Result<Value> {
+                assert_eq!(plan, self.request["plan"]);
+                assert_eq!(base, self.request["base"]);
+                assert_eq!(modules, &self.keys["modules"]);
+                self.step("select")?;
+                Ok(self.selection.clone())
+            }
+            fn schedule(
+                &mut self,
+                selection: Value,
+                modules: &Value,
+                workers: usize,
+            ) -> Result<Value> {
+                assert_eq!(selection, self.selection);
+                assert_eq!(modules, &self.keys["modules"]);
+                assert_eq!(workers, 2);
+                self.step("schedule")?;
+                Ok(json!({"units":{"new":1}}))
+            }
+        }
+        #[test]
+        fn checkout_schedules_the_filtered_selection_and_retains_its_plan_for_writing() {
+            let mut h = Host::new();
+            let mut request = h.request.clone();
+            let modules = h.keys["modules"].clone();
+            let (plan, run) = schedule(&mut h, &mut request, &modules, 2).unwrap();
+            assert_eq!(h.calls, ["select", "schedule"]);
+            assert_eq!(plan, h.selection["plan"]);
+            assert_ne!(plan, h.request["plan"]);
+            assert_eq!(run, json!({"units":{"new":1}}));
+            assert_eq!(request, json!({"plan":null,"base":{"old":1}}));
+        }
+        #[test]
+        fn checkout_returns_the_first_selection_or_scheduler_error_without_reusing_the_old_plan() {
+            for (failure, n) in [("select", 1), ("schedule", 2)] {
+                let mut h = Host::new();
+                h.fail = Some(failure);
+                let mut request = h.request.clone();
+                let modules = h.keys["modules"].clone();
+                assert_eq!(
+                    schedule(&mut h, &mut request, &modules, 2)
+                        .unwrap_err()
+                        .to_string(),
+                    failure
+                );
+                assert_eq!(h.calls, ["select", "schedule"][..n]);
+                assert_eq!(request["plan"], Value::Null);
+            }
         }
     }
 }
