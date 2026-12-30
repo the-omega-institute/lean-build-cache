@@ -1,5 +1,6 @@
 //! The checkout supplies staged archives and observes the remote draft, recovery and final read-back.
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 7a05af3bf429d22fe90c9f6678bddac65b3d407fdc0812b28fbb39ec4f396f9a Embed the existing Python observer via include_str! without interpreting it.
 fn observer_script() -> &'static str {
     include_str!("../write_snapshot.py")
 }
@@ -348,6 +349,122 @@ fn sequence<P: Port>(p: &mut P) -> Reply<P, ()> {
     published(p, expected)
 }
 
+const EXEC_FAILED: &str = "could not run verification snapshot observations: ";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Launcher:Sized{
+    type Arg;
+    type Path;
+    type Error;
+    spec fn executable(self)->(Self,Result<Self::Path,Self::Error>);
+    spec fn script_text()->&'static str;
+    spec fn replaced(self,program:Seq<char>,prefix:Seq<&str>,path:Self::Path,args:Seq<&Self::Arg>)->(Self,Self::Error);
+    spec fn diagnostic(self,prefix:Seq<char>,error:Self::Error)->Self;
+    fn current(&mut self)->(r:Result<Self::Path,Self::Error>) ensures (*final(self),r)==old(self).executable();
+    fn script()->(s:&'static str) ensures s==Self::script_text();
+    fn exec(&mut self,program:&str,prefix:&[&str],path:Self::Path,args:&[&Self::Arg])->(e:Self::Error)
+        ensures (*final(self),e)==old(self).replaced(program@,prefix@,path,args@);
+    fn report(&mut self,prefix:&str,error:Self::Error)
+        ensures *final(self)==old(self).diagnostic(prefix@,error);
+}
+spec fn launched<L:Launcher>(s:L,root:&L::Arg,reference:&L::Arg,source:&L::Arg)->(L,u8){
+    let (s,r)=s.executable();
+    match r{
+        Err(e)=>(s.diagnostic(""@,e),2u8),
+        Ok(path)=>{
+            let (s,e)=s.replaced("python3"@,seq!["-I","-B","-c",L::script_text()],path,seq![root,reference,source]);
+            (s.diagnostic(EXEC_FAILED@,e),2u8)
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Launcher: Sized {
+    type Arg;
+    type Path;
+    type Error;
+    fn current(&mut self) -> Result<Self::Path, Self::Error>;
+    fn script() -> &'static str;
+    fn exec(
+        &mut self,
+        program: &str,
+        prefix: &[&str],
+        path: Self::Path,
+        args: &[&Self::Arg],
+    ) -> Self::Error;
+    fn report(&mut self, prefix: &str, error: Self::Error);
+}
+// Successful exec replaces the process. Only its failure returns here.
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+    (*final(s),code)==launched(*old(s),root,reference,source)
+))]
+fn launch<L: Launcher>(s: &mut L, root: &L::Arg, reference: &L::Arg, source: &L::Arg) -> u8 {
+    let path = match s.current() {
+        Ok(path) => path,
+        Err(e) => {
+            s.report("", e);
+            return 2;
+        }
+    };
+    let error = s.exec(
+        "python3",
+        &["-I", "-B", "-c", L::script()],
+        path,
+        &[root, reference, source],
+    );
+    s.report(EXEC_FAILED, error);
+    2
+}
+
+const USAGE: &str = "publish-verified-indexed requires REPOSITORY SOURCE_REF SOURCE_SHA";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Console:Launcher{
+    spec fn exchanged(self)->(Self,Result<(),Self::Error>);
+    spec fn printed(self,text:Seq<char>)->Self;
+    fn exchange(&mut self)->(r:Result<(),Self::Error>) ensures (*final(self),r)==old(self).exchanged();
+    fn usage(&mut self,text:&str) ensures *final(self)==old(self).printed(text@);
+}
+spec fn outcome<C:Console>(c:C,args:&[C::Arg],internal:bool)->(C,u8){
+    if internal && args.len()==0{
+        let (c,r)=c.exchanged();
+        match r{
+            Ok(())=>(c,0u8),
+            Err(e)=>(c.diagnostic(""@,e),1u8),
+        }
+    }else if args.len()!=3{(c.printed(USAGE@),2u8)}
+    else if internal{(c,2u8)}
+    else{launched(c,&args[0],&args[1],&args[2])}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Console: Launcher {
+    fn exchange(&mut self) -> Result<(), Self::Error>;
+    fn usage(&mut self, text: &str);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+    (*final(c),code)==outcome(*old(c),args,internal)
+))]
+fn run<C: Console>(c: &mut C, args: &[C::Arg], internal: bool) -> u8 {
+    if internal && args.is_empty() {
+        return match c.exchange() {
+            Ok(()) => 0,
+            Err(e) => {
+                c.report("", e);
+                1
+            }
+        };
+    }
+    if args.len() != 3 {
+        c.usage(USAGE);
+        return 2;
+    }
+    if internal {
+        return 2;
+    }
+    launch(c, &args[0], &args[1], &args[2])
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -386,46 +503,57 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary e71fb22444524d0d00133ca8df8ece649485e88a10c0c67b439e910ceec8db0a Bind the original standard stream locks to the verified five-observation sequence.
-    fn native_sequence() -> Result<(), Box<dyn std::error::Error>> {
-        let mut wire = Wire {
-            input: io::stdin().lock(),
-            output: io::stdout().lock(),
-        };
-        super::sequence(&mut wire)
+    struct Native;
+    impl Launcher for Native {
+        type Arg = OsString;
+        type Path = std::path::PathBuf;
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary d10090f38741194193e4ab01bab5817c548a75bbd1f3a95ccacc258ba9fc53c5 Resolve the current executable using the original OS query.
+        fn current(&mut self) -> Result<Self::Path, Self::Error> {
+            Ok(std::env::current_exe()?)
+        }
+        // verus-boundary f5bb0174a614959e71b5549dc52b83c1bb17e58640191497397322a886c4d249 Forward the original embedded snapshot observer bytes.
+        fn script() -> &'static str {
+            super::observer_script()
+        }
+        // verus-boundary 99e8c0f0fac692b35a0dfd751b8fc4e5a6aab639fe357e0b3217d8b88ea6a815 Pass the verified argument slices and native path to Unix exec without text conversion.
+        fn exec(
+            &mut self,
+            program: &str,
+            prefix: &[&str],
+            path: Self::Path,
+            args: &[&Self::Arg],
+        ) -> Self::Error {
+            Command::new(program)
+                .args(prefix)
+                .arg(path)
+                .args(args)
+                .exec()
+                .into()
+        }
+        // verus-boundary d5ab73f683e46b73cc93d88fc264ee153c7ffdd7daca4b6ced6f299444c97ee1 Print the supplied diagnostic prefix, original error and line ending to stderr.
+        fn report(&mut self, prefix: &str, error: Self::Error) {
+            eprintln!("{prefix}{error}");
+        }
     }
 
-    pub fn run(args: &[OsString], internal: bool) -> ExitCode {
-        if internal && args.is_empty() {
-            return match native_sequence() {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("{error}");
-                    ExitCode::FAILURE
-                }
+    impl Console for Native {
+        // verus-boundary 7aefd38b956e2deb87659442f9a2fe6e50b88b80cbd88deef7191d8e4b96dccd Supply the original standard input and output locks to the verified writer.
+        fn exchange(&mut self) -> Result<(), Self::Error> {
+            let mut wire = Wire {
+                input: io::stdin().lock(),
+                output: io::stdout().lock(),
             };
+            super::sequence(&mut wire)
         }
-        let [root, reference, source] = args else {
-            eprintln!("publish-verified-indexed requires REPOSITORY SOURCE_REF SOURCE_SHA");
-            return ExitCode::from(2);
-        };
-        if internal {
-            return ExitCode::from(2);
+        // verus-boundary b759ed73f3074b1ba16af6a5e4d98e3b7b889f181538cf85ac02b16ba3ee7ecc Print the supplied usage line on stderr.
+        fn usage(&mut self, text: &str) {
+            eprintln!("{text}");
         }
-        let executable = match std::env::current_exe() {
-            Ok(path) => path,
-            Err(error) => {
-                eprintln!("{error}");
-                return ExitCode::from(2);
-            }
-        };
-        let error = Command::new("python3")
-            .args(["-I", "-B", "-c", super::observer_script()])
-            .arg(executable)
-            .args([root, reference, source])
-            .exec();
-        eprintln!("could not run verification snapshot observations: {error}");
-        ExitCode::from(2)
+    }
+    // verus-boundary 4c25063323168b58b9a6c2cc5ccc6b32117785671f433dd7d2c5ec19a0d69470 Convert the verified CLI status byte to the platform ExitCode.
+    pub fn run(args: &[OsString], internal: bool) -> ExitCode {
+        ExitCode::from(super::run(&mut Native, args, internal))
     }
     #[cfg(test)]
     mod tests {
@@ -789,6 +917,152 @@ pub mod runtime {
                 assert_eq!(io.output.bytes, eof_bytes);
                 assert_eq!(io.output.flushes.len(), i);
             }
+        }
+        #[derive(Default)]
+        struct Mock {
+            input: Vec<u8>,
+            output: Output,
+            calls: Vec<&'static str>,
+            stderr: String,
+            missing_exe: bool,
+            argv: Vec<OsString>,
+        }
+        impl Launcher for Mock {
+            type Arg = OsString;
+            type Path = OsString;
+            type Error = Box<dyn std::error::Error>;
+            fn current(&mut self) -> Result<OsString, Self::Error> {
+                self.calls.push("current");
+                if self.missing_exe {
+                    return Err("no executable".into());
+                }
+                Ok("bin/with space".into())
+            }
+            fn script() -> &'static str {
+                Native::script()
+            }
+            fn exec(
+                &mut self,
+                program: &str,
+                prefix: &[&str],
+                path: OsString,
+                args: &[&OsString],
+            ) -> Self::Error {
+                self.calls.push("exec");
+                self.argv.push(program.into());
+                self.argv.extend(prefix.iter().copied().map(OsString::from));
+                self.argv.push(path);
+                self.argv.extend(args.iter().copied().cloned());
+                "exec failed".into()
+            }
+            fn report(&mut self, prefix: &str, error: Self::Error) {
+                self.calls.push("report");
+                self.stderr.push_str(&format!("{prefix}{error}\n"));
+            }
+        }
+        #[test]
+        fn launch_forwards_the_original_observer_flags_and_non_utf8_arguments_to_exec() {
+            use std::os::unix::ffi::OsStringExt;
+            let root = OsString::from_vec(vec![b'/', 255, b' ']);
+            let mut mock = Mock::default();
+            assert_eq!(
+                launch(&mut mock, &root, &"refs/heads/x".into(), &"sha".into()),
+                2
+            );
+            assert_eq!(mock.calls, ["current", "exec", "report"]);
+            assert_eq!(
+                mock.argv,
+                vec![
+                    OsString::from("python3"),
+                    "-I".into(),
+                    "-B".into(),
+                    "-c".into(),
+                    super::super::observer_script().into(),
+                    "bin/with space".into(),
+                    root,
+                    "refs/heads/x".into(),
+                    "sha".into()
+                ]
+            );
+            assert_eq!(
+                mock.stderr,
+                "could not run verification snapshot observations: exec failed\n"
+            );
+        }
+        #[test]
+        fn launch_reports_current_executable_errors_without_attempting_exec() {
+            let mut mock = Mock {
+                missing_exe: true,
+                ..Mock::default()
+            };
+            assert_eq!(
+                launch(&mut mock, &"repo".into(), &"ref".into(), &"sha".into()),
+                2
+            );
+            assert_eq!(mock.calls, ["current", "report"]);
+            assert!(mock.argv.is_empty());
+            assert_eq!(mock.stderr, "no executable\n");
+        }
+        impl Console for Mock {
+            fn exchange(&mut self) -> Result<(), Self::Error> {
+                self.calls.push("sequence");
+                let mut io = Wire {
+                    input: self.input.as_slice(),
+                    output: &mut self.output,
+                };
+                sequence(&mut io)
+            }
+            fn usage(&mut self, text: &str) {
+                self.calls.push("usage");
+                self.stderr.push_str(text);
+                self.stderr.push('\n');
+            }
+        }
+        #[test]
+        fn internal_writer_runs_only_without_arguments_and_reports_sequence_errors_as_one() {
+            let mut mock = Mock {
+                input: LINES.join("\n").into_bytes(),
+                ..Mock::default()
+            };
+            assert_eq!(super::super::run(&mut mock, &[], true), 0);
+            assert_eq!(mock.output.bytes, COMMANDS.concat().as_bytes());
+            assert!(mock.stderr.is_empty());
+            assert_eq!(mock.calls, ["sequence"]);
+            let mut mock = Mock {
+                input: LINES[0].as_bytes().to_vec(),
+                ..Mock::default()
+            };
+            assert_eq!(super::super::run(&mut mock, &[], true), 1);
+            assert_eq!(mock.output.bytes, b"upload-draft\n");
+            assert_eq!(mock.calls, ["sequence", "report"]);
+            assert_eq!(mock.stderr, "verification writer lost its observation\n");
+        }
+        #[test]
+        fn writer_usage_precedes_internal_refusal_and_only_external_triples_launch() {
+            let args = ["repo", "ref", "sha", "extra"].map(OsString::from);
+            for (internal, n) in [
+                (false, 0),
+                (false, 1),
+                (false, 2),
+                (false, 4),
+                (true, 1),
+                (true, 2),
+                (true, 4),
+            ] {
+                let mut mock = Mock::default();
+                assert_eq!(super::super::run(&mut mock, &args[..n], internal), 2);
+                assert_eq!(mock.calls, ["usage"]);
+                assert_eq!(
+                    mock.stderr,
+                    "publish-verified-indexed requires REPOSITORY SOURCE_REF SOURCE_SHA\n"
+                );
+            }
+            let mut mock = Mock::default();
+            assert_eq!(super::super::run(&mut mock, &args[..3], true), 2);
+            assert!(mock.calls.is_empty() && mock.stderr.is_empty());
+            assert_eq!(super::super::run(&mut mock, &args[..3], false), 2);
+            assert_eq!(mock.calls, ["current", "exec", "report"]);
+            assert_eq!(&mock.argv[6..], &args[..3]);
         }
     }
 }
