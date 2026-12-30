@@ -463,6 +463,108 @@ impl Paths {
     }
 }
 
+// The directory stream stays live across recursive calls. Its finite trace
+// (including children) is a native premise, not an entry limit on the reader.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Tree:Entry{
+    type Cursor;
+    type Row;
+    spec fn listed(self,d:Self::Handle)->(Self,Read<Self,Self::Cursor>);
+    fn list(&mut self,d:&Self::Handle)->(r:Read<Self,Self::Cursor>)
+        ensures (*final(self),r)==old(self).listed(*d),final(self).remaining()<=old(self).remaining();
+    spec fn advanced(self,it:Self::Cursor)->(Self,Self::Cursor,Read<Self,Option<Self::Row>>);
+    fn advance(&mut self,it:&mut Self::Cursor)->(r:Read<Self,Option<Self::Row>>)
+        ensures (*final(self),*final(it),r)==old(self).advanced(*old(it)),
+            final(self).remaining()<=old(self).remaining(),
+            r matches Ok(Some(_)) ==> final(self).remaining()<old(self).remaining();
+    spec fn decoded(entry:Self::Row)->Read<Self,Name>;
+    fn name(entry:&Self::Row)->(r:Read<Self,&str>)
+        ensures Self::decoded(*entry)==match r{Ok(n)=>Ok(n@),Err(e)=>Err(e)};
+}
+type Scan<S>=(S,Set<Name>,Read<S,()>);
+spec fn listed_entry<S:Tree>(s:S,dir:S::Handle,row:S::Row,prefix:Name,p:Name,exc:Seq<String>,names:Set<Name>)->Step<S>{
+    match S::decoded(row){
+        Err(e)=>(s,names,Err(e)),
+        Ok(n)=>visited::<S>(s,dir,n,prefix,p,exc,names),
+    }
+}
+// None rules out a non-decreasing observation trace. It is never a runtime result.
+spec fn scan<S:Tree>(s:S,d:S::Handle,prefix:Name,p:Name,exc:Seq<String>,names:Set<Name>,cursor:Option<S::Cursor>)->Option<Scan<S>>
+    decreases s.remaining(),if cursor.is_none(){1nat}else{0nat}
+{
+    match cursor{
+        None=>{
+            let (t,r)=s.listed(d);
+            match r{
+                Err(e)=>Some((t,names,Err(e))),
+                Ok(it)=>if t.remaining()<=s.remaining(){scan::<S>(t,d,prefix,p,exc,names,Some(it))}else{None}
+            }
+        },
+        Some(it)=>{
+            let (t,next,r)=s.advanced(it);
+            match r{
+                Err(e)=>Some((t,names,Err(e))),
+                Ok(None)=>Some((t,names,Ok(()))),
+                Ok(Some(row))=>{
+                    let (u,seen,choice)=listed_entry::<S>(t,d,row,prefix,p,exc,names);
+                    let child=match choice{
+                        Err(e)=>Some((u,seen,Err(e))),
+                        Ok(None)=>Some((u,seen,Ok(()))),
+                        Ok(Some((h,path)))=>if u.remaining()<s.remaining(){scan::<S>(u,h,path,p,exc,seen,None)}else{None},
+                    };
+                    match child{
+                        Some((v,found,Ok(())))=>if v.remaining()<s.remaining(){scan::<S>(v,d,prefix,p,exc,found,Some(next))}else{None},
+                        _=>child,
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Tree: Entry {
+    type Cursor;
+    type Row;
+    fn list(&mut self, d: &Self::Handle) -> Read<Self, Self::Cursor>;
+    fn advance(&mut self, it: &mut Self::Cursor) -> Read<Self, Option<Self::Row>>;
+    fn name(entry: &Self::Row) -> Read<Self, &str>;
+}
+impl Paths {
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        Some((*final(s),final(found).deep_view(),r))==scan::<S>(*old(s),*dir,prefix@,pattern@,self.exclude@,old(found).deep_view(),None),
+        final(s).remaining()<=old(s).remaining(),
+        decreases old(s).remaining(),
+    ))]
+    fn walk<S: Tree>(
+        &self,
+        s: &mut S,
+        dir: &S::Handle,
+        prefix: &str,
+        pattern: &str,
+        found: &mut Found,
+    ) -> Read<S, ()> {
+        let mut it = s.list(dir)?;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant
+                s.remaining()<=old(s).remaining(),
+                scan::<S>(*old(s),*dir,prefix@,pattern@,self.exclude@,old(found).deep_view(),None)
+                    ==scan::<S>(*s,*dir,prefix@,pattern@,self.exclude@,found.deep_view(),Some(it)),
+            decreases s.remaining(),
+        ))]
+        loop {
+            let Some(row) = s.advance(&mut it)? else {
+                return Ok(());
+            };
+            let name = S::name(&row)?;
+            if let Some((next, path)) = self.visit(s, dir, name, prefix, pattern, found)? {
+                self.walk(s, &next, path.as_str(), pattern, found)?;
+            }
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -592,25 +694,23 @@ pub mod runtime {
         }
     }
 
-    impl Paths {
-        fn walk(
-            &self,
-            dir: &File,
-            prefix: &str,
-            pattern: &str,
-            found: &mut BTreeSet<String>,
-        ) -> Result<()> {
-            for entry in Dir::read_from(dir)? {
-                let entry = entry?;
-                let name = entry.file_name().to_str()?;
-                if let Some((next, path)) =
-                    self.visit(&mut Native, dir, name, prefix, pattern, found)?
-                {
-                    self.walk(&next, &path, pattern, found)?;
-                }
-            }
-            Ok(())
+    impl Tree for Native {
+        type Cursor = Dir;
+        type Row = fs::DirEntry;
+        // verus-boundary 99c90dd0b4e66b10905bd89623f3e81667bb2031c1d6e899ca197b4b02e98dfd Start the original rustix stream on the borrowed directory descriptor.
+        fn list(&mut self, d: &File) -> Result<Dir> {
+            Ok(Dir::read_from(d)?)
         }
+        // verus-boundary 9452596d5418b3ea95cec1f9d5f9a2d973a8a91710ee681abf2aa7c242da3b5d Consume a single rustix directory entry with its own errno, without buffering later entries.
+        fn advance(&mut self, it: &mut Dir) -> Result<Option<Self::Row>> {
+            Ok(it.next().transpose()?)
+        }
+        // verus-boundary 86c7e041dd2c2bc41a5ea5ec29497c50a438ae3eae48941e286dbd2df9e84995 Borrow the native directory entry name, preserving UTF-8 decoding errors.
+        fn name(entry: &Self::Row) -> Result<&str> {
+            Ok(entry.file_name().to_str()?)
+        }
+    }
+    impl Paths {
         fn expand(&self, root: &File) -> Result<BTreeSet<String>> {
             let mut result = BTreeSet::new();
             for item in &self.include {
@@ -619,7 +719,7 @@ pub mod runtime {
                 if let Some((literal, _)) = pattern.split_once('*') {
                     let prefix = literal.rsplit_once('/').map_or("", |(d, _)| d);
                     if let Some(dir) = directory(root, prefix)? {
-                        self.walk(&dir, prefix, pattern, &mut found)?;
+                        self.walk(&mut Native, &dir, prefix, pattern, &mut found)?;
                     }
                 } else if !self.excluded::<Native>(pattern)? {
                     let (prefix, name) = pattern.rsplit_once('/').unwrap_or(("", pattern));
@@ -845,6 +945,8 @@ pub mod runtime {
         }
         #[derive(Default)]
         struct Disk {
+            rows: std::collections::VecDeque<std::result::Result<Listing, Errno>>,
+            kinds: BTreeMap<(usize, String), std::result::Result<FileType, Errno>>,
             calls: Vec<String>,
             fail_copy: bool,
             open_error: Option<Errno>,
@@ -895,7 +997,11 @@ pub mod runtime {
             }
             fn stat(&mut self, d: &usize, n: &str) -> std::result::Result<FileType, Errno> {
                 self.calls.push(format!("stat {d} {n}"));
-                self.kind.unwrap()
+                self.kinds
+                    .get(&(*d, n.into()))
+                    .copied()
+                    .or(self.kind)
+                    .unwrap()
             }
         }
         #[test]
@@ -1056,6 +1162,94 @@ pub mod runtime {
             }
             assert_eq!(s.calls, ["stat 1 A"; 3]);
             assert!(found.is_empty());
+        }
+        type Listing = Vec<std::result::Result<Vec<u8>, Errno>>;
+        impl Tree for Disk {
+            type Cursor = std::vec::IntoIter<std::result::Result<Vec<u8>, Errno>>;
+            type Row = Vec<u8>;
+            fn list(&mut self, d: &usize) -> Result<Self::Cursor> {
+                self.calls.push(format!("list {d}"));
+                Ok(self
+                    .rows
+                    .pop_front()
+                    .expect("unexpected listing")?
+                    .into_iter())
+            }
+            fn advance(&mut self, it: &mut Self::Cursor) -> Result<Option<Self::Row>> {
+                self.calls.push("next".into());
+                Ok(it.next().transpose()?)
+            }
+            fn name(entry: &Self::Row) -> Result<&str> {
+                Ok(std::str::from_utf8(entry)?)
+            }
+        }
+        #[test]
+        fn walk_finishes_each_child_before_resuming_the_parent() {
+            let mut s = Disk::default();
+            s.rows
+                .push_back(Ok(vec![Ok(b"lib".to_vec()), Ok(b"Other.lean".to_vec())]));
+            s.rows
+                .push_back(Ok(vec![Ok(b".".to_vec()), Ok(b"Core.lean".to_vec())]));
+            s.kinds.insert((2, "lib".into()), Ok(FileType::Directory));
+            s.kind = Some(Ok(FileType::RegularFile));
+            let mut found = Found::new();
+            paths(&[], &[])
+                .walk(&mut s, &2, "", "**/*.lean", &mut found)
+                .unwrap();
+            assert_eq!(
+                found,
+                Found::from(["lib/Core.lean".into(), "Other.lean".into()])
+            );
+            assert_eq!(
+                s.calls,
+                [
+                    "list 2",
+                    "next",
+                    "stat 2 lib",
+                    "open 2 lib",
+                    "list 3",
+                    "next",
+                    "next",
+                    "stat 3 Core.lean",
+                    "next",
+                    "next",
+                    "stat 2 Other.lean",
+                    "next"
+                ]
+            );
+        }
+        #[test]
+        fn walk_stops_on_child_open_read_or_decode_errors_without_reading_siblings() {
+            for rows in [
+                Err(Errno::ACCESS),
+                Ok(vec![Err(Errno::ACCESS)]),
+                Ok(vec![Ok(vec![0xff])]),
+            ] {
+                let mut s = Disk {
+                    kind: Some(Ok(FileType::Directory)),
+                    ..Default::default()
+                };
+                s.rows
+                    .push_back(Ok(vec![Ok(b"lib".to_vec()), Err(Errno::LOOP)]));
+                let has_next = rows.is_ok();
+                let invalid = matches!(&rows,Ok(v) if v[0].is_ok());
+                s.rows.push_back(rows);
+                let mut found = Found::from(["prior".to_owned()]);
+                let e = paths(&[], &[])
+                    .walk(&mut s, &0, "", "**", &mut found)
+                    .unwrap_err();
+                if invalid {
+                    assert!(e.is::<std::str::Utf8Error>())
+                } else {
+                    assert_eq!(e.downcast_ref::<Errno>(), Some(&Errno::ACCESS))
+                }
+                let mut expected = vec!["list 0", "next", "stat 0 lib", "open 0 lib", "list 1"];
+                if has_next {
+                    expected.push("next");
+                }
+                assert_eq!(s.calls, expected);
+                assert_eq!(found, Found::from(["prior".to_owned()]));
+            }
         }
     }
 }
