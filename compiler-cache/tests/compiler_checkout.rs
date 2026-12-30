@@ -464,6 +464,14 @@ fn standalone_compiler() {
         );
     }
     assert_eq!(decoded(key()), plain);
+    for version in ["0.7.0", "0.7.1"] {
+        d.file("lakefile.toml", format!("version='{version}'\n{CONFIG}"));
+        assert_eq!(decoded(key()), plain);
+        assert_eq!(decoded(worker())["Reader"]["source"], "Reader.lean");
+        assert!(plan().status.success());
+        let replanned: Value = serde_json::from_slice(&fs::read(d.0.join(PLAN)).unwrap()).unwrap();
+        assert_eq!(replanned["targets"], snapshot["targets"]);
+    }
     d.file(
         "lakefile.toml",
         format!("{CONFIG}\n[[require]]\nname='external'\n"),
