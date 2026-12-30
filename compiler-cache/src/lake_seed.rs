@@ -928,8 +928,118 @@ fn restore<S: Launch + for<'a> Rows<'a> + for<'b> Names<'b>>(
     launch(s, command, utility)
 }
 
+const USAGE: &str = "usage: trureturing-compiler-publication restore-lake-seed --repository PATH --targets-file FILE [--issuer SHA] [--utility-reader DLL] [--version RELEASE]";
+const DIAGNOSTIC: &str = "Lake seed restore: ";
+const REPO_OPT: &str = "--repository";
+const TARGET_OPT: &str = "--targets-file";
+const ISSUER_OPT: &str = "--issuer";
+const UTILITY_OPT: &str = "--utility-reader";
+const VERSION_OPT: &str = "--version";
+type Options<'a, A> = (Option<&'a A>, Option<&'a A>, Option<&'a A>);
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Console:Launch{
+    spec fn help(self,msg:Text)->Self;
+    spec fn report(self,prefix:Text,e:Self::Fault)->Self;
+    fn hint(&mut self,msg:&str) ensures *final(self)==old(self).help(msg@);
+    fn diagnostic(&mut self,prefix:&str,e:Self::Fault) ensures *final(self)==old(self).report(prefix@,e);
+}
+spec fn named<S:Launch>(arg:&S::Arg,opt:Text)->bool{
+    match S::utf(arg){Some(t)=>t@==opt,None=>false}
+}
+spec fn parsed_options<'a,S:Launch>(args:Seq<S::Arg>,i:int,opts:Options<'a,S::Arg>)->Option<Options<'a,S::Arg>>
+    decreases args.len()-i
+{
+    if i>=args.len(){Some(opts)}else if i+1>=args.len(){None}else{
+        let (a,b,c)=opts;
+        let value=Some(&args[i+1]);
+        if named::<S>(&args[i],ISSUER_OPT@) && a.is_none(){parsed_options::<S>(args,i+2,(value,b,c))}
+        else if named::<S>(&args[i],UTILITY_OPT@) && b.is_none(){parsed_options::<S>(args,i+2,(a,value,c))}
+        else if named::<S>(&args[i],VERSION_OPT@) && c.is_none(){parsed_options::<S>(args,i+2,(a,b,value))}
+        else{None}
+    }
+}
+spec fn invocation<S:Console+for<'a> Rows<'a>+for<'b> Names<'b>>(s:S,args:Seq<S::Arg>)->(S,u8){
+    if args.len()<4 || !named::<S>(&args[0],REPO_OPT@) || !named::<S>(&args[2],TARGET_OPT@){(s.help(USAGE@),2u8)}else{
+        match parsed_options::<S>(args,4,(None,None,None)){
+            None=>(s.help(USAGE@),2u8),
+            Some((issuer,utility,version))=>{
+                let (s,r)=restored(s,&args[1],&args[3],issuer,utility,version);
+                match r{Ok(())=>(s,0u8),Err(e)=>(s.report(DIAGNOSTIC@,e),1u8)}
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Console: Launch {
+    fn hint(&mut self, msg: &str);
+    fn diagnostic(&mut self, prefix: &str, e: Self::Fault);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==named::<S>(arg,opt@)))]
+fn is_option<S: Launch>(arg: &S::Arg, opt: &str) -> bool {
+    match S::argument(arg) {
+        Some(v) => S::equal(v, opt),
+        None => false,
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>requires args.len()>=4,ensures r==parsed_options::<S>(args@,4,(None,None,None))))]
+fn options<S: Launch>(args: &[S::Arg]) -> Option<Options<'_, S::Arg>> {
+    let mut i = 4;
+    let mut issuer = None;
+    let mut utility = None;
+    let mut version = None;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant 4<=i<=args.len(),
+            parsed_options::<S>(args@,i as int,(issuer,utility,version))==parsed_options::<S>(args@,4,(None,None,None)),
+        decreases args.len()-i,
+    ))]
+    while i < args.len() {
+        if args.len() - i < 2 {
+            return None;
+        }
+        let value = Some(&args[i + 1]);
+        if is_option::<S>(&args[i], ISSUER_OPT) && issuer.is_none() {
+            issuer = value;
+        } else if is_option::<S>(&args[i], UTILITY_OPT) && utility.is_none() {
+            utility = value;
+        } else if is_option::<S>(&args[i], VERSION_OPT) && version.is_none() {
+            version = value;
+        } else {
+            return None;
+        }
+        i += 2;
+    }
+    Some((issuer, utility, version))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures *final(s)==old(s).help(USAGE@),code==2))]
+fn usage<S: Console>(s: &mut S) -> u8 {
+    s.hint(USAGE);
+    2
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures (*final(s),code)==invocation(*old(s),args@)))]
+fn run<S: Console + for<'a> Rows<'a> + for<'b> Names<'b>>(s: &mut S, args: &[S::Arg]) -> u8 {
+    if args.len() < 4
+        || !is_option::<S>(&args[0], REPO_OPT)
+        || !is_option::<S>(&args[2], TARGET_OPT)
+    {
+        return usage(s);
+    }
+    let Some((issuer, utility, version)) = options::<S>(args) else {
+        return usage(s);
+    };
+    match restore(s, &args[1], &args[3], issuer, utility, version) {
+        Ok(()) => 0,
+        Err(e) => {
+            s.diagnostic(DIAGNOSTIC, e);
+            1
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
+
     impl<T: Disk> Launch for T {
         type Cmd = Command;
         // verus-boundary a65a6f4cdbfb36d91344b8c408068a1e6cc023263578bb74284531a6c0d971a5 Borrow native argument text only when valid UTF-8.
@@ -1283,44 +1393,20 @@ pub mod runtime {
     pub fn package(args: &[OsString]) -> Result<()> {
         super::package(&mut Native, args)
     }
+    impl Console for Native {
+        // verus-boundary b5584509a5333a294e70f7ba47529e59efac8530b5f9a45694842884f347917f Write the original usage string and newline to stderr.
+        fn hint(&mut self, msg: &str) {
+            eprintln!("{msg}");
+        }
+        // verus-boundary ee7672f7b8fd501f0d476b3c7d1f07d961d4dcd153959ebd766cbc928ee342e9 Display the supplied prefix and first native error on stderr.
+        fn diagnostic(&mut self, prefix: &str, e: Box<dyn std::error::Error>) {
+            eprintln!("{prefix}{e}");
+        }
+    }
+    // verus-boundary d222eda69b5245708980bee66ede6d6e01883876c85bb66a0c3f476e25b2f73d Bind the original argument slice to the verified command and return its ExitCode.
     pub fn run(args: &[OsString]) -> ExitCode {
-        let [repo_option, root, targets_option, targets, options @ ..] = args else {
-            return usage();
-        };
-        if repo_option != "--repository" || targets_option != "--targets-file" {
-            return usage();
-        }
-        let mut issuer = None;
-        let mut utility = None;
-        let mut version = None;
-        let mut options = options.chunks_exact(2);
-        for pair in &mut options {
-            match pair[0].to_str() {
-                Some("--issuer") if issuer.is_none() => issuer = Some(&pair[1]),
-                Some("--utility-reader") if utility.is_none() => utility = Some(&pair[1]),
-                Some("--version") if version.is_none() => version = Some(&pair[1]),
-                _ => return usage(),
-            }
-        }
-        if !options.remainder().is_empty() {
-            return usage();
-        }
-        match restore(&mut Native, root, targets, issuer, utility, version) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("Lake seed restore: {error}");
-                ExitCode::FAILURE
-            }
-        }
+        ExitCode::from(super::run(&mut Native, args))
     }
-
-    fn usage() -> ExitCode {
-        eprintln!(
-            "usage: trureturing-compiler-publication restore-lake-seed --repository PATH --targets-file FILE [--issuer SHA] [--utility-reader DLL] [--version RELEASE]"
-        );
-        ExitCode::from(2)
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1328,6 +1414,7 @@ pub mod runtime {
         use std::process::ExitStatus;
         #[derive(Default)]
         struct Mock {
+            stderr: String,
             command: Option<Command>,
             git_out: Vec<u8>,
             probes: std::collections::VecDeque<bool>,
@@ -1359,6 +1446,14 @@ pub mod runtime {
             }
             fn build(&mut self) -> Result<()> {
                 super::super::package(self, &["one".into(), "two".into(), "out".into()])
+            }
+        }
+        impl Console for Mock {
+            fn hint(&mut self, msg: &str) {
+                self.stderr.push_str(&format!("{msg}\n"));
+            }
+            fn diagnostic(&mut self, prefix: &str, e: Box<dyn std::error::Error>) {
+                self.stderr.push_str(&format!("{prefix}{e}\n"));
             }
         }
         impl Disk for Mock {
@@ -1863,6 +1958,74 @@ pub mod runtime {
             .unwrap();
             assert_eq!(actual, serde_json::json!({(REG):pkg.join(REG)}));
             assert_eq!(c.get_args().count(), 11);
+        }
+        fn invoke(m: &mut Mock, args: &[&str]) -> u8 {
+            super::super::run(m, &args.iter().map(OsString::from).collect::<Vec<_>>())
+        }
+        #[test]
+        fn usage_precedes_all_side_effects_for_bad_positions_pairs_and_duplicates() {
+            use std::os::unix::ffi::OsStringExt;
+            let required = ["--repository", "root", "--targets-file", "file"];
+            let mut cases = vec![
+                vec![],
+                vec!["--repository", "root"],
+                vec!["--repo", "root", "--targets-file", "file"],
+                vec!["--repository", "root", "--targets", "file"],
+            ];
+            for option in ["--issuer", "--version", "--utility-reader"] {
+                cases.push([required.as_slice(), &[option]].concat());
+                cases.push([required.as_slice(), &[option, "a", option, "b"]].concat());
+            }
+            cases.push([required.as_slice(), &["--other", "x"]].concat());
+            for args in cases {
+                let mut m = Mock::default();
+                assert_eq!(invoke(&mut m, &args), 2);
+                assert!(m.actions.is_empty());
+                assert_eq!(m.stderr, format!("{USAGE}\n"));
+            }
+            let mut m = Mock::default();
+            let mut args = required.map(OsString::from).to_vec();
+            args.extend([OsString::from_vec(vec![255]), "n".into()]);
+            assert_eq!(super::super::run(&mut m, &args), 2);
+            assert!(m.actions.is_empty());
+            args[4] = "--issuer".into();
+            args[5] = OsString::from_vec(vec![255]);
+            m.stderr.clear();
+            assert_eq!(super::super::run(&mut m, &args), 1);
+            assert!(m.actions.is_empty());
+            assert_eq!(
+                m.stderr,
+                "Lake seed restore: expected a full tools issuer SHA\n"
+            );
+        }
+        #[test]
+        fn command_preserves_native_version_and_exec_failure_with_reordered_options() {
+            use std::os::unix::ffi::OsStringExt;
+            let mut m = Mock::pinned(CURRENT);
+            m.files.insert("reader".into(), vec![]);
+            let mut args = [
+                "--repository",
+                "root",
+                "--targets-file",
+                "file",
+                "--version",
+                "raw",
+                "--utility-reader",
+                "reader",
+                "--issuer",
+                CURRENT,
+            ]
+            .map(OsString::from);
+            args[5] = OsString::from_vec(vec![255, 1]);
+            assert_eq!(super::super::run(&mut m, &args), 1);
+            assert_eq!(m.stderr, "Lake seed restore: exec error\n");
+            let c = m.command.unwrap();
+            assert_eq!(c.get_args().last(), Some(args[5].as_os_str()));
+            assert_eq!(
+                c.get_envs().collect::<BTreeMap<_, _>>()
+                    [OsStr::new("COMPILER_CACHE_UTILITY_READER")],
+                Some(OsStr::new("reader"))
+            );
         }
     }
 }
