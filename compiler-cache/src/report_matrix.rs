@@ -45,6 +45,8 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn trimmed(bytes:Seq<u8>)->Check<Self,String>;
+    fn decode_head(bytes:&Vec<u8>)->(r:Check<Self,String>) ensures r==Self::trimmed(bytes@);
     spec fn empty_object()->Self;
     fn blank()->(r:Self) ensures r==Self::empty_object();
     spec fn initial(source:Text,mathlib:Text,revision:Text,index:Self,capacity:u64,workers:u64,targets:Table<Self>,previous:Self)->Self;
@@ -164,6 +166,7 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn decode_head(bytes: &Vec<u8>) -> Check<Self, String>;
     fn blank() -> Self;
     fn request(
         source: &str,
@@ -976,6 +979,59 @@ fn compose<V: ReportValue, C: Observations<V>>(
     )
 }
 
+const BAD_CHECKOUT_LIMITS: &str = "invalid report planning limits";
+const BAD_HEAD: &str = "invalid checkout HEAD";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Head<V:ReportValue>:Sized{
+    spec fn command(self,exe:Text,verb:Text,flag:Text,refname:Text)->(Self,Check<V,(bool,Vec<u8>)>);
+    fn run_head(&mut self,exe:&str,verb:&str,flag:&str,refname:&str)->(r:Check<V,(bool,Vec<u8>)>)
+        ensures (*final(self),r)==old(self).command(exe@,verb@,flag@,refname@);
+}
+spec fn checkout_head<V:ReportValue,C:Head<V>>(c:C,workers:u64,capacity:u64)->(C,Check<V,String>){
+    if workers<1 || workers>256 || capacity==0{(c,Err(V::error(BAD_CHECKOUT_LIMITS@)))}
+    else{
+        let (c,out)=c.command("git"@,"rev-parse"@,"--verify"@,"HEAD"@);
+        (c,match out{
+            Err(e)=>Err(e),
+            Ok((success,bytes))=>match V::trimmed(bytes@){
+                Err(e)=>Err(e),
+                Ok(s)=>if success && hex(vstd::utf8::encode_utf8(s@),40){Ok(s)}
+                    else{Err(V::error(BAD_HEAD@))}
+            }
+        })
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Head<V: ReportValue> {
+    fn run_head(
+        &mut self,
+        exe: &str,
+        verb: &str,
+        flag: &str,
+        refname: &str,
+    ) -> Check<V, (bool, Vec<u8>)>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(c),r)==checkout_head::<V,C>(*old(c),workers,capacity)
+))]
+fn read_head<V: ReportValue, C: Head<V>>(
+    c: &mut C,
+    workers: u64,
+    capacity: u64,
+) -> Check<V, String> {
+    if !matrix_limit(workers) || capacity == 0 {
+        return Err(V::failure(BAD_CHECKOUT_LIMITS));
+    }
+    let (success, stdout) = c.run_head("git", "rev-parse", "--verify", "HEAD")?;
+    let source = V::decode_head(&stdout)?;
+    if !success || !lowercase_hex(source.as_str().as_bytes(), 40) {
+        return Err(V::failure(BAD_HEAD));
+    }
+    Ok(source)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -990,6 +1046,10 @@ pub mod runtime {
     type Request = super::Request<Value, Rows>;
 
     impl ReportValue for Value {
+        // verus-boundary 9946b641b635582a19fde0d4bc22a686a05e8e31ba93876bac72108e712ebb91 Decode stdout strictly as UTF-8 and trim Unicode whitespace, preserving the native decoding error.
+        fn decode_head(bytes: &Vec<u8>) -> Result<String> {
+            Ok(std::str::from_utf8(bytes)?.trim().to_owned())
+        }
         // verus-boundary d08636d44c5154c1e5624b2e7e61f9c22e471de106e45807e314ce0a78045809 Construct the empty previous-shards object in the absence of a base.
         fn blank() -> Self {
             json!({})
@@ -1207,10 +1267,24 @@ pub mod runtime {
         capacity: u64,
         workers: u64,
     }
+    impl Head<Value> for Native {
+        // verus-boundary f259d5991f15899d036afb5f2796f0aca7cdbfec72ab1156cccd7517513dde2f Execute the supplied program and three arguments with Command::output and return its original status and stdout.
+        fn run_head(
+            &mut self,
+            exe: &str,
+            verb: &str,
+            flag: &str,
+            refname: &str,
+        ) -> Result<(bool, Vec<u8>)> {
+            let head = std::process::Command::new(exe)
+                .args([verb, flag, refname])
+                .output()?;
+            Ok((head.status.success(), head.stdout))
+        }
+    }
     fn observed(input: Checkout) -> Result<Value> {
         use crate::compiler_keys::runtime::checkout_reports;
         use crate::module_promotion::runtime::{baseline, publication_inputs};
-        use std::process::Command;
         let Checkout {
             targets,
             base_version,
@@ -1219,16 +1293,7 @@ pub mod runtime {
             workers,
             capacity,
         } = input;
-        if !matrix_limit(workers) || capacity == 0 {
-            return Err("invalid report planning limits".into());
-        }
-        let head = Command::new("git")
-            .args(["rev-parse", "--verify", "HEAD"])
-            .output()?;
-        let source = std::str::from_utf8(&head.stdout)?.trim().to_owned();
-        if !head.status.success() || !lowercase_hex(source.as_bytes(), 40) {
-            return Err("invalid checkout HEAD".into());
-        }
+        let source = read_head::<Value, _>(&mut Native, workers, capacity)?;
         let mut projected = checkout_reports(&serde_json::to_vec(&json!({"targets":targets}))?)?;
         let mut targets: Rows = serde_json::from_value(projected["targets"].take())?;
         targets.retain(|_, row| row.get("report_inputs").is_some());
@@ -2040,6 +2105,69 @@ pub mod runtime {
                 "report keys are required for every target"
             );
             assert!(reads.calls.is_empty());
+        }
+        #[derive(Default)]
+        struct Git {
+            output: Option<(bool, Vec<u8>)>,
+            calls: Vec<Vec<String>>,
+        }
+        impl Head<Value> for Git {
+            fn run_head(
+                &mut self,
+                exe: &str,
+                verb: &str,
+                flag: &str,
+                refname: &str,
+            ) -> Result<(bool, Vec<u8>)> {
+                self.calls
+                    .push([exe, verb, flag, refname].map(str::to_owned).to_vec());
+                self.output.take().ok_or_else(|| "cannot start git".into())
+            }
+        }
+        #[test]
+        fn checkout_limits_precede_git_and_the_original_head_command_runs_once() {
+            let mut git = Git::default();
+            for (workers, capacity) in [(0, 1), (257, 1), (2, 0)] {
+                assert_eq!(
+                    read_head::<Value, _>(&mut git, workers, capacity)
+                        .unwrap_err()
+                        .to_string(),
+                    "invalid report planning limits"
+                );
+            }
+            assert!(git.calls.is_empty());
+            assert_eq!(
+                read_head::<Value, _>(&mut git, 1, 1)
+                    .unwrap_err()
+                    .to_string(),
+                "cannot start git"
+            );
+            assert_eq!(git.calls, [["git", "rev-parse", "--verify", "HEAD"]]);
+        }
+        #[test]
+        fn head_decodes_before_status_and_requires_success_and_a_trimmed_lowercase_commit() {
+            let source = "a".repeat(40);
+            let mut git = Git {
+                output: Some((false, vec![255])),
+                ..Git::default()
+            };
+            let err = read_head::<Value, _>(&mut git, 1, 1).unwrap_err();
+            assert!(err.downcast_ref::<std::str::Utf8Error>().is_some());
+            for (ok, data) in [
+                (false, source.clone()),
+                (true, "b".repeat(39)),
+                (true, "A".repeat(40)),
+            ] {
+                git.output = Some((ok, data.into_bytes()));
+                assert_eq!(
+                    read_head::<Value, _>(&mut git, 1, 1)
+                        .unwrap_err()
+                        .to_string(),
+                    "invalid checkout HEAD"
+                );
+            }
+            git.output = Some((true, format!("\u{2003}{source}\r\n").into_bytes()));
+            assert_eq!(read_head::<Value, _>(&mut git, 256, 1).unwrap(), source);
         }
     }
 }
