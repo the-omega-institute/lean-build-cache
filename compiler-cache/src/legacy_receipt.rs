@@ -41,6 +41,7 @@ fn trusted(
 pub(crate) mod runtime {
     use super::*;
     use crate::publication_policy::lowercase_hex;
+    use crate::sparse_manifest::{ArrayReader, ObjectReader, unique_array, unique_object};
     use serde::{
         Deserialize, Deserializer,
         de::{self, MapAccess, SeqAccess, Visitor},
@@ -62,48 +63,83 @@ pub(crate) mod runtime {
     // even in extension objects that are not used by this reader.
     struct Unique(Value);
     impl<'de> Deserialize<'de> for Unique {
+        // verus-boundary 101c998227a05048d9b8df634b7ec53d2ecda16bae924f79f1dfbce5f9132983 Direct serde tokens to the recursive index visitor and wrap the resulting JSON value.
         fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
             d.deserialize_any(Reader).map(Self)
+        }
+    }
+    // Keep recursive decoding and the index diagnostic specific to this
+    // visitor. The manifest reader supplies the duplicate-before-value order.
+    struct IndexAccess<A>(A);
+    impl<'de, M: MapAccess<'de>> ObjectReader<'de, Value, M::Error> for IndexAccess<M> {
+        type Object = Map<String, Value>;
+        // verus-boundary e85e1bbbc934a9545297326003fb1b6bc8d60504f8944f7308ac62466828b8bb Create an empty native serde_json object.
+        fn empty() -> Self::Object {
+            Map::new()
+        }
+        // verus-boundary 981865465ce0266d1099bf549f5b6b0adfbd049cf347338e8d79051de33669a6 Request the next decoded string key from serde without consuming its value.
+        fn key(&mut self) -> std::result::Result<Option<String>, M::Error> {
+            self.0.next_key::<String>()
+        }
+        // verus-boundary 8260f949b6f03fbede49127fb3ffc4b6f4f4755a9da86fc3c0b5556f6e52cf2a Read the pending value with the same recursive Unique visitor.
+        fn value(&mut self) -> std::result::Result<Value, M::Error> {
+            self.0.next_value::<Unique>().map(|u| u.0)
+        }
+        // verus-boundary 31f2ceb4ff835c8216822832aafa26f503549d80d5dd7f9df58487ac79ebf0d8 Observe native JSON map membership of the supplied decoded name.
+        fn contains(object: &Self::Object, key: &String) -> bool {
+            object.contains_key(key)
+        }
+        // verus-boundary d737bc1835017a8f0f67966311a85af0dc30d2713e15af9d2af3405baca406d9 Insert the supplied name and value into the native JSON object.
+        fn insert(object: &mut Self::Object, key: String, value: Value) {
+            object.insert(key, value);
+        }
+        // verus-boundary 0963ac2b143e7562d433a4114d3ec9a7b6f0e0fe23b4ebfeabad562c229c6ee1 Construct the original serde diagnostic for a repeated index name.
+        fn duplicate(_: &String) -> M::Error {
+            de::Error::custom("duplicate index field")
+        }
+    }
+    impl<'de, S: SeqAccess<'de>> ArrayReader<'de, Value, S::Error> for IndexAccess<S> {
+        // verus-boundary 4f227b2a8835c1b6a36de63124ac3b13dff3397d56f7681f69e064d0dc8006a8 Read one recursively decoded element or the original array error from serde.
+        fn element(&mut self) -> std::result::Result<Option<Value>, S::Error> {
+            self.0.next_element::<Unique>().map(|v| v.map(|u| u.0))
         }
     }
     struct Reader;
     impl<'de> Visitor<'de> for Reader {
         type Value = Value;
+        // verus-boundary 1a6bfa6340fd03735c5ba2218726bd2b853643a64ea54917a543ccf7bddf8ddd Write the original index value description to the native formatter.
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("a unique-key JSON value")
         }
-        fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> std::result::Result<Value, M::Error> {
-            let mut v = Map::new();
-            while let Some(key) = m.next_key::<String>()? {
-                if v.contains_key(&key) {
-                    return Err(de::Error::custom("duplicate index field"));
-                }
-                v.insert(key, m.next_value::<Unique>()?.0);
-            }
-            Ok(Value::Object(v))
+        // verus-boundary 66eed64409d3f4b2c81f670078a4cda1d21521032d444cadd2e785b080d1b956 Forward the index map adapter to the verified unique_object traversal and wrap its result.
+        fn visit_map<M: MapAccess<'de>>(self, m: M) -> std::result::Result<Value, M::Error> {
+            unique_object::<Value, M::Error, _>(&mut IndexAccess(m)).map(Value::Object)
         }
-        fn visit_seq<S: SeqAccess<'de>>(self, mut s: S) -> std::result::Result<Value, S::Error> {
-            let mut v = Vec::new();
-            while let Some(x) = s.next_element::<Unique>()? {
-                v.push(x.0)
-            }
-            Ok(Value::Array(v))
+        // verus-boundary d62e28c473e4c10ac6a9bd49d2aef43a20fe66ede8bb6c6178a1c064eea47cae Forward the index array adapter to the verified unique_array traversal and wrap its result.
+        fn visit_seq<S: SeqAccess<'de>>(self, s: S) -> std::result::Result<Value, S::Error> {
+            unique_array::<Value, S::Error, _>(&mut IndexAccess(s)).map(Value::Array)
         }
+        // verus-boundary e0e4f9a8b081ba2f160749ee382969af5d12fd56fdba8af6bea0a4348444fb08 Construct the native serde_json string.
         fn visit_str<E: de::Error>(self, s: &str) -> std::result::Result<Value, E> {
             Ok(json!(s))
         }
+        // verus-boundary eee4ee0429aeb18b65f60f816f2eedaa55e8679f02083100fa57393be8e7a843 Use the native serde_json unsigned integer conversion.
         fn visit_u64<E: de::Error>(self, n: u64) -> std::result::Result<Value, E> {
             Ok(json!(n))
         }
+        // verus-boundary 54479f2906df48fc59dc41334c2a0b2c79a404fd56af97b86c9658bd7dba57b5 Use the native serde_json signed integer conversion.
         fn visit_i64<E: de::Error>(self, n: i64) -> std::result::Result<Value, E> {
             Ok(json!(n))
         }
+        // verus-boundary 7305716a5e89d325afd4165640d0adedae15c495f87ab9db85782bddc74ad380 Use the native serde_json floating point conversion.
         fn visit_f64<E: de::Error>(self, n: f64) -> std::result::Result<Value, E> {
             Ok(json!(n))
         }
+        // verus-boundary 0821f79d9295a2a3ade603809db310b26910afa5a1288b0abf0048e7c515410a Use the native serde_json boolean conversion.
         fn visit_bool<E: de::Error>(self, b: bool) -> std::result::Result<Value, E> {
             Ok(json!(b))
         }
+        // verus-boundary b36156a437a1f4144ac32750e839019e1ee7186b8838f083de6b59a2c69af1b5 Return the JSON null token for a unit value.
         fn visit_unit<E: de::Error>(self) -> std::result::Result<Value, E> {
             Ok(Value::Null)
         }
@@ -262,6 +298,36 @@ pub(crate) mod runtime {
                 eprintln!("generation checkpoint: {e}");
                 ExitCode::FAILURE
             }
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn unique_rejects_decoded_duplicate_names_before_reading_the_second_value() {
+            for text in [
+                r#"{"x":1,"x":2}"#,
+                r#"{"offset":0,"off\u0073et":}"#,
+                r#"{"extension":[{},{"name":1,"name":2}]}"#,
+            ] {
+                let err = serde_json::from_str::<Unique>(text).err().unwrap();
+                assert!(
+                    err.to_string().starts_with("duplicate index field"),
+                    "{err}"
+                );
+            }
+            for bad in [r#"{"x":}"#, r#"{"x":0,"y":[}"#, r#"{"x":1,2:1}"#] {
+                let err = serde_json::from_str::<Unique>(bad).err().unwrap();
+                assert!(!err.to_string().contains("duplicate index field"), "{err}");
+            }
+        }
+        #[test]
+        fn unique_preserves_nested_values_and_the_original_type_diagnostic() {
+            let text = r#"{"nested":[{"x":"\u2603"},{"x":null},[1,-1,1.25,true,false],18446744073709551615]}"#;
+            let Unique(decoded) = serde_json::from_str(text).unwrap();
+            assert_eq!(decoded, serde_json::from_str::<Value>(text).unwrap());
+            let expected: &dyn de::Expected = &Reader;
+            assert_eq!(expected.to_string(), "a unique-key JSON value");
         }
     }
 }
