@@ -347,9 +347,128 @@ fn authorize_run<I: Environment>(io: &mut I, branch: &str) -> (String, String, b
     (reference, scenario, manual, allowed)
 }
 
+type Entries = std::collections::BTreeMap<String, String>;
+type Rows<'a> = std::collections::btree_map::Iter<'a, String, String>;
+const BAD_DIGEST: &str = "invalid checkpoint digest";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Pairs = Seq<(String, String)>;
+trait Records {
+    type Value;
+    type Error;
+    spec fn message(text: Text) -> Self::Error;
+    spec fn property(value: Self::Value, key: Text) -> Self::Value;
+    spec fn string(value: Self::Value) -> Option<Text>;
+    spec fn decoded(value: Self::Value) -> Result<Entries, Self::Error>;
+    spec fn ordered(map: &Entries) -> Pairs;
+    spec fn pending(rows: &Rows) -> Pairs;
+    spec fn without(map: Entries, key: Text) -> Entries;
+
+    fn error(text: &'static str) -> (e: Self::Error) ensures e == Self::message(text@);
+    fn field<'a>(value: &'a Self::Value, key: &str) -> (v: &'a Self::Value)
+        ensures *v == Self::property(*value, key@);
+    fn text(value: &Self::Value) -> (v: Option<&str>)
+        ensures (match v { Some(s) => Some(s@), None => None }) == Self::string(*value);
+    fn same(x: &Self::Value, y: &Self::Value) -> (ok: bool) ensures ok == (*x == *y);
+    fn decode(value: &Self::Value) -> (r: Result<Entries, Self::Error>)
+        ensures r == Self::decoded(*value);
+    fn rows(map: &Entries) -> (it: Rows<'_>)
+        ensures Self::pending(&it) == Self::ordered(map);
+    fn next<'a>(it: &mut Rows<'a>) -> (r: Option<(&'a String, &'a String)>)
+        ensures match r {
+            None => Self::pending(old(it)).len() == 0,
+            Some((key, value)) => Self::pending(old(it)).len() > 0
+                && (*key, *value) == Self::pending(old(it))[0]
+                && Self::pending(final(it)) == Self::pending(old(it)).drop_first(),
+        };
+    fn remove(map: &mut Entries, key: &str)
+        ensures *final(map) == Self::without(*old(map), key@),
+            Self::ordered(final(map)) == Self::ordered(old(map)).filter(
+                |p: (String, String)| p.0@ != key@);
+}
+
+spec fn valid_rows(rows: Pairs) -> bool
+    decreases rows.len()
+{
+    if rows.len() == 0 { true } else {
+        let bytes = vstd::utf8::encode_utf8(rows[0].1@);
+        bytes.len() == 64 && (forall|i:int| 0 <= i < 64 ==>
+            48 <= #[trigger] bytes[i] <= 57 || 97 <= bytes[i] <= 102)
+            && valid_rows(rows.drop_first())
+    }
+}
+
+spec fn selection<R: Records>(v: R::Value, restoring: bool) -> Result<Entries, R::Error> {
+    match R::decoded(R::property(v, "entries"@)) {
+        Err(e) => Err(e),
+        Ok(map) => if !valid_rows(R::ordered(&map)) { Err(R::message(BAD_DIGEST@)) }
+            else if restoring { Ok(R::without(map, "report"@)) } else { Ok(map) },
+    }
+}
+
+spec fn original<R: Records>(record: R::Value, binding: R::Value, owner: R::Value) -> bool {
+    R::string(R::property(record, "state"@)) == Some("resume"@)
+        && R::property(record, "binding"@) == binding && R::property(record, "owner"@) == owner
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Records {
+    type Value;
+    type Error;
+    fn error(text: &'static str) -> Self::Error;
+    fn field<'a>(value: &'a Self::Value, key: &str) -> &'a Self::Value;
+    fn text(value: &Self::Value) -> Option<&str>;
+    fn same(x: &Self::Value, y: &Self::Value) -> bool;
+    fn decode(value: &Self::Value) -> Result<Entries, Self::Error>;
+    fn rows(map: &Entries) -> Rows<'_>;
+    fn next<'a>(it: &mut Rows<'a>) -> Option<(&'a String, &'a String)>;
+    fn remove(map: &mut Entries, key: &str);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == valid_rows(R::ordered(map))))]
+fn valid_entries<R: Records>(map: &Entries) -> bool {
+    let mut it = R::rows(map);
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant valid_rows(R::pending(&it)) == valid_rows(R::ordered(map)),
+        decreases R::pending(&it).len(),
+    ))]
+    loop {
+        let Some((_, digest)) = R::next(&mut it) else {
+            return true;
+        };
+        if !hex(digest.as_str(), 64) {
+            return false;
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == selection::<R>(*record, restoring)))]
+fn entries<R: Records>(record: &R::Value, restoring: bool) -> Result<Entries, R::Error> {
+    let mut selected = R::decode(R::field(record, "entries"))?;
+    if !valid_entries::<R>(&selected) {
+        return Err(R::error(BAD_DIGEST));
+    }
+    if restoring {
+        R::remove(&mut selected, "report");
+    }
+    Ok(selected)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == original::<R>(*record, *binding, *owner)))]
+fn matches<R: Records>(record: &R::Value, binding: &R::Value, owner: &R::Value) -> bool {
+    let Some(state) = R::text(R::field(record, "state")) else {
+        return false;
+    };
+    state == "resume"
+        && R::same(R::field(record, "binding"), binding)
+        && R::same(R::field(record, "owner"), owner)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{Environment, authorize_run, commit, decimal, earlier, env, hex, observer, predecessor};
+    use super::{Entries, Environment, Records, Rows, authorize_run, commit, decimal, earlier, entries, env, matches, observer, predecessor};
     use crate::observer_io::{receive, send};
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
@@ -369,20 +488,49 @@ pub mod runtime {
         }
     }
 
-    fn entries(record: &Value, restoring: bool) -> Result<BTreeMap<String, String>> {
-        let mut selected: BTreeMap<String, String> =
-            serde_json::from_value(record["entries"].clone())?;
-        if selected.values().any(|value| !hex(value, 64)) {
-            return Err("invalid checkpoint digest".into());
-        }
-        if restoring {
-            selected.remove("report");
-        }
-        Ok(selected)
-    }
+    impl Records for Native {
+        type Value = Value;
+        type Error = Box<dyn std::error::Error>;
 
-    fn matches(record: &Value, binding: &Value, owner: &Value) -> bool {
-        record["state"] == "resume" && &record["binding"] == binding && &record["owner"] == owner
+        // verus-boundary 00a2cc667d9709f3fc8c52a435c3b37f41b11408a7be7034eceb4b81d8216737 Convert a static protocol diagnosis to the native boxed error.
+        fn error(text: &'static str) -> Self::Error {
+            text.into()
+        }
+
+        // verus-boundary 3e1bca6f25f5b204326c6dc5e4072f2621f32690deef86b42231af650f050e76 Index a serde_json value by key with native missing-field semantics.
+        fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
+            &value[key]
+        }
+
+        // verus-boundary f744ad4a9dbe848ecd7eed6d6491bccaddeddc90b09f1a45d20a688460f283a6 Borrow a string only for a native JSON string.
+        fn text(value: &Value) -> Option<&str> {
+            value.as_str()
+        }
+
+        // verus-boundary ee3549a68400596909efbaad4d0dff6714fb0d6d8261862abd83b68596533b62 Compare two serde_json values for structural equality.
+        fn same(x: &Value, y: &Value) -> bool {
+            x == y
+        }
+
+        // verus-boundary 51d41b2ff1d7c8f73bc514c2c277cd5f9a427e32ca286b165876c903ec033378 Deserialize the supplied native JSON field into the ordered string map, preserving serde errors.
+        fn decode(value: &Value) -> Result<Entries> {
+            Ok(serde_json::from_value(value.clone())?)
+        }
+
+        // verus-boundary 3520d38031bf14ee46cd144f8cc79be506a77e57319df4961d5119f51bbaa73b Borrow the ordered native map iterator.
+        fn rows(map: &Entries) -> Rows<'_> {
+            map.iter()
+        }
+
+        // verus-boundary 15e8c8aaba2854f84b9794810e6e885aa8ff68a2e8c5b57b331bdea1dfb4e528 Read its next borrowed key and value or exhaustion.
+        fn next<'a>(it: &mut Rows<'a>) -> Option<(&'a String, &'a String)> {
+            it.next()
+        }
+
+        // verus-boundary bb73996a0a3be41fe99fb4b55da30c16541fcef741783d94f42bca6768ef0ddf Remove exactly the named native map key if present.
+        fn remove(map: &mut Entries, key: &str) {
+            map.remove(key);
+        }
     }
 
     fn sequence(
@@ -428,7 +576,7 @@ pub mod runtime {
                 decimal(previous_run) && decimal(previous_attempt),
                 prior["owner"] == prior_owner,
                 prior["state"] == "resume" && prior["binding"] == prior_binding,
-                !entries(prior, false)?.is_empty(),
+                !entries::<Native>(prior, false)?.is_empty(),
                 previous_run == run,
                 earlier(previous_attempt, &attempt),
                 manual,
@@ -439,14 +587,14 @@ pub mod runtime {
             return Err("cold Release checkpoint has a different run or attempt".into());
         }
         let selection = if restoring {
-            entries(prior, true)?
+            entries::<Native>(prior, true)?
         } else {
             BTreeMap::new()
         };
         send(writer, &json!({"command": "stage", "entries": selection}))?;
         let staged = receive(reader)?;
         let record = if restoring { prior } else { &staged["record"] };
-        let expected = entries(record, restoring)?;
+        let expected = entries::<Native>(record, restoring)?;
         let verified: BTreeMap<String, String> =
             serde_json::from_value(staged["verified"].clone())?;
         // Count only exact expected keys with authenticated compressed bytes.
@@ -457,7 +605,7 @@ pub mod runtime {
         let matching = if restoring {
             expected == selection
         } else {
-            matches(record, identity, owner)
+            matches::<Native>(record, identity, owner)
         };
         if !commit(
             allowed,
@@ -527,7 +675,7 @@ pub mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use super::super::{branch_suffix, manual};
+        use super::super::{branch_suffix, hex, manual};
 
         #[test]
         fn reference_uses_one_nonempty_ascii_segment_between_fixed_parts() {
@@ -675,6 +823,51 @@ pub mod runtime {
                 assert_eq!(authorize_run(&mut io, "custom"), (REF.into(), "release-none".into(), valid == "true", expected));
                 assert_eq!(io.0.len(), 0);
             }
+        }
+
+        #[test]
+        fn restore_checks_report_digest_before_removing_only_that_key() -> Result<()> {
+            let valid = "abcde321".repeat(8);
+            let mut record = json!({"entries":{"report":valid,"report-x":valid,"a":valid}});
+            let all = entries::<Native>(&record, false)?;
+            let restored = entries::<Native>(&record, true)?;
+            assert_eq!(all.len(), 3);
+            assert_eq!(all["report"], valid);
+            assert_eq!(restored, Entries::from([("a".into(), valid.clone()), ("report-x".into(), valid.clone())]));
+            for bad in ["0".repeat(63), "0".repeat(65), valid.to_uppercase(), "g".repeat(64)] {
+                record["entries"]["report"] = json!(bad);
+                for restore in [true, false] {
+                    assert_eq!(entries::<Native>(&record, restore).unwrap_err().to_string(), "invalid checkpoint digest");
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn entries_decode_the_whole_map_and_keep_empty_restores() -> Result<()> {
+            let report = json!({"entries":{"report":"0".repeat(64)}});
+            assert!(entries::<Native>(&report, true)?.is_empty());
+            assert!(entries::<Native>(&json!({"entries":{}}), false)?.is_empty());
+            for record in [json!(null), json!({"entries":[]}), json!({"entries":{"a":"?", "b":3}})] {
+                let e = entries::<Native>(&record, true).unwrap_err();
+                assert!(e.is::<serde_json::Error>());
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn resume_requires_both_unmodified_binding_and_owner_values() {
+            let binding = json!({"source_commit":"a","verification":{"run":"3"}});
+            let owner = json!({"run":"3","attempt":"1"});
+            let record = json!({"state":"resume","binding":binding,"owner":owner,"extra":1});
+            assert!(matches::<Native>(&record, &binding, &owner));
+            for field in ["state", "binding", "owner"] {
+                let mut changed = record.clone();
+                changed[field] = json!(null);
+                assert!(!matches::<Native>(&changed, &binding, &owner));
+            }
+            assert!(!matches::<Native>(&json!({"state":"RESUME"}), &Value::Null, &Value::Null));
+            assert!(matches::<Native>(&json!({"state":"resume"}), &Value::Null, &Value::Null));
         }
     }
 }
