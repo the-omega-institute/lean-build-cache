@@ -416,6 +416,8 @@ fn start<S: Setup>(s: &mut S, missed: Option<String>) -> Checked<S, Start<S::Dir
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Document:Sized{
+    spec fn reported(lanes:usize,shards:usize)->Self;
+    fn summary(lanes:usize,shards:usize)->(v:Self) ensures v==Self::reported(lanes,shards);
     spec fn array_size(self)->Option<usize>;
     fn list_len(&self)->(n:Option<usize>) ensures n==self.array_size();
     spec fn number_value(n:usize)->Self;
@@ -481,6 +483,7 @@ spec fn inputs<S:Inputs<V>,V:Document>(s:S)->(S,Checked<S,(V,S::Interface,V)>){
 }
 #[cfg(not(verus_keep_ghost))]
 trait Document: Sized {
+    fn summary(lanes: usize, shards: usize) -> Self;
     fn list_len(&self) -> Option<usize>;
     fn number(n: usize) -> Self;
     fn string_bytes(&self) -> Option<&[u8]>;
@@ -967,6 +970,51 @@ fn full_plan<S: Persist<V>, V: Document>(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Release<V:Document>:Persist<V>{
+    spec fn publication_result(self,dir:Self::Dir,source:Text,lanes:usize,result:V,layout:Option<Vec<u8>>)->(Self,Checked<Self,()>);
+    fn release(&mut self,dir:&Self::Dir,source:&str,lanes:usize,result:&V,layout:&Option<Vec<u8>>)->(r:Checked<Self,()>)
+        ensures (*final(self),r)==old(self).publication_result(*dir,source@,lanes,*result,*layout);
+}
+spec fn finished<S:Release<V>,V:Document>(s:S,info:Start<S::Dir>,result:V,layout:Option<Vec<u8>>)->(S,Checked<S,V>){
+    match counts::<S,V>(result,info.workers){
+        Err(e)=>(s,Err(e)),
+        Ok((lanes,shards))=>{
+            let (s,r)=s.publication_result(info.dir,info.source@,lanes,result,layout);
+            (s,match r{
+                Err(e)=>Err(e),
+                Ok(())=>Ok(V::reported(lanes,shards)),
+            })
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Release<V: Document>: Persist<V> {
+    fn release(
+        &mut self,
+        dir: &Self::Dir,
+        source: &str,
+        lanes: usize,
+        result: &V,
+        layout: &Option<Vec<u8>>,
+    ) -> Checked<Self, ()>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==finished(*old(s),*info,*result,*layout)
+))]
+fn finish<S: Release<V>, V: Document>(
+    s: &mut S,
+    info: &Start<S::Dir>,
+    result: &V,
+    layout: &Option<Vec<u8>>,
+) -> Checked<S, V> {
+    let (lanes, shards) = lane_counts::<S, V>(result, info.workers)?;
+    s.release(&info.dir, info.source.as_str(), lanes, result, layout)?;
+    Ok(V::summary(lanes, shards))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -1017,6 +1065,10 @@ pub(crate) mod runtime {
     }
 
     impl Document for Value {
+        // verus-boundary 58d088734f9ad38fd6fb05cbce39fcc586896dc53970a7ee0dad49ba393cf00d Serialize both counts into the original checkout response.
+        fn summary(lanes: usize, shards: usize) -> Self {
+            json!({"lanes":lanes,"shards":shards})
+        }
         // verus-boundary 0fbad3485c83e4d578d3c650fdc4975e4763078baca5ef63010727b7138ee8b1 Read the optional array length using the native JSON array accessor.
         fn list_len(&self) -> Option<usize> {
             self.as_array().map(|a| a.len())
@@ -1173,6 +1225,20 @@ pub(crate) mod runtime {
         }
     }
 
+    impl Release<Value> for Native {
+        // verus-boundary 3792edc03fae51eb792f98b5e6668315491b02718f56da781f0391bc2e1f00b7 Bind the verified one-shot producer to the existing file publisher and forward its status.
+        fn release(
+            &mut self,
+            dir: &PathBuf,
+            source: &str,
+            lanes: usize,
+            result: &Value,
+            layout: &Option<Vec<u8>>,
+        ) -> Result<()> {
+            publish(dir, source, lanes, || full_plan(self, result, layout))
+        }
+    }
+
     fn checkout(missed: Option<String>) -> Result<Value> {
         let Prepared {
             info,
@@ -1181,17 +1247,7 @@ pub(crate) mod runtime {
             request,
         } = prepare::<_, Value>(&mut Native, missed)?;
         let (result, layout) = compose(&mut Native, &info, &keys, &modules, request)?;
-        let Start {
-            source,
-            workers,
-            dir,
-            ..
-        } = info;
-        let (lanes, shards) = lane_counts::<Native, _>(&result, workers)?;
-        publish(&dir, &source, lanes, || {
-            full_plan(&mut Native, &result, &layout)
-        })?;
-        Ok(json!({"lanes":lanes,"shards":shards}))
+        finish(&mut Native, &info, &result, &layout)
     }
 
     struct PlanFile<'a> {
@@ -2028,6 +2084,108 @@ pub(crate) mod runtime {
                     message
                 );
                 assert_eq!(h.calls, ["persist"]);
+            }
+        }
+        impl Release<Value> for Host {
+            fn release(
+                &mut self,
+                dir: &String,
+                source: &str,
+                lanes: usize,
+                result: &Value,
+                layout: &Option<Vec<u8>>,
+            ) -> Result<()> {
+                assert_eq!(dir, "runner");
+                super::super::publish(self, source, lanes, (result, layout))
+            }
+        }
+        impl PlanPublisher<(&Value, &Option<Vec<u8>>)> for Host {
+            type File = ();
+            type Error = Box<dyn std::error::Error>;
+            fn create(&mut self) -> Result<()> {
+                self.step("create")
+            }
+            fn produce(&mut self, (result, layout): (&Value, &Option<Vec<u8>>)) -> Result<Vec<u8>> {
+                full_plan(self, result, layout)
+            }
+            fn write(&mut self, _file: (), bytes: &[u8], last: u8) -> Result<()> {
+                assert_eq!(Some(bytes), self.plan_bytes.as_deref());
+                assert_eq!(last, b'\n');
+                self.step("write")
+            }
+            fn verify(&mut self, source: &str) -> Result<()> {
+                assert_eq!(source, self.selection["plan"]["source"].as_str().unwrap());
+                self.step("verify_plan")
+            }
+            fn rename(&mut self) -> Result<()> {
+                self.step("rename")
+            }
+            fn discard(&mut self) {
+                self.calls.push("discard");
+            }
+            fn outputs(&mut self, lanes: usize) -> Result<()> {
+                assert_eq!(lanes, self.result["lanes"].as_array().unwrap().len());
+                self.step("outputs")
+            }
+        }
+        #[test]
+        fn checkout_publishes_only_valid_counts_and_reports_lanes_and_shards_after_outputs() {
+            let mut h = Host::new();
+            let info = start(&mut h, Some("pinned".into())).unwrap();
+            h.calls.clear();
+            let result = h.result.clone();
+            let layout = h.layout.clone();
+            assert_eq!(
+                finish(&mut h, &info, &json!({"lanes":[1],"shards":{}}), &layout)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid compiler lane count"
+            );
+            assert!(h.calls.is_empty());
+            assert_eq!(
+                finish(&mut h, &info, &result, &layout).unwrap(),
+                json!({"lanes":1,"shards":2})
+            );
+            assert_eq!(
+                h.calls,
+                [
+                    "create",
+                    "persist",
+                    "write",
+                    "verify_plan",
+                    "rename",
+                    "outputs"
+                ]
+            );
+        }
+        #[test]
+        fn checkout_creates_before_persistence_and_discards_only_failures_before_rename() {
+            let order = [
+                "create",
+                "persist",
+                "write",
+                "verify_plan",
+                "rename",
+                "outputs",
+            ];
+            for (i, &failure) in order.iter().enumerate() {
+                let mut h = Host::new();
+                let info = start(&mut h, Some("pinned".into())).unwrap();
+                let result = h.result.clone();
+                let layout = h.layout.clone();
+                h.calls.clear();
+                h.fail = Some(failure);
+                assert_eq!(
+                    finish(&mut h, &info, &result, &layout)
+                        .unwrap_err()
+                        .to_string(),
+                    failure
+                );
+                let mut expected = order[..=i].to_vec();
+                if failure != "create" && failure != "outputs" {
+                    expected.push("discard");
+                }
+                assert_eq!(h.calls, expected);
             }
         }
     }
