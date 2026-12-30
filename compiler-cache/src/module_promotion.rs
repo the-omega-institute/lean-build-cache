@@ -28279,16 +28279,43 @@ pub mod runtime {
         Ok(())
     }
 
+    struct PromotionStreams;
+
+    impl ArchiveConsole<Value, Box<dyn Error>> for PromotionStreams {
+        // verus-boundary 93b070b3522a5f184e293d97d356dcce3b792beb8bdfc78454cebdbbdf30b120 Forward the promotion result to the existing native JSON line printer.
+        fn stdout(&mut self, value: Value) {
+            ArchiveStreams.stdout(value);
+        }
+        // verus-boundary 90dbe6b9186b4ff8474386f303bb2ee945b5566a8822641a3a005ecbefb20e5e Print the original module promotion prefix and error as one stderr line.
+        fn stderr(&mut self, error: Box<dyn Error>) {
+            eprintln!("module promotion: {error}");
+        }
+    }
+
+    // verus-boundary 7ab52015949102735f5bd5b020ba6c00c3fce5fdaadf35fd41ff8dc990b1827f Supply the native execute result and promotion console to archive_line and convert its verified byte to ExitCode.
     pub fn run(args: &[OsString]) -> ExitCode {
-        match execute(args) {
-            Ok(result) => {
-                println!("{result}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("module promotion: {e}");
-                ExitCode::FAILURE
-            }
+        ExitCode::from(archive_line(&mut PromotionStreams, execute(args)))
+    }
+
+    #[test]
+    fn worker_archive_promote_command_lines() {
+        assert_eq!(run(&[]), ExitCode::FAILURE);
+        for audit in [false, true] {
+            let (mut io, args) = promotion_arguments(true, audit);
+            let mut stream = ArchiveLines::default();
+            let result = execute_promotion(&mut io, &args, REPO);
+            assert_eq!(archive_line(&mut stream, result), 0);
+            assert_eq!(stream.0, [Ok(json!({"audit":audit,"kind":"report"}))]);
+            io.trace.fail = Some("prior");
+            let failed = execute_promotion(&mut io, &args, REPO);
+            assert_eq!(archive_line(&mut stream, failed), 1);
+            assert_eq!(
+                stream.0,
+                [
+                    Ok(json!({"audit":audit,"kind":"report"})),
+                    Err("prior".into())
+                ]
+            );
         }
     }
 }
