@@ -97,6 +97,11 @@ spec fn all_present<V>(d:Seq<Text>,selected:Map<Text,V>,n:int)->bool{
 spec fn include<V>(s:State<V>,k:Text,row:V,v:Text,n:u64)->State<V>{
     (s.0.insert(k,row),s.1.insert(v,n))
 }
+spec fn covered<V:Record>(s:State<V>)->bool{
+    forall|k:Text| #[trigger] s.0.contains_key(k) ==> match hash(&s.0[k],"volume"@){
+        Ok(v)=>s.1.contains_key(v@),Err(_)=>false,
+    }
+}
 spec fn closed_rows<V:Record>(xs:Seq<Text>,g:Edges,rows:Map<Text,V>,sizes:Sizes,s:State<V>)->Result<State<V>,V::Fault>
     decreases xs.len()
 {
@@ -166,7 +171,7 @@ fn prerequisites<V: Record>(deps: &Vec<String>, selected: &Table<V>) -> usize {
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>
     requires order.deep_view().to_set()==graph.imports().dom(),
-    ensures output(out)==closed_rows(order.deep_view(),graph.imports(),V::fields(&rows),V::fields(volumes),blank()),
+    ensures out matches Ok(s) ==> covered(view(&s)), output(out)==closed_rows(order.deep_view(),graph.imports(),V::fields(&rows),V::fields(volumes),blank()),
 ))]
 fn closure<V: Record>(
     order: &[&str],
@@ -183,7 +188,7 @@ fn closure<V: Record>(
     proof! {vstd::assert_seqs_equal!(order.deep_view().skip(0),order.deep_view());}
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant i<=order.len(),order.deep_view().to_set()==graph.imports().dom(),
+        invariant i<=order.len(),covered(view(&done)),order.deep_view().to_set()==graph.imports().dom(),
             closed_rows(order.deep_view().skip(i as int),graph.imports(),V::fields(&left),V::fields(volumes),view(&done))
             ==closed_rows(order.deep_view(),graph.imports(),V::fields(&rows),V::fields(volumes),blank()),
         decreases order.len()-i,
@@ -490,16 +495,195 @@ fn gather<V: Receipt>(
     }
 }
 
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+pub(crate) struct Input<V> {
+    source: String,
+    targets: Table<V>,
+    modules: Table<V>,
+    snapshots: Vec<Snapshot<V>>,
+    confirmed: Volumes,
+}
+const NO_MODULE: &str = "missing legacy module";
+const NO_FLAG: &str = "missing plugin flag";
+const NO_EXTRAS: &str = "missing extra builds";
+const BAD_SOURCE: &str = "invalid legacy source";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Projection:Receipt{
+    spec fn boolean(&self)->Option<bool>;
+    spec fn result(source:Text,state:State<Self>)->Self;
+    fn flag(&self,k:&str)->(r:Option<bool>) ensures r==self.item(k@).boolean();
+    fn encode(source:String,s:Snapshot<Self>)->(v:Self) ensures v==Self::result(source@,view(&s));
+    fn retain(m:&mut Volumes,offered:&Volumes)
+        ensures Self::fields(final(m))==intersection(Self::fields(old(m)),Self::fields(offered));
+    fn checked_size(m:&Volumes,k:&str)->(r:u64) requires Self::fields(m).contains_key(k@),ensures r==Self::fields(m)[k@];
+}
+trait Confirm<V:Record>:Sized{
+    spec fn query(self,offered:Sizes)->Result<Sizes,V::Fault>;
+    fn confirm(self,m:&Volumes)->(r:Result<Volumes,V::Fault>)
+        ensures self.query(V::fields(m))==match r{Ok(q)=>Ok(V::fields(&q)),Err(e)=>Err(e)};
+}
+spec fn intersection(q:Sizes,m:Sizes)->Sizes{
+    q.restrict(q.dom().filter(|k:Text|lookup(m,k)==Some(q[k])))
+}
+spec fn allowed<V:Projection>(m:Option<V>)->Result<bool,V::Fault>{
+    match m{
+        None=>Err(V::failure(NO_MODULE@)),Some(module)=>match module.item("plugin_input"@).boolean(){
+            None=>Err(V::failure(NO_FLAG@)),Some(flag)=>match module.item("extra_builds"@).array(){
+                None=>Err(V::failure(NO_EXTRAS@)),Some(a)=>Ok(!flag && a.len()==0),
+            }
+        }
+    }
+}
+spec fn filtered<V:Projection>(xs:Pairs<V>,modules:Map<Text,V>,sizes:Sizes,s:State<V>)->Result<State<V>,V::Fault>
+    decreases xs.len()
+{
+    if xs.len()==0{Ok(s)}else{
+        let (k,row)=xs[0];
+        match allowed(lookup(modules,k@)){
+            Err(e)=>Err(e),Ok(false)=>filtered(xs.drop_first(),modules,sizes,s),
+            Ok(true)=>match hash(&row,"volume"@){
+                Err(e)=>Err(e),Ok(v)=>filtered(xs.drop_first(),modules,sizes,include(s,k@,row,v@,sizes[v@])),
+            }
+        }
+    }
+}
+spec fn selected<V:Projection,C:Confirm<V>>(req:Input<V>,g:&V::Graph,c:C)->Result<V,V::Fault>{
+    let targets=V::fields(&req.targets);
+    let modules=V::fields(&req.modules);
+    match crate::compiler_keys::runtime::derived(g){
+        Err(e)=>Err(e),Ok(xs)=>match gathered(req.snapshots@,targets,blank()){
+            Err(e)=>Err(e),Ok((rows,sizes))=>match closed_rows(xs,g.imports(),rows,sizes,blank()){
+                Err(e)=>Err(e),Ok(first)=>match c.query(first.1){
+                    Err(e)=>Err(e),Ok(q)=>match closed_rows(xs,g.imports(),first.0,intersection(q,first.1),blank()){
+                        Err(e)=>Err(e),Ok((checked,volumes))=>match filtered(V::ordered(checked),modules,volumes,blank()){
+                            Err(e)=>Err(e),Ok(s)=>Ok(V::result(req.source@,s)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn decision<V:Projection,C:Confirm<V>>(req:Input<V>,c:C,out:Result<V,V::Fault>)->bool{
+    let b=vstd::utf8::encode_utf8(req.source@);
+    if !(b.len()==40 && forall |i:int|0<=i<40==>(48<=#[trigger] b[i]<=57 || 97<=b[i]<=102)){out==Err(V::failure(BAD_SOURCE@))}
+    else{match links(V::ordered(V::fields(&req.targets)),Map::empty()){
+        Err(e)=>out==Err(e),
+        Ok(edges)=>exists|g:V::Graph|g.imports()==edges && out==#[trigger] selected(req,&g,c),
+    }}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Projection: Receipt {
+    fn flag(&self, k: &str) -> Option<bool>;
+    fn encode(source: String, s: Snapshot<Self>) -> Self;
+    fn retain(m: &mut Volumes, offered: &Volumes);
+    fn checked_size(m: &Volumes, k: &str) -> u64;
+}
+#[cfg(not(verus_keep_ghost))]
+trait Confirm<V: Record>: Sized {
+    fn confirm(self, m: &Volumes) -> Result<Volumes, V::Fault>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==(offered==Some(size))))]
+fn keep(offered: Option<u64>, size: u64) -> bool {
+    match offered {
+        None => false,
+        Some(n) => n == size,
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==allowed(lookup(V::fields(modules),name@))))]
+fn passes<V: Projection>(modules: &Table<V>, name: &String) -> Result<bool, V::Fault> {
+    let Some(m) = V::get(modules, name) else {
+        return Err(V::error(NO_MODULE));
+    };
+    let Some(plugin) = m.flag("plugin_input") else {
+        return Err(V::error(NO_FLAG));
+    };
+    let Some(extra) = m.list("extra_builds") else {
+        return Err(V::error(NO_EXTRAS));
+    };
+    Ok(compatible(plugin, extra.len()))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires covered(view(&checked)),
+    ensures output(out)==filtered(V::ordered(view(&checked).0),V::fields(modules),view(&checked).1,blank()),
+))]
+fn project<V: Projection>(
+    modules: &Table<V>,
+    checked: Snapshot<V>,
+) -> Result<Snapshot<V>, V::Fault> {
+    let mut it = V::consume(checked.targets);
+    let mut s = Snapshot {
+        targets: V::empty(),
+        volumes: V::empty(),
+    };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant covered(view(&checked)),
+            forall|i:int|0<=i<V::owned(&it).len() ==> lookup(view(&checked).0,(#[trigger] V::owned(&it)[i]).0@)==Some(V::owned(&it)[i].1),
+            filtered(V::owned(&it),V::fields(modules),view(&checked).1,view(&s))
+              ==filtered(V::ordered(view(&checked).0),V::fields(modules),view(&checked).1,blank()),
+        decreases V::owned(&it).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Pairs<V>> = verus_exec_expr!(Ghost(V::owned(&it)));
+        let Some((name, row)) = V::next_row(&mut it) else {
+            return Ok(s);
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(lookup(view(&checked).0,before@[0].0@)==Some(row));
+            assert forall |i:int|0<=i<V::owned(&it).len() implies lookup(view(&checked).0,(#[trigger] V::owned(&it)[i]).0@)==Some(V::owned(&it)[i].1) by{
+                assert(before@[i+1]==V::owned(&it)[i]);
+            }
+        }
+        if passes(modules, &name)? {
+            let v = digest(&row, "volume")?;
+            let size = V::checked_size(&checked.volumes, v);
+            V::put(&mut s.volumes, v, size);
+            V::store(&mut s.targets, name, row);
+        }
+    }
+}
+
+// Check all matching receipts before consulting remote presence. Eviction
+// cannot resolve a contradiction between two recorded outputs.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures decision(req,confirm,out)))]
+fn select<V: Projection, C: Confirm<V>>(req: Input<V>, confirm: C) -> Result<V, V::Fault> {
+    if !crate::publication_policy::commit_id(req.source.as_str().as_bytes()) {
+        return Err(V::error(BAD_SOURCE));
+    }
+    let graph = target_graph(&req.targets)?;
+    let out = ordered_selection(req, &graph, confirm);
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(out==selected(req,&graph,confirm));}
+    out
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==selected(req,graph,confirm)))]
+fn ordered_selection<V: Projection, C: Confirm<V>>(
+    req: Input<V>,
+    graph: &V::Graph,
+    confirm: C,
+) -> Result<V, V::Fault> {
+    let order = dependency_order(graph)?;
+    let collected = gather(&req.targets, req.snapshots)?;
+    let first = closure(&order, graph, collected.targets, &collected.volumes)?;
+    let mut confirmed = confirm.confirm(&first.volumes)?;
+    V::retain(&mut confirmed, &first.volumes);
+    let checked = closure(&order, graph, first.targets, &confirmed)?;
+    let selected = project(&req.modules, checked)?;
+    Ok(V::encode(req.source, selected))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
-    use crate::publication_policy::commit_id;
-    use serde::Deserialize;
     use serde_json::{Value, json};
-    use std::{collections::BTreeMap, ffi::OsStr, fs, process::ExitCode};
+    use std::{ffi::OsStr, fs, process::ExitCode};
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-    type Rows = BTreeMap<String, Value>;
+
     impl Receipt for Value {
         type Rows = std::collections::btree_map::IntoIter<String, Self>;
         type Snapshots = std::vec::IntoIter<Snapshot<Self>>;
@@ -560,6 +744,31 @@ pub(crate) mod runtime {
             self.is_string()
         }
     }
+    impl Projection for Value {
+        // verus-boundary 78850f4cfb864cb6c590c143e39dc4565582a9051a2a5a09b3ddb3608ea9c942 Observe the boolean field through serde_json::Value.
+        fn flag(&self, k: &str) -> Option<bool> {
+            self[k].as_bool()
+        }
+        // verus-boundary 91717821e84608aea875ce133bd7b0e1930c13d662966c7b6d1142fd1bd5b9fe Serialize exactly source, targets and volumes with the original json macro.
+        fn encode(source: String, s: Snapshot<Self>) -> Self {
+            json!({"source":source,"targets":s.targets,"volumes":s.volumes})
+        }
+        // verus-boundary fa0de58eb959a626dbd4d6ccd689a44fcec5ae851b882d723d82b60d24c33650 Apply the verified keep predicate via native BTreeMap::retain to every returned size.
+        fn retain(m: &mut Volumes, offered: &Volumes) {
+            m.retain(|v, n| keep(offered.get(v).copied(), *n));
+        }
+        // verus-boundary 660ffda55d6d7487d549110734cee1f90eb328d5122c7e54391121cd36dafb8f Index a native volume key covered by the second closure.
+        fn checked_size(m: &Volumes, k: &str) -> u64 {
+            m[k]
+        }
+    }
+    struct Query<F>(F);
+    impl<F: FnOnce(&Volumes) -> Result<Volumes>> Confirm<Value> for Query<F> {
+        // verus-boundary 9cb45a3787db10378fd00ebf283f10e12ad83889a7471d9f4d4eb258d132c412 Forward the exact volume map to the caller's one-shot confirmation callback.
+        fn confirm(self, m: &Volumes) -> Result<Volumes> {
+            (self.0)(m)
+        }
+    }
     impl Record for Value {
         type Fault = Box<dyn std::error::Error>;
         type Graph = Table<Vec<String>>;
@@ -600,59 +809,14 @@ pub(crate) mod runtime {
             msg.into()
         }
     }
-    #[derive(Deserialize)]
-    pub(crate) struct Request {
-        source: String,
-        targets: Rows,
-        modules: Rows,
-        snapshots: Vec<Snapshot<Value>>,
-        confirmed: Volumes,
-    }
-    // Check all matching receipts before consulting remote presence. Eviction
-    // cannot resolve a contradiction between two recorded outputs.
+    pub(crate) type Request = Input<Value>;
+    // verus-boundary 04aaaed344e9dc4069e7c92a428a47974a80b70b84851ddbe67bed9743bc3100 Pass the deserialized request and the native callback to the verified selector.
     pub(crate) fn select(
         req: Request,
         confirm: impl FnOnce(&Volumes) -> Result<Volumes>,
     ) -> Result<Value> {
-        let Request {
-            source,
-            targets,
-            modules,
-            snapshots,
-            ..
-        } = req;
-        if !commit_id(source.as_bytes()) {
-            return Err("invalid legacy source".into());
-        }
-        let graph = target_graph(&targets)?;
-        let order = dependency_order(&graph)?;
-        let Snapshot {
-            targets: rows,
-            volumes: sizes,
-        } = gather(&targets, snapshots)?;
-        let first = closure(&order, &graph, rows, &sizes)?;
-        let mut confirmed = confirm(&first.volumes)?;
-        confirmed.retain(|v, size| first.volumes.get(v) == Some(size));
-        let checked = closure(&order, &graph, first.targets, &confirmed)?;
-        let mut selected = Rows::new();
-        let mut used = Volumes::new();
-        for (name, row) in checked.targets {
-            let m = modules.get(&name).ok_or("missing legacy module")?;
-            if compatible(
-                m["plugin_input"].as_bool().ok_or("missing plugin flag")?,
-                m["extra_builds"]
-                    .as_array()
-                    .ok_or("missing extra builds")?
-                    .len(),
-            ) {
-                let volume = digest(&row, "volume")?;
-                used.insert(volume.to_owned(), checked.volumes[volume]);
-                selected.insert(name, row);
-            }
-        }
-        Ok(json!({"source":source,"targets":selected,"volumes":used}))
+        super::select(req, Query(confirm))
     }
-
     pub fn run(path: &OsStr) -> ExitCode {
         let execute = || -> Result<Value> {
             let mut req: Request = serde_json::from_slice(&fs::read(path)?)?;
@@ -830,6 +994,66 @@ pub(crate) mod runtime {
             }
             v["snapshots"][1]["volumes"] = json!({});
             assert_eq!(local(v).unwrap_err().to_string(), "missing legacy volume");
+        }
+        #[test]
+        fn confirmation_intersects_sizes_and_precedes_module_checks() {
+            let mut v = sample();
+            let expected = request(v.clone()).confirmed;
+            v["modules"] = json!({});
+            let r = select(request(v.clone()), |volumes| {
+                assert_eq!(*volumes, expected);
+                Err("query failed".into())
+            });
+            assert_eq!(r.unwrap_err().to_string(), "query failed");
+            let mut calls = 0;
+            let r = select(request(v.clone()), |volumes| {
+                calls += 1;
+                assert_eq!(*volumes, expected);
+                Ok(Volumes::from([
+                    ("c".repeat(64), 2),
+                    ("d".repeat(64), 4),
+                    ("f".repeat(64), 5),
+                ]))
+            })
+            .unwrap();
+            assert_eq!(calls, 1);
+            assert_eq!(r["targets"], json!({}));
+            assert_eq!(r["volumes"], json!({}));
+            v["snapshots"] = json!([]);
+            let r = select(request(v), |volumes| {
+                assert!(volumes.is_empty());
+                Err("empty query".into())
+            });
+            assert_eq!(r.unwrap_err().to_string(), "empty query");
+        }
+        #[test]
+        fn module_filter_is_last_and_preserves_first_field_failure() {
+            let mut v = sample();
+            v["modules"] = json!({});
+            assert_eq!(
+                local(v.clone()).unwrap_err().to_string(),
+                "missing legacy module"
+            );
+            v["modules"]["A"] = json!({});
+            assert_eq!(
+                local(v.clone()).unwrap_err().to_string(),
+                "missing plugin flag"
+            );
+            v["modules"]["A"]["plugin_input"] = json!(true);
+            assert_eq!(
+                local(v.clone()).unwrap_err().to_string(),
+                "missing extra builds"
+            );
+            v["modules"]["A"]["extra_builds"] = json!([]);
+            v["modules"]["B"] = json!({"plugin_input":false,"extra_builds":[]});
+            let got = local(v.clone()).unwrap();
+            assert_eq!(
+                got["targets"],
+                json!({"B":v["snapshots"][0]["targets"]["B"]})
+            );
+            assert_eq!(got["volumes"], json!({("d".repeat(64)):4}));
+            v["modules"]["B"]["extra_builds"] = json!(["obj"]);
+            assert_eq!(local(v).unwrap()["targets"], json!({}));
         }
     }
 }
