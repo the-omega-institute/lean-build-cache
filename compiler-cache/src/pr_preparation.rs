@@ -145,54 +145,114 @@ pub mod runtime {
         true
     }
 
+    type Admission = Result<(), &'static str>;
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==if value{Ok(())}else{Err(diagnostic)},))]
+    fn require(value: bool, diagnostic: &'static str) -> Admission {
+        if value { Ok(()) } else { Err(diagnostic) }
+    }
+
+    struct Identity<'a> {
+        count: usize,
+        present: [bool; 8],
+        owner: &'a str,
+        project: &'a str,
+        pr: &'a str,
+        run: &'a str,
+        attempt: &'a str,
+        head: &'a str,
+        merge: &'a str,
+        base: &'a str,
+        branch: &'a str,
+        suffix: &'a str,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn admissible(src:&Identity,protected:&str)->Admission{
+        if src.count!=8 || !(forall|i:int|0<=i<8 ==> #[trigger] src.present@[i]){
+            Err("invalid source identity fields")
+        }else if !component_ok(Component::Owner,src.owner)||!component_ok(Component::Project,src.project){
+            Err("invalid repository")
+        }else if !component_ok(Component::Number,src.pr){Err("invalid pr")}
+        else if !component_ok(Component::Number,src.run){Err("invalid source_run")}
+        else if !component_ok(Component::Number,src.attempt){Err("invalid source_attempt")}
+        else if !nonzero(src.head.spec_bytes()){Err("invalid head")}
+        else if !nonzero(src.merge.spec_bytes()){Err("invalid merge")}
+        else if !nonzero(src.base.spec_bytes()){Err("invalid base")}
+        else if src.branch.spec_bytes()!=protected.spec_bytes() && !component_ok(Component::Integration,src.suffix){
+            Err("target outside protected dev/integration scope")
+        }else{Ok(())}
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==admissible(src,protected),))]
+    fn validate(src: &Identity, protected: &str) -> Admission {
+        require(src.count == 8, "invalid source identity fields")?;
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=8,src.count==8,forall|j:int|0<=j<i ==> #[trigger] src.present@[j],
+            decreases 8-i,
+        ))]
+        while i < 8 {
+            if !src.present[i] {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(!(forall|j:int|0<=j<8 ==> #[trigger] src.present@[j]));}
+                return Err("invalid source identity fields");
+            }
+            i += 1;
+        }
+        require(
+            component(Component::Owner, src.owner) && component(Component::Project, src.project),
+            "invalid repository",
+        )?;
+        require(component(Component::Number, src.pr), "invalid pr")?;
+        require(component(Component::Number, src.run), "invalid source_run")?;
+        require(
+            component(Component::Number, src.attempt),
+            "invalid source_attempt",
+        )?;
+        require(nonzero_oid(src.head), "invalid head")?;
+        require(nonzero_oid(src.merge), "invalid merge")?;
+        require(nonzero_oid(src.base), "invalid base")?;
+        require(
+            equal_bytes(src.branch.as_bytes(), protected.as_bytes())
+                || component(Component::Integration, src.suffix),
+            "target outside protected dev/integration scope",
+        )
+    }
+
     #[cfg(not(verus_keep_ghost))]
-    fn require(value: bool, diagnostic: &'static str) -> Outcome<()> {
-        if value {
-            Ok(())
-        } else {
-            Err(diagnostic.into())
+    // verus-boundary 0e154271fc52b6d117052ea3b4def27c9a3b6b7140f10ec7370f074d37c31fcf Project the serde object length, presence bits and borrowed field strings, split repository at the first slash and strip literal branch prefixes for validate.
+    fn identity(source: &Value) -> Identity<'_> {
+        let fields = SOURCE_FIELDS.map(|name| source.get(name));
+        let present = fields.map(|field| field.is_some());
+        let [repo, pr, head, merge, base, run, attempt, reference] =
+            fields.map(|field| field.and_then(Value::as_str).unwrap_or(""));
+        let (owner, project) = repo.split_once('/').unwrap_or(("", ""));
+        let branch = reference.strip_prefix("refs/heads/").unwrap_or("");
+        Identity {
+            count: source.as_object().map_or(0, |obj| obj.len()),
+            present,
+            owner,
+            project,
+            pr,
+            run,
+            attempt,
+            head,
+            merge,
+            base,
+            branch,
+            suffix: branch.strip_prefix("integration-").unwrap_or(""),
         }
     }
 
     #[cfg(not(verus_keep_ghost))]
     pub(crate) fn check_source(source: &Value) -> Outcome<()> {
-        let fields = source.as_object().ok_or("invalid source identity fields")?;
-        require(
-            fields.len() == SOURCE_FIELDS.len()
-                && SOURCE_FIELDS.iter().all(|k| fields.contains_key(*k)),
-            "invalid source identity fields",
-        )?;
-        let repo = source["repository"].as_str().ok_or("invalid repository")?;
-        let (org, project) = repo.split_once('/').ok_or("invalid repository")?;
-        require(
-            component(Component::Owner, org) && component(Component::Project, project),
-            "invalid repository",
-        )?;
-        for field in ["pr", "source_run", "source_attempt"] {
-            let number = source[field].as_str().unwrap_or("");
-            if !component(Component::Number, number) {
-                return Err(format!("invalid {field}").into());
-            }
-        }
-        for field in ["head", "merge", "base"] {
-            let rev = source[field].as_str().unwrap_or("");
-            if !nonzero_oid(rev) {
-                return Err(format!("invalid {field}").into());
-            }
-        }
+        validate(&identity(source), crate::publication_policy::BRANCH)?;
         let reference = source["target_ref"].as_str().unwrap_or("");
-        let branch = reference.strip_prefix("refs/heads/").unwrap_or("");
-        require(
-            branch == crate::publication_policy::BRANCH
-                || branch
-                    .strip_prefix("integration-")
-                    .is_some_and(|suffix| component(Component::Integration, suffix)),
-            "target outside protected dev/integration scope",
-        )?;
         let check = Command::new("git")
             .args(["check-ref-format", reference])
             .output()?;
-        require(check.status.success(), "invalid target ref")
+        Ok(require(check.status.success(), "invalid target ref")?)
     }
 
     #[cfg(verus_keep_ghost)]
@@ -282,7 +342,10 @@ pub mod runtime {
             return Ok(());
         }
         let comparison = api(repo, &format!("compare/{ancestor}...{target}"))?;
-        require(comparison["merge_base_commit"]["sha"] == ancestor, reason)
+        Ok(require(
+            comparison["merge_base_commit"]["sha"] == ancestor,
+            reason,
+        )?)
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -499,6 +562,90 @@ pub mod runtime {
             for value in ["", "0", "00", "09", "1β", "9 ", "+1", "3.0", "٥"] {
                 assert!(!component(Component::Number, value));
             }
+        }
+        fn source() -> Value {
+            json!({"repository":"A-b/._P","pr":"1","source_run":"42","source_attempt":"2",
+                "head":"a".repeat(40),"merge":"b".repeat(40),"base":"c".repeat(40),
+                "target_ref":"refs/heads/integration-q/s"})
+        }
+
+        #[test]
+        fn all_eight_names_are_required_before_repository_or_value_checks() {
+            for v in [Value::Null, json!([]), json!("")] {
+                assert_eq!(
+                    validate(&identity(&v), "dev"),
+                    Err("invalid source identity fields")
+                );
+            }
+            for name in SOURCE_FIELDS {
+                let mut v = source();
+                v["pr"] = json!("-1");
+                v.as_object_mut().unwrap().remove(name);
+                v["extra"] = Value::Null;
+                assert_eq!(
+                    validate(&identity(&v), "dev"),
+                    Err("invalid source identity fields"),
+                    "{name}"
+                );
+            }
+            let mut v = source();
+            v["extra"] = Value::Null;
+            assert_eq!(
+                validate(&identity(&v), "dev"),
+                Err("invalid source identity fields")
+            );
+            for name in ["org", "a/b/c", "a/..", "-/x", "a/", "/x", "a+/x"] {
+                let mut v = source();
+                v["repository"] = json!(name);
+                v["pr"] = json!(1);
+                assert_eq!(validate(&identity(&v), "dev"), Err("invalid repository"));
+            }
+        }
+        #[test]
+        fn pr_run_and_attempt_precede_head_merge_base_and_protected_reference() {
+            let good = source();
+            let mut v = good.clone();
+            for k in SOURCE_FIELDS {
+                v[k] = Value::Null;
+            }
+            for k in [
+                "repository",
+                "pr",
+                "source_run",
+                "source_attempt",
+                "head",
+                "merge",
+                "base",
+            ] {
+                assert_eq!(
+                    validate(&identity(&v), "dev").unwrap_err(),
+                    format!("invalid {k}")
+                );
+                v[k] = good[k].clone();
+            }
+            for reference in [
+                "",
+                "refs/heads/dev",
+                "refs/heads/integration-",
+                "integration-x",
+                "refs/heads/integration-a%",
+            ] {
+                v["target_ref"] = json!(reference);
+                assert_eq!(
+                    validate(&identity(&v), "main"),
+                    Err("target outside protected dev/integration scope")
+                );
+            }
+            for reference in [
+                "refs/heads/integration-a/b",
+                "refs/heads/main",
+                "refs/heads/integration-..",
+            ] {
+                v["target_ref"] = json!(reference);
+                assert_eq!(validate(&identity(&v), "main"), Ok(()));
+            }
+            v["pr"] = json!(1);
+            assert_eq!(validate(&identity(&v), "main"), Err("invalid pr"));
         }
     }
 }
