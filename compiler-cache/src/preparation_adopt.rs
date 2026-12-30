@@ -42,8 +42,7 @@ pub mod runtime {
     use crate::pr_preparation::runtime::{check_source, same_id};
     #[cfg(not(verus_keep_ghost))]
     use crate::pr_preparation::{PrState, pr_state, source_attempt};
-    #[cfg(not(verus_keep_ghost))]
-    use crate::publication_policy::commit_id;
+    use crate::publication_policy::{commit_id, lowercase_hex};
     #[cfg(not(verus_keep_ghost))]
     use serde_json::{Value, json};
     #[cfg(not(verus_keep_ghost))]
@@ -69,6 +68,10 @@ pub mod runtime {
     #[cfg(verus_keep_ghost)]
     verus! {
     trait Frame:Sized{
+        spec fn divided(s:&str,sep:char)->Option<(&str,&str)>;
+        spec fn suffix<'a>(s:&'a str,prefix:&str)->Option<&'a str>;
+        fn split(s:&str,sep:char)->(r:Option<(&str,&str)>) ensures r==Self::divided(s,sep);
+        fn strip<'a>(s:&'a str,prefix:&str)->(r:Option<&'a str>) ensures r==Self::suffix(s,prefix);
         spec fn property(&self,key:Seq<char>)->Option<&str>;
         fn string<'a>(&'a self,key:&str)->(r:Option<&'a str>) ensures r==self.property(key@);
     }
@@ -78,10 +81,20 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     trait Frame {
+        fn split(s: &str, sep: char) -> Option<(&str, &str)>;
+        fn strip<'a>(s: &'a str, prefix: &str) -> Option<&'a str>;
         fn string<'a>(&'a self, key: &str) -> Option<&'a str>;
     }
     #[cfg(not(verus_keep_ghost))]
     impl Frame for Value {
+        // verus-boundary 95923c37e813ef53b2ba836711bb6b69862a607d782ca09a0bf111366d602426 Use the native string split at the first matching scalar, preserving both substrings.
+        fn split(s: &str, sep: char) -> Option<(&str, &str)> {
+            s.split_once(sep)
+        }
+        // verus-boundary 0dc2571382d8fa6034ffc2a9d3c2658d6478c8f346e1344c48ee1c193dbe023b Return the native suffix only when the entire given prefix matches.
+        fn strip<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+            s.strip_prefix(prefix)
+        }
         // verus-boundary 29ba0d44c2880831d7db839a08b1d5dbd83c65b0ba5bfbc0c917f6c5d9f071ba Use the native JSON string projection. Missing and non-string fields yield None.
         fn string<'a>(&'a self, key: &str) -> Option<&'a str> {
             self[key].as_str()
@@ -148,20 +161,44 @@ pub mod runtime {
         true
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn native_identity(value: &Value) -> bool {
-        let Some((rev, platform)) = text(value, "partition").split_once('/') else {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn hex(bytes:Seq<u8>,size:int)->bool{
+        bytes.len()==size && forall|j:int|0<=j<bytes.len()==>
+           (48<=#[trigger]bytes[j]<=57||97<=bytes[j]<=102)
+    }
+    spec fn native<V:Frame>(value:&V)->bool{
+        &&& V::divided(content(value,"partition"@),'/') matches Some((rev,part))
+            && V::divided(part,'-') matches Some((os,arch))
+            && hex(rev.spec_bytes(),40)
+            && valid_part(os.spec_bytes()) && valid_part(arch.spec_bytes())
+        &&& V::suffix(content(value,"elan_key"@),"elan-pinned-") matches Some(key)
+            && V::divided(key,'-') matches Some((o,rest))
+            && V::divided(rest,'-') matches Some((a,hash))
+            && valid_part(o.spec_bytes()) && valid_part(a.spec_bytes()) && hex(hash.spec_bytes(),64)
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==native(value),))]
+    fn native_identity<V: Frame>(value: &V) -> bool {
+        let Some((rev, part)) = V::split(text(value, "partition"), '/') else {
             return false;
         };
-        let Some((os, arch)) = platform.split_once('-') else {
+        let Some((os, arch)) = V::split(part, '-') else {
             return false;
         };
-        let Some(key) = text(value, "elan_key").strip_prefix("elan-pinned-") else {
+        let Some(key) = V::strip(text(value, "elan_key"), "elan-pinned-") else {
             return false;
         };
-        let parts: Vec<_> = key.split('-').collect();
-        matches!(parts.as_slice(),[o,a,hash] if platform_part(o) && platform_part(a) && hash.len()==64
-            && hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        let Some((o, rest)) = V::split(key, '-') else {
+            return false;
+        };
+        let Some((a, hash)) = V::split(rest, '-') else {
+            return false;
+        };
+        // The digest alphabet excludes any further delimiter.
+        platform_part(o)
+            && platform_part(a)
+            && lowercase_hex(hash.as_bytes(), 64)
             && commit_id(rev.as_bytes())
             && platform_part(os)
             && platform_part(arch)
@@ -381,6 +418,56 @@ pub mod runtime {
         fn required_observations_preserve_the_supplied_diagnostic() {
             assert_eq!(require(true, "not returned"), Ok(()));
             assert_eq!(require(false, "original cause\n"), Err("original cause\n"));
+        }
+        fn platform() -> Value {
+            json!({"partition":format!("{}/linux-x86_64","0".repeat(40)),
+                "elan_key":format!("elan-pinned-macos-arm64-{}","ab".repeat(32))})
+        }
+        #[test]
+        fn native_identity_checks_both_shapes_without_requiring_identical_platforms() {
+            let mut v = platform();
+            assert!(native_identity(&v));
+            for part in [
+                "",
+                "linux",
+                "-arm64",
+                "macOS-arm64",
+                "a-b-c",
+                "os-",
+                "os-arch/other",
+            ] {
+                v["partition"] = json!(format!("{}/{part}", "a".repeat(40)));
+                assert!(!native_identity(&v));
+            }
+            for rev in ["a".repeat(39), "a".repeat(41), "A".repeat(40)] {
+                v["partition"] = json!(format!("{rev}/x-y"));
+                assert!(!native_identity(&v));
+            }
+        }
+        #[test]
+        fn elan_key_needs_the_exact_prefix_two_components_and_one_lowercase_digest() {
+            let mut v = platform();
+            for prefix in [
+                "elan-Pinned-a-b-",
+                "elan-pinned-a-",
+                "elan-pinned--b-",
+                "elan-pinned-a--",
+                "elan-pinned-a-b-c-",
+                "elan-pinned-a-B-",
+            ] {
+                v["elan_key"] = json!(format!("{prefix}{}", "0".repeat(64)));
+                assert!(!native_identity(&v));
+            }
+            for bad in [
+                "a".repeat(63),
+                "a".repeat(65),
+                "0".repeat(63) + "-",
+                "A".repeat(64),
+                "a".repeat(64) + "-",
+            ] {
+                v["elan_key"] = json!(format!("elan-pinned-a-b-{bad}"));
+                assert!(!native_identity(&v));
+            }
         }
     }
 }
