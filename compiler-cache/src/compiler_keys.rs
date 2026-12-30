@@ -172,6 +172,7 @@ pub mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 5dbed3766a6a087f49bfa5189de2be0af9b2144476c3577fd18bd92d439cc995 Read the supplied file bytes and format the sha2 SHA-256 digest in lowercase hexadecimal.
     pub(crate) fn file_sha(path: &Path) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
     }
@@ -348,16 +349,16 @@ pub mod runtime {
     spec fn toolchain(n:Name)->bool{
         n=="Init"@ || n=="Lean"@ || n=="Std"@ || n=="Lake"@
     }
-    spec fn families(xs:Seq<String>,mathlib:bool,unknown:bool)->(bool,bool)
+    spec fn families(xs:Seq<Name>,mathlib:bool,unknown:bool)->(bool,bool)
         decreases xs.len()
     {
         if xs.len()==0 {(mathlib,unknown)}
         else{
-            let n=family(xs[0]@);
+            let n=family(xs[0]);
             families(xs.drop_first(),mathlib || library(n),unknown || (!toolchain(n) && !library(n)))
         }
     }
-    spec fn package_pin<V>(pkg:&Package<V>,custom:bool,xs:Seq<String>)->Name{
+    spec fn pin_from_names<V>(pkg:&Package<V>,custom:bool,xs:Seq<Name>)->Name{
         let f=families(xs,false,false);
         if custom || f.1 {pkg.complete@} else if f.0{pkg.mathlib@} else {pkg.plain@}
     }
@@ -376,7 +377,7 @@ pub mod runtime {
 
     impl<V: Family> Package<V> {
         #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
-            out@ == package_pin(self,custom,imports@),
+            out@ == pin_from_names(self,custom,imports.deep_view()),
             custom ==> out@ == self.complete@,
             out@ == self.complete@ || out@ == self.mathlib@ || out@ == self.plain@,
         ))]
@@ -385,17 +386,18 @@ pub mod runtime {
             let mut unknown = false;
             let mut i = 0;
             #[cfg(verus_keep_ghost)]
-            proof! {assert(imports@.skip(0)==imports@);}
+            proof! {assert(imports.deep_view().skip(0)==imports.deep_view());}
             #[cfg_attr(verus_keep_ghost,verus_spec(
-                invariant i<=imports.len(),families(imports@.skip(i as int),mathlib,unknown)==families(imports@,false,false),
+                invariant i<=imports.len(),families(imports.deep_view().skip(i as int),mathlib,unknown)==families(imports.deep_view(),false,false),
                 decreases imports.len()-i,
             ))]
             while i < imports.len() {
                 let n = V::head(imports[i].as_str());
                 #[cfg(verus_keep_ghost)]
                 proof! {
-                    assert(imports@.skip(i as int)[0]==imports@[i as int]);
-                    assert(imports@.skip(i as int).drop_first()==imports@.skip(i+1));
+                    assert(imports.deep_view().skip(i as int)[0]==imports.deep_view()[i as int]);
+                    assert(imports.deep_view()[i as int]==imports@[i as int]@);
+                    assert(imports.deep_view().skip(i as int).drop_first()==imports.deep_view().skip(i+1));
                 }
                 if n == "Init" || n == "Lean" || n == "Std" || n == "Lake" {
                 } else if n == "Mathlib"
@@ -1583,8 +1585,9 @@ pub mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
+    // verus-boundary abc74aa7418fd385e98021ff6b3be9604b612c38ff93c567cadf16452cb579b8 Forward the supplied native roots to keyed_targets in non-planning mode and drop only the auxiliary directory.
     pub(crate) fn targets(args: &[OsString]) -> Result<Value> {
-        keyed_targets(args, false).map(|(data, _)| data)
+        keyed_targets(args, false, &mut Native).map(|(data, _)| data)
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -1646,53 +1649,775 @@ pub mod runtime {
         }
     }
 
+    type Targets<'a, V> = BTreeMap<&'a str, V>;
+    type Packages<'a, V> = BTreeMap<&'a str, Package<V>>;
+    type Env = (String, Vec<String>, String);
+    type KeyResult<V, T> = Derived<<V as KeyData>::Graph, T>;
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type TargetMap<V>=Map<Name,V>;
+    spec fn pairs<V>(keys:Seq<(&String,&V)>)->Seq<(Name,V)>{
+        keys.map_values(|pair:(&String,&V)|(pair.0@,*pair.1))
+    }
+    trait KeyData:Family{
+        type Graph:ReadyGraph;
+        fn packages<'a>()->(r:Packages<'a,Self>) ensures Self::package_map(&r)==Map::empty();
+        fn targets<'a>()->(r:Targets<'a,Self>) ensures Self::target_map(&r)==Map::empty();
+        fn has_package(cache:&Packages<'_,Self>,owner:&str)->(r:bool) ensures r==Self::package_map(cache).contains_key(owner@);
+        fn cache_package<'a>(cache:&mut Packages<'a,Self>,owner:&'a str,pkg:Package<Self>)->(r:()) ensures Self::package_map(final(cache))==Self::package_map(old(cache)).insert(owner@,pkg);
+        fn package<'a>(cache:&'a Packages<'_,Self>,owner:&str)->(r:&'a Package<Self>) requires Self::package_map(cache).contains_key(owner@), ensures *r==Self::package_map(cache)[owner@];
+        fn put_target<'a>(targets:&mut Targets<'a,Self>,name:&'a str,row:Self)->(r:()) ensures Self::target_map(final(targets))==Self::target_map(old(targets)).insert(name@,row);
+        fn decode(&self)->(r:KeyResult<Self,Self::Graph>) ensures r==self.decoded();
+        fn finish(self,env:&Env,targets:&Targets<'_,Self>)->(r:Self) ensures r==self.with_keys(*env,Self::target_map(targets));
+        fn field<'a>(&'a self,key:&str)->(r:&'a Self) ensures r==self.at(key@);
+        fn label(&self)->(r:Option<&str>) ensures r==self.as_name();
+        fn is_false(&self)->(r:bool) ensures r==self.json_false();
+        fn projected(&self,name:&str)->(r:KeyResult<Self,(Self,bool)>) ensures r==self.settings(name@);
+        fn hash(&self)->(r:KeyResult<Self,String>) ensures r==self.digest();
+        fn imports_for<'a>(graph:&'a Self::Graph,key:&str)->(r:Option<&'a Vec<String>>) ensures match r{None=>!graph.imports().contains_key(key@),Some(xs)=>graph.imports().contains_key(key@) && xs.deep_view()==graph.imports()[key@],};
+        fn dependencies<'a>(graph:&'a Self::Graph,key:&str)->(r:&'a Vec<String>) requires graph.imports().contains_key(key@), ensures r.deep_view()==graph.imports()[key@];
+        fn target<'a>(table:&'a Targets<'_,Self>,key:&String)->(r:&'a Self) requires Self::target_map(table).contains_key(key@), ensures *r==Self::target_map(table)[key@];
+        fn key_input(env:&Env,owner:&str,pin:&str,path:&str,build:&Self,settings:&String,file:&String,keys:&Vec<(&String,&Self)>)->(r:Self) ensures r==Self::wire(*env,owner@,pin@,path@,*build,settings@,file@,pairs(keys@));
+        fn target_row(key:&String,deps:&Vec<String>)->(r:Self) ensures r==Self::row(key@,deps.deep_view());
+        spec fn package_map(cache:&Packages<'_,Self>)->Cache<Self>;
+        spec fn decoded(&self)->KeyResult<Self,Self::Graph>;
+        spec fn with_keys(&self,env:Env,targets:TargetMap<Self>)->Self;
+        spec fn at(&self,key:Name)->&Self;
+        spec fn as_name(&self)->Option<&str>;
+        spec fn json_false(&self)->bool;
+        spec fn settings(&self,name:Name)->KeyResult<Self,(Self,bool)>;
+        spec fn target_map(table:&Targets<'_,Self>)->TargetMap<Self>;
+        spec fn digest(&self)->KeyResult<Self,String>;
+        spec fn wire(env:Env,owner:Name,pin:Name,path:Name,build:Self,settings:Name,file:Name,keys:Seq<(Name,Self)>)->Self;
+        spec fn row(key:Name,deps:Seq<Name>)->Self;
+    }
+
+    enum SourceStep<V:KeyData,A,P>{
+        Environment(KeyResult<V,Env>),
+        Graph(Seq<A>,bool,KeyResult<V,(V,P)>),
+        Load(Name,P,KeyResult<V,Package<V>>),
+        File(Name,KeyResult<V,String>),
+    }
+
+    trait KeySource<V:KeyData>{
+        type Arg;
+        type Path;
+        spec fn log(&self)->Seq<SourceStep<V,Self::Arg,Self::Path>>;
+        fn environment(&mut self)->(r:KeyResult<V,Env>) ensures final(self).log()==old(self).log().push(SourceStep::Environment(r));
+        fn graph_for(&mut self,args:&[Self::Arg],planning:bool)->(r:KeyResult<V,(V,Self::Path)>) ensures final(self).log()==old(self).log().push(SourceStep::Graph(args@,planning,r));
+        fn load(&mut self,owner:&str,interface:&Self::Path)->(r:KeyResult<V,Package<V>>) ensures final(self).log()==old(self).log().push(SourceStep::Load(owner@,*interface,r));
+        fn file(&mut self,path:&str)->(r:KeyResult<V,String>)
+            ensures final(self).log()==old(self).log().push(SourceStep::File(path@,r));
+    }
+    type Reads<V,S>=Seq<SourceStep<V,<S as KeySource<V>>::Arg,<S as KeySource<V>>::Path>>;
+
+    spec fn pair_list<V:KeyData>(deps:Seq<Name>,targets:TargetMap<V>)->Seq<(Name,V)>{
+        deps.map_values(|d:Name|(d,*targets[d].at("key"@)))
+    }
+
+    spec fn row_input<V:KeyData>(module:&V,owner:Name,pkg:&Package<V>,name:Name,headers:Imports)
+        ->KeyResult<V,(Name,Name,String)> {
+        match pkg.config.settings(name){
+            Err(e)=>Err(e),
+            Ok((settings,custom))=>if !headers.contains_key(name){Err(V::Graph::message("incomplete header graph"@))}
+                else{match module.at("source"@).as_name(){
+                    None=>Err(V::Graph::message("missing source"@)),
+                    Some(path)=>match settings.digest(){
+                        Err(e)=>Err(e),
+                        Ok(h)=>Ok((pin_from_names(pkg,custom,headers[name]),path@,h)),
+                    }
+                }}
+        }
+    }
+
+    spec fn row_generated<V:KeyData,S:KeySource<V>>(env:&Env,module:&V,owner:Name,pkg:&Package<V>,name:Name,
+        graph:Imports,headers:Imports,targets:TargetMap<V>,prefix:Reads<V,S>,log:Reads<V,S>,out:KeyResult<V,V>)->bool{
+        match row_input(module,owner,pkg,name,headers){
+            Err(e)=>log==prefix && out==Err(e),
+            Ok((pin,path,h))=>log.len()==prefix.len()+1 && log==prefix.push(log.last()) && match log.last(){
+                SourceStep::File(file,r)=>file==path && out==match r{
+                    Err(e)=>Err(e),
+                    Ok(d)=>match V::wire(*env,owner,pin,path,*module.at("build"@),h@,d@,pair_list(graph[name],targets)).digest(){
+                        Err(e)=>Err(e),
+                        Ok(hash)=>Ok(V::row(hash@,graph[name])),
+                    },
+                },
+                _=>false,
+            },
+        }
+    }
+    }
     #[cfg(not(verus_keep_ghost))]
-    pub(crate) fn checkout_targets() -> Result<(Value, std::path::PathBuf)> {
-        keyed_targets(&[], true)
+    trait KeyData: Family {
+        type Graph: ReadyGraph;
+        fn packages<'a>() -> Packages<'a, Self>;
+        fn targets<'a>() -> Targets<'a, Self>;
+        fn has_package(cache: &Packages<'_, Self>, owner: &str) -> bool;
+        fn cache_package<'a>(
+            cache: &mut Packages<'a, Self>,
+            owner: &'a str,
+            pkg: Package<Self>,
+        ) -> ();
+        fn package<'a>(cache: &'a Packages<'_, Self>, owner: &str) -> &'a Package<Self>;
+        fn put_target<'a>(targets: &mut Targets<'a, Self>, name: &'a str, row: Self) -> ();
+        fn decode(&self) -> KeyResult<Self, Self::Graph>;
+        fn finish(self, env: &Env, targets: &Targets<'_, Self>) -> Self;
+        fn field<'a>(&'a self, key: &str) -> &'a Self;
+        fn label(&self) -> Option<&str>;
+        fn is_false(&self) -> bool;
+        fn projected(&self, name: &str) -> KeyResult<Self, (Self, bool)>;
+        fn hash(&self) -> KeyResult<Self, String>;
+        fn imports_for<'a>(graph: &'a Self::Graph, key: &str) -> Option<&'a Vec<String>>;
+        fn dependencies<'a>(graph: &'a Self::Graph, key: &str) -> &'a Vec<String>;
+        fn target<'a>(table: &'a Targets<'_, Self>, key: &String) -> &'a Self;
+        fn key_input(
+            env: &Env,
+            owner: &str,
+            pin: &str,
+            path: &str,
+            build: &Self,
+            settings: &String,
+            file: &String,
+            keys: &Vec<(&String, &Self)>,
+        ) -> Self;
+        fn target_row(key: &String, deps: &Vec<String>) -> Self;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl KeyData for Value {
+        type Graph = BTreeMap<String, Vec<String>>;
+        // verus-boundary 3297c575c206800e4e7e87714f6bd012a7bc9ebf18d1c73f68e9a450447c8e77 Construct the empty borrowed-key package map.
+        fn packages<'a>() -> Packages<'a, Self> {
+            BTreeMap::new()
+        }
+        // verus-boundary 515543ce7ba58e38c9cd9880057b000fcf3a9e3f3b514b30759adf09d5c08354 Construct the empty borrowed-key target map.
+        fn targets<'a>() -> Targets<'a, Self> {
+            BTreeMap::new()
+        }
+        // verus-boundary 26b859bea20a4901ce2e60e457ab9b43daae6035d1a5acccd960e4ba35db5221 Observe native package cache membership by borrowed string.
+        fn has_package(cache: &Packages<'_, Self>, owner: &str) -> bool {
+            cache.contains_key(owner)
+        }
+        // verus-boundary fa3af58510d4757c091cdf83c539be276544a39ad306c4334e32b41e7e9ce86e Insert a loaded package keyed by its original owner.
+        fn cache_package<'a>(
+            cache: &mut Packages<'a, Self>,
+            owner: &'a str,
+            pkg: Package<Self>,
+        ) -> () {
+            cache.insert(owner, pkg);
+        }
+        // verus-boundary 9663628893e5114da7fa0c65e998852269f46ac7caf7fa35f9fe3088cd25b990 Borrow the package already loaded for this owner.
+        fn package<'a>(cache: &'a Packages<'_, Self>, owner: &str) -> &'a Package<Self> {
+            &cache[owner]
+        }
+        // verus-boundary fc3167ddc65074b71c5f35b5fe077588805ea829dbcb3378bf024bfe0f936392 Insert the original target row under its borrowed module name.
+        fn put_target<'a>(targets: &mut Targets<'a, Self>, name: &'a str, row: Self) -> () {
+            targets.insert(name, row);
+        }
+        // verus-boundary f2e3a03b5b5fb5e6fd1310ad5bb30a720bf863ab51dc0771987b62a27ff73c06 Deserialize the supplied JSON as the original BTreeMap of dependency vectors.
+        fn decode(&self) -> KeyResult<Self, Self::Graph> {
+            Ok(serde_json::from_value(self.clone())?)
+        }
+        // verus-boundary 8bc135cc093119c97f1d5ad0306fbc031381aefa54170a6291de47d296c0810f Serialize the supplied environment and ordered target map into the two original fields.
+        fn finish(self, env: &Env, targets: &Targets<'_, Self>) -> Self {
+            let mut data = self;
+            data["environment"] = json!(env);
+            data["targets"] = json!(targets);
+            data
+        }
+        // verus-boundary 3fda317d82ca64cc3f51543a1659a0a958101109a76228b56d96f22318253150 Index the native serde_json value by name with JSON null for absent fields.
+        fn field<'a>(&'a self, key: &str) -> &'a Self {
+            &self[key]
+        }
+        // verus-boundary 992e5363afb70779e7ae78c487cbc49c329ce23f177366384740ef8ffdbcfbc2 Borrow a native JSON string without coercion.
+        fn label(&self) -> Option<&str> {
+            self.as_str()
+        }
+        // verus-boundary 54e32e1bd2469329eb3f9977000f3e9041882fc24382c30b4fff0cc1b9da4ac5 Observe whether the supplied serde_json value equals the boolean false.
+        fn is_false(&self) -> bool {
+            self == false
+        }
+        // verus-boundary 1ee40870bbf3738f4886dce9d214514646a4ba4c42be648993c8dd4480c9daa5 Forward the Lake configuration projection and its custom flag to module_settings::project.
+        fn projected(&self, name: &str) -> KeyResult<Self, (Self, bool)> {
+            project(self, name)
+        }
+        // verus-boundary 116c424c57e5d2ee1d905a26b849ffbbc1cdef42258a8dba3b3667ed9f736a19 Apply the original staged_compiler::fingerprint codec and digest to the supplied JSON.
+        fn hash(&self) -> KeyResult<Self, String> {
+            fingerprint(self)
+        }
+        // verus-boundary 36433a57f78f2c4ebb92b29b2ddda5460179a6f62412faaf2309e2019fbb827d Borrow the external header list by name from its native string map.
+        fn imports_for<'a>(graph: &'a Self::Graph, key: &str) -> Option<&'a Vec<String>> {
+            graph.get(key)
+        }
+        // verus-boundary c68ad046b8c5e7718fd7182d5feba728519fc0db2faad8bcfef0769587e1f104 Borrow the known dependency vector by string key in its stored order.
+        fn dependencies<'a>(graph: &'a Self::Graph, key: &str) -> &'a Vec<String> {
+            &graph[key]
+        }
+        // verus-boundary 2ce1670565ba754fb4905bfcbc2cb44c8d41028125d40d2e7ed49f645b64e9d1 Index the native map for a dependency already proved to precede the current target.
+        fn target<'a>(table: &'a Targets<'_, Self>, key: &String) -> &'a Self {
+            &table[key.as_str()]
+        }
+        // verus-boundary 775adcba345fe764364b67e2308de7bd36321670a104065b4b9cab0436383881 Serialize the eight supplied fields and borrowed key pairs in the original JSON array order.
+        fn key_input(
+            env: &Env,
+            owner: &str,
+            pin: &str,
+            path: &str,
+            build: &Self,
+            settings: &String,
+            file: &String,
+            keys: &Vec<(&String, &Self)>,
+        ) -> Self {
+            json!([env, owner, pin, path, build, settings, file, keys])
+        }
+        // verus-boundary 79c2d60f4066a6b25099f4a1989ff0f2877e23397541ca639bf44fc2bc1d0b75 Serialize a fingerprint and its stored dependency vector as the original target row.
+        fn target_row(key: &String, deps: &Vec<String>) -> Self {
+            json!({"key":key,"deps":deps})
+        }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait KeySource<V: KeyData> {
+        type Arg;
+        type Path;
+        fn environment(&mut self) -> KeyResult<V, Env>;
+        fn graph_for(
+            &mut self,
+            args: &[Self::Arg],
+            planning: bool,
+        ) -> KeyResult<V, (V, Self::Path)>;
+        fn load(&mut self, owner: &str, interface: &Self::Path) -> KeyResult<V, Package<V>>;
+        fn file(&mut self, path: &str) -> KeyResult<V, String>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    struct Native;
+    #[cfg(not(verus_keep_ghost))]
+    impl KeySource<Value> for Native {
+        type Arg = OsString;
+        type Path = std::path::PathBuf;
+        // verus-boundary f59aa4b4e914e205065bf30e347b85659a347b0379031cb4d0ea2427fdd16b18 Forward the existing environment observation for this checkout.
+        fn environment(&mut self) -> KeyResult<Value, Env> {
+            current_environment()
+        }
+        // verus-boundary ac69b52020604c49bf8c69ea0188fb912b06eeec7dcfac3f554b1b516ac09395 Pass the original arguments and planning flag through to source_graph::graph_for.
+        fn graph_for(
+            &mut self,
+            args: &[Self::Arg],
+            planning: bool,
+        ) -> KeyResult<Value, (Value, Self::Path)> {
+            crate::source_graph::runtime::graph_for(args, planning)
+        }
+        // verus-boundary b435de74a8b8ce28d5bca06dda3a6a45611a31a3d36bd449d33f081bfd4d5b8d Forward a single host package load for the supplied owner and interface directory.
+        fn load(
+            &mut self,
+            owner: &str,
+            interface: &Self::Path,
+        ) -> KeyResult<Value, Package<Value>> {
+            Package::load(owner, interface)
+        }
+        // verus-boundary 01e862429b717e026c267cdbe57edacb8a13fbe9526f5774594b02d47e07548a Forward the supplied source path to the registered file_sha observer.
+        fn file(&mut self, path: &str) -> Result<String> {
+            file_sha(Path::new(path))
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires deps.deep_view().to_set().subset_of(V::target_map(targets).dom()),
+        ensures pairs(out@)==pair_list(deps.deep_view(),V::target_map(targets)),
+    ))]
+    fn dependency_keys<'a, 'b, V: KeyData>(
+        deps: &'a Vec<String>,
+        targets: &'b Targets<'_, V>,
+    ) -> Vec<(&'a String, &'b V)> {
+        let mut keys = Vec::with_capacity(deps.len());
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant keys.len()==i,i<=deps.len(),deps.deep_view().to_set().subset_of(V::target_map(targets).dom()),
+                pairs(keys@)==pair_list(deps.deep_view(),V::target_map(targets)).take(i as int),
+            decreases deps.len()-i,
+        ))]
+        while i < deps.len() {
+            let d = &deps[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(deps.deep_view()[i as int]==d@);assert(deps.deep_view().to_set().contains(d@));}
+            #[cfg(verus_keep_ghost)]
+            let previous: Ghost<Seq<(&String, &V)>> = verus_exec_expr!(Ghost(keys@));
+            let value = V::target(targets, d).field("key");
+            keys.push((d, value));
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let all=pair_list(deps.deep_view(),V::target_map(targets));
+                assert(all[i as int]==(d@,*value));
+                assert(keys@.len()==i+1);
+                vstd::assert_seqs_equal!(pairs(keys@),all.take(i+1),j=>{
+                    if j<i {
+                        assert(keys@[j]==previous@[j]);
+                        assert(pairs(previous@)[j]==all[j]);
+                    } else {assert(j==i);assert(keys@[j]==(d,value));}
+                });
+            }
+            i += 1;
+        }
+        keys
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires graph.imports().contains_key(name@),graph.imports()[name@].to_set().subset_of(V::target_map(targets).dom()),
+        ensures row_generated::<V,S>(env,module,owner@,pkg,name@,graph.imports(),headers.imports(),V::target_map(targets),old(io).log(),final(io).log(),out),
+    ))]
+    fn module_key<V: KeyData, S: KeySource<V>>(
+        env: &Env,
+        module: &V,
+        owner: &str,
+        pkg: &Package<V>,
+        name: &str,
+        graph: &V::Graph,
+        headers: &V::Graph,
+        targets: &Targets<'_, V>,
+        io: &mut S,
+    ) -> KeyResult<V, V> {
+        let (settings, custom) = pkg.config.projected(name)?;
+        let Some(imports) = V::imports_for(headers, name) else {
+            return Err(V::Graph::error("incomplete header graph"));
+        };
+        let pin = pkg.pin(custom, imports);
+        let Some(path) = module.field("source").label() else {
+            return Err(V::Graph::error("missing source"));
+        };
+        let deps = V::dependencies(graph, name);
+        let keys = dependency_keys(deps, targets);
+        let build = module.field("build");
+        let settings = settings.hash()?;
+        let file = io.file(path)?;
+        let key = V::key_input(env, owner, pin, path, build, &settings, &file, &keys).hash()?;
+        Ok(V::target_row(&key, deps))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Cache<V>=Map<Name,Package<V>>;
+    spec fn owner_of<V:KeyData>(module:&V)->KeyResult<V,Name>{
+        if !module.at("plugin_input"@).json_false() || !module.at("conditional_backends"@).json_false(){
+            Err(V::Graph::message("module needs native compiler inputs"@))
+        }else{match module.at("package"@).as_name(){
+            None=>Err(V::Graph::message("missing package"@)),
+            Some(owner)=>Ok(owner@),
+        }}
+    }
+    spec fn package_for<V:KeyData,S:KeySource<V>>(module:&V,dir:&S::Path,prior:Cache<V>,end:Cache<V>,
+        prefix:Reads<V,S>,log:Reads<V,S>,out:KeyResult<V,Name>)->bool{
+        match owner_of(module){
+            Err(e)=>out==Err(e) && prior==end && log==prefix,
+            Ok(owner)=>if prior.contains_key(owner){
+                end==prior && log==prefix && out==Ok(owner)
+            }else{
+                (out matches Err(e) && end==prior && log==prefix.push(SourceStep::Load(owner,*dir,Err(e))))
+                || (end.contains_key(owner) && end==prior.insert(owner,end[owner]) &&
+                    log==prefix.push(SourceStep::Load(owner,*dir,Ok(end[owner]))) && out==Ok(owner))
+            }
+        }
+    }
+    spec fn one_key<V:KeyData,S:KeySource<V>>(env:&Env,module:&V,dir:&S::Path,name:Name,graph:Imports,headers:Imports,
+        prior:Cache<V>,end:Cache<V>,targets:TargetMap<V>,prefix:Reads<V,S>,log:Reads<V,S>,out:KeyResult<V,V>)->bool{
+        (out matches Err(e) && package_for::<V,S>(module,dir,prior,end,prefix,log,Err(e))) ||
+        exists|owner:Name,seen:Reads<V,S>| #[trigger] package_for::<V,S>(module,dir,prior,end,prefix,seen,Ok(owner))
+            && end.contains_key(owner) && row_generated::<V,S>(env,module,owner,&end[owner],name,graph,headers,targets,seen,log,out)
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        package_for::<V,S>(module,dir,V::package_map(old(cache)),V::package_map(final(cache)),old(io).log(),final(io).log(),
+            match out{Err(e)=>Err(e),Ok(owner)=>Ok(owner@)}),
+        out matches Ok(owner) ==> V::package_map(final(cache)).contains_key(owner@),
+    ))]
+    fn package_owner<'a, V: KeyData, S: KeySource<V>>(
+        module: &'a V,
+        dir: &S::Path,
+        cache: &mut Packages<'a, V>,
+        io: &mut S,
+    ) -> KeyResult<V, &'a str> {
+        if !module.field("plugin_input").is_false()
+            || !module.field("conditional_backends").is_false()
+        {
+            return Err(V::Graph::error("module needs native compiler inputs"));
+        }
+        let Some(owner) = module.field("package").label() else {
+            return Err(V::Graph::error("missing package"));
+        };
+        if !V::has_package(cache, owner) {
+            V::cache_package(cache, owner, io.load(owner, dir)?);
+        }
+        Ok(owner)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires graph.imports().contains_key(name@),graph.imports()[name@].to_set().subset_of(V::target_map(targets).dom()),
+        ensures one_key::<V,S>(env,module,dir,name@,graph.imports(),headers.imports(),V::package_map(old(cache)),V::package_map(final(cache)),
+                V::target_map(targets),old(io).log(),final(io).log(),out),
+    ))]
+    fn compute_key<'a, V: KeyData, S: KeySource<V>>(
+        env: &Env,
+        module: &'a V,
+        dir: &S::Path,
+        name: &str,
+        graph: &V::Graph,
+        headers: &V::Graph,
+        cache: &mut Packages<'a, V>,
+        targets: &Targets<'_, V>,
+        io: &mut S,
+    ) -> KeyResult<V, V> {
+        let owner = package_owner(module, dir, cache, io)?;
+        let pkg = V::package(cache, owner);
+        module_key(env, module, owner, pkg, name, graph, headers, targets, io)
     }
 
     #[cfg(not(verus_keep_ghost))]
-    fn keyed_targets(args: &[OsString], planning: bool) -> Result<(Value, std::path::PathBuf)> {
-        let environment = current_environment()?;
-        let (mut data, interface) = crate::source_graph::runtime::graph_for(args, planning)?;
-        let graph: BTreeMap<String, Vec<String>> = serde_json::from_value(data["graph"].clone())?;
-        let external: BTreeMap<String, Vec<String>> =
-            serde_json::from_value(data["external"].clone())?;
-        let mut packages = BTreeMap::new();
-        let mut targets: BTreeMap<&str, Value> = BTreeMap::new();
-        for name in dependency_order(&graph)? {
-            let module = &data["modules"][name];
-            if module["plugin_input"] != false || module["conditional_backends"] != false {
-                return Err("module needs native compiler inputs".into());
-            }
-            let owner = module["package"].as_str().ok_or("missing package")?;
-            if !packages.contains_key(owner) {
-                packages.insert(owner, Package::load(owner, &interface)?);
-            }
-            let pkg = &packages[owner];
-            let (settings, custom) = project(&pkg.config, name)?;
-            let pin = pkg.pin(custom, external.get(name).ok_or("incomplete header graph")?);
-            let path = module["source"].as_str().ok_or("missing source")?;
-            let deps = &graph[name];
-            let keys = deps
-                .iter()
-                .map(|d| (d, &targets[d.as_str()]["key"]))
-                .collect::<Vec<_>>();
-            let key = fingerprint(&json!([
-                environment,
-                owner,
-                pin,
-                path,
-                module["build"],
-                fingerprint(&settings)?,
-                file_sha(Path::new(path))?,
-                keys
-            ]))?;
-            targets.insert(name, json!({"key":key,"deps":deps}));
+    // verus-boundary 6bc5eaf573e39663ffbe74e3dbec5077289c5e9a3ce541518d603e4305dfe3ac Supply the original empty native arguments, planning mode and checkout observers to keyed_targets.
+    pub(crate) fn checkout_targets() -> Result<(Value, std::path::PathBuf)> {
+        keyed_targets(&[], true, &mut Native)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn keyed_prefix<V:KeyData,S:KeySource<V>>(env:&Env,data:&V,dir:&S::Path,graph:Imports,headers:Imports,
+        order:Seq<Name>,prefix:Reads<V,S>,log:Reads<V,S>,cache:Cache<V>,targets:TargetMap<V>)->bool
+        decreases order.len()
+    {
+        if order.len()==0 {prefix==log && cache==Map::empty() && targets==Map::empty()}
+        else{
+            let name=order.last();
+            exists|prior:Cache<V>,before:TargetMap<V>,seen:Reads<V,S>,row:V|
+                keyed_prefix::<V,S>(env,data,dir,graph,headers,order.drop_last(),prefix,seen,prior,before)
+                && #[trigger] one_key::<V,S>(env,data.at("modules"@).at(name),dir,name,graph,headers,prior,cache,before,seen,log,Ok(row))
+                && targets==before.insert(name,row)
         }
-        data["environment"] = json!(environment);
-        data["targets"] = json!(targets);
-        Ok((data, interface))
+    }
+
+    spec fn stopped_at<V:KeyData,S:KeySource<V>>(env:&Env,data:&V,dir:&S::Path,graph:Imports,headers:Imports,order:Seq<Name>,
+        prefix:Reads<V,S>,log:Reads<V,S>,e:<V::Graph as OrderGraph>::Fault,i:int,prior:Cache<V>,end:Cache<V>,targets:TargetMap<V>,seen:Reads<V,S>)->bool{
+        0<=i<order.len() && keyed_prefix::<V,S>(env,data,dir,graph,headers,order.take(i),prefix,seen,prior,targets)
+            && one_key::<V,S>(env,data.at("modules"@).at(order[i]),dir,order[i],graph,headers,prior,end,targets,seen,log,Err(e))
+    }
+    spec fn failed_row<V:KeyData,S:KeySource<V>>(env:&Env,data:&V,dir:&S::Path,graph:Imports,headers:Imports,order:Seq<Name>,
+        prefix:Reads<V,S>,log:Reads<V,S>,e:<V::Graph as OrderGraph>::Fault)->bool{
+        exists|j:int,p:Cache<V>,u:Cache<V>,t:TargetMap<V>,s:Reads<V,S>|
+            #[trigger] stopped_at::<V,S>(env,data,dir,graph,headers,order,prefix,log,e,j,p,u,t,s)
+    }
+    spec fn key_rows<V:KeyData,S:KeySource<V>>(env:&Env,data:&V,dir:&S::Path,graph:Imports,headers:Imports,order:Seq<Name>,
+        prefix:Reads<V,S>,log:Reads<V,S>,out:KeyResult<V,TargetMap<V>>)->bool{
+        match out{
+            Ok(table)=>table.dom()==graph.dom() && exists|cache:Cache<V>|
+                #[trigger] keyed_prefix::<V,S>(env,data,dir,graph,headers,order,prefix,log,cache,table),
+            Err(e)=>failed_row::<V,S>(env,data,dir,graph,headers,order,prefix,log,e),
+        }
+    }
+    proof fn stopped_rows<V:KeyData,S:KeySource<V>>(env:&Env,data:&V,dir:&S::Path,graph:Imports,headers:Imports,order:Seq<Name>,
+        prefix:Reads<V,S>,log:Reads<V,S>,e:<V::Graph as OrderGraph>::Fault,i:int,prior:Cache<V>,end:Cache<V>,targets:TargetMap<V>,seen:Reads<V,S>)
+        requires stopped_at::<V,S>(env,data,dir,graph,headers,order,prefix,log,e,i,prior,end,targets,seen),
+        ensures key_rows::<V,S>(env,data,dir,graph,headers,order,prefix,log,Err(e)),
+    {
+        assert(failed_row::<V,S>(env,data,dir,graph,headers,order,prefix,log,e));
+    }
+    spec fn graph_keys<V:KeyData,S:KeySource<V>>(env:&Env,data:&V,dir:&S::Path,prefix:Reads<V,S>,log:Reads<V,S>,out:KeyResult<V,(V,S::Path)>)->bool{
+        match data.at("graph"@).decoded(){
+            Err(e)=>prefix==log && out==Err(e),
+            Ok(graph)=>match data.at("external"@).decoded(){
+                Err(e)=>prefix==log && out==Err(e),
+                Ok(headers)=>match derived(&graph) {
+                    Err(e)=>prefix==log && out==Err(e),
+                    Ok(order)=>precedence(graph.imports(),order) && order.to_set()==graph.imports().dom() && match out{
+                        Err(e)=>key_rows::<V,S>(env,data,dir,graph.imports(),headers.imports(),order,prefix,log,Err(e)),
+                        Ok((end,p))=>p==*dir && exists|table:TargetMap<V>|
+                            #[trigger] key_rows::<V,S>(env,data,dir,graph.imports(),headers.imports(),order,prefix,log,Ok(table))
+                            && end==data.with_keys(*env,table),
+                    },
+                }
+            }
+        }
+    }
+    spec fn keyed<V:KeyData,S:KeySource<V>>(args:Seq<S::Arg>,planning:bool,prefix:Reads<V,S>,log:Reads<V,S>,out:KeyResult<V,(V,S::Path)>)->bool{
+        (out matches Err(e) && log==prefix.push(SourceStep::Environment(Err(e))))
+        || exists|env:Env|{
+            let seen=#[trigger] prefix.push(SourceStep::Environment(Ok(env)));
+            (out matches Err(e) && log==seen.push(SourceStep::Graph(args,planning,Err(e))))
+            || exists|data:V,dir:S::Path| graph_keys::<V,S>(&env,&data,&dir,
+                #[trigger] seen.push(SourceStep::Graph(args,planning,Ok((data,dir)))),log,out)
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires precedence(graph.imports(),names.deep_view()),names.deep_view().to_set()==graph.imports().dom(),
+        ensures key_rows::<V,S>(env,data,dir,graph.imports(),headers.imports(),names.deep_view(),old(io).log(),final(io).log(),
+            match out{Err(e)=>Err(e),Ok(t)=>Ok(V::target_map(&t))}),
+    ))]
+    fn build_keys<'a, V: KeyData, S: KeySource<V>>(
+        env: &Env,
+        data: &V,
+        dir: &S::Path,
+        graph: &V::Graph,
+        headers: &V::Graph,
+        names: &Vec<&'a str>,
+        io: &mut S,
+    ) -> KeyResult<V, Targets<'a, V>> {
+        let mut cache = V::packages();
+        let mut targets = V::targets();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_sets_equal!(names.deep_view().take(0).to_set(),Set::<Name>::empty());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=names.len(),precedence(graph.imports(),names.deep_view()),names.deep_view().to_set()==graph.imports().dom(),
+                V::target_map(&targets).dom()==names.deep_view().take(i as int).to_set(),
+                keyed_prefix::<V,S>(env,data,dir,graph.imports(),headers.imports(),names.deep_view().take(i as int),
+                    old(io).log(),io.log(),V::package_map(&cache),V::target_map(&targets)),
+            decreases names.len()-i,
+        ))]
+        while i < names.len() {
+            let name = names[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let xs=names.deep_view();
+                assert(xs[i as int]==name@);
+                assert(xs.take(i+1).drop_last()==xs.take(i as int));
+                assert(xs.take(i+1).last()==name@);
+                assert(xs.take(i+1)==xs.take(i as int).push(name@));
+                xs.take(i as int).lemma_push_to_set_commute(name@);
+            }
+            let module = data.field("modules").field(name);
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<(Cache<V>, Reads<V, S>)> =
+                verus_exec_expr!(Ghost((V::package_map(&cache), io.log())));
+            let computed = compute_key(
+                env, module, dir, name, graph, headers, &mut cache, &targets, io,
+            );
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if let Err(e)=&computed{
+                    let order=names.deep_view();
+                    stopped_rows::<V,S>(env,data,dir,graph.imports(),headers.imports(),order,old(io).log(),io.log(),*e,i as int,prev@.0,V::package_map(&cache),V::target_map(&targets),prev@.1);
+                }
+            }
+            V::put_target(&mut targets, name, computed?);
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(names.deep_view().take(i as int)==names.deep_view());}
+        Ok(targets)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        graph_keys::<V,S>(env,&data,&dir,old(io).log(),final(io).log(),out),
+    ))]
+    fn graph_targets<V: KeyData, S: KeySource<V>>(
+        env: &Env,
+        data: V,
+        dir: S::Path,
+        io: &mut S,
+    ) -> KeyResult<V, (V, S::Path)> {
+        let graph = data.field("graph").decode()?;
+        let headers = data.field("external").decode()?;
+        let names = dependency_order(&graph)?;
+        let targets = build_keys(env, &data, &dir, &graph, &headers, &names, io)?;
+        Ok((data.finish(env, &targets), dir))
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        keyed::<V,S>(args@,planning,old(io).log(),final(io).log(),out),
+    ))]
+    fn keyed_targets<V: KeyData, S: KeySource<V>>(
+        args: &[S::Arg],
+        planning: bool,
+        io: &mut S,
+    ) -> KeyResult<V, (V, S::Path)> {
+        let env = io.environment()?;
+        let (data, interface) = io.graph_for(args, planning)?;
+        graph_targets(&env, data, interface, io)
+    }
+
+    #[cfg(test)]
+    enum Input {
+        Environment(Result<Env>),
+        Graph(bool, Result<Value>),
+        Load(&'static str, Result<Value>),
+        File(&'static str, Result<String>),
+    }
+    #[cfg(test)]
+    struct Reader(std::collections::VecDeque<Input>);
+    #[cfg(test)]
+    impl KeySource<Value> for Reader {
+        type Arg = OsString;
+        type Path = std::path::PathBuf;
+        fn environment(&mut self) -> Result<Env> {
+            let Some(Input::Environment(r)) = self.0.pop_front() else {
+                panic!("unexpected environment read")
+            };
+            r
+        }
+        fn graph_for(&mut self, args: &[OsString], planning: bool) -> Result<(Value, Self::Path)> {
+            let Some(Input::Graph(mode, r)) = self.0.pop_front() else {
+                panic!("unexpected graph read")
+            };
+            assert_eq!(planning, mode);
+            if mode {
+                assert!(args.is_empty());
+            } else {
+                assert_eq!(args, &[OsString::from("C")]);
+            }
+            Ok((r?, "interface".into()))
+        }
+        fn load(&mut self, owner: &str, interface: &Self::Path) -> Result<Package<Value>> {
+            let Some(Input::Load(expected, r)) = self.0.pop_front() else {
+                panic!("unexpected package load {owner}")
+            };
+            assert_eq!(owner, expected);
+            assert_eq!(interface, Path::new("interface"));
+            Ok(Package {
+                config: r?,
+                plain: "plain".into(),
+                mathlib: "math".into(),
+                complete: "all".into(),
+            })
+        }
+        fn file(&mut self, path: &str) -> Result<String> {
+            let Some(Input::File(expected, r)) = self.0.pop_front() else {
+                panic!("unexpected source {path}")
+            };
+            assert_eq!(path, expected);
+            r
+        }
+    }
+    #[cfg(test)]
+    fn read_keys(steps: Vec<Input>, planning: bool) -> Result<Value> {
+        let mut io = Reader(steps.into());
+        let args = if planning {
+            Vec::new()
+        } else {
+            vec![OsString::from("C")]
+        };
+        let out = keyed_targets(&args, planning, &mut io);
+        assert!(io.0.is_empty());
+        let (value, dir) = out?;
+        assert_eq!(dir, Path::new("interface"));
+        Ok(value)
+    }
+    #[cfg(test)]
+    fn input_env() -> Input {
+        Input::Environment(Ok((
+            "lean".into(),
+            vec!["linux".into()],
+            "toolchain".into(),
+        )))
+    }
+    #[cfg(test)]
+    fn module(name: &str) -> Value {
+        json!({"source":format!("{name}.lean"),"build":".","package":"toy","plugin_input":false,"conditional_backends":false})
+    }
+    #[cfg(test)]
+    #[test]
+    fn keyed_targets_keep_eight_fields_original_import_order_and_single_package_load() {
+        use Input::*;
+        let data = json!({"graph":{"A":[],"B":[],"C":["B","A","B"]},
+            "external":{"A":["Init"],"B":["Mathlib.Data"],"C":["Unknown"]},
+            "modules":{"A":module("A"),"B":module("B"),"C":module("C")},"roots":["C"]});
+        // Fixed original compact wire bytes, independent of the production JSON builder.
+        let hash = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+        let settings = hash(r#"{"lean_exe":[],"lean_lib":[],"name":"toy"}"#);
+        let key = |name: &str, pin: &str, digest: &str, pairs: &str| {
+            hash(&format!(
+                r#"[["lean",["linux"],"toolchain"],"toy","{pin}","{name}.lean",".","{settings}","{digest}",{pairs}]"#
+            ))
+        };
+        let a = key("A", "plain", &"a".repeat(64), "[]");
+        let b = key("B", "math", &"b".repeat(64), "[]");
+        let pairs = format!(r#"[["B","{b}"],["A","{a}"],["B","{b}"]]"#);
+        let c = key("C", "all", &"c".repeat(64), &pairs);
+        let mut expected = data.clone();
+        expected["environment"] = json!(["lean", ["linux"], "toolchain"]);
+        expected["targets"] = json!({"A":{"key":a,"deps":[]},"B":{"key":b,"deps":[]},"C":{"key":c,"deps":["B","A","B"]}});
+        for mode in [true, false] {
+            let actual = read_keys(
+                vec![
+                    input_env(),
+                    Graph(mode, Ok(data.clone())),
+                    Load("toy", Ok(json!({"name":"toy"}))),
+                    File("A.lean", Ok("a".repeat(64))),
+                    File("B.lean", Ok("b".repeat(64))),
+                    File("C.lean", Ok("c".repeat(64))),
+                ],
+                mode,
+            )
+            .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn keyed_targets_stop_on_first_environment_graph_or_native_input_error() {
+        use Input::*;
+        let fail = |steps| read_keys(steps, true).unwrap_err().to_string();
+        assert_eq!(fail(vec![Environment(Err("platform".into()))]), "platform");
+        assert_eq!(
+            fail(vec![input_env(), Graph(true, Err("read graph".into()))]),
+            "read graph"
+        );
+        let error = |data| fail(vec![input_env(), Graph(true, Ok(data))]);
+        for (deps, msg) in [
+            (json!(["Missing"]), "missing dependency: Missing"),
+            (json!(["A"]), "cycle in compiler dependencies"),
+        ] {
+            assert_eq!(error(json!({"graph":{"A":deps},"external":{}})), msg);
+        }
+        let data = |row| json!({"graph":{"A":[]},"external":{},"modules":{"A":row}});
+        for row in [
+            json!({}),
+            json!({"plugin_input":true}),
+            json!({"plugin_input":false,"conditional_backends":true}),
+        ] {
+            assert_eq!(error(data(row)), "module needs native compiler inputs");
+        }
+        assert_eq!(
+            error(data(
+                json!({"plugin_input":false,"conditional_backends":false})
+            )),
+            "missing package"
+        );
+    }
+    #[cfg(test)]
+    #[test]
+    fn keyed_targets_preserve_package_projection_header_and_file_error_order() {
+        use Input::*;
+        let graph = || json!({"graph":{"A":[],"Next":["A"]},"external":{},"modules":{"A":{"package":"toy","plugin_input":false,"conditional_backends":false}}});
+        let run = |data, config| {
+            read_keys(
+                vec![input_env(), Graph(true, Ok(data)), Load("toy", config)],
+                true,
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        assert_eq!(run(graph(), Err("package".into())), "package");
+        assert_eq!(
+            run(graph(), Ok(json!(null))),
+            "invalid Lake project configuration"
+        );
+        assert_eq!(run(graph(), Ok(json!({}))), "incomplete header graph");
+        let mut p = graph();
+        p["external"]["A"] = json!([]);
+        assert_eq!(run(p.clone(), Ok(json!({}))), "missing source");
+        p["modules"]["A"] = module("A");
+        assert_eq!(
+            read_keys(
+                vec![
+                    input_env(),
+                    Graph(true, Ok(p)),
+                    Load("toy", Ok(json!({}))),
+                    File("A.lean", Err("source changed".into()))
+                ],
+                true
+            )
+            .unwrap_err()
+            .to_string(),
+            "source changed"
+        );
     }
 
     #[cfg(not(verus_keep_ghost))]
