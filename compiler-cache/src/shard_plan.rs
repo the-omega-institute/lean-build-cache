@@ -11,6 +11,7 @@ pub(crate) fn split_required(count: usize, size: u64, capacity: u64) -> bool {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(limit => ensures
     limit <= capacity,
+    total == 0 ==> limit == 0,
     total > 0 ==> limit < total,
     total > capacity ==> limit == capacity,
     total > 0 && total <= capacity ==> limit == total - 1
@@ -990,6 +991,12 @@ spec fn map_rows(rows:Bins,groups:Layout)->bool {
 }
 
 trait Ranking:Branches {
+    fn erase(sizes:&mut Sizes,name:&String)->(prior:Option<u64>)
+        ensures prior.is_some()==old(sizes).deep_view().contains_key(name@),
+            final(sizes).deep_view()==old(sizes).deep_view().remove(name@);
+    fn length<V:DeepView>(rows:&BTreeMap<String,V>)->(n:usize)
+        ensures n==rows.deep_view().len();
+
     spec fn alphabetized(names:Seq<String>)->Seq<Name>;
     fn alphabetize(names:&mut Vec<String>)
         ensures final(names).deep_view()==Self::alphabetized(old(names)@),
@@ -1058,6 +1065,8 @@ proof fn ranking_push(rows:Jobs,item:(u64,String,Vec<String>))
 
 #[cfg(not(verus_keep_ghost))]
 trait Ranking: Branches {
+    fn erase(sizes: &mut Sizes, name: &String) -> Option<u64>;
+    fn length<V>(rows: &BTreeMap<String, V>) -> usize;
     type Children;
     fn children(groups: Groups) -> Self::Children;
     fn take(it: &mut Self::Children) -> Option<(String, Vec<String>)>;
@@ -1360,6 +1369,234 @@ fn partition<T: Ranking>(sizes: &Sizes, capacity: u64, previous: History) -> Che
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+type Readings = Seq<(Name,u64)>;
+
+// The iterator exposes the same slots in key order, once each. A returned
+// mutable reference can only change the value of the slot just visited.
+trait Slots<'a> {
+    type Cursor;
+    spec fn readings(sizes:Estimates)->Readings;
+    spec fn remaining(it:&Self::Cursor)->Readings;
+    spec fn current(it:&Self::Cursor)->Estimates;
+    spec fn finished(it:&Self::Cursor)->Estimates;
+    fn values(sizes:&'a mut Sizes)->(it:Self::Cursor)
+        ensures Self::current(&it)==old(sizes).deep_view(),
+            Self::finished(&it)==final(sizes).deep_view(),
+            Self::remaining(&it)==Self::readings(old(sizes).deep_view()),
+            Self::remaining(&it).len()==old(sizes).deep_view().len(),
+            forall|i:int|0<=i<Self::remaining(&it).len() ==> {
+                let row=#[trigger] Self::remaining(&it)[i];
+                old(sizes).deep_view().contains_key(row.0) && old(sizes).deep_view()[row.0]==row.1
+            },
+            forall|i:int|0<i<Self::remaining(&it).len() ==> {
+                let k=(#[trigger] Self::remaining(&it)[i]).0;
+                let prior=Self::remaining(&it)[i-1].0;
+                alphabetic(prior,k) && prior!=k
+            };
+    fn slot<'b>(it:&'b mut Self::Cursor)->(r:Option<&'b mut u64>)
+        ensures Self::finished(final(it))==Self::finished(old(it)),match r {
+            None=>Self::remaining(old(it)).len()==0 && Self::current(old(it))==Self::finished(old(it)),
+            Some(value)=>{
+                let input=Self::remaining(old(it));
+                &&& input.len()>0 && *value==input[0].1
+                &&& Self::remaining(final(it))==input.drop_first()
+                &&& Self::current(final(it))==Self::current(old(it)).insert(input[0].0,*final(value))
+            },
+        };
+}
+
+spec fn normalized(rows:Readings,sizes:Estimates,total:u64)->Check<(u64,Estimates)>
+    decreases rows.len()
+{
+    if rows.len()==0 {Ok((total,sizes))}
+    else {
+        let (key,size)=rows[0];
+        let bytes=if size==0 {1u64}else{size};
+        if total+bytes>u64::MAX {Err("measured size overflow")}
+        else {normalized(rows.drop_first(),sizes.insert(key,bytes),(total+bytes) as u64)}
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Slots<'a> {
+    type Cursor;
+    fn values(sizes: &'a mut Sizes) -> Self::Cursor;
+    fn slot(it: &mut Self::Cursor) -> Option<&mut u64>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures normalized(T::readings(old(sizes).deep_view()),old(sizes).deep_view(),0)==
+        match out {Ok(n)=>Ok((n,final(sizes).deep_view())),Err(e)=>Err(e)},
+))]
+fn normalize<T: for<'a> Slots<'a>>(sizes: &mut Sizes) -> Check<u64> {
+    sum_slots::<T>(T::values(sizes))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures normalized(T::remaining(&cursor),T::current(&cursor),0)==
+        match out {Ok(n)=>Ok((n,T::finished(&cursor))),Err(e)=>Err(e)},
+))]
+fn sum_slots<'a, T: Slots<'a>>(cursor: T::Cursor) -> Check<u64> {
+    let mut it = cursor;
+    let mut total = 0u64;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            T::finished(&it)==T::finished(&cursor),
+            normalized(T::remaining(&it),T::current(&it),total)==
+                normalized(T::remaining(&cursor),T::current(&cursor),0),
+        decreases T::remaining(&it).len(),
+    ))]
+    loop {
+        let Some(bytes) = T::slot(&mut it) else { return Ok(total) };
+        if *bytes == 0 {
+            *bytes = 1;
+        }
+        let Some(next) = total.checked_add(*bytes) else { return Err("measured size overflow") };
+        total = next;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn without(sizes:Estimates,names:Seq<Name>)->Option<Estimates>
+    decreases names.len()
+{
+    if names.len()==0 {Some(sizes)}
+    else if !sizes.contains_key(names[0]) {None}
+    else {without(sizes.remove(names[0]),names.drop_first())}
+}
+
+spec fn checked_rows(rows:Entries<Vec<String>>,sizes:Estimates,count:usize)->Option<Estimates>
+    decreases rows.len()
+{
+    if rows.len()==0 {Some(sizes)}
+    else {
+        let members=rows[0].1;
+        if members.len()==0 || members.len()>=count {None}
+        else {
+            match without(sizes,members.deep_view()) {
+                Some(rest)=>checked_rows(rows.drop_first(),rest,count),
+                None=>None,
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures without(old(sizes).deep_view(),names.deep_view())==
+        if out {Some(final(sizes).deep_view())}else{None},
+))]
+fn consume_members<T: Ranking>(sizes: &mut Sizes, names: &[String]) -> bool {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(names.deep_view().skip(0),names.deep_view()); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=names.len(),
+            without(sizes.deep_view(),names.deep_view().skip(i as int))==
+                without(old(sizes).deep_view(),names.deep_view()),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let tail=names.deep_view().skip(i as int);
+            assert(tail[0]==names@[i as int]@);
+            assert(tail.drop_first()==names.deep_view().skip(i+1));
+        }
+        if T::erase(sizes, &names[i]).is_none() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures checked_rows(T::entries(groups),old(sizes).deep_view(),count)==
+        if out {Some(final(sizes).deep_view())}else{None},
+))]
+fn check_children<T: Ranking>(groups: &Groups, sizes: &mut Sizes, count: usize) -> bool {
+    let mut it = T::iter(groups);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant checked_rows(it.remaining(),sizes.deep_view(),count)==
+            checked_rows(T::entries(groups),old(sizes).deep_view(),count),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some((_, members)) = it.next() else { return true };
+        if !smaller_group(members.len(), count) || !consume_members::<T>(sizes, members) {
+            return false;
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn revised_limit(capacity:u64,total:u64)->u64 {
+    if total==0 {0} else if total<=capacity {(total-1) as u64} else {capacity}
+}
+
+spec fn inspected<T:Ranking>(groups:&Groups,sizes:Estimates)->Check<Layout> {
+    match checked_rows(T::entries(groups),sizes,sizes.len() as usize) {
+        None=>Err("invalid measured compiler partition"),
+        Some(left)=>if left.len()!=0 || groups.deep_view().len()==0 {
+            Err("incomplete measured compiler partition")
+        } else {Ok(groups.deep_view())},
+    }
+}
+
+spec fn progress<T:Ranking>(parent:&str,sizes:&Sizes,limit:u64,out:Check<Layout>)->bool {
+    match layout_for::<T>(sizes,limit,&History::Owner(parent)) {
+        None=>false,
+        Some(Err(e))=>out==Err::<Layout,&str>(e),
+        Some(Ok(layout))=>exists|groups:Groups| #[trigger] groups.deep_view()==layout &&
+            inspected::<T>(&groups,sizes.deep_view())==out,
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures progress::<T>(parent,&sizes,limit,match out {
+        Ok(groups)=>Ok(groups.deep_view()),Err(e)=>Err(e),
+    }),
+))]
+fn repartition<T: Ranking>(parent: &str, sizes: Sizes, limit: u64) -> Check<Groups> {
+    let groups = partition::<T>(&sizes, limit, History::Owner(parent))?;
+    let mut remaining = sizes;
+    let count = T::length(&remaining);
+    if !check_children::<T>(&groups, &mut remaining, count) {
+        return Err("invalid measured compiler partition");
+    }
+    if T::length(&remaining) != 0 || T::length(&groups) == 0 {
+        return Err("incomplete measured compiler partition");
+    }
+    Ok(groups)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures match normalized(T::readings(sizes.deep_view()),sizes.deep_view(),0) {
+        Err(e)=>out==Err::<Groups,&str>(e),
+        Ok((total,measurements))=>exists|adjusted:Sizes| #[trigger] adjusted.deep_view()==measurements &&
+            progress::<T>(parent,&adjusted,revised_limit(capacity,total),match out {
+                Ok(groups)=>Ok(groups.deep_view()),Err(e)=>Err(e),
+            }),
+    },
+))]
+fn measured<T: Ranking + for<'a> Slots<'a>>(
+    parent: &str,
+    sizes: Sizes,
+    capacity: u64,
+) -> Check<Groups> {
+    let mut adjusted = sizes;
+    let total = normalize::<T>(&mut adjusted)?;
+    // The archive header can be the sole reason a shard exceeds capacity.
+    repartition::<T>(parent, adjusted, measured_limit(capacity, total))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1617,6 +1854,16 @@ pub mod runtime {
     }
 
     impl Ranking for Native {
+        // verus-boundary 0e4ae68d7764777a9fd81bdd4795e575e4fdda75908652201af57c1e5f09f8f1 Remove exactly the requested module from the native map and return its previous size.
+        fn erase(sizes: &mut Sizes, name: &String) -> Option<u64> {
+            sizes.remove(name)
+        }
+
+        // verus-boundary 809e1d6bd640cce832f55d5b8b6a1c34066f987dbc291c444dac24a518869191 Read the number of entries in the native map with distinct string keys.
+        fn length<V>(rows: &BTreeMap<String, V>) -> usize {
+            rows.len()
+        }
+
         type Children = std::collections::btree_map::IntoIter<String, Vec<String>>;
 
         // verus-boundary e3ae294a3b5079f8e97f4cd894b72c4b48e604b39ab7cd0b3cb2e22656daab99 Consume native BTreeMap entries in ascending key order.
@@ -1710,30 +1957,79 @@ pub mod runtime {
         Ok(())
     }
 
+    impl<'a> Slots<'a> for Native {
+        type Cursor = std::collections::btree_map::ValuesMut<'a, String, u64>;
+
+        // verus-boundary 0d18c33a582cf67ed51939434b99b0bf501e244709cde13c5f41f03991ff4647 Borrow the native values iterator over the same size entries in ascending map key order.
+        fn values(sizes: &'a mut Sizes) -> Self::Cursor {
+            sizes.values_mut()
+        }
+
+        // verus-boundary 7574ad37feed46d9d7cbf2afd5a10667e3b7a0f1b2d44e0a285b330037534585 Yield the next mutable size slot with the native iterator, shortening the borrow to one step.
+        fn slot(it: &mut Self::Cursor) -> Option<&mut u64> {
+            it.next()
+        }
+    }
+
+    #[test]
+    fn measured_check_stops_at_the_first_duplicate_unknown_or_oversized_set() {
+        let original = Sizes::from([("A".into(), 2), ("B".into(), 3), ("C".into(), 4)]);
+        for failed in ["A", "D"] {
+            let groups = Groups::from([
+                ("A".into(), vec!["A".into()]),
+                ("B".into(), vec![failed.into(), "B".into()]),
+            ]);
+            let mut remaining = original.clone();
+            assert!(!check_children::<Native>(&groups, &mut remaining, 3));
+            assert_eq!(remaining, Sizes::from([("B".into(), 3), ("C".into(), 4)]));
+        }
+        for members in [vec![], vec!["A".into(), "B".into(), "C".into()]] {
+            let groups = Groups::from([("A".into(), members)]);
+            let mut remaining = original.clone();
+            assert!(!check_children::<Native>(&groups, &mut remaining, 3));
+            assert_eq!(remaining, original);
+        }
+    }
+
+    #[test]
+    fn measured_rejects_empty_and_singleton_results_with_distinct_errors() {
+        let empty = measured_children("A", Sizes::new(), 10).unwrap_err();
+        assert_eq!(empty.to_string(), "incomplete measured compiler partition");
+        for size in [0, 1, u64::MAX] {
+            let one = Sizes::from([("A.B".into(), size)]);
+            let error = measured_children("A", one, 10).unwrap_err();
+            assert_eq!(error.to_string(), "invalid measured compiler partition");
+        }
+    }
+
+    #[test]
+    fn measured_floors_zero_before_adding_and_allows_exact_maximum() -> Result<()> {
+        let sizes = Sizes::from([("A".into(), 0), ("A.B".into(), u64::MAX - 1)]);
+        assert_eq!(json!(measured_children("A", sizes, u64::MAX)?),
+            json!({"A":["A"],"A.B":["A.B"]}));
+        let sizes = Sizes::from([("A".into(), 0), ("A.B".into(), u64::MAX)]);
+        assert_eq!(measured_children("A", sizes, u64::MAX).unwrap_err().to_string(),
+            "measured size overflow");
+        Ok(())
+    }
+
+    #[test]
+    fn measured_preserves_every_member_when_only_the_header_is_too_large() -> Result<()> {
+        let sizes = Sizes::from([
+            ("A.A.X".into(), 0), ("A.A.Y".into(), 0), ("A.B".into(), 1), ("A.C".into(), 1),
+        ]);
+        assert_eq!(json!(measured_children("A", sizes, 4)?),
+            json!({"A":["A.B","A.C"],"A.A":["A.A.X","A.A.Y"]}));
+        Ok(())
+    }
+
+    // verus-boundary d17707d2d533b392edddc8f0fd2667f8372a297929fdd3e50d010d532ebdfa5e Forward the original owner, measurements and byte limit to the checked partitioner and box its static error.
     pub(crate) fn measured_children(
         parent: &str,
-        mut sizes: Sizes,
+        sizes: Sizes,
         capacity: u64,
     ) -> Result<Groups> {
-        let mut total = 0u64;
-        for bytes in sizes.values_mut() {
-            *bytes = (*bytes).max(1);
-            total = total.checked_add(*bytes).ok_or("measured size overflow")?;
-        }
-        // The archive header can be the sole reason a shard exceeds capacity.
-        let groups = partition::<Native>(&sizes, measured_limit(capacity, total), History::Owner(parent))?;
-        let count = sizes.len();
-        for members in groups.values() {
-            if !smaller_group(members.len(), count)
-                || members.iter().any(|name| sizes.remove(name).is_none())
-            {
-                return Err("invalid measured compiler partition".into());
-            }
-        }
-        if !sizes.is_empty() || groups.is_empty() {
-            return Err("incomplete measured compiler partition".into());
-        }
-        Ok(groups)
+        Ok(measured::<Native>(parent, sizes, capacity)?)
     }
 
     #[test]
