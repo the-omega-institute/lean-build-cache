@@ -66,7 +66,7 @@ fn index_size(size: u64) -> bool {
 #[cfg(verus_keep_ghost)]
 verus! {
 type Fields<V,E> = Seq<Result<(String,Result<V,E>),E>>;
-trait ObjectReader<'de,V,E>{
+pub(crate) trait ObjectReader<'de,V,E>{
     type Object;
     spec fn fields(&self)->Fields<V,E>;
     spec fn current(&self)->Result<V,E>;
@@ -88,7 +88,7 @@ trait ObjectReader<'de,V,E>{
         ensures Self::members(final(obj))==Self::members(old(obj)).insert(k@,v);
     fn duplicate(k:&String)->(e:E) ensures e==Self::repeated(k@);
 }
-spec fn object_result<'de,V,E,A:ObjectReader<'de,V,E>>(fields:Fields<V,E>,seen:Map<Seq<char>,V>)
+pub(crate) closed spec fn object_result<'de,V,E,A:ObjectReader<'de,V,E>>(fields:Fields<V,E>,seen:Map<Seq<char>,V>)
     ->Result<Map<Seq<char>,V>,E>
     decreases fields.len()
 {
@@ -104,7 +104,7 @@ spec fn object_result<'de,V,E,A:ObjectReader<'de,V,E>>(fields:Fields<V,E>,seen:M
         }
     }
 }
-trait ArrayReader<'de,V,E>{
+pub(crate) trait ArrayReader<'de,V,E>{
     spec fn elements(&self)->Seq<Result<V,E>>;
     fn element(&mut self)->(r:Result<Option<V>,E>)
         ensures if old(self).elements().len()==0 {r==Ok(None)}
@@ -113,7 +113,7 @@ trait ArrayReader<'de,V,E>{
                     Err(e)=>r==Err(e),Ok(v)=>r==Ok(Some(v)),
                 }};
 }
-spec fn array_result<V,E>(elements:Seq<Result<V,E>>,values:Seq<V>)->Result<Seq<V>,E>
+pub(crate) closed spec fn array_result<V,E>(elements:Seq<Result<V,E>>,values:Seq<V>)->Result<Seq<V>,E>
     decreases elements.len()
 {
     if elements.len()==0 {Ok(values)}else{
@@ -124,7 +124,7 @@ spec fn array_result<V,E>(elements:Seq<Result<V,E>>,values:Seq<V>)->Result<Seq<V
 }
 }
 #[cfg(not(verus_keep_ghost))]
-trait ObjectReader<'de, V, E> {
+pub(crate) trait ObjectReader<'de, V, E> {
     type Object;
     fn empty() -> Self::Object;
     fn key(&mut self) -> Result<Option<String>, E>;
@@ -134,7 +134,7 @@ trait ObjectReader<'de, V, E> {
     fn duplicate(k: &String) -> E;
 }
 #[cfg(not(verus_keep_ghost))]
-trait ArrayReader<'de, V, E> {
+pub(crate) trait ArrayReader<'de, V, E> {
     fn element(&mut self) -> Result<Option<V>, E>;
 }
 
@@ -142,7 +142,7 @@ trait ArrayReader<'de, V, E> {
     object_result::<V,E,A>(old(map).fields(),Map::empty())==
         match out{Ok(obj)=>Ok(A::members(&obj)),Err(e)=>Err(e)},
 ))]
-fn unique_object<'de, V, E, A: ObjectReader<'de, V, E>>(map: &mut A) -> Result<A::Object, E> {
+pub(crate) fn unique_object<'de, V, E, A: ObjectReader<'de, V, E>>(map: &mut A) -> Result<A::Object, E> {
     let mut object = A::empty();
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant object_result::<V,E,A>(map.fields(),A::members(&object))==object_result::<V,E,A>(old(map).fields(),Map::empty()),
@@ -161,7 +161,7 @@ fn unique_object<'de, V, E, A: ObjectReader<'de, V, E>>(map: &mut A) -> Result<A
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
     array_result(old(seq).elements(),Seq::empty())==match out{Ok(a)=>Ok(a@),Err(e)=>Err(e)},
 ))]
-fn unique_array<'de, V, E, A: ArrayReader<'de, V, E>>(seq: &mut A) -> Result<Vec<V>, E> {
+pub(crate) fn unique_array<'de, V, E, A: ArrayReader<'de, V, E>>(seq: &mut A) -> Result<Vec<V>, E> {
     let mut array = Vec::new();
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant array_result(seq.elements(),array@)==array_result(old(seq).elements(),Seq::empty()),
