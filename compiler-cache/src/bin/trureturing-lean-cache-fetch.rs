@@ -22,7 +22,6 @@ use std::path::{Path, PathBuf};
 #[cfg(not(verus_keep_ghost))]
 use std::process::{Command, ExitCode};
 
-#[cfg(not(verus_keep_ghost))]
 const TIMEOUT: &str = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS";
 
 // CI installs these exact adapter sources beside the native executables.
@@ -46,11 +45,14 @@ const SCRIPTS: Scripts = [
     ),
 ];
 
+trait Platform: Sized {
+    type Arg: Word;
+    type Error;
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
-trait Install: Sized {
-    type Arg;
-    type Error;
+trait Install: Platform {
 
     spec fn written(self, dest: Self::Arg, name: Seq<char>, data: Seq<u8>)
         -> (Self, Result<(), Self::Error>);
@@ -75,9 +77,7 @@ spec fn installed<I: Install>(io: I, dest: I::Arg, files: Scripts, n: nat)
 }
 
 #[cfg(not(verus_keep_ghost))]
-trait Install {
-    type Arg;
-    type Error;
+trait Install: Platform {
     fn write(&mut self, dest: &Self::Arg, name: &str, data: &[u8]) -> Result<(), Self::Error>;
 }
 
@@ -107,10 +107,12 @@ fn package_scripts<I: Install>(io: &mut I, dest: &I::Arg, files: &Scripts) -> Re
 struct Native;
 
 #[cfg(not(verus_keep_ghost))]
-impl Install for Native {
+impl Platform for Native {
     type Arg = OsString;
     type Error = io::Error;
-
+}
+#[cfg(not(verus_keep_ghost))]
+impl Install for Native {
     // verus-boundary bc1d75ab24adea4ebef4832a3fd215c7f84d360d45fa22fe1a82d3432df406b6 Join the native path and forward the filesystem write result.
     fn write(&mut self, dest: &OsString, name: &str, data: &[u8]) -> io::Result<()> {
         std::fs::write(Path::new(dest).join(name), data)
@@ -127,10 +129,11 @@ mod package_tests {
         fail_at: Option<usize>,
     }
 
-    impl Install for Directory {
+    impl Platform for Directory {
         type Arg = OsString;
         type Error = usize;
-
+    }
+    impl Install for Directory {
         fn write(&mut self, dest: &OsString, name: &str, data: &[u8]) -> Result<(), usize> {
             let index = self.writes.len();
             self.writes
@@ -568,9 +571,8 @@ type Reply = (bool, Vec<u8>, Vec<u8>);
 verus! {
 type Text = Seq<char>;
 
-trait Git: Sized {
+trait Git:Platform {
     type Root;
-    type Error;
     spec fn invoked(self, program:Text, dir:Text, root:Self::Root, verb:Text, args:Seq<Text>)
         -> (Self, Result<Reply,Self::Error>);
     spec fn loss(bytes:Seq<u8>) -> Self::Error;
@@ -593,9 +595,8 @@ spec fn revision<G:Git>(io:G, root:G::Root, args:Seq<Text>) -> (G,Result<String,
 }
 
 #[cfg(not(verus_keep_ghost))]
-trait Git {
+trait Git: Platform {
     type Root;
-    type Error;
     fn capture(
         &mut self,
         program: &str,
@@ -622,7 +623,6 @@ fn git<G: Git>(io: &mut G, root: &G::Root, args: &[&str]) -> Result<String, G::E
 #[cfg(not(verus_keep_ghost))]
 impl Git for Native {
     type Root = PathBuf;
-    type Error = io::Error;
 
     // verus-boundary 1ca5191a6541b31a425b08165e40fc8942284a0ad749c5539a6aa23e9d6f0017 Run the supplied native command and expose its status and both raw output streams.
     fn capture(
@@ -659,9 +659,12 @@ mod git_tests {
     use super::*;
 
     struct Runner(Option<io::Result<Reply>>);
+    impl Platform for Runner {
+        type Arg = OsString;
+        type Error = io::Error;
+    }
     impl Git for Runner {
         type Root = PathBuf;
-        type Error = io::Error;
         fn capture(
             &mut self,
             program: &str,
@@ -724,7 +727,6 @@ const REPOSITORY: &str = "the-omega-institute/trureturing";
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Checkout:Git {
-    type Arg: Word;
     spec fn variable(self, key:Text) -> (Self,Option<Self::Arg>);
     spec fn canonical(self, root:Self::Arg) -> (Self,Result<Self::Root,Self::Error>);
     spec fn at(top:Text, root:Self::Root) -> bool;
@@ -791,7 +793,6 @@ spec fn routing<G:Checkout>(io:G,q:Fields<G::Arg>) -> (G,Result<Route,G::Error>)
 
 #[cfg(not(verus_keep_ghost))]
 trait Checkout: Git {
-    type Arg: Word;
     fn env(&mut self, key: &str) -> Option<Self::Arg>;
     fn resolve(&mut self, root: &Self::Arg) -> Result<Self::Root, Self::Error>;
     fn same_path(top: &str, root: &Self::Root) -> bool;
@@ -799,7 +800,6 @@ trait Checkout: Git {
 
 #[cfg(not(verus_keep_ghost))]
 impl Checkout for Native {
-    type Arg = OsString;
     // verus-boundary 55ca76669c43dc36bc8597e62d4a894d7b6d74f93561c31becba9759110f492c Read the named environment variable as an OS string at each observation.
     fn env(&mut self, key: &str) -> Option<OsString> {
         std::env::var_os(key)
@@ -951,9 +951,12 @@ mod checkout_tests {
             }
         }
     }
+    impl Platform for CheckoutIo {
+        type Arg = OsString;
+        type Error = io::Error;
+    }
     impl Git for CheckoutIo {
         type Root = PathBuf;
-        type Error = io::Error;
         fn capture(
             &mut self,
             program: &str,
@@ -1000,7 +1003,6 @@ mod checkout_tests {
         }
     }
     impl Checkout for CheckoutIo {
-        type Arg = OsString;
         fn env(&mut self, key: &str) -> Option<OsString> {
             self.step(key).unwrap();
             match key {
@@ -1282,9 +1284,11 @@ mod legacy_tests {
         make: Option<io::Result<(bool, Option<i32>)>>,
         command: Option<Command>,
     }
-    impl Install for Host {
+    impl Platform for Host {
         type Arg = OsString;
         type Error = io::Error;
+    }
+    impl Install for Host {
         fn write(&mut self, _: &OsString, _: &str, _: &[u8]) -> io::Result<()> {
             panic!("unexpected write")
         }
@@ -1400,6 +1404,225 @@ mod legacy_tests {
             [(OsStr::new("TRURETURING_COMPILER_CACHE_COMPONENT"), None)]
         );
     }
+    impl Fetch for Host {
+        fn bytes(arg: &OsString) -> &[u8] {
+            Native::bytes(arg)
+        }
+        fn error(text: &str) -> io::Error {
+            Native::error(text)
+        }
+        fn fetch(
+            program: &str,
+            component: &PathBuf,
+            script: &str,
+            root: &OsString,
+            tag: &str,
+            target: &OsString,
+            seconds: u32,
+            digits: usize,
+            executable: &PathBuf,
+            args: &[OsString],
+        ) -> Command {
+            Native::fetch(
+                program, component, script, root, tag, target, seconds, digits, executable, args,
+            )
+        }
+    }
+
+    fn download_attempt(env: Option<OsString>) -> (Option<Command>, String) {
+        let mut io = Host::default();
+        let root = OsString::from_vec(vec![0xfe]);
+        let target = OsString::from_vec(vec![0xff]);
+        let error = fetch_release(
+            &mut io,
+            &"/d".into(),
+            &"/d/tool".into(),
+            &root,
+            "tag",
+            &target,
+            &["--target".into(), target.clone()],
+            env,
+        );
+        (io.command, error.to_string())
+    }
+    #[test]
+    fn fetch_forwards_seconds_and_the_original_decimal_width() {
+        for (input, seconds, width) in [
+            (None, "1800", "0"),
+            (Some(OsString::from("00021600")), "21600", "8"),
+            (
+                Some(OsString::from(format!("{}1", "0".repeat(5000)))),
+                "1",
+                "5001",
+            ),
+        ] {
+            let (cmd, error) = download_attempt(input);
+            assert_eq!(error, "exec failed");
+            let cmd = cmd.unwrap();
+            assert_eq!(cmd.get_program(), "python3");
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                [
+                    OsString::from("/d/fetch.py"),
+                    OsString::from_vec(vec![0xfe]),
+                    "tag".into(),
+                    OsString::from_vec(vec![0xff]),
+                    seconds.into(),
+                    width.into(),
+                    "/d/tool".into(),
+                    "--target".into(),
+                    OsString::from_vec(vec![0xff]),
+                ]
+            );
+        }
+    }
+    #[test]
+    fn invalid_native_timeout_stops_before_building_or_running_the_fetch() {
+        for input in [
+            OsString::from_vec(vec![0xff]),
+            "".into(),
+            "0".into(),
+            "21601".into(),
+            " 1".into(),
+        ] {
+            let (cmd, error) = download_attempt(Some(input));
+            assert!(cmd.is_none());
+            assert_eq!(
+                error,
+                "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS must be 1..21600"
+            );
+        }
+    }
+}
+
+const INVALID_BUDGET: &str = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS must be 1..21600";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Fetch:Legacy {
+    spec fn octets(a:Self::Arg)->Seq<u8>;
+    spec fn issue(text:Text)->Self::Error;
+    spec fn launch(program:Text,component:Self::Dir,script:Text,root:Self::Arg,
+        tag:Text,target:Self::Arg,seconds:u32,digits:usize,executable:Self::Dir,args:Seq<Self::Arg>)->Self::Command;
+
+    fn bytes(arg:&Self::Arg)->(r:&[u8]) ensures r@==Self::octets(*arg);
+    fn error(text:&str)->(e:Self::Error) ensures e==Self::issue(text@);
+    fn fetch(program:&str,component:&Self::Dir,script:&str,root:&Self::Arg,
+        tag:&str,target:&Self::Arg,seconds:u32,digits:usize,executable:&Self::Dir,args:&[Self::Arg])->(cmd:Self::Command)
+        ensures cmd==Self::launch(program@,*component,script@,*root,tag@,*target,seconds,digits,*executable,args@);
+}
+
+spec fn budget(raw:Option<Seq<u8>>) -> Option<(u32,usize)> {
+    match raw {
+        None=>Some((1800u32,0usize)),
+        Some(bytes)=>match operation_budget::timeout_prefix(bytes,bytes.len()){
+            Some(n) if n>0=>Some((n as u32,bytes.len() as usize)),
+            _=>None,
+        }
+    }
+}
+spec fn download<I:Fetch>(io:I,component:I::Dir,exe:I::Dir,root:I::Arg,
+    tag:Text,target:I::Arg,args:Seq<I::Arg>,env:Option<I::Arg>)->(I,I::Error) {
+    let bytes=match env { Some(a)=>Some(I::octets(a)),None=>None };
+    match budget(bytes){
+        None=>(io,I::issue(INVALID_BUDGET@)),
+        Some((seconds,digits))=>io.executed(I::launch("python3"@,component,"fetch.py"@,root,tag,target,seconds,digits,exe,args)),
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Fetch: Legacy {
+    fn bytes(arg: &Self::Arg) -> &[u8];
+    fn error(text: &str) -> Self::Error;
+    fn fetch(
+        program: &str,
+        component: &Self::Dir,
+        script: &str,
+        root: &Self::Arg,
+        tag: &str,
+        target: &Self::Arg,
+        seconds: u32,
+        digits: usize,
+        executable: &Self::Dir,
+        args: &[Self::Arg],
+    ) -> Self::Command;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==budget(match raw { Some(bytes)=>Some(bytes@),None=>None }),
+    out is Some ==> 1<=out.unwrap().0<=21600,
+))]
+fn release_budget(raw: Option<&[u8]>) -> Option<(u32, usize)> {
+    let seconds = operation_budget::operation_timeout(raw)?;
+    let digits = match raw {
+        Some(bytes) => bytes.len(),
+        None => 0,
+    };
+    Some((seconds, digits))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(e=>ensures
+    (*final(io),e)==download(*old(io),*component,*exe,*root,tag@,*target,args@,env),
+))]
+fn fetch_release<I: Fetch>(
+    io: &mut I,
+    component: &I::Dir,
+    exe: &I::Dir,
+    root: &I::Arg,
+    tag: &str,
+    target: &I::Arg,
+    args: &[I::Arg],
+    env: Option<I::Arg>,
+) -> I::Error {
+    let raw = match &env {
+        Some(arg) => Some(I::bytes(arg)),
+        None => None,
+    };
+    let Some((seconds, digits)) = release_budget(raw) else {
+        return I::error(INVALID_BUDGET);
+    };
+    let reader = I::fetch(
+        "python3", component, "fetch.py", root, tag, target, seconds, digits, exe, args,
+    );
+    io.exec(reader)
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Fetch for Native {
+    // verus-boundary ed3c342eed679b8257245b5e12335bfdb3bf037e044b793c2472e4023f24f159 Borrow the native OS byte representation without normalization.
+    fn bytes(arg: &OsString) -> &[u8] {
+        arg.as_encoded_bytes()
+    }
+    // verus-boundary 02b7dd0b89654d465284486a073b8375e6abb0a94b4fefa97031ef8d7056c0ef Wrap the exact diagnostic as an I/O error.
+    fn error(text: &str) -> io::Error {
+        io::Error::other(text.to_string())
+    }
+    // verus-boundary e5a0ba75aed1de3f1b6b399e2d5c3056763082f95613544a7650addf7f3742f4 Construct the native reader command with decimal seconds and original width, without executing it.
+    fn fetch(
+        program: &str,
+        component: &PathBuf,
+        script: &str,
+        root: &OsString,
+        tag: &str,
+        target: &OsString,
+        seconds: u32,
+        digits: usize,
+        executable: &PathBuf,
+        args: &[OsString],
+    ) -> Command {
+        // Keep the guard and its children in the process that receives cancellation.
+        let mut cmd = Command::new(program);
+        cmd.arg(component.join(script))
+            .arg(root)
+            .arg(tag)
+            .arg(target)
+            .arg(seconds.to_string())
+            .arg(digits.to_string())
+            .arg(executable)
+            .args(args);
+        cmd
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1469,21 +1692,16 @@ fn run() -> io::Result<ExitCode> {
         Route::Addressed => {
             let request = request.expect("addressed requests have parsed arguments");
             let configured = std::env::var_os(TIMEOUT);
-            let raw = configured.as_deref().map(OsStr::as_encoded_bytes);
-            let seconds = operation_budget::operation_timeout(raw)
-                .ok_or_else(|| io::Error::other(format!("{TIMEOUT} must be 1..21600")))?;
-            let digits = raw.map_or(0, <[u8]>::len);
-            // Keep the cache guard and its children in the process that receives cancellation.
-            return Err(Command::new("python3")
-                .arg(component.join("fetch.py"))
-                .arg(request.root)
-                .arg(&request.tag)
-                .arg(&request.targets[0])
-                .arg(seconds.to_string())
-                .arg(digits.to_string())
-                .arg(&executable)
-                .args(&args)
-                .exec());
+            return Err(fetch_release(
+                &mut Native,
+                &component,
+                &executable,
+                &request.root,
+                &request.tag,
+                &request.targets[0],
+                &args,
+                configured,
+            ));
         }
     }
     Ok(ExitCode::SUCCESS)
