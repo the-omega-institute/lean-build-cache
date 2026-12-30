@@ -813,6 +813,73 @@ fn project<'a, S: Project>(
 }
 
 #[cfg(not(verus_keep_ghost))]
+type FileIter<'a> = std::collections::btree_map::Iter<'a, String, String>;
+#[cfg(verus_keep_ghost)]
+verus! {
+struct FileIter<'a>{items:Ghost<Seq<(&'a String,&'a String)>>}
+trait Snapshot:Project{
+    spec fn paths(files:Sources)->Seq<Text>;
+    spec fn remaining(it:&FileIter<'_>)->Seq<(Text,Text)>;
+    fn iter(files:&Files)->(it:FileIter<'_>) ensures
+        Self::paths(files.deep_view()).to_set()==files.deep_view().dom(),Self::paths(files.deep_view()).no_duplicates(),
+        Self::remaining(&it)==entries(files.deep_view(),Self::paths(files.deep_view()));
+    fn entry<'a>(it:&mut FileIter<'a>)->(r:Option<(&'a String,&'a String)>) ensures match r{
+        None=>Self::remaining(old(it)).len()==0,
+        Some((p,t))=>Self::remaining(old(it)).len()>0 && Self::remaining(old(it))[0]==(p@,t@) &&
+            Self::remaining(final(it))==Self::remaining(old(it)).drop_first(),
+    };
+    fn new_scopes<'a>()->(m:Rows<'a,Names>) ensures Self::scopes(&m)==Map::empty();
+    fn new_records<'a>()->(m:Rows<'a,Self::Value>) ensures Self::records(&m)==Map::empty();
+    spec fn object(scopes:Scopes,records:Records<Self>)->Self::Value;
+    fn result(scopes:Rows<'_,Names>,records:Rows<'_,Self::Value>)->(v:Self::Value)
+        ensures v==Self::object(Self::scopes(&scopes),Self::records(&records));
+}
+spec fn entries(files:Sources,paths:Seq<Text>)->Seq<(Text,Text)>{
+    paths.map(|i:int,p:Text| (p,files[p]))
+}
+spec fn folded<S:Snapshot>(files:Sources,xs:Seq<(Text,Text)>,scopes:Scopes,records:Records<S>)->Checked<S,S::Value>
+    decreases xs.len()
+{
+    if xs.len()==0{Ok(S::object(scopes,records))}
+    else{
+        let (path,text)=xs[0];
+        let (new_scopes,new_records,r)=projected::<S>(files,path,text,scopes,records);
+        match r{
+            Err(e)=>Err(e),
+            Ok(())=>folded::<S>(files,xs.drop_first(),new_scopes,new_records),
+        }
+    }
+}
+spec fn snapshot<S:Snapshot>(files:Sources)->Checked<S,S::Value>{
+    folded::<S>(files,entries(files,S::paths(files)),Map::empty(),Map::empty())
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Snapshot: Project {
+    fn iter(files: &Files) -> FileIter<'_>;
+    fn entry<'a>(it: &mut FileIter<'a>) -> Option<(&'a String, &'a String)>;
+    fn new_scopes<'a>() -> Rows<'a, Names>;
+    fn new_records<'a>() -> Rows<'a, Self::Value>;
+    fn result(scopes: Rows<'_, Names>, records: Rows<'_, Self::Value>) -> Self::Value;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==snapshot::<S>(files.deep_view())))]
+fn read<S: Snapshot>(files: Files) -> Checked<S, S::Value> {
+    let mut scopes = S::new_scopes();
+    let mut utilities = S::new_records();
+    let mut it = S::iter(&files);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant snapshot::<S>(files.deep_view())==folded::<S>(files.deep_view(),S::remaining(&it),S::scopes(&scopes),S::records(&utilities)),
+        decreases S::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((path, text)) = S::entry(&mut it) else {
+            return Ok(S::result(scopes, utilities));
+        };
+        project::<S>(&files, path, text.as_str(), &mut scopes, &mut utilities)?;
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
     use serde_json::{Value, json};
@@ -955,13 +1022,31 @@ pub mod runtime {
             rows.insert(path, v);
         }
     }
-    pub(crate) fn read(files: BTreeMap<String, String>) -> Result<Value> {
-        let mut scopes = BTreeMap::new();
-        let mut utilities = BTreeMap::new();
-        for (path, text) in &files {
-            project::<Native>(&files, path, text, &mut scopes, &mut utilities)?;
+    impl Snapshot for Native {
+        // verus-boundary 59f5835735ca015e4d867604d4205ce2c290aade7258a08ba87ff0be5681c3ea Iterate over each native BTreeMap entry once in ascending String key order.
+        fn iter(files: &Files) -> FileIter<'_> {
+            files.iter()
         }
-        Ok(json!({"scope_inputs":scopes,"utilities":utilities}))
+        // verus-boundary f8f4c485582821e4a46c674190bba066872b9d36b1b6ee4a5c24f8a51b128f25 Consume the next pair of borrowed keys and values from the native map iterator.
+        fn entry<'a>(it: &mut FileIter<'a>) -> Option<(&'a String, &'a String)> {
+            it.next()
+        }
+        // verus-boundary 1c83b61b5674f5ff753035073864ffcdd83b06ce302e58558aeb2011964f0ab9 Create an empty native ordered scope map.
+        fn new_scopes<'a>() -> Rows<'a, Names> {
+            Rows::new()
+        }
+        // verus-boundary 88dd93bd25046e48ad994e158a06c733664c5d5d9174967d2f4c079441ad9cc9 Create an empty native ordered utility record map.
+        fn new_records<'a>() -> Rows<'a, Value> {
+            Rows::new()
+        }
+        // verus-boundary 61d104b91091adf9ca0c447e79b22065c1087dba6e330371168154e191ff790b Serialize both ordered maps under the original scope_inputs and utilities keys via serde_json.
+        fn result(scopes: Rows<'_, Names>, records: Rows<'_, Value>) -> Value {
+            json!({"scope_inputs":scopes,"utilities":records})
+        }
+    }
+    // verus-boundary df0b170b9ed5a681e9ef0e73b3ffb30a87bc1f2acae9d5ba16eb20651b88b58f Forward the supplied map to the verified snapshot reader without changing its keys or text.
+    pub(crate) fn read(files: BTreeMap<String, String>) -> Result<Value> {
+        super::read::<Native>(files)
     }
     pub fn run(file: &OsStr) -> ExitCode {
         match fs::read(file)
@@ -1420,6 +1505,58 @@ pub mod runtime {
                 Names::from(["D5.S0.A.C".into(), "D5.S0.A.R".into()])
             );
             assert!(records.is_empty());
+        }
+        fn refutation(claim: &str) -> String {
+            document(&format!(
+                "kind=checker; basis=refutes=task:D5-T0055; result=D5/S1/B/Proof.r; claim=D5/S0/A/{claim}.c"
+            ))
+        }
+        #[test]
+        fn read_stops_at_the_first_missing_source_in_path_order_and_ignores_unmanaged_inputs() {
+            let mut files = Files::from([
+                ("Trureturing.lean".into(), refutation("Last")),
+                ("D5/Z.lean".into(), refutation("Second")),
+                ("D5/A.lean".into(), refutation("First")),
+                ("D5/0.lean".into(), document("not a declaration")),
+                ("D5/00.txt".into(), refutation("Unused")),
+            ]);
+            for name in ["First", "Second", "Last"] {
+                let source = format!("D5/S0/A/{name}.lean");
+                assert_eq!(
+                    read(files.clone()).unwrap_err().to_string(),
+                    format!("missing claim source: {source}")
+                );
+                files.insert(source, String::new());
+            }
+            let out = read(files).unwrap();
+            assert_eq!(out["utilities"].as_object().unwrap().len(), 3);
+            assert_eq!(out["scope_inputs"].as_object().unwrap().len(), 3);
+        }
+        #[test]
+        fn read_uses_the_full_map_for_claim_lookup_and_keeps_scope_only_sources() {
+            let files = Files::from([
+                ("D5/A.lean".into(), refutation("Later")),
+                ("D5/S0/A/Later.lean".into(), "a\r\n".into()),
+                (
+                    "Trureturing.lean".into(),
+                    document("kind=checker; basis=consumer=D5/S1/B/Proof.r"),
+                ),
+                ("Reg/Other.lean".into(), refutation("Unused")),
+            ]);
+            let out = read(files).unwrap();
+            assert_eq!(
+                out["scope_inputs"],
+                json!({"D5/A.lean":["D5.S0.A.Later","D5.S1.B.Proof"],"Trureturing.lean":["D5.S1.B.Proof"]})
+            );
+            assert_eq!(out["utilities"].as_object().unwrap().len(), 1);
+            assert_eq!(
+                out["utilities"]["D5/A.lean"]["claimSourceSha256"],
+                format!("sha256:{:x}", Sha256::digest(b"a\r\n"))
+            );
+            assert_eq!(
+                read(Files::new()).unwrap(),
+                json!({"utilities":{},"scope_inputs":{}})
+            );
         }
     }
 }
