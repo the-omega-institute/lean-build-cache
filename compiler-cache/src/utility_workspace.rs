@@ -402,6 +402,81 @@ fn capture<S: Workspace>(s: &mut S, scoped: bool) -> ResultOf<S, Sources> {
     }
 }
 
+type Index<'a> = BTreeMap<String, &'a String>;
+#[cfg(not(verus_keep_ghost))]
+type Keys<'a> = std::collections::btree_map::Keys<'a, String, String>;
+#[cfg(verus_keep_ghost)]
+verus! {
+struct Keys<'a>{ rows:Ghost<Seq<&'a String>> }
+spec fn stem(p:Text)->Option<Text>{
+    if suffix(p,".lean"@){Some(p.take(p.len()-".lean"@.len()))}else{None}
+}
+spec fn dots(p:Text)->Text{Seq::new(p.len(),|i:int| if p[i]=='/'{'.'}else{p[i]})}
+trait Modules:Workspace{
+    spec fn ordered(keys:Set<Text>)->Seq<Text>;
+    spec fn keys_left(it:&Keys<'_>)->Seq<Text>;
+    fn keys(files:&Sources)->(it:Keys<'_>) ensures
+        Self::keys_left(&it)==Self::ordered(files.deep_view().dom()),
+        Self::keys_left(&it).to_set()==files.deep_view().dom(),Self::keys_left(&it).no_duplicates();
+    fn next_path<'a>(it:&mut Keys<'a>)->(out:Option<&'a String>) ensures match out{
+        None=>Self::keys_left(old(it)).len()==0,
+        Some(p)=>Self::keys_left(old(it)).len()>0 && p@==Self::keys_left(old(it))[0]
+            && Self::keys_left(final(it))==Self::keys_left(old(it)).drop_first(),
+    };
+    fn strip(p:&str)->(r:Option<&str>) ensures stem(p@)==match r{Some(v)=>Some(v@),None=>None};
+    fn dotted(n:&str)->(r:String) ensures r@==dots(n@);
+    fn bind<'a>(paths:&mut Index<'a>,key:String,p:&'a String)->(duplicate:bool)
+        ensures duplicate==old(paths).deep_view().contains_key(key@),final(paths).deep_view()==old(paths).deep_view().insert(key@,p@);
+}
+spec fn indexed<S:Modules>(paths:Seq<Text>,map:Table)->ResultOf<S,Table> decreases paths.len(){
+    if paths.len()==0{Ok(map)}
+    else{match stem(paths[0]){
+        None=>Err(S::failure("invalid module path"@)),
+        Some(n)=>if map.contains_key(dots(n)){Err(S::failure("duplicate module"@))}
+            else{indexed::<S>(paths.drop_first(),map.insert(dots(n),paths[0]))}
+    }}
+}
+spec fn module_paths<S:Modules>(files:Table)->ResultOf<S,Table>{
+    indexed::<S>(S::ordered(files.dom()),Map::empty())
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Modules: Workspace {
+    fn keys(files: &Sources) -> Keys<'_>;
+    fn next_path<'a>(it: &mut Keys<'a>) -> Option<&'a String>;
+    fn strip(p: &str) -> Option<&str>;
+    fn dotted(n: &str) -> String;
+    fn bind<'a>(paths: &mut Index<'a>, key: String, p: &'a String) -> bool;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    module_paths::<S>(files.deep_view())==match out{Err(e)=>Err(e),Ok(m)=>Ok(m.deep_view())},
+))]
+fn module_index<S: Modules>(files: &Sources) -> ResultOf<S, Index<'_>> {
+    let mut paths = Index::new();
+    let mut it = S::keys(files);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(paths);
+        vstd::assert_maps_equal!(paths.deep_view(),Table::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant module_paths::<S>(files.deep_view())==indexed::<S>(S::keys_left(&it),paths.deep_view()),
+        decreases S::keys_left(&it).len(),
+    ))]
+    loop {
+        let Some(path) = S::next_path(&mut it) else {
+            return Ok(paths);
+        };
+        let Some(stem) = S::strip(path.as_str()) else {
+            return Err(S::error("invalid module path"));
+        };
+        let module = S::dotted(stem);
+        if S::bind(&mut paths, module, path) {
+            return Err(S::error("duplicate module"));
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -515,6 +590,28 @@ pub mod runtime {
         }
     }
 
+    impl Modules for Native {
+        // verus-boundary 25f6fe6f471d1790b52d94eb7d75c01cf1391c171c34c4a70ca32d4432b05e6c Borrow the native source table's path keys in their existing sorted order.
+        fn keys(files: &Sources) -> Keys<'_> {
+            files.keys()
+        }
+        // verus-boundary c86f4dfc669db65f9a9a8eb8a78b818a22521b32526dc609acc0b88835a9469d Advance the borrowed map iterator once.
+        fn next_path<'a>(it: &mut Keys<'a>) -> Option<&'a String> {
+            it.next()
+        }
+        // verus-boundary d306ee1f0fe256579fe409eb147a87f0b668eceee090b56c35aa60ea989ea109 Strip one exact case-sensitive suffix from a borrowed path.
+        fn strip(p: &str) -> Option<&str> {
+            p.strip_suffix(".lean")
+        }
+        // verus-boundary 7a6a7b163ed4fa98c2ab0fa14f3a8e2e4ef245d9c5cbbc4c12223537f77720cf Replace every native slash in the stem with a dot.
+        fn dotted(n: &str) -> String {
+            n.replace('/', ".")
+        }
+        // verus-boundary 2506d13c54a1c61428731a00f49dce19f889e666902fab5c49b413b75570d80d Insert a borrowed source key and observe whether it replaced an existing module.
+        fn bind<'a>(paths: &mut Index<'a>, key: String, p: &'a String) -> bool {
+            paths.insert(key, p).is_some()
+        }
+    }
     pub(crate) fn workspace(args: &[OsString]) -> Result<Value> {
         let targets = match args {
             [] => return read(capture(&mut Native, false)?),
@@ -526,16 +623,7 @@ pub mod runtime {
             return Err("no targets".into());
         }
         let mut files = capture(&mut Native, true)?;
-        let mut paths = BTreeMap::new();
-        for path in files.keys() {
-            let module = path
-                .strip_suffix(".lean")
-                .ok_or("invalid module path")?
-                .replace('/', ".");
-            if paths.insert(module, path).is_some() {
-                return Err("duplicate module".into());
-            }
-        }
+        let paths = module_index::<Native>(&files)?;
         let mut pending = Vec::new();
         for &name in &roots {
             let path = paths
@@ -949,6 +1037,57 @@ pub mod runtime {
                     !s.calls
                         .iter()
                         .any(|c| c.starts_with("open ") || c == "dir 0 broken")
+                );
+            }
+        }
+        impl Modules for Mock {
+            fn keys(files: &Sources) -> Keys<'_> {
+                Native::keys(files)
+            }
+            fn next_path<'a>(it: &mut Keys<'a>) -> Option<&'a String> {
+                Native::next_path(it)
+            }
+            fn strip(p: &str) -> Option<&str> {
+                Native::strip(p)
+            }
+            fn dotted(n: &str) -> String {
+                Native::dotted(n)
+            }
+            fn bind<'a>(paths: &mut Index<'a>, key: String, p: &'a String) -> bool {
+                Native::bind(paths, key, p)
+            }
+        }
+        fn table(paths: &[&str]) -> Sources {
+            paths
+                .iter()
+                .map(|p| (p.to_string(), String::new()))
+                .collect()
+        }
+        #[test]
+        fn module_index_borrows_original_paths_and_removes_only_the_last_suffix() {
+            let files = table(&["D5/A/β.lean", "Reg/X.lean.lean", "Trureturing.lean"]);
+            let paths = module_index::<Native>(&files).unwrap();
+            for (key, path) in [
+                ("D5.A.β", "D5/A/β.lean"),
+                ("Reg.X.lean", "Reg/X.lean.lean"),
+                ("Trureturing", "Trureturing.lean"),
+            ] {
+                assert!(std::ptr::eq(
+                    paths[key],
+                    files.get_key_value(path).unwrap().0
+                ));
+            }
+        }
+        #[test]
+        fn module_index_reports_the_first_invalid_or_duplicate_name_in_path_order() {
+            for (bad, error) in [
+                ("Z.txt", "duplicate module"),
+                ("A.LEAN", "invalid module path"),
+            ] {
+                let files = table(&["D5/A/B.lean", "D5/A.B.lean", bad]);
+                assert_eq!(
+                    module_index::<Native>(&files).unwrap_err().to_string(),
+                    error
                 );
             }
         }
