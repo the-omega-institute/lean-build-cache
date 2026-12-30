@@ -141,6 +141,10 @@ pub(crate) mod runtime {
     trait PendingValue: Sized {
         type Fault;
         type Rows;
+        spec fn with_lane(&self,lane:usize,assigned:Seq<Name>)->Self;
+        spec fn empty_list()->Self;
+        fn set_lane(&mut self,lane:usize,assigned:&Vec<&String>)->(r:()) ensures *final(self)==old(self).with_lane(lane,assigned.deep_view());
+        fn empty_order()->(r:Self) ensures r==Self::empty_list();
 
         fn remove_group(remaining:&mut Self::Rows,key:&String)->(r:()) ensures Self::table(final(remaining))==Self::table(old(remaining)).remove(key@);
         fn insert_group(remaining:&mut Self::Rows,key:&String,row:&Self)->(r:Option<Self>) ensures Self::table(final(remaining))==Self::table(old(remaining)).insert(key@,*row),
@@ -340,6 +344,8 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn set_lane(&mut self, lane: usize, assigned: &Vec<&String>) -> ();
+        fn empty_order() -> Self;
         fn remove_group(remaining: &mut Self::Rows, key: &String) -> ();
         fn insert_group(remaining: &mut Self::Rows, key: &String, row: &Self) -> Option<Self>;
         fn append_keys<'a>(dest: &mut Vec<&'a String>, rows: &'a Self::Rows) -> ();
@@ -424,6 +430,14 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary 9105bbc675242f3aa38720cac756ddd5a976092ac3804225375b53f7db0c4b68 Serialize the assigned string references into the existing lane array at the validated lane index.
+        fn set_lane(&mut self, lane: usize, assigned: &Vec<&String>) -> () {
+            self["lanes"][lane] = json!(assigned);
+        }
+        // verus-boundary 6ce2b6bbf556a63840928e2838def61809c40f5c4a5b886e5136dfa1f1df2b45 Construct the original empty serde_json array for restore_inputs.
+        fn empty_order() -> Self {
+            json!([])
+        }
         // verus-boundary 6ed6aeeb57531a59b356c42185cb88600e0c239618905a72e7f643019cbad16c Remove the given key from the mutable serde_json map, leaving other entries in place.
         fn remove_group(remaining: &mut Self::Rows, key: &String) -> () {
             remaining.remove(key);
@@ -2907,6 +2921,366 @@ pub(crate) mod runtime {
         merge_assigned::<V>(remaining, rows(&scoped)?)
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    enum PublishStep<V:PendingValue,A,L> {
+        Worker(Checked<V,()>),
+        Restore(V,V,V,Checked<V,V>),
+        Modules(V,Checked<V,V>),
+        Install(A,V,Seq<String>,Seq<String>,bool,bool,Seq<String>,Checked<V,bool>),
+        Publish(V,V,V,Name,L,Checked<V,V>),
+    }
+    type PublishedSteps<V,I>=Seq<PublishStep<V,<I as Publication<V>>::Archive,<I as Publication<V>>::Arg>>;
+
+    trait Publication<V:PendingValue> {
+        type Archive;
+        type Arg;
+        spec fn steps(&self)->Seq<PublishStep<V,Self::Archive,Self::Arg>>;
+        spec fn saved(&self)->nat;
+        spec fn packed(source:&String,dag:&V,inputs:&V)->Self::Archive;
+        spec fn decoded(members:&V)->Checked<V,Vec<String>>;
+
+        fn authorize(&mut self)->(r:Checked<V,()>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::Worker(r)),final(self).saved()==0;
+        fn restore(&mut self,plan:&V,order:&V,checked:V)->(r:Checked<V,V>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::Restore(*plan,*order,checked,r)),
+                final(self).saved()==old(self).saved();
+        fn modules(&mut self,dag:&V)->(r:Checked<V,V>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::Modules(*dag,r)),
+                final(self).saved()==old(self).saved();
+        fn archive(source:&String,dag:&V,inputs:&mut V)->(r:Self::Archive)
+            ensures r==Self::packed(source,dag,old(inputs));
+        fn members(row:&V)->(r:Checked<V,Vec<String>>)
+            ensures r==Self::decoded(row);
+        fn install(&mut self,archive:&Self::Archive,modules:&V,installed:&mut Vec<String>,members:&[String],candidates:bool,fallbacks:bool)->(r:Checked<V,bool>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::Install(*archive,*modules,old(installed)@,members@,candidates,fallbacks,final(installed)@,r)),
+                final(self).saved()==old(self).saved();
+
+        // External capacity premise of the original usize accumulator.
+        // Measured splits may publish several physical rows for one group.
+        // The aggregate bound is not proved here from pack_group.
+        fn publish(&mut self,plan:&V,checked:&V,modules:&V,group:&String,lane:&Self::Arg)->(r:Checked<V,V>)
+            ensures final(self).steps()==old(self).steps().push(PublishStep::Publish(*plan,*checked,*modules,group@,*lane,r)),
+                match r {
+                    Ok(v)=>match v.as_rows(){
+                        Some(rows)=>final(self).saved()==old(self).saved()+V::table(rows).len() && final(self).saved()<=usize::MAX,
+                        None=>true,
+                    },
+                    Err(_)=>true,
+                };
+    }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait Publication<V: PendingValue> {
+        type Archive;
+        type Arg;
+        fn authorize(&mut self) -> Checked<V, ()>;
+        fn restore(&mut self, plan: &V, order: &V, checked: V) -> Checked<V, V>;
+        fn modules(&mut self, dag: &V) -> Checked<V, V>;
+        fn archive(source: &String, dag: &V, inputs: &mut V) -> Self::Archive;
+        fn members(row: &V) -> Checked<V, Vec<String>>;
+        fn install(
+            &mut self,
+            archive: &Self::Archive,
+            modules: &V,
+            installed: &mut Vec<String>,
+            members: &[String],
+            candidates: bool,
+            fallbacks: bool,
+        ) -> Checked<V, bool>;
+        fn publish(
+            &mut self,
+            plan: &V,
+            checked: &V,
+            modules: &V,
+            group: &String,
+            lane: &Self::Arg,
+        ) -> Checked<V, V>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Publication<Value> for Published {
+        type Archive = crate::module_promotion::runtime::ArchivePlan;
+        type Arg = OsString;
+        // verus-boundary b97544a1cafab8f344d76113bdb79d33bc7108523e18cf4d7c320413f2628e17 Call the original check_compiler_worker and expose its result as the start of this worker's publication count.
+        fn authorize(&mut self) -> Result<()> {
+            crate::module_publication::runtime::check_compiler_worker()
+        }
+        // verus-boundary fd7ba15bc8a6c46939c029e94d7cb931dc342563b2352c65235aa1416610e6ca Pass the supplied plan, order and receipts to compiler_receipts::restore_inputs, preserving its returned value or error.
+        fn restore(&mut self, plan: &Value, order: &Value, checked: Value) -> Result<Value> {
+            crate::compiler_receipts::runtime::restore_inputs(plan, order, checked)
+        }
+        // verus-boundary 0f1312bde026ad53bb2ee756f2be58e9900c7cb8f28614f8ae7c10d056a97f8d Obtain checked_modules from the existing compiler_workers dependency for the supplied DAG.
+        fn modules(&mut self, dag: &Value) -> Result<Value> {
+            crate::compiler_workers::runtime::checked_modules(dag)
+        }
+        // verus-boundary 0fab6dedead30d63890b2f69471b66b31d426d012a3e078ea8736811166e60c1 Move rows, owners and fallbacks into the original ArchivePlan and copy the source and DAG as required by that type.
+        fn archive(source: &String, dag: &Value, inputs: &mut Value) -> Self::Archive {
+            crate::module_promotion::runtime::ArchivePlan {
+                source: source.clone(),
+                dag: dag.clone(),
+                rows: inputs["rows"].take(),
+                owners: inputs["owners"].take(),
+                fallbacks: inputs["fallbacks"].take(),
+            }
+        }
+        // verus-boundary 2761618ba22a919a891775a326747ebd3cdda309c431782564264768c5eec0af Decode the supplied serde_json member array with its original Vec<String> decoder and error conversion.
+        fn members(row: &Value) -> Result<Vec<String>> {
+            Ok(serde_json::from_value(row.clone())?)
+        }
+        // verus-boundary 1fba7236c0227a358b3d07bb47100846569820958f040f46c7520c095c98a95d Forward the supplied archive, member inputs, flags and installation state to assigned_units::install, including its false result.
+        fn install(
+            &mut self,
+            archive: &Self::Archive,
+            modules: &Value,
+            installed: &mut Vec<String>,
+            members: &[String],
+            candidates: bool,
+            fallbacks: bool,
+        ) -> Result<bool> {
+            crate::assigned_units::runtime::install(
+                archive, modules, installed, members, candidates, fallbacks,
+            )
+        }
+        // verus-boundary e331a502fac72c3cda2f8792c910c1696fcf6c6ce1738537e9f48d806769fa56 Call the original publish_group. Successful physical row counts are assumed cumulatively representable as usize, not limited to one row per group.
+        fn publish(
+            &mut self,
+            plan: &Value,
+            checked: &Value,
+            modules: &Value,
+            group: &String,
+            lane: &Self::Arg,
+        ) -> Result<Value> {
+            crate::module_promotion::runtime::publish_group(plan, checked, modules, group, lane)
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn one_group<V:PendingValue,I:Publication<V>>(
+        plan:&V,checked:&V,modules:&V,archive:&I::Archive,lane:&I::Arg,name:Name,
+        installed:Seq<String>,after:Seq<String>,prefix:PublishedSteps<V,I>,log:PublishedSteps<V,I>,
+        saved:usize,out:Checked<V,usize>)->bool {
+        let i=prefix.len() as int;
+        &&& prefix.is_prefix_of(log)
+        &&& match I::decoded(plan.at("shards"@).at(name).at("members"@)){
+            Err(e)=>log==prefix && installed==after && out==Err(e),
+            Ok(members)=>i<log.len() && match log[i] {
+                PublishStep::Install(a,m,before,input,candidates,fallbacks,end,r)=>
+                    a==*archive && m==*modules && before==installed && input==members@ && !candidates && !fallbacks && end==after &&
+                    match r {
+                        Err(e)=>log.len()==i+1 && out==Err(e),
+                        Ok(false)=>log.len()==i+1 && out==Err(V::message("missing compiler shard input"@)),
+                        Ok(true)=>log.len()==i+2 && match log[i+1] {
+                            PublishStep::Publish(p,c,m,g,l,r)=>p==*plan && c==*checked && m==*modules && g==name && l==*lane && match r {
+                                Err(e)=>out==Err(e),
+                                Ok(v)=>match v.as_rows() {
+                                    None=>out==Err(V::message("expected compiler map"@)),
+                                    Some(rows)=>out matches Ok(n) && n==saved+V::table(rows).len(),
+                                }
+                            },
+                            _=>false,
+                        },
+                    },
+                _=>false,
+            },
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires old(io).saved()==saved,
+        ensures one_group::<V,I>(plan,checked,modules,archive,lane,group@,old(installed)@,final(installed)@,old(io).steps(),final(io).steps(),saved,out),
+            out.is_ok() ==> out->Ok_0==final(io).saved(),
+    ))]
+    fn publish_one<V: PendingValue, I: Publication<V>>(
+        plan: &V,
+        checked: &V,
+        modules: &V,
+        archive: &I::Archive,
+        lane: &I::Arg,
+        group: &String,
+        installed: &mut Vec<String>,
+        saved: usize,
+        io: &mut I,
+    ) -> Checked<V, usize> {
+        let members = I::members(plan.field("shards").field(group.as_str()).field("members"))?;
+        if !io.install(archive, modules, installed, &members, false, false)? {
+            return Err(V::error("missing compiler shard input"));
+        }
+        let published = io.publish(plan, checked, modules, group, lane)?;
+        Ok(saved + V::length(rows(&published)?))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn completed_prefix<V:PendingValue,I:Publication<V>>(
+        plan:&V,checked:&V,modules:&V,archive:&I::Archive,lane:&I::Arg,groups:Seq<Name>,
+        initial:PublishedSteps<V,I>,log:PublishedSteps<V,I>,installed:Seq<String>,saved:usize)->bool
+        decreases groups.len()
+    {
+        if groups.len()==0 {log==initial && installed.len()==0 && saved==0}
+        else {
+            exists |prior:PublishedSteps<V,I>,before:Seq<String>,count:usize|
+                completed_prefix::<V,I>(plan,checked,modules,archive,lane,groups.drop_last(),initial,prior,before,count)
+                && #[trigger] one_group::<V,I>(plan,checked,modules,archive,lane,groups.last(),before,installed,prior,log,count,Ok(saved))
+        }
+    }
+
+    spec fn published_groups<V:PendingValue,I:Publication<V>>(
+        plan:&V,checked:&V,modules:&V,archive:&I::Archive,lane:&I::Arg,groups:Seq<Name>,
+        initial:PublishedSteps<V,I>,log:PublishedSteps<V,I>,after:Seq<String>,out:Checked<V,usize>)->bool {
+        match out {
+            Ok(saved)=>completed_prefix::<V,I>(plan,checked,modules,archive,lane,groups,initial,log,after,saved),
+            Err(e)=>exists |i:int,prior:PublishedSteps<V,I>,before:Seq<String>,count:usize|
+                0<=i<groups.len() &&
+                #[trigger] completed_prefix::<V,I>(plan,checked,modules,archive,lane,groups.take(i),initial,prior,before,count)
+                && #[trigger] one_group::<V,I>(plan,checked,modules,archive,lane,groups[i],before,after,prior,log,count,Err(e)),
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires old(io).saved()==0, old(installed)@.len()==0,
+        ensures published_groups::<V,I>(plan,checked,modules,archive,lane,pending.deep_view(),old(io).steps(),final(io).steps(),final(installed)@,out),
+    ))]
+    fn publish_children<V: PendingValue, I: Publication<V>>(
+        plan: &V,
+        checked: &V,
+        modules: &V,
+        archive: &I::Archive,
+        lane: &I::Arg,
+        pending: &Vec<&String>,
+        installed: &mut Vec<String>,
+        io: &mut I,
+    ) -> Checked<V, usize> {
+        let mut saved = 0;
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=pending.len(),io.saved()==saved,
+                completed_prefix::<V,I>(plan,checked,modules,archive,lane,pending.deep_view().take(i as int),
+                    old(io).steps(),io.steps(),installed@,saved),
+            decreases pending.len()-i,
+        ))]
+        while i < pending.len() {
+            let group = pending[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(pending.deep_view()[i as int]==group@);
+                assert(pending.deep_view().take(i+1).drop_last()==pending.deep_view().take(i as int));
+                assert(pending.deep_view().take(i+1).last()==group@);
+            }
+            saved = publish_one(
+                plan, checked, modules, archive, lane, group, installed, saved, io,
+            )?;
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(pending.deep_view().take(i as int)==pending.deep_view());
+        }
+        Ok(saved)
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn prepared<V:for<'a> Entries<'a>,I:Publication<V>>(plan:&V,all:V,groups:Seq<Name>,source:&String,checked:&V,
+        lane:usize,assigned:Seq<Name>,prefix:PublishedSteps<V,I>,log:PublishedSteps<V,I>,end:&V,
+        out:Checked<V,(I::Archive,V)>)->bool {
+        let i=prefix.len() as int;
+        &&& prefix.is_prefix_of(log)
+        &&& i<log.len()
+        &&& match log[i] {
+            PublishStep::Worker(Err(e))=>log.len()==i+1 && *end==*plan && out==Err(e),
+            PublishStep::Worker(Ok(()))=>{
+                let (p,status)=replacement(plan,all,groups);
+                match status {
+                    Err(e)=>log.len()==i+1 && *end==p && out==Err(e),
+                    Ok(())=>*end==p.with_lane(lane,assigned) && i+1<log.len() &&
+                        match log[i+1] {
+                            PublishStep::Restore(p,order,c,r)=>p==*end && order==V::empty_list() && c==*checked &&
+                                match r {
+                                    Err(e)=>log.len()==i+2 && out==Err(e),
+                                    Ok(inputs)=>log.len()==i+3 && match log[i+2] {
+                                        PublishStep::Modules(dag,r)=>dag==*end.at("compiler_dag"@) &&
+                                            out==match r {Err(e)=>Err(e),Ok(modules)=>Ok((I::packed(source,&dag,&inputs),modules))},
+                                        _=>false,
+                                    }
+                                },
+                            _=>false,
+                        },
+                }
+            },
+            _=>false,
+        }
+    }
+
+    spec fn publication<V:for<'a> Entries<'a>,I:Publication<V>>(plan:&V,all:V,groups:Seq<Name>,source:&String,checked:&V,
+        lane:usize,arg:&I::Arg,assigned:Seq<Name>,pending:Seq<Name>,prefix:PublishedSteps<V,I>,log:PublishedSteps<V,I>,
+        out:Checked<V,usize>)->bool {
+        if pending.len()==0 {log==prefix && out==Ok(0usize)}
+        else {
+            (out matches Err(e) && exists|p:V| #[trigger] prepared::<V,I>(plan,all,groups,source,checked,lane,assigned,prefix,log,&p,Err(e)))
+            || exists|p:V,before:PublishedSteps<V,I>,archive:I::Archive,modules:V,installed:Seq<String>|
+                #[trigger] prepared::<V,I>(plan,all,groups,source,checked,lane,assigned,prefix,before,&p,Ok((archive,modules)))
+                && #[trigger] published_groups::<V,I>(&p,checked,&modules,&archive,arg,pending,before,log,installed,out)
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        prepared::<V,I>(old(plan),all,groups.deep_view(),source,checked,lane,assigned.deep_view(),old(io).steps(),final(io).steps(),final(plan),out),
+        out.is_ok() ==> final(io).saved()==0,
+    ))]
+    fn prepare_worker<V: for<'a> Entries<'a>, I: Publication<V>>(
+        plan: &mut V,
+        all: V,
+        groups: &Vec<String>,
+        source: &String,
+        checked: &V,
+        lane: usize,
+        assigned: &Vec<&String>,
+        io: &mut I,
+    ) -> Checked<V, (I::Archive, V)> {
+        io.authorize()?;
+        replace_scope(plan, all, groups)?;
+        plan.set_lane(lane, assigned);
+        let mut inputs = io.restore(plan, &V::empty_order(), checked.copy_json())?;
+        let dag = plan.field("compiler_dag");
+        let modules = io.modules(dag)?;
+        let archive = I::archive(source, dag, &mut inputs);
+        Ok((archive, modules))
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        publication::<V,I>(&plan,all,groups.deep_view(),source,checked,lane,arg,assigned.deep_view(),pending.deep_view(),old(io).steps(),final(io).steps(),out),
+    ))]
+    fn publish_lane<V: for<'a> Entries<'a>, I: Publication<V>>(
+        plan: V,
+        all: V,
+        groups: &Vec<String>,
+        source: &String,
+        checked: &V,
+        lane: usize,
+        arg: &I::Arg,
+        assigned: &Vec<&String>,
+        pending: &Vec<&String>,
+        io: &mut I,
+    ) -> Checked<V, usize> {
+        let mut plan = plan;
+        let mut saved = 0;
+        if !pending.is_empty() {
+            let (archive, modules) =
+                prepare_worker(&mut plan, all, groups, source, checked, lane, assigned, io)?;
+            saved = publish_children(
+                &plan,
+                checked,
+                &modules,
+                &archive,
+                arg,
+                pending,
+                &mut Vec::new(),
+                io,
+            )?;
+        }
+        Ok(saved)
+    }
+
     #[cfg(not(verus_keep_ghost))]
     fn lane_layout(args: &[OsString], run: bool) -> Result<Value> {
         let [path, lane, receipts] = args else {
@@ -2937,45 +3311,18 @@ pub(crate) mod runtime {
                 complete.len(),
                 pending.len(),
             )?;
-            let mut saved = 0;
-            if !pending.is_empty() {
-                crate::module_publication::runtime::check_compiler_worker()?;
-                replace_scope(&mut plan, all, &groups)?;
-                plan["lanes"][lane] = json!(assigned);
-                let mut inputs = crate::compiler_receipts::runtime::restore_inputs(
-                    &plan,
-                    &json!([]),
-                    checked.clone(),
-                )?;
-                let dag = &plan["compiler_dag"];
-                let modules = crate::compiler_workers::runtime::checked_modules(dag)?;
-                let archive = crate::module_promotion::runtime::ArchivePlan {
-                    source: source.clone(),
-                    dag: dag.clone(),
-                    rows: inputs["rows"].take(),
-                    owners: inputs["owners"].take(),
-                    fallbacks: inputs["fallbacks"].take(),
-                };
-                let mut installed = Vec::new();
-                for group in pending {
-                    let members: Vec<String> =
-                        serde_json::from_value(plan["shards"][group]["members"].clone())?;
-                    if !crate::assigned_units::runtime::install(
-                        &archive,
-                        &modules,
-                        &mut installed,
-                        &members,
-                        false,
-                        false,
-                    )? {
-                        return Err("missing compiler shard input".into());
-                    }
-                    let published = crate::module_promotion::runtime::publish_group(
-                        &plan, &checked, &modules, group, &args[1],
-                    )?;
-                    saved += rows(&published)?.len();
-                }
-            }
+            let saved = publish_lane(
+                plan,
+                all,
+                &groups,
+                &source,
+                &checked,
+                lane,
+                &args[1],
+                &assigned,
+                &pending,
+                &mut Published,
+            )?;
             return Ok(json!({"compiled_modules":0,"saved_shards":saved}));
         }
         Ok(
@@ -4555,6 +4902,225 @@ pub(crate) mod runtime {
                     .unwrap_err()
                     .to_string(),
                 "missing shards"
+            );
+        }
+
+        enum WorkerStep {
+            Authorize(Result<()>),
+            Restore(Result<Value>),
+            Modules(Result<Value>),
+            Install(&'static str, Vec<&'static str>, Result<bool>),
+            Publish(&'static str, Result<Value>),
+        }
+        struct WorkerScript(std::collections::VecDeque<WorkerStep>);
+        impl Publication<Value> for WorkerScript {
+            type Archive = Value;
+            type Arg = OsString;
+            fn authorize(&mut self) -> Result<()> {
+                let Some(WorkerStep::Authorize(r)) = self.0.pop_front() else {
+                    panic!("unexpected authorization")
+                };
+                r
+            }
+            fn restore(&mut self, plan: &Value, order: &Value, checked: Value) -> Result<Value> {
+                assert_eq!(plan["lanes"][0], json!(["left", "right"]));
+                assert_eq!(order, &json!([]));
+                assert_eq!(checked, json!({"verified":true}));
+                let Some(WorkerStep::Restore(r)) = self.0.pop_front() else {
+                    panic!("unexpected restore")
+                };
+                r
+            }
+            fn modules(&mut self, dag: &Value) -> Result<Value> {
+                assert_eq!(dag, &json!({"coherent":true}));
+                let Some(WorkerStep::Modules(r)) = self.0.pop_front() else {
+                    panic!("unexpected modules")
+                };
+                r
+            }
+            fn archive(source: &String, dag: &Value, inputs: &mut Value) -> Value {
+                assert_eq!(source, "source");
+                assert_eq!(dag, &json!({"coherent":true}));
+                assert_eq!(inputs["rows"], json!({"shard":1}));
+                json!("archive")
+            }
+            fn members(row: &Value) -> Result<Vec<String>> {
+                Published::members(row)
+            }
+            fn install(
+                &mut self,
+                archive: &Value,
+                modules: &Value,
+                installed: &mut Vec<String>,
+                members: &[String],
+                candidates: bool,
+                fallbacks: bool,
+            ) -> Result<bool> {
+                assert_eq!(archive, &json!("archive"));
+                assert_eq!(modules, &json!("modules"));
+                assert!(!candidates && !fallbacks);
+                let Some(WorkerStep::Install(member, prior, result)) = self.0.pop_front() else {
+                    panic!("unexpected install")
+                };
+                assert_eq!(members, &[member]);
+                assert_eq!(installed.as_slice(), prior);
+                installed.extend_from_slice(members);
+                result
+            }
+            fn publish(
+                &mut self,
+                plan: &Value,
+                checked: &Value,
+                modules: &Value,
+                group: &String,
+                lane: &OsString,
+            ) -> Result<Value> {
+                let Some(WorkerStep::Publish(expected, r)) = self.0.pop_front() else {
+                    panic!("unexpected publish")
+                };
+                assert_eq!(lane, "0");
+                assert_eq!(modules, &json!("modules"));
+                assert_eq!(group, expected);
+                assert_eq!(checked, &json!({"verified":true}));
+                assert!(plan["shards"][group].is_object());
+                r
+            }
+        }
+        #[test]
+        fn worker_accumulates_all_physical_rows_and_stops_on_install_or_publication_failure() {
+            use WorkerStep::*;
+            let left = "left".to_string();
+            let right = "right".to_string();
+            let run = |steps: Vec<WorkerStep>| {
+                let mut io = WorkerScript(steps.into());
+                let result = publish_children(
+                    &json!({"shards":{"left":{"members":["A"]},"right":{"members":["B"]}}}),
+                    &json!({"verified":true}),
+                    &json!("modules"),
+                    &json!("archive"),
+                    &OsString::from("0"),
+                    &vec![&left, &right],
+                    &mut Vec::new(),
+                    &mut io,
+                );
+                assert!(io.0.is_empty());
+                result
+            };
+            let installed = || Install("A", vec![], Ok(true));
+            let split = || Publish("left", Ok(json!({"left.1":{},"left.2":{}})));
+            assert_eq!(
+                run(vec![
+                    installed(),
+                    split(),
+                    Install("B", vec!["A"], Ok(true)),
+                    Publish("right", Ok(json!({"right":{}})))
+                ])
+                .unwrap(),
+                3
+            );
+            assert_eq!(
+                run(vec![
+                    installed(),
+                    split(),
+                    Install("B", vec!["A"], Ok(false))
+                ])
+                .unwrap_err()
+                .to_string(),
+                "missing compiler shard input"
+            );
+            assert_eq!(
+                run(vec![Install("A", vec![], Err("install".into()))])
+                    .unwrap_err()
+                    .to_string(),
+                "install"
+            );
+            assert_eq!(
+                run(vec![installed(), Publish("left", Err("publish".into()))])
+                    .unwrap_err()
+                    .to_string(),
+                "publish"
+            );
+            assert_eq!(
+                run(vec![installed(), Publish("left", Ok(json!([])))])
+                    .unwrap_err()
+                    .to_string(),
+                "expected compiler map"
+            );
+        }
+
+        #[test]
+        fn worker_skips_empty_publication_and_stops_before_install_on_invalid_preparation() {
+            use WorkerStep::*;
+            let left = "left".to_owned();
+            let right = "right".to_owned();
+            let run = |remaining: bool, collision: bool, steps: Vec<WorkerStep>| {
+                let mut io = WorkerScript(steps.into());
+                let all = if collision {
+                    json!({"parent":{},"right":{}})
+                } else {
+                    json!({"parent":{},"other":{}})
+                };
+                let assigned = vec![&left, &right];
+                let pending = if remaining { vec![&left] } else { vec![] };
+                let result = publish_lane(
+                    json!({"shards":{"left":{"members":["A"]},"right":{"members":["B"]}},
+                    "lanes":[["parent"],["other"]],"compiler_dag":{"coherent":true}}),
+                    all,
+                    &vec!["parent".to_owned()],
+                    &"source".into(),
+                    &json!({"verified":true}),
+                    0,
+                    &OsString::from("0"),
+                    &assigned,
+                    &pending,
+                    &mut io,
+                );
+                assert!(io.0.is_empty());
+                result
+            };
+            let auth = || Authorize(Ok(()));
+            let inputs = || Restore(Ok(json!({"rows":{"shard":1}})));
+            assert_eq!(run(false, false, vec![]).unwrap(), 0);
+            assert_eq!(
+                run(true, true, vec![Authorize(Err("declined".into()))])
+                    .unwrap_err()
+                    .to_string(),
+                "declined"
+            );
+            assert_eq!(
+                run(true, true, vec![auth()]).unwrap_err().to_string(),
+                "recovered shard collides with another lane"
+            );
+            assert_eq!(
+                run(true, false, vec![auth(), Restore(Err("restore".into()))])
+                    .unwrap_err()
+                    .to_string(),
+                "restore"
+            );
+            assert_eq!(
+                run(
+                    true,
+                    false,
+                    vec![auth(), inputs(), Modules(Err("invalid modules".into()))]
+                )
+                .unwrap_err()
+                .to_string(),
+                "invalid modules"
+            );
+            assert_eq!(
+                run(
+                    true,
+                    false,
+                    vec![
+                        auth(),
+                        inputs(),
+                        Modules(Ok(json!("modules"))),
+                        Install("A", vec![], Ok(true)),
+                        Publish("left", Ok(json!({"a":1,"b":2})))
+                    ]
+                )
+                .unwrap(),
+                2
             );
         }
 
