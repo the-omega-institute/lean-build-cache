@@ -45,6 +45,21 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn object_rows(fields:&Self::Fields)->Table<Self>;
+    spec fn rest(it:&Shards<'_>)->Pairs<Self>;
+    fn shards(fields:&Self::Fields)->(it:Shards<'_>) ensures
+        Self::object_keys(fields).no_duplicates(),
+        Self::object_keys(fields).to_set()==Self::object_rows(fields).dom(),
+        Self::rest(&it)==pairs(Self::object_rows(fields),Self::object_keys(fields));
+    fn step<'a>(it:&mut Shards<'a>)->(r:Option<(&'a String,&'a Self)>) ensures match r{
+        None=>Self::rest(old(it)).len()==0,
+        Some((name,row))=>Self::rest(old(it)).len()>0 && Self::rest(old(it))[0]==(name@,*row)
+            && Self::rest(final(it))==Self::rest(old(it)).drop_first(),
+    };
+    fn empty()->(r:Self::Rows) ensures Self::table(&r)==Map::empty();
+    fn insert(rows:&mut Self::Rows,name:&String,row:&Self)
+        ensures Self::table(final(rows))==Self::table(old(rows)).insert(name@,*row);
+    fn is_empty_table(rows:&Self::Rows)->(r:bool) ensures r==Self::table(rows).is_empty();
     spec fn layout(&self,request:&Self,version:Text)->Check<Self,()>;
     spec fn setting(&self,key:Text,v:Self)->Self;
     fn validate_layout(&self,request:&Self,version:&str)->(r:Check<Self,()>) ensures r==self.layout(request,version@);
@@ -115,6 +130,11 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn shards(fields: &Self::Fields) -> Shards<'_>;
+    fn step<'a>(it: &mut Shards<'a>) -> Option<(&'a String, &'a Self)>;
+    fn empty() -> Self::Rows;
+    fn insert(rows: &mut Self::Rows, name: &String, row: &Self);
+    fn is_empty_table(rows: &Self::Rows) -> bool;
     fn validate_layout(&self, request: &Self, version: &str) -> Check<Self, ()>;
     fn set_field(&mut self, key: &str, v: Self);
     fn copy_json(&self) -> Self;
@@ -364,6 +384,84 @@ fn restore<V: ReportValue>(
 }
 
 #[cfg(not(verus_keep_ghost))]
+type Shards<'a> = serde_json::map::Iter<'a>;
+#[cfg(verus_keep_ghost)]
+verus! {
+struct Shards<'a>{row:Ghost<&'a String>}
+spec fn planned<V:ReportValue>(fields:&V::Fields)->Pairs<V>{
+    pairs(V::object_rows(fields),V::object_keys(fields))
+}
+spec fn candidates_for<V:ReportValue>(xs:Pairs<V>,resumed:bool,checkpoint:&V,previous:&V,out:Table<V>)
+    ->Table<V> decreases xs.len(){
+    if xs.len()==0{out}else{
+        let (key,shard)=xs[0];
+        let old=prior(resumed,checkpoint,previous,key);
+        let updated=if old.fits(&shard,true){out.insert(key,*old)}else{out};
+        candidates_for(xs.drop_first(),resumed,checkpoint,previous,updated)
+    }
+}
+spec fn missing_from<V:ReportValue>(xs:Pairs<V>,confirmed:&V::Rows,out:Table<V>)->Table<V>
+    decreases xs.len(){
+    if xs.len()==0{out}else{
+        let (key,shard)=xs[0];
+        let valid=match V::lookup(confirmed,key){None=>false,Some(row)=>accepted(row,&shard,true,false)};
+        let updated=if valid{out}else{out.insert(key,shard)};
+        missing_from::<V>(xs.drop_first(),confirmed,updated)
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    V::table(&out)==candidates_for(planned::<V>(fields),resumed,checkpoint,previous,Map::empty())
+))]
+fn candidates<V: ReportValue>(
+    fields: &V::Fields,
+    resumed: bool,
+    checkpoint: &V,
+    previous: &V,
+) -> V::Rows {
+    let mut it = V::shards(fields);
+    let mut out = V::empty();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant candidates_for(planned::<V>(fields),resumed,checkpoint,previous,Map::empty())==
+            candidates_for(V::rest(&it),resumed,checkpoint,previous,V::table(&out)),
+        decreases V::rest(&it).len(),
+    ))]
+    loop {
+        let Some((name, shard)) = V::step(&mut it) else {
+            return out;
+        };
+        let old = original(resumed, checkpoint, previous, name.as_str());
+        if old.matches(shard, true) {
+            V::insert(&mut out, name, old);
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    V::table(&out)==missing_from::<V>(planned::<V>(fields),confirmed,Map::empty())
+))]
+fn missing<V: ReportValue>(fields: &V::Fields, confirmed: &V::Rows) -> V::Rows {
+    let mut it = V::shards(fields);
+    let mut out = V::empty();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant missing_from::<V>(planned::<V>(fields),confirmed,Map::empty())==
+            missing_from::<V>(V::rest(&it),confirmed,V::table(&out)),
+        decreases V::rest(&it).len(),
+    ))]
+    loop {
+        let Some((name, shard)) = V::step(&mut it) else {
+            return out;
+        };
+        let valid = match V::find(confirmed, name.as_str()) {
+            Some(row) => eligible(row, shard, true, false),
+            None => false,
+        };
+        if !valid {
+            V::insert(&mut out, name, shard);
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
     use crate::module_promotion::runtime::{validate_base, validate_layout};
@@ -395,6 +493,26 @@ pub mod runtime {
     }
 
     impl ReportValue for Value {
+        // verus-boundary eb2daad09f6607151fbea5f7c23853816d26bbb58cbadbf5bbb98d1a11dac13a Borrow the native JSON map iterator in serialization order.
+        fn shards(fields: &Self::Fields) -> Shards<'_> {
+            fields.iter()
+        }
+        // verus-boundary 58c076a420bc89fd701077e8be3aae4ef84660021236a1ccb35abc3555db7838 Advance the borrowed JSON map iterator by one entry.
+        fn step<'a>(it: &mut Shards<'a>) -> Option<(&'a String, &'a Self)> {
+            it.next()
+        }
+        // verus-boundary 165851453a07778287451e069d731af0af388ecfcbf57e8926151643f24fcb0f Construct an empty ordered report table.
+        fn empty() -> Rows {
+            Rows::new()
+        }
+        // verus-boundary 5911c9cc66f790f756528eb76a8d19ccd37a2607869d19fd9a2bb7c1252fc9e5 Copy one exact name and JSON value into the native ordered map.
+        fn insert(rows: &mut Rows, name: &String, row: &Self) {
+            rows.insert(name.clone(), row.clone());
+        }
+        // verus-boundary 95b194a3b6afc08a774529aed1db90d3075830321d9a22bd1a25fe9b12b0dcc8 Query the native map length without visiting its entries.
+        fn is_empty_table(rows: &Rows) -> bool {
+            rows.is_empty()
+        }
         // verus-boundary 08e2514ac5e7d6e91dc5a7679c871c0e229c001fecdcb2ce2fee7d7291c2660d Forward the checkpoint, original request and release tag to the publication layout validator.
         fn validate_layout(&self, request: &Self, version: &str) -> Result<()> {
             validate_layout(self, request, version)
@@ -511,24 +629,10 @@ pub mod runtime {
             let planned = allocation["shards"]
                 .as_object()
                 .ok_or("missing planned shards")?;
-            let mut candidates = Rows::new();
-            for (name, shard) in planned {
-                let old = original(resumed, &checkpoint, &previous, name);
-                if matches_plan(old, shard, true) {
-                    candidates.insert(name.clone(), old.clone());
-                }
-            }
+            let candidates = candidates(planned, resumed, &checkpoint, &previous);
             confirmed = confirmed_rows(&candidates, true)?;
-            let mut missing = Rows::new();
-            for (name, shard) in planned {
-                if !confirmed
-                    .get(name)
-                    .is_some_and(|r| eligible(r, shard, true, false))
-                {
-                    missing.insert(name.clone(), shard.clone());
-                }
-            }
-            if !missing.is_empty() {
+            let missing = missing::<Value>(planned, &confirmed);
+            if !Value::is_empty_table(&missing) {
                 let recovery = json!({"schema":"lean-module-shards-v1","version":version,"kind":"report",
                     "source":source,"mathlib":mathlib,"shards":missing,"base_version":base["version"],
                     "source_only":!historical_scan(finished,resumed)});
@@ -1016,6 +1120,43 @@ pub mod runtime {
             assert_eq!(
                 restore(false, request.clone(), &checkpoint, &Value::Null, "tag").unwrap(),
                 request
+            );
+        }
+        #[test]
+        fn live_candidates_use_plan_identity_before_receipt_metadata_is_confirmed() {
+            let (mut row, shard) = receipt();
+            let planned = json!({"A":shard,"B":shard,"C":shard});
+            let fields = planned.as_object().unwrap();
+            let previous = json!({"A":row,"B":shard,"ignored":row});
+            row["key"] = json!("wrong");
+            let checkpoint = json!({"partials":{"A":row,"C":shard}});
+            assert_eq!(
+                candidates(fields, false, &checkpoint, &previous),
+                Rows::from([
+                    ("A".into(), previous["A"].clone()),
+                    ("B".into(), shard.clone())
+                ])
+            );
+            assert_eq!(
+                candidates(fields, true, &checkpoint, &previous),
+                Rows::from([("B".into(), shard.clone()), ("C".into(), shard)])
+            );
+        }
+        #[test]
+        fn live_missing_keeps_planned_shards_for_absent_or_ineligible_confirmations() {
+            let (row, shard) = receipt();
+            let planned = json!({"A":shard,"B":shard,"C":shard});
+            let fields = planned.as_object().unwrap();
+            let mut bad = row.clone();
+            bad["bytes"] = json!(0);
+            let confirmed = Rows::from([
+                ("A".into(), row.clone()),
+                ("C".into(), bad),
+                ("other".into(), row),
+            ]);
+            assert_eq!(
+                missing::<Value>(fields, &confirmed),
+                Rows::from([("B".into(), shard.clone()), ("C".into(), shard)])
             );
         }
     }
