@@ -5653,6 +5653,7 @@
         "test.compiler-cache-cargo",
         "test.compiler-publication",
         "test.compiler-source",
+        "test.compiler-seed",
         "test.compiler-pin",
         "test.compiler-dispatch",
         "test.compiler-coordinator"

@@ -605,6 +605,22 @@
             "compiler_release_coordinator"
           ]
         },
+        "seed": {
+          "operation": "test.compiler-seed",
+          "tool": "cargo",
+          "argv": [
+            "test",
+            "--locked",
+            "--manifest-path",
+            "compiler-cache/Cargo.toml",
+            "--target-dir",
+            ".chrono-harness/state/compiler-cache/cargo",
+            "--bin",
+            "trureturing-compiler-cache",
+            "--",
+            "legacy_seed::"
+          ]
+        },
         "pin": {
           "operation": "test.compiler-pin",
           "tool": "cargo",
