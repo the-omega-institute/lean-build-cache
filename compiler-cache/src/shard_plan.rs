@@ -1762,6 +1762,134 @@ fn select_groups<T: PlanMap>(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Assets:PlanMap {
+    fn compiler_key<'a>(keys:&'a BTreeMap<String,String>,name:&String)->(out:Option<&'a String>)
+        ensures match out {
+            None=>!keys.deep_view().contains_key(name@),
+            Some(key)=>keys.deep_view().contains_key(name@) && key@==keys.deep_view()[name@],
+        };
+    fn chars(key:&str)->(n:usize) ensures n==key@.len();
+    fn include(covered:&mut BTreeSet<String>,member:&String)->(fresh:bool)
+        ensures fresh==!old(covered).deep_view().contains(member@),
+            final(covered).deep_view()==old(covered).deep_view().insert(member@);
+}
+
+spec fn asset_name(req:&Request,name:Name,report:bool)->Check<Name> {
+    if report {
+        let keys=req.compiler_keys.deep_view();
+        if keys.contains_key(name) {Ok(keys[name]+"-report"@)}
+        else {Err("missing compiler key")}
+    } else {Ok(req.mathlib_version@+"-"@+name+".tar.gz"@)}
+}
+
+spec fn extend_coverage(rows:Seq<Name>,covered:Set<Name>)->(bool,Set<Name>)
+    decreases rows.len()
+{
+    if rows.len()==0 {(true,covered)}
+    else if covered.contains(rows[0]) {(false,covered)}
+    else {extend_coverage(rows.drop_first(),covered.insert(rows[0]))}
+}
+
+spec fn described(req:&Request,name:&String,members:Seq<Name>,sizes:Estimates,covered:Set<Name>,report:bool)
+    ->(Set<Name>,Check<(Name,u64)>)
+{
+    match asset_name(req,name@,report) {
+        Err(e)=>(covered,Err(e)),
+        Ok(key)=>{
+            let (fresh,after)=extend_coverage(members,covered);
+            if !module_name(vstd::utf8::encode_utf8(name@)) || key.len()>512 || !fresh || members.len()==0 {
+                (after,Err("invalid shard group"))
+            } else {
+                match total_size(sizes,members,0) {
+                    Err(e)=>(after,Err(e)),
+                    Ok(size)=>(after,Ok((key,size))),
+                }
+            }
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Assets: PlanMap {
+    fn compiler_key<'a>(keys: &'a BTreeMap<String, String>, name: &String) -> Option<&'a String>;
+    fn chars(key: &str) -> usize;
+    fn include(covered: &mut BTreeSet<String>, member: &String) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures asset_name(req,name@,report)==match out { Ok(key)=>Ok(key@),Err(e)=>Err(e) },
+))]
+fn asset_key<T: Assets>(req: &Request, name: &String, report: bool) -> Check<String> {
+    let mut key = String::new();
+    if report {
+        let Some(base) = T::compiler_key(&req.compiler_keys, name) else {
+            return Err("missing compiler key");
+        };
+        key.push_str(base.as_str());
+        key.push_str("-report");
+    } else {
+        key.push_str(req.mathlib_version.as_str());
+        key.push_str("-");
+        key.push_str(name.as_str());
+        key.push_str(".tar.gz");
+    }
+    Ok(key)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures extend_coverage(members.deep_view(),old(covered).deep_view())==(out,final(covered).deep_view()),
+))]
+fn cover<T: Assets>(members: &[String], covered: &mut BTreeSet<String>) -> bool {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(members.deep_view().skip(0),members.deep_view()); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(),
+            extend_coverage(members.deep_view().skip(i as int),covered.deep_view())==
+                extend_coverage(members.deep_view(),old(covered).deep_view()),
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest=members.deep_view().skip(i as int);
+            assert(rest[0]==members@[i as int]@);
+            assert(rest.drop_first()==members.deep_view().skip(i+1));
+        }
+        if !T::include(covered, &members[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures final(members).deep_view()==T::alphabetized(old(members)@),
+        described(req,name,final(members).deep_view(),sizes.deep_view(),old(covered).deep_view(),report)==
+            (final(covered).deep_view(),match out {Ok((key,n))=>Ok((key@,n)),Err(e)=>Err(e)}),
+))]
+fn describe<T: Assets>(
+    req: &Request,
+    name: &String,
+    members: &mut Vec<String>,
+    sizes: &Sizes,
+    covered: &mut BTreeSet<String>,
+    report: bool,
+) -> Check<(String, u64)> {
+    T::alphabetize(members);
+    let key = asset_key::<T>(req, name, report)?;
+    let duplicate = !cover::<T>(members, covered);
+    if !valid_name(name) || !valid_group(T::chars(&key), duplicate, members.is_empty()) {
+        return Err("invalid shard group");
+    }
+    let size = weight::<T>(sizes, members)?;
+    Ok((key, size))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2271,6 +2399,68 @@ pub mod runtime {
         Ok(())
     }
 
+    impl Assets for Native {
+        // verus-boundary 8d4520948bdddf17679561aa389b090f7e696fa316ce958e6131f36192c03575 Borrow the optional compiler key from the native ordered map using the exact group name.
+        fn compiler_key<'a>(keys: &'a BTreeMap<String, String>, name: &String) -> Option<&'a String> {
+            keys.get(name)
+        }
+
+        // verus-boundary 85730b93e88a150b1995c6869baa2815e2126a8d657b140582137a6227a348df Count Unicode scalar values with the standard str iterator, including all asset suffix characters.
+        fn chars(key: &str) -> usize {
+            key.chars().count()
+        }
+
+        // verus-boundary 7fef94a1f57a3d876c165300df1570f529f2653fb7d96f474134db027d7af234 Insert the owned member into the native ordered set and return its insertion status.
+        fn include(covered: &mut BTreeSet<String>, member: &String) -> bool {
+            covered.insert(member.clone())
+        }
+    }
+
+    #[test]
+    fn shard_key_checks_character_count_including_the_suffix() -> Result<()> {
+        let mut req = json!({
+            "kind":"compiler","workers":1,"capacity":32,"targets":{"A":{"key":"h"}},
+            "mathlib":"r","mathlib_version":"Ω".repeat(503),"groups":{"A":["A"]}
+        });
+        let key = format!("{}-A.tar.gz", "Ω".repeat(503));
+        let plan = compiler_groups(req.clone())?;
+        assert_eq!(plan["shards"]["A"]["key"], key);
+        assert_eq!(plan["shards"]["A"]["asset"], key);
+        req["mathlib_version"] = json!("Ω".repeat(504));
+        assert_eq!(compiler_groups(req).unwrap_err().to_string(), "invalid shard group");
+        Ok(())
+    }
+
+    #[test]
+    fn shard_report_key_error_precedes_name_members_and_weight_checks() {
+        let mut req = json!({
+            "kind":"report","workers":1,"capacity":32,"targets":{"A":{"key":"h"}},
+            "mathlib":"r","mathlib_version":"v","groups":{"A..B":["missing","missing"]}
+        });
+        let error = |v: &Value| compiler_groups(v.clone()).unwrap_err().to_string();
+        assert_eq!(error(&req), "missing compiler key");
+        req["compiler_keys"] = json!({"A..B":"asset"});
+        assert_eq!(error(&req), "invalid shard group");
+        req["groups"] = json!({"A":["missing"]});
+        req["compiler_keys"] = json!({"A":"asset"});
+        assert_eq!(error(&req), "unknown module");
+    }
+
+    #[test]
+    fn shard_group_rejects_repeated_members_across_confirmed_and_pending_work() {
+        let mut req = json!({
+            "kind":"compiler","workers":1,"capacity":32,"targets":{"A":{"key":"h"},"B":{"key":"i"}},
+            "mathlib":"r","mathlib_version":"v","groups":{"G":["A"],"H":["A","B"]},
+            "confirmed":["G"]
+        });
+        let error = |v: &Value| compiler_groups(v.clone()).unwrap_err().to_string();
+        assert_eq!(error(&req), "invalid shard group");
+        req["groups"] = json!({"G":["A","A","B"]});
+        assert_eq!(error(&req), "invalid shard group");
+        req["groups"] = json!({"G":["A"]});
+        assert_eq!(error(&req), "incomplete shard layout");
+    }
+
     fn plan(mut req: Request) -> Result<Value> {
         let (report, sizes) = planning_inputs::<Native>(&req)?;
         let saved = req.groups.take();
@@ -2279,22 +2469,7 @@ pub mod runtime {
         let mut shards = BTreeMap::new();
         let mut missing = Vec::new();
         for (name, mut members) in groups {
-            members.sort_unstable();
-            let key = if report {
-                format!(
-                    "{}-report",
-                    req.compiler_keys.get(&name).ok_or("missing compiler key")?
-                )
-            } else {
-                format!("{}-{name}.tar.gz", req.mathlib_version)
-            };
-            let duplicate = members.iter().any(|m| !covered.insert(m.clone()));
-            if !valid_name(&name)
-                || !valid_group(key.chars().count(), duplicate, members.is_empty())
-            {
-                return Err("invalid shard group".into());
-            }
-            let size = weight::<Native>(&sizes, &members)?;
+            let (key, size) = describe::<Native>(&req, &name, &mut members, &sizes, &mut covered, report)?;
             let inputs: Vec<_> = members
                 .iter()
                 .map(|m| json!([m, req.targets[m].key]))
