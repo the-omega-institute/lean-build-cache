@@ -598,6 +598,125 @@ fn marker_status<A: Argument, F: FnOnce(&'static str)>(args: &[A], emit: F) -> u
     }
     2
 }
+const NO_PARENT: &str = "missing compiler publication binary directory";
+const INVALID_PATH: &str = "invalid installed publication path";
+const INPUT_DIR: &str = "../lib/publication/tools/scripts/worktree";
+const SELECT_FLAGS: &str = "Release selectors accept only [--previous-commit-only]";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Installed:Observer{
+    type Path;
+    type Dir:?Sized;
+    spec fn binary(&self)->Result<Self::Path,Self::Error>;
+    spec fn parent_of(path:&Self::Path)->Option<&Self::Dir>;
+    spec fn joined(dir:&Self::Dir,sub:Seq<char>)->Self::Path;
+    spec fn text(path:&Self::Path)->Option<&str>;
+    fn executable(&self)->(r:Result<Self::Path,Self::Error>) ensures r==self.binary();
+    fn parent(path:&Self::Path)->(r:Option<&Self::Dir>) ensures r==Self::parent_of(path);
+    fn join(dir:&Self::Dir,sub:&str)->(r:Self::Path) ensures r==Self::joined(dir,sub@);
+    fn path_text(path:&Self::Path)->(r:Option<&str>) ensures r==Self::text(path);
+}
+spec fn packaged<C:Installed>(env:&C)->Result<C::Path,C::Error>{
+    match env.binary(){
+        Err(e)=>Err(e),
+        Ok(path)=>match C::parent_of(&path){
+            None=>Err(C::Reader::message(NO_PARENT@)),
+            Some(dir)=>Ok(C::joined(dir,INPUT_DIR@)),
+        }
+    }
+}
+spec fn request<C:Installed>(env:C,mode:Option<&str>,args:Seq<&str>,action:Operation)->(C,Result<C::Code,C::Error>){
+    match mode{
+        None=>observed(env,args,action),
+        Some(m)=>match packaged(&env){
+            Err(e)=>(env,Err(e)),
+            Ok(path)=>match C::text(&path){
+                None=>(env,Err(C::Reader::message(INVALID_PATH@))),
+                Some(s)=>observed(env,args.push(m).push(s),action),
+            }
+        }
+    }
+}
+spec fn selected<C:Installed,A:Argument>(env:C,args:Seq<A>,named:bool,mode:Option<&str>)->(C,Result<C::Code,C::Error>){
+    if args.len()==0 || (args.len()==1 && args[0].encoded()=="--previous-commit-only".spec_bytes()){
+        request(env,mode,seq![if named{"named"}else{"compatible"}],Operation::Select{strict:args.len()==1,named})
+    }else{(env,Err(C::Reader::message(SELECT_FLAGS@)))}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Installed: Observer {
+    type Path;
+    type Dir: ?Sized;
+    fn executable(&self) -> Result<Self::Path, Self::Error>;
+    fn parent(path: &Self::Path) -> Option<&Self::Dir>;
+    fn join(dir: &Self::Dir, sub: &str) -> Self::Path;
+    fn path_text(path: &Self::Path) -> Option<&str>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==packaged(env),))]
+fn packaged_inputs<C: Installed>(env: &C) -> Result<C::Path, C::Error> {
+    let exe = env.executable()?;
+    let Some(bin) = C::parent(&exe) else {
+        return Err(C::Reader::error(NO_PARENT));
+    };
+    Ok(C::join(bin, INPUT_DIR))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(env),out)==request(*old(env),mode,args@,action),
+))]
+fn invoke<C: Installed>(
+    env: &mut C,
+    mode: Option<&str>,
+    args: Vec<&str>,
+    action: Operation,
+) -> Result<C::Code, C::Error> {
+    let inputs;
+    let mut command = args;
+    if let Some(mode) = mode {
+        inputs = packaged_inputs(env)?;
+        let Some(path) = C::path_text(&inputs) else {
+            return Err(C::Reader::error(INVALID_PATH));
+        };
+        command.push(mode);
+        command.push(path);
+    }
+    observe(env, &command, action)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(env),out)==selected(*old(env),args@,named,mode),
+))]
+fn run<C: Installed, A: Argument>(
+    env: &mut C,
+    args: &[A],
+    named: bool,
+    mode: Option<&str>,
+) -> Result<C::Code, C::Error> {
+    let strict = if args.is_empty() {
+        false
+    } else if args.len() == 1
+        && crate::publication_policy::equal_bytes(
+            args[0].bytes(),
+            "--previous-commit-only".as_bytes(),
+        )
+    {
+        true
+    } else {
+        return Err(C::Reader::error(SELECT_FLAGS));
+    };
+    let kind = if named { "named" } else { "compatible" };
+    let mut command = Vec::new();
+    command.push(kind);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(command@==seq![if named{"named"}else{"compatible"}]);
+        assert(strict==(args.len()==1));
+        assert(!strict || args[0].encoded()=="--previous-commit-only".spec_bytes());
+    }
+    invoke(env, mode, command, Operation::Select { strict, named })
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{
     check_marker, install, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
@@ -707,24 +826,25 @@ mod runtime {
         }
     }
 
-    fn run(args: &[OsString], named: bool, mode: Option<&str>) -> Result<ExitCode> {
-        let strict = match args {
-            [] => false,
-            [flag] if flag == "--previous-commit-only" => true,
-            _ => return Err("Release selectors accept only [--previous-commit-only]".into()),
-        };
-        let mut command = vec![if named { "named" } else { "compatible" }];
-        let inputs;
-        if let Some(mode) = mode {
-            inputs = packaged_inputs()?;
-            command.extend([
-                mode,
-                inputs
-                    .to_str()
-                    .ok_or("invalid installed publication path")?,
-            ]);
+    impl super::Installed for Native {
+        type Path = PathBuf;
+        type Dir = std::path::Path;
+        // verus-boundary 03ec6d666e1e9c018f3ab01e27bcc35666d119d9659d2461ad058324479c0d50 Read the current executable path and native OS error.
+        fn executable(&self) -> Result<PathBuf> {
+            Ok(std::env::current_exe()?)
         }
-        observe(&mut Native, &command, Operation::Select { strict, named })
+        // verus-boundary 27758082bb3be9c054234b88429b9dac684eb39c177171649866979a7d6d6dd3 Borrow the parent returned by Path::parent.
+        fn parent(path: &PathBuf) -> Option<&Self::Dir> {
+            path.parent()
+        }
+        // verus-boundary 22774b8727d38d932f25d3877fbafdfe0ea38ae03bdb18ec8bc37c4883d59e56 Forward the supplied path suffix to Path::join.
+        fn join(bin: &Self::Dir, sub: &str) -> PathBuf {
+            bin.join(sub)
+        }
+        // verus-boundary 86b03d0b939e9efacbcd2482bd08651c76f17b101b8e6222cf1e9b4843b3a14e Borrow the result of Path::to_str without a lossy conversion.
+        fn path_text(path: &PathBuf) -> Option<&str> {
+            path.to_str()
+        }
     }
 
     pub fn select_packaged(args: &[OsString]) -> ExitCode {
@@ -741,7 +861,7 @@ mod runtime {
         };
         let named = std::env::var_os("LEAN_CACHE_RELEASE_SPARSE_ONLY").as_deref()
             == Some(std::ffi::OsStr::new("1"));
-        report_selection(run(rest, named, Some(mode)), mode)
+        report_selection(super::run(&mut Native, rest, named, Some(mode)), mode)
     }
 
     fn install_base(args: &[OsString], mode: Option<&str>) -> ExitCode {
@@ -772,7 +892,7 @@ mod runtime {
             let mut command = vec!["install", tag];
             let inputs;
             if let Some(mode) = mode {
-                inputs = packaged_inputs()?;
+                inputs = super::packaged_inputs(&Native)?;
                 let path = inputs
                     .to_str()
                     .ok_or("invalid installed publication path")?;
@@ -791,14 +911,6 @@ mod runtime {
             );
             ExitCode::from(2)
         })
-    }
-
-    fn packaged_inputs() -> Result<PathBuf> {
-        let exe = std::env::current_exe()?;
-        let bin = exe
-            .parent()
-            .ok_or("missing compiler publication binary directory")?;
-        Ok(bin.join("../lib/publication/tools/scripts/worktree"))
     }
 
     pub fn install(args: &[OsString]) -> ExitCode {
@@ -833,7 +945,7 @@ mod runtime {
         let mut command = Command::new("python3");
         command
             .args(["-I", "-B", "-c", super::observer_script(), "prepare", mode])
-            .arg(packaged_inputs()?)
+            .arg(super::packaged_inputs(&Native)?)
             .arg(std::env::current_exe()?);
         Ok(command)
     }
@@ -960,7 +1072,7 @@ mod runtime {
     }
 
     pub fn main(args: &[OsString], named: bool) -> ExitCode {
-        report_selection(run(args, named, None), "verification")
+        report_selection(super::run(&mut Native, args, named, None), "verification")
     }
 
     fn report_selection(result: Result<ExitCode>, mode: &str) -> ExitCode {
@@ -1085,6 +1197,87 @@ mod runtime {
                     failure,
                 }
             }
+        }
+        impl crate::sparse_base::Installed for Process {
+            type Path = std::path::PathBuf;
+            type Dir = std::path::Path;
+            fn executable(&self) -> Result<Self::Path> {
+                use std::os::unix::ffi::OsStringExt;
+                match self.failure {
+                    "exe" => Err("no executable".into()),
+                    "parent" => Ok("/".into()),
+                    "path" => Ok(std::ffi::OsString::from_vec(b"/\xff/bin".to_vec()).into()),
+                    _ => Ok("/prefix/bin/publication".into()),
+                }
+            }
+            fn parent(path: &Self::Path) -> Option<&Self::Dir> {
+                path.parent()
+            }
+            fn join(dir: &Self::Dir, sub: &str) -> Self::Path {
+                dir.join(sub)
+            }
+            fn path_text(path: &Self::Path) -> Option<&str> {
+                path.to_str()
+            }
+        }
+        #[test]
+        fn selector_validates_flags_before_packaged_path_and_observer_spawn() {
+            let empty: &[std::ffi::OsString] = &[];
+            for (failure, expected) in [
+                ("exe", "no executable"),
+                ("parent", "missing compiler publication binary directory"),
+                ("path", "invalid installed publication path"),
+            ] {
+                let mut p = Process::new(b"", failure);
+                for args in [
+                    vec!["other".into()],
+                    vec![
+                        "--previous-commit-only".into(),
+                        "--previous-commit-only".into(),
+                    ],
+                ] {
+                    let args: Vec<std::ffi::OsString> = args;
+                    assert_eq!(
+                        crate::sparse_base::run(&mut p, &args, true, Some("production"))
+                            .unwrap_err()
+                            .to_string(),
+                        "Release selectors accept only [--previous-commit-only]"
+                    );
+                }
+                assert_eq!(
+                    crate::sparse_base::run(&mut p, empty, true, Some("verification"))
+                        .unwrap_err()
+                        .to_string(),
+                    expected
+                );
+                assert!(p.trace.is_empty());
+            }
+        }
+        #[test]
+        fn selector_forwards_exact_packaged_arguments_and_previous_commit_policy() {
+            let bytes=b"{\"kind\":\"source\",\"scope\":\"s\",\"commit\":\"head\"}\n{\"kind\":\"candidate\",\"schema\":\"lean-release-seed-v6\",\"scope\":\"s\",\"producer\":\"head\"}\n{\"kind\":\"result\",\"code\":2,\"receipt\":\"raw\\n\"}";
+            let flags = [std::ffi::OsString::from("--previous-commit-only")];
+            let mut p = Process::new(bytes, "");
+            assert_eq!(
+                crate::sparse_base::run(&mut p, &flags, true, Some("verification")).unwrap(),
+                2
+            );
+            assert_eq!(
+                p.args,
+                [
+                    "named",
+                    "verification",
+                    "/prefix/bin/../lib/publication/tools/scripts/worktree"
+                ]
+            );
+            assert_eq!(p.output, b"next\n");
+            let mut p = Process::new(bytes, "exe");
+            assert_eq!(
+                crate::sparse_base::run(&mut p, &flags[..0], false, None).unwrap(),
+                2
+            );
+            assert_eq!(p.args, ["compatible"]);
+            assert_eq!(p.output, b"inspect\n");
         }
         impl super::Observer for Process {
             type Child = ();
