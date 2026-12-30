@@ -733,27 +733,93 @@ pub mod runtime {
         out.spawn("python3", flags, args)
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Checkout:Destination{
+        spec fn canonical(self,root:Self::Path)->(Self,Result<Self::Path,<Self::V as Record>::Error>);
+        spec fn checked(self,path:Self::Path,mode:Seq<char>)->(Self,Result<Self::V,<Self::V as Record>::Error>);
+        fn canonicalize(&mut self,root:&Self::Path)->(r:Result<Self::Path,<Self::V as Record>::Error>)
+            ensures (*final(self),r)==old(self).canonical(*root);
+        fn context(&mut self,path:&Self::Path,mode:&str)->(r:Result<Self::V,<Self::V as Record>::Error>)
+            ensures (*final(self),r)==old(self).checked(*path,mode@);
+    }
+    spec fn entered<D:Checkout>(out:D,args:&[D::Path])
+        ->(D,Result<(Arguments<'_,D::Path>,D::Path,D::V),<D::V as Record>::Error>)
+        where D::Path:Argument
+    {
+        match parsed(args){
+            Err(e)=>(out,Err(D::V::message(e@))),
+            Ok(options)=>match out.canonical(*options.root){
+                (next,Err(e))=>(next,Err(e)),
+                (next,Ok(root))=>match next.checked(root,"pack"@){
+                    (checked,Err(e))=>(checked,Err(e)),
+                    (checked,Ok(context))=>(checked,Ok((options,root,context))),
+                }
+            }
+        }
+    }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait Checkout: Destination {
+        fn canonicalize(
+            &mut self,
+            root: &Self::Path,
+        ) -> Result<Self::Path, <Self::V as Record>::Error>;
+        fn context(
+            &mut self,
+            path: &Self::Path,
+            mode: &str,
+        ) -> Result<Self::V, <Self::V as Record>::Error>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Checkout for Native {
+        // verus-boundary d711a85432dcfd8e5946f977b3b27412efc2108e9f0a10e8ac0a983449777d6d Resolve the native root path through the filesystem or preserve its original I/O error.
+        fn canonicalize(&mut self, root: &OsString) -> Outcome<OsString> {
+            Ok(Path::new(root).canonicalize()?.into_os_string())
+        }
+        // verus-boundary 5f61072555a8914b4c3bd12df5b196c718ad3369623fab66699b89914e7ad836 Forward the native path and mode unchanged to pr_preparation::runtime::context; a successful source contains string pr and head fields.
+        fn context(&mut self, path: &OsString, mode: &str) -> Outcome<Value> {
+            pr_preparation::runtime::context(Path::new(path), OsStr::new(mode))
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(out),r)==entered(*old(out),args),
+    ))]
+    fn enter<'a, D: Checkout>(
+        out: &mut D,
+        args: &'a [D::Path],
+    ) -> Result<(Arguments<'a, D::Path>, D::Path, D::V), <D::V as Record>::Error>
+    where
+        D::Path: Argument,
+    {
+        let options = match arguments(args) {
+            Ok(a) => a,
+            Err(e) => return Err(D::V::diagnose(e)),
+        };
+        let root = out.canonicalize(options.root)?;
+        let context = out.context(&root, "pack")?;
+        Ok((options, root, context))
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub fn run(args: &[OsString]) -> Outcome<()> {
-        let Arguments {
+        let (
+            Arguments {
+                directory,
+                anchor,
+                previous,
+                ..
+            },
             root,
-            directory,
-            anchor,
-            previous,
-        } = arguments(args)?;
-        let root = Path::new(root).canonicalize()?;
-        let context = pr_preparation::runtime::context(&root, OsStr::new("pack"))?;
+            context,
+        ) = enter(&mut Native, args)?;
         let fixed = fixed(anchor);
         let Writer {
             mut child,
             mut pipes,
-        } = start(
-            &mut Native,
-            &root.into_os_string(),
-            directory,
-            anchor,
-            previous,
-        )?;
+        } = start(&mut Native, &root, directory, anchor, previous)?;
         let exchange = exchange(
             &mut pipes,
             &context,
@@ -1281,6 +1347,64 @@ pub mod runtime {
                     }
                 );
                 assert_eq!(out.events.len(), if fail { 1 } else { 2 });
+            }
+        }
+        impl Checkout for Transcript {
+            fn canonicalize(&mut self, root: &OsString) -> Outcome<OsString> {
+                self.events.push(format!("canonical {root:?}"));
+                if root == "bad" {
+                    Err("canonical failed".into())
+                } else {
+                    Ok("/resolved".into())
+                }
+            }
+            fn context(&mut self, path: &OsString, mode: &str) -> Outcome<Value> {
+                self.events.push(format!("context {path:?} {mode}"));
+                if self.fail {
+                    Err("context failed".into())
+                } else {
+                    Ok(sample())
+                }
+            }
+        }
+        #[test]
+        fn entry_parses_before_canonicalizing_and_passes_pack_the_resolved_root() {
+            let mut out = Transcript::default();
+            let args = ["root", "d", "--anchor", "bad"].map(OsString::from);
+            assert_eq!(
+                enter(&mut out, &args[..3]).err().unwrap().to_string(),
+                USAGE
+            );
+            assert!(out.events.is_empty());
+            let (options, path, context) = enter(&mut out, &args).unwrap();
+            assert_eq!(path, "/resolved");
+            assert_eq!(options.directory, "d");
+            assert_eq!(options.anchor, Some(&args[3]));
+            assert_eq!(context, sample());
+            assert_eq!(
+                out.events,
+                ["canonical \"root\"", "context \"/resolved\" pack"]
+            );
+        }
+        #[test]
+        fn canonical_or_context_error_prevents_observer_startup() {
+            let mut out = Transcript {
+                fail: true,
+                ..Transcript::default()
+            };
+            for (root, msg, count) in [
+                ("bad", "canonical failed", 1),
+                ("root", "context failed", 2),
+            ] {
+                out.events.clear();
+                assert_eq!(
+                    enter(&mut out, &[root, "dir"].map(OsString::from))
+                        .err()
+                        .unwrap()
+                        .to_string(),
+                    msg
+                );
+                assert_eq!(out.events.len(), count);
             }
         }
     }
