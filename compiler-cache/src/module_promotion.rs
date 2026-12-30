@@ -4432,14 +4432,21 @@ fn select_installation<'a, V: Selection<'a>, I: InstallIo<V>>(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn installation_result<'a,V:Selection<'a>,I:InstallIo<V>>(
+    io:I,dest:&I::Dir,stage:&I::Dir,result:V,manifest:&Materialized<V>,modules:&V,source:&str,
+) -> (I,RestoreResult<V,V>) {
+    let (after,r)=selected_plan(io,dest,stage,&result,manifest,modules);
+    match r {
+        Err(e)=>(after,Err(e)),
+        Ok(p)=>completed_plan(after,dest,stage,result,manifest,source,p),
+    }
+}
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>requires has_entries(&result,manifest), ensures
-    (*final(io),out)==({
-        let (after,r)=selected_plan(*old(io),dest,stage,&result,manifest,modules);
-        match r {
-            Err(e)=>(after,Err(e)),
-            Ok(p)=>completed_plan(after,dest,stage,result,manifest,source,p),
-        }
-    }),
+    (*final(io),out)==installation_result(*old(io),dest,stage,result,manifest,modules,source),
 ))]
 fn install_files<V: for<'a> Selection<'a>, I: InstallIo<V>>(
     io: &mut I, dest: &I::Dir, stage: &I::Dir, result: V,
@@ -5730,6 +5737,228 @@ fn collect_backend<'a, V: ArchiveRow<'a>, B: BackendIo<V>>(
         return Err(V::named_error("untraced compiler outputs for ", name));
     }
     Ok(())
+}
+
+// The selected names come from choose_archive. Use that membership proof
+// for the backend lookup and again when installing the same selection.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn backend_rows<'a,V:ArchiveRow<'a>,B:BackendIo<V>>(
+    checks:B,root:&B::Root,manifest:&Materialized<V>,modules:&V,host:&str,rows:ManifestRows<V>,
+) -> (B, RestoreResult<V,()>) decreases rows.len() {
+    if rows.len()==0 {(checks,Ok(()))}
+    else {
+        let (name,files)=rows[0];
+        let conditional=modules.at(name@).at("conditional_backends"@).shape()==JsonShape::Bool(true);
+        let (after,r)=staged_backends(checks,root,name@,&manifest@[*name],conditional,files,host);
+        match r {
+            Err(e)=>(after,Err(e)),
+            Ok(())=>backend_rows(after,root,manifest,modules,host,rows.drop_first()),
+        }
+    }
+}
+spec fn selected_backends<'a,V:ArchiveRow<'a>,B:BackendIo<V>>(
+    checks:B,root:&B::Root,result:&'a V,manifest:&Materialized<V>,modules:&V,host:&str,
+) -> (B, RestoreResult<V,()>) {
+    match result.at("selected"@).selected_rows() {
+        None=>(checks,Err(V::diagnostic("missing selection"@))),
+        Some(rows)=>backend_rows(checks,root,manifest,modules,host,rows),
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires has_entries(result,manifest), ensures
+    (*final(checks),out)==selected_backends(*old(checks),root,result,manifest,modules,host),
+))]
+fn collect_selection<'a, V: ArchiveRow<'a>, B: BackendIo<V>>(
+    checks: &mut B, root: &B::Root, result: &'a V, manifest: &Materialized<V>, modules: &V, host: &str,
+) -> RestoreResult<V, ()> {
+    let Some(mut it) = result.get_field("selected").selected_entries() else {
+        return Err(V::problem("missing selection"));
+    };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant in_manifest(V::unread(&it),manifest),
+            selected_backends(*old(checks),root,result,manifest,modules,host)
+                ==backend_rows(*checks,root,manifest,modules,host,V::unread(&it)),
+        decreases V::unread(&it).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let left: Ghost<ManifestRows<'a, V>> = verus_exec_expr!(Ghost(V::unread(&it)));
+        let Some((name, files)) = V::next_selected(&mut it) else { return Ok(()) };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let remaining=left@;
+            assert(remaining[0].0==name);
+            assert forall|i:int| 0<=i<V::unread(&it).len() implies
+                manifest@.contains_key(*(#[trigger] V::unread(&it)[i]).0) by {
+                assert(V::unread(&it)[i]==remaining[i+1]);
+            }
+        }
+        let member = V::manifest_entry(manifest, name);
+        let conditional = modules.get_field(name.as_str()).get_field("conditional_backends");
+        collect_backend(checks, root, name, member,
+            matches!(conditional.json_shape(), JsonShape::Bool(true)), files, host)?;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==match request {
+        None=>if destination {Err(V::diagnostic("missing stage request"@))} else {Ok(false)},
+        Some(verify_outputs)=>Ok(destination || verify_outputs),
+    },
+))]
+fn inspect_verification<V: ReleaseRow>(destination: bool, request: Option<bool>) -> RestoreResult<V, bool> {
+    match request {
+        None if destination => Err(V::problem("missing stage request")),
+        None => Ok(false),
+        Some(verify) => Ok(destination || verify),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Inspection<V:OverlayOutput>: InstallIo<V> {
+    type Checks: BackendIo<V,Root=Self::Dir>;
+    type Stage;
+    spec fn empty() -> Self::Checks;
+    spec fn path(stage:&Self::Stage) -> &Self::Dir;
+    spec fn snapshot(self,dag:&V) -> (Self,RestoreResult<V,V>);
+    spec fn extracted(self,copy:&Self::Dir,work:&Self::Dir,result:&V,verify:bool)
+        -> (Self,RestoreResult<V,Self::Stage>);
+    spec fn checked(self,work:&Self::Dir,checks:Self::Checks) -> (Self,RestoreResult<V,()>);
+    spec fn renamed(self,root:&Self::Dir,dest:&Self::Dir) -> (Self,RestoreResult<V,()>);
+    fn new_checks() -> (b:Self::Checks) ensures b==Self::empty();
+    fn root(stage:&Self::Stage) -> (d:&Self::Dir) ensures d==Self::path(stage);
+    fn modules(&mut self,dag:&V) -> (r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).snapshot(dag);
+    fn extract(&mut self,copy:&Self::Dir,work:&Self::Dir,result:&V,verify:bool)
+        -> (r:RestoreResult<V,Self::Stage>) ensures (*final(self),r)==old(self).extracted(copy,work,result,verify);
+    fn verify(&mut self,work:&Self::Dir,checks:Self::Checks) -> (r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).checked(work,checks);
+    fn rename(&mut self,root:&Self::Dir,dest:&Self::Dir) -> (r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).renamed(root,dest);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Inspection<V: OverlayOutput>: InstallIo<V> {
+    type Checks: BackendIo<V, Root = Self::Dir>;
+    type Stage;
+    fn new_checks() -> Self::Checks;
+    fn root(stage: &Self::Stage) -> &Self::Dir;
+    fn modules(&mut self, dag: &V) -> RestoreResult<V, V>;
+    fn extract(&mut self, copy: &Self::Dir, work: &Self::Dir, result: &V, verify: bool)
+        -> RestoreResult<V, Self::Stage>;
+    fn verify(&mut self, work: &Self::Dir, checks: Self::Checks) -> RestoreResult<V, ()>;
+    fn rename(&mut self, root: &Self::Dir, dest: &Self::Dir) -> RestoreResult<V, ()>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn inspection_checkout<V:OverlayOutput,I:Inspection<V>>(
+    io:I,source:&str,result:V,rename:Option<(&I::Dir,&I::Dir)>,
+) -> (I,RestoreResult<V,V>) {
+    let (after,r)=io.verified(source);
+    match r {
+        Err(e)=>(after,Err(e)),
+        Ok(())=>match rename {
+            None=>(after,Ok(result)),
+            Some((root,dest))=>{
+                let (done,r)=after.renamed(root,dest);
+                (done,match r {Err(e)=>Err(e),Ok(())=>Ok(result)})
+            }
+        }
+    }
+}
+
+spec fn staged_inspection<'a,V:ArchiveRow<'a>,I:Inspection<V>>(
+    io:I,work:&I::Dir,root:&I::Dir,dest:&I::Dir,restore:bool,result:V,
+    manifest:&Materialized<V>,modules:&V,host:&str,source:&str,
+) -> (I,RestoreResult<V,V>) {
+    let (checks,r)=selected_backends(I::empty(),root,&result,manifest,modules,host);
+    match r {
+        Err(e)=>(io,Err(e)),
+        Ok(())=>{
+            let (after,r)=io.checked(work,checks);
+            match r {
+                Err(e)=>(after,Err(e)),
+                Ok(())=>if restore {
+                    installation_result(after,dest,root,result,manifest,modules,source)
+                } else {inspection_checkout(after,source,result,Some((root,dest)))},
+            }
+        }
+    }
+}
+spec fn stage_result<'a,V:ArchiveRow<'a>,I:Inspection<V>>(
+    io:I,copy:&I::Dir,work:&I::Dir,dest:&I::Dir,restore:bool,result:V,
+    manifest:&Materialized<V>,dag:&V,host:&str,source:&str,verify:bool,
+) -> (I,RestoreResult<V,V>) {
+    let (after,r)=io.extracted(copy,work,&result,verify);
+    match r {
+        Err(e)=>(after,Err(e)),
+        Ok(stage)=>{
+            let (next,r)=after.snapshot(dag);
+            match r {
+                Err(e)=>(next,Err(e)),
+                Ok(modules)=>staged_inspection(next,work,I::path(&stage),dest,restore,result,
+                    manifest,&modules,host,source),
+            }
+        }
+    }
+}
+spec fn inspection_result<'a,V:ArchiveRow<'a>,T:TraceIndex,I:Inspection<V>>(
+    io:I,q:&ArchiveQuery<'a,V,T>,dag:&V,members:Seq<String>,digest:PathText,source:&str,
+    copy:&I::Dir,work:&I::Dir,dest:Option<&I::Dir>,restore:bool,
+) -> (I,RestoreResult<V,V>) {
+    let (after,first)=io.snapshot(dag);
+    match archive_decision(q,first,dag,members,digest) {
+        Err(e)=>(after,Err(e)),
+        Ok(result)=>match dest {
+            None=>inspection_checkout(after,source,result,None),
+            Some(dir)=>stage_result(after,copy,work,dir,restore,result,q.manifest,dag,q.host,source,q.verify),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires has_entries(&result,manifest), ensures
+    (*final(io),out)==stage_result(*old(io),copy,work,dest,restore,result,manifest,dag,host,source,verify_outputs),
+))]
+fn install_selected<V: for<'a> ArchiveRow<'a>, I: Inspection<V>>(
+    io: &mut I, copy: &I::Dir, work: &I::Dir, dest: &I::Dir, restore: bool, result: V,
+    manifest: &Materialized<V>, dag: &V, host: &str, source: &str, verify_outputs: bool,
+) -> RestoreResult<V, V> {
+    let stage = io.extract(copy, work, &result, verify_outputs)?;
+    let root = I::root(&stage);
+    let modules = io.modules(dag)?;
+    let mut checks = I::new_checks();
+    collect_selection(&mut checks, root, &result, manifest, &modules, host)?;
+    io.verify(work, checks)?;
+    if restore {
+        return install_files(io, dest, root, result, manifest, &modules, source);
+    }
+    io.checkout(source)?;
+    io.rename(root, dest)?;
+    Ok(result)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==inspection_result(*old(io),q,dag,members@,digest@,source,copy,work,dest,restore),
+))]
+fn selected_files<'a, V: for<'b> ArchiveRow<'b>, T: TraceIndex, I: Inspection<V>>(
+    io: &mut I, q: &ArchiveQuery<'a, V, T>, dag: &V, members: &'a [String], digest: &str,
+    source: &str, copy: &I::Dir, work: &I::Dir, dest: Option<&I::Dir>, restore: bool,
+) -> RestoreResult<V, V> {
+    let first = io.modules(dag);
+    let result = choose_archive(q, first, dag, members, digest)?;
+    if let Some(dir) = dest {
+        return install_selected(
+            io, copy, work, dir, restore, result, q.manifest, dag, q.host, source, q.verify,
+        );
+    }
+    io.checkout(source)?;
+    Ok(result)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -9736,35 +9965,6 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary 3ea46fa8e78f375ec6cfc8575d13c8e4bd20d44f0d8fd9ff9a5ddb61a83fbdb1 Read the checked worker snapshot and pass its Result and borrowed request to choose_archive.
-    fn selected_files(
-        request: &RestoreRequest,
-        traces: &BTreeMap<Vec<u8>, TraceOutputs>,
-        resolved: &ArchivePlan,
-        owner: &str,
-        manifest: &BTreeMap<String, Value>,
-        digest: &str,
-    ) -> Result<Value> {
-        let modules = crate::compiler_workers::runtime::checked_modules(&resolved.dag);
-        choose_archive(
-            &ArchiveQuery {
-                candidates: request.candidates,
-                verify: request.verify_outputs,
-                seeds: &request.lake_seeds,
-                traces,
-                manifest,
-                owners: &resolved.owners,
-                fallbacks: &resolved.fallbacks,
-                owner,
-                host: env::consts::DLL_EXTENSION,
-            },
-            modules,
-            &resolved.dag,
-            &request.members,
-            digest,
-        )
-    }
-
     #[cfg(test)]
     struct ArchiveCase {
         names: Vec<String>,
@@ -11319,24 +11519,42 @@ pub mod runtime {
         share_files(&mut LocalInstall, root, files, modules, manifest)
     }
 
-    // verus-boundary d8c778a984a82ce4a094cce365391b3e65a2e9e4d9fc11dfc59878234836942c Pass the checked selected_files result and native paths to install_files.
-    fn install_selected(
-        dest: &std::path::Path,
-        stage: &std::path::Path,
-        result: Value,
-        manifest: &BTreeMap<String, Value>,
-        modules: &Value,
-        source: &str,
-    ) -> Result<Value> {
-        install_files(
-            &mut LocalInstall,
-            dest,
-            stage,
-            result,
-            manifest,
-            modules,
-            source,
-        )
+    impl Inspection<Value> for LocalInstall {
+        type Checks = BackendChecks;
+        type Stage = PathBuf;
+        // verus-boundary 87a91f2c4edb3a330647fb7e7d6cae59f228136cf9a3dc22b1b43cf4760f3013 Construct the original empty native map and plugin vector.
+        fn new_checks() -> BackendChecks {
+            BackendChecks::default()
+        }
+        // verus-boundary 7da84d1cb85c45e1a4dbfb8bdf6379870edc436e627ae08d94958133df8ca34f Borrow the Path view of the allocated stage directory.
+        fn root(stage: &PathBuf) -> &std::path::Path {
+            stage.as_path()
+        }
+        // verus-boundary 0f1312bde026ad53bb2ee756f2be58e9900c7cb8f28614f8ae7c10d056a97f8d Fetch the worker snapshot via checked_modules for the supplied DAG.
+        fn modules(&mut self, dag: &Value) -> Result<Value> {
+            crate::compiler_workers::runtime::checked_modules(dag)
+        }
+        // verus-boundary e46533e6bd73f6b7892dd269634671c705214580525549079d5d0454ee0553e6 Join the native selected path and forward stage_selected with its verification flag.
+        fn extract(
+            &mut self,
+            copy: &Self::Dir,
+            work: &Self::Dir,
+            result: &Value,
+            verify: bool,
+        ) -> Result<PathBuf> {
+            let root = work.join("selected");
+            stage_selected(copy, &root, result, verify)?;
+            Ok(root)
+        }
+        // verus-boundary 88f9a4608910845082f277cc1c552de63343cec138a96bd70dfcef87b5b47685 Bind the accumulated backend checks to the original scratch directory and Lake reader.
+        fn verify(&mut self, work: &Self::Dir, checks: BackendChecks) -> Result<()> {
+            checks.verify(work)
+        }
+        // verus-boundary 9728762cc65dc3f1534d0c5845db9fa3de09b246bdad44ea4559b6ed4624afb0 Invoke the original atomic rename with NOREPLACE and preserve its OS error.
+        fn rename(&mut self, root: &Self::Dir, dest: &Self::Dir) -> Result<()> {
+            use rustix::fs::{CWD, RenameFlags, renameat_with};
+            Ok(renameat_with(CWD, root, CWD, dest, RenameFlags::NOREPLACE)?)
+        }
     }
 
     #[cfg(test)]
@@ -11403,6 +11621,227 @@ pub mod runtime {
                 ))
             }
         }
+
+        #[derive(Default)]
+        pub(super) struct BackendLog(Vec<String>);
+        impl BackendIo<Value> for BackendLog {
+            type Root = str;
+            fn strip<'a>(text: &'a str, tail: &str) -> Option<&'a str> {
+                text.strip_suffix(tail)
+            }
+            fn read_sidecar(&mut self, root: &str, path: &str) -> Result<Vec<u8>> {
+                assert_eq!(root, "stage");
+                assert_eq!(
+                    path,
+                    format!(
+                        "{}.hash",
+                        ["lib/lean/A.olean", "lib/lean/A.ilean", "ir/A.c"][self.0.len()]
+                    )
+                );
+                Ok(b"0123456789abcdef".to_vec())
+            }
+            fn record_hash(&mut self, root: &str, path: &str, digest: &str) {
+                assert_eq!((root, digest), ("stage", "0123456789abcdef"));
+                self.0.push(path.into());
+            }
+            fn read_trace(&mut self, root: &str, path: &str) -> Result<Value> {
+                assert_eq!((root, path), ("stage", "lib/lean/A.trace"));
+                Ok(
+                    json!({"outputs":{"o":["0123456789abcdef.olean"],"i":"0123456789abcdef.ilean","c":"0123456789abcdef.c"}}),
+                )
+            }
+            fn record_plugin(&mut self, _: &str, _: &str) {
+                panic!("unexpected plugin")
+            }
+        }
+        impl Inspection<Value> for InstallLog {
+            type Checks = BackendLog;
+            type Stage = String;
+            fn new_checks() -> BackendLog {
+                BackendLog::default()
+            }
+            fn root(stage: &String) -> &str {
+                stage
+            }
+            fn modules(&mut self, dag: &Value) -> Result<Value> {
+                self.record("snapshot".into())?;
+                let snapshot = if self.calls.len() == 1 { "first" } else { "second" };
+                Ok(dag[snapshot].clone())
+            }
+            fn extract(
+                &mut self,
+                copy: &str,
+                work: &str,
+                result: &Value,
+                verify: bool,
+            ) -> Result<String> {
+                assert_eq!((copy, work, verify), ("copy", "work", true));
+                assert_eq!(result["skipped"], json!(["B"]));
+                assert_eq!(
+                    result["selected"]
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .collect::<Vec<_>>(),
+                    ["A"]
+                );
+                self.record("stage A".into())?;
+                Ok("stage".into())
+            }
+            fn verify(&mut self, work: &str, checks: BackendLog) -> Result<()> {
+                assert_eq!(work, "work");
+                assert_eq!(checks.0, ["lib/lean/A.olean", "lib/lean/A.ilean", "ir/A.c"]);
+                self.record("Lake".into())
+            }
+            fn rename(&mut self, root: &str, dest: &str) -> Result<()> {
+                assert_eq!((root, dest), ("stage", "live"));
+                self.record("rename".into())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl ArchiveCase {
+        fn staged() -> Self {
+            let mut case = Self::new();
+            case.candidates = true;
+            case.manifest.get_mut("A").unwrap()["paths"] = json!([
+                "lib/lean/A.trace",
+                "lib/lean/A.olean",
+                "lib/lean/A.olean.hash",
+                "lib/lean/A.ilean",
+                "lib/lean/A.ilean.hash",
+                "ir/A.c",
+                "ir/A.c.hash"
+            ]);
+            case.traces.insert(
+                b"lib/lean/A.trace".to_vec(),
+                TraceOutputs {
+                    multi: false,
+                    ir: false,
+                    signature: false,
+                    bitcode: false,
+                },
+            );
+            case.dag["first"] = case.modules.clone();
+            case.dag["second"] = case.modules.clone();
+            case.dag["second"]["A"]["conditional_backends"] = json!(true);
+            case.dag["second"]["A"]["shared_builds"] = json!([]);
+            case
+        }
+        fn inspect(
+            &self,
+            io: &mut install_fixture::InstallLog,
+            dest: Option<&str>,
+            restore: bool,
+        ) -> Result<Value> {
+            let verify = inspect_verification::<Value>(dest.is_some(), Some(self.verify))?;
+            selected_files(
+                io,
+                &ArchiveQuery {
+                    candidates: self.candidates,
+                    verify,
+                    seeds: &self.seeds,
+                    traces: &self.traces,
+                    manifest: &self.manifest,
+                    owners: &self.owners,
+                    fallbacks: &self.fallbacks,
+                    owner: "z",
+                    host: env::consts::DLL_EXTENSION,
+                },
+                &self.dag,
+                &self.names,
+                "digest",
+                "source",
+                "copy",
+                "work",
+                dest,
+                restore,
+            )
+        }
+    }
+
+    #[test]
+    fn worker_archive_inspection_request_and_snapshot() -> Result<()> {
+        use install_fixture::InstallLog;
+        assert_eq!(
+            inspect_verification::<Value>(true, None)
+                .unwrap_err()
+                .to_string(),
+            "missing stage request"
+        );
+        assert!(!inspect_verification::<Value>(false, None)?);
+        let mut c = ArchiveCase::staged();
+        let mut io = InstallLog::default();
+        let all = c.inspect(&mut io, None, false)?;
+        assert_eq!(all["selected"].as_object().unwrap().len(), 2);
+        assert_eq!(io.calls, ["snapshot", "checkout source"]);
+        io.calls.clear();
+        c.verify = true;
+        let checked = c.inspect(&mut io, None, false)?;
+        assert_eq!(checked["skipped"], json!(["B"]));
+        assert_eq!(io.calls, ["snapshot", "checkout source"]);
+        io.calls.clear();
+        c.verify = false;
+        c.candidates = false;
+        assert_eq!(
+            c.inspect(&mut io, Some("live"), true)
+                .unwrap_err()
+                .to_string(),
+            "invalid compiler outputs for B"
+        );
+        assert_eq!(io.calls, ["snapshot"]);
+        io.calls.clear();
+        c.candidates = true;
+        c.manifest.remove("A");
+        assert_eq!(
+            c.inspect(&mut io, Some("live"), true)
+                .unwrap_err()
+                .to_string(),
+            "requested member missing from archive"
+        );
+        assert_eq!(io.calls, ["snapshot"]);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_inspection_checkout_and_first_error() -> Result<()> {
+        use install_fixture::InstallLog;
+        let c = ArchiveCase::staged();
+        for restore in [false, true] {
+            let mut io = InstallLog::default();
+            let result = c.inspect(&mut io, Some("live"), restore)?;
+            assert_eq!(result["skipped"], json!(["B"]));
+            let mut expected = vec!["snapshot", "stage A", "snapshot", "Lake"];
+            if restore {
+                assert_eq!(result["restored"], json!({"A":[]}));
+                expected.extend([
+                    "read ir/A.c false",
+                    "read ir/A.c.hash false",
+                    "read lib/lean/A.ilean false",
+                    "read lib/lean/A.ilean.hash false",
+                    "read lib/lean/A.olean false",
+                    "read lib/lean/A.olean.hash false",
+                    "read lib/lean/A.trace true",
+                    "checkout source",
+                    r#"install ["ir/A.c","ir/A.c.hash","lib/lean/A.ilean","lib/lean/A.ilean.hash","lib/lean/A.olean","lib/lean/A.olean.hash","lib/lean/A.trace"]"#,
+                ]);
+            } else {
+                assert!(result.get("restored").is_none());
+                expected.extend(["checkout source", "rename"]);
+            }
+            assert_eq!(io.calls, expected);
+            for n in 1..=expected.len() {
+                let mut io = InstallLog {
+                    fail_at: Some(n),
+                    ..InstallLog::default()
+                };
+                let err = c.inspect(&mut io, Some("live"), restore).unwrap_err();
+                assert_eq!(err.to_string(), format!("stopped at {}", expected[n - 1]));
+                assert_eq!(io.calls, &expected[..n]);
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -11608,7 +12047,7 @@ pub mod runtime {
         resolved: &ArchivePlan,
         key: &str,
         archive: &std::path::Path,
-        mut request: Option<RestoreRequest>,
+        request: Option<RestoreRequest>,
         destination: Option<(&OsString, bool)>,
         reports: Option<(&BTreeSet<&str>, &std::path::Path)>,
     ) -> Result<Value> {
@@ -11716,13 +12155,10 @@ pub mod runtime {
                 }
             }
         }
-        if destination.is_some() {
-            request
-                .as_mut()
-                .ok_or("missing stage request")?
-                .verify_outputs = true;
-        }
-        let verify = request.as_ref().is_some_and(|r| r.verify_outputs);
+        let verify = inspect_verification::<Value>(
+            destination.is_some(),
+            request.as_ref().map(|r| r.verify_outputs),
+        )?;
         let mut traces = BTreeMap::new();
         for entry in entries {
             let mut entry = entry?;
@@ -11768,42 +12204,33 @@ pub mod runtime {
             verify_checkout(&resolved.source)?;
             return Ok(json!({"members":files,"proofs":{}}));
         }
-        let result = match request {
-            Some(request) => selected_files(&request, &traces, resolved, key, &manifest, digest)?,
-            None => json!({"sha256":digest,"members":manifest}),
-        };
-        if let Some(dest) = destination {
-            use rustix::fs::{CWD, RenameFlags, renameat_with};
-            let root = stage.0.join("selected");
-            stage_selected(&copy, &root, &result, verify)?;
-            let modules = crate::compiler_workers::runtime::checked_modules(&resolved.dag)?;
-            let mut checks = BackendChecks::default();
-            for (name, files) in result["selected"].as_object().ok_or("missing selection")? {
-                checks.collect(
-                    &root,
-                    name,
-                    &manifest[name],
-                    modules[name]["conditional_backends"] == true,
-                    files,
-                )?;
-            }
-            checks.verify(&stage.0)?;
-            if restore {
-                return install_selected(
-                    &dest,
-                    &root,
-                    result,
-                    &manifest,
-                    &modules,
-                    &resolved.source,
-                );
-            }
+        let Some(request) = request else {
+            let result = json!({"sha256":digest,"members":manifest});
             verify_checkout(&resolved.source)?;
-            renameat_with(CWD, &root, CWD, dest, RenameFlags::NOREPLACE)?;
             return Ok(result);
-        }
-        verify_checkout(&resolved.source)?;
-        Ok(result)
+        };
+        selected_files(
+            &mut LocalInstall,
+            &ArchiveQuery {
+                candidates: request.candidates,
+                verify,
+                seeds: &request.lake_seeds,
+                traces: &traces,
+                manifest: &manifest,
+                owners: &resolved.owners,
+                fallbacks: &resolved.fallbacks,
+                owner: key,
+                host: env::consts::DLL_EXTENSION,
+            },
+            &resolved.dag,
+            &request.members,
+            digest,
+            &resolved.source,
+            &copy,
+            &stage.0,
+            destination.as_deref(),
+            restore,
+        )
     }
 
     #[derive(serde::Deserialize)]
