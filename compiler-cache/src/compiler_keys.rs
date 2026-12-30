@@ -2137,39 +2137,341 @@ pub mod runtime {
         restore_only: bool,
     }
 
+    type RowMap<V> = BTreeMap<String, V>;
+    type ReportIter<'a> = std::collections::btree_map::Iter<'a, String, String>;
+    type RowIter<'a, V> = std::collections::btree_map::Iter<'a, String, V>;
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type ReportPairs<'a>=Seq<(&'a String,&'a String)>;
+    type InputPairs<'a,V>=Seq<(&'a String,&'a V)>;
+    trait ScopeData:KeyData{
+        fn empty_reports()->(r:Reported) ensures r.deep_view()==Map::empty() && r@==Map::empty();
+        fn has_report(map:&Reported,name:&String)->(r:bool) ensures r==map.deep_view().contains_key(name@);
+        fn report_names(map:&Reported)->(r:Vec<&String>) ensures r@==Self::report_pairs(map).map_values(|p:(&String,&String)|p.0);
+        fn char_count(name:&String)->(r:usize) ensures r==name@.len();
+        spec fn report_pairs(map:&Reported)->ReportPairs;
+        spec fn reports_left<'a>(it:&ReportIter<'a>)->ReportPairs<'a>;
+        fn reports(map:&Reported)->(it:ReportIter<'_>) ensures Self::reports_left(&it)==Self::report_pairs(map),
+            Self::report_pairs(map).len()==map@.len(),
+            // The original usize sum requires the total scalar count including separators to fit.
+            subset_chars(Self::report_pairs(map),0)<=usize::MAX,
+            forall|i:int| 0<=i<Self::report_pairs(map).len() ==> ({
+                let (n,p)=#[trigger] Self::report_pairs(map)[i];
+                map.deep_view().contains_key(n@) && map.deep_view()[n@]==p@
+            });
+        fn next_report<'a>(it:&mut ReportIter<'a>)->(r:Option<(&'a String,&'a String)>)
+            ensures match r{
+                None=>Self::reports_left(old(it)).len()==0,
+                Some(row)=>Self::reports_left(old(it)).len()>0 && row==Self::reports_left(old(it))[0] &&
+                    Self::reports_left(final(it))==Self::reports_left(old(it)).drop_first(),
+            };
+        spec fn input_pairs(map:&RowMap<Self>)->InputPairs<Self>;
+        spec fn inputs_left<'a>(it:&RowIter<'a,Self>)->InputPairs<'a,Self>;
+        fn rows(map:&RowMap<Self>)->(it:RowIter<'_,Self>) ensures Self::inputs_left(&it)==Self::input_pairs(map);
+        fn next_row<'a>(it:&mut RowIter<'a,Self>)->(r:Option<(&'a String,&'a Self)>)
+            ensures match r{
+                None=>Self::inputs_left(old(it)).len()==0,
+                Some(row)=>Self::inputs_left(old(it)).len()>0 && row==Self::inputs_left(old(it))[0] &&
+                    Self::inputs_left(final(it))==Self::inputs_left(old(it)).drop_first(),
+            };
+        fn empty_graph()->(g:Self::Graph) ensures g.imports()==Map::empty();
+        fn add_edges(g:&mut Self::Graph,n:&String,deps:Vec<String>)
+            ensures final(g).imports()==old(g).imports().insert(n@,deps.deep_view());
+        fn names(&self)->(r:KeyResult<Self,Vec<String>>) ensures r==self.decoded_names();
+        spec fn decoded_names(&self)->KeyResult<Self,Vec<String>>;
+        fn graph_keys(g:&Self::Graph)->(ns:Roots) ensures ns.deep_view()==g.imports().dom();
+        fn has_root(ns:&Roots,n:&String)->(r:bool) ensures r==ns.deep_view().contains(n@);
+        fn add_report(rows:&mut Reported,n:&String,path:&String)
+            ensures final(rows).deep_view()==old(rows).deep_view().insert(n@,path@);
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait ScopeData: KeyData {
+        fn empty_reports() -> Reported;
+        fn has_report(map: &Reported, name: &String) -> bool;
+        fn report_names(map: &Reported) -> Vec<&String>;
+        fn char_count(name: &String) -> usize;
+        fn reports(map: &Reported) -> ReportIter<'_>;
+        fn next_report<'a>(it: &mut ReportIter<'a>) -> Option<(&'a String, &'a String)>;
+        fn rows(map: &RowMap<Self>) -> RowIter<'_, Self>;
+        fn next_row<'a>(it: &mut RowIter<'a, Self>) -> Option<(&'a String, &'a Self)>;
+        fn empty_graph() -> Self::Graph;
+        fn add_edges(g: &mut Self::Graph, n: &String, deps: Vec<String>);
+        fn names(&self) -> KeyResult<Self, Vec<String>>;
+        fn graph_keys(g: &Self::Graph) -> Roots;
+        fn has_root(ns: &Roots, n: &String) -> bool;
+        fn add_report(rows: &mut Reported, n: &String, path: &String);
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl ScopeData for Value {
+        // verus-boundary a367c136135fe84a03c5668a9c371e9bad00b8351b5d8d92dac7639a587ab1fb Construct an empty ordered map for the reported module names.
+        fn empty_reports() -> Reported {
+            Reported::new()
+        }
+        // verus-boundary 6d9a11a4de652d4cc01e276e519e0c3b40a222d4181dd883e1f13838cc6ced23 Observe native report membership by the supplied key.
+        fn has_report(map: &Reported, name: &String) -> bool {
+            map.contains_key(name)
+        }
+        // verus-boundary e4dd6150875795af2695f83f7360f201415f9b097399ab7835caa64a9317c6dc Collect borrowed selected names in native map order.
+        fn report_names(map: &Reported) -> Vec<&String> {
+            map.keys().collect()
+        }
+        // verus-boundary f0bf23665a6979e2ba3d398cdb0e316f04f31341ff897126de34d446e1453829 Count Unicode scalars in the native UTF-8 string.
+        fn char_count(name: &String) -> usize {
+            name.chars().count()
+        }
+        // verus-boundary 89a723b59d0e72f24d544413e4bb5ea3819356aab8eda012bf849e029ec8a3a7 Borrow the native ordered report map iterator. Assume the original sum of Unicode scalar counts and one separator per name fits usize.
+        fn reports(map: &Reported) -> ReportIter<'_> {
+            map.iter()
+        }
+        // verus-boundary bab81ff6bdc07d3195b4d2f4148c313e6013844a7f35c16fd6ec3eb348469b73 Advance the native report iterator by one borrowed name and path.
+        fn next_report<'a>(it: &mut ReportIter<'a>) -> Option<(&'a String, &'a String)> {
+            it.next()
+        }
+        // verus-boundary b373b8ad4b297b7f03e8cb146b961f31453d431af05f4571dd969f4fff11deb8 Borrow the native ordered input row map iterator.
+        fn rows(map: &RowMap<Self>) -> RowIter<'_, Self> {
+            map.iter()
+        }
+        // verus-boundary 8ba79cae3337e20723ad3f7d72e4995789dad61d88f042db46d0462112ee74a0 Observe the next borrowed input name and row, preserving map order.
+        fn next_row<'a>(it: &mut RowIter<'a, Self>) -> Option<(&'a String, &'a Self)> {
+            it.next()
+        }
+        // verus-boundary 2638d307fc5e7036dec41fa99b4d6587378f148747a2d871aab05dedae85f5a7 Construct the empty BTreeMap used for the report dependency graph.
+        fn empty_graph() -> Self::Graph {
+            BTreeMap::new()
+        }
+        // verus-boundary aadcc4459625fff6a388a52fb47a74296da76857ce4b7e73f7c234245277444d Store the decoded dependency vector under its original name without reordering.
+        fn add_edges(g: &mut Self::Graph, n: &String, deps: Vec<String>) {
+            g.insert(n.clone(), deps);
+        }
+        // verus-boundary a331993e2f34b1e72e518d3bc062ff8110275a11d671b4a8f903fa9f1690c839 Deserialize the supplied dependency or report input list as the original vector of strings.
+        fn names(&self) -> Result<Vec<String>> {
+            Ok(serde_json::from_value(self.clone())?)
+        }
+        // verus-boundary 76039aa543914590f962f9b1c83dc7a8543419eeffc3e01e0dcc17b1028138c7 Clone the native dependency graph keys into the original ordered set.
+        fn graph_keys(g: &Self::Graph) -> Roots {
+            g.keys().cloned().collect()
+        }
+        // verus-boundary 13dce6901604eecd2359e5917b3c68b791a28c8f61fcec22fc08033205686bc7 Observe membership of the supplied name in the native ordered set.
+        fn has_root(ns: &Roots, n: &String) -> bool {
+            ns.contains(n)
+        }
+        // verus-boundary 614c575c8e2bb68164a1b8ca7c34c3d6120a0a844018515a43ac4326d040a9f1 Insert the given native module name and path into the selected report map.
+        fn add_report(rows: &mut Reported, n: &String, path: &String) {
+            rows.insert(n.clone(), path.clone());
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn report_graph_rows<V:ScopeData>(rows:InputPairs<V>,g:Imports)->KeyResult<V,Imports>
+        decreases rows.len()
+    {
+        if rows.len()==0{Ok(g)}
+        else{match rows[0].1.at("deps"@).decoded_names(){
+            Err(e)=>Err(e),
+            Ok(names)=>report_graph_rows(rows.drop_first(),g.insert(rows[0].0@,names.deep_view())),
+        }}
+    }
+    spec fn all_reported(rows:ReportPairs,g:Imports)->bool
+        decreases rows.len()
+    {
+        rows.len()==0 || (g.contains_key(rows[0].0@) && all_reported(rows.drop_first(),g))
+    }
+    spec fn chosen_rows(rows:ReportPairs,wanted:Set<Name>,selected:Map<Name,Name>)->Map<Name,Name>
+        decreases rows.len()
+    {
+        if rows.len()==0{selected}
+        else{
+            let (n,p)=rows[0];
+            chosen_rows(rows.drop_first(),wanted,if wanted.contains(n@){selected.insert(n@,p@)}else{selected})
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        report_graph_rows(V::input_pairs(rows),Map::empty())==match out{Err(e)=>Err(e),Ok(g)=>Ok(g.imports())},
+    ))]
+    fn report_graph<V: ScopeData>(rows: &RowMap<V>) -> KeyResult<V, V::Graph> {
+        let mut graph = V::empty_graph();
+        let mut it = V::rows(rows);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant report_graph_rows(V::inputs_left(&it),graph.imports())==report_graph_rows(V::input_pairs(rows),Map::empty()),
+            decreases V::inputs_left(&it).len(),
+        ))]
+        loop {
+            let Some((name, row)) = V::next_row(&mut it) else {
+                return Ok(graph);
+            };
+            let deps = row.field("deps").names()?;
+            V::add_edges(&mut graph, name, deps);
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==all_reported(V::report_pairs(rows),graph.imports())))]
+    fn reported_known<V: ScopeData>(rows: &Reported, graph: &V::Graph) -> bool {
+        let mut it = V::reports(rows);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant all_reported(V::reports_left(&it),graph.imports())==all_reported(V::report_pairs(rows),graph.imports()),
+            decreases V::reports_left(&it).len(),
+        ))]
+        loop {
+            let Some((name, _)) = V::next_report(&mut it) else {
+                return true;
+            };
+            if !graph.contains(name) {
+                return false;
+            }
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out.deep_view()==chosen_rows(V::report_pairs(rows),wanted.deep_view(),Map::empty()),
+    ))]
+    fn select_reports<V: ScopeData>(rows: &Reported, wanted: &Roots) -> Reported {
+        let mut selected = V::empty_reports();
+        let mut it = V::reports(rows);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant chosen_rows(V::reports_left(&it),wanted.deep_view(),selected.deep_view())==chosen_rows(V::report_pairs(rows),wanted.deep_view(),Map::empty()),
+            decreases V::reports_left(&it).len(),
+        ))]
+        loop {
+            let Some((name, path)) = V::next_report(&mut it) else {
+                return selected;
+            };
+            if V::has_root(wanted, name) {
+                V::add_report(&mut selected, name, path);
+            }
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn root_choice<G:ReadyGraph>(graph:&G,requested:&Option<Roots>,wanted:Set<Name>)->bool{
+        match *requested{
+            None=>wanted==graph.imports().dom(),
+            Some(names)=>{
+                let start=names.deep_view().intersect(graph.imports().dom());
+                covers(graph.imports(),start,wanted) && minimal(graph.imports(),start,wanted)
+            }
+        }
+    }
+    spec fn reached<V:ScopeData>(graph:&V::Graph,reported:&Reported,requested:&Option<Roots>,out:KeyResult<V,Roots>)->bool{
+        match derived(graph){
+            Err(e)=>out==Err(e),
+            Ok(_)=>if !all_reported(V::report_pairs(reported),graph.imports()){
+                out==Err(V::Graph::message("reported module is outside the compiler release"@))
+            }else{
+                all_known(graph.imports()) && (out matches Ok(roots) && root_choice(graph,requested,roots.deep_view()))
+            }
+        }
+    }
+    spec fn subset_chars(items:ReportPairs,total:nat)->nat
+        decreases items.len()
+    {
+        if items.len()==0{total}
+        else{subset_chars(items.drop_first(),total+items[0].0@.len()+1)}
+    }
+    proof fn count_bound(items:ReportPairs,k:nat)
+        ensures subset_chars(items,k)>=k,
+        decreases items.len()
+    {if items.len()>0{count_bound(items.drop_first(),k+items[0].0@.len()+1);}}
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        reached::<V>(graph,reported,requested,out),
+        out.is_ok() ==> all_known(graph.imports()),
+    ))]
+    fn wanted_reports<V: ScopeData>(
+        graph: &V::Graph,
+        reported: &Reported,
+        requested: &Option<Roots>,
+    ) -> KeyResult<V, Roots> {
+        dependency_order(graph)?;
+        if !reported_known::<V>(reported, graph) {
+            return Err(V::Graph::error(
+                "reported module is outside the compiler release",
+            ));
+        }
+        match requested {
+            Some(names) => Ok(import_closure(graph, names)),
+            None => Ok(V::graph_keys(graph)),
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out.deep_view()==names.deep_view().intersect(selected.deep_view().dom()),
+    ))]
+    fn selected_roots<V: ScopeData>(names: &Roots, selected: &Reported) -> Roots {
+        let mut roots = Roots::new();
+        let mut it = V::Graph::roots(names);
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_sets_equal!(roots.deep_view(),Set::<Name>::empty());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant roots.deep_view().union(refs(V::Graph::remaining(&it)).to_set().intersect(selected.deep_view().dom()))==names.deep_view().intersect(selected.deep_view().dom()),
+            decreases V::Graph::remaining(&it).len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<(Seq<&String>, Set<Name>)> =
+                verus_exec_expr!(Ghost((V::Graph::remaining(&it), roots.deep_view())));
+            let Some(name) = V::Graph::next_root(&mut it) else {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    vstd::assert_sets_equal!(roots.deep_view(),names.deep_view().intersect(selected.deep_view().dom()));
+                }
+                return roots;
+            };
+            if V::has_report(selected, name) {
+                V::Graph::insert(&mut roots, name);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let rest=refs(V::Graph::remaining(&it));
+                broadcast use vstd::seq_lib::lemma_seq_concat_contains_all_elements;
+                assert(refs(prev@.0).drop_first()==rest);
+                assert(refs(prev@.0)[0]==name@);
+                assert(refs(prev@.0)==seq![name@]+rest);
+                vstd::assert_sets_equal!(refs(prev@.0).to_set(),rest.to_set().insert(name@));
+                let allowed=selected.deep_view().dom();
+                vstd::assert_sets_equal!(roots.deep_view().union(rest.to_set().intersect(allowed)),
+                    prev@.1.union(refs(prev@.0).to_set().intersect(allowed)));
+            }
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        match out{
+            Some(xs)=>requested && 0<subset_chars(V::report_pairs(selected),0)<64000 &&
+                xs@==V::report_pairs(selected).map_values(|p:(&String,&String)|p.0),
+            None=>!requested || subset_chars(V::report_pairs(selected),0)==0 || subset_chars(V::report_pairs(selected),0)>=64000,
+        },
+    ))]
+    fn report_subset<V: ScopeData>(selected: &Reported, requested: bool) -> Option<Vec<&String>> {
+        let mut it = V::reports(selected);
+        let mut count = 0usize;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant subset_chars(V::report_pairs(selected),0)<=usize::MAX,subset_chars(V::reports_left(&it),count as nat)==subset_chars(V::report_pairs(selected),0),
+            decreases V::reports_left(&it).len(),
+        ))]
+        loop {
+            let Some((name, _)) = V::next_report(&mut it) else {
+                return if explicit_subset(requested, count) {
+                    Some(V::report_names(selected))
+                } else {
+                    None
+                };
+            };
+            let chars = V::char_count(name);
+            #[cfg(verus_keep_ghost)]
+            proof! {count_bound(V::reports_left(&it),(count+chars+1) as nat);}
+            count += chars + 1;
+        }
+    }
     #[cfg(not(verus_keep_ghost))]
     fn resolve_scope(mut req: Scope<Value>, checkout: bool) -> Result<Value> {
         let reported = req.reported.unwrap_or_default();
-        let mut graph = BTreeMap::new();
-        for (name, row) in &req.targets {
-            graph.insert(name.clone(), serde_json::from_value(row["deps"].clone())?);
-        }
-        dependency_order(&graph)?;
-        if !reported.keys().all(|name| graph.contains_key(name)) {
-            return Err("reported module is outside the compiler release".into());
-        }
-        let mut wanted = match &req.requested {
-            Some(names) => import_closure(&graph, names),
-            None => graph.keys().cloned().collect(),
+        let graph = report_graph(&req.targets)?;
+        let mut wanted = wanted_reports::<Value>(&graph, &reported, &req.requested)?;
+        let mut selected = select_reports::<Value>(&reported, &wanted);
+        let roots = match &req.requested {
+            Some(names) => selected_roots::<Value>(names, &selected),
+            None => Roots::new(),
         };
-        let select = |names: &BTreeSet<String>| -> BTreeMap<String, String> {
-            reported
-                .iter()
-                .filter(|(name, _)| names.contains(*name))
-                .map(|(n, p)| (n.clone(), p.clone()))
-                .collect()
-        };
-        let mut selected = select(&wanted);
-        let roots: BTreeSet<_> = req
-            .requested
-            .iter()
-            .flatten()
-            .filter(|n| selected.contains_key(*n))
-            .cloned()
-            .collect();
-        let count = selected.keys().map(|n| n.chars().count() + 1).sum();
-        let subset = explicit_subset(req.requested.is_some(), count)
-            .then(|| selected.keys().collect::<Vec<_>>());
+        let subset = report_subset::<Value>(&selected, req.requested.is_some());
         let mut output = json!({"subset":subset,"roots":roots,"wanted":wanted,"selected":selected});
         if needs_workspace(checkout, selected.len()) {
             let args = match subset {
@@ -2222,7 +2524,7 @@ pub mod runtime {
                     }
                 }
                 wanted.extend(import_closure(&graph, scope));
-                selected = select(&wanted);
+                selected = select_reports::<Value>(&reported, &wanted);
             }
             let mut missing = Vec::new();
             for (name, path) in &selected {
@@ -4303,5 +4605,75 @@ pub mod runtime {
         assert_eq!(error(&projection), "invalid report path");
         projection["selected"] = json!({});
         assert_eq!(error(&projection), "missing compiler targets");
+    }
+    #[cfg(test)]
+    fn scope_input(input: Value) -> Result<Value> {
+        resolve_scope(serde_json::from_value(input)?, false)
+    }
+    #[cfg(test)]
+    #[test]
+    fn scope_checks_decode_then_missing_edges_then_cycles_before_registration() {
+        let mut data = json!({"targets":{"A":{"deps":["A"]},"B":{"deps":["absent"]},"C":{"deps":7}},"reported":{"missing":"path"}});
+        let error = |v: &Value| scope_input(v.clone()).unwrap_err().to_string();
+        assert_eq!(
+            error(&data),
+            serde_json::from_value::<Vec<String>>(json!(7))
+                .unwrap_err()
+                .to_string()
+        );
+        data["targets"]["C"]["deps"] = json!([]);
+        assert_eq!(error(&data), "missing dependency: absent");
+        data["targets"]["B"]["deps"] = json!([]);
+        assert_eq!(error(&data), "cycle in compiler dependencies");
+        data["targets"]["A"]["deps"] = json!([]);
+        assert_eq!(
+            error(&data),
+            "reported module is outside the compiler release"
+        );
+    }
+    #[cfg(test)]
+    #[test]
+    fn scope_selects_known_requested_closure_and_preserves_absent_versus_empty() {
+        let mut input = json!({"targets":{"A":{"deps":["B"],"key":"a"},"B":{"deps":[],"key":"b"},"C":{"deps":[],"key":"c"},"D":{"deps":[],"key":"d"},"E":{"deps":[],"key":"e"}},
+            "reported":{"A":"A.lean","B":"B.lean","C":"C.lean","E":"E.lean"},"requested":["A","absent"],"scope_roots":["A","absent"]});
+        assert_eq!(
+            scope_input(input.clone()).unwrap(),
+            json!({"subset":["A","B"],"roots":["A"],"wanted":["A","B"],"selected":{"A":"A.lean","B":"B.lean"}})
+        );
+        input["requested"] = Value::Null;
+        let all = scope_input(input.clone()).unwrap();
+        assert_eq!(
+            all,
+            json!({"subset":null,"roots":[],"wanted":["A","B","C","D","E"],"selected":input["reported"]})
+        );
+        input["requested"] = json!([]);
+        let none = scope_input(input).unwrap();
+        assert_eq!(none["selected"], json!({}));
+        assert_eq!(none["wanted"], json!([]));
+        assert_eq!(none["roots"], json!([]));
+        assert_eq!(none["subset"], Value::Null);
+    }
+    #[cfg(test)]
+    #[test]
+    fn scope_subset_counts_unicode_scalars_and_one_separator_per_name() {
+        for length in [63998, 63999, 64000] {
+            let name = "α".repeat(length);
+            let input = json!({"targets":{(name.clone()):{"deps":[],"key":"long"}},
+                "reported":{(name.clone()):"long.lean"},"requested":[name]});
+            let out = scope_input(input).unwrap();
+            assert_eq!(
+                out["subset"],
+                if length == 63998 {
+                    json!([name])
+                } else {
+                    Value::Null
+                }
+            );
+        }
+        let mut names = Reported::from([("a".into(), "x".into()), ("β".repeat(63997), "y".into())]);
+        assert!(report_subset::<Value>(&names, true).is_none());
+        names.remove("a");
+        assert!(report_subset::<Value>(&names, true).is_some());
+        assert!(report_subset::<Value>(&names, false).is_none());
     }
 }
