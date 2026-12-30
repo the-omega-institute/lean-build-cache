@@ -533,16 +533,210 @@ fn build_plugins<V: PluginOrder, W: PluginBuild>(
     Ok(())
 }
 
+use crate::module_promotion::receipt_metadata;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+const BAD_SHA: &str = "invalid sha256";
+const MISSING_SIZE: &str = "missing compiler cache size";
+const BAD_ADDRESS: &str = "invalid late compiler address";
+const ACTIONS: &str = "actions-cache";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Address:ReleaseRow {
+    spec fn unsigned(&self,key:Seq<char>)->Option<u64>;
+    spec fn addressed(self,version:Seq<char>,size:u64,sha:Seq<char>)->Self;
+    fn bytes(&self,key:&str)->(n:Option<u64>) ensures n==self.unsigned(key@);
+    fn update(self,version:&str,size:u64,sha:&str)->(row:Self)
+        requires self.at("cache_id"@).as_name() is Some,
+        ensures row==self.addressed(version@,size,sha@),
+            row.unsigned("bytes"@)==Some(size),
+            row.at("version"@).as_name()==Some(version),
+            row.at("sha256"@).as_name()==Some(sha),
+            forall|k:Seq<char>| k!="version"@ && k!="bytes"@ && k!="sha256"@ ==>
+                #[trigger] row.item(k)==self.item(k);
+}
+
+spec fn admitted(size:u64,sha:Seq<u8>)->bool{
+    size>0 && sha.len()==64 && forall|j:int| 0<=j<64 ==>
+        (48<=(#[trigger] sha[j])<=57 || 97<=sha[j]<=102)
+}
+spec fn checked_address<V:Address>(row:V,data:&V)->Result<V,V::Fault>{
+    match data.at("sha256"@).as_name(){
+        None=>Err(V::diagnostic(BAD_SHA@)),
+        Some(sha)=>match data.unsigned("bytes"@){
+            None=>Err(V::diagnostic(MISSING_SIZE@)),
+            Some(n)=>if admitted(n,sha.spec_bytes()){
+                Ok(row.addressed(ACTIONS@,n,sha@))
+            }else{Err(V::diagnostic(BAD_ADDRESS@))},
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Address: ReleaseRow {
+    fn bytes(&self, key: &str) -> Option<u64>;
+    fn update(self, version: &str, size: u64, sha: &str) -> Self;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires row.at("cache_id"@).as_name() is Some,
+    ensures out==checked_address(row,data),
+    out matches Ok(selected) ==> selected.at("version"@).as_name()==Some(ACTIONS)
+        && selected.unsigned("bytes"@)==data.unsigned("bytes"@)
+        && selected.at("sha256"@).as_name()==data.at("sha256"@).as_name()
+        && forall|k:Seq<char>| k!="version"@ && k!="bytes"@ && k!="sha256"@ ==>
+            #[trigger] selected.item(k)==row.item(k),
+))]
+fn apply_address<V: Address>(row: V, data: &V) -> Result<V, V::Fault> {
+    let Some(sha) = data.text_field("sha256") else {
+        return Err(V::problem(BAD_SHA));
+    };
+    let Some(n) = data.bytes("bytes") else {
+        return Err(V::problem(MISSING_SIZE));
+    };
+    if !receipt_metadata(true, n, sha.as_bytes()) {
+        return Err(V::problem(BAD_ADDRESS));
+    }
+    Ok(row.update(ACTIONS, n, sha))
+}
+
+struct LookupStatus<S, P> {
+    status: S,
+    code: Option<i32>,
+    ok: bool,
+    path: P,
+}
+#[cfg(verus_keep_ghost)]
+enum Notice<E, S> {
+    Sdk(E),
+    Status(S),
+}
+type Hit<V> = Result<Option<V>, <V as ReleaseRow>::Fault>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Lookup<V:Address>:Sized {
+    type Status;
+    type Path;
+    spec fn sdk_result(self,id:Seq<char>)->(Self,Hit<V>);
+    spec fn launched(self,id:Seq<char>)->(Self,Result<LookupStatus<Self::Status,Self::Path>,V::Fault>);
+    spec fn loaded(self,path:Self::Path)->(Self,Result<V,V::Fault>);
+    spec fn logged(self,reason:Notice<V::Fault,Self::Status>)->Self;
+    fn sdk(&mut self,id:&str)->(r:Hit<V>) ensures (*final(self),r)==old(self).sdk_result(id@);
+    fn script(&mut self,id:&str)->(r:Result<LookupStatus<Self::Status,Self::Path>,V::Fault>)
+        ensures (*final(self),r)==old(self).launched(id@);
+    fn read(&mut self,path:Self::Path)->(r:Result<V,V::Fault>)
+        ensures (*final(self),r)==old(self).loaded(path);
+    fn warn_sdk(&mut self,error:V::Fault)
+        ensures *final(self)==old(self).logged(Notice::Sdk(error));
+    fn warn_script(&mut self,status:Self::Status)
+        ensures *final(self)==old(self).logged(Notice::Status(status));
+}
+
+spec fn response<V:Address,L:Lookup<V>>(io:L,id:Seq<char>,bound:bool)->(L,bool,Hit<V>){
+    if bound{
+        let (io,result)=io.sdk_result(id);
+        match result{
+            Ok(data)=>(io,true,Ok(data)),
+            Err(e)=>(io.logged(Notice::Sdk(e)),false,Ok(None)),
+        }
+    }else{
+        let (io,result)=io.launched(id);
+        match result{
+            Err(e)=>(io,true,Err(e)),
+            Ok(s)=>if s.code==Some(4){(io,true,Ok(None))}
+                else if !s.ok{(io.logged(Notice::Status(s.status)),false,Ok(None))}
+                else{
+                    let (io,r)=io.loaded(s.path);
+                    match r{
+                        Err(e)=>(io,true,Err(e)),
+                        Ok(data)=>(io,true,Ok(Some(data))),
+                    }
+                },
+        }
+    }
+}
+
+spec fn late<V:Address,L:Lookup<V>>(io:L,row:V,enabled:bool,bound:bool)->(L,bool,Hit<V>){
+    let key=row.at("cache_id"@).as_name();
+    if !enabled || key is None{(io,enabled,Ok(None))}else{
+        let (io,next,result)=response::<V,L>(io,key.unwrap()@,bound);
+        match result{
+            Ok(Some(data))=>match checked_address(row,&data){
+                Err(e)=>(io,next,Err(e)),
+                Ok(hit)=>(io,next,Ok(Some(hit))),
+            },
+            _=>(io,next,result),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Lookup<V: Address>: Sized {
+    type Status;
+    type Path;
+    fn sdk(&mut self, id: &str) -> Hit<V>;
+    fn script(&mut self, id: &str) -> Result<LookupStatus<Self::Status, Self::Path>, V::Fault>;
+    fn read(&mut self, path: Self::Path) -> Result<V, V::Fault>;
+    fn warn_sdk(&mut self,error:V::Fault);
+    fn warn_script(&mut self,status:Self::Status);
+}
+
+// A lookup outage turns off subsequent probes. A miss, including the
+// script's exit 4, leaves the next unit eligible for another lookup.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),*final(enabled),out)==late::<V,L>(*old(io),row,*old(enabled),bound),
+    !*old(enabled) ==> *final(io)==*old(io) && !*final(enabled) && out==Ok(None),
+    out is Err ==> *final(enabled),
+))]
+fn late_address<V: Address, L: Lookup<V>>(
+    row: V,
+    enabled: &mut bool,
+    bound: bool,
+    io: &mut L,
+) -> Hit<V> {
+    if !*enabled {
+        return Ok(None);
+    }
+    let Some(id) = row.text_field("cache_id") else {
+        return Ok(None);
+    };
+    let data = if bound {
+        match io.sdk(id) {
+            Ok(Some(data)) => data,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                *enabled = false;
+                io.warn_sdk(e);
+                return Ok(None);
+            }
+        }
+    } else {
+        let s = io.script(id)?;
+        if s.code == Some(4) {
+            return Ok(None);
+        }
+        if !s.ok {
+            *enabled = false;
+            io.warn_script(s.status);
+            return Ok(None);
+        }
+        io.read(s.path)?
+    };
+    Ok(Some(apply_address(row, &data)?))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
     use crate::compiler_receipts::runtime::{checked as receipts, pending_unit, restore_inputs};
-    use crate::module_promotion::{
-        receipt_metadata,
-        runtime::{
-            ArchivePlan, MemberRequest, Scratch, apply_restore, checked_compiler_plan, field,
-            plugin_paths, save_unit, share_snapshot, verify_checkout,
-        },
+    use crate::module_promotion::runtime::{
+        ArchivePlan, MemberRequest, Scratch, apply_restore, checked_compiler_plan, field,
+        plugin_paths, save_unit, share_snapshot, verify_checkout,
     };
     use crate::shard_plan::valid_name;
     use serde_json::{Value, json};
@@ -870,53 +1064,267 @@ pub mod runtime {
         super::build_roots(&mut Builder { modules, run }, roots)
     }
 
-    fn late_address(mut row: Value, enabled: &mut bool, dir: &Scratch) -> Result<Option<Value>> {
-        let Some(id) = row["cache_id"].as_str().filter(|_| *enabled) else {
-            return Ok(None);
-        };
-        let data: Value = if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
-            match crate::module_promotion::checkpoint_sdk::runtime::lookup(id) {
-                Ok(Some(data)) => data,
-                Ok(None) => return Ok(None),
-                Err(error) => {
-                    *enabled = false;
-                    eprintln!("Compiler cache lookup unavailable: {error}");
-                    return Ok(None);
-                }
-            }
-        } else {
-            let target = dir.0.join(id);
-            let status = Command::new("node")
-                .args([
-                    ".github/actions/lean-cache-shards/run.mjs",
-                    "compiler-cache-lookup",
-                    "unit",
-                    id,
-                ])
-                .arg(&target)
-                .stdout(Stdio::null())
-                .status()?;
-            if status.code() == Some(4) {
-                return Ok(None);
-            }
-            if !status.success() {
-                *enabled = false;
-                eprintln!("Compiler cache lookup unavailable: {status}");
-                return Ok(None);
-            }
-            serde_json::from_slice(&fs::read(target)?)?
-        };
-        let sha = field(&data, "sha256")?;
-        let bytes = data["bytes"]
-            .as_u64()
-            .ok_or("missing compiler cache size")?;
-        if !receipt_metadata(true, bytes, sha.as_bytes()) {
-            return Err("invalid late compiler address".into());
+    impl Address for Value {
+        // verus-boundary 6d00bf8d5aff268e91a80f713862cff4b10970b37f773de131e6e59a571f6fcb Observe the unsigned JSON value without substituting zero for a missing key.
+        fn bytes(&self, key: &str) -> Option<u64> {
+            self[key].as_u64()
         }
-        row["version"] = json!("actions-cache");
-        row["bytes"] = json!(bytes);
-        row["sha256"] = json!(sha);
-        Ok(Some(row))
+        // verus-boundary d92359d4130e94659da170187d6225ffbeb7baa984771ae46cb0762853249102 Write the three verified address fields into the native object with a string cache_id, preserving its other fields.
+        fn update(mut self, version: &str, size: u64, sha: &str) -> Self {
+            self["version"] = json!(version);
+            self["bytes"] = json!(size);
+            self["sha256"] = json!(sha);
+            self
+        }
+    }
+
+    struct CacheLookup<'a, S, R, F, W> {
+        root: &'a std::path::Path,
+        sdk: S,
+        run: R,
+        read: F,
+        warn: W,
+    }
+
+    impl<S, R, F, W> Lookup<Value> for CacheLookup<'_, S, R, F, W>
+    where
+        S: FnMut(&str) -> Result<Option<Value>>,
+        R: FnMut(&mut Command) -> std::io::Result<std::process::ExitStatus>,
+        F: FnMut(&std::path::Path) -> std::io::Result<Vec<u8>>,
+        W: FnMut(String),
+    {
+        type Path = PathBuf;
+        type Status = std::process::ExitStatus;
+        // verus-boundary b856f1e30a6564f24bbd6c1f000ecee4602b3e8b5f36b9fd2144d1335af80269 Delegate a single unit lookup to the bound checkpoint SDK.
+        fn sdk(&mut self, id: &str) -> Result<Option<Value>> {
+            (self.sdk)(id)
+        }
+        // verus-boundary c4cea90801ba65b6537613b144ec64d0ffa9f44ed186635926f27702989e80ea Pass the original lookup arguments and destination to the command boundary and observe its native exit status.
+        fn script(&mut self, id: &str) -> Result<LookupStatus<Self::Status, PathBuf>> {
+            let path = self.root.join(id);
+            let status = (self.run)(
+                Command::new("node")
+                    .args([
+                        ".github/actions/lean-cache-shards/run.mjs",
+                        "compiler-cache-lookup",
+                        "unit",
+                        id,
+                    ])
+                    .arg(&path)
+                    .stdout(Stdio::null()),
+            )?;
+            Ok(LookupStatus {
+                code: status.code(),
+                ok: status.success(),
+                status,
+                path,
+            })
+        }
+        // verus-boundary 2545f5b04970b8f0085de01635cf69ff165f768efe8578a756f6c7a2dc03d3f2 Read and deserialize the script output from the requested path with serde_json.
+        fn read(&mut self, path: PathBuf) -> Result<Value> {
+            Ok(serde_json::from_slice(&(self.read)(&path)?)?)
+        }
+        // verus-boundary 35bd35ecaf299f4bd7ad5f91bf1343ed9f5a6dcac6b8958ef2d785c8f0cedf4b Format the SDK error for the worker diagnostic stream.
+        fn warn_sdk(&mut self, error: Box<dyn std::error::Error>) {
+            (self.warn)(format!("Compiler cache lookup unavailable: {error}"));
+        }
+        // verus-boundary 08770ed70f062add4efe286095d8b337bcb74f024b8db6ef279165aea0a05310 Format the unsuccessful child status for the worker diagnostic stream.
+        fn warn_script(&mut self, status: Self::Status) {
+            (self.warn)(format!("Compiler cache lookup unavailable: {status}"));
+        }
+    }
+
+    #[test]
+    fn late_lookup_respects_the_sdk_switch_and_preserves_the_row() {
+        let row = json!({"key":"unchanged","cache_id":"id","version":"old","bytes":1,"sha256":"old","other":{"keep":true}});
+        let sha = "bc".repeat(32);
+        let mut calls = 0;
+        let mut log = Vec::new();
+        let mut enabled = false;
+        let mut io = CacheLookup {
+            root: std::path::Path::new("unused"),
+            sdk: |id: &str| -> Result<Option<Value>> {
+                calls += 1;
+                assert_eq!(id, "id");
+                match calls {
+                    1 => Ok(None),
+                    2 => Ok(Some(json!({"sha256":sha,"bytes":u64::MAX,"key":"ignored"}))),
+                    3 => Err("unavailable".into()),
+                    _ => panic!("disabled SDK was called"),
+                }
+            },
+            run: |_: &mut Command| -> std::io::Result<std::process::ExitStatus> {
+                panic!("unexpected script")
+            },
+            read: |_: &std::path::Path| -> std::io::Result<Vec<u8>> { panic!("unexpected read") },
+            warn: |s| log.push(s),
+        };
+        assert!(
+            late_address(row.clone(), &mut enabled, true, &mut io)
+                .unwrap()
+                .is_none()
+        );
+        enabled = true;
+        for missing in [json!({}), json!({"cache_id":null}), json!({"cache_id":31})] {
+            assert!(
+                late_address(missing, &mut enabled, true, &mut io)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(enabled);
+        }
+        assert!(
+            late_address(row.clone(), &mut enabled, true, &mut io)
+                .unwrap()
+                .is_none()
+        );
+        assert!(enabled);
+        let hit = late_address(row.clone(), &mut enabled, true, &mut io)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hit,
+            json!({"key":"unchanged","cache_id":"id","version":"actions-cache","bytes":u64::MAX,"sha256":sha,"other":{"keep":true}})
+        );
+        assert!(enabled);
+        assert!(
+            late_address(row.clone(), &mut enabled, true, &mut io)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!enabled);
+        assert!(
+            late_address(row, &mut enabled, true, &mut io)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(calls, 3);
+        assert_eq!(log, ["Compiler cache lookup unavailable: unavailable"]);
+    }
+
+    #[test]
+    fn late_lookup_rejects_invalid_metadata_in_wire_order() {
+        let sha = "f".repeat(64);
+        for (data, expected) in [
+            (json!({}), "invalid sha256"),
+            (json!({"sha256":false,"bytes":0}), "invalid sha256"),
+            (json!({"sha256":"bad"}), "missing compiler cache size"),
+            (
+                json!({"sha256":sha,"bytes":-1}),
+                "missing compiler cache size",
+            ),
+            (
+                json!({"sha256":sha,"bytes":"100"}),
+                "missing compiler cache size",
+            ),
+            (
+                json!({"sha256":sha,"bytes":0}),
+                "invalid late compiler address",
+            ),
+            (
+                json!({"sha256":"A".repeat(64),"bytes":1}),
+                "invalid late compiler address",
+            ),
+            (
+                json!({"sha256":"c".repeat(63),"bytes":1}),
+                "invalid late compiler address",
+            ),
+            (
+                json!({"sha256":"c".repeat(65),"bytes":1}),
+                "invalid late compiler address",
+            ),
+        ] {
+            assert_eq!(
+                apply_address(json!({"cache_id":"id"}), &data)
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    #[test]
+    fn late_script_distinguishes_misses_outages_and_read_errors() {
+        use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+        let sha = "a".repeat(64);
+        let row = json!({"cache_id":"id"});
+        for (code, file, err, disabled) in [
+            (Some(4), None, None, false),
+            (Some(12), None, None, true),
+            (None, None, Some("launch failed"), false),
+            (Some(0), None, Some("read failed"), false),
+            (Some(0), Some("!".to_owned()), Some("expected value"), false),
+            (
+                Some(0),
+                Some("{}".to_owned()),
+                Some("invalid sha256"),
+                false,
+            ),
+            (
+                Some(0),
+                Some(json!({"sha256":sha,"bytes":1}).to_string()),
+                None,
+                false,
+            ),
+        ] {
+            let mut enabled = true;
+            let mut log = Vec::new();
+            let mut commands = 0;
+            let mut reads = 0;
+            let mut io = CacheLookup {
+                root: std::path::Path::new("lookup"),
+                sdk: |_: &str| -> Result<Option<Value>> { panic!("unexpected SDK") },
+                run: |cmd: &mut Command| {
+                    commands += 1;
+                    assert_eq!(cmd.get_program(), "node");
+                    assert_eq!(
+                        cmd.get_args().collect::<Vec<_>>(),
+                        [
+                            ".github/actions/lean-cache-shards/run.mjs",
+                            "compiler-cache-lookup",
+                            "unit",
+                            "id",
+                            "lookup/id"
+                        ]
+                    );
+                    match code {
+                        Some(n) => Ok(ExitStatus::from_raw(n << 8)),
+                        None => Err(std::io::Error::other("launch failed")),
+                    }
+                },
+                read: |path: &std::path::Path| {
+                    reads += 1;
+                    assert_eq!(path, std::path::Path::new("lookup/id"));
+                    file.as_ref()
+                        .map(|s| s.as_bytes().to_vec())
+                        .ok_or_else(|| std::io::Error::other("read failed"))
+                },
+                warn: |s| log.push(s),
+            };
+            let result = late_address(row.clone(), &mut enabled, false, &mut io);
+            assert_eq!(enabled, !disabled);
+            match err {
+                Some(prefix) => assert!(result.unwrap_err().to_string().starts_with(prefix)),
+                None if code == Some(0) => assert_eq!(
+                    result.unwrap(),
+                    Some(json!({"cache_id":"id","version":"actions-cache","sha256":sha,"bytes":1}))
+                ),
+                None => assert!(result.unwrap().is_none()),
+            }
+            if disabled {
+                assert!(
+                    late_address(row.clone(), &mut enabled, false, &mut io)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(log, ["Compiler cache lookup unavailable: exit status: 12"]);
+            } else {
+                assert!(log.is_empty())
+            }
+            assert_eq!(commands, 1);
+            assert_eq!(reads, usize::from(code == Some(0)));
+        }
     }
 
     impl Selection for ArchivePlan {
@@ -1188,6 +1596,13 @@ pub mod runtime {
             dest.parent().ok_or("missing output parent")?,
             "lean-compiler-units",
         )?;
+        let mut lookup_io = CacheLookup {
+            root: &scratch.0,
+            sdk: crate::module_promotion::checkpoint_sdk::runtime::lookup,
+            run: Command::status,
+            read: |path: &std::path::Path| fs::read(path),
+            warn: |message: String| eprintln!("{message}"),
+        };
         let mut lookup = env::var("LEAN_COMPILER_UNIT_LOOKUP").as_deref() == Ok("1");
         let mut installed = Vec::new();
         let mut pinned = BTreeMap::new();
@@ -1229,7 +1644,12 @@ pub mod runtime {
             };
             let row = pending_unit(&plan, &rows, key)?;
             if members.iter().all(|name| !installed.contains(name)) {
-                if let Some(hit) = late_address(row.clone(), &mut lookup, &scratch)? {
+                if let Some(hit) = late_address(
+                    row.clone(),
+                    &mut lookup,
+                    option_env!("LEAN_CACHE_REPOSITORY").is_some(),
+                    &mut lookup_io,
+                )? {
                     let old = selected.owners.clone();
                     select_row(&mut selected, key, &hit, &members);
                     if install(&selected, &modules, &mut installed, &members, false, false)? {
