@@ -1,6 +1,7 @@
 //! Read import evidence without extracting archive paths into the checkout.
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+use crate::publication_policy::{equal_bytes, lowercase_hex};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (regular && !seen)
@@ -14,6 +15,194 @@ fn selected_entry(regular: bool, seen: bool) -> bool {
 ))]
 fn verified_module(valid_trace: bool, claimed: usize, verified: usize) -> bool {
     valid_trace && claimed > 0 && claimed == verified
+}
+
+const NIL: &str = "00000000000006bb";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+// JSON arrays are finite trees. Only their immediate children, not their
+// validity as trace rows, are supplied by the adapter.
+trait Trace: Sized {
+    spec fn children(&self) -> Option<&[Self]>;
+    spec fn string(&self) -> Option<&str>;
+    spec fn height(&self) -> nat;
+    fn array(&self) -> (a:Option<&[Self]>)
+        ensures a == self.children(),
+            a is Some ==> forall|i:int| 0 <= i < a.unwrap().len() ==>
+                (#[trigger] a.unwrap()@[i].height()) < self.height();
+    fn text(&self) -> (s:Option<&str>) ensures s == self.string();
+}
+spec fn lake_hash(bytes:Seq<u8>)->bool {
+    &&& bytes.len()==16
+    &&& forall|i:int| 0<=i<bytes.len() ==>
+        (('0' as u8) <= (#[trigger] bytes[i]) <= ('9' as u8)
+            || ('a' as u8) <= bytes[i] <= ('f' as u8))
+}
+spec fn fields<V:Trace>(v:&V)->Option<(&str,&V)> {
+    match v.children() {
+        Some(row) if row.len()==2 => match row@[0].string() {
+            Some(name) => Some((name,&row@[1])),
+            None => None,
+        },
+        _ => None,
+    }
+}
+spec fn trace_rows<V:Trace>(v:&V)->Option<&[V]> {
+    match v.children() {
+        Some(rows) if forall|i:int| 0 <= i < rows.len() ==> (#[trigger] fields(&rows@[i])) is Some => Some(rows),
+        _ => None,
+    }
+}
+spec fn unique_field<V:Trace>(rows:Seq<V>, name:Seq<u8>, found:Option<&V>)->Option<&V>
+    decreases rows.len()
+{
+    if rows.len()==0 { found }
+    else { match fields(&rows[0]) {
+        None => None,
+        Some((key,value)) => if key.spec_bytes()!=name { unique_field(rows.drop_first(),name,found) }
+            else if found is Some { None }
+            else { unique_field(rows.drop_first(),name,Some(value)) },
+    }}
+}
+spec fn lookup<V:Trace>(tree:&V, name:Seq<u8>)->Option<&V>{
+    match trace_rows(tree) {
+        Some(rows) => unique_field(rows@,name,None),
+        None => None,
+    }
+}
+spec fn nil<V:Trace>(v:&V)->bool {
+    v.string() is Some && v.string().unwrap().spec_bytes()==NIL.spec_bytes()
+}
+spec fn no_content<V:Trace>(v:&V)->bool
+    decreases v.height()
+{
+    nil(v) || match trace_rows(v) {
+        None => false,
+        Some(rows) => forall|i:int| 0<=i<rows.len() ==> {
+            let f = #[trigger] fields(&rows@[i]);
+            &&& f is Some
+            &&& f.unwrap().1.height()<v.height()
+            &&& no_content(f.unwrap().1)
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Trace: Sized {
+    fn array(&self) -> Option<&[Self]>;
+    fn text(&self) -> Option<&str>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok==lake_hash(s.spec_bytes())))]
+fn hash(s: &str) -> bool {
+    lowercase_hex(s.as_bytes(), 16)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out==fields(v), out is Some ==> out.unwrap().1.height() < v.height(),
+))]
+fn pair<V: Trace>(v: &V) -> Option<(&str, &V)> {
+    let row = v.array()?;
+    if row.len() != 2 {
+        return None;
+    }
+    Some((row[0].text()?, &row[1]))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out==trace_rows(v),
+    out is Some ==> forall|i:int| 0<=i<out.unwrap().len() ==>
+        (#[trigger] out.unwrap()@[i].height()) < v.height(),
+))]
+fn pairs<V: Trace>(v: &V) -> Option<&[V]> {
+    let rows = v.array()?;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i<=rows.len(), v.children()==Some(rows),
+            forall|j:int| 0<=j<i ==> (#[trigger] fields(&rows@[j])) is Some,
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        if pair(&rows[i]).is_none() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(fields(&rows@[i as int]) is None);
+                assert(!(forall|j:int| 0<=j<rows.len() ==> (#[trigger] fields(&rows@[j])) is Some));
+                assert(trace_rows(v)==None);
+            }
+            return None;
+        }
+        i += 1;
+    }
+    Some(rows)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out==lookup(tree,name.spec_bytes())))]
+fn section<'a, V: Trace>(tree: &'a V, name: &str) -> Option<&'a V> {
+    let rows = pairs(tree)?;
+    let mut found = None;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(rows@.skip(0)==rows@); }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i<=rows.len(),
+            unique_field(rows@.skip(i as int),name.spec_bytes(),found)==lookup(tree,name.spec_bytes()),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(rows@.skip(i as int)[0]==rows@[i as int]);
+            assert(rows@.skip(i as int).drop_first()==rows@.skip(i+1));
+        }
+        let (key, value) = pair(&rows[i])?;
+        if equal_bytes(key.as_bytes(), name.as_bytes()) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(value);
+        }
+        i += 1;
+    }
+    found
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok==nil(v)))]
+fn is_nil<V: Trace>(v: &V) -> bool {
+    match v.text() {
+        Some(s) => equal_bytes(s.as_bytes(), NIL.as_bytes()),
+        None => false,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok==no_content(v), decreases v.height()))]
+fn empty<V: Trace>(v: &V) -> bool {
+    if is_nil(v) {
+        return true;
+    }
+    let Some(rows) = pairs(v) else { return false };
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i<=rows.len(), trace_rows(v)==Some(rows), !nil(v),
+            forall|j:int| 0<=j<rows.len() ==> (#[trigger] rows@[j].height()) < v.height(),
+            forall|j:int| 0<=j<i ==> {
+                let f = #[trigger] fields(&rows@[j]);
+                &&& f is Some
+                &&& f.unwrap().1.height() < v.height()
+                &&& no_content(f.unwrap().1)
+            },
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        let Some((_, value)) = pair(&rows[i]) else { return false };
+        if !empty(value) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 const FAILED_READER: &str = "Lake hash reader failed";
@@ -150,7 +339,6 @@ pub mod runtime {
     };
 
     const PARTS: [&str; 5] = ["olean", "olean.server", "olean.private", "ir.sig", "ir"];
-    const NIL: &str = "00000000000006bb";
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
     #[derive(Deserialize)]
@@ -172,28 +360,15 @@ pub mod runtime {
         modules: BTreeMap<String, Module>,
     }
 
-    fn hash(s: &str) -> bool {
-        s.len() == 16
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    }
-
-    fn pairs(v: &Value) -> Option<&[Value]> {
-        let rows = v.as_array()?;
-        rows.iter()
-            .all(|r| {
-                r.as_array()
-                    .is_some_and(|r| r.len() == 2 && r[0].is_string())
-            })
-            .then_some(rows)
-    }
-    fn section<'a>(tree: &'a Value, name: &str) -> Option<&'a Value> {
-        let mut rows = pairs(tree)?.iter().filter(|v| v[0] == name);
-        let row = rows.next()?;
-        rows.next().is_none().then_some(&row[1])
-    }
-    fn empty(v: &Value) -> bool {
-        v == NIL || pairs(v).is_some_and(|rows| rows.iter().all(|r| empty(&r[1])))
+    impl Trace for Value {
+        // verus-boundary 3100da0050f8d22cbeb2d5b8ae6c31b4b95d8847e0c528ef6aaec2bbcf31c4ff Borrow serde_json array elements as a slice of strictly smaller subtrees.
+        fn array(&self) -> Option<&[Self]> {
+            self.as_array().map(Vec::as_slice)
+        }
+        // verus-boundary 1f5b57213b2f67e600a05d87a866be48001338d1fa65887283ab8ac22de3f865 Borrow the optional string stored by serde_json without converting other value types.
+        fn text(&self) -> Option<&str> {
+            self.as_str()
+        }
     }
     fn edges(v: &Value, modern: bool) -> Option<Vec<Value>> {
         if v == NIL {
@@ -639,5 +814,62 @@ pub mod runtime {
         }
         let error = invoke("ok", &[255]).0.unwrap_err();
         assert!(error.downcast_ref::<std::string::FromUtf8Error>().is_some());
+    }
+
+    #[test]
+    fn trace_sections_require_pairs_and_unique_keys() {
+        let root = json!([["deps", 1], ["x", 2], ["x", 3], ["libs", null]]);
+        assert_eq!(section(&root, "deps"), Some(&json!(1)));
+        assert_eq!(section(&root, "x"), None);
+        assert_eq!(section(&root, "libs"), Some(&Value::Null));
+        assert!(section(&root, "absent").is_none());
+        assert!(section(&json!([["deps", 1], ["deps", 1]]), "deps").is_none());
+        assert_eq!(section(&json!([["", 1], ["λ", 2]]), "λ"), Some(&json!(2)));
+        for malformed in [
+            json!(true),
+            json!([]),
+            json!(["key"]),
+            json!(["k", 1, 2]),
+            json!([2, null]),
+        ] {
+            let invalid = json!([["deps", 1], malformed]);
+            assert!(pairs(&invalid).is_none());
+            assert!(section(&invalid, "deps").is_none());
+        }
+        assert!(pairs(&Value::Null).is_none());
+        assert_eq!(pairs(&json!([])).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn trace_empty_checks_every_descendant_and_exact_lake_hash() {
+        assert!(hash("0123456789abcdef"));
+        assert!(hash("00000000000006bb"));
+        for bad in [
+            "",
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "0123456789abcdeF",
+            "0123456789abcdeg",
+            "00000000000006bb\n",
+            "0123456789abcdλ",
+        ] {
+            assert!(!hash(bad), "{bad:?}");
+        }
+        assert!(empty(&json!([])));
+        assert!(empty(&json!("00000000000006bb")));
+        let mut tree = json!([["leaf", "00000000000006bb"], ["leaf", []]]);
+        for _ in 0..20 {
+            tree = json!([["a", NIL], ["b", tree]]);
+        }
+        assert!(empty(&tree));
+        for child in [
+            json!("00000000000006bc"),
+            json!(""),
+            json!(null),
+            json!([["x"]]),
+            json!([["x", NIL], ["y", false]]),
+        ] {
+            assert!(!empty(&json!([["a", tree], ["b", [["deeper", child]]]])));
+        }
     }
 }
