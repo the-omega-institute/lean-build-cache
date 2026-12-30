@@ -927,6 +927,68 @@ fn report<S: Output>(s: &mut S, files: Sources, seen: Names) -> ResultOf<S, S::V
     Ok(s.assign(value, "modules", modules))
 }
 
+const USAGE: &str = "usage: report-utility-workspace [--targets MODULES]";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Arguments:Output{
+    type Arg;
+    spec fn utf(arg:&Self::Arg)->Option<&str>;
+    fn matches(arg:&Self::Arg,expected:&str)->(b:bool)
+        ensures b==match Self::utf(arg){Some(t)=>t@==expected@,None=>false};
+    fn unicode(arg:&Self::Arg)->(r:Option<&str>) ensures r==Self::utf(arg);
+    spec fn tokens(s:Text)->Set<Text>;
+    fn roots(s:&str)->(r:Roots<'_>) ensures r.deep_view()==Self::tokens(s@);
+    fn empty(roots:&Roots<'_>)->(b:bool) ensures b==(roots.deep_view()==Set::<Text>::empty());
+}
+spec fn workspace_result<S:Arguments>(s:S,args:Seq<S::Arg>)->(S,ResultOf<S,S::Value>){
+    if args.len()==0{
+        let (s,r)=captured::<S>(s,false);
+        match r{Err(e)=>(s,Err(e)),Ok(files)=>s.parsed(files)}
+    }else if args.len()!=2 || !(S::utf(&args[0]) matches Some(flag) && flag@=="--targets"@){
+        (s,Err(S::failure(USAGE@)))
+    }else{
+        match S::utf(&args[1]){
+            None=>(s,Err(S::failure("invalid targets"@))),
+            Some(names)=>{
+                let roots=S::tokens(names@);
+                if roots==Set::<Text>::empty(){(s,Err(S::failure("no targets"@)))}
+                else{
+                    let (s,r)=scoped_result::<S>(s,roots);
+                    match r{Err(e)=>(s,Err(e)),Ok((files,seen))=>reported::<S>(s,files,seen)}
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Arguments: Output {
+    type Arg;
+    fn matches(arg: &Self::Arg, expected: &str) -> bool;
+    fn unicode(arg: &Self::Arg) -> Option<&str>;
+    fn roots(s: &str) -> Roots<'_>;
+    fn empty(roots: &Roots<'_>) -> bool;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(s),out)==workspace_result::<S>(*old(s),args@)))]
+fn workspace<S: Arguments>(s: &mut S, args: &[S::Arg]) -> ResultOf<S, S::Value> {
+    if args.is_empty() {
+        let files = capture(s, false)?;
+        return s.parse(files);
+    }
+    if args.len() != 2 || !S::matches(&args[0], "--targets") {
+        return Err(S::error(USAGE));
+    }
+    let Some(names) = S::unicode(&args[1]) else {
+        return Err(S::error("invalid targets"));
+    };
+    let roots = S::roots(names);
+    if S::empty(&roots) {
+        return Err(S::error("no targets"));
+    }
+    let (files, seen) = scoped(s, &roots)?;
+    report(s, files, seen)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1151,18 +1213,28 @@ pub mod runtime {
             v
         }
     }
-    pub(crate) fn workspace(args: &[OsString]) -> Result<Value> {
-        let targets = match args {
-            [] => return read(capture(&mut Native, false)?),
-            [flag, names] if flag == "--targets" => names.to_str().ok_or("invalid targets")?,
-            _ => return Err("usage: report-utility-workspace [--targets MODULES]".into()),
-        };
-        let roots: BTreeSet<_> = targets.split_whitespace().collect();
-        if roots.is_empty() {
-            return Err("no targets".into());
+    impl Arguments for Native {
+        type Arg = OsString;
+        // verus-boundary 89bfd756f855875903b663be1f15ebcc84317c62f6bde71f4a81b7585547823d Compare an OS argument directly with the supplied UTF-8 flag using std equality.
+        fn matches(arg: &Self::Arg, expected: &str) -> bool {
+            arg == expected
         }
-        let (files, seen) = scoped(&mut Native, &roots)?;
-        report(&mut Native, files, seen)
+        // verus-boundary 7cb22f45d964870ecc0d3c077a1889baf84af09d34ab4d34208236d70cf1a636 Borrow the OS argument as UTF-8 via OsStr::to_str without lossy conversion.
+        fn unicode(arg: &Self::Arg) -> Option<&str> {
+            arg.to_str()
+        }
+        // verus-boundary 04ccee46efcd2f8099ac6dbf154808d6ab86f05f82883aed6c0410bab3fafde4 Use str::split_whitespace and the native BTreeSet to collect distinct borrowed words.
+        fn roots(s: &str) -> Roots<'_> {
+            s.split_whitespace().collect()
+        }
+        // verus-boundary 38a60aed32c1d41583ccac9f0c7577cd01289dd1d5b214ee2d3f84a4afdc14df Observe emptiness of the native set of borrowed roots.
+        fn empty(roots: &Roots<'_>) -> bool {
+            roots.is_empty()
+        }
+    }
+    // verus-boundary 96d54880055bf7fb710c690cdf6caeabcc4be6c7914ca0396f2de8a5198a4d27 Forward the unchanged OS argument slice to the verified workspace implementation with native operations.
+    pub(crate) fn workspace(args: &[OsString]) -> Result<Value> {
+        super::workspace(&mut Native, args)
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
@@ -1179,6 +1251,7 @@ pub mod runtime {
     }
     #[cfg(test)]
     mod tests {
+        use super::super::workspace as request;
         use super::*;
         #[derive(Default)]
         struct Mock {
@@ -1887,6 +1960,85 @@ pub mod runtime {
                 "missing claim"
             );
             assert_eq!(s.calls, ["parse"]);
+        }
+        impl Arguments for Mock {
+            type Arg = OsString;
+            fn matches(arg: &Self::Arg, expected: &str) -> bool {
+                Native::matches(arg, expected)
+            }
+            fn unicode(arg: &Self::Arg) -> Option<&str> {
+                Native::unicode(arg)
+            }
+            fn roots(s: &str) -> Roots<'_> {
+                Native::roots(s)
+            }
+            fn empty(roots: &Roots<'_>) -> bool {
+                Native::empty(roots)
+            }
+        }
+        #[test]
+        fn workspace_without_arguments_reads_unscoped_sources_without_a_modules_field() {
+            let mut s = checkout(&["D5/A.lean", "Reg/Q.lean", "Trureturing.lean"]);
+            s.texts = vec!["broken", "source"].into_iter().collect();
+            let value = request(&mut s, &[]).unwrap();
+            assert_eq!(
+                value,
+                json!({"files":{"D5/A.lean":"broken","Trureturing.lean":"source"}})
+            );
+            assert_eq!(s.calls[1], "git false D5 Trureturing.lean :(glob)Meta/*");
+            assert_eq!(s.calls.last().unwrap(), "parse");
+            assert!(!s.calls.iter().any(|c| c == "sort" || c == "open 1 Q.lean"));
+        }
+        #[test]
+        fn workspace_checks_arity_flag_utf8_and_empty_targets_before_opening_root() {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = OsString::from_vec(vec![0xff]);
+            let usage = "usage: report-utility-workspace [--targets MODULES]";
+            for (args, msg) in [
+                (vec!["--targets".into()], usage),
+                (vec!["--targets".into(), bad.clone(), "extra".into()], usage),
+                (vec!["--Targets".into(), bad.clone()], usage),
+                (vec![bad.clone(), "Z".into()], usage),
+                (vec!["--targets".into(), bad], "invalid targets"),
+                (
+                    vec!["--targets".into(), "\t \u{2003}\n".into()],
+                    "no targets",
+                ),
+            ] {
+                let mut s = Mock {
+                    fail: Some("root"),
+                    ..Default::default()
+                };
+                assert_eq!(request(&mut s, &args).unwrap_err().to_string(), msg);
+                assert!(s.calls.is_empty());
+            }
+        }
+        #[test]
+        fn workspace_scopes_distinct_words_and_never_falls_back_on_target_failure() {
+            let mut s = checkout(&["D5/A.lean", "D5/B.lean", "D5/C.lean", "Reg/Q.lean"]);
+            let value = request(
+                &mut s,
+                &["--targets".into(), " Reg.Q\u{2003}D5.A\nReg.Q ".into()],
+            )
+            .unwrap();
+            assert_eq!(
+                value,
+                json!({"files":{"D5/A.lean":"text\r\n","Reg/Q.lean":"text\r\n"},"modules":["D5.A","Reg.Q"]})
+            );
+            assert_eq!(
+                &s.calls[s.calls.len() - 3..],
+                ["parse", "sort", "assign modules"]
+            );
+            let mut s = checkout(&["D5/A.lean"]);
+            s.fail = Some("parse");
+            assert_eq!(
+                request(&mut s, &["--targets".into(), "Z B".into()])
+                    .unwrap_err()
+                    .to_string(),
+                "missing target B"
+            );
+            assert_eq!(s.calls.iter().filter(|c| *c == "root").count(), 1);
+            assert!(!s.calls.iter().any(|c| c == "parse"));
         }
     }
 }
