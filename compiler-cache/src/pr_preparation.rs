@@ -456,6 +456,79 @@ pub mod runtime {
         }
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait History:Sized{
+        spec fn entries(&self)->Seq<Self>;
+        spec fn sha(&self)->Option<Seq<char>>;
+        spec fn merge_base(&self)->Option<Seq<char>>;
+        fn commits(&self)->(r:&[Self]) ensures r@==self.entries();
+        fn commit(&self)->(r:Option<&str>) ensures (match r{Some(s)=>Some(s@),None=>None})==self.sha();
+        fn common(&self)->(r:Option<&str>) ensures (match r{Some(s)=>Some(s@),None=>None})==self.merge_base();
+    }
+    spec fn in_history<H:History>(history:&H,ancestor:&str,target:&str)->Option<bool>{
+        let rows=history.entries();
+        if rows.len()==0 || rows[0].sha()!=Some(target@){None}
+        else{Some(exists|i:int|0<=i<rows.len() && #[trigger] rows[i].sha()==Some(ancestor@))}
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait History: Sized {
+        fn commits(&self) -> &[Self];
+        fn commit(&self) -> Option<&str>;
+        fn common(&self) -> Option<&str>;
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+        ok==(actual matches Some(s) && s@==expected@),
+    ))]
+    fn named(actual: Option<&str>, expected: &str) -> bool {
+        match actual {
+            Some(v) => v == expected,
+            None => false,
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==in_history(history,ancestor,target),))]
+    fn scan<H: History>(history: &H, ancestor: &str, target: &str) -> Option<bool> {
+        let commits = history.commits();
+        if commits.is_empty() || !named(commits[0].commit(), target) {
+            return None;
+        }
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant commits@==history.entries(),0<commits.len(),i<=commits.len(),
+                commits@[0].sha()==Some(target@),
+                forall|j:int|0<=j<i ==> #[trigger] commits@[j].sha()!=Some(ancestor@),
+            decreases commits.len()-i,
+        ))]
+        while i < commits.len() {
+            if named(commits[i].commit(), ancestor) {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(in_history(history,ancestor,target)==Some(true));}
+                return Some(true);
+            }
+            i += 1;
+        }
+        Some(false)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl History for Value {
+        // verus-boundary 0a90eec1d6c035f0a91498ebcb7cee334ffe1bbea5671526a1e7f7889b80ab34 Borrow the serde array or an empty slice for a non-array. Both empty and non-array fail the same head check.
+        fn commits(&self) -> &[Self] {
+            self.as_array().map_or(&[], Vec::as_slice)
+        }
+        // verus-boundary 3dc979c3ed002d33816bf2e6e7bb925e4293a1b37efd9317368649969fc5d0bd Read the optional string at the sha field of this history row.
+        fn commit(&self) -> Option<&str> {
+            self["sha"].as_str()
+        }
+        // verus-boundary a2449c3fd1509ed7c8c194a066890eade98d48a46280d267ed4d77ac77190953 Read the optional string at merge_base_commit.sha from the comparison reply.
+        fn common(&self) -> Option<&str> {
+            self["merge_base_commit"]["sha"].as_str()
+        }
+    }
+
     #[cfg(not(verus_keep_ghost))]
     fn require_ancestor(
         repo: &str,
@@ -471,21 +544,13 @@ pub mod runtime {
             repo,
             &format!("commits?sha={target}&per_page=100"),
         )?;
-        let commits = history
-            .as_array()
-            .ok_or("commit history does not bind the protected target")?;
-        require(
-            commits.first().is_some_and(|c| c["sha"] == target),
-            "commit history does not bind the protected target",
-        )?;
-        if commits.iter().any(|c| c["sha"] == ancestor) {
-            return Ok(());
+        match scan(&history, ancestor, target) {
+            None => return Err("commit history does not bind the protected target".into()),
+            Some(true) => return Ok(()),
+            Some(false) => {}
         }
         let comparison = api(&mut Native, repo, &format!("compare/{ancestor}...{target}"))?;
-        Ok(require(
-            comparison["merge_base_commit"]["sha"] == ancestor,
-            reason,
-        )?)
+        Ok(require(named(comparison.common(), ancestor), reason)?)
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -937,6 +1002,31 @@ pub mod runtime {
                 assert_eq!(api(&mut io, "R/P", "path").unwrap_err().to_string(), msg);
             }
             assert_eq!(io.received, ["repos/R/P/path"; 2]);
+        }
+        #[test]
+        fn history_requires_the_first_commit_to_be_the_protected_target_even_when_ancestor_is_present()
+         {
+            for page in [
+                json!({}),
+                json!([]),
+                json!([{"sha":"base"},{"sha":"target"}]),
+                json!([{"sha":42},{"sha":"base"}]),
+            ] {
+                assert_eq!(scan(&page, "base", "target"), None);
+            }
+        }
+        #[test]
+        fn history_distinguishes_a_late_match_from_a_bound_page_requiring_comparison() {
+            let mut page = json!([{"sha":"target"},null,{},{"sha":"Base"}]);
+            assert_eq!(scan(&page, "target", "target"), Some(true));
+            assert_eq!(scan(&page, "base", "target"), Some(false));
+            page.as_array_mut().unwrap().push(json!({"sha":"base"}));
+            assert_eq!(scan(&page, "base", "target"), Some(true));
+            assert!(!named(json!({"merge_base_commit":{"sha":2}}).common(), "2"));
+            assert!(named(
+                json!({"merge_base_commit":{"sha":"a"}}).common(),
+                "a"
+            ));
         }
     }
 }
