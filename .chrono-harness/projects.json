@@ -423,6 +423,8 @@
             "compiler_workers::runtime::tool_pin_covers_each_lake_input_and_hashes_the_ordered_union_once",
             "compiler_workers::runtime::capture_preserves_the_schedule_and_binds_only_selected_tool_sources",
             "compiler_workers::runtime::capture_stops_before_later_targets_and_pin_reads_on_invalid_inputs",
+            "compiler_archive::runtime::lake_reader_joins_before_reporting_write_or_status_errors",
+            "compiler_archive::runtime::lake_reader_preserves_file_order_and_requires_one_line_per_input",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
             "--exact"
