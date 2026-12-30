@@ -343,6 +343,8 @@
             "trureturing-lean-cache-fetch",
             "--",
             "tests::final_checkout_check_refuses_changed_report_selection",
+            "artifact_facet_tests::facet_targets_and_restore_arguments",
+            "artifact_facet_tests::facet_steps_stop_at_first_failure",
             "checks_the_tag_and_checkout_before_addressed_routing",
             "selects_the_numeric_release_operation_budget",
             "package_tests::installs_exact_adapter_names_bytes_and_order",
