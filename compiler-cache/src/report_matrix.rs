@@ -1586,6 +1586,136 @@ fn dimensions<V: ReportValue>(plan: &V, source: &str) -> Check<V, (usize, usize)
     Ok((lanes, shards))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Storage<V:ReportValue>:Runner<V>+Publisher<V>{
+    type File;
+    spec fn staged(dir:Self::Path)->Self::Path;
+    spec fn created(self,path:Self::Path)->(Self,Check<V,Self::File>);
+    spec fn written(self,file:Self::File,data:Text)->(Self,Check<V,Self::File>);
+    spec fn synced(self,file:Self::File)->(Self,Check<V,()>);
+    spec fn checked(self,source:Text)->(Self,Check<V,()>);
+    spec fn renamed(self,path:Self::Path,dir:Self::Path,name:Text)->(Self,Check<V,()>);
+    spec fn removed(self,path:Self::Path)->Self;
+    fn partial(dir:&Self::Path)->(p:Self::Path) ensures p==Self::staged(*dir);
+    fn create(&mut self,path:&Self::Path)->(r:Check<V,Self::File>) ensures (*final(self),r)==old(self).created(*path);
+    fn write_line(&mut self,file:Self::File,data:&str)->(r:Check<V,Self::File>) ensures (*final(self),r)==old(self).written(file,data@);
+    fn sync_close(&mut self,file:Self::File)->(r:Check<V,()>) ensures (*final(self),r)==old(self).synced(file);
+    fn verify(&mut self,source:&str)->(r:Check<V,()>) ensures (*final(self),r)==old(self).checked(source@);
+    fn rename(&mut self,path:&Self::Path,dir:&Self::Path,name:&str)->(r:Check<V,()>) ensures (*final(self),r)==old(self).renamed(*path,*dir,name@);
+    fn cleanup(&mut self,path:&Self::Path) ensures *final(self)==old(self).removed(*path);
+}
+spec fn install_result<V:ReportValue,C:Storage<V>>(c:C,dir:C::Path,path:C::Path,source:Text,plan:V,layout:V)->(C,Check<V,()>){
+    let (c,first)=c.checked(source);
+    match first{
+        Err(e)=>(c,Err(e)),
+        Ok(())=>{
+            let (c,published)=c.published(plan,layout);
+            match published{
+                Err(e)=>(c,Err(e)),
+                Ok(())=>{
+                    let (c,last)=c.checked(source);
+                    match last{
+                        Err(e)=>(c,Err(e)),
+                        Ok(())=>c.renamed(path,dir,"module-plan.json"@)
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn saved_file<V:ReportValue,C:Storage<V>>(c:C,file:C::File,path:C::Path,dir:C::Path,data:Text,source:Text,plan:V,layout:V)->(C,Check<V,()>){
+    let (c,write)=c.written(file,data);
+    match write{
+        Err(e)=>(c,Err(e)),
+        Ok(open)=>{
+            let (c,sync)=c.synced(open);
+            match sync{
+                Err(e)=>(c,Err(e)),
+                Ok(())=>install_result::<V,C>(c,dir,path,source,plan,layout)
+            }
+        }
+    }
+}
+spec fn persisted<V:ReportValue,C:Storage<V>>(c:C,dir:C::Path,data:Text,source:Text,plan:V,layout:V)->(C,Check<V,()>){
+    let path=C::staged(dir);
+    let (c,r)=c.created(path);
+    match r{
+        Err(e)=>(c,Err(e)),
+        Ok(file)=>{
+            let (c,saved)=saved_file::<V,C>(c,file,path,dir,data,source,plan,layout);
+            match saved{Err(e)=>(c.removed(path),Err(e)),Ok(())=>(c,Ok(()))}
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Storage<V: ReportValue>: Runner<V> + Publisher<V> {
+    type File;
+    fn partial(dir: &Self::Path) -> Self::Path;
+    fn create(&mut self, path: &Self::Path) -> Check<V, Self::File>;
+    fn write_line(&mut self, file: Self::File, data: &str) -> Check<V, Self::File>;
+    fn sync_close(&mut self, file: Self::File) -> Check<V, ()>;
+    fn verify(&mut self, source: &str) -> Check<V, ()>;
+    fn rename(&mut self, path: &Self::Path, dir: &Self::Path, name: &str) -> Check<V, ()>;
+    fn cleanup(&mut self, path: &Self::Path);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(c),r)==install_result::<V,C>(*old(c),*dir,*path,source@,*plan,*result.at("layout"@))
+))]
+fn install_plan<V: ReportValue, C: Storage<V>>(
+    c: &mut C,
+    dir: &C::Path,
+    path: &C::Path,
+    source: &str,
+    plan: &V,
+    result: &V,
+) -> Check<V, ()> {
+    c.verify(source)?;
+    c.publish_layout(plan, result.field("layout"))?;
+    c.verify(source)?;
+    c.rename(path, dir, "module-plan.json")
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(c),r)==saved_file::<V,C>(*old(c),file,*path,*dir,data@,source@,*plan,*result.at("layout"@))
+))]
+fn write_plan<V: ReportValue, C: Storage<V>>(
+    c: &mut C,
+    file: C::File,
+    path: &C::Path,
+    dir: &C::Path,
+    data: &str,
+    source: &str,
+    plan: &V,
+    result: &V,
+) -> Check<V, ()> {
+    let file = c.write_line(file, data)?;
+    c.sync_close(file)?;
+    install_plan(c, dir, path, source, plan, result)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(c),r)==persisted::<V,C>(*old(c),*dir,data@,source@,*plan,*result.at("layout"@))
+))]
+fn persist<V: ReportValue, C: Storage<V>>(
+    c: &mut C,
+    dir: &C::Path,
+    data: &str,
+    source: &str,
+    plan: &V,
+    result: &V,
+) -> Check<V, ()> {
+    let partial = C::partial(dir);
+    let file = c.create(&partial)?;
+    let saved = write_plan(c, file, &partial, dir, data, source, plan, result);
+    match saved {
+        Err(e) => {
+            c.cleanup(&partial);
+            Err(e)
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1946,33 +2076,50 @@ pub mod runtime {
             Ok(crate::compiler_keys::runtime::checkout_targets()?.0)
         }
     }
+    impl Storage<Value> for Native {
+        type File = fs::File;
+        // verus-boundary 6c8d684e8ee0769930935f02735aafb19123e8cb2685cd20593036a0e5e7ffc4 Construct the existing process-specific partial name in the selected directory.
+        fn partial(dir: &Self::Path) -> Self::Path {
+            dir.join(format!("module-plan.{}.partial", std::process::id()))
+        }
+        // verus-boundary 6f0c12e7bc135128d7f6ce85d1b603924865f0b656959b266fcd3da8d4af6482 Open a new file exclusively without replacing another writer's partial.
+        fn create(&mut self, path: &Self::Path) -> Result<Self::File> {
+            Ok(fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(path)?)
+        }
+        // verus-boundary 8877c40b744cf19386b243a8690a72c6ea532ecb209ec3dee4fa33045bf3aca8 Write the supplied wire document and one newline, returning the same open file.
+        fn write_line(&mut self, mut file: Self::File, data: &str) -> Result<Self::File> {
+            use std::io::Write;
+            writeln!(file, "{data}")?;
+            Ok(file)
+        }
+        // verus-boundary 4f0139c2e919aebc18c238124eaac338064e9ebedd157a89545f74e6e3695f3e Synchronize the native handle and release it on return, including on error.
+        fn sync_close(&mut self, file: Self::File) -> Result<()> {
+            file.sync_all().map_err(Into::into)
+        }
+        // verus-boundary d95dcb13524e355f43d67087b235ff56c0e8a778ce688132355519e3f6f70c51 Use the existing checkout verifier with the originally captured source.
+        fn verify(&mut self, source: &str) -> Result<()> {
+            crate::module_promotion::runtime::verify_checkout(source)
+        }
+        // verus-boundary cb0d7ded3db00c8054fb2d6cf4abdcee49aa0017b6a3edc2964bca8818908241 Rename the partial in place to the supplied final file name.
+        fn rename(&mut self, path: &Self::Path, dir: &Self::Path, name: &str) -> Result<()> {
+            fs::rename(path, dir.join(name)).map_err(Into::into)
+        }
+        // verus-boundary f4e1495695f625489349fcf0f7b85ebf40af6a1c6eb277f4a70386af6c0e74c6 Attempt removal of this partial, retaining the earlier failure.
+        fn cleanup(&mut self, path: &Self::Path) {
+            let _ = fs::remove_file(path);
+        }
+    }
     fn checkout_plan() -> Result<Value> {
-        use crate::module_promotion::runtime::{publish_report_layout, verify_checkout};
         use std::{env, io::Write};
         let (source, dir, input) = checkout_input::<Value, _>(&mut Native)?;
         let result = observed::<Value, _>(&mut Native, input)?;
         let plan = &result["plan"];
         let (lanes, shards) = dimensions(plan, &source)?;
-        let bytes = crate::staged_compiler::runtime::wire_json(plan)?;
-        let partial = dir.join(format!("module-plan.{}.partial", std::process::id()));
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&partial)?;
-        let persist = (|| -> Result<()> {
-            writeln!(file, "{bytes}")?;
-            file.sync_all()?;
-            drop(file);
-            verify_checkout(&source)?;
-            publish_report_layout(plan, &result["layout"])?;
-            verify_checkout(&source)?;
-            fs::rename(&partial, dir.join("module-plan.json"))?;
-            Ok(())
-        })();
-        if persist.is_err() {
-            let _ = fs::remove_file(&partial);
-        }
-        persist?;
+        let bytes = Native.wire(plan)?;
+        persist(&mut Native, &dir, &bytes, &source, plan, &result)?;
         if let Some(output) = env::var_os("GITHUB_OUTPUT").filter(|s| !s.is_empty()) {
             let mut file = fs::OpenOptions::new()
                 .create(true)
@@ -2872,6 +3019,7 @@ pub mod runtime {
             manifest: Option<(String, String)>,
             published: Value,
             encoded: Value,
+            data: String,
         }
         impl Workspace {
             fn new() -> Self {
@@ -2891,6 +3039,7 @@ pub mod runtime {
                     manifest: Some(("m".into(), "v1".into())),
                     published: Value::Null,
                     encoded: Value::Null,
+                    data: String::new(),
                 }
             }
             fn request(&self) -> Checkout {
@@ -3353,6 +3502,100 @@ pub mod runtime {
             assert_eq!(dimensions(&p, "s").unwrap(), (20, 21));
             p["lanes"] = json!(vec![0; 21]);
             assert!(dimensions(&p, "s").is_err());
+        }
+        impl Storage<Value> for Workspace {
+            type File = String;
+            fn partial(dir: &String) -> String {
+                format!("{dir}/module-plan.123.partial")
+            }
+            fn create(&mut self, path: &String) -> Result<String> {
+                assert_eq!(path, "/tmp/job/module-plan.123.partial");
+                self.event("create")?;
+                Ok(path.clone())
+            }
+            fn write_line(&mut self, file: String, data: &str) -> Result<String> {
+                assert_eq!(file, "/tmp/job/module-plan.123.partial");
+                self.event("write")?;
+                self.data = format!("{data}\n");
+                Ok(file)
+            }
+            fn sync_close(&mut self, file: String) -> Result<()> {
+                assert_eq!(file, "/tmp/job/module-plan.123.partial");
+                self.event("sync")
+            }
+            fn verify(&mut self, source: &str) -> Result<()> {
+                assert_eq!(source, self.input["source"]);
+                let second = self.events.iter().any(|e| e == "verify before");
+                self.event(if second {
+                    "verify after"
+                } else {
+                    "verify before"
+                })
+            }
+            fn rename(&mut self, path: &String, dir: &String, name: &str) -> Result<()> {
+                assert_eq!(path, "/tmp/job/module-plan.123.partial");
+                assert_eq!(dir, "/tmp/job");
+                assert_eq!(name, "module-plan.json");
+                self.event("rename")
+            }
+            fn cleanup(&mut self, path: &String) {
+                assert_eq!(path, "/tmp/job/module-plan.123.partial");
+                self.events.push("cleanup".into());
+            }
+        }
+        fn save(w: &mut Workspace) -> Result<()> {
+            let result = json!({"plan":{"id":1},"layout":{"id":2}});
+            persist(
+                w,
+                &"/tmp/job".to_string(),
+                "wire",
+                &"a".repeat(40),
+                &result["plan"],
+                &result,
+            )
+        }
+        #[test]
+        fn persist_never_removes_an_unowned_partial_or_a_successfully_renamed_file() {
+            let mut w = Workspace::new();
+            w.fail = Some("create");
+            assert_eq!(save(&mut w).unwrap_err().to_string(), "create");
+            assert_eq!(w.events, ["create"]);
+            w.fail = None;
+            w.events.clear();
+            save(&mut w).unwrap();
+            assert_eq!(
+                w.events,
+                [
+                    "create",
+                    "write",
+                    "sync",
+                    "verify before",
+                    "publish",
+                    "verify after",
+                    "rename"
+                ]
+            );
+            assert_eq!(w.data, "wire\n");
+            assert_eq!(w.published, json!({"plan":{"id":1},"layout":{"id":2}}));
+        }
+        #[test]
+        fn persist_returns_each_first_error_and_removes_only_its_new_partial() {
+            let steps = [
+                "create",
+                "write",
+                "sync",
+                "verify before",
+                "publish",
+                "verify after",
+                "rename",
+            ];
+            for i in 1..steps.len() {
+                let mut w = Workspace::new();
+                w.fail = Some(steps[i]);
+                assert_eq!(save(&mut w).unwrap_err().to_string(), steps[i]);
+                assert_eq!(w.events[..=i], steps[..=i]);
+                assert_eq!(&w.events[i + 1..], ["cleanup"]);
+            }
         }
     }
 }
