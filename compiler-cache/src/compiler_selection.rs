@@ -1463,6 +1463,173 @@ fn keep_shard<V: OwnerRows>(key: &String, members: &[String], cold: &Names, owne
     true
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait History:OwnerRows {
+    spec fn integer(&self)->Option<i64>;
+    fn signed(&self)->(n:Option<i64>) ensures n==self.integer();
+    fn same(&self,other:&Self)->(b:bool) ensures b==self.equal_json(other);
+    fn prior<'a>(rows:&'a Documents<Self>,name:&str)->(r:Option<&'a Self>)
+        ensures r==Self::read(rows,name@);
+}
+
+spec fn previous_row<'a,V:History>(base:&V,prior:&'a Documents<V>,name:Name)->Option<&'a V>{
+    match base.at("targets"@).at(name).at("shard"@).as_name(){
+        Some(group)=>V::read(prior,group@),
+        None=>None,
+    }
+}
+
+spec fn input_matches<V:History>(old:&V,target:&V)->bool{
+    let field=if old.item("compiler_input"@).is_some() {"compiler_input"@} else {"key"@};
+    old.at(field).equal_json(target.at("key"@))
+}
+
+type Histories<V>=(Map<Name,V>,Ownership,Ownership);
+
+spec fn from_history<V:History>(base:&V,prior:&Documents<V>,targets:Seq<(&String,&V)>,
+    rows:Map<Name,V>,owners:Ownership,history:Ownership)->InputResult<V,Histories<V>>
+    decreases targets.len()
+{
+    if targets.len()==0 {Ok((rows,owners,history))}
+    else {
+        let (name,t)=targets[0];
+        let old=base.at("targets"@).at(name@);
+        match previous_row(base,prior,name@){
+            Some(row) if input_matches(old,t)=>match location(row){
+                Err(e)=>Err(e),
+                Ok(key)=>{
+                    let next=history.insert(name@,key);
+                    if owners.contains_key(name@) {
+                        from_history(base,prior,targets.drop_first(),rows,owners,next)
+                    } else {
+                        from_history(base,prior,targets.drop_first(),rows.insert(key,*row),owners.insert(name@,key),next)
+                    }
+                }
+            },
+            _=>from_history(base,prior,targets.drop_first(),rows,owners,history),
+        }
+    }
+}
+
+spec fn verified_imports<V:History>(base:&V)->bool{
+    let flag=base.at("compiler_imports_verified"@);
+    flag.integer()==Some(1i64) || flag.shape()==JsonShape::Bool(true)
+}
+
+spec fn stale<V:History>(items:Seq<(&String,&V)>,owners:Ownership,historical:Ownership,cold:Set<Name>)->Set<Name>
+    decreases items.len()
+{
+    if items.len()==0 {cold}
+    else {
+        let n=items[0].0@;
+        let warm=owners.contains_key(n) && historical.contains_key(n) && owners[n]==historical[n];
+        stale(items.drop_first(),owners,historical,if warm {cold} else {cold.insert(n)})
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait History: OwnerRows {
+    fn signed(&self) -> Option<i64>;
+    fn same(&self, other: &Self) -> bool;
+    fn prior<'a>(rows: &'a Documents<Self>, name: &str) -> Option<&'a Self>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==previous_row(base,prior,name@),
+))]
+fn previous<'a, V: History>(base: &V, prior: &'a Documents<V>, name: &String) -> Option<&'a V> {
+    let old = base.get_field("targets").get_field(name.as_str());
+    match old.text_field("shard") {
+        Some(group) => V::prior(prior, group),
+        None => None,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==input_matches(old,target)))]
+fn same_input<V: History>(old: &V, target: &V) -> bool {
+    let field = if old.has_field("compiler_input") { "compiler_input" } else { "key" };
+    old.get_field(field).same(target.get_field("key"))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    from_history(base,prior,V::sorted(targets),V::documents(old(rows)),old(owners).deep_view(),Map::empty())==
+        match out {
+            Err(e)=>Err(e),
+            Ok(h)=>Ok((V::documents(final(rows)),final(owners).deep_view(),h.deep_view())),
+        },
+))]
+fn restore_history<V: History>(
+    base: &V,
+    prior: &Documents<V>,
+    targets: &Documents<V>,
+    rows: &mut Documents<V>,
+    owners: &mut Owners,
+) -> InputResult<V, Owners> {
+    let mut historical = Owners::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(historical);
+        vstd::assert_maps_equal!(historical.deep_view(),Map::<Name,Name>::empty());
+    }
+    let mut it = V::entries(targets);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant from_history(base,prior,it.remaining(),V::documents(rows),owners.deep_view(),historical.deep_view())==
+            from_history(base,prior,V::sorted(targets),V::documents(old(rows)),old(owners).deep_view(),Map::empty()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some((name, target)) = it.next() else {
+            return Ok(historical);
+        };
+        let Some(row) = previous(base, prior, name) else { continue };
+        let old = base.get_field("targets").get_field(name.as_str());
+        if !same_input(old, target) {
+            continue;
+        }
+        let key = archive_key(row)?;
+        V::Ops::save_identity(&mut historical, name, key.clone());
+        if V::owner(owners, name).is_none() {
+            V::Ops::save_identity(owners, name, key.clone());
+            V::put(rows, &key, row.copy_row());
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==verified_imports(base)))]
+fn imports_verified<V: History>(base: &V) -> bool {
+    let flag = base.get_field("compiler_imports_verified");
+    flag.signed() == Some(1) || matches!(flag.json_shape(), JsonShape::Bool(true))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(
+    ensures final(cold).deep_view()==stale(V::sorted(targets),owners.deep_view(),historical.deep_view(),old(cold).deep_view()),
+))]
+fn mark_changed<V: History>(
+    targets: &Documents<V>,
+    owners: &Owners,
+    historical: &Owners,
+    cold: &mut Names,
+) {
+    let mut it = V::entries(targets);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant stale(it.remaining(),owners.deep_view(),historical.deep_view(),cold.deep_view())==
+            stale(V::sorted(targets),owners.deep_view(),historical.deep_view(),old(cold).deep_view()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some((name, _)) = it.next() else { return };
+        let same = match (V::owner(owners, name), V::owner(historical, name)) {
+            (Some(a), Some(b)) => V::Ops::equal(a, b),
+            _ => false,
+        };
+        if !same {
+            V::Ops::insert(cold, name);
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1554,6 +1721,23 @@ pub mod runtime {
         }
     }
 
+    impl History for Value {
+        // verus-boundary 33069e7536567d71d6a59990e89da20d9c6e729a6837b62e018afd9541e37d27 Expose the native JSON signed integer conversion without coercing floats, booleans or strings.
+        fn signed(&self) -> Option<i64> {
+            self.as_i64()
+        }
+
+        // verus-boundary b8b9ef36ef01af937018873cdf15bbe7dfc1789968db8e592b8946fe1834412f Compare the two serde_json values using their native equality semantics.
+        fn same(&self, other: &Self) -> bool {
+            self == other
+        }
+
+        // verus-boundary aff79a1c5bd57aebf1c65fd2b5ef8df1479e34314cb9f179612a01f5d3a4b38b Borrow an exact historical group by text from the confirmed release map.
+        fn prior<'a>(rows: &'a Rows, name: &str) -> Option<&'a Value> {
+            rows.get(name)
+        }
+    }
+
     struct Scratch(PathBuf);
     impl Drop for Scratch {
         // verus-boundary d95ef87b26a3a2c072150e1a4f9996f7c3335e62fce947c0982d0e6598c2d654 Ask the OS to delete the private selection directory on scope exit, including the error path. Drop cannot return cleanup errors.
@@ -1638,33 +1822,11 @@ pub mod runtime {
             catalogs.confirm(&serde_json::from_value(base["shards"].clone())?, false)?
         };
         let (mut rows, mut owners) = inherited_rows(&targets, &inherited)?;
-        let mut historical = Owners::new();
-        let previous = |name: &str| {
-            base["targets"][name]["shard"]
-                .as_str()
-                .and_then(|group| prior.get(group))
-        };
-        for (name, t) in &targets {
-            let Some(row) = previous(name) else { continue };
-            let old = &base["targets"][name];
-            if old.get("compiler_input").unwrap_or(&old["key"]) != &t["key"] {
-                continue;
-            }
-            let key = address(row)?;
-            historical.insert(name.clone(), key.clone());
-            if !owners.contains_key(name) {
-                owners.insert(name.clone(), key.clone());
-                rows.insert(key, row.clone());
-            }
-        }
+        let historical = restore_history(&base, &prior, &targets, &mut rows, &mut owners)?;
         let mut unusable = BTreeSet::new();
         let mut cold = Names::new();
-        if base["compiler_imports_verified"] == 1 || base["compiler_imports_verified"] == true {
-            for name in targets.keys() {
-                if !owners.contains_key(name) || owners.get(name) != historical.get(name) {
-                    cold.insert(name.clone());
-                }
-            }
+        if imports_verified(&base) {
+            mark_changed(&targets, &owners, &historical, &mut cold);
         } else {
             let inspected = inspect_rows(&rows, &modules, &mut catalogs)?;
             let mut records = Rows::new();
@@ -1690,7 +1852,7 @@ pub mod runtime {
                 if owners.contains_key(name) {
                     continue;
                 }
-                let Some(row) = previous(name) else { continue };
+                let Some(row) = previous(&base, &prior, name) else { continue };
                 let m = &modules[name];
                 if fallback(
                     unusable.contains(&(name.clone(), field(row, "sha256")?.to_owned())),
@@ -2300,5 +2462,86 @@ pub mod runtime {
         assert!(keep_shard::<Value>(&key, &names, &cold, &owners));
         cold.insert(names[1].clone());
         assert!(!keep_shard::<Value>(&key, &names, &cold, &owners));
+    }
+
+    #[test]
+    fn history_compares_present_compiler_input_even_when_explicitly_null() {
+        let current = json!({"key":"v"});
+        for (old, want) in [
+            (json!({"key":"v"}), true),
+            (json!({"compiler_input":"v","key":"stale"}), true),
+            (json!({"compiler_input":"stale","key":"v"}), false),
+            (json!({"compiler_input":null,"key":"v"}), false),
+            (json!({}), false),
+        ] {
+            assert_eq!(same_input(&old, &current), want);
+        }
+        assert!(same_input(&json!({"compiler_input":null}), &json!({})));
+        assert!(same_input(
+            &json!({"key":{"a":[1]}}),
+            &json!({"key":{"a":[1]}})
+        ));
+    }
+
+    #[test]
+    fn history_never_overrides_an_inherited_owner_and_marks_changed_or_unknown_units() -> Result<()> {
+        let base = json!({"targets":{
+            "A":{"shard":"x","key":"a"},
+            "B":{"shard":"y","compiler_input":"b"},
+            "C":{"shard":"bad","key":"stale"},
+            "D":{"shard":"gone","key":"d"},
+            "E":{"key":"e"}
+        }});
+        let prior: Rows = serde_json::from_value(
+            json!({"x":{"version":"old","asset":"x"},"y":{"version":"old","asset":"y"},"bad":{}}),
+        )?;
+        let targets: Rows = serde_json::from_value(
+            json!({"A":{"key":"a"},"B":{"key":"b"},"C":{"key":"c"},"D":{"key":"d"},"E":{"key":"e"}}),
+        )?;
+        let mut rows = Rows::from([("new/x".into(), json!({"tag":1}))]);
+        let mut owners = Owners::from([("A".into(), "new/x".into())]);
+        let old = restore_history(&base, &prior, &targets, &mut rows, &mut owners)?;
+        assert_eq!(json!(old), json!({"A":"old/x","B":"old/y"}));
+        assert_eq!(json!(owners), json!({"A":"new/x","B":"old/y"}));
+        assert_eq!(json!(rows), json!({"new/x":{"tag":1},"old/y":prior["y"]}));
+        let mut cold = Names::from(["outside".to_owned()]);
+        mark_changed(&targets, &owners, &old, &mut cold);
+        assert_eq!(
+            cold,
+            Names::from(["A", "C", "D", "E", "outside"].map(String::from))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verified_import_flag_accepts_only_integer_one_or_true_and_keeps_address_errors() -> Result<()> {
+        for flag in [
+            json!(null),
+            json!(false),
+            json!(0),
+            json!("1"),
+            json!(1.0),
+            json!(-1),
+            json!(2),
+            json!({}),
+        ] {
+            assert!(!imports_verified(
+                &json!({"compiler_imports_verified":flag})
+            ));
+        }
+        for flag in [json!(1), json!(true)] {
+            assert!(imports_verified(&json!({"compiler_imports_verified":flag})));
+        }
+        let base = json!({"targets":{"a":{"shard":"g"},"b":{"shard":"h"}}});
+        let prior: Rows = serde_json::from_value(json!({"g":{"version":"wrong"},"h":{}}))?;
+        let targets: Rows = serde_json::from_value(json!({"a":{},"b":{}}))?;
+        let mut owners = Owners::from([("a".into(), "current/a".into())]);
+        assert_eq!(
+            restore_history(&base, &prior, &targets, &mut Rows::new(), &mut owners)
+                .unwrap_err()
+                .to_string(),
+            "missing asset"
+        );
+        Ok(())
     }
 }
