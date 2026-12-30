@@ -1015,6 +1015,36 @@ fn finish<S: Release<V>, V: Document>(
     Ok(V::summary(lanes, shards))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn checked_out<S:Release<V>,V:Document>(s:S,missed:Option<String>)->(S,Checked<S,V>){
+    let (s,r)=prepared::<S,V>(s,missed);
+    match r{
+        Err(e)=>(s,Err(e)),
+        Ok(p)=>{
+            let (s,r)=composed(s,p);
+            match r{
+                Err(e)=>(s,Err(e)),
+                Ok((result,layout))=>finished(s,p.info,result,layout),
+            }
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==checked_out::<S,V>(*old(s),missed)
+))]
+fn checkout<S: Release<V>, V: Document>(s: &mut S, missed: Option<String>) -> Checked<S, V> {
+    let Prepared {
+        info,
+        keys,
+        modules,
+        request,
+    } = prepare::<S, V>(s, missed)?;
+    let (result, layout) = compose(s, &info, &keys, &modules, request)?;
+    finish(s, &info, &result, &layout)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -1239,15 +1269,9 @@ pub(crate) mod runtime {
         }
     }
 
+    // verus-boundary 8d7cfe78120aa13f822ae20cac859af55a01c47d979da30654ba49d9331f9d43 Bind the verified checkout sequence to the native publication adapters.
     fn checkout(missed: Option<String>) -> Result<Value> {
-        let Prepared {
-            info,
-            keys,
-            modules,
-            request,
-        } = prepare::<_, Value>(&mut Native, missed)?;
-        let (result, layout) = compose(&mut Native, &info, &keys, &modules, request)?;
-        finish(&mut Native, &info, &result, &layout)
+        super::checkout::<Native, Value>(&mut Native, missed)
     }
 
     struct PlanFile<'a> {
@@ -2187,6 +2211,128 @@ pub(crate) mod runtime {
                 }
                 assert_eq!(h.calls, expected);
             }
+        }
+        #[test]
+        fn checkout_runs_pinned_misses_and_direct_jobs_through_the_original_pipeline() {
+            let mut h = Host::new();
+            h.observed = json!({"source":"pinned","targets":{},"volumes":{}});
+            assert_eq!(
+                super::super::checkout(&mut h, Some("pinned".into())).unwrap(),
+                json!({"lanes":1,"shards":2})
+            );
+            assert_eq!(
+                h.calls,
+                [
+                    "limits",
+                    "verify",
+                    "directory",
+                    "lock",
+                    "targets",
+                    "base",
+                    "derive",
+                    "discover",
+                    "layout",
+                    "select",
+                    "schedule",
+                    "recover",
+                    "capture",
+                    "compose",
+                    "create",
+                    "persist",
+                    "write",
+                    "verify_plan",
+                    "rename",
+                    "outputs"
+                ]
+            );
+            assert_eq!(h.layout_input.unwrap()["legacy"], h.observed);
+            let mut h = Host::new();
+            h.baseline = Some(b"{}".to_vec());
+            h.selection["plan"]["source"] = json!("direct");
+            h.layout = None;
+            h.result = json!({"lanes":[],"shards":{}});
+            assert_eq!(
+                super::super::checkout(&mut h, None).unwrap(),
+                json!({"lanes":0,"shards":0})
+            );
+            assert_eq!(
+                h.calls,
+                [
+                    "limits",
+                    "publisher",
+                    "directory",
+                    "lock",
+                    "targets",
+                    "base",
+                    "layout",
+                    "select",
+                    "schedule",
+                    "recover",
+                    "capture",
+                    "compose",
+                    "create",
+                    "persist",
+                    "write",
+                    "verify_plan",
+                    "rename",
+                    "outputs"
+                ]
+            );
+            assert_eq!(h.layout_input.unwrap()["base"], json!({}));
+        }
+        #[test]
+        fn checkout_keeps_the_first_fatal_error_after_warnings_and_stops_before_later_steps() {
+            let mut h = Host::new();
+            h.fail = Some("discover");
+            h.request["plan"]["historical_index"] = json!(true);
+            assert_eq!(
+                super::super::checkout(&mut h, None)
+                    .unwrap_err()
+                    .to_string(),
+                "historical compiler index requires its original planner"
+            );
+            assert_eq!(
+                h.calls,
+                [
+                    "limits",
+                    "publisher",
+                    "directory",
+                    "lock",
+                    "targets",
+                    "base",
+                    "derive",
+                    "discover",
+                    "warning",
+                    "layout"
+                ]
+            );
+            assert_eq!(
+                h.warnings,
+                ["Compiler checkpoints unavailable; continuing with Lake: discover"]
+            );
+            let mut h = Host::new();
+            h.selection["plan"]["historical_index"] = json!(true);
+            h.fail = Some("compose");
+            assert_eq!(
+                super::super::checkout(&mut h, Some("pinned".into()))
+                    .unwrap_err()
+                    .to_string(),
+                "compiler source or environment changed"
+            );
+            assert_eq!(h.calls.last(), Some(&"capture"));
+            let mut h = Host::new();
+            h.plan_bytes = None;
+            h.fail = Some("write");
+            assert_eq!(
+                super::super::checkout(&mut h, Some("pinned".into()))
+                    .unwrap_err()
+                    .to_string(),
+                "missing compiler plan"
+            );
+            assert_eq!(
+                &h.calls[h.calls.len() - 3..],
+                ["create", "persist", "discard"]
+            );
         }
     }
 }
