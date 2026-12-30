@@ -925,6 +925,48 @@ fn lane_counts<S: Setup, V: Document>(result: &V, workers: usize) -> Checked<S, 
     Ok((lanes, shards))
 }
 
+const NO_PLAN: &str = "missing compiler plan";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Persist<V:Document>:Writer<V>{
+    spec fn persisted(self,result:V,layout:Option<Vec<u8>>,full:bool)->(Self,Checked<Self,Option<Vec<u8>>>);
+    fn persist(&mut self,result:&V,layout:&Option<Vec<u8>>,full:bool)->(r:Checked<Self,Option<Vec<u8>>>)
+        ensures (*final(self),r)==old(self).persisted(*result,*layout,full);
+}
+spec fn produced<S:Persist<V>,V:Document>(s:S,result:V,layout:Option<Vec<u8>>)->(S,Checked<S,Vec<u8>>){
+    let (s,r)=s.persisted(result,layout,true);
+    (s,match r{
+        Err(e)=>Err(e),
+        Ok(None)=>Err(S::diagnostic(NO_PLAN@)),
+        Ok(Some(bytes))=>Ok(bytes),
+    })
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Persist<V: Document>: Writer<V> {
+    fn persist(
+        &mut self,
+        result: &V,
+        layout: &Option<Vec<u8>>,
+        full: bool,
+    ) -> Checked<Self, Option<Vec<u8>>>;
+}
+// Keep this step inside the producer. Creating the partial file can fail
+// before the writer has been asked to persist anything.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==produced(*old(s),*result,*layout)
+))]
+fn full_plan<S: Persist<V>, V: Document>(
+    s: &mut S,
+    result: &V,
+    layout: &Option<Vec<u8>>,
+) -> Checked<S, Vec<u8>> {
+    match s.persist(result, layout, true)? {
+        Some(bytes) => Ok(bytes),
+        None => Err(S::error(NO_PLAN)),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -1119,6 +1161,18 @@ pub(crate) mod runtime {
         }
     }
 
+    impl Persist<Value> for Native {
+        // verus-boundary f97150b9c3ab88115f00e67c07be5653d2555a39311f04254e1e3b7dbc76b2aa Borrow the exact optional layout slice and forward all inputs to the native writer.
+        fn persist(
+            &mut self,
+            result: &Value,
+            layout: &Option<Vec<u8>>,
+            full: bool,
+        ) -> Result<Option<Vec<u8>>> {
+            crate::compiler_writer::runtime::persist(result, layout.as_deref(), full)
+        }
+    }
+
     fn checkout(missed: Option<String>) -> Result<Value> {
         let Prepared {
             info,
@@ -1135,8 +1189,7 @@ pub(crate) mod runtime {
         } = info;
         let (lanes, shards) = lane_counts::<Native, _>(&result, workers)?;
         publish(&dir, &source, lanes, || {
-            crate::compiler_writer::runtime::persist(&result, layout.as_deref(), true)?
-                .ok_or_else(|| "missing compiler plan".into())
+            full_plan(&mut Native, &result, &layout)
         })?;
         Ok(json!({"lanes":lanes,"shards":shards}))
     }
@@ -1282,6 +1335,7 @@ pub(crate) mod runtime {
         struct Host {
             calls: Vec<&'static str>,
             fail: Option<&'static str>,
+            plan_bytes: Option<Vec<u8>>,
             result: Value,
             layout: Option<Vec<u8>>,
             composition: Option<Value>,
@@ -1301,6 +1355,7 @@ pub(crate) mod runtime {
                 Self {
                     calls: vec![],
                     fail: None,
+                    plan_bytes: Some(b" plan ".to_vec()),
                     result: json!({"lanes":[["A"]],"shards":{"A":{"name":"A"},"B":{}}}),
                     layout: Some(vec![0, 255]),
                     composition: None,
@@ -1924,6 +1979,55 @@ pub(crate) mod runtime {
                         .to_string(),
                     "invalid compiler lane count"
                 );
+            }
+        }
+        impl Persist<Value> for Host {
+            fn persist(
+                &mut self,
+                result: &Value,
+                layout: &Option<Vec<u8>>,
+                full: bool,
+            ) -> Result<Option<Vec<u8>>> {
+                assert!(full);
+                assert_eq!(result, &self.result);
+                assert_eq!(layout, &self.layout);
+                self.step("persist")?;
+                Ok(self.plan_bytes.clone())
+            }
+        }
+        #[test]
+        fn checkout_requests_the_full_plan_with_optional_layout_and_preserves_all_bytes() {
+            let mut h = Host::new();
+            for (layout, bytes) in [
+                (None, vec![]),
+                (Some(vec![]), vec![0]),
+                (Some(vec![1, 255]), b" plan \r\n".to_vec()),
+            ] {
+                h.layout = layout.clone();
+                h.plan_bytes = Some(bytes.clone());
+                h.calls.clear();
+                let result = h.result.clone();
+                assert_eq!(full_plan(&mut h, &result, &layout).unwrap(), bytes);
+                assert_eq!(h.calls, ["persist"]);
+            }
+        }
+        #[test]
+        fn checkout_distinguishes_missing_plan_bytes_from_a_persistence_error() {
+            let mut h = Host::new();
+            h.plan_bytes = None;
+            let result = h.result.clone();
+            let layout = h.layout.clone();
+            for (failure, message) in [
+                (None, "missing compiler plan"),
+                (Some("persist"), "persist"),
+            ] {
+                h.calls.clear();
+                h.fail = failure;
+                assert_eq!(
+                    full_plan(&mut h, &result, &layout).unwrap_err().to_string(),
+                    message
+                );
+                assert_eq!(h.calls, ["persist"]);
             }
         }
     }
