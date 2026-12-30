@@ -1111,6 +1111,71 @@ where
     s.select(S::decode(req)?)
 }
 
+const DIAGNOSTIC: &str = "discover historical checkpoints: ";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Console<P>:Sized{
+    type Value:Graph;
+    spec fn read(self,path:P)->(Self,Result<Vec<u8>,<Self::Value as Metadata>::Error>);
+    spec fn planned(self,req:Self::Value)->(Self,Result<Self::Value,<Self::Value as Metadata>::Error>);
+    spec fn printed(self,value:Self::Value)->Self;
+    spec fn failure(self,prefix:Name,e:<Self::Value as Metadata>::Error)->Self;
+    fn file(&mut self,path:P)->(r:Result<Vec<u8>,<Self::Value as Metadata>::Error>)
+        ensures (*final(self),r)==old(self).read(path);
+    fn plan(&mut self,req:Self::Value)->(r:Result<Self::Value,<Self::Value as Metadata>::Error>)
+        ensures (*final(self),r)==old(self).planned(req);
+    fn stdout(&mut self,value:Self::Value) ensures *final(self)==old(self).printed(value);
+    fn stderr(&mut self,prefix:&str,e:<Self::Value as Metadata>::Error)
+        ensures *final(self)==old(self).failure(prefix@,e);
+}
+spec fn execution<P,C:Console<P>>(c:C,path:P)->(C,Result<C::Value,<C::Value as Metadata>::Error>){
+    let (after,r)=c.read(path);
+    match r{
+        Err(e)=>(after,Err(e)),
+        Ok(bytes)=>match C::Value::body(bytes@){
+            Err(e)=>(after,Err(e)),
+            Ok(req)=>after.planned(req),
+        },
+    }
+}
+spec fn command<P,C:Console<P>>(c:C,path:P)->(C,u8){
+    let (after,r)=execution(c,path);
+    match r{
+        Ok(v)=>(after.printed(v),0u8),
+        Err(e)=>(after.failure(DIAGNOSTIC@,e),1u8),
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Console<P>: Sized {
+    type Value: Graph;
+    fn file(&mut self, path: P) -> Result<Vec<u8>, <Self::Value as Metadata>::Error>;
+    fn plan(&mut self, req: Self::Value) -> Result<Self::Value, <Self::Value as Metadata>::Error>;
+    fn stdout(&mut self, value: Self::Value);
+    fn stderr(&mut self, prefix: &str, e: <Self::Value as Metadata>::Error);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(c),out)==execution(*old(c),path)))]
+fn execute<P, C: Console<P>>(
+    path: P,
+    c: &mut C,
+) -> Result<C::Value, <C::Value as Metadata>::Error> {
+    let bytes = c.file(path)?;
+    c.plan(C::Value::decode(&bytes)?)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures (*final(c),code)==command(*old(c),path)))]
+fn run<P, C: Console<P>>(path: P, c: &mut C) -> u8 {
+    match execute(path, c) {
+        Ok(v) => {
+            c.stdout(v);
+            0
+        }
+        Err(e) => {
+            c.stderr(DIAGNOSTIC, e);
+            1
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -1407,18 +1472,29 @@ pub(crate) mod runtime {
             req,
         )
     }
-    pub fn run(path: &OsStr) -> ExitCode {
-        let exec = || -> Result<Value> { discover(serde_json::from_slice(&fs::read(path)?)?) };
-        match exec() {
-            Ok(result) => {
-                println!("{result}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("discover historical checkpoints: {e}");
-                ExitCode::FAILURE
-            }
+    struct Native;
+    impl Console<&OsStr> for Native {
+        type Value = Value;
+        // verus-boundary bc310c54e63bf5c32e2c655de0dea3996a421deafc43a566433023a051d728ec Read the supplied native path as bytes and preserve the I/O error.
+        fn file(&mut self, path: &OsStr) -> Result<Vec<u8>> {
+            Ok(fs::read(path)?)
         }
+        // verus-boundary b6eb3c72697332f69105747feedc9848df787265f63ff1821f56e161d23433d3 Forward the parsed request unchanged to discovery with the bound native readers.
+        fn plan(&mut self, req: Value) -> Result<Value> {
+            discover(req)
+        }
+        // verus-boundary 224b966c2f6c7702608cfba4c59b9445c36bde6a9d020c68b71466ca3ce7d431 Print the native JSON display on stdout with one newline.
+        fn stdout(&mut self, value: Value) {
+            println!("{value}");
+        }
+        // verus-boundary eef22b2227c2606424453d9e2a9f3e9a55a2a78b0de125ea7d9ac1b412740b3e Write the supplied prefix and native error to stderr with one newline.
+        fn stderr(&mut self, prefix: &str, e: Box<dyn Error>) {
+            eprintln!("{prefix}{e}");
+        }
+    }
+    // verus-boundary 63caed1975760ae627f12a93c49850bcb633eb636b82b4d710a78e7563d6656f Bind the native path and streams and convert the verified exit byte to ExitCode.
+    pub fn run(path: &OsStr) -> ExitCode {
+        ExitCode::from(super::run(path, &mut Native))
     }
     #[cfg(test)]
     mod tests {
@@ -2168,6 +2244,77 @@ pub(crate) mod runtime {
                     assert_eq!(downloads, 0);
                 }
             }
+        }
+        #[derive(Default)]
+        struct Terminal {
+            input: Option<Vec<u8>>,
+            events: Vec<String>,
+            result: Option<Value>,
+        }
+        impl Console<&OsStr> for Terminal {
+            type Value = Value;
+            fn file(&mut self, path: &OsStr) -> Result<Vec<u8>> {
+                assert_eq!(path, OsStr::new("request data"));
+                self.events.push("read".into());
+                self.input.take().ok_or_else(|| "read failed".into())
+            }
+            fn plan(&mut self, req: Value) -> Result<Value> {
+                self.events.push(format!("request {req}"));
+                self.result.take().ok_or_else(|| "discovery failed".into())
+            }
+            fn stdout(&mut self, value: Value) {
+                self.events.push(format!("stdout {value}\n"))
+            }
+            fn stderr(&mut self, prefix: &str, e: Box<dyn Error>) {
+                self.events.push(format!("stderr {prefix}{e}\n"))
+            }
+        }
+        #[test]
+        fn run_reads_the_original_path_and_prints_only_the_selected_json() {
+            let mut io = Terminal {
+                input: Some(br#" {"k":2} "#.to_vec()),
+                result: Some(json!({"targets":{}})),
+                ..Terminal::default()
+            };
+            assert_eq!(super::super::run(OsStr::new("request data"), &mut io), 0);
+            assert_eq!(
+                io.events,
+                ["read", "request {\"k\":2}", "stdout {\"targets\":{}}\n"]
+            );
+        }
+        #[test]
+        fn run_stops_at_the_first_read_decode_or_discovery_error_with_original_prefix() {
+            let mut io = Terminal::default();
+            let path = OsStr::new("request data");
+            assert_eq!(super::super::run(path, &mut io), 1);
+            assert_eq!(
+                io.events,
+                [
+                    "read",
+                    "stderr discover historical checkpoints: read failed\n"
+                ]
+            );
+            io.events.clear();
+            io.input = Some(b"{".to_vec());
+            assert_eq!(super::super::run(path, &mut io), 1);
+            assert_eq!(
+                io.events,
+                [
+                    "read",
+                    "stderr discover historical checkpoints: EOF while parsing an object at line 1 column 1\n"
+                ]
+            );
+            io.events.clear();
+            io.input = Some(b"null".to_vec());
+            assert_eq!(super::super::run(path, &mut io), 1);
+            assert_eq!(
+                io.events,
+                [
+                    "read",
+                    "request null",
+                    "stderr discover historical checkpoints: discovery failed\n"
+                ]
+            );
         }
         #[test]
         fn bucket_preserves_release_and_asset_first_errors() {
