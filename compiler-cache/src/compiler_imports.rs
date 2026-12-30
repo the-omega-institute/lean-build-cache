@@ -23,13 +23,11 @@ pub mod runtime {
     #[cfg(not(verus_keep_ghost))]
     use serde_json::{Value, json};
     #[cfg(not(verus_keep_ghost))]
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        error::Error,
-        ffi::OsStr,
-        fs,
-        process::ExitCode,
-    };
+    use std::{error::Error, ffi::OsStr, fs, process::ExitCode};
+    #[cfg(verus_keep_ghost)]
+    use vstd::map::assert_maps_equal_internal;
+
+    use std::collections::{BTreeMap, BTreeSet};
 
     const NIL: u64 = 0x6bb;
 
@@ -174,7 +172,7 @@ pub mod runtime {
         native: bool,
     }
 
-    struct Exports {
+    pub(crate) struct Exports {
         outputs: [u64; 4],
         transitive: [Option<u64>; 4],
     }
@@ -314,77 +312,340 @@ pub mod runtime {
         parse_record(record.duplicate()).is_some()
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Request {
-        graph: BTreeMap<String, BTreeSet<String>>,
-        records: BTreeMap<String, Value>,
+    type Names = BTreeSet<String>;
+    type Graph = BTreeMap<String, Names>;
+    type Rows<V> = BTreeMap<String, V>;
+    type Index = Rows<(Exports, Record)>;
+    type Nodes<'a> = std::collections::btree_map::Iter<'a, String, Names>;
+
+    #[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+    #[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+    struct Request<V> {
+        graph: Graph,
+        records: Rows<V>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Name=Seq<char>;
+    type Project=Map<Name,Set<Name>>;
+    type Table=Map<Name,(Exports,Record)>;
+    type NodeRows<'a>=Seq<(&'a String,&'a Names)>;
+    type Lists<'a>=(Seq<&'a String>,Seq<&'a String>);
+
+    impl DeepView for Record {
+        type V=Self;
+        closed spec fn deep_view(&self)->Self{*self}
+    }
+    impl DeepView for Exports {
+        type V=Self;
+        closed spec fn deep_view(&self)->Self{*self}
+    }
+
+    pub(crate) trait Archive:Evidence{
+        type Entries;
+        spec fn raw(rows:&Rows<Self>)->Seq<(String,Self)>;
+        spec fn remaining(it:&Self::Entries)->Seq<(String,Self)>;
+        spec fn ordered(graph:&Graph)->NodeRows;
+        spec fn left<'a>(it:&Nodes<'a>)->NodeRows<'a>;
+        spec fn report(mismatch:Seq<&String>,unknown:Seq<&String>)->Self;
+        fn entries(rows:Rows<Self>)->(it:Self::Entries)
+            ensures Self::remaining(&it)==Self::raw(&rows),
+                Self::raw(&rows).map_values(|p:(String,Self)|p.0).to_set()==rows@.dom(),
+                Self::raw(&rows).map_values(|p:(String,Self)|p.0).no_duplicates(),
+                forall|i:int|0<=i<Self::raw(&rows).len()==>
+                    rows@[(#[trigger] Self::raw(&rows)[i]).0]==Self::raw(&rows)[i].1;
+        fn next(it:&mut Self::Entries)->(r:Option<(String,Self)>)
+            ensures match r{
+                None=>Self::remaining(old(it)).len()==0,
+                Some(item)=>Self::remaining(old(it)).len()>0 && item==Self::remaining(old(it))[0] &&
+                    Self::remaining(final(it))==Self::remaining(old(it)).drop_first(),
+            };
+        fn insert(index:&mut Index,name:String,row:(Exports,Record))
+            ensures final(index).deep_view()==old(index).deep_view().insert(name@,row);
+        fn get<'a>(index:&'a Index,key:&String)->(r:Option<&'a (Exports,Record)>)
+            ensures match r{
+                None=>!index.deep_view().contains_key(key@),
+                Some(pair)=>index.deep_view().contains_key(key@) && *pair==index.deep_view()[key@],
+            };
+        fn nodes(graph:&Graph)->(it:Nodes<'_>)
+            ensures Self::left(&it)==Self::ordered(graph),
+                Self::ordered(graph).map_values(|p:(&String,&Names)|p.0@).to_set()==graph.deep_view().dom(),
+                Self::ordered(graph).map_values(|p:(&String,&Names)|p.0@).no_duplicates(),
+                forall|i:int|0<=i<Self::ordered(graph).len() ==>
+                    graph.deep_view()[(#[trigger] Self::ordered(graph)[i]).0@]==Self::ordered(graph)[i].1.deep_view();
+        fn advance<'a>(it:&mut Nodes<'a>)->(r:Option<(&'a String,&'a Names)>)
+            ensures match r{
+                None=>Self::left(old(it)).len()==0,
+                Some(item)=>Self::left(old(it)).len()>0 && item==Self::left(old(it))[0] &&
+                    Self::left(final(it))==Self::left(old(it)).drop_first(),
+            };
+        fn contains(graph:&Graph,key:&String)->(b:bool)
+            ensures b==graph.deep_view().contains_key(key@);
+        fn include<'a>(names:&mut BTreeSet<&'a String>,key:&'a String)
+            ensures final(names).deep_view()==old(names).deep_view().insert(key@);
+        fn same(project:&BTreeSet<&String>,deps:&Names)->(b:bool)
+            ensures b==(project.deep_view()==deps.deep_view());
+        fn copy_graph(graph:&Graph)->(g:Graph)
+            ensures g.deep_view()==graph.deep_view(),Self::ordered(&g)==Self::ordered(graph);
+        fn json(mismatch:Vec<&String>,unknown:Vec<&String>)->(v:Self)
+            ensures v==Self::report(mismatch@,unknown@);
+    }
     }
 
     #[cfg(not(verus_keep_ghost))]
-    pub(crate) fn classify_graph(
-        graph: &BTreeMap<String, BTreeSet<String>>,
-        records: BTreeMap<String, Value>,
-    ) -> Value {
+    pub(crate) trait Archive: Evidence {
+        type Entries;
+        fn entries(rows: Rows<Self>) -> Self::Entries;
+        fn next(it: &mut Self::Entries) -> Option<(String, Self)>;
+        fn insert(index: &mut Index, name: String, row: (Exports, Record));
+        fn get<'a>(index: &'a Index, key: &String) -> Option<&'a (Exports, Record)>;
+        fn nodes(graph: &Graph) -> Nodes<'_>;
+        fn advance<'a>(it: &mut Nodes<'a>) -> Option<(&'a String, &'a Names)>;
+        fn contains(graph: &Graph, key: &String) -> bool;
+        fn include<'a>(names: &mut BTreeSet<&'a String>, key: &'a String);
+        fn same(project: &BTreeSet<&String>, deps: &Names) -> bool;
+        fn copy_graph(graph: &Graph) -> Graph;
+        fn json(mismatch: Vec<&String>, unknown: Vec<&String>) -> Self;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Archive for Value {
+        type Entries = std::collections::btree_map::IntoIter<String, Self>;
+        // verus-boundary dc49969b93bc7ed6bd9937b6cbd411257c5d9456d5604747d58c61304716de38 Consume the native BTreeMap as its key-ordered iterator without filtering.
+        fn entries(rows: Rows<Self>) -> Self::Entries {
+            rows.into_iter()
+        }
+        // verus-boundary 8380ffe244291d2478f83b77f53cd1f2544b35eb82075739efca252f891b64a9 Observe the next owned record and advance the standard BTreeMap iterator.
+        fn next(it: &mut Self::Entries) -> Option<(String, Self)> {
+            it.next()
+        }
+        // verus-boundary a3213d9a5742f125fa9b1821be2e8447fe7442e5364705d0fb9ef7f5f6fe210d Insert the supplied export and record pair under the original String key.
+        fn insert(index: &mut Index, name: String, row: (Exports, Record)) {
+            index.insert(name, row);
+        }
+        // verus-boundary 2d368eb99ae6935f37e4ee473e54a39f3bc37c2c9fa3b8549834ee5c097510d7 Borrow one native BTreeMap entry by its String key.
+        fn get<'a>(index: &'a Index, key: &String) -> Option<&'a (Exports, Record)> {
+            index.get(key)
+        }
+        // verus-boundary 45a8256791aae3d4aef87838e33105969d38d2d4ca73e9d56a91455bd45738f9 Borrow the graph in native BTreeMap iteration order with its original dependency sets.
+        fn nodes(graph: &Graph) -> Nodes<'_> {
+            graph.iter()
+        }
+        // verus-boundary 303c1d5d4f05d98f9edfdcab0fc4ad5272478d695238c696b6f7b35fa567bef9 Take one borrowed node from the native graph iterator.
+        fn advance<'a>(it: &mut Nodes<'a>) -> Option<(&'a String, &'a Names)> {
+            it.next()
+        }
+        // verus-boundary 2c92b0da3b28f57e450afb80c809478043e8cbaaf547c3eb5941a833a2c34c08 Observe native BTreeMap membership by String content.
+        fn contains(graph: &Graph, key: &String) -> bool {
+            graph.contains_key(key)
+        }
+        // verus-boundary 10e9d8cb647b507ca30341bb8c5af720282f386ccbcec3abb3404f99de77f8b6 Insert a borrowed dependency into the native BTreeSet by string content.
+        fn include<'a>(names: &mut BTreeSet<&'a String>, key: &'a String) {
+            names.insert(key);
+        }
+        // verus-boundary ec1f03de4b4d11de5b9fd2db3637ad9710800466976bf4e30df7736c7a7aa5f2 Observe equality of the standard sorted set iterators over borrowed and owned string keys.
+        fn same(project: &BTreeSet<&String>, deps: &Names) -> bool {
+            project.iter().copied().eq(deps.iter())
+        }
+        // verus-boundary 4cdfce3584e29ee9b90a1ec355293f84821d5e311032121b8f6e4bfd5ce55785 Clone the native BTreeMap and preserve all dependency sets and iteration order.
+        fn copy_graph(graph: &Graph) -> Graph {
+            graph.clone()
+        }
+        // verus-boundary 1a96486a7fabbe8512fd9c34683625bbb30d1ea345d7b48d39ec449aba3f87d0 Encode the two supplied vectors directly under the original serde_json keys.
+        fn json(mismatch: Vec<&String>, unknown: Vec<&String>) -> Self {
+            json!({"mismatch":mismatch,"unknown":unknown})
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn collected<V:Evidence>(rows:Seq<(String,V)>,table:Table)->Table
+        decreases rows.len()
+    {
+        if rows.len()==0 {table} else {
+            let next=match parsed(rows[0].1){
+                Some(row)=>table.insert(rows[0].0@,(exported(row),row)),
+                None=>table,
+            };
+            collected(rows.drop_first(),next)
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out.deep_view()==collected(V::raw(&rows),Map::empty()),
+    ))]
+    fn collect_records<V: Archive>(rows: Rows<V>) -> Index {
+        let mut records = Index::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(records);
+            vstd::assert_maps_equal!(records.deep_view(),Table::empty());
+        }
+        let mut it = V::entries(rows);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant collected(V::remaining(&it),records.deep_view())==collected(V::raw(&rows),Map::empty()),
+            decreases V::remaining(&it).len(),
+        ))]
+        loop {
+            let Some((name, v)) = V::next(&mut it) else {
+                return records;
+            };
+            if let Some(row) = parse_record(v) {
+                V::insert(&mut records, name, (row.exports(), row));
+            }
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn slot(mode:Mode)->int{
+        match mode{Mode::Public=>0,Mode::Meta=>1,Mode::All=>2,Mode::Legacy=>3}
+    }
+    spec fn compared(edge:Import,table:Table)->(bool,bool){
+        let k=edge.0@;
+        if !table.contains_key(k) {(false,true)} else {
+            let x=table[k].0;
+            let i=slot(edge.1);
+            let t=x.transitive[i];
+            (edge.3.0!=x.outputs[i] || (t.is_some() && edge.2.0!=t->Some_0),t.is_none())
+        }
+    }
+    type Observed=(Set<Name>,bool,bool);
+    spec fn examined(edges:Seq<Import>,n:nat,g:Project,table:Table)->Observed
+        decreases n
+    {
+        if n==0 {(Set::empty(),false,false)} else {
+            let prior=examined(edges,(n-1) as nat,g,table);
+            let edge=edges[n-1];
+            let k=edge.0@;
+            if !g.contains_key(k) {prior} else {
+                let pair=compared(edge,table);
+                (prior.0.insert(k),prior.1 || pair.0,prior.2 || pair.1)
+            }
+        }
+    }
+    spec fn decision(name:Name,deps:Set<Name>,g:Project,table:Table)->(bool,bool){
+        if !table.contains_key(name){(false,true)}else{
+            let row=table[name].1;
+            let check=examined(row.imports@,row.imports@.len(),g,table);
+            (check.1,!check.1 && (row.native || check.0!=deps || check.2))
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(i=>ensures i==slot(mode),i<4))]
+    fn mode_index(mode: Mode) -> usize {
+        match mode {
+            Mode::Public => 0,
+            Mode::Meta => 1,
+            Mode::All => 2,
+            Mode::Legacy => 3,
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out==decision(name@,deps.deep_view(),graph.deep_view(),records.deep_view()),
+        !out.0 || !out.1,
+    ))]
+    fn classify_row<V: Archive>(
+        graph: &Graph,
+        records: &Index,
+        name: &String,
+        deps: &Names,
+    ) -> (bool, bool) {
+        let Some((_, row)) = V::get(records, name) else {
+            return (false, true);
+        };
+        let mut project = BTreeSet::new();
+        let mut bad = false;
+        let mut incomplete = false;
+        let mut j = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant j<=row.imports.len(),records.deep_view().contains_key(name@),*row==records.deep_view()[name@].1,
+                (project.deep_view(),bad,incomplete)==examined(row.imports@,j as nat,graph.deep_view(),records.deep_view()),
+            decreases row.imports.len()-j,
+        ))]
+        while j < row.imports.len() {
+            let (dep, mode, trace, artifact) = &row.imports[j];
+            j += 1;
+            if !V::contains(graph, dep) {
+                continue;
+            }
+            V::include(&mut project, dep);
+            let Some((exports, _)) = V::get(records, dep) else {
+                incomplete = true;
+                continue;
+            };
+            let i = mode_index(*mode);
+            let expected = exports.transitive[i];
+            bad |= conflicts(
+                artifact.0,
+                exports.outputs[i],
+                expected.is_some(),
+                trace.0,
+                expected.unwrap_or(0),
+            );
+            incomplete |= expected.is_none();
+        }
+        let same_edges = V::same(&project, deps);
+        (bad, needs_lake(bad, row.native, same_edges, incomplete))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn scan<'a>(nodes:NodeRows<'a>,g:Project,table:Table,seen:Lists<'a>)->Lists<'a>
+        decreases nodes.len()
+    {
+        if nodes.len()==0{seen}else{
+            let name=nodes[0].0;
+            let d=decision(name@,nodes[0].1.deep_view(),g,table);
+            scan(nodes.drop_first(),g,table,
+                (if d.0{seen.0.push(name)}else{seen.0},if d.1{seen.1.push(name)}else{seen.1}))
+        }
+    }
+    pub(crate) closed spec fn classified<V:Archive>(graph:&Graph,rows:&Rows<V>)->V{
+        let table=collected(V::raw(rows),Map::empty());
+        let lists=scan(V::ordered(graph),graph.deep_view(),table,(Seq::empty(),Seq::empty()));
+        V::report(lists.0,lists.1)
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==classified(graph,&records)))]
+    pub(crate) fn classify_graph<V: Archive>(graph: &Graph, records: Rows<V>) -> V {
         classify(Request {
-            graph: graph.clone(),
+            graph: V::copy_graph(graph),
             records,
         })
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn classify(req: Request) -> Value {
-        let records: BTreeMap<_, _> = req
-            .records
-            .into_iter()
-            .filter_map(|(name, v)| parse_record(v).map(|r| (name, (r.exports(), r))))
-            .collect();
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==classified(&req.graph,&req.records)))]
+    fn classify<V: Archive>(req: Request<V>) -> V {
+        let records = collect_records(req.records);
         let mut mismatch = Vec::new();
         let mut unknown = Vec::new();
-        for (name, deps) in &req.graph {
-            let Some((_, row)) = records.get(name) else {
-                unknown.push(name);
-                continue;
+        let mut it = V::nodes(&req.graph);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant records.deep_view()==collected(V::raw(&req.records),Map::empty()),
+                scan(V::left(&it),req.graph.deep_view(),records.deep_view(),(mismatch@,unknown@))
+                  ==scan(V::ordered(&req.graph),req.graph.deep_view(),records.deep_view(),(Seq::empty(),Seq::empty())),
+            decreases V::left(&it).len(),
+        ))]
+        loop {
+            let Some((name, deps)) = V::advance(&mut it) else {
+                return V::json(mismatch, unknown);
             };
-            let mut project = BTreeSet::new();
-            let mut bad = false;
-            let mut incomplete = false;
-            for (dep, mode, trace, artifact) in &row.imports {
-                if !req.graph.contains_key(dep) {
-                    continue;
-                }
-                project.insert(dep);
-                let Some((exports, _)) = records.get(dep) else {
-                    incomplete = true;
-                    continue;
-                };
-                let i = *mode as usize;
-                let expected = exports.transitive[i];
-                bad |= conflicts(
-                    artifact.0,
-                    exports.outputs[i],
-                    expected.is_some(),
-                    trace.0,
-                    expected.unwrap_or_default(),
-                );
-                incomplete |= expected.is_none();
-            }
+            let (bad, review) = classify_row::<V>(&req.graph, &records, name, deps);
             if bad {
                 mismatch.push(name);
             }
-            let same_edges = project.iter().copied().eq(deps.iter());
-            if needs_lake(bad, row.native, same_edges, incomplete) {
+            if review {
                 unknown.push(name);
             }
         }
-        json!({"mismatch":mismatch,"unknown":unknown})
     }
 
     #[cfg(not(verus_keep_ghost))]
     pub fn run(path: &OsStr) -> ExitCode {
-        let input =
-            || -> Result<Request, Box<dyn Error>> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
+        let input = || -> Result<Request<Value>, Box<dyn Error>> {
+            Ok(serde_json::from_slice(&fs::read(path)?)?)
+        };
         match input() {
             Ok(req) => {
                 println!("{}", classify(req));
@@ -430,7 +691,7 @@ pub mod runtime {
         fn classify_compiler_imports() {
             let mut req = classified_fixture();
             let run = |v: &Value| {
-                let parsed: Request = serde_json::from_value(v.clone()).unwrap();
+                let parsed: Request<Value> = serde_json::from_value(v.clone()).unwrap();
                 classify_graph(&parsed.graph, parsed.records)
             };
             assert_eq!(
@@ -450,6 +711,106 @@ pub mod runtime {
             );
         }
 
+        #[test]
+        fn duplicate_edges_check_every_trace_and_ignore_nonproject_names() {
+            let req = classified_fixture();
+            let a = &req["records"]["A"];
+            let mut b = req["records"]["B"].clone();
+            let edge = b["imports"][0].clone();
+            let external = json!([
+                "NotInGraph",
+                "public",
+                "ffffffffffffffff",
+                "ffffffffffffffff"
+            ]);
+            let mut data =
+                json!({"graph":{"B":["A"],"A":[]},"records":{"B":b,"A":a,"NotInGraph":a}});
+            let classify_rows = |input: &Value| {
+                classify(serde_json::from_value::<Request<Value>>(input.clone()).unwrap())
+            };
+            b["imports"] = json!([edge, external, edge]);
+            data["records"]["B"] = b;
+            assert_eq!(classify_rows(&data), json!({"mismatch":[],"unknown":[]}));
+            // Duplicate edges collapse only for the dependency set comparison.
+            for i in [0, 2] {
+                let mut changed = data.clone();
+                changed["records"]["B"]["imports"][i][2] = json!("0000000000000000");
+                assert_eq!(
+                    classify_rows(&changed),
+                    json!({"mismatch":["B"],"unknown":[]})
+                );
+            }
+            data["graph"]["B"] = json!([]);
+            assert_eq!(classify_rows(&data), json!({"mismatch":[],"unknown":["B"]}));
+            data["records"]["B"]["imports"][2][3] = json!("0000000000000000");
+            assert_eq!(classify_rows(&data), json!({"mismatch":["B"],"unknown":[]}));
+        }
+
+        #[test]
+        fn unknown_trace_still_checks_artifact_and_preserves_graph_order() {
+            let req = classified_fixture();
+            let mut data = json!({
+                "graph":{"Ω":["B"],"A":[],"Z":["B"],"B":["A"],"X":["B"],"a":["B"],"missing":[]},
+                "records":{"A":req["records"]["A"],"B":req["records"]["B"]}
+            });
+            for name in ["Ω", "Z", "X", "a"] {
+                data["records"][name] = req["records"]["G"].clone();
+                data["records"][name]["imports"][0][2] = json!("ffffffffffffffff");
+            }
+            for name in ["Ω", "Z"] {
+                data["records"][name]["imports"][0][3] = json!("0000000000000000");
+                data["records"][name]["native"] = json!(true);
+            }
+            let input: Request<Value> = serde_json::from_value(data).unwrap();
+            assert_eq!(
+                classify_graph(&input.graph, input.records),
+                json!({"mismatch":["Z","Ω"],"unknown":["X","a","missing"]})
+            );
+        }
+        #[test]
+        fn modes_use_distinct_exports_and_known_transitive_hashes() {
+            let data = classified_fixture();
+            let hash = |n: u64| format!("{n:016x}");
+            let row = &data["records"]["B"];
+            let a = parse_record(data["records"]["A"].clone())
+                .unwrap()
+                .exports();
+            let mut b = row.clone();
+            b["imports"][0][1] = json!("meta");
+            b["imports"][0][3] = json!(hash(a.outputs[1]));
+            let exports = parse_record(b.clone()).unwrap().exports();
+            for (mode, i) in [("public", 0), ("meta", 1), ("all", 2), ("legacy", 3)] {
+                let mut child = if i == 3 {
+                    data["records"]["E"].clone()
+                } else {
+                    row.clone()
+                };
+                child["imports"] = json!([[
+                    "B",
+                    mode,
+                    hash(exports.transitive[i].unwrap_or(0)),
+                    hash(exports.outputs[i])
+                ]]);
+                let mut v = json!({"graph":{"A":[],"B":["A"],"child":["B"]},
+                               "records":{"A":data["records"]["A"],"B":b,"child":child}});
+                let run = |input: &Value| {
+                    classify(serde_json::from_value::<Request<Value>>(input.clone()).unwrap())
+                };
+                let expected = if i == 0 || i == 3 {
+                    json!(["child"])
+                } else {
+                    json!([])
+                };
+                assert_eq!(run(&v), json!({"unknown":expected,"mismatch":[]}));
+                v["records"]["child"]["imports"][0][2] =
+                    json!(hash(exports.transitive[i].unwrap_or(0) ^ 1));
+                if i == 1 || i == 2 {
+                    assert_eq!(run(&v), json!({"unknown":[],"mismatch":["child"]}));
+                } else {
+                    assert_eq!(run(&v), json!({"unknown":["child"],"mismatch":[]}));
+                }
+            }
+        }
         #[test]
         fn record_checks_lake_hash_width_modes_and_field_types() {
             let req = classified_fixture();
