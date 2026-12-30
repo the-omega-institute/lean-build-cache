@@ -552,6 +552,52 @@ fn observe<C: Observer>(
     Ok(observer.print(code, receipt))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Argument:Sized{
+    spec fn encoded(&self)->Seq<u8>;
+    fn bytes(&self)->(v:&[u8]) ensures v@==self.encoded();
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Argument: Sized {
+    fn bytes(&self) -> &[u8];
+}
+const WRONG_WORKSPACE: &str = "sparse Release plan does not belong to this workspace";
+const WRONG_TARGET: &str = "sparse Release plan does not match the target checkout";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn marker_outcome_spec<A:Argument>(args:Seq<A>)->(u8,Option<&'static str>){
+    if args.len()!=5{(2u8,None)}
+    else if args[1].encoded().len()!=0 && args[0].encoded()!=args[1].encoded(){(2u8,Some(WRONG_WORKSPACE))}
+    else if args[2].encoded()!="lean-release-sparse-plan-v1".spec_bytes() || args[3].encoded()!=args[4].encoded(){(2u8,Some(WRONG_TARGET))}
+    else{(0u8,None)}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>
+    requires forall|s:&'static str| #[trigger] emit.requires((s,)),
+    ensures code==marker_outcome_spec(args@).0,
+        marker_outcome_spec(args@).1 matches Some(reason) ==> emit.ensures((reason,),()),
+))]
+fn marker_status<A: Argument, F: FnOnce(&'static str)>(args: &[A], emit: F) -> u8 {
+    use crate::publication_policy::equal_bytes;
+    if args.len() != 5 {
+        return 2;
+    }
+    let configured = args[1].bytes();
+    let path_matches = configured.is_empty() || equal_bytes(args[0].bytes(), configured);
+    let schema_matches = equal_bytes(args[2].bytes(), "lean-release-sparse-plan-v1".as_bytes());
+    let target_matches = equal_bytes(args[3].bytes(), args[4].bytes());
+    if accepts_marker(path_matches, schema_matches, target_matches) {
+        return 0;
+    }
+    if !path_matches {
+        emit(WRONG_WORKSPACE)
+    } else {
+        emit(WRONG_TARGET)
+    }
+    2
+}
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{
     check_marker, install, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
@@ -772,22 +818,15 @@ mod runtime {
         }
     }
 
+    impl super::Argument for OsString {
+        // verus-boundary a9314ceec8a0a13b8395298f3053d4e0a4440da55f508a196c542afd9e232d20 Borrow OsString's native encoded bytes without a lossy UTF-8 conversion.
+        fn bytes(&self) -> &[u8] {
+            self.as_encoded_bytes()
+        }
+    }
+    // verus-boundary 236c39086664ed4b73edf5cb79d461b5f612663e346b4697ee6d72efe816d7c1 Forward marker_status to native stdout and convert its return byte to ExitCode.
     pub fn check_marker(args: &[OsString]) -> ExitCode {
-        let [marker, configured, schema, head, target] = args else {
-            return ExitCode::from(2);
-        };
-        let path_matches = configured.is_empty() || marker == configured;
-        let schema_matches = schema == "lean-release-sparse-plan-v1";
-        let target_matches = head == target;
-        if super::accepts_marker(path_matches, schema_matches, target_matches) {
-            return ExitCode::SUCCESS;
-        }
-        if !path_matches {
-            println!("sparse Release plan does not belong to this workspace");
-        } else {
-            println!("sparse Release plan does not match the target checkout");
-        }
-        ExitCode::from(2)
+        ExitCode::from(super::marker_status(args, |message| println!("{message}")))
     }
 
     fn sparse_command(mode: &str) -> Result<Command> {
@@ -1154,6 +1193,44 @@ mod runtime {
                     assert_eq!(p.trace, ["spawn", "close stdin", "close stdout", "wait"]);
                 }
             }
+        }
+        #[test]
+        fn marker_preserves_raw_paths_and_reports_the_workspace_error_first() {
+            use std::os::unix::ffi::OsStringExt;
+            let path = std::ffi::OsString::from_vec(vec![0xff]);
+            let mut args = [
+                path.clone(),
+                path.clone(),
+                "wrong".into(),
+                "one".into(),
+                "two".into(),
+            ];
+            let mut message = None;
+            assert_eq!(
+                crate::sparse_base::marker_status(&args, |s| message = Some(s)),
+                2
+            );
+            assert_eq!(
+                message,
+                Some("sparse Release plan does not match the target checkout")
+            );
+            args[1] = std::ffi::OsString::from_vec(vec![0xfe]);
+            assert_eq!(
+                crate::sparse_base::marker_status(&args, |s| message = Some(s)),
+                2
+            );
+            assert_eq!(
+                message,
+                Some("sparse Release plan does not belong to this workspace")
+            );
+            args[1] = path;
+            args[2] = "lean-release-sparse-plan-v1".into();
+            args[4] = "one".into();
+            assert_eq!(crate::sparse_base::marker_status(&args, |_| panic!()), 0);
+            assert_eq!(
+                crate::sparse_base::marker_status(&args[..4], |_| panic!()),
+                2
+            );
         }
         #[test]
         fn marker_must_match_the_workspace_schema_and_checkout() {
