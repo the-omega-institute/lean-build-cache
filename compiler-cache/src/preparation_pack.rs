@@ -54,11 +54,72 @@ pub mod runtime {
     #[cfg(not(verus_keep_ghost))]
     type Outcome<T> = Result<T, Box<dyn Error>>;
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Record: Sized {
+        type Error;
+        spec fn message(text:Seq<char>)->Self::Error;
+        spec fn string(self,key:Seq<char>)->Option<Seq<char>>;
+        fn diagnose(text:&str)->(e:Self::Error) ensures e==Self::message(text@);
+        fn text_field<'a>(&'a self,key:&str)->(r:Option<&'a str>)
+            ensures self.string(key@)==match r {Some(t)=>Some(t@),None=>None};
+    }
+    trait Peer: Sized {
+        type V: Record;
+        spec fn received(self)->(Self,Result<Self::V,<Self::V as Record>::Error>);
+        fn receive(&mut self)->(r:Result<Self::V,<Self::V as Record>::Error>)
+            ensures (*final(self),r)==old(self).received();
+    }
+    spec fn observation<P:Peer>(peer:P)->(P,Result<P::V,<P::V as Record>::Error>){
+        let (next,received)=peer.received();
+        (next,match received {
+            Err(e)=>Err(e),
+            Ok(value)=>match value.string("error"@) {
+                Some(t)=>Err(P::V::message(t)), None=>Ok(value)
+            }
+        })
+    }
+    }
+
     #[cfg(not(verus_keep_ghost))]
-    fn observed(stream: &mut impl std::io::BufRead) -> Outcome<Value> {
-        let value = observer_io::receive(stream)?;
-        match value["error"].as_str() {
-            Some(error) => Err(error.to_owned().into()),
+    trait Record: Sized {
+        type Error;
+        fn diagnose(text: &str) -> Self::Error;
+        fn text_field<'a>(&'a self, key: &str) -> Option<&'a str>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Record for Value {
+        type Error = Box<dyn Error>;
+        // verus-boundary 704b58eef0490d426e4c2a5103385e3ea28fbc7171c2e6dbef2627cb11cf1e3c Box the supplied UTF-8 diagnostic with no added prefix.
+        fn diagnose(text: &str) -> Self::Error {
+            text.into()
+        }
+        // verus-boundary 449fce8aa12bb33679455033e8dcd2db7bd07569c1050ac30c45122a6da67486 Borrow a string property from serde_json, preserving null and other types as absent.
+        fn text_field<'a>(&'a self, key: &str) -> Option<&'a str> {
+            self[key].as_str()
+        }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Peer {
+        type V: Record;
+        fn receive(&mut self) -> Result<Self::V, <Self::V as Record>::Error>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl<R: std::io::BufRead> Peer for R {
+        type V = Value;
+        // verus-boundary 4f365ad45d11986758d81bf61001cb6d736b281ce709de4737f81eebee056cda Forward the original buffered reader to observer_io::receive, which handles log lines and flushes.
+        fn receive(&mut self) -> Outcome<Value> {
+            observer_io::receive(self)
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(stream),r)==observation(*old(stream)),
+    ))]
+    fn observed<P: Peer>(stream: &mut P) -> Result<P::V, <P::V as Record>::Error> {
+        let value = stream.receive()?;
+        match value.text_field("error") {
+            Some(error) => Err(P::V::diagnose(error)),
             None => Ok(value),
         }
     }
@@ -313,6 +374,33 @@ pub mod runtime {
                 args[2] = raw;
                 assert_eq!(arguments(&args).err(), Some(USAGE));
             }
+        }
+        #[test]
+        fn observed_keeps_the_first_text_error_and_consumes_only_one_reply() {
+            let mut bytes =
+                &b"{\"error\":\"bad index\\n\",\"material\":{}}\n{\"error\":\"\"}\n2\n"[..];
+            assert_eq!(observed(&mut bytes).unwrap_err().to_string(), "bad index\n");
+            assert_eq!(observed(&mut bytes).unwrap_err().to_string(), "");
+            assert_eq!(observed(&mut bytes).unwrap(), json!(2));
+        }
+        #[test]
+        fn observed_keeps_non_text_errors_as_data_and_preserves_decode_and_eof_failures() {
+            let mut bytes = &b"{\"log\":{},\"error\":false}\nnull\n{bad}\n"[..];
+            assert_eq!(
+                observed(&mut bytes).unwrap(),
+                json!({"log":{},"error":false})
+            );
+            assert_eq!(observed(&mut bytes).unwrap(), Value::Null);
+            assert!(
+                observed(&mut bytes)
+                    .unwrap_err()
+                    .downcast_ref::<serde_json::Error>()
+                    .is_some()
+            );
+            assert_eq!(
+                observed(&mut bytes).unwrap_err().to_string(),
+                "cache observation stream closed"
+            );
         }
     }
 }
