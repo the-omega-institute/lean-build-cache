@@ -8948,6 +8948,467 @@ fn read_unit_entries<V: ManifestValue, I: UnitPlanIo<V>>(
     io.list("unit")
 }
 
+// Both readers consume the same ordered Release asset map. Each decides
+// separately whether absent metadata can be skipped or must stop the read.
+type UnitAssets<'a, V> = std::collections::BTreeMap<&'a str, &'a V>;
+type AssetIter<'a, 'b, V> = std::collections::btree_map::Iter<'b, &'a str, &'a V>;
+type UnitInventory = std::collections::BTreeMap<String, String>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type UnitItems<'a,V> = Seq<(&'a str,&'a V)>;
+trait UnitPart:ReleaseRow {
+    spec fn validated(&self)->RestoreResult<Self,UnitInventory>;
+    spec fn indexed(&self)->RestoreResult<Self,UnitItems<'_,Self>>;
+    spec fn ordered_assets<'a>(map:&UnitAssets<'a,Self>)->UnitItems<'a,Self>;
+    spec fn pending_assets<'a>(it:&AssetIter<'a,'_,Self>)->UnitItems<'a,Self>;
+    spec fn stripped_sha(raw:&str)->Option<&str>;
+    fn validate_inventory(&self)->(r:RestoreResult<Self,UnitInventory>) ensures r==self.validated();
+    fn unit_assets(&self)->(r:RestoreResult<Self,UnitAssets<'_,Self>>)
+        ensures self.indexed()==match r{Err(e)=>Err(e),Ok(map)=>Ok(Self::ordered_assets(&map))};
+    fn first_asset<'a,'b>(map:&'b UnitAssets<'a,Self>)->(it:AssetIter<'a,'b,Self>)
+        ensures Self::pending_assets(&it)==Self::ordered_assets(map);
+    fn take_asset<'a>(it:&mut AssetIter<'a,'_,Self>)->(r:Option<(&'a str,&'a Self)>)
+        ensures match r {
+            None=>Self::pending_assets(old(it)).len()==0,
+            Some(pair)=>Self::pending_assets(old(it)).len()>0 && pair==Self::pending_assets(old(it))[0]
+                && Self::pending_assets(final(it))==Self::pending_assets(old(it)).drop_first(),
+        };
+    fn sha_suffix(raw:&str)->(r:Option<&str>) ensures r==Self::stripped_sha(raw),
+        r.is_some()==(raw@.len()>="sha256:"@.len() && raw@.take("sha256:"@.len() as int)=="sha256:"@),
+        r matches Some(s) ==> "sha256:"@+s@==raw@;
+}
+
+trait UnitReleases<V:UnitPart>:Sized {
+    spec fn released(self,tag:PathText)->(Self,RestoreResult<V,Option<V>>);
+    fn lookup(&mut self,tag:&str)->(r:RestoreResult<V,Option<V>>)
+        ensures (*final(self),r)==old(self).released(tag@);
+}
+
+spec fn part_index<V:UnitPart>(release:&V,tag:PathText,msg:PathText)
+    ->RestoreResult<V,UnitItems<V>> {
+    if (release.at("tag_name"@).as_name() matches Some(s) && s@==tag) &&
+        release.at("draft"@).shape()==JsonShape::Bool(false) {
+        release.indexed()
+    }else{Err(V::diagnostic(msg))}
+}
+
+spec fn bare_sha<V:UnitPart>(s:&str)->&str{
+    match V::stripped_sha(s){None=>s,Some(sha)=>sha}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait UnitPart: ReleaseRow {
+    fn validate_inventory(&self) -> RestoreResult<Self, UnitInventory>;
+    fn unit_assets(&self) -> RestoreResult<Self, UnitAssets<'_, Self>>;
+    fn first_asset<'a, 'b>(map: &'b UnitAssets<'a, Self>) -> AssetIter<'a, 'b, Self>;
+    fn take_asset<'a>(it: &mut AssetIter<'a, '_, Self>) -> Option<(&'a str, &'a Self)>;
+    fn sha_suffix(raw: &str) -> Option<&str>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait UnitReleases<V: UnitPart> {
+    fn lookup(&mut self, tag: &str) -> RestoreResult<V, Option<V>>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    part_index(release,tag@,msg@)==match out{Err(e)=>Err(e),Ok(map)=>Ok(V::ordered_assets(&map))},
+))]
+fn part_assets<'a, V: UnitPart>(
+    release: &'a V, tag: &str, msg: &'static str,
+) -> RestoreResult<V, UnitAssets<'a, V>> {
+    if !matches!(release.text_field("tag_name"), Some(s) if s == tag)
+        || !matches!(release.get_field("draft").json_shape(), JsonShape::Bool(false))
+    {
+        return Err(V::problem(msg));
+    }
+    release.unit_assets()
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(sha=>ensures
+    sha==bare_sha::<V>(raw),
+    if (raw@.len()>="sha256:"@.len() && raw@.take("sha256:"@.len() as int)=="sha256:"@) { "sha256:"@+sha@==raw@ } else { sha==raw },
+))]
+fn part_digest<V: UnitPart>(raw: &str) -> &str {
+    match V::sha_suffix(raw) {
+        Some(sha) => sha,
+        None => raw,
+    }
+}
+
+// Historical units are keyed by their reservation, not their physical
+// overflow part. Repeated reservations retain the last key in plan order.
+type Reservations<'a> = std::collections::BTreeMap<(u64, &'a str), &'a String>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Slots = Map<(u64,PathText),PathText>;
+type HistoryRows<V> = Map<PathText,V>;
+trait HistoryRow:UnitPart+PackedValue {
+    spec fn descriptor(&self,key:PathText)->RestoreResult<Self,Self>;
+    spec fn cache_receipt(self,version:PathText,entry:&Self)->Self;
+    spec fn physical_receipt(self,tag:PathText,sha:PathText,size:&Self)->Self;
+    spec fn history(rows:HistoryRows<Self>)->Self;
+    spec fn reserved<'a>(slots:&Reservations<'a>)->Slots;
+    spec fn part_id(&self)->Option<u64>;
+    spec fn suffix_of<'a>(tag:PathText,marker:PathText)->Option<&'a str>;
+    spec fn decimal(s:&str)->RestoreResult<Self,u64>;
+    fn make_unit(&self,key:&str)->(r:RestoreResult<Self,Self>) ensures r==self.descriptor(key@);
+    fn cached_unit(self,version:&str,entry:&Self)->(r:Self) ensures r==self.cache_receipt(version@,entry);
+    fn released_unit(self,tag:&str,sha:&str,size:&Self)->(r:Self)
+        ensures r==self.physical_receipt(tag@,sha@,size);
+    fn finish_rows(rows:Self::Assets)->(v:Self) ensures v==Self::history(Self::table(&rows));
+    fn known(rows:&Self::Assets,key:&str)->(yes:bool) ensures yes==Self::table(rows).contains_key(key@);
+    fn put_row(rows:&mut Self::Assets,key:&str,v:Self)
+        ensures Self::table(final(rows))==Self::table(old(rows)).insert(key@,v);
+    fn reservations<'a>()->(s:Reservations<'a>) ensures Self::reserved(&s)==Map::empty();
+    fn reserve<'a>(slots:&mut Reservations<'a>,n:u64,name:&'a str,key:&'a String)
+        ensures Self::reserved(final(slots))==Self::reserved(old(slots)).insert((n,name@),key@);
+    fn has_parts(slots:&Reservations)->(b:bool) ensures b==(Self::reserved(slots)!=Map::empty());
+    fn reserved_key<'a>(slots:&Reservations<'a>,n:u64,name:&str)->(key:Option<&'a String>)
+        ensures match key {None=> !Self::reserved(slots).contains_key((n,name@)),
+            Some(k)=>Self::reserved(slots).contains_key((n,name@)) && k@==Self::reserved(slots)[(n,name@)]};
+    fn part(&self)->(p:Option<u64>) ensures p==self.part_id();
+    fn part_suffix<'a>(tag:&'a str,marker:&str)->(s:Option<&'a str>) ensures s==Self::suffix_of(tag@,marker@);
+    fn parse_part(s:&str)->(p:RestoreResult<Self,u64>) ensures p==Self::decimal(s);
+}
+trait HistorySource<V:HistoryRow>:UnitReleases<V>{
+    spec fn history_tags(self,version:&V,source_only:bool,report:bool)->(Self,RestoreResult<V,Vec<String>>);
+    fn historical_tags(&mut self,version:&V,source_only:bool,report:bool)->(r:RestoreResult<V,Vec<String>>)
+        ensures (*final(self),r)==old(self).history_tags(version,source_only,report);
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait HistoryRow: UnitPart + PackedValue {
+    fn make_unit(&self, key: &str) -> RestoreResult<Self, Self>;
+    fn cached_unit(self, version: &str, entry: &Self) -> Self;
+    fn released_unit(self, tag: &str, sha: &str, size: &Self) -> Self;
+    fn finish_rows(rows: Self::Assets) -> Self;
+    fn known(rows: &Self::Assets, key: &str) -> bool;
+    fn put_row(rows: &mut Self::Assets, key: &str, v: Self);
+    fn reservations<'a>() -> Reservations<'a>;
+    fn reserve<'a>(slots: &mut Reservations<'a>, n: u64, name: &'a str, key: &'a String);
+    fn has_parts(slots: &Reservations<'_>) -> bool;
+    fn reserved_key<'a>(slots: &Reservations<'a>, n: u64, name: &str) -> Option<&'a String>;
+    fn part(&self) -> Option<u64>;
+    fn part_suffix<'a>(tag: &'a str, marker: &str) -> Option<&'a str>;
+    fn parse_part(s: &str) -> RestoreResult<Self, u64>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait HistorySource<V: HistoryRow>: UnitReleases<V> {
+    fn historical_tags(&mut self, version: &V, source_only: bool, report: bool) -> RestoreResult<V, Vec<String>>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn cache_entry<V:HistoryRow>(units:&V,rows:HistoryRows<V>,entry:&V)
+    ->RestoreResult<V,HistoryRows<V>>{
+    match entry.at("id"@).as_name(){
+        None=>Err(V::diagnostic("invalid id"@)),
+        Some(id)=>match units.item(id@){
+            Some(unit) if !rows.contains_key(id@)=>match unit.descriptor(id@){
+                Err(e)=>Err(e), Ok(row)=>Ok(rows.insert(id@,row.cache_receipt("actions-cache"@,entry))),
+            },
+            _=>Ok(rows),
+        },
+    }
+}
+
+spec fn cached_history<V:HistoryRow>(units:&V,rows:HistoryRows<V>,left:Seq<V>)
+    ->RestoreResult<V,HistoryRows<V>> decreases left.len(){
+    if left.len()==0 {Ok(rows)}
+    else{match cache_entry(units,rows,&left[0]){
+        Err(e)=>Err(e),Ok(next)=>cached_history(units,next,left.drop_first()),
+    }}
+}
+
+spec fn older_addresses<V:HistoryRow>(rows:HistoryRows<V>,prior:Slots,left:ManifestRows<V>)
+    ->RestoreResult<V,Slots> decreases left.len(){
+    if left.len()==0 {Ok(prior)}
+    else {
+        let (key,unit)=left[0];
+        if rows.contains_key(key@) || unit.item("part"@) is None {
+            older_addresses(rows,prior,left.drop_first())
+        }else{match unit.part_id(){
+            None=>Err(V::diagnostic("invalid compiler part"@)),
+            Some(n)=>match unit.at("asset"@).as_name(){
+                None=>Err(V::diagnostic("invalid asset"@)),
+                Some(name)=>older_addresses(rows,prior.insert((n,name@),key@),left.drop_first()),
+            }
+        }}
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    cached_history(units,Map::empty(),items@)==match out {Err(e)=>Err(e),Ok(rows)=>Ok(V::table(&rows))},
+))]
+fn cached_units<V: HistoryRow>(units: &V, items: &[V]) -> RestoreResult<V, V::Assets> {
+    let mut rows = V::new_assets();
+    let mut rest = items;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant cached_history(units,Map::empty(),items@)==cached_history(units,V::table(&rows),rest@),
+        decreases rest.len(),
+    ))]
+    while !rest.is_empty() {
+        let entry = &rest[0];
+        let Some(key) = entry.text_field("id") else { return Err(V::problem("invalid id")) };
+        if let Some(unit) = units.pack_module(key) {
+            if !V::known(&rows, key) {
+                let row = unit.make_unit(key)?;
+                V::put_row(&mut rows, key, row.cached_unit("actions-cache", entry));
+            }
+        }
+        rest = &rest[1..];
+    }
+    Ok(rows)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    older_addresses(V::table(rows),Map::empty(),V::unread(&initial))==match out {
+        Err(e)=>Err(e), Ok(slots)=>Ok(V::reserved(&slots)),
+    },
+))]
+fn reserve_units<'a, V: HistoryRow + Selection<'a>>(
+    rows: &V::Assets, initial: V::Cursor,
+) -> RestoreResult<V, Reservations<'a>> {
+    let mut slots = V::reservations();
+    let mut it = initial;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant older_addresses(V::table(rows),Map::empty(),V::unread(&initial))
+            ==older_addresses(V::table(rows),V::reserved(&slots),V::unread(&it)),
+        decreases V::unread(&it).len(),
+    ))]
+    loop {
+        let Some((key, unit)) = V::next_selected(&mut it) else { return Ok(slots) };
+        if !V::known(rows, key.as_str()) && unit.has_field("part") {
+            let Some(part) = unit.part() else { return Err(V::problem("invalid compiler part")) };
+            let Some(name) = unit.text_field("asset") else { return Err(V::problem("invalid asset")) };
+            V::reserve(&mut slots, part, name, key);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn reserved_outputs<V:HistoryRow>(
+    units:&V,rows:HistoryRows<V>,slots:Slots,tag:PathText,part:u64,
+    name:PathText,asset:&V,sha:PathText,start:u64,
+)->RestoreResult<V,HistoryRows<V>> decreases part as int-start as int {
+    if start>part { Ok(rows) } else{
+        let next=if slots.contains_key((start,name)) && !rows.contains_key(slots[(start,name)]) {
+            let key=slots[(start,name)];
+            match units.at(key).descriptor(key) {
+                Err(e)=>Err(e),
+                Ok(row)=>Ok(rows.insert(key,row.physical_receipt(tag,sha,asset.at("size"@)))),
+            }
+        }else{Ok(rows)};
+        match next {
+            Err(e)=>Err(e),Ok(after)=>if start==part {Ok(after)}
+                else{reserved_outputs(units,after,slots,tag,part,name,asset,sha,(start+1) as u64)},
+        }
+    }
+}
+
+spec fn history_part<V:HistoryRow>(
+    units:&V,rows:HistoryRows<V>,slots:Slots,tag:PathText,part:u64,name:PathText,asset:&V,
+)->RestoreResult<V,HistoryRows<V>>{
+    match asset.at("digest"@).as_name(){
+        None=>Ok(rows),
+        Some(raw)=>{
+            let sha=bare_sha::<V>(raw);
+            if (asset.at("state"@).as_name() matches Some(s) && s@=="uploaded"@) &&
+                asset.number("size"@)>0 && archive_hex(sha) {
+                reserved_outputs(units,rows,slots,tag,part,name,asset,sha@,if part<7 {0} else {(part-7) as u64})
+            }else{Ok(rows)}
+        }
+    }
+}
+spec fn history_assets<V:HistoryRow>(
+    units:&V,rows:HistoryRows<V>,slots:Slots,tag:PathText,part:u64,left:UnitItems<V>,
+)->RestoreResult<V,HistoryRows<V>> decreases left.len(){
+    if left.len()==0 {Ok(rows)} else {
+        match history_part(units,rows,slots,tag,part,left[0].0@,left[0].1){
+            Err(e)=>Err(e),Ok(next)=>history_assets(units,next,slots,tag,part,left.drop_first()),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    history_part(units,V::table(&rows),V::reserved(slots),tag@,part,name@,asset)==
+        match out { Err(e)=>Err(e), Ok(after)=>Ok(V::table(&after)) },
+))]
+fn recover_reserved<V: HistoryRow>(
+    units: &V, rows: V::Assets, slots: &Reservations<'_>, tag: &str, part: u64,
+    name: &str, asset: &V,
+) -> RestoreResult<V, V::Assets> {
+    let Some(raw) = asset.text_field("digest") else { return Ok(rows) };
+    let sha = part_digest::<V>(raw);
+    if !receipt_metadata(
+        matches!(asset.text_field("state"), Some(s) if s == "uploaded"),
+        asset.number_field("size"), sha.as_bytes(),
+    ) {
+        return Ok(rows);
+    }
+    // Older workers reserved up to seven overflow parts per address.
+    let mut output = rows;
+    let mut n = part.saturating_sub(7);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant n<=part, history_part(units,V::table(&rows),V::reserved(slots),tag@,part,name@,asset)
+            ==reserved_outputs(units,V::table(&output),V::reserved(slots),tag@,part,name@,asset,sha@,n),
+        decreases part-n,
+    ))]
+    loop {
+        if let Some(key) = V::reserved_key(slots, n, name) {
+            if !V::known(&output, key.as_str()) {
+                let row = units.get_field(key.as_str()).make_unit(key.as_str())?;
+                V::put_row(&mut output, key.as_str(), row.released_unit(tag, sha, asset.get_field("size")));
+            }
+        }
+        if n == part { return Ok(output) }
+        n += 1;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    history_assets(units,V::table(&initial),V::reserved(slots),tag@,part,V::ordered_assets(map))
+        ==match out {Err(e)=>Err(e),Ok(rows)=>Ok(V::table(&rows))},
+))]
+fn recover_history_part<V: HistoryRow>(
+    units: &V, initial: V::Assets, slots: &Reservations<'_>, tag: &str, part: u64,
+    map: &UnitAssets<'_, V>,
+) -> RestoreResult<V, V::Assets> {
+    let mut rows = initial;
+    let mut it = V::first_asset(map);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant history_assets(units,V::table(&initial),V::reserved(slots),tag@,part,V::ordered_assets(map))
+            ==history_assets(units,V::table(&rows),V::reserved(slots),tag@,part,V::pending_assets(&it)),
+        decreases V::pending_assets(&it).len(),
+    ))]
+    loop {
+        let Some((name, asset)) = V::take_asset(&mut it) else { return Ok(rows) };
+        rows = recover_reserved::<V>(units, rows, slots, tag, part, name, asset)?;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type HistoryResult<V,I> = (I,RestoreResult<V,HistoryRows<V>>);
+spec fn one_history_tag<V:HistoryRow,I:HistorySource<V>>(
+    io:I,units:&V,rows:HistoryRows<V>,slots:Slots,tag:PathText,
+)->HistoryResult<V,I>{
+    match V::suffix_of(tag,"-part-"@){
+        None=>(io,Ok(rows)),
+        Some(text)=>match V::decimal(text) {
+            Err(e)=>(io,Err(e)),
+            Ok(part)=>match io.released(tag) {
+                (a,Err(e))=>(a,Err(e)),(a,Ok(None))=>(a,Ok(rows)),
+                (a,Ok(Some(release)))=>(a,match part_index(&release,tag,"unexpected compiler part"@){
+                    Err(e)=>Err(e),Ok(files)=>history_assets(units,rows,slots,tag,part,files),
+                }),
+            }
+        }
+    }
+}
+spec fn history_releases<V:HistoryRow,I:HistorySource<V>>(
+    io:I,units:&V,rows:HistoryRows<V>,slots:Slots,left:Seq<String>,
+)->HistoryResult<V,I> decreases left.len(){
+    if left.len()==0 {(io,Ok(rows))}
+    else{match one_history_tag(io,units,rows,slots,left[0]@){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(next))=>history_releases(a,units,next,slots,left.drop_first()),
+    }}
+}
+spec fn history_inputs<'a,V:HistoryRow+Selection<'a>>(units:&'a V,entries:&V)
+    ->RestoreResult<V,(HistoryRows<V>,Slots)>{
+    match units.selected_rows(){
+        None=>Err(V::diagnostic("missing compiler units"@)),
+        Some(planned)=>match entries.validated(){
+            Err(e)=>Err(e),
+            Ok(_)=>match entries.list(){
+                None=>Err(V::diagnostic("missing unit inventory"@)),
+                Some(items)=>match cached_history(units,Map::empty(),items@){
+                    Err(e)=>Err(e),
+                    Ok(rows)=>match older_addresses(rows,Map::empty(),planned){
+                        Err(e)=>Err(e),Ok(slots)=>Ok((rows,slots)),
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn history_result<'a,V:HistoryRow+Selection<'a>,I:HistorySource<V>>(io:I,plan:&'a V,entries:&V)
+    ->(I,RestoreResult<V,V>){
+    let units=plan.at("compiler_dag"@).at("units"@);
+    match history_inputs(units,entries) {
+        Err(e)=>(io,Err(e)),
+        Ok((rows,slots))=>if slots==Map::empty(){(io,Ok(V::history(rows)))}
+            else{match io.history_tags(plan.at("version"@),true,false){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(tags))=>match history_releases(a,units,rows,slots,tags@) {
+                    (b,Err(e))=>(b,Err(e)),(b,Ok(next))=>(b,Ok(V::history(next))),
+                }
+            }}
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    one_history_tag(*old(io),units,V::table(&rows),V::reserved(slots),tag@)
+        ==(*final(io),match out {Err(e)=>Err(e),Ok(next)=>Ok(V::table(&next))}),
+))]
+fn recover_history_tag<V: HistoryRow, I: HistorySource<V>>(
+    io: &mut I, units: &V, rows: V::Assets, slots: &Reservations<'_>, tag: &str,
+) -> RestoreResult<V, V::Assets> {
+    let Some(text) = V::part_suffix(tag, "-part-") else { return Ok(rows) };
+    let part = V::parse_part(text)?;
+    let Some(release) = io.lookup(tag)? else { return Ok(rows) };
+    let map = part_assets(&release, tag, "unexpected compiler part")?;
+    recover_history_part(units, rows, slots, tag, part, &map)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    history_releases(*old(io),units,V::table(&initial),V::reserved(slots),tags@)
+        ==(*final(io),match out {Err(e)=>Err(e),Ok(next)=>Ok(V::table(&next))}),
+))]
+fn recover_history<V: HistoryRow, I: HistorySource<V>>(
+    io: &mut I, units: &V, initial: V::Assets, slots: &Reservations<'_>, tags: Vec<String>,
+) -> RestoreResult<V, V::Assets> {
+    let mut rows = initial;
+    let mut it = tags.into_iter();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant history_releases(*old(io),units,V::table(&initial),V::reserved(slots),tags@)
+            ==history_releases(*io,units,V::table(&rows),V::reserved(slots),it.remaining()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some(tag) = it.next() else { return Ok(rows) };
+        rows = recover_history_tag(io, units, rows, slots, tag.as_str())?;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==history_result(*old(io),plan,entries),
+))]
+fn read_historical_units<'a, V: HistoryRow + Selection<'a>, I: HistorySource<V>>(
+    io: &mut I, plan: &'a V, entries: &V,
+) -> RestoreResult<V, V> {
+    let units = plan.get_field("compiler_dag").get_field("units");
+    let Some(it) = units.selected_entries() else { return Err(V::problem("missing compiler units")) };
+    entries.validate_inventory()?;
+    let Some(items) = entries.array() else { return Err(V::problem("missing unit inventory")) };
+    let mut rows = cached_units(units, items)?;
+    let slots = reserve_units::<V>(&rows, it)?;
+    if V::has_parts(&slots) {
+        let tags = io.historical_tags(plan.get_field("version"), true, false)?;
+        rows = recover_history(io, units, rows, &slots, tags)?;
+    }
+    Ok(V::finish_rows(rows))
+}
+
 // A missing DAG or a DAG object without units means no receipts. Malformed
 // values, including explicit null, still go through the existing unit reader.
 #[cfg(verus_keep_ghost)]
@@ -19372,78 +19833,322 @@ pub mod runtime {
         read_unit_entries(&mut UnitReceipts, plan)
     }
 
+    impl UnitPart for Value {
+        // verus-boundary 5ccf59bdd4798443969f8eecc613618c28c8657e062571b31e874bd2dce5089a Delegate full ordered cache validation to compiler_receipts::inventory.
+        fn validate_inventory(&self) -> Result<UnitInventory> {
+            crate::compiler_receipts::runtime::inventory(self)
+        }
+        // verus-boundary 72a507e7806c2baee255e8df77364c249c677f9ef84e5c88bb8f136dde8ee6f4 Borrow the name-sorted BTreeMap produced by assets, retaining its original duplicate error.
+        fn unit_assets(&self) -> Result<UnitAssets<'_, Self>> {
+            assets(self)
+        }
+        // verus-boundary 0ea311d6c9ed698e2d5bf372a986d02ab4a1efbbf4f86f5000ae4b0988204fed Open the native BTreeMap iterator in asset name order.
+        fn first_asset<'a, 'b>(map: &'b UnitAssets<'a, Self>) -> AssetIter<'a, 'b, Self> {
+            map.iter()
+        }
+        // verus-boundary 2baf9f262e27b260f6cff4969bd5f992e9696bea060500a5a8a87f3f618ee145 Advance once and copy only the two borrowed references.
+        fn take_asset<'a>(it: &mut AssetIter<'a, '_, Self>) -> Option<(&'a str, &'a Self)> {
+            it.next().map(|(&name, &asset)| (name, asset))
+        }
+        // verus-boundary 437ff4d91b2f86df31ca5f352b8acc90054861ad53c2f95f960c0a9b1d11be4e Expose the optional slice returned by str::strip_prefix for the literal sha256: prefix.
+        fn sha_suffix(raw: &str) -> Option<&str> {
+            raw.strip_prefix("sha256:")
+        }
+    }
+
+    impl UnitReleases<Value> for UnitReceipts {
+        // verus-boundary 2d6ea6b72cc44b22293663eae86a3badd6ca6cb2bc1063e52800bec8e2dc8986 Read the optional release by tag through the original transport.
+        fn lookup(&mut self, tag: &str) -> Result<Option<Value>> {
+            optional(&format!("releases/tags/{tag}"))
+        }
+    }
+
+    impl HistorySource<Value> for UnitReceipts {
+        // verus-boundary 412eac66bf457d9e0b640dce0a0b494f9f5f5e3283e3d70db6ba1caa391a4027 Encode the supplied tag query and forward it to all_candidate_tags in its original order.
+        fn historical_tags(
+            &mut self,
+            version: &Value,
+            source_only: bool,
+            report: bool,
+        ) -> Result<Vec<String>> {
+            all_candidate_tags(
+                &json!({"version":version,"source_only":source_only}),
+                report,
+            )
+        }
+    }
+
+    impl HistoryRow for Value {
+        // verus-boundary 3bc361246dec932a93c124c69fcd65c4dcbf884cb127455a202620c7fb5e44dc Use compiler_receipts::unit_row for the member description and its original errors.
+        fn make_unit(&self, key: &str) -> Result<Value> {
+            crate::compiler_receipts::runtime::unit_row(key, self)
+        }
+        // verus-boundary 9f2811af48ec6215ccf076e03524a200c7a569368bec0d05eeee200af2df068f Copy the supplied version and the original cache digest and byte count into the JSON descriptor.
+        fn cached_unit(mut self, version: &str, entry: &Value) -> Value {
+            self["version"] = json!(version);
+            self["sha256"] = entry["sha256"].clone();
+            self["bytes"] = entry["bytes"].clone();
+            self
+        }
+        // verus-boundary af8e3c5969671ecf05c7403bb6a146d23937c5e8b0bd138a048fabd477c2c138 Encode the supplied physical version, unprefixed digest and asset size in the JSON row.
+        fn released_unit(mut self, tag: &str, sha: &str, size: &Value) -> Value {
+            self["version"] = json!(tag);
+            self["sha256"] = json!(sha);
+            self["bytes"] = size.clone();
+            self
+        }
+        // verus-boundary 48087c74c9b5350049cc4c136283756081d4c28f0446cedbb8835e0845a9d724 Wrap the native receipt map as a JSON object without copying it.
+        fn finish_rows(rows: Self::Assets) -> Value {
+            Value::Object(rows)
+        }
+        // verus-boundary 0d699122c251186aa44a08e02aacc6fb0a9fbebe963449e62e50c3239eb68cee Read native JSON map membership for the exact key.
+        fn known(rows: &Self::Assets, key: &str) -> bool {
+            rows.contains_key(key)
+        }
+        // verus-boundary 143cb4d2435ab1df4c38b3476a62b720fe24c82133ae18c110f7552fd2a4a521 Move one owned descriptor into the native JSON map.
+        fn put_row(rows: &mut Self::Assets, key: &str, v: Value) {
+            rows.insert(key.into(), v);
+        }
+        // verus-boundary 8b7855a71c10f42da6a9f2b0fb9b98dd58413be48c86af4383f2572e18e5606c Allocate an empty native BTreeMap of borrowed reservation addresses.
+        fn reservations<'a>() -> Reservations<'a> {
+            BTreeMap::new()
+        }
+        // verus-boundary e0125d49cf0e2e1b192d738488753f11a0fd038d917b48448beb4b5eddf7761f Insert one borrowed key at the exact native pair, replacing any previous value.
+        fn reserve<'a>(slots: &mut Reservations<'a>, n: u64, name: &'a str, key: &'a String) {
+            slots.insert((n, name), key);
+        }
+        // verus-boundary 2520c52a6f19582389d2e662cd4a03623657fc2f05c556904b597c6de678d3f1 Read native BTreeMap nonemptiness.
+        fn has_parts(slots: &Reservations<'_>) -> bool {
+            !slots.is_empty()
+        }
+        // verus-boundary c2787642c9d1248984b39ce6d66060226acd7bdf757f067d18513d7c294fd4ef Read one borrowed key at the exact part number and asset name.
+        fn reserved_key<'a>(slots: &Reservations<'a>, n: u64, name: &str) -> Option<&'a String> {
+            slots.get(&(n, name)).copied()
+        }
+        // verus-boundary 69c6841cfcad1c89a3557eec2880aceba6b0f1c8968d06d2bd1fae989185f5d9 Read the optional unsigned serde_json part number including zero.
+        fn part(&self) -> Option<u64> {
+            self["part"].as_u64()
+        }
+        // verus-boundary 41958c92dd1ac1d1a7157f0a4cbd83e6b32f6aced573ce893d9742765beb03ae Borrow the suffix from the first native str::split_once at the supplied marker.
+        fn part_suffix<'a>(tag: &'a str, marker: &str) -> Option<&'a str> {
+            tag.split_once(marker).map(|(_, suffix)| suffix)
+        }
+        // verus-boundary 60ea2becf129e55220696e19c2c7f135907811d84d2ce36e39e4214f492be7ff Preserve the native u64 parser result and its original decimal or overflow error.
+        fn parse_part(s: &str) -> Result<u64> {
+            Ok(s.parse()?)
+        }
+    }
+
+    // verus-boundary 6fc52269553a383651ccc31e7eaa4096321f3666126855df95fb2c692e696f43 Lend the original inventory and release transport to read_historical_units.
     fn historical_units(plan: &Value, entries: &Value) -> Result<Value> {
-        use crate::compiler_receipts::runtime::{inventory, unit_row};
-        let units = plan["compiler_dag"]["units"]
-            .as_object()
-            .ok_or("missing compiler units")?;
-        inventory(entries)?;
-        let mut rows = serde_json::Map::new();
-        for entry in entries.as_array().ok_or("missing unit inventory")? {
-            let key = field(entry, "id")?;
-            if let Some(unit) = units.get(key) {
-                if rows.contains_key(key) {
-                    continue;
-                }
-                let mut row = unit_row(key, unit)?;
-                row["version"] = json!("actions-cache");
-                row["sha256"] = entry["sha256"].clone();
-                row["bytes"] = entry["bytes"].clone();
-                rows.insert(key.into(), row);
+        read_historical_units(&mut UnitReceipts, plan, entries)
+    }
+    #[cfg(test)]
+    #[derive(Default)]
+    struct PartProbe {
+        tags: Vec<String>,
+        releases: BTreeMap<String, Value>,
+        fail: Option<String>,
+        calls: Vec<String>,
+    }
+
+    #[cfg(test)]
+    impl UnitReleases<Value> for PartProbe {
+        fn lookup(&mut self, tag: &str) -> Result<Option<Value>> {
+            self.calls.push(tag.to_owned());
+            if self.fail.as_deref() == Some(tag) {
+                return Err("lookup failed".into());
             }
+            Ok(self.releases.remove(tag))
         }
-        let mut historical = BTreeMap::new();
-        for (key, unit) in units {
-            if !rows.contains_key(key) && unit.get("part").is_some() {
-                historical.insert(
-                    (
-                        unit["part"].as_u64().ok_or("invalid compiler part")?,
-                        field(unit, "asset")?,
-                    ),
-                    key,
-                );
-            }
+    }
+
+    #[cfg(test)]
+    impl HistorySource<Value> for PartProbe {
+        fn historical_tags(
+            &mut self,
+            version: &Value,
+            source_only: bool,
+            report: bool,
+        ) -> Result<Vec<String>> {
+            assert_eq!(version, "root");
+            assert!(source_only && !report);
+            self.calls.push("tags".into());
+            Ok(std::mem::take(&mut self.tags))
         }
-        if !historical.is_empty() {
-            let query = json!({"version":plan["version"],"source_only":true});
-            for tag in all_candidate_tags(&query, false)? {
-                let Some((_, part)) = tag.split_once("-part-") else {
-                    continue;
-                };
-                let part = part.parse::<u64>()?;
-                let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
-                    continue;
-                };
-                if release["tag_name"] != tag || release["draft"] != false {
-                    return Err("unexpected compiler part".into());
-                }
-                for (name, asset) in assets(&release)? {
-                    let sha = asset["digest"].as_str().unwrap_or_default();
-                    let sha = sha.strip_prefix("sha256:").unwrap_or(sha);
-                    if !receipt_metadata(
-                        asset["state"] == "uploaded",
-                        asset["size"].as_u64().unwrap_or(0),
-                        sha.as_bytes(),
-                    ) {
-                        continue;
-                    }
-                    // Older workers reserved up to seven overflow parts per address.
-                    for reserved in part.saturating_sub(7)..=part {
-                        if let Some(&key) = historical.get(&(reserved, name)) {
-                            if rows.contains_key(key) {
-                                continue;
-                            }
-                            let mut row = unit_row(key, &units[key])?;
-                            row["version"] = json!(tag);
-                            row["sha256"] = json!(sha);
-                            row["bytes"] = asset["size"].clone();
-                            rows.insert(key.clone(), row);
-                        }
-                    }
-                }
-            }
+    }
+
+    #[cfg(test)]
+    impl PartProbe {
+        fn append(&mut self, tag: &str, files: Value) {
+            self.tags.push(tag.to_owned());
+            self.releases.insert(
+                tag.to_owned(),
+                json!({"tag_name":tag,"draft":false,"prerelease":true,"assets":files}),
+            );
         }
-        Ok(Value::Object(rows))
+    }
+
+    #[test]
+    fn worker_archive_historical_inventory_before_rows() -> Result<()> {
+        let key = "a".repeat(64);
+        let mut plan = json!({"version":"root","compiler_dag":{"units":{
+            &key:{"members":["Z","A"],"part":null}
+        }}});
+        let mut io = PartProbe::default();
+        let first = json!({"id":key,"sha256":"1".repeat(64),"bytes":3});
+        let next = json!({"id":key,"sha256":"2".repeat(64),"bytes":9});
+        let unknown = json!({"id":"b".repeat(64),"sha256":"3".repeat(64),"bytes":7});
+        let rows = read_historical_units(&mut io, &plan, &json!([unknown, first, next]))?;
+        assert_eq!(rows.as_object().unwrap().len(), 1);
+        assert_eq!(rows[&key]["version"], "actions-cache");
+        assert_eq!(rows[&key]["sha256"], first["sha256"]);
+        assert_eq!(rows[&key]["bytes"], 3);
+        assert_eq!(rows[&key]["members"], json!(["A", "Z"]));
+
+        plan["compiler_dag"]["units"][&key]["members"] = Value::Null;
+        for (entries, error) in [
+            (Value::Null, "invalid compiler cache inventory"),
+            (json!([first, {"id":key}]), "invalid compiler sha256"),
+            (json!([first]), "missing compiler members"),
+            (json!([]), "invalid compiler part"),
+        ] {
+            assert_eq!(
+                read_historical_units(&mut io, &plan, &entries)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+        }
+        plan["compiler_dag"]["units"][&key]["part"] = json!(0);
+        assert_eq!(
+            read_historical_units(&mut io, &plan, &json!([]))
+                .unwrap_err()
+                .to_string(),
+            "invalid asset"
+        );
+        assert_eq!(
+            read_historical_units(&mut io, &json!({}), &Value::Null)
+                .unwrap_err()
+                .to_string(),
+            "missing compiler units"
+        );
+        assert!(io.calls.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_historical_reservations_and_first_match() -> Result<()> {
+        let mut io = PartProbe {
+            tags: vec!["root".into(), "root-part-1".into()],
+            ..PartProbe::default()
+        };
+        let sha = "e".repeat(64);
+        let file =
+            json!({"name":"unit","state":"uploaded","digest":format!("sha256:{sha}"),"size":5});
+        io.append("root-part-10", json!([file]));
+        let mut second = file.clone();
+        second["size"] = json!(11);
+        io.append("root-part-11", json!([second]));
+        let plan = json!({"version":"root","compiler_dag":{"units":{
+            "before":{"members":["B"],"part":2,"asset":"unit"},
+            "first":{"part":3,"asset":"unit"},
+            "last":{"members":["L"],"part":3,"asset":"unit"},
+            "same":{"members":["S"],"part":10,"asset":"unit"},
+            "other":{"members":["O"],"part":10,"asset":"different"},
+            "unused":{}
+        }}});
+        let rows = read_historical_units(&mut io, &plan, &json!([]))?;
+        assert_eq!(
+            io.calls,
+            ["tags", "root-part-1", "root-part-10", "root-part-11"]
+        );
+        assert_eq!(rows.as_object().unwrap().len(), 2);
+        for key in ["last", "same"] {
+            assert_eq!(rows[key]["version"], "root-part-10");
+            assert_eq!(rows[key]["sha256"], sha);
+            assert_eq!(rows[key]["bytes"], 5);
+            assert_eq!(rows[key]["fingerprint"], key);
+        }
+        let mut io = PartProbe::default();
+        io.append("root-part-10", json!([file]));
+        io.tags.push("root-part-11".into());
+        io.fail = Some("root-part-11".into());
+        assert_eq!(
+            read_historical_units(&mut io, &plan, &json!([]))
+                .unwrap_err()
+                .to_string(),
+            "lookup failed"
+        );
+        assert_eq!(io.calls, ["tags", "root-part-10", "root-part-11"]);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_historical_metadata_and_part_edges() -> Result<()> {
+        let mk = |part| {
+            json!({"version":"root","compiler_dag":{"units":{
+                "key":{"members":["M"],"part":part,"asset":"unit"}
+            }}})
+        };
+        let sha = "a".repeat(64);
+        let file = json!({"name":"unit","state":"uploaded","size":9,"digest":sha});
+        for (part, suffix) in [
+            (0, "0"),
+            (7, "7"),
+            (u64::MAX, "18446744073709551615"),
+            (2, "+2"),
+        ] {
+            let tag = format!("root-part-{suffix}");
+            let mut io = PartProbe::default();
+            io.append(&tag, json!([file]));
+            let rows = read_historical_units(&mut io, &mk(part), &json!([]))?;
+            assert_eq!(rows["key"]["version"], tag);
+            assert_eq!(rows["key"]["sha256"], sha);
+        }
+        for (field, value) in [
+            ("state", json!("pending")),
+            ("size", json!(0)),
+            ("size", json!(-1)),
+            ("digest", Value::Null),
+            ("digest", json!("A".repeat(64))),
+            ("digest", json!(format!("sha256:sha256:{sha}"))),
+        ] {
+            let mut io = PartProbe::default();
+            let mut bad = file.clone();
+            bad[field] = value;
+            io.append("root-part-2", json!([bad]));
+            assert_eq!(
+                read_historical_units(&mut io, &mk(2), &json!([]))?,
+                json!({})
+            );
+        }
+        for (field, value, error) in [
+            ("tag_name", json!("other"), "unexpected compiler part"),
+            ("draft", Value::Null, "unexpected compiler part"),
+            ("draft", json!(true), "unexpected compiler part"),
+            ("assets", json!([file, file]), "duplicate release asset"),
+        ] {
+            let mut io = PartProbe::default();
+            io.append("root-part-2", Value::Null);
+            io.releases.get_mut("root-part-2").unwrap()[field] = value;
+            io.tags.push("root-part-3".into());
+            assert_eq!(
+                read_historical_units(&mut io, &mk(2), &json!([]))
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(io.calls, ["tags", "root-part-2"]);
+        }
+        for s in ["", "2-part-3", "18446744073709551616"] {
+            let mut io = PartProbe::default();
+            io.tags.push(format!("root-part-{s}"));
+            let error = read_historical_units(&mut io, &mk(2), &json!([])).unwrap_err();
+            assert_eq!(error.to_string(), s.parse::<u64>().unwrap_err().to_string());
+            assert_eq!(io.calls, ["tags"]);
+        }
+        Ok(())
     }
 
     impl UnitPlanIo<Value> for UnitReceipts {
