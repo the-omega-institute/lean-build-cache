@@ -441,6 +441,146 @@ fn prerequisites<'a, 'b, V: Row>(
     }
     Ok(keys)
 }
+#[cfg(verus_keep_ghost)]
+use crate::compiler_keys::runtime::KeyGraph;
+use crate::compiler_keys::runtime::ReadyGraph;
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Module:Row{
+    type Graph:ReadyGraph<Fault=Self::Fault>;
+    spec fn project(&self,n:Text)->Read<Self,(Self,bool)>;
+    fn settings(&self,n:&str)->(r:Read<Self,(Self,bool)>) ensures r==self.project(n@);
+    spec fn member(&self,k:Text)->Option<&Self>;
+    fn entry<'a>(&'a self,k:&str)->(v:Option<&'a Self>) ensures v==self.member(k@);
+    spec fn set(self,k:Text,v:Self)->Self;
+    fn assign(&mut self,k:&str,v:&Self) ensures *final(self)==old(self).set(k@,*v);
+    fn imports<'a>(g:&'a Self::Graph,n:&str)->(d:&'a Vec<String>)
+        requires g.imports().contains_key(n@),
+        ensures d.deep_view()==g.imports()[n@];
+    spec fn wire(domain:Text,owner:Text,source:Text,build:Self,profile:Text,sha:Text,keys:Seq<(Text,Self)>)->Self;
+    fn input(domain:&str,owner:&str,source:&str,build:&Self,profile:&str,sha:&str,keys:&[(&String,&Self)])->(v:Self)
+        ensures v==Self::wire(domain@,owner@,source@,*build,profile@,sha@,pairs(keys@));
+    spec fn row(key:Text,deps:Seq<Text>)->Self;
+    fn target(key:&str,deps:&Vec<String>)->(v:Self) ensures v==Self::row(key@,deps.deep_view());
+}
+trait Sources<V:Module>:Files<V>{
+    spec fn content(self,path:Text)->(Self,Read<V,String>);
+    fn sha(&mut self,path:&str)->(r:Read<V,String>) ensures (*final(self),r)==old(self).content(path@);
+}
+spec fn prepared<V:Module>(row:&V,n:Text,c:Entries<V>)->Read<V,(&str,&str,V)>{
+    match row.string("package"@){
+        None=>Err(V::failure("missing module owner"@)),
+        Some(o)=>match row.string("source"@){
+            None=>Err(V::failure("missing source"@)),
+            Some(p)=>if !c.contains_key(o@){Err(V::failure("unknown module owner"@))}
+            else{match c[o@].project(n){
+                Err(e)=>Err(e),
+                Ok((v,_))=>Ok((o,p,match c[o@].member("require"@){
+                    None=>v,Some(r)=>v.set("require"@,*r),
+                })),
+            }}
+        }
+    }
+}
+spec fn keyed<V:Module,S:Sources<V>>(s:S,row:&V,n:Text,d:Text,c:Entries<V>,deps:Seq<Text>,t:Entries<V>)->(S,Read<V,V>){
+    match prepared(row,n,c){
+        Err(e)=>(s,Err(e)),
+        Ok((o,p,v))=>match required(deps,t){
+            Err(e)=>(s,Err(e)),
+            Ok(keys)=>match v.digest(){
+                Err(e)=>(s,Err(e)),
+                Ok(h)=>{
+                    let (s,r)=s.content(p@);
+                    (s,match r{
+                        Err(e)=>Err(e),
+                        Ok(f)=>match V::wire(d,o@,p@,*row.at("build"@),h@,f@,keys).digest(){
+                            Err(e)=>Err(e),Ok(k)=>Ok(V::row(k@,deps)),
+                        }
+                    })
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Module: Row {
+    type Graph: ReadyGraph<Fault = Self::Fault>;
+    fn settings(&self, n: &str) -> Read<Self, (Self, bool)>;
+    fn entry<'a>(&'a self, k: &str) -> Option<&'a Self>;
+    fn assign(&mut self, k: &str, v: &Self);
+    fn imports<'a>(g: &'a Self::Graph, n: &str) -> &'a Vec<String>;
+    fn input(
+        domain: &str,
+        owner: &str,
+        source: &str,
+        build: &Self,
+        profile: &str,
+        sha: &str,
+        keys: &[(&String, &Self)],
+    ) -> Self;
+    fn target(key: &str, deps: &Vec<String>) -> Self;
+}
+#[cfg(not(verus_keep_ghost))]
+trait Sources<V: Module>: Files<V> {
+    fn sha(&mut self, path: &str) -> Read<V, String>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==prepared(row,name@,V::entries(configs))))]
+fn prepare<'a, V: Module>(
+    row: &'a V,
+    name: &str,
+    configs: &Table<V>,
+) -> Read<V, (&'a str, &'a str, V)> {
+    let Some(owner) = row.text("package") else {
+        return Err(V::error("missing module owner"));
+    };
+    let Some(source) = row.text("source") else {
+        return Err(V::error("missing source"));
+    };
+    let Some(config) = V::lookup(configs, owner) else {
+        return Err(V::error("unknown module owner"));
+    };
+    let (mut settings, _) = config.settings(name)?;
+    if let Some(require) = config.entry("require") {
+        settings.assign("require", require);
+    }
+    Ok((owner, source, settings))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires graph.imports().contains_key(name@),
+    ensures (*final(s),out)==keyed::<V,S>(*old(s),row,name@,domain@,V::entries(configs),graph.imports()[name@],V::rows(targets)),
+))]
+fn module<V: Module, S: Sources<V>>(
+    s: &mut S,
+    row: &V,
+    name: &str,
+    domain: &str,
+    configs: &Table<V>,
+    graph: &V::Graph,
+    targets: &Targets<'_, V>,
+) -> Read<V, V> {
+    let (owner, source, settings) = prepare(row, name, configs)?;
+    let deps = V::imports(graph, name);
+    let keys = prerequisites(deps, targets)?;
+    let build = row.field("build");
+    let profile = settings.hash()?;
+    let file = s.sha(source)?;
+    let key = V::input(
+        domain,
+        owner,
+        source,
+        build,
+        profile.as_str(),
+        file.as_str(),
+        &keys,
+    )
+    .hash()?;
+    Ok(V::target(key.as_str(), deps))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -489,25 +629,8 @@ pub(crate) mod runtime {
         let mut targets: BTreeMap<&str, Value> = BTreeMap::new();
         for name in dependency_order(&graph)? {
             let row = &data["modules"][name];
-            let owner = row["package"].as_str().ok_or("missing module owner")?;
-            let source = row["source"].as_str().ok_or("missing source")?;
-            let config = configs.get(owner).ok_or("unknown module owner")?;
-            let (mut settings, _) = crate::module_settings::project(config, name)?;
-            if let Some(require) = config.get("require") {
-                settings["require"] = require.clone();
-            }
-            let deps = &graph[name];
-            let keys = prerequisites(deps, &targets)?;
-            let key = fingerprint(&json!([
-                domain,
-                owner,
-                source,
-                row["build"],
-                fingerprint(&settings)?,
-                file_sha(Path::new(source))?,
-                keys
-            ]))?;
-            targets.insert(name, json!({"key":key,"deps":deps}));
+            let target = module(&mut Native, row, name, &domain, &configs, &graph, &targets)?;
+            targets.insert(name, target);
         }
         Ok(json!({"domain":domain,"targets":targets}))
     }
@@ -595,6 +718,47 @@ pub(crate) mod runtime {
         // verus-boundary 3097fa1cd793091deddbee693373946deca4e4da1f8c1eee9a41403377ad9e4f Use native str ordering on the UTF-8 names already decoded from the graph.
         fn less(a: &str, b: &str) -> bool {
             a < b
+        }
+    }
+    impl Module for Value {
+        type Graph = BTreeMap<String, Vec<String>>;
+        // verus-boundary be11818fc9b19b6f29de37a088fee1c31968cb84a7daba3db3a0ada624198c86 Forward the registered package and name to the shared Lake settings projection.
+        fn settings(&self, n: &str) -> Result<(Self, bool)> {
+            crate::module_settings::project(self, n)
+        }
+        // verus-boundary e593a1a6e06d7f56bedc9fdf2405a21881ab89e21a12f6e6fc2363c4fc0a225b Observe serde_json field presence including an explicit null.
+        fn entry<'a>(&'a self, k: &str) -> Option<&'a Self> {
+            self.get(k)
+        }
+        // verus-boundary e89d685c647ed8f630ff90342a75e616396c9441830c165698cd5c0fc3c14be1 Copy the supplied JSON value into the selected field.
+        fn assign(&mut self, k: &str, v: &Self) {
+            self[k] = v.clone();
+        }
+        // verus-boundary 068e413ce393b428c53fa1b3e0ffff337ae29c4c60943ab93d9dfe47c1d9569b Borrow the original graph row at a known name.
+        fn imports<'a>(g: &'a Self::Graph, n: &str) -> &'a Vec<String> {
+            &g[n]
+        }
+        // verus-boundary e33e6c552090fa12effda9de7b9e539e39e63250e8c1f2ece102e9117b9c32df Encode the seven positional fields of the historical checkpoint key.
+        fn input(
+            domain: &str,
+            owner: &str,
+            source: &str,
+            build: &Self,
+            profile: &str,
+            sha: &str,
+            keys: &[(&String, &Self)],
+        ) -> Self {
+            json!([domain, owner, source, build, profile, sha, keys])
+        }
+        // verus-boundary ee0d94680c2c970f594e85e108f7f35b01a8d7a98c58aca794dbeb8b4c230f54 Encode a historical target using the unchanged key and direct dependencies.
+        fn target(key: &str, deps: &Vec<String>) -> Self {
+            json!({"key":key,"deps":deps})
+        }
+    }
+    impl Sources<Value> for Native {
+        // verus-boundary 3e7735bbb8b8ed3104443eec76f4d20bad27637872e4739b021a53bf8f477d1c Forward the exact selected source path to the existing file digest reader.
+        fn sha(&mut self, path: &str) -> Result<String> {
+            file_sha(Path::new(path))
         }
     }
     #[cfg(test)]
@@ -820,6 +984,108 @@ pub(crate) mod runtime {
             assert_eq!(json!(got), json!([["A", "a"], ["A.X", null], ["β", "b"]]));
             assert!(prerequisites(&[], &targets).unwrap().is_empty());
             assert_eq!(prerequisites(&deps[1..2], &targets).unwrap().len(), 1);
+        }
+        impl Sources<Value> for Mock {
+            fn sha(&mut self, path: &str) -> Result<String> {
+                self.record(&format!("source {path}"))?;
+                Ok(format!("sha:{path}"))
+            }
+        }
+        #[test]
+        fn module_restores_require_and_hashes_exact_ordered_key_input() {
+            let deps = ["A", "B"].map(String::from).to_vec();
+            let graph = Table::from([("C".to_owned(), deps.clone())]);
+            let targets = Targets::from([("B", json!({"key":"b"})), ("A", json!({"key":"a"}))]);
+            let row = json!({"source":"c.lean","package":"p","build":["c.olean"]});
+            let mut io = Mock::default();
+            for r in [
+                Some(json!([{"name":"β","rev":"1"}])),
+                Some(Value::Null),
+                None,
+            ] {
+                let mut config = json!({"name":"p","defaultTargets":["C"]});
+                let mut projected = json!({"name":"p","lean_lib":[],"lean_exe":[]});
+                if let Some(v) = r {
+                    config["require"] = v.clone();
+                    projected["require"] = v;
+                }
+                let configs = Table::from([("p".to_owned(), config)]);
+                let got = module(&mut io, &row, "C", "domain", &configs, &graph, &targets).unwrap();
+                let expected = fingerprint(&json!([
+                    "domain",
+                    "p",
+                    "c.lean",
+                    ["c.olean"],
+                    fingerprint(&projected).unwrap(),
+                    "sha:c.lean",
+                    [["A", "a"], ["B", "b"]]
+                ]))
+                .unwrap();
+                assert_eq!(got, json!({"key":expected,"deps":["A","B"]}));
+            }
+            assert_eq!(io.reads, ["source c.lean"; 3]);
+        }
+        #[test]
+        fn module_checks_owner_source_projection_and_dependencies_before_file() {
+            let deps = vec![String::from("missing")];
+            let graph = Table::from([("C".to_owned(), deps)]);
+            let mut io = Mock {
+                fault: "source c.lean",
+                ..Mock::default()
+            };
+            let configs = Table::from([
+                ("p".to_owned(), json!({"name":"p"})),
+                ("invalid".to_owned(), Value::Null),
+            ]);
+            for (row, expected) in [
+                (json!({}), "missing module owner"),
+                (json!({"package":"unknown"}), "missing source"),
+                (
+                    json!({"package":"unknown","source":"c.lean"}),
+                    "unknown module owner",
+                ),
+                (
+                    json!({"package":"invalid","source":"c.lean"}),
+                    "invalid Lake project configuration",
+                ),
+                (
+                    json!({"package":"p","source":"c.lean"}),
+                    "incomplete or unordered legacy prerequisites",
+                ),
+            ] {
+                assert_eq!(
+                    module(
+                        &mut io,
+                        &row,
+                        "C",
+                        "domain",
+                        &configs,
+                        &graph,
+                        &Targets::new()
+                    )
+                    .unwrap_err()
+                    .to_string(),
+                    expected
+                );
+                assert!(io.reads.is_empty());
+            }
+            let graph = Table::from([("C".to_owned(), Vec::new())]);
+            let row = json!({"package":"p","source":"c.lean"});
+            assert_eq!(
+                module(
+                    &mut io,
+                    &row,
+                    "C",
+                    "domain",
+                    &configs,
+                    &graph,
+                    &Targets::new()
+                )
+                .unwrap_err()
+                .to_string(),
+                "failed source c.lean"
+            );
+            assert_eq!(io.reads, ["source c.lean"]);
         }
     }
 }
