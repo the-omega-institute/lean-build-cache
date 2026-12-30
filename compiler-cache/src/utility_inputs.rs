@@ -56,7 +56,8 @@ trait Syntax:Sized{
         None=>Self::rest(old(it)).len()==0,
         Some(t)=>Self::rest(old(it)).len()>0 && t@==Self::rest(old(it))[0] && Self::rest(final(it))==Self::rest(old(it)).drop_first(),
     };
-    fn strip<'a>(text:&'a str,p:&str)->(r:Option<&'a str>) ensures view(r)==after(text@,p@);
+    spec fn stripped<'a>(text:&'a str,p:Text)->Option<&'a str>;
+    fn strip<'a>(text:&'a str,p:&str)->(r:Option<&'a str>) ensures view(r)==after(text@,p@),r==Self::stripped(text,p@);
     fn ends(s:&str,c:char)->(b:bool) ensures b==(s@.len()>0 && s@.last()==c);
     spec fn last_split(s:Text,sep:Text)->Option<Text>;
     fn before_last<'a>(s:&'a str,sep:&str)->(r:Option<&'a str>) ensures view(r)==Self::last_split(s@,sep@);
@@ -351,10 +352,83 @@ fn module<S: Grammar>(gid: &Gid<'_>) -> String {
     S::replace(gid.stem, '/', ".")
 }
 
+use crate::publication_policy::lowercase_hex;
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn known(k:Text)->bool{
+    k=="bounded-enumeration"@ || k=="checker"@ || k=="numeric-reduction"@ || k=="certified-instance"@
+}
+spec fn atom(t:&str)->bool{
+    t.spec_bytes().len()==64 && forall|i:int|0<=i<t.spec_bytes().len()==>
+        48<=#[trigger] t.spec_bytes()[i]<=57 || 97<=t.spec_bytes()[i]<=102
+}
+spec fn task<S:Grammar>(raw:&str)->bool{
+    match S::stripped(raw,"D5-T"@){
+        None=>false,
+        Some(t)=>t.spec_bytes().len()==4 && forall|i:int|0<=i<t.spec_bytes().len()==>48<=#[trigger] t.spec_bytes()[i]<=57,
+    }
+}
+spec fn basis_view(out:Option<(bool,Option<String>)>)->Option<(bool,Option<Text>)>{
+    match out{
+        None=>None,
+        Some((r,x))=>Some((r,match x{None=>None,Some(m)=>Some(m@)})),
+    }
+}
+spec fn named_basis<S:Grammar>(r:bool,gid:&str)->Option<(bool,Option<Text>)>{
+    match identifier::<S>(gid){None=>None,Some(g)=>Some((r,Some(dotted(g.stem@))))}
+}
+spec fn basis_result<S:Grammar>(basis:Text,target:&str)->Option<(bool,Option<Text>)>{
+    let r=basis=="refutes"@;
+    if basis=="consumer"@{named_basis::<S>(false,target)}
+    else if r || basis=="terminal"@{
+        match S::divided(target,':'){
+            None=>None,
+            Some((kind,t))=>if kind@=="gid"@{named_basis::<S>(r,t)}
+                else if (kind@=="atom"@ && atom(t)) || (kind@=="task"@ && task::<S>(t)){Some((r,None))}
+                else{None},
+        }
+    }else{None}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==known(k@)))]
+fn supported(k: &str) -> bool {
+    k == "bounded-enumeration"
+        || k == "checker"
+        || k == "numeric-reduction"
+        || k == "certified-instance"
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==task::<S>(raw)))]
+fn valid_task<S: Grammar>(raw: &str) -> bool {
+    let Some(digits) = S::strip(raw, "D5-T") else {
+        return false;
+    };
+    digits.as_bytes().len() == 4 && digits_only(digits.as_bytes())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures basis_view(out)==basis_result::<S>(basis@,target)))]
+fn base_reference<S: Grammar>(basis: &str, target: &str) -> Option<(bool, Option<String>)> {
+    let refutes = basis == "refutes";
+    let raw = if basis == "consumer" {
+        target
+    } else if refutes || basis == "terminal" {
+        let (kind, t) = S::first(target, ':')?;
+        if kind == "gid" {
+            t
+        } else if kind == "atom" && lowercase_hex(t.as_bytes(), 64)
+            || kind == "task" && valid_task::<S>(t)
+        {
+            return Some((refutes, None));
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    Some((refutes, Some(module::<S>(&parse_gid::<S>(raw)?))))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
-    use crate::publication_policy::lowercase_hex;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::{
@@ -436,37 +510,17 @@ pub mod runtime {
     fn parse(text: &str) -> Option<Utility<'_>> {
         let mut fields = header::<Native>(text)?.split("; ");
         let kind = fields.next()?.strip_prefix("kind=")?;
-        if !matches!(
-            kind,
-            "bounded-enumeration" | "checker" | "numeric-reduction" | "certified-instance"
-        ) {
+        if !supported(kind) {
             return None;
         }
         let (basis, target) = fields.next()?.strip_prefix("basis=")?.split_once('=')?;
+        let (refutes, reference) = base_reference::<Native>(basis, target)?;
         let mut utility = Utility {
-            refutes: basis == "refutes",
+            refutes,
             ..Utility::default()
         };
-        match basis {
-            "consumer" => {
-                utility
-                    .references
-                    .insert(module::<Native>(&parse_gid::<Native>(target)?));
-            }
-            "refutes" | "terminal" => match target.split_once(':')? {
-                ("gid", gid) => {
-                    utility
-                        .references
-                        .insert(module::<Native>(&parse_gid::<Native>(gid)?));
-                }
-                ("atom", raw) if lowercase_hex(raw.as_bytes(), 64) => {}
-                ("task", raw)
-                    if raw.strip_prefix("D5-T").is_some_and(|digits| {
-                        digits.len() == 4 && digits_only(digits.as_bytes())
-                    }) => {}
-                _ => return None,
-            },
-            _ => return None,
+        if let Some(name) = reference {
+            utility.references.insert(name);
         }
         let mut previous = 0;
         for field in fields {
@@ -683,6 +737,65 @@ pub mod runtime {
                 "D5/X_Assumptions/.α",
             ] {
                 assert!(parse_gid::<Native>(raw).is_none(), "{raw}");
+            }
+        }
+        #[test]
+        fn kinds_and_basis_keep_consumer_gids_distinct_from_prefixed_targets() {
+            for kind in [
+                "bounded-enumeration",
+                "checker",
+                "numeric-reduction",
+                "certified-instance",
+            ] {
+                assert!(supported(kind));
+            }
+            for kind in ["Checker", "checker ", "", "terminal"] {
+                assert!(!supported(kind));
+            }
+            let raw = "D5/S1/Area/Module.x";
+            let tagged = format!("gid:{raw}");
+            for (basis, t, r) in [
+                ("consumer", raw, false),
+                ("refutes", tagged.as_str(), true),
+                ("terminal", tagged.as_str(), false),
+            ] {
+                assert_eq!(
+                    base_reference::<Native>(basis, t),
+                    Some((r, Some("D5.S1.Area.Module".into())))
+                );
+            }
+            for (basis, t) in [
+                ("consumer", tagged.as_str()),
+                ("refutes", raw),
+                ("terminal", raw),
+                ("consumer", "task:D5-T0123"),
+                ("unknown", raw),
+            ] {
+                assert_eq!(base_reference::<Native>(basis, t), None);
+            }
+        }
+        #[test]
+        fn atom_and_task_require_exact_lowercase_hex_or_four_ascii_digits() {
+            for (basis, r) in [("refutes", true), ("terminal", false)] {
+                for target in [
+                    format!("atom:{}", "af01".repeat(16)),
+                    "task:D5-T0000".into(),
+                    "task:D5-T9999".into(),
+                ] {
+                    assert_eq!(base_reference::<Native>(basis, &target), Some((r, None)));
+                }
+                for target in [
+                    format!("atom:{}", "a".repeat(63)),
+                    format!("atom:{}", "A".repeat(64)),
+                    format!("atom:{}", "0".repeat(65)),
+                    "task:D5-T000".into(),
+                    "task:D5-T12345".into(),
+                    "task:D5-X1234".into(),
+                    "task:D5-T+123".into(),
+                    "task:D5-T1٢3".into(),
+                ] {
+                    assert_eq!(base_reference::<Native>(basis, &target), None, "{target}");
+                }
             }
         }
     }
