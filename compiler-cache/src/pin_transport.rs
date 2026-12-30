@@ -329,9 +329,159 @@ fn quota<Q: Quota>(q: &mut Q, h: &mut Headers) -> Result<(), Q::Error> {
     Ok(())
 }
 
+const NEED_EMPTY: &str = "source pin download requires an empty directory";
+struct Wire {
+    code: i32,
+    success: bool,
+    message: String,
+    stdout: Vec<u8>,
+}
+enum Observation<R> {
+    Finished(Option<R>),
+    Limited(R, String),
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Http:Quota {
+type Command;
+type Response;
+type Deadline;
+type Dir:?Sized;
+fn deadline(&mut self,seconds:u64)->(r:Self::Deadline) ensures (*final(self),r)==old(self).started(seconds);
+fn directory(&mut self,p:&Self::Dir)->(r:Result<bool,Self::Error>) ensures (*final(self),r)==old(self).directory_at(p);
+fn nonempty(&mut self,p:&Self::Dir)->(r:Result<bool,Self::Error>) ensures (*final(self),r)==old(self).item_at(p);
+fn invoke(&mut self,c:&mut Self::Command,seconds:u64)->(r:Result<Wire,Self::Error>) ensures (*final(self),*final(c),r)==old(self).ran(*old(c),seconds);
+fn parse(out:Vec<u8>,msg:&str,json:bool,success:bool)->(r:Result<Self::Response,Self::Error>) ensures r==Self::decoded(out@,msg@,json,success);
+fn status(v:&Self::Response)->(r:u16) ensures r==Self::http(*v);
+fn suffix(m:&str)->(r:&str) ensures r@==Self::trim_end(m@);
+fn terminal(m:&str,status:u16)->(r:bool) ensures r==Self::ends(m@,status);
+fn typed(m:&str,status:u16)->(r:Self::Error) ensures r==Self::http_error(m@,status);
+fn plain(m:&str,status:u16)->(r:Self::Error) ensures r==Self::failure(m@,status);
+fn problem(msg:&'static str)->(r:Self::Error) ensures r==Self::error(msg@);
+spec fn started(self,n:u64)->(Self,Self::Deadline);
+spec fn directory_at(self,p:&Self::Dir)->(Self,Result<bool,Self::Error>);
+spec fn item_at(self,p:&Self::Dir)->(Self,Result<bool,Self::Error>);
+spec fn ran(self,c:Self::Command,n:u64)->(Self,Self::Command,Result<Wire,Self::Error>);
+spec fn decoded(b:Seq<u8>,msg:Text,json:bool,ok:bool)->Result<Self::Response,Self::Error>;
+spec fn http(v:Self::Response)->u16;
+spec fn trim_end(t:Text)->Text;
+spec fn ends(t:Text,status:u16)->bool;
+spec fn http_error(t:Text,status:u16)->Self::Error;
+spec fn failure(t:Text,status:u16)->Self::Error;
+spec fn error(t:Text)->Self::Error;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Http: Quota {
+    type Command;
+    type Response;
+    type Deadline;
+    type Dir: ?Sized;
+    fn deadline(&mut self, seconds: u64) -> Self::Deadline;
+    fn directory(&mut self, p: &Self::Dir) -> Result<bool, Self::Error>;
+    fn nonempty(&mut self, p: &Self::Dir) -> Result<bool, Self::Error>;
+    fn invoke(&mut self, c: &mut Self::Command, seconds: u64) -> Result<Wire, Self::Error>;
+    fn parse(
+        out: Vec<u8>,
+        msg: &str,
+        json: bool,
+        success: bool,
+    ) -> Result<Self::Response, Self::Error>;
+    fn status(v: &Self::Response) -> u16;
+    fn suffix(m: &str) -> &str;
+    fn terminal(m: &str, status: u16) -> bool;
+    fn typed(m: &str, status: u16) -> Self::Error;
+    fn plain(m: &str, status: u16) -> Self::Error;
+    fn problem(msg: &'static str) -> Self::Error;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Outcome<S>=Result<Observation<<S as Http>::Response>,<S as Quota>::Error>;
+spec fn ready<S:Http>(s:S,dir:Option<&S::Dir>)->(S,Result<(),S::Error>){
+    match dir{
+        None=>(s,Ok(())),Some(p)=>{
+            let (s,r)=s.directory_at(p);
+            match r{
+                Err(e)=>(s,Err(e)),Ok(false)=>(s,Err(S::error(NEED_EMPTY@))),Ok(true)=>{
+                    let (s,r)=s.item_at(p);
+                    match r{Err(e)=>(s,Err(e)),Ok(true)=>(s,Err(S::error(NEED_EMPTY@))),Ok(false)=>(s,Ok(()))}
+                }
+            }
+        }
+    }
+}
+spec fn classified<S:Http>(w:Wire,json:bool,optional:bool,attempt:u8)->Outcome<S>{
+    match S::decoded(w.stdout@,w.message@,json,w.success){
+        Err(e)=>Err(e),
+        Ok(v)=>{
+            let t=S::http(v);
+            let end=S::trim_end(w.message@);
+            let b=vstd::utf8::encode_utf8(end);
+            if w.code==0 && (t==0 || 200<=t<300){Ok(Observation::Finished(Some(v)))}
+            else if optional && w.code==1 && t==404 && b.len()>=10 && b.subrange(b.len()-10,b.len() as int)=="(HTTP 404)".spec_bytes(){
+                Ok(Observation::Finished(None))
+            }else if w.code==1 && attempt<3 && (t==403 || t==429){Ok(Observation::Limited(v,w.message))}
+            else if json && w.code==1 && t>=400 && S::ends(end,t){Err(S::http_error(w.message@,t))}
+            else{Err(S::failure(w.message@,t))}
+        }
+    }
+}
+spec fn tried<S:Http>(s:S,c:S::Command,dir:Option<&S::Dir>,json:bool,optional:bool,attempt:u8)->(S,S::Command,Outcome<S>){
+    let (s,r)=ready(s,dir);
+    match r{Err(e)=>(s,c,Err(e)),Ok(())=>{
+        let (s,c,r)=s.ran(c,120);
+        match r{Err(e)=>(s,c,Err(e)),Ok(w)=>(s,c,classified::<S>(w,json,optional,attempt))}
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==classified::<S>(w,json,optional,attempt)))]
+fn classify<S: Http>(
+    w: Wire,
+    json: bool,
+    optional: bool,
+    attempt: u8,
+) -> Result<Observation<S::Response>, S::Error> {
+    let msg = w.message.as_str();
+    let response = S::parse(w.stdout, msg, json, w.success)?;
+    let status = S::status(&response);
+    let end = S::suffix(msg);
+    match reply(w.code, status, optional, attempt, end.as_bytes()) {
+        Reply::Body => Ok(Observation::Finished(Some(response))),
+        Reply::Missing => Ok(Observation::Finished(None)),
+        Reply::CheckLimit => Ok(Observation::Limited(response, w.message)),
+        Reply::Refused => {
+            if json && w.code == 1 && status >= 400 && S::terminal(end, status) {
+                return Err(S::typed(msg, status));
+            }
+            Err(S::plain(msg, status))
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(s),*final(c),out)==tried(*old(s),*old(c),dir,json,optional,attempt),
+))]
+fn read_once<S: Http>(
+    s: &mut S,
+    c: &mut S::Command,
+    dir: Option<&S::Dir>,
+    json: bool,
+    optional: bool,
+    attempt: u8,
+) -> Result<Observation<S::Response>, S::Error> {
+    if let Some(path) = dir {
+        if !s.directory(path)? || s.nonempty(path)? {
+            return Err(S::problem(NEED_EMPTY));
+        }
+    }
+    classify::<S>(s.invoke(c, 120)?, json, optional, attempt)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{History, Reply, fetch_depth, has_next, history_plan, history_prefix, pin_wait, reply};
+    use super::{
+        History, Observation, Wire, fetch_depth, has_next, history_plan, history_prefix, pin_wait,
+    };
     use crate::{
         catalog_rate::runtime::retry_delay,
         catalog_transport::runtime::{Response, parse},
@@ -350,6 +500,73 @@ pub(crate) mod runtime {
     };
 
     pub(super) type Runner = dyn Fn(&mut Command, u64) -> PinResult<Output> + Send + Sync;
+
+    impl super::Http for Session<'_> {
+        type Command = Command;
+        type Response = Response;
+        type Deadline = Instant;
+        type Dir = Path;
+        // verus-boundary cae6977d50015bf7fa7a0e9d80300bdbe646c72596ecd8d7b3d401c27f5d3e62 Measure the original deadline with the native monotonic clock.
+        fn deadline(&mut self, seconds: u64) -> Self::Deadline {
+            Instant::now() + Duration::from_secs(seconds)
+        }
+        // verus-boundary 2790eb925767b72b3a33ae29e61059a877ed5fd63be99b9ba903b1d98aa48b42 Inspect the directory without following a final symlink.
+        fn directory(&mut self, p: &Self::Dir) -> Result<bool, Self::Error> {
+            Ok(p.symlink_metadata()?.is_dir())
+        }
+        // verus-boundary 09655ec7c56c3107795186e53649e16c044dd5a13871e79ac06f00c62b3c74e7 Observe the presence of a first native directory entry, including an entry error.
+        fn nonempty(&mut self, p: &Self::Dir) -> Result<bool, Self::Error> {
+            Ok(fs::read_dir(p)?.next().is_some())
+        }
+        // verus-boundary 1605a91c3ccc3efd72cb068bc2c24b8033949240f2c2ee0545ba5910e29b62cb Run the bound command and observe stdout, lossy stderr and the native exit status.
+        fn invoke(&mut self, c: &mut Self::Command, seconds: u64) -> Result<Wire, Self::Error> {
+            let out = (self.client.run)(c, seconds)?;
+            Ok(Wire {
+                message: String::from_utf8(out.stderr)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+                stdout: out.stdout,
+                success: out.status.success(),
+                code: out.status.code().unwrap_or(-1),
+            })
+        }
+        // verus-boundary cf2b3e9649fcef0cb642a6b1fd1ac4793b16f0c32cd13cc47e1c08c6fce26918 Use the original response parser and opaque asset handling.
+        fn parse(
+            out: Vec<u8>,
+            msg: &str,
+            json: bool,
+            success: bool,
+        ) -> Result<Self::Response, Self::Error> {
+            response(out, msg, json, success)
+        }
+        // verus-boundary 16880383421eeb81991fb3c51d59b9e97933802ad2a632754e8b233e9ab463bc Read the native parsed HTTP status.
+        fn status(v: &Self::Response) -> u16 {
+            v.status
+        }
+        // verus-boundary 7106fa4fc98ea039f2c908c27c98032714ee72d6a5b8353d05972488e6d9a956 Trim trailing whitespace only.
+        fn suffix(m: &str) -> &str {
+            m.trim_end()
+        }
+        // verus-boundary 3045cf580c3a33e20d7fa2b191a452115bbc81497be830a81cf292551d731dee Match the formatted terminal HTTP status exactly.
+        fn terminal(m: &str, status: u16) -> bool {
+            m.ends_with(&format!("(HTTP {status})"))
+        }
+        // verus-boundary 2fc6335afc759807d55ba34343826a30a638612f92283312a68a9d972e57ba26 Box an HTTP status and its trimmed diagnostic.
+        fn typed(m: &str, status: u16) -> Self::Error {
+            HttpFailure {
+                status,
+                message: m.trim().into(),
+            }
+            .into()
+        }
+        // verus-boundary cfe8c0988c73ddd9488ed97fd11f88956eb88b4fff195df646a51ff3bf3b4065 Format the untyped GitHub read failure.
+        fn plain(m: &str, status: u16) -> Self::Error {
+            format!("GitHub read failed (HTTP {status}): {}", m.trim()).into()
+        }
+        // verus-boundary acd9622c8b97940fcabfc1fe47c85b7f023ad201da9b35a96ee4a1fec89788b6 Convert the original static failure text to a boxed error.
+        fn problem(msg: &'static str) -> Self::Error {
+            msg.into()
+        }
+    }
 
     pub(crate) use super::Github;
     struct Session<'a> {
@@ -467,59 +684,26 @@ pub(crate) mod runtime {
         }
 
         fn gh(&self, command: &mut Command, read: Read<'_>) -> PinResult<Option<Response>> {
-            let deadline = Instant::now() + Duration::from_secs(65 * 60);
-            let optional = matches!(read, Read::Json { optional: true });
+            let mut session = Session { client: self };
+            let deadline = super::Http::deadline(&mut session, 65 * 60);
+            let (json, optional, dir) = match read {
+                Read::Json { optional } => (true, optional, None),
+                Read::Asset => (false, false, None),
+                Read::Download(d) => (false, false, Some(d)),
+            };
             for attempt in 0..4 {
-                if let Read::Download(dir) = read {
-                    if !dir.symlink_metadata()?.is_dir() || fs::read_dir(dir)?.next().is_some() {
-                        return Err("source pin download requires an empty directory".into());
-                    }
-                }
-                let output = (self.run)(command, 120)?;
-                let message = String::from_utf8_lossy(&output.stderr);
-                let success = output.status.success();
-                let mut result = response(
-                    output.stdout,
-                    &message,
-                    matches!(read, Read::Json { .. }),
-                    success,
-                )?;
+                let (mut result, message) =
+                    match super::read_once(&mut session, command, dir, json, optional, attempt)? {
+                        Observation::Finished(r) => return Ok(r),
+                        Observation::Limited(v, msg) => (v, msg),
+                    };
                 let status = result.status;
-                match reply(
-                    output.status.code().unwrap_or(-1),
-                    status,
-                    optional,
-                    attempt,
-                    message.trim_end().as_bytes(),
-                ) {
-                    Reply::Body => return Ok(Some(result)),
-                    Reply::Missing => return Ok(None),
-                    Reply::Refused => {
-                        if matches!(read, Read::Json { .. })
-                            && output.status.code() == Some(1)
-                            && status >= 400
-                            && message.trim_end().ends_with(&format!("(HTTP {status})"))
-                        {
-                            return Err(HttpFailure {
-                                status,
-                                message: message.trim().into(),
-                            }
-                            .into());
-                        }
-                        return Err(format!(
-                            "GitHub read failed (HTTP {status}): {}",
-                            message.trim()
-                        )
-                        .into());
-                    }
-                    Reply::CheckLimit => {}
-                }
                 if matches!(read, Read::Download(_))
                     && message
                         .to_ascii_lowercase()
                         .contains("api rate limit exceeded")
                 {
-                    super::quota(&mut Session { client: self }, &mut result.headers)?;
+                    super::quota(&mut session, &mut result.headers)?;
                 }
                 let Some(delay) = retry_delay(status, &result.headers, &message, attempt)? else {
                     return Err(
@@ -1150,6 +1334,57 @@ pub(crate) mod runtime {
             );
             assert_eq!(*count.lock().unwrap(), 2);
             Ok(())
+        }
+        #[test]
+        fn typed_http_error_requires_the_matching_terminal_status_after_retry() {
+            let observations = Arc::new(Mutex::new(0));
+            let calls = observations.clone();
+            let mut client = mock(Path::new("."), move |program, args, seconds| {
+                assert_eq!((program, seconds), ("gh", 120));
+                assert_eq!(args, ["api", "--include", "repos/owner/repo/dev"]);
+                let mut n = calls.lock().unwrap();
+                *n += 1;
+                Ok(match *n {
+                    1 => output(
+                        1,
+                        "HTTP/2 429\nRetry-After: 1\n\n",
+                        "gh: HTTP 403 earlier (HTTP 429)",
+                    ),
+                    2 => output(1, "HTTP/2 503\n\n", "  gh: failure (HTTP 503)\r\n"),
+                    _ => panic!("retried a terminal failure"),
+                })
+            });
+            client.sleep = |wait| assert_eq!(wait.as_secs(), 1);
+            let e = client.api("dev").unwrap_err();
+            assert_eq!(http_status(e.as_ref()), Some(503));
+            assert_eq!(
+                e.to_string(),
+                "GitHub read failed (HTTP 503): gh: failure (HTTP 503)"
+            );
+            assert_eq!(*observations.lock().unwrap(), 2);
+        }
+        #[test]
+        fn fourth_throttle_ends_reads_without_another_delay_or_quota_request() {
+            let calls = Arc::new(Mutex::new(vec![]));
+            let log = calls.clone();
+            let mut client = mock(Path::new("."), move |program, args, seconds| {
+                assert_eq!(program, "gh");
+                assert_eq!(args, ["api", "--include", "repos/owner/repo/jobs"]);
+                log.lock().unwrap().push(seconds);
+                Ok(output(
+                    1,
+                    "HTTP/2 429\nRetry-After: 3\n\n",
+                    "gh: API rate limit exceeded (HTTP 429)",
+                ))
+            });
+            client.sleep = |wait| assert_eq!(wait, Duration::from_secs(3));
+            let e = client.optional("jobs").unwrap_err();
+            assert_eq!(http_status(e.as_ref()), Some(429));
+            assert_eq!(
+                e.to_string(),
+                "GitHub read failed (HTTP 429): gh: API rate limit exceeded (HTTP 429)"
+            );
+            assert_eq!(*calls.lock().unwrap(), vec![120; 4]);
         }
     }
 }
