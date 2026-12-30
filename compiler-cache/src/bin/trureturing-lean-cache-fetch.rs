@@ -8,7 +8,6 @@ mod operation_budget;
 #[path = "../route_policy.rs"]
 mod route_policy;
 
-#[cfg(not(verus_keep_ghost))]
 use route_policy::Route;
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
@@ -286,7 +285,8 @@ trait Word: Sized {
         requires tag.spec_bytes().len() >= prefix.spec_bytes().len(),
             tag.spec_bytes().take(prefix.spec_bytes().len() as int) == prefix.spec_bytes(),
         ensures out is Some,
-            out.unwrap().spec_bytes() == tag.spec_bytes().skip(prefix.spec_bytes().len() as int);
+            out.unwrap().spec_bytes() == tag.spec_bytes().skip(prefix.spec_bytes().len() as int),
+            out.unwrap()@ == tag@.skip(prefix@.len() as int);
 }
 
 struct Fields<A> {
@@ -438,6 +438,7 @@ fn parse<A: Word>(args: &[A]) -> Option<Query<A>> {
 impl<A: Word> Query<A> {
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
         (out is Some) == addressed(vstd::utf8::encode_utf8(self.tag@)),
+        out is Some ==> out.unwrap()@ == self.tag@.skip(MODULES@.len() as int),
         out is Some ==> out.unwrap().spec_bytes() == vstd::utf8::encode_utf8(self.tag@).skip(MODULES.spec_bytes().len() as int),
     ))]
     fn source(&self) -> Option<&str> {
@@ -718,45 +719,430 @@ mod git_tests {
     }
 }
 
+const REPOSITORY: &str = "the-omega-institute/trureturing";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Checkout:Git {
+    type Arg: Word;
+    spec fn variable(self, key:Text) -> (Self,Option<Self::Arg>);
+    spec fn canonical(self, root:Self::Arg) -> (Self,Result<Self::Root,Self::Error>);
+    spec fn at(top:Text, root:Self::Root) -> bool;
+
+    fn env(&mut self,key:&str) -> (out:Option<Self::Arg>)
+        ensures (*final(self),out) == old(self).variable(key@);
+    fn resolve(&mut self,root:&Self::Arg) -> (out:Result<Self::Root,Self::Error>)
+        ensures (*final(self),out) == old(self).canonical(*root);
+    fn same_path(top:&str,root:&Self::Root) -> (b:bool) ensures b==Self::at(top@,*root);
+}
+
+spec fn is_text<A:Word>(arg:A,expected:Text) -> bool {
+    match arg.decoded() {Some(v) => v@ == expected, None => false}
+}
+spec fn supplied(value:Seq<u8>) -> bool {
+    (value.len()==1 && value[0]==49) || (value.len()==4 && (value[0]==116 || value[0]==84)
+        && (value[1]==114 || value[1]==82) && (value[2]==117 || value[2]==85)
+        && (value[3]==101 || value[3]==69))
+}
+spec fn flags<G:Checkout>(io:G, top:Text,root:G::Root,linked:bool,head:Text, tag:Text)
+    -> (G, Result<Route,G::Error>) {
+    let (c,ci)=io.variable("GITHUB_ACTIONS"@);
+    let (d,seed)=c.variable("STRATALINT_ACTIONS_CACHE_SEEDED"@);
+    let seeded=seed is Some && seed.unwrap().decoded() is Some
+        && supplied(seed.unwrap().decoded().unwrap().spec_bytes());
+    let source=tag.skip(MODULES@.len() as int);
+    (d, Ok(if !G::at(top,root) {Route::Compatibility}
+        else if ci is Some && is_text(ci.unwrap(),"true"@) {Route::SkipCi}
+        else if linked {Route::RefuseLinked}
+        else if seeded {Route::SkipSeeded}
+        else if source==head {Route::Addressed}
+        else {Route::Compatibility}))
+}
+spec fn checkout<G:Checkout>(io:G,root:G::Root,tag:Text) -> (G,Result<Route,G::Error>) {
+    let (a,top)=revision(io,root,seq!["--show-toplevel"@]);
+    if top is Err {(a,Err(top->Err_0))} else {
+        let (b,common)=revision(a,root,seq!["--path-format=absolute"@,"--git-common-dir"@]);
+        if common is Err {(b,Err(common->Err_0))} else {
+            let (c,here)=revision(b,root,seq!["--absolute-git-dir"@]);
+            if here is Err {(c,Err(here->Err_0))} else {
+                let (d,head)=revision(c,root,seq!["--verify"@,"HEAD"@]);
+                if head is Err {(d,Err(head->Err_0))} else {
+                    flags(d,(top->Ok_0)@,root,(here->Ok_0)@ != (common->Ok_0)@,(head->Ok_0)@,tag)
+                }
+            }
+        }
+    }
+}
+spec fn allowed<A:Word>(q:Fields<A>,repo:Option<A>) -> bool {
+    is_text(q.mode,"production"@) && q.indexed && is_text(q.source_ref,""@)
+        && is_text(q.source_commit,""@) && addressed(vstd::utf8::encode_utf8(q.tag))
+        && q.targets.len()==1 && (repo is None || is_text(repo.unwrap(),REPOSITORY@))
+}
+spec fn routing<G:Checkout>(io:G,q:Fields<G::Arg>) -> (G,Result<Route,G::Error>) {
+    let (next,repo)=io.variable("STRATALINT_CACHE_REPO"@);
+    if !allowed(q,repo){(next,Ok(Route::Compatibility))}else{
+        match next.canonical(q.root){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(root))=>checkout(a,root,q.tag),
+        }
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-fn route(request: Option<&Request>) -> io::Result<Route> {
+trait Checkout: Git {
+    type Arg: Word;
+    fn env(&mut self, key: &str) -> Option<Self::Arg>;
+    fn resolve(&mut self, root: &Self::Arg) -> Result<Self::Root, Self::Error>;
+    fn same_path(top: &str, root: &Self::Root) -> bool;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Checkout for Native {
+    type Arg = OsString;
+    // verus-boundary 55ca76669c43dc36bc8597e62d4a894d7b6d74f93561c31becba9759110f492c Read the named environment variable as an OS string at each observation.
+    fn env(&mut self, key: &str) -> Option<OsString> {
+        std::env::var_os(key)
+    }
+    // verus-boundary e0dc06c03b41585973d74fb678deaf16c3e8f71ee89563491d6187f1cb4dd79a Canonicalize the original native path using filesystem semantics.
+    fn resolve(&mut self, root: &OsString) -> io::Result<PathBuf> {
+        Path::new(root).canonicalize()
+    }
+    // verus-boundary de268eaff9c6241d879f64ebc136902266761804c5f7b5a8fea48e06c4c7efee Compare native path components using Rust Path equality.
+    fn same_path(top: &str, root: &PathBuf) -> bool {
+        Path::new(top) == root
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==is_text(*arg,expected@)))]
+fn matches_arg<A: Word>(arg: &A, expected: &str) -> bool {
+    match arg.text() {
+        Some(v) => v == expected,
+        None => false,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==(
+    value is Some && value.unwrap().decoded() is Some && supplied(value.unwrap().decoded().unwrap().spec_bytes())
+)))]
+fn seeded<A: Word>(value: Option<A>) -> bool {
+    let Some(v) = value else {
+        return false;
+    };
+    let Some(s) = v.text() else {
+        return false;
+    };
+    let b = s.as_bytes();
+    (b.len() == 1 && b[0] == b'1')
+        || (b.len() == 4
+            && (b[0] == b't' || b[0] == b'T')
+            && (b[1] == b'r' || b[1] == b'R')
+            && (b[2] == b'u' || b[2] == b'U')
+            && (b[3] == b'e' || b[3] == b'E'))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires
+    addressed(vstd::utf8::encode_utf8(req.tag@)),
+    ensures (*final(io),out)==checkout(*old(io),*root,req.tag@),
+))]
+fn inspect<G: Checkout>(
+    io: &mut G,
+    root: &G::Root,
+    req: &Query<G::Arg>,
+) -> Result<Route, G::Error> {
+    let top_args: &[&str] = &["--show-toplevel"];
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(top_args.deep_view(),seq!["--show-toplevel"@]); }
+    let top = git(io, root, top_args)?;
+    let at_root = G::same_path(top.as_str(), root);
+    let common_args: &[&str] = &["--path-format=absolute", "--git-common-dir"];
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(common_args.deep_view(),seq!["--path-format=absolute"@,"--git-common-dir"@]); }
+    let common = git(io, root, common_args)?;
+    let here_args: &[&str] = &["--absolute-git-dir"];
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(here_args.deep_view(),seq!["--absolute-git-dir"@]); }
+    let here = git(io, root, here_args)?;
+    let linked = here.as_str() != common.as_str();
+    let head_args: &[&str] = &["--verify", "HEAD"];
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(head_args.deep_view(),seq!["--verify"@,"HEAD"@]); }
+    let head = git(io, root, head_args)?;
+    let ci = match io.env("GITHUB_ACTIONS") {
+        Some(v) => matches_arg(&v, "true"),
+        None => false,
+    };
+    let supplied = seeded(io.env("STRATALINT_ACTIONS_CACHE_SEEDED"));
+    let producer = match req.source() {
+        Some(s) => s == head.as_str(),
+        None => false,
+    };
+    Ok(route_policy::route(
+        true, at_root, ci, linked, supplied, producer,
+    ))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==match request{
+        Some(q)=>routing(*old(io),fields(*q)),
+        None=>(*old(io),Ok(Route::Compatibility))
+    },
+    out==Ok(Route::Addressed) ==> request is Some && request.unwrap().targets.len()==1,
+))]
+fn route<G: Checkout>(io: &mut G, request: Option<&Query<G::Arg>>) -> Result<Route, G::Error> {
     let Some(req) = request else {
         return Ok(Route::Compatibility);
     };
-    let repo = std::env::var_os("STRATALINT_CACHE_REPO");
+    let repo = io.env("STRATALINT_CACHE_REPO");
     let eligible = route_policy::eligible(
         true,
-        req.mode == "production",
+        matches_arg(&req.mode, "production"),
         req.indexed,
-        req.source_ref.is_empty() && req.source_commit.is_empty(),
+        matches_arg(&req.source_ref, "") && matches_arg(&req.source_commit, ""),
         req.source().is_some(),
         req.targets.len(),
-        repo.as_deref()
-            .is_none_or(|value| value == OsStr::new("the-omega-institute/trureturing")),
+        match repo {
+            Some(v) => matches_arg(&v, REPOSITORY),
+            None => true,
+        },
     );
     if !eligible {
         return Ok(Route::Compatibility);
     }
-    let root = Path::new(&req.root).canonicalize()?;
-    let at_root = Path::new(&git(&mut Native, &root, &["--show-toplevel"])?) == root;
-    let common = git(
-        &mut Native,
-        &root,
-        &["--path-format=absolute", "--git-common-dir"],
-    )?;
-    let linked = git(&mut Native, &root, &["--absolute-git-dir"])? != common;
-    let head = git(&mut Native, &root, &["--verify", "HEAD"])?;
-    let ci = std::env::var_os("GITHUB_ACTIONS").as_deref() == Some(OsStr::new("true"));
-    let seeded = std::env::var("STRATALINT_ACTIONS_CACHE_SEEDED")
-        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    Ok(route_policy::route(
-        eligible,
-        at_root,
-        ci,
-        linked,
-        seeded,
-        req.source() == Some(&head),
-    ))
+    let root = io.resolve(&req.root)?;
+    inspect(io, &root, req)
+}
+
+#[cfg(test)]
+mod checkout_tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    const ORDER: [&str; 8] = [
+        "STRATALINT_CACHE_REPO",
+        "canonical",
+        "--show-toplevel",
+        "--path-format=absolute --git-common-dir",
+        "--absolute-git-dir",
+        "--verify HEAD",
+        "GITHUB_ACTIONS",
+        "STRATALINT_ACTIONS_CACHE_SEEDED",
+    ];
+
+    #[derive(Default)]
+    struct CheckoutIo {
+        next: usize,
+        fail: Option<usize>,
+        repository: Option<OsString>,
+        ci: Option<OsString>,
+        seed: Option<OsString>,
+        below: bool,
+        linked: bool,
+        different: bool,
+    }
+    impl CheckoutIo {
+        fn step(&mut self, key: &str) -> io::Result<()> {
+            assert_eq!(ORDER[self.next], key);
+            self.next += 1;
+            if self.fail == Some(self.next - 1) {
+                Err(io::Error::other(key.to_string()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    impl Git for CheckoutIo {
+        type Root = PathBuf;
+        type Error = io::Error;
+        fn capture(
+            &mut self,
+            program: &str,
+            dir: &str,
+            root: &PathBuf,
+            verb: &str,
+            args: &[&str],
+        ) -> io::Result<Reply> {
+            assert_eq!((program, dir, verb), ("git", "-C", "rev-parse"));
+            assert_eq!(root, Path::new("/repo"));
+            self.step(&args.join(" "))?;
+            let line = match args {
+                ["--show-toplevel"] => {
+                    if self.below {
+                        "/".to_owned()
+                    } else {
+                        "/repo".to_owned()
+                    }
+                }
+                ["--path-format=absolute", "--git-common-dir"] => "/repo/.git".to_owned(),
+                ["--absolute-git-dir"] => {
+                    if self.linked {
+                        "/linked".to_owned()
+                    } else {
+                        "/repo/.git".to_owned()
+                    }
+                }
+                ["--verify", "HEAD"] => {
+                    if self.different {
+                        "b".repeat(40)
+                    } else {
+                        "a".repeat(40)
+                    }
+                }
+                _ => panic!("unexpected {args:?}"),
+            };
+            Ok((true, format!("{line}\n").into_bytes(), vec![]))
+        }
+        fn stderr(bytes: &[u8]) -> io::Error {
+            Native::stderr(bytes)
+        }
+        fn stdout(bytes: Vec<u8>) -> io::Result<String> {
+            Native::stdout(bytes)
+        }
+    }
+    impl Checkout for CheckoutIo {
+        type Arg = OsString;
+        fn env(&mut self, key: &str) -> Option<OsString> {
+            self.step(key).unwrap();
+            match key {
+                "STRATALINT_CACHE_REPO" => self.repository.clone(),
+                "GITHUB_ACTIONS" => self.ci.clone(),
+                "STRATALINT_ACTIONS_CACHE_SEEDED" => self.seed.clone(),
+                _ => panic!("unexpected {key}"),
+            }
+        }
+        fn resolve(&mut self, root: &OsString) -> io::Result<PathBuf> {
+            assert_eq!(root, "workspace");
+            self.step("canonical")?;
+            Ok("/repo".into())
+        }
+        fn same_path(top: &str, root: &PathBuf) -> bool {
+            Native::same_path(top, root)
+        }
+    }
+    fn request() -> Request {
+        Request {
+            root: "workspace".into(),
+            mode: "production".into(),
+            targets: vec!["D5.Test".into()],
+            tag: format!("lean-modules-{}", "a".repeat(40)),
+            indexed: true,
+            ..Request::default()
+        }
+    }
+    #[test]
+    fn invalid_requests_and_repository_overrides_never_probe_the_checkout() {
+        let mut io = CheckoutIo::default();
+        assert!(matches!(route(&mut io, None), Ok(Route::Compatibility)));
+        assert_eq!(io.next, 0);
+        for q in [
+            Request {
+                mode: "candidate".into(),
+                ..request()
+            },
+            Request {
+                indexed: false,
+                ..request()
+            },
+            Request {
+                source_ref: "main".into(),
+                ..request()
+            },
+            Request {
+                source_commit: "override".into(),
+                ..request()
+            },
+            Request {
+                tag: "lean-modules-short".to_string(),
+                ..request()
+            },
+            Request {
+                targets: vec![],
+                ..request()
+            },
+            Request {
+                targets: vec!["A".into(), "A".into()],
+                ..request()
+            },
+        ] {
+            let mut io = CheckoutIo::default();
+            assert!(matches!(route(&mut io, Some(&q)), Ok(Route::Compatibility)));
+            assert_eq!(io.next, 1);
+        }
+        for repository in [
+            OsString::from(""),
+            OsString::from("other/repo"),
+            OsString::from_vec(vec![0xff]),
+        ] {
+            let mut io = CheckoutIo {
+                repository: Some(repository),
+                ..CheckoutIo::default()
+            };
+            assert!(matches!(
+                route(&mut io, Some(&request())),
+                Ok(Route::Compatibility)
+            ));
+            assert_eq!(io.next, 1);
+        }
+    }
+    #[test]
+    fn checkout_propagates_each_failure_before_the_next_observation() {
+        for index in 1..=5 {
+            let mut io = CheckoutIo {
+                fail: Some(index),
+                below: true,
+                linked: true,
+                ci: Some("true".into()),
+                ..CheckoutIo::default()
+            };
+            assert_eq!(
+                route(&mut io, Some(&request())).err().unwrap().to_string(),
+                ORDER[index]
+            );
+            assert_eq!(io.next, index + 1);
+        }
+    }
+    #[test]
+    fn root_ci_linked_seed_and_head_have_the_original_precedence() {
+        for flags in 0u8..32 {
+            let mut io = CheckoutIo {
+                below: flags & 1 != 0,
+                linked: flags & 4 != 0,
+                different: flags & 16 != 0,
+                repository: Some("the-omega-institute/trureturing".into()),
+                ci: Some(if flags & 2 != 0 { "true" } else { "TRUE" }.into()),
+                seed: Some(if flags & 8 != 0 { "TrUe" } else { "true " }.into()),
+                ..CheckoutIo::default()
+            };
+            let got = route(&mut io, Some(&request())).unwrap();
+            assert_eq!(io.next, 8);
+            let expected = match flags.trailing_zeros() {
+                0 | 4 => Route::Compatibility,
+                1 => Route::SkipCi,
+                2 => Route::RefuseLinked,
+                3 => Route::SkipSeeded,
+                _ => Route::Addressed,
+            };
+            assert_eq!(
+                std::mem::discriminant(&got),
+                std::mem::discriminant(&expected),
+                "flags {flags}"
+            );
+        }
+        for (seed, skip) in [
+            (None, false),
+            (Some("1".into()), true),
+            (Some("01".into()), false),
+            (Some(OsString::from_vec(vec![0xff])), false),
+        ] {
+            let mut io = CheckoutIo {
+                seed,
+                ..CheckoutIo::default()
+            };
+            let got = route(&mut io, Some(&request())).unwrap();
+            assert_eq!(matches!(got, Route::SkipSeeded), skip);
+            assert_eq!(matches!(got, Route::Addressed), !skip);
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -832,7 +1218,7 @@ fn run() -> io::Result<ExitCode> {
             return compatibility(component, &args, false);
         }
     }
-    match route(request.as_ref())? {
+    match route(&mut Native, request.as_ref())? {
         Route::Compatibility => return compatibility(component, &args, false),
         Route::SkipCi => {
             receipt(json!({"status":"skipped", "reason":"CI does not consume Release seeds"}))
