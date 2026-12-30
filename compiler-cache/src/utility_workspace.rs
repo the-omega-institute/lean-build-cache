@@ -879,6 +879,54 @@ fn scoped<S: Filter>(s: &mut S, roots: &Roots<'_>) -> ResultOf<S, (Sources, Name
     Ok((files, seen))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+// The standard library supplies UTF-16 encoding and sorting. Its ordering
+// contract is on code units, including when a scalar needs a surrogate pair.
+spec fn earlier(a:Seq<u16>,b:Seq<u16>)->bool{
+    (a.len()<b.len() && b.take(a.len() as int)==a)
+      || exists|i:int| 0<=i<a.len() && i<b.len() && a.take(i)==b.take(i) && a[i]<b[i]
+}
+trait Output:Filter{
+    type Value;
+    spec fn parsed(self,files:Table)->(Self,ResultOf<Self,Self::Value>);
+    fn parse(&mut self,files:Sources)->(out:ResultOf<Self,Self::Value>) ensures (*final(self),out)==old(self).parsed(files.deep_view());
+    spec fn units(s:Text)->Seq<u16>;
+    spec fn module_order(self,seen:Set<Text>)->(Self,Seq<Text>);
+    fn utf16(&mut self,seen:Names)->(v:Vec<String>) ensures
+        (*final(self),v.deep_view())==old(self).module_order(seen.deep_view()),
+        v.deep_view().no_duplicates(),v.deep_view().to_set()==seen.deep_view(),
+        forall|i:int,j:int| 0<=i<j<v.len() ==> earlier(Self::units(v.deep_view()[i]),Self::units(v.deep_view()[j]));
+    spec fn assigned(self,v:Self::Value,field:Text,modules:Seq<Text>)->(Self,Self::Value);
+    fn assign(&mut self,v:Self::Value,field:&str,modules:Vec<String>)->(out:Self::Value)
+        ensures (*final(self),out)==old(self).assigned(v,field@,modules.deep_view());
+}
+spec fn reported<S:Output>(s:S,files:Table,seen:Set<Text>)->(S,ResultOf<S,S::Value>){
+    let (s,r)=s.parsed(files);
+    match r{
+        Err(e)=>(s,Err(e)),
+        Ok(value)=>{
+            let (s,modules)=s.module_order(seen);
+            let (s,v)=s.assigned(value,"modules"@,modules);
+            (s,Ok(v))
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Output: Filter {
+    type Value;
+    fn parse(&mut self, files: Sources) -> ResultOf<Self, Self::Value>;
+    fn utf16(&mut self, seen: Names) -> Vec<String>;
+    fn assign(&mut self, v: Self::Value, field: &str, modules: Vec<String>) -> Self::Value;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(s),out)==reported::<S>(*old(s),files.deep_view(),seen.deep_view())))]
+fn report<S: Output>(s: &mut S, files: Sources, seen: Names) -> ResultOf<S, S::Value> {
+    let value = s.parse(files)?;
+    let modules = s.utf16(seen);
+    Ok(s.assign(value, "modules", modules))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1085,6 +1133,24 @@ pub mod runtime {
             files.retain(|path, _| keep::<Self>(path, seen));
         }
     }
+    impl Output for Native {
+        type Value = Value;
+        // verus-boundary 39a52a567e72cfe7bd5b104e8555f39355f0ccdf5d4fab9c40377258f58fd02a Forward the selected map unchanged to utility_inputs::read, preserving its value or error.
+        fn parse(&mut self, files: Sources) -> Result<Value> {
+            read(files)
+        }
+        // verus-boundary 770539ff1f684b514bbd2aaa6b6d2adeb4fd8236cd2cff7b99c70d141222d4ec Collect distinct owned names from the native BTreeSet and use std sorting by lexicographic UTF-16 code units.
+        fn utf16(&mut self, seen: Names) -> Vec<String> {
+            let mut modules: Vec<_> = seen.into_iter().collect();
+            modules.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+            modules
+        }
+        // verus-boundary b8babc0d5358d9b169700292ac3c4d5dfb17b165dcf1a141955aa97420a4e537 Set the supplied field in the object returned by read using serde_json, preserving array order.
+        fn assign(&mut self, mut v: Value, field: &str, modules: Vec<String>) -> Value {
+            v[field] = json!(modules);
+            v
+        }
+    }
     pub(crate) fn workspace(args: &[OsString]) -> Result<Value> {
         let targets = match args {
             [] => return read(capture(&mut Native, false)?),
@@ -1096,11 +1162,7 @@ pub mod runtime {
             return Err("no targets".into());
         }
         let (files, seen) = scoped(&mut Native, &roots)?;
-        let mut result = read(files)?;
-        let mut modules: Vec<_> = seen.into_iter().collect();
-        modules.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
-        result["modules"] = json!(modules);
-        Ok(result)
+        report(&mut Native, files, seen)
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
@@ -1781,6 +1843,50 @@ pub mod runtime {
                     err
                 );
             }
+        }
+        impl Output for Mock {
+            type Value = Value;
+            fn parse(&mut self, files: Sources) -> Result<Value> {
+                self.calls.push("parse".into());
+                if self.fail == Some("parse") {
+                    return Err("missing claim".into());
+                }
+                Ok(json!({"files":files}))
+            }
+            fn utf16(&mut self, seen: Names) -> Vec<String> {
+                self.calls.push("sort".into());
+                Native.utf16(seen)
+            }
+            fn assign(&mut self, v: Value, field: &str, modules: Vec<String>) -> Value {
+                self.calls.push(format!("assign {field}"));
+                Native.assign(v, field, modules)
+            }
+        }
+        #[test]
+        fn report_preserves_the_input_and_orders_modules_by_utf16_code_units() {
+            let mut s = Mock::default();
+            let files = Sources::from([("Reg/Q.lean".into(), "body\r\n".into())]);
+            let seen = names(&["D5.\u{e000}", "D5.\u{10000}", "D5.AA", "D5.A", "D5.A"]);
+            let out = report(&mut s, files, seen).unwrap();
+            assert_eq!(
+                out,
+                json!({"files":{"Reg/Q.lean":"body\r\n"},"modules":["D5.A","D5.AA","D5.\u{10000}","D5.\u{e000}"]})
+            );
+            assert_eq!(s.calls, ["parse", "sort", "assign modules"]);
+        }
+        #[test]
+        fn report_keeps_reader_errors_without_sorting_or_overwriting_any_field() {
+            let mut s = Mock {
+                fail: Some("parse"),
+                ..Default::default()
+            };
+            assert_eq!(
+                report(&mut s, table(&["D5/Root.lean"]), names(&["D5.Root"]))
+                    .unwrap_err()
+                    .to_string(),
+                "missing claim"
+            );
+            assert_eq!(s.calls, ["parse"]);
         }
     }
 }
