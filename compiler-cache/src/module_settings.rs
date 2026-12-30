@@ -359,6 +359,145 @@ fn targets<V: Project>(data: &V, name: &str) -> Checked<V, (Vec<V>, Vec<V>)> {
     Ok((ls, es))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+struct Fields<'a>{names:Ghost<Seq<&'a String>>}
+trait Scope:Project{
+    spec fn keys(&self)->Option<Seq<Text>>;
+    spec fn remaining(it:&Fields<'_>)->Seq<Text>;
+    fn fields(&self)->(r:Option<Fields<'_>>) ensures self.keys()==match r{
+        None=>None,Some(it)=>Some(Self::remaining(&it)),
+    };
+    fn next<'a>(it:&mut Fields<'a>)->(k:Option<&'a String>) ensures match k{
+        None=>Self::remaining(old(it)).len()==0,
+        Some(n)=>Self::remaining(old(it)).len()>0 && n@==Self::remaining(old(it))[0]
+            && Self::remaining(final(it))==Self::remaining(old(it)).drop_first(),
+    };
+}
+spec fn ordinary_field(n:Text)->bool{
+    n=="name"@ || n=="version"@ || n=="srcDir"@ || n=="buildDir"@ || n=="packagesDir"@
+    || n=="leanOptions"@ || n=="weakLeanArgs"@ || n=="lean_lib"@ || n=="lean_exe"@ || n=="root"@
+}
+spec fn known_fields(xs:Seq<Text>)->bool
+    decreases xs.len()
+{
+    xs.len()==0 || (ordinary_field(xs[0]) && known_fields(xs.drop_first()))
+}
+spec fn ordinary_args<V:Scope>(xs:Seq<V>)->bool{
+    xs.len()==0 || (xs.len()==1 && (xs[0].text() matches Some(x) && x@=="-j1"@))
+}
+spec fn custom_scope<V:Scope>(v:&V)->Checked<V,bool>{
+    match v.keys(){
+        None=>Err(V::failure("invalid Lake scope"@)),
+        Some(ks)=>match elements(v,"weakLeanArgs"@){
+            Err(e)=>Err(e),
+            Ok(xs)=>Ok(!known_fields(ks) || !ordinary_args(xs)),
+        }
+    }
+}
+spec fn inspected<V:Scope>(xs:Seq<V>,prior:bool)->Checked<V,bool>
+    decreases xs.len()
+{
+    if xs.len()==0{Ok(prior)}
+    else{match custom_scope(&xs[0]){
+        Err(e)=>Err(e),Ok(b)=>inspected(xs.drop_first(),prior || b),
+    }}
+}
+spec fn classification<V:Scope>(base:&V,ls:Seq<V>,es:Seq<V>)->Checked<V,bool>{
+    match custom_scope(base){
+        Err(e)=>Err(e),
+        Ok(b)=>match inspected(ls,b){
+            Err(e)=>Err(e),Ok(c)=>inspected(es,c),
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+type Fields<'a> = serde_json::map::Keys<'a>;
+#[cfg(not(verus_keep_ghost))]
+trait Scope: Project {
+    fn fields(&self) -> Option<Fields<'_>>;
+    fn next<'a>(it: &mut Fields<'a>) -> Option<&'a String>;
+}
+#[cfg(not(verus_keep_ghost))]
+impl Scope for Value {
+    // verus-boundary 7e10604544f1b3b02711ef73dd77dec9d4806b68d3eabf469cec8002ddfba8a9 Borrow the native ordered JSON field names only for an object.
+    fn fields(&self) -> Option<Fields<'_>> {
+        self.as_object().map(Map::keys)
+    }
+    // verus-boundary dc9c4e853854a3a8231714b0cadd1c507ca857e13cecbfb7be1133390cc5adb8 Advance the serde_json map iterator by one original key.
+    fn next<'a>(it: &mut Fields<'a>) -> Option<&'a String> {
+        it.next()
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==ordinary_field(k@)))]
+fn ordinary(k: &str) -> bool {
+    k == "name"
+        || k == "version"
+        || k == "srcDir"
+        || k == "buildDir"
+        || k == "packagesDir"
+        || k == "leanOptions"
+        || k == "weakLeanArgs"
+        || k == "lean_lib"
+        || k == "lean_exe"
+        || k == "root"
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==known_fields(V::remaining(&fields))))]
+fn all_ordinary<V: Scope>(fields: Fields<'_>) -> bool {
+    let mut it = fields;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant known_fields(V::remaining(&it))==known_fields(V::remaining(&fields)),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some(key) = V::next(&mut it) else {
+            return true;
+        };
+        if !ordinary(key.as_str()) {
+            return false;
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==custom_scope(scope)))]
+fn custom<V: Scope>(scope: &V) -> Checked<V, bool> {
+    let Some(fields) = scope.fields() else {
+        return Err(V::error("invalid Lake scope"));
+    };
+    let args = array_rows(scope, "weakLeanArgs")?;
+    if !all_ordinary::<V>(fields) {
+        return Ok(true);
+    }
+    Ok(!(args.is_empty() || (args.len() == 1 && args[0].string() == Some("-j1"))))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==inspected(xs@,prior)))]
+fn inspect<V: Scope>(xs: &[V], prior: bool) -> Checked<V, bool> {
+    let mut found = prior;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(xs@.skip(0)==xs@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=xs.len(),inspected(xs@,prior)==inspected(xs@.skip(i as int),found),
+        decreases xs.len()-i,
+    ))]
+    while i < xs.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(xs@.skip(i as int).drop_first()==xs@.skip(i+1));}
+        // A previous custom option does not exempt later scopes from validation.
+        if custom(&xs[i])? {
+            found = true;
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==classification(base,ls@,es@)))]
+fn classify<V: Scope>(base: &V, ls: &[V], es: &[V]) -> Checked<V, bool> {
+    let initial = custom(base)?;
+    let libraries = inspect(ls, initial)?;
+    inspect(es, libraries)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn project(config: &Value, name: &str) -> Result<(Value, bool)> {
     let config = config
@@ -380,29 +519,8 @@ pub(crate) fn project(config: &Value, name: &str) -> Result<(Value, bool)> {
         .collect();
     let project = Value::Object(config.clone());
     let (libraries, executables) = targets(&project, name)?;
-    let ordinary = [
-        "name",
-        "version",
-        "srcDir",
-        "buildDir",
-        "packagesDir",
-        "leanOptions",
-        "weakLeanArgs",
-        "lean_lib",
-        "lean_exe",
-        "root",
-    ];
-    let mut custom = false;
     let base = Value::Object(settings.clone());
-    for scope in std::iter::once(&base).chain(&libraries).chain(&executables) {
-        let fields = scope.as_object().ok_or("invalid Lake scope")?;
-        let args = rows(scope, "weakLeanArgs")?;
-        if fields.keys().any(|k| !ordinary.contains(&k.as_str()))
-            || !(args.is_empty() || (args.len() == 1 && args[0] == "-j1"))
-        {
-            custom = true;
-        }
-    }
+    let custom = classify(&base, &libraries, &executables)?;
     settings.insert("lean_lib".into(), Value::Array(libraries));
     settings.insert("lean_exe".into(), Value::Array(executables));
     Ok((Value::Object(settings), custom))
@@ -521,5 +639,47 @@ mod tests {
                 .to_string(),
             "expected Lake configuration array"
         );
+    }
+    #[test]
+    fn custom_checks_each_ordinary_field_and_only_allows_empty_or_single_j1() {
+        let base = json!({"name":"a","version":"v","srcDir":"s","buildDir":"b","packagesDir":"p","leanOptions":{},"lean_lib":[],"lean_exe":[],"root":"r"});
+        assert!(!custom(&base).unwrap());
+        for (args, expected) in [
+            (json!([]), false),
+            (json!(["-j1"]), false),
+            (json!(["-j1", "-j1"]), true),
+            (json!(["-j4"]), true),
+            (json!([1]), true),
+            (json!([null]), true),
+        ] {
+            assert_eq!(custom(&json!({"weakLeanArgs":args})).unwrap(), expected)
+        }
+        assert!(custom(&json!({"other":false})).unwrap());
+        assert_eq!(
+            custom(&json!({"other":false,"weakLeanArgs":null}))
+                .unwrap_err()
+                .to_string(),
+            "expected Lake configuration array"
+        );
+    }
+    #[test]
+    fn custom_scopes_still_validate_all_later_argument_lists() {
+        let base = json!({"custom":1});
+        let invalid = json!({"weakLeanArgs":true});
+        let plain = json!({"weakLeanArgs":["-j1"]});
+        for (lib, exe) in [(invalid.clone(), Value::Null), (plain.clone(), invalid)] {
+            assert_eq!(
+                classify(&base, &[lib], &[exe]).unwrap_err().to_string(),
+                "expected Lake configuration array"
+            );
+        }
+        assert_eq!(
+            classify(&base, &[Value::Null], &[])
+                .unwrap_err()
+                .to_string(),
+            "invalid Lake scope"
+        );
+        assert!(classify(&plain, &[base], &[plain.clone()]).unwrap());
+        assert!(classify(&plain, &[], &[json!({"weakLeanArgs":["-j2"]})]).unwrap());
     }
 }
