@@ -45,6 +45,22 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn bound_request(request:Self)->Check<Self,Self>;
+    fn bind(request:Self)->(r:Check<Self,Self>) ensures r==Self::bound_request(request);
+    spec fn sorted_names(rows:Table<Self>)->Self;
+    fn names(rows:&Self::Rows)->(r:Self) ensures r==Self::sorted_names(Self::table(rows));
+    spec fn fingerprint(mathlib:Text,inputs:Seq<Self>)->Check<Self,String>;
+    fn digest(mathlib:&str,inputs:&Vec<Self>)->(r:Check<Self,String>) ensures r==Self::fingerprint(mathlib@,inputs@);
+    spec fn layout_json(version:Text,mathlib_version:Text,base:Self,capacity:Self,saved:Table<Self>,groups:Table<Self>,hash:Text)->Self;
+    fn encode_layout(version:&str,mathlib_version:&str,base:&Self,capacity:&Self,saved:&Self::Rows,groups:&Self::Rows,hash:&str)
+        ->(r:Self) ensures r==Self::layout_json(version@,mathlib_version@,*base,*capacity,Self::table(saved),Self::table(groups),hash@);
+    spec fn absent()->Self;
+    fn no_layout()->(r:Self) ensures r==Self::absent();
+    spec fn plan_json(source:Text,version:Text,mathlib:Text,mathlib_version:Text,base:Self,capacity:Self,targets:Table<Self>,
+        allocation:Self,inherited:Table<Self>,layout:Self)->Self;
+    fn encode_plan(b:&Basis<'_,Self>,mathlib_version:&str,capacity:&Self,targets:&Self::Rows,allocation:&Self,inherited:&Self::Rows,layout:Self)
+        ->(r:Self) ensures r==Self::plan_json(b.source@,b.version@,b.mathlib@,mathlib_version@,*b.base.at("version"@),*capacity,
+            Self::table(targets),*allocation,Self::table(inherited),layout);
     spec fn string(s:Text)->Self;
     fn encode_name(s:&str)->(r:Self) ensures r==Self::string(s@);
     fn target<'a>(rows:&'a mut Self::Rows,name:&str)->(r:Option<&'a mut Self>)
@@ -143,6 +159,28 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn bind(request: Self) -> Check<Self, Self>;
+    fn names(rows: &Self::Rows) -> Self;
+    fn digest(mathlib: &str, inputs: &Vec<Self>) -> Check<Self, String>;
+    fn encode_layout(
+        version: &str,
+        mathlib_version: &str,
+        base: &Self,
+        capacity: &Self,
+        saved: &Self::Rows,
+        groups: &Self::Rows,
+        hash: &str,
+    ) -> Self;
+    fn no_layout() -> Self;
+    fn encode_plan(
+        b: &Basis<'_, Self>,
+        mathlib_version: &str,
+        capacity: &Self,
+        targets: &Self::Rows,
+        allocation: &Self,
+        inherited: &Self::Rows,
+        layout: Self,
+    ) -> Self;
     fn encode_name(s: &str) -> Self;
     fn target<'a>(rows: &'a mut Self::Rows, name: &str) -> Option<&'a mut Self>;
     fn decode(value: Self) -> Check<Self, Self::Rows>;
@@ -720,6 +758,77 @@ fn distribute<V: ReportValue>(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn completed<V:ReportValue>(b:&Basis<'_,V>,mathlib_version:Text,inputs:Seq<V>,request:V,allocation:V,rows:Bound<Table<V>>)
+    ->Check<V,V>{
+    let (req,plan)=if rows.inherited.is_empty(){(request,Ok(allocation))}
+        else{
+            let updated=request.setting("confirmed"@,V::sorted_names(rows.inherited));
+            (updated,V::bound_request(updated))
+        };
+    match plan{
+        Err(e)=>Err(e),
+        Ok(v)=>{
+            let capacity=*req.at("capacity"@);
+            let base=*b.base.at("version"@);
+            let layout=if !b.finished && !b.resumed{
+                match V::fingerprint(b.mathlib@,inputs){
+                    Err(e)=>Err(e),
+                    Ok(hash)=>Ok(V::layout_json(b.version@,mathlib_version,base,capacity,rows.saved,rows.groups,hash@)),
+                }
+            }else{Ok(V::absent())};
+            match layout{
+                Err(e)=>Err(e),
+                Ok(l)=>Ok(V::plan_json(b.source@,b.version@,b.mathlib@,mathlib_version,base,capacity,rows.targets,v,rows.inherited,l)),
+            }
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==completed(b,mathlib_version@,inputs@,request,allocation,bound::<V>(&rows.targets,&rows.groups,&rows.inherited,&rows.saved))
+))]
+fn finish<V: ReportValue>(
+    b: &Basis<'_, V>,
+    mathlib_version: &str,
+    inputs: &Vec<V>,
+    request: V,
+    allocation: V,
+    rows: Bound<V::Rows>,
+) -> Check<V, V> {
+    let mut req = request;
+    let plan = if !V::is_empty_table(&rows.inherited) {
+        req.set_field("confirmed", V::names(&rows.inherited));
+        V::bind(req.copy_json())?
+    } else {
+        allocation
+    };
+    let layout = if new_layout(b.finished, b.resumed) {
+        let hash = V::digest(b.mathlib, inputs)?;
+        V::encode_layout(
+            b.version,
+            mathlib_version,
+            b.base.field("version"),
+            req.field("capacity"),
+            &rows.saved,
+            &rows.groups,
+            hash.as_str(),
+        )
+    } else {
+        V::no_layout()
+    };
+    Ok(V::encode_plan(
+        b,
+        mathlib_version,
+        req.field("capacity"),
+        &rows.targets,
+        &plan,
+        &rows.inherited,
+        layout,
+    ))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -752,6 +861,55 @@ pub mod runtime {
     }
 
     impl ReportValue for Value {
+        // verus-boundary 5e578b5fa89d9914219f764bfb2ac1d2c162e393cbb917f15cd25a934dc9e862 Pass the unchanged request to the existing compiler-bound shard planner.
+        fn bind(request: Self) -> Result<Self> {
+            bind_report(request)
+        }
+        // verus-boundary d68b6667b394aadde73670a45e550d546ac65ddc628505e25b6fead52040c7d3 Encode exactly the ordered keys of the inherited receipt table.
+        fn names(rows: &Rows) -> Self {
+            json!(rows.keys().collect::<Vec<_>>())
+        }
+        // verus-boundary 4160a22680222288e6000d599e12be5f391d1535c862e1f00952fede8f91ded5 Fingerprint the original schema tuple, mathlib and ordered inputs using the staged codec.
+        fn digest(mathlib: &str, inputs: &Vec<Self>) -> Result<String> {
+            fingerprint(&json!([
+                ["lean-module-shards-v1", "report"],
+                mathlib,
+                inputs
+            ]))
+        }
+        // verus-boundary 2bca7b054ceafc5336ef30b2c1f53c5aa0316bf376b757b80f9684a68d678051 Serialize the new layout with its original metadata, capacity, partials and membership.
+        fn encode_layout(
+            version: &str,
+            mathlib_version: &str,
+            base: &Self,
+            capacity: &Self,
+            saved: &Rows,
+            groups: &Rows,
+            hash: &str,
+        ) -> Self {
+            json!({"version":version,"kind":"report","mathlib_version":mathlib_version,"base_version":base,
+        "capacity":capacity,"partials":saved,"groups":groups,"fingerprint":hash})
+        }
+        // verus-boundary 3b03164364ce7de3972803222858dc80a103a56c8aa9123c242b2904a8e3d73c Construct the serde_json null sentinel.
+        fn no_layout() -> Self {
+            Value::Null
+        }
+        // verus-boundary 07a597c30c901a73ce5d9bf27f166353c6a48aaf16ea25a8a5bab1ad1d2345c9 Serialize the plan and layout using the existing report schema, field order and source-only flag.
+        fn encode_plan(
+            b: &Basis<'_, Self>,
+            mathlib_version: &str,
+            capacity: &Self,
+            targets: &Rows,
+            allocation: &Self,
+            inherited: &Rows,
+            layout: Self,
+        ) -> Self {
+            let plan = json!({"schema":"lean-module-shards-v1","source":b.source,"version":b.version,"kind":"report","mathlib":b.mathlib,
+        "mathlib_version":mathlib_version,"base_version":b.base["version"],"compiler_version":allocation["compiler_version"],
+        "source_only":true,"capacity":capacity,"targets":targets,"shards":allocation["shards"],
+        "inherited":inherited,"lanes":allocation["lanes"]});
+            json!({"plan":plan,"layout":layout})
+        }
         // verus-boundary d6ad89bda2e5466a6fb16dc8fec5a2b961c5eca3bf45d46cfa9aa444060b1ac1 Encode the supplied shard name as a JSON string.
         fn encode_name(s: &str) -> Self {
             json!(s)
@@ -916,8 +1074,8 @@ pub mod runtime {
         };
         let request = json!({"source":source,"kind":"report","mathlib":mathlib,"mathlib_version":mathlib_version,
             "compiler_index":compiler_index,"capacity":capacity,"workers":workers,"targets":targets,"previous":previous});
-        let mut request = restore(resumed, request, &checkpoint, &base, &version)?;
-        let mut allocation = bind_report(request.clone())?;
+        let request = restore(resumed, request, &checkpoint, &base, &version)?;
+        let allocation = Value::bind(request.copy_json())?;
         let basis = Basis {
             version: &version,
             source: &source,
@@ -935,32 +1093,8 @@ pub mod runtime {
             &allocation,
             (confirmed, partials),
         )?;
-        let Bound {
-            targets,
-            groups,
-            inherited,
-            saved,
-        } = distribute(targets, &allocation, &basis, &confirmed, &partials)?;
-        if !inherited.is_empty() {
-            request["confirmed"] = json!(inherited.keys().collect::<Vec<_>>());
-            allocation = bind_report(request.clone())?;
-        }
-        let layout = if new_layout(finished, resumed) {
-            let digest = fingerprint(&json!([
-                ["lean-module-shards-v1", "report"],
-                mathlib,
-                inputs
-            ]))?;
-            json!({"version":version,"kind":"report","mathlib_version":mathlib_version,"base_version":base["version"],
-               "capacity":request["capacity"],"partials":saved,"groups":groups,"fingerprint":digest})
-        } else {
-            Value::Null
-        };
-        let plan = json!({"schema":"lean-module-shards-v1","source":source,"version":version,"kind":"report","mathlib":mathlib,
-            "mathlib_version":mathlib_version,"base_version":base["version"],"compiler_version":allocation["compiler_version"],
-            "source_only":true,"capacity":request["capacity"],"targets":targets,"shards":allocation["shards"],
-            "inherited":inherited,"lanes":allocation["lanes"]});
-        Ok(json!({"plan":plan,"layout":layout}))
+        let rows = distribute(targets, &allocation, &basis, &confirmed, &partials)?;
+        finish(&basis, &mathlib_version, &inputs, request, allocation, rows)
     }
 
     #[derive(Deserialize)]
@@ -1640,6 +1774,67 @@ pub mod runtime {
                 let result = distribute(Rows::new(), &allocation, &b, &Rows::new(), &Rows::new());
                 assert_eq!(result.err().unwrap().to_string(), message);
             }
+        }
+        fn unbound() -> Bound<Rows> {
+            Bound {
+                targets: Rows::new(),
+                groups: Rows::new(),
+                inherited: Rows::new(),
+                saved: Rows::new(),
+            }
+        }
+        #[test]
+        fn only_new_layouts_fingerprint_ordered_inputs_and_keep_the_original_wire_fields() {
+            let previous = json!({});
+            let b = basis(&previous);
+            let req = json!({"capacity":12});
+            let plan = json!({"shards":{},"lanes":[],"compiler_version":"compiler"});
+            let inputs = vec![json!(["A", "key"])];
+            let out = finish(&b, "v1", &inputs, req.clone(), plan.clone(), unbound()).unwrap();
+            let hash = fingerprint(&json!([
+                ["lean-module-shards-v1", "report"],
+                "m",
+                [["A", "key"]]
+            ]))
+            .unwrap();
+            assert_eq!(
+                out,
+                json!({"plan":{"schema":"lean-module-shards-v1","source":"src","version":"tag","kind":"report",
+        "mathlib":"m","mathlib_version":"v1","base_version":null,"compiler_version":"compiler","source_only":true,
+        "capacity":12,"targets":{},"shards":{},"inherited":{},"lanes":[]},
+        "layout":{"version":"tag","kind":"report","mathlib_version":"v1","base_version":null,
+        "capacity":12,"partials":{},"groups":{},"fingerprint":hash}})
+            );
+            for (finished, resumed) in [(false, true), (true, false)] {
+                let b = Basis {
+                    finished,
+                    resumed,
+                    ..basis(&previous)
+                };
+                let out = finish(&b, "v1", &inputs, req.clone(), plan.clone(), unbound()).unwrap();
+                assert!(out["layout"].is_null());
+            }
+        }
+        #[test]
+        fn inherited_keys_are_ordered_and_force_rebinding_before_layout_creation() {
+            let mut rows = unbound();
+            rows.inherited.insert("Z".into(), json!(1));
+            rows.inherited.insert("A".into(), json!(2));
+            assert_eq!(Value::names(&rows.inherited), json!(["A", "Z"]));
+            let request = json!({"capacity":12});
+            let mut rebound = request.clone();
+            rebound["confirmed"] = json!(["A", "Z"]);
+            let expected = bind_report(rebound).unwrap_err().to_string();
+            let error = finish(
+                &basis(&Value::Null),
+                "v1",
+                &vec![],
+                request,
+                Value::Null,
+                rows,
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected);
         }
     }
 }
