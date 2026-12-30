@@ -1,5 +1,38 @@
 # Lean compiler module restore
 
+## Staging and restoring Lake artifact facets
+
+From a trusted Lake 4.35 workspace with resolved dependencies, use the local
+artifact cache to transfer compiled object, library and executable facets.
+Supply one Lake package and explicit target facets in the same order on the
+writer and reader. For example, a package with the module and library `Facet`
+and the executable `probe` can run:
+
+```sh
+trureturing-compiler-publication compiler-artifact-facets stage facet_fixture \
+    /private/writer-cache /private/facet-stage +Facet:o Facet:static Facet:shared probe:exe
+trureturing-compiler-publication compiler-artifact-facets restore facet_fixture \
+    /private/reader-cache /private/facet-stage +Facet:o Facet:static Facet:shared probe:exe
+```
+
+Use a clean workspace for the reader verification and a new scratch directory
+for each invocation. The writer also requires a new staging directory. The
+first command builds the package-qualified facets and stages the Lake mapping
+and the artifacts needed to use it. The reader checks the stage's target list
+and file digests, imports the mapping and asks Lake to verify the same targets
+with `--no-build`. It compares the replayed mappings before returning success.
+Lake selects the actual output locations and establishes freshness from the
+workspace inputs. Use the same pinned Lean toolchain and native build platform
+for both commands. To see output paths, run `lake --no-build -J query` with the
+same package-qualified targets after recovery.
+
+The staging directory is an input from a trusted producer. Its digest list
+checks file integrity within the directory. Authenticate a transferred bundle
+through the caller's existing publication channel before invoking the reader.
+Exit 0 means success, 3 means Lake needs a build or the observed mappings differ,
+2 means invalid arguments, and 1 means an execution or staging error. Remove or
+keep a failed stage as evidence before selecting a new path for a retry.
+
 ## Recovering physical shard receipts
 
 Run `trureturing-compiler-publication recover-module-receipts PLAN` with a compiler or report plan scoped to the missing physical shards. The command reads release catalogs and emits a JSON object keyed by shard name for `assemble-module-index` or `stage-module-index`. It leaves unavailable shards out of the result. Callers still choose splits and coherent compiler dependencies before recovery.

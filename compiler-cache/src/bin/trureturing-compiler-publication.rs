@@ -25,6 +25,9 @@ mod module_shard;
 #[path = "../assigned_units.rs"]
 mod assigned_units;
 
+#[path = "../artifact_facets.rs"]
+mod artifact_facets;
+
 #[path = "../operation_budget.rs"]
 mod operation_budget;
 
@@ -2618,6 +2621,7 @@ enum Invocation<'a, A> {
     LegacyKeys(&'a [A]),
     SourceKeys(&'a [A]),
     Graph(&'a [A]),
+    ArtifactFacets(&'a [A]),
     UtilityInputs(&'a A),
     UtilityWorkspace(&'a [A]),
     SelectReports,
@@ -2771,6 +2775,7 @@ spec fn receipt_route<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route<'a,
     else if name@ == "legacy-checkpoint-keys"@ { Some(Invocation::LegacyKeys(rest)) }
     else if name@ == "compiler-source-keys"@ { Some(Invocation::SourceKeys(rest)) }
     else if name@ == "compiler-source-graph"@ { Some(Invocation::Graph(rest)) }
+    else if name@ == "compiler-artifact-facets"@ { Some(Invocation::ArtifactFacets(rest)) }
     else { None }
 }
 }
@@ -2813,6 +2818,8 @@ fn receipt_command<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route<'a, A>
         Some(SourceKeys(rest))
     } else if name == "compiler-source-graph" {
         Some(Graph(rest))
+    } else if name == "compiler-artifact-facets" {
+        Some(ArtifactFacets(rest))
     } else {
         None
     }
@@ -3133,7 +3140,7 @@ fn approval_exit(requested: &[u8], observed: &[u8]) -> u8 {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary cb75f4bcbe0159ba9993e52e443861fb94104fc0129e8ca64052fcde80b6baa4 Forward each typed invocation to its native handler and bind OS paths, standard streams and ExitCode.
+// verus-boundary d8e9c57b67ec523633b2cbc92c5c2c22da85ab72417e8b15d088b5279de705d7 Forward each typed invocation to its native handler and bind OS paths, standard streams and ExitCode.
 fn invoke(command: Invocation<'_, OsString>) -> ExitCode {
     use Invocation::*;
     match command {
@@ -3171,6 +3178,7 @@ fn invoke(command: Invocation<'_, OsString>) -> ExitCode {
         LegacyKeys(args) => legacy_keys::runtime::run(args),
         SourceKeys(args) => compiler_keys::runtime::run(args),
         Graph(args) => source_graph::runtime::run(args),
+        ArtifactFacets(args) => artifact_facets::run(args),
         UtilityInputs(path) => utility_inputs::runtime::run(path),
         UtilityWorkspace(args) => utility_workspace::runtime::run(args),
         SelectReports => report_selection::runtime::run(),
