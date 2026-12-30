@@ -466,12 +466,151 @@ fn addresses<W: Wire>(b: &Binding) -> Result<Addresses, &'static str> {
     })
 }
 
+type Scope = std::collections::BTreeSet<String>;
+type Group = Vec<Vec<String>>;
+type Entries = Fields<String>;
+
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct PlanInputs {
+    entries: Entries,
+    layout: Fields<Group>,
+    scope: Option<Scope>,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+type Members=Map<Text,Text>;
+trait Selection:Wire{
+    type Pairs;
+    spec fn left(it:&Self::Pairs)->Seq<(String,String)>;
+    spec fn layout(m:&Fields<Group>,name:Text)->Option<Group>;
+    spec fn scope(s:&Scope)->Set<Text>;
+    spec fn members(m:&Entries)->Members;
+    fn take(m:Entries)->(it:Self::Pairs) ensures Self::left(&it)==Self::ordered(&m);
+    fn pop(it:&mut Self::Pairs)->(r:Option<(String,String)>) ensures match r{
+        None=>Self::left(old(it)).len()==0,
+        Some(p)=>Self::left(old(it)).len()>0 && p==Self::left(old(it))[0] && Self::left(final(it))==Self::left(old(it)).drop_first(),
+    };
+    fn group<'a>(m:&'a Fields<Group>,k:&str)->(r:Option<&'a Group>) ensures (match r{None=>None,Some(g)=>Some(*g)})==Self::layout(m,k@);
+    fn has(s:&Scope,k:&str)->(v:bool) ensures v==Self::scope(s).contains(k@);
+    fn empty_scope(s:&Scope)->(v:bool) ensures v==(Self::scope(s)==Set::<Text>::empty());
+    fn empty_entries()->(m:Entries) ensures Self::members(&m)==Map::<Text,Text>::empty();
+    fn append(m:&mut Entries,k:String,v:String) ensures Self::members(final(m))==Self::members(old(m)).insert(k@,v@);
+}
+spec fn hit(shard:Seq<String>,s:Set<Text>)->bool{
+    exists|j:int|0<=j<shard.len() && s.contains((#[trigger]shard[j])@)
+}
+spec fn intersects(g:Seq<Vec<String>>,s:Set<Text>)->bool{
+    exists|i:int|0<=i<g.len() && hit((#[trigger]g[i])@,s)
+}
+spec fn selected<S:Selection>(k:Text,m:&Fields<Group>,scope:&Option<Scope>)->bool{
+    match *scope{
+        None=>k!="report"@,
+        Some(s)=>S::scope(&s)!=Set::<Text>::empty() && (k=="extras"@ ||
+            (S::layout(m,k) matches Some(g) && intersects(g@,S::scope(&s)))),
+    }
+}
+spec fn restore<S:Selection>(xs:Seq<(String,String)>,layout:&Fields<Group>,scope:&Option<Scope>,m:Members)->Members
+    decreases xs.len()
+{
+    if xs.len()==0{m}else{
+        let (k,v)=xs[0];
+        restore::<S>(xs.drop_first(),layout,scope,if selected::<S>(k@,layout,scope){m.insert(k@,v@)}else{m})
+    }
+}
+spec fn plan_view<S:Selection>(p:&PlanInputs)->Members{
+    restore::<S>(S::ordered(&p.entries),&p.layout,&p.scope,Map::empty())
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Selection: Wire {
+    type Pairs;
+    fn take(m: Entries) -> Self::Pairs;
+    fn pop(it: &mut Self::Pairs) -> Option<(String, String)>;
+    fn group<'a>(m: &'a Fields<Group>, k: &str) -> Option<&'a Group>;
+    fn has(s: &Scope, k: &str) -> bool;
+    fn empty_scope(s: &Scope) -> bool;
+    fn empty_entries() -> Entries;
+    fn append(m: &mut Entries, k: String, v: String);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==hit(xs@,S::scope(scope))))]
+fn shard_match<S: Selection>(xs: &[String], scope: &Scope) -> bool {
+    let mut j = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant j<=xs.len(),forall|k:int|0<=k<j==> !S::scope(scope).contains((#[trigger] xs@[k])@),
+        decreases xs.len()-j,
+    ))]
+    while j < xs.len() {
+        if S::has(scope, xs[j].as_str()) {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==intersects(g@,S::scope(scope))))]
+fn group_match<S: Selection>(g: &Group, scope: &Scope) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=g.len(),forall|j:int|0<=j<i==> !hit((#[trigger] g@[j])@,S::scope(scope)),
+        decreases g.len()-i,
+    ))]
+    while i < g.len() {
+        if shard_match::<S>(&g[i], scope) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==selected::<S>(k@,layout,scope)))]
+fn includes<S: Selection>(k: &str, layout: &Fields<Group>, scope: &Option<Scope>) -> bool {
+    let (nonempty, intersects) = match scope {
+        None => (false, false),
+        Some(s) => {
+            let overlap = match S::group(layout, k) {
+                Some(g) => group_match::<S>(g, s),
+                None => false,
+            };
+            (!S::empty_scope(s), overlap)
+        }
+    };
+    restore_entry(
+        scope.is_some(),
+        nonempty,
+        k == "report",
+        k == "extras",
+        intersects,
+    )
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures S::members(&out)==plan_view::<S>(&p)))]
+fn select<S: Selection>(p: PlanInputs) -> Entries {
+    let PlanInputs {
+        entries,
+        layout,
+        scope,
+    } = p;
+    let mut it = S::take(entries);
+    let mut out = S::empty_entries();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant restore::<S>(S::left(&it),&layout,&scope,S::members(&out))==plan_view::<S>(&p),
+        decreases S::left(&it).len(),
+    ))]
+    loop {
+        let Some((k, v)) = S::pop(&mut it) else {
+            return out;
+        };
+        if includes::<S>(k.as_str(), &layout, &scope) {
+            S::append(&mut out, k, v)
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
-        Addresses, Binding, Fields, Owner, Rows, SNAP, Wire, complete_seed, identity_wire_reader,
-        installation, plan_wire_reader, restore_entry, seed_group, seed_shard, valid_owner,
-        valid_path, wire_reader,
+        Addresses, Binding, Entries, Fields, Group, Owner, PlanInputs, Rows, SNAP, Scope,
+        Selection, Wire, complete_seed, identity_wire_reader, installation, plan_wire_reader,
+        seed_group, seed_shard, valid_owner, valid_path, wire_reader,
     };
     use crate::digest;
     use crate::observer_io::{receive, send};
@@ -568,40 +707,41 @@ pub(super) mod runtime {
         })?)
     }
 
-    #[derive(Deserialize)]
-    struct PlanInputs {
-        entries: Fields<String>,
-        layout: Fields<Vec<Vec<String>>>,
-        scope: Option<BTreeSet<String>>,
+    impl Selection for Native {
+        type Pairs = std::collections::btree_map::IntoIter<String, String>;
+        // verus-boundary f0a98ded8e51100258bec92be67e2877a8f03730cfcd97d29e60b1ebcd9c89a5 Start consuming the supplied BTreeMap in original key order.
+        fn take(m: Entries) -> Self::Pairs {
+            m.into_iter()
+        }
+        // verus-boundary bc8c1ca8eaaee8f1acbfcf0ed8e0eca6b1a990841599b22c57643cf1b3328fb9 Obtain the next owned key and digest or iterator exhaustion.
+        fn pop(it: &mut Self::Pairs) -> Option<(String, String)> {
+            it.next()
+        }
+        // verus-boundary 98ec9a84542fc544d69d11d6557c0726d34fb3f9873204fb01c8b4ff42bfb6e3 Look up the supplied key in the native group map.
+        fn group<'a>(m: &'a Fields<Group>, k: &str) -> Option<&'a Group> {
+            m.get(k)
+        }
+        // verus-boundary 90e41035aa4cd66b4572f0d2091ff6263541ae7096e3b19d808e341e9618cdd8 Observe membership of the supplied module in the native set.
+        fn has(s: &Scope, k: &str) -> bool {
+            s.contains(k)
+        }
+        // verus-boundary 354b37071d54ee66cf32ace5403b0893fca652a651e6bf849165e5065141172e Observe native BTreeSet emptiness.
+        fn empty_scope(s: &Scope) -> bool {
+            s.is_empty()
+        }
+        // verus-boundary 3fa103ee6f35f03697713c4ed312bab0c8123279f9d3fb29be61585f8b94aaf3 Construct an empty native entries map.
+        fn empty_entries() -> Entries {
+            Entries::new()
+        }
+        // verus-boundary 6f6e0fbd6bf104de7c562f7946b2af83edfa373662e46dcde3fee7d41cb1d137 Insert one supplied key and digest in the native entries map.
+        fn append(m: &mut Entries, k: String, v: String) {
+            m.insert(k, v);
+        }
     }
     impl PlanInputs {
+        // verus-boundary 0ab1756ce6e1f6035ab2c2bbc435b5d14c2ce074ab439a866c4ac30282932146 Bind the original native containers to the verified selection.
         fn select(self) -> Fields<String> {
-            let observed = self;
-            observed
-                .entries
-                .into_iter()
-                .filter(|(key, _)| {
-                    let intersects = observed.scope.as_ref().is_some_and(|scope| {
-                        observed
-                            .layout
-                            .get(key)
-                            .into_iter()
-                            .flatten()
-                            .flatten()
-                            .any(|module| scope.contains(module))
-                    });
-                    restore_entry(
-                        observed.scope.is_some(),
-                        observed
-                            .scope
-                            .as_ref()
-                            .is_some_and(|scope| !scope.is_empty()),
-                        key == "report",
-                        key == "extras",
-                        intersects,
-                    )
-                })
-                .collect()
+            super::select::<Native>(self)
         }
     }
 
@@ -871,6 +1011,37 @@ pub(super) mod runtime {
                     "missing runtime binding field"
                 );
             }
+        }
+        fn plan(scope: Value) -> Value {
+            json!({"entries":{"a":"1","b":"2","extras":"3","report":"4","unlisted":"5"},
+                "layout":{"a":[["X"],["Y","A"]],"b":[["B"]]},"scope":scope})
+        }
+        #[test]
+        fn select_preserves_original_keys_and_distinguishes_absent_and_empty_scope() {
+            let choices = [
+                (
+                    Value::Null,
+                    json!({"a":"1","b":"2","extras":"3","unlisted":"5"}),
+                ),
+                (json!([]), json!({})),
+                (json!(["A"]), json!({"a":"1","extras":"3"})),
+                (
+                    json!(["B", "X", "A"]),
+                    json!({"a":"1","b":"2","extras":"3"}),
+                ),
+                (json!(["unknown"]), json!({"extras":"3"})),
+            ];
+            for (scope, expected) in choices {
+                let input: PlanInputs = serde_json::from_value(plan(scope)).unwrap();
+                assert_eq!(json!(input.select()), expected);
+            }
+        }
+        #[test]
+        fn scoped_report_depends_on_layout_intersection_just_like_other_groups() {
+            let mut v = plan(json!(["Z"]));
+            v["layout"]["report"] = json!([[], ["Z"]]);
+            let input: PlanInputs = serde_json::from_value(v).unwrap();
+            assert_eq!(json!(input.select()), json!({"extras":"3","report":"4"}));
         }
         #[test]
         fn owner_uses_the_original_dev_or_nonempty_integration_reference_and_exact_commit() {
