@@ -776,6 +776,143 @@ fn source<'a, V: Input + Evidence>(
     Ok(Source::Inspect(sha, names))
 }
 
+type Part<'a, V> = (&'a String, &'a V, Names);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn restricted<V:Input>(docs:&Documents<V>,names:Set<Name>,initial:Map<Name,V>) -> Map<Name,V> {
+    let active=requested(names,docs);
+    Map::new(active.union(initial.dom()),
+        |n:Name| if active.contains(n) { *V::read(docs,n).unwrap() } else { initial[n] })
+}
+
+spec fn membership<V:Input>(parts:Seq<Part<V>>)->Set<Name>
+    decreases parts.len()
+{
+    if parts.len()==0 { Set::empty() }
+    else { membership(parts.drop_last()).union(parts.last().2.deep_view()) }
+}
+
+spec fn present<V:Input>(table:&V,names:Set<Name>)->bool{
+    forall|n:Name| #[trigger] names.contains(n) ==> table.item(n).is_some()
+}
+
+spec fn portion<V:Input>(table:&V,names:Set<Name>)->InputResult<V,Map<Name,V>>{
+    if present(table,names) {
+        Ok(Map::new(names,|n:Name| *table.at(n)))
+    } else { Err(V::diagnostic("incomplete compiler evidence"@)) }
+}
+}
+
+// Group requests by archive. Only pass modules still present in this project.
+#[cfg_attr(verus_keep_ghost,verus_spec(
+    ensures V::table(final(selected))==restricted(modules,names.deep_view(),V::table(old(selected))),
+))]
+fn include<V: Input>(modules: &Documents<V>, names: &Names, selected: &mut V::Assets) {
+    let mut it = V::Ops::keys(names);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant restricted(modules,names_of(it.remaining()),V::table(selected))==
+            restricted(modules,names.deep_view(),V::table(old(selected))),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let prev: Ghost<(Seq<&String>,Map<Name,V>)> = verus_exec_expr!(Ghost((it.remaining(),V::table(selected))));
+        let Some(name) = it.next() else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_maps_equal!(restricted(modules,names_of(prev@.0),prev@.1),prev@.1);
+            }
+            return;
+        };
+        if let Some(row) = V::row(modules, name) {
+            V::register(selected, name.as_str(), row);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(names_of(prev@.0)==names_of(it.remaining()).insert(name@));
+            vstd::assert_maps_equal!(restricted(modules,names_of(it.remaining()),V::table(selected)),
+                restricted(modules,names_of(prev@.0),prev@.1));
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    V::table(&out)==restricted(modules,membership(entries@),Map::empty()),
+))]
+fn selected_modules<V: Input>(modules: &Documents<V>, entries: &[Part<'_, V>]) -> V::Assets {
+    let mut selected = V::new_assets();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            i<=entries.len(),
+            V::table(&selected)==restricted(modules,membership(entries@.take(i as int)),Map::empty()),
+        decreases entries.len()-i,
+    ))]
+    while i < entries.len() {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Map<Name,V>> = verus_exec_expr!(Ghost(V::table(&selected)));
+        include(modules, &entries[i].2, &mut selected);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let first=entries@.take(i as int);
+            let next=entries@.take(i+1);
+            let added=entries@[i as int].2.deep_view();
+            assert(next.drop_last()==first);
+            assert(next.last()==entries@[i as int]);
+            assert(membership(next)==membership(first).union(added));
+            vstd::assert_maps_equal!(restricted(modules,added,before@),
+                restricted(modules,membership(next),Map::<Name,V>::empty()));
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(entries@.take(i as int)==entries@); }
+    selected
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    portion(table,names.deep_view())==match out{Ok(m)=>Ok(V::table(&m)),Err(e)=>Err(e)},
+))]
+fn subset<V: Input>(table: &V, names: &Names) -> InputResult<V, V::Assets> {
+    let mut rows = V::new_assets();
+    let mut it = V::Ops::keys(names);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            V::table(&rows).dom().union(names_of(it.remaining()))==names.deep_view(),
+            forall|n:Name| #[trigger] V::table(&rows).contains_key(n) ==>
+                table.item(n).is_some() && V::table(&rows)[n]==*table.at(n),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let prev: Ghost<Seq<&String>> = verus_exec_expr!(Ghost(it.remaining()));
+        let Some(name) = it.next() else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_sets_equal!(V::table(&rows).dom(),names.deep_view());
+                assert(present(table,names.deep_view()));
+                vstd::assert_maps_equal!(V::table(&rows),
+                    Map::new(names.deep_view(),|n:Name| *table.at(n)));
+            }
+            return Ok(rows);
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(names_of(prev@)==names_of(it.remaining()).insert(name@));
+            assert(names.deep_view().contains(name@));
+        }
+        if !table.has_field(name.as_str()) {
+            return Err(V::problem("incomplete compiler evidence"));
+        }
+        V::register(&mut rows, name.as_str(), table.get_field(name.as_str()));
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_sets_equal!(V::table(&rows).dom().union(names_of(it.remaining())),names.deep_view());
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -833,7 +970,7 @@ pub mod runtime {
 
     fn inspect_rows(rows: &Rows, modules: &Rows, catalogs: &mut Catalogs) -> Result<Rows> {
         let mut records = Rows::new();
-        let mut pending: BTreeMap<&str, Vec<(&String, &Value, Names)>> = BTreeMap::new();
+        let mut pending: BTreeMap<&str, Vec<Part<'_, Value>>> = BTreeMap::new();
         for (key, row) in rows {
             match source(row, modules)? {
                 Source::Skip => continue,
@@ -852,25 +989,15 @@ pub mod runtime {
         let file = dir.0.join("archive");
         for (sha, entries) in pending {
             let row = entries[0].1;
-            let selected: Rows = entries
-                .iter()
-                .flat_map(|(_, _, names)| names.iter())
-                .map(|n| (n.clone(), modules[n].clone()))
-                .collect();
+            let selected = selected_modules(modules, &entries);
             catalogs.fetch_compiler(row, &file)?;
             let evidence = inspect(
                 json!({"archive":file,"sha256":sha,"members":row["members"],"modules":selected}),
             )?;
             fs::remove_file(&file)?;
             for (key, _, names) in entries {
-                let mut subset = Rows::new();
-                for n in names {
-                    let v = evidence["modules"]
-                        .get(&n)
-                        .ok_or("incomplete compiler evidence")?;
-                    subset.insert(n, v.clone());
-                }
-                records.insert(key.clone(), json!(subset));
+                let records_for_key = subset(&evidence["modules"], &names)?;
+                records.insert(key.clone(), Value::Object(records_for_key));
             }
         }
         Ok(records)
@@ -1317,6 +1444,53 @@ pub mod runtime {
                 "{row}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_unions_project_modules_and_splits_evidence_per_archive_key() -> Result<()> {
+        let modules = serde_json::from_value(json!({"A":{"kind":1},"B":2,"β":false,"D":null}))?;
+        let first = "first".to_owned();
+        let second = "second".to_owned();
+        let a = json!({"members":["A","B"]});
+        let b = json!({"members":["B","β","absent"]});
+        let parts = vec![
+            (&first, &a, Names::from(["A", "B"].map(String::from))),
+            (
+                &second,
+                &b,
+                Names::from(["B", "β", "absent"].map(String::from)),
+            ),
+        ];
+        assert_eq!(
+            Value::Object(selected_modules(&modules, &parts)),
+            json!({"A":{"kind":1},"B":2,"β":false})
+        );
+        let evidence = json!({"A":null,"B":1,"β":true,"unused":false});
+        assert_eq!(
+            Value::Object(subset(&evidence, &parts[0].2)?),
+            json!({"A":null,"B":1})
+        );
+        let keep = Names::from(["B", "β"].map(String::from));
+        assert_eq!(
+            Value::Object(subset(&evidence, &keep)?),
+            json!({"B":1,"β":true})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_requires_each_requested_entry_even_after_an_explicit_null() -> Result<()> {
+        let names = Names::from(["A", "B", "Z"].map(String::from));
+        for incomplete in [json!(null), json!(["A", "B", "Z"]), json!({"A":null,"B":1})] {
+            assert_eq!(
+                subset(&incomplete, &names).unwrap_err().to_string(),
+                "incomplete compiler evidence"
+            );
+        }
+        assert!(subset(&Value::Null, &Names::new())?.is_empty());
+        let modules = Rows::new();
+        assert!(selected_modules(&modules, &[]).is_empty());
         Ok(())
     }
 }
