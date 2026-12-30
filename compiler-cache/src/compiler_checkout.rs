@@ -416,6 +416,8 @@ fn start<S: Setup>(s: &mut S, missed: Option<String>) -> Checked<S, Start<S::Dir
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Document:Sized{
+    spec fn array_size(self)->Option<usize>;
+    fn list_len(&self)->(n:Option<usize>) ensures n==self.array_size();
     spec fn number_value(n:usize)->Self;
     fn number(n:usize)->(v:Self) ensures v==Self::number_value(n);
     spec fn content(self)->Option<Seq<u8>>;
@@ -479,6 +481,7 @@ spec fn inputs<S:Inputs<V>,V:Document>(s:S)->(S,Checked<S,(V,S::Interface,V)>){
 }
 #[cfg(not(verus_keep_ghost))]
 trait Document: Sized {
+    fn list_len(&self) -> Option<usize>;
     fn number(n: usize) -> Self;
     fn string_bytes(&self) -> Option<&[u8]>;
     fn same(&self, other: &Self) -> bool;
@@ -892,6 +895,36 @@ fn compose<S: Writer<V>, V: Document>(
     s.compose(request)
 }
 
+const NO_LANES: &str = "missing compiler lanes";
+const NO_SHARDS: &str = "missing compiler shards";
+const BAD_COUNT: &str = "invalid compiler lane count";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn counts<S:Setup,V:Document>(result:V,workers:usize)->Checked<S,(usize,usize)>{
+    match result.member("lanes"@).array_size(){
+        None=>Err(S::diagnostic(NO_LANES@)),
+        Some(lanes)=>match result.member("shards"@).object_size(){
+            None=>Err(S::diagnostic(NO_SHARDS@)),
+            Some(shards)=>if workers>0 && lanes<=workers && lanes<=shards {Ok((lanes,shards))}
+                else{Err(S::diagnostic(BAD_COUNT@))},
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==counts::<S,V>(*result,workers)))]
+fn lane_counts<S: Setup, V: Document>(result: &V, workers: usize) -> Checked<S, (usize, usize)> {
+    let Some(lanes) = result.field("lanes").list_len() else {
+        return Err(S::error(NO_LANES));
+    };
+    let Some(shards) = result.field("shards").map_len() else {
+        return Err(S::error(NO_SHARDS));
+    };
+    if !valid_lanes(lanes, workers, shards) {
+        return Err(S::error(BAD_COUNT));
+    }
+    Ok((lanes, shards))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -942,6 +975,10 @@ pub(crate) mod runtime {
     }
 
     impl Document for Value {
+        // verus-boundary 0fbad3485c83e4d578d3c650fdc4975e4763078baca5ef63010727b7138ee8b1 Read the optional array length using the native JSON array accessor.
+        fn list_len(&self) -> Option<usize> {
+            self.as_array().map(|a| a.len())
+        }
         // verus-boundary 3cf494f10d9d9c8e525184935fdc1ded018dde60ce9a50b4e3d757ad27af2dd6 Encode the native worker count using the same JSON integer representation.
         fn number(n: usize) -> Self {
             json!(n)
@@ -1096,17 +1133,7 @@ pub(crate) mod runtime {
             dir,
             ..
         } = info;
-        let lanes = result["lanes"]
-            .as_array()
-            .ok_or("missing compiler lanes")?
-            .len();
-        let shards = result["shards"]
-            .as_object()
-            .ok_or("missing compiler shards")?
-            .len();
-        if !valid_lanes(lanes, workers, shards) {
-            return Err("invalid compiler lane count".into());
-        }
+        let (lanes, shards) = lane_counts::<Native, _>(&result, workers)?;
         publish(&dir, &source, lanes, || {
             crate::compiler_writer::runtime::persist(&result, layout.as_deref(), true)?
                 .ok_or_else(|| "missing compiler plan".into())
@@ -1862,6 +1889,42 @@ pub(crate) mod runtime {
             );
             assert_eq!(h.calls, order[..4]);
             assert_eq!(h.composition, None);
+        }
+        #[test]
+        fn checkout_reads_lane_then_shard_shape_before_validating_the_count() {
+            for value in [
+                json!({}),
+                json!({"lanes":null,"shards":[]}),
+                json!({"lanes":{}}),
+            ] {
+                assert_eq!(
+                    lane_counts::<Host, _>(&value, 0).unwrap_err().to_string(),
+                    "missing compiler lanes"
+                );
+            }
+            for value in [json!({"lanes":[]}), json!({"lanes":[1],"shards":[]})] {
+                assert_eq!(
+                    lane_counts::<Host, _>(&value, 0).unwrap_err().to_string(),
+                    "missing compiler shards"
+                );
+            }
+        }
+        #[test]
+        fn checkout_accepts_zero_lanes_only_with_workers_and_bounds_lanes_by_workers_and_shards() {
+            let empty = json!({"lanes":[],"shards":{}});
+            let full = json!({"lanes":[1,2],"shards":{"A":1,"B":2}});
+            let spare = json!({"lanes":[1],"shards":{"A":1,"B":2}});
+            assert_eq!(lane_counts::<Host, _>(&empty, 1).unwrap(), (0, 0));
+            assert_eq!(lane_counts::<Host, _>(&full, 2).unwrap(), (2, 2));
+            assert_eq!(lane_counts::<Host, _>(&spare, usize::MAX).unwrap(), (1, 2));
+            for (value, workers) in [(empty, 0), (full, 1), (json!({"lanes":[1],"shards":{}}), 2)] {
+                assert_eq!(
+                    lane_counts::<Host, _>(&value, workers)
+                        .unwrap_err()
+                        .to_string(),
+                    "invalid compiler lane count"
+                );
+            }
         }
     }
 }
