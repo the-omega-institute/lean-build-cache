@@ -632,6 +632,38 @@ fn parse<S: References>(text: &str) -> Option<Utility<'_>> {
     )
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn reference_set<S:References>(text:Text,root:bool)->Set<Text>{
+    match parsed::<S>(text){
+        None=>Set::empty(),
+        Some(u)=>if root{u.refs}
+            else{match u.claim{
+                Some(g) if u.refutes && u.result.is_some()=>Set::empty().insert(dotted(g.stem@)),
+                _=>Set::empty(),
+            }},
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out.deep_view()==reference_set::<S>(text@,root)))]
+fn references<S: References>(text: &str, root: bool) -> Names {
+    let mut names = Names::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_sets_equal!(names.deep_view(),Set::<Text>::empty());}
+    let Some(u) = parse::<S>(text) else {
+        return names;
+    };
+    if root {
+        return u.references;
+    }
+    if obligation(u.refutes, u.claim.is_some(), u.result.is_some()) {
+        if let Some(g) = u.claim {
+            S::insert(&mut names, module::<S>(&g));
+        }
+    }
+    names
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -712,19 +744,10 @@ pub mod runtime {
             set.insert(v);
         }
     }
+    // verus-boundary ad2eaccc67156ca62782168009bd6a5cddf89fb94580b2c71ade0f904d9f3e9c Pass the original source and root flag to the verified reference selection with native string operations.
     pub(crate) fn references(text: &str, root: bool) -> BTreeSet<String> {
-        let Some(u) = parse::<Native>(text) else {
-            return BTreeSet::new();
-        };
-        if root {
-            return u.references;
-        }
-        if obligation(u.refutes, u.claim.is_some(), u.result.is_some()) {
-            return u.claim.iter().map(module::<Native>).collect();
-        }
-        BTreeSet::new()
+        super::references::<Native>(text, root)
     }
-
     pub(crate) fn read(files: BTreeMap<String, String>) -> Result<Value> {
         let mut scopes = BTreeMap::new();
         let mut utilities = BTreeMap::new();
@@ -1070,6 +1093,41 @@ pub mod runtime {
                 format!("{good}; premises=D5/S1/Area/B.b,"),
             ] {
                 assert!(parse::<Native>(&document(&fields)).is_none(), "{fields:?}");
+            }
+        }
+        #[test]
+        fn roots_see_every_reference_while_complete_refutations_expose_only_the_claim_to_dependencies()
+         {
+            let text = document(
+                "kind=checker; basis=refutes=gid:D5/S0/A/Base.g; instance=D5/S0/A/I.i; premises=D5/S0/A/P.p; result=D5/S0/A/R.r; claim=D5/S0/A/C.c",
+            );
+            assert_eq!(
+                references(&text, true),
+                Names::from([
+                    "D5.S0.A.Base".into(),
+                    "D5.S0.A.I".into(),
+                    "D5.S0.A.P".into(),
+                    "D5.S0.A.R".into(),
+                    "D5.S0.A.C".into()
+                ])
+            );
+            assert_eq!(references(&text, false), Names::from(["D5.S0.A.C".into()]));
+        }
+        #[test]
+        fn partial_or_terminal_obligations_and_invalid_headers_do_not_add_dependency_edges() {
+            for fields in [
+                "basis=refutes=task:D5-T0001; result=D5/S0/A/R.r",
+                "basis=refutes=task:D5-T0001; claim=D5/S0/A/C.c",
+                "basis=terminal=task:D5-T0001; result=D5/S0/A/R.r; claim=D5/S0/A/C.c",
+                "basis=consumer=D5/S0/A/C.c; result=D5/S0/A/R.r; claim=D5/S0/A/C.c",
+            ] {
+                let text = document(&format!("kind=checker; {fields}"));
+                assert!(references(&text, false).is_empty());
+                assert!(!references(&text, true).is_empty());
+            }
+            let bad = document("kind=checker; basis=consumer=D5/S0/A/C.c; claim=bad");
+            for root in [true, false] {
+                assert!(references(&bad, root).is_empty());
             }
         }
     }
