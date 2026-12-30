@@ -449,6 +449,106 @@ fn confirm<S: History>(s: &mut S, sizes: &Volumes) -> Result<Volumes, S::Fault> 
     }
 }
 
+const NO_ADDRESS: &str = "missing receipt address";
+const DOWNLOAD_FAILURE: &str = "generation index download failed";
+const BINARY: &str = "Accept: application/octet-stream";
+const NOT_FOUND: &str = "(HTTP 404)";
+struct Reply {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Download<S:History>:Sized{
+    spec fn endpoint(id:u64)->Name;
+    spec fn response(self,path:Name,flag:Name,header:Name)->(Self,Result<Reply,S::Fault>);
+    spec fn matches(bytes:Seq<u8>,needle:Name)->bool;
+    spec fn decoded(s:S,m:S::Item,bytes:Seq<u8>)->(S,Result<Option<S::Item>,S::Fault>);
+    fn asset(id:u64)->(path:String) ensures path@==Self::endpoint(id);
+    fn fetch(&mut self,path:&str,flag:&str,header:&str)->(r:Result<Reply,S::Fault>)
+        ensures (*final(self),r)==old(self).response(path@,flag@,header@);
+    fn contains(bytes:&[u8],needle:&str)->(b:bool) ensures b==Self::matches(bytes@,needle@);
+    fn read_index(s:&mut S,m:&S::Item,bytes:&[u8])->(out:Result<Option<S::Item>,S::Fault>)
+        ensures (*final(s),out)==Self::decoded(*old(s),*m,bytes@);
+}
+spec fn downloaded<S:History,D:Download<S>>(s:S,d:D,m:S::Item,size:u64,id:u64)->(S,D,Result<Option<S::Item>,S::Fault>){
+    let (next,r)=d.response(D::endpoint(id),"-H"@,BINARY@);
+    match r {
+        Err(e)=>(s,next,Err(e)),
+        Ok(reply)=>if !reply.success{
+            if D::matches(reply.stderr@,NOT_FOUND@){(s,next,Ok(None))}
+            else{(s,next,Err(S::Item::reason(DOWNLOAD_FAILURE@)))}
+        }else if reply.stdout@.len()!=size{(s,next,Ok(None))}
+        else{
+            let (after,r)=D::decoded(s,m,reply.stdout@);
+            (after,next,r)
+        },
+    }
+}
+spec fn receipt_result<S:History,D:Download<S>>(s:S,d:D,m:S::Item)->(S,D,Result<Option<S::Item>,S::Fault>){
+    match m.field("digest"@).string(){
+        None=>(s,d,Err(S::Item::reason(NO_ADDRESS@))),
+        Some(digest)=>{
+            let (after,r)=located(s,digest@,true);
+            match r{
+                Err(e)=>(after,d,Err(e)),
+                Ok(None)=>(after,d,Ok(None)),
+                Ok(Some(v))=>match v.field("size"@).number(){
+                    Some(n) if 0<n<=134217728=>match checked_id(v,digest@,n){
+                        Some(id)=>downloaded(after,d,m,n,id),
+                        None=>(after,d,Ok(None))
+                    },
+                    _=>(after,d,Ok(None)),
+                },
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Download<S: History>: Sized {
+    fn asset(id: u64) -> String;
+    fn fetch(&mut self, path: &str, flag: &str, header: &str) -> Result<Reply, S::Fault>;
+    fn contains(bytes: &[u8], needle: &str) -> bool;
+    fn read_index(s: &mut S, m: &S::Item, bytes: &[u8]) -> Result<Option<S::Item>, S::Fault>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(s),*final(d),out)==receipt_result(*old(s),*old(d),*metadata),
+))]
+fn receipt<S: History, D: Download<S>>(
+    s: &mut S,
+    d: &mut D,
+    metadata: &S::Item,
+) -> Result<Option<S::Item>, S::Fault> {
+    let Some(digest) = metadata.at("digest").text() else {
+        return Err(S::Item::error(NO_ADDRESS));
+    };
+    let Some(asset) = locate(s, digest, true)? else {
+        return Ok(None);
+    };
+    let Some(size) = asset.at("size").unsigned() else {
+        return Ok(None);
+    };
+    if !index_length(size) {
+        return Ok(None);
+    }
+    let Some(id) = checked(asset, digest, size) else {
+        return Ok(None);
+    };
+    let out = d.fetch(D::asset(id).as_str(), "-H", BINARY)?;
+    if !out.success {
+        if D::contains(&out.stderr, NOT_FOUND) {
+            return Ok(None);
+        }
+        return Err(S::Item::error(DOWNLOAD_FAILURE));
+    }
+    if out.stdout.len() as u64 != size {
+        return Ok(None);
+    }
+    D::read_index(s, metadata, &out.stdout)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -586,36 +686,36 @@ pub(crate) mod runtime {
             self.runs.insert(path, v.clone());
         }
     }
-    impl<F: FnMut(&str) -> Result<Option<Value>>> Remote<F> {
-        fn receipt(&mut self, metadata: &Value) -> Result<Option<Value>> {
-            let digest = metadata["digest"]
-                .as_str()
-                .ok_or("missing receipt address")?;
-            let Some(asset) = locate(self, digest, true)? else {
-                return Ok(None);
-            };
-            let Some(size) = asset["size"].as_u64().filter(|s| index_length(*s)) else {
-                return Ok(None);
-            };
-            let Some(id) = checked(asset, digest, size) else {
-                return Ok(None);
-            };
-            let out = api(&format!("releases/assets/{id}"))
-                .args(["-H", "Accept: application/octet-stream"])
-                .output()?;
-            if !out.status.success() {
-                if String::from_utf8_lossy(&out.stderr).contains("(HTTP 404)") {
-                    return Ok(None);
-                }
-                return Err("generation index download failed".into());
-            }
-            if out.stdout.len() as u64 != size {
-                return Ok(None);
-            }
-            crate::legacy_receipt::runtime::read_index(metadata, &out.stdout, |r, a| {
-                publisher(self, r, a)
-            })
+    impl<F, D> Download<Remote<F>> for D
+    where
+        F: FnMut(&str) -> Result<Option<Value>>,
+        D: FnMut(&str, &str, &str) -> Result<Reply>,
+    {
+        // verus-boundary c2fd6019519db6bf87862d8b98a5f09e7c6f3660086df683ca5f0247dcfb2da7 Format the original GitHub Release asset endpoint for the supplied id.
+        fn asset(id: u64) -> String {
+            format!("releases/assets/{id}")
         }
+        // verus-boundary fe8e553a4fb2af631b6495d2615e44ef5cecdba56aa265bed31715ad9f427ca3 Forward the endpoint and both arguments to the injected binary reader.
+        fn fetch(&mut self, path: &str, flag: &str, header: &str) -> Result<Reply> {
+            self(path, flag, header)
+        }
+        // verus-boundary e95e658a0ad89e73d2888f708d771a09d6e7df96e00810d12168f22ec3042c91 Observe native lossy UTF-8 decoding and substring membership for the supplied needle.
+        fn contains(bytes: &[u8], needle: &str) -> bool {
+            String::from_utf8_lossy(bytes).contains(needle)
+        }
+        // verus-boundary cb26d14eb87818dad879692036e3c8f7de9f1294bf75a2d9d5bbd4062793992a Forward original metadata and raw bytes to legacy_receipt::read_index with the publisher callback.
+        fn read_index(s: &mut Remote<F>, m: &Value, bytes: &[u8]) -> Result<Option<Value>> {
+            crate::legacy_receipt::runtime::read_index(m, bytes, |r, a| publisher(s, r, a))
+        }
+    }
+    // verus-boundary 7ac88f3cdf741b930cc2e7b550e6e8af564172ac7cd1fde6df461c9c94a9a057 Run the bound API command with both supplied arguments and preserve native status and streams.
+    fn download(path: &str, flag: &str, header: &str) -> Result<Reply> {
+        let out = api(path).args([flag, header]).output()?;
+        Ok(Reply {
+            success: out.status.success(),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
     }
     fn descriptor(row: &Value, prefix: &str, wanted: &BTreeSet<&str>) -> Option<Value> {
         let digest = row["name"].as_str()?.strip_prefix(prefix)?;
@@ -695,7 +795,7 @@ pub(crate) mod runtime {
                 let refs = page(&prefix, cursor.as_deref())?;
                 for row in refs["nodes"].as_array().ok_or("missing ref list")? {
                     if let Some(meta) = descriptor(row, &prefix, &wanted) {
-                        if let Some(index) = remote.receipt(&meta)? {
+                        if let Some(index) = receipt(&mut remote, &mut download, &meta)? {
                             snapshots.push(index)
                         }
                     }
@@ -883,6 +983,132 @@ pub(crate) mod runtime {
                 "invalid generation address"
             );
             assert_eq!(reads, 1);
+        }
+        fn index_asset(digest: &str, size: u64) -> Value {
+            json!({"id":42,"name":format!("checkpoint-{digest}"),"digest":format!("sha256:{digest}"),"state":"uploaded","size":size})
+        }
+        #[test]
+        fn receipt_checks_metadata_before_the_binary_request_and_distinguishes_404() {
+            let digest = "a".repeat(64);
+            let meta = json!({"digest":digest});
+            let mut no_request = |_: &str, _: &str, _: &str| -> Result<Reply> {
+                panic!("unexpected index download")
+            };
+            let mut s = remote(|_| panic!("unexpected bucket lookup"));
+            assert_eq!(
+                receipt(&mut s, &mut no_request, &json!({}))
+                    .unwrap_err()
+                    .to_string(),
+                "missing receipt address"
+            );
+            assert_eq!(
+                receipt(&mut s, &mut no_request, &json!({"digest":"abc"}))
+                    .unwrap_err()
+                    .to_string(),
+                "invalid generation address"
+            );
+            let mut wrong = index_asset(&digest, 1);
+            wrong["digest"] = json!(digest);
+            for assets in [
+                vec![],
+                vec![index_asset(&digest, 0)],
+                vec![index_asset(&digest, 134_217_729)],
+                vec![wrong],
+            ] {
+                let mut s = remote(|_| Ok(Some(release(ROOT, assets.clone()))));
+                assert!(receipt(&mut s, &mut no_request, &meta).unwrap().is_none());
+            }
+            let mut s =
+                remote(|_| Ok(Some(release(ROOT, vec![index_asset(&digest, 134_217_728)]))));
+            for (diagnostic, missing) in [
+                (&b"\xffremoved (HTTP 404)\n"[..], true),
+                (&b"HTTP 404"[..], false),
+                (&b"(HTTP 403)"[..], false),
+            ] {
+                let mut download = |path: &str, flag: &str, header: &str| {
+                    assert_eq!(
+                        (path, flag, header),
+                        (
+                            "releases/assets/42",
+                            "-H",
+                            "Accept: application/octet-stream"
+                        )
+                    );
+                    Ok(Reply {
+                        success: false,
+                        stdout: vec![],
+                        stderr: diagnostic.to_vec(),
+                    })
+                };
+                let result = receipt(&mut s, &mut download, &meta);
+                if missing {
+                    assert!(result.unwrap().is_none())
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "generation index download failed"
+                    )
+                }
+            }
+            let mut failed = |_: &str, _: &str, _: &str| -> Result<Reply> {
+                Err("index command unavailable".into())
+            };
+            assert_eq!(
+                receipt(&mut s, &mut failed, &meta).unwrap_err().to_string(),
+                "index command unavailable"
+            );
+        }
+        fn checkpoint() -> (Value, Value) {
+            use sha2::{Digest, Sha256};
+            let source = "a".repeat(40);
+            let key = "b".repeat(64);
+            let volume = "5".repeat(64);
+            let row = json!({"key":key,"deps":[],"paths":["A.olean"],"volume":volume,"offset":0,"bytes":8,"sha256":"e".repeat(64)});
+            let index = json!({"producer":{"run":"7","attempt":"2"},"source":source,"targets":{"A":row},"volumes":{(volume.clone()):8}});
+            let digest = format!("{:x}", Sha256::digest(index.to_string().as_bytes()));
+            (
+                json!({"source":source,"digest":digest,"advertised":[key]}),
+                index,
+            )
+        }
+        fn producer() -> Value {
+            json!({"head_branch":crate::publication_policy::BRANCH,"event":"schedule",
+                "repository":{"full_name":crate::publication_policy::REPO},"path":".github/workflows/cache-release-publish.yml"})
+        }
+        #[test]
+        fn receipt_checks_actual_bytes_before_publisher_and_preserves_the_index() {
+            let (meta, index) = checkpoint();
+            let payload = index.to_string();
+            let size = payload.len() as u64;
+            for advertised in [size - 1, size + 1, size] {
+                let mut runs = 0;
+                let mut s = remote(|path| match path {
+                    "releases/tags/lean-cache-objects-v1" => Ok(Some(release(
+                        ROOT,
+                        vec![index_asset(meta["digest"].as_str().unwrap(), advertised)],
+                    ))),
+                    "actions/runs/7/attempts/2" => {
+                        runs += 1;
+                        Ok(Some(producer()))
+                    }
+                    _ => panic!("unexpected request {path}"),
+                });
+                let mut download = |_: &str, _: &str, _: &str| {
+                    Ok(Reply {
+                        success: true,
+                        stdout: payload.as_bytes().to_vec(),
+                        stderr: b"(HTTP 404)".to_vec(),
+                    })
+                };
+                let result = receipt(&mut s, &mut download, &meta).unwrap();
+                if advertised == size {
+                    assert_eq!(result.as_ref(), Some(&index));
+                    assert_eq!(runs, 1);
+                } else {
+                    assert!(result.is_none());
+                    assert_eq!(runs, 0);
+                }
+            }
         }
         #[test]
         fn bucket_preserves_release_and_asset_first_errors() {
