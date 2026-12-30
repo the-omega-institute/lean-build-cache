@@ -296,15 +296,13 @@ struct Platform {
     machine: String,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize, Serialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize, Serialize))]
 struct Input {
     source: String,
     compiler_input: String,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize, Serialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize, Serialize))]
 struct Checkout {
     source: String,
     environment: Environment,
@@ -877,7 +875,234 @@ fn leaf(
     )
 }
 
+const REQUIRES_SOURCE: &str = "requires the producing checkout and an addressed ordinary module";
+const DIRTY_INPUTS: &str = "current compiler inputs differ from the checkout";
+const INPUT_CHANGED: &str = "compiler input changed during restore";
+
+type CheckoutResult<T, E> = std::result::Result<T, PublicationFailure<E>>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait CheckoutReader: Sized {
+    type Error;
+    spec fn head_read(self) -> (Self, CheckoutResult<String, Self::Error>);
+    spec fn status_read(self) -> (Self, CheckoutResult<String, Self::Error>);
+    spec fn observed(self, platform: Platform) -> (Self, CheckoutResult<Environment, Self::Error>);
+    spec fn encoded(self, env: Environment) -> (Self, CheckoutResult<Vec<u8>, Self::Error>);
+    spec fn admitted(self, env: Environment, initial: bool) -> (Self, CheckoutResult<Input, Self::Error>);
+    spec fn confirmed(self, source: Seq<char>) -> (Self, CheckoutResult<(), Self::Error>);
+    spec fn diagnostic(message: Seq<char>) -> Self::Error;
+
+    fn head(&mut self) -> (r: CheckoutResult<String, Self::Error>)
+        ensures (*final(self), r) == old(self).head_read();
+    fn status(&mut self) -> (r: CheckoutResult<String, Self::Error>)
+        ensures (*final(self), r) == old(self).status_read();
+    fn observe(&mut self, platform: Platform) -> (r: CheckoutResult<Environment, Self::Error>)
+        ensures (*final(self), r) == old(self).observed(platform);
+    fn encode(&mut self, env: &Environment) -> (r: CheckoutResult<Vec<u8>, Self::Error>)
+        ensures (*final(self), r) == old(self).encoded(*env);
+    fn admit(&mut self, env: &Environment, initial: bool) -> (r: CheckoutResult<Input, Self::Error>)
+        ensures (*final(self), r) == old(self).admitted(*env, initial);
+    fn confirm(&mut self, source: &str) -> (r: CheckoutResult<(), Self::Error>)
+        ensures (*final(self), r) == old(self).confirmed(source@);
+    fn message(text: &'static str) -> (e: Self::Error) ensures e == Self::diagnostic(text@);
+}
+
+spec fn fallback<E>(out: CheckoutResult<Checkout, E>, reason: &str) -> bool {
+    out matches Err(PublicationFailure::Unsupported(s)) && s@ == reason@
+}
+
+spec fn checkout_result<I: CheckoutReader>(
+    start: I, end: I, version: &[u8], module: &[u8], source: &str, platform: Platform,
+    out: CheckoutResult<Checkout, I::Error>,
+) -> bool {
+    if !publication_policy::tag_matches(version@, source.spec_bytes(), false)
+        || !publication_policy::ordinary_name(module) {
+        end == start && fallback(out, REQUIRES_SOURCE)
+    } else {
+        let (a, head) = start.head_read();
+        match head {
+            Err(e) => end == a && out == Err(e),
+            Ok(h) if vstd::utf8::encode_utf8(h@) != source.spec_bytes() =>
+                end == a && fallback(out, REQUIRES_SOURCE),
+            Ok(_) => {
+                let (b, status) = a.status_read();
+                match status {
+                    Err(e) => end == b && out == Err(e),
+                    Ok(changes) if vstd::utf8::encode_utf8(changes@).len() != 0 =>
+                        end == b && fallback(out, DIRTY_INPUTS),
+                    Ok(_) => {
+                        let (c, env) = b.observed(platform);
+                        match env {
+                            Err(e) => end == c && out == Err(e),
+                            Ok(current) => {
+                                let (d, input) = c.admitted(current, true);
+                                end == d && match input {
+                                    Err(e) => out == Err(e),
+                                    Ok(value) => out matches Ok(check) && check.source@ == source@
+                                        && check.environment == current && check.input == value,
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+spec fn rechecked<I: CheckoutReader>(io: I, original: Checkout, platform: Platform)
+    -> (I, CheckoutResult<(), I::Error>)
+{
+    let (a, current) = io.observed(platform);
+    match current {
+        Err(e) => (a, Err(e)),
+        Ok(env) => {
+            let (b, prior) = a.encoded(original.environment);
+            match prior {
+                Err(e) => (b, Err(e)),
+                Ok(old_bytes) => {
+                    let (c, now) = b.encoded(env);
+                    match now {
+                        Err(e) => (c, Err(e)),
+                        Ok(bytes) if bytes@ != old_bytes@ =>
+                            (c, Err(PublicationFailure::Refused(I::diagnostic(CHECKOUT_CHANGED@)))),
+                        Ok(_) => {
+                            let (d, input) = c.admitted(env, false);
+                            match input {
+                                Err(e) => (d, Err(e)),
+                                Ok(v) => if vstd::utf8::encode_utf8(v.source@) != vstd::utf8::encode_utf8(original.input.source@)
+                                    || vstd::utf8::encode_utf8(v.compiler_input@) != vstd::utf8::encode_utf8(original.input.compiler_input@) {
+                                    (d, Err(PublicationFailure::Refused(I::diagnostic(INPUT_CHANGED@))))
+                                } else {
+                                    d.confirmed(original.source@)
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
+trait CheckoutReader {
+    type Error;
+    fn head(&mut self) -> CheckoutResult<String, Self::Error>;
+    fn status(&mut self) -> CheckoutResult<String, Self::Error>;
+    fn observe(&mut self, platform: Platform) -> CheckoutResult<Environment, Self::Error>;
+    fn encode(&mut self, env: &Environment) -> CheckoutResult<Vec<u8>, Self::Error>;
+    fn admit(&mut self, env: &Environment, initial: bool) -> CheckoutResult<Input, Self::Error>;
+    fn confirm(&mut self, source: &str) -> CheckoutResult<(), Self::Error>;
+    fn message(text: &'static str) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    checkout_result(*old(io), *final(io), version, module, source, platform, out),
+))]
+fn initial_checkout<I: CheckoutReader>(
+    io: &mut I,
+    version: &[u8],
+    module: &[u8],
+    source: &str,
+    platform: Platform,
+) -> CheckoutResult<Checkout, I::Error> {
+    if !publication_policy::addressed_tag(version, source.as_bytes(), false)
+        || !publication_policy::ordinary_module(module)
+    {
+        return unsupported(REQUIRES_SOURCE);
+    }
+    let head = io.head()?;
+    if !publication_policy::equal_bytes(source.as_bytes(), head.as_str().as_bytes()) {
+        return unsupported(REQUIRES_SOURCE);
+    }
+    let status = io.status()?;
+    if !publication_policy::clean_checkout(
+        source.as_bytes(),
+        head.as_str().as_bytes(),
+        status.as_str().as_bytes(),
+    ) {
+        return unsupported(DIRTY_INPUTS);
+    }
+    let environment = io.observe(platform)?;
+    let input = io.admit(&environment, true)?;
+    Ok(Checkout {
+        source: source.to_string(),
+        environment,
+        input,
+    })
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io), out) == rechecked(*old(io), original, platform),
+))]
+fn recheck_inputs<I: CheckoutReader>(
+    io: &mut I,
+    original: Checkout,
+    platform: Platform,
+) -> CheckoutResult<(), I::Error> {
+    let env = io.observe(platform)?;
+    let before = io.encode(&original.environment)?;
+    let after = io.encode(&env)?;
+    if !publication_policy::equal_bytes(&before, &after) {
+        return Err(refused(I::message(CHECKOUT_CHANGED)));
+    }
+    let input = io.admit(&env, false)?;
+    if !publication_policy::same_leaf_input(
+        original.input.source.as_str().as_bytes(),
+        input.source.as_str().as_bytes(),
+        original.input.compiler_input.as_str().as_bytes(),
+        input.compiler_input.as_str().as_bytes(),
+    ) {
+        return Err(refused(I::message(INPUT_CHANGED)));
+    }
+    io.confirm(original.source.as_str())
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl CheckoutReader for Admission<'_> {
+    type Error = Box<dyn Error>;
+
+    // verus-boundary 3aa165ec5f4cb3abd90e90cced652d25367fe66774a98a64d0cab756ea73a5f8 Forward the fixed rev-parse arguments to the checkout's Git reader.
+    fn head(&mut self) -> Result<String> {
+        git(self.root, &["rev-parse", "--verify", "HEAD"], &[])
+    }
+
+    // verus-boundary 46fb0a21da59334ad7852d0395ef9de9c36c42ae614694ce0a61ead804a7f191 Read the original input status through the bound checkout root and Git reader.
+    fn status(&mut self) -> Result<String> {
+        input_status(self.root, git)
+    }
+
+    // verus-boundary d0bf16387de85ae70b936e5f51658cce3fafdc2cada91f37e5885eed30a479e1 Delegate to the publication environment reader for the same platform and root.
+    fn observe(&mut self, platform: Platform) -> Result<Environment> {
+        environment(self.root, platform)
+    }
+
+    // verus-boundary 0e7c30822cf2d5832122b2e1c20f1d019f5d089bc3157c11ac851b743dd48a30 Serialize one environment tuple with the original serde_json encoder.
+    fn encode(&mut self, env: &Environment) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(env)?)
+    }
+
+    // verus-boundary ecd380d2bf8a65612bdf038e37be50e603845e4425d017d9e848583086fed014 Pass the original module, program, environment and initial-read flag to the leaf reader.
+    fn admit(&mut self, env: &Environment, initial: bool) -> Result<Input> {
+        leaf(self.root, self.module, self.program, env, initial)
+    }
+
+    // verus-boundary 46208094c9a19bdafec27b2740d3c7e2500a95b23db20f2372a946737c643834 Run the verified final checkout comparison with the native Git reader.
+    fn confirm(&mut self, source: &str) -> Result<()> {
+        recheck_checkout(self.root, source, git)
+    }
+
+    // verus-boundary 0f71a6b821fabaa8cb520d7f2122857ac64359e1221b2839b26348bfb49eeef5 Box the supplied diagnostic without altering its text.
+    fn message(text: &'static str) -> Self::Error {
+        text.into()
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary e752c8b19d70eeaca563984d8479ebdefb913fd72b4377da4039f9dcf1a7697c Pass the original OS module bytes and stripped version suffix to initial_checkout, which checks the full tag and source.
 fn checkout(
     root: &Path,
     version: &str,
@@ -886,26 +1111,17 @@ fn checkout(
     platform: Platform,
 ) -> Result<Checkout> {
     let source = version.strip_prefix("lean-modules-").unwrap_or_default();
-    if !policy::addressed_tag(version.as_bytes(), source.as_bytes(), false)
-        || !policy::ordinary_module(module.as_encoded_bytes())
-    {
-        return unsupported("requires the producing checkout and an addressed ordinary module");
-    }
-    let head = git(root, &["rev-parse", "--verify", "HEAD"], &[])?;
-    if !policy::equal_bytes(source.as_bytes(), head.as_bytes()) {
-        return unsupported("requires the producing checkout and an addressed ordinary module");
-    }
-    let status = input_status(root, git)?;
-    if !policy::clean_checkout(source.as_bytes(), head.as_bytes(), status.as_bytes()) {
-        return unsupported("current compiler inputs differ from the checkout");
-    }
-    let env = environment(root, platform)?;
-    let input = leaf(root, module, admission, &env, true)?;
-    Ok(Checkout {
-        source: source.into(),
-        environment: env,
-        input,
-    })
+    initial_checkout(
+        &mut Admission {
+            program: admission,
+            root,
+            module,
+        },
+        version.as_bytes(),
+        module.as_encoded_bytes(),
+        source,
+        platform,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -916,25 +1132,17 @@ struct Recheck {
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary f5d461e970d6d943a9ab6f6669694e3112e29088d9124329788e2057545516e0 Bind the original checkout and supplied platform to recheck_inputs with the same program, module and root.
 fn recheck(root: &Path, module: &OsStr, admission: &Path, request: Recheck) -> Result<()> {
-    let original = request.original;
-    let env = environment(root, request.platform)?;
-    if !policy::equal_bytes(
-        &serde_json::to_vec(&original.environment)?,
-        &serde_json::to_vec(&env)?,
-    ) {
-        return Err(CHECKOUT_CHANGED.into());
-    }
-    let input = leaf(root, module, admission, &env, false)?;
-    if !policy::same_leaf_input(
-        original.input.source.as_bytes(),
-        input.source.as_bytes(),
-        original.input.compiler_input.as_bytes(),
-        input.compiler_input.as_bytes(),
-    ) {
-        return Err("compiler input changed during restore".into());
-    }
-    recheck_checkout(root, &original.source, git)
+    recheck_inputs(
+        &mut Admission {
+            program: admission,
+            root,
+            module,
+        },
+        request.original,
+        request.platform,
+    )
 }
 
 const CHECKOUT_CHANGED: &str = "checkout changed during compiler restore";
@@ -1807,6 +2015,239 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+    const TAG: &[u8] = b"lean-modules-0123456789abcdef0123456789abcdef01234567";
+
+    fn snapshot() -> Checkout {
+        Checkout {
+            source: REV.into(),
+            environment: (
+                "lean".into(),
+                vec!["no-packages/linux-arm64".into()],
+                "elan".into(),
+            ),
+            input: Input {
+                source: "src/A.lean".into(),
+                compiler_input: "hash".into(),
+            },
+        }
+    }
+
+    #[derive(Default)]
+    struct Observations {
+        fail: &'static str,
+        change: &'static str,
+        events: Vec<&'static str>,
+    }
+
+    impl Observations {
+        fn record(&mut self, name: &'static str) -> CheckoutResult<(), &'static str> {
+            self.events.push(name);
+            if name == self.fail {
+                return Err(PublicationFailure::Refused(name));
+            }
+            Ok(())
+        }
+
+        fn initial(&mut self) -> CheckoutResult<Checkout, &'static str> {
+            initial_checkout(self, TAG, b"A.B_1", REV, platform("Linux", "arm64"))
+        }
+
+        fn recheck(&mut self) -> CheckoutResult<(), &'static str> {
+            recheck_inputs(self, snapshot(), platform("Linux", "arm64"))
+        }
+    }
+
+    impl CheckoutReader for Observations {
+        type Error = &'static str;
+
+        fn head(&mut self) -> CheckoutResult<String, Self::Error> {
+            self.record("head")?;
+            Ok(if self.change == "head" { "other" } else { REV }.into())
+        }
+
+        fn status(&mut self) -> CheckoutResult<String, Self::Error> {
+            self.record("status")?;
+            Ok(if self.change == "status" {
+                " M A.lean"
+            } else {
+                ""
+            }
+            .into())
+        }
+
+        fn observe(&mut self, platform: Platform) -> CheckoutResult<Environment, Self::Error> {
+            self.record("environment")?;
+            assert_eq!(
+                (platform.system.as_str(), platform.machine.as_str()),
+                ("Linux", "arm64")
+            );
+            let mut env = snapshot().environment;
+            if self.change == "environment" {
+                env.2.push('!');
+            }
+            Ok(env)
+        }
+
+        fn encode(&mut self, env: &Environment) -> CheckoutResult<Vec<u8>, Self::Error> {
+            let first = self.events.len() == 1;
+            self.record(if first { "before" } else { "after" })?;
+            assert_eq!(
+                env.2,
+                if !first && self.change == "environment" {
+                    "elan!"
+                } else {
+                    "elan"
+                }
+            );
+            Ok(serde_json::to_vec(env).unwrap())
+        }
+
+        fn admit(
+            &mut self,
+            env: &Environment,
+            initial: bool,
+        ) -> CheckoutResult<Input, Self::Error> {
+            self.record(if initial { "initial" } else { "repeat" })?;
+            assert_eq!(*env, snapshot().environment);
+            let mut input = snapshot().input;
+            match self.change {
+                "source" => input.source.push('!'),
+                "compiler_input" => input.compiler_input.push('!'),
+                "unsupported" => {
+                    return Err(PublicationFailure::Unsupported("leaf unavailable".into()));
+                }
+                _ => {}
+            }
+            Ok(input)
+        }
+
+        fn confirm(&mut self, source: &str) -> CheckoutResult<(), Self::Error> {
+            assert_eq!(source, REV);
+            self.record("confirm")
+        }
+
+        fn message(text: &'static str) -> Self::Error {
+            text
+        }
+    }
+
+    #[test]
+    fn checkout_checks_tag_module_and_head_before_inspecting_the_worktree() {
+        let reason = "requires the producing checkout and an addressed ordinary module";
+        for (tag, module, rev) in [
+            (&b"latest"[..], &b"A"[..], REV),
+            (TAG, b"A..B", REV),
+            (TAG, b"A.\xff", REV),
+            (TAG, b"A", "0123456789abcdef0123456789abcdef01234568"),
+        ] {
+            let mut io = Observations::default();
+            let out = initial_checkout(&mut io, tag, module, rev, platform("Linux", "arm64"));
+            assert!(io.events.is_empty(), "unexpected reads for {module:?}: {:?}", io.events);
+            assert!(matches!(out, Err(PublicationFailure::Unsupported(e)) if e == reason));
+        }
+        let mut io = Observations {
+            change: "head",
+            fail: "status",
+            ..Default::default()
+        };
+        assert!(matches!(io.initial(), Err(PublicationFailure::Unsupported(e)) if e == reason));
+        assert_eq!(io.events, ["head"]);
+    }
+
+    #[test]
+    fn checkout_only_reads_initial_input_after_clean_status_and_environment() {
+        let mut dirty = Observations {
+            change: "status",
+            ..Default::default()
+        };
+        assert!(
+            matches!(dirty.initial(), Err(PublicationFailure::Unsupported(e))
+            if e == "current compiler inputs differ from the checkout")
+        );
+        assert_eq!(dirty.events, ["head", "status"]);
+        let expected = ["head", "status", "environment", "initial"];
+        for (i, fail) in expected.into_iter().enumerate() {
+            let mut io = Observations {
+                fail,
+                ..Default::default()
+            };
+            assert!(matches!(io.initial(), Err(PublicationFailure::Refused(e)) if e == fail));
+            assert_eq!(io.events, expected[..=i]);
+        }
+        let mut io = Observations {
+            change: "unsupported",
+            ..Default::default()
+        };
+        assert!(
+            matches!(io.initial(), Err(PublicationFailure::Unsupported(e)) if e == "leaf unavailable")
+        );
+        let mut io = Observations::default();
+        let Ok(value) = io.initial() else {
+            panic!("checkout failed")
+        };
+        assert_eq!(
+            serde_json::to_value(value).unwrap(),
+            serde_json::to_value(snapshot()).unwrap()
+        );
+        assert_eq!(io.events, expected);
+    }
+
+    #[test]
+    fn recheck_compares_both_encodings_before_reading_the_leaf() {
+        let expected = ["environment", "before", "after"];
+        for (i, fail) in expected.into_iter().enumerate() {
+            let mut io = Observations {
+                fail,
+                change: "environment",
+                ..Default::default()
+            };
+            assert!(matches!(io.recheck(), Err(PublicationFailure::Refused(e)) if e == fail));
+            assert_eq!(io.events, expected[..=i]);
+        }
+        let mut io = Observations {
+            change: "environment",
+            ..Default::default()
+        };
+        assert!(matches!(
+            io.recheck(),
+            Err(PublicationFailure::Refused(
+                "checkout changed during compiler restore"
+            ))
+        ));
+        assert_eq!(io.events, expected);
+    }
+
+    #[test]
+    fn recheck_compares_source_and_compiler_input_before_the_final_git_check() {
+        let expected = ["environment", "before", "after", "repeat", "confirm"];
+        for change in ["source", "compiler_input"] {
+            let mut io = Observations {
+                change,
+                fail: "confirm",
+                ..Default::default()
+            };
+            assert!(matches!(
+                io.recheck(),
+                Err(PublicationFailure::Refused(
+                    "compiler input changed during restore"
+                ))
+            ));
+            assert_eq!(io.events, expected[..4]);
+        }
+        for fail in ["repeat", "confirm"] {
+            let mut io = Observations {
+                fail,
+                ..Default::default()
+            };
+            assert!(matches!(io.recheck(), Err(PublicationFailure::Refused(e)) if e == fail));
+            assert_eq!(io.events.last(), Some(&fail));
+        }
+        let mut io = Observations::default();
+        assert!(io.recheck().is_ok());
+        assert_eq!(io.events, expected);
+    }
 
     #[derive(Default)]
     struct Settings {
