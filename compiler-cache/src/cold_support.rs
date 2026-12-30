@@ -343,6 +343,105 @@ pub mod runtime {
         Ok(if io.is_file(PREPARER) { None } else { Some(0) })
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum Pin {
+        Exit(u8),
+        Compared(bool),
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn hex_digits(bytes: Seq<u8>,width:nat)->bool {
+        bytes.len()==width && forall|j:int| 0<=j<bytes.len() ==>
+           (('0' as u8) <= (#[trigger] bytes[j]) <= ('9' as u8)
+            || ('a' as u8) <= bytes[j] <= ('f' as u8))
+    }
+
+    trait Remote: Shell {
+        spec fn variable_text(self,key: Seq<char>)->(Self,Result<String,Self::Error>);
+        spec fn address(repo: Seq<char>,path: Seq<char>,consumer:Seq<u8>)->String;
+        spec fn borrowed(text:&String)->&str;
+        fn repository(&mut self,key:&str)->(r:Result<String,Self::Error>)
+            ensures (*final(self),r)==old(self).variable_text(key@);
+        fn endpoint(repo:&String,path:&str,consumer:&[u8])->(s:String)
+            requires hex_digits(consumer@,40)
+            ensures s==Self::address(repo@,path@,consumer@);
+        fn borrow(text:&String)->(s:&str) ensures s==Self::borrowed(text), s@==text@;
+    }
+
+    spec fn pins<R:Remote>(io:R,consumer:Seq<u8>)->(R,Result<Pin,R::Error>) {
+        match io.variable_text("GITHUB_REPOSITORY"@) {
+            (after,Err(e))=>(after,Err(e)),
+            (after,Ok(repo))=>{
+                let endpoint=R::address(repo@,PIN@,consumer);
+                let args=seq!["api","-H","Accept: application/vnd.github.raw+json",R::borrowed(&endpoint),"--jq",".sha256"];
+                match observed(after,"gh",args) {
+                    (next,Err(e))=>(next,Err(e)),
+                    (next,Ok((exit,upstream)))=>if exit!=0 { (next,Ok(Pin::Exit(exit))) }
+                    else if !hex_digits(upstream,64) { (next,Ok(Pin::Exit(1u8))) }
+                    else {
+                        match observed(next,"jq",seq!["-er",".sha256",PIN]) {
+                            (out,Err(e))=>(out,Err(e)),
+                            (out,Ok((rc,local)))=>(out,Ok(Pin::Compared(rc==0 && local==upstream))),
+                        }
+                    },
+                }
+            },
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Remote: Shell {
+        fn repository(&mut self, key: &str) -> Result<String, Self::Error>;
+        fn endpoint(repo: &String, path: &str, consumer: &[u8]) -> String;
+        fn borrow(text: &String) -> &str;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Remote for Native {
+        // verus-boundary 47922208778bce3cf58c59e939731536c1ff4cb6ea67be3e6f6efbfdd49448be Read the supplied repository variable with its original Unicode and I/O error mapping.
+        fn repository(&mut self, key: &str) -> io::Result<String> {
+            env::var(key).map_err(io::Error::other)
+        }
+        // verus-boundary f575532215824c2915a3760e19a793478b0a7b4ec6ee84104520cf8b2b7c74e7 Format the GitHub contents path using the supplied repository, path and proven 40-digit ASCII commit.
+        fn endpoint(repo: &String, path: &str, consumer: &[u8]) -> String {
+            let consumer = std::str::from_utf8(consumer).expect("validated ASCII SHA");
+            format!("repos/{repo}/contents/{path}?ref={consumer}")
+        }
+        // verus-boundary 55a4c5e70e0c46f5d390923000bef5a0e3bbac2ecea3c77d58c851e62405c28d Borrow a native string for the exact endpoint argument without reallocating or changing its contents.
+        fn borrow(text: &String) -> &str {
+            text
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>
+        requires hex_digits(consumer@,40),
+        ensures (*final(io),r)==pins(*old(io),consumer@),
+    ))]
+    fn compare<R: Remote>(io: &mut R, consumer: &[u8]) -> Result<Pin, R::Error> {
+        let repo = io.repository("GITHUB_REPOSITORY")?;
+        let endpoint = R::endpoint(&repo, PIN, consumer);
+        let (exit, upstream) = observe(
+            io,
+            "gh",
+            &[
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw+json",
+                R::borrow(&endpoint),
+                "--jq",
+                ".sha256",
+            ],
+        )?;
+        if exit != 0 {
+            return Ok(Pin::Exit(exit));
+        }
+        if !lowercase_hex(&upstream, 64) {
+            return Ok(Pin::Exit(1));
+        }
+        let (exit, local) = observe(io, "jq", &["-er", ".sha256", PIN])?;
+        // The historical RHS is a command substitution inside a comparison.
+        Ok(Pin::Compared(exit == 0 && equal_bytes(&local, &upstream)))
+    }
+
     #[cfg(not(verus_keep_ghost))]
     fn support(consumer: &OsStr) -> io::Result<u8> {
         if let Some(exit) = probe(&mut Native)? {
@@ -366,31 +465,10 @@ pub mod runtime {
         let same_checkout = equal_bytes(&selected, consumer.as_encoded_bytes());
         let (valid_pin, matching_pin) = match sparse_route(has_preparer, same_checkout) {
             SparseRoute::CompareAggregate => {
-                let repo = env::var("GITHUB_REPOSITORY").map_err(io::Error::other)?;
-                let consumer = consumer.to_str().expect("validated ASCII SHA");
-                let endpoint = format!("repos/{repo}/contents/{PIN}?ref={consumer}");
-                let (exit, upstream) = observe(
-                    &mut Native,
-                    "gh",
-                    &[
-                        "api",
-                        "-H",
-                        "Accept: application/vnd.github.raw+json",
-                        &endpoint,
-                        "--jq",
-                        ".sha256",
-                    ],
-                )?;
-                if exit != 0 {
-                    return Ok(exit);
+                match compare(&mut Native, consumer.as_encoded_bytes())? {
+                    Pin::Exit(code) => return Ok(code),
+                    Pin::Compared(same) => (true, same),
                 }
-                let valid_pin = lowercase_hex(&upstream, 64);
-                if !valid_pin {
-                    return Ok(1);
-                }
-                let (exit, local) = observe(&mut Native, "jq", &["-er", ".sha256", PIN])?;
-                // The historical RHS is a command substitution inside a comparison.
-                (valid_pin, exit == 0 && equal_bytes(&local, &upstream))
             }
             _ => (false, false),
         };
@@ -541,6 +619,12 @@ pub mod runtime {
 
         #[derive(Debug)]
         enum Event {
+            Repository(io::Result<String>),
+            Capture(
+                &'static str,
+                &'static [&'static str],
+                io::Result<(ExitStatus, Vec<u8>)>,
+            ),
             File(&'static str, bool),
             Install(io::Result<ExitStatus>),
             Path,
@@ -675,6 +759,103 @@ pub mod runtime {
                 Event::Write(b"supported=true\n", Err(io::Error::other("first append"))),
             ]);
             assert_eq!(probe(&mut s).unwrap_err().to_string(), "first append");
+            s.done();
+        }
+
+        const CONSUMER: &[u8] = b"0123456789abcdef0123456789abcdef01234567";
+        const UPSTREAM: &[u8] = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        impl Shell for Script {
+            type Status = ExitStatus;
+            type Error = io::Error;
+            fn capture(
+                &mut self,
+                program: &str,
+                args: &[&str],
+            ) -> io::Result<(ExitStatus, Vec<u8>)> {
+                let Event::Capture(cmd, expected, result) = self.take() else {
+                    panic!("expected command")
+                };
+                assert_eq!((program, args), (cmd, expected));
+                result
+            }
+        }
+        impl Remote for Script {
+            fn repository(&mut self, key: &str) -> io::Result<String> {
+                assert_eq!(key, "GITHUB_REPOSITORY");
+                let Event::Repository(r) = self.take() else {
+                    panic!("expected repository")
+                };
+                r
+            }
+            fn endpoint(repo: &String, path: &str, consumer: &[u8]) -> String {
+                Native::endpoint(repo, path, consumer)
+            }
+            fn borrow(text: &String) -> &str {
+                Native::borrow(text)
+            }
+        }
+
+        const API: &[&str] = &[
+            "api",
+            "-H",
+            "Accept: application/vnd.github.raw+json",
+            "repos/a/b/contents/Meta/tools-release.json?ref=0123456789abcdef0123456789abcdef01234567",
+            "--jq",
+            ".sha256",
+        ];
+        const QUERY: &[&str] = &["-er", ".sha256", "Meta/tools-release.json"];
+        fn response(exit: i32, bytes: &[u8]) -> io::Result<(ExitStatus, Vec<u8>)> {
+            Ok((ExitStatus::from_raw(exit << 8), bytes.to_vec()))
+        }
+        fn remote(exit: i32, bytes: &[u8]) -> Script {
+            Script(
+                [
+                    Event::Repository(Ok("a/b".into())),
+                    Event::Capture("gh", API, response(exit, bytes)),
+                ]
+                .into(),
+            )
+        }
+        #[test]
+        fn remote_failure_or_malformed_digest_stops_before_reading_the_local_pin() {
+            for (exit, bytes, want) in [
+                (18, &b""[..], 18),
+                (0, &UPSTREAM[..63], 1),
+                (0, &UPSTREAM.to_ascii_uppercase(), 1),
+                (0, &[UPSTREAM, b"\r\n"].concat(), 1),
+            ] {
+                let mut s = remote(exit, bytes);
+                assert_eq!(compare(&mut s, CONSUMER).unwrap(), Pin::Exit(want));
+                s.done();
+            }
+            let mut s = Script([Event::Repository(Err(io::Error::other("repo")))].into());
+            assert_eq!(compare(&mut s, CONSUMER).unwrap_err().to_string(), "repo");
+            s.done();
+            let mut s = Script(
+                [
+                    Event::Repository(Ok("a/b".into())),
+                    Event::Capture("gh", API, Err(io::Error::other("gh"))),
+                ]
+                .into(),
+            );
+            assert_eq!(compare(&mut s, CONSUMER).unwrap_err().to_string(), "gh");
+            s.done();
+        }
+        #[test]
+        fn local_nonzero_means_mismatch_even_with_matching_bytes_but_launch_failure_propagates() {
+            for (exit, bytes, want) in [
+                (0, UPSTREAM, true),
+                (0, &b"different"[..], false),
+                (6, UPSTREAM, false),
+            ] {
+                let mut s = remote(0, &[UPSTREAM, b"\n\n"].concat());
+                s.0.push_back(Event::Capture("jq", QUERY, response(exit, bytes)));
+                assert_eq!(compare(&mut s, CONSUMER).unwrap(), Pin::Compared(want));
+                s.done();
+            }
+            let mut s = remote(0, UPSTREAM);
+            s.0.push_back(Event::Capture("jq", QUERY, Err(io::Error::other("jq"))));
+            assert_eq!(compare(&mut s, CONSUMER).unwrap_err().to_string(), "jq");
             s.done();
         }
     }
