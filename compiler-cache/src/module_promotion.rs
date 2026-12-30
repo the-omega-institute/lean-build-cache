@@ -10741,6 +10741,540 @@ fn confirm_receipts<'a, V: ConfirmationRows<'a>, I: ReceiptCatalog<V>>(
     }
 }
 
+// Both loading and expansion consume sorted, borrowed module names. Preserve
+// duplicates until the caller has observed any earlier JSON decoding error.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait SplitMembers:MemberFile+ReleaseRow{
+    spec fn sorted_modules<'a>(input:Seq<&'a str>)->Seq<&'a str>;
+    fn order_modules<'a>(names:&mut Vec<&'a str>)
+        ensures final(names)@==Self::sorted_modules(old(names)@),
+            final(names)@.to_multiset()==old(names)@.to_multiset(),
+            forall|i:int,j:int| 0<=i<j<final(names).len() ==>
+                crate::compiler_keys::runtime::before((#[trigger] final(names)@[i])@,(#[trigger] final(names)@[j])@);
+}
+
+spec fn module_strings<V:MemberFile>(names:Seq<&str>,left:Seq<V>)->Option<Seq<&str>>
+    decreases left.len(){
+    if left.len()==0{Some(names)}
+    else{match left[0].text(){
+        None=>None,Some(s)=>module_strings(names.push(s),left.drop_first()),
+    }}
+}
+spec fn split_duplicate(names:Seq<&str>)->bool{
+    exists|i:int| 1<=i<names.len() && names[i-1]@==(#[trigger] names[i])@
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait SplitMembers: MemberFile + ReleaseRow {
+    fn order_modules(names: &mut Vec<&str>);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    module_strings(old(names)@,items@)==if out{Some(final(names)@)}else{None},
+))]
+fn append_modules<'a, V: MemberFile>(names: &mut Vec<&'a str>, items: &'a [V]) -> bool {
+    let mut left = items;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant module_strings(old(names)@,items@)==module_strings(names@,left@),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        let Some(name) = left[0].as_text() else { return false };
+        names.push(name);
+        left = &left[1..];
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==split_duplicate(names@)))]
+fn repeated_module(names: &[&str]) -> bool {
+    let mut i = 1;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant 1<=i, forall|j:int| 1<=j<i ==> names@[j-1]@!=(#[trigger] names@[j])@,
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        if names[i - 1] == names[i] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn flattened<'a,V:SplitMembers>(names:Seq<&'a str>,rows:ManifestRows<'a,V>)->RestoreResult<V,Seq<&'a str>>
+    decreases rows.len(){
+    if rows.len()==0{Ok(V::sorted_modules(names))}
+    else{match rows[0].1.list(){
+        None=>Err(V::diagnostic("invalid children"@)),
+        Some(list)=>match module_strings(names,list@){
+            None=>Err(V::diagnostic("invalid member"@)),
+            Some(next)=>flattened(next,rows.drop_first()),
+        }
+    }}
+}
+
+spec fn layout_names<'a,V:SplitMembers+Selection<'a>>(layout:&'a V)->RestoreResult<V,Seq<&'a str>>{
+    match layout.selected_rows(){
+        None=>Err(V::diagnostic("invalid layout"@)),
+        Some(rows)=>flattened(Seq::empty(),rows),
+    }
+}
+spec fn in_group(name:&str,owner:&str)->bool{
+    name@==owner@ || vstd::utf8::encode_utf8(owner@+"."@).is_prefix_of(name.spec_bytes())
+}
+spec fn same_modules<V:MemberFile>(list:Seq<V>,names:Seq<&str>)->bool{
+    list.len()==names.len() && forall|i:int| 0<=i<list.len() ==>
+        ((#[trigger] list[i]).text() matches Some(s) && s@==names[i]@)
+}
+spec fn split_decision<'a,V:SplitMembers+ArchiveRow<'a>>(
+    data:&'a V,row:&V,name:PathText,qualified:bool,
+)->RestoreResult<V,bool>{
+    match data.at("group"@).as_name(){
+        None=>Err(V::diagnostic("invalid group"@)),
+        Some(owner)=>match layout_names(data.at("layout"@)){
+            Err(e)=>Err(e),
+            Ok(names)=>{
+                let members=names.len()>0 && !split_duplicate(names) &&
+                    (row.at("members"@).list() matches Some(v) && same_modules(v@,names));
+                let identity=data.at("fingerprint"@).equal_json(row.at("fingerprint"@))
+                    && data.at("assembly"@).equal_json(row.at("assembly"@));
+                let historical=forall|i:int| 0<=i<names.len() ==> in_group(#[trigger] names[i],owner);
+                if members && identity && owner@==name {Ok(true)}
+                else if members && identity && !qualified && historical {Ok(false)}
+                else{Err(V::diagnostic("split differs from plan for "@+name))}
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    layout_names(layout)==match out{Err(e)=>Err(e),Ok(names)=>Ok(names@)},
+))]
+fn split_modules<'a, V: SplitMembers + Selection<'a>>(layout: &'a V) -> RestoreResult<V, Vec<&'a str>> {
+    let Some(mut rows) = layout.selected_entries() else { return Err(V::problem("invalid layout")) };
+    let mut names = Vec::new();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant layout_names(layout)==flattened(names@,V::unread(&rows)),
+        decreases V::unread(&rows).len(),
+    ))]
+    loop {
+        let Some((_, list)) = V::next_selected(&mut rows) else {
+            V::order_modules(&mut names);
+            return Ok(names);
+        };
+        let Some(items) = list.array() else { return Err(V::problem("invalid children")) };
+        if !append_modules(&mut names, items) {
+            return Err(V::problem("invalid member"));
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==(members.list() matches Some(v) && same_modules(v@,names@)),
+))]
+fn listed_modules<V: SplitMembers>(members: &V, names: &[&str]) -> bool {
+    let Some(list) = members.array() else { return false };
+    if list.len() != names.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant members.list()==Some(list), list.len()==names.len(), i<=list.len(),
+            forall|j:int| 0<=j<i ==> ((#[trigger] list@[j]).text() matches Some(s) && s@==names@[j]@),
+        decreases list.len()-i,
+    ))]
+    while i < list.len() {
+        if !matches!(list[i].as_text(), Some(s) if s == names[i]) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(!(list@[i as int].text() matches Some(s) && s@==names@[i as int]@));
+                assert(!same_modules(list@,names@));
+            }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==(forall|i:int| 0<=i<names.len() ==> in_group(#[trigger] names@[i],owner)),
+))]
+fn historical_group(names: &[&str], owner: &str) -> bool {
+    let mut prefix = owner.to_string();
+    prefix.push_str(".");
+    let start = prefix.as_str().as_bytes();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=names.len(), start@==vstd::utf8::encode_utf8(owner@+"."@),
+            forall|j:int| 0<=j<i ==> in_group(#[trigger] names@[j],owner),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        let member = names[i];
+        let raw = member.as_bytes();
+        if member != owner && (raw.len() < start.len() || !equal_bytes(&raw[..start.len()], start)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==split_decision(data,row,name@,qualified)))]
+fn check_split<'a, V: SplitMembers + ArchiveRow<'a>>(
+    data: &'a V, row: &V, name: &str, qualified: bool,
+) -> RestoreResult<V, bool> {
+    let Some(owner) = data.text_field("group") else { return Err(V::problem("invalid group")) };
+    let names = split_modules(data.get_field("layout"))?;
+    let equal = !names.is_empty() && !repeated_module(&names)
+        && listed_modules(row.get_field("members"), &names);
+    match split_choice(
+        equal,
+        data.same_field(row, "fingerprint") && data.same_field(row, "assembly"),
+        owner == name,
+        qualified,
+        historical_group(&names, owner),
+    ) {
+        SplitChoice::Use => Ok(true),
+        SplitChoice::SkipLegacy => Ok(false),
+        SplitChoice::Reject => Err(V::named_error("split differs from plan for ", name)),
+    }
+}
+
+type SplitIndex<'a> = std::collections::BTreeMap<String, (&'a String, bool)>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type SplitKeys<'a> = Map<PathText,(&'a String,bool)>;
+trait SplitRow:SplitMembers+UnitPart {
+    spec fn split_index<'a>(index:&SplitIndex<'a>)->SplitKeys<'a>;
+    spec fn pair(name:PathText,fp:PathText)->Self;
+    spec fn extended(&self,assembly:&Self)->Self;
+    fn fresh_index<'a>()->(map:SplitIndex<'a>) ensures Self::split_index(&map)==Map::empty();
+    fn bind_split<'a>(map:&mut SplitIndex<'a>,key:String,name:&'a String,qualified:bool)
+        ensures Self::split_index(final(map))==Self::split_index(old(map)).insert(key@,(name,qualified));
+    fn bound_split<'a>(map:&SplitIndex<'a>,key:&str)->(out:Option<(&'a String,bool)>)
+        ensures out==if Self::split_index(map).contains_key(key@){Some(Self::split_index(map)[key@])}else{None};
+    fn split_key(name:&str,fp:&str)->(v:Self) ensures v==Self::pair(name@,fp@);
+    fn add_assembly(&mut self,assembly:&Self)
+        requires exists|n:PathText,f:PathText| *old(self)==#[trigger] Self::pair(n,f),
+        ensures *final(self)==old(self).extended(assembly);
+}
+
+trait SplitSource<V:SplitRow>:UnitReleases<V> {
+    spec fn hashed(self,key:&V)->(Self,RestoreResult<V,String>);
+    spec fn versions(self,plan:&V)->(Self,RestoreResult<V,Vec<String>>);
+    spec fn downloaded(self,asset:&V)->(Self,RestoreResult<V,Vec<u8>>);
+    spec fn decoded(self,bytes:Seq<u8>)->(Self,RestoreResult<V,V>);
+    fn split_hash(&mut self,key:&V)->(r:RestoreResult<V,String>)
+        ensures (*final(self),r)==old(self).hashed(key);
+    fn split_tags(&mut self,plan:&V)->(r:RestoreResult<V,Vec<String>>)
+        ensures (*final(self),r)==old(self).versions(plan);
+    fn split_bytes(&mut self,asset:&V)->(r:RestoreResult<V,Vec<u8>>)
+        ensures (*final(self),r)==old(self).downloaded(asset);
+    fn split_json(&mut self,bytes:&[u8])->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).decoded(bytes@);
+}
+
+spec fn split_name(fp:PathText)->PathText { "split-"@+fp+".json"@ }
+
+spec fn split_keys<'a,V:SplitRow,I:SplitSource<V>>(
+    io:I,index:SplitKeys<'a>,left:ManifestRows<'a,V>,
+)->(I,RestoreResult<V,SplitKeys<'a>>) decreases left.len(){
+    if left.len()==0{(io,Ok(index))}
+    else{
+        let (name,row)=left[0];
+        match row.at("fingerprint"@).as_name(){
+            None=>(io,Err(V::diagnostic("invalid fingerprint"@))),
+            Some(fp)=>{
+                let pair=V::pair(name@,fp@);
+                let (next,key)=if row.item("assembly"@) is Some{
+                    (index,pair.extended(row.at("assembly"@)))
+                }else{(index.insert(split_name(fp@),(name,false)),pair)};
+                match io.hashed(&key){
+                    (a,Err(e))=>(a,Err(e)),
+                    (a,Ok(hash))=>split_keys(a,next.insert(split_name(hash@),(name,true)),left.drop_first()),
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait SplitRow: SplitMembers + UnitPart {
+    fn fresh_index<'a>() -> SplitIndex<'a>;
+    fn bind_split<'a>(map: &mut SplitIndex<'a>, key: String, name: &'a String, qualified: bool);
+    fn bound_split<'a>(map: &SplitIndex<'a>, key: &str) -> Option<(&'a String, bool)>;
+    fn split_key(name: &str, fp: &str) -> Self;
+    fn add_assembly(&mut self, assembly: &Self);
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait SplitSource<V: SplitRow>: UnitReleases<V> {
+    fn split_hash(&mut self, key: &V) -> RestoreResult<V, String>;
+    fn split_tags(&mut self, plan: &V) -> RestoreResult<V, Vec<String>>;
+    fn split_bytes(&mut self, asset: &V) -> RestoreResult<V, Vec<u8>>;
+    fn split_json(&mut self, bytes: &[u8]) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==split_name(fp@)))]
+fn split_file(fp: &str) -> String {
+    let mut file = "split-".to_string();
+    file.push_str(fp);
+    file.push_str(".json");
+    file
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    split_keys(*old(io),Map::empty(),V::unread(&initial))
+        ==(*final(io),match out{Err(e)=>Err(e),Ok(index)=>Ok(V::split_index(&index))}),
+))]
+fn expected_splits<'a, V: SplitRow + Selection<'a>, I: SplitSource<V>>(
+    io: &mut I, initial: V::Cursor,
+) -> RestoreResult<V, SplitIndex<'a>> {
+    let mut index = V::fresh_index();
+    let mut rows = initial;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant split_keys(*old(io),Map::empty(),V::unread(&initial))
+            ==split_keys(*io,V::split_index(&index),V::unread(&rows)),
+        decreases V::unread(&rows).len(),
+    ))]
+    loop {
+        let Some((name, row)) = V::next_selected(&mut rows) else { return Ok(index) };
+        let Some(fp) = row.text_field("fingerprint") else { return Err(V::problem("invalid fingerprint")) };
+        let mut key = V::split_key(name.as_str(), fp);
+        if row.has_field("assembly") {
+            V::add_assembly(&mut key, row.get_field("assembly"));
+        } else {
+            V::bind_split(&mut index, split_file(fp), name, false);
+        }
+        let hash = io.split_hash(&key)?;
+        V::bind_split(&mut index, split_file(hash.as_str()), name, true);
+    }
+}
+
+// Separate the two classes within a single Release. Both retain the order
+// supplied by assets(). Never reorder files across Release boundaries.
+type SplitFiles<'a,'b,V> = Vec<(&'a String, &'b V)>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type FileList<'a,'b,V> = Seq<(&'a String,&'b V)>;
+
+spec fn selected_splits<'a,'b,V>(
+    keys:SplitKeys<'a>,left:UnitItems<'b,V>,exact:FileList<'a,'b,V>,legacy:FileList<'a,'b,V>,
+)->(FileList<'a,'b,V>,FileList<'a,'b,V>) decreases left.len(){
+    if left.len()==0{(exact,legacy)}
+    else{
+        let (file,asset)=left[0];
+        if !keys.contains_key(file@){selected_splits(keys,left.drop_first(),exact,legacy)}
+        else{
+            let (name,qualified)=keys[file@];
+            if qualified {selected_splits(keys,left.drop_first(),exact.push((name,asset)),legacy)}
+            else{selected_splits(keys,left.drop_first(),exact,legacy.push((name,asset)))}
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (out.0@,out.1@)==selected_splits(V::split_index(index),V::ordered_assets(catalog),Seq::empty(),Seq::empty()),
+))]
+fn split_files<'a,'b,V: SplitRow>(
+    index: &SplitIndex<'a>, catalog: &UnitAssets<'b,V>,
+) -> (SplitFiles<'a,'b,V>, SplitFiles<'a,'b,V>) {
+    let mut exact = Vec::new();
+    let mut legacy = Vec::new();
+    let mut it = V::first_asset(catalog);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant selected_splits(V::split_index(index),V::ordered_assets(catalog),Seq::empty(),Seq::empty())
+            ==selected_splits(V::split_index(index),V::pending_assets(&it),exact@,legacy@),
+        decreases V::pending_assets(&it).len(),
+    ))]
+    loop {
+        let Some((file, asset)) = V::take_asset(&mut it) else { return (exact, legacy) };
+        if let Some((name, qualified)) = V::bound_split(index, file) {
+            if qualified {
+                exact.push((name, asset));
+            } else {
+                legacy.push((name, asset));
+            }
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type SplitRead<V,I> = (I,RestoreResult<V,Map<String,V>>);
+
+spec fn read_split_file<V:SplitRow+for<'a> ArchiveRow<'a>,I:SplitSource<V>>(
+    io:I,shards:&V,splits:Map<String,V>,name:&String,asset:&V,qualified:bool,
+)->SplitRead<V,I>{
+    if splits.contains_key(*name) ||
+        !(asset.at("state"@).as_name() matches Some(s) && s@=="uploaded"@) ||
+        !(1<=asset.number("size"@)<=134217728) {(io,Ok(splits))}
+    else{match io.downloaded(asset){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(bytes))=>match a.decoded(bytes@){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(data))=>match split_decision(&data,shards.at(name@),name@,qualified){
+                Err(e)=>(b,Err(e)),Ok(false)=>(b,Ok(splits)),
+                Ok(true)=>(b,Ok(splits.insert(*name,*data.at("layout"@)))),
+            }
+        }
+    }}
+}
+
+spec fn read_split_class<V:SplitRow+for<'a> ArchiveRow<'a>,I:SplitSource<V>>(
+    io:I,shards:&V,splits:Map<String,V>,left:FileList<V>,qualified:bool,
+)->SplitRead<V,I> decreases left.len(){
+    if left.len()==0{(io,Ok(splits))}
+    else{match read_split_file(io,shards,splits,left[0].0,left[0].1,qualified){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(next))=>read_split_class(a,shards,next,left.drop_first(),qualified),
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    read_split_file(*old(io),shards,initial@,name,asset,qualified)
+        ==(*final(io),match out{Err(e)=>Err(e),Ok(m)=>Ok(m@)}),
+))]
+fn consider_split<V: SplitRow + for<'a> ArchiveRow<'a>, I: SplitSource<V>>(
+    io: &mut I, shards: &V, initial: Materialized<V>, name: &String, asset: &V, qualified: bool,
+) -> RestoreResult<V, Materialized<V>> {
+    if V::find_entry(&initial, name).is_some()
+        || !matches!(asset.text_field("state"), Some(s) if s == "uploaded")
+    {
+        return Ok(initial);
+    }
+    let size = asset.number_field("size");
+    if size == 0 || size > LIMIT {
+        return Ok(initial);
+    }
+    let data = {
+        let bytes = io.split_bytes(asset)?;
+        io.split_json(&bytes)?
+    };
+    let row = shards.get_field(name.as_str());
+    let mut splits = initial;
+    if check_split(&data, row, name.as_str(), qualified)? {
+        V::record(&mut splits, name, data.get_field("layout").copy_row());
+    }
+    Ok(splits)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    read_split_class(*old(io),shards,initial@,files@,qualified)
+        ==(*final(io),match out{Err(e)=>Err(e),Ok(m)=>Ok(m@)}),
+))]
+fn scan_split_files<V: SplitRow + for<'a> ArchiveRow<'a>, I: SplitSource<V>>(
+    io: &mut I, shards: &V, initial: Materialized<V>, files: &[(&String, &V)], qualified: bool,
+) -> RestoreResult<V, Materialized<V>> {
+    let mut splits = initial;
+    let mut rest = files;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant read_split_class(*old(io),shards,initial@,files@,qualified)
+            ==read_split_class(*io,shards,splits@,rest@,qualified),
+        decreases rest.len(),
+    ))]
+    while !rest.is_empty() {
+        let (name, asset) = rest[0];
+        splits = consider_split(io, shards, splits, name, asset, qualified)?;
+        rest = &rest[1..];
+    }
+    Ok(splits)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn read_split_tag<V:SplitRow+for<'a> ArchiveRow<'a>,I:SplitSource<V>>(
+    io:I,shards:&V,keys:SplitKeys,splits:Map<String,V>,tag:PathText,
+)->SplitRead<V,I>{
+    match io.released(tag){
+        (a,Err(e))=>(a,Err(e)), (a,Ok(None))=>(a,Ok(splits)),
+        (a,Ok(Some(release)))=>match part_index(&release,tag,"invalid split release"@){
+            Err(e)=>(a,Err(e)),
+            Ok(catalog)=>{
+                let (exact,legacy)=selected_splits(keys,catalog,Seq::empty(),Seq::empty());
+                match read_split_class(a,shards,splits,exact,true){
+                    (b,Err(e))=>(b,Err(e)),
+                    (b,Ok(next))=>read_split_class(b,shards,next,legacy,false),
+                }
+            }
+        }
+    }
+}
+spec fn read_split_tags<V:SplitRow+for<'a> ArchiveRow<'a>,I:SplitSource<V>>(
+    io:I,shards:&V,keys:SplitKeys,splits:Map<String,V>,left:Seq<String>,
+)->SplitRead<V,I> decreases left.len(){
+    if left.len()==0{(io,Ok(splits))}
+    else{match read_split_tag(io,shards,keys,splits,left[0]@){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(next))=>read_split_tags(a,shards,keys,next,left.drop_first()),
+    }}
+}
+spec fn loaded_splits<V:SplitRow+for<'a> ArchiveRow<'a>,I:SplitSource<V>>(io:I,plan:&V)->SplitRead<V,I>{
+    let shards=plan.at("shards"@);
+    match shards.selected_rows(){
+        None=>(io,Err(V::diagnostic("missing shards"@))),
+        Some(rows)=>match split_keys(io,Map::empty(),rows){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(keys))=>match a.versions(plan){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(tags))=>read_split_tags(b,shards,keys,Map::empty(),tags@),
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    read_split_tag(*old(io),shards,V::split_index(index),initial@,tag@)
+        ==(*final(io),match out{Err(e)=>Err(e),Ok(m)=>Ok(m@)}),
+))]
+fn scan_split_release<V: SplitRow + for<'a> ArchiveRow<'a>, I: SplitSource<V>>(
+    io: &mut I, shards: &V, index: &SplitIndex<'_>, initial: Materialized<V>, tag: &str,
+) -> RestoreResult<V, Materialized<V>> {
+    let Some(release) = io.lookup(tag)? else { return Ok(initial) };
+    let catalog = part_assets(&release, tag, "invalid split release")?;
+    let (exact, legacy) = split_files(index, &catalog);
+    let splits = scan_split_files(io, shards, initial, &exact, true)?;
+    scan_split_files(io, shards, splits, &legacy, false)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    loaded_splits(*old(io),plan)==(*final(io),match out{Err(e)=>Err(e),Ok(m)=>Ok(m@)}),
+))]
+fn read_splits<V: SplitRow + for<'a> ArchiveRow<'a>, I: SplitSource<V>>(
+    io: &mut I, plan: &V,
+) -> RestoreResult<V, Materialized<V>> {
+    let shards = plan.get_field("shards");
+    let Some(entries) = shards.selected_entries() else { return Err(V::problem("missing shards")) };
+    let index = expected_splits::<V,I>(io, entries)?;
+    let tags = io.split_tags(plan)?;
+    let mut splits = Materialized::new();
+    let mut rest = tags.as_slice();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant loaded_splits(*old(io),plan)
+            ==read_split_tags(*io,shards,V::split_index(&index),splits@,rest@),
+        decreases rest.len(),
+    ))]
+    while !rest.is_empty() {
+        splits = scan_split_release(io, shards, &index, splits, rest[0].as_str())?;
+        rest = &rest[1..];
+    }
+    Ok(splits)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -14625,81 +15159,362 @@ pub mod runtime {
         Ok(())
     }
 
+    impl SplitMembers for Value {
+        // verus-boundary e6ace5faada3564e63a87a5317d533298e87cac20729ff02f8ab6c4dcb8faa1f Sort the borrowed UTF-8 names using the native unstable sort, keeping every duplicate.
+        fn order_modules(names: &mut Vec<&str>) {
+            names.sort_unstable();
+        }
+    }
+
+    impl SplitRow for Value {
+        // verus-boundary ca8c94aa6a1cdd267c5d9ceef5dbbad3cba2034f80dd056c604cc47272739bf4 Provide an empty native map keyed by split asset name.
+        fn fresh_index<'a>() -> SplitIndex<'a> {
+            BTreeMap::new()
+        }
+        // verus-boundary 2aa2b06ec2dc880ff93aef1d2b651798714e0e75e3710c388c96a7cef01c0e6d Insert the supplied borrowed name and qualification flag, replacing the previous value at this key.
+        fn bind_split<'a>(index: &mut SplitIndex<'a>, key: String, name: &'a String, qualified: bool) {
+            index.insert(key, (name, qualified));
+        }
+        // verus-boundary 669351b64fbb995f41958096c50c4eb3eb5fca7e5ab17b1630da8d980b570cd2 Read the exact supplied asset key and copy the pair of name reference and flag.
+        fn bound_split<'a>(index: &SplitIndex<'a>, key: &str) -> Option<(&'a String, bool)> {
+            index.get(key).copied()
+        }
+        // verus-boundary c6fa5e8af51d0c93ddfed4ca5ab513d1b33060a6d1f398baabe49152210e0103 Construct the two-element JSON array containing the shard name and fingerprint.
+        fn split_key(name: &str, fp: &str) -> Value {
+            json!([name, fp])
+        }
+        // verus-boundary 21ffc3bf68fcc4c9e793e671c149fbfaaa8201aeefc14f42c0d90d0f523259ec Append the supplied JSON value, including null, to the previously constructed key array.
+        fn add_assembly(&mut self, assembly: &Value) {
+            self.as_array_mut().unwrap().push(assembly.clone());
+        }
+    }
+
+    impl SplitSource<Value> for UnitReceipts {
+        // verus-boundary f00fed11f510feb802d74cf3bde9ab83c2650dbe3b29e72fb31e169b218c9889 Use the original wire fingerprint of the supplied key array.
+        fn split_hash(&mut self, key: &Value) -> Result<String> {
+            crate::staged_compiler::runtime::fingerprint(key)
+        }
+        // verus-boundary bc5d702eab707eb456cf803710e6584d520d0981163e232c4b73d39600226a99 Forward the plan unchanged to the compiler candidate tag reader.
+        fn split_tags(&mut self, plan: &Value) -> Result<Vec<String>> {
+            candidate_tags(plan, false)
+        }
+        // verus-boundary 30ac328fca9069d7afac0fe125ee841574f021beddee3d1843d50bcd27a9d152 Download the selected asset through read_bytes with its original transport and limits.
+        fn split_bytes(&mut self, asset: &Value) -> Result<Vec<u8>> {
+            read_bytes(asset)
+        }
+        // verus-boundary 176731f38e6878fb0558a01b7ed0c00316544f4a9b76d157fc94845da8e1172d Decode the original downloaded bytes with the native JSON reader.
+        fn split_json(&mut self, bytes: &[u8]) -> Result<Value> {
+            UnitPlanIo::decode(self, bytes)
+        }
+    }
+
+    // verus-boundary e42b939957e174f9e99cc602b8debe7c5711277b76d80d0166c6bfb63dd75d5f Supply the original plan to read_splits with the native fingerprint and Release readers.
     pub(crate) fn load_splits(plan: &Value) -> Result<BTreeMap<String, Value>> {
-        use crate::staged_compiler::runtime::fingerprint;
-        let mut expected = BTreeMap::new();
-        for (name, row) in plan["shards"].as_object().ok_or("missing shards")? {
-            let fp = field(row, "fingerprint")?;
-            let mut key = json!([name, fp]);
-            if let Some(assembly) = row.get("assembly") {
-                key.as_array_mut().unwrap().push(assembly.clone());
-            } else {
-                expected.insert(format!("split-{fp}.json"), (name, false));
-            }
-            expected.insert(format!("split-{}.json", fingerprint(&key)?), (name, true));
+        read_splits(&mut UnitReceipts, plan)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct SplitProbe {
+        pages: Vec<(String, Result<Option<Value>>)>,
+        keys: Vec<Value>,
+        plans: Vec<Value>,
+        visits: Vec<String>,
+        reads: Vec<String>,
+        decoded: usize,
+        fail: Option<&'static str>,
+    }
+    #[cfg(test)]
+    impl SplitProbe {
+        fn plan() -> Value {
+            json!({"shards":{"A":{"fingerprint":"aaa","members":["A","A.b"]}}})
         }
-        let mut splits = BTreeMap::new();
-        for tag in candidate_tags(plan, false)? {
-            let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
-                continue;
+        fn file(key: &str, child: &str) -> Value {
+            json!({"name":format!("split-{key}.json"),"size":LIMIT,"state":"uploaded",
+            "data":{"group":"A","fingerprint":"aaa","layout":{(child):["A.b","A"]}}})
+        }
+        fn page(&mut self, tag: &str, assets: Value) {
+            self.pages.push((
+                tag.into(),
+                Ok(Some(json!({"tag_name":tag,"draft":false,"assets":assets}))),
+            ));
+        }
+    }
+    #[cfg(test)]
+    impl UnitReleases<Value> for SplitProbe {
+        fn lookup(&mut self, tag: &str) -> Result<Option<Value>> {
+            let (expected, response) = self.pages.remove(0);
+            assert_eq!(tag, expected);
+            self.visits.push(tag.to_owned());
+            response
+        }
+    }
+    #[cfg(test)]
+    impl SplitSource<Value> for SplitProbe {
+        fn split_hash(&mut self, key: &Value) -> Result<String> {
+            self.keys.push(key.clone());
+            if self.fail == Some("hash") {
+                return Err("hash".into());
+            }
+            Ok(format!(
+                "z{}{}",
+                key[0].as_str().unwrap(),
+                key.as_array().unwrap().len()
+            ))
+        }
+        fn split_tags(&mut self, plan: &Value) -> Result<Vec<String>> {
+            self.plans.push(plan.clone());
+            if self.fail == Some("tags") {
+                return Err("tags".into());
+            }
+            Ok(self.pages.iter().map(|(tag, _)| tag.clone()).collect())
+        }
+        fn split_bytes(&mut self, asset: &Value) -> Result<Vec<u8>> {
+            self.reads.push(field(asset, "name")?.to_owned());
+            if self.fail == Some("read") {
+                return Err("read".into());
+            }
+            if self.fail == Some("decode") {
+                return Ok(b"{".to_vec());
+            }
+            Ok(serde_json::to_vec(&asset["data"])?)
+        }
+        fn split_json(&mut self, bytes: &[u8]) -> Result<Value> {
+            self.decoded += 1;
+            UnitReceipts.split_json(bytes)
+        }
+    }
+
+    #[test]
+    fn worker_archive_split_keys_and_precedence() -> Result<()> {
+        let plan = SplitProbe::plan();
+        let old = SplitProbe::file("aaa", "old");
+        let exact = SplitProbe::file("zA2", "exact");
+        let mut io = SplitProbe::default();
+        io.page("one", json!([old, exact]));
+        assert_eq!(read_splits(&mut io, &plan)?["A"], exact["data"]["layout"]);
+        assert_eq!(io.keys, [json!(["A", "aaa"])]);
+        assert_eq!(io.plans, [plan.clone()]);
+        assert_eq!(io.reads, ["split-zA2.json"]);
+        let mut io = SplitProbe::default();
+        io.page("one", json!([old]));
+        io.page("two", json!([exact]));
+        assert_eq!(read_splits(&mut io, &plan)?["A"], old["data"]["layout"]);
+        assert_eq!(io.visits, ["one", "two"]);
+        assert_eq!(io.reads, ["split-aaa.json"]);
+        for assembly in [Value::Null, json!({"units":["x"]})] {
+            let mut p = plan.clone();
+            p["shards"]["A"]["assembly"] = assembly.clone();
+            let mut io = SplitProbe::default();
+            io.page("old", json!([old, exact]));
+            let mut chosen = SplitProbe::file("zA3", "qualified");
+            if !assembly.is_null() {
+                chosen["data"]["assembly"] = assembly.clone();
+            }
+            io.page("third", json!([chosen]));
+            assert_eq!(read_splits(&mut io, &p)?["A"], chosen["data"]["layout"]);
+            assert_eq!(io.keys, [json!(["A", "aaa", assembly])]);
+            assert_eq!(io.reads, ["split-zA3.json"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_split_limits_and_earlier_errors() -> Result<()> {
+        let plan = SplitProbe::plan();
+        for (field, value, use_exact) in [
+            ("size", json!(0), false),
+            ("size", json!(1), true),
+            ("size", json!(LIMIT), true),
+            ("size", json!(LIMIT + 1), false),
+            ("size", json!("1"), false),
+            ("state", json!("new"), false),
+        ] {
+            let mut io = SplitProbe::default();
+            let mut exact = SplitProbe::file("zA2", "one");
+            exact[field] = value;
+            let old = SplitProbe::file("aaa", "other");
+            io.page("first", json!([old,exact,{"name":"irrelevant"}]));
+            io.pages.push(("missing".into(), Ok(None)));
+            io.pages.push(("late".into(), Err("last lookup".into())));
+            assert_eq!(
+                read_splits(&mut io, &plan).unwrap_err().to_string(),
+                "last lookup"
+            );
+            assert_eq!(io.visits, ["first", "missing", "late"]);
+            assert_eq!(
+                io.reads,
+                [if use_exact {
+                    "split-zA2.json"
+                } else {
+                    "split-aaa.json"
+                }]
+            );
+            assert_eq!(io.decoded, 1);
+        }
+        for (page, msg) in [
+            (
+                json!({"tag_name":"other","draft":false}),
+                "invalid split release",
+            ),
+            (json!({"tag_name":"x","draft":0}), "invalid split release"),
+            (
+                json!({"tag_name":"x","draft":false}),
+                "missing release assets",
+            ),
+            (
+                json!({"tag_name":"x","draft":false,"assets":[SplitProbe::file("aaa","a"),{"name":"split-aaa.json"}]}),
+                "duplicate release asset",
+            ),
+        ] {
+            let mut io = SplitProbe::default();
+            io.pages.push(("x".into(), Ok(Some(page))));
+            assert_eq!(read_splits(&mut io, &plan).unwrap_err().to_string(), msg);
+            assert!(io.reads.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_split_members_and_ownership() -> Result<()> {
+        let plan = SplitProbe::plan();
+        let row = &plan["shards"]["A"];
+        let mut data = SplitProbe::file("aaa", "one")["data"].clone();
+        data["layout"] = json!({"a":["A.b"],"b":["A"]});
+        assert!(check_split(&data, row, "A", true)?);
+        assert!(!check_split(&data, row, "other", false)?);
+        let msg = "split differs from plan for other";
+        assert_eq!(
+            check_split(&data, row, "other", true)
+                .unwrap_err()
+                .to_string(),
+            msg
+        );
+        for owner in ["A.", "a", ""] {
+            let mut invalid = data.clone();
+            invalid["group"] = json!(owner);
+            assert_eq!(
+                check_split(&invalid, row, "other", false)
+                    .unwrap_err()
+                    .to_string(),
+                msg
+            );
+        }
+        for (k, v, reason) in [
+            ("group", Value::Null, "invalid group"),
+            ("layout", Value::Null, "invalid layout"),
+            ("layout", json!({"x":false}), "invalid children"),
+            ("layout", json!({"x":[false],"y":null}), "invalid member"),
+            ("fingerprint", json!("different"), msg),
+            ("assembly", json!(false), msg),
+        ] {
+            let mut invalid = data.clone();
+            invalid[k] = v;
+            assert_eq!(
+                check_split(&invalid, row, "other", false)
+                    .unwrap_err()
+                    .to_string(),
+                reason
+            );
+        }
+        for members in [
+            json!([]),
+            json!(["A", "A"]),
+            json!(["A", "Ab"]),
+            json!(["A", "A.", "AB.x"]),
+        ] {
+            let mut invalid = data.clone();
+            invalid["layout"] = json!({"child":members});
+            let mut matching = row.clone();
+            matching["members"] = members;
+            assert_eq!(
+                check_split(&invalid, &matching, "other", false)
+                    .unwrap_err()
+                    .to_string(),
+                msg
+            );
+        }
+        for members in [
+            json!(["A.b", "A"]),
+            json!(["A"]),
+            json!(["A", false]),
+            Value::Null,
+        ] {
+            let mut invalid = row.clone();
+            invalid["members"] = members;
+            assert!(check_split(&data, &invalid, "A", true).is_err());
+        }
+        let mut io = SplitProbe::default();
+        let renamed = json!({"shards":{"other":row}});
+        io.page("legacy", json!([SplitProbe::file("aaa", "child")]));
+        let mut later = SplitProbe::file("zother2", "new");
+        later["data"]["group"] = json!("other");
+        io.page("named", json!([later]));
+        assert_eq!(
+            read_splits(&mut io, &renamed)?["other"],
+            later["data"]["layout"]
+        );
+        assert_eq!(io.reads, ["split-aaa.json", "split-zother2.json"]);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_split_request_failures() -> Result<()> {
+        let plan = SplitProbe::plan();
+        for (invalid, msg) in [
+            (json!({}), "missing shards"),
+            (json!({"shards":{"x":{}}}), "invalid fingerprint"),
+        ] {
+            let mut io = SplitProbe::default();
+            assert_eq!(read_splits(&mut io, &invalid).unwrap_err().to_string(), msg);
+            assert!(io.keys.is_empty() && io.plans.is_empty());
+        }
+        let mut empty = SplitProbe::default();
+        assert!(read_splits(&mut empty, &json!({"shards":{}}))?.is_empty());
+        assert_eq!(empty.plans.len(), 1);
+        let mut p = plan.clone();
+        p["shards"]["B"] = p["shards"]["A"].clone();
+        let mut b = SplitProbe::file("zB2", "b");
+        b["data"]["group"] = json!("B");
+        let mut io = SplitProbe::default();
+        io.page("both", json!([b, SplitProbe::file("zA2", "a")]));
+        assert_eq!(read_splits(&mut io, &p)?.len(), 2);
+        assert_eq!(io.reads, ["split-zA2.json", "split-zB2.json"]);
+        let mut io = SplitProbe::default();
+        b["name"] = json!("split-aaa.json");
+        io.page("duplicate-fingerprint", json!([b]));
+        assert_eq!(read_splits(&mut io, &p)?["B"], b["data"]["layout"]);
+        let decoder = serde_json::from_slice::<Value>(b"{")
+            .unwrap_err()
+            .to_string();
+        for (step, expected) in [
+            ("hash", "hash"),
+            ("tags", "tags"),
+            ("read", "read"),
+            ("decode", decoder.as_str()),
+        ] {
+            let mut io = SplitProbe {
+                fail: Some(step),
+                ..Default::default()
             };
-            if release["tag_name"] != tag || release["draft"] != false {
-                return Err("invalid split release".into());
-            }
-            let catalog = assets(&release)?;
-            let mut files: Vec<_> = catalog
-                .iter()
-                .filter_map(|(k, v)| {
-                    expected
-                        .get(*k)
-                        .map(|(name, qualified)| (*name, *qualified, *v))
-                })
-                .collect();
-            files.sort_by_key(|(_, qualified, _)| !*qualified);
-            for (name, qualified, asset) in files {
-                if splits.contains_key(name)
-                    || asset["state"] != "uploaded"
-                    || !asset["size"]
-                        .as_u64()
-                        .is_some_and(|s| (1..=LIMIT).contains(&s))
-                {
-                    continue;
-                }
-                let data: Value = serde_json::from_slice(&read_bytes(asset)?)?;
-                let row = &plan["shards"][name];
-                let owner = field(&data, "group")?;
-                let mut members = Vec::new();
-                for list in data["layout"].as_object().ok_or("invalid layout")?.values() {
-                    for member in list.as_array().ok_or("invalid children")? {
-                        members.push(member.as_str().ok_or("invalid member")?);
-                    }
-                }
-                members.sort_unstable();
-                let prefix = format!("{owner}.");
-                let equal = !members.is_empty()
-                    && members.windows(2).all(|v| v[0] != v[1])
-                    && row["members"] == json!(members);
-                match split_choice(
-                    equal,
-                    data["fingerprint"] == row["fingerprint"]
-                        && data["assembly"] == row["assembly"],
-                    owner == name,
-                    qualified,
-                    members
-                        .iter()
-                        .all(|n| *n == owner || n.starts_with(&prefix)),
-                ) {
-                    SplitChoice::SkipLegacy => continue,
-                    SplitChoice::Reject => {
-                        return Err(format!("split differs from plan for {name}").into());
-                    }
-                    SplitChoice::Use => {
-                        splits.insert(name.clone(), data["layout"].clone());
-                    }
-                }
-            }
+            io.page(
+                "first",
+                json!([SplitProbe::file("aaa", "x"), SplitProbe::file("zA2", "y")]),
+            );
+            io.pages.push(("second".into(), Err("second error".into())));
+            assert_eq!(
+                read_splits(&mut io, &plan).unwrap_err().to_string(),
+                expected
+            );
+            assert_eq!(io.plans.len(), usize::from(step != "hash"));
+            assert_eq!(
+                io.visits.len(),
+                usize::from(matches!(step, "read" | "decode"))
+            );
+            assert_eq!(io.reads.len(), io.visits.len());
+            assert_eq!(io.decoded, usize::from(step == "decode"));
         }
-        Ok(splits)
+        Ok(())
     }
 
     pub(crate) fn expand(plan: &mut Value, splits: BTreeMap<String, Value>) -> Result<()> {
