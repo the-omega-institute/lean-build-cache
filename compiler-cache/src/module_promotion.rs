@@ -13871,6 +13871,260 @@ fn read_original_index<V: StageItem + ManifestValue, I: PromotionCommand<V>>(
     Ok(index)
 }
 
+type LayoutPositions<'a> = std::collections::BTreeMap<&'a str, usize>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait LayoutRow:SplitRow+ManifestValue{
+    spec fn layout_key(schema:PathText,kind:&Self,lib:&Self,inputs:Seq<Self>)->Self;
+    spec fn sorted_positions(values:Seq<usize>)->Seq<usize>;
+    fn position<'a>(map:&mut LayoutPositions<'a>,name:&'a str,at:usize)
+        ensures final(map).deep_view()==old(map).deep_view().insert(name@,at);
+    fn position_of(map:&LayoutPositions,name:&str)->(at:Option<usize>)
+        ensures at==if map.deep_view().contains_key(name@){Some(map.deep_view()[name@])}else{None};
+    fn sort_positions(values:&mut Vec<usize>)
+        ensures final(values)@==Self::sorted_positions(old(values)@),
+            final(values)@.to_multiset()==old(values)@.to_multiset(),
+            forall|i:int,j:int|0<=i<j<final(values).len()==>
+                (#[trigger] final(values)@[i])<=(#[trigger] final(values)@[j]);
+    fn layout_payload(schema:&str,kind:&Self,lib:&Self,inputs:Vec<Self>)->(v:Self)
+        ensures v==Self::layout_key(schema@,kind,lib,inputs@);
+}
+
+type LayoutTable<V> = (Map<PathText,usize>,Seq<V>);
+
+spec fn indexed_targets<'a,V:LayoutRow>(
+    positions:Map<PathText,usize>,inputs:Seq<V>,rows:ManifestRows<'a,V>,
+)->RestoreResult<V,LayoutTable<V>> decreases rows.len(){
+    if rows.len()==0{Ok((positions,inputs))}
+    else{
+        let (name,row)=rows[0];
+        match row.at("key"@).as_name(){
+            None=>Err(V::diagnostic("invalid key"@)),
+            Some(key)=>indexed_targets(positions.insert(name@,inputs.len() as usize),
+                inputs.push(V::pair(name@,key@)),rows.drop_first()),
+        }
+    }
+}
+spec fn layout_targets<'a,V:LayoutRow+Selection<'a>>(req:&'a V)->RestoreResult<V,LayoutTable<V>>{
+    match req.at("targets"@).selected_rows(){
+        None=>Err(V::diagnostic("missing targets"@)),
+        Some(rows)=>indexed_targets(Map::empty(),Seq::empty(),rows),
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait LayoutRow: SplitRow + ManifestValue {
+    fn position<'a>(map: &mut LayoutPositions<'a>, name: &'a str, at: usize);
+    fn position_of(map: &LayoutPositions, name: &str) -> Option<usize>;
+    fn sort_positions(values: &mut Vec<usize>);
+    fn layout_payload(schema: &str, kind: &Self, lib: &Self, inputs: Vec<Self>) -> Self;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    layout_targets(req)==match out{Err(e)=>Err(e),Ok((p,values))=>Ok((p.deep_view(),values@))},
+    out matches Ok((_,values)) ==> req.at("targets"@).selected_rows() matches Some(targets)
+        && values@.len()==targets.len(),
+))]
+fn index_layout_targets<'a, V: LayoutRow + Selection<'a>>(
+    req: &'a V,
+) -> RestoreResult<V, (LayoutPositions<'a>, Vec<V>)> {
+    let Some(mut rows) = req.get_field("targets").selected_entries() else {
+        return Err(V::problem("missing targets"));
+    };
+    let mut positions = LayoutPositions::new();
+    let mut inputs = Vec::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(positions);
+        assert(positions.deep_view().dom()==Set::<PathText>::empty());
+        assert(positions.deep_view()==Map::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant layout_targets(req)==indexed_targets(positions.deep_view(),inputs@,V::unread(&rows)),
+            req.at("targets"@).selected_rows() matches Some(targets)
+                && inputs@.len()+V::unread(&rows).len()==targets.len(),
+        decreases V::unread(&rows).len(),
+    ))]
+    loop {
+        let Some((name, row)) = V::next_selected(&mut rows) else { return Ok((positions, inputs)) };
+        V::position(&mut positions, name, inputs.len());
+        let Some(key) = row.text_field("key") else { return Err(V::problem("invalid key")) };
+        inputs.push(V::split_key(name, key));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn member_positions<V:LayoutRow>(
+    map:Map<PathText,usize>,covered:Seq<usize>,members:Seq<V>,
+)->RestoreResult<V,Seq<usize>> decreases members.len(){
+    if members.len()==0{Ok(covered)}
+    else{match members[0].text(){
+        None=>Err(V::diagnostic("invalid group member"@)),
+        Some(key)=>if !map.contains_key(key@){Err(V::diagnostic("unknown group member"@))}
+            else{member_positions(map,covered.push(map[key@]),members.drop_first())},
+    }}
+}
+
+spec fn group_coverage<V:LayoutRow>(
+    map:Map<PathText,usize>,count:nat,covered:Seq<usize>,groups:ManifestRows<V>,
+)->RestoreResult<V,()> decreases groups.len(){
+    if groups.len()==0{
+        let sorted=V::sorted_positions(covered);
+        if sorted.len()==count && forall|i:int| 0<=i<sorted.len() ==> (#[trigger] sorted[i])==i {Ok(())}
+        else{Err(V::diagnostic("incomplete or overlapping publication groups"@))}
+    }else{match groups[0].1.list(){
+        None=>Err(V::diagnostic("invalid group members"@)),
+        Some(list)=>if !crate::shard_plan::module_name(vstd::utf8::encode_utf8(groups[0].0@)) ||
+            list@.len()==0 {Err(V::diagnostic("invalid publication group"@))}
+        else{match member_positions(map,covered,list@){
+            Err(e)=>Err(e),Ok(next)=>group_coverage(map,count,next,groups.drop_first()),
+        }},
+    }}
+}
+
+spec fn covered_layout<'a,V:LayoutRow+Selection<'a>>(layout:&'a V,map:Map<PathText,usize>,count:nat)
+    ->RestoreResult<V,()>{
+    match layout.at("groups"@).selected_rows(){
+        None=>Err(V::diagnostic("missing groups"@)),
+        Some(groups)=>group_coverage(map,count,Seq::empty(),groups),
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    member_positions(positions.deep_view(),initial@,members@)==
+        match out{Err(e)=>Err(e),Ok(v)=>Ok(v@)},
+))]
+fn cover_group<V: LayoutRow>(
+    positions: &LayoutPositions, initial: Vec<usize>, members: &[V],
+) -> RestoreResult<V, Vec<usize>> {
+    let mut covered = initial;
+    let mut left = members;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant member_positions(positions.deep_view(),initial@,members@)==
+            member_positions(positions.deep_view(),covered@,left@),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        let Some(key) = left[0].as_text() else { return Err(V::problem("invalid group member")) };
+        let Some(at) = V::position_of(positions, key) else { return Err(V::problem("unknown group member")) };
+        covered.push(at);
+        left = &left[1..];
+    }
+    Ok(covered)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==covered_layout(layout,positions.deep_view(),count as nat),
+))]
+fn check_layout_groups<'a, V: LayoutRow + Selection<'a>>(
+    layout: &'a V, positions: &LayoutPositions, count: usize,
+) -> RestoreResult<V, ()> {
+    let Some(mut groups) = layout.get_field("groups").selected_entries() else {
+        return Err(V::problem("missing groups"));
+    };
+    let mut covered = Vec::new();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant covered_layout(layout,positions.deep_view(),count as nat)==
+            group_coverage(positions.deep_view(),count as nat,covered@,V::unread(&groups)),
+        decreases V::unread(&groups).len(),
+    ))]
+    loop {
+        let Some((name, members)) = V::next_selected(&mut groups) else {
+            V::sort_positions(&mut covered);
+            if !exact_membership(&covered, count) {
+                return Err(V::problem("incomplete or overlapping publication groups"));
+            }
+            return Ok(());
+        };
+        let Some(group) = members.array() else { return Err(V::problem("invalid group members")) };
+        if !crate::shard_plan::valid_name(name) || group.is_empty() {
+            return Err(V::problem("invalid publication group"));
+        }
+        covered = cover_group(positions, covered, group)?;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn layout_header<V:LayoutRow>(layout:&V,req:&V,tag:&str,expected:PathText)->RestoreResult<V,()>{
+    match (layout.at("mathlib_version"@).as_name(),req.at("mathlib_version"@).as_name()){
+        (Some(actual),Some(want))=>match layout.at("fingerprint"@).as_name(){
+            None=>Err(V::diagnostic("invalid fingerprint"@)),
+            Some(hash)=>if {
+                &&& layout.at("kind"@).equal_json(req.at("kind"@))
+                &&& layout.at("version"@).as_name() matches Some(v) && v@==tag@
+                &&& actual@==want@
+                &&& layout.number("capacity"@)>0
+                &&& vstd::utf8::encode_utf8(expected)==hash.spec_bytes()
+                &&& layout.at("partials"@).object()
+            }{Ok(())}else{Err(V::diagnostic("module publication layout differs from checkout"@))},
+        },
+        _=>Err(V::diagnostic("invalid mathlib_version"@)),
+    }
+}
+
+spec fn publication_layout<'a,V:LayoutRow+Selection<'a>,I:SplitSource<V>>(
+    io:I,layout:&'a V,req:&'a V,tag:&str,
+)->(I,RestoreResult<V,()>){
+    match layout_targets(req){
+        Err(e)=>(io,Err(e)),
+        Ok((positions,inputs))=>{
+            let payload=V::layout_key("lean-module-shards-v1"@,req.at("kind"@),req.at("mathlib"@),inputs);
+            match io.hashed(&payload){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(expected))=>match layout_header(layout,req,tag,expected@){
+                    Err(e)=>(a,Err(e)),
+                    Ok(())=>(a,covered_layout(layout,positions,req.at("targets"@).selected_rows().unwrap().len())),
+                }
+            }
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==layout_header(layout,req,tag,expected@)))]
+fn check_layout_header<V: LayoutRow>(
+    layout: &V, req: &V, tag: &str, expected: &str,
+) -> RestoreResult<V, ()> {
+    let kind = layout.same_field(req, "kind");
+    let version = matches!(layout.text_field("version"), Some(s) if s == tag);
+    let Some(actual) = layout.text_field("mathlib_version") else {
+        return Err(V::problem("invalid mathlib_version"));
+    };
+    let Some(want) = req.text_field("mathlib_version") else {
+        return Err(V::problem("invalid mathlib_version"));
+    };
+    let capacity = layout.number_field("capacity");
+    let Some(fp) = layout.text_field("fingerprint") else { return Err(V::problem("invalid fingerprint")) };
+    if !layout_matches(kind, version, actual == want, capacity, expected.as_bytes(), fp.as_bytes())
+        || !layout.get_field("partials").is_map()
+    {
+        return Err(V::problem("module publication layout differs from checkout"));
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==publication_layout(*old(io),layout,req,tag),
+))]
+fn check_publication_layout<'a, V: LayoutRow + Selection<'a>, I: SplitSource<V>>(
+    io: &mut I, layout: &'a V, req: &'a V, tag: &str,
+) -> RestoreResult<V, ()> {
+    let (positions, inputs) = index_layout_targets(req)?;
+    // Each target adds one input, in the original JSON object order.
+    let count = inputs.len();
+    let payload = V::layout_payload(
+        "lean-module-shards-v1", req.get_field("kind"), req.get_field("mathlib"), inputs,
+    );
+    let expected = io.split_hash(&payload)?;
+    check_layout_header(layout, req, tag, &expected)?;
+    check_layout_groups(layout, &positions, count)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -16461,48 +16715,154 @@ pub mod runtime {
         Ok(())
     }
 
+    impl LayoutRow for Value {
+        // verus-boundary 8f36792418126cae432448d1ae2c64f615466a2a7c895d91ea3be774126640ec Insert the borrowed target name and its position in the native BTreeMap.
+        fn position<'a>(map: &mut LayoutPositions<'a>, name: &'a str, at: usize) {
+            map.insert(name, at);
+        }
+        // verus-boundary 8918c220c5406ad1c2ba63db305e933b3a620e1f3c53614c4cf02dde7c7426e5 Look up the borrowed member name in the native BTreeMap and copy its optional position.
+        fn position_of(map: &LayoutPositions, name: &str) -> Option<usize> {
+            map.get(name).copied()
+        }
+        // verus-boundary af28cd9c4e4a86cbb0d2d65ed1be86b72141a22f86d1b35506fa9c307fb24193 Use slice::sort_unstable on usize values, preserving multiplicities and returning nondecreasing positions.
+        fn sort_positions(values: &mut Vec<usize>) {
+            values.sort_unstable();
+        }
+        // verus-boundary 21e5adf2b3d7fe8bc0ef80edb670d9077cefc0650af2cecb9020fccc3592b1cd Serialize the original fingerprint input tuple in schema, kind, library and ordered target order.
+        fn layout_payload(schema: &str, kind: &Value, lib: &Value, inputs: Vec<Value>) -> Value {
+            json!([[schema, kind], lib, inputs])
+        }
+    }
+
+    // verus-boundary 0a4f12cbb7b04705ec5a692f2b510d7f3e959d727fadeaab48c6acf9bda3d034 Bind the layout checker to the existing JSON and fingerprint interfaces without changing its inputs.
     pub(crate) fn validate_layout(layout: &Value, req: &Value, tag: &str) -> Result<()> {
-        use crate::shard_plan::runtime::valid_name;
-        use crate::staged_compiler::runtime::fingerprint;
-        let targets = req["targets"].as_object().ok_or("missing targets")?;
-        let mut positions = BTreeMap::new();
-        let mut inputs = Vec::new();
-        for (i, (name, row)) in targets.iter().enumerate() {
-            positions.insert(name.as_str(), i);
-            inputs.push(json!([name, field(row, "key")?]));
-        }
-        let expected = fingerprint(&json!([
-            ["lean-module-shards-v1", req["kind"]],
-            req["mathlib"],
-            inputs
-        ]))?;
-        if !layout_matches(
-            layout["kind"] == req["kind"],
-            layout["version"] == tag,
-            field(layout, "mathlib_version")? == field(req, "mathlib_version")?,
-            layout["capacity"].as_u64().unwrap_or(0),
-            expected.as_bytes(),
-            field(layout, "fingerprint")?.as_bytes(),
-        ) || !layout["partials"].is_object()
-        {
-            return Err("module publication layout differs from checkout".into());
-        }
-        let mut covered = Vec::new();
-        for (name, members) in layout["groups"].as_object().ok_or("missing groups")? {
-            let group = members.as_array().ok_or("invalid group members")?;
-            if !valid_name(name) || group.is_empty() {
-                return Err("invalid publication group".into());
-            }
-            for member in group {
-                let key = member.as_str().ok_or("invalid group member")?;
-                covered.push(*positions.get(key).ok_or("unknown group member")?);
-            }
-        }
-        covered.sort_unstable();
-        if !exact_membership(&covered, targets.len()) {
-            return Err("incomplete or overlapping publication groups".into());
-        }
+        check_publication_layout(&mut UnitReceipts, layout, req, tag)
+    }
+
+    #[cfg(test)]
+    fn layout_example() -> (Value, Value) {
+        (
+            json!({"kind":"report","mathlib_version":"v","mathlib":"m","targets":{"α":{"key":"k2"},"A":{"key":"k1"}}}),
+            json!({"kind":"report","version":"tag","capacity":1,"mathlib_version":"v","fingerprint":"hash-key","partials":{},"groups":{"Z":["α","A"]}}),
+        )
+    }
+
+    #[test]
+    fn worker_archive_validate_layout_inputs_before_header() -> Result<()> {
+        let (mut req, layout) = layout_example();
+        let mut io = CleanupProbe::default();
+        let check =
+            |io: &mut CleanupProbe, r: &Value| check_publication_layout(io, &layout, r, "tag");
+        assert_eq!(
+            check(&mut io, &Value::Null).unwrap_err().to_string(),
+            "missing targets"
+        );
+        let mut bad = req.clone();
+        bad["targets"]["α"]["key"] = Value::Null;
+        assert_eq!(check(&mut io, &bad).unwrap_err().to_string(), "invalid key");
+        assert!(io.inputs.is_empty());
+        io.hashes = vec![
+            Err("hash".into()),
+            Ok("hash-key".into()),
+            Ok("hash-key".into()),
+        ];
+        assert_eq!(
+            check_publication_layout(&mut io, &Value::Null, &req, "tag")
+                .unwrap_err()
+                .to_string(),
+            "hash"
+        );
+        check(&mut io, &req)?;
+        let data = json!([
+            ["lean-module-shards-v1", "report"],
+            "m",
+            [["A", "k1"], ["α", "k2"]]
+        ]);
+        assert_eq!(io.inputs, [data.clone(), data]);
+        req.as_object_mut().unwrap().remove("kind");
+        let mut missing = layout;
+        missing["kind"] = Value::Null;
+        check_publication_layout(&mut io, &missing, &req, "tag")?;
+        assert_eq!(io.inputs[2][0][1], Value::Null);
         Ok(())
+    }
+
+    #[test]
+    fn worker_archive_validate_layout_header_first_error() {
+        let (mut req, layout) = layout_example();
+        let err = |r: &Value, l: &Value| {
+            let mut io = CleanupProbe {
+                hashes: vec![Ok("hash-key".into())],
+                ..Default::default()
+            };
+            check_publication_layout(&mut io, l, r, "tag")
+                .unwrap_err()
+                .to_string()
+        };
+        for (field, value) in [
+            ("kind", Value::Null),
+            ("version", json!("other")),
+            ("capacity", json!(0)),
+            ("capacity", json!("1")),
+            ("fingerprint", json!("wrong")),
+            ("mathlib_version", json!("other")),
+            ("partials", json!([])),
+        ] {
+            let mut bad = layout.clone();
+            bad[field] = value;
+            bad["groups"] = Value::Null;
+            assert_eq!(
+                err(&req, &bad),
+                "module publication layout differs from checkout"
+            );
+        }
+        let mut bad = layout.clone();
+        bad["kind"] = Value::Null;
+        bad["fingerprint"] = Value::Null;
+        assert_eq!(err(&req, &bad), "invalid fingerprint");
+        req["mathlib_version"] = Value::Null;
+        assert_eq!(err(&req, &bad), "invalid mathlib_version");
+        bad["mathlib_version"] = Value::Null;
+        assert_eq!(err(&req, &bad), "invalid mathlib_version");
+    }
+
+    #[test]
+    fn worker_archive_validate_layout_group_order_and_coverage() -> Result<()> {
+        let (mut req, layout) = layout_example();
+        let check = |r: &Value, groups: Value| {
+            let mut io = CleanupProbe {
+                hashes: vec![Ok("hash-key".into())],
+                ..Default::default()
+            };
+            let mut l = layout.clone();
+            l["groups"] = groups;
+            check_publication_layout(&mut io, &l, r, "tag")
+        };
+        check(&req, json!({"A.b":["α"],"Z":["A"]}))?;
+        for (groups, want) in [
+            (Value::Null, "missing groups"),
+            (json!({"..":null}), "invalid group members"),
+            (json!({"..":[1]}), "invalid publication group"),
+            (json!({"A":[]}), "invalid publication group"),
+            (json!({"A":["α",null]}), "invalid group member"),
+            (json!({"A":["bad",null]}), "unknown group member"),
+            (json!({"A":["A","A"],"Z":null}), "invalid group members"),
+        ] {
+            assert_eq!(check(&req, groups).unwrap_err().to_string(), want);
+        }
+        for groups in [
+            json!({}),
+            json!({"A":["α"]}),
+            json!({"A":["A","A"]}),
+            json!({"A":["A"],"Z":["α","A"]}),
+        ] {
+            assert_eq!(
+                check(&req, groups).unwrap_err().to_string(),
+                "incomplete or overlapping publication groups"
+            );
+        }
+        req["targets"] = json!({});
+        check(&req, json!({}))
     }
 
     pub(crate) fn publication_inputs(mut req: Value) -> Result<Value> {
