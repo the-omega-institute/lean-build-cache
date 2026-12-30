@@ -14784,6 +14784,190 @@ fn read_publication_source<V: StageItem, I: PublisherGit<V>>(
     Ok(source.to_string())
 }
 
+// A denied publisher is one input to the final decision. Git can still
+// fail first, and a matching non-null layout still checks its fingerprint.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn report_layout_match<V:LayoutRow+for<'a> Selection<'a>,I:SplitSource<V>>(
+    io:I,plan:&V,layout:&V,tag:&str,
+)->(I,bool){
+    if layout.shape()==JsonShape::Null{(io,true)}
+    else if layout.at("base_version"@).equal_json(plan.at("base_version"@))
+        && layout.at("capacity"@).equal_json(plan.at("capacity"@)){
+        let (a,result)=publication_layout(io,layout,plan,tag);
+        (a,result is Ok)
+    }else{(io,false)}
+}
+
+spec fn report_admission<V:StageItem+LayoutRow+for<'a> Selection<'a>,I:PublisherGit<V>+SplitSource<V>>(
+    io:I,repo:&str,plan:&V,layout:&V,tag:&str,source:&str,
+)->(I,RestoreResult<V,()>){
+    match publisher_access::<V,I>(io,repo,true){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(allowed))=>match verified_revision::<V,I>(a){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(head))=>{
+                let (c,valid)=report_layout_match(b,plan,layout,tag);
+                if {
+                    &&& allowed && partial_tag(tag,source,true)
+                    &&& vstd::utf8::encode_utf8(I::trimmed(head@))==source.spec_bytes()
+                    &&& plan.at("kind"@).as_name() matches Some(k) && k@=="report"@
+                    &&& plan.at("schema"@).as_name() matches Some(s) && s@=="lean-module-shards-v1"@
+                    &&& plan.at("source_only"@).shape()==JsonShape::Bool(true)
+                    &&& plan.at("compiler_version"@).as_name() matches Some(v) && v@=="lean-modules-"@+source@
+                    &&& valid
+                }{(c,Ok(()))}else{(c,Err(V::diagnostic("invalid report publisher, checkout or layout"@)))}
+            },
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==report_admission(*old(io),repo,plan,layout,tag,source),
+))]
+fn admit_report_layout<V: StageItem + LayoutRow + for<'a> Selection<'a>, I: PublisherGit<V> + SplitSource<V>>(
+    io: &mut I, repo: &str, plan: &V, layout: &V, tag: &str, source: &str,
+) -> RestoreResult<V, ()> {
+    let protected = publication_writer(io, repo, true)?;
+    let head = read_verified_head(io)?;
+    let authorized = stage_allowed(
+        protected,
+        crate::publication_policy::addressed_tag(tag.as_bytes(), source.as_bytes(), true),
+        I::trim_end(head.as_str()).as_bytes(),
+        source.as_bytes(),
+    );
+    let mut compiler = "lean-modules-".to_string();
+    compiler.push_str(source);
+    if !report_plan_allowed(
+        authorized,
+        matches!(plan.text_field("kind"), Some(k) if k == "report")
+            && matches!(plan.text_field("schema"), Some(s) if s == "lean-module-shards-v1"),
+        matches!(plan.get_field("source_only").json_shape(), JsonShape::Bool(true)),
+        matches!(plan.text_field("compiler_version"), Some(v) if v == compiler.as_str()),
+        matches!(layout.json_shape(), JsonShape::Null)
+            || (layout.same_field(plan, "base_version")
+                && layout.same_field(plan, "capacity")
+                && check_publication_layout(io, layout, plan, tag).is_ok()),
+    ) {
+        return Err(V::problem("invalid report publisher, checkout or layout"));
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReportLayoutIo<V:StageItem+LayoutRow>:PublisherGit<V>+SplitSource<V>{
+    spec fn wired(self,layout:&V)->(Self,RestoreResult<V,Vec<u8>>);
+    fn layout_wire(&mut self,layout:&V)->(r:RestoreResult<V,Vec<u8>>)
+        ensures (*final(self),r)==old(self).wired(layout);
+}
+
+spec fn stored_layout<V:StageItem,I:StageIo<V>>(
+    io:I,row:&V,tag:&str,source:&str,data:Seq<u8>,
+)->(I,RestoreResult<V,()>){
+    match io.origin(row,tag@,source@){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(()))=>match a.stored(row,tag@,"publication-layout.json"@,data,"sha256:"@+I::digest(data)@){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(asset))=>match b.downloaded(&asset){
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(body))=>if body@==data{c.origin(row,tag@,source@)}
+                    else{(c,Err(V::diagnostic("stored report layout differs from plan"@)))},
+            },
+        },
+    }
+}
+
+spec fn report_persistence<V:StageItem+LayoutRow,I:ReportLayoutIo<V>>(
+    io:I,layout:&V,tag:&str,source:&str,
+)->(I,RestoreResult<V,()>){
+    if layout.shape()==JsonShape::Null{(io,Ok(()))}
+    else{match io.wired(layout){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(data))=>if data@.len()>LIMIT{(a,Err(V::diagnostic("invalid report layout size"@)))}
+            else{match a.released(tag@){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(Some(row)))=>stored_layout(b,&row,tag,source,data@),
+                (b,Ok(None))=>match b.created(tag@,source@,true){
+                    (c,Err(e))=>(c,Err(e)),
+                    (c,Ok(row))=>stored_layout(c,&row,tag,source,data@),
+                },
+            }},
+    }}
+}
+
+spec fn report_publication<V:StageItem+LayoutRow+for<'a> Selection<'a>,I:ReportLayoutIo<V>>(
+    io:I,repo:&str,plan:&V,layout:&V,
+)->(I,RestoreResult<V,()>){
+    match plan.at("version"@).as_name(){
+        None=>(io,Err(V::diagnostic("invalid version"@))),
+        Some(tag)=>match plan.at("source"@).as_name(){
+            None=>(io,Err(V::diagnostic("invalid source"@))),
+            Some(source)=>match report_admission(io,repo,plan,layout,tag,source){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(()))=>report_persistence(a,layout,tag,source),
+            },
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReportLayoutIo<V: StageItem + LayoutRow>: PublisherGit<V> + SplitSource<V> {
+    fn layout_wire(&mut self, layout: &V) -> RestoreResult<V, Vec<u8>>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==stored_layout(*old(io),row,tag,source,data@),
+))]
+fn store_report_layout<V: StageItem, I: StageIo<V>>(
+    io: &mut I, row: &V, tag: &str, source: &str, data: &[u8],
+) -> RestoreResult<V, ()> {
+    io.verify_origin(row, tag, source)?;
+    let mut digest = "sha256:".to_string();
+    digest.push_str(I::hash(data).as_str());
+    let stored = io.store(row, tag, "publication-layout.json", data, &digest)?;
+    let body = io.download(&stored)?;
+    if !equal_bytes(&body, data) {
+        return Err(V::problem("stored report layout differs from plan"));
+    }
+    io.verify_origin(row, tag, source)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==report_persistence(*old(io),layout,tag,source),
+))]
+fn persist_report_layout<V: StageItem + LayoutRow, I: ReportLayoutIo<V>>(
+    io: &mut I, layout: &V, tag: &str, source: &str,
+) -> RestoreResult<V, ()> {
+    // Finished publications and validated checkpoints already own their coordinates.
+    if matches!(layout.json_shape(), JsonShape::Null) {
+        return Ok(());
+    }
+    let data = io.layout_wire(layout)?;
+    if !candidate_size(data.len()) {
+        return Err(V::problem("invalid report layout size"));
+    }
+    let row = match io.lookup(tag)? {
+        Some(row) => row,
+        None => io.create(tag, source, true)?,
+    };
+    store_report_layout(io, &row, tag, source, &data)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==report_publication(*old(io),repo,plan,layout),
+))]
+fn write_report_layout<V: StageItem + LayoutRow + for<'a> Selection<'a>, I: ReportLayoutIo<V>>(
+    io: &mut I, repo: &str, plan: &V, layout: &V,
+) -> RestoreResult<V, ()> {
+    let Some(tag) = plan.text_field("version") else { return Err(V::problem("invalid version")) };
+    let Some(source) = plan.text_field("source") else { return Err(V::problem("invalid source")) };
+    admit_report_layout(io, repo, plan, layout, tag, source)?;
+    persist_report_layout(io, layout, tag, source)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -30180,56 +30364,219 @@ pub mod runtime {
         store_metadata(&mut io, layout, data)
     }
 
+    impl ReportLayoutIo<Value> for UnitReceipts {
+        // verus-boundary b309b6999570d937045a038a122f1eae69239b7b3160eefd68dcca373c2bd5f1 Use the existing wire_json encoder and return its original bytes or error.
+        fn layout_wire(&mut self, layout: &Value) -> Result<Vec<u8>> {
+            Ok(crate::staged_compiler::runtime::wire_json(layout)?.into_bytes())
+        }
+    }
+
+    // verus-boundary e1cb50a6eb16d0c81b3470e83e58808db63fd22eb72c7a10c3d68eab373b5816 Forward the plan and layout with the configured repository to write_report_layout.
     pub(crate) fn publish_report_layout(plan: &Value, layout: &Value) -> Result<()> {
-        let tag = field(plan, "version")?;
-        let source = field(plan, "source")?;
-        let protected = writer(
-            env::var("GITHUB_REPOSITORY")?.as_bytes(),
-            REPO.as_bytes(),
-            check_publisher(true).is_ok(),
+        write_report_layout(&mut UnitReceipts, REPO, plan, layout)
+    }
+
+    #[cfg(test)]
+    impl ReportLayoutIo<Value> for StageProbe {
+        fn layout_wire(&mut self, layout: &Value) -> Result<Vec<u8>> {
+            self.trace.hit("layout wire")?;
+            assert_eq!(layout, &self.publication_layout());
+            Ok(b" {\"index\":3}\n".to_vec())
+        }
+    }
+
+    #[cfg(test)]
+    fn report_layout_example() -> (StageProbe, Value, Value) {
+        let mut io = StageProbe::new(true);
+        io.data = io.head.as_bytes().to_vec();
+        let mut plan = io.plan.clone();
+        plan["source_only"] = json!(true);
+        plan["compiler_version"] =
+            json!(format!("lean-modules-{}", plan["source"].as_str().unwrap()));
+        plan["mathlib"] = json!("lib");
+        plan["mathlib_version"] = json!("M");
+        plan["targets"] = json!({"A":{"key":"a"},"β":{"key":"b"}});
+        let layout = io.publication_layout();
+        for field in ["base_version", "capacity"] {
+            plan[field] = layout[field].clone();
+        }
+        (io, plan, layout)
+    }
+
+    #[test]
+    fn worker_archive_report_layout_publisher_and_first_error() {
+        let (mut io, plan, layout) = report_layout_example();
+        let invalid = "invalid report publisher, checkout or layout";
+        for (p, want) in [
+            (json!({}), "invalid version"),
+            (json!({"version":"v"}), "invalid source"),
+        ] {
+            assert_eq!(
+                write_report_layout(&mut io, REPO, &p, &layout)
+                    .unwrap_err()
+                    .to_string(),
+                want
+            );
+            assert!(io.trace.calls.is_empty());
+        }
+        let steps = ["repo", "publisher", "git", "status", "utf8", "hash"];
+        for (i, step) in steps.iter().enumerate() {
+            io.trace.calls.clear();
+            io.trace.fail = Some(step);
+            let error = write_report_layout(&mut io, REPO, &plan, &layout).unwrap_err();
+            if matches!(*step, "publisher" | "hash") {
+                assert_eq!(error.to_string(), invalid);
+                assert_eq!(io.trace.calls, steps);
+            } else {
+                assert_eq!(error.to_string(), *step);
+                assert_eq!(io.trace.calls, &steps[..=i]);
+            }
+        }
+        io.trace.calls.clear();
+        io.repo.push(' ');
+        io.trace.fail = Some("git");
+        assert_eq!(
+            write_report_layout(&mut io, REPO, &plan, &layout)
+                .unwrap_err()
+                .to_string(),
+            "git"
         );
-        let head = String::from_utf8(checked(
-            Command::new("git")
-                .args(["rev-parse", "--verify", "HEAD"])
-                .output()?,
-        )?)?;
-        let authorized = stage_allowed(
-            protected,
-            addressed_tag(tag.as_bytes(), source.as_bytes(), true),
-            head.trim_end().as_bytes(),
-            source.as_bytes(),
+        assert_eq!(io.trace.calls, &steps[..3]);
+        io.trace.calls.clear();
+        io.trace.fail = None;
+        assert_eq!(
+            write_report_layout(&mut io, REPO, &plan, &layout)
+                .unwrap_err()
+                .to_string(),
+            invalid
         );
-        if !report_plan_allowed(
-            authorized,
-            plan["kind"] == "report" && plan["schema"] == "lean-module-shards-v1",
-            plan["source_only"] == true,
-            plan["compiler_version"] == format!("lean-modules-{source}"),
-            layout.is_null()
-                || (layout["base_version"] == plan["base_version"]
-                    && layout["capacity"] == plan["capacity"]
-                    && validate_layout(layout, plan, tag).is_ok()),
-        ) {
-            return Err("invalid report publisher, checkout or layout".into());
+        assert_eq!(io.trace.calls, steps);
+    }
+
+    #[test]
+    fn worker_archive_report_layout_null_still_checks_plan() -> Result<()> {
+        let (mut io, plan, _) = report_layout_example();
+        let steps = ["repo", "publisher", "git", "status", "utf8"];
+        let invalid = "invalid report publisher, checkout or layout";
+        write_report_layout(&mut io, REPO, &plan, &Value::Null)?;
+        assert_eq!(io.trace.calls, steps);
+        for (key, bad) in [
+            ("kind", json!("compiler")),
+            ("schema", Value::Null),
+            ("version", plan["compiler_version"].clone()),
+            ("source_only", json!("true")),
+            ("source_only", json!(false)),
+            ("compiler_version", plan["version"].clone()),
+        ] {
+            io.trace.calls.clear();
+            let mut p = plan.clone();
+            p[key] = bad;
+            assert_eq!(
+                write_report_layout(&mut io, REPO, &p, &Value::Null)
+                    .unwrap_err()
+                    .to_string(),
+                invalid,
+                "{key}"
+            );
+            assert_eq!(io.trace.calls, steps);
         }
-        // Finished publications and validated checkpoints already own their coordinates.
-        if layout.is_null() {
-            return Ok(());
+        io.trace.calls.clear();
+        io.data.insert(0, b' ');
+        assert_eq!(
+            write_report_layout(&mut io, REPO, &plan, &Value::Null)
+                .unwrap_err()
+                .to_string(),
+            invalid
+        );
+        assert_eq!(io.trace.calls, steps);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_report_layout_coordinates_and_coverage() {
+        let (mut io, mut plan, layout) = report_layout_example();
+        let steps = ["repo", "publisher", "git", "status", "utf8", "hash"];
+        for (key, bad, hashed) in [
+            ("base_version", Value::Null, false),
+            ("capacity", json!(8.0), false),
+            ("capacity", json!(9), false),
+            ("fingerprint", json!("other"), true),
+            ("groups", json!({"A":["A"]}), true),
+        ] {
+            io.trace.calls.clear();
+            let mut changed = layout.clone();
+            changed[key] = bad;
+            assert_eq!(
+                write_report_layout(&mut io, REPO, &plan, &changed)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid report publisher, checkout or layout",
+                "{key}"
+            );
+            assert_eq!(io.trace.calls, &steps[..if hashed { 6 } else { 5 }]);
         }
-        let data = crate::staged_compiler::runtime::wire_json(layout)?.into_bytes();
-        if data.len() as u64 > LIMIT {
-            return Err("invalid report layout size".into());
+        // JSON indexing gives null for an absent key. Matching coordinates still check the layout.
+        plan.as_object_mut().unwrap().remove("base_version");
+        let mut unpinned = layout;
+        unpinned["base_version"] = Value::Null;
+        io.trace.calls.clear();
+        io.trace.fail = Some("layout wire");
+        assert_eq!(
+            write_report_layout(&mut io, REPO, &plan, &unpinned)
+                .unwrap_err()
+                .to_string(),
+            "layout wire"
+        );
+        assert_eq!(io.trace.calls, [&steps[..], &["layout wire"]].concat());
+    }
+
+    #[test]
+    fn worker_archive_report_layout_store_and_recheck() -> Result<()> {
+        for prior in [true, false] {
+            let (mut io, plan, layout) = report_layout_example();
+            let mut steps = vec![
+                "repo",
+                "publisher",
+                "git",
+                "status",
+                "utf8",
+                "hash",
+                "layout wire",
+                "lookup",
+            ];
+            if prior {
+                io.prior = Some(json!({"release":7}));
+                steps.push("prior");
+            } else {
+                steps.extend(["create", "created"]);
+            }
+            steps.extend(["store", "readback", "recheck"]);
+            write_report_layout(&mut io, REPO, &plan, &layout)?;
+            assert_eq!(io.trace.calls, steps);
+            for (i, step) in steps.iter().enumerate().skip(6) {
+                io.trace.calls.clear();
+                io.trace.fail = Some(step);
+                assert_eq!(
+                    write_report_layout(&mut io, REPO, &plan, &layout)
+                        .unwrap_err()
+                        .to_string(),
+                    *step
+                );
+                assert_eq!(io.trace.calls, &steps[..=i]);
+            }
+            for body in [b"!{\"index\":3}\n".as_slice(), b" {\"index\":3}"] {
+                io.trace.calls.clear();
+                io.body = body.to_vec();
+                assert_eq!(
+                    write_report_layout(&mut io, REPO, &plan, &layout)
+                        .unwrap_err()
+                        .to_string(),
+                    "stored report layout differs from plan"
+                );
+                assert_eq!(io.trace.calls, &steps[..steps.len() - 1]);
+            }
         }
-        let release = match optional(&format!("releases/tags/{tag}"))? {
-            Some(release) => release,
-            None => create_release(tag, source, true)?,
-        };
-        check_source(&release, tag, source)?;
-        let digest = format!("sha256:{}", sha(&data));
-        let stored = store_index(&release, tag, "publication-layout.json", &data, &digest)?;
-        if !equal_bytes(&read_bytes(&stored)?, &data) {
-            return Err("stored report layout differs from plan".into());
-        }
-        check_source(&release, tag, source)
+        Ok(())
     }
 
     impl StageItem for Value {
@@ -30458,6 +30805,10 @@ pub mod runtime {
         }
         fn verify_origin(&mut self, row: &Value, tag: &str, source: &str) -> Result<()> {
             self.address(tag, source);
+            if self.trace.calls.contains(&"layout wire") && self.trace.calls.last() == Some(&"readback") {
+                assert_eq!(row, self.prior.as_ref().unwrap_or(&json!("created")));
+                return self.trace.hit("recheck");
+            }
             if let Some(v) = &self.prior {
                 assert_eq!(v, row);
                 self.trace.hit("prior")
@@ -30524,8 +30875,13 @@ pub mod runtime {
         ) -> Result<Value> {
             assert_eq!(row, self.prior.as_ref().unwrap_or(&json!("created")));
             assert_eq!(tag, self.plan["version"]);
-            assert_eq!(name, "candidate-index.json");
-            assert_eq!(b, self.data);
+            if self.trace.calls.contains(&"layout wire") {
+                assert_eq!(name, "publication-layout.json");
+                assert_eq!(b, b" {\"index\":3}\n");
+            } else {
+                assert_eq!(name, "candidate-index.json");
+                assert_eq!(b, self.data);
+            }
             assert_eq!(d, "sha256:abc");
             self.trace.hit("store")?;
             Ok(json!("stored"))
