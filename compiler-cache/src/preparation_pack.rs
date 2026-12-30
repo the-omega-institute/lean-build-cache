@@ -630,6 +630,109 @@ pub mod runtime {
         Ok(())
     }
 
+    struct Writer<C: Process> {
+        child: C,
+        pipes: Pipes<C::Input, C::Output>,
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Launcher:Destination{
+        type Child:Process<Error=<Self::V as Record>::Error>;
+        spec fn executable(self)->(Self,Result<Self::Path,<Self::V as Record>::Error>);
+        spec fn spawned(self,program:Seq<char>,flags:Seq<&str>,args:Seq<&Self::Path>)
+            ->(Self,Result<Writer<Self::Child>,<Self::V as Record>::Error>);
+        fn current_exe(&mut self)->(r:Result<Self::Path,<Self::V as Record>::Error>)
+            ensures (*final(self),r)==old(self).executable();
+        fn spawn(&mut self,program:&str,flags:[&str;3],args:Vec<&Self::Path>)
+            ->(r:Result<Writer<Self::Child>,<Self::V as Record>::Error>)
+            ensures (*final(self),r)==old(self).spawned(program@,flags@,args@);
+    }
+    proof fn flags_are_ordered(flags:[&str;3])
+        requires flags[0]=="-I",flags[1]=="-B",flags[2]=="-c",
+        ensures flags@==seq!["-I","-B","-c"],
+    {
+        assert(flags@ =~= seq!["-I","-B","-c"]);
+    }
+    spec fn started<D:Launcher>(out:D,root:&D::Path,directory:&D::Path,anchor:Option<&D::Path>,previous:Option<&D::Path>)
+        ->(D,Result<Writer<D::Child>,<D::V as Record>::Error>){
+        match out.executable(){
+            (next,Err(e))=>(next,Err(e)),
+            (next,Ok(exe))=>{
+                let args=Seq::empty().push(&exe).push(root).push(directory);
+                let with_id=match anchor{None=>args,Some(id)=>args.push(id)};
+                let full=match previous{None=>with_id,Some(path)=>with_id.push(path)};
+                next.spawned("python3"@,seq!["-I","-B","-c"],full)
+            }
+        }
+    }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait Launcher: Destination {
+        type Child: Process<Error = <Self::V as Record>::Error>;
+        fn current_exe(&mut self) -> Result<Self::Path, <Self::V as Record>::Error>;
+        fn spawn(
+            &mut self,
+            program: &str,
+            flags: [&str; 3],
+            args: Vec<&Self::Path>,
+        ) -> Result<Writer<Self::Child>, <Self::V as Record>::Error>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Launcher for Native {
+        type Child = std::process::Child;
+        // verus-boundary 8317f75959c7d045c45285dba559d9bf54f6e0b46407e2b072a5356d02f50de3 Obtain the current native executable path or propagate the system error.
+        fn current_exe(&mut self) -> Outcome<OsString> {
+            Ok(env::current_exe()?.into_os_string())
+        }
+        // verus-boundary 7bc435e38c5d78de44e93d29b2be6f04333dc67ce7f4d8153ed0273d2a97da7d Execute the registered embedded observer with the supplied program, flags and arguments. Successful piped spawn provides both child handles.
+        fn spawn(
+            &mut self,
+            program: &str,
+            flags: [&str; 3],
+            args: Vec<&OsString>,
+        ) -> Outcome<Writer<Self::Child>> {
+            let mut child = Command::new(program)
+                .args(flags)
+                .arg(observer())
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let pipes = Pipes {
+                input: child.stdin.take().unwrap(),
+                output: BufReader::new(child.stdout.take().unwrap()),
+            };
+            Ok(Writer { child, pipes })
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(out),r)==started(*old(out),root,directory,anchor,previous),
+    ))]
+    fn start<D: Launcher>(
+        out: &mut D,
+        root: &D::Path,
+        directory: &D::Path,
+        anchor: Option<&D::Path>,
+        previous: Option<&D::Path>,
+    ) -> Result<Writer<D::Child>, <D::V as Record>::Error> {
+        let exe = out.current_exe()?;
+        let mut args = Vec::with_capacity(5);
+        args.push(&exe);
+        args.push(root);
+        args.push(directory);
+        if let Some(id) = anchor {
+            args.push(id);
+        }
+        if let Some(file) = previous {
+            args.push(file);
+        }
+        let flags = ["-I", "-B", "-c"];
+        #[cfg(verus_keep_ghost)]
+        proof! {flags_are_ordered(flags);}
+        out.spawn("python3", flags, args)
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub fn run(args: &[OsString]) -> Outcome<()> {
         let Arguments {
@@ -641,26 +744,16 @@ pub mod runtime {
         let root = Path::new(root).canonicalize()?;
         let context = pr_preparation::runtime::context(&root, OsStr::new("pack"))?;
         let fixed = fixed(anchor);
-        let mut command = Command::new("python3");
-        command
-            .args(["-I", "-B", "-c", observer()])
-            .arg(env::current_exe()?)
-            .arg(&root)
-            .arg(directory);
-        if let Some(id) = anchor {
-            command.arg(id);
-        }
-        if let Some(file) = previous {
-            command.arg(file);
-        }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut pipes = Pipes {
-            input: child.stdin.take().unwrap(),
-            output: BufReader::new(child.stdout.take().unwrap()),
-        };
+        let Writer {
+            mut child,
+            mut pipes,
+        } = start(
+            &mut Native,
+            &root.into_os_string(),
+            directory,
+            anchor,
+            previous,
+        )?;
         let exchange = exchange(
             &mut pipes,
             &context,
@@ -1109,6 +1202,86 @@ pub mod runtime {
                     "append \"file\" artifact_name=lean-pr-preparation-shards-v1-12-xyz\nartifact_path=d\n"
                 ]
             );
+        }
+        impl Launcher for Transcript {
+            type Child = Child;
+            fn current_exe(&mut self) -> Outcome<OsString> {
+                self.events.push("executable".into());
+                if self.fail {
+                    Err("missing executable".into())
+                } else {
+                    Ok("/bin/our tool".into())
+                }
+            }
+            fn spawn(
+                &mut self,
+                program: &str,
+                flags: [&str; 3],
+                args: Vec<&OsString>,
+            ) -> Outcome<Writer<Child>> {
+                self.events.push(format!("{program} {flags:?} {args:?}"));
+                if self.path.is_none() {
+                    return Err("spawn failure".into());
+                }
+                Ok(Writer {
+                    child: Child {
+                        events: vec![],
+                        status: Some(true),
+                    },
+                    pipes: Pipes {
+                        input: "in",
+                        output: "out",
+                    },
+                })
+            }
+        }
+        #[test]
+        fn observer_receives_original_native_arguments_after_isolation_flags() {
+            let root = "/mock".into();
+            let dir = "output here".into();
+            let id = "not a commit".into();
+            let file = "previous".into();
+            for (anchor, previous, tail) in [
+                (None, None, ""),
+                (Some(&id), None, ", \"not a commit\""),
+                (Some(&id), Some(&file), ", \"not a commit\", \"previous\""),
+            ] {
+                let mut out = Transcript {
+                    path: Some("file".into()),
+                    ..Transcript::default()
+                };
+                start(&mut out, &root, &dir, anchor, previous).unwrap();
+                assert_eq!(
+                    out.events,
+                    [
+                        "executable".to_owned(),
+                        format!(
+                            "python3 [\"-I\", \"-B\", \"-c\"] [\"/bin/our tool\", \"/mock\", \"output here\"{tail}]"
+                        )
+                    ]
+                );
+            }
+        }
+        #[test]
+        fn missing_executable_prevents_spawn_and_spawn_failure_is_preserved() {
+            for fail in [true, false] {
+                let mut out = Transcript {
+                    fail,
+                    ..Transcript::default()
+                };
+                let error = start(&mut out, &"root".into(), &"dir".into(), None, None)
+                    .err()
+                    .unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    if fail {
+                        "missing executable"
+                    } else {
+                        "spawn failure"
+                    }
+                );
+                assert_eq!(out.events.len(), if fail { 1 } else { 2 });
+            }
         }
     }
 }
