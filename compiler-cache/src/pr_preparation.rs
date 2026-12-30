@@ -373,20 +373,87 @@ pub mod runtime {
         }
     }
 
+    // Python supervises each individual gh call. Only Rust interprets its status and response.
+    const SUPERVISOR: &str =
+        "import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=60).returncode)";
+    struct Reply {
+        success: bool,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Remote:Sized{
+        type Json;
+        type Error;
+        spec fn resource(repo:&str,path:&str)->String;
+        spec fn sent(self,program:&str,args:Seq<Seq<char>>)->(Self,Result<Reply,Self::Error>);
+        spec fn message(bytes:Seq<u8>)->Self::Error;
+        spec fn json(bytes:Seq<u8>)->Result<Self::Json,Self::Error>;
+        fn url(repo:&str,path:&str)->(s:String) ensures s==Self::resource(repo,path);
+        fn execute(&mut self,program:&str,args:[&str;6])->(r:Result<Reply,Self::Error>)
+            ensures (*final(self),r)==old(self).sent(program,seq![args[0]@,args[1]@,args[2]@,args[3]@,args[4]@,args[5]@]);
+        fn failure(bytes:&[u8])->(e:Self::Error) ensures e==Self::message(bytes@);
+        fn decode(bytes:&[u8])->(r:Result<Self::Json,Self::Error>) ensures r==Self::json(bytes@);
+    }
+    spec fn response<R:Remote>(io:R,repo:&str,path:&str)->(R,Result<R::Json,R::Error>){
+        let url=R::resource(repo,path);
+        let (next,r)=io.sent("python3",seq!["-I"@,"-c"@,SUPERVISOR@,"gh"@,"api"@,url@]);
+        (next,match r{
+            Err(e)=>Err(e),
+            Ok(reply)=>if reply.success{R::json(reply.stdout@)}else{Err(R::message(reply.stderr@))},
+        })
+    }
+    }
     #[cfg(not(verus_keep_ghost))]
-    fn api(repo: &str, path: &str) -> Outcome<Value> {
-        // Keep the historical one-minute budget on each gh request. Python only supervises
-        // the external process and inherits its streams. Rust parses and checks the response.
-        let child = Command::new("python3").args(["-I", "-c",
-            "import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=60).returncode)",
-            "gh", "api", &format!("repos/{repo}/{path}")]).output()?;
-        if !child.status.success() {
-            return Err(String::from_utf8_lossy(&child.stderr)
-                .trim()
-                .to_owned()
-                .into());
+    trait Remote: Sized {
+        type Json;
+        type Error;
+        fn url(repo: &str, path: &str) -> String;
+        fn execute(&mut self, program: &str, args: [&str; 6]) -> Result<Reply, Self::Error>;
+        fn failure(bytes: &[u8]) -> Self::Error;
+        fn decode(bytes: &[u8]) -> Result<Self::Json, Self::Error>;
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(io),r)==response(*old(io),repo,path),))]
+    fn api<R: Remote>(io: &mut R, repo: &str, path: &str) -> Result<R::Json, R::Error> {
+        let url = R::url(repo, path);
+        let child = io.execute(
+            "python3",
+            ["-I", "-c", SUPERVISOR, "gh", "api", url.as_str()],
+        )?;
+        if !child.success {
+            return Err(R::failure(child.stderr.as_slice()));
         }
-        Ok(serde_json::from_slice(&child.stdout)?)
+        R::decode(child.stdout.as_slice())
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Remote for Native {
+        type Json = Value;
+        type Error = Box<dyn Error>;
+        // verus-boundary d333027560c6fa0264f650847b3ead65858d6867860da4617a9f6be4d5e0e3ea Format the repos/{repo}/{path} resource exactly as supplied by the metadata caller.
+        fn url(repo: &str, path: &str) -> String {
+            format!("repos/{repo}/{path}")
+        }
+        // verus-boundary 8e3544e389f092b8e6ac196292573dd9f8801f227b8a66bdaa8edcf3930c2c7a Run the supplied command once and capture launch failure, exit success and raw stdout and stderr.
+        fn execute(&mut self, program: &str, args: [&str; 6]) -> Outcome<Reply> {
+            let output = Command::new(program).args(args).output()?;
+            Ok(Reply {
+                success: output.status.success(),
+                stdout: output.stdout,
+                stderr: output.stderr,
+            })
+        }
+        // verus-boundary 41822a5decef98308729c79ce180616f1bc97fc76f66f848f1e878d2e335d33b Decode the unsuccessful process stderr lossily and trim surrounding whitespace into a boxed diagnostic.
+        fn failure(bytes: &[u8]) -> Self::Error {
+            String::from_utf8_lossy(bytes).trim().to_owned().into()
+        }
+        // verus-boundary 04b8f2229d592857e7df52fe45899096da12511bc38622e52f5b14cffd01d514 Deserialize the entire successful stdout as a serde JSON value, retaining the original decoder error.
+        fn decode(bytes: &[u8]) -> Outcome<Value> {
+            Ok(serde_json::from_slice(bytes)?)
+        }
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -399,7 +466,11 @@ pub mod runtime {
         if ancestor == target {
             return Ok(());
         }
-        let history = api(repo, &format!("commits?sha={target}&per_page=100"))?;
+        let history = api(
+            &mut Native,
+            repo,
+            &format!("commits?sha={target}&per_page=100"),
+        )?;
         let commits = history
             .as_array()
             .ok_or("commit history does not bind the protected target")?;
@@ -410,7 +481,7 @@ pub mod runtime {
         if commits.iter().any(|c| c["sha"] == ancestor) {
             return Ok(());
         }
-        let comparison = api(repo, &format!("compare/{ancestor}...{target}"))?;
+        let comparison = api(&mut Native, repo, &format!("compare/{ancestor}...{target}"))?;
         Ok(require(
             comparison["merge_base_commit"]["sha"] == ancestor,
             reason,
@@ -476,7 +547,11 @@ pub mod runtime {
             "foreign source repository",
         )?;
         let branch = reference.strip_prefix("refs/heads/").unwrap();
-        let target = api(repo, &format!("branches/{}", branch.replace('/', "%2F")))?;
+        let target = api(
+            &mut Native,
+            repo,
+            &format!("branches/{}", branch.replace('/', "%2F")),
+        )?;
         require(
             target["protected"] == true,
             "producer target is not protected",
@@ -492,7 +567,7 @@ pub mod runtime {
             "B is not in the target history",
         )?;
 
-        let pr = api(repo, &format!("pulls/{}", field("pr")))?;
+        let pr = api(&mut Native, repo, &format!("pulls/{}", field("pr")))?;
         require(
             pr["number"].is_u64() && same_id(&pr["number"], field("pr")),
             "source PR identity differs",
@@ -521,6 +596,7 @@ pub mod runtime {
             PrState::Eligible => {}
         }
         let attempt = api(
+            &mut Native,
             repo,
             &format!(
                 "actions/runs/{}/attempts/{}",
@@ -769,6 +845,98 @@ pub mod runtime {
                 assert_eq!(admit(&mut io, &identity(&v), "main"), expected);
                 assert_eq!(io.log, [["git", "check-ref-format", target]]);
             }
+        }
+        #[derive(Default)]
+        struct Service {
+            received: Vec<String>,
+            replies: std::collections::VecDeque<Outcome<Reply>>,
+        }
+        impl Remote for Service {
+            type Json = Value;
+            type Error = Box<dyn Error>;
+            fn url(repo: &str, path: &str) -> String {
+                Native::url(repo, path)
+            }
+            fn execute(&mut self, program: &str, args: [&str; 6]) -> Outcome<Reply> {
+                assert_eq!(program, "python3");
+                assert_eq!(
+                    args[..5],
+                    [
+                        "-I",
+                        "-c",
+                        "import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=60).returncode)",
+                        "gh",
+                        "api"
+                    ]
+                );
+                self.received.push(args[5].into());
+                self.replies.pop_front().expect("unexpected metadata read")
+            }
+            fn failure(bytes: &[u8]) -> Self::Error {
+                Native::failure(bytes)
+            }
+            fn decode(bytes: &[u8]) -> Outcome<Value> {
+                Native::decode(bytes)
+            }
+        }
+        impl Service {
+            fn new(values: &[Value]) -> Self {
+                Self {
+                    received: vec![],
+                    replies: values
+                        .iter()
+                        .map(|v| {
+                            Ok(Reply {
+                                success: true,
+                                stdout: serde_json::to_vec(v).unwrap(),
+                                stderr: b"ignored".to_vec(),
+                            })
+                        })
+                        .collect(),
+                }
+            }
+        }
+        #[test]
+        fn metadata_supervises_each_read_for_sixty_seconds_and_decodes_only_successful_stdout() {
+            let mut io = Service::new(&[json!({"n":7}), Value::Null]);
+            io.replies.push_back(Ok(Reply {
+                success: true,
+                stdout: b"{} []".to_vec(),
+                stderr: b"later".to_vec(),
+            }));
+            assert_eq!(api(&mut io, "Org/P", "pulls/7").unwrap(), json!({"n":7}));
+            assert_eq!(
+                api(&mut io, "Org/P", "branches/x%2Fy").unwrap(),
+                Value::Null
+            );
+            assert!(
+                api(&mut io, "R/Q", "commits?sha=x&per_page=100")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("trailing characters")
+            );
+            assert_eq!(
+                io.received,
+                [
+                    "repos/Org/P/pulls/7",
+                    "repos/Org/P/branches/x%2Fy",
+                    "repos/R/Q/commits?sha=x&per_page=100"
+                ]
+            );
+        }
+        #[test]
+        fn launch_and_timeout_failures_precede_decoding_and_keep_lossy_trimmed_stderr() {
+            let mut io = Service::default();
+            io.replies.push_back(Err("cannot start".into()));
+            io.replies.push_back(Ok(Reply {
+                success: false,
+                stdout: b"{".to_vec(),
+                stderr: b"\r\nTimed out \xff \t".to_vec(),
+            }));
+            for msg in ["cannot start", "Timed out �"] {
+                assert_eq!(api(&mut io, "R/P", "path").unwrap_err().to_string(), msg);
+            }
+            assert_eq!(io.received, ["repos/R/P/path"; 2]);
         }
     }
 }
