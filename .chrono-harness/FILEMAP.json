@@ -2234,6 +2234,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/compiler_recovery.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
         },
         {
