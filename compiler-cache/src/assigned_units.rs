@@ -1309,6 +1309,167 @@ fn preflight<'a, V: Assignment>(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait AssignmentOutput:Sized{
+    type Error;
+    type Rows;
+    type Path;
+    spec fn encoded(rows:&Self::Rows)->Result<Vec<u8>,Self::Error>;
+    spec fn written(self,path:&Self::Path,bytes:Seq<u8>)->(Self,Result<(),Self::Error>);
+    spec fn verified(self,source:Seq<char>)->(Self,Result<(),Self::Error>);
+    spec fn linked(self,path:&Self::Path,dest:&Self::Path)->(Self,Result<(),Self::Error>);
+    fn encode(rows:&Self::Rows)->(out:Result<Vec<u8>,Self::Error>)ensures out==Self::encoded(rows);
+    fn write(&mut self,path:&Self::Path,bytes:&[u8])->(out:Result<(),Self::Error>)
+        ensures (*final(self),out)==old(self).written(path,bytes@);
+    fn verify(&mut self,source:&str)->(out:Result<(),Self::Error>)
+        ensures (*final(self),out)==old(self).verified(source@);
+    fn link(&mut self,path:&Self::Path,dest:&Self::Path)->(out:Result<(),Self::Error>)
+        ensures (*final(self),out)==old(self).linked(path,dest);
+}
+spec fn published<O:AssignmentOutput>(io:O,rows:&O::Rows,source:Seq<char>,file:&O::Path,dest:&O::Path)
+    ->(O,Result<(),O::Error>){
+    match O::encoded(rows){
+        Err(e)=>(io,Err(e)),
+        Ok(bytes)=>{
+            let stored=io.written(file,bytes@);
+            if stored.1 is Err{stored}else{
+                let checked=stored.0.verified(source);
+                if checked.1 is Err{checked}else{checked.0.linked(file,dest)}
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait AssignmentOutput: Sized {
+    type Error;
+    type Rows;
+    type Path;
+    fn encode(rows: &Self::Rows) -> Result<Vec<u8>, Self::Error>;
+    fn write(&mut self, path: &Self::Path, bytes: &[u8]) -> Result<(), Self::Error>;
+    fn verify(&mut self, source: &str) -> Result<(), Self::Error>;
+    fn link(&mut self, path: &Self::Path, dest: &Self::Path) -> Result<(), Self::Error>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==published(*old(io),rows,source@,file,dest),
+))]
+fn publish_assignment<O: AssignmentOutput>(
+    io: &mut O,
+    rows: &O::Rows,
+    source: &str,
+    file: &O::Path,
+    dest: &O::Path,
+) -> Result<(), O::Error> {
+    let bytes = O::encode(rows)?;
+    io.write(file, &bytes)?;
+    io.verify(source)?;
+    io.link(file, dest)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires forall|e:E| report.requires((e,)),
+    ensures match result{
+        Ok(status)=>out==status,
+        Err(e)=>out==failure && report.ensures((e,),()),
+    },
+))]
+fn finish_assignment<X, E, F: FnOnce(E)>(result: Result<X, E>, failure: X, report: F) -> X {
+    match result {
+        Ok(status) => status,
+        Err(e) => {
+            report(e);
+            failure
+        }
+    }
+}
+
+const PIN_CHANGED: &str = "compiler prerequisite changed between assignments";
+const LAKE_CHANGED: &str = "Lake changed a pinned compiler prerequisite";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Pinned<'a>:Sized+'a{
+    type Key:'a;
+    type Value:'a;
+    type Iter;
+    spec fn map(&self)->Map<Self::Key,Self::Value>;
+    spec fn entries(&'a self)->Seq<(&'a Self::Key,&'a Self::Value)>;
+    spec fn left(it:&Self::Iter)->Seq<(&'a Self::Key,&'a Self::Value)>;
+    fn start(&'a self)->(it:Self::Iter) ensures Self::left(&it)==self.entries();
+    fn next(it:&mut Self::Iter)->(out:Option<(&'a Self::Key,&'a Self::Value)>)
+        ensures match out{
+            None=>Self::left(old(it)).len()==0,
+            Some(p)=>Self::left(old(it))==seq![p]+Self::left(final(it)) && Self::left(old(it)).len()>0 && p==Self::left(old(it))[0] &&
+                Self::left(final(it))==Self::left(old(it)).drop_first(),
+        };
+    fn pin<'b>(&'b mut self,key:&Self::Key,id:&Self::Value)->(entry:&'b Self::Value)
+        ensures *entry==if old(self).map().contains_key(*key){old(self).map()[*key]}else{*id},
+            final(self).map()==if *entry==*id{old(self).map().insert(*key,*id)}else{old(self).map()};
+    fn equal(a:&Self::Value,b:&Self::Value)->(r:bool) ensures r==(*a==*b);
+    fn same(&self,other:&Self)->(same:bool) ensures same==(self.map()==other.map());
+}
+
+spec fn pins<K,V>(map:Map<K,V>,entries:Seq<(&K,&V)>)->(Map<K,V>,Result<(),&'static str>)
+    decreases entries.len()
+{
+    if entries.len()==0{(map,Ok(()))}else{
+        let entry=entries[0];
+        if map.contains_key(*entry.0) && map[*entry.0]!=*entry.1{(map,Err(PIN_CHANGED))}
+        else{pins(map.insert(*entry.0,*entry.1),entries.drop_first())}
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Pinned<'a>: Sized + 'a {
+    type Key: 'a;
+    type Value: 'a;
+    type Iter;
+    fn start(&'a self) -> Self::Iter;
+    fn next(it: &mut Self::Iter) -> Option<(&'a Self::Key, &'a Self::Value)>;
+    fn pin<'b>(&'b mut self, key: &Self::Key, id: &Self::Value) -> &'b Self::Value;
+    fn equal(a: &Self::Value, b: &Self::Value) -> bool;
+    fn same(&self, other: &Self) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (final(pinned).map(),out)==pins(old(pinned).map(),current.entries()),
+))]
+fn pin_traces<'a, P: Pinned<'a>>(pinned: &mut P, current: &'a P) -> Result<(), &'static str> {
+    let mut iter = current.start();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant pins(pinned.map(),P::left(&iter))==pins(old(pinned).map(),current.entries()),
+        decreases P::left(&iter).len(),
+    ))]
+    loop {
+        let Some((key, value)) = P::next(&mut iter) else {
+            return Ok(());
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let remaining=seq![(key,value)]+P::left(&iter);
+            assert(remaining[0]==(key,value));
+            vstd::assert_seqs_equal!(remaining.drop_first(),P::left(&iter));
+            assert(pins(pinned.map(),remaining)==
+                if pinned.map().contains_key(*key) && pinned.map()[*key]!=*value{
+                    (pinned.map(),Err(PIN_CHANGED))
+                }else{pins(pinned.map().insert(*key,*value),P::left(&iter))});
+        }
+        if !P::equal(pinned.pin(key, value), value) {
+            return Err(PIN_CHANGED);
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==if before.map()==now.map(){Ok(())}else{Err(LAKE_CHANGED)},
+))]
+fn unchanged<'a, P: Pinned<'a>>(before: &P, now: &P) -> Result<(), &'static str> {
+    if !before.same(now) {
+        return Err(LAKE_CHANGED);
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2393,6 +2554,165 @@ pub mod runtime {
         }
     }
 
+    impl<'a> Pinned<'a> for BTreeMap<PathBuf, Value> {
+        type Key = PathBuf;
+        type Value = Value;
+        type Iter = std::collections::btree_map::Iter<'a, PathBuf, Value>;
+        // verus-boundary 8f6b34d334173741764f03abd5d3c26256daf2c46238488665f07dcdee4ee739 Start the original native BTreeMap iterator in path order.
+        fn start(&'a self) -> Self::Iter {
+            self.iter()
+        }
+        // verus-boundary 13e8193aa35aef4a8888196cc763c5cc6d92774891e013896fd0865ae728a16e Read the next path and identity from the native iterator.
+        fn next(it: &mut Self::Iter) -> Option<(&'a Self::Key, &'a Self::Value)> {
+            it.next()
+        }
+        // verus-boundary 88c5b60b4c172c0a478f317de8679f99e7f9fef8567ccb5829e2486516496abb Use the native BTreeMap entry and or_insert_with to borrow the first recorded identity.
+        fn pin<'b>(&'b mut self, key: &Self::Key, id: &Self::Value) -> &'b Self::Value {
+            self.entry(key.clone()).or_insert_with(|| id.clone())
+        }
+        // verus-boundary 42548b552ecac5e42d71d17ecfd03796e74c9cdbfcf21cec6d71fa57760929f7 Compare the two native serde_json identities without type coercion.
+        fn equal(a: &Self::Value, b: &Self::Value) -> bool {
+            a == b
+        }
+        // verus-boundary b8b9ef36ef01af937018873cdf15bbe7dfc1789968db8e592b8946fe1834412f Use equality of the complete native trace maps, including keys and JSON values.
+        fn same(&self, other: &Self) -> bool {
+            self == other
+        }
+    }
+    #[test]
+    fn changed_prerequisites_stop_at_the_first_conflict() {
+        let a = PathBuf::from("a.trace");
+        let b = PathBuf::from("b.trace");
+        let z = PathBuf::from("z.trace");
+        let before = BTreeMap::from([
+            (a.clone(), json!(["a", []])),
+            (b.clone(), json!(["b", []])),
+            (z.clone(), json!(["z", []])),
+        ]);
+        let mut pinned = BTreeMap::from([(b.clone(), json!(["b", ["other"]]))]);
+        let err = pin_traces(&mut pinned, &before).unwrap_err();
+        assert_eq!(err, "compiler prerequisite changed between assignments");
+        assert_eq!(pinned.len(), 2);
+        assert_eq!(pinned[&a], before[&a]);
+        assert_eq!(pinned[&b], json!(["b", ["other"]]));
+        assert!(!pinned.contains_key(&z));
+        pinned.clear();
+        pin_traces(&mut pinned, &before).unwrap();
+        pin_traces(&mut pinned, &before).unwrap();
+        assert_eq!(pinned, before);
+        unchanged(&before, &pinned).unwrap();
+        for id in [Some(json!(["a0", []])), Some(json!(["a", ["extra"]])), None] {
+            let mut after = before.clone();
+            match id {
+                Some(value) => {
+                    after.insert(a.clone(), value);
+                }
+                None => {
+                    after.remove(&a);
+                }
+            }
+            assert_eq!(
+                unchanged(&before, &after).unwrap_err(),
+                "Lake changed a pinned compiler prerequisite"
+            );
+        }
+    }
+
+    struct Output<W, C, L> {
+        write: W,
+        check: C,
+        link: L,
+    }
+    impl<W, C, L> AssignmentOutput for Output<W, C, L>
+    where
+        W: FnMut(&PathBuf, &[u8]) -> std::io::Result<()>,
+        C: FnMut(&str) -> Result<()>,
+        L: FnMut(&PathBuf, &PathBuf) -> std::io::Result<()>,
+    {
+        type Error = Box<dyn std::error::Error>;
+        type Rows = Value;
+        type Path = PathBuf;
+        // verus-boundary 42f4b678fa3e7ba834dfb4e53d210bbffd5db280b6eb88a26930dfdd84ef2737 Serialize the final JSON object through the original compact serde_json encoder.
+        fn encode(rows: &Value) -> Result<Vec<u8>> {
+            Ok(serde_json::to_vec(rows)?)
+        }
+        // verus-boundary 5ac181f1f9f745496f62bda242a6a2eeb352f983c14c3dda9502eb9389d634bf Forward the scratch path and serialized bytes to the supplied file writer.
+        fn write(&mut self, path: &PathBuf, bytes: &[u8]) -> Result<()> {
+            Ok((self.write)(path, bytes)?)
+        }
+        // verus-boundary 460094ae2da19b7a95ef3e1331f52ef463228a7ae3e97de51afe5b057982464b Forward the pinned source to the existing checkout verifier.
+        fn verify(&mut self, source: &str) -> Result<()> {
+            (self.check)(source)
+        }
+        // verus-boundary bccc78d43570a96bdd28178fdb9bff594fcb44819453de031b7321fdc34cbbe0 Forward the exact scratch and destination paths to the hard link operation.
+        fn link(&mut self, path: &PathBuf, dest: &PathBuf) -> Result<()> {
+            Ok((self.link)(path, dest)?)
+        }
+    }
+
+    #[test]
+    fn finish_links_the_exact_receipt_only_after_checkout_verification() {
+        use std::cell::RefCell;
+        let source = "source";
+        let file = PathBuf::from("scratch/result.json");
+        let dest = PathBuf::from("output");
+        let rows = json!({"a":{"extra":true}});
+        for (fail, expected) in [
+            ("write", vec!["write"]),
+            ("verify", vec!["write", "verify"]),
+            ("link", vec!["write", "verify", "link"]),
+            ("", vec!["write", "verify", "link"]),
+        ] {
+            let events = RefCell::new(Vec::new());
+            let mut io = Output {
+                write: |path: &PathBuf, data: &[u8]| {
+                    assert_eq!(path, &file);
+                    assert_eq!(data, br#"{"a":{"extra":true}}"#);
+                    events.borrow_mut().push("write");
+                    if fail == "write" {
+                        return Err(std::io::Error::other("write"));
+                    }
+                    Ok(())
+                },
+                check: |s: &str| -> Result<()> {
+                    assert_eq!(s, source);
+                    events.borrow_mut().push("verify");
+                    if fail == "verify" {
+                        return Err("verify".into());
+                    }
+                    Ok(())
+                },
+                link: |from: &PathBuf, to: &PathBuf| {
+                    assert_eq!((from, to), (&file, &dest));
+                    events.borrow_mut().push("link");
+                    if fail == "link" {
+                        return Err(std::io::Error::other("link"));
+                    }
+                    Ok(())
+                },
+            };
+            let out = publish_assignment(&mut io, &rows, source, &file, &dest);
+            assert_eq!(events.into_inner(), expected);
+            let mut stderr = Vec::new();
+            let status = finish_assignment(out.map(|_| 0u8), 1, |e| stderr.push(e.to_string()));
+            if fail.is_empty() {
+                assert_eq!(status, 0);
+                assert!(stderr.is_empty());
+            } else {
+                assert_eq!(status, 1);
+                assert_eq!(stderr, [fail]);
+            }
+        }
+        assert_eq!(
+            finish_assignment(Ok::<_, &str>(5), 1, |_| panic!("unexpected failure")),
+            5
+        );
+        assert_eq!(
+            execute(&[]).unwrap_err().to_string(),
+            "usage: run-compiler-units PLAN ASSIGNMENT RECEIPTS OUTPUT"
+        );
+    }
+
     fn execute(args: &[OsString]) -> Result<ExitCode> {
         let [path, order, received, destination] = args else {
             return Err("usage: run-compiler-units PLAN ASSIGNMENT RECEIPTS OUTPUT".into());
@@ -2446,20 +2766,9 @@ pub mod runtime {
                 return Err("required compiler checkpoint is missing".into());
             }
             let before = trace_identities(&modules, &scope)?;
-            for (path, identity) in &before {
-                if pinned
-                    .entry(path.clone())
-                    .or_insert_with(|| identity.clone())
-                    != identity
-                {
-                    return Err("compiler prerequisite changed between assignments".into());
-                }
-            }
+            pin_traces(&mut pinned, &before)?;
             let check = || -> Result<()> {
-                if before != trace_identities(&modules, &scope)? {
-                    return Err("Lake changed a pinned compiler prerequisite".into());
-                }
-                Ok(())
+                Ok(unchanged(&before, &trace_identities(&modules, &scope)?)?)
             };
             let row = pending_unit(&plan, &rows, key)?;
             if members.iter().all(|name| !installed.contains(name)) {
@@ -2511,19 +2820,17 @@ pub mod runtime {
             completed[key] = saved;
         }
         let output = scratch.0.join("result.json");
-        fs::write(&output, serde_json::to_vec(&completed)?)?;
-        verify_checkout(&source)?;
-        fs::hard_link(output, dest)?;
+        let mut io = Output {
+            write: |path: &PathBuf, data: &[u8]| fs::write(path, data),
+            check: verify_checkout,
+            link: |file: &PathBuf, dest: &PathBuf| fs::hard_link(file, dest),
+        };
+        publish_assignment(&mut io, &completed, &source, &output, &dest)?;
         Ok(ExitCode::SUCCESS)
     }
 
+    // verus-boundary e89d7b2f91e403bedbfed4d9a50c092004205a43266bc4d70534e5d8ae497c1f Bind the native command to finish_assignment and print its original failure diagnostic to stderr.
     pub fn assignment_command(args: &[OsString]) -> ExitCode {
-        match execute(args) {
-            Ok(status) => status,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        }
+        finish_assignment(execute(args), ExitCode::FAILURE, |e| eprintln!("{e}"))
     }
 }
