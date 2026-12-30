@@ -201,12 +201,128 @@ where
     Ok(bytes)
 }
 
+use crate::publication_policy::{addressed_tag, equal_bytes, lowercase_hex};
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn hex_of_length(bytes:Seq<u8>,width:int)->bool{
+    bytes.len()==width && forall|j:int| 0<=j<bytes.len() ==>
+        ('0' as u8)<=(#[trigger] bytes[j])<=('9' as u8) || ('a' as u8)<=bytes[j]<=('f' as u8)
+}
+
+spec fn generation(tag:Seq<u8>)->bool{
+    tag.len()>=53 && tag.take(13)=="lean-modules-".spec_bytes() &&
+        hex_of_length(tag.subrange(13,53),40)
+}
+
+spec fn valid_part(suffix:Seq<u8>)->bool{
+    suffix.len()==0 || (suffix.len()>6 && suffix.take(6)=="-part-".spec_bytes() &&
+        suffix[6]!=('0' as u8) && (suffix.len()>7 || suffix[6]!=('1' as u8)) &&
+        forall |j:int| 6<=j<suffix.len()==>('0' as u8)<=(#[trigger] suffix[j])<=('9' as u8))
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (out is Some)==generation(tag@),
+    out is Some ==> out.unwrap()@==tag@.subrange(13,53),
+))]
+fn source_bytes(tag: &[u8]) -> Option<&[u8]> {
+    if tag.len() < 53 {
+        return None;
+    }
+    let commit = &tag[13..53];
+    let prefix = &tag[..53];
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal_strlit("lean-modules-");
+        vstd::string::is_ascii_spec_bytes("lean-modules-");
+        reveal_strlit("");
+        vstd::string::is_ascii_spec_bytes("");
+        assert(prefix@.subrange(0,13)==tag@.take(13));
+        assert(prefix@.subrange(13,53)==commit@);
+        assert(commit@.subrange(0,40)==commit@);
+        vstd::assert_seqs_equal!(commit@.subrange(40,40),"".spec_bytes());
+    }
+    if addressed_tag(prefix, commit, false) {
+        Some(commit)
+    } else {
+        None
+    }
+}
+
+// Parts use decimal names without a machine-integer limit. The first part
+// belongs to the generation tag itself, never "-part-1".
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==valid_part(suffix@)))]
+fn canonical_part(suffix: &[u8]) -> bool {
+    if suffix.is_empty() {
+        return true;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal_strlit("-part-");
+        vstd::string::is_ascii_spec_bytes("-part-");
+    }
+    if suffix.len() <= 6
+        || !equal_bytes(&suffix[..6], "-part-".as_bytes())
+        || suffix[6] == b'0'
+        || (suffix.len() == 7 && suffix[6] == b'1')
+    {
+        return false;
+    }
+    let mut i = 6;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant 6<=i<=suffix.len(),
+            forall|j:int| 6<=j<i ==> ('0' as u8)<=(#[trigger] suffix@[j])<=('9' as u8),
+        decreases suffix.len()-i,
+    ))]
+    while i < suffix.len() {
+        if suffix[i] < b'0' || suffix[i] > b'9' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==(generation(tag.spec_bytes()) && valid_part(tag.spec_bytes().skip(53))),
+))]
+fn shard_tag(tag: &str) -> bool {
+    let bytes = tag.as_bytes();
+    source_bytes(bytes).is_some() && canonical_part(&bytes[53..])
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (out is Some)==(raw.len()==64 && hex_of_length(raw@,64) ||
+        raw.len()==71 && raw@.take(7)=="sha256:".spec_bytes() && hex_of_length(raw@.skip(7),64)),
+    out is Some ==> out.unwrap()@==raw@.skip(raw.len()-64),
+))]
+fn digest_bytes(raw: &[u8]) -> Option<&[u8]> {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal_strlit("sha256:");
+        vstd::string::is_ascii_spec_bytes("sha256:");
+        assert(raw@.skip(0)==raw@);
+    }
+    let bytes = if raw.len() == 71 && equal_bytes(&raw[..7], "sha256:".as_bytes()) {
+        &raw[7..]
+    } else {
+        raw
+    };
+    if lowercase_hex(bytes, 64) {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     pub(crate) use super::matches_plan;
     use super::*;
     use crate::module_promotion::runtime::Scratch;
-    use crate::publication_policy::addressed_tag;
     use crate::release_catalog::runtime::Catalog;
     use crate::sparse_manifest::runtime::decode;
     use serde_json::{Map, Value, json};
@@ -223,6 +339,68 @@ pub mod runtime {
     const SCHEMA: &str = "lean-module-shards-v1";
     const CANDIDATE: &str = "candidate-index.json";
     const INDEX: &str = "index.json";
+
+    #[test]
+    fn staged_tags_allow_only_exact_compiler_sources_and_canonical_parts() {
+        let sha = "a1".repeat(20);
+        let tag = format!("lean-modules-{sha}");
+        for suffix in [
+            "",
+            "-part-2",
+            "-part-10",
+            "-part-10000000",
+            "-part-9999999999999999999999",
+        ] {
+            let owner = format!("{tag}{suffix}");
+            assert_eq!(source(&owner), Some(sha.as_str()));
+            assert!(shard_tag(&owner));
+        }
+        for suffix in [
+            "-part-",
+            "-part-1",
+            "-part-0",
+            "-part-01",
+            "-part-a",
+            "-part-１２",
+            "-part-2x",
+            "-report",
+            "/",
+        ] {
+            let owner = format!("{tag}{suffix}");
+            assert_eq!(source(&owner), Some(sha.as_str()));
+            assert!(!shard_tag(&owner));
+        }
+        for bad in [
+            tag[..52].to_owned(),
+            tag.to_uppercase(),
+            format!("lean-modules-{}é", "1".repeat(39)),
+            format!("lean-modules-{}", "x".repeat(40)),
+            format!("lean-modules-{sha}").replacen("lean", "leAn", 1),
+        ] {
+            assert_eq!(source(&bad), None);
+            assert!(!shard_tag(&bad));
+        }
+    }
+
+    #[test]
+    fn release_digest_accepts_only_an_optional_single_prefix() {
+        let sha = "ef23".repeat(16);
+        for value in [sha.clone(), format!("sha256:{sha}")] {
+            assert_eq!(digest(&json!({"digest":value})), Some(sha.as_str()));
+        }
+        for value in [
+            json!(42),
+            Value::Null,
+            json!(sha.to_uppercase()),
+            json!(format!("sha256:sha256:{sha}")),
+            json!(format!("sha512:{sha}")),
+            json!(sha[..63]),
+            json!(format!("{sha}0")),
+        ] {
+            assert_eq!(digest(&json!({"digest":value})), None);
+        }
+        assert_eq!(digest(&json!({})), None);
+    }
 
     #[test]
     fn cache_and_release_require_exact_bounded_index_bytes() {
@@ -429,42 +607,19 @@ pub mod runtime {
             .ok_or_else(|| format!("missing or invalid {key}").into())
     }
 
+    // verus-boundary 66c8900ef494bfaf1b09c066d7cf7bb73c0652e0626eccc2ef402f36e611fc97 Borrow the UTF-8 string selected by source_bytes after validating the compiler generation tag.
     fn source(tag: &str) -> Option<&str> {
-        let source = tag.strip_prefix("lean-modules-")?.get(..40)?;
-        addressed_tag(
-            format!("lean-modules-{source}").as_bytes(),
-            source.as_bytes(),
-            false,
-        )
-        .then_some(source)
-    }
-
-    fn shard_tag(tag: &str) -> bool {
-        if source(tag).is_none() {
-            return false;
-        }
-        let suffix = &tag[53..];
-        suffix.is_empty()
-            || suffix.strip_prefix("-part-").is_some_and(|part| {
-                !part.starts_with('0')
-                    && part != "1"
-                    && !part.is_empty()
-                    && part.bytes().all(|byte| byte.is_ascii_digit())
-            })
+        std::str::from_utf8(source_bytes(tag.as_bytes())?).ok()
     }
 
     fn uploaded(asset: Option<&Value>) -> bool {
         asset.is_some_and(|asset| asset["state"] == "uploaded")
     }
 
+    // verus-boundary 7642de9ab512376ff8ccedfc3bd23ee81d4bb081ad6234defa5aa3f1ea6c8ff5 Read the JSON digest string and expose the ASCII slice selected by digest_bytes.
     pub(crate) fn digest(asset: &Value) -> Option<&str> {
         let raw = asset["digest"].as_str()?;
-        let digest = raw.strip_prefix("sha256:").unwrap_or(raw);
-        (digest.len() == 64
-            && digest
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-        .then_some(digest)
+        std::str::from_utf8(digest_bytes(raw.as_bytes())?).ok()
     }
 
     fn write_output(name: &str, value: &str) -> Result<()> {
