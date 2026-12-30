@@ -3671,6 +3671,311 @@ fn match_selected<V: ReleaseRow, L: LocalOutput<V>>(io: &L, trace: bool) -> Rest
     compare_existing::<V, L>(io, dir, trace)
 }
 
+// Keys use native Path equality (for example, "lib/./A" equals "lib/A").
+// Values retain the source spelling. Insertion on a duplicate overwrites
+// its value even though this particular restore will then be rejected.
+type ManifestIter<'a, V> = std::collections::btree_map::Iter<'a, String, V>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type OverlayMap = Map<Seq<u8>, PathText>;
+type OverlayStep<V> = (OverlayMap, RestoreResult<V, ()>);
+type ManifestRows<'a,V> = Seq<(&'a String,&'a V)>;
+
+trait OverlayPaths: MemberFile + ReleaseRow {
+    type Paths;
+    type Relative: ?Sized;
+    type Target;
+    spec fn mappings(paths:&Self::Paths) -> OverlayMap;
+    spec fn key(path:&str) -> Seq<u8>;
+    spec fn full(path:&str) -> &Self::Relative;
+    spec fn suffix<'a>(path:&'a str,primary:&str) -> RestoreResult<Self,&'a Self::Relative>;
+    spec fn destination(overlay:&str,relative:&Self::Relative) -> Self::Target;
+    spec fn target_key(target:&Self::Target) -> Seq<u8>;
+    spec fn members(rows:&Materialized<Self>) -> ManifestRows<Self>;
+    spec fn remaining<'a>(iter:&ManifestIter<'a,Self>) -> ManifestRows<'a,Self>;
+
+    fn build_path(&self) -> (out:RestoreResult<Self,&str>) ensures
+        out==match self.at("build"@).text() {
+            Some(s)=>Ok(s), None=>Err(Self::diagnostic("invalid build"@)),
+        };
+    fn same_path(a:&str,b:&str) -> (out:bool) ensures out==(Self::key(a)==Self::key(b));
+    fn as_path(path:&str) -> (out:&Self::Relative) ensures out==Self::full(path);
+    fn strip<'a>(path:&'a str,primary:&str) -> (r:RestoreResult<Self,&'a Self::Relative>)
+        ensures r==Self::suffix(path,primary);
+    fn join_path(overlay:&str,relative:&Self::Relative) -> (out:Self::Target)
+        ensures out==Self::destination(overlay,relative);
+    fn same_target(target:&Self::Target,path:&str) -> (r:bool)
+        ensures r==(Self::target_key(target)==Self::key(path));
+    fn replace(paths:&mut Self::Paths,target:Self::Target,path:&str) -> (replaced:bool)
+        ensures replaced==Self::mappings(old(paths)).contains_key(Self::target_key(&target)),
+            Self::mappings(final(paths))==Self::mappings(old(paths)).insert(Self::target_key(&target),path@);
+    fn no_targets(paths:&Self::Paths) -> (r:bool) ensures r==(Self::mappings(paths)==Map::empty());
+    fn occupied(paths:&Self::Paths,path:&str) -> (r:bool)
+        ensures r==Self::mappings(paths).contains_key(Self::key(path));
+    fn manifest_rows(rows:&Materialized<Self>) -> (it:ManifestIter<'_,Self>)
+        ensures Self::remaining(&it)==Self::members(rows), manifest_order(rows,Self::remaining(&it));
+    fn member<'a>(it:&mut ManifestIter<'a,Self>) -> (out:Option<(&'a String,&'a Self)>)
+        ensures match out {
+            None=>Self::remaining(old(it)).len()==0,
+            Some(row)=>Self::remaining(old(it)).len()>0 && row==Self::remaining(old(it))[0] &&
+                Self::remaining(final(it))==Self::remaining(old(it)).drop_first(),
+        };
+}
+spec fn manifest_order<V>(rows:&Materialized<V>,items:ManifestRows<V>) -> bool {
+    &&& rows@.dom()==items.map_values(|pair:(&String,&V)| *pair.0).to_set()
+    &&& forall|i:int| 0<=i<items.len() ==> rows@[*items[i].0]==*(#[trigger] items[i]).1
+    &&& forall|i:int,j:int| 0<=i<j<items.len() ==>
+        (#[trigger] items[i]).0@ != (#[trigger] items[j]).0@ &&
+        crate::compiler_keys::runtime::before(items[i].0@,items[j].0@)
+}
+spec fn mapped_file<V:OverlayPaths>(
+    prior:OverlayMap,primary:&str,overlay:&str,file:&V,
+) -> OverlayStep<V> {
+    let collision=Err(V::diagnostic("overlapping shared compiler outputs"@));
+    match file.text() {
+        None=>(prior,Err(V::diagnostic("invalid staged path"@))),
+        Some(path)=>{
+            let part=if V::key(primary)==V::key(".") {Ok(V::full(path))} else {V::suffix(path,primary)};
+            match part {
+                Err(e)=>(prior,Err(e)),
+                Ok(relative)=>{
+                    let target=V::target_key(&V::destination(overlay,relative));
+                    if target==V::key(path) {(prior,collision)}
+                    else {(prior.insert(target,path@),if prior.contains_key(target) {collision} else {Ok(())})}
+                }
+            }
+        }
+    }
+}
+spec fn mapped_files<V:OverlayPaths>(
+    prior:OverlayMap,primary:&str,overlay:&str,items:Seq<V>,
+) -> OverlayStep<V> decreases items.len() {
+    if items.len()==0 {(prior,Ok(()))}
+    else {
+        let (next,r)=mapped_file(prior,primary,overlay,&items[0]);
+        match r {
+            Err(e)=>(next,Err(e)),
+            Ok(())=>mapped_files(next,primary,overlay,items.drop_first()),
+        }
+    }
+}
+spec fn mapped_build<V:OverlayPaths>(
+    prior:OverlayMap,primary:&str,build:&V,files:&V,
+) -> OverlayStep<V> {
+    match build.text() {
+        None=>(prior,Err(V::diagnostic("invalid shared build"@))),
+        Some(overlay)=>if V::key(overlay)==V::key(primary) || V::key(overlay)==V::key(".") {
+            (prior,Err(V::diagnostic("shared compiler output overlaps ordinary build"@)))
+        } else {match files.list() {
+            None=>(prior,Err(V::diagnostic("missing staged paths"@))),
+            Some(items)=>mapped_files(prior,primary,overlay,items@),
+        }}
+    }
+}
+spec fn mapped_builds<V:OverlayPaths>(
+    prior:OverlayMap,primary:&str,builds:Seq<V>,files:&V,
+) -> OverlayStep<V> decreases builds.len() {
+    if builds.len()==0 {(prior,Ok(()))}
+    else {
+        let (next,r)=mapped_build(prior,primary,&builds[0],files);
+        match r {
+            Err(e)=>(next,Err(e)),
+            Ok(())=>mapped_builds(next,primary,builds.drop_first(),files),
+        }
+    }
+}
+spec fn mapped_module<V:OverlayPaths>(prior:OverlayMap,module:&V,files:&V) -> OverlayStep<V> {
+    match module.at("build"@).text() {
+        None=>(prior,Err(V::diagnostic("invalid build"@))),
+        Some(primary)=>match module.at("shared_builds"@).list() {
+            None=>(prior,Err(V::diagnostic("missing shared builds"@))),
+            Some(builds)=>mapped_builds(prior,primary,builds@,files),
+        }
+    }
+}
+spec fn disjoint_files<V:OverlayPaths>(paths:OverlayMap,files:Seq<V>) -> RestoreResult<V,()>
+    decreases files.len()
+{
+    if files.len()==0 { Ok(()) }
+    else { match files[0].text() {
+        None=>Err(V::diagnostic("invalid compiler path"@)),
+        Some(path)=>if paths.contains_key(V::key(path)) {
+            Err(V::diagnostic("shared target is an ordinary compiler output"@))
+        } else {disjoint_files(paths,files.drop_first())},
+    }}
+}
+spec fn disjoint_members<V:OverlayPaths>(paths:OverlayMap,items:ManifestRows<V>) -> RestoreResult<V,()>
+    decreases items.len()
+{
+    if items.len()==0 { Ok(()) }
+    else {match items[0].1.at("paths"@).list() {
+        None=>Err(V::diagnostic("missing compiler paths"@)),
+        Some(files)=>match disjoint_files(paths,files@){
+            Err(e)=>Err(e), Ok(())=>disjoint_members(paths,items.drop_first()),
+        }
+    }}
+}
+spec fn checked_overlays<V:OverlayPaths>(paths:OverlayMap,manifest:&Materialized<V>) -> RestoreResult<V,()> {
+    if paths==Map::empty() {Ok(())} else {disjoint_members(paths,V::members(manifest))}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait OverlayPaths: MemberFile + ReleaseRow {
+    type Paths;
+    type Relative: ?Sized;
+    type Target;
+    fn build_path(&self) -> RestoreResult<Self, &str>;
+    fn same_path(a: &str, b: &str) -> bool;
+    fn as_path(path: &str) -> &Self::Relative;
+    fn strip<'a>(path: &'a str, primary: &str) -> RestoreResult<Self, &'a Self::Relative>;
+    fn join_path(overlay: &str, relative: &Self::Relative) -> Self::Target;
+    fn same_target(target: &Self::Target, path: &str) -> bool;
+    fn replace(paths: &mut Self::Paths, target: Self::Target, path: &str) -> bool;
+    fn no_targets(paths: &Self::Paths) -> bool;
+    fn occupied(paths: &Self::Paths, path: &str) -> bool;
+    fn manifest_rows(rows: &Materialized<Self>) -> ManifestIter<'_, Self>;
+    fn member<'a>(it: &mut ManifestIter<'a, Self>) -> Option<(&'a String, &'a Self)>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (V::mappings(final(paths)),out)==mapped_file(V::mappings(old(paths)),primary,overlay,file),
+))]
+fn map_overlay_file<V: OverlayPaths>(
+    paths: &mut V::Paths, primary: &str, overlay: &str, file: &V,
+) -> RestoreResult<V, ()> {
+    let Some(path) = file.as_text() else { return Err(V::problem("invalid staged path")) };
+    let relative = if V::same_path(primary, ".") {
+        V::as_path(path)
+    } else {
+        V::strip(path, primary)?
+    };
+    let target = V::join_path(overlay, relative);
+    if V::same_target(&target, path) || V::replace(paths, target, path) {
+        return Err(V::problem("overlapping shared compiler outputs"));
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (V::mappings(final(paths)),out)==mapped_build(V::mappings(old(paths)),primary,build,files),
+))]
+fn map_overlay_build<V: OverlayPaths>(
+    paths: &mut V::Paths, primary: &str, build: &V, files: &V,
+) -> RestoreResult<V, ()> {
+    let Some(overlay) = build.as_text() else { return Err(V::problem("invalid shared build")) };
+    if !distinct_overlay(V::same_path(overlay, primary), V::same_path(overlay, ".")) {
+        return Err(V::problem("shared compiler output overlaps ordinary build"));
+    }
+    let Some(items) = files.array() else { return Err(V::problem("missing staged paths")) };
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(items@.skip(0)==items@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=items.len(),
+            mapped_build(V::mappings(old(paths)),primary,build,files)
+                ==mapped_files(V::mappings(paths),primary,overlay,items@.skip(i as int)),
+        decreases items.len()-i,
+    ))]
+    while i < items.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=items@.skip(i as int);
+            assert(left[0]==items@[i as int]);
+            assert(left.drop_first()==items@.skip(i as int+1));
+        }
+        map_overlay_file(paths, primary, overlay, &items[i])?;
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (V::mappings(final(overlays)),out)==mapped_module(V::mappings(old(overlays)),module,files),
+))]
+fn add_overlays<V: OverlayPaths>(
+    overlays: &mut V::Paths, module: &V, files: &V,
+) -> RestoreResult<V, ()> {
+    let primary = module.build_path()?;
+    let Some(builds) = module.get_field("shared_builds").array() else {
+        return Err(V::problem("missing shared builds"));
+    };
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(builds@.skip(0)==builds@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=builds.len(),
+            mapped_module(V::mappings(old(overlays)),module,files)
+                ==mapped_builds(V::mappings(overlays),primary,builds@.skip(i as int),files),
+        decreases builds.len()-i,
+    ))]
+    while i < builds.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=builds@.skip(i as int);
+            assert(left[0]==builds@[i as int]);
+            assert(left.drop_first()==builds@.skip(i as int+1));
+        }
+        map_overlay_build(overlays, primary, &builds[i], files)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==disjoint_files(V::mappings(overlays),files@),
+))]
+fn check_overlay_files<V: OverlayPaths>(overlays: &V::Paths, files: &[V]) -> RestoreResult<V, ()> {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(files@.skip(0)==files@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=files.len(),
+            disjoint_files(V::mappings(overlays),files@)
+                ==disjoint_files(V::mappings(overlays),files@.skip(i as int)),
+        decreases files.len()-i,
+    ))]
+    while i < files.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=files@.skip(i as int);
+            assert(left[0]==files@[i as int]);
+            assert(left.drop_first()==files@.skip(i as int+1));
+        }
+        let Some(path) = files[i].as_text() else { return Err(V::problem("invalid compiler path")) };
+        if V::occupied(overlays, path) {
+            return Err(V::problem("shared target is an ordinary compiler output"));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==checked_overlays(V::mappings(overlays),manifest),
+))]
+fn check_overlays<V: OverlayPaths>(
+    overlays: &V::Paths, manifest: &Materialized<V>,
+) -> RestoreResult<V, ()> {
+    if V::no_targets(overlays) {
+        return Ok(());
+    }
+    let mut items = V::manifest_rows(manifest);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant checked_overlays(V::mappings(overlays),manifest)
+            ==disjoint_members(V::mappings(overlays),V::remaining(&items)),
+        decreases V::remaining(&items).len(),
+    ))]
+    loop {
+        let Some((_, member)) = V::member(&mut items) else { return Ok(()) };
+        let Some(files) = member.get_field("paths").array() else {
+            return Err(V::problem("missing compiler paths"));
+        };
+        check_overlay_files(overlays, files)?;
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -8409,50 +8714,158 @@ pub mod runtime {
         copied
     }
 
-    fn add_overlays(
-        overlays: &mut BTreeMap<PathBuf, PathBuf>,
-        module: &Value,
-        files: &Value,
-    ) -> Result<()> {
-        let primary = std::path::Path::new(field(module, "build")?);
-        for overlay in module["shared_builds"]
-            .as_array()
-            .ok_or("missing shared builds")?
-        {
-            let overlay = std::path::Path::new(overlay.as_str().ok_or("invalid shared build")?);
-            if !distinct_overlay(overlay == primary, overlay == std::path::Path::new(".")) {
-                return Err("shared compiler output overlaps ordinary build".into());
-            }
-            for item in files.as_array().ok_or("missing staged paths")? {
-                let path = std::path::Path::new(item.as_str().ok_or("invalid staged path")?);
-                let relative = if primary == std::path::Path::new(".") {
-                    path
-                } else {
-                    path.strip_prefix(primary)?
-                };
-                let target = overlay.join(relative);
-                if target == path || overlays.insert(target, path.to_owned()).is_some() {
-                    return Err("overlapping shared compiler outputs".into());
-                }
+    impl OverlayPaths for Value {
+        type Paths = BTreeMap<PathBuf, PathBuf>;
+        type Relative = std::path::Path;
+        type Target = PathBuf;
+        // verus-boundary 6fbcfbfc08b1bd3b53e6e72a92a15e57af4aaf004389acfb3c25d4e66aeb2c8e Use the existing serde_json field decoder for build and its original error.
+        fn build_path(&self) -> Result<&str> {
+            field(self, "build")
+        }
+        // verus-boundary 12c208375d83ef56066b3895267a6b19f5486f431846c877acedb90015f2bab8 Compare the supplied build roots using native Path component equality.
+        fn same_path(a: &str, b: &str) -> bool {
+            std::path::Path::new(a) == std::path::Path::new(b)
+        }
+        // verus-boundary b4a01d275421099b1211dbbed8e4f1dd35b1063f4f81458a5b885cfd9cad11a4 Borrow the original UTF-8 source as a native Path.
+        fn as_path(path: &str) -> &std::path::Path {
+            std::path::Path::new(path)
+        }
+        // verus-boundary 0aa891477cb66cf59f5a52cff73bea632503f642964139b722e278443bd4eda3 Forward Path::strip_prefix with its component-based comparison and exact StripPrefixError.
+        fn strip<'a>(path: &'a str, primary: &str) -> Result<&'a std::path::Path> {
+            Ok(std::path::Path::new(path).strip_prefix(primary)?)
+        }
+        // verus-boundary 545ad1adca659d37f787410bf5b8d46462e285a45bf0cbcb7b6a19cd2eabed9d Join the original overlay and chosen relative path using std::path semantics.
+        fn join_path(overlay: &str, relative: &std::path::Path) -> PathBuf {
+            std::path::Path::new(overlay).join(relative)
+        }
+        // verus-boundary 931a5a9a09955ac8ffd9d7ac553afc93f4350d4891657329135bb910419d51a7 Compare the joined PathBuf and the original path by native path components.
+        fn same_target(target: &PathBuf, path: &str) -> bool {
+            target == std::path::Path::new(path)
+        }
+        // verus-boundary 0928ac57a18397887a866a9af3bd17f248d1c767b1f29ffb2c2983c4532fdca3 Observe the previous entry from BTreeMap::insert after storing the original source path.
+        fn replace(paths: &mut Self::Paths, target: PathBuf, path: &str) -> bool {
+            paths
+                .insert(target, std::path::Path::new(path).to_owned())
+                .is_some()
+        }
+        // verus-boundary 8fbdc6e0dbb5a84656c4cccdc9086c061b51ab392d9be29d9b18b68e982fc36f Read the native ordered map's emptiness predicate.
+        fn no_targets(paths: &Self::Paths) -> bool {
+            paths.is_empty()
+        }
+        // verus-boundary d197500fdd8056af6fe135d6fb5112fbf8543da55893b234841da05931430b1c Query the native ordered map using the borrowed Path key.
+        fn occupied(paths: &Self::Paths, path: &str) -> bool {
+            paths.contains_key(std::path::Path::new(path))
+        }
+        // verus-boundary d14f4c9f33ab134cc98fc1639e5da5aa4fa209e220b9f583bfbf2f3e6207b026 Borrow the original manifest in BTreeMap key order for both shared-output passes.
+        fn manifest_rows(rows: &Materialized<Self>) -> ManifestIter<'_, Self> {
+            rows.iter()
+        }
+        // verus-boundary ab820ede9c9f22f94d15e156cc0054483925500ec284c22db280a8085c7d04b7 Expose the next borrowed name and member from the ordered manifest iterator.
+        fn member<'a>(it: &mut ManifestIter<'a, Self>) -> Option<(&'a String, &'a Self)> {
+            it.next()
+        }
+    }
+
+    #[test]
+    fn worker_archive_overlay_paths_and_first_error() -> Result<()> {
+        let mut rows = BTreeMap::new();
+        let regular = json!({"build":"pkg","shared_builds":["shared","copy"]});
+        for (module, paths, message) in [
+            (json!({}), Value::Null, "invalid build"),
+            (json!({"build":"."}), Value::Null, "missing shared builds"),
+            (
+                json!({"build":".","shared_builds":[null]}),
+                json!([]),
+                "invalid shared build",
+            ),
+            (
+                json!({"build":"pkg","shared_builds":["pkg/./"]}),
+                Value::Null,
+                "shared compiler output overlaps ordinary build",
+            ),
+            (
+                json!({"build":"pkg","shared_builds":["."]}),
+                json!([null]),
+                "shared compiler output overlaps ordinary build",
+            ),
+            (regular.clone(), Value::Null, "missing staged paths"),
+            (regular.clone(), json!([null]), "invalid staged path"),
+            (
+                json!({"build":".","shared_builds":["shared"]}),
+                json!(["/absolute"]),
+                "overlapping shared compiler outputs",
+            ),
+        ] {
+            assert_eq!(
+                add_overlays(&mut rows, &module, &paths)
+                    .unwrap_err()
+                    .to_string(),
+                message
+            );
+            assert!(rows.is_empty());
+        }
+        add_overlays(
+            &mut rows,
+            &json!({"build":".","shared_builds":[]}),
+            &Value::Null,
+        )?;
+        let err = add_overlays(&mut rows, &regular, &json!(["pkg2/lib/A.olean"])).unwrap_err();
+        assert!(err.downcast_ref::<std::path::StripPrefixError>().is_some());
+        assert!(rows.is_empty());
+        add_overlays(
+            &mut rows,
+            &regular,
+            &json!(["pkg/lib/A.olean", "pkg/ir/A.c"]),
+        )?;
+        assert_eq!(rows.len(), 4);
+        for prefix in ["shared", "copy"] {
+            for name in ["lib/A.olean", "ir/A.c"] {
+                assert_eq!(
+                    rows[&PathBuf::from(prefix).join(name)],
+                    PathBuf::from("pkg").join(name)
+                );
             }
         }
+        // A duplicate replaces the old value before the original error is returned.
+        let root = json!({"build":".","shared_builds":["shared","late"]});
+        let err = add_overlays(&mut rows, &root, &json!(["lib/A.olean", null])).unwrap_err();
+        assert_eq!(err.to_string(), "overlapping shared compiler outputs");
+        assert_eq!(
+            rows[&PathBuf::from("shared/lib/A.olean")],
+            PathBuf::from("lib/A.olean")
+        );
+        assert_eq!(rows.len(), 4);
+        let err = add_overlays(&mut rows, &root, &json!(["other", null])).unwrap_err();
+        assert_eq!(err.to_string(), "invalid staged path");
+        assert_eq!(rows[&PathBuf::from("shared/other")], PathBuf::from("other"));
+        assert!(!rows.contains_key(&PathBuf::from("late/other")));
         Ok(())
     }
 
-    fn check_overlays(
-        overlays: &BTreeMap<PathBuf, PathBuf>,
-        manifest: &BTreeMap<String, Value>,
-    ) -> Result<()> {
-        if !overlays.is_empty() {
-            for member in manifest.values() {
-                for file in member["paths"].as_array().ok_or("missing compiler paths")? {
-                    let path = std::path::Path::new(file.as_str().ok_or("invalid compiler path")?);
-                    if overlays.contains_key(path) {
-                        return Err("shared target is an ordinary compiler output".into());
-                    }
-                }
-            }
-        }
+    #[test]
+    fn worker_archive_overlay_manifest_order() -> Result<()> {
+        let mut manifest = BTreeMap::from([("Z".to_owned(), json!({}))]);
+        let mut rows = BTreeMap::new();
+        check_overlays(&rows, &manifest)?;
+        rows.insert(PathBuf::from("shared/lib/A"), PathBuf::from("lib/A"));
+        assert_eq!(
+            check_overlays(&rows, &manifest).unwrap_err().to_string(),
+            "missing compiler paths"
+        );
+        manifest.insert("A".to_owned(), json!({"paths":[false,"shared/lib/A"]}));
+        assert_eq!(
+            check_overlays(&rows, &manifest).unwrap_err().to_string(),
+            "invalid compiler path"
+        );
+        manifest.insert("A".to_owned(), json!({"paths":["shared/./lib/A",false]}));
+        assert_eq!(
+            check_overlays(&rows, &manifest).unwrap_err().to_string(),
+            "shared target is an ordinary compiler output"
+        );
+        manifest.insert("A".to_owned(), json!({"paths":["lib/A"]}));
+        manifest.insert("Z".to_owned(), json!({"paths":[]}));
+        check_overlays(&rows, &manifest)?;
+        assert_eq!(rows.len(), 1);
         Ok(())
     }
 
