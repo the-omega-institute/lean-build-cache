@@ -417,24 +417,68 @@ fn list<S: Decoder, G: Git<S>>(
     receive::<S>(paths, &out, indexed, links)
 }
 
+const WRONG_ROOT: &str = "report workspace requires the Git checkout root";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn snapshot<S:Entries>(r:Checked<S,Paths>)->Checked<S,Table>{
+    match r{Err(e)=>Err(e),Ok(paths)=>Ok(paths.deep_view())}
+}
+spec fn inventory_result<S:Decoder,G:Git<S>>(g:G,patterns:Seq<Text>,links:bool)->(G,Checked<S,Table>){
+    let (g,prefix)=g.invoked("git"@,seq!["rev-parse"@,"--show-prefix"@],seq![]);
+    match prefix{
+        Err(e)=>(g,Err(e)),
+        Ok(out)=>if !root(&out){(g,Err(S::message(WRONG_ROOT@)))}else{
+            let (g,index,r)=listed::<S,G>(g,Map::empty(),patterns,true,links);
+            match r{
+                Err(e)=>(g,Err(e)),
+                Ok(())=>{
+                    let (g,all,r)=listed::<S,G>(g,index,patterns,false,links);
+                    (g,match r{Err(e)=>Err(e),Ok(())=>Ok(all)})
+                }
+            }
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(git),snapshot::<S>(r))==inventory_result::<S,G>(*old(git),patterns.deep_view(),links)
+))]
+fn collect_paths<S: Decoder, G: Git<S>>(
+    git: &mut G,
+    patterns: &[&str],
+    links: bool,
+) -> Checked<S, Paths> {
+    let args = ["rev-parse", "--show-prefix"];
+    let flags = args.as_slice();
+    let empty: [&str; 0] = [];
+    let none = empty.as_slice();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::assert_seqs_equal!(flags.deep_view(),seq!["rev-parse"@,"--show-prefix"@]);
+        vstd::assert_seqs_equal!(none.deep_view(),Seq::<Text>::empty());
+    }
+    let prefix = git.output("git", flags, none)?;
+    if !checkout_root(&prefix) {
+        return Err(S::error(WRONG_ROOT));
+    }
+    let mut paths = Paths::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(paths);
+        vstd::assert_maps_equal!(paths.deep_view(),Table::empty(),key=>{});
+    }
+    list::<S, _>(git, &mut paths, patterns, true, links)?;
+    list::<S, _>(git, &mut paths, patterns, false, links)?;
+    Ok(paths)
+}
+
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary dd7563ae809a4557df15340956513b8678b71e57049dfe8ebd6ff7bd64e874eb Forward the original patterns and symlink policy to the verified inventory with the native Git command runner.
 pub fn inventory(
     patterns: &[&str],
     allow_links: bool,
 ) -> Result<std::collections::BTreeMap<String, Option<String>>, Box<dyn std::error::Error>> {
-    use std::process::Command;
-
-    let prefix = Command::new("git")
-        .args(["rev-parse", "--show-prefix"])
-        .output()?;
-    if !checkout_root(&reply_from(prefix)) {
-        return Err("report workspace requires the Git checkout root".into());
-    }
-    let mut paths = std::collections::BTreeMap::new();
-    for indexed in [true, false] {
-        list::<Native, _>(&mut Native, &mut paths, patterns, indexed, allow_links)?;
-    }
-    Ok(paths)
+    collect_paths::<Native, _>(&mut Native, patterns, allow_links)
 }
 
 #[cfg(test)]
@@ -722,5 +766,96 @@ mod tests {
             ]
         );
         assert!(paths.is_empty());
+    }
+    #[test]
+    fn inventory_checks_root_then_index_then_others_and_returns_the_ordered_union() {
+        let mut git = Mock::default();
+        git.replies.extend([
+            Ok(reply(true, b"\n")),
+            Ok(reply(true, b"100755 oid 0\tZ\x00100644 id 0\tD5/A.lean\0")),
+            Ok(reply(true, b"Z\0A\0A\0a\0")),
+        ]);
+        let patterns = ["D5", "Trureturing.lean", ":(glob)Meta/*", "Reg"];
+        let paths = collect_paths::<Native, _>(&mut git, &patterns, false).unwrap();
+        assert_eq!(git.calls.len(), 3);
+        assert_eq!(git.calls[0], ["rev-parse", "--show-prefix"]);
+        assert_eq!(&git.calls[1][4..6], ["--stage", "--"]);
+        assert_eq!(&git.calls[1][6..], patterns);
+        assert_eq!(
+            &git.calls[2][4..7],
+            ["--others", "--exclude-standard", "--"]
+        );
+        assert_eq!(&git.calls[2][7..], patterns);
+        assert_eq!(paths["Z"].as_deref(), Some("100755"));
+        assert_eq!(paths["D5/A.lean"].as_deref(), Some("100644"));
+        assert_eq!(paths["a"], None);
+        assert_eq!(
+            paths.into_keys().collect::<Vec<_>>(),
+            ["A", "D5/A.lean", "Z", "a"]
+        );
+    }
+    #[test]
+    fn inventory_rejects_bad_prefix_or_bad_index_without_another_command() {
+        for first in [reply(true, b"sub/\n"), reply(false, b"\n")] {
+            let mut git = Mock::default();
+            git.replies.push_back(Ok(first));
+            let err = collect_paths::<Native, _>(&mut git, &["A"], false).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "report workspace requires the Git checkout root"
+            );
+            assert_eq!(git.calls.len(), 1);
+        }
+        for (out, msg) in [
+            (reply(false, b"bad"), "failure:�\n"),
+            (
+                reply(true, b"120000 h 0\tlink\0"),
+                "unsupported index entry: link",
+            ),
+            (reply(true, b"invalid\0"), "invalid Git entry"),
+        ] {
+            let mut git = Mock::default();
+            git.replies.extend([Ok(reply(true, b"\n")), Ok(out)]);
+            assert_eq!(
+                collect_paths::<Native, _>(&mut git, &[], false)
+                    .unwrap_err()
+                    .to_string(),
+                msg
+            );
+            assert_eq!(git.calls.len(), 2);
+        }
+    }
+    #[test]
+    fn inventory_keeps_spawn_or_last_list_errors_and_honors_explicit_link_permission() {
+        for at in 0..3 {
+            let mut git = Mock::default();
+            for data in [b"\n".as_slice(), b"120000 h 0\tlink\0"]
+                .into_iter()
+                .take(at)
+            {
+                git.replies.push_back(Ok(reply(true, data)));
+            }
+            git.replies.push_back(Err("spawn".into()));
+            assert_eq!(
+                collect_paths::<Native, _>(&mut git, &[], true)
+                    .unwrap_err()
+                    .to_string(),
+                "spawn"
+            );
+            assert_eq!(git.calls.len(), at + 1);
+        }
+        let mut git = Mock::default();
+        git.replies.extend([
+            Ok(reply(true, b"\n")),
+            Ok(reply(true, b"120000 h 0\tlink\0")),
+            Ok(reply(true, b"../bad\0")),
+        ]);
+        assert_eq!(
+            collect_paths::<Native, _>(&mut git, &[], true)
+                .unwrap_err()
+                .to_string(),
+            "invalid Git path"
+        );
+        assert_eq!(git.calls.len(), 3);
     }
 }
