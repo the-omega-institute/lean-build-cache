@@ -288,6 +288,224 @@ fn read_index<V: Receipt, L: Lookup<V>>(
     authenticate(index, meta, lookup, repo, branch)
 }
 
+struct Artifact<'a> {
+    key: &'a str,
+    volume: &'a str,
+    sha: &'a str,
+    start: u64,
+    size: u64,
+    end: u64,
+    deps: Vec<&'a str>,
+    paths: Vec<&'a str>,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Table:Receipt{
+    type Object;
+    spec fn number(&self)->Option<u64>;
+    spec fn object(&self)->Option<&Self::Object>;
+    spec fn member(m:&Self::Object,k:Text)->Option<&Self>;
+    spec fn distinct(xs:Seq<&str>)->nat;
+    fn uint(&self)->(r:Option<u64>) ensures r==self.number();
+    fn table(&self)->(r:Option<&Self::Object>) ensures r==self.object();
+    fn get<'a>(m:&'a Self::Object,k:&str)->(r:Option<&'a Self>) ensures r==Self::member(m,k@);
+    fn count_distinct(xs:&[&str])->(n:usize) ensures n==Self::distinct(xs@);
+}
+spec fn item<'a,V:Table>(row:&'a V,name:Text,volumes:&V::Object,a:Artifact<'a>)->bool{
+    address(&row.field("key"@))==Some(a.key) &&
+    address(&row.field("volume"@))==Some(a.volume) &&
+    address(&row.field("sha256"@))==Some(a.sha) &&
+    row.field("offset"@).number()==Some(a.start) && row.field("bytes"@).number()==Some(a.size) &&
+    (V::member(volumes,a.volume@) matches Some(v) && v.number() matches Some(n) &&
+        0<a.size && a.start+a.size==a.end && a.end<=n<=1610612736) &&
+    list(&row.field("deps"@))==Some(a.deps@) && V::distinct(a.deps@)==a.deps@.len() &&
+    (list(&row.field("paths"@)) matches Some(paths) && paths.len()>0 && a.paths@==V::sorted(paths)) &&
+    name.len()>0
+}
+spec fn available<V:Table>(row:&V,name:Text,volumes:&V::Object)->bool{
+    let vol=address(&row.field("volume"@));
+    let offset=row.field("offset"@).number();
+    let size=row.field("bytes"@).number();
+    let deps=list(&row.field("deps"@));
+    let paths=list(&row.field("paths"@));
+    address(&row.field("key"@)).is_some() && vol.is_some() && address(&row.field("sha256"@)).is_some() &&
+    offset.is_some() && size.is_some() && size.unwrap()>0 &&
+    (V::member(volumes,vol.unwrap()@) matches Some(v) && v.number() matches Some(n) &&
+        offset.unwrap()+size.unwrap()<=n<=1610612736) &&
+    deps.is_some() && V::distinct(deps.unwrap())==deps.unwrap().len() &&
+    paths.is_some() && paths.unwrap().len()>0 && name.len()>0
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Table: Receipt {
+    type Object;
+    fn uint(&self) -> Option<u64>;
+    fn table(&self) -> Option<&Self::Object>;
+    fn get<'a>(m: &'a Self::Object, k: &str) -> Option<&'a Self>;
+    fn count_distinct(xs: &[&str]) -> usize;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out.is_some()==available(row,name@,volumes),
+    out matches Some(a) ==> item(row,name@,volumes,a),
+))]
+fn artifact<'a, V: Table>(name: &str, row: &'a V, volumes: &V::Object) -> Option<Artifact<'a>> {
+    let key = digest(row.at("key"))?;
+    let volume = digest(row.at("volume"))?;
+    let sha = digest(row.at("sha256"))?;
+    let start = row.at("offset").uint()?;
+    let size = row.at("bytes").uint()?;
+    let end = extent(start, size, V::get(volumes, volume)?.uint()?)?;
+    let deps = strings(row.at("deps"))?;
+    let mut paths = strings(row.at("paths"))?;
+    if name.is_empty() || paths.is_empty() || V::count_distinct(&deps) != deps.len() {
+        return None;
+    }
+    V::sort(&mut paths);
+    Some(Artifact {
+        key,
+        volume,
+        sha,
+        start,
+        size,
+        end,
+        deps,
+        paths,
+    })
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {struct Components<'a>(Ghost<&'a str>);struct Prefixes<'a>(Ghost<&'a str>);}
+#[cfg(not(verus_keep_ghost))]
+type Components<'a> = std::str::Split<'a, char>;
+#[cfg(not(verus_keep_ghost))]
+type Prefixes<'a> = (&'a str, std::str::MatchIndices<'a, char>);
+type Owners<'a> = std::collections::BTreeSet<&'a str>;
+type OwnedPaths<'a, 'b> = std::collections::btree_set::Iter<'a, &'b str>;
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Paths:Table{
+    spec fn split(s:Text)->Seq<Text>;
+    spec fn rest(it:&Components)->Seq<Text>;
+    spec fn ancestors(s:Text)->Seq<Text>;
+    spec fn before(it:&Prefixes)->Seq<Text>;
+    spec fn owners(o:&Owners)->Set<Text>;
+    spec fn paths(o:&Owners)->Seq<Text>;
+    spec fn remaining(it:&OwnedPaths)->Seq<Text>;
+    fn components(s:&str)->(it:Components) ensures Self::rest(&it)==Self::split(s@);
+    fn part<'a>(it:&mut Components<'a>)->(r:Option<&'a str>) ensures
+        match r{None=>Self::rest(old(it)).len()==0,
+            Some(p)=>Self::rest(old(it)).len()>0 && Self::rest(old(it))[0]==p@ && Self::rest(final(it))==Self::rest(old(it)).drop_first()};
+    fn prefixes(s:&str)->(it:Prefixes) ensures Self::before(&it)==Self::ancestors(s@);
+    fn prefix<'a>(it:&mut Prefixes<'a>)->(r:Option<&'a str>) ensures
+        match r{None=>Self::before(old(it)).len()==0,
+            Some(p)=>Self::before(old(it)).len()>0 && Self::before(old(it))[0]==p@ && Self::before(final(it))==Self::before(old(it)).drop_first()};
+    fn claim<'a>(o:&mut Owners<'a>,s:&'a str)->(fresh:bool)
+        ensures fresh== !Self::owners(old(o)).contains(s@),Self::owners(final(o))==Self::owners(old(o)).insert(s@);
+    fn contains(o:&Owners,s:&str)->(r:bool) ensures r==Self::owners(o).contains(s@);
+    fn iter<'a,'b>(o:&'a Owners<'b>)->(it:OwnedPaths<'a,'b>) ensures Self::remaining(&it)==Self::paths(o);
+    fn next<'a,'b>(it:&mut OwnedPaths<'a,'b>)->(r:Option<&'b str>) ensures
+        match r{None=>Self::remaining(old(it)).len()==0,
+            Some(p)=>Self::remaining(old(it)).len()>0 && Self::remaining(old(it))[0]==p@ && Self::remaining(final(it))==Self::remaining(old(it)).drop_first()};
+}
+spec fn clean(parts:Seq<Text>)->bool decreases parts.len(){
+    parts.len()==0 || (parts[0].len()>0 && vstd::utf8::encode_utf8(parts[0])!=".".spec_bytes() && vstd::utf8::encode_utf8(parts[0])!="..".spec_bytes() && clean(parts.drop_first()))
+}
+spec fn claimable<V:Paths>(seen:Set<Text>,paths:Seq<&str>)->Option<Set<Text>> decreases paths.len(){
+    if paths.len()==0{Some(seen)}
+    else if !clean(V::split(paths[0]@)) || seen.contains(paths[0]@){None}
+    else{claimable::<V>(seen.insert(paths[0]@),paths.drop_first())}
+}
+spec fn separate(xs:Seq<Text>,owned:Set<Text>)->bool decreases xs.len(){
+    xs.len()==0 || (!owned.contains(xs[0]) && separate(xs.drop_first(),owned))
+}
+spec fn independent<V:Paths>(xs:Seq<Text>,owned:Set<Text>)->bool decreases xs.len(){
+    xs.len()==0 || (separate(V::ancestors(xs[0]),owned) && independent::<V>(xs.drop_first(),owned))
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Paths: Table {
+    fn components(s: &str) -> Components<'_>;
+    fn part<'a>(it: &mut Components<'a>) -> Option<&'a str>;
+    fn prefixes(s: &str) -> Prefixes<'_>;
+    fn prefix<'a>(it: &mut Prefixes<'a>) -> Option<&'a str>;
+    fn claim<'a>(o: &mut Owners<'a>, s: &'a str) -> bool;
+    fn contains(o: &Owners, s: &str) -> bool;
+    fn iter<'a, 'b>(o: &'a Owners<'b>) -> OwnedPaths<'a, 'b>;
+    fn next<'a, 'b>(it: &mut OwnedPaths<'a, 'b>) -> Option<&'b str>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==clean(V::split(s@))))]
+fn valid_path<V: Paths>(s: &str) -> bool {
+    let mut it = V::components(s);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant clean(V::rest(&it))==clean(V::split(s@)),
+        decreases V::rest(&it).len(),
+    ))]
+    loop {
+        let Some(p) = V::part(&mut it) else {
+            return true;
+        };
+        if p.is_empty()
+            || equal_bytes(p.as_bytes(), ".".as_bytes())
+            || equal_bytes(p.as_bytes(), "..".as_bytes())
+        {
+            return false;
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    (if ok{Some(V::owners(final(owners)))}else{None})==claimable::<V>(V::owners(old(owners)),paths@),
+))]
+fn claim_all<'a, V: Paths>(owners: &mut Owners<'a>, paths: &[&'a str]) -> bool {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(paths@.skip(0),paths@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=paths.len(),claimable::<V>(V::owners(owners),paths@.skip(i as int))==claimable::<V>(V::owners(old(owners)),paths@),
+        decreases paths.len()-i,
+    ))]
+    while i < paths.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(paths@.skip(i as int).drop_first(),paths@.skip(i+1));}
+        if !valid_path::<V>(paths[i]) || !V::claim(owners, paths[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==separate(V::ancestors(s@),V::owners(o))))]
+fn no_parent<V: Paths>(s: &str, o: &Owners) -> bool {
+    let mut it = V::prefixes(s);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant separate(V::before(&it),V::owners(o))==separate(V::ancestors(s@),V::owners(o)),
+        decreases V::before(&it).len(),
+    ))]
+    loop {
+        let Some(p) = V::prefix(&mut it) else {
+            return true;
+        };
+        if V::contains(o, p) {
+            return false;
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==independent::<V>(V::paths(o),V::owners(o))))]
+fn separate_paths<V: Paths>(o: &Owners) -> bool {
+    let mut it = V::iter(o);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant independent::<V>(V::remaining(&it),V::owners(o))==independent::<V>(V::paths(o),V::owners(o)),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some(p) = V::next(&mut it) else {
+            return true;
+        };
+        if !no_parent::<V>(p, o) {
+            return false;
+        }
+    }
+}
+
 const LIMIT: u64 = 128 * 1024 * 1024;
 const CHECKPOINT: &str = "generation checkpoint: ";
 #[cfg(verus_keep_ghost)]
@@ -506,6 +724,59 @@ pub(crate) mod runtime {
             s.into()
         }
     }
+    impl Table for Value {
+        type Object = Map<String, Value>;
+        // verus-boundary 6fa5e8db7bd6594963186a712efa0d2b714d48528a35b3914c30cb51f98040a8 Borrow a native unsigned integer from the serde_json value.
+        fn uint(&self) -> Option<u64> {
+            self.as_u64()
+        }
+        // verus-boundary 3325393720fead4de6b2e78a2aa069dec22f46ecdebc1750b8047c95988a9cb0 Observe the native JSON object, if present.
+        fn table(&self) -> Option<&Map<String, Value>> {
+            self.as_object()
+        }
+        // verus-boundary 3aa60240c44cc7f34c515727e91900b80a031db4ed450aac51895520676ad964 Look up the supplied volume name in the native JSON map.
+        fn get<'a>(m: &'a Map<String, Value>, k: &str) -> Option<&'a Self> {
+            m.get(k)
+        }
+        // verus-boundary bfe2d896a8a8e6df83fa58f31b7a4ebaa546bb7de6a17fe82b2517a8d366f6c2 Count distinct strings in the original native BTreeSet.
+        fn count_distinct(xs: &[&str]) -> usize {
+            xs.iter().collect::<BTreeSet<_>>().len()
+        }
+    }
+    impl Paths for Value {
+        // verus-boundary e59756637f0873cef4a2006a2c6d2637a3d52aa3e3d270b7bb51851aa38f20be Borrow the slash-separated components using native str::split.
+        fn components(s: &str) -> Components<'_> {
+            s.split('/')
+        }
+        // verus-boundary 3954156748ef478fa383b3caea392f47692cb4a5c9ee76362efb39053ea88647 Observe one component or exhaustion from the borrowed iterator.
+        fn part<'a>(it: &mut Components<'a>) -> Option<&'a str> {
+            it.next()
+        }
+        // verus-boundary a492b1a0faeeafd487a3384ad8f4fa17d5813ad39f05ca9bd0da08fda1ca8773 Borrow the original string with its slash match iterator.
+        fn prefixes(s: &str) -> Prefixes<'_> {
+            (s, s.match_indices('/'))
+        }
+        // verus-boundary cb43b6b15681e17d629ab5d744a66523b7e10b6214bc1dac8cbbdb9260f84720 Observe the next native slash prefix at the matched byte boundary.
+        fn prefix<'a>(it: &mut Prefixes<'a>) -> Option<&'a str> {
+            it.1.next().map(|(i, _)| &it.0[..i])
+        }
+        // verus-boundary 4298f51d9253022ac25f5c16383ae380efa5677b42502c22b5af72e99ac8a21e Observe the fresh-key flag returned by native BTreeSet insertion.
+        fn claim<'a>(o: &mut Owners<'a>, s: &'a str) -> bool {
+            o.insert(s)
+        }
+        // verus-boundary 1d76e53a38b4383ea2bd5ac550f1a7a953e43802c12d0fb970317e172e132174 Check native membership for a borrowed prefix.
+        fn contains(o: &Owners, s: &str) -> bool {
+            o.contains(s)
+        }
+        // verus-boundary 780b748c54bf5b508bd65cfea6910944b87aa3ae9d1c615ae4810a60cb7055ec Borrow the ordered set iterator over claimed paths.
+        fn iter<'a, 'b>(o: &'a Owners<'b>) -> OwnedPaths<'a, 'b> {
+            o.iter()
+        }
+        // verus-boundary 3cd3063cada0c784221306455b04ad4d703ed80adb87301182a491f6989d2ddb Observe one path from the native set iterator.
+        fn next<'a, 'b>(it: &mut OwnedPaths<'a, 'b>) -> Option<&'b str> {
+            it.next().copied()
+        }
+    }
     fn inventory(index: &Value) -> Option<Inventory<'_>> {
         if !lowercase_hex(index["source"].as_str()?.as_bytes(), 40)
             || index
@@ -514,38 +785,31 @@ pub(crate) mod runtime {
         {
             return None;
         }
-        let rows = index["targets"].as_object()?;
-        let volumes = index["volumes"].as_object()?;
+        let rows = index["targets"].table()?;
+        let volumes = index["volumes"].table()?;
         let mut ranges = BTreeMap::<&str, Vec<(u64, u64)>>::new();
         let mut owners = BTreeSet::new();
         let mut contents = BTreeMap::new();
         let mut graph = BTreeMap::new();
         let mut keys = Vec::new();
         for (name, row) in rows {
-            let key = digest(&row["key"])?;
-            let volume = digest(&row["volume"])?;
-            let sha = digest(&row["sha256"])?;
-            let offset = row["offset"].as_u64()?;
-            let length = row["bytes"].as_u64()?;
-            let end = extent(offset, length, volumes.get(volume)?.as_u64()?)?;
-            let deps = strings(&row["deps"])?;
-            let mut paths = strings(&row["paths"])?;
-            if name.is_empty()
-                || paths.is_empty()
-                || deps.iter().collect::<BTreeSet<_>>().len() != deps.len()
-            {
-                return None;
-            }
-            paths.sort_unstable();
+            let Artifact {
+                key,
+                volume,
+                sha,
+                start: offset,
+                size: length,
+                end,
+                deps,
+                paths,
+            } = artifact(name, row, volumes)?;
             let content = (sha, length, paths.clone());
             if contents.get(key).is_some_and(|prior| prior != &content) {
                 return Some(Inventory::Conflict);
             }
             contents.insert(key, content);
-            for p in paths {
-                if p.split('/').any(|part| matches!(part, "" | "." | "..")) || !owners.insert(p) {
-                    return None;
-                }
+            if !claim_all::<Value>(&mut owners, &paths) {
+                return None;
             }
             ranges.entry(volume).or_default().push((offset, end));
             keys.push(key);
@@ -558,13 +822,8 @@ pub(crate) mod runtime {
                     .collect(),
             );
         }
-        for path in &owners {
-            if path
-                .match_indices('/')
-                .any(|(i, _)| owners.contains(&path[..i]))
-            {
-                return None;
-            }
+        if !separate_paths::<Value>(&owners) {
+            return None;
         }
         if ranges.len() != volumes.len() {
             return None;
@@ -929,6 +1188,77 @@ pub(crate) mod runtime {
             let (code, events) = invoke_files(Ok(meta.to_string().into_bytes()), Ok(bytes));
             assert_eq!(code, 0);
             assert_eq!(events.last(), Some(&format!("stdout {index}\n")));
+        }
+        #[test]
+        fn inventory_checks_original_frame_boundaries_and_rejects_invalid_rows() {
+            let mut index = checkpoint();
+            let volume = "5".repeat(64);
+            for (k, v) in [
+                ("offset", json!(3)),
+                ("bytes", json!(0)),
+                ("offset", json!(u64::MAX)),
+                ("bytes", json!(u64::MAX)),
+                ("key", json!("C".repeat(64))),
+                ("volume", json!("a".repeat(64))),
+                ("sha256", Value::Null),
+                ("paths", json!([])),
+                ("paths", json!([1])),
+                ("deps", json!(["A", "A"])),
+                ("deps", json!([null])),
+            ] {
+                let mut wrong = index.clone();
+                wrong["targets"]["B"][k] = v;
+                assert!(inventory(&wrong).is_none(), "{wrong}");
+            }
+            index["volumes"][&volume] = json!(1_610_612_736u64);
+            index["targets"]["B"]["offset"] = json!(1_610_612_732u64);
+            assert!(matches!(inventory(&index), Some(Inventory::Keys(_))));
+            index["volumes"][&volume] = json!(1_610_612_737u64);
+            assert!(inventory(&index).is_none());
+        }
+        #[test]
+        fn inventory_distinguishes_same_content_in_different_order_from_a_conflict() {
+            let mut index = checkpoint();
+            index["targets"]["A"]["paths"] = json!(["z", "x"]);
+            index["targets"]["B"]["paths"] = json!(["x", "z"]);
+            index["targets"]["B"]["key"] = json!("1".repeat(64));
+            index["targets"]["B"]["sha256"] = json!("a".repeat(64));
+            assert!(
+                inventory(&index).is_none(),
+                "same content but repeated owners"
+            );
+            index["targets"]["B"]["paths"] = json!(["x", ".."]);
+            assert!(
+                matches!(inventory(&index), Some(Inventory::Conflict)),
+                "conflict before path validity"
+            );
+            index["targets"]["B"]["deps"] = json!(["A", "A"]);
+            assert!(
+                inventory(&index).is_none(),
+                "duplicate deps before conflict"
+            );
+        }
+        #[test]
+        fn inventory_rejects_aliased_paths_uncovered_volumes_and_local_cycles() {
+            let index = checkpoint();
+            for path in ["", "/B", "B/", "B//C", "B/./C", "../B", "A", "A/B"] {
+                let mut bad = index.clone();
+                bad["targets"]["B"]["paths"] = json!([path]);
+                assert!(inventory(&bad).is_none(), "{path}");
+            }
+            let mut good = index.clone();
+            good["targets"]["B"]["paths"] = json!(["α/β", "a..b", "A.b"]);
+            assert!(matches!(inventory(&good), Some(Inventory::Keys(_))));
+            good["targets"]["A"]["deps"] = json!(["B"]);
+            assert!(inventory(&good).is_none());
+            let mut extra = index.clone();
+            extra["volumes"]["unused"] = json!(8);
+            assert!(inventory(&extra).is_none());
+            let mut wrong = index;
+            wrong["schema"] = Value::Null;
+            assert!(inventory(&wrong).is_none());
+            wrong["schema"] = json!("lean-cache-generation-v1");
+            assert!(matches!(inventory(&wrong), Some(Inventory::Keys(_))));
         }
         #[test]
         fn unique_rejects_decoded_duplicate_names_before_reading_the_second_value() {
