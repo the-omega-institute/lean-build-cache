@@ -2145,10 +2145,21 @@ pub mod runtime {
     type ReportPairs<'a>=Seq<(&'a String,&'a String)>;
     type InputPairs<'a,V>=Seq<(&'a String,&'a V)>;
     trait ScopeData:KeyData{
+        fn claim_row<'a>(utilities:&'a RowMap<Self>,path:&String)->(r:Option<&'a Self>) ensures r==Self::row_at(utilities,path@);
+        fn has_dependency(graph:&Self::Graph,claim:&str)->(r:bool) ensures r==graph.imports().contains_key(claim@);
+        fn drop_name(rows:&mut Reported,key:&String)->(r:()) ensures final(rows).deep_view()==old(rows).deep_view().remove(key@);
+        fn copy_name(key:&String)->(r:String) ensures r@==key@;
+        fn scope_entries(&mut self)->(r:KeyResult<Self,ScopeInputs>) ensures r==old(self).inputs() && *final(self)==old(self).taken_inputs();
+        fn utility_entries(&mut self)->(r:KeyResult<Self,RowMap<Self>>) ensures r==old(self).utility_values();
+        fn subset_arg(names:Vec<&String>)->(r:String) ensures r@==joined_names(refs(names@));
         fn empty_reports()->(r:Reported) ensures r.deep_view()==Map::empty() && r@==Map::empty();
         fn has_report(map:&Reported,name:&String)->(r:bool) ensures r==map.deep_view().contains_key(name@);
         fn report_names(map:&Reported)->(r:Vec<&String>) ensures r@==Self::report_pairs(map).map_values(|p:(&String,&String)|p.0);
         fn char_count(name:&String)->(r:usize) ensures r==name@.len();
+        spec fn row_at(map:&RowMap<Self>,path:Name)->Option<&Self>;
+        spec fn inputs(&self)->KeyResult<Self,ScopeInputs>;
+        spec fn taken_inputs(&self)->Self;
+        spec fn utility_values(&self)->KeyResult<Self,RowMap<Self>>;
         spec fn report_pairs(map:&Reported)->ReportPairs;
         spec fn reports_left<'a>(it:&ReportIter<'a>)->ReportPairs<'a>;
         fn reports(map:&Reported)->(it:ReportIter<'_>) ensures Self::reports_left(&it)==Self::report_pairs(map),
@@ -2187,6 +2198,13 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     trait ScopeData: KeyData {
+        fn claim_row<'a>(utilities: &'a RowMap<Self>, path: &String) -> Option<&'a Self>;
+        fn has_dependency(graph: &Self::Graph, claim: &str) -> bool;
+        fn drop_name(rows: &mut Reported, key: &String) -> ();
+        fn copy_name(key: &String) -> String;
+        fn scope_entries(&mut self) -> KeyResult<Self, ScopeInputs>;
+        fn utility_entries(&mut self) -> KeyResult<Self, RowMap<Self>>;
+        fn subset_arg(names: Vec<&String>) -> String;
         fn empty_reports() -> Reported;
         fn has_report(map: &Reported, name: &String) -> bool;
         fn report_names(map: &Reported) -> Vec<&String>;
@@ -2204,6 +2222,38 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     impl ScopeData for Value {
+        // verus-boundary 952f0a2508ca54d64a854d45c4e2167d34e2b42ddc21f8f4649f21f4bf9bd9d1 Observe a borrowed utility at the original selected report path, returning None for absence.
+        fn claim_row<'a>(utilities: &'a RowMap<Self>, path: &String) -> Option<&'a Self> {
+            utilities.get(path)
+        }
+        // verus-boundary 9f476cd335fd59cd17b78a9afe34bd91421bf3b2d60dcec33690675e4c729e70 Check native membership of a borrowed claim module in the compiler dependency map.
+        fn has_dependency(graph: &Self::Graph, claim: &str) -> bool {
+            graph.contains_key(claim)
+        }
+        // verus-boundary 5cfe7a13bff6e9b17bdde3e4e8068d09036758e46de396d8e4bedbc917e5920c Remove a supplied missing claim from the native report map.
+        fn drop_name(rows: &mut Reported, key: &String) -> () {
+            rows.remove(key);
+        }
+        // verus-boundary 3fdf8c2f593670cfd068f3aae42635ab2f84596870bdb75ce01342e0517093e9 Clone the missing module name for deferred removals.
+        fn copy_name(key: &String) -> String {
+            key.clone()
+        }
+        // verus-boundary ac2ba713217840933a8cebc3e03594a5781b9e14c192a12fe7008435e0f91cc1 Take and deserialize only the original scope_inputs field.
+        fn scope_entries(&mut self) -> KeyResult<Self, ScopeInputs> {
+            Ok(serde_json::from_value(self["scope_inputs"].take())?)
+        }
+        // verus-boundary b9968b124f3e30348ba7a4683634c2acfbfa91ff36fd40966787b62eee7d7f35 Take and deserialize the original utilities field after the scope input decoder.
+        fn utility_entries(&mut self) -> KeyResult<Self, RowMap<Self>> {
+            Ok(serde_json::from_value(self["utilities"].take())?)
+        }
+        // verus-boundary 4f33051fccdb30036ebdb0fde712a5a5a760898e5c0e63ecdbae14a87260081c Join the given ordered borrowed names using the original single ASCII space delimiter.
+        fn subset_arg(names: Vec<&String>) -> String {
+            names
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
         // verus-boundary a367c136135fe84a03c5668a9c371e9bad00b8351b5d8d92dac7639a587ab1fb Construct an empty ordered map for the reported module names.
         fn empty_reports() -> Reported {
             Reported::new()
@@ -2461,6 +2511,237 @@ pub mod runtime {
             count += chars + 1;
         }
     }
+    type ScopeInputs = BTreeMap<String, Roots>;
+    struct UtilityInputs<V> {
+        scopes: ScopeInputs,
+        utilities: Option<RowMap<V>>,
+        failed: bool,
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn joined_names(xs:Seq<Name>)->Name
+        decreases xs.len()
+    {
+        if xs.len()==0{""@}else if xs.len()==1{xs[0]}else{xs[0]+" "@+joined_names(xs.drop_first())}
+    }
+    enum UtilityRead<V:KeyData>{
+        Workspace(Seq<Name>,KeyResult<V,V>),
+        Warning(Name,<V::Graph as OrderGraph>::Fault),
+    }
+    type UtilityLog<V>=Seq<UtilityRead<V>>;
+    trait Workspace<V:ScopeData>{
+        spec fn log(&self)->UtilityLog<V>;
+        fn capture(&mut self,args:&[&str])->(result:KeyResult<V,V>)
+            ensures final(self).log()==old(self).log().push(UtilityRead::Workspace(args.deep_view(),result));
+        fn warn(&mut self,prefix:&str,e:<V::Graph as OrderGraph>::Fault)
+            ensures final(self).log()==old(self).log().push(UtilityRead::Warning(prefix@,e));
+    }
+    spec fn workspace_args(xs:Option<Vec<&String>>)->Seq<Name>{
+        match xs{None=>Seq::empty(),Some(names)=>seq!["--targets"@,joined_names(refs(names@))]}
+    }
+    spec fn observed_inputs<V:ScopeData>(value:V,failed:bool)->KeyResult<V,UtilityInputs<V>>{
+        match value.inputs(){
+            Err(e)=>Err(e),
+            Ok(scopes)=>match value.taken_inputs().utility_values(){
+                Err(e)=>Err(e),
+                Ok(rows)=>Ok(UtilityInputs{scopes,utilities:Some(rows),failed}),
+            }
+        }
+    }
+    spec fn captured_inputs<V:ScopeData>(args:Seq<Name>,initial:UtilityInputs<V>,restore:bool,
+                prior:UtilityLog<V>,end:UtilityLog<V>,out:KeyResult<V,UtilityInputs<V>>)->bool{
+        (exists|v:V| end==#[trigger] prior.push(UtilityRead::Workspace(args,Ok(v))) && out==observed_inputs(v,initial.failed))
+        || (exists|e:<V::Graph as OrderGraph>::Fault|{
+            let err=#[trigger] prior.push(UtilityRead::Workspace(args,Err(e)));
+            if restore{
+                end==err.push(UtilityRead::Warning("Report inputs unavailable; restoring matching compiler artifacts: "@,e)) &&
+                out==Ok(UtilityInputs{scopes:initial.scopes,utilities:initial.utilities,failed:true})
+            }else{end==err && out==Err(e)}
+        })
+    }
+    spec fn workspace_result<V:ScopeData>(checkout:bool,count:usize,xs:Option<Vec<&String>>,initial:UtilityInputs<V>,restore:bool,
+                prior:UtilityLog<V>,end:UtilityLog<V>,out:KeyResult<V,UtilityInputs<V>>)->bool{
+        if checkout && count>0{captured_inputs(workspace_args(xs),initial,restore,prior,end,out)}
+        else{end==prior && out==Ok(initial)}
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Workspace<V: ScopeData> {
+        fn capture(&mut self, args: &[&str]) -> KeyResult<V, V>;
+        fn warn(&mut self, prefix: &str, e: <V::Graph as OrderGraph>::Fault);
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Workspace<Value> for Native {
+        // verus-boundary 9e3119a44e19230ea12041f71b4276a90d9f765bf26c0091662a8730d8ace670 Convert the supplied native argument strings and forward to the utility workspace reader.
+        fn capture(&mut self, args: &[&str]) -> Result<Value> {
+            let args = args.iter().copied().map(OsString::from).collect::<Vec<_>>();
+            crate::utility_workspace::runtime::workspace(&args)
+        }
+        // verus-boundary 059c40adfca19d6cbb1b465f0859c7d683993827b1b5054e0ea4b87b967f2627 Print the original warning prefix and native error to stderr with one newline.
+        fn warn(&mut self, prefix: &str, e: Box<dyn Error>) {
+            eprintln!("{prefix}{e}");
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        workspace_result(checkout,count,subset,initial,restore,old(io).log(),final(io).log(),out),
+    ))]
+    fn workspace_inputs<V: ScopeData, S: Workspace<V>>(
+        checkout: bool,
+        count: usize,
+        subset: Option<Vec<&String>>,
+        initial: UtilityInputs<V>,
+        restore: bool,
+        io: &mut S,
+    ) -> KeyResult<V, UtilityInputs<V>> {
+        if !needs_workspace(checkout, count) {
+            return Ok(initial);
+        }
+        let read = match subset {
+            Some(names) => {
+                let joined = V::subset_arg(names);
+                let args = ["--targets", joined.as_str()];
+                let args = args.as_slice();
+                #[cfg(verus_keep_ghost)]
+                proof! { vstd::assert_seqs_equal!(args.deep_view(),workspace_args(subset)); }
+                io.capture(args)
+            }
+            None => {
+                let args: &[&str] = &[];
+                #[cfg(verus_keep_ghost)]
+                proof! {vstd::assert_seqs_equal!(args.deep_view(),workspace_args(subset));}
+                io.capture(args)
+            }
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(io.log()==old(io).log().push(UtilityRead::Workspace(workspace_args(subset),read)));}
+        match read {
+            Ok(mut inputs) => {
+                let scopes = inputs.scope_entries()?;
+                let utilities = inputs.utility_entries()?;
+                Ok(UtilityInputs {
+                    scopes,
+                    utilities: Some(utilities),
+                    failed: initial.failed,
+                })
+            }
+            Err(e) => {
+                if report_failure(restore, true, false) {
+                    return Err(e);
+                }
+                io.warn(
+                    "Report inputs unavailable; restoring matching compiler artifacts: ",
+                    e,
+                );
+                Ok(UtilityInputs {
+                    scopes: initial.scopes,
+                    utilities: initial.utilities,
+                    failed: true,
+                })
+            }
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn missing_claims<V:ScopeData>(items:ReportPairs,utilities:&RowMap<V>,graph:Imports,missing:Seq<Name>)->KeyResult<V,Seq<Name>>
+        decreases items.len()
+    {
+        if items.len()==0{Ok(missing)}else{
+            let (name,path)=items[0];
+            match V::row_at(utilities,path@){
+                None=>missing_claims(items.drop_first(),utilities,graph,missing),
+                Some(row)=>match row.at("claimModule"@).as_name(){
+                    None=>Err(V::Graph::message("missing claim module"@)),
+                    Some(claim)=>missing_claims(items.drop_first(),utilities,graph,
+                        if graph.contains_key(claim@){missing}else{missing.push(name@)}),
+                },
+            }
+        }
+    }
+    spec fn removed(names:Seq<Name>,m:Map<Name,Name>)->Map<Name,Name>
+        decreases names.len()
+    {
+        if names.len()==0{m}else{removed(names.drop_first(),m.remove(names[0]))}
+    }
+    spec fn allowed_claims<V:ScopeData>(selected:&Reported,utilities:&RowMap<V>,graph:Imports,restore:bool)->KeyResult<V,Map<Name,Name>>{
+        match missing_claims(V::report_pairs(selected),utilities,graph,Seq::empty()){
+            Err(e)=>Err(e),
+            Ok(names)=>if !restore && names.len()>0{
+                Err(V::Graph::message("report dependency is outside the compiler publication"@))
+            }else{Ok(removed(names,selected.deep_view()))},
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        missing_claims(V::report_pairs(selected),utilities,graph.imports(),Seq::empty())==
+            match out{Err(e)=>Err(e),Ok(names)=>Ok(names.deep_view())},
+    ))]
+    fn find_missing<V: ScopeData>(
+        selected: &Reported,
+        utilities: &RowMap<V>,
+        graph: &V::Graph,
+    ) -> KeyResult<V, Vec<String>> {
+        let mut missing: Vec<String> = Vec::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(missing.deep_view()==Seq::<Name>::empty());}
+        let mut it = V::reports(selected);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant missing_claims(V::reports_left(&it),utilities,graph.imports(),missing.deep_view())==
+                missing_claims(V::report_pairs(selected),utilities,graph.imports(),Seq::empty()),
+            decreases V::reports_left(&it).len(),
+        ))]
+        loop {
+            let Some((name, path)) = V::next_report(&mut it) else {
+                return Ok(missing);
+            };
+            if let Some(row) = V::claim_row(utilities, path) {
+                let Some(claim) = row.field("claimModule").label() else {
+                    return Err(V::Graph::error("missing claim module"));
+                };
+                if !V::has_dependency(graph, claim) {
+                    #[cfg(verus_keep_ghost)]
+                    let old_names: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(missing.deep_view()));
+                    missing.push(V::copy_name(name));
+                    #[cfg(verus_keep_ghost)]
+                    proof! {vstd::assert_seqs_equal!(missing.deep_view(),old_names@.push(name@));}
+                }
+            }
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        allowed_claims(old(selected),utilities,graph.imports(),restore)==match out{
+            Err(e)=>Err(e),Ok(())=>Ok(final(selected).deep_view())},
+        out.is_err() ==> *old(selected)==*final(selected),
+    ))]
+    fn check_claims<V: ScopeData>(
+        selected: &mut Reported,
+        utilities: &RowMap<V>,
+        graph: &V::Graph,
+        restore: bool,
+    ) -> KeyResult<V, ()> {
+        let missing = find_missing(selected, utilities, graph)?;
+        if report_failure(restore, false, !missing.is_empty()) {
+            return Err(V::Graph::error(
+                "report dependency is outside the compiler publication",
+            ));
+        }
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(missing.deep_view().skip(0)==missing.deep_view());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=missing.len(),removed(missing.deep_view().skip(i as int),selected.deep_view())==removed(missing.deep_view(),old(selected).deep_view()),
+            decreases missing.len()-i,
+        ))]
+        while i < missing.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(missing.deep_view().skip(i as int)[0]==missing@[i as int]@);
+                assert(missing.deep_view().skip(i as int).drop_first()==missing.deep_view().skip(i+1));
+            }
+            V::drop_name(selected, &missing[i]);
+            i += 1;
+        }
+        Ok(())
+    }
     #[cfg(not(verus_keep_ghost))]
     fn resolve_scope(mut req: Scope<Value>, checkout: bool) -> Result<Value> {
         let reported = req.reported.unwrap_or_default();
@@ -2473,34 +2754,21 @@ pub mod runtime {
         };
         let subset = report_subset::<Value>(&selected, req.requested.is_some());
         let mut output = json!({"subset":subset,"roots":roots,"wanted":wanted,"selected":selected});
-        if needs_workspace(checkout, selected.len()) {
-            let args = match subset {
-                Some(names) => vec![
-                    OsString::from("--targets"),
-                    OsString::from(
-                        names
-                            .into_iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                    ),
-                ],
-                None => Vec::new(),
-            };
-            match crate::utility_workspace::runtime::workspace(&args) {
-                Ok(mut inputs) => {
-                    req.scope_inputs = serde_json::from_value(inputs["scope_inputs"].take())?;
-                    req.utilities = Some(serde_json::from_value(inputs["utilities"].take())?);
-                }
-                Err(e) if !report_failure(req.restore_only, true, false) => {
-                    eprintln!(
-                        "Report inputs unavailable; restoring matching compiler artifacts: {e}"
-                    );
-                    req.utility_error = true;
-                }
-                Err(e) => return Err(e),
-            }
-        }
+        let inputs = workspace_inputs(
+            checkout,
+            selected.len(),
+            subset,
+            UtilityInputs {
+                scopes: req.scope_inputs,
+                utilities: req.utilities,
+                failed: req.utility_error,
+            },
+            req.restore_only,
+            &mut Native,
+        )?;
+        req.scope_inputs = inputs.scopes;
+        req.utilities = inputs.utilities;
+        req.utility_error = inputs.failed;
         // Resolve the parser scope before any claim or utility references expand it.
         if !selected.is_empty() && req.utilities.is_none() && !req.utility_error {
             return Ok(output);
@@ -2526,21 +2794,7 @@ pub mod runtime {
                 wanted.extend(import_closure(&graph, scope));
                 selected = select_reports::<Value>(&reported, &wanted);
             }
-            let mut missing = Vec::new();
-            for (name, path) in &selected {
-                if let Some(row) = utilities.get(path) {
-                    let claim = row["claimModule"].as_str().ok_or("missing claim module")?;
-                    if !graph.contains_key(claim) {
-                        missing.push(name.clone());
-                    }
-                }
-            }
-            if report_failure(req.restore_only, false, !missing.is_empty()) {
-                return Err("report dependency is outside the compiler publication".into());
-            }
-            for name in missing {
-                selected.remove(&name);
-            }
+            check_claims(&mut selected, &utilities, &graph, req.restore_only)?;
         }
         let mut rows = req.targets;
         let mut projected =
@@ -4675,5 +4929,155 @@ pub mod runtime {
         names.remove("a");
         assert!(report_subset::<Value>(&names, true).is_some());
         assert!(report_subset::<Value>(&names, false).is_none());
+    }
+    #[cfg(test)]
+    struct TestWorkspace {
+        reply: Option<Result<Value>>,
+        calls: Vec<Vec<String>>,
+        warnings: Vec<String>,
+    }
+    #[cfg(test)]
+    impl Workspace<Value> for TestWorkspace {
+        fn capture(&mut self, args: &[&str]) -> Result<Value> {
+            self.calls
+                .push(args.iter().map(|s| s.to_string()).collect());
+            self.reply.take().expect("unexpected workspace call")
+        }
+        fn warn(&mut self, prefix: &str, e: Box<dyn Error>) {
+            self.warnings.push(format!("{prefix}{e}"));
+        }
+    }
+    #[cfg(test)]
+    fn workspace_fixture(reply: Result<Value>) -> TestWorkspace {
+        TestWorkspace {
+            reply: Some(reply),
+            calls: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+    #[cfg(test)]
+    fn prior_inputs() -> UtilityInputs<Value> {
+        UtilityInputs {
+            scopes: BTreeMap::from([("prior".into(), Roots::new())]),
+            utilities: Some(BTreeMap::new()),
+            failed: false,
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn workspace_checks_checkout_count_subset_and_decode_order() {
+        let mut io = workspace_fixture(Ok(
+            json!({"scope_inputs":{"A.lean":["C"]},"utilities":{"A.lean":{"claimModule":"D"}}}),
+        ));
+        for (checkout, count) in [(false, 1), (true, 0)] {
+            let out =
+                workspace_inputs(checkout, count, None, prior_inputs(), false, &mut io).unwrap();
+            assert!(out.scopes.contains_key("prior") && io.calls.is_empty());
+        }
+        let names = ["A".to_owned(), "Ω.B".to_owned()];
+        let initial = UtilityInputs {
+            failed: true,
+            ..prior_inputs()
+        };
+        let got = workspace_inputs(
+            true,
+            2,
+            Some(names.iter().collect()),
+            initial,
+            false,
+            &mut io,
+        )
+        .unwrap();
+        assert_eq!(io.calls, [["--targets", "A Ω.B"]]);
+        assert!(got.failed && io.warnings.is_empty());
+        assert_eq!(
+            got.scopes,
+            BTreeMap::from([("A.lean".into(), Roots::from(["C".into()]))])
+        );
+        assert_eq!(got.utilities.unwrap()["A.lean"]["claimModule"], "D");
+        for (scope, error) in [
+            (
+                json!(7),
+                serde_json::from_value::<ScopeInputs>(json!(7)).unwrap_err(),
+            ),
+            (
+                json!({}),
+                serde_json::from_value::<RowMap<Value>>(json!(false)).unwrap_err(),
+            ),
+        ] {
+            let mut io = workspace_fixture(Ok(json!({"scope_inputs":scope,"utilities":false})));
+            let err = workspace_inputs(true, 1, None, prior_inputs(), true, &mut io)
+                .err()
+                .unwrap();
+            assert_eq!(err.to_string(), error.to_string());
+            assert_eq!(io.calls, [Vec::<String>::new()]);
+            assert!(io.warnings.is_empty());
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn workspace_warns_only_on_restore_reader_failure_and_preserves_prior_inputs() {
+        for restore in [false, true] {
+            let mut io = workspace_fixture(Err("reader failed".into()));
+            let read = workspace_inputs(true, 1, None, prior_inputs(), restore, &mut io);
+            assert_eq!(io.calls, [Vec::<String>::new()]);
+            if restore {
+                let got = read.unwrap();
+                assert_eq!(
+                    io.warnings,
+                    [
+                        "Report inputs unavailable; restoring matching compiler artifacts: reader failed"
+                    ]
+                );
+                assert!(got.failed);
+                assert_eq!(got.scopes, prior_inputs().scopes);
+                assert_eq!(got.utilities, prior_inputs().utilities);
+            } else {
+                assert_eq!(read.err().unwrap().to_string(), "reader failed");
+                assert!(io.warnings.is_empty());
+            }
+        }
+    }
+    #[cfg(test)]
+    fn report_scope_fixture() -> Value {
+        json!({"targets":{"A":{"deps":["B"],"key":"a"},"B":{"deps":[],"key":"b"},
+                "C":{"deps":[],"key":"c"},"D":{"deps":[],"key":"d"},"E":{"deps":[],"key":"e"}},
+            "reported":{"A":"A.lean","B":"B.lean","C":"C.lean","E":"E.lean"},
+            "requested":["A","absent"],"scope_roots":["A","absent"],
+            "utilities":{"A.lean":{"claimModule":"D"}},"scope_inputs":{"A.lean":["C"],"B.lean":["E"]}})
+    }
+    #[cfg(test)]
+    #[test]
+    fn scope_checks_all_claim_fields_before_filtering_outside_dependencies() {
+        let mut bad = report_scope_fixture();
+        bad["utilities"]["A.lean"]["claimModule"] = json!("absent");
+        bad["utilities"]["C.lean"] = json!({});
+        for restore in [false, true] {
+            bad["restore_only"] = json!(restore);
+            assert_eq!(
+                scope_input(bad.clone()).unwrap_err().to_string(),
+                "missing claim module"
+            );
+        }
+        bad["utilities"]["C.lean"] = json!({"claimModule":"D"});
+        bad["restore_only"] = json!(false);
+        assert_eq!(
+            scope_input(bad.clone()).unwrap_err().to_string(),
+            "report dependency is outside the compiler publication"
+        );
+        bad["restore_only"] = json!(true);
+        let filtered = scope_input(bad.clone()).unwrap();
+        assert_eq!(filtered["selected"], json!({"B":"B.lean","C":"C.lean"}));
+        assert!(filtered["targets"]["A"]["key"].is_null());
+        assert!(filtered["targets"]["B"]["key"].is_string());
+        bad["utility_error"] = json!(true);
+        let fallback = scope_input(bad.clone()).unwrap();
+        assert_eq!(fallback["selected"], json!({}));
+        assert_eq!(fallback["wanted"], json!(["A", "B"]));
+        bad["restore_only"] = json!(false);
+        assert_eq!(
+            scope_input(bad).unwrap_err().to_string(),
+            "report utility inputs unavailable"
+        );
     }
 }
