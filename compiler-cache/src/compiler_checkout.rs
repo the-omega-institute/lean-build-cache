@@ -416,6 +416,14 @@ fn start<S: Setup>(s: &mut S, missed: Option<String>) -> Checked<S, Start<S::Dir
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Document:Sized{
+    spec fn taken(self,name:Text)->Self;
+    spec fn boolean_true(self)->bool;
+    fn extract(&mut self,name:&str)->(v:Self)
+        ensures *final(self)==old(self).taken(name@),v==old(self).member(name@);
+    fn is_true(&self)->(b:bool) ensures b==self.boolean_true();
+    spec fn layout_value(source:Text,mathlib:Text,version:Text,capacity:u64,targets:Self,base:Self,legacy:Self)->Self;
+    fn layout_input(source:&str,mathlib:&str,version:&str,capacity:u64,targets:&Self,base:&Self,legacy:&Self)->(r:Self)
+        ensures r==Self::layout_value(source@,mathlib@,version@,capacity,*targets,*base,*legacy);
     spec fn object_size(self)->Option<usize>;
     fn map_len(&self)->(n:Option<usize>) ensures n==self.object_size();
     fn null_value(&self)->(yes:bool) ensures yes==(*self==Self::absent());
@@ -458,6 +466,17 @@ spec fn inputs<S:Inputs<V>,V:Document>(s:S)->(S,Checked<S,(V,S::Interface,V)>){
 }
 #[cfg(not(verus_keep_ghost))]
 trait Document: Sized {
+    fn extract(&mut self, name: &str) -> Self;
+    fn is_true(&self) -> bool;
+    fn layout_input(
+        source: &str,
+        mathlib: &str,
+        version: &str,
+        capacity: u64,
+        targets: &Self,
+        base: &Self,
+        legacy: &Self,
+    ) -> Self;
     fn map_len(&self) -> Option<usize>;
     fn null_value(&self) -> bool;
     fn field(&self, name: &str) -> &Self;
@@ -576,6 +595,62 @@ fn history<S: History<V>, V: Document>(
     }
 }
 
+const HISTORICAL: &str = "historical compiler index requires its original planner";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Layout<V:Document>:History<V>{
+    spec fn allocation(self,input:V)->(Self,Checked<Self,V>);
+    fn layout(&mut self,input:V)->(r:Checked<Self,V>) ensures (*final(self),r)==old(self).allocation(input);
+}
+spec fn allocated<S:Layout<V>,V:Document>(s:S,info:Start<S::Dir>,keys:V,base:V,legacy:V)
+    ->(S,V,Checked<S,(V,V)>){
+    let modules=keys.member("modules"@);
+    let trimmed=keys.taken("modules"@).taken("graph"@).taken("external"@);
+    let input=V::layout_value(info.source@,info.mathlib@,info.version@,info.capacity,
+        trimmed.member("targets"@),base,legacy);
+    let (s,r)=s.allocation(input);
+    (s,trimmed.taken("targets"@),match r{
+        Err(e)=>Err(e),
+        Ok(request)=>if request.member("plan"@).member("historical_index"@).boolean_true(){
+            Err(S::diagnostic(HISTORICAL@))
+        }else{Ok((modules,request))}
+    })
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Layout<V: Document>: History<V> {
+    fn layout(&mut self, input: V) -> Checked<Self, V>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),*final(keys),r)==allocated(*old(s),*info,*old(keys),*base,*legacy)
+))]
+fn allocate<S: Layout<V>, V: Document>(
+    s: &mut S,
+    info: &Start<S::Dir>,
+    keys: &mut V,
+    base: &V,
+    legacy: &V,
+) -> Checked<S, (V, V)> {
+    let modules = keys.extract("modules");
+    // Release the large graph and external rows before materializing the layout request.
+    let _ = keys.extract("graph");
+    let _ = keys.extract("external");
+    let input = V::layout_input(
+        info.source.as_str(),
+        info.mathlib.as_str(),
+        info.version.as_str(),
+        info.capacity,
+        &keys.extract("targets"),
+        base,
+        legacy,
+    );
+    let request = s.layout(input)?;
+    if request.field("plan").field("historical_index").is_true() {
+        return Err(S::error(HISTORICAL));
+    }
+    Ok((modules, request))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -626,6 +701,27 @@ pub(crate) mod runtime {
     }
 
     impl Document for Value {
+        // verus-boundary 1742ec0ca8e39a5cf97015f90e3e9029a9aacbd6f17c0b867732ecddd014a840 Move the indexed JSON value out and leave a null in its slot.
+        fn extract(&mut self, name: &str) -> Self {
+            self[name].take()
+        }
+        // verus-boundary 62f77848c95d4a44bf2fd70f88fe1ead0dc1478f11b71800f4912d245b344981 Use serde_json's equality against the literal boolean true.
+        fn is_true(&self) -> bool {
+            *self == true
+        }
+        // verus-boundary a56a94bdad5b5e5c361c60d2870d855a85fa262f1145ab61faca268d4bc0a837 Encode the seven original layout fields with the native JSON serializer.
+        fn layout_input(
+            source: &str,
+            mathlib: &str,
+            version: &str,
+            capacity: u64,
+            targets: &Self,
+            base: &Self,
+            legacy: &Self,
+        ) -> Self {
+            json!({"source":source,"mathlib":mathlib,"mathlib_version":version,"capacity":capacity,
+                "targets":targets,"base":base,"legacy":legacy})
+        }
         // verus-boundary 613dc09c61ffafa49342969dc26d8f31b110fb72d826b149ceb39ae14bb17801 Read the optional native object size without coercing non-object values.
         fn map_len(&self) -> Option<usize> {
             self.as_object().map(|m| m.len())
@@ -689,27 +785,24 @@ pub(crate) mod runtime {
         }
     }
 
-    fn checkout(missed: Option<String>) -> Result<Value> {
-        let Start {
-            capacity,
-            workers,
-            source,
-            dir,
-            mathlib,
-            version,
-        } = start(&mut Native, missed)?;
-        let (mut keys, interface, base) = read_inputs::<_, Value>(&mut Native)?;
-        let legacy = history(&mut Native, &base, &keys, &interface, &source)?;
-        let modules = keys["modules"].take();
-        drop(keys["graph"].take());
-        drop(keys["external"].take());
-        let mut request = crate::compiler_layout::runtime::layout(json!({
-            "source":source,"mathlib":mathlib,"mathlib_version":version,"capacity":capacity,
-            "targets":keys["targets"].take(),"base":base,"legacy":legacy
-        }))?;
-        if request["plan"]["historical_index"] == true {
-            return Err("historical compiler index requires its original planner".into());
+    impl Layout<Value> for Native {
+        // verus-boundary 1e1722bca8b27df0ef02871e58d83dc3edf2ca9ea6493bba9110438cdbfb4fed Forward the layout request unchanged to the compiler planner.
+        fn layout(&mut self, input: Value) -> Result<Value> {
+            crate::compiler_layout::runtime::layout(input)
         }
+    }
+
+    fn checkout(missed: Option<String>) -> Result<Value> {
+        let info = start(&mut Native, missed)?;
+        let (mut keys, interface, base) = read_inputs::<_, Value>(&mut Native)?;
+        let legacy = history(&mut Native, &base, &keys, &interface, &info.source)?;
+        let (modules, mut request) = allocate(&mut Native, &info, &mut keys, &base, &legacy)?;
+        let Start {
+            source,
+            workers,
+            dir,
+            ..
+        } = info;
         // Selection can invalidate an inherited shard after reading its imports.
         // The writer must see that filtered plan, not the original allocation.
         let selection = crate::compiler_selection::runtime::selection(
@@ -898,6 +991,8 @@ pub(crate) mod runtime {
         struct Host {
             calls: Vec<&'static str>,
             fail: Option<&'static str>,
+            request: Value,
+            layout_input: Option<Value>,
             warnings: Vec<String>,
             observed: Value,
             discovery: Option<Value>,
@@ -910,6 +1005,8 @@ pub(crate) mod runtime {
                 Self {
                     calls: vec![],
                     fail: None,
+                    request: json!({"plan":{"source":"unfiltered"},"base":{"old":1}}),
+                    layout_input: None,
                     warnings: vec![],
                     observed: json!({}),
                     discovery: None,
@@ -1159,6 +1256,66 @@ pub(crate) mod runtime {
                     }
                 );
             }
+        }
+        impl Layout<Value> for Host {
+            fn layout(&mut self, input: Value) -> Result<Value> {
+                self.step("layout")?;
+                self.layout_input = Some(input);
+                Ok(self.request.clone())
+            }
+        }
+        #[test]
+        fn checkout_moves_modules_and_releases_graph_rows_before_layout() {
+            let mut h = Host::new();
+            let info = start(&mut h, Some("pinned".into())).unwrap();
+            let mut keys = json!({"modules":{"A":1},"targets":{"T":2},"environment":"env","graph":[3],"external":[4]});
+            let base = json!({"source":"prev"});
+            let (modules, request) = allocate(&mut h, &info, &mut keys, &base, &json!({})).unwrap();
+            assert_eq!(modules, json!({"A":1}));
+            assert_eq!(request, h.request);
+            assert_eq!(
+                keys,
+                json!({"modules":null,"targets":null,"environment":"env","graph":null,"external":null})
+            );
+            assert_eq!(
+                h.layout_input.unwrap(),
+                json!({"source":"pinned","mathlib":"lib","mathlib_version":"rev",
+                "capacity":23,"targets":{"T":2},"base":{"source":"prev"},"legacy":{}})
+            );
+        }
+        #[test]
+        fn checkout_rejects_only_boolean_historical_plans_after_a_successful_layout() {
+            let mut h = Host::new();
+            let info = start(&mut h, None).unwrap();
+            for flag in [
+                json!(false),
+                json!(1),
+                json!("true"),
+                Value::Null,
+                json!(true),
+            ] {
+                h.calls.clear();
+                h.request = json!({"plan":{"historical_index":flag}});
+                let mut keys = h.keys.clone();
+                let result = allocate(&mut h, &info, &mut keys, &Value::Null, &Value::Null);
+                if flag == true {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "historical compiler index requires its original planner"
+                    );
+                } else {
+                    assert_eq!(result.unwrap().1, h.request);
+                }
+                assert_eq!(h.calls, ["layout"]);
+            }
+            h.fail = Some("layout");
+            let mut keys = h.keys.clone();
+            assert_eq!(
+                allocate(&mut h, &info, &mut keys, &Value::Null, &Value::Null)
+                    .unwrap_err()
+                    .to_string(),
+                "layout"
+            );
         }
     }
 }
