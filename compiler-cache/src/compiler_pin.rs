@@ -545,6 +545,77 @@ fn plan<S: Workflow>(
     ))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Restore:Sized {
+type Error;
+type Dir;
+type File;
+fn scratch(&mut self,prefix:&str)->(r:Result<Self::Dir,Self::Error>) ensures (*final(self),r)==old(self).created(prefix@);
+fn download(&mut self,id:&str,name:&str,dir:&Self::Dir)->(r:Result<(),Self::Error>) ensures (*final(self),r)==old(self).retrieved(id@,name@,*dir);
+fn path(dir:&Self::Dir,name:&str)->(r:Self::File) ensures r==Self::child(*dir,name@);
+fn regular(&mut self,file:&Self::File)->(r:Result<bool,Self::Error>) ensures (*final(self),r)==old(self).stat(*file);
+fn read(&mut self,file:&Self::File)->(r:Result<String,Self::Error>) ensures (*final(self),r)==old(self).contents(*file);
+fn trim(raw:&str)->(r:String) ensures r@==Self::trimmed(raw@);
+fn failure(s:&'static str)->(r:Self::Error) ensures r==Self::error(s@);
+spec fn created(self,prefix:Seq<char>)->(Self,Result<Self::Dir,Self::Error>);
+spec fn retrieved(self,id:Seq<char>,name:Seq<char>,dir:Self::Dir)->(Self,Result<(),Self::Error>);
+spec fn child(dir:Self::Dir,name:Seq<char>)->Self::File;
+spec fn stat(self,f:Self::File)->(Self,Result<bool,Self::Error>);
+spec fn contents(self,f:Self::File)->(Self,Result<String,Self::Error>);
+spec fn trimmed(s:Seq<char>)->Seq<char>;
+spec fn error(s:Seq<char>)->Self::Error;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Restore: Sized {
+    type Error;
+    type Dir;
+    type File;
+    fn scratch(&mut self, prefix: &str) -> Result<Self::Dir, Self::Error>;
+    fn download(&mut self, id: &str, name: &str, dir: &Self::Dir) -> Result<(), Self::Error>;
+    fn path(dir: &Self::Dir, name: &str) -> Self::File;
+    fn regular(&mut self, file: &Self::File) -> Result<bool, Self::Error>;
+    fn read(&mut self, file: &Self::File) -> Result<String, Self::Error>;
+    fn trim(raw: &str) -> String;
+    fn failure(s: &'static str) -> Self::Error;
+}
+
+const NOT_REGULAR: &str = "missing regular source pin";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn restored<S:Restore>(s:S,id:Seq<char>,name:Seq<char>)->(S,Result<Seq<char>,S::Error>){
+    let (s,tmp)=s.created("compiler-source"@);
+    match tmp{Err(e)=>(s,Err(e)),Ok(dir)=>{
+        let (s,r)=s.retrieved(id,name,dir);
+        match r{Err(e)=>(s,Err(e)),Ok(())=>{
+            let file=S::child(dir,"source"@);
+            let (s,kind)=s.stat(file);
+            match kind{
+                Err(e)=>(s,Err(e)),Ok(false)=>(s,Err(S::error(NOT_REGULAR@))),
+                Ok(true)=>{
+                    let (s,data)=s.contents(file);
+                    (s,match data{Err(e)=>Err(e),Ok(raw)=>Ok(S::trimmed(raw@))})
+                }
+            }
+        }}
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),match r{Err(e)=>Err(e),Ok(v)=>Ok(v@)})==restored(*old(s),id@,name@),
+))]
+fn restore<S: Restore>(s: &mut S, id: &str, name: &str) -> Result<String, S::Error> {
+    let dir = s.scratch("compiler-source")?;
+    s.download(id, name, &dir)?;
+    let file = S::path(&dir, "source");
+    if !s.regular(&file)? {
+        return Err(S::failure(NOT_REGULAR));
+    }
+    let raw = s.read(&file)?;
+    Ok(S::trim(raw.as_str()))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{Decision, Pin, Start, bind, decide, protected_tip, workflow_environment};
@@ -651,14 +722,53 @@ pub(crate) mod runtime {
         super::plan(&mut Reader(reads), run.id, run.retry, run.workflow, name)
     }
 
-    fn restore(reads: &impl Reads, run: &Run<'_>, name: &str) -> PinResult<String> {
-        let dir = Scratch::named(run.temp, "compiler-source")?;
-        reads.download(run.id, name, &dir.0)?;
-        let file = dir.0.join("source");
-        if !fs::symlink_metadata(&file)?.is_file() {
-            return Err("missing regular source pin".into());
+    struct Saved<'a, R> {
+        temp: &'a Path,
+        reads: &'a R,
+    }
+    impl<R: Reads> super::Restore for Saved<'_, R> {
+        type Error = Box<dyn std::error::Error>;
+        type Dir = Scratch;
+        type File = PathBuf;
+        // verus-boundary 5df9f5568ad7154857166f7752dd6f8fc75a76325b33fa9515621d8b2ca1592e Allocate the original temporary directory under RUNNER_TEMP.
+        fn scratch(&mut self, prefix: &str) -> Result<Self::Dir, Self::Error> {
+            Scratch::named(self.temp, prefix)
         }
-        Ok(fs::read_to_string(file)?.trim().to_owned())
+        // verus-boundary 807c34a41df54bac3b26e3a0cd6b9f84d09f47b30dc2f4908d38b6cde342a9b7 Use the original Reads download boundary and supplied scratch location.
+        fn download(&mut self, id: &str, name: &str, dir: &Self::Dir) -> Result<(), Self::Error> {
+            self.reads.download(id, name, &dir.0)
+        }
+        // verus-boundary 8cb94a360edcd665ea40650fdba33d3b733818c2b5d018ca0b017ddbdfd84ceb Join the supplied leaf name to the scratch directory.
+        fn path(dir: &Self::Dir, name: &str) -> Self::File {
+            dir.0.join(name)
+        }
+        // verus-boundary c80d71f1a30227d33a3f0a6c3290aed0fab7f42193d4aa3335e96bac084af8f2 Observe the file type without following a final symlink.
+        fn regular(&mut self, file: &Self::File) -> Result<bool, Self::Error> {
+            Ok(fs::symlink_metadata(file)?.is_file())
+        }
+        // verus-boundary c701a8f724e3e47d64a5ce6d418a5d9b6cf05d4dc779b7a1fdb91ae188b61f0c Read the supplied file as UTF-8, preserving filesystem errors.
+        fn read(&mut self, file: &Self::File) -> Result<String, Self::Error> {
+            Ok(fs::read_to_string(file)?)
+        }
+        // verus-boundary 19e9de00d5bf0ec0e36cc49a7c7a2806e72c74e0ed47e7dba9553b72a7936680 Copy the native whitespace-trimmed text.
+        fn trim(raw: &str) -> String {
+            raw.trim().to_owned()
+        }
+        // verus-boundary b2760edf601f47376fd67c0682decc943445becb3c31da72bbcceade8d783d5f Box the supplied source-pin diagnostic.
+        fn failure(s: &'static str) -> Self::Error {
+            s.into()
+        }
+    }
+    // verus-boundary afc5b7d9b961738755792aa9bb5cd86f8e2df9890090234dcbd852bcfe2e9fdf Supply the original temporary directory, bound reader and run ID to restore.
+    fn restore(reads: &impl Reads, run: &Run<'_>, name: &str) -> PinResult<String> {
+        super::restore(
+            &mut Saved {
+                temp: run.temp,
+                reads,
+            },
+            run.id,
+            name,
+        )
     }
 
     // Exceeding RLIMIT_FSIZE can terminate the process before write_all
@@ -1414,6 +1524,90 @@ pub(crate) mod runtime {
                 "job lookup failed"
             );
             assert_eq!(r.calls, ["artifacts", "tip", "jobs"]);
+        }
+
+        struct RestoreLog {
+            stop: &'static str,
+            calls: Vec<&'static str>,
+        }
+        impl RestoreLog {
+            fn record(&mut self, op: &'static str) -> Result<(), &'static str> {
+                self.calls.push(op);
+                if self.stop == op { Err(op) } else { Ok(()) }
+            }
+        }
+        impl super::super::Restore for RestoreLog {
+            type Error = &'static str;
+            type Dir = u64;
+            type File = u64;
+            fn scratch(&mut self, prefix: &str) -> Result<u64, Self::Error> {
+                assert_eq!(prefix, "compiler-source");
+                self.record("create")?;
+                Ok(1)
+            }
+            fn download(&mut self, id: &str, name: &str, dir: &u64) -> Result<(), Self::Error> {
+                assert_eq!((id, name, *dir), ("45", "generation-pin-45", 1));
+                self.record("download")
+            }
+            fn path(dir: &u64, name: &str) -> u64 {
+                assert_eq!((*dir, name), (1, "source"));
+                2
+            }
+            fn regular(&mut self, file: &u64) -> Result<bool, Self::Error> {
+                assert_eq!(*file, 2);
+                self.record("stat")?;
+                Ok(self.stop != "link")
+            }
+            fn read(&mut self, file: &u64) -> Result<String, Self::Error> {
+                assert_eq!(*file, 2);
+                self.record("read")?;
+                Ok("  not-an-id\r\n".into())
+            }
+            fn trim(raw: &str) -> String {
+                raw.trim().to_owned()
+            }
+            fn failure(s: &'static str) -> Self::Error {
+                s
+            }
+        }
+        #[test]
+        fn restore_stops_at_the_first_scratch_download_metadata_or_read_error() {
+            let steps = ["create", "download", "stat", "read"];
+            for (i, &stop) in steps.iter().enumerate() {
+                let mut io = RestoreLog {
+                    stop,
+                    calls: vec![],
+                };
+                assert_eq!(
+                    super::super::restore(&mut io, "45", "generation-pin-45"),
+                    Err(stop)
+                );
+                assert_eq!(io.calls, steps[..=i]);
+            }
+        }
+        #[test]
+        fn restore_refuses_nonregular_source_and_leaves_commit_validation_to_pin() {
+            let mut io = RestoreLog {
+                stop: "link",
+                calls: vec![],
+            };
+            assert_eq!(
+                super::super::restore(&mut io, "45", "generation-pin-45"),
+                Err("missing regular source pin")
+            );
+            assert_eq!(io.calls, ["create", "download", "stat"]);
+            let dir = sandbox();
+            let output = dir.0.join("outputs");
+            let run = retry(&dir, &output);
+            let log = RunLog {
+                saved: Some("  not-an-id\r\n"),
+                ..Default::default()
+            };
+            assert_eq!(
+                restore(&log, &run, "generation-pin-45").unwrap(),
+                "not-an-id"
+            );
+            assert_eq!(fs::read_to_string(output).unwrap(), "earlier=kept\n");
         }
     }
 }
