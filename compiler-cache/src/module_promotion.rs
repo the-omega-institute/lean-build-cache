@@ -2456,7 +2456,9 @@ trait RestoreJson: ReleaseRow {
     fn archive_size(&self) -> (n:Option<u64>) ensures n==self.byte_count();
     fn remember(names:&mut MemberNames, name:String) -> (new:bool)
         ensures new == !old(names).deep_view().contains(name@),
-            final(names).deep_view()==old(names).deep_view().insert(name@);
+            final(names).deep_view()==old(names).deep_view().insert(name@),
+            // The returned native set has a BTreeSet::len representable as usize.
+            final(names).deep_view().len()<=usize::MAX;
     fn present(names:&MemberNames, name:&str) -> (yes:bool)
         ensures yes == names.deep_view().contains(name@);
     fn append<'a>(groups:&mut OwnerGroups<'a>, owner:&'a str, name:String)
@@ -8948,6 +8950,413 @@ fn read_unit_entries<V: ManifestValue, I: UnitPlanIo<V>>(
     io.list("unit")
 }
 
+// A catalog has at least eight bytes after the first "-part-". Once
+// fewer than fourteen bytes remain, no later marker can exclude the tag.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn ordinary_part(s:Seq<u8>)->bool decreases s.len() {
+    s.len()<14 || (s.take(6)!="-part-".spec_bytes() && ordinary_part(s.drop_first()))
+}
+
+spec fn kept_tags(prefix:Seq<String>,left:Seq<String>)->Seq<String> decreases left.len() {
+    if left.len()==0 {prefix}
+    else{kept_tags(if ordinary_part(vstd::utf8::encode_utf8(left[0]@)) {prefix.push(left[0])} else {prefix},left.drop_first())}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==ordinary_part(tag.spec_bytes())))]
+fn keep_release_part(tag: &str) -> bool {
+    let mut rest = tag.as_bytes();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant ordinary_part(rest@)==ordinary_part(tag.spec_bytes()),
+        decreases rest.len(),
+    ))]
+    while rest.len() >= 14 {
+        if equal_bytes(&rest[..6], "-part-".as_bytes()) {
+            return false;
+        }
+        rest = &rest[1..];
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures match input {
+    Err(e)=>out==Err(e), Ok(tags)=>out matches Ok(names) && names@==kept_tags(Seq::empty(),tags@),
+}))]
+fn ordinary_tags<E>(input: Result<Vec<String>, E>) -> Result<Vec<String>, E> {
+    let mut tags = input?;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(tags@.skip(0)==tags@); assert(tags@.take(0)==Seq::<String>::empty()); }
+    let mut kept = 0;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant input is Ok, kept<=i<=tags.len(),
+            kept_tags(Seq::empty(),input->Ok_0@)==kept_tags(tags@.take(kept as int),tags@.skip(i as int)),
+        decreases tags.len()-i,
+    ))]
+    while i < tags.len() {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Seq<String>> = verus_exec_expr!(Ghost(tags@));
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(before@.skip(i as int)[0]==before@[i as int]);
+            assert(before@.skip(i as int).drop_first()==before@.skip(i as int+1));
+        }
+        if keep_release_part(tags[i].as_str()) {
+            if kept < i {
+                tags.swap(kept, i);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_seqs_equal!(tags@.take(kept as int+1),before@.take(kept as int).push(before@[i as int]));
+                vstd::assert_seqs_equal!(tags@.skip(i as int+1),before@.skip(i as int+1));
+            }
+            kept += 1;
+        }
+        i += 1;
+    }
+    tags.truncate(kept);
+    Ok(tags)
+}
+
+struct ReleaseTags {
+    names: Vec<String>,
+    seen: MemberNames,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type TagOrder=(Seq<PathText>,Set<PathText>);
+impl ReleaseTags {
+    spec fn order(&self)->TagOrder {(self.names.deep_view(),self.seen.deep_view())}
+}
+
+spec fn new_tag(tags:TagOrder,name:PathText)->TagOrder{
+    if tags.1.contains(name){tags}else{(tags.0.push(name),tags.1.insert(name))}
+}
+
+trait TagSource<V:RestoreJson>:Sized {
+    spec fn project(repo:PathText)->Option<(PathText,PathText)>;
+    spec fn unprefixed(raw:&str)->Option<&str>;
+    spec fn queried(self,owner:PathText,repo:PathText,after:Option<PathText>)->(Self,RestoreResult<V,V>);
+    spec fn matching(self,prefix:PathText)->(Self,RestoreResult<V,V>);
+
+    fn project_names(repo:&str)->(r:Option<(&str,&str)>)
+        ensures Self::project(repo@)==match r {Some((a,b))=>Some((a@,b@)),None=>None},
+            r.is_some()==repo@.contains('/'),
+            r matches Some((a,b)) ==> repo@==a@+seq!['/']+b@ && !a@.contains('/');
+    fn strip_ref(raw:&str)->(r:Option<&str>)
+        ensures r==Self::unprefixed(raw),r.is_some()==(raw@.len()>="refs/tags/"@.len() &&
+            raw@.take("refs/tags/"@.len() as int)=="refs/tags/"@),
+            r matches Some(s) ==> raw@=="refs/tags/"@+s@;
+    fn page(&mut self,owner:&str,repo:&str,after:&Option<String>)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).queried(owner@,repo@,after.deep_view());
+    fn overflow(&mut self,prefix:&str)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).matching(prefix@);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait TagSource<V: RestoreJson> {
+    fn project_names(repo: &str) -> Option<(&str, &str)>;
+    fn strip_ref(raw: &str) -> Option<&str>;
+    fn page(&mut self, owner: &str, repo: &str, after: &Option<String>) -> RestoreResult<V, V>;
+    fn overflow(&mut self, prefix: &str) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(
+    ensures final(tags).order()==new_tag(old(tags).order(),name@),
+))]
+fn add_tag<V: RestoreJson>(tags: &mut ReleaseTags, name: &str) {
+    if V::remember(&mut tags.seen, name.to_string()) {
+        tags.names.push(name.to_string());
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_seqs_equal!(tags.names.deep_view(),old(tags).names.deep_view().push(name@));
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn add_owned(tags:TagOrder,name:&str,report:bool)->TagOrder {
+    if physical_tag(name.spec_bytes(),report){new_tag(tags,name@)}else{tags}
+}
+
+spec fn page_nodes<V:RestoreJson>(
+    tags:TagOrder,base:Option<&str>,report:bool,left:Seq<V>,
+)->RestoreResult<V,(TagOrder,bool)> decreases left.len() {
+    if left.len()==0 {Ok((tags,false))}
+    else {match left[0].at("name"@).as_name(){
+        None=>Err(V::diagnostic("invalid name"@)),
+        Some(s)=>if base matches Some(b) && b@==s@{Ok((tags,true))}
+            else{page_nodes(add_owned(tags,s,report),base,report,left.drop_first())},
+    }}
+}
+
+spec fn overflow_nodes<V:RestoreJson,I:TagSource<V>>(
+    tags:TagOrder,prefix:Seq<u8>,report:bool,left:Seq<V>,
+)->RestoreResult<V,TagOrder> decreases left.len(){
+    if left.len()==0 {Ok(tags)}
+    else{match left[0].at("ref"@).as_name(){
+        None=>Err(V::diagnostic("invalid ref"@)),
+        Some(raw)=>match I::unprefixed(raw){
+            None=>Err(V::diagnostic("invalid tag ref"@)),
+            Some(s)=>{
+                let b=s.spec_bytes();
+                let next=if b.len()>=prefix.len() && b.take(prefix.len() as int)==prefix
+                    {add_owned(tags,s,report)}else{tags};
+                overflow_nodes::<V,I>(next,prefix,report,left.drop_first())
+            },
+        }
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    page_nodes(initial.order(),base,report,items@)==match out {
+        Err(e)=>Err(e),Ok((tags,stop))=>Ok((tags.order(),stop)),
+    },
+))]
+fn read_page_nodes<V: RestoreJson>(
+    initial: ReleaseTags, base: Option<&str>, report: bool, items: &[V],
+) -> RestoreResult<V, (ReleaseTags, bool)> {
+    let mut tags = initial;
+    let mut rest = items;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant page_nodes(initial.order(),base,report,items@)==page_nodes(tags.order(),base,report,rest@),
+        decreases rest.len(),
+    ))]
+    while !rest.is_empty() {
+        let Some(name) = rest[0].text_field("name") else { return Err(V::problem("invalid name")) };
+        if matches!(base, Some(b) if b == name) {
+            return Ok((tags, true));
+        }
+        if shard_owner(name, report) {
+            add_tag::<V>(&mut tags, name);
+        }
+        rest = &rest[1..];
+    }
+    Ok((tags, false))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    overflow_nodes::<V,I>(initial.order(),prefix.spec_bytes(),report,items@)==match out {
+        Err(e)=>Err(e),Ok(tags)=>Ok(tags.order()),
+    },
+))]
+fn read_overflow_nodes<V: RestoreJson, I: TagSource<V>>(
+    initial: ReleaseTags, prefix: &str, report: bool, items: &[V],
+) -> RestoreResult<V, ReleaseTags> {
+    let mut tags = initial;
+    let mut rest = items;
+    let bytes = prefix.as_bytes();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant bytes@==prefix.spec_bytes(),
+            overflow_nodes::<V,I>(initial.order(),bytes@,report,items@)
+                ==overflow_nodes::<V,I>(tags.order(),bytes@,report,rest@),
+        decreases rest.len(),
+    ))]
+    while !rest.is_empty() {
+        let Some(raw) = rest[0].text_field("ref") else { return Err(V::problem("invalid ref")) };
+        let Some(name) = I::strip_ref(raw) else { return Err(V::problem("invalid tag ref")) };
+        let key = name.as_bytes();
+        if key.len() >= bytes.len() && equal_bytes(&key[..bytes.len()], bytes)
+            && shard_owner(name, report)
+        {
+            add_tag::<V>(&mut tags, name);
+        }
+        rest = &rest[1..];
+    }
+    Ok(tags)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn tag_page<V:RestoreJson>(
+    tags:TagOrder,base:Option<&str>,report:bool,page:&V,
+)->RestoreResult<V,(TagOrder,Option<PathText>)> {
+    let refs=page.at("data"@).at("repository"@).at("refs"@);
+    match refs.at("nodes"@).list(){
+        None=>Err(V::diagnostic("invalid release tag page"@)),
+        Some(nodes)=>match page_nodes(tags,base,report,nodes@){
+            Err(e)=>Err(e), Ok((next,true))=>Ok((next,None)),
+            Ok((next,false))=>{
+                let info=refs.at("pageInfo"@);
+                match info.at("hasNextPage"@).shape(){
+                    JsonShape::Bool(false)=>Ok((next,None)),
+                    JsonShape::Bool(true)=>match info.at("endCursor"@).as_name(){
+                        None=>Err(V::diagnostic("invalid endCursor"@)),
+                        Some(s)=>Ok((next,Some(s@))),
+                    },
+                    _=>Err(V::diagnostic("invalid release tag pagination"@)),
+                }
+            },
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    tag_page(tags.order(),base,report,page)==match out {
+        Err(e)=>Err(e),Ok((next,after))=>Ok((next.order(),after.deep_view())),
+    },
+))]
+fn read_tag_page<V: RestoreJson>(
+    tags: ReleaseTags, base: Option<&str>, report: bool, page: &V,
+) -> RestoreResult<V, (ReleaseTags, Option<String>)> {
+    let refs = page.get_field("data").get_field("repository").get_field("refs");
+    let Some(nodes) = refs.get_field("nodes").array() else {
+        return Err(V::problem("invalid release tag page"));
+    };
+    let (next, stop) = read_page_nodes(tags, base, report, nodes)?;
+    if stop {
+        return Ok((next, None));
+    }
+    let info = refs.get_field("pageInfo");
+    match info.get_field("hasNextPage").json_shape() {
+        JsonShape::Bool(false) => Ok((next, None)),
+        JsonShape::Bool(true) => {
+            let Some(cursor) = info.text_field("endCursor") else {
+                return Err(V::problem("invalid endCursor"));
+            };
+            Ok((next, Some(cursor.to_string())))
+        }
+        _ => Err(V::problem("invalid release tag pagination")),
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type TagOutcome<V,I> = (I,RestoreResult<V,TagOrder>);
+
+spec fn tag_pages<V:RestoreJson,I:TagSource<V>>(
+    io:I,owner:PathText,repo:PathText,base:Option<&str>,report:bool,
+    tags:TagOrder,cursors:Set<PathText>,after:Option<PathText>,
+)->Option<TagOutcome<V,I>> decreases usize::MAX-cursors.len() {
+    match io.queried(owner,repo,after){
+        (a,Err(e))=>Some((a,Err(e))),
+        (a,Ok(page))=>match tag_page(tags,base,report,&page){
+            Err(e)=>Some((a,Err(e))),
+            Ok((done,None))=>Some((a,Ok(done))),
+            Ok((next,Some(token)))=>{
+                if token.len()==0 || cursors.contains(token) {
+                    Some((a,Err(V::diagnostic("invalid release tag cursor"@))))
+                }else if cursors.len()<usize::MAX {
+                    tag_pages(a,owner,repo,base,report,next,cursors.insert(token),Some(token))
+                }else{None}
+            }
+        }
+    }
+}
+
+spec fn observed_tags<V:RestoreJson>(result:RestoreResult<V,ReleaseTags>)->RestoreResult<V,TagOrder>{
+    match result {Err(e)=>Err(e),Ok(tags)=>Ok(tags.order())}
+}
+}
+
+// Each successful continuation inserted a previously unseen cursor. The
+// bound follows from BTreeSet::len and adds no page limit to the protocol.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    tag_pages(*old(io),owner@,repo@,base,report,initial.order(),Set::empty(),None)
+        ==Some((*final(io),observed_tags::<V>(out))),
+))]
+fn read_tag_pages<V: RestoreJson, I: TagSource<V>>(
+    io: &mut I, owner: &str, repo: &str, base: Option<&str>, report: bool, initial: ReleaseTags,
+) -> RestoreResult<V, ReleaseTags> {
+    let mut tags = initial;
+    let mut cursor = None;
+    let mut cursors = MemberNames::new();
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(cursors.deep_view()==Set::<PathText>::empty()); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant cursors.deep_view().len()<=usize::MAX,
+            tag_pages(*old(io),owner@,repo@,base,report,initial.order(),Set::empty(),None)
+                ==tag_pages(*io,owner@,repo@,base,report,tags.order(),cursors.deep_view(),cursor.deep_view()),
+        decreases usize::MAX-cursors.deep_view().len(),
+    ))]
+    loop {
+        let page = io.page(owner, repo, &cursor)?;
+        let (next, after) = read_tag_page(tags, base, report, &page)?;
+        let Some(token) = after else { return Ok(next) };
+        #[cfg(verus_keep_ghost)]
+        let seen: Ghost<Set<PathText>> = verus_exec_expr!(Ghost(cursors.deep_view()));
+        if token.is_empty() || !V::remember(&mut cursors, token.clone()) {
+            return Err(V::problem("invalid release tag cursor"));
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(cursors.deep_view().len()==seen@.len()+1); }
+        cursor = Some(token);
+        tags = next;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn before_overflow<V:RestoreJson,I:TagSource<V>>(
+    io:I,project:PathText,plan:&V,report:bool,tags:TagOrder,
+)->Option<TagOutcome<V,I>>{
+    if plan.at("source_only"@).shape()==JsonShape::Bool(true){Some((io,Ok(tags)))}
+    else{match I::project(project){
+        None=>Some((io,Err(V::diagnostic("invalid publisher repository"@)))),
+        Some((owner,name))=>tag_pages(io,owner,name,plan.at("base_version"@).as_name(),report,tags,Set::empty(),None),
+    }}
+}
+
+spec fn listed_tags<V:RestoreJson,I:TagSource<V>>(
+    io:I,project:PathText,plan:&V,report:bool,
+)->Option<TagOutcome<V,I>>{
+    match plan.at("version"@).as_name(){
+        None=>Some((io,Err(V::diagnostic("invalid version"@)))),
+        Some(tag)=>{
+            let start=new_tag((Seq::empty(),Set::empty()),tag@);
+            match before_overflow(io,project,plan,report,start){
+                None=>None, Some((a,Err(e)))=>Some((a,Err(e))),
+                Some((a,Ok(tags)))=>{
+                    let prefix=tag@+"-part-"@;
+                    match a.matching(prefix){
+                        (b,Err(e))=>Some((b,Err(e))),
+                        (b,Ok(extra))=>Some((b,match extra.list(){
+                            None=>Err(V::diagnostic("invalid overflow tags"@)),
+                            Some(items)=>overflow_nodes::<V,I>(tags,vstd::utf8::encode_utf8(prefix),report,items@),
+                        })),
+                    }
+                },
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match listed_tags(*old(io),project@,plan,report) {
+        None=>false, Some((last,result))=>last==*final(io) && match result {
+            Err(e)=>out==Err(e),Ok(tags)=>out matches Ok(names) && names.deep_view()==tags.0,
+        }
+    },
+))]
+fn read_release_tags<V: RestoreJson, I: TagSource<V>>(
+    io: &mut I, project: &str, plan: &V, report: bool,
+) -> RestoreResult<V, Vec<String>> {
+    let Some(tag) = plan.text_field("version") else { return Err(V::problem("invalid version")) };
+    let mut tags = ReleaseTags { names: Vec::new(), seen: MemberNames::new() };
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(tags.order()==(Seq::<PathText>::empty(),Set::<PathText>::empty())); }
+    add_tag::<V>(&mut tags, tag);
+    if !matches!(plan.get_field("source_only").json_shape(), JsonShape::Bool(true)) {
+        let Some((owner, name)) = I::project_names(project) else {
+            return Err(V::problem("invalid publisher repository"));
+        };
+        tags = read_tag_pages(io, owner, name, plan.text_field("base_version"), report, tags)?;
+    }
+    // Sibling jobs may have published overflow parts since the tag scan.
+    let mut prefix = tag.to_string();
+    prefix.push_str("-part-");
+    let extra = io.overflow(prefix.as_str())?;
+    let Some(items) = extra.array() else { return Err(V::problem("invalid overflow tags")) };
+    Ok(read_overflow_nodes::<V, I>(tags, prefix.as_str(), report, items)?.names)
+}
+
 // Both readers consume the same ordered Release asset map. Each decides
 // separately whether absent metadata can be skipped or must stop the read.
 type UnitAssets<'a, V> = std::collections::BTreeMap<&'a str, &'a V>;
@@ -11564,77 +11973,297 @@ pub mod runtime {
         }
     }
 
-    fn candidate_tags(plan: &Value, report: bool) -> Result<Vec<String>> {
-        let mut tags = all_candidate_tags(plan, report)?;
-        // Parts from 10,000,000 onward are compiler unit catalogs.
-        tags.retain(|s| {
-            s.split_once("-part-")
-                .is_none_or(|(_, part)| part.len() < 8)
-        });
-        Ok(tags)
+    struct TagTransport<Q, G> {
+        query: Q,
+        get: G,
     }
 
-    fn all_candidate_tags(plan: &Value, report: bool) -> Result<Vec<String>> {
-        let tag = field(plan, "version")?;
-        let mut tags = vec![tag.to_owned()];
-        let mut seen = BTreeSet::from([tag.to_owned()]);
-        if plan["source_only"] != true {
+    impl<Q, G> TagSource<Value> for TagTransport<Q, G>
+    where
+        Q: FnMut(Command) -> Result<Vec<u8>>,
+        G: FnMut(&str) -> Result<Value>,
+    {
+        // verus-boundary 2c685efb3b8a2ec2f21f86129bb2fd0e3cd845c671e0aeae29ed404c6cbc0ad5 Expose the two native slices from the first slash in the repository setting.
+        fn project_names(repo: &str) -> Option<(&str, &str)> {
+            repo.split_once('/')
+        }
+
+        // verus-boundary 728decf4dbfda7fe1a14dd73b60cb99eb00430b1c9e3d719c75129a65ce16ff4 Borrow the suffix from str::strip_prefix for the exact refs/tags/ prefix.
+        fn strip_ref(raw: &str) -> Option<&str> {
+            raw.strip_prefix("refs/tags/")
+        }
+
+        // verus-boundary 376dbe90c2b4b4ee43a21759c97de42f1d2eccffabd81549d6952b97f8f9a9a4 Build the original GraphQL command with the supplied repository and optional cursor, returning the checked JSON or the first transport or decoding error.
+        fn page(&mut self, owner: &str, name: &str, cursor: &Option<String>) -> Result<Value> {
             const QUERY: &str = "query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){refs(refPrefix:\"refs/tags/\",query:\"lean-modules-\",first:100,after:$cursor,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){nodes{name} pageInfo{endCursor hasNextPage}}}}";
-            let (owner, name) = REPO.split_once('/').ok_or("invalid publisher repository")?;
-            let mut cursor = None;
-            let mut cursors = BTreeSet::new();
-            'pages: loop {
-                let mut cmd = gh();
-                cmd.args(["api", "graphql", "-f", &format!("query={QUERY}")]);
-                cmd.args([
-                    "-f",
-                    &format!("owner={owner}"),
-                    "-f",
-                    &format!("name={name}"),
-                ]);
-                if let Some(value) = cursor {
-                    cmd.args(["-f", &format!("cursor={value}")]);
-                }
-                let page: Value = serde_json::from_slice(&checked(cmd.output()?)?)?;
-                let refs = &page["data"]["repository"]["refs"];
-                for item in refs["nodes"].as_array().ok_or("invalid release tag page")? {
-                    let name = field(item, "name")?;
-                    if plan["base_version"] == name {
-                        break 'pages;
-                    }
-                    if shard_owner(name, report) && seen.insert(name.to_owned()) {
-                        tags.push(name.to_owned());
-                    }
-                }
-                let info = &refs["pageInfo"];
-                if !info["hasNextPage"]
-                    .as_bool()
-                    .ok_or("invalid release tag pagination")?
-                {
-                    break;
-                }
-                let value = field(info, "endCursor")?.to_owned();
-                if value.is_empty() || !cursors.insert(value.clone()) {
-                    return Err("invalid release tag cursor".into());
-                }
-                cursor = Some(value);
+            let mut cmd = gh();
+            cmd.args(["api", "graphql", "-f", &format!("query={QUERY}")]);
+            cmd.args([
+                "-f",
+                &format!("owner={owner}"),
+                "-f",
+                &format!("name={name}"),
+            ]);
+            if let Some(value) = cursor {
+                cmd.args(["-f", &format!("cursor={value}")]);
             }
+            Ok(serde_json::from_slice(&(self.query)(cmd)?)?)
         }
-        // Sibling jobs may have published overflow parts since the tag scan.
-        let prefix = format!("{tag}-part-");
-        let extra = get(&format!("git/matching-refs/tags/{prefix}"))?;
-        for item in extra.as_array().ok_or("invalid overflow tags")? {
-            let name = field(item, "ref")?
-                .strip_prefix("refs/tags/")
-                .ok_or("invalid tag ref")?;
-            if name.starts_with(&prefix)
-                && shard_owner(name, report)
-                && seen.insert(name.to_owned())
-            {
-                tags.push(name.to_owned());
-            }
+
+        // verus-boundary bceab24d1b1d045cc5a26cf4f335a883f163d5ebcbfbe654655f2fb86be7159e Request the matching refs endpoint for the supplied tag prefix through the original transport.
+        fn overflow(&mut self, prefix: &str) -> Result<Value> {
+            (self.get)(&format!("git/matching-refs/tags/{prefix}"))
         }
-        Ok(tags)
+    }
+
+    // verus-boundary 77b0558d0b326286d71201779737781238cfc5cbdeb888aa3bc1ee8fbe3441d1 Forward the ordered tag result or first diagnostic to ordinary_tags for the stable catalog filter.
+    fn candidate_tags(plan: &Value, report: bool) -> Result<Vec<String>> {
+        ordinary_tags(all_candidate_tags(plan, report))
+    }
+
+    // verus-boundary 06eda976ab7588ca404136eb2066d4075fb5b68b9edb99995d29cdc1a84d2245 Bind read_release_tags to the configured repository, checked GraphQL command and matching refs reader.
+    fn all_candidate_tags(plan: &Value, report: bool) -> Result<Vec<String>> {
+        let mut source = TagTransport {
+            query: |mut command: Command| checked(command.output()?),
+            get,
+        };
+        read_release_tags(&mut source, REPO, plan, report)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct TagProbe {
+        pages: std::collections::VecDeque<Result<Vec<u8>>>,
+        requests: Vec<Vec<String>>,
+        paths: Vec<String>,
+    }
+
+    #[cfg(test)]
+    impl TagProbe {
+        fn push(&mut self, nodes: Value, info: Value) {
+            let refs = json!({"nodes":nodes, "pageInfo":info});
+            let page = json!({"data":{"repository":{"refs":refs}}});
+            self.pages.push_back(Ok(serde_json::to_vec(&page).unwrap()));
+        }
+
+        fn read(
+            &mut self,
+            plan: &Value,
+            report: bool,
+            extra: Result<Value>,
+        ) -> Result<Vec<String>> {
+            self.read_at("org/repo", plan, report, extra)
+        }
+
+        fn read_at(
+            &mut self,
+            repo: &str,
+            plan: &Value,
+            report: bool,
+            extra: Result<Value>,
+        ) -> Result<Vec<String>> {
+            let mut reply = Some(extra);
+            let mut source = TagTransport {
+                query: |cmd: Command| {
+                    assert_eq!(cmd.get_program(), "gh");
+                    let args: Vec<_> = cmd
+                        .get_args()
+                        .map(|s| s.to_str().unwrap().to_string())
+                        .collect();
+                    assert_eq!(&args[..3], ["api", "graphql", "-f"]);
+                    assert_eq!(
+                        args[3],
+                        concat!(
+                            "query=",
+                            "query($owner:String!,$name:String!,$cursor:String){repository(owner:$owner,name:$name){refs(refPrefix:\"refs/tags/\",query:\"lean-modules-\",first:100,after:$cursor,orderBy:{field:TAG_COMMIT_DATE,direction:DESC}){nodes{name} pageInfo{endCursor hasNextPage}}}}"
+                        )
+                    );
+                    assert_eq!(&args[4..8], ["-f", "owner=org", "-f", "name=repo"]);
+                    self.requests.push(args[8..].to_vec());
+                    self.pages.pop_front().expect("unexpected page")
+                },
+                get: |path: &str| {
+                    self.paths.push(path.to_string());
+                    reply.take().expect("duplicate matching-refs")
+                },
+            };
+            read_release_tags(&mut source, repo, plan, report)
+        }
+    }
+
+    #[test]
+    fn worker_archive_tags_order_base_and_overflow() -> Result<()> {
+        let root = format!("lean-modules-{}", "a".repeat(40));
+        let first = format!("lean-modules-{}", "b".repeat(40));
+        let other = format!("lean-modules-{}", "c".repeat(40));
+        let second = format!("{root}-part-2");
+        let third = format!("{root}-part-3");
+        let mut probe = TagProbe::default();
+        probe.push(
+            json!([{"name":first},{"name":root},{"name":format!("{other}-report")},{"name":second},{"name":first}]),
+            json!({"hasNextPage":true,"endCursor":"p=1"}),
+        );
+        probe.push(
+            json!([{"name":first},{"name":other},{"name":"stop"},{}]),
+            Value::Null,
+        );
+        let plan = json!({"version":root,"base_version":"stop","source_only":"true"});
+        let refs = json!([
+            {"ref":format!("refs/tags/{third}")},{"ref":format!("refs/tags/{second}")},
+            {"ref":format!("refs/tags/{other}-part-2")},{"ref":format!("refs/tags/{root}-part-02")},
+            {"ref":format!("refs/tags/{third}")},
+        ]);
+        let names = probe.read(&plan, false, Ok(refs))?;
+        assert_eq!(
+            names,
+            [&root, &first, &second, &other, &third].map(String::as_str)
+        );
+        assert_eq!(
+            probe.requests,
+            [Vec::<String>::new(), vec!["-f".into(), "cursor=p=1".into()]]
+        );
+        assert_eq!(
+            probe.paths,
+            [format!("git/matching-refs/tags/{root}-part-")]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_tags_source_only_and_report() -> Result<()> {
+        let root = format!("lean-modules-{}", "a".repeat(40));
+        let report = format!("{root}-report");
+        let version = format!("{report}-part-2");
+        let mut probe = TagProbe::default();
+        let mut plan = json!({"version":report,"source_only":true});
+        let refs = json!([{"ref":format!("refs/tags/{version}")}]);
+        assert_eq!(
+            probe.read_at("unused", &plan, true, Ok(refs))?,
+            [report.clone(), version.clone()]
+        );
+        assert!(probe.requests.is_empty());
+        assert_eq!(
+            probe.paths,
+            [format!("git/matching-refs/tags/{report}-part-")]
+        );
+
+        plan["source_only"] = Value::Null;
+        let mut probe = TagProbe::default();
+        probe.push(
+            json!([{"name":root},{"name":version},{"name":report}]),
+            json!({"hasNextPage":false,"endCursor":null}),
+        );
+        assert_eq!(probe.read(&plan, true, Ok(json!([])))?, [report, version]);
+        assert_eq!(probe.requests.len(), 1);
+        assert_eq!(probe.paths.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_tags_cursor_and_first_error() {
+        let plan = json!({"version":"v"});
+        let more = |s: &str| json!({"hasNextPage":true,"endCursor":s});
+        for (nodes, info, error) in [
+            (Value::Null, Value::Null, "invalid release tag page"),
+            (json!([{}]), Value::Null, "invalid name"),
+            (
+                json!([]),
+                json!({"hasNextPage":1}),
+                "invalid release tag pagination",
+            ),
+            (json!([]), json!({"hasNextPage":true}), "invalid endCursor"),
+            (json!([]), more(""), "invalid release tag cursor"),
+        ] {
+            let mut p = TagProbe::default();
+            p.push(nodes, info);
+            assert_eq!(
+                p.read(&plan, false, Err("later".into()))
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(p.requests.len(), 1);
+            assert!(p.paths.is_empty());
+        }
+        let mut p = TagProbe::default();
+        for cursor in ["p1", "p2", "p1"] {
+            p.push(json!([]), more(cursor));
+        }
+        assert_eq!(
+            p.read(&plan, false, Ok(json!([]))).unwrap_err().to_string(),
+            "invalid release tag cursor"
+        );
+        assert_eq!(p.requests.len(), 3);
+        assert_eq!(p.requests[2], ["-f", "cursor=p2"]);
+        assert!(p.paths.is_empty());
+
+        let mut p = TagProbe::default();
+        assert_eq!(
+            p.read_at("invalid", &json!({}), false, Ok(json!([])))
+                .unwrap_err()
+                .to_string(),
+            "invalid version"
+        );
+        assert_eq!(
+            p.read_at("invalid", &plan, false, Ok(json!([])))
+                .unwrap_err()
+                .to_string(),
+            "invalid publisher repository"
+        );
+        p.push(json!([]), more("p1"));
+        p.pages.push_back(Err("page failed".into()));
+        assert_eq!(
+            p.read(&plan, false, Ok(json!([]))).unwrap_err().to_string(),
+            "page failed"
+        );
+        assert_eq!(p.requests.len(), 2);
+        assert!(p.paths.is_empty());
+        let mut p = TagProbe::default();
+        p.pages.push_back(Ok(b"{".to_vec()));
+        let decode = serde_json::from_slice::<Value>(b"{").unwrap_err();
+        assert_eq!(
+            p.read(&plan, false, Ok(json!([]))).unwrap_err().to_string(),
+            decode.to_string()
+        );
+        assert!(p.paths.is_empty());
+        for (reply, error) in [
+            (Err("refs failed".into()), "refs failed"),
+            (Ok(Value::Null), "invalid overflow tags"),
+            (Ok(json!([{}])), "invalid ref"),
+            (Ok(json!([{"ref":"refs/heads/v"},{}])), "invalid tag ref"),
+        ] {
+            let mut p = TagProbe::default();
+            p.push(json!([{"name":"base"},{}]), Value::Null);
+            assert_eq!(
+                p.read(&json!({"version":"v","base_version":"base"}), false, reply)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(p.paths, ["git/matching-refs/tags/v-part-"]);
+        }
+    }
+
+    #[test]
+    fn worker_archive_tags_catalog_suffix_bytes() {
+        let input = [
+            "root",
+            "a-part-9999999",
+            "a-part-10000000",
+            "a-part-λ12345",
+            "a-part-λ123456",
+            "x-part-x-part-1",
+            "a-part-",
+            "a-part-01234567",
+            "a-part-10000000",
+            "tail",
+        ];
+        let tags = input.map(str::to_owned).to_vec();
+        assert_eq!(
+            ordinary_tags::<()>(Ok(tags)).unwrap(),
+            ["root", "a-part-9999999", "a-part-λ12345", "a-part-", "tail"]
+        );
+        assert_eq!(ordinary_tags(Err("first")), Err("first"));
     }
 
     pub(crate) fn compiler_assets(
