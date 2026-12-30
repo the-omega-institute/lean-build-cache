@@ -430,6 +430,11 @@
             "compiler_imports::runtime::tests::classify_compiler_imports",
             "compiler_imports::runtime::tests::record_checks_lake_hash_width_modes_and_field_types",
             "compiler_imports::runtime::tests::exports_preserve_lake_order_mode_visibility_and_empty_transitives",
+            "compiler_imports::runtime::tests::duplicate_edges_check_every_trace_and_ignore_nonproject_names",
+            "compiler_imports::runtime::tests::unknown_trace_still_checks_artifact_and_preserves_graph_order",
+            "compiler_imports::runtime::tests::modes_use_distinct_exports_and_known_transitive_hashes",
+            "compiler_imports::runtime::tests::command_classifies_the_original_request_and_prints_one_json_line",
+            "compiler_imports::runtime::tests::command_stops_at_read_or_decode_error_and_keeps_the_original_diagnostic",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
             "--exact"
