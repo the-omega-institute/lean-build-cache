@@ -27,30 +27,40 @@ fn artifact_matches(
     same_id && same_name && live && same_run && same_sha
 }
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 845a931fc752d7e80e0f6865ae75b2e777ea59cc6fd812f30e61fae8820e32e5 Embed the registered Python process source. Archive and transport behavior are outside this Rust proof.
 fn transport() -> &'static str {
     include_str!("preparation_adopt.py")
 }
 
-#[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{artifact_matches, producer_matches, transport};
-    use crate::pr_preparation::{
-        PrState, pr_state,
-        runtime::{check_source, same_id},
-        source_attempt,
-    };
+    #[cfg(not(verus_keep_ghost))]
+    use super::transport;
+    #[cfg(not(verus_keep_ghost))]
+    use super::{artifact_matches, producer_matches};
+    #[cfg(not(verus_keep_ghost))]
+    use crate::pr_preparation::runtime::{check_source, same_id};
+    #[cfg(not(verus_keep_ghost))]
+    use crate::pr_preparation::{PrState, pr_state, source_attempt};
+    #[cfg(not(verus_keep_ghost))]
     use crate::publication_policy::commit_id;
+    #[cfg(not(verus_keep_ghost))]
     use serde_json::{Value, json};
-    use std::env;
-    use std::error::Error;
-    use std::ffi::OsString;
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command, Stdio};
-
+    #[cfg(not(verus_keep_ghost))]
+    use std::{
+        env,
+        error::Error,
+        ffi::OsString,
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+    };
+    #[cfg(verus_keep_ghost)]
+    use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+    #[cfg(not(verus_keep_ghost))]
     type Outcome<T> = Result<T, Box<dyn Error>>;
     const WORKFLOW: &str = ".github/workflows/lean-cache-publish.yml";
 
+    #[cfg(not(verus_keep_ghost))]
     fn require(condition: bool, message: &'static str) -> Outcome<()> {
         if condition {
             Ok(())
@@ -59,22 +69,65 @@ pub mod runtime {
         }
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn text<'a>(value: &'a Value, key: &str) -> &'a str {
         value[key].as_str().unwrap_or("")
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn positive(bytes:Seq<u8>)->bool{
+        bytes.len()>0 && bytes[0]!=48 && forall|j:int|0<=j<bytes.len()==>48<=#[trigger]bytes[j]<=57
+    }
+    spec fn valid_part(bytes:Seq<u8>)->bool{
+        bytes.len()>0 && forall|j:int|0<=j<bytes.len()==>
+           (48<=#[trigger]bytes[j]<=57||97<=bytes[j]<=122||bytes[j]==95)
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==positive(value.spec_bytes()),))]
     fn positive_id(value: &str) -> bool {
-        matches!(value.as_bytes().first(), Some(b'1'..=b'9'))
-            && value.bytes().all(|x| x.is_ascii_digit())
+        let bytes = value.as_bytes();
+        if bytes.is_empty() || bytes[0] == b'0' {
+            return false;
+        }
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant bytes@==value.spec_bytes(),0<bytes.len(),bytes[0]!=48,i<=bytes.len(),
+                forall|j:int|0<=j<i==>48<=#[trigger]bytes@[j]<=57,
+            decreases bytes.len()-i,
+        ))]
+        while i < bytes.len() {
+            if bytes[i] < b'0' || bytes[i] > b'9' {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==valid_part(value.spec_bytes()),))]
     fn platform_part(value: &str) -> bool {
-        !value.is_empty()
-            && value
-                .bytes()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+        let bytes = value.as_bytes();
+        if bytes.is_empty() {
+            return false;
+        }
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant bytes@==value.spec_bytes(),0<bytes.len(),i<=bytes.len(),
+                forall|j:int|0<=j<i==>(48<=#[trigger]bytes@[j]<=57||97<=bytes@[j]<=122||bytes@[j]==95),
+            decreases bytes.len()-i,
+        ))]
+        while i < bytes.len() {
+            let b = bytes[i];
+            if !(b'0' <= b && b <= b'9' || b'a' <= b && b <= b'z' || b == b'_') {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn native_identity(value: &Value) -> bool {
         let Some((rev, platform)) = text(value, "partition").split_once('/') else {
             return false;
@@ -93,6 +146,7 @@ pub mod runtime {
             && platform_part(arch)
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn identity(value: &Value, context: &Value) -> Outcome<()> {
         let keys = ["source", "runtime", "partition", "elan_key"];
         require(
@@ -141,6 +195,7 @@ pub mod runtime {
         )
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn admit(facts: &Value) -> Outcome<&'static str> {
         let source = &facts["source"];
         let rt = &facts["runtime"];
@@ -233,6 +288,7 @@ pub mod runtime {
         Ok("accepted")
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub fn run(args: &[OsString]) -> Outcome<bool> {
         let mut child = Command::new("python3")
             .args(["-I", "-B", "-c", transport()])
@@ -266,6 +322,30 @@ pub mod runtime {
         let completed = child.wait()?;
         exchange?;
         Ok(completed.success())
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn positive_identifiers_are_unbounded_ascii_decimals_without_a_leading_zero() {
+            for good in ["1", "10", "900", "18446744073709551616"] {
+                assert!(positive_id(good));
+            }
+            for bad in [
+                "", "0", "00", "09", " 1", "+1", "1\n", "1２", "1.0", "1:", "/1",
+            ] {
+                assert!(!positive_id(bad));
+            }
+        }
+        #[test]
+        fn platform_fields_allow_lowercase_digits_and_underscores_only() {
+            for good in ["0", "_", "z", "aarch64", "x86_64", "1_2_3"] {
+                assert!(platform_part(good));
+            }
+            for bad in ["", "x86-64", "a/b", "A", "arm64 ", "é", "z.", "a\n"] {
+                assert!(!platform_part(bad));
+            }
+        }
     }
 }
 
