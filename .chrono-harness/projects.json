@@ -418,6 +418,11 @@
             "compiler_workers::runtime::snapshot_decodes_all_fields_before_checking_the_local_environment",
             "compiler_workers::runtime::snapshot_verifies_each_file_before_reading_any_module",
             "compiler_workers::runtime::snapshot_requires_tuples_and_preserves_the_first_module_error",
+            "compiler_workers::runtime::worker_commands_forward_exact_bytes_to_one_reader_and_report_once",
+            "compiler_workers::runtime::tool_pin_rejects_redirects_and_digest_mismatches_before_project_files",
+            "compiler_workers::runtime::tool_pin_covers_each_lake_input_and_hashes_the_ordered_union_once",
+            "compiler_workers::runtime::capture_preserves_the_schedule_and_binds_only_selected_tool_sources",
+            "compiler_workers::runtime::capture_stops_before_later_targets_and_pin_reads_on_invalid_inputs",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
             "--exact"
