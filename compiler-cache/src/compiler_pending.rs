@@ -142,6 +142,13 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
 
+        fn remove_group(remaining:&mut Self::Rows,key:&String)->(r:()) ensures Self::table(final(remaining))==Self::table(old(remaining)).remove(key@);
+        fn insert_group(remaining:&mut Self::Rows,key:&String,row:&Self)->(r:Option<Self>) ensures Self::table(final(remaining))==Self::table(old(remaining)).insert(key@,*row),
+            r.is_some()==Self::table(old(remaining)).contains_key(key@);
+
+        fn append_keys<'a>(dest:&mut Vec<&'a String>,rows:&'a Self::Rows)->(r:()) ensures final(dest).deep_view()==old(dest).deep_view()+Self::keys(rows).map_values(|s:&str|s@);
+        fn missing_receipt(name:&str)->(r:Self::Fault) ensures r==Self::message("missing receipts for compiler shard "@+name@);
+
         fn select_row(selected:&mut Selected,key:&String,id:&str,digest:&str)->(r:()) ensures final(selected).deep_view()==old(selected).deep_view().insert(key@,(id@,digest@));
         fn owned_groups(groups:Vec<&str>)->(r:Vec<String>) ensures r.deep_view()==groups@.map_values(|x:&str|x@);
         spec fn resumed(pending:Self,original:Self)->Self;
@@ -333,6 +340,10 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn remove_group(remaining: &mut Self::Rows, key: &String) -> ();
+        fn insert_group(remaining: &mut Self::Rows, key: &String, row: &Self) -> Option<Self>;
+        fn append_keys<'a>(dest: &mut Vec<&'a String>, rows: &'a Self::Rows) -> ();
+        fn missing_receipt(name: &str) -> Self::Fault;
         fn select_row(selected: &mut Selected, key: &String, id: &str, digest: &str) -> ();
         fn owned_groups(groups: Vec<&str>) -> Vec<String>;
         fn is_true(&self) -> bool;
@@ -413,6 +424,22 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary 6ed6aeeb57531a59b356c42185cb88600e0c239618905a72e7f643019cbad16c Remove the given key from the mutable serde_json map, leaving other entries in place.
+        fn remove_group(remaining: &mut Self::Rows, key: &String) -> () {
+            remaining.remove(key);
+        }
+        // verus-boundary 249d7c8535ea74023f3f23d0c0d50c378ba7ce29f2864ff994262969d3fbacb0 Insert a cloned serde_json entry and expose the native previous value, if any. The caller checks for collision.
+        fn insert_group(remaining: &mut Self::Rows, key: &String, row: &Self) -> Option<Self> {
+            remaining.insert(key.clone(), row.clone())
+        }
+        // verus-boundary 734a8206cca38a8acc4fd33047d6b4edc2d1ea8663ca63d4f315edfe223a461d Append borrowed serde_json keys in the native map iteration order, including zero keys for an empty object.
+        fn append_keys<'a>(dest: &mut Vec<&'a String>, rows: &'a Self::Rows) -> () {
+            dest.extend(rows.keys());
+        }
+        // verus-boundary 502a976d5adde611f35b01903ca3823879be6db46fff32bdef8df9b29b7007bb Format the original missing receipt diagnostic with its caller-supplied shard name.
+        fn missing_receipt(name: &str) -> Self::Fault {
+            format!("missing receipts for compiler shard {name}").into()
+        }
         // verus-boundary 5ec218be46cecd224f02ed9e754f92e213cd840c6443d97a841f4bc70a1a47e1 Copy the supplied borrowed cache ID and digest into the original native BTreeMap under the supplied receipt key.
         fn select_row(selected: &mut Selected, key: &String, id: &str, digest: &str) -> () {
             selected.insert(key.clone(), (id.to_owned(), digest.to_owned()));
@@ -2553,6 +2580,333 @@ pub(crate) mod runtime {
         Ok(selected)
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn assigned_children<V:PendingValue>(splits:&BTreeMap<String,V>,groups:Seq<Name>,assigned:Seq<Name>)->Checked<V,Seq<Name>>
+        decreases groups.len()
+    {
+        if groups.len()==0 {Ok(assigned)}
+        else {
+            let group=groups[0];
+            match V::split_at(splits,group){
+                None=>assigned_children(splits,groups.drop_first(),assigned.push(group)),
+                Some(split)=>match split.as_rows(){
+                    None=>Err(V::message("expected compiler map"@)),
+                    Some(table)=>assigned_children(splits,groups.drop_first(),assigned+labels(V::keys(table))),
+                }
+            }
+        }
+    }
+
+    spec fn missing_children<V:PendingValue>(plan:&V,coherent:bool,complete:Map<Name,V>,assigned:Seq<Name>,pending:Seq<Name>)
+        ->Checked<V,Seq<Name>> decreases assigned.len()
+    {
+        if assigned.len()==0 {Ok(pending)}
+        else {
+            let name=assigned[0];
+            if complete.contains_key(name) {
+                missing_children(plan,coherent,complete,assigned.drop_first(),pending)
+            } else if !coherent || plan.at("shards"@).at(name).item("assembly"@).is_some() {
+                missing_children(plan,coherent,complete,assigned.drop_first(),pending.push(name))
+            } else {Err(V::message("missing receipts for compiler shard "@+name))}
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        assigned_children(splits,groups.deep_view(),Seq::empty())==
+            match out {Ok(xs)=>Ok(xs.deep_view()),Err(e)=>Err(e)},
+    ))]
+    fn lane_children<'a, V: PendingValue>(
+        splits: &'a BTreeMap<String, V>,
+        groups: &'a Vec<String>,
+    ) -> Checked<V, Vec<&'a String>> {
+        let mut assigned = Vec::new();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(groups.deep_view().skip(0)==groups.deep_view());
+        vstd::assert_seqs_equal!(assigned.deep_view(),Seq::<Name>::empty());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=groups.len(),
+                assigned_children(splits,groups.deep_view().skip(i as int),assigned.deep_view())==
+                assigned_children(splits,groups.deep_view(),Seq::empty()),
+            decreases groups.len()-i,
+        ))]
+        while i < groups.len() {
+            let group = &groups[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(groups.deep_view().skip(i as int)[0]==group@);
+            assert(groups.deep_view().skip(i as int).drop_first()==groups.deep_view().skip(i+1));}
+            if let Some(split) = V::split(splits, group.as_str()) {
+                V::append_keys(&mut assigned, rows(split)?);
+            } else {
+                #[cfg(verus_keep_ghost)]
+                let before: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(assigned.deep_view()));
+                assigned.push(group);
+                #[cfg(verus_keep_ghost)]
+                proof! {vstd::assert_seqs_equal!(assigned.deep_view(),before@.push(group@));}
+            }
+            i += 1;
+        }
+        Ok(assigned)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        missing_children(plan,coherent,V::table(complete),assigned.deep_view(),Seq::empty())==
+            match out {Ok(xs)=>Ok(xs.deep_view()),Err(e)=>Err(e)},
+    ))]
+    fn pending_children<'a, V: PendingValue>(
+        plan: &V,
+        coherent: bool,
+        complete: &V::Rows,
+        assigned: &Vec<&'a String>,
+    ) -> Checked<V, Vec<&'a String>> {
+        let mut pending = Vec::new();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(assigned.deep_view().skip(0)==assigned.deep_view());
+        vstd::assert_seqs_equal!(pending.deep_view(),Seq::<Name>::empty());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=assigned.len(),
+                missing_children(plan,coherent,V::table(complete),assigned.deep_view().skip(i as int),pending.deep_view())==
+                missing_children(plan,coherent,V::table(complete),assigned.deep_view(),Seq::empty()),
+            decreases assigned.len()-i,
+        ))]
+        while i < assigned.len() {
+            let name = assigned[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(assigned.deep_view().skip(i as int)[0]==name@);
+            assert(assigned.deep_view().skip(i as int).drop_first()==assigned.deep_view().skip(i+1));}
+            let done = V::has(complete, name.as_str());
+            if needs_assembly(
+                done,
+                coherent,
+                plan.field("shards")
+                    .field(name.as_str())
+                    .lookup("assembly")
+                    .is_some(),
+            ) {
+                #[cfg(verus_keep_ghost)]
+                let before: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(pending.deep_view()));
+                pending.push(name);
+                #[cfg(verus_keep_ghost)]
+                proof! {vstd::assert_seqs_equal!(pending.deep_view(),before@.push(name@));}
+            } else if !done {
+                return Err(V::missing_receipt(name.as_str()));
+            }
+            i += 1;
+        }
+        Ok(pending)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type SeenGroups=(Set<Name>,bool);
+    spec fn mark_groups(names:Seq<&str>,seen:SeenGroups)->SeenGroups
+        decreases names.len()
+    {
+        if names.len()==0 {seen}
+        else {
+            let key=names[0]@;
+            mark_groups(names.drop_first(),(seen.0.insert(key),seen.1 && !seen.0.contains(key)))
+        }
+    }
+
+    spec fn checked_lanes<V:PendingValue>(entries:Seq<V>,seen:SeenGroups)->Checked<V,bool>
+        decreases entries.len()
+    {
+        if entries.len()==0 {Ok(seen.1)}
+        else {match parsed(&entries[0]){
+            Err(e)=>Err(e),
+            Ok(groups)=>checked_lanes(entries.drop_first(),mark_groups(groups,seen)),
+        }}
+    }
+
+    spec fn checked_worker<V:PendingValue>(plan:&V,coherent:bool,assigned:usize,completed:usize,pending:usize)->Checked<V,()> {
+        match plan.at("lanes"@).as_list(){
+            None=>Err(V::message("missing compiler lanes"@)),
+            Some(entries)=>match checked_lanes(entries@,(Set::empty(),true)){
+                Err(e)=>Err(e),
+                Ok(unique)=>if coherent && unique && assigned==completed+pending {Ok(())}
+                    else {Err(V::message("invalid coherent compiler lane"@))},
+            }
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        mark_groups(groups@,(old(seen).deep_view(),unique))==(final(seen).deep_view(),out),
+    ))]
+    fn mark_lane<'a, V: PendingValue>(
+        groups: Vec<&'a str>,
+        seen: &mut Needed<'a>,
+        unique: bool,
+    ) -> bool {
+        let mut ok = unique;
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(groups@.skip(0)==groups@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=groups.len(),
+                mark_groups(groups@.skip(i as int),(seen.deep_view(),ok))==
+                mark_groups(groups@,(old(seen).deep_view(),unique)),
+            decreases groups.len()-i,
+        ))]
+        while i < groups.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(groups@.skip(i as int)[0]==groups@[i as int]);
+            assert(groups@.skip(i as int).drop_first()==groups@.skip(i+1));}
+            let fresh = V::visit(seen, groups[i]);
+            ok = ok && fresh;
+            i += 1;
+        }
+        ok
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out==checked_lanes(entries@,(Set::empty(),true)),
+    ))]
+    fn unique_lanes<V: PendingValue>(entries: &[V]) -> Checked<V, bool> {
+        let mut seen = Needed::new();
+        let mut unique = true;
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(entries@.skip(0)==entries@);
+        vstd::assert_sets_equal!(seen.deep_view(),Set::<Name>::empty());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=entries.len(),
+                checked_lanes(entries@.skip(i as int),(seen.deep_view(),unique))==checked_lanes(entries@,(Set::empty(),true)),
+            decreases entries.len()-i,
+        ))]
+        while i < entries.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(entries@.skip(i as int)[0]==entries@[i as int]);
+            assert(entries@.skip(i as int).drop_first()==entries@.skip(i+1));}
+            unique = mark_lane::<V>(names(&entries[i])?, &mut seen, unique);
+            i += 1;
+        }
+        Ok(unique)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out==checked_worker(plan,coherent,assigned,completed,pending),
+    ))]
+    fn check_worker_layout<V: PendingValue>(
+        plan: &V,
+        coherent: bool,
+        assigned: usize,
+        completed: usize,
+        pending: usize,
+    ) -> Checked<V, ()> {
+        let Some(lanes) = plan.field("lanes").list() else {
+            return Err(V::error("missing compiler lanes"));
+        };
+        let unique = unique_lanes(lanes)?;
+        if !worker_layout(coherent, unique, assigned, completed, pending) {
+            return Err(V::error("invalid coherent compiler lane"));
+        }
+        Ok(())
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn reserved<V>(all:Map<Name,V>,groups:Seq<Name>)->Map<Name,V>
+        decreases groups.len()
+    {
+        if groups.len()==0 {all} else {reserved(all.remove(groups[0]),groups.drop_first())}
+    }
+
+    spec fn merge_scope<V:PendingValue>(remaining:Map<Name,V>,scoped:Items<V>)->(Map<Name,V>,Checked<V,()>)
+        decreases scoped.len()
+    {
+        if scoped.len()==0 {(remaining,Ok(()))}
+        else {
+            let (name,row)=scoped[0];
+            let next=remaining.insert(name@,*row);
+            if remaining.contains_key(name@) {(next,Err(V::message("recovered shard collides with another lane"@)))}
+            else {merge_scope(next,scoped.drop_first())}
+        }
+    }
+
+    spec fn replacement<V:for<'a> Entries<'a>>(p:&V,all:V,groups:Seq<Name>)->(V,Checked<V,()>) {
+        let full=p.set_json("shards"@,all);
+        let shards=full.at("shards"@);
+        match shards.as_rows() {
+            None=>(full.set_json("shards"@,*shards),Err(V::message("missing shards"@))),
+            Some(rows)=>{
+                let rest=reserved(V::table(rows),groups);
+                let (result,status)=match p.at("shards"@).as_rows() {
+                    None=>(rest,Err(V::message("expected compiler map"@))),
+                    Some(scope)=>merge_scope(rest,V::ordered(scope)),
+                };
+                (full.set_json("shards"@,V::from_table(result)),status)
+            }
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        V::table(final(remaining))==reserved(V::table(old(remaining)),groups.deep_view()),
+    ))]
+    fn reserve_others<V: PendingValue>(remaining: &mut V::Rows, groups: &Vec<String>) {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(groups.deep_view().skip(0)==groups.deep_view());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=groups.len(),
+                reserved(V::table(remaining),groups.deep_view().skip(i as int))==
+                reserved(V::table(old(remaining)),groups.deep_view()),
+            decreases groups.len()-i,
+        ))]
+        while i < groups.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(groups.deep_view().skip(i as int)[0]==groups@[i as int]@);
+            assert(groups.deep_view().skip(i as int).drop_first()==groups.deep_view().skip(i+1));}
+            V::remove_group(remaining, &groups[i]);
+            i += 1;
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        merge_scope(V::table(old(remaining)),V::ordered(scoped))==(V::table(final(remaining)),out),
+    ))]
+    fn merge_assigned<'a, V: Entries<'a>>(
+        remaining: &mut V::Rows,
+        scoped: &'a V::Rows,
+    ) -> Checked<V, ()> {
+        let mut it = V::entries(scoped);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant merge_scope(V::table(remaining),V::remaining(&it))==
+                merge_scope(V::table(old(remaining)),V::ordered(scoped)),
+            decreases V::remaining(&it).len(),
+        ))]
+        loop {
+            let Some((group, row)) = V::next(&mut it) else {
+                return Ok(());
+            };
+            if V::insert_group(remaining, group, row).is_some() {
+                return Err(V::error("recovered shard collides with another lane"));
+            }
+        }
+    }
+
+    // Recovery already expanded the selected targets. Keep other lanes reserved.
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        replacement(old(plan),all,groups.deep_view())==(*final(plan),out),
+    ))]
+    fn replace_scope<V: for<'a> Entries<'a>>(
+        plan: &mut V,
+        all: V,
+        groups: &Vec<String>,
+    ) -> Checked<V, ()> {
+        let scoped = plan.replace_shards(all);
+        let Some(remaining) = plan.scoped_mut() else {
+            return Err(V::error("missing shards"));
+        };
+        reserve_others::<V>(remaining, groups);
+        merge_assigned::<V>(remaining, rows(&scoped)?)
+    }
+
     #[cfg(not(verus_keep_ghost))]
     fn lane_layout(args: &[OsString], run: bool) -> Result<Value> {
         let [path, lane, receipts] = args else {
@@ -2572,59 +2926,21 @@ pub(crate) mod runtime {
         let selected = checked_selection(&checked, coherent)?;
         let all = std::mem::replace(&mut plan["shards"], Value::Object(scoped));
         let (splits, complete) = recover(&mut plan, coherent.then_some(&selected), &mut Published)?;
-        let mut assigned = Vec::new();
-        for group in &groups {
-            if let Some(split) = splits.get(group) {
-                assigned.extend(rows(split)?.keys());
-            } else {
-                assigned.push(group);
-            }
-        }
-        let mut pending = Vec::new();
-        for &name in &assigned {
-            let done = complete.contains_key(name);
-            if needs_assembly(
-                done,
-                coherent,
-                plan["shards"][name].get("assembly").is_some(),
-            ) {
-                pending.push(name);
-            } else if !done {
-                return Err(format!("missing receipts for compiler shard {name}").into());
-            }
-        }
+        let assigned = lane_children(&splits, &groups)?;
+        let pending = pending_children(&plan, coherent, &complete, &assigned)?;
         verify_checkout(&source)?;
         if run {
-            let mut seen = BTreeSet::new();
-            let mut unique = true;
-            for entry in plan["lanes"].as_array().ok_or("missing compiler lanes")? {
-                for group in names(entry)? {
-                    unique &= seen.insert(group);
-                }
-            }
-            if !worker_layout(
+            check_worker_layout(
+                &plan,
                 coherent,
-                unique,
                 assigned.len(),
                 complete.len(),
                 pending.len(),
-            ) {
-                return Err("invalid coherent compiler lane".into());
-            }
+            )?;
             let mut saved = 0;
             if !pending.is_empty() {
                 crate::module_publication::runtime::check_compiler_worker()?;
-                let scoped = std::mem::replace(&mut plan["shards"], all);
-                // Recovery already expanded the selected targets. Keep other lanes reserved.
-                let remaining = plan["shards"].as_object_mut().ok_or("missing shards")?;
-                for group in &groups {
-                    remaining.remove(group);
-                }
-                for (group, row) in rows(&scoped)? {
-                    if remaining.insert(group.clone(), row.clone()).is_some() {
-                        return Err("recovered shard collides with another lane".into());
-                    }
-                }
+                replace_scope(&mut plan, all, &groups)?;
                 plan["lanes"][lane] = json!(assigned);
                 let mut inputs = crate::compiler_receipts::runtime::restore_inputs(
                     &plan,
@@ -4131,6 +4447,115 @@ pub(crate) mod runtime {
                 "expected compiler map"
             );
             assert!(checked_selection(&json!(false), false).unwrap().is_empty());
+        }
+
+        #[test]
+        fn lane_children_expand_in_place_and_skip_only_completed_receipts() {
+            let groups = vec![
+                "raw".to_owned(),
+                "empty".to_owned(),
+                "split".to_owned(),
+                "late".to_owned(),
+            ];
+            let splits = Splits::from([
+                ("split".into(), json!({"b":{},"a":{}})),
+                ("empty".into(), json!({})),
+            ]);
+            let children = lane_children(&splits, &groups).unwrap();
+            assert_eq!(json!(children), json!(["raw", "a", "b", "late"]));
+            let mut plan = json!({"shards":{"a":{"assembly":null},"raw":{},"b":{},"late":{}}});
+            let done = rows(&json!({"raw":{}})).unwrap().clone();
+            let pending = |p: &Value, coherent| pending_children(p, coherent, &done, &children);
+            assert_eq!(
+                json!(pending(&plan, false).unwrap()),
+                json!(["a", "b", "late"])
+            );
+            assert_eq!(
+                pending(&plan, true).unwrap_err().to_string(),
+                "missing receipts for compiler shard b"
+            );
+            plan["shards"]["b"]["assembly"] = json!({});
+            assert_eq!(
+                pending(&plan, true).unwrap_err().to_string(),
+                "missing receipts for compiler shard late"
+            );
+            plan["shards"]["late"]["assembly"] = json!({});
+            assert_eq!(
+                json!(pending(&plan, true).unwrap()),
+                json!(["a", "b", "late"])
+            );
+            let bad = Splits::from([("empty".into(), json!([]))]);
+            assert_eq!(
+                lane_children(&bad, &groups).unwrap_err().to_string(),
+                "expected compiler map"
+            );
+        }
+
+        #[test]
+        fn worker_layout_parses_all_lanes_before_reporting_duplicate_groups_or_bad_counts() {
+            let plan = json!({"lanes":[["first"],["other"]]});
+            check_worker_layout(&plan, true, 3, 1, 2).unwrap();
+            check_worker_layout(&plan, true, 0, 0, 0).unwrap();
+            for (coherent, n, done, left) in [
+                (false, 3, 1, 2),
+                (true, 3, 1, 1),
+                (true, 1, 2, 0),
+                (true, 1, usize::MAX, 2),
+            ] {
+                assert_eq!(
+                    check_worker_layout(&plan, coherent, n, done, left)
+                        .unwrap_err()
+                        .to_string(),
+                    "invalid coherent compiler lane"
+                );
+            }
+            for (lanes, expected) in [
+                (json!(false), "missing compiler lanes"),
+                (json!([["x"], ["x"]]), "invalid coherent compiler lane"),
+                (json!([["x"], ["x"], false]), "expected compiler list"),
+                (json!([["x", "x"], [false]]), "expected compiler name"),
+            ] {
+                let plan = json!({"lanes":lanes});
+                assert_eq!(
+                    check_worker_layout(&plan, true, 3, 1, 2)
+                        .unwrap_err()
+                        .to_string(),
+                    expected
+                );
+            }
+        }
+
+        #[test]
+        fn replacing_expanded_groups_keeps_other_lanes_and_stops_at_the_first_collision() {
+            let groups = vec!["parent".to_owned(), "untouched".to_owned()];
+            let all = json!({"parent":"reserved","untouched":0,"elsewhere":"other"});
+            let mut p = json!({"shards":{"a":1,"b":2,"untouched":3}});
+            replace_scope(&mut p, all.clone(), &groups).unwrap();
+            assert_eq!(
+                p["shards"],
+                json!({"a":1,"b":2,"untouched":3,"elsewhere":"other"})
+            );
+            let mut p = json!({"shards":{"a":1,"elsewhere":2,"later":3}});
+            assert_eq!(
+                replace_scope(&mut p, all.clone(), &groups)
+                    .unwrap_err()
+                    .to_string(),
+                "recovered shard collides with another lane"
+            );
+            // The original insert returns the old value after replacing it.
+            assert_eq!(p["shards"], json!({"a":1,"elsewhere":2}));
+            let mut p = json!({"shards":false});
+            assert_eq!(
+                replace_scope(&mut p, all, &groups).unwrap_err().to_string(),
+                "expected compiler map"
+            );
+            assert_eq!(p["shards"], json!({"elsewhere":"other"}));
+            assert_eq!(
+                replace_scope(&mut p, json!(null), &groups)
+                    .unwrap_err()
+                    .to_string(),
+                "missing shards"
+            );
         }
 
         enum Step {
