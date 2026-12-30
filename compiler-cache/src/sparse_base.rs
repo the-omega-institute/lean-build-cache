@@ -174,6 +174,138 @@ fn result<I: Input>(input: &mut I) -> Result<(u8, String), I::Error> {
     }
 }
 
+use crate::publication_policy::{
+    accept_verification_base, inspect_compatible_base, inspect_sparse_base,
+};
+const BAD_STEP: &str = "verification observer returned an unexpected operation";
+#[cfg(verus_keep_ghost)]
+verus! {
+type Exchange<E,S> = (Lines<E>, S, Result<(u8,String),E>);
+
+spec fn octets(value:String)->Seq<u8>{vstd::utf8::encode_utf8(value@)}
+
+// At most one command is sent per input line. A failed write or flush
+// leaves the rest of the input for the caller, even after finish or miss.
+spec fn selection<I:Input,O:Output<I::Error>>(
+    xs:Lines<I::Error>, sink:O::State, strict:bool, named:bool,
+    source:Option<(String,String)>, inspecting:Option<bool>, finished:bool
+)->Exchange<I::Error,O::State>
+    decreases xs.len()
+{
+    let rest=tail(xs);
+    match incoming::<I>(xs){
+        Err(e)=>(rest,sink,Err(e)),
+        Ok(Observation::Result{code,receipt}) if code==2 || (code==0 && finished)=>
+            (rest,sink,Ok((code,receipt))),
+        Ok(Observation::Source{scope,commit}) if source.is_none()=>
+            selection::<I,O>(rest,sink,strict,named,Some((scope,commit)),inspecting,finished),
+        Ok(Observation::Candidate{schema,scope,producer}) if source.is_some() && inspecting.is_none() && !finished=>{
+            let (requested,head)=source.unwrap();
+            let physical=schema@=="lean-release-seed-v6"@;
+            let indexed=physical || schema@=="lean-release-seed-v5"@;
+            let eligible=(!strict || octets(head)!=octets(producer))
+                && (if named{physical && octets(requested)==octets(scope)}else{indexed || schema@=="lean-release-seed-v4"@});
+            let (after,r)=response::<I::Error,O>(sink,if eligible{"inspect"@}else{"next"@});
+            match r{
+                Err(e)=>(rest,after,Err(e)),
+                Ok(())=>selection::<I,O>(rest,after,strict,named,source,if eligible{Some(indexed)}else{None},false),
+            }
+        },
+        Ok(Observation::Observed{verified,expected,actual}) if inspecting.is_some() && !finished=>{
+            let accepted=verified && (!inspecting.unwrap() || octets(expected)==octets(actual));
+            let (after,r)=response::<I::Error,O>(sink,if accepted{"finish"@}else{"next"@});
+            match r{
+                Err(e)=>(rest,after,Err(e)),
+                Ok(())=>selection::<I,O>(rest,after,strict,named,source,None,accepted),
+            }
+        },
+        Ok(Observation::End) if source.is_some() && inspecting.is_none() && !finished=>{
+            let (after,r)=response::<I::Error,O>(sink,"miss"@);
+            match r{
+                Err(e)=>(rest,after,Err(e)),
+                Ok(())=>selection::<I,O>(rest,after,strict,named,source,None,true),
+            }
+        },
+        _=>(rest,sink,Err(I::message(BAD_STEP@))),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (final(input).remaining(),final(output).state(),out)==
+        selection::<I,O>(old(input).remaining(),old(output).state(),strict,named,None,None,false),
+))]
+fn select<I: Input, O: Output<I::Error>>(
+    input: &mut I,
+    output: &mut O,
+    strict: bool,
+    named: bool,
+) -> Result<(u8, String), I::Error> {
+    let mut requested_source = None;
+    let mut inspecting = None;
+    let mut finished = false;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant selection::<I,O>(input.remaining(),output.state(),strict,named,requested_source,inspecting,finished)
+                ==selection::<I,O>(old(input).remaining(),old(output).state(),strict,named,None,None,false),
+            decreases input.remaining().len(),
+        ))]
+    loop {
+        match read(input)? {
+            Observation::Result { code: 2, receipt } => return Ok((2, receipt)),
+            Observation::Result { code: 0, receipt } if finished => return Ok((0, receipt)),
+            Observation::Source { scope, commit } if requested_source.is_none() => {
+                requested_source = Some((scope, commit));
+            }
+            Observation::Candidate {
+                schema,
+                scope,
+                producer,
+            } if inspecting.is_none() && !finished && requested_source.is_some() => {
+                let (requested, commit) = requested_source.as_ref().expect("protected source");
+                let physical = schema.as_str() == "lean-release-seed-v6";
+                let indexed = physical || schema.as_str() == "lean-release-seed-v5";
+                let inspect = if named {
+                    inspect_sparse_base(
+                        physical,
+                        requested.as_str().as_bytes(),
+                        scope.as_str().as_bytes(),
+                        strict,
+                        commit.as_str().as_bytes(),
+                        producer.as_str().as_bytes(),
+                    )
+                } else {
+                    inspect_compatible_base(
+                        indexed || schema.as_str() == "lean-release-seed-v4",
+                        strict,
+                        commit.as_str().as_bytes(),
+                        producer.as_str().as_bytes(),
+                    )
+                };
+                inspecting = if inspect { Some(indexed) } else { None };
+                respond(output, if inspect { "inspect" } else { "next" })?;
+            }
+            Observation::Observed {
+                verified,
+                expected,
+                actual,
+            } if inspecting.is_some() && !finished => {
+                let indexed = inspecting.take().expect("observed a requested candidate");
+                finished = accept_verification_base(
+                    verified,
+                    indexed,
+                    expected.as_str().as_bytes(),
+                    actual.as_str().as_bytes(),
+                );
+                respond(output, if finished { "finish" } else { "next" })?;
+            }
+            Observation::End if requested_source.is_some() && inspecting.is_none() && !finished => {
+                finished = true;
+                respond(output, "miss")?;
+            }
+            _ => return Err(I::error(BAD_STEP)),
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{
     check_marker, install, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
@@ -181,9 +313,7 @@ pub use runtime::{
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use crate::publication_policy::{
-        accept_verification_base, inspect_compatible_base, inspect_sparse_base,
-    };
+    use super::{accept_verification_base, select};
 
     use serde_json::json;
     use std::error::Error;
@@ -219,75 +349,6 @@ mod runtime {
         // verus-boundary 5c97eb711a72d397849e83b06f334e022a621bffe173a91b3410629523fb6894 Observe the writer's flush result.
         fn sync(&mut self) -> Result<()> {
             Ok(self.flush()?)
-        }
-    }
-
-    fn select(
-        input: &mut impl BufRead,
-        output: &mut impl Write,
-        strict: bool,
-        named: bool,
-    ) -> Result<(u8, String)> {
-        let mut requested_source = None;
-        let mut inspecting = None;
-        let mut finished = false;
-        loop {
-            match read(input)? {
-                Observation::Result { code: 2, receipt } => return Ok((2, receipt)),
-                Observation::Result { code: 0, receipt } if finished => return Ok((0, receipt)),
-                Observation::Source { scope, commit } if requested_source.is_none() => {
-                    requested_source = Some((scope, commit));
-                }
-                Observation::Candidate {
-                    schema,
-                    scope,
-                    producer,
-                } if inspecting.is_none() && !finished && requested_source.is_some() => {
-                    let (requested, commit) = requested_source.as_ref().expect("protected source");
-                    let physical = schema == "lean-release-seed-v6";
-                    let indexed = physical || schema == "lean-release-seed-v5";
-                    let inspect = if named {
-                        inspect_sparse_base(
-                            physical,
-                            requested.as_bytes(),
-                            scope.as_bytes(),
-                            strict,
-                            commit.as_bytes(),
-                            producer.as_bytes(),
-                        )
-                    } else {
-                        inspect_compatible_base(
-                            indexed || schema == "lean-release-seed-v4",
-                            strict,
-                            commit.as_bytes(),
-                            producer.as_bytes(),
-                        )
-                    };
-                    inspecting = inspect.then_some(indexed);
-                    respond(output, if inspect { "inspect" } else { "next" })?;
-                }
-                Observation::Observed {
-                    verified,
-                    expected,
-                    actual,
-                } if inspecting.is_some() && !finished => {
-                    let indexed = inspecting.take().expect("observed a requested candidate");
-                    finished = accept_verification_base(
-                        verified,
-                        indexed,
-                        expected.as_bytes(),
-                        actual.as_bytes(),
-                    );
-                    respond(output, if finished { "finish" } else { "next" })?;
-                }
-                Observation::End
-                    if requested_source.is_some() && inspecting.is_none() && !finished =>
-                {
-                    finished = true;
-                    respond(output, "miss")?;
-                }
-                _ => return Err("verification observer returned an unexpected operation".into()),
-            }
         }
     }
 
@@ -973,6 +1034,50 @@ mod runtime {
                 events[10].clone(),
             ];
             assert_eq!(run(&same, false).unwrap().2, "inspect\nfinish\n");
+        }
+
+        #[test]
+        fn selection_rejects_interleaved_events_before_later_receipts() {
+            let start = json!({"kind":"source","scope":"a","commit":"head"});
+            let row = json!({"kind":"candidate","schema":"lean-release-seed-v6","scope":"a","producer":"previous"});
+            let end = json!({"kind":"end"});
+            let success = json!({"kind":"result","code":0,"receipt":"ok"});
+            let failure = json!({"kind":"result","code":2,"receipt":"error"});
+            for (events, sent) in [
+                (vec![start.clone(), start.clone()], ""),
+                (vec![start.clone(), row.clone(), end.clone()], "inspect\n"),
+                (
+                    vec![start.clone(), row.clone(), success.clone()],
+                    "inspect\n",
+                ),
+                (vec![start.clone(), end.clone(), row.clone()], "miss\n"),
+            ] {
+                let mut stream = Vec::new();
+                for e in events {
+                    serde_json::to_writer(&mut stream, &e).unwrap();
+                    stream.push(b'\n');
+                }
+                let later = serde_json::to_vec(&failure).unwrap();
+                stream.extend_from_slice(&later);
+                let mut input = stream.as_slice();
+                let mut output = Vec::new();
+                assert_eq!(
+                    select(&mut input, &mut output, false, true)
+                        .unwrap_err()
+                        .to_string(),
+                    crate::sparse_base::BAD_STEP
+                );
+                assert_eq!(output, sent.as_bytes());
+                assert_eq!(input, later.as_slice());
+            }
+            assert_eq!(
+                run(&[start.clone(), row, failure.clone()], true).unwrap(),
+                (2, "error".into(), "inspect\n".into())
+            );
+            assert_eq!(
+                run(&[start, end, failure], false).unwrap(),
+                (2, "error".into(), "miss\n".into())
+            );
         }
 
         #[test]
