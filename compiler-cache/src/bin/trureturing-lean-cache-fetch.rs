@@ -11,8 +11,10 @@ mod route_policy;
 use route_policy::Route;
 #[cfg(not(verus_keep_ghost))]
 use serde_json::json;
+#[cfg(test)]
+use std::ffi::OsStr;
 #[cfg(not(verus_keep_ghost))]
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 #[cfg(not(verus_keep_ghost))]
 use std::io;
 #[cfg(not(verus_keep_ghost))]
@@ -258,7 +260,7 @@ fn selects_the_numeric_release_operation_budget() {
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
-#[cfg(not(verus_keep_ghost))]
+#[cfg(test)]
 type Request = Query<OsString>;
 
 #[cfg_attr(not(verus_keep_ghost), derive(Default))]
@@ -930,7 +932,7 @@ mod checkout_tests {
     ];
 
     #[derive(Default)]
-    struct CheckoutIo {
+    pub(super) struct CheckoutIo {
         next: usize,
         fail: Option<usize>,
         repository: Option<OsString>,
@@ -1423,15 +1425,225 @@ mod legacy_tests {
         seen: Vec<String>,
         make: Option<io::Result<(bool, Option<i32>)>>,
         command: Option<Command>,
+        checkout: checkout_tests::CheckoutIo,
+        mode: Option<OsString>,
+        exe: Option<io::Result<PathBuf>>,
+        records: Vec<String>,
     }
     impl Platform for Host {
         type Arg = OsString;
         type Error = io::Error;
     }
     impl Install for Host {
-        fn write(&mut self, _: &OsString, _: &str, _: &[u8]) -> io::Result<()> {
-            panic!("unexpected write")
+        fn write(&mut self, dest: &OsString, name: &str, data: &[u8]) -> io::Result<()> {
+            assert_eq!(dest, "out");
+            let (file, bytes) = SCRIPTS[self.seen.len()];
+            assert_eq!(file, name);
+            assert!(bytes == data);
+            self.seen.push(name.into());
+            Ok(())
         }
+    }
+    impl Git for Host {
+        type Root = PathBuf;
+        fn capture(
+            &mut self,
+            program: &str,
+            dir: &str,
+            root: &PathBuf,
+            verb: &str,
+            args: &[&str],
+        ) -> io::Result<Reply> {
+            self.checkout.capture(program, dir, root, verb, args)
+        }
+        fn stderr(bytes: &[u8]) -> io::Error {
+            Native::stderr(bytes)
+        }
+        fn stdout(bytes: Vec<u8>) -> io::Result<String> {
+            Native::stdout(bytes)
+        }
+    }
+    impl Checkout for Host {
+        fn env(&mut self, key: &str) -> Option<OsString> {
+            self.seen.push(key.into());
+            match key {
+                "LEAN_COMPILER_CACHE" => self.mode.take(),
+                "LEAN_CACHE_INDEXED" => None,
+                "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS" => Some("00009".into()),
+                _ => self.checkout.env(key),
+            }
+        }
+        fn resolve(&mut self, root: &OsString) -> io::Result<PathBuf> {
+            self.checkout.resolve(root)
+        }
+        fn same_path(top: &str, root: &PathBuf) -> bool {
+            Native::same_path(top, root)
+        }
+    }
+    impl Console for Host {
+        fn print(&mut self, prefix: &str, status: &str, reason: &str) {
+            self.records.push(formatted(prefix, status, reason));
+        }
+        fn describe(error: &io::Error) -> String {
+            Native::describe(error)
+        }
+    }
+    impl System for Host {
+        fn current_exe(&mut self) -> io::Result<PathBuf> {
+            self.seen.push("exe".into());
+            self.exe.take().expect("unexpected executable lookup")
+        }
+        fn parent(exe: &PathBuf) -> Option<PathBuf> {
+            Native::parent(exe)
+        }
+    }
+    #[test]
+    fn package_is_exactly_two_arguments_and_precedes_executable_lookup() {
+        let mut io = Host::default();
+        assert_eq!(
+            command(
+                &mut io,
+                &["--package-scripts".into(), "out".into()],
+                &SCRIPTS
+            ),
+            0
+        );
+        assert_eq!(io.seen.len(), 7);
+        assert!(io.records.is_empty());
+        for args in [
+            vec!["--package-scripts".into()],
+            vec!["--package-scripts".into(), "out".into(), "extra".into()],
+        ] {
+            let mut io = Host {
+                exe: Some(Err(io::Error::other("location"))),
+                ..Host::default()
+            };
+            assert_eq!(command(&mut io, &args, &SCRIPTS), 1);
+            assert_eq!(io.seen, ["exe"]);
+            assert_eq!(
+                io.records,
+                [r#"LEAN_CACHE_FETCH {"reason":"location","status":"miss"}"#]
+            );
+        }
+        let mut io = Host {
+            exe: Some(Ok("/".into())),
+            ..Host::default()
+        };
+        assert_eq!(command(&mut io, &[], &SCRIPTS), 1);
+        assert_eq!(io.seen, ["exe"]);
+        assert_eq!(
+            io.records,
+            [r#"LEAN_CACHE_FETCH {"reason":"missing installation directory","status":"miss"}"#]
+        );
+    }
+    #[test]
+    fn explicit_reader_precedes_bundle_and_unparsed_requests_preserve_native_arguments() {
+        for (explicit, bundle) in [(true, true), (false, true), (false, false)] {
+            let mut io = Host {
+                exe: Some(Ok("/dir/exe".into())),
+                files: vec![false],
+                mode: bundle.then(|| "bundle".into()),
+                ..Host::default()
+            };
+            let mut args = vec!["--unknown".into(), OsString::from_vec(vec![0xff])];
+            if explicit {
+                args.insert(0, "--compatibility-reader".into());
+            }
+            assert_eq!(command(&mut io, &args, &SCRIPTS), 1);
+            let mut expected = vec!["exe"];
+            if !explicit {
+                expected.push("LEAN_COMPILER_CACHE");
+            }
+            expected.push("Meta/tools-release.json");
+            assert_eq!(io.seen, expected);
+            let cmd = io.command.unwrap();
+            assert_eq!(
+                cmd.get_args().skip(2).collect::<Vec<_>>(),
+                args[usize::from(explicit)..]
+            );
+            let dir = if bundle && !explicit {
+                None
+            } else {
+                Some(OsStr::new("/dir"))
+            };
+            assert_eq!(cmd.get_envs().next().unwrap().1, dir);
+            assert_eq!(
+                io.records,
+                [r#"LEAN_CACHE_FETCH {"reason":"exec failed","status":"miss"}"#]
+            );
+        }
+    }
+    #[test]
+    fn selected_reader_reads_timeout_last_and_only_for_an_addressed_checkout() {
+        let mut io = Host {
+            exe: Some(Ok("/dir/exe".into())),
+            ..Host::default()
+        };
+        let tag = format!("lean-modules-{}", "a".repeat(40));
+        let args = [
+            "--repository",
+            "workspace",
+            "--tag",
+            &tag,
+            "--target",
+            "D5.Test",
+            "--indexed",
+        ]
+        .map(OsString::from);
+        assert_eq!(command(&mut io, &args, &SCRIPTS), 1);
+        assert_eq!(
+            io.seen,
+            [
+                "exe",
+                "LEAN_COMPILER_CACHE",
+                "LEAN_CACHE_INDEXED",
+                "STRATALINT_CACHE_REPO",
+                "GITHUB_ACTIONS",
+                "STRATALINT_ACTIONS_CACHE_SEEDED",
+                "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS"
+            ]
+        );
+        let cmd = io.command.unwrap();
+        let actual = cmd.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            actual[..7],
+            [
+                "/dir/fetch.py",
+                "workspace",
+                &tag,
+                "D5.Test",
+                "9",
+                "5",
+                "/dir/exe"
+            ]
+        );
+        assert_eq!(actual[7..], args);
+        assert_eq!(
+            io.records,
+            [r#"LEAN_CACHE_FETCH {"reason":"exec failed","status":"miss"}"#]
+        );
+        let mut io = Host {
+            exe: Some(Ok("/dir/exe".into())),
+            ..Host::default()
+        };
+        let args = [
+            "--mode",
+            "candidate",
+            "--tag",
+            "lean-cache-v2-tag",
+            "--source-commit",
+            "ref",
+        ]
+        .map(OsString::from);
+        assert_eq!(command(&mut io, &args, &SCRIPTS), 1);
+        assert_eq!(
+            io.seen,
+            ["exe", "LEAN_COMPILER_CACHE", "LEAN_CACHE_INDEXED"]
+        );
+        assert_eq!(
+            io.command.unwrap().get_args().nth(2).unwrap(),
+            "/dir/approved_seed.py"
+        );
     }
     impl Legacy for Host {
         type Dir = PathBuf;
@@ -1989,59 +2201,175 @@ fn try_seed<I: Seed>(
     None
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn run() -> io::Result<u8> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() == 2 && args[0] == "--package-scripts" {
-        package_scripts(&mut Native, &args[1], &SCRIPTS)?;
-        return Ok(0);
-    }
-    let executable = std::env::current_exe()?;
-    let component = executable
-        .parent()
-        .ok_or_else(|| io::Error::other("missing installation directory"))?
-        .to_path_buf();
-    if args
-        .first()
-        .is_some_and(|arg| arg == "--compatibility-reader")
-    {
-        return compatibility(&mut Native, &component, &args[1..], false);
-    }
-    if std::env::var_os("LEAN_COMPILER_CACHE").as_deref() == Some(OsStr::new("bundle")) {
-        return compatibility(&mut Native, &component, &args, true);
-    }
-    let request = parse(&args);
-    if let Some(req) = request.as_ref() {
-        let configured_index = std::env::var_os("LEAN_CACHE_INDEXED");
-        if let Some(result) = try_seed(&mut Native, &component, req, &args, configured_index) {
-            return result;
+const MISSING: &str = "missing installation directory";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait System: Checkout + Console + Seed + Fetch {
+    spec fn binary(self)->(Self,Result<Self::Dir,Self::Error>);
+    spec fn directory(exe:Self::Dir)->Option<Self::Dir>;
+    fn current_exe(&mut self)->(out:Result<Self::Dir,Self::Error>)
+        ensures (*final(self),out)==old(self).binary();
+    fn parent(exe:&Self::Dir)->(out:Option<Self::Dir>)
+        ensures out==Self::directory(*exe);
+}
+
+spec fn dispatched<I:System>(io:I,exe:I::Dir,dir:I::Dir,args:Seq<I::Arg>,q:Fields<I::Arg>)
+    -> (I,Result<u8,I::Error>) {
+    let (next,route)=routing(io,q);
+    match route {
+        Err(e)=>(next,Err(e)),
+        Ok(Route::Compatibility)=>fallback(next,dir,args,false),
+        Ok(Route::Addressed)=>{
+            let (before,env)=next.variable(TIMEOUT@);
+            let (end,error)=download(before,dir,exe,q.root,q.tag,q.targets[0],args,env);
+            (end,Err(error))
         }
+        Ok(kind)=>{let (end,code)=reported(next,kind);(end,Ok(code))}
     }
-    match route(&mut Native, request.as_ref())? {
-        Route::Compatibility => {
-            return compatibility(&mut Native, &component, &args, false);
-        }
-        kind @ (Route::SkipCi | Route::RefuseLinked | Route::SkipSeeded) => {
-            Ok(receipt(&mut Native, kind))
-        }
-        Route::Addressed => {
-            let request = request.expect("addressed requests have parsed arguments");
-            let configured = std::env::var_os(TIMEOUT);
-            return Err(fetch_release(
-                &mut Native,
-                &component,
-                &executable,
-                &request.root,
-                &request.tag,
-                &request.targets[0],
-                &args,
-                configured,
-            ));
+}
+
+spec fn selection<I:System>(io:I,exe:I::Dir,dir:I::Dir,args:Seq<I::Arg>)
+    -> (I,Result<u8,I::Error>) {
+    if args.len()>0 && is_text(args[0],"--compatibility-reader"@){
+        fallback(io,dir,args.skip(1),false)
+    }else{
+        let (a,mode)=io.variable("LEAN_COMPILER_CACHE"@);
+        if mode is Some && is_text(mode.unwrap(),"bundle"@){
+            fallback(a,dir,args,true)
+        }else{
+            match parameters(args,0,defaults()) {
+                None=>fallback(a,dir,args,false),
+                Some(q)=>{
+                    let (b,index)=a.variable("LEAN_CACHE_INDEXED"@);
+                    let (c,out)=seed_result(b,dir,q,args,index);
+                    match out {
+                        Some(r)=>(c,r),
+                        None=>dispatched(c,exe,dir,args,q),
+                    }
+                }
+            }
         }
     }
 }
 
+spec fn invoked<I:System>(io:I,args:Seq<I::Arg>,files:Scripts)->(I,Result<u8,I::Error>){
+    if args.len()==2 && is_text(args[0],"--package-scripts"@){
+        let (end,r)=installed(io,args[1],files,7);
+        (end,match r {Ok(())=>Ok(0u8),Err(e)=>Err(e)})
+    }else{
+        match io.binary(){
+            (next,Err(e))=>(next,Err(e)),
+            (next,Ok(exe))=>match I::directory(exe){
+                None=>(next,Err(I::issue(MISSING@))),
+                Some(dir)=>selection(next,exe,dir,args),
+            }
+        }
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
+trait System: Checkout + Console + Seed + Fetch {
+    fn current_exe(&mut self) -> Result<Self::Dir, Self::Error>;
+    fn parent(exe: &Self::Dir) -> Option<Self::Dir>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl System for Native {
+    // verus-boundary 409d06856b9b6a9dc3b32a5a45b06f7020463648710f5b069726f8a1798a42c6 Query the current executable via the operating system.
+    fn current_exe(&mut self) -> io::Result<PathBuf> {
+        std::env::current_exe()
+    }
+    // verus-boundary 738ea218e5518867ba72277177c0005942e00823d4bd299ceff724a2c9aef496 Borrow the parent path and materialize the native directory when present.
+    fn parent(exe: &PathBuf) -> Option<PathBuf> {
+        exe.parent().map(Path::to_path_buf)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==dispatched(*old(io),*exe,*component,args@,fields(*req)),
+))]
+fn dispatch<I: System>(
+    io: &mut I,
+    exe: &I::Dir,
+    component: &I::Dir,
+    args: &[I::Arg],
+    req: &Query<I::Arg>,
+) -> Result<u8, I::Error> {
+    let kind = route(io, Some(req))?;
+    match kind {
+        Route::Compatibility => compatibility(io, component, args, false),
+        Route::Addressed => {
+            let configured = io.env(TIMEOUT);
+            Err(fetch_release(
+                io,
+                component,
+                exe,
+                &req.root,
+                req.tag.as_str(),
+                &req.targets[0],
+                args,
+                configured,
+            ))
+        }
+        _ => Ok(receipt(io, kind)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==selection(*old(io),*exe,*component,args@),
+))]
+fn select<I: System>(
+    io: &mut I,
+    exe: &I::Dir,
+    component: &I::Dir,
+    args: &[I::Arg],
+) -> Result<u8, I::Error> {
+    if !args.is_empty() && matches_arg(&args[0], "--compatibility-reader") {
+        return compatibility(io, component, &args[1..args.len()], false);
+    }
+    if let Some(mode) = io.env("LEAN_COMPILER_CACHE") {
+        if matches_arg(&mode, "bundle") {
+            return compatibility(io, component, args, true);
+        }
+    }
+    let Some(req) = parse(args) else {
+        return compatibility(io, component, args, false);
+    };
+    let index = io.env("LEAN_CACHE_INDEXED");
+    if let Some(result) = try_seed(io, component, &req, args, index) {
+        return result;
+    }
+    dispatch(io, exe, component, args, &req)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==invoked(*old(io),args@,*files),
+))]
+fn run<I: System>(io: &mut I, args: &[I::Arg], files: &Scripts) -> Result<u8, I::Error> {
+    if args.len() == 2 && matches_arg(&args[0], "--package-scripts") {
+        package_scripts(io, &args[1], files)?;
+        return Ok(0);
+    }
+    let executable = io.current_exe()?;
+    let Some(component) = I::parent(&executable) else {
+        return Err(I::error(MISSING));
+    };
+    select(io, &executable, &component, args)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+    (*final(io),code)==({let (end,result)=invoked(*old(io),args@,*files);finished(end,result)}),
+))]
+fn command<I: System>(io: &mut I, args: &[I::Arg], files: &Scripts) -> u8 {
+    let result = run(io, args, files);
+    finish(io, result)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 1c59234d032ff9bbcbf55f4a08d5b2dda87310ef06d30d7ba04b9140800e8f98 Collect native arguments after argv[0], invoke the verified command with the embedded sources and convert its byte to ExitCode.
 fn main() -> ExitCode {
-    ExitCode::from(finish(&mut Native, run()))
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    ExitCode::from(command(&mut Native, &args, &SCRIPTS))
 }
