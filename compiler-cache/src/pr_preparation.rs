@@ -152,6 +152,7 @@ pub mod runtime {
     struct Identity<'a> {
         count: usize,
         present: [bool; 8],
+        repo: &'a str,
         owner: &'a str,
         project: &'a str,
         pr: &'a str,
@@ -220,7 +221,7 @@ pub mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary 24b194442af6ef5819a4293e2c65ba99d53db4cc1e4aba5c12159dace157ac66 Project the serde object length, presence, borrowed fields and full reference. Split repository at the first slash and strip literal branch prefixes for validate.
+    // verus-boundary 2a5e4919eb31a3c8860d64c80ca1c1d99977bd133b7783f80232c2d45d6754e2 Project the eight optional strings and their presence, including the entire repository. Split at the first slash and strip literal branch prefixes for validate.
     fn identity(source: &Value) -> Identity<'_> {
         let fields = SOURCE_FIELDS.map(|name| source.get(name));
         let present = fields.map(|field| field.is_some());
@@ -231,6 +232,7 @@ pub mod runtime {
         Identity {
             count: source.as_object().map_or(0, |obj| obj.len()),
             present,
+            repo,
             owner,
             project,
             pr,
@@ -1191,19 +1193,83 @@ pub mod runtime {
         finish(io, source, src.reference, &sha, &workflow)
     }
 
+    const WRONG_MODE: &str = "expected prepare or pack";
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Source:Checkout+Routes+Output{
+        spec fn input(raw:&String)->Result<Self::Json,Self::Error>;
+        spec fn projected(value:&Self::Json)->Identity<'_>;
+        fn parse(raw:&String)->(r:Result<Self::Json,Self::Error>) ensures r==Self::input(raw);
+        fn project(value:&Self::Json)->(r:Identity<'_>) ensures r==Self::projected(value);
+    }
+
+    spec fn prepared<C:Source+Reference<Error=<C as Remote>::Error>>(io:C,root:&C::Root,mode:Option<&str>,protected:&str)
+        ->(C,Result<C::Json,<C as Remote>::Error>) where C::Json:History+PullJson+DispatchJson
+    {
+        let packing=matches_text(mode,"pack");
+        if !packing && !matches_text(mode,"prepare"){(io,Err(C::denied(WRONG_MODE)))}
+        else{match io.variable("PR_SOURCE"){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(raw))=>match C::input(&raw){
+                Err(e)=>(a,Err(e)),
+                Ok(source)=>{
+                    let src=C::projected(&source);
+                    match admitted(a,&src,protected){
+                        (b,Err(e))=>(b,Err(e)),
+                        (b,Ok(()))=>bound(b,root,&source,&src,src.repo,packing),
+                    }
+                }
+            }
+        }}
+    }
+    }
     #[cfg(not(verus_keep_ghost))]
+    trait Source: Checkout + Routes + Output {
+        fn parse(raw: &String) -> Result<Self::Json, Self::Error>;
+        fn project(value: &Self::Json) -> Identity<'_>;
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==prepared(*old(io),root,mode,protected),))]
+    fn prepare<C: Source + Reference<Error = <C as Remote>::Error>>(
+        io: &mut C,
+        root: &C::Root,
+        mode: Option<&str>,
+        protected: &str,
+    ) -> Result<C::Json, <C as Remote>::Error>
+    where
+        C::Json: History + PullJson + DispatchJson,
+    {
+        let packing = named(mode, "pack");
+        if !packing && !named(mode, "prepare") {
+            return Err(C::reject(WRONG_MODE));
+        }
+        let raw = io.var("PR_SOURCE")?;
+        let source = C::parse(&raw)?;
+        let src = C::project(&source);
+        admit(io, &src, protected)?;
+        bind(io, root, &source, &src, src.repo, packing)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Source for Native {
+        // verus-boundary 5e6d94845545374e93477204a3a793bec8f12e98228685763e2843a17aa4d294 Decode PR_SOURCE with the original serde string decoder and preserve its error.
+        fn parse(raw: &String) -> Outcome<Value> {
+            Ok(serde_json::from_str(raw)?)
+        }
+        // verus-boundary 835ec553b1924ec353fcb77cd58596ff419331f61b94bcbe1684185d7bfd28d5 Borrow the source fields through the same identity projection used by check_source.
+        fn project(value: &Value) -> Identity<'_> {
+            identity(value)
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary b57cab24e879e4f3e1082fee2c98f099f2fefbd7bfc5853ff89c30286c1cf854 Pass the root, UTF-8 view of the native mode and trusted build branch to prepare with native I/O. Only ASCII mode names can match.
     pub fn context(root: &Path, mode: &OsStr) -> Outcome<Value> {
-        let packing = mode == "pack";
-        require(packing || mode == "prepare", "expected prepare or pack")?;
-        let source: Value = serde_json::from_str(&env::var("PR_SOURCE")?)?;
-        check_source(&source)?;
-        bind(
+        prepare(
             &mut Native,
             root,
-            &source,
-            &identity(&source),
-            source["repository"].as_str().unwrap(),
-            packing,
+            mode.to_str(),
+            crate::publication_policy::BRANCH,
         )
     }
     #[cfg(test)]
@@ -1429,6 +1495,7 @@ pub mod runtime {
         }
         #[derive(Default)]
         struct Service {
+            reference: Option<Outcome<bool>>,
             git: std::collections::VecDeque<Outcome<String>>,
             variables: std::collections::VecDeque<(&'static str, Outcome<String>)>,
             received: Vec<String>,
@@ -1466,6 +1533,7 @@ pub mod runtime {
             fn new(values: &[Value]) -> Self {
                 Self {
                     received: vec![],
+                    reference: None,
                     git: Default::default(),
                     variables: Default::default(),
                     replies: values
@@ -2115,6 +2183,113 @@ pub mod runtime {
                 assert_eq!(binding(&mut io, true).unwrap_err().to_string(), msg);
                 assert_eq!(io.received.len(), n);
             }
+        }
+        impl Reference for Service {
+            type Error = Box<dyn Error>;
+            fn refuse(message: &'static str) -> Self::Error {
+                message.into()
+            }
+            fn check(&mut self, program: &str, operation: &str, target: &str) -> Outcome<bool> {
+                self.received
+                    .push(format!("{program} {operation} {target}"));
+                self.reference.take().expect("unexpected reference check")
+            }
+        }
+        impl Source for Service {
+            fn parse(raw: &String) -> Outcome<Value> {
+                Native::parse(raw)
+            }
+            fn project(value: &Value) -> Identity<'_> {
+                Native::project(value)
+            }
+        }
+        fn preparation() -> Service {
+            let mut io = binding_service();
+            io.reference = Some(Ok(true));
+            io.variables
+                .push_front(("PR_SOURCE", Ok(source().to_string())));
+            io
+        }
+        fn request(io: &mut Service, mode: Option<&str>) -> Outcome<Value> {
+            prepare(io, Path::new("/mock"), mode, "main")
+        }
+        #[test]
+        fn preparation_mode_precedes_source_loading_and_only_pack_allows_merged_without_opt_in() {
+            let mut io = Service::default();
+            for bad in [None, Some(""), Some("pack "), Some("Prepare")] {
+                assert_eq!(
+                    request(&mut io, bad).unwrap_err().to_string(),
+                    "expected prepare or pack"
+                );
+            }
+            assert!(io.received.is_empty());
+            for mode in ["prepare", "pack"] {
+                let mut io = preparation();
+                let mut p = pull();
+                p["state"] = json!("closed");
+                p["merged"] = json!(true);
+                p["labels"] = json!([]);
+                io.replies[3].as_mut().unwrap().stdout = serde_json::to_vec(&p).unwrap();
+                let outcome = request(&mut io, Some(mode));
+                if mode == "prepare" {
+                    assert_eq!(outcome.unwrap_err().to_string(), PR_CHANGED);
+                    assert_eq!(io.received.len(), 16);
+                } else {
+                    assert_eq!(outcome.unwrap()["source"], source());
+                    assert_eq!(io.received.len(), 21);
+                }
+                assert_eq!(
+                    &io.received[..3],
+                    [
+                        "PR_SOURCE",
+                        "git check-ref-format refs/heads/integration-q/s",
+                        "GITHUB_EVENT_NAME"
+                    ]
+                );
+            }
+        }
+        #[test]
+        fn source_read_decode_validation_and_ref_failures_prevent_dispatch_reads() {
+            let mut io = preparation();
+            io.variables[0].1 = Err("missing source".into());
+            assert_eq!(
+                request(&mut io, Some("pack")).unwrap_err().to_string(),
+                "missing source"
+            );
+            assert_eq!(io.received, ["PR_SOURCE"]);
+            for (v, error) in [
+                ("{", "EOF while parsing an object"),
+                ("null", "invalid source identity fields"),
+            ] {
+                let mut io = preparation();
+                io.variables[0].1 = Ok(v.into());
+                assert!(
+                    request(&mut io, Some("prepare"))
+                        .unwrap_err()
+                        .to_string()
+                        .starts_with(error)
+                );
+                assert_eq!(io.received, ["PR_SOURCE"]);
+            }
+            for (status, error) in [
+                (Ok(false), "invalid target ref"),
+                (Err("no git".into()), "no git"),
+            ] {
+                let mut io = preparation();
+                io.reference = Some(status);
+                assert_eq!(
+                    request(&mut io, Some("prepare")).unwrap_err().to_string(),
+                    error
+                );
+                assert_eq!(io.received.len(), 2);
+            }
+        }
+        #[test]
+        fn complete_prepare_preserves_the_source_and_reaches_the_same_runtime_as_pack() {
+            let prep = request(&mut preparation(), Some("prepare")).unwrap();
+            assert_eq!(prep, request(&mut preparation(), Some("pack")).unwrap());
+            assert_eq!(prep["source"], source());
+            assert_eq!(prep["runtime"]["run"], "001");
         }
     }
 }
