@@ -151,6 +151,10 @@ pub fn commit_id(value: &[u8]) -> bool {
         && forall|j: int| 0 <= j < names.len() && j != result->Some_0 ==>
             (#[trigger] names@[j])@ != "mathlib".spec_bytes()
     ),
+    result is None ==> forall|k: int| 0 <= k < names.len()
+        && (#[trigger] names@[k])@ == "mathlib".spec_bytes() ==>
+        exists|j: int| 0 <= j < names.len() && j != k
+            && (#[trigger] names@[j])@ == "mathlib".spec_bytes(),
 ))]
 pub fn resolved_mathlib(names: &[&[u8]]) -> Option<usize> {
     let name = "mathlib".as_bytes();
@@ -165,6 +169,17 @@ pub fn resolved_mathlib(names: &[&[u8]]) -> Option<usize> {
     while i < names.len() {
         if equal_bytes(names[i], name) {
             if found < names.len() {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(names@[found as int]@ == name@);
+                    assert forall|k: int| 0 <= k < names.len()
+                        && (#[trigger] names@[k])@ == name@ implies
+                        exists|j: int| 0 <= j < names.len() && j != k
+                            && (#[trigger] names@[j])@ == name@ by {
+                        let other = if k == found { i } else { found };
+                        assert(other != k && names@[other as int]@ == name@);
+                    }
+                }
                 return None;
             }
             found = i;
