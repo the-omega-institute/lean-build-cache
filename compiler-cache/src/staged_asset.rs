@@ -567,11 +567,240 @@ impl Asset {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Parser: WireResponse {
+    spec fn line(wire:Seq<u8>,offset:int)->Seq<u8>;
+    spec fn words(line:Seq<u8>)->Option<(usize,Seq<u8>)>;
+    spec fn parsed(wire:Seq<u8>)->Result<Self,Self::Fault>;
+    spec fn expired(self)->Self;
+    fn read_line(wire:&[u8],offset:usize)->(out:&[u8])
+        requires offset<wire.len(),
+        ensures out@==Self::line(wire@,offset as int),0<out.len()<=wire.len()-offset,
+            out@==wire@.subrange(offset as int,offset+out.len());
+    fn fields(line:&[u8])->(parts:Option<(usize,&[u8])>)
+        ensures match parts {
+            None=>Self::words(line@) is None,
+            Some((n,code))=> Self::words(line@)==Some((n,code@)) &&
+                n+1+code.len()<=line.len() && code@==line@.subrange(n+1,n+1+code.len()),
+        };
+    fn parse(wire:Vec<u8>)->(r:Result<Self,Self::Fault>) ensures r==Self::parsed(wire@);
+    fn mark_expired(self)->(r:Self) ensures r==self.expired(),r.code()==618,r.bytes().len()==0;
+}
+
+spec fn blank_line(line:Seq<u8>)->bool{
+    (line.len()==1 && line[0]==10) || (line.len()==2 && line[0]==13 && line[1]==10)
+}
+spec fn interim(code:Seq<u8>)->bool{
+    code.len()==3 && code[0]==49 && !(code[1]==48 && code[2]==49) && numeric(code)
+}
+spec fn expired_position<P:Parser>(wire:Seq<u8>,offset:int,header:bool)->Option<int>
+    decreases wire.len()-offset
+{
+    if offset<0 || offset>=wire.len(){None}
+    else{
+        let line=P::line(wire,offset);
+        let next=offset+line.len();
+        if line.len()==0 || next>wire.len(){None}
+        else if header{expired_position::<P>(wire,next,!blank_line(line))}
+        else{match P::words(line){
+            Some((n,code))=>{
+                if code.len()==3 && code[0]==54 && code[1]==49 && code[2]==56{Some(offset+n+1)}
+                else if interim(code){expired_position::<P>(wire,next,true)}
+                else{None}
+            },
+            None=>None,
+        }}
+    }
+}
+spec fn decoded<P:Parser>(wire:Seq<u8>,signed:bool)->Result<P,P::Fault>{
+    match if signed{expired_position::<P>(wire,0,false)}else{None}{
+        None=>P::parsed(wire),
+        Some(i)=>match P::parsed(wire.update(i,52)){
+            Ok(r)=>Ok(r.expired()),Err(e)=>Err(e),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Parser: WireResponse {
+    fn read_line(wire: &[u8], offset: usize) -> &[u8];
+    fn fields(line: &[u8]) -> Option<(usize, &[u8])>;
+    fn parse(wire: Vec<u8>) -> Result<Self, Self::Fault>;
+    fn mark_expired(self) -> Self;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match out{
+        Some(pos)=>expired_position::<P>(wire@,0,false)==Some(pos as int) && pos<wire.len() && wire@[pos as int]==54,
+        None=>expired_position::<P>(wire@,0,false) is None,
+    },
+))]
+fn expired_code<P: Parser>(wire: &[u8]) -> Option<usize> {
+    let mut offset = 0;
+    let mut header = false;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant offset<=wire.len(),
+            expired_position::<P>(wire@,0,false)==expired_position::<P>(wire@,offset as int,header),
+        decreases wire.len()-offset,
+    ))]
+    while offset < wire.len() {
+        let line = P::read_line(wire, offset);
+        if header {
+            header = !((line.len() == 1 && line[0] == b'\n')
+                || (line.len() == 2 && line[0] == b'\r' && line[1] == b'\n'));
+        } else {
+            let Some((version, code)) = P::fields(line) else {
+                return None;
+            };
+            if code.len() != 3 {
+                return None;
+            }
+            if code[0] == b'6' && code[1] == b'1' && code[2] == b'8' {
+                return Some(offset + version + 1);
+            }
+            if code[0] != b'1' || (code[1] == b'0' && code[2] == b'1') || !decimal_header(code) {
+                return None;
+            }
+            header = true;
+        }
+        offset += line.len();
+    }
+    None
+}
+
+// Only normalize the status byte for the shared parser. It must still
+// validate every header block before returning an empty CDN error response.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==decoded::<P>(wire@,signed)))]
+fn decode_wire<P: Parser>(mut wire: Vec<u8>, signed: bool) -> Result<P, P::Fault> {
+    if signed {
+        if let Some(pos) = expired_code::<P>(&wire) {
+            wire[pos] = b'4';
+            let reply = P::parse(wire)?;
+            return Ok(reply.mark_expired());
+        }
+    }
+    P::parse(wire)
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug, PartialEq, Eq))]
+enum Origin {
+    Public,
+    Api,
+    Signed,
+}
+
+struct Request<'a> {
+    origin: Origin,
+    url: &'a str,
+    cursor: u64,
+    size: u64,
+    no_cache: bool,
+}
+
+const DEADLINE: &str = "Release operation deadline exhausted";
+const BAD_API: &str = "invalid authenticated GitHub API request";
+const LEAK: &str = "credential in GitHub request arguments";
+const PUBLIC_TYPE: &str = "Accept: application/vnd.github+json";
+const ASSET_TYPE: &str = "Accept: application/octet-stream";
+const NO_CACHE: &str = "Cache-Control: no-cache";
+
+struct Options<T> {
+    millis: u128,
+    input: T,
+    headers: Vec<&'static str>,
+    range: Option<(u64, u64)>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn intended<T>(req:&Request,token:&str,timeout:u128,trusted:bool,leaked:bool,piped:T,closed:T,out:Result<Options<T>,&str>)->bool{
+    let api=req.origin is Api;
+    if timeout==0{out is Err && out->Err_0@==DEADLINE@}
+    else if api && !(trusted && token.spec_bytes().len()>0 && graphic(token.spec_bytes(),false)){
+        out is Err && out->Err_0@==BAD_API@
+    }else if token.spec_bytes().len()>0 && leaked{out is Err && out->Err_0@==LEAK@}
+    else{
+        let accept=if req.origin is Public{PUBLIC_TYPE}else{ASSET_TYPE};
+        let head=seq!["--header",accept];
+        let auth=if api{head+seq!["--header","@-"]}else{head};
+        let all=if req.no_cache{auth+seq!["--header",NO_CACHE]}else{auth};
+        match out{
+            Err(_)=>false,
+            Ok(p)=>p.millis==(if timeout>120000{120000u128}else{timeout})
+                && p.input==(if api{piped}else{closed})
+                && (p.headers@ =~= all)
+                && p.range==(if req.cursor==0{None}else{Some((req.cursor,(req.size-1) as u64))}),
+        }
+    }
+}
+}
+
+// Keep the credential out of the argument vector. Only a trusted API URL
+// gets a pipe and curl's read-headers-from-stdin argument.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires req.cursor<req.size,
+    ensures intended(req,token,timeout,trusted,leaked,piped,closed,out),
+))]
+fn options<T>(
+    req: &Request<'_>,
+    token: &str,
+    timeout: u128,
+    trusted: bool,
+    leaked: bool,
+    piped: T,
+    closed: T,
+) -> Result<Options<T>, &'static str> {
+    let millis = if timeout > 120_000 { 120_000 } else { timeout };
+    if millis == 0 {
+        return Err(DEADLINE);
+    }
+    let bytes = token.as_bytes();
+    let api = authorize(
+        matches!(req.origin, Origin::Api),
+        trusted,
+        !bytes.is_empty() && graphic_ascii(bytes, false),
+    );
+    if matches!(req.origin, Origin::Api) && !api {
+        return Err(BAD_API);
+    }
+    if !bytes.is_empty() && leaked {
+        return Err(LEAK);
+    }
+    let mut headers = Vec::new();
+    headers.push("--header");
+    headers.push(if matches!(req.origin, Origin::Public) {
+        PUBLIC_TYPE
+    } else {
+        ASSET_TYPE
+    });
+    if api {
+        headers.push("--header");
+        headers.push("@-");
+    }
+    if req.no_cache {
+        headers.push("--header");
+        headers.push(NO_CACHE);
+    }
+    let range = if req.cursor == 0 {
+        None
+    } else {
+        Some((req.cursor, req.size - 1))
+    };
+    Ok(Options {
+        millis,
+        input: if api { piped } else { closed },
+        headers,
+        range,
+    })
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{
-        Action, Asset, AssetFields, Fragment, WireResponse, append, authorize, finish_response,
-        retry_seconds, route, signed_address, wire_limit,
+        Action, Asset, AssetFields, DEADLINE, Fragment, Origin, Parser, Request, WireResponse,
+        append, decode_wire, finish_response, options, retry_seconds, route, signed_address, wire_limit,
     };
     #[cfg(test)]
     use super::{LIMIT, headers_only};
@@ -589,7 +818,6 @@ pub(crate) mod runtime {
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    const DEADLINE: &str = "Release operation deadline exhausted";
     const INTERRUPTED: &str = "GitHub connection interrupted";
 
     impl AssetFields for Value {
@@ -620,43 +848,24 @@ pub(crate) mod runtime {
         }
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Origin {
-        Public,
-        Api,
-        Signed,
-    }
-
-    struct Request<'a> {
-        origin: Origin,
-        url: &'a str,
-        cursor: u64,
-        size: u64,
-        no_cache: bool,
-    }
-
+    // verus-boundary f4c2cc03175ce26218ae278709158682ba9c3d450f41a01d18f92287ff55b6c7 Observe the native URL and timeout, then marshal verified pipe, headers and range into Command.
     fn command(root: &Path, token: &str, req: &Request<'_>, timeout: Duration) -> Result<Command> {
-        let millis = timeout.as_millis().min(120_000);
-        if millis == 0 {
-            return Err(DEADLINE.into());
-        }
-        let api = authorize(
-            req.origin == Origin::Api,
+        let opts = options(
+            req,
+            token,
+            timeout.as_millis(),
             req.url.starts_with("https://api.github.com/repos/"),
-            !token.is_empty() && token.bytes().all(|b| b.is_ascii_graphic()),
-        );
-        if req.origin == Origin::Api && !api {
-            return Err("invalid authenticated GitHub API request".into());
-        }
-        if !token.is_empty() && req.url.contains(token) {
-            return Err("credential in GitHub request arguments".into());
-        }
+            req.url.contains(token),
+            Stdio::piped(),
+            Stdio::null(),
+        )?;
+        let millis = opts.millis;
         let mut curl = Command::new("curl");
         curl.current_dir(root)
             .process_group(0)
             .env_remove("GH_TOKEN")
             .env_remove("GITHUB_TOKEN")
-            .stdin(if api { Stdio::piped() } else { Stdio::null() })
+            .stdin(opts.input)
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .args([
@@ -678,63 +887,42 @@ pub(crate) mod runtime {
                 "--header",
                 "User-Agent: trureturing-generation",
             ])
-            .args([
-                "--header",
-                if req.origin == Origin::Public {
-                    "Accept: application/vnd.github+json"
-                } else {
-                    "Accept: application/octet-stream"
-                },
-            ]);
-        if api {
-            curl.args(["--header", "@-"]);
-        }
-        if req.no_cache {
-            curl.args(["--header", "Cache-Control: no-cache"]);
-        }
-        if req.cursor != 0 {
-            curl.arg("--header")
-                .arg(format!("Range: bytes={}-{}", req.cursor, req.size - 1));
-        }
-        curl.args(["--url", req.url]);
+            .args(opts.headers)
+            .args(opts.range.into_iter().flat_map(|(start, end)| {
+                ["--header".to_owned(), format!("Range: bytes={start}-{end}")]
+            }))
+            .args(["--url", req.url]);
         Ok(curl)
     }
 
-    // The shared parser accepts statuses through 599. Normalize only the
-    // CDN's final 618 during parsing so all header blocks are still validated.
-    fn parse_asset(mut wire: Vec<u8>, origin: Origin) -> Result<Response> {
-        if origin == Origin::Signed {
-            let mut offset = 0;
-            let mut lines = wire.split_inclusive(|b| *b == b'\n');
-            while let Some(line) = lines.next() {
-                let mut fields = line.trim_ascii_end().split(|b| *b == b' ');
-                let Some(version) = fields.next() else { break };
-                let Some(code) = fields.next() else { break };
-                if code == b"618" {
-                    let pos = offset + version.len() + 1;
-                    wire[pos] = b'4';
-                    let mut reply = parse(wire)?;
-                    reply.status = 618;
-                    reply.body.clear();
-                    return Ok(reply);
-                }
-                if code.len() != 3
-                    || code[0] != b'1'
-                    || code == b"101"
-                    || !code.iter().all(u8::is_ascii_digit)
-                {
-                    break;
-                }
-                offset += line.len();
-                for field in lines.by_ref() {
-                    offset += field.len();
-                    if field == b"\n" || field == b"\r\n" {
-                        break;
-                    }
-                }
-            }
+    impl Parser for Response {
+        // verus-boundary ef35906d713d57504ed75cea454325d8d045a96c2bcc4b755f798182df5792d2 Observe the next inclusive LF-delimited slice from the native byte iterator.
+        fn read_line(wire: &[u8], offset: usize) -> &[u8] {
+            wire[offset..]
+                .split_inclusive(|b| *b == b'\n')
+                .next()
+                .expect("nonempty wire suffix")
         }
-        parse(wire)
+        // verus-boundary b1c9eaa5049f25899bb590247a96e0bce8181f6a444fe93edcd7ccaf57c26030 Borrow the first two space-separated fields after native trailing ASCII trim.
+        fn fields(line: &[u8]) -> Option<(usize, &[u8])> {
+            let mut fields = line.trim_ascii_end().split(|b| *b == b' ');
+            fields.next().zip(fields.next()).map(|(v, c)| (v.len(), c))
+        }
+        // verus-boundary a806e152f02d4cb992aa7101337144dd06505b725ba9ffd17a9e8f0610936480 Forward bytes to the original catalog transport parser, including its framing errors.
+        fn parse(wire: Vec<u8>) -> Result<Self> {
+            parse(wire)
+        }
+        // verus-boundary 85bd39354e30f6790e70cc48c13199814599d6c194a8bc7bb86cadca40433d5b Store the CDN status and clear the native response body without changing headers.
+        fn mark_expired(mut self) -> Self {
+            self.status = 618;
+            self.body.clear();
+            self
+        }
+    }
+
+    // verus-boundary a6f0895df9824454a2e33c96c51250ee08d0661673f9ef8c12b9ad095dfe040b Forward the native origin observation and wire bytes to the verified decoder.
+    fn parse_asset(wire: Vec<u8>, origin: Origin) -> Result<Response> {
+        decode_wire(wire, origin == Origin::Signed)
     }
 
     // Bound stdout independently of curl's time limit, including when the peer
@@ -1127,6 +1315,47 @@ pub(crate) mod runtime {
         }
 
         #[test]
+        fn only_the_final_signed_status_can_be_normalized() -> Result<()> {
+            use super::super::expired_code;
+            let prefix = b"HTTP/1.1 100 Continue\r\nX: 618\r\n\r\nHTTP/2 103\nLink: early\n\nHTTP/3 ";
+            let mut wire = prefix.to_vec();
+            wire.extend_from_slice(b"618 expired\r\nX: final\r\n\r\npayload");
+            assert_eq!(expired_code::<Response>(&wire), Some(prefix.len()));
+            for origin in [Origin::Public, Origin::Api] {
+                assert_eq!(
+                    parse_asset(wire.clone(), origin).err().unwrap().to_string(),
+                    "GitHub connection interrupted"
+                );
+            }
+            let cdn = parse_asset(wire, Origin::Signed)?;
+            assert_eq!(cdn.status, 618);
+            assert_eq!(cdn.headers["x"], "final");
+            assert!(cdn.body.is_empty());
+            for code in ["101", "19", "1x3", "1000", "200", "206", "302", "500"] {
+                let bytes = format!("HTTP/2 {code}\r\nX: 618\r\n\r\nHTTP/2 618\r\n\r\n").into_bytes();
+                assert_eq!(expired_code::<Response>(&bytes), None, "{code}");
+            }
+            for raw in [
+                "HTTP/2 103\nbad\n\nHTTP/2 618\n\n",
+                "HTTP/2  618\n\n",
+                "HTTP/2 103\n\nHTTP/2 618\nX: a\n",
+                "HTTP/2 103\nX: 618\n\n",
+                "HTTP/2 6180\n\n",
+                "x 618\n\n",
+            ] {
+                assert!(
+                    parse_asset(raw.as_bytes().to_vec(), Origin::Signed).is_err(),
+                    "{raw:?}"
+                );
+            }
+            let real = b"HTTP/2 418\r\n\r\nHTTP/2 618\r\n\r\n";
+            let r = parse_asset(real.to_vec(), Origin::Signed)?;
+            assert_eq!(r.status, 418);
+            assert_eq!(r.body, b"HTTP/2 618\r\n\r\n");
+            Ok(())
+        }
+
+        #[test]
         fn expired_signature_is_a_cdn_status_only() -> Result<()> {
             let wire = b"HTTP/2 103\r\n\r\nHTTP/2 618 jwt:expired\r\n\r\n";
             assert_eq!(parse_asset(wire.to_vec(), Origin::Signed)?.status, 618);
@@ -1228,6 +1457,88 @@ pub(crate) mod runtime {
             assert!(!headers_only(false, true, 618, 28, false));
             assert!(!headers_only(false, false, 403, 23, true));
             assert!(!headers_only(false, true, 206, 18, false));
+        }
+
+        #[test]
+        fn command_checks_deadline_then_api_and_preserves_exact_headers() -> Result<()> {
+            let asset = fixture();
+            let mut req = Request {
+                origin: Origin::Api,
+                url: &asset.api,
+                cursor: 0,
+                size: 4,
+                no_cache: true,
+            };
+            let root = Path::new(".");
+            let ms = Duration::from_millis(7);
+            let error = |req: &Request<'_>, token: &str, timeout| {
+                command(root, token, req, timeout)
+                    .err()
+                    .unwrap()
+                    .to_string()
+            };
+            for token in ["", "x y", "ok\n", "é"] {
+                assert_eq!(error(&req, token, Duration::from_micros(999)), DEADLINE);
+                assert_eq!(
+                    error(&req, token, ms),
+                    "invalid authenticated GitHub API request"
+                );
+            }
+            let token = "fake-fixture";
+            let cmd = command(root, token, &req, ms)?;
+            let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+            assert_eq!(
+                args,
+                [
+                    "-q",
+                    "--silent",
+                    "--globoff",
+                    "--proto",
+                    "=https",
+                    "--max-redirs",
+                    "0",
+                    "--suppress-connect-headers",
+                    "--include",
+                    "--max-time",
+                    "0.007",
+                    "--request",
+                    "GET",
+                    "--header",
+                    "User-Agent: trureturing-generation",
+                    "--header",
+                    "Accept: application/octet-stream",
+                    "--header",
+                    "@-",
+                    "--header",
+                    "Cache-Control: no-cache",
+                    "--url",
+                    &asset.api
+                ]
+            );
+            for key in ["GH_TOKEN", "GITHUB_TOKEN"] {
+                assert!(cmd.get_envs().any(|(k, v)| k == key && v.is_none()));
+            }
+            req.url = "https://objects.githubusercontent.com/fake-fixture";
+            assert_eq!(
+                error(&req, token, ms),
+                "invalid authenticated GitHub API request"
+            );
+            for origin in [Origin::Public, Origin::Signed] {
+                req.origin = origin;
+                assert_eq!(
+                    error(&req, token, ms),
+                    "credential in GitHub request arguments"
+                );
+                let c = command(root, "", &req, ms)?;
+                let args: Vec<_> = c.get_args().map(|s| s.to_str().unwrap()).collect();
+                assert!(!args.contains(&"@-"));
+                assert_eq!(
+                    args.contains(&"Accept: application/vnd.github+json"),
+                    origin == Origin::Public
+                );
+                assert!(args.contains(&"Cache-Control: no-cache"));
+            }
+            Ok(())
         }
 
         #[test]
