@@ -664,6 +664,84 @@ fn references<S: References>(text: &str, root: bool) -> Names {
     names
 }
 
+use std::collections::BTreeMap;
+type Files = BTreeMap<String, String>;
+type Checked<S, T> = Result<T, <S as Evidence>::Fault>;
+#[cfg(verus_keep_ghost)]
+verus! {
+type Sources=Map<Text,Text>;
+trait Evidence:References{
+    type Fault;
+    type Value;
+    spec fn error(msg:Text)->Self::Fault;
+    fn fail(msg:&'static str)->(e:Self::Fault) ensures e==Self::error(msg@);
+    fn append(stem:&str,suffix:&str)->(r:String) ensures r@==stem@+suffix@;
+    fn get<'a>(files:&'a Files,key:&String)->(r:Option<&'a String>) ensures match r{
+        Some(s)=>files.deep_view().contains_key(key@) && s@==files.deep_view()[key@],
+        None=>!files.deep_view().contains_key(key@),
+    };
+    spec fn missing(path:Text)->Self::Fault;
+    fn absent(path:&str)->(e:Self::Fault) ensures e==Self::missing(path@);
+    spec fn digest(text:Text)->Text;
+    fn sha256(text:&str)->(r:String) ensures r@==Self::digest(text@);
+    spec fn row(path:Text,c:Gid<'_>,cm:Text,source:Text,digest:Text,r:Gid<'_>,rm:Text)->Self::Value;
+    fn encode(path:&str,c:Gid<'_>,cm:String,source:String,digest:String,r:Gid<'_>,rm:String)->(v:Self::Value)
+        ensures v==Self::row(path@,c,cm@,source@,digest@,r,rm@);
+}
+spec fn evidence_result<S:Evidence>(files:Sources,path:Text,claim:Option<Gid<'_>>,result:Option<Gid<'_>>)->Checked<S,S::Value>{
+    match (claim,result){
+        (None,_)=>Err(S::error("missing claim"@)),
+        (_,None)=>Err(S::error("missing result"@)),
+        (Some(c),Some(r))=>{
+            let source=c.stem@+".lean"@;
+            if !files.contains_key(source){Err(S::missing(source))}
+            else{Ok(S::row(path,c,dotted(c.stem@),source,S::digest(files[source]),r,dotted(r.stem@)))}
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Evidence: References {
+    type Fault;
+    type Value;
+    fn fail(msg: &'static str) -> Self::Fault;
+    fn append(stem: &str, suffix: &str) -> String;
+    fn get<'a>(files: &'a Files, key: &String) -> Option<&'a String>;
+    fn absent(path: &str) -> Self::Fault;
+    fn sha256(text: &str) -> String;
+    fn encode(
+        path: &str,
+        c: Gid<'_>,
+        cm: String,
+        source: String,
+        digest: String,
+        r: Gid<'_>,
+        rm: String,
+    ) -> Self::Value;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==evidence_result::<S>(files.deep_view(),path@,claim,result)))]
+fn evidence<S: Evidence>(
+    files: &Files,
+    path: &str,
+    claim: Option<Gid<'_>>,
+    result: Option<Gid<'_>>,
+) -> Checked<S, S::Value> {
+    let Some(c) = claim else {
+        return Err(S::fail("missing claim"));
+    };
+    let Some(r) = result else {
+        return Err(S::fail("missing result"));
+    };
+    let source = S::append(c.stem, ".lean");
+    let Some(text) = S::get(files, &source) else {
+        return Err(S::absent(source.as_str()));
+    };
+    let digest = S::sha256(text.as_str());
+    let cm = module::<S>(&c);
+    let rm = module::<S>(&r);
+    Ok(S::encode(path, c, cm, source, digest, r, rm))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -748,6 +826,43 @@ pub mod runtime {
     pub(crate) fn references(text: &str, root: bool) -> BTreeSet<String> {
         super::references::<Native>(text, root)
     }
+    impl Evidence for Native {
+        type Fault = Box<dyn Error>;
+        type Value = Value;
+        // verus-boundary 882ec4d0dc9394db6e7dfa836b3ca93ab52237fbbf9db1a9316f84e7d4592647 Box the supplied static message as the original error type.
+        fn fail(msg: &'static str) -> Self::Fault {
+            msg.into()
+        }
+        // verus-boundary fea852c89bba0b78d57d0ffb805d10bb0acfd18f92bd0f416d47d169849b9f6e Concatenate the supplied source stem and suffix without normalizing either string.
+        fn append(stem: &str, suffix: &str) -> String {
+            format!("{stem}{suffix}")
+        }
+        // verus-boundary cdde474d7ca4774c603cec6b7bae4f92d83bf445cc757beec68d411a7ec3de92 Borrow the original source text by exact key via the native BTreeMap.
+        fn get<'a>(files: &'a Files, key: &String) -> Option<&'a String> {
+            files.get(key)
+        }
+        // verus-boundary 930348ec524a0009facee62fd1347a0fa84fc3a7d244b4d6db4cf50b6fe7f4b3 Format the original missing-source error with the supplied path.
+        fn absent(path: &str) -> Self::Fault {
+            format!("missing claim source: {path}").into()
+        }
+        // verus-boundary 00fe2845d586d1f98e10b433d6fbeff14907266fc9b4b3301d648d4f30b39b06 Compute the original lowercase sha2 digest over unmodified UTF-8 bytes, including all line endings.
+        fn sha256(text: &str) -> String {
+            format!("sha256:{:x}", Sha256::digest(text.as_bytes()))
+        }
+        // verus-boundary ca847f554ba8f9f3cf01721059878ed09ab363872a706bae154868ad6eccff6b Serialize the supplied module, claim, source and result fields using the original serde_json object representation.
+        fn encode(
+            path: &str,
+            c: Gid<'_>,
+            cm: String,
+            source: String,
+            digest: String,
+            r: Gid<'_>,
+            rm: String,
+        ) -> Value {
+            json!({"modulePath":path,"claimGid":c.value,"claimModule":cm,"claimSelector":c.selector,
+                "claimSourcePath":source,"claimSourceSha256":digest,"resultGid":r.value,"resultModule":rm,"resultSelector":r.selector})
+        }
+    }
     pub(crate) fn read(files: BTreeMap<String, String>) -> Result<Value> {
         let mut scopes = BTreeMap::new();
         let mut utilities = BTreeMap::new();
@@ -764,17 +879,7 @@ pub mod runtime {
             if !obligation(u.refutes, u.claim.is_some(), u.result.is_some()) {
                 continue;
             }
-            let claim = u.claim.ok_or("missing claim")?;
-            let result = u.result.ok_or("missing result")?;
-            let source = format!("{}.lean", claim.stem);
-            let bytes = files
-                .get(&source)
-                .ok_or_else(|| format!("missing claim source: {source}"))?;
-            let digest = format!("sha256:{:x}", Sha256::digest(bytes.as_bytes()));
-            utilities.insert(path,json!({"modulePath":path,"claimGid":claim.value,
-                "claimModule":module::<Native>(&claim),"claimSelector":claim.selector,
-                "claimSourcePath":source,"claimSourceSha256":digest,
-                "resultGid":result.value,"resultModule":module::<Native>(&result),"resultSelector":result.selector}));
+            utilities.insert(path, evidence::<Native>(&files, path, u.claim, u.result)?);
         }
         Ok(json!({"scope_inputs":scopes,"utilities":utilities}))
     }
@@ -1128,6 +1233,51 @@ pub mod runtime {
             let bad = document("kind=checker; basis=consumer=D5/S0/A/C.c; claim=bad");
             for root in [true, false] {
                 assert!(references(&bad, root).is_empty());
+            }
+        }
+        #[test]
+        fn evidence_hashes_the_exact_claim_text_and_keeps_distinct_result_fields() {
+            let path = "D5/S3/Proof/Root.lean";
+            let raw = "D5/S0/A/Claim.lean";
+            let other = "D5/S1/B/Proof.lean";
+            let files = Files::from([(raw.into(), "a\r\n".into()), (other.into(), "a\n".into())]);
+            let row = evidence::<Native>(
+                &files,
+                path,
+                parse_gid::<Native>("D5/S0/A/Claim.c"),
+                parse_gid::<Native>("D5/S1/B/Proof.r"),
+            )
+            .unwrap();
+            assert_eq!(
+                row,
+                json!({"modulePath":path,"claimGid":"D5/S0/A/Claim.c","claimModule":"D5.S0.A.Claim","claimSelector":"c",
+                "claimSourcePath":raw,"claimSourceSha256":format!("sha256:{:x}",Sha256::digest(b"a\r\n")),
+                "resultGid":"D5/S1/B/Proof.r","resultModule":"D5.S1.B.Proof","resultSelector":"r"})
+            );
+        }
+        #[test]
+        fn evidence_preserves_claim_then_result_then_missing_source_failures() {
+            let files = Files::new();
+            for (claim, result, err) in [
+                (None, None, "missing claim"),
+                (Some("D5/S1/A/Claim.c"), None, "missing result"),
+                (
+                    Some("D5/S1/A/Claim.c"),
+                    Some("D5/S1/A/Proof.r"),
+                    "missing claim source: D5/S1/A/Claim.lean",
+                ),
+            ] {
+                assert_eq!(
+                    evidence::<Native>(
+                        &files,
+                        "path",
+                        claim.and_then(parse_gid::<Native>),
+                        result.and_then(parse_gid::<Native>)
+                    )
+                    .unwrap_err()
+                    .to_string(),
+                    err
+                );
             }
         }
     }
