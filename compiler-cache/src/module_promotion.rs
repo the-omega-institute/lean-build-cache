@@ -8294,6 +8294,325 @@ fn emit_archive<V: OverlayPaths, W: ArchiveSink<V>>(
     W::finish(writer.close()?)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait UnitRoute<V:OverlayOutput>:ArchiveReader<V> {
+    type Dest;
+    spec fn authorized(self)->(Self,RestoreResult<V,()>);
+    spec fn absolute_path(self,arg:&Self::Arg)->(Self,RestoreResult<V,Self::Dest>);
+    spec fn key_text(arg:&Self::Arg)->Option<&str>;
+    spec fn pending_row(self,plan:&V,receipts:&V,key:&str)->(Self,RestoreResult<V,V>);
+    spec fn packed(self,source:PathText,plan:&V,modules:&V,row:V,key:&str,dest:Option<Self::Dest>)
+        ->(Self,RestoreResult<V,V>);
+    fn worker(&mut self)->(r:RestoreResult<V,()>) ensures (*final(self),r)==old(self).authorized();
+    fn absolute(&mut self,arg:&Self::Arg)->(r:RestoreResult<V,Self::Dest>)
+        ensures (*final(self),r)==old(self).absolute_path(arg);
+    fn key(arg:&Self::Arg)->(r:Option<&str>) ensures r==Self::key_text(arg);
+    fn pending(&mut self,plan:&V,receipts:&V,key:&str)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).pending_row(plan,receipts,key);
+    fn pack(&mut self,source:&str,plan:&V,modules:&V,row:V,key:&str,dest:Option<Self::Dest>)
+        ->(r:RestoreResult<V,V>) ensures (*final(self),r)==old(self).packed(source@,plan,modules,row,key,dest);
+}
+
+spec fn unit_route<V:OverlayOutput,I:UnitRoute<V>>(io:I,args:Seq<I::Arg>,publish:bool)
+    ->(I,RestoreResult<V,V>){
+    if args.len()!=(if publish {3nat} else {4nat}) {
+        (io,Err(V::diagnostic("expected pack-compiler-unit PLAN RECEIPTS UNIT DESTINATION or publish-compiler-unit PLAN RECEIPTS UNIT"@)))
+    }else{
+        let gate=if publish {
+            let (a,r)=io.authorized();
+            (a,match r {Err(e)=>Err(e),Ok(())=>Ok(None)})
+        }else{
+            let (a,r)=io.absolute_path(&args[3]);
+            (a,match r {Err(e)=>Err(e),Ok(p)=>Ok(Some(p))})
+        };
+        match gate {
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(dest))=>match a.planned(&args[0]) {
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok((source,plan)))=>match I::key_text(&args[2]) {
+                    None=>(b,Err(V::diagnostic("invalid compiler unit"@))),
+                    Some(key)=>match b.parsed(&args[1]) {
+                        (c,Err(e))=>(c,Err(e)),
+                        (c,Ok(raw))=>match c.pending_row(&plan,&raw,key) {
+                            (d,Err(e))=>(d,Err(e)),
+                            (d,Ok(row))=>match d.snapshot(plan.at("compiler_dag"@)) {
+                                (f,Err(e))=>(f,Err(e)),
+                                (f,Ok(modules))=>f.packed(source@,&plan,&modules,row,key,dest),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait UnitRoute<V: OverlayOutput>: ArchiveReader<V> {
+    type Dest;
+    fn worker(&mut self) -> RestoreResult<V, ()>;
+    fn absolute(&mut self, arg: &Self::Arg) -> RestoreResult<V, Self::Dest>;
+    fn key(arg: &Self::Arg) -> Option<&str>;
+    fn pending(&mut self, plan: &V, receipts: &V, key: &str) -> RestoreResult<V, V>;
+    fn pack(&mut self, source: &str, plan: &V, modules: &V, row: V, key: &str, dest: Option<Self::Dest>)
+        -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==unit_route(*old(io),args@,publish),
+))]
+fn route_unit<V: OverlayOutput, I: UnitRoute<V>>(
+    io: &mut I, args: &[I::Arg], publish: bool,
+) -> RestoreResult<V, V> {
+    let dest = if publish && args.len() == 3 {
+        io.worker()?;
+        None
+    } else if !publish && args.len() == 4 {
+        Some(io.absolute(&args[3])?)
+    } else {
+        return Err(V::problem("expected pack-compiler-unit PLAN RECEIPTS UNIT DESTINATION or publish-compiler-unit PLAN RECEIPTS UNIT"));
+    };
+    let (source, plan) = io.read_plan(&args[0])?;
+    let Some(key) = I::key(&args[2]) else { return Err(V::problem("invalid compiler unit")) };
+    let row = {
+        let receipts = io.read_receipts(&args[1])?;
+        io.pending(&plan, &receipts, key)?
+    };
+    let modules = io.modules(plan.get_field("compiler_dag"))?;
+    io.pack(&source, &plan, &modules, row, key, dest)
+}
+
+// Saving is shared by the CLI and the assigned worker. The worker owns
+// the once-only hook. A refusal must precede both publication paths.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait UnitStore<V:OverlayPaths,F>:Sized {
+    type Path;
+    type Scratch;
+    spec fn occupied(self,dest:&Self::Path)->(Self,RestoreResult<V,bool>);
+    spec fn lake_directory(self)->(Self,RestoreResult<V,bool>);
+    spec fn directory(path:&Self::Path)->Option<Self::Path>;
+    spec fn default_directory(self)->(Self,RestoreResult<V,Self::Path>);
+    spec fn created(self,parent:&Self::Path)->(Self,RestoreResult<V,Self::Scratch>);
+    spec fn build(self)->(Self,RestoreResult<V,Self::Path>);
+    spec fn packed(self,root:&Self::Path,temp:&Self::Scratch,modules:&V,members:&[V])
+        ->(Self,RestoreResult<V,Materialized<V>>);
+    spec fn written(self,temp:&Self::Scratch,rows:&Materialized<V>,key:PathText)
+        ->(Self,RestoreResult<V,Self::Path>);
+    spec fn hashed(self,file:&Self::Path)->(Self,RestoreResult<V,(u64,String)>);
+    spec fn described(row:V,bytes:u64,digest:PathText,version:&V)->V;
+    spec fn checked(self,source:PathText)->(Self,RestoreResult<V,()>);
+    spec fn approved(self,hook:F,root:&Self::Path,temp:&Self::Scratch,rows:&Materialized<V>)
+        ->(Self,RestoreResult<V,()>);
+    spec fn linked(self,file:&Self::Path,dest:&Self::Path)->(Self,RestoreResult<V,()>);
+    spec fn saved(self,kind:PathText,id:PathText,digest:PathText,bytes:u64,file:&Self::Path)
+        ->(Self,RestoreResult<V,()>);
+    spec fn at_version(row:V,version:PathText)->V;
+
+    fn exists(&mut self,dest:&Self::Path)->(r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==old(self).occupied(dest);
+    fn lake(&mut self)->(r:RestoreResult<V,bool>) ensures (*final(self),r)==old(self).lake_directory();
+    fn parent(path:&Self::Path)->(p:Option<Self::Path>) ensures p==Self::directory(path);
+    fn default_parent(&mut self)->(r:RestoreResult<V,Self::Path>)
+        ensures (*final(self),r)==old(self).default_directory();
+    fn scratch(&mut self,parent:&Self::Path)->(r:RestoreResult<V,Self::Scratch>)
+        ensures (*final(self),r)==old(self).created(parent);
+    fn root(&mut self)->(r:RestoreResult<V,Self::Path>) ensures (*final(self),r)==old(self).build();
+    fn manifest(&mut self,root:&Self::Path,temp:&Self::Scratch,modules:&V,members:&[V])
+        ->(r:RestoreResult<V,Materialized<V>>) ensures (*final(self),r)==old(self).packed(root,temp,modules,members);
+    fn archive(&mut self,temp:&Self::Scratch,rows:&Materialized<V>,key:&str)
+        ->(r:RestoreResult<V,Self::Path>) ensures (*final(self),r)==old(self).written(temp,rows,key@);
+    fn hash(&mut self,file:&Self::Path)->(r:RestoreResult<V,(u64,String)>)
+        ensures (*final(self),r)==old(self).hashed(file);
+    fn describe(row:&mut V,bytes:u64,digest:String,version:&V)
+        ensures *final(row)==Self::described(*old(row),bytes,digest@,version),
+            final(row).at("cache_id"@)==old(row).at("cache_id"@),
+            final(row).at("sha256"@).text() is Some,
+            final(row).at("sha256"@).text().unwrap()@==digest@,
+            *final(row).at("version"@)==*version;
+    fn checkout(&mut self,source:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).checked(source@);
+    fn before(&mut self,hook:F,root:&Self::Path,temp:&Self::Scratch,rows:&Materialized<V>)
+        ->(r:RestoreResult<V,()>) ensures (*final(self),r)==old(self).approved(hook,root,temp,rows);
+    fn link(&mut self,file:&Self::Path,dest:&Self::Path)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).linked(file,dest);
+    fn checksum(row:&V)->(r:RestoreResult<V,&str>)
+        ensures r==match row.at("sha256"@).text() {
+            Some(v)=>Ok(v),None=>Err(V::diagnostic("invalid sha256"@))
+        };
+    fn put(&mut self,kind:&str,id:&str,digest:&str,bytes:u64,file:&Self::Path)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).saved(kind@,id@,digest@,bytes,file);
+    fn version(row:&mut V,value:&str) ensures *final(row)==Self::at_version(*old(row),value@),
+        final(row).at("version"@).text() is Some,
+        final(row).at("version"@).text().unwrap()@==value@;
+}
+
+spec fn unit_location<V:OverlayPaths,F,I:UnitStore<V,F>>(io:I,dest:&Option<I::Path>)
+    ->(I,RestoreResult<V,I::Path>) {
+    let first=match dest {None=>(io,Ok(false)),Some(path)=>io.occupied(path)};
+    match first {
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(true))=>(a,Err(V::diagnostic("occupied destination or invalid Lake directory"@))),
+        (a,Ok(false))=>match a.lake_directory(){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(false))=>(b,Err(V::diagnostic("occupied destination or invalid Lake directory"@))),
+            (b,Ok(true))=>match dest {
+                None=>b.default_directory(),
+                Some(path)=>(b,match I::directory(path) {
+                    None=>Err(V::diagnostic("missing archive parent"@)),Some(p)=>Ok(p),
+                }),
+            }
+        }
+    }
+}
+
+spec fn published_unit<V:OverlayPaths,F,I:UnitStore<V,F>>(
+    io:I,row:V,key:PathText,dest:&Option<I::Path>,file:&I::Path,bytes:u64,digest:PathText,
+)->(I,RestoreResult<V,V>){
+    match dest {
+        Some(path)=>{
+            let (a,r)=io.linked(file,path);
+            (a,match r {Err(e)=>Err(e),Ok(())=>Ok(row)})
+        },
+        None=>{
+            let id=match row.at("cache_id"@).text(){None=>key,Some(s)=>s@};
+            let (a,r)=io.saved("unit"@,id,digest,bytes,file);
+            (a,match r {Err(e)=>Err(e),Ok(())=>Ok(I::at_version(row,"actions-cache"@))})
+        }
+    }
+}
+
+spec fn unit_written<V:OverlayPaths,F,I:UnitStore<V,F>>(
+    io:I,source:PathText,plan:&V,root:&I::Path,temp:&I::Scratch,manifest:&Materialized<V>,
+    row:V,key:PathText,dest:&Option<I::Path>,hook:F,
+)->(I,RestoreResult<V,V>){
+    match io.written(temp,manifest,key){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(file))=>match a.hashed(&file) {
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok((bytes,digest)))=>match b.checked(source) {
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(()))=>match c.approved(hook,root,temp,manifest) {
+                    (d,Err(e))=>(d,Err(e)),
+                    (d,Ok(()))=>published_unit(d,I::described(row,bytes,digest@,plan.at("version"@)),
+                        key,dest,&file,bytes,digest@),
+                }
+            }
+        }
+    }
+}
+
+spec fn saved_unit<V:OverlayPaths,F,I:UnitStore<V,F>>(
+    io:I,source:PathText,plan:&V,modules:&V,row:V,key:PathText,dest:&Option<I::Path>,hook:F,
+)->(I,RestoreResult<V,V>){
+    match unit_location(io,dest) {
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(parent))=>match a.created(&parent){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(temp))=>match b.build() {
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(root))=>match row.at("members"@).list(){
+                    None=>(c,Err(V::diagnostic("missing unit members"@))),
+                    Some(members)=>match c.packed(&root,&temp,modules,members) {
+                        (d,Err(e))=>(d,Err(e)),
+                        (d,Ok(rows))=>unit_written(d,source,plan,&root,&temp,&rows,row,key,dest,hook),
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait UnitStore<V: OverlayPaths, F> {
+    type Path;
+    type Scratch;
+    fn exists(&mut self, dest: &Self::Path) -> RestoreResult<V, bool>;
+    fn lake(&mut self) -> RestoreResult<V, bool>;
+    fn parent(path: &Self::Path) -> Option<Self::Path>;
+    fn default_parent(&mut self) -> RestoreResult<V, Self::Path>;
+    fn scratch(&mut self, parent: &Self::Path) -> RestoreResult<V, Self::Scratch>;
+    fn root(&mut self) -> RestoreResult<V, Self::Path>;
+    fn manifest(&mut self, root: &Self::Path, temp: &Self::Scratch, modules: &V, members: &[V])
+        -> RestoreResult<V, Materialized<V>>;
+    fn archive(&mut self, temp: &Self::Scratch, rows: &Materialized<V>, key: &str)
+        -> RestoreResult<V, Self::Path>;
+    fn hash(&mut self, file: &Self::Path) -> RestoreResult<V, (u64, String)>;
+    fn describe(row: &mut V, bytes: u64, digest: String, version: &V);
+    fn checkout(&mut self, source: &str) -> RestoreResult<V, ()>;
+    fn before(&mut self, hook: F, root: &Self::Path, temp: &Self::Scratch, rows: &Materialized<V>)
+        -> RestoreResult<V, ()>;
+    fn link(&mut self, file: &Self::Path, dest: &Self::Path) -> RestoreResult<V, ()>;
+    fn checksum(row: &V) -> RestoreResult<V, &str>;
+    fn put(&mut self, kind: &str, id: &str, digest: &str, bytes: u64, file: &Self::Path)
+        -> RestoreResult<V, ()>;
+    fn version(row: &mut V, value: &str);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==unit_location(*old(io),dest),
+))]
+fn unit_parent<V: OverlayPaths, F, I: UnitStore<V, F>>(
+    io: &mut I, dest: &Option<I::Path>,
+) -> RestoreResult<V, I::Path> {
+    let occupied = match dest {
+        Some(path) => io.exists(path)?,
+        None => false,
+    };
+    if occupied || !io.lake()? {
+        return Err(V::problem("occupied destination or invalid Lake directory"));
+    }
+    match dest {
+        None => io.default_parent(),
+        Some(path) => match I::parent(path) {
+            None => Err(V::problem("missing archive parent")),
+            Some(parent) => Ok(parent),
+        },
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==unit_written(*old(io),source@,plan,root,temp,manifest,row,key@,dest,hook),
+))]
+fn write_unit<V: OverlayPaths, F, I: UnitStore<V, F>>(
+    io: &mut I, source: &str, plan: &V, root: &I::Path, temp: &I::Scratch, manifest: &Materialized<V>,
+    row: V, key: &str, dest: &Option<I::Path>, hook: F,
+) -> RestoreResult<V, V> {
+    let file = io.archive(temp, manifest, key)?;
+    let (bytes, digest) = io.hash(&file)?;
+    let mut result = row;
+    I::describe(&mut result, bytes, digest, plan.get_field("version"));
+    io.checkout(source)?;
+    io.before(hook, root, temp, manifest)?;
+    if let Some(path) = dest {
+        io.link(&file, path)?;
+    } else {
+        let id = result.get_field("cache_id").as_text().unwrap_or(key);
+        io.put("unit", id, I::checksum(&result)?, bytes, &file)?;
+        I::version(&mut result, "actions-cache");
+    }
+    Ok(result)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==saved_unit(*old(io),source@,plan,modules,row,key@,&dest,hook),
+))]
+fn store_unit<V: OverlayPaths, F, I: UnitStore<V, F>>(
+    io: &mut I, source: &str, plan: &V, modules: &V, row: V, key: &str, dest: Option<I::Path>, hook: F,
+) -> RestoreResult<V, V> {
+    let parent = unit_parent(io, &dest)?;
+    let temp = io.scratch(&parent)?;
+    let root = io.root()?;
+    let Some(members) = row.get_field("members").array() else {
+        return Err(V::problem("missing unit members"));
+    };
+    let manifest = io.manifest(&root, &temp, modules, members)?;
+    write_unit(io, source, plan, &root, &temp, &manifest, row, key, &dest, hook)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -17222,31 +17541,249 @@ pub mod runtime {
         Ok(())
     }
 
+    impl UnitRoute<Value> for ArchiveSources {
+        type Dest = PathBuf;
+        // verus-boundary 0f6fbf0f4c4607aa25d3ff56c1fb2fecf50b195cb31b272b221f06e6c40e76e8 Run the existing compiler worker authorization at the selected publication entry.
+        fn worker(&mut self) -> Result<()> {
+            crate::module_publication::runtime::check_compiler_worker()
+        }
+        // verus-boundary d1611163d1cd2a881d9970fbf8f2c8e13ff4e5fd25dfd5ccf86c38d33896fe97 Resolve the local destination with the native path implementation.
+        fn absolute(&mut self, arg: &OsString) -> Result<PathBuf> {
+            Ok(std::path::absolute(arg)?)
+        }
+        // verus-boundary f943b553d19feceecb70ac8282423f24b68daffddc184908a6732b3e61843d05 Borrow the unit key only when the OS string is UTF-8.
+        fn key(arg: &OsString) -> Option<&str> {
+            arg.to_str()
+        }
+        // verus-boundary 0d70f61eadfa974a8a4029ee5c05ce3b240a20dc86d0abdd244230d7b1fbef54 Call pending_unit with the supplied plan, raw receipts and key.
+        fn pending(&mut self, plan: &Value, receipts: &Value, key: &str) -> Result<Value> {
+            crate::compiler_receipts::runtime::pending_unit(plan, receipts, key)
+        }
+        // verus-boundary 82363a5c8fd4be410219a830887012a054e0202170101b5fd2c976947699cc28 Bind the CLI's original no-op callback to save_unit with the resolved inputs.
+        fn pack(
+            &mut self,
+            source: &str,
+            plan: &Value,
+            modules: &Value,
+            row: Value,
+            key: &str,
+            dest: Option<PathBuf>,
+        ) -> Result<Value> {
+            save_unit(source, plan, modules, row, key, dest, |_, _, _| Ok(()))
+        }
+    }
+    // verus-boundary 5e78cdf29045ce25dd449b0940fe2ebc9ead7f7d776667c24827b057d1bf7970 Forward the CLI arguments and publication flag to route_unit.
     fn pack_unit(args: &[OsString], publish: bool) -> Result<Value> {
-        let (path,receipts,key,dest) = match (publish,args) {
-            (true,[path,receipts,key]) => {
-                crate::module_publication::runtime::check_compiler_worker()?;
-                (path,receipts,key,None)
-            }
-            (false,[path,receipts,key,dest]) => (path,receipts,key,Some(std::path::absolute(dest)?)),
-            _ => return Err("expected pack-compiler-unit PLAN RECEIPTS UNIT DESTINATION or publish-compiler-unit PLAN RECEIPTS UNIT".into()),
-        };
-        let (source, plan) = checked_compiler_plan(path)?;
-        let key = key.to_str().ok_or("invalid compiler unit")?;
-        let row = crate::compiler_receipts::runtime::pending_unit(
-            &plan,
-            &serde_json::from_slice(&fs::read(receipts)?)?,
-            key,
-        )?;
-        let modules = crate::compiler_workers::runtime::checked_modules(&plan["compiler_dag"])?;
-        save_unit(&source, &plan, &modules, row, key, dest, |_, _, _| Ok(()))
+        route_unit(&mut ArchiveSources, args, publish)
     }
 
+    #[cfg(test)]
+    impl UnitRoute<Value> for ArchiveProbe {
+        type Dest = PathBuf;
+        fn worker(&mut self) -> Result<()> {
+            self.hit("worker")
+        }
+        fn absolute(&mut self, arg: &OsString) -> Result<PathBuf> {
+            self.hit("absolute")?;
+            assert_eq!(arg, "dest");
+            Ok("/dest".into())
+        }
+        fn key(arg: &OsString) -> Option<&str> {
+            ArchiveSources::key(arg)
+        }
+        fn pending(&mut self, plan: &Value, receipts: &Value, key: &str) -> Result<Value> {
+            self.hit("pending")?;
+            assert_eq!(plan["compiler_dag"], "dag");
+            assert_eq!(receipts, &json!({"raw":7}));
+            assert_eq!(key, "key");
+            Ok(json!("pending row"))
+        }
+        fn pack(
+            &mut self,
+            source: &str,
+            plan: &Value,
+            modules: &Value,
+            row: Value,
+            key: &str,
+            dest: Option<PathBuf>,
+        ) -> Result<Value> {
+            self.hit("save")?;
+            assert_eq!(source, "source");
+            assert_eq!(plan["compiler_dag"], "dag");
+            assert_eq!(modules, "modules");
+            assert_eq!(row, "pending row");
+            assert_eq!(key, "key");
+            Ok(json!({"dest":dest}))
+        }
+    }
+    #[test]
+    fn worker_archive_unit_route_and_first_error() -> Result<()> {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = Scratch::named(&env::temp_dir(), "archive-unit-route")?;
+        let mut args = [
+            OsString::from("plan"),
+            dir.0.join("r").into_os_string(),
+            OsString::from("key"),
+            OsString::from("dest"),
+        ];
+        fs::write(&args[1], br#"{"raw":7}"#)?;
+        for publish in [true, false] {
+            let len = if publish { 3 } else { 4 };
+            let first = if publish { "worker" } else { "absolute" };
+            let seq = [first, "plan", "receipts", "pending", "modules", "save"];
+            for bad in [0, 2, 7 - len] {
+                let mut io = ArchiveProbe::default();
+                assert_eq!(
+                    route_unit(&mut io, &args[..bad], publish)
+                        .unwrap_err()
+                        .to_string(),
+                    "expected pack-compiler-unit PLAN RECEIPTS UNIT DESTINATION or publish-compiler-unit PLAN RECEIPTS UNIT"
+                );
+                assert!(io.calls.is_empty());
+            }
+            args[2] = OsString::from_vec(vec![0xff]);
+            let mut io = ArchiveProbe::default();
+            assert_eq!(
+                route_unit(&mut io, &args[..len], publish)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid compiler unit"
+            );
+            assert_eq!(io.calls, [first, "plan"]);
+            args[2] = OsString::from("key");
+            for (i, &step) in seq.iter().enumerate() {
+                let mut io = ArchiveProbe {
+                    fail: Some(step),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    route_unit(&mut io, &args[..len], publish)
+                        .unwrap_err()
+                        .to_string(),
+                    step
+                );
+                assert_eq!(io.calls, seq[..=i]);
+            }
+            let mut io = ArchiveProbe::default();
+            assert_eq!(
+                route_unit(&mut io, &args[..len], publish)?,
+                if publish {
+                    json!({"dest":null})
+                } else {
+                    json!({"dest":"/dest"})
+                }
+            );
+            assert_eq!(io.calls, seq);
+        }
+        Ok(())
+    }
+
+    struct UnitFiles;
+    impl<F> UnitStore<Value, F> for UnitFiles
+    where
+        F: FnOnce(&std::path::Path, &std::path::Path, &BTreeMap<String, Value>) -> Result<()>,
+    {
+        type Path = PathBuf;
+        type Scratch = Scratch;
+        // verus-boundary 133eece30aedfcf05c82e29faeaed41ada771e1fdff6c1d6736a6369f00a281e Query the local destination using try_exists and preserve its IO error.
+        fn exists(&mut self, dest: &PathBuf) -> Result<bool> {
+            Ok(dest.try_exists()?)
+        }
+        // verus-boundary c69a3acabf17039a1ab6fa4f750cadfd1ece8d86fcf8fe097b0979ae1f45ed5c Read the .lake directory flag without following a symlink.
+        fn lake(&mut self) -> Result<bool> {
+            Ok(fs::symlink_metadata(".lake")?.is_dir())
+        }
+        // verus-boundary 080b05f29c81e4742ba405046f469c48778dcbe92a160524deabb3589849118a Borrow and own the optional native destination parent.
+        fn parent(path: &PathBuf) -> Option<PathBuf> {
+            path.parent().map(std::path::Path::to_path_buf)
+        }
+        // verus-boundary 98201a53d900a4f2f365f96a958e7e30c4901aeed7820fe82aed56e7f802e33e Join .lake under the process working directory.
+        fn default_parent(&mut self) -> Result<PathBuf> {
+            Ok(env::current_dir()?.join(".lake"))
+        }
+        // verus-boundary edc22703c3a16e03be75d1036b30fe916e1314c8fa1e794d29c183587715c0df Create the original private packing scratch in the selected directory.
+        fn scratch(&mut self, parent: &PathBuf) -> Result<Scratch> {
+            Scratch::named(parent, "lean-compiler-pack")
+        }
+        // verus-boundary 79ded2a5f6e3e65a2b4c5138c4a093bd68ef82f12c2c92c85f57726a063d569b Resolve the original .lake/build path at the point of capture.
+        fn root(&mut self) -> Result<PathBuf> {
+            Ok(env::current_dir()?.join(".lake/build"))
+        }
+        // verus-boundary 564bc09ba2a2450b9442b9c9f25ad98e416646478bce338721139691326eee1d Pass the checked member slice and snapshot locations to pack_manifest.
+        fn manifest(
+            &mut self,
+            root: &PathBuf,
+            temp: &Scratch,
+            modules: &Value,
+            members: &[Value],
+        ) -> Result<Materialized<Value>> {
+            pack_manifest(root, temp, modules, members)
+        }
+        // verus-boundary 1b4c146e69ed1eaa50ddafe31b24756ec3cd43dffe8c6e5733995442dd10aa5d Bind the unit key and manifest to write_compiler_archive without module measurements.
+        fn archive(
+            &mut self,
+            temp: &Scratch,
+            rows: &Materialized<Value>,
+            key: &str,
+        ) -> Result<PathBuf> {
+            write_compiler_archive(temp, rows, key, None)
+        }
+        // verus-boundary 231730146131ea22362390d47414c417ac06210c55e5a0c8e9efe0f607434a03 Stream the file into SHA-256 and return the physical byte count and lowercase digest.
+        fn hash(&mut self, file: &PathBuf) -> Result<(u64, String)> {
+            let mut digest = Sha256::new();
+            let bytes = std::io::copy(&mut fs::File::open(file)?, &mut digest)?;
+            Ok((bytes, format!("{:x}", digest.finalize())))
+        }
+        // verus-boundary 8cbab3d006ffbf1195f819d41697c8ca6770f2356e4a7688cac7167da333341c Assign the original JSON bytes, sha256 and version fields without modifying cache_id.
+        fn describe(row: &mut Value, bytes: u64, digest: String, version: &Value) {
+            row["bytes"] = json!(bytes);
+            row["sha256"] = json!(digest);
+            row["version"] = version.clone();
+        }
+        // verus-boundary 042c54f78bcd13a07d1a1761f604964e8cb2010d8348f9a31ac9b4b6726599b8 Check the original source against the checkout through verify_checkout.
+        fn checkout(&mut self, source: &str) -> Result<()> {
+            verify_checkout(source)
+        }
+        // verus-boundary bd9a21afa778a3fcdc962aeff87bc094162e971a1577da7093cb9b27200a5c35 Invoke the supplied FnOnce on the build root, private files directory and exact manifest.
+        fn before(
+            &mut self,
+            hook: F,
+            root: &PathBuf,
+            temp: &Scratch,
+            rows: &Materialized<Value>,
+        ) -> Result<()> {
+            hook(root, &temp.0.join("files"), rows)
+        }
+        // verus-boundary fe450c2be6357951cb737bb782e6e183944fe4c82f0827c0956d68bd5044e0d9 Create the native hard link and propagate its error.
+        fn link(&mut self, file: &PathBuf, dest: &PathBuf) -> Result<()> {
+            Ok(fs::hard_link(file, dest)?)
+        }
+        // verus-boundary 714bf4016ab3e75e8efb449b999b793880c46d6330a00ede66aebb3e14567269 Read the required sha256 string using the existing field diagnostic.
+        fn checksum(row: &Value) -> Result<&str> {
+            field(row, "sha256")
+        }
+        // verus-boundary 93c104217858723e965729a3a083319104442f2f283f8c6feb9bb905f9cc522d Forward the chosen unit cache address and the measured artifact to cache_put.
+        fn put(
+            &mut self,
+            kind: &str,
+            id: &str,
+            digest: &str,
+            bytes: u64,
+            file: &PathBuf,
+        ) -> Result<()> {
+            cache_put(kind, id, digest, bytes, file)
+        }
+        // verus-boundary 34cf46a6fb5847e7676160a2cbb213105e56ba1b692ef39e287d095cc389d33a Write the supplied version into the JSON receipt.
+        fn version(row: &mut Value, value: &str) {
+            row["version"] = json!(value);
+        }
+    }
+    // verus-boundary b2f4f1334c3a23282522d49186ede7139fc6a0ecec0f7b63b83d4db3450cc335 Bind the original paths, row, key and FnOnce hook to store_unit.
     pub(crate) fn save_unit(
         source: &str,
         plan: &Value,
         modules: &Value,
-        mut row: Value,
+        row: Value,
         key: &str,
         dest: Option<PathBuf>,
         before_save: impl FnOnce(
@@ -17255,43 +17792,270 @@ pub mod runtime {
             &BTreeMap<String, Value>,
         ) -> Result<()>,
     ) -> Result<Value> {
-        if dest
-            .as_ref()
-            .map(|p| p.try_exists())
-            .transpose()?
-            .unwrap_or(false)
-            || !fs::symlink_metadata(".lake")?.is_dir()
-        {
-            return Err("occupied destination or invalid Lake directory".into());
-        }
-        let parent = match &dest {
-            Some(path) => path.parent().ok_or("missing archive parent")?.to_path_buf(),
-            None => env::current_dir()?.join(".lake"),
-        };
-        let scratch = Scratch::named(&parent, "lean-compiler-pack")?;
-        let root = env::current_dir()?.join(".lake/build");
-        let manifest = pack_manifest(
-            &root,
-            &scratch,
+        store_unit(
+            &mut UnitFiles,
+            source,
+            plan,
             modules,
-            row["members"].as_array().ok_or("missing unit members")?,
-        )?;
-        let archive = write_compiler_archive(&scratch, &manifest, key, None)?;
-        let mut digest = Sha256::new();
-        let bytes = std::io::copy(&mut fs::File::open(&archive)?, &mut digest)?;
-        row["bytes"] = json!(bytes);
-        row["sha256"] = json!(format!("{:x}", digest.finalize()));
-        row["version"] = plan["version"].clone();
-        verify_checkout(source)?;
-        before_save(&root, &scratch.0.join("files"), &manifest)?;
-        if let Some(dest) = dest {
-            fs::hard_link(archive, dest)?;
-        } else {
-            let id = row["cache_id"].as_str().unwrap_or(key);
-            cache_put("unit", id, field(&row, "sha256")?, bytes, &archive)?;
-            row["version"] = json!("actions-cache");
+            row,
+            key,
+            dest,
+            before_save,
+        )
+    }
+
+    #[cfg(test)]
+    struct SaveProbe<'a> {
+        base: &'a std::path::Path,
+        calls: Vec<&'static str>,
+        fail: Option<&'static str>,
+        invalid_lake: bool,
+        cached: Option<String>,
+    }
+    #[cfg(test)]
+    impl<'a> SaveProbe<'a> {
+        fn new(base: &'a std::path::Path) -> Self {
+            Self {
+                base,
+                calls: vec![],
+                fail: None,
+                invalid_lake: false,
+                cached: None,
+            }
         }
-        Ok(row)
+        fn hit(&mut self, label: &'static str) -> Result<()> {
+            self.calls.push(label);
+            if self.fail == Some(label) {
+                return Err(label.into());
+            }
+            Ok(())
+        }
+        fn save(&mut self, row: Value, dest: Option<PathBuf>, deny: bool) -> Result<Value> {
+            let expected = self.base.join("build");
+            store_unit(
+                self,
+                "source",
+                &json!({"version":"tag"}),
+                &json!("modules"),
+                row,
+                "key",
+                dest,
+                move |root: &std::path::Path,
+                      files: &std::path::Path,
+                      manifest: &Materialized<Value>| {
+                    assert_eq!(root, expected);
+                    drop(expected);
+                    assert!(files.is_dir());
+                    assert_eq!(files.file_name().unwrap(), "files");
+                    assert_eq!(manifest["A"], "entry");
+                    if deny {
+                        return Err("trace changed".into());
+                    }
+                    Ok(())
+                },
+            )
+        }
+    }
+
+    #[cfg(test)]
+    impl<F> UnitStore<Value, F> for SaveProbe<'_>
+    where
+        F: FnOnce(&std::path::Path, &std::path::Path, &Materialized<Value>) -> Result<()>,
+    {
+        type Path = PathBuf;
+        type Scratch = Scratch;
+        fn exists(&mut self, dest: &PathBuf) -> Result<bool> {
+            self.hit("exists")?;
+            <UnitFiles as UnitStore<Value, F>>::exists(&mut UnitFiles, dest)
+        }
+        fn lake(&mut self) -> Result<bool> {
+            self.hit("lake")?;
+            Ok(!self.invalid_lake)
+        }
+        fn parent(p: &PathBuf) -> Option<PathBuf> {
+            <UnitFiles as UnitStore<Value, F>>::parent(p)
+        }
+        fn default_parent(&mut self) -> Result<PathBuf> {
+            self.hit("parent")?;
+            Ok(self.base.to_path_buf())
+        }
+        fn scratch(&mut self, parent: &PathBuf) -> Result<Scratch> {
+            self.hit("scratch")?;
+            assert_eq!(parent, self.base);
+            <UnitFiles as UnitStore<Value, F>>::scratch(&mut UnitFiles, parent)
+        }
+        fn root(&mut self) -> Result<PathBuf> {
+            self.hit("root")?;
+            Ok(self.base.join("build"))
+        }
+        fn manifest(
+            &mut self,
+            root: &PathBuf,
+            temp: &Scratch,
+            modules: &Value,
+            members: &[Value],
+        ) -> Result<Materialized<Value>> {
+            self.hit("manifest")?;
+            assert_eq!(*root, self.base.join("build"));
+            assert_eq!(modules, "modules");
+            assert_eq!(members, &[json!("A")]);
+            fs::create_dir(temp.0.join("files"))?;
+            Ok(BTreeMap::from([("A".into(), json!("entry"))]))
+        }
+        fn archive(
+            &mut self,
+            temp: &Scratch,
+            rows: &Materialized<Value>,
+            key: &str,
+        ) -> Result<PathBuf> {
+            self.hit("archive")?;
+            assert_eq!(rows["A"], "entry");
+            assert_eq!(key, "key");
+            let file = temp.0.join("outputs.gz");
+            fs::write(&file, b"archive")?;
+            Ok(file)
+        }
+        fn hash(&mut self, file: &PathBuf) -> Result<(u64, String)> {
+            self.hit("hash")?;
+            <UnitFiles as UnitStore<Value, F>>::hash(&mut UnitFiles, file)
+        }
+        fn describe(row: &mut Value, bytes: u64, digest: String, version: &Value) {
+            <UnitFiles as UnitStore<Value, F>>::describe(row, bytes, digest, version)
+        }
+        fn checkout(&mut self, source: &str) -> Result<()> {
+            assert_eq!(source, "source");
+            self.hit("checkout")
+        }
+        fn before(
+            &mut self,
+            hook: F,
+            root: &PathBuf,
+            temp: &Scratch,
+            rows: &Materialized<Value>,
+        ) -> Result<()> {
+            self.hit("hook")?;
+            UnitFiles.before(hook, root, temp, rows)
+        }
+        fn link(&mut self, file: &PathBuf, dest: &PathBuf) -> Result<()> {
+            self.hit("link")?;
+            <UnitFiles as UnitStore<Value, F>>::link(&mut UnitFiles, file, dest)
+        }
+        fn checksum(row: &Value) -> Result<&str> {
+            <UnitFiles as UnitStore<Value, F>>::checksum(row)
+        }
+        fn put(
+            &mut self,
+            kind: &str,
+            id: &str,
+            digest: &str,
+            bytes: u64,
+            file: &PathBuf,
+        ) -> Result<()> {
+            self.hit("put")?;
+            assert_eq!(kind, "unit");
+            assert_eq!(bytes, 7);
+            assert_eq!(digest, format!("{:x}", Sha256::digest(b"archive")));
+            assert_eq!(fs::read(file)?, b"archive");
+            self.cached = Some(id.to_string());
+            Ok(())
+        }
+        fn version(row: &mut Value, value: &str) {
+            <UnitFiles as UnitStore<Value, F>>::version(row, value)
+        }
+    }
+
+    #[test]
+    fn worker_archive_unit_save_destinations() -> Result<()> {
+        let temp = Scratch::named(&env::temp_dir(), "save-targets")?;
+        let dest = temp.0.join("unit.gz");
+        for (id, expected) in [
+            (json!(null), "key"),
+            (json!(7), "key"),
+            (json!(""), ""),
+            (json!("v3"), "v3"),
+        ] {
+            let mut io = SaveProbe::new(&temp.0);
+            let row = io.save(json!({"members":["A"],"cache_id":id}), None, false)?;
+            assert_eq!(io.cached.as_deref(), Some(expected));
+            assert_eq!(
+                row,
+                json!({"members":["A"],"cache_id":id,"version":"actions-cache","bytes":7,"sha256":format!("{:x}",Sha256::digest(b"archive"))})
+            );
+        }
+        let mut io = SaveProbe::new(&temp.0);
+        let row = io.save(json!({"members":["A"]}), Some(dest.clone()), false)?;
+        assert_eq!(row["version"], "tag");
+        assert_eq!(row["bytes"], 7);
+        let bytes = fs::read(&dest)?;
+        assert_eq!(bytes, b"archive");
+        assert_eq!(row["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+        assert_eq!(io.cached, None);
+        io.calls.clear();
+        let err = io.save(json!({}), Some(dest.clone()), false).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "occupied destination or invalid Lake directory"
+        );
+        assert_eq!(io.calls, ["exists"]);
+        assert_eq!(fs::read(&dest)?, bytes);
+        io.calls.clear();
+        io.invalid_lake = true;
+        assert_eq!(
+            io.save(json!({}), None, false).unwrap_err().to_string(),
+            "occupied destination or invalid Lake directory"
+        );
+        assert_eq!(io.calls, ["lake"]);
+        io.calls.clear();
+        io.invalid_lake = false;
+        assert_eq!(
+            io.save(json!({}), None, false).unwrap_err().to_string(),
+            "missing unit members"
+        );
+        assert_eq!(io.calls, ["lake", "parent", "scratch", "root"]);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_unit_save_hook_and_first_error() -> Result<()> {
+        let temp = Scratch::named(&env::temp_dir(), "save-hook")?;
+        let target = temp.0.join("unit.gz");
+        for dest in [None, Some(target.clone())] {
+            let steps = if dest.is_some() {
+                [
+                    "exists", "lake", "scratch", "root", "manifest", "archive", "hash", "checkout",
+                    "hook", "link",
+                ]
+            } else {
+                [
+                    "lake", "parent", "scratch", "root", "manifest", "archive", "hash", "checkout",
+                    "hook", "put",
+                ]
+            };
+            for (i, &fail) in steps.iter().enumerate() {
+                let mut io = SaveProbe::new(&temp.0);
+                io.fail = Some(fail);
+                assert_eq!(
+                    io.save(json!({"members":["A"]}), dest.clone(), false)
+                        .unwrap_err()
+                        .to_string(),
+                    fail
+                );
+                assert_eq!(io.calls, steps[..=i]);
+                assert!(io.cached.is_none());
+                assert!(!target.exists());
+            }
+            let mut io = SaveProbe::new(&temp.0);
+            assert_eq!(
+                io.save(json!({"members":["A"]}), dest, true)
+                    .unwrap_err()
+                    .to_string(),
+                "trace changed"
+            );
+            assert_eq!(io.calls, steps[..9]);
+            assert!(io.cached.is_none());
+            assert!(!target.exists());
+        }
+        Ok(())
     }
 
     struct ShardPublisher {
