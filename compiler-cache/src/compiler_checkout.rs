@@ -416,6 +416,13 @@ fn start<S: Setup>(s: &mut S, missed: Option<String>) -> Checked<S, Start<S::Dir
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Document:Sized{
+    spec fn member(self,name:Text)->Self;
+    spec fn assigned(self,name:Text,value:Self)->Self;
+    spec fn string_value(value:Text)->Self;
+    fn field(&self,name:&str)->(v:&Self) ensures *v==self.member(name@);
+    fn duplicate(&self)->(v:Self) ensures v==*self;
+    fn put(&mut self,name:&str,value:Self) ensures *final(self)==old(self).assigned(name@,value);
+    fn string(value:&str)->(v:Self) ensures v==Self::string_value(value@);
     spec fn absent()->Self;
     fn null()->(v:Self) ensures v==Self::absent();
 }
@@ -448,6 +455,10 @@ spec fn inputs<S:Inputs<V>,V:Document>(s:S)->(S,Checked<S,(V,S::Interface,V)>){
 }
 #[cfg(not(verus_keep_ghost))]
 trait Document: Sized {
+    fn field(&self, name: &str) -> &Self;
+    fn duplicate(&self) -> Self;
+    fn put(&mut self, name: &str, value: Self);
+    fn string(value: &str) -> Self;
     fn null() -> Self;
 }
 #[cfg(not(verus_keep_ghost))]
@@ -465,6 +476,45 @@ fn read_inputs<S: Inputs<V>, V: Document>(s: &mut S) -> Checked<S, (V, S::Interf
         None => V::null(),
     };
     Ok((keys, interface, base))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Lookup<V:Document>:Inputs<V>{
+    spec fn derivation(self,keys:V,interface:Self::Interface)->(Self,Checked<Self,V>);
+    spec fn discovery(self,request:V)->(Self,Checked<Self,V>);
+    fn derive(&mut self,keys:&V,interface:&Self::Interface)->(r:Checked<Self,V>)
+        ensures (*final(self),r)==old(self).derivation(*keys,*interface);
+    fn discover(&mut self,request:V)->(r:Checked<Self,V>)
+        ensures (*final(self),r)==old(self).discovery(request);
+}
+spec fn observed<S:Lookup<V>,V:Document>(s:S,keys:V,interface:S::Interface,source:Text)->(S,Checked<S,V>){
+    let (s,r)=s.derivation(keys,interface);
+    match r{
+        Err(e)=>(s,Err(e)),
+        Ok(req)=>s.discovery(req.assigned("modules"@,keys.member("modules"@))
+            .assigned("source"@,V::string_value(source)))
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Lookup<V: Document>: Inputs<V> {
+    fn derive(&mut self, keys: &V, interface: &Self::Interface) -> Checked<Self, V>;
+    fn discover(&mut self, request: V) -> Checked<Self, V>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==observed(*old(s),*keys,*interface,source@)
+))]
+fn lookup<S: Lookup<V>, V: Document>(
+    s: &mut S,
+    keys: &V,
+    interface: &S::Interface,
+    source: &str,
+) -> Checked<S, V> {
+    let mut req = s.derive(keys, interface)?;
+    req.put("modules", keys.field("modules").duplicate());
+    req.put("source", V::string(source));
+    s.discover(req)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -517,6 +567,22 @@ pub(crate) mod runtime {
     }
 
     impl Document for Value {
+        // verus-boundary 3807499ad901395041840383a2a50895fe458ee3424b862ddcd5031fcb2ffc93 Use serde_json's borrowed field projection, including its missing-field null.
+        fn field(&self, name: &str) -> &Self {
+            &self[name]
+        }
+        // verus-boundary d0167c310d430f32986591b9849e784e4634f359e15b84d27477622326c9cf9d Clone a JSON subtree while leaving the source document intact.
+        fn duplicate(&self) -> Self {
+            self.clone()
+        }
+        // verus-boundary 9be9c13879ef2bf4f1b6349ca1b4a4dff4d62bde513028226068b46e7a3921a4 Replace a single field via the original mutable serde_json index.
+        fn put(&mut self, name: &str, value: Self) {
+            self[name] = value;
+        }
+        // verus-boundary 6d1c0be56b13bd3a2277854b8c47661aab6ed2e0487b335b864ea38b4bb3cf04 Encode the supplied source as a JSON string.
+        fn string(value: &str) -> Self {
+            json!(value)
+        }
         // verus-boundary 02bab0e33ed90c195a36e32c67c5e23d98ddc9b77b03a601aafd35bf9d2aadfa Construct the native null sentinel used when no baseline is available.
         fn null() -> Self {
             Value::Null
@@ -538,6 +604,17 @@ pub(crate) mod runtime {
         }
     }
 
+    impl Lookup<Value> for Native {
+        // verus-boundary 0cadd37aadb2aaa119481758f51d1e00a36d9d9490e4a8bc1c53d9395bdce08c Pass the original keys and interface to the legacy key reader.
+        fn derive(&mut self, keys: &Value, interface: &PathBuf) -> Result<Value> {
+            crate::legacy_keys::runtime::derive(keys, interface)
+        }
+        // verus-boundary 22b78bf995af7147d33d0d99b301365fda0b0077d264d88d02a4e7cda9a48fea Forward the completed request to the existing checkpoint discovery operation.
+        fn discover(&mut self, request: Value) -> Result<Value> {
+            crate::legacy_discovery::runtime::discover(request)
+        }
+    }
+
     fn checkout(missed: Option<String>) -> Result<Value> {
         let Start {
             capacity,
@@ -554,12 +631,7 @@ pub(crate) mod runtime {
             !base.is_null(),
             keys["targets"].as_object().ok_or("missing targets")?.len(),
         ) {
-            let observed =
-                crate::legacy_keys::runtime::derive(&keys, &interface).and_then(|mut req| {
-                    req["modules"] = keys["modules"].clone();
-                    req["source"] = json!(source);
-                    crate::legacy_discovery::runtime::discover(req)
-                });
+            let observed = lookup(&mut Native, &keys, &interface, &source);
             observed.unwrap_or_else(|error| {
                 eprintln!("Compiler checkpoints unavailable; continuing with Lake: {error}");
                 Value::Null
@@ -765,6 +837,8 @@ pub(crate) mod runtime {
         struct Host {
             calls: Vec<&'static str>,
             fail: Option<&'static str>,
+            observed: Value,
+            discovery: Option<Value>,
             keys: Value,
             baseline: Option<Vec<u8>>,
             lock: Option<(String, String)>,
@@ -774,6 +848,8 @@ pub(crate) mod runtime {
                 Self {
                     calls: vec![],
                     fail: None,
+                    observed: json!({}),
+                    discovery: None,
                     keys: json!({"targets":{"A":{}},"modules":{"A":"m"},"environment":"env"}),
                     baseline: None,
                     lock: Some(("lib".into(), "rev".into())),
@@ -908,6 +984,47 @@ pub(crate) mod runtime {
                 h.baseline = Some(bytes);
                 let e = read_inputs(&mut h).unwrap_err();
                 assert!(e.downcast_ref::<serde_json::Error>().is_some(), "{e}");
+            }
+        }
+        impl Lookup<Value> for Host {
+            fn derive(&mut self, keys: &Value, interface: &String) -> Result<Value> {
+                assert_eq!(keys, &self.keys);
+                assert_eq!(interface, "interface path");
+                self.step("derive")?;
+                Ok(json!({"modules":"stale","source":"stale","other":[1]}))
+            }
+            fn discover(&mut self, request: Value) -> Result<Value> {
+                self.step("discover")?;
+                self.discovery = Some(request);
+                Ok(self.observed.clone())
+            }
+        }
+        #[test]
+        fn checkout_derives_before_discovery_and_overlays_only_modules_and_source() {
+            let mut h = Host::new();
+            h.observed = json!({"A":"legacy"});
+            for keys in [h.keys.clone(), json!({})] {
+                h.keys = keys.clone();
+                h.calls.clear();
+                let got = lookup(&mut h, &keys, &"interface path".into(), "pinned").unwrap();
+                assert_eq!(got, h.observed);
+                assert_eq!(h.calls, ["derive", "discover"]);
+                assert_eq!(
+                    h.discovery.take().unwrap(),
+                    json!({"modules":keys["modules"],"source":"pinned","other":[1]})
+                );
+                assert_eq!(keys, h.keys);
+            }
+        }
+        #[test]
+        fn checkout_lookup_returns_the_first_derive_or_discovery_error() {
+            for (failure, n) in [("derive", 1), ("discover", 2)] {
+                let mut h = Host::new();
+                h.fail = Some(failure);
+                let keys = h.keys.clone();
+                let err = lookup(&mut h, &keys, &"interface path".into(), "direct").unwrap_err();
+                assert_eq!(err.to_string(), failure);
+                assert_eq!(h.calls, ["derive", "discover"][..n]);
             }
         }
     }
