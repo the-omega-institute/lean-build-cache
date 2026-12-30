@@ -416,6 +416,8 @@ fn start<S: Setup>(s: &mut S, missed: Option<String>) -> Checked<S, Start<S::Dir
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Document:Sized{
+    spec fn number_value(n:usize)->Self;
+    fn number(n:usize)->(v:Self) ensures v==Self::number_value(n);
     spec fn content(self)->Option<Seq<u8>>;
     fn string_bytes(&self)->(v:Option<&[u8]>) ensures match v{
         Some(x)=>self.content()==Some(x@),None=>self.content().is_none(),
@@ -477,6 +479,7 @@ spec fn inputs<S:Inputs<V>,V:Document>(s:S)->(S,Checked<S,(V,S::Interface,V)>){
 }
 #[cfg(not(verus_keep_ghost))]
 trait Document: Sized {
+    fn number(n: usize) -> Self;
     fn string_bytes(&self) -> Option<&[u8]>;
     fn same(&self, other: &Self) -> bool;
     fn recovery_input(plan: &Self, schedule: &Self) -> Self;
@@ -839,6 +842,56 @@ fn check_current<S: Setup, V: Document>(
     Ok(())
 }
 
+type Composed<V> = (V, Option<Vec<u8>>);
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Writer<V:Document>:Workers<V>{
+    spec fn composition(self,input:V)->(Self,Checked<Self,Composed<V>>);
+    fn compose(&mut self,input:V)->(r:Checked<Self,Composed<V>>)
+        ensures (*final(self),r)==old(self).composition(input);
+}
+spec fn composed<S:Writer<V>,V:Document>(s:S,p:Prepared<S::Dir,V>)->(S,Checked<S,Composed<V>>){
+    let workers=p.info.workers;
+    let (s,request,r)=scheduled(s,p.request,p.modules,workers);
+    match r{
+        Err(e)=>(s,Err(e)),
+        Ok((plan,schedule))=>{
+            let (s,r)=captured(s,plan,schedule,p.modules);
+            match r{
+                Err(e)=>(s,Err(e)),
+                Ok(snapshot)=>match checked::<S,V>(vstd::utf8::encode_utf8(p.info.source@),plan,snapshot,p.keys){
+                    Err(e)=>(s,Err(e)),
+                    Ok(())=>s.composition(request.assigned("workers"@,V::number_value(workers))
+                        .assigned("plan"@,plan).assigned("schedule"@,snapshot)),
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Writer<V: Document>: Workers<V> {
+    fn compose(&mut self, input: V) -> Checked<Self, Composed<V>>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==composed(*old(s),Prepared{info:*info,keys:*keys,modules:*modules,request})
+))]
+fn compose<S: Writer<V>, V: Document>(
+    s: &mut S,
+    info: &Start<S::Dir>,
+    keys: &V,
+    modules: &V,
+    mut request: V,
+) -> Checked<S, Composed<V>> {
+    let (plan, schedule) = schedule(s, &mut request, modules, info.workers)?;
+    let snapshot = capture(s, &plan, &schedule, modules)?;
+    check_current::<S, V>(info.source.as_str().as_bytes(), &plan, &snapshot, keys)?;
+    request.put("workers", V::number(info.workers));
+    request.put("plan", plan);
+    request.put("schedule", snapshot);
+    s.compose(request)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -889,6 +942,10 @@ pub(crate) mod runtime {
     }
 
     impl Document for Value {
+        // verus-boundary 3cf494f10d9d9c8e525184935fdc1ded018dde60ce9a50b4e3d757ad27af2dd6 Encode the native worker count using the same JSON integer representation.
+        fn number(n: usize) -> Self {
+            json!(n)
+        }
         // verus-boundary 6f18a109cb668df52ca292f262d292ec5b334d782d166b2060e52f33e6640a47 Borrow the UTF-8 bytes of a native JSON string, without coercion.
         fn string_bytes(&self) -> Option<&[u8]> {
             self.as_str().map(str::as_bytes)
@@ -1018,26 +1075,27 @@ pub(crate) mod runtime {
         }
     }
 
+    impl Writer<Value> for Native {
+        // verus-boundary c6bdeaf393781db047378e3cbb7086d4d7c7f4ba68941c8114006a85b5f4ad07 Call the existing compiler writer and return both the result and optional layout bytes.
+        fn compose(&mut self, input: Value) -> Result<Composed<Value>> {
+            crate::compiler_writer::runtime::compose(input)
+        }
+    }
+
     fn checkout(missed: Option<String>) -> Result<Value> {
         let Prepared {
             info,
             keys,
             modules,
-            mut request,
+            request,
         } = prepare::<_, Value>(&mut Native, missed)?;
+        let (result, layout) = compose(&mut Native, &info, &keys, &modules, request)?;
         let Start {
             source,
             workers,
             dir,
             ..
         } = info;
-        let (plan, schedule) = schedule(&mut Native, &mut request, &modules, workers)?;
-        let snapshot = capture(&mut Native, &plan, &schedule, &modules)?;
-        check_current::<Native, _>(source.as_bytes(), &plan, &snapshot, &keys)?;
-        request["workers"] = json!(workers);
-        request["plan"] = plan;
-        request["schedule"] = snapshot;
-        let (result, layout) = crate::compiler_writer::runtime::compose(request)?;
         let lanes = result["lanes"]
             .as_array()
             .ok_or("missing compiler lanes")?
@@ -1197,6 +1255,9 @@ pub(crate) mod runtime {
         struct Host {
             calls: Vec<&'static str>,
             fail: Option<&'static str>,
+            result: Value,
+            layout: Option<Vec<u8>>,
+            composition: Option<Value>,
             snapshot: Value,
             selection: Value,
             request: Value,
@@ -1213,6 +1274,9 @@ pub(crate) mod runtime {
                 Self {
                     calls: vec![],
                     fail: None,
+                    result: json!({"lanes":[["A"]],"shards":{"A":{"name":"A"},"B":{}}}),
+                    layout: Some(vec![0, 255]),
+                    composition: None,
                     snapshot: json!({"environment":"env","captured":[7]}),
                     selection: json!({"plan":{"source":"pinned","shards":{"fresh":{}}},"removed":["stale"]}),
                     request: json!({"plan":{"source":"unfiltered"},"base":{"old":1}}),
@@ -1740,6 +1804,64 @@ pub(crate) mod runtime {
                     "compiler source or environment changed"
                 );
             }
+        }
+        impl Writer<Value> for Host {
+            fn compose(&mut self, input: Value) -> Result<Composed<Value>> {
+                self.step("compose")?;
+                self.composition = Some(input);
+                Ok((self.result.clone(), self.layout.clone()))
+            }
+        }
+        #[test]
+        fn checkout_composes_the_selected_plan_and_snapshot_preserving_other_request_fields() {
+            let mut h = Host::new();
+            h.request["keep"] = json!(42);
+            h.request["workers"] = json!(99);
+            h.request["schedule"] = json!({"old":true});
+            let p = prepare(&mut h, Some("pinned".into())).unwrap();
+            h.calls.clear();
+            let (result, layout) =
+                compose(&mut h, &p.info, &p.keys, &p.modules, p.request).unwrap();
+            assert_eq!(
+                h.calls,
+                ["select", "schedule", "recover", "capture", "compose"]
+            );
+            assert_eq!(
+                h.composition.unwrap(),
+                json!({"plan":h.selection["plan"],"schedule":h.snapshot,"workers":2,"base":{"old":1},"keep":42})
+            );
+            assert_eq!(result, h.result);
+            assert_eq!(layout, h.layout);
+        }
+        #[test]
+        fn checkout_never_composes_stale_captures_and_preserves_each_stage_error() {
+            let order = ["select", "schedule", "recover", "capture", "compose"];
+            for (i, &failure) in order.iter().enumerate() {
+                let mut h = Host::new();
+                let p = prepare(&mut h, Some("pinned".into())).unwrap();
+                h.calls.clear();
+                h.fail = Some(failure);
+                assert_eq!(
+                    compose(&mut h, &p.info, &p.keys, &p.modules, p.request)
+                        .unwrap_err()
+                        .to_string(),
+                    failure
+                );
+                assert_eq!(h.calls, order[..=i]);
+            }
+            let mut h = Host::new();
+            let p = prepare(&mut h, Some("pinned".into())).unwrap();
+            h.calls.clear();
+            h.snapshot["environment"] = json!("other");
+            h.fail = Some("compose");
+            assert_eq!(
+                compose(&mut h, &p.info, &p.keys, &p.modules, p.request)
+                    .unwrap_err()
+                    .to_string(),
+                "compiler source or environment changed"
+            );
+            assert_eq!(h.calls, order[..4]);
+            assert_eq!(h.composition, None);
         }
     }
 }
