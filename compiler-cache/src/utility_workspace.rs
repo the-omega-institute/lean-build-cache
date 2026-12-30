@@ -989,6 +989,41 @@ fn workspace<S: Arguments>(s: &mut S, args: &[S::Arg]) -> ResultOf<S, S::Value> 
     report(s, files, seen)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Console:Arguments{
+    spec fn printed(self,v:Self::Value)->Self;
+    fn stdout(&mut self,v:Self::Value) ensures *final(self)==old(self).printed(v);
+    spec fn diagnostic(self,prefix:Text,e:Self::Fault)->Self;
+    fn stderr(&mut self,prefix:&str,e:Self::Fault) ensures *final(self)==old(self).diagnostic(prefix@,e);
+}
+spec fn dispatched<S:Console>(s:S,args:Seq<S::Arg>)->(S,u8){
+    let (s,r)=workspace_result::<S>(s,args);
+    match r{
+        Ok(v)=>(s.printed(v),0u8),
+        Err(e)=>(s.diagnostic("utility workspace: "@,e),1u8)
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Console: Arguments {
+    fn stdout(&mut self, v: Self::Value);
+    fn stderr(&mut self, prefix: &str, e: Self::Fault);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures (*final(s),code)==dispatched::<S>(*old(s),args@)))]
+fn run<S: Console>(s: &mut S, args: &[S::Arg]) -> u8 {
+    match workspace(s, args) {
+        Ok(v) => {
+            s.stdout(v);
+            0
+        }
+        Err(e) => {
+            s.stderr("utility workspace: ", e);
+            1
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1237,17 +1272,19 @@ pub mod runtime {
         super::workspace(&mut Native, args)
     }
 
-    pub fn run(args: &[OsString]) -> ExitCode {
-        match workspace(args) {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("utility workspace: {e}");
-                ExitCode::FAILURE
-            }
+    impl Console for Native {
+        // verus-boundary 2fa45ab9dbf79d5db644ea31e97b8bb64407d06737974f16b17b1f9e415f7b43 Print the supplied JSON value on standard output followed by a newline.
+        fn stdout(&mut self, v: Value) {
+            println!("{v}");
         }
+        // verus-boundary da9ff704872c6a8dc666e5a611494e4c4cce4108c22d0c07c4645d9f8b643a17 Print the supplied diagnostic prefix and original error on standard error followed by a newline.
+        fn stderr(&mut self, prefix: &str, e: Self::Fault) {
+            eprintln!("{prefix}{e}");
+        }
+    }
+    // verus-boundary d222eda69b5245708980bee66ede6d6e01883876c85bb66a0c3f476e25b2f73d Pass the unchanged arguments to the verified CLI and convert its numeric status to std ExitCode.
+    pub fn run(args: &[OsString]) -> ExitCode {
+        ExitCode::from(super::run(&mut Native, args))
     }
     #[cfg(test)]
     mod tests {
@@ -2039,6 +2076,57 @@ pub mod runtime {
             );
             assert_eq!(s.calls.iter().filter(|c| *c == "root").count(), 1);
             assert!(!s.calls.iter().any(|c| c == "parse"));
+        }
+        impl Console for Mock {
+            fn stdout(&mut self, v: Value) {
+                self.calls.push(format!("stdout {v}\n"));
+            }
+            fn stderr(&mut self, prefix: &str, e: Self::Fault) {
+                self.calls.push(format!("stderr {prefix}{e}\n"));
+            }
+        }
+        #[test]
+        fn run_prints_one_workspace_line_for_each_successful_mode() {
+            for (args, line) in [
+                (
+                    vec![],
+                    "stdout {\"files\":{\"D5/A.lean\":\"text\\r\\n\"}}\n",
+                ),
+                (
+                    vec!["--targets".into(), "D5.A".into()],
+                    "stdout {\"files\":{\"D5/A.lean\":\"text\\r\\n\"},\"modules\":[\"D5.A\"]}\n",
+                ),
+            ] {
+                let mut s = checkout(&["D5/A.lean"]);
+                assert_eq!(super::super::run(&mut s, &args), 0);
+                let output = s
+                    .calls
+                    .iter()
+                    .filter(|line| line.starts_with("std"))
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                assert_eq!(output, [line]);
+                assert_eq!(s.calls.last().unwrap(), line);
+            }
+        }
+        #[test]
+        fn run_reports_the_first_failure_only_on_stderr_and_exits_one() {
+            for (stage, args, msg) in [
+                ("root", vec!["--targets".into(), " ".into()], "no targets"),
+                ("git", vec![], "index unavailable"),
+                (
+                    "parse",
+                    vec!["--targets".into(), "D5.A".into()],
+                    "missing claim",
+                ),
+            ] {
+                let mut s = checkout(&["D5/A.lean"]);
+                s.fail = Some(stage);
+                assert_eq!(super::super::run(&mut s, &args), 1);
+                let line = format!("stderr utility workspace: {msg}\n");
+                assert_eq!(s.calls.last(), Some(&line));
+                assert_eq!(s.calls.iter().filter(|l| l.starts_with("std")).count(), 1);
+            }
         }
     }
 }
