@@ -2201,6 +2201,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/module_page.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/module_publication.rs"
         },
         {
