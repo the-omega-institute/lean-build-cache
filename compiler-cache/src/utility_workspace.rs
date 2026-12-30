@@ -555,10 +555,87 @@ fn queue<S: Target>(paths: &Index<'_>, roots: &Roots<'_>) -> ResultOf<S, Vec<Str
     }
 }
 
+use crate::lean_imports::resolved;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Edges:Target{
+    type Sorted;
+    spec fn remaining(it:&Self::Sorted)->Seq<Text>;
+    fn sorted(names:Names)->(it:Self::Sorted) ensures Self::remaining(&it)==Self::ordered(names.deep_view()),
+        Self::remaining(&it).to_set()==names.deep_view(),Self::remaining(&it).no_duplicates();
+    fn next_dep(it:&mut Self::Sorted)->(out:Option<String>) ensures match out{
+        None=>Self::remaining(old(it)).len()==0,
+        Some(n)=>Self::remaining(old(it)).len()>0 && n@==Self::remaining(old(it))[0]
+            && Self::remaining(final(it))==Self::remaining(old(it)).drop_first(),
+    };
+    spec fn missing_edge(dep:Text,name:Text)->Self::Fault;
+    fn unresolved(dep:&str,name:&str)->(e:Self::Fault) ensures e==Self::missing_edge(dep@,name@);
+}
+spec fn local(d:Text)->bool{
+    d=="Trureturing"@ || prefix(d,"D5."@) || prefix(d,"Reg."@)
+}
+spec fn appended<S:Edges>(known:Set<Text>,name:Text,ds:Seq<Text>,reference:bool,stack:Seq<Text>)
+    ->(Seq<Text>,ResultOf<S,()>) decreases ds.len()
+{
+    if ds.len()==0{(stack,Ok(()))}
+    else{
+        let d=ds[0];
+        if !known.contains(d) && (reference || local(d)){(stack,Err(S::missing_edge(d,name)))}
+        else{appended::<S>(known,name,ds.drop_first(),reference,if known.contains(d){stack.push(d)}else{stack})}
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Edges: Target {
+    type Sorted;
+    fn sorted(names: Names) -> Self::Sorted;
+    fn next_dep(it: &mut Self::Sorted) -> Option<String>;
+    fn unresolved(dep: &str, name: &str) -> Self::Fault;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (final(stack).deep_view(),out)==appended::<S>(paths.deep_view().dom(),name@,S::ordered(names.deep_view()),reference,old(stack).deep_view()),
+    final(stack).deep_view().to_set().subset_of(old(stack).deep_view().to_set().union(paths.deep_view().dom())),
+))]
+fn append<S: Edges>(
+    paths: &Index<'_>,
+    name: &str,
+    names: Names,
+    reference: bool,
+    stack: &mut Vec<String>,
+) -> ResultOf<S, ()> {
+    let mut it = S::sorted(names);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            appended::<S>(paths.deep_view().dom(),name@,S::ordered(names.deep_view()),reference,old(stack).deep_view())
+              ==appended::<S>(paths.deep_view().dom(),name@,S::remaining(&it),reference,stack.deep_view()),
+            stack.deep_view().to_set().subset_of(old(stack).deep_view().to_set().union(paths.deep_view().dom())),
+        decreases S::remaining(&it).len(),
+    ))]
+    loop {
+        let Some(dep) = S::next_dep(&mut it) else {
+            return Ok(());
+        };
+        let d = dep.as_str();
+        let owned = d == "Trureturing" || S::starts(d, "D5.") || S::starts(d, "Reg.");
+        let present = S::find(paths, d).is_some();
+        if !resolved(present, owned, reference) {
+            return Err(S::unresolved(d, name));
+        }
+        if present {
+            #[cfg(verus_keep_ghost)]
+            let prior: Ghost<Seq<Text>> = verus_exec_expr!(Ghost(stack.deep_view()));
+            stack.push(dep);
+            #[cfg(verus_keep_ghost)]
+            proof! {vstd::assert_seqs_equal!(stack.deep_view(),prior@.push(dep@));prior@.lemma_push_to_set_commute(dep@);}
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
-    use crate::lean_imports::{imports, resolved};
+    use crate::lean_imports::imports;
     use crate::{
         report_selection::runtime::directory,
         utility_inputs::runtime::{read, references},
@@ -712,6 +789,21 @@ pub mod runtime {
             format!("{}.lean", name.replace('.', "/"))
         }
     }
+    impl Edges for Native {
+        type Sorted = std::collections::btree_set::IntoIter<String>;
+        // verus-boundary 747dff98cad7437f0796ba5157b1371a651a3ae38f2cdbdc8cc5bece47ee90b1 Transfer ownership of the ordered string set to its native iterator.
+        fn sorted(names: Names) -> Self::Sorted {
+            names.into_iter()
+        }
+        // verus-boundary 1aa6594d6bd92b0746e5aecf1f0143aab0f94dd7854ae8568e72d323c915ac04 Consume one dependency from the ordered set.
+        fn next_dep(it: &mut Self::Sorted) -> Option<String> {
+            it.next()
+        }
+        // verus-boundary 73a08e34f72d76d6e9070271a50b8f64a00ee2a35852b46c744f1c85212280a5 Format the first unresolved dependency and its original referring module.
+        fn unresolved(dep: &str, name: &str) -> Self::Fault {
+            format!("missing dependency {dep} of {name}").into()
+        }
+    }
     pub(crate) fn workspace(args: &[OsString]) -> Result<Value> {
         let targets = match args {
             [] => return read(capture(&mut Native, false)?),
@@ -733,23 +825,9 @@ pub mod runtime {
             let path = paths[&name];
             let text = &files[path];
             let refs = references(text, roots.contains(name.as_str()));
-            for (dep, reference) in imports(text)?
-                .into_iter()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .map(|s| (s, false))
-                .chain(refs.into_iter().map(|s| (s, true)))
-            {
-                let owned =
-                    dep == "Trureturing" || dep.starts_with("D5.") || dep.starts_with("Reg.");
-                let present = paths.contains_key(&dep);
-                if !resolved(present, owned, reference) {
-                    return Err(format!("missing dependency {dep} of {name}").into());
-                }
-                if present {
-                    pending.push(dep)
-                }
-            }
+            let deps = imports(text)?.into_iter().collect::<Names>();
+            append::<Native>(&paths, &name, deps, false, &mut pending)?;
+            append::<Native>(&paths, &name, refs, true, &mut pending)?;
         }
         drop(paths);
         files.retain(|path, _| {
@@ -1220,6 +1298,63 @@ pub mod runtime {
             let paths = module_index::<Mock>(&files).unwrap();
             let roots = Roots::from(["Reg.Mod", "D5.A", "Reg.Mod"]);
             assert_eq!(queue::<Mock>(&paths, &roots).unwrap(), ["D5.A", "Reg.Mod"]);
+        }
+        impl Edges for Mock {
+            type Sorted = <Native as Edges>::Sorted;
+            fn sorted(names: Names) -> Self::Sorted {
+                Native::sorted(names)
+            }
+            fn next_dep(it: &mut Self::Sorted) -> Option<String> {
+                Native::next_dep(it)
+            }
+            fn unresolved(dep: &str, name: &str) -> Self::Fault {
+                Native::unresolved(dep, name)
+            }
+        }
+        fn names(xs: &[&str]) -> Names {
+            xs.iter().map(|s| s.to_string()).collect()
+        }
+        #[test]
+        fn imports_ignore_unknown_external_names_but_explicit_references_must_resolve() {
+            let paths = Index::new();
+            let mut stack = vec![];
+            for name in [
+                "Mathlib",
+                "D5",
+                "Reg",
+                "Trureturing.Other",
+                "D50.A",
+                "reg.B",
+            ] {
+                append::<Mock>(&paths, "Root", names(&[name]), false, &mut stack).unwrap();
+                assert_eq!(
+                    append::<Mock>(&paths, "Root", names(&[name]), true, &mut stack)
+                        .unwrap_err()
+                        .to_string(),
+                    format!("missing dependency {name} of Root")
+                );
+            }
+            for name in ["Trureturing", "D5.A", "Reg.B"] {
+                assert_eq!(
+                    append::<Mock>(&paths, "Root", names(&[name]), false, &mut stack)
+                        .unwrap_err()
+                        .to_string(),
+                    format!("missing dependency {name} of Root")
+                );
+            }
+            assert!(stack.is_empty());
+        }
+        #[test]
+        fn ordered_edge_checks_append_only_present_names_until_the_first_failure() {
+            let files = table(&["D5/A.lean", "D5/B.lean", "Reg/Y.lean"]);
+            let paths = module_index::<Mock>(&files).unwrap();
+            let mut stack = vec!["before".into()];
+            let deps = names(&["Reg.Y", "Reg.X", "D5.C", "D5.B", "D5.A", "D5.B"]);
+            let e = append::<Mock>(&paths, "Root", deps, false, &mut stack).unwrap_err();
+            assert_eq!(e.to_string(), "missing dependency D5.C of Root");
+            assert_eq!(stack, ["before", "D5.A", "D5.B"]);
+            append::<Mock>(&paths, "Root", names(&["D5.A"]), true, &mut stack).unwrap();
+            assert_eq!(stack, ["before", "D5.A", "D5.B", "D5.A"]);
         }
     }
 }
