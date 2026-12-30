@@ -116,15 +116,228 @@ fn execution<V: Codec, S: Inputs<V>>(s: &mut S) -> Read<V, String> {
 }
 
 #[cfg(not(verus_keep_ghost))]
+use crate::source_graph::runtime::{INSPECTOR, REG};
+#[cfg(verus_keep_ghost)]
+use crate::source_graph::{INSPECTOR, REG};
+use std::collections::BTreeMap;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+type Table<V> = BTreeMap<String, V>;
+type Loaded<V> = (String, Table<V>);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Entries<V>=Map<Text,V>;
+trait Config:Codec{
+    spec fn entries(t:&Table<Self>)->Entries<Self>;
+    fn empty()->(t:Table<Self>) ensures Self::entries(&t)==Map::empty();
+    fn insert(t:&mut Table<Self>,k:&str,v:Self) ensures Self::entries(final(t))==Self::entries(old(t)).insert(k@,v);
+    fn lookup<'a>(t:&'a Table<Self>,k:&str)->(out:Option<&'a Self>) ensures match out{
+        Some(v)=>Self::entries(t).contains_key(k@) && *v==Self::entries(t)[k@],
+        None=>!Self::entries(t).contains_key(k@),
+    };
+    spec fn string(&self,k:Text)->Option<&str>;
+    fn text<'a>(&'a self,k:&str)->(v:Option<&'a str>) ensures v==self.string(k@);
+    spec fn registration(n:Text)->Self::Fault;
+    fn unexpected(n:&str)->(e:Self::Fault) ensures e==Self::registration(n@);
+    spec fn lock_input(tag:Text,execution:Text,pins:Entries<Self>)->Self;
+    fn locked(tag:&str,execution:&str,pins:&Table<Self>)->(v:Self)
+        ensures v==Self::lock_input(tag@,execution@,Self::entries(pins));
+}
+trait Files<V:Config>:Inputs<V>{
+    type Dir:?Sized;
+    spec fn rooted(p:&str)->&Self::Dir;
+    fn root(p:&str)->(d:&Self::Dir) ensures d==Self::rooted(p);
+    spec fn spelling(d:&Self::Dir)->Option<&str>;
+    fn name(d:&Self::Dir)->(n:Option<&str>) ensures n==Self::spelling(d);
+    spec fn regular(self,d:&Self::Dir,k:Text)->(Self,bool);
+    fn file(&mut self,d:&Self::Dir,k:&str)->(r:bool) ensures (*final(self),r)==old(self).regular(d,k@);
+    spec fn present(self,d:&Self::Dir,k:Text)->(Self,Read<V,bool>);
+    fn exists(&mut self,d:&Self::Dir,k:&str)->(r:Read<V,bool>) ensures (*final(self),r)==old(self).present(d,k@);
+    spec fn manifest(self,d:&Self::Dir,k:Text)->(Self,Read<V,V>);
+    fn json(&mut self,d:&Self::Dir,k:&str)->(r:Read<V,V>) ensures (*final(self),r)==old(self).manifest(d,k@);
+    spec fn script(self,d:&Self::Dir,k:Text)->(Self,Read<V,V>);
+    fn lean(&mut self,d:&Self::Dir,k:&str)->(r:Read<V,V>) ensures (*final(self),r)==old(self).script(d,k@);
+    spec fn package_toml(self,d:&Self::Dir,k:Text)->(Self,Read<V,V>);
+    fn toml(&mut self,d:&Self::Dir,k:&str)->(r:Read<V,V>) ensures (*final(self),r)==old(self).package_toml(d,k@);
+}
+spec fn accepted<V:Config>(config:V,owner:&str,prior:Entries<V>)->Read<V,V>{
+    match config.string("name"@){
+        None=>Err(V::failure("missing package name"@)),
+        Some(n)=>if n.spec_bytes()==owner.spec_bytes() && !prior.contains_key(n@){Ok(config)}else{Err(V::registration(n@))}
+    }
+}
+spec fn configured<V:Config,S:Files<V>>(s:S,d:&S::Dir,owner:&str,prior:Entries<V>)->(S,Read<V,V>){
+    let (s,found)=s.present(d,"lakefile.lean"@);
+    match found{
+        Err(e)=>(s,Err(e)),
+        Ok(true)=>s.script(d,"lakefile.lean"@),
+        Ok(false)=>{
+            let (s,c)=s.package_toml(d,"lakefile.toml"@);
+            (s,match c{Err(e)=>Err(e),Ok(c)=>accepted(c,owner,prior)})
+        }
+    }
+}
+spec fn pinned<V:Config,S:Files<V>>(s:S,d:&S::Dir,pins:Entries<V>)->(S,Read<V,Entries<V>>){
+    let (s,yes)=s.regular(d,"lake-manifest.json"@);
+    if !yes{(s,Ok(pins))}
+    else{match S::spelling(d){
+        None=>(s,Err(V::failure("invalid manifest path"@))),
+        Some(p)=>{
+            let (s,v)=s.manifest(d,"lake-manifest.json"@);
+            (s,match v{Err(e)=>Err(e),Ok(v)=>Ok(pins.insert(p@,v))})
+        }
+    }}
+}
+type Catalog<V>=Read<V,(String,Entries<V>)>;
+spec fn built<V:Config>(r:Read<V,Loaded<V>>)->Catalog<V>{
+    match r{Err(e)=>Err(e),Ok((h,t))=>Ok((h,V::entries(&t)))}
+}
+spec fn scanned<V:Config,S:Files<V>>(s:S,xs:Seq<(&S::Dir,&str)>,exec:Text,pins:Entries<V>,configs:Entries<V>)->(S,Catalog<V>)
+    decreases xs.len()
+{
+    if xs.len()==0{
+        (s,match V::lock_input("lean-olean-v1"@,exec,pins).digest(){Err(e)=>Err(e),Ok(h)=>Ok((h,configs))})
+    }else{
+        let (d,owner)=xs[0];
+        let (s,p)=pinned::<V,S>(s,d,pins);
+        match p{
+            Err(e)=>(s,Err(e)),
+            Ok(pins)=>{
+                let (s,c)=configured::<V,S>(s,d,owner,configs);
+                match c{
+                    Err(e)=>(s,Err(e)),
+                    Ok(v)=>scanned::<V,S>(s,xs.drop_first(),exec,pins,configs.insert(owner@,v)),
+                }
+            }
+        }
+    }
+}
+spec fn loaded<V:Config,S:Files<V>>(s:S,interface:&S::Dir)->(S,Catalog<V>){
+    let (s,h)=binding::<V,S>(s);
+    match h{
+        Err(e)=>(s,Err(e)),
+        Ok(h)=>scanned::<V,S>(s,seq![
+            (S::rooted("."),"trureturing"),(S::rooted("Reg"),"reg"),
+            (S::rooted(INSPECTOR),"leanInspector"),(S::rooted(REG),"regInspector"),
+            (interface,"leanInspectorInterface")
+        ],h@,Map::empty(),Map::empty()),
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Config: Codec {
+    fn empty() -> Table<Self>;
+    fn insert(t: &mut Table<Self>, k: &str, v: Self);
+    fn lookup<'a>(t: &'a Table<Self>, k: &str) -> Option<&'a Self>;
+    fn text<'a>(&'a self, k: &str) -> Option<&'a str>;
+    fn unexpected(n: &str) -> Self::Fault;
+    fn locked(tag: &str, execution: &str, pins: &Table<Self>) -> Self;
+}
+#[cfg(not(verus_keep_ghost))]
+trait Files<V: Config>: Inputs<V> {
+    type Dir: ?Sized;
+    fn root(p: &str) -> &Self::Dir;
+    fn name(d: &Self::Dir) -> Option<&str>;
+    fn file(&mut self, d: &Self::Dir, k: &str) -> bool;
+    fn exists(&mut self, d: &Self::Dir, k: &str) -> Read<V, bool>;
+    fn json(&mut self, d: &Self::Dir, k: &str) -> Read<V, V>;
+    fn lean(&mut self, d: &Self::Dir, k: &str) -> Read<V, V>;
+    fn toml(&mut self, d: &Self::Dir, k: &str) -> Read<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(s),out)==configured::<V,S>(*old(s),d,owner,V::entries(configs))))]
+fn configuration<V: Config, S: Files<V>>(
+    s: &mut S,
+    d: &S::Dir,
+    owner: &str,
+    configs: &Table<V>,
+) -> Read<V, V> {
+    if s.exists(d, "lakefile.lean")? {
+        return s.lean(d, "lakefile.lean");
+    }
+    let value = s.toml(d, "lakefile.toml")?;
+    let Some(name) = value.text("name") else {
+        return Err(V::error("missing package name"));
+    };
+    if !package(
+        owner.as_bytes(),
+        name.as_bytes(),
+        V::lookup(configs, name).is_some(),
+    ) {
+        return Err(V::unexpected(name));
+    }
+    Ok(value)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(s),match out{Err(e)=>Err(e),Ok(())=>Ok(V::entries(final(pins)))})==pinned::<V,S>(*old(s),d,V::entries(old(pins))),
+    out is Err ==> V::entries(final(pins))==V::entries(old(pins)),
+))]
+fn collect_lock<V: Config, S: Files<V>>(s: &mut S, d: &S::Dir, pins: &mut Table<V>) -> Read<V, ()> {
+    if s.file(d, "lake-manifest.json") {
+        let Some(p) = S::name(d) else {
+            return Err(V::error("invalid manifest path"));
+        };
+        V::insert(pins, p, s.json(d, "lake-manifest.json")?);
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(s),built(out))==scanned::<V,S>(*old(s),roots@,exec@,Map::empty(),Map::empty()),
+))]
+fn scan<V: Config, S: Files<V>>(
+    s: &mut S,
+    roots: &[(&S::Dir, &str)],
+    exec: &str,
+) -> Read<V, Loaded<V>> {
+    let mut pins = V::empty();
+    let mut configs = V::empty();
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(roots@.skip(0)==roots@);}
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=roots.len(),
+            scanned::<V,S>(*old(s),roots@,exec@,Map::empty(),Map::empty())==
+            scanned::<V,S>(*s,roots@.skip(i as int),exec@,V::entries(&pins),V::entries(&configs)),
+        decreases roots.len()-i,
+    ))]
+    while i < roots.len() {
+        let (dir, owner) = roots[i];
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(roots@.skip(i as int).drop_first()==roots@.skip(i+1));}
+        collect_lock(s, dir, &mut pins)?;
+        let config = configuration(s, dir, owner, &configs)?;
+        V::insert(&mut configs, owner, config);
+        i += 1;
+    }
+    Ok((V::locked("lean-olean-v1", exec, &pins).hash()?, configs))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(s),built(out))==loaded::<V,S>(*old(s),interface)))]
+fn packages<V: Config, S: Files<V>>(s: &mut S, interface: &S::Dir) -> Read<V, Loaded<V>> {
+    let exec = execution::<V, S>(s)?;
+    let dirs: &[(&S::Dir, &str)] = &[
+        (S::root("."), "trureturing"),
+        (S::root("Reg"), "reg"),
+        (S::root(INSPECTOR), "leanInspector"),
+        (S::root(REG), "regInspector"),
+        (interface, "leanInspectorInterface"),
+    ];
+    scan(s, dirs, exec.as_str())
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
     use crate::compiler_keys::runtime::{current_environment, dependency_order, file_sha};
-    use crate::source_graph::runtime::{INSPECTOR, REG, graph};
+    use crate::source_graph::runtime::graph;
     use crate::staged_compiler::runtime::fingerprint;
     use serde_json::{Value, json};
-    use std::{collections::BTreeMap, ffi::OsString, fs, path::Path, process::ExitCode};
+    use std::{ffi::OsString, fs, path::Path, process::ExitCode};
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-    type Configs = BTreeMap<String, Value>;
 
     struct Native;
     impl Inputs<Value> for Native {
@@ -158,52 +371,9 @@ pub(crate) mod runtime {
         }
     }
 
-    fn packages(interface: &Path) -> Result<(String, Configs)> {
-        let execution = execution::<Value, _>(&mut Native)?;
-        let mut pins = Configs::new();
-        let mut configs = Configs::new();
-        for (path, owner) in [
-            (Path::new("."), "trureturing"),
-            (Path::new("Reg"), "reg"),
-            (Path::new(INSPECTOR), "leanInspector"),
-            (Path::new(REG), "regInspector"),
-            (interface, "leanInspectorInterface"),
-        ] {
-            let lock = path.join("lake-manifest.json");
-            if lock.is_file() {
-                pins.insert(
-                    path.to_str().ok_or("invalid manifest path")?.to_owned(),
-                    serde_json::from_slice(&fs::read(lock)?)?,
-                );
-            }
-            let dsl = path.join("lakefile.lean");
-            let config = if dsl.try_exists()? {
-                json!({"lakefile.lean":file_sha(&dsl)?})
-            } else {
-                let data: toml::Value =
-                    toml::from_str(&fs::read_to_string(path.join("lakefile.toml"))?)?;
-                let value = serde_json::to_value(data)?;
-                let name = value["name"].as_str().ok_or("missing package name")?;
-                if !package(
-                    owner.as_bytes(),
-                    name.as_bytes(),
-                    configs.contains_key(name),
-                ) {
-                    return Err(format!("unexpected package registration {name}").into());
-                }
-                value
-            };
-            configs.insert(owner.to_owned(), config);
-        }
-        Ok((
-            fingerprint(&json!(["lean-olean-v1", execution, pins]))?,
-            configs,
-        ))
-    }
-
     pub(crate) fn derive(data: &Value, interface: &Path) -> Result<Value> {
         let graph: BTreeMap<String, Vec<String>> = serde_json::from_value(data["graph"].clone())?;
-        let (domain, configs) = packages(interface)?;
+        let (domain, configs) = packages::<Value, _>(&mut Native, interface)?;
         let mut targets: BTreeMap<&str, Value> = BTreeMap::new();
         for name in dependency_order(&graph)? {
             let row = &data["modules"][name];
@@ -248,6 +418,65 @@ pub(crate) mod runtime {
             }
         }
     }
+    impl Config for Value {
+        // verus-boundary 2d69ef5107ea16c36efe665b121156af533876f3c9ac08abb4100f72cd4dc2fe Construct the same ordered Rust map for locks and configurations.
+        fn empty() -> Table<Self> {
+            Table::new()
+        }
+        // verus-boundary 4d82f1f15b8b6e4fb75fe354530c73df6f201a8b7f48ecb6bc51cead2b959ba6 Store the original path spelling or owner and replace any earlier entry at this key.
+        fn insert(t: &mut Table<Self>, k: &str, v: Self) {
+            t.insert(k.to_owned(), v);
+        }
+        // verus-boundary 29a4d52c7fc5e2bb5b5c548cdb921fc7966a3e732263a01959ce02318557bc18 Look up the exact borrowed string in the ordered map.
+        fn lookup<'a>(t: &'a Table<Self>, k: &str) -> Option<&'a Self> {
+            t.get(k)
+        }
+        // verus-boundary 309538af68f6147078653332474ede89b107369ed150b35626f0d44c0690c641 Observe the original JSON string field without coercion.
+        fn text<'a>(&'a self, k: &str) -> Option<&'a str> {
+            self[k].as_str()
+        }
+        // verus-boundary e8d9168aaa98a587149ebe25de0fb6a6e903003ab363c8cb9d9d6365da7cc326 Format the original package registration diagnostic.
+        fn unexpected(n: &str) -> Self::Fault {
+            format!("unexpected package registration {n}").into()
+        }
+        // verus-boundary bc358a3a8b1f09d1c943601a30b972c9c73afc30492609bd7d39732ac38588b3 Serialize the three positional fields of the historical domain input.
+        fn locked(tag: &str, execution: &str, pins: &Table<Self>) -> Self {
+            json!([tag, execution, pins])
+        }
+    }
+    impl Files<Value> for Native {
+        type Dir = Path;
+        // verus-boundary 322126fe55578ebb66c28eacca275faeecf247d16cc285a773ab8433c6fcfdb1 Borrow the original relative directory as a native Path.
+        fn root(p: &str) -> &Path {
+            Path::new(p)
+        }
+        // verus-boundary bed3f2dd87a37c3477c73e0fd4aa80f9f87a9f3660451106e7d9e30e953de89c Borrow a native path as UTF-8 when representable.
+        fn name(d: &Path) -> Option<&str> {
+            d.to_str()
+        }
+        // verus-boundary 2199418a7e68d5a9e45434e495fb075f0930e2a46a113facf645a1d263f9824b Preserve Path::is_file semantics for the optional lock file.
+        fn file(&mut self, d: &Path, k: &str) -> bool {
+            d.join(k).is_file()
+        }
+        // verus-boundary 6c0ecab2f77eca40684aadd3ab3e9373f54302adf74b209e16c8dbcd90bf6e64 Preserve Path::try_exists errors when probing the Lake DSL.
+        fn exists(&mut self, d: &Path, k: &str) -> Result<bool> {
+            Ok(d.join(k).try_exists()?)
+        }
+        // verus-boundary 3e2310e624f4fbd974c31fcb625afc33d66093a9fcdffb860f291eaf9ae20a88 Read and parse the complete JSON manifest using the native codecs.
+        fn json(&mut self, d: &Path, k: &str) -> Result<Value> {
+            Ok(serde_json::from_slice(&fs::read(d.join(k))?)?)
+        }
+        // verus-boundary 0f0811209b61286df5243285575b8c57138d777fbf33fd016a1e9ce2acd697c5 Project the Lake script digest into its original JSON field.
+        fn lean(&mut self, d: &Path, k: &str) -> Result<Value> {
+            Ok(json!({"lakefile.lean":file_sha(&d.join(k))?}))
+        }
+        // verus-boundary 59e4b6b9c581a3d65f1da2ea7639abb730af6250e7b8066256920b993934da57 Read the UTF-8 Lake configuration and convert native TOML to JSON.
+        fn toml(&mut self, d: &Path, k: &str) -> Result<Value> {
+            let data: toml::Value = toml::from_str(&fs::read_to_string(d.join(k))?)?;
+            Ok(serde_json::to_value(data)?)
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -256,6 +485,9 @@ pub(crate) mod runtime {
             reads: Vec<String>,
             fault: &'static str,
             parts: Vec<String>,
+            pins: BTreeMap<std::path::PathBuf, Value>,
+            configs: BTreeMap<std::path::PathBuf, Value>,
+            dsl: BTreeMap<std::path::PathBuf, Value>,
         }
         impl Mock {
             fn record(&mut self, key: &str) -> Result<()> {
@@ -310,6 +542,139 @@ pub(crate) mod runtime {
             assert_eq!(value, fingerprint(&expected).unwrap());
             assert_eq!(io.reads, ["authorize", "environment"]);
             assert!(hosts::<Value>(&[]).unwrap().is_empty());
+        }
+        impl Files<Value> for Mock {
+            type Dir = Path;
+            fn root(p: &str) -> &Path {
+                Path::new(p)
+            }
+            fn name(d: &Path) -> Option<&str> {
+                d.to_str()
+            }
+            fn file(&mut self, d: &Path, k: &str) -> bool {
+                assert_eq!(k, "lake-manifest.json");
+                self.reads.push(format!("lock? {}", d.display()));
+                self.pins.contains_key(d)
+            }
+            fn exists(&mut self, d: &Path, k: &str) -> Result<bool> {
+                assert_eq!(k, "lakefile.lean");
+                self.record(&format!("dsl? {}", d.display()))?;
+                Ok(self.dsl.contains_key(d))
+            }
+            fn json(&mut self, d: &Path, k: &str) -> Result<Value> {
+                assert_eq!(k, "lake-manifest.json");
+                self.record(&format!("json {}", d.display()))?;
+                Ok(self.pins[d].clone())
+            }
+            fn lean(&mut self, d: &Path, k: &str) -> Result<Value> {
+                assert_eq!(k, "lakefile.lean");
+                self.record(&format!("lean {}", d.display()))?;
+                Ok(self.dsl[d].clone())
+            }
+            fn toml(&mut self, d: &Path, k: &str) -> Result<Value> {
+                assert_eq!(k, "lakefile.toml");
+                self.record(&format!("toml {}", d.display()))?;
+                Ok(self.configs[d].clone())
+            }
+        }
+        const DIRS: [(&str, &str); 5] = [
+            (".", "trureturing"),
+            ("Reg", "reg"),
+            ("tools/lean-inspector", "leanInspector"),
+            ("tools/lean-inspector-reg", "regInspector"),
+            ("api", "leanInspectorInterface"),
+        ];
+        fn workspace() -> Mock {
+            let mut io = Mock::default();
+            for (dir, owner) in DIRS {
+                io.pins
+                    .insert(dir.into(), json!({"entire":[owner,{"extra":true}]}));
+                io.configs
+                    .insert(dir.into(), json!({"name":owner,"require":[{"name":"x"}]}));
+            }
+            io.dsl.insert("Reg".into(), json!({"lakefile.lean":"hash"}));
+            io
+        }
+        fn load(io: &mut Mock) -> Result<Loaded<Value>> {
+            packages(io, Path::new("api"))
+        }
+        #[test]
+        fn packages_bind_every_lock_and_prefer_lake_script_in_declared_order() {
+            let mut io = workspace();
+            let (key, configs) = load(&mut io).unwrap();
+            let execution=fingerprint(&json!({"toolchain":"tool","tools":["lake","lean"],"platform":"",
+        "environment":{"LEAN_PATH":"","LEAN_SRC_PATH":"","LEAN_SYSROOT":"","LEAN_OPTS":"","ELAN_TOOLCHAIN":"elan"}})).unwrap();
+            assert_eq!(
+                key,
+                fingerprint(&json!(["lean-olean-v1", execution, io.pins])).unwrap()
+            );
+            assert_eq!(configs.len(), 5);
+            let mut reads = vec![String::from("authorize"), "environment".into()];
+            for (dir, owner) in DIRS {
+                let kind = if owner == "reg" { "lean" } else { "toml" };
+                for op in ["lock?", "json", "dsl?", kind] {
+                    reads.push(format!("{op} {dir}"))
+                }
+                let dir = Path::new(dir);
+                assert_eq!(&configs[owner], io.dsl.get(dir).unwrap_or(&io.configs[dir]));
+                let mut changed = workspace();
+                changed.pins.get_mut(dir).unwrap()["entire"][1]["extra"] = json!(false);
+                assert_ne!(key, load(&mut changed).unwrap().0);
+            }
+            assert_eq!(io.reads, reads);
+            let mut previous = Table::from([("Reg".to_owned(), Value::Null)]);
+            collect_lock(&mut io, Path::new("Reg"), &mut previous).unwrap();
+            assert_eq!(previous["Reg"], io.pins[Path::new("Reg")]);
+            let mut partial = workspace();
+            partial.pins.remove(Path::new("api"));
+            assert_ne!(load(&mut partial).unwrap().0, key);
+            assert_eq!(
+                &partial.reads[partial.reads.len() - 3..],
+                ["lock? api", "dsl? api", "toml api"]
+            );
+        }
+        #[test]
+        fn packages_stop_on_first_lock_dsl_or_toml_error() {
+            for fault in [
+                "authorize",
+                "environment",
+                "json .",
+                "dsl? .",
+                "toml .",
+                "json Reg",
+                "dsl? Reg",
+                "lean Reg",
+                "toml api",
+            ] {
+                let mut workspace = workspace();
+                workspace.fault = fault;
+                assert_eq!(
+                    load(&mut workspace).unwrap_err().to_string(),
+                    format!("failed {fault}")
+                );
+                assert_eq!(workspace.reads.last().unwrap(), fault);
+            }
+        }
+        #[test]
+        fn packages_reject_missing_mismatched_and_duplicate_registrations() {
+            let mut io = workspace();
+            for (config, expected) in [
+                (json!({}), "missing package name"),
+                (json!({"name":"Reg"}), "unexpected package registration Reg"),
+            ] {
+                io.configs.insert(".".into(), config);
+                assert_eq!(load(&mut io).unwrap_err().to_string(), expected);
+                assert_eq!(io.reads.last().unwrap(), "toml .");
+            }
+            let mut io = workspace();
+            let prior = Table::from([("trureturing".to_owned(), Value::Null)]);
+            assert_eq!(
+                configuration(&mut io, Path::new("."), "trureturing", &prior)
+                    .unwrap_err()
+                    .to_string(),
+                "unexpected package registration trureturing"
+            );
+            assert_eq!(io.reads, ["dsl? .", "toml ."]);
         }
     }
 }
