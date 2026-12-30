@@ -871,9 +871,153 @@ fn compare<S: Compare>(
     ))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Attempt:Sized {
+type Error;
+fn name(id:&str)->(r:String) ensures r@=="generation-pin-"@+id@;
+fn start(&mut self,name:&str)->(r:Result<(Start,String),Self::Error>) ensures (*final(self),r)==old(self).began(name@);
+fn select(&mut self,tip:&str,preferred:Option<&str>)->(r:Result<(Option<String>,String),Self::Error>) ensures (*final(self),r)==old(self).selected(tip@,preferred);
+fn restore(&mut self,name:&str)->(r:Result<String,Self::Error>) ensures (*final(self),r)==old(self).saved(name@);
+fn compare(&mut self,source:&str,tip:&str,selected:&str,marker:&str)->(r:Result<Decision,Self::Error>) ensures (*final(self),r)==old(self).compared(source@,tip@,selected@,marker@);
+fn fields(source:&str,upload:bool,extra:&str)->(r:String) ensures r@=="source="@+source@+"\nupload="@+(if upload{"true"@}else{"false"@})+"\n"@+extra@;
+fn emit(&mut self,source:Option<&str>,fields:&str)->(r:Result<(),Self::Error>) ensures (*final(self),r)==old(self).output(optional(source),fields@);
+fn fail(reason:&'static str)->(r:Self::Error) ensures r==Self::error(reason@);
+spec fn began(self,name:Seq<char>)->(Self,Result<(Start,String),Self::Error>);
+spec fn selected(self,tip:Seq<char>,preferred:Option<&str>)->(Self,Result<(Option<String>,String),Self::Error>);
+spec fn saved(self,name:Seq<char>)->(Self,Result<String,Self::Error>);
+spec fn compared(self,source:Seq<char>,tip:Seq<char>,selected:Seq<char>,marker:Seq<char>)->(Self,Result<Decision,Self::Error>);
+spec fn output(self,source:Option<Seq<char>>,fields:Seq<char>)->(Self,Result<(),Self::Error>);
+spec fn error(reason:Seq<char>)->Self::Error;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Attempt: Sized {
+    type Error;
+    fn name(id: &str) -> String;
+    fn start(&mut self, name: &str) -> Result<(Start, String), Self::Error>;
+    fn select(
+        &mut self,
+        tip: &str,
+        preferred: Option<&str>,
+    ) -> Result<(Option<String>, String), Self::Error>;
+    fn restore(&mut self, name: &str) -> Result<String, Self::Error>;
+    fn compare(
+        &mut self,
+        source: &str,
+        tip: &str,
+        selected: &str,
+        marker: &str,
+    ) -> Result<Decision, Self::Error>;
+    fn fields(source: &str, upload: bool, extra: &str) -> String;
+    fn emit(&mut self, source: Option<&str>, fields: &str) -> Result<(), Self::Error>;
+    fn fail(reason: &'static str) -> Self::Error;
+}
+
+const UNPINNED: &str = "source=\nupload=false\nsuperseded=true\nskipped_unpinned=true\n";
+const STALE: &str = "source=\nupload=false\nsuperseded=true\n";
+const REJECTED: &str = "missing, expired or duplicate compiler source pin";
+const INCONSISTENT: &str = "inconsistent compiler pin";
+const OUTSIDE: &str = "compiler pin is outside the protected publication history";
+const DONE: &str = "already_published=true\n";
+const OLDER: &str = "superseded=true\n";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type PinResultOf<S>=(S,Result<(),<S as Attempt>::Error>);
+spec fn optional(s:Option<&str>)->Option<Seq<char>>{match s{None=>None,Some(x)=>Some(x@)}}
+spec fn final_fields(source:Seq<char>,upload:bool,extra:Seq<char>)->Seq<char>{
+    "source="@+source+"\nupload="@+(if upload{"true"@}else{"false"@})+"\n"@+extra
+}
+spec fn publish<S:Attempt>(s:S,source:Seq<char>,tip:Seq<char>,selected:Seq<char>,marker:Seq<char>,upload:bool)->PinResultOf<S>{
+    let (s,r)=s.compared(source,tip,selected,marker);
+    match r{
+        Err(e)=>(s,Err(e)),
+        Ok(Decision::Superseded)=>s.output(None,STALE@),
+        Ok(Decision::Reject)=>(s,Err(S::error(OUTSIDE@))),
+        Ok(decision)=>{
+            let suffix=if decision is Published{DONE@}else if decision is Older{OLDER@}else{""@};
+            s.output(Some(source),final_fields(source,upload,suffix))
+        }
+    }
+}
+spec fn pinned<S:Attempt>(s:S,id:Seq<char>,preferred:Option<&str>)->PinResultOf<S>{
+    let name="generation-pin-"@+id;
+    let (s,r)=s.began(name);
+    match r{
+        Err(e)=>(s,Err(e)),
+        Ok((Start::Skip,_))=>s.output(None,UNPINNED@),
+        Ok((Start::Reject,_))=>(s,Err(S::error(REJECTED@))),
+        Ok((plan,tip))=>{
+            let (s,r)=s.selected(tip@,preferred);
+            match r{
+                Err(e)=>(s,Err(e)),Ok((m,selected))=>{
+                    let marker=match m{None=>""@,Some(id)=>id@};
+                    if plan is Restore{
+                        let (s,r)=s.saved(name);
+                        match r{Err(e)=>(s,Err(e)),Ok(source)=>publish(s,source@,tip@,selected@,marker,false)}
+                    }else{publish(s,selected@,tip@,selected@,marker,true)}
+                }
+            }
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==publish(*old(s),source@,tip@,selected@,marker@,upload),
+))]
+fn publish_pin<S: Attempt>(
+    s: &mut S,
+    source: &str,
+    tip: &str,
+    selected: &str,
+    marker: &str,
+    upload: bool,
+) -> Result<(), S::Error> {
+    let extra = match s.compare(source, tip, selected, marker)? {
+        Decision::Publish => "",
+        Decision::Published => DONE,
+        Decision::Older => OLDER,
+        Decision::Superseded => return s.emit(None, STALE),
+        Decision::Reject => return Err(S::fail(OUTSIDE)),
+    };
+    s.emit(Some(source), S::fields(source, upload, extra).as_str())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==pinned(*old(s),id@,preferred),
+))]
+fn pin<S: Attempt>(s: &mut S, id: &str, preferred: Option<&str>) -> Result<(), S::Error> {
+    let name = S::name(id);
+    let (plan, tip) = s.start(name.as_str())?;
+    match plan {
+        Start::Choose | Start::Restore => (),
+        Start::Skip => return s.emit(None, UNPINNED),
+        Start::Reject => return Err(S::fail(REJECTED)),
+    }
+    let (marker, selected) = s.select(tip.as_str(), preferred)?;
+    let prior = if matches!(plan, Start::Restore) {
+        Some(s.restore(name.as_str())?)
+    } else {
+        None
+    };
+    let previous = match &prior {
+        Some(x) => Some(x.as_str()),
+        None => None,
+    };
+    let Some(Pin { source, upload }) = bind(&plan, selected.as_str(), previous) else {
+        return Err(S::fail(INCONSISTENT));
+    };
+    let marker = match &marker {
+        Some(id) => id.as_str(),
+        None => "",
+    };
+    publish_pin(s, source, tip.as_str(), selected.as_str(), marker, upload)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{Decision, Pin, Start, bind, decide, protected_tip, workflow_environment};
+    use super::{Decision, Start, protected_tip, workflow_environment};
     use crate::module_promotion::runtime::Scratch;
     use serde_json::Value;
 
@@ -1147,45 +1291,58 @@ pub(crate) mod runtime {
         }
     }
 
+    struct Current<'a, 'b, R> {
+        reads: &'a R,
+        run: &'a Run<'b>,
+    }
+    impl<R: Reads> super::Attempt for Current<'_, '_, R> {
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary 74815113cdafbacad7dcb032c299571ea84725c4f07c8f3ee8d838dedfb4df4e Format the generation-specific compiler pin name.
+        fn name(id: &str) -> String {
+            format!("generation-pin-{id}")
+        }
+        // verus-boundary c8fe682cc70db7b3d110dd9584948cfbb78100f251180a719071aacf6479e113 Pass the run and pin name to the verified planner.
+        fn start(&mut self, name: &str) -> Result<(Start, String), Self::Error> {
+            plan(self.reads, self.run, name)
+        }
+        // verus-boundary b486b90b816475d27b0a296df7cfcf37230d22ce5ef99afdac27786961a9f20c Forward the protected tip and resume preference to pin_selection.
+        fn select(
+            &mut self,
+            tip: &str,
+            preferred: Option<&str>,
+        ) -> Result<(Option<String>, String), Self::Error> {
+            crate::pin_selection::runtime::select(self.reads, tip, preferred)
+        }
+        // verus-boundary 2e338395c0c575f1a7e59fe7b72a6439fb1c1da00e4b2ca5bd8ad01043132258 Bind the selected run to the verified saved-pin reader.
+        fn restore(&mut self, name: &str) -> Result<String, Self::Error> {
+            restore(self.reads, self.run, name)
+        }
+        // verus-boundary 36c529568ac1741d94d348243a4ca5eb535d0bbaef0d50cba98b6e86221b8cde Forward the bound pin and observations to the verified history comparison.
+        fn compare(
+            &mut self,
+            source: &str,
+            tip: &str,
+            selected: &str,
+            marker: &str,
+        ) -> Result<Decision, Self::Error> {
+            super::compare(&mut Reader(self.reads), source, tip, selected, marker)
+        }
+        // verus-boundary d7bbc1526244d64addc83daa882b6fb7c1ef750c2503a8128d698122d6bd9e55 Format the original output bytes with the supplied flag and suffix.
+        fn fields(source: &str, upload: bool, extra: &str) -> String {
+            format!("source={source}\nupload={upload}\n{extra}")
+        }
+        // verus-boundary 66285efd5f1a65977a1c960a365ff639b26f46a057377b699f446c09fca82fd8 Bind the exact Action outputs and optional source to emit.
+        fn emit(&mut self, source: Option<&str>, fields: &str) -> Result<(), Self::Error> {
+            emit(self.run, source, fields)
+        }
+        // verus-boundary 8e169a2e29877c04e4a74b11249ad778e8a9163b934ab5c190e83e548abd3df0 Box the supplied compiler pin error.
+        fn fail(reason: &'static str) -> Self::Error {
+            reason.into()
+        }
+    }
+    // verus-boundary 45f359d9cc0df167d6345af62659948831c2ad1b58a6d8f205b5f5d0915899f3 Supply the run ID, preferred source and bound reader to the verified pin operation.
     fn pin(reads: &impl Reads, run: &Run<'_>) -> PinResult<()> {
-        let name = format!("generation-pin-{}", run.id);
-        let (plan, tip) = plan(reads, run, &name)?;
-        match plan {
-            Start::Choose | Start::Restore => (),
-            Start::Skip => {
-                return emit(
-                    run,
-                    None,
-                    "source=\nupload=false\nsuperseded=true\nskipped_unpinned=true\n",
-                );
-            }
-            Start::Reject => return Err("missing, expired or duplicate compiler source pin".into()),
-        };
-        let (marker, selected) = crate::pin_selection::runtime::select(reads, &tip, run.preferred)?;
-        let prior = if matches!(plan, Start::Restore) {
-            Some(restore(reads, run, &name)?)
-        } else {
-            None
-        };
-        let Pin { source, upload } =
-            bind(&plan, &selected, prior.as_deref()).ok_or("inconsistent compiler pin")?;
-        let marker = marker.as_deref().unwrap_or("");
-        let extra = match super::compare(&mut Reader(reads), source, &tip, &selected, marker)? {
-            Decision::Publish => "",
-            Decision::Published => "already_published=true\n",
-            Decision::Older => "superseded=true\n",
-            Decision::Superseded => {
-                return emit(run, None, "source=\nupload=false\nsuperseded=true\n");
-            }
-            Decision::Reject => {
-                return Err("compiler pin is outside the protected publication history".into());
-            }
-        };
-        emit(
-            run,
-            Some(source),
-            &format!("source={source}\nupload={upload}\n{extra}"),
-        )
+        super::pin(&mut Current { reads, run }, run.id, run.preferred)
     }
 
     fn execute() -> PinResult<()> {
@@ -1236,6 +1393,7 @@ pub(crate) mod runtime {
 
     #[cfg(test)]
     mod tests {
+        use super::super::decide;
         use super::*;
         use serde_json::json;
 
@@ -2106,6 +2264,142 @@ pub(crate) mod runtime {
                     assert_eq!(result.err(), Some("missing compiler history status"));
                 }
                 assert!(log.0.is_empty());
+            }
+        }
+
+        struct AttemptLog {
+            start: Start,
+            decision: Decision,
+            fail: &'static str,
+            calls: Vec<&'static str>,
+            output: Option<(Option<String>, String)>,
+        }
+        impl AttemptLog {
+            fn step(&mut self, k: &'static str) -> Result<(), &'static str> {
+                self.calls.push(k);
+                if self.fail == k { Err(k) } else { Ok(()) }
+            }
+        }
+        impl super::super::Attempt for AttemptLog {
+            type Error = &'static str;
+            fn name(id: &str) -> String {
+                format!("generation-pin-{id}")
+            }
+            fn start(&mut self, name: &str) -> Result<(Start, String), Self::Error> {
+                assert_eq!(name, "generation-pin-45");
+                self.step("plan")?;
+                Ok((
+                    std::mem::replace(&mut self.start, Start::Reject),
+                    TIP.into(),
+                ))
+            }
+            fn select(
+                &mut self,
+                tip: &str,
+                hint: Option<&str>,
+            ) -> Result<(Option<String>, String), Self::Error> {
+                assert_eq!((tip, hint), (TIP, Some(OLD)));
+                self.step("select")?;
+                Ok((Some(TIP.to_owned()), TIP.to_owned()))
+            }
+            fn restore(&mut self, name: &str) -> Result<String, Self::Error> {
+                assert_eq!(name, "generation-pin-45");
+                self.step("restore")?;
+                Ok(OLD.into())
+            }
+            fn compare(
+                &mut self,
+                source: &str,
+                tip: &str,
+                selected: &str,
+                marker: &str,
+            ) -> Result<Decision, Self::Error> {
+                assert_eq!((tip, selected, marker), (TIP, TIP, TIP));
+                assert_eq!(
+                    source,
+                    if self.calls.contains(&"restore") {
+                        OLD
+                    } else {
+                        TIP
+                    }
+                );
+                self.step("compare")?;
+                Ok(std::mem::replace(&mut self.decision, Decision::Reject))
+            }
+            fn fields(s: &str, upload: bool, extra: &str) -> String {
+                format!("source={s}\nupload={upload}\n{extra}")
+            }
+            fn emit(&mut self, s: Option<&str>, data: &str) -> Result<(), Self::Error> {
+                self.step("emit")?;
+                self.output = Some((s.map(str::to_owned), data.to_owned()));
+                Ok(())
+            }
+            fn fail(m: &'static str) -> Self::Error {
+                m
+            }
+        }
+        #[test]
+        fn pin_propagates_first_failure_before_later_reads_or_output() {
+            let steps = ["plan", "select", "restore", "compare", "emit"];
+            for (i, &fail) in steps.iter().enumerate() {
+                let mut io = AttemptLog {
+                    start: Start::Restore,
+                    decision: Decision::Older,
+                    fail,
+                    calls: vec![],
+                    output: None,
+                };
+                assert_eq!(super::super::pin(&mut io, "45", Some(OLD)), Err(fail));
+                assert_eq!(io.calls, steps[..=i]);
+                assert!(io.output.is_none());
+            }
+        }
+        #[test]
+        fn pin_distinguishes_unpinned_skip_from_superseded_saved_and_published_fields() {
+            for (start, decision, source, expected) in [
+                (
+                    Start::Skip,
+                    Decision::Reject,
+                    None,
+                    "source=\nupload=false\nsuperseded=true\nskipped_unpinned=true\n".into(),
+                ),
+                (
+                    Start::Restore,
+                    Decision::Superseded,
+                    None,
+                    "source=\nupload=false\nsuperseded=true\n".into(),
+                ),
+                (
+                    Start::Restore,
+                    Decision::Older,
+                    Some(OLD),
+                    format!("source={OLD}\nupload=false\nsuperseded=true\n"),
+                ),
+                (
+                    Start::Choose,
+                    Decision::Published,
+                    Some(TIP),
+                    format!("source={TIP}\nupload=true\nalready_published=true\n"),
+                ),
+                (
+                    Start::Choose,
+                    Decision::Publish,
+                    Some(TIP),
+                    format!("source={TIP}\nupload=true\n"),
+                ),
+            ] {
+                let mut io = AttemptLog {
+                    start,
+                    decision,
+                    fail: "",
+                    calls: vec![],
+                    output: None,
+                };
+                super::super::pin(&mut io, "45", Some(OLD)).unwrap();
+                assert_eq!(io.output, Some((source.map(str::to_owned), expected)));
+                if io.calls.len() == 2 {
+                    assert_eq!(io.calls, ["plan", "emit"]);
+                }
             }
         }
     }
