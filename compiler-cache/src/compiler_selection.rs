@@ -620,11 +620,167 @@ fn dependencies<V: Input>(
     Ok((graph, basis, found))
 }
 
+use crate::compiler_imports::runtime::{Evidence, valid_record};
+#[cfg(verus_keep_ghost)]
+use crate::compiler_imports::runtime::parsed;
+
+enum Source<'a, V> {
+    Skip,
+    Cached(&'a V),
+    Inspect(&'a str, Names),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn requested<V:Input>(names:Set<Name>,modules:&Documents<V>) -> Set<Name> {
+    names.filter(|n:Name| V::read(modules,n).is_some())
+}
+
+spec fn documented<V:Input+Evidence>(table:&V,n:Name)->bool{
+    &&& table.item(n).is_some()
+    &&& table.at(n).shape()==JsonShape::Null || parsed(*table.at(n)).is_some()
+}
+
+spec fn covers<V:Input+Evidence>(table:&V,names:Set<Name>)->bool{
+    forall|n:Name| #[trigger] names.contains(n) ==> documented(table,n)
+}
+
+spec fn reuse<V:Input+Evidence>(row:&V,sha:&str,names:Set<Name>)->bool{
+    let data=row.at("compiler_evidence"@);
+    let table=data.at("modules"@);
+    &&& (match data.at("archive"@).as_name() { Some(a)=>a@==sha@,None=>false })
+    &&& table.is_object_value()
+    &&& covers(table,names)
+}
+
+spec fn source_for<V:Input+Evidence>(row:&V,modules:&Documents<V>,out:InputResult<V,Source<V>>)->bool {
+    if (match row.at("version"@).as_name() { Some(v)=>v@=="actions-cache"@,None=>false }) {
+        out matches Ok(Source::Skip)
+    } else {
+        match row.at("sha256"@).as_name() {
+            None=>out matches Err(e) && e==V::diagnostic("missing sha256"@),
+            Some(sha)=>match row.at("members"@).imports(){
+                Err(error)=>out matches Err(e) && e==error,
+                Ok(all)=>{
+                    let names=requested(all.deep_view(),modules);
+                    if reuse(row,sha,names) {
+                        out matches Ok(Source::Cached(records)) && records==row.at("compiler_evidence"@).at("modules"@)
+                    } else {
+                        out matches Ok(Source::Inspect(digest,keep)) && digest==sha && keep.deep_view()==names
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out.deep_view()==requested(names.deep_view(),modules),
+))]
+fn required_names<V: Input>(names: Names, modules: &Documents<V>) -> Names {
+    let mut keep = Names::new();
+    let mut it = V::Ops::into_keys(names);
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_sets_equal!(keep.deep_view(),Set::<Name>::empty());}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant keep.deep_view().union(requested(V::Ops::rest(&it).to_set(),modules))==
+            requested(names.deep_view(),modules),
+        decreases V::Ops::rest(&it).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(V::Ops::rest(&it)));
+        let Some(n) = V::Ops::next_name(&mut it) else {
+            #[cfg(verus_keep_ghost)]
+            proof! { vstd::assert_sets_equal!(requested(before@.to_set(),modules),Set::<Name>::empty()); }
+            return keep;
+        };
+        if V::row(modules, &n).is_some() {
+            V::Ops::insert_owned(&mut keep, n);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest=V::Ops::rest(&it).to_set();
+            assert(before@.to_set()==rest.insert(n@)) by {
+                assert(before@.contains(n@));
+                assert forall|k:Name| #[trigger] before@.contains(k) implies rest.insert(n@).contains(k) by {
+                    let i=before@.index_of(k);
+                    if i>0 {assert(V::Ops::rest(&it)[i-1]==k);}
+                }
+                assert forall|k:Name| rest.contains(k) implies #[trigger] before@.contains(k) by {
+                    let i=V::Ops::rest(&it).index_of(k);
+                    assert(before@[i+1]==k);
+                }
+                vstd::assert_sets_equal!(before@.to_set(),rest.insert(n@));
+            }
+            vstd::assert_sets_equal!(keep.deep_view().union(requested(rest,modules)),
+                requested(names.deep_view(),modules));
+        }
+    }
+}
+
+// A stored null is a known unusable module. An absent record needs inspection.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==covers(table,names.deep_view())))]
+fn complete<V: Input + Evidence>(table: &V, names: &Names) -> bool {
+    let mut it = V::Ops::keys(names);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            names_of(it.remaining()).subset_of(names.deep_view()),
+            forall|n:Name| #[trigger] names.deep_view().contains(n) && !documented(table,n) ==>
+                names_of(it.remaining()).contains(n),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Seq<&String>> = verus_exec_expr!(Ghost(it.remaining()));
+        let Some(n) = it.next() else { return true };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(names_of(before@)==names_of(it.remaining()).insert(n@));
+            assert(names.deep_view().contains(n@));
+        }
+        if !table.has_field(n.as_str()) {
+            return false;
+        }
+        let record = table.get_field(n.as_str());
+        if !matches!(record.json_shape(), JsonShape::Null) && !valid_record(record) {
+            return false;
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures source_for(row,modules,out)))]
+fn source<'a, V: Input + Evidence>(
+    row: &'a V, modules: &Documents<V>,
+) -> InputResult<V, Source<'a, V>> {
+    if let Some(version) = row.text_field("version") {
+        if version == "actions-cache" {
+            return Ok(Source::Skip);
+        }
+    }
+    let Some(sha) = row.text_field("sha256") else {
+        return Err(V::problem("missing sha256"));
+    };
+    let members = row.get_field("members").decode_names()?;
+    let names = required_names(members, modules);
+    let evidence = row.get_field("compiler_evidence");
+    if let Some(archive) = evidence.text_field("archive") {
+        if archive == sha {
+            let table = evidence.get_field("modules");
+            if table.object() && complete(table, &names) {
+                return Ok(Source::Cached(table));
+            }
+        }
+    }
+    Ok(Source::Inspect(sha, names))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
     use crate::compiler_archive::runtime::inspect;
-    use crate::compiler_imports::runtime::{classify_graph, valid_record};
+    use crate::compiler_imports::runtime::classify_graph;
     use crate::module_promotion::runtime::{Catalogs, validate_base};
     use serde::Deserialize;
     use serde_json::{Value, json};
@@ -679,24 +835,12 @@ pub mod runtime {
         let mut records = Rows::new();
         let mut pending: BTreeMap<&str, Vec<(&String, &Value, Names)>> = BTreeMap::new();
         for (key, row) in rows {
-            if row["version"] == "actions-cache" {
-                continue;
-            }
-            let sha = field(row, "sha256")?;
-            let mut names: Names = serde_json::from_value(row["members"].clone())?;
-            names.retain(|n| modules.contains_key(n));
-            let evidence = &row["compiler_evidence"];
-            if evidence["archive"] == sha
-                && evidence["modules"].is_object()
-                && names.iter().all(|n| {
-                    evidence["modules"]
-                        .get(n)
-                        .is_some_and(|r| r.is_null() || valid_record(r))
-                })
-            {
-                records.insert(key.clone(), evidence["modules"].clone());
-            } else {
-                pending.entry(sha).or_default().push((key, row, names));
+            match source(row, modules)? {
+                Source::Skip => continue,
+                Source::Cached(table) => {
+                    records.insert(key.clone(), table.clone());
+                }
+                Source::Inspect(sha, names) => pending.entry(sha).or_default().push((key, row, names)),
             }
         }
         if pending.is_empty() {
@@ -1108,5 +1252,71 @@ pub mod runtime {
             foundation::<Graph>(&graph, &basis),
             Err("unknown compiler dependency")
         );
+    }
+
+    #[test]
+    fn selection_checks_version_digest_and_members_before_inspecting() -> Result<()> {
+        let modules = Rows::new();
+        assert!(matches!(
+            source(
+                &json!({"version":"actions-cache","members":false}),
+                &modules
+            )?,
+            Source::Skip
+        ));
+        for invalid in [
+            json!({}),
+            json!({"version":"Actions-cache","sha256":7,"members":false}),
+        ] {
+            assert_eq!(
+                source(&invalid, &modules).err().unwrap().to_string(),
+                "missing sha256"
+            );
+        }
+        for members in [json!(null), json!("A"), json!(["A", false])] {
+            let row = json!({"sha256":"a","members":members,"compiler_evidence":{"archive":"a","modules":{}}});
+            assert!(
+                source(&row, &modules)
+                    .err()
+                    .unwrap()
+                    .is::<serde_json::Error>()
+            );
+        }
+        let empty = json!({"sha256":"a","members":["unrelated"],"compiler_evidence":{"archive":"a","modules":[]}});
+        assert!(matches!(source(&empty,&modules)?,Source::Inspect("a",keys) if keys.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn selection_accepts_explicit_null_and_keeps_the_entire_cached_table() -> Result<()> {
+        let modules = serde_json::from_value(json!({"A":{},"B":{},"other":{}}))?;
+        let evidence = json!({"A":null,"B":{"parts":["0000000000000001"],"imports":[],"native":false},"unused":42});
+        let row = json!({"sha256":"a","members":["B","A","B","removed"],"compiler_evidence":{"archive":"a","modules":evidence}});
+        let Source::Cached(table) = source(&row, &modules)? else {
+            panic!("matching archive evidence should be reused");
+        };
+        assert_eq!(table, &evidence);
+        Ok(())
+    }
+
+    #[test]
+    fn selection_reopens_stale_missing_or_malformed_archive_evidence() -> Result<()> {
+        let modules = serde_json::from_value(json!({"A":{},"B":{}}))?;
+        let keep = Names::from(["A", "B"].map(String::from));
+        for bad in [
+            json!(null),
+            json!({"archive":"x","modules":{"A":null,"B":null}}),
+            json!({"archive":"a","modules":{"A":null}}),
+            json!({"archive":"a","modules":{"A":false,"B":null}}),
+            json!({"archive":"a","modules":{"A":null,"B":{"parts":[],"imports":[],"native":false}}}),
+            json!({"archive":"a","modules":{"A":null,"B":{"parts":["ABCDEF1234567890"],"imports":[],"native":false}}}),
+        ] {
+            let row = json!({"sha256":"a","members":["B","A","B","removed"],"compiler_evidence":bad});
+            assert!(
+                matches!(source(&row,&modules)?,Source::Inspect("a",names) if names==keep),
+                "{row}"
+            );
+        }
+        Ok(())
     }
 }
