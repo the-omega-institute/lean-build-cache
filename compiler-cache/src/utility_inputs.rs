@@ -1,6 +1,8 @@
 //! Report utility references and refutation inputs over managed snapshot text.
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
     valid == (previous < next && next <= 4)
@@ -129,6 +131,110 @@ fn header<S: Syntax>(text: &str) -> Option<&str> {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn alnum(b:u8)->bool{65<=b<=90 || 97<=b<=122 || 48<=b<=57}
+spec fn capitalized(bs:Seq<u8>)->bool{
+    bs.len()>0 && 65<=bs[0]<=90 && forall|i:int|0<=i<bs.len() ==> alnum(#[trigger] bs[i])
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==capitalized(name.spec_bytes())))]
+fn camel(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes[0] < b'A' || bytes[0] > b'Z' {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant bytes@==name.spec_bytes(),i<=bytes.len(),forall|j:int| 0<=j<i ==> alnum(#[trigger] bytes@[j]),
+        decreases bytes.len()-i
+    ))]
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !((b'A' <= b && b <= b'Z') || (b'a' <= b && b <= b'z') || (b'0' <= b && b <= b'9')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg(not(verus_keep_ghost))]
+use unicode_general_category::GeneralCategory;
+#[cfg(not(verus_keep_ghost))]
+type Characters<'a> = std::str::Chars<'a>;
+#[cfg(verus_keep_ghost)]
+verus! {
+struct Characters<'a>{source:Ghost<&'a str>}
+// All native categories apart from these five take the wildcard arm.
+enum GeneralCategory{UppercaseLetter,LowercaseLetter,TitlecaseLetter,ModifierLetter,OtherLetter,Other}
+trait Alphabet:Syntax{
+    spec fn class(c:char)->GeneralCategory;
+    fn category(c:char)->(k:GeneralCategory) ensures k==Self::class(c);
+    fn width(c:char)->(n:usize) ensures n==if (c as u32)<=65535{1int}else{2int};
+    spec fn left(it:&Characters<'_>)->Text;
+    fn chars(s:&str)->(it:Characters<'_>) ensures Self::left(&it)==s@;
+    fn advance(it:&mut Characters<'_>)->(r:Option<char>) ensures match r{
+        None=>Self::left(old(it)).len()==0,
+        Some(c)=>Self::left(old(it)).len()>0 && Self::left(old(it))[0]==c && Self::left(final(it))==Self::left(old(it)).drop_first()
+    };
+}
+spec fn is_letter<S:Alphabet>(c:char)->bool{
+    (c as u32)<=65535 && match S::class(c){
+        GeneralCategory::UppercaseLetter | GeneralCategory::LowercaseLetter | GeneralCategory::TitlecaseLetter |
+        GeneralCategory::ModifierLetter | GeneralCategory::OtherLetter=>true,
+        _=>false,
+    }
+}
+spec fn permitted<S:Alphabet>(cs:Text,first:bool)->bool decreases cs.len(){
+    if cs.len()==0{!first}
+    else{
+        let c=cs[0];
+        (c=='_' || is_letter::<S>(c) || (!first && 48<=c as u32<=57)) && permitted::<S>(cs.drop_first(),false)
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Alphabet: Syntax {
+    fn category(c: char) -> GeneralCategory;
+    fn width(c: char) -> usize;
+    fn chars(s: &str) -> Characters<'_>;
+    fn advance(it: &mut Characters<'_>) -> Option<char>;
+}
+// The managed parser accepts letters within one UTF-16 code unit.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==is_letter::<S>(c)))]
+fn letter<S: Alphabet>(c: char) -> bool {
+    S::width(c) == 1
+        && matches!(
+            S::category(c),
+            GeneralCategory::UppercaseLetter
+                | GeneralCategory::LowercaseLetter
+                | GeneralCategory::TitlecaseLetter
+                | GeneralCategory::ModifierLetter
+                | GeneralCategory::OtherLetter
+        )
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==permitted::<S>(s@,true)))]
+fn valid_selector<S: Alphabet>(s: &str) -> bool {
+    let mut chars = S::chars(s);
+    let mut first = true;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant permitted::<S>(s@,true)==permitted::<S>(S::left(&chars),first),
+        decreases S::left(&chars).len()
+    ))]
+    loop {
+        let Some(c) = S::advance(&mut chars) else {
+            return !first;
+        };
+        if !(c == '_'
+            || letter::<S>(c)
+            || !first && ('0' as u32) <= c as u32 && c as u32 <= ('9' as u32))
+        {
+            return false;
+        }
+        first = false;
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -142,7 +248,7 @@ pub mod runtime {
         fs,
         process::ExitCode,
     };
-    use unicode_general_category::{GeneralCategory, get_general_category};
+    use unicode_general_category::get_general_category;
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
     struct Native;
@@ -172,21 +278,24 @@ pub mod runtime {
             s.trim()
         }
     }
-    fn camel(name: &str) -> bool {
-        name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
-            && name.bytes().all(|c| c.is_ascii_alphanumeric())
+    impl Alphabet for Native {
+        // verus-boundary e391b11dc30d34ae295bd3b08f45be4cfcc3263c5839601cac36869e557b8d02 Observe the scalar category from the pinned Unicode general category library.
+        fn category(c: char) -> GeneralCategory {
+            get_general_category(c)
+        }
+        // verus-boundary 2fc43de8ed5ae3b4af72cd24a670159aeb24a92bfd6ce1c860caf67df83b0f4f Observe the native scalar width in UTF-16 code units.
+        fn width(c: char) -> usize {
+            c.len_utf16()
+        }
+        // verus-boundary 7bf2beed8588ba1dc2cf28dad3f2589f9c074312a49dec20b2729e878bfebe16 Obtain the native Unicode scalar iterator for the borrowed selector.
+        fn chars(s: &str) -> Characters<'_> {
+            s.chars()
+        }
+        // verus-boundary a1b62caccf404765bcbb38f195e4f0c20411ee1729034d9c631c3b04682573d1 Consume one scalar from std::str::Chars, preserving iterator order.
+        fn advance(it: &mut Characters<'_>) -> Option<char> {
+            it.next()
+        }
     }
-
-    // The managed parser accepts letters within one UTF-16 code unit.
-    fn letter(c: char) -> bool {
-        use GeneralCategory::*;
-        c.len_utf16() == 1
-            && matches!(
-                get_general_category(c),
-                UppercaseLetter | LowercaseLetter | TitlecaseLetter | ModifierLetter | OtherLetter
-            )
-    }
-
     struct Gid<'a> {
         value: &'a str,
         stem: &'a str,
@@ -207,14 +316,7 @@ pub mod runtime {
                 "X_Assumptions" | "X_Certificates" | "X_Frontier" => buckets.is_empty(),
                 _ => false,
             };
-            if !valid
-                || !camel(module)
-                || selector.is_empty()
-                || !selector
-                    .chars()
-                    .enumerate()
-                    .all(|(i, c)| c == '_' || letter(c) || i > 0 && c.is_ascii_digit())
-            {
+            if !valid || !camel(module) || !valid_selector::<Native>(selector) {
                 return None;
             }
             Some(Self {
@@ -396,6 +498,33 @@ pub mod runtime {
                     header::<Native>(&text.lines().take(n).collect::<Vec<_>>().join("\n")),
                     None
                 );
+            }
+        }
+        #[test]
+        fn module_names_start_with_an_ascii_capital_and_contain_only_ascii_alphanumerics() {
+            for name in ["Z", "A0", "AbC12", "XYZ"] {
+                assert!(camel(name));
+            }
+            for name in ["", "1A", "x", "Aa_", "É", "Aβ", "A.", "A\n"] {
+                assert!(!camel(name), "{name}");
+            }
+        }
+        #[test]
+        fn selectors_accept_bmp_letters_and_underscore_but_digits_only_after_the_first_scalar() {
+            for s in ["_", "_1", "A9", "β", "ǅ", "ʰ", "字", "α_0"] {
+                assert!(valid_selector::<Native>(s), "{s}");
+            }
+            for s in [
+                "",
+                "9a",
+                "x.y",
+                "x٢",
+                "a\u{301}",
+                "a-b",
+                "x\u{10400}",
+                "\u{10400}",
+            ] {
+                assert!(!valid_selector::<Native>(s), "{s}");
             }
         }
     }
