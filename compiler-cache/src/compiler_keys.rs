@@ -2122,24 +2122,23 @@ pub mod runtime {
         }
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    #[derive(serde::Deserialize)]
-    struct Scope {
-        targets: BTreeMap<String, Value>,
+    #[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+    struct Scope<V> {
+        targets: BTreeMap<String, V>,
         reported: Option<BTreeMap<String, String>>,
         requested: Option<BTreeSet<String>>,
         scope_roots: Option<BTreeSet<String>>,
-        #[serde(default)]
+        #[cfg_attr(not(verus_keep_ghost), serde(default))]
         scope_inputs: BTreeMap<String, BTreeSet<String>>,
-        utilities: Option<BTreeMap<String, Value>>,
-        #[serde(default)]
+        utilities: Option<BTreeMap<String, V>>,
+        #[cfg_attr(not(verus_keep_ghost), serde(default))]
         utility_error: bool,
-        #[serde(default)]
+        #[cfg_attr(not(verus_keep_ghost), serde(default))]
         restore_only: bool,
     }
 
     #[cfg(not(verus_keep_ghost))]
-    fn resolve_scope(mut req: Scope, checkout: bool) -> Result<Value> {
+    fn resolve_scope(mut req: Scope<Value>, checkout: bool) -> Result<Value> {
         let reported = req.reported.unwrap_or_default();
         let mut graph = BTreeMap::new();
         for (name, row) in &req.targets {
@@ -2268,72 +2267,210 @@ pub mod runtime {
         Ok(output)
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Checkout {
-        targets: BTreeMap<String, Value>,
-        requested: Option<BTreeSet<String>>,
-        scope_roots: Option<BTreeSet<String>>,
-        #[serde(default)]
+    type Reported = BTreeMap<String, String>;
+
+    #[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+    #[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+    struct Checkout<V> {
+        targets: BTreeMap<String, V>,
+        requested: Option<Roots>,
+        scope_roots: Option<Roots>,
+        #[cfg_attr(not(verus_keep_ghost), serde(default))]
         restore_only: bool,
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    pub(crate) fn checkout_reports(data: &[u8]) -> Result<Value> {
-        let Checkout {
-            targets,
-            requested,
-            scope_roots,
-            restore_only,
-        } = serde_json::from_slice(data)?;
-        let reported = crate::report_selection::runtime::modules()?;
-        resolve_scope(
-            Scope {
-                targets,
-                reported,
-                requested,
-                scope_roots,
-                restore_only,
-                scope_inputs: BTreeMap::new(),
-                utilities: None,
-                utility_error: false,
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    enum ReportStep<V:KeyData>{
+        Modules(KeyResult<V,Option<Reported>>),
+        Resolve(Scope<V>,bool,KeyResult<V,V>),
+        Project(V,KeyResult<V,V>),
+    }
+    type ReportLog<V>=Seq<ReportStep<V>>;
+    trait ReportReader<V:KeyData>{
+        spec fn steps(&self)->ReportLog<V>;
+        spec fn strict(data:Seq<u8>)->KeyResult<V,Checkout<V>>;
+        spec fn scope(data:Seq<u8>)->KeyResult<V,Scope<V>>;
+        spec fn value(data:Seq<u8>)->KeyResult<V,V>;
+        fn decode_checkout(data:&[u8])->(r:KeyResult<V,Checkout<V>>) ensures r==Self::strict(data@);
+        fn decode_scope(data:&[u8])->(r:KeyResult<V,Scope<V>>) ensures r==Self::scope(data@);
+        fn decode_project(data:&[u8])->(r:KeyResult<V,V>) ensures r==Self::value(data@);
+        fn modules(&mut self)->(r:KeyResult<V,Option<Reported>>)
+            ensures final(self).steps()==old(self).steps().push(ReportStep::Modules(r));
+        fn resolve(&mut self,req:Scope<V>,checkout:bool)->(r:KeyResult<V,V>)
+            ensures final(self).steps()==old(self).steps().push(ReportStep::Resolve(req,checkout,r));
+        fn project(&mut self,req:V)->(r:KeyResult<V,V>)
+            ensures final(self).steps()==old(self).steps().push(ReportStep::Project(req,r));
+    }
+    spec fn checkout_request<V>(data:Checkout<V>,reports:Option<Reported>,req:Scope<V>)->bool{
+        &&& req.targets==data.targets
+        &&& req.requested==data.requested
+        &&& req.scope_roots==data.scope_roots
+        &&& req.restore_only==data.restore_only
+        &&& req.reported==reports
+        &&& req.scope_inputs@==Map::empty()
+        &&& req.utilities.is_none()
+        &&& !req.utility_error
+    }
+    spec fn checked_out<V:KeyData,S:ReportReader<V>>(data:Seq<u8>,prior:ReportLog<V>,end:ReportLog<V>,r:KeyResult<V,V>)->bool{
+        match S::strict(data){
+            Err(e)=>end==prior && r==Err(e),
+            Ok(c)=>(r matches Err(e) && end==prior.push(ReportStep::Modules(Err(e)))) ||
+                exists|reports:Option<Reported>,req:Scope<V>| #[trigger] checkout_request(c,reports,req)
+                    && end==prior.push(ReportStep::Modules(Ok(reports))).push(ReportStep::Resolve(req,true,r)),
+        }
+    }
+    spec fn report_action<V:KeyData,S:ReportReader<V>>(input:KeyResult<V,Vec<u8>>,mode:ReportMode,
+            prior:ReportLog<V>,end:ReportLog<V>,r:KeyResult<V,V>)->bool{
+        match input {
+            Err(e)=>end==prior && r==Err(e),
+            Ok(data)=>match mode{
+                ReportMode::Checkout=>checked_out::<V,S>(data@,prior,end,r),
+                ReportMode::Report(true)=>match S::scope(data@){
+                    Err(e)=>end==prior && r==Err(e),
+                    Ok(req)=>end==prior.push(ReportStep::Resolve(req,false,r)),
+                },
+                ReportMode::Report(false)=>match S::value(data@){
+                    Err(e)=>end==prior && r==Err(e),
+                    Ok(req)=>end==prior.push(ReportStep::Project(req,r)),
+                },
             },
-            true,
-        )
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait ReportReader<V: KeyData> {
+        fn decode_checkout(data: &[u8]) -> KeyResult<V, Checkout<V>>;
+        fn decode_scope(data: &[u8]) -> KeyResult<V, Scope<V>>;
+        fn decode_project(data: &[u8]) -> KeyResult<V, V>;
+        fn modules(&mut self) -> KeyResult<V, Option<Reported>>;
+        fn resolve(&mut self, req: Scope<V>, checkout: bool) -> KeyResult<V, V>;
+        fn project(&mut self, req: V) -> KeyResult<V, V>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl ReportReader<Value> for Native {
+        // verus-boundary c890ff611c326bf4822df30ed9f09d0c8fd9aaf8ca670b5f08db381781b76990 Deserialize the supplied bytes with the original serde deny_unknown_fields checkout schema.
+        fn decode_checkout(data: &[u8]) -> Result<Checkout<Value>> {
+            Ok(serde_json::from_slice(data)?)
+        }
+        // verus-boundary 214f48b26bbf1403465191ca51c9fe2dcdf8feb41ce2c2d9ab0736201f1e8e6d Deserialize the supplied bytes with the original serde scope schema and default fields.
+        fn decode_scope(data: &[u8]) -> Result<Scope<Value>> {
+            Ok(serde_json::from_slice(data)?)
+        }
+        // verus-boundary 9efd57fae486cbf4d03a9f9b24ac735866f214c0b9da68447eb4fc3f33f59edc Decode the supplied projection input as a serde_json value.
+        fn decode_project(data: &[u8]) -> Result<Value> {
+            Ok(serde_json::from_slice(data)?)
+        }
+        // verus-boundary e9b1faefb63f16c04decbd192c13f4a37dbf747c925e7d7f31f1f3d563031bd7 Forward the report_selection modules observation without interpreting its result.
+        fn modules(&mut self) -> Result<Option<Reported>> {
+            crate::report_selection::runtime::modules()
+        }
+        // verus-boundary 2cb4620f2e41e74136b5bc956abc032f672b219bb7b0ca504455de7f666d4b7b Forward the supplied scope and checkout flag to resolve_scope, a separate proof obligation.
+        fn resolve(&mut self, req: Scope<Value>, checkout: bool) -> Result<Value> {
+            resolve_scope(req, checkout)
+        }
+        // verus-boundary c4b020e551224b50276dca71a9bbb6ea809eb6500ff2eb22c49f006e650175d3 Forward the decoded projection unchanged to project_reports, a separate proof obligation.
+        fn project(&mut self, req: Value) -> Result<Value> {
+            project_reports(req)
+        }
     }
 
+    #[cfg_attr(verus_keep_ghost,verus_spec(req=>ensures checkout_request(data,reported,req)))]
+    fn checkout_scope<V>(data: Checkout<V>, reported: Option<Reported>) -> Scope<V> {
+        Scope {
+            targets: data.targets,
+            reported,
+            requested: data.requested,
+            scope_roots: data.scope_roots,
+            restore_only: data.restore_only,
+            scope_inputs: BTreeMap::new(),
+            utilities: None,
+            utility_error: false,
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        checked_out::<V,S>(data@,old(io).steps(),final(io).steps(),out),
+    ))]
+    fn read_checkout<V: KeyData, S: ReportReader<V>>(data: &[u8], io: &mut S) -> KeyResult<V, V> {
+        let input = S::decode_checkout(data)?;
+        let reported = io.modules()?;
+        let req = checkout_scope(input, reported);
+        io.resolve(req, true)
+    }
     #[cfg(not(verus_keep_ghost))]
-    pub fn checkout(file: &std::ffi::OsStr) -> ExitCode {
-        report_result(
-            fs::read(file)
-                .map_err(Into::into)
-                .and_then(|data| checkout_reports(&data)),
-        )
+    // verus-boundary c464df58541a4f103e833ee5bbd30fe8bb7ec1a4ba9e7fac8cd2bae01b2956d1 Bind the native report reader to read_checkout with the supplied byte slice.
+    pub(crate) fn checkout_reports(data: &[u8]) -> Result<Value> {
+        read_checkout(data, &mut Native)
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    pub fn report(file: &std::ffi::OsStr, scope: bool) -> ExitCode {
-        report_result(fs::read(file).map_err(Into::into).and_then(|data| {
-            if scope {
-                resolve_scope(serde_json::from_slice(&data)?, false)
-            } else {
-                project_reports(serde_json::from_slice(&data)?)
-            }
-        }))
+    enum ReportMode {
+        Checkout,
+        Report(bool),
     }
-    #[cfg(not(verus_keep_ghost))]
-    fn report_result(result: Result<Value>) -> ExitCode {
-        match result {
-            Ok(value) => {
-                println!("{value}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("report targets: {e}");
-                ExitCode::FAILURE
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        report_action::<V,S>(input,mode,old(io).steps(),final(io).steps(),out),
+    ))]
+    fn report_input<V: KeyData, S: ReportReader<V>>(
+        input: KeyResult<V, Vec<u8>>,
+        mode: ReportMode,
+        io: &mut S,
+    ) -> KeyResult<V, V> {
+        let data = input?;
+        match mode {
+            ReportMode::Checkout => read_checkout(data.as_slice(), io),
+            ReportMode::Report(scope) => {
+                if scope {
+                    io.resolve(S::decode_scope(data.as_slice())?, false)
+                } else {
+                    io.project(S::decode_project(data.as_slice())?)
+                }
             }
         }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+        match result{
+            Ok(v)=>code==0 && final(io).events()==old(io).events().push(KeyEvent::Output(v)),
+            Err(e)=>code==1 && final(io).events()==old(io).events().push(KeyEvent::Diagnostic("report targets: "@,e)),
+        },
+    ))]
+    fn report_result<A, V, E, C: KeyConsole<A, V, E>>(
+        result: std::result::Result<V, E>,
+        io: &mut C,
+    ) -> u8 {
+        match result {
+            Ok(value) => {
+                io.stdout(value);
+                0
+            }
+            Err(e) => {
+                io.stderr("report targets: ", e);
+                1
+            }
+        }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 98a8815aa96f760d85bca7eb2adf5a9a672652bc4ebd0f757890a5e6a8186ed9 Pass the native file read to report_input in checkout mode, bind the streams and convert the verified status to ExitCode.
+    pub fn checkout(file: &std::ffi::OsStr) -> ExitCode {
+        ExitCode::from(report_result(
+            report_input(
+                fs::read(file).map_err(Into::into),
+                ReportMode::Checkout,
+                &mut Native,
+            ),
+            &mut Native,
+        ))
+    }
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary f9f25fd3b801ec41f9de49174e3026c94ad97eaecb1803402d87dd4fe5489acd Pass the unmodified scope flag and native file read to report_input, bind the streams and convert the verified status to ExitCode.
+    pub fn report(file: &std::ffi::OsStr, scope: bool) -> ExitCode {
+        ExitCode::from(report_result(
+            report_input(
+                fs::read(file).map_err(Into::into),
+                ReportMode::Report(scope),
+                &mut Native,
+            ),
+            &mut Native,
+        ))
     }
 
     // The native reader owns the platform lookup. Its two failure cases are
@@ -3589,5 +3726,134 @@ pub mod runtime {
             value
         );
         assert_eq!(io.calls, expected);
+    }
+    #[cfg(test)]
+    #[derive(Default)]
+    struct ReportMock {
+        modules: Option<Result<Option<Reported>>>,
+        request: Option<(Scope<Value>, bool)>,
+        project: Option<Value>,
+        answer: Option<Result<Value>>,
+    }
+    #[cfg(test)]
+    impl ReportReader<Value> for ReportMock {
+        fn decode_checkout(data: &[u8]) -> Result<Checkout<Value>> {
+            Native::decode_checkout(data)
+        }
+        fn decode_scope(data: &[u8]) -> Result<Scope<Value>> {
+            Native::decode_scope(data)
+        }
+        fn decode_project(data: &[u8]) -> Result<Value> {
+            Native::decode_project(data)
+        }
+        fn modules(&mut self) -> Result<Option<Reported>> {
+            self.modules.take().expect("unexpected module lookup")
+        }
+        fn resolve(&mut self, req: Scope<Value>, checkout: bool) -> Result<Value> {
+            assert!(self.modules.is_none());
+            self.request = Some((req, checkout));
+            self.answer.take().expect("unexpected scope resolution")
+        }
+        fn project(&mut self, req: Value) -> Result<Value> {
+            self.project = Some(req);
+            self.answer.take().expect("unexpected projection")
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn checkout_reports_rejects_extra_fields_before_consulting_modules() {
+        let mut io = ReportMock::default();
+        for key in [
+            "utilities",
+            "reported",
+            "scope_inputs",
+            "selected",
+            "utility_error",
+        ] {
+            let data = json!({"targets":{},(key):{}}).to_string().into_bytes();
+            let e = report_input(Ok(data), ReportMode::Checkout, &mut io).unwrap_err();
+            assert!(e.to_string().contains(&format!("unknown field `{key}`")));
+        }
+        io.modules = Some(Err("unsafe report declaration".into()));
+        let error = read_checkout(br#"{"targets":{}}"#, &mut io).unwrap_err();
+        assert_eq!(error.to_string(), "unsafe report declaration");
+        assert!(io.request.is_none());
+        assert!(io.modules.is_none());
+    }
+    #[cfg(test)]
+    #[test]
+    fn checkout_reports_forwards_only_checkout_inputs_and_registered_modules() {
+        let data = json!({"targets":{"A":{"key":"original","deps":[]}},"requested":["A"],"scope_roots":[],"restore_only":true});
+        let modules = Reported::from([("A".into(), "A.lean".into())]);
+        let result = json!({"targets":{"A":{"compiler_input":"original","key":null}}});
+        let mut io = ReportMock {
+            modules: Some(Ok(Some(modules.clone()))),
+            answer: Some(Ok(result.clone())),
+            ..Default::default()
+        };
+        assert_eq!(
+            report_input(
+                Ok(data.to_string().into_bytes()),
+                ReportMode::Checkout,
+                &mut io
+            )
+            .unwrap(),
+            result
+        );
+        let (req, checkout) = io.request.unwrap();
+        assert!(checkout && req.restore_only);
+        assert_eq!(req.targets["A"], data["targets"]["A"]);
+        assert_eq!(req.requested, Some(Roots::from(["A".into()])));
+        assert_eq!(req.scope_roots, Some(Roots::new()));
+        assert_eq!(req.reported, Some(modules));
+        assert!(req.scope_inputs.is_empty() && req.utilities.is_none() && !req.utility_error);
+        assert!(io.project.is_none());
+    }
+    #[cfg(test)]
+    #[test]
+    fn report_commands_keep_scope_projection_first_error_and_exact_streams() {
+        let mut io = ReportMock::default();
+        let mut console = KeyMock::default();
+        for mode in [
+            ReportMode::Checkout,
+            ReportMode::Report(false),
+            ReportMode::Report(true),
+        ] {
+            let result = report_input(Err("read failed".into()), mode, &mut io);
+            assert_eq!(report_result(result, &mut console), 1);
+            assert_eq!(
+                console.calls,
+                vec![KeyCall::Stderr("report targets: read failed\n".into())]
+            );
+            console.calls.clear();
+        }
+        let invalid =
+            report_input(Ok(b"{}".to_vec()), ReportMode::Report(true), &mut io).unwrap_err();
+        assert!(invalid.to_string().contains("missing field `targets`"));
+        io.answer = Some(Err("missing compiler targets".into()));
+        let result = report_input(Ok(b"{}".to_vec()), ReportMode::Report(false), &mut io);
+        assert_eq!(io.project.take(), Some(json!({})));
+        assert_eq!(report_result(result, &mut console), 1);
+        assert_eq!(
+            console.calls,
+            vec![KeyCall::Stderr(
+                "report targets: missing compiler targets\n".into()
+            )]
+        );
+        console.calls.clear();
+        io.answer = Some(Ok(json!({"subset":["A","B"]})));
+        let result = report_input(
+            Ok(br#"{"targets":{},"reported":{"A":"A.lean"}}"#.to_vec()),
+            ReportMode::Report(true),
+            &mut io,
+        );
+        let (req, checkout) = io.request.unwrap();
+        assert!(!checkout && !req.restore_only && !req.utility_error);
+        assert_eq!(req.reported.unwrap()["A"], "A.lean");
+        assert_eq!(report_result(result, &mut console), 0);
+        assert_eq!(
+            console.calls,
+            vec![KeyCall::Stdout("{\"subset\":[\"A\",\"B\"]}\n".into())]
+        );
     }
 }
