@@ -400,6 +400,82 @@ pub mod runtime {
         receipt(&done)
     }
 
+    const WRITER_FAILED: &str = "preparation archive writer failed";
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Process:Sized {
+        type Input;
+        type Output;
+        type Error;
+        spec fn closed_input(self,input:Self::Input)->Self;
+        spec fn closed_output(self,output:Self::Output)->Self;
+        spec fn waited(self)->(Self,Result<bool,Self::Error>);
+        fn close_input(&mut self,input:Self::Input)
+            ensures *final(self)==old(self).closed_input(input);
+        fn close_output(&mut self,output:Self::Output)
+            ensures *final(self)==old(self).closed_output(output);
+        fn wait_for_writer(&mut self)->(r:Result<bool,Self::Error>)
+            ensures (*final(self),r)==old(self).waited();
+    }
+
+    spec fn concluded<C:Process,V:Record<Error=C::Error>>(child:C,pipes:Pipes<C::Input,C::Output>,exchange:Result<V,C::Error>)->(C,Result<V,C::Error>){
+        let (done,status)=child.closed_input(pipes.input).closed_output(pipes.output).waited();
+        (done,match status{
+            Err(e)=>Err(e),
+            Ok(success)=>match exchange{
+                Err(e)=>Err(e),
+                Ok(material)=>if success {Ok(material)} else{Err(V::message(WRITER_FAILED@))},
+            }
+        })
+    }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait Process {
+        type Input;
+        type Output;
+        type Error;
+        fn close_input(&mut self, input: Self::Input);
+        fn close_output(&mut self, output: Self::Output);
+        fn wait_for_writer(&mut self) -> Result<bool, Self::Error>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Process for std::process::Child {
+        type Input = std::process::ChildStdin;
+        type Output = BufReader<std::process::ChildStdout>;
+        type Error = Box<dyn Error>;
+        // verus-boundary 2867f007e1f0cf0c5b4ce3af4871c508fae0f3f395d4429b4d9ba130d05c65ba Drop the native child stdin handle.
+        fn close_input(&mut self, input: Self::Input) {
+            drop(input);
+        }
+        // verus-boundary 66aeb7244826fabff94ee2b383d2e8b7f5a4301c32e4644b333e44f99df65d2f Drop the buffered child stdout handle.
+        fn close_output(&mut self, output: Self::Output) {
+            drop(output);
+        }
+        // verus-boundary 2c51d56cca727ab0e023c24ad90c3945b3952631c4bcf67454e448ce6375f3e1 Wait for the native process and project its exit status or return the original wait error.
+        fn wait_for_writer(&mut self) -> Outcome<bool> {
+            Ok(self.wait()?.success())
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(child),r)==concluded(*old(child),pipes,exchange),
+    ))]
+    fn conclude<C: Process, V: Record<Error = C::Error>>(
+        child: &mut C,
+        pipes: Pipes<C::Input, C::Output>,
+        exchange: Result<V, C::Error>,
+    ) -> Result<V, C::Error> {
+        child.close_input(pipes.input);
+        child.close_output(pipes.output);
+        let success = child.wait_for_writer()?;
+        let material = exchange?;
+        if !success {
+            return Err(V::diagnose(WRITER_FAILED));
+        }
+        Ok(material)
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub fn run(args: &[OsString]) -> Outcome<()> {
         let Arguments {
@@ -438,13 +514,7 @@ pub mod runtime {
             fixed,
             previous.is_some(),
         );
-        drop(pipes.input);
-        drop(pipes.output);
-        let status = child.wait()?;
-        let material = exchange?;
-        if !status.success() {
-            return Err("preparation archive writer failed".into());
-        }
+        let material = conclude(&mut child, pipes, exchange)?;
         let source = &context["source"];
         let namespace = if anchor.is_some() {
             "lean-pr-preparation-shards-v1"
@@ -754,6 +824,62 @@ pub mod runtime {
                     format!("{CONTEXT}{}", if fail == 1 { "" } else { PACK }).as_bytes()
                 );
             }
+        }
+        struct Child {
+            events: Vec<&'static str>,
+            status: Option<bool>,
+        }
+        impl Process for Child {
+            type Input = &'static str;
+            type Output = &'static str;
+            type Error = Box<dyn Error>;
+            fn close_input(&mut self, input: Self::Input) {
+                self.events.push(input);
+            }
+            fn close_output(&mut self, output: Self::Output) {
+                self.events.push(output);
+            }
+            fn wait_for_writer(&mut self) -> Outcome<bool> {
+                self.events.push("wait");
+                self.status.ok_or_else(|| "wait failed".into())
+            }
+        }
+        fn close(status: Option<bool>, exchange: Outcome<Value>) -> Result<Value, String> {
+            let mut child = Child {
+                events: vec![],
+                status,
+            };
+            let result = conclude(
+                &mut child,
+                Pipes {
+                    input: "in",
+                    output: "out",
+                },
+                exchange,
+            );
+            assert_eq!(child.events, ["in", "out", "wait"]);
+            result.map_err(|e| e.to_string())
+        }
+        #[test]
+        fn close_both_streams_before_wait_even_on_failure_and_prefer_wait_errors() {
+            for result in [Ok(json!({})), Err("exchange failed".into())] {
+                assert_eq!(close(None, result).unwrap_err(), "wait failed");
+            }
+            for success in [true, false] {
+                assert_eq!(
+                    close(Some(success), Err("exchange failed".into())).unwrap_err(),
+                    "exchange failed"
+                );
+            }
+        }
+        #[test]
+        fn successful_exchange_requires_zero_exit_and_keeps_the_receipt() {
+            let material = json!({"metadata":{"a":123}});
+            assert_eq!(
+                close(Some(false), Ok(material.clone())).unwrap_err(),
+                "preparation archive writer failed"
+            );
+            assert_eq!(close(Some(true), Ok(material.clone())).unwrap(), material);
         }
     }
 }
