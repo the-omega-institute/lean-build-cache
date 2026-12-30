@@ -1119,8 +1119,7 @@ fn checkout(
     )
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct Recheck {
     original: Checkout,
     platform: Platform,
@@ -1983,36 +1982,273 @@ fn request<T: DeserializeOwned>() -> Result<T> {
     json_input(Ok(io::stdin().lock()))
 }
 
+const PUBLICATION_USAGE: &str =
+    "usage: trureturing-compiler-publication checkout|environment|recheck|release|compiler";
+const BAD_VERSION: &str = "invalid compiler version";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PublicationCli<V: CompilerRow>: Sized {
+    type Arg;
+    spec fn unicode(arg: &Self::Arg) -> Option<&str>;
+    fn text(arg: &Self::Arg) -> (s: Option<&str>) ensures s == Self::unicode(arg);
+
+    spec fn platform_input(self) -> (Self, ReleaseResult<V, Platform>);
+    spec fn recheck_input(self) -> (Self, ReleaseResult<V, Recheck>);
+    spec fn release_input(self) -> (Self, ReleaseResult<V, ReleaseRequest<V>>);
+    spec fn compiler_input(self) -> (Self, ReleaseResult<V, CompilerRequest<V>>);
+    spec fn index_at(self, path: Self::Arg) -> (Self, ReleaseResult<V, Index<V>>);
+    spec fn plan_at(self, path: Self::Arg) -> (Self, ReleaseResult<V, Plan<V>>);
+
+    fn platform(&mut self) -> (r: ReleaseResult<V, Platform>)
+        ensures (*final(self), r) == old(self).platform_input();
+    fn recheck_request(&mut self) -> (r: ReleaseResult<V, Recheck>)
+        ensures (*final(self), r) == old(self).recheck_input();
+    fn release_request(&mut self) -> (r: ReleaseResult<V, ReleaseRequest<V>>)
+        ensures (*final(self), r) == old(self).release_input();
+    fn compiler_request(&mut self) -> (r: ReleaseResult<V, CompilerRequest<V>>)
+        ensures (*final(self), r) == old(self).compiler_input();
+    fn index(&mut self, path: &Self::Arg) -> (r: ReleaseResult<V, Index<V>>)
+        ensures (*final(self), r) == old(self).index_at(*path);
+    fn plan(&mut self, path: &Self::Arg) -> (r: ReleaseResult<V, Plan<V>>)
+        ensures (*final(self), r) == old(self).plan_at(*path);
+
+    spec fn checked(self, root: Self::Arg, version: Seq<char>, module: Self::Arg,
+        admission: Self::Arg, p: Platform) -> (Self, ReleaseResult<V, Checkout>);
+    spec fn observed(self, root: Self::Arg, p: Platform) -> (Self, ReleaseResult<V, Environment>);
+    spec fn rechecked(self, root: Self::Arg, module: Self::Arg, admission: Self::Arg, q: Recheck)
+        -> (Self, ReleaseResult<V, ()>);
+    fn checkout(&mut self, root: &Self::Arg, version: &str, module: &Self::Arg, admission: &Self::Arg,
+        p: Platform) -> (r: ReleaseResult<V, Checkout>)
+        ensures (*final(self), r) == old(self).checked(*root, version@, *module, *admission, p);
+    fn environment(&mut self, root: &Self::Arg, p: Platform) -> (r: ReleaseResult<V, Environment>)
+        ensures (*final(self), r) == old(self).observed(*root, p);
+    fn recheck(&mut self, root: &Self::Arg, module: &Self::Arg, admission: &Self::Arg,
+        q: Recheck) -> (r: ReleaseResult<V, ()>)
+        ensures (*final(self), r) == old(self).rechecked(*root, *module, *admission, q);
+
+    spec fn checkout_json(v: Checkout) -> ReleaseResult<V, V>;
+    spec fn environment_json(v: Environment) -> ReleaseResult<V, V>;
+    spec fn assets_json(v: Assets<V>) -> ReleaseResult<V, V>;
+    spec fn json_null() -> V;
+    fn encode_checkout(v: Checkout) -> (r: ReleaseResult<V, V>) ensures r == Self::checkout_json(v);
+    fn encode_environment(v: Environment) -> (r: ReleaseResult<V, V>) ensures r == Self::environment_json(v);
+    fn encode_assets(v: Assets<V>) -> (r: ReleaseResult<V, V>) ensures r == Self::assets_json(v);
+    fn null() -> (v: V) ensures v == Self::json_null();
+}
+
+spec fn publication_result<V: CompilerRow, C: PublicationCli<V>>(
+    start: C, end: C, args: Seq<C::Arg>, out: ReleaseResult<V, V>,
+) -> bool {
+    let usage = end == start && out == Err(rejection::<V>(PUBLICATION_USAGE));
+    if args.len() == 0 { usage } else {
+        let verb = match C::unicode(&args[0]) { Some(s) => s.spec_bytes(), None => "".spec_bytes() };
+        if args.len() == 5 && verb == "checkout".spec_bytes() {
+            match C::unicode(&args[2]) {
+                None => end == start && out == Err(rejection::<V>(BAD_VERSION)),
+                Some(version) => match start.platform_input() {
+                    (a, Err(e)) => end == a && out == Err(e),
+                    (a, Ok(p)) => match a.checked(args[1], version@, args[3], args[4], p) {
+                        (b, Err(e)) => end == b && out == Err(e),
+                        (b, Ok(v)) => end == b && out == C::checkout_json(v),
+                    },
+                },
+            }
+        } else if args.len() == 2 && verb == "environment".spec_bytes() {
+            match start.platform_input() {
+                (a, Err(e)) => end == a && out == Err(e),
+                (a, Ok(p)) => match a.observed(args[1], p) {
+                    (b, Err(e)) => end == b && out == Err(e),
+                    (b, Ok(v)) => end == b && out == C::environment_json(v),
+                },
+            }
+        } else if args.len() == 4 && verb == "recheck".spec_bytes() {
+            match start.recheck_input() {
+                (a, Err(e)) => end == a && out == Err(e),
+                (a, Ok(q)) => match a.rechecked(args[1], args[2], args[3], q) {
+                    (b, Err(e)) => end == b && out == Err(e),
+                    (b, Ok(())) => end == b && out == Ok(C::json_null()),
+                },
+            }
+        } else if args.len() == 1 && verb == "release".spec_bytes() {
+            match start.release_input() {
+                (a, Err(e)) => end == a && out == Err(e),
+                (a, Ok(q)) => end == a && exists |r: ReleaseResult<V, Assets<V>>|
+                    #[trigger] release_result(&q, r) && out == match r {
+                        Err(e) => Err(e), Ok(files) => C::assets_json(files),
+                    },
+            }
+        } else if args.len() == 3 && verb == "compiler".spec_bytes() {
+            match start.compiler_input() {
+                (a, Err(e)) => end == a && out == Err(e),
+                (a, Ok(q)) => match a.index_at(args[1]) {
+                    (b, Err(e)) => end == b && out == Err(e),
+                    (b, Ok(index)) => match b.plan_at(args[2]) {
+                        (c, Err(e)) => end == c && out == Err(e),
+                        (c, Ok(plan)) => end == c && compiler_result(&q, &index, &plan, out),
+                    },
+                },
+            }
+        } else { usage }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    publication_result::<V, C>(*old(cli), *final(cli), args@, out),
+))]
+fn run<V: CompilerRow, C: PublicationCli<V>>(cli: &mut C, args: &[C::Arg]) -> ReleaseResult<V, V> {
+    let verb = if args.is_empty() {
+        ""
+    } else {
+        C::text(&args[0]).unwrap_or("")
+    };
+    if args.len() == 5 && policy::equal_bytes(verb.as_bytes(), "checkout".as_bytes()) {
+        let Some(version) = C::text(&args[2]) else {
+            return Err(refused(V::problem(BAD_VERSION)));
+        };
+        let platform = cli.platform()?;
+        let checkout = cli.checkout(&args[1], version, &args[3], &args[4], platform)?;
+        C::encode_checkout(checkout)
+    } else if args.len() == 2 && policy::equal_bytes(verb.as_bytes(), "environment".as_bytes()) {
+        let platform = cli.platform()?;
+        C::encode_environment(cli.environment(&args[1], platform)?)
+    } else if args.len() == 4 && policy::equal_bytes(verb.as_bytes(), "recheck".as_bytes()) {
+        let request = cli.recheck_request()?;
+        cli.recheck(&args[1], &args[2], &args[3], request)?;
+        Ok(C::null())
+    } else if args.len() == 1 && policy::equal_bytes(verb.as_bytes(), "release".as_bytes()) {
+        C::encode_assets(release(cli.release_request()?)?)
+    } else if args.len() == 3 && policy::equal_bytes(verb.as_bytes(), "compiler".as_bytes()) {
+        let request = cli.compiler_request()?;
+        let index = cli.index(&args[1])?;
+        let plan = cli.plan(&args[2])?;
+        compiler(request, index, plan)
+    } else {
+        Err(refused(V::problem(PUBLICATION_USAGE)))
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
-fn run(args: &[OsString]) -> Result<Value> {
-    match args {
-        [command, root, version, module, admission] if command == "checkout" => {
-            Ok(serde_json::to_value(checkout(
-                Path::new(root),
-                version.to_str().ok_or("invalid compiler version")?,
-                module,
-                Path::new(admission),
-                request()?,
-            )?)?)
-        }
-        [command, root] if command == "environment" => Ok(serde_json::to_value(environment(
-            Path::new(root),
-            request()?,
-        )?)?),
-        [command, root, module, admission] if command == "recheck" => {
-            recheck(Path::new(root), module, Path::new(admission), request()?)?;
-            Ok(Value::Null)
-        }
-        [command] if command == "release" => {
-            Ok(serde_json::to_value(release::<Value>(request()?)?)?)
-        }
-        [command, index, plan] if command == "compiler" => {
-            compiler::<Value>(request()?, read(Path::new(index))?, read(Path::new(plan))?)
-        }
-        _ => Err(
-            "usage: trureturing-compiler-publication checkout|environment|recheck|release|compiler"
-                .into(),
-        ),
+trait PublicationCli<V: CompilerRow> {
+    type Arg;
+    fn text(arg: &Self::Arg) -> Option<&str>;
+    fn platform(&mut self) -> ReleaseResult<V, Platform>;
+    fn recheck_request(&mut self) -> ReleaseResult<V, Recheck>;
+    fn release_request(&mut self) -> ReleaseResult<V, ReleaseRequest<V>>;
+    fn compiler_request(&mut self) -> ReleaseResult<V, CompilerRequest<V>>;
+    fn index(&mut self, path: &Self::Arg) -> ReleaseResult<V, Index<V>>;
+    fn plan(&mut self, path: &Self::Arg) -> ReleaseResult<V, Plan<V>>;
+    fn checkout(
+        &mut self,
+        root: &Self::Arg,
+        version: &str,
+        module: &Self::Arg,
+        admission: &Self::Arg,
+        platform: Platform,
+    ) -> ReleaseResult<V, Checkout>;
+    fn environment(&mut self, root: &Self::Arg, platform: Platform) -> ReleaseResult<V, Environment>;
+    fn recheck(
+        &mut self,
+        root: &Self::Arg,
+        module: &Self::Arg,
+        admission: &Self::Arg,
+        request: Recheck,
+    ) -> ReleaseResult<V, ()>;
+    fn encode_checkout(v: Checkout) -> ReleaseResult<V, V>;
+    fn encode_environment(v: Environment) -> ReleaseResult<V, V>;
+    fn encode_assets(v: Assets<V>) -> ReleaseResult<V, V>;
+    fn null() -> V;
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct PublicationFiles;
+
+#[cfg(not(verus_keep_ghost))]
+impl PublicationCli<Value> for PublicationFiles {
+    type Arg = OsString;
+
+    // verus-boundary f3a63c8545d7cb409acb337e2ac7941953d53c80bf00c399175b89260b2cc837 Borrow the OS argument as UTF-8 through OsStr::to_str without lossy replacement.
+    fn text(arg: &OsString) -> Option<&str> {
+        arg.to_str()
+    }
+
+    // verus-boundary d832a24472b1fd7377bdd17692ae2dd827edf2663b6ad29791f5941196c603f2 Read the platform from standard input through the existing request decoder.
+    fn platform(&mut self) -> Result<Platform> {
+        request()
+    }
+
+    // verus-boundary 6d8f568c4c56203a25f3764ce1a6e64b69185ad132fc70013e9a3faecad25bb5 Read the original checkout and platform from standard input as a typed Recheck.
+    fn recheck_request(&mut self) -> Result<Recheck> {
+        request()
+    }
+
+    // verus-boundary f1f9a3d895162a69931c7916719cb1472078d91a29a2457bc217922ca9e52121 Bind the standard input decoder to the typed release request.
+    fn release_request(&mut self) -> Result<ReleaseRequest<Value>> {
+        request()
+    }
+
+    // verus-boundary 41f1b3c55e46174280041419c1d249c5626fd76c3450f315f569d146faf75ca4 Bind the standard input decoder to the typed compiler request.
+    fn compiler_request(&mut self) -> Result<CompilerRequest<Value>> {
+        request()
+    }
+
+    // verus-boundary be78f0b2c63713055df5a43ab0092b56a8df983aefdab19f67e95fdb364f0ae7 Read the supplied OS path with the original index schema and buffered JSON reader.
+    fn index(&mut self, path: &OsString) -> Result<Index<Value>> {
+        read(Path::new(path))
+    }
+
+    // verus-boundary f325297b8a42fe609e7a08f1e8eb6854ddddfcb5864e9ef4d579f62e817af0a0 Read the supplied OS path with the original compiler plan schema and buffered JSON reader.
+    fn plan(&mut self, path: &OsString) -> Result<Plan<Value>> {
+        read(Path::new(path))
+    }
+
+    // verus-boundary 193778e6c665c7a6a5600dab1f84442cbb7d75129f9b4e57e5096ba4ef31e592 Pass the original checkout root, version, OS module, admission path and platform to the checkout reader.
+    fn checkout(
+        &mut self,
+        root: &OsString,
+        version: &str,
+        module: &OsString,
+        admission: &OsString,
+        platform: Platform,
+    ) -> Result<Checkout> {
+        checkout(Path::new(root), version, module, Path::new(admission), platform)
+    }
+
+    // verus-boundary fe8adde5c8d9da38911ba016bb7bc9848016e0f7e94ff24b4752b7d8839e1fff Pass the original root and platform to the checkout environment reader.
+    fn environment(&mut self, root: &OsString, platform: Platform) -> Result<Environment> {
+        environment(Path::new(root), platform)
+    }
+
+    // verus-boundary a763d78c42f5dbebf96b841216c457ae6ea283179a7b17ea6e2da36ddaf708b5 Forward the original root, OS module, admission path and typed request to the checkout recheck.
+    fn recheck(
+        &mut self,
+        root: &OsString,
+        module: &OsString,
+        admission: &OsString,
+        request: Recheck,
+    ) -> Result<()> {
+        recheck(Path::new(root), module, Path::new(admission), request)
+    }
+
+    // verus-boundary 58e400f619627bf5740afffb9c0c3d1d26b9690967ade256dae6c01273f93946 Serialize the successful checkout with serde_json, preserving native errors.
+    fn encode_checkout(v: Checkout) -> Result<Value> {
+        Ok(serde_json::to_value(v)?)
+    }
+
+    // verus-boundary 47e7c59e22b2f0e8624c4df5271029b66de0a1716f11503d91198fedfee04faf Serialize the ordered environment tuple with serde_json, preserving native errors.
+    fn encode_environment(v: Environment) -> Result<Value> {
+        Ok(serde_json::to_value(v)?)
+    }
+
+    // verus-boundary 803c1e11d3c977f8ffa1d606d1aa7433926a11389a6f5f912ed75e993b6001d9 Serialize the original ordered release asset map with serde_json, preserving native errors.
+    fn encode_assets(v: Assets<Value>) -> Result<Value> {
+        Ok(serde_json::to_value(v)?)
+    }
+
+    // verus-boundary 81c656c21262dea79431d3121165df1f9f5a34d9822071fb5eebdbe0b339fbd2 Return serde_json's native null value.
+    fn null() -> Value {
+        Value::Null
     }
 }
 
@@ -2519,7 +2755,7 @@ fn main() -> ExitCode {
         });
     }
     ExitCode::from(finish_publication(
-        run(&args),
+        run(&mut PublicationFiles, &args),
         |value| println!("{value}"),
         |reason| eprintln!("{reason}"),
         |error| eprintln!("{error}"),
@@ -2772,6 +3008,196 @@ mod tests {
 
     fn refused_with(result: Result<Value>, expected: &str) {
         assert!(matches!(result, Err(Failure::Refused(e)) if e.to_string() == expected));
+    }
+
+    #[derive(Default)]
+    struct PublicationScript {
+        calls: Vec<&'static str>,
+        fail: &'static str,
+        missing_index: bool,
+    }
+
+    impl PublicationScript {
+        fn step(&mut self, name: &'static str) -> Result<()> {
+            self.calls.push(name);
+            if name == self.fail {
+                return Err(name.into());
+            }
+            Ok(())
+        }
+    }
+
+    impl PublicationCli<Value> for PublicationScript {
+        type Arg = OsString;
+
+        fn text(arg: &OsString) -> Option<&str> {
+            PublicationFiles::text(arg)
+        }
+
+        fn platform(&mut self) -> Result<Platform> {
+            self.step("platform")?;
+            Ok(platform("Linux", "arm"))
+        }
+
+        fn recheck_request(&mut self) -> Result<Recheck> {
+            self.step("original")?;
+            Ok(Recheck {
+                original: snapshot(),
+                platform: platform("Linux", "arm"),
+            })
+        }
+
+        fn release_request(&mut self) -> Result<ReleaseRequest<Value>> {
+            self.step("release")?;
+            let mut assets = vec![];
+            if !self.missing_index {
+                assets.push(json!({"name":"index.json","label":"verified-report-index","id":5}));
+            }
+            Ok(published("report", Value::Array(assets)))
+        }
+
+        fn compiler_request(&mut self) -> Result<CompilerRequest<Value>> {
+            self.step("request")?;
+            Ok(compiler_case().0)
+        }
+
+        fn index(&mut self, path: &OsString) -> Result<Index<Value>> {
+            assert_eq!(path, "inputs/i");
+            self.step("index")?;
+            Ok(compiler_case().1)
+        }
+
+        fn plan(&mut self, path: &OsString) -> Result<Plan<Value>> {
+            assert_eq!(path, "inputs/p");
+            self.step("plan")?;
+            Ok(module_plan())
+        }
+
+        fn checkout(
+            &mut self,
+            root: &OsString,
+            version: &str,
+            module: &OsString,
+            admission: &OsString,
+            p: Platform,
+        ) -> Result<Checkout> {
+            assert_eq!(root, "src");
+            assert_eq!(module, "A");
+            assert_eq!(admission, "bin/a");
+            assert_eq!(version, "版本");
+            assert_eq!(p.system, "Linux");
+            self.step("checkout")?;
+            Ok(snapshot())
+        }
+
+        fn environment(&mut self, root: &OsString, p: Platform) -> Result<Environment> {
+            assert_eq!(root, "src");
+            assert_eq!(p.machine, "arm");
+            self.step("environment")?;
+            Ok(snapshot().environment)
+        }
+
+        fn recheck(
+            &mut self,
+            root: &OsString,
+            module: &OsString,
+            admission: &OsString,
+            q: Recheck,
+        ) -> Result<()> {
+            assert_eq!(root, "src");
+            assert_eq!(module, "A");
+            assert_eq!(admission, "bin/a");
+            assert_eq!(q.original.source, REV);
+            assert_eq!(q.platform.machine, "arm");
+            self.step("recheck")
+        }
+
+        fn encode_checkout(v: Checkout) -> Result<Value> {
+            PublicationFiles::encode_checkout(v)
+        }
+
+        fn encode_environment(v: Environment) -> Result<Value> {
+            PublicationFiles::encode_environment(v)
+        }
+
+        fn encode_assets(v: Assets<Value>) -> Result<Value> {
+            PublicationFiles::encode_assets(v)
+        }
+
+        fn null() -> Value {
+            PublicationFiles::null()
+        }
+    }
+
+    #[test]
+    fn publication_cli_rejects_bad_arity_and_version_before_reading_any_input() {
+        let mut cli = PublicationScript::default();
+        for (name, arity) in [("checkout", 5), ("environment", 2), ("recheck", 4),
+            ("release", 1), ("compiler", 3), ("compiler ", 0)] {
+            for n in 1..=6 {
+                if n != arity {
+                    refused_with(run(&mut cli, &vec![OsString::from(name); n]), PUBLICATION_USAGE);
+                }
+            }
+        }
+        refused_with(run(&mut cli, &[]), PUBLICATION_USAGE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut argv = ["checkout", "src", "v", "A", "bin/a"].map(OsString::from);
+            argv[2] = OsString::from_vec(vec![0xff]);
+            refused_with(run(&mut cli, &argv), "invalid compiler version");
+            argv.swap(0, 2);
+            refused_with(run(&mut cli, &argv), PUBLICATION_USAGE);
+        }
+        assert!(cli.calls.is_empty());
+    }
+
+    #[test]
+    fn publication_cli_preserves_checkout_environment_and_recheck_arguments() {
+        let mut cli = PublicationScript::default();
+        let checkout = ["checkout", "src", "版本", "A", "bin/a"].map(OsString::from);
+        let env = ["environment", "src"].map(OsString::from);
+        let check = ["recheck", "src", "A", "bin/a"].map(OsString::from);
+        assert_eq!(run(&mut cli, &checkout).ok(), Some(json!(snapshot())));
+        assert_eq!(run(&mut cli, &env).ok(), Some(json!(snapshot().environment)));
+        assert_eq!(run(&mut cli, &check).ok(), Some(Value::Null));
+        assert_eq!(cli.calls, ["platform", "checkout", "platform", "environment", "original", "recheck"]);
+        cli.calls.clear();
+        cli.fail = "platform";
+        refused_with(run(&mut cli, &checkout), "platform");
+        cli.fail = "recheck";
+        refused_with(run(&mut cli, &check), "recheck");
+        assert_eq!(cli.calls, ["platform", "original", "recheck"]);
+    }
+
+    #[test]
+    fn publication_cli_distinguishes_release_fallback_from_input_failure() {
+        let mut cli = PublicationScript::default();
+        let args = ["release".into()];
+        let index = json!({"name":"index.json","label":"verified-report-index","id":5});
+        assert_eq!(run(&mut cli, &args).ok(), Some(json!({"index.json":index})));
+        cli.missing_index = true;
+        assert!(matches!(run(&mut cli, &args), Err(Failure::Unsupported(s)) if s == ROLLING_READER));
+        cli.fail = "release";
+        refused_with(run(&mut cli, &args), "release");
+        assert_eq!(cli.calls, ["release"; 3]);
+    }
+
+    #[test]
+    fn publication_cli_reads_request_index_and_plan_in_order_and_stops_on_error() {
+        let args = ["compiler", "inputs/i", "inputs/p"].map(OsString::from);
+        let steps = ["request", "index", "plan"];
+        for (i, fail) in steps.into_iter().enumerate() {
+            let mut cli = PublicationScript { fail, ..Default::default() };
+            refused_with(run(&mut cli, &args), fail);
+            assert_eq!(cli.calls, steps[..=i]);
+        }
+        let mut cli = PublicationScript::default();
+        let reply = run(&mut cli, &args).ok().unwrap();
+        assert_eq!(reply["asset"]["id"], 13);
+        assert_eq!(reply["sha256"], "digest");
+        assert_eq!(cli.calls, steps);
     }
 
     #[test]
