@@ -287,11 +287,223 @@ fn persist_plan<'a, I: Writer<'a>>(
     out
 }
 
+use crate::compiler_recovery::{Catalog, CatalogIter, units};
+use crate::staged_compiler::ReleaseRow;
+
+type Seen<'a> = std::collections::BTreeSet<&'a str>;
+type Built<V, T> = Result<T, <V as Catalog>::Fault>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Key = Seq<char>;
+type Items<'a,V> = Seq<(&'a String,&'a V)>;
+type Table<V> = Map<Key,V>;
+
+trait Manifest:Catalog+ReleaseRow {
+    spec fn names(seen:&Seen)->Set<Key>;
+    spec fn encoded(inputs:Table<Self>,context:&Self,deps:&Self)->Self;
+    spec fn document(mathlib:Key,rows:Table<Self>)->Self;
+    spec fn accepted(rows:Table<Self>)->Built<Self,()>;
+    spec fn wire(&self)->Built<Self,Vec<u8>>;
+    fn member<'a>(&'a self,name:&str)->(item:Option<&'a Self>) ensures item==self.item(name@);
+    fn start<'a>()->(seen:Seen<'a>) ensures Self::names(&seen)==Set::<Key>::empty();
+    fn record<'a>(seen:&mut Seen<'a>,member:&'a str)->(fresh:bool)
+        ensures fresh==!Self::names(old(seen)).contains(member@),
+            Self::names(final(seen))==Self::names(old(seen)).insert(member@);
+    fn entry(inputs:Self::Assets,context:&Self,deps:&Self)->(row:Self)
+        ensures row==Self::encoded(Self::table(&inputs),context,deps);
+    fn envelope(mathlib:&str,rows:Self::Table)->(catalog:Self)
+        ensures catalog==Self::document(mathlib@,Self::view_map(&rows));
+    fn validate(rows:Self::Table)->(r:Built<Self,()>)
+        ensures r==Self::accepted(Self::view_map(&rows));
+    fn serialize_catalog(&self)->(out:Built<Self,Vec<u8>>) ensures out==self.wire();
+}
+
+spec fn collected<V:Manifest>(members:Seq<V>,targets:&V,seen:Set<Key>,inputs:Table<V>)
+    ->(Set<Key>,Built<V,Table<V>>) decreases members.len() {
+    if members.len()==0 {(seen,Ok(inputs))}
+    else {match members[0].text() {
+        None=>(seen,Err(V::message("invalid compiler member"@))),
+        Some(name)=>{
+            let next=seen.insert(name@);
+            if seen.contains(name@) {(next,Err(V::message("repeated compiler member"@)))}
+            else {match targets.item(name@) {
+                None=>(next,Err(V::message("unknown compiler member"@))),
+                Some(target)=>{
+                    let key=target.field("key"@);
+                    if key.text().is_none() {(next,Err(V::message("missing compiler input"@)))}
+                    else {collected(members.drop_first(),targets,next,inputs.insert(name@,*key))}
+                }
+            }}
+        }
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Manifest: Catalog + ReleaseRow {
+    fn member<'a>(&'a self, name: &str) -> Option<&'a Self>;
+    fn start<'a>() -> Seen<'a>;
+    fn record<'a>(seen: &mut Seen<'a>, member: &'a str) -> bool;
+    fn entry(inputs: Self::Assets, context: &Self, deps: &Self) -> Self;
+    fn envelope(mathlib: &str, rows: Self::Table) -> Self;
+    fn validate(rows: Self::Table) -> Built<Self, ()>;
+    fn serialize_catalog(&self) -> Built<Self, Vec<u8>>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (V::names(final(seen)),match out {Err(e)=>Err(e),Ok(rows)=>Ok(V::table(&rows))})==
+        collected(members@,targets,V::names(old(seen)),Map::empty()),
+))]
+fn collect_inputs<'a, V: Manifest>(
+    members: &'a [V], targets: &V, seen: &mut Seen<'a>,
+) -> Built<V, V::Assets> {
+    let mut inputs = V::new_assets();
+    let mut left = members;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant collected(left@,targets,V::names(seen),V::table(&inputs))==
+            collected(members@,targets,V::names(old(seen)),Map::empty()),
+        decreases left.len(),
+    ))]
+    loop {
+        let Some((member, rest)) = left.split_first() else { return Ok(inputs); };
+        let Some(name) = member.string() else {
+            return Err(V::error("invalid compiler member"));
+        };
+        if !V::record(seen, name) {
+            return Err(V::error("repeated compiler member"));
+        }
+        let Some(target) = targets.member(name) else {
+            return Err(V::error("unknown compiler member"));
+        };
+        let key = Catalog::get_field(target, "key");
+        if key.string().is_none() {
+            return Err(V::error("missing compiler input"));
+        }
+        V::register(&mut inputs, name, key);
+        left = rest;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn catalog_rows<V:Manifest>(items:Items<V>,targets:&V,seen:Set<Key>,rows:Table<V>)
+    ->Built<V,Table<V>> decreases items.len() {
+    if items.len()==0 {Ok(rows)}
+    else {
+        let (id,unit)=items[0];
+        match unit.field("members"@).list(){
+            None=>Err(V::message("missing compiler members"@)),
+            Some(names)=>if names.len()==0 {Err(V::message("empty compiler unit"@))}
+                else {match collected(names@,targets,seen,Map::empty()) {
+                    (_,Err(e))=>Err(e),
+                    (next,Ok(inputs))=>{
+                        let row=V::encoded(inputs,unit.field("context"@),unit.field("deps"@));
+                        catalog_rows(items.drop_first(),targets,next,rows.insert(id@,row))
+                    }
+                }},
+        }
+    }
+}
+
+spec fn document_for<'a,V:Manifest+CatalogIter<'a>>(plan:&'a V)->Built<V,Option<V>>{
+    let targets=plan.field("targets"@);
+    match plan.field("mathlib"@).text() {
+        None=>Err(V::message("missing compiler mathlib"@)),
+        Some(tag)=>if targets.entries().is_none() { Err(V::message("missing compiler targets"@)) }
+            else { match plan.field("compiler_dag"@).field("units"@).entries() {
+                None=>Err(V::message("missing compiler units"@)),
+                Some(items)=>match catalog_rows(items,targets,Set::empty(),Map::empty()) {
+                    Err(e)=>Err(e),
+                    Ok(rows)=>Ok(if rows.dom().is_empty(){None}else{Some(V::document(tag@,rows))}),
+                },
+            }},
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==document_for(plan)))]
+fn build_catalog<'a, V: Manifest + CatalogIter<'a>>(plan: &'a V) -> Built<V, Option<V>> {
+    let Some(tag) = Catalog::get_field(plan, "mathlib").string() else {
+        return Err(V::error("missing compiler mathlib"));
+    };
+    let targets = Catalog::get_field(plan, "targets");
+    if targets.iter_rows().is_none() {
+        return Err(V::error("missing compiler targets"));
+    }
+    let dag = Catalog::get_field(plan, "compiler_dag");
+    let Some(mut it) = Catalog::get_field(dag, "units").iter_rows() else {
+        return Err(V::error("missing compiler units"));
+    };
+    let mut rows = V::new_rows();
+    let mut seen = V::start();
+    let mut any = false;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            any == !V::view_map(&rows).dom().is_empty(),
+            document_for(plan)==match catalog_rows(V::remaining(&it),targets,V::names(&seen),V::view_map(&rows)) {
+                Err(e)=>Err(e),
+                Ok(table)=>Ok(if table.dom().is_empty(){None}else{Some(V::document(tag@,table))}),
+            },
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((key, unit)) = V::next(&mut it) else {
+            return Ok(if any { Some(V::envelope(tag, rows)) } else { None });
+        };
+        let Some(names) = Catalog::get_field(unit, "members").array() else {
+            return Err(V::error("missing compiler members"));
+        };
+        if names.is_empty() {
+            return Err(V::error("empty compiler unit"));
+        }
+        let inputs = collect_inputs(names, targets, &mut seen)?;
+        let row = V::entry(inputs, Catalog::get_field(unit, "context"), Catalog::get_field(unit, "deps"));
+        V::write(&mut rows, key, row);
+        any = true;
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(V::view_map(&rows).dom().contains(key@)); }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn checked_bytes<'a,V:Manifest+CatalogIter<'a>>(catalog:&'a V)->Built<V,Vec<u8>>{
+    match catalog.field("units"@).entries(){
+        None=>Err(V::message("invalid checkpoint units"@)),
+        Some(items)=>match crate::compiler_recovery::normalize(catalog.field("mathlib"@),items,true,Map::empty()) {
+            Err(e)=>Err(e),
+            Ok(rows)=>match V::accepted(rows) {
+                Err(e)=>Err(e),
+                Ok(())=>catalog.wire(),
+            },
+        },
+    }
+}
+}
+
+// The reader recomputes content addresses. Check dependencies against an empty cache
+// before writing any bytes, even when another run has already populated the cache.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==match document_for(plan){
+        Err(e)=>Err(e),
+        Ok(None)=>Ok(None),
+        Ok(Some(doc))=>match checked_bytes(&doc){Err(e)=>Err(e),Ok(bytes)=>Ok(Some(bytes))},
+    },
+))]
+fn catalog<V: Manifest + for<'a> CatalogIter<'a>>(plan: &V) -> Built<V, Option<Vec<u8>>> {
+    let Some(doc) = build_catalog(plan)? else {
+        return Ok(None);
+    };
+    let rows = units(&doc, true)?;
+    V::validate(rows)?;
+    Ok(Some(doc.serialize_catalog()?))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
     use crate::compiler_receipts::runtime::{Physical, select};
-    use crate::compiler_recovery::runtime::units;
     use crate::module_promotion::runtime::{put_catalog, verify_checkout};
     use crate::staged_compiler::runtime::wire_json;
     use serde_json::{Map, Value, json};
@@ -304,49 +516,43 @@ pub(crate) mod runtime {
     };
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    fn catalog(plan: &Value) -> Result<Option<Vec<u8>>> {
-        let mut rows = Map::new();
-        let mut seen = BTreeSet::new();
-        let mathlib = plan["mathlib"].as_str().ok_or("missing compiler mathlib")?;
-        let targets = plan["targets"]
-            .as_object()
-            .ok_or("missing compiler targets")?;
-        for (key, unit) in plan["compiler_dag"]["units"]
-            .as_object()
-            .ok_or("missing compiler units")?
-        {
-            let mut inputs = Map::new();
-            for member in unit["members"]
-                .as_array()
-                .ok_or("missing compiler members")?
-            {
-                let name = member.as_str().ok_or("invalid compiler member")?;
-                if !seen.insert(name) {
-                    return Err("repeated compiler member".into());
-                }
-                let target = targets.get(name).ok_or("unknown compiler member")?;
-                inputs.insert(
-                    name.to_owned(),
-                    json!(target["key"].as_str().ok_or("missing compiler input")?),
-                );
-            }
-            if inputs.is_empty() {
-                return Err("empty compiler unit".into());
-            }
-            rows.insert(
-                key.clone(),
-                json!({"inputs":inputs,"context":unit["context"],"deps":unit["deps"]}),
-            );
+    impl Manifest for Value {
+        // verus-boundary 0fcd1a6fea2c740e339f2af70f5a9393221559f0eac29eb5e41cbd5c1674da02 Borrow the native serde_json member while preserving the distinction between a missing key and JSON null.
+        fn member<'a>(&'a self, name: &str) -> Option<&'a Value> {
+            self.get(name)
         }
-        if rows.is_empty() {
-            return Ok(None);
+
+        // verus-boundary 7cf7ef9500314ac1eda73e397ab220b97588389b0f54323f258f7c22fcc23c9b Create the empty native ordered set of borrowed module names.
+        fn start<'a>() -> Seen<'a> {
+            BTreeSet::new()
         }
-        let catalog = json!({"format":"compiler-checkpoints-v3","mathlib":mathlib,"units":rows});
-        // The reader recomputes each content address. Walk its dependency graph
-        // with an empty cache to reject cycles and unknown prerequisites.
-        let checked = json!({"compiler_dag":{"units":units(&catalog,true)?}});
-        select(&checked, &BTreeMap::new(), &Physical::default())?;
-        Ok(Some(wire_json(&catalog)?.into_bytes()))
+
+        // verus-boundary e927cbf98281f640bea380d69ae83452de1c175b2b98bf38dee11bb509b22cd2 Use native ordered set insertion to report whether the borrowed module name is new.
+        fn record<'a>(seen: &mut Seen<'a>, member: &'a str) -> bool {
+            seen.insert(member)
+        }
+
+        // verus-boundary 09d5314eeac9ccdb718bd76c5ff25d9058e7dd1b6deef68e0955eb47fc865756 Encode the supplied input keys, context and dependencies as a v3 serde_json row.
+        fn entry(inputs: Self::Assets, context: &Value, deps: &Value) -> Value {
+            json!({"inputs":inputs,"context":context,"deps":deps})
+        }
+
+        // verus-boundary 4eaa6e46a3abc112543b6f9bdd20226d3ccdda9c8e47a7bb5d79fab593f45cf3 Serialize the compiler-checkpoints-v3 header, mathlib string and supplied unit map.
+        fn envelope(mathlib: &str, rows: Self::Table) -> Value {
+            json!({"format":"compiler-checkpoints-v3","mathlib":mathlib,"units":rows})
+        }
+
+        // verus-boundary 30873abc7370df013ab682c38067728c4b6c6d75977f111839760316a61df278 Wrap normalized units in the native worker plan and forward graph validation to the receipt selector with empty cache and physical maps.
+        fn validate(rows: Self::Table) -> Result<()> {
+            let checked = json!({"compiler_dag":{"units":rows}});
+            select(&checked, &BTreeMap::new(), &Physical::default())?;
+            Ok(())
+        }
+
+        // verus-boundary 72c0d14a4901d424612abd26de8e0b0576ed0b8a2ad52ff529b87dda0cb2f39a Convert the existing wire_json result into UTF-8 bytes, propagating serialization errors.
+        fn serialize_catalog(&self) -> Result<Vec<u8>> {
+            Ok(wire_json(self)?.into_bytes())
+        }
     }
 
     pub(crate) fn compose(mut req: Value) -> Result<(Value, Option<Vec<u8>>)> {
@@ -478,7 +684,7 @@ pub(crate) mod runtime {
             Ok(wire_json(self.0)?.into_bytes())
         }
 
-        // verus-boundary 713a2c75e347418498173e738da32d0d6756f5164c545d5f695b7985b354e900 Pass the same immutable serde value to runtime::catalog. Its graph construction is outside the persistence proof.
+        // verus-boundary 713a2c75e347418498173e738da32d0d6756f5164c545d5f695b7985b354e900 Pass the same immutable serde value to the checked catalog builder. Graph traversal by the receipt selector remains a separate obligation.
         fn catalog(&mut self) -> Result<Option<Vec<u8>>> {
             catalog(self.0)
         }
@@ -524,6 +730,82 @@ pub(crate) mod runtime {
                 eprintln!("compiler catalog: {e}");
                 ExitCode::FAILURE
             }
+        }
+    }
+
+    #[test]
+    fn catalog_rejects_bad_headers_before_units_and_skips_an_empty_graph() -> Result<()> {
+        for (plan, msg) in [
+            (json!({"mathlib":1}), "missing compiler mathlib"),
+            (json!({"mathlib":"m","targets":[]}), "missing compiler targets"),
+            (json!({"mathlib":"m","targets":{}}), "missing compiler units"),
+        ] {
+            assert_eq!(catalog(&plan).unwrap_err().to_string(), msg);
+        }
+        let plan = json!({"mathlib":"m","targets":{},"compiler_dag":{"units":{}}});
+        assert_eq!(catalog(&plan)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_rejects_duplicate_members_across_units_before_later_errors() {
+        for (rows, msg) in [
+            (json!({"u":{}}), "missing compiler members"),
+            (json!({"u":{"members":[]}}), "empty compiler unit"),
+            (json!({"u":{"members":[false,"A"]}}), "invalid compiler member"),
+            (json!({"u":{"members":["C","B"]}}), "unknown compiler member"),
+            (json!({"u":{"members":["B","C"]}}), "missing compiler input"),
+            (json!({"u":{"members":["A","A","B"]}}), "repeated compiler member"),
+            (json!({"u":{"members":["A"]},"v":{"members":["A",null]}}), "repeated compiler member"),
+        ] {
+            let plan = json!({"mathlib":"m","targets":{"A":{"key":"a"},"B":{"key":0}},
+                "compiler_dag":{"units":rows}});
+            assert_eq!(catalog(&plan).unwrap_err().to_string(), msg);
+        }
+    }
+
+    // Independent v3 keys for sorted pairs A=a,Z=z and B=b with the same context.
+    #[cfg(test)]
+    const FIRST: &str = "130ff94ea35a5afc7287483ad95ef64318e1f659513337f0c6e570d90e7d538f";
+    #[cfg(test)]
+    const SECOND: &str = "adbc6775bb75d29a854a1a2716708246d74d58c3e689803f790a964d7c0feb2c";
+
+    #[cfg(test)]
+    fn catalog_plan() -> Value {
+        let ctx = "a".repeat(64);
+        json!({"mathlib":"m","targets":{"A":{"key":"a"},"Z":{"key":"z"},"B":{"key":"b"}},
+            "compiler_dag":{"units":{
+                (FIRST):{"members":["Z","A"],"context":ctx,"deps":[]},
+                (SECOND):{"members":["B"],"context":ctx,"deps":[FIRST]}
+            }}})
+    }
+
+    #[test]
+    fn catalog_serializes_v3_context_sorted_inputs_and_dependencies_without_a_newline() -> Result<()> {
+        let bytes = catalog(&catalog_plan())?.unwrap();
+        let ctx = "a".repeat(64);
+        let expected = json!({"format":"compiler-checkpoints-v3","mathlib":"m","units":{
+            (FIRST):{"context":ctx,"deps":[],"inputs":{"A":"a","Z":"z"}},
+            (SECOND):{"context":ctx,"deps":[FIRST],"inputs":{"B":"b"}},
+        }});
+        assert_eq!(bytes, serde_json::to_vec(&expected)?);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_checks_the_address_before_the_dependency_graph() {
+        for (deps, msg) in [
+            (json!(["unknown"]), "invalid compiler dependency"),
+            (json!([FIRST,FIRST]), "invalid compiler dependency"),
+            (json!([SECOND]), "compiler dependency cycle"),
+        ] {
+            let mut plan = catalog_plan();
+            plan["compiler_dag"]["units"][SECOND]["deps"] = deps;
+            assert_eq!(catalog(&plan).unwrap_err().to_string(), msg);
+            plan["targets"]["Z"]["key"] = json!("other");
+            assert_eq!(catalog(&plan).unwrap_err().to_string(), "compiler unit inputs differ from catalog");
+            plan["compiler_dag"]["units"][FIRST]["context"] = json!(4);
+            assert_eq!(catalog(&plan).unwrap_err().to_string(), "missing checkpoint context");
         }
     }
 }
