@@ -141,6 +141,9 @@ pub(crate) mod runtime {
     trait PendingValue: Sized {
         type Fault;
         type Rows;
+
+        fn select_row(selected:&mut Selected,key:&String,id:&str,digest:&str)->(r:()) ensures final(selected).deep_view()==old(selected).deep_view().insert(key@,(id@,digest@));
+        fn owned_groups(groups:Vec<&str>)->(r:Vec<String>) ensures r.deep_view()==groups@.map_values(|x:&str|x@);
         spec fn resumed(pending:Self,original:Self)->Self;
         fn is_true(&self)->(r:bool) ensures r==self.equal_json(&Self::flag(true));
         fn resume_json(pending:Self,original:Self)->(r:Self) ensures r==Self::resumed(pending,original);
@@ -330,6 +333,8 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn select_row(selected: &mut Selected, key: &String, id: &str, digest: &str) -> ();
+        fn owned_groups(groups: Vec<&str>) -> Vec<String>;
         fn is_true(&self) -> bool;
         fn resume_json(pending: Self, original: Self) -> Self;
         fn edit<'a>(&'a mut self, key: &str) -> &'a mut Self;
@@ -408,6 +413,14 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary 5ec218be46cecd224f02ed9e754f92e213cd840c6443d97a841f4bc70a1a47e1 Copy the supplied borrowed cache ID and digest into the original native BTreeMap under the supplied receipt key.
+        fn select_row(selected: &mut Selected, key: &String, id: &str, digest: &str) -> () {
+            selected.insert(key.clone(), (id.to_owned(), digest.to_owned()));
+        }
+        // verus-boundary 918a738f7119bcc890fd89449c3d1efeaca3a017da68ea68a944aa1e0ba19b92 Own the selected serde_json group names in iteration order so the plan may be mutated.
+        fn owned_groups(groups: Vec<&str>) -> Vec<String> {
+            groups.into_iter().map(str::to_owned).collect()
+        }
         // verus-boundary 62f77848c95d4a44bf2fd70f88fe1ead0dc1478f11b71800f4912d245b344981 Observe the original serde_json equality to Boolean true, without coercing a string or number.
         fn is_true(&self) -> bool {
             *self == true
@@ -2404,6 +2417,142 @@ pub(crate) mod runtime {
         Ok(V::pending_json(lanes, units, lane_units))
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn group_table<V:PendingValue>(shards:&V,groups:Seq<&str>,scope:Map<Name,V>)->Checked<V,Map<Name,V>>
+        decreases groups.len()
+    {
+        if groups.len()==0 {Ok(scope)}
+        else {
+            let key=groups[0]@;
+            match shards.item(key) {
+                None=>Err(V::message("unknown assigned shard"@)),
+                Some(row)=>group_table(shards,groups.drop_first(),scope.insert(key,*row)),
+            }
+        }
+    }
+
+    spec fn lane_scope<V:PendingValue>(plan:&V,lane:usize)->Checked<V,(Seq<Name>,Map<Name,V>)> {
+        match plan.at("lanes"@).as_list() {
+            None=>Err(V::message("missing compiler lanes"@)),
+            Some(lanes)=>if lane>=lanes.len() {Err(V::message("unknown compiler lane"@))}
+                else {match parsed(&lanes@[lane as int]) {
+                    Err(e)=>Err(e),
+                    Ok(groups)=>match group_table(plan.at("shards"@),groups,Map::empty()){
+                        Err(e)=>Err(e),
+                        Ok(scope)=>if groups.len()>0 && groups.len()==scope.len() {Ok((labels(groups),scope))}
+                            else {Err(V::message("invalid compiler lane"@))},
+                    }
+                }}
+        }
+    }
+
+    type ReceiptMap=Map<Name,(Name,Name)>;
+    spec fn chosen_rows<V:PendingValue>(items:Items<V>,selected:ReceiptMap)->Checked<V,ReceiptMap>
+        decreases items.len()
+    {
+        if items.len()==0 {Ok(selected)}
+        else {
+            let (key,row)=items[0];
+            let id=match row.item("cache_id"@) {None=>Some(key@),Some(v)=>match v.as_name() {
+                Some(s)=>Some(s@),None=>None,
+            }};
+            let digest=row.at("sha256"@).as_name();
+            if id.is_none() || digest.is_none() {Err(V::message("expected compiler name"@))}
+            else {chosen_rows(items.drop_first(),selected.insert(key@,(id.unwrap(),digest.unwrap()@)))}
+        }
+    }
+
+    spec fn chosen<'a,V:Entries<'a>>(checked:&'a V,coherent:bool)->Checked<V,ReceiptMap> {
+        if !coherent {Ok(Map::empty())}
+        else {match checked.as_rows() {
+            None=>Err(V::message("expected compiler map"@)),
+            Some(table)=>chosen_rows(V::ordered(table),Map::empty()),
+        }}
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        group_table(shards,groups@,Map::empty())==completion::<V>(out),
+    ))]
+    fn collect_shards<V: PendingValue>(shards: &V, groups: &Vec<&str>) -> Checked<V, V::Rows> {
+        let mut scoped = V::new_map();
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(groups@.skip(0)==groups@);}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=groups.len(),group_table(shards,groups@.skip(i as int),V::table(&scoped))==
+                group_table(shards,groups@,Map::empty()),
+            decreases groups.len()-i,
+        ))]
+        while i < groups.len() {
+            let group = groups[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(groups@.skip(i as int)[0]==group);
+            assert(groups@.skip(i as int).drop_first()==groups@.skip(i+1));}
+            let Some(row) = shards.lookup(group) else {
+                return Err(V::error("unknown assigned shard"));
+            };
+            V::put(&mut scoped, group.to_string(), row.copy_json());
+            i += 1;
+        }
+        Ok(scoped)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        lane_scope(plan,lane)==match out {Ok((groups,scoped))=>Ok((groups.deep_view(),V::table(&scoped))),Err(e)=>Err(e)},
+    ))]
+    fn assigned_groups<V: PendingValue>(
+        plan: &V,
+        lane: usize,
+    ) -> Checked<V, (Vec<String>, V::Rows)> {
+        let Some(lanes) = plan.field("lanes").list() else {
+            return Err(V::error("missing compiler lanes"));
+        };
+        if lane >= lanes.len() {
+            return Err(V::error("unknown compiler lane"));
+        }
+        let groups = names(&lanes[lane])?;
+        let scoped = collect_shards(plan.field("shards"), &groups)?;
+        if !assigned_lane(lane, lanes.len(), groups.len(), V::length(&scoped)) {
+            return Err(V::error("invalid compiler lane"));
+        }
+        Ok((V::owned_groups(groups), scoped))
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        chosen(checked,coherent)==match out {Ok(selected)=>Ok(selected.deep_view()),Err(e)=>Err(e)},
+    ))]
+    fn checked_selection<'a, V: Entries<'a>>(
+        checked: &'a V,
+        coherent: bool,
+    ) -> Checked<V, Selected> {
+        let mut selected = Selected::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(selected);
+            vstd::assert_maps_equal!(selected.deep_view(),ReceiptMap::empty());
+        }
+        if coherent {
+            let mut it = V::entries(rows(checked)?);
+            #[cfg_attr(verus_keep_ghost,verus_spec(
+                invariant chosen_rows(V::remaining(&it),selected.deep_view())==chosen(checked,coherent),
+                decreases V::remaining(&it).len(),
+            ))]
+            loop {
+                let Some((key, row)) = V::next(&mut it) else {
+                    return Ok(selected);
+                };
+                let id = match row.lookup("cache_id") {
+                    Some(v) => text(v)?,
+                    None => key.as_str(),
+                };
+                V::select_row(&mut selected, key, id, text(row.field("sha256"))?);
+            }
+        }
+        Ok(selected)
+    }
+
     #[cfg(not(verus_keep_ghost))]
     fn lane_layout(args: &[OsString], run: bool) -> Result<Value> {
         let [path, lane, receipts] = args else {
@@ -2414,32 +2563,13 @@ pub(crate) mod runtime {
             .to_str()
             .ok_or("invalid compiler lane")?
             .parse::<usize>()?;
-        let lanes = plan["lanes"].as_array().ok_or("missing compiler lanes")?;
-        let groups = names(lanes.get(lane).ok_or("unknown compiler lane")?)?;
-        let mut scoped = Rows::new();
-        for group in &groups {
-            let row = plan["shards"].get(*group).ok_or("unknown assigned shard")?;
-            scoped.insert(group.to_string(), row.clone());
-        }
-        if !assigned_lane(lane, lanes.len(), groups.len(), scoped.len()) {
-            return Err("invalid compiler lane".into());
-        }
-        let groups: Vec<String> = groups.into_iter().map(str::to_owned).collect();
+        let (groups, scoped) = assigned_groups(&plan, lane)?;
         let checked = crate::compiler_receipts::runtime::checked(
             &plan,
             &serde_json::from_slice(&std::fs::read(receipts)?)?,
         )?;
         let coherent = plan["compiler_dag"]["coherent"] == true;
-        let mut selected = Selected::new();
-        if coherent {
-            for (key, row) in rows(&checked)? {
-                let id = row.get("cache_id").map(text).transpose()?.unwrap_or(key);
-                selected.insert(
-                    key.clone(),
-                    (id.to_owned(), text(&row["sha256"])?.to_owned()),
-                );
-            }
-        }
+        let selected = checked_selection(&checked, coherent)?;
         let all = std::mem::replace(&mut plan["shards"], Value::Object(scoped));
         let (splits, complete) = recover(&mut plan, coherent.then_some(&selected), &mut Published)?;
         let mut assigned = Vec::new();
@@ -3950,6 +4080,57 @@ pub(crate) mod runtime {
             let (pending, saved) = check(&p, json!({})).unwrap();
             assert_eq!(pending, json!({"lanes":[],"units":[],"lane_units":{}}));
             assert_eq!(saved, p);
+        }
+
+        #[test]
+        fn lane_scopes_check_every_shard_before_rejecting_duplicates_and_preserve_group_order() {
+            let p = json!({"lanes":[["b","a"],[],["a","a"],["a","a","missing"],[1],["missing",false]],"shards":{"a":1,"b":2,"c":3}});
+            let (groups, scope) = assigned_groups(&p, 0).unwrap();
+            assert_eq!(groups, ["b", "a"]);
+            assert_eq!(Value::Object(scope), json!({"b":2,"a":1}));
+            for (i, message) in [
+                (1, "invalid compiler lane"),
+                (2, "invalid compiler lane"),
+                (3, "unknown assigned shard"),
+                (4, "expected compiler name"),
+                (5, "expected compiler name"),
+                (6, "unknown compiler lane"),
+            ] {
+                assert_eq!(assigned_groups(&p, i).unwrap_err().to_string(), message);
+            }
+            assert_eq!(
+                assigned_groups(&json!({}), 0).unwrap_err().to_string(),
+                "missing compiler lanes"
+            );
+        }
+
+        #[test]
+        fn lane_selection_uses_key_only_when_cache_id_is_absent() {
+            let p = json!({"a":{"cache_id":"prior","sha256":"first"},"b":{"sha256":"second"}});
+            let selected = checked_selection(&p, true).unwrap();
+            assert_eq!(
+                selected,
+                Selected::from([
+                    ("a".into(), ("prior".into(), "first".into())),
+                    ("b".into(), ("b".into(), "second".into()))
+                ])
+            );
+            for value in [
+                json!({"a":{"cache_id":null,"sha256":"first"}}),
+                json!({"a":{}}),
+            ] {
+                assert_eq!(
+                    checked_selection(&value, true).unwrap_err().to_string(),
+                    "expected compiler name"
+                );
+            }
+            assert_eq!(
+                checked_selection(&json!(false), true)
+                    .unwrap_err()
+                    .to_string(),
+                "expected compiler map"
+            );
+            assert!(checked_selection(&json!(false), false).unwrap().is_empty());
         }
 
         enum Step {
