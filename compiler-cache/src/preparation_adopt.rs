@@ -60,18 +60,39 @@ pub mod runtime {
     type Outcome<T> = Result<T, Box<dyn Error>>;
     const WORKFLOW: &str = ".github/workflows/lean-cache-publish.yml";
 
-    #[cfg(not(verus_keep_ghost))]
-    fn require(condition: bool, message: &'static str) -> Outcome<()> {
-        if condition {
-            Ok(())
-        } else {
-            Err(message.into())
-        }
+    type Check = Result<(), &'static str>;
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==if condition {Ok(())}else{Err(message)},))]
+    fn require(condition: bool, message: &'static str) -> Check {
+        if condition { Ok(()) } else { Err(message) }
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Frame:Sized{
+        spec fn property(&self,key:Seq<char>)->Option<&str>;
+        fn string<'a>(&'a self,key:&str)->(r:Option<&'a str>) ensures r==self.property(key@);
+    }
+    spec fn content<V:Frame>(value:&V,key:Seq<char>)->&str{
+        match value.property(key){Some(s)=>s,None=>""}
+    }
+    }
     #[cfg(not(verus_keep_ghost))]
-    fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-        value[key].as_str().unwrap_or("")
+    trait Frame {
+        fn string<'a>(&'a self, key: &str) -> Option<&'a str>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Frame for Value {
+        // verus-boundary 29ba0d44c2880831d7db839a08b1d5dbd83c65b0ba5bfbc0c917f6c5d9f071ba Use the native JSON string projection. Missing and non-string fields yield None.
+        fn string<'a>(&'a self, key: &str) -> Option<&'a str> {
+            self[key].as_str()
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==content(value,key@),))]
+    fn text<'a, V: Frame>(value: &'a V, key: &str) -> &'a str {
+        match value.string(key) {
+            Some(s) => s,
+            None => "",
+        }
     }
 
     #[cfg(verus_keep_ghost)]
@@ -192,7 +213,8 @@ pub mod runtime {
                 && positive_id(text(rt, "attempt"))
                 && rt["workflow_ref"] == workflow,
             "invalid producer runtime identity",
-        )
+        )?;
+        Ok(())
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -345,6 +367,20 @@ pub mod runtime {
             for bad in ["", "x86-64", "a/b", "A", "arm64 ", "é", "z.", "a\n"] {
                 assert!(!platform_part(bad));
             }
+        }
+        #[test]
+        fn text_keeps_strings_verbatim_and_uses_empty_only_for_absent_or_non_text_fields() {
+            let fact = json!({"a":" 01 ","b":1,"c":true,"d":["d"],"e":null,"f":{}});
+            assert_eq!(text(&fact, "a"), " 01 ");
+            for key in ["b", "c", "d", "e", "f", "g"] {
+                assert_eq!(text(&fact, key), "");
+            }
+            assert_eq!(text(&Value::Null, "x"), "");
+        }
+        #[test]
+        fn required_observations_preserve_the_supplied_diagnostic() {
+            assert_eq!(require(true, "not returned"), Ok(()));
+            assert_eq!(require(false, "original cause\n"), Err("original cause\n"));
         }
     }
 }
