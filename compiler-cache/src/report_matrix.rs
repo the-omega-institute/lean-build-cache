@@ -45,6 +45,10 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn empty_rows()->Self::Rows;
+    spec fn publication(source:Text,mathlib:Text,revision:Text,capacity:u64,targets:Table<Self>,base:Self)->Self;
+    fn encode_publication(source:&str,mathlib:&str,revision:&str,capacity:u64,targets:&Self::Rows,base:Self)
+        ->(r:Self) ensures r==Self::publication(source@,mathlib@,revision@,capacity,Self::table(targets),base);
     spec fn deserialized(bytes:Seq<u8>)->Check<Self,Self>;
     fn deserialize_value(bytes:&Vec<u8>)->(r:Check<Self,Self>) ensures r==Self::deserialized(bytes@);
     fn compiler_tag(source:&str)->(tag:String) ensures tag@=="lean-modules-"@+source@;
@@ -103,7 +107,7 @@ trait ReportValue:Sized {
         Some((name,row))=>Self::rest(old(it)).len()>0 && Self::rest(old(it))[0]==(name@,*row)
             && Self::rest(final(it))==Self::rest(old(it)).drop_first(),
     };
-    fn empty()->(r:Self::Rows) ensures Self::table(&r)==Map::empty();
+    fn empty()->(r:Self::Rows) ensures r==Self::empty_rows(),Self::table(&r)==Map::empty();
     fn insert(rows:&mut Self::Rows,name:&String,row:&Self)
         ensures Self::table(final(rows))==Self::table(old(rows)).insert(name@,*row);
     fn is_empty_table(rows:&Self::Rows)->(r:bool) ensures r==Self::table(rows).is_empty();
@@ -177,6 +181,14 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn encode_publication(
+        source: &str,
+        mathlib: &str,
+        revision: &str,
+        capacity: u64,
+        targets: &Self::Rows,
+        base: Self,
+    ) -> Self;
     fn deserialize_value(bytes: &Vec<u8>) -> Check<Self, Self>;
     fn compiler_tag(source: &str) -> String;
     fn encode_targets(rows: &Self::Rows) -> Check<Self, Vec<u8>>;
@@ -1140,13 +1152,117 @@ fn read_bases<V: ReportValue, C: Releases<V>>(
     Ok((compiler, base))
 }
 
+#[cfg_attr(
+    not(verus_keep_ghost),
+    derive(serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+struct Checkout<R> {
+    mathlib: String,
+    mathlib_version: String,
+    targets: R,
+    base_version: Option<String>,
+    capacity: u64,
+    workers: u64,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait CheckoutIo<V:ReportValue>:Head<V>+Projection<V>+Releases<V>+Observations<V>{
+    spec fn publication_inputs(self,request:V)->(Self,Check<V,V>);
+    fn restore_base(&mut self,request:V)->(r:Check<V,V>) ensures (*final(self),r)==old(self).publication_inputs(request);
+}
+spec fn prepared<V:ReportValue,C:CheckoutIo<V>>(c:C,input:Checkout<V::Rows>,source:String,targets:V::Rows,compiler:Vec<u8>,base:V)
+    ->(C,Check<V,V>){
+    let request=V::publication(source@,input.mathlib@,input.mathlib_version@,input.capacity,V::table(&targets),base);
+    let (c,reply)=c.publication_inputs(request);
+    match reply {
+        Err(e)=>(c,Err(e)),
+        Ok(obj)=>match V::deserialized(compiler@){
+            Err(e)=>(c,Err(e)),
+            Ok(index)=>{
+                let (rest,base)=obj.taken("base"@);
+                let checkpoint=rest.taken("layout"@).1;
+                composed(c,Request{source,mathlib:input.mathlib,mathlib_version:input.mathlib_version,
+                    capacity:input.capacity,workers:input.workers,compiler_index:index,targets,
+                    base,checkpoint,confirmed:V::empty_rows(),partials:V::empty_rows()},true)
+            }
+        }
+    }
+}
+spec fn observed_result<V:ReportValue,C:CheckoutIo<V>>(c:C,input:Checkout<V::Rows>)->(C,Check<V,V>){
+    let (c,head)=checkout_head::<V,C>(c,input.workers,input.capacity);
+    match head {
+        Err(e)=>(c,Err(e)),
+        Ok(source)=>{
+            let (c,projection)=projection::<V,C>(c,V::table(&input.targets));
+            match projection {
+                Err(e)=>(c,Err(e)),
+                Ok(rows)=>{
+                    let (c,releases)=baselines::<V,C>(c,source@,input.base_version.deep_view());
+                    match releases{
+                        Err(e)=>(c,Err(e)),
+                        Ok((compiler,base))=>prepared::<V,C>(c,input,source,rows,compiler,base),
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait CheckoutIo<V: ReportValue>: Head<V> + Projection<V> + Releases<V> + Observations<V> {
+    fn restore_base(&mut self, request: V) -> Check<V, V>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(c),r)==observed_result::<V,C>(*old(c),input)))]
+fn observed<V: ReportValue, C: CheckoutIo<V>>(c: &mut C, input: Checkout<V::Rows>) -> Check<V, V> {
+    let Checkout {
+        targets,
+        base_version,
+        mathlib,
+        mathlib_version,
+        workers,
+        capacity,
+    } = input;
+    let source = read_head::<V, _>(c, workers, capacity)?;
+    let targets = project_targets::<V, _>(c, &targets)?;
+    let (compiler, base) = read_bases::<V, _>(c, source.as_str(), base_version)?;
+    let request = V::encode_publication(
+        source.as_str(),
+        mathlib.as_str(),
+        mathlib_version.as_str(),
+        capacity,
+        &targets,
+        base,
+    );
+    let mut recovered = c.restore_base(request)?;
+    let compiler_index = V::deserialize_value(&compiler)?;
+    let base = recovered.take_field("base");
+    let checkpoint = recovered.take_field("layout");
+    compose(
+        c,
+        Request {
+            source,
+            mathlib,
+            mathlib_version,
+            capacity,
+            workers,
+            compiler_index,
+            targets,
+            base,
+            checkpoint,
+            confirmed: V::empty(),
+            partials: V::empty(),
+        },
+        true,
+    )
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
     use crate::module_promotion::runtime::{validate_base, validate_layout};
     use crate::shard_plan::runtime::bind_report;
     use crate::staged_compiler::runtime::{fingerprint, matches_plan};
-    use serde::Deserialize;
     use serde_json::{Value, json};
     use std::{collections::BTreeMap, error::Error, ffi::OsStr, fs, process::ExitCode};
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -1154,6 +1270,18 @@ pub mod runtime {
     type Request = super::Request<Value, Rows>;
 
     impl ReportValue for Value {
+        // verus-boundary 9a6bc961e91842aee917696b79df1d8d1d94569bc35e0a00bdb7ce9eaa0857ad Serialize the existing report publication inputs with the supplied base and projected targets.
+        fn encode_publication(
+            source: &str,
+            mathlib: &str,
+            revision: &str,
+            capacity: u64,
+            targets: &Rows,
+            base: Self,
+        ) -> Self {
+            json!({"kind":"report","source":source,"mathlib":mathlib,"mathlib_version":revision,
+        "capacity":capacity,"targets":targets,"base":base})
+        }
         // verus-boundary ed43ca2460562ca38436429d3d064ac5daa38c1f428faea147502f5e1b500697 Deserialize the exact response bytes with the existing JSON codec.
         fn deserialize_value(bytes: &Vec<u8>) -> Result<Self> {
             serde_json::from_slice(bytes).map_err(Into::into)
@@ -1385,16 +1513,7 @@ pub mod runtime {
             crate::module_promotion::runtime::recover_rows(request)
         }
     }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Checkout {
-        mathlib: String,
-        mathlib_version: String,
-        targets: Rows,
-        base_version: Option<String>,
-        capacity: u64,
-        workers: u64,
-    }
+    type Checkout = super::Checkout<Rows>;
     impl Head<Value> for Native {
         // verus-boundary f259d5991f15899d036afb5f2796f0aca7cdbfec72ab1156cccd7517513dde2f Execute the supplied program and three arguments with Command::output and return its original status and stdout.
         fn run_head(
@@ -1424,52 +1543,25 @@ pub mod runtime {
             crate::module_promotion::runtime::baseline(&args)
         }
     }
-    fn observed(input: Checkout) -> Result<Value> {
-        use crate::module_promotion::runtime::publication_inputs;
-        let Checkout {
-            targets,
-            base_version,
-            mathlib,
-            mathlib_version,
-            workers,
-            capacity,
-        } = input;
-        let source = read_head::<Value, _>(&mut Native, workers, capacity)?;
-        let targets = project_targets::<Value, _>(&mut Native, &targets)?;
-        let (compiler, base) = read_bases::<Value, _>(&mut Native, &source, base_version)?;
-        let mut recovered =
-            publication_inputs(json!({"kind":"report","source":source,"mathlib":mathlib,
-            "mathlib_version":mathlib_version,"capacity":capacity,"targets":targets,"base":base}))?;
-        compose(
-            &mut Native,
-            Request {
-                source,
-                mathlib,
-                mathlib_version,
-                capacity,
-                workers,
-                compiler_index: serde_json::from_slice(&compiler)?,
-                targets,
-                base: recovered["base"].take(),
-                checkpoint: recovered["layout"].take(),
-                confirmed: Rows::new(),
-                partials: Rows::new(),
-            },
-            true,
-        )
+    impl CheckoutIo<Value> for Native {
+        // verus-boundary 5dbe987ef4ed732efad59601071e6fd66fdd500b6b9a179b6f10a580ec72f82a Forward the publication input document to the existing baseline and layout reader.
+        fn restore_base(&mut self, request: Value) -> Result<Value> {
+            crate::module_promotion::runtime::publication_inputs(request)
+        }
     }
 
     pub fn observe(path: &OsStr) -> ExitCode {
         output(
             fs::read(path)
                 .map_err(Into::into)
-                .and_then(|data| observed(serde_json::from_slice(&data)?)),
+                .and_then(|data| observed::<Value, _>(&mut Native, serde_json::from_slice(&data)?)),
         )
     }
 
     pub fn publish(path: &OsStr) -> ExitCode {
         let result = (|| -> Result<String> {
-            let observed = observed(serde_json::from_slice(&fs::read(path)?)?)?;
+            let observed =
+                observed::<Value, _>(&mut Native, serde_json::from_slice(&fs::read(path)?)?)?;
             let plan = &observed["plan"];
             crate::module_promotion::runtime::publish_report_layout(plan, &observed["layout"])?;
             crate::staged_compiler::runtime::wire_json(plan)
@@ -1500,14 +1592,17 @@ pub mod runtime {
         let (mathlib, mathlib_version) =
             crate::module_page::runtime::mathlib()?.ok_or("missing mathlib manifest")?;
         let targets = crate::compiler_keys::runtime::checkout_targets()?.0["targets"].take();
-        let result = observed(Checkout {
-            mathlib,
-            mathlib_version,
-            targets: serde_json::from_value(targets)?,
-            base_version: None,
-            capacity,
-            workers: 20,
-        })?;
+        let result = observed::<Value, _>(
+            &mut Native,
+            Checkout {
+                mathlib,
+                mathlib_version,
+                targets: serde_json::from_value(targets)?,
+                base_version: None,
+                capacity,
+                workers: 20,
+            },
+        )?;
         let plan = &result["plan"];
         let lanes = plan["lanes"]
             .as_array()
@@ -2415,6 +2510,152 @@ pub mod runtime {
             assert_eq!(
                 read_bases::<Value, _>(&mut r, "src", None).unwrap(),
                 (vec![255], json!({"v":2}))
+            );
+        }
+        struct Workspace {
+            input: Value,
+            events: Vec<String>,
+            compiler: Vec<u8>,
+            recovered: Option<Value>,
+            publication: Value,
+        }
+        impl Workspace {
+            fn new() -> Self {
+                let input = proposal();
+                let compiler = serde_json::to_vec(&input["compiler_index"]).unwrap();
+                Self {
+                    input,
+                    compiler,
+                    events: vec![],
+                    recovered: Some(json!({"base":null,"layout":null})),
+                    publication: Value::Null,
+                }
+            }
+            fn request(&self) -> Checkout {
+                Checkout {
+                    targets: Rows::new(),
+                    base_version: None,
+                    mathlib: "m".into(),
+                    mathlib_version: "v1".into(),
+                    workers: 2,
+                    capacity: 1024,
+                }
+            }
+        }
+        impl Head<Value> for Workspace {
+            fn run_head(
+                &mut self,
+                exe: &str,
+                verb: &str,
+                flag: &str,
+                refname: &str,
+            ) -> Result<(bool, Vec<u8>)> {
+                self.events.push([exe, verb, flag, refname].join(" "));
+                Ok((
+                    true,
+                    self.input["source"].as_str().unwrap().as_bytes().to_vec(),
+                ))
+            }
+        }
+        impl Projection<Value> for Workspace {
+            fn project(&mut self, data: &Vec<u8>) -> Result<Value> {
+                assert_eq!(data.as_slice(), br#"{"targets":{}}"#);
+                self.events.push("project".into());
+                Ok(json!({"targets":self.input["targets"]}))
+            }
+        }
+        impl Releases<Value> for Workspace {
+            fn read(&mut self, kind: &str, version: Option<String>) -> Result<Option<Vec<u8>>> {
+                self.events.push(kind.into());
+                if kind == "compiler" {
+                    assert_eq!(version.unwrap(), self.input["compiler_index"]["version"]);
+                    Ok(Some(self.compiler.clone()))
+                } else {
+                    assert_eq!(kind, "report");
+                    assert!(version.is_none());
+                    Ok(None)
+                }
+            }
+        }
+        impl CheckoutIo<Value> for Workspace {
+            fn restore_base(&mut self, request: Value) -> Result<Value> {
+                self.events.push("restore".into());
+                self.publication = request;
+                self.recovered.take().ok_or_else(|| "restore failed".into())
+            }
+        }
+        impl Observations<Value> for Workspace {
+            fn confirm(&mut self, rows: &Rows, report: bool) -> Result<Rows> {
+                self.events.push("confirm".into());
+                assert!(rows.is_empty() && report);
+                Ok(Rows::new())
+            }
+            fn recover(&mut self, request: &Value) -> Result<Value> {
+                self.events.push("recover".into());
+                assert_eq!(request["kind"], "report");
+                Ok(json!({}))
+            }
+        }
+        #[test]
+        fn observed_restores_the_publication_before_decoding_the_compiler() {
+            let mut w = Workspace::new();
+            w.compiler = vec![255];
+            w.recovered = None;
+            let request = w.request();
+            assert_eq!(
+                observed::<Value, _>(&mut w, request)
+                    .unwrap_err()
+                    .to_string(),
+                "restore failed"
+            );
+            assert_eq!(
+                w.events,
+                [
+                    "git rev-parse --verify HEAD",
+                    "project",
+                    "compiler",
+                    "report",
+                    "restore"
+                ]
+            );
+            w.recovered = Some(json!({}));
+            let request = w.request();
+            let err = observed::<Value, _>(&mut w, request).unwrap_err();
+            assert!(err.downcast_ref::<serde_json::Error>().is_some());
+            assert_eq!(w.events.last().unwrap(), "restore");
+        }
+        #[test]
+        fn observed_passes_projected_targets_and_restored_layout_into_live_composition() {
+            let mut w = Workspace::new();
+            let request = w.request();
+            let observed_plan = observed::<Value, _>(&mut w, request).unwrap();
+            assert_eq!(observed_plan, explicit(&w.input).unwrap());
+            assert_eq!(
+                w.events,
+                [
+                    "git rev-parse --verify HEAD",
+                    "project",
+                    "compiler",
+                    "report",
+                    "restore",
+                    "confirm",
+                    "recover"
+                ]
+            );
+            assert_eq!(
+                w.publication,
+                json!({"kind":"report","source":w.input["source"],"mathlib":"m","mathlib_version":"v1",
+        "capacity":1024,"targets":w.input["targets"],"base":null})
+            );
+            let mut layout = observed_plan["layout"].clone();
+            layout["fingerprint"] = json!("bad");
+            w.recovered = Some(json!({"base":null,"layout":layout}));
+            let request = w.request();
+            assert_eq!(
+                observed::<Value, _>(&mut w, request)
+                    .unwrap_err()
+                    .to_string(),
+                "module publication layout differs from checkout"
             );
         }
     }
