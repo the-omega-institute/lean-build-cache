@@ -322,6 +322,7 @@
             "compiler_publication_actions_stop_before_untrusted_writes",
             "module_plan_bounds_match_the_action",
             "checkout_uses_the_bound_root_and_preserves_the_overlay_exclusion",
+            "promotion_follows_both_restores_and_retirement_follows_readback",
             "--exact"
           ]
         },
@@ -622,6 +623,15 @@
             "preparation_pack::runtime::tests::command_reports_the_admitted_material_only_after_the_observer_succeeds",
             "preparation_pack::runtime::tests::command_stops_before_output_on_bad_anchor_wrong_layout_or_nonzero_status",
             "preparation_pack::runtime::tests::command_keeps_context_failure_before_executable_lookup",
+            "write_snapshot::runtime::tests::receive_reads_one_strict_observation_without_skipping_logs_or_invalid_records",
+            "write_snapshot::runtime::tests::receive_distinguishes_eof_from_invalid_utf8_and_accepts_a_final_unterminated_line",
+            "write_snapshot::runtime::tests::send_writes_bare_commands_with_one_lf_and_flushes_each_line",
+            "write_snapshot::runtime::tests::send_never_flushes_a_failed_write_and_returns_the_first_flush_error",
+            "preparation_adopt::tests::an_artifact_and_its_producer_must_match_each_observation",
+            "preparation_adopt::runtime::tests::positive_identifiers_are_unbounded_ascii_decimals_without_a_leading_zero",
+            "preparation_adopt::runtime::tests::platform_fields_allow_lowercase_digits_and_underscores_only",
+            "preparation_adopt::runtime::tests::text_keeps_strings_verbatim_and_uses_empty_only_for_absent_or_non_text_fields",
+            "preparation_adopt::runtime::tests::required_observations_preserve_the_supplied_diagnostic",
             "observer_io::tests::each_reply_ends_in_one_line_feed_before_its_flush",
             "observer_io::tests::short_json_and_line_feed_writes_stop_before_flush_and_keep_error_types",
             "observer_io::tests::non_string_log_is_an_observation_and_later_input_stays_unread",
