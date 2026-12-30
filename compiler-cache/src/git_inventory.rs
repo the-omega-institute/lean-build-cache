@@ -344,6 +344,79 @@ fn reply_from(out: std::process::Output) -> Reply {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Git<S:Decoder>:Sized{
+    spec fn invoked(self,program:Text,args:Seq<Text>,patterns:Seq<Text>)->(Self,Checked<S,Reply>);
+    fn output(&mut self,program:&str,args:&[&str],patterns:&[&str])->(r:Checked<S,Reply>)
+        ensures (*final(self),r)==old(self).invoked(program@,args.deep_view(),patterns.deep_view());
+}
+spec fn options(indexed:bool)->Seq<Text>{
+    let common=seq!["--no-optional-locks"@,"ls-files"@,"-z"@,"--full-name"@];
+    if indexed{common.push("--stage"@).push("--"@)}
+    else{common.push("--others"@).push("--exclude-standard"@).push("--"@)}
+}
+spec fn listed<S:Decoder,G:Git<S>>(git:G,paths:Table,patterns:Seq<Text>,indexed:bool,links:bool)
+    ->(G,Table,Checked<S,()>){
+    let (g,r)=git.invoked("git"@,options(indexed),patterns);
+    match r{
+        Err(e)=>(g,paths,Err(e)),
+        Ok(out)=>{
+            let (next,result)=received::<S>(paths,&out,indexed,links);
+            (g,next,result)
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Git<S: Decoder> {
+    fn output(&mut self, program: &str, args: &[&str], patterns: &[&str]) -> Checked<S, Reply>;
+}
+#[cfg(not(verus_keep_ghost))]
+impl Git<Native> for Native {
+    // verus-boundary 488830ead60a1b2802e0caf22e1e84f38969c7c43d18a5e4e5db1d329fb75e41 Use Command::output with the supplied arguments followed by the original patterns, retaining native spawn errors.
+    fn output(
+        &mut self,
+        program: &str,
+        args: &[&str],
+        patterns: &[&str],
+    ) -> Checked<Native, Reply> {
+        std::process::Command::new(program)
+            .args(args)
+            .args(patterns)
+            .output()
+            .map(reply_from)
+            .map_err(Into::into)
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(git),final(paths).deep_view(),r)==listed::<S,G>(*old(git),old(paths).deep_view(),patterns.deep_view(),indexed,links)
+))]
+fn list<S: Decoder, G: Git<S>>(
+    git: &mut G,
+    paths: &mut Paths,
+    patterns: &[&str],
+    indexed: bool,
+    links: bool,
+) -> Checked<S, ()> {
+    let mut args = vec!["--no-optional-locks", "ls-files", "-z", "--full-name"];
+    if indexed {
+        args.push("--stage")
+    } else {
+        args.push("--others");
+        args.push("--exclude-standard")
+    }
+    args.push("--");
+    let flags = args.as_slice();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::assert_seqs_equal!(args.deep_view(),options(indexed));
+        vstd::assert_seqs_equal!(flags.deep_view(),args.deep_view());
+    }
+    let out = git.output("git", flags, patterns)?;
+    receive::<S>(paths, &out, indexed, links)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub fn inventory(
     patterns: &[&str],
@@ -359,15 +432,7 @@ pub fn inventory(
     }
     let mut paths = std::collections::BTreeMap::new();
     for indexed in [true, false] {
-        let mut git = Command::new("git");
-        git.args(["--no-optional-locks", "ls-files", "-z", "--full-name"]);
-        if indexed {
-            git.arg("--stage");
-        } else {
-            git.args(["--others", "--exclude-standard"]);
-        }
-        let output = git.arg("--").args(patterns).output()?;
-        receive::<Native>(&mut paths, &reply_from(output), indexed, allow_links)?;
+        list::<Native, _>(&mut Native, &mut paths, patterns, indexed, allow_links)?;
     }
     Ok(paths)
 }
@@ -567,5 +632,95 @@ mod tests {
         assert!(paths.is_empty());
         receive::<Native>(&mut paths, &reply(true, b"ok\0"), false, false).unwrap();
         assert!(paths.contains_key("ok"));
+    }
+    #[derive(Default)]
+    struct Mock {
+        calls: Vec<Vec<String>>,
+        replies: std::collections::VecDeque<Checked<Native, Reply>>,
+    }
+    impl Git<Native> for Mock {
+        fn output(
+            &mut self,
+            program: &str,
+            args: &[&str],
+            patterns: &[&str],
+        ) -> Checked<Native, Reply> {
+            assert_eq!(program, "git");
+            self.calls
+                .push(args.iter().chain(patterns).map(|s| s.to_string()).collect());
+            self.replies.pop_front().expect("unexpected Git command")
+        }
+    }
+    #[test]
+    fn listing_preserves_mode_specific_flags_and_literal_pattern_order() {
+        let mut git = Mock::default();
+        git.replies.push_back(Ok(reply(true, b"100755 x 0\tA\0")));
+        git.replies.push_back(Ok(reply(true, b"A\0Z\0")));
+        let patterns = ["-a", "name with spaces", ":(glob)Meta/*", "-a", ""];
+        let mut paths = Paths::new();
+        list::<Native, _>(&mut git, &mut paths, &patterns, true, false).unwrap();
+        list::<Native, _>(&mut git, &mut paths, &patterns, false, false).unwrap();
+        assert_eq!(
+            git.calls[0],
+            [
+                "--no-optional-locks",
+                "ls-files",
+                "-z",
+                "--full-name",
+                "--stage",
+                "--",
+                "-a",
+                "name with spaces",
+                ":(glob)Meta/*",
+                "-a",
+                ""
+            ]
+        );
+        assert_eq!(
+            git.calls[1],
+            [
+                "--no-optional-locks",
+                "ls-files",
+                "-z",
+                "--full-name",
+                "--others",
+                "--exclude-standard",
+                "--",
+                "-a",
+                "name with spaces",
+                ":(glob)Meta/*",
+                "-a",
+                ""
+            ]
+        );
+        assert_eq!(paths["A"].as_deref(), Some("100755"));
+        assert_eq!(paths["Z"], None);
+    }
+    #[test]
+    fn listing_keeps_the_separator_for_no_patterns_and_propagates_spawn_errors() {
+        let mut git = Mock::default();
+        git.replies.push_back(Err(std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied,
+        )
+        .into()));
+        let mut paths = Paths::new();
+        let e = list::<Native, _>(&mut git, &mut paths, &[], false, false).unwrap_err();
+        assert_eq!(
+            e.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            git.calls[0],
+            [
+                "--no-optional-locks",
+                "ls-files",
+                "-z",
+                "--full-name",
+                "--others",
+                "--exclude-standard",
+                "--"
+            ]
+        );
+        assert!(paths.is_empty());
     }
 }
