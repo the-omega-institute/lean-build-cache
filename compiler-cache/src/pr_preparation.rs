@@ -81,6 +81,70 @@ pub mod runtime {
         "target_ref",
     ];
 
+    #[derive(Clone, Copy)]
+    enum Component {
+        Owner,
+        Project,
+        Integration,
+        Number,
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn permitted(kind:Component,b:u8,first:bool)->bool{
+        let digit=48<=b<=57;
+        let alnum=digit || 65<=b<=90 || 97<=b<=122;
+        match kind{
+            Component::Owner=>alnum||(!first&&b==45),
+            Component::Project=>alnum||b==45||b==46||b==95,
+            Component::Integration=>alnum||b==45||b==46||b==95||b==47,
+            Component::Number=>digit&&(!first||b!=48),
+        }
+    }
+
+    spec fn component_ok(kind:Component,value:&str)->bool{
+        value.spec_bytes().len()>0 &&
+        (kind==Component::Project ==> value@!="."@ && value@!=".."@) &&
+        forall|i:int| 0<=i<value.spec_bytes().len() ==> permitted(kind,#[trigger] value.spec_bytes()[i],i==0)
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==component_ok(kind,value),))]
+    fn component(kind: Component, value: &str) -> bool {
+        let bytes = value.as_bytes();
+        if bytes.is_empty() {
+            return false;
+        }
+        if let Component::Project = kind {
+            if value == "." || value == ".." {
+                return false;
+            }
+        }
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant bytes@==value.spec_bytes(), 0<bytes.len(), i<=bytes.len(),
+                kind==Component::Project ==> value@!="."@ && value@!=".."@,
+                forall|j:int|0<=j<i ==> permitted(kind,#[trigger] bytes@[j],j==0),
+            decreases bytes.len()-i,
+        ))]
+        while i < bytes.len() {
+            let b = bytes[i];
+            let digit = b'0' <= b && b <= b'9';
+            let alnum = digit || (b'A' <= b && b <= b'Z') || (b'a' <= b && b <= b'z');
+            let ok = match kind {
+                Component::Owner => alnum || (i > 0 && b == b'-'),
+                Component::Project => alnum || b == b'-' || b == b'.' || b == b'_',
+                Component::Integration => alnum || b == b'-' || b == b'.' || b == b'_' || b == b'/',
+                Component::Number => digit && (i > 0 || b != b'0'),
+            };
+            if !ok {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(!component_ok(kind,value));}
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
     #[cfg(not(verus_keep_ghost))]
     fn require(value: bool, diagnostic: &'static str) -> Outcome<()> {
         if value {
@@ -101,21 +165,12 @@ pub mod runtime {
         let repo = source["repository"].as_str().ok_or("invalid repository")?;
         let (org, project) = repo.split_once('/').ok_or("invalid repository")?;
         require(
-            org.as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphanumeric)
-                && org.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && !matches!(project, "" | "." | "..")
-                && project
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b)),
+            component(Component::Owner, org) && component(Component::Project, project),
             "invalid repository",
         )?;
         for field in ["pr", "source_run", "source_attempt"] {
             let number = source[field].as_str().unwrap_or("");
-            if !matches!(number.as_bytes().first(), Some(b'1'..=b'9'))
-                || !number.bytes().all(|b| b.is_ascii_digit())
-            {
+            if !component(Component::Number, number) {
                 return Err(format!("invalid {field}").into());
             }
         }
@@ -129,12 +184,9 @@ pub mod runtime {
         let branch = reference.strip_prefix("refs/heads/").unwrap_or("");
         require(
             branch == crate::publication_policy::BRANCH
-                || branch.strip_prefix("integration-").is_some_and(|suffix| {
-                    !suffix.is_empty()
-                        && suffix
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
-                }),
+                || branch
+                    .strip_prefix("integration-")
+                    .is_some_and(|suffix| component(Component::Integration, suffix)),
             "target outside protected dev/integration scope",
         )?;
         let check = Command::new("git")
@@ -405,6 +457,47 @@ pub mod runtime {
                 (json!([1]), "1", false),
             ] {
                 assert_eq!(same_id(&value, expected), ok, "{value}");
+            }
+        }
+        #[test]
+        fn owner_project_and_integration_suffix_have_distinct_ascii_rules() {
+            use Component::*;
+            for value in ["A", "9", "x-Y", "Z-"] {
+                assert!(
+                    component(Owner, value)
+                        && component(Project, value)
+                        && component(Integration, value)
+                );
+            }
+            for value in ["", "a+", "a ", "aé", "a\n"] {
+                assert!(
+                    !component(Owner, value)
+                        && !component(Project, value)
+                        && !component(Integration, value)
+                );
+            }
+            for value in ["-", "-a", "a_b", ".a", "..."] {
+                assert!(
+                    !component(Owner, value)
+                        && component(Project, value)
+                        && component(Integration, value)
+                );
+            }
+            for value in [".", "..", "a/b", "/", "a//b"] {
+                assert!(
+                    !component(Owner, value)
+                        && !component(Project, value)
+                        && component(Integration, value)
+                );
+            }
+        }
+        #[test]
+        fn source_numbers_are_nonzero_ascii_text_without_a_machine_word_limit() {
+            for value in ["1", "10", "18446744073709551616", &"9".repeat(100)] {
+                assert!(component(Component::Number, value));
+            }
+            for value in ["", "0", "00", "09", "1β", "9 ", "+1", "3.0", "٥"] {
+                assert!(!component(Component::Number, value));
             }
         }
     }
