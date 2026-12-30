@@ -8664,6 +8664,169 @@ fn restore_line<V, E, C: ArchiveConsole<V, E>>(io: &mut C, result: Result<Option
     archive_line(io, line)
 }
 
+// The transfer can return a miss. A changed checkout takes precedence over
+// that miss, and the receipt must follow the exclusive hard link.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ArchiveFetch<V:ReleaseRow>:Sized {
+    type Arg;
+    type Path;
+    type Parent: ?Sized;
+    type Temp;
+    spec fn resolved(self,path:&Self::Arg,receipts:&Self::Arg)->(Self,RestoreResult<V,ResolvedArchive<V>>);
+    spec fn text(arg:&Self::Arg)->Option<&str>;
+    spec fn absolute(self,path:&Self::Arg)->(Self,RestoreResult<V,Self::Path>);
+    spec fn present(self,path:&Self::Path)->(Self,RestoreResult<V,bool>);
+    spec fn directory(path:&Self::Path)->Option<&Self::Parent>;
+    spec fn created(self,parent:&Self::Parent)->(Self,RestoreResult<V,Self::Temp>);
+    spec fn transferred(self,row:&V,temp:&Self::Temp)
+        ->(Self,RestoreResult<V,Option<(&'static str,Self::Path)>>);
+    spec fn checked(self,source:PathText)->(Self,RestoreResult<V,()>);
+    spec fn linked(self,payload:Self::Path,dest:Self::Path)->(Self,RestoreResult<V,()>);
+    spec fn printed(self,transport:PathText,digest:&V,size:&V)->Self;
+
+    fn resolve(&mut self,path:&Self::Arg,receipts:&Self::Arg)->(r:RestoreResult<V,ResolvedArchive<V>>)
+        ensures (*final(self),r)==old(self).resolved(path,receipts);
+    fn owner(arg:&Self::Arg)->(s:Option<&str>) ensures s==Self::text(arg);
+    fn row<'a>(rows:&'a V,key:&str)->(r:Option<&'a V>) ensures r==rows.item(key@);
+    fn destination(&mut self,path:&Self::Arg)->(r:RestoreResult<V,Self::Path>)
+        ensures (*final(self),r)==old(self).absolute(path);
+    fn exists(&mut self,path:&Self::Path)->(r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==old(self).present(path);
+    fn parent(path:&Self::Path)->(dir:Option<&Self::Parent>) ensures dir==Self::directory(path);
+    fn scratch(&mut self,parent:&Self::Parent)->(r:RestoreResult<V,Self::Temp>)
+        ensures (*final(self),r)==old(self).created(parent);
+    fn transfer(&mut self,row:&V,temp:&Self::Temp)->(r:RestoreResult<V,Option<(&'static str,Self::Path)>>)
+        ensures (*final(self),r)==old(self).transferred(row,temp);
+    fn checkout(&mut self,source:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).checked(source@);
+    fn link(&mut self,payload:Self::Path,dest:Self::Path)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).linked(payload,dest);
+    fn receipt(&mut self,transport:&str,digest:&V,size:&V)
+        ensures *final(self)==old(self).printed(transport@,digest,size);
+}
+
+spec fn fetched_file<V:ReleaseRow,I:ArchiveFetch<V>>(
+    io:I,row:&V,source:PathText,dest:I::Path,temp:&I::Temp,
+)->(I,RestoreResult<V,u8>) {
+    match io.transferred(row,temp) {
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(archive))=>match a.checked(source) {
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(()))=>match archive {
+                None=>(b,Ok(4u8)),
+                Some((transport,file))=>match b.linked(file,dest) {
+                    (c,Err(e))=>(c,Err(e)),
+                    (c,Ok(()))=>(c.printed(transport@,row.at("sha256"@),row.at("bytes"@)),Ok(0u8)),
+                }
+            }
+        }
+    }
+}
+
+spec fn fetch_target<V:ReleaseRow,I:ArchiveFetch<V>>(
+    io:I,row:&V,source:PathText,path:&I::Arg,
+)->(I,RestoreResult<V,u8>) {
+    match io.absolute(path) {
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(dest))=>match a.present(&dest) {
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(true))=>(b,Err(V::diagnostic("compiler archive destination exists"@))),
+            (b,Ok(false))=>match I::directory(&dest) {
+                None=>(b,Err(V::diagnostic("missing compiler archive directory"@))),
+                Some(parent)=>match b.created(parent) {
+                    (c,Err(e))=>(c,Err(e)),
+                    (c,Ok(temp))=>fetched_file(c,row,source,dest,&temp),
+                }
+            }
+        }
+    }
+}
+
+spec fn fetch_request<V:ReleaseRow,I:ArchiveFetch<V>>(
+    io:I,args:Seq<I::Arg>,
+)->(I,RestoreResult<V,u8>) {
+    if args.len()!=4 {
+        (io,Err(V::diagnostic("usage: fetch-compiler-archive PLAN RECEIPTS OWNER DESTINATION"@)))
+    } else {
+        match io.resolved(&args[0],&args[1]) {
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(plan))=>match I::text(&args[2]) {
+                None=>(a,Err(V::diagnostic("invalid archive owner"@))),
+                Some(key)=>match plan.rows.item(key@) {
+                    None=>(a,Err(V::diagnostic("unknown archive owner"@))),
+                    Some(row)=>fetch_target(a,row,plan.source@,&args[3]),
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ArchiveFetch<V: ReleaseRow> {
+    type Arg;
+    type Path;
+    type Parent: ?Sized;
+    type Temp;
+    fn resolve(&mut self, path: &Self::Arg, receipts: &Self::Arg) -> RestoreResult<V, ResolvedArchive<V>>;
+    fn owner(arg: &Self::Arg) -> Option<&str>;
+    fn row<'a>(rows: &'a V, key: &str) -> Option<&'a V>;
+    fn destination(&mut self, path: &Self::Arg) -> RestoreResult<V, Self::Path>;
+    fn exists(&mut self, path: &Self::Path) -> RestoreResult<V, bool>;
+    fn parent(path: &Self::Path) -> Option<&Self::Parent>;
+    fn scratch(&mut self, parent: &Self::Parent) -> RestoreResult<V, Self::Temp>;
+    fn transfer(&mut self, row: &V, temp: &Self::Temp) -> RestoreResult<V, Option<(&'static str, Self::Path)>>;
+    fn checkout(&mut self, source: &str) -> RestoreResult<V, ()>;
+    fn link(&mut self, payload: Self::Path, dest: Self::Path) -> RestoreResult<V, ()>;
+    fn receipt(&mut self, transport: &str, digest: &V, size: &V);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==fetch_request(*old(io),args@),
+    out matches Ok(code) ==> code==0 || code==4,
+))]
+fn fetch_archive<V: ReleaseRow, I: ArchiveFetch<V>>(
+    io: &mut I, args: &[I::Arg],
+) -> RestoreResult<V, u8> {
+    if args.len() != 4 {
+        return Err(V::problem("usage: fetch-compiler-archive PLAN RECEIPTS OWNER DESTINATION"));
+    }
+    let plan = io.resolve(&args[0], &args[1])?;
+    let Some(key) = I::owner(&args[2]) else { return Err(V::problem("invalid archive owner")) };
+    let Some(row) = I::row(&plan.rows, key) else { return Err(V::problem("unknown archive owner")) };
+    let dest = io.destination(&args[3])?;
+    if io.exists(&dest)? {
+        return Err(V::problem("compiler archive destination exists"));
+    }
+    let Some(parent) = I::parent(&dest) else { return Err(V::problem("missing compiler archive directory")) };
+    let temp = io.scratch(parent)?;
+    let result = io.transfer(row, &temp)?;
+    io.checkout(&plan.source)?;
+    let Some((transport, payload)) = result else { return Ok(4) };
+    io.link(payload, dest)?;
+    io.receipt(transport, row.get_field("sha256"), row.get_field("bytes"));
+    Ok(0)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+    match result {
+        Ok(c) => code==c && final(io).lines()==old(io).lines(),
+        Err(e) => code==failure && final(io).lines()==old(io).lines().push(Err(e)),
+    },
+))]
+fn fetch_status<V, E, T, C: ArchiveConsole<V, E>>(
+    io: &mut C, result: Result<T, E>, failure: T,
+) -> T {
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            io.stderr(error);
+            failure
+        }
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -18589,43 +18752,300 @@ pub mod runtime {
         assert_eq!(io.0, [Ok(Value::Null), Err(message.into())]);
     }
 
-    fn download(args: &[OsString]) -> Result<ExitCode> {
-        let [path, receipts, key, dest] = args else {
-            return Err("usage: fetch-compiler-archive PLAN RECEIPTS OWNER DESTINATION".into());
-        };
-        let resolved = archive_plan(path, receipts)?;
-        let row = resolved
-            .rows
-            .get(key.to_str().ok_or("invalid archive owner")?)
-            .ok_or("unknown archive owner")?;
-        let dest = std::path::absolute(dest)?;
-        if dest.try_exists()? {
-            return Err("compiler archive destination exists".into());
+    struct FetchFiles;
+
+    impl ArchiveFetch<Value> for FetchFiles {
+        type Arg = OsString;
+        type Path = PathBuf;
+        type Parent = std::path::Path;
+        type Temp = Scratch;
+        // verus-boundary aa3cc520f1192f08c80d532057c8f34809b0e2b46e77914b559acbfd06027f63 Read the original plan and receipts through archive_plan.
+        fn resolve(&mut self, path: &OsString, receipts: &OsString) -> Result<ArchivePlan> {
+            archive_plan(path, receipts)
         }
-        let parent = dest.parent().ok_or("missing compiler archive directory")?;
-        let scratch = Scratch::in_directory(parent)?;
-        let result = worker_archive(row, &scratch)?;
-        verify_checkout(&resolved.source)?;
-        let Some((transport, payload)) = result else {
-            return Ok(ExitCode::from(4));
-        };
-        // Keep publication atomic and never replace an existing destination.
-        fs::hard_link(payload, dest)?;
-        println!(
-            "{}",
-            json!({"source":transport,"sha256":row["sha256"],"bytes":row["bytes"]})
-        );
-        Ok(ExitCode::SUCCESS)
+        // verus-boundary e9d98043dcd44d452056e0d758b9a7d4253b97d892611efe0321d3a1d1d99e1f Borrow the native owner argument as UTF-8 when possible.
+        fn owner(arg: &OsString) -> Option<&str> {
+            arg.to_str()
+        }
+        // verus-boundary 7b5cd358b318d8dd9d60f8f30abbc138beb238c53a3c33bbc7ce3a315caa1bc1 Borrow the exact JSON owner entry, distinguishing null from an absent key.
+        fn row<'a>(rows: &'a Value, key: &str) -> Option<&'a Value> {
+            rows.get(key)
+        }
+        // verus-boundary 5474a790ba2b4b261ae6388d9fc833e7278211a0e6538555a0c634468059a7d8 Resolve the native destination argument to an absolute path.
+        fn destination(&mut self, path: &OsString) -> Result<PathBuf> {
+            Ok(std::path::absolute(path)?)
+        }
+        // verus-boundary 412509aadcce0553b598daf94c70841e4fabaaefab3ec927015176c89bc97190 Report native path existence or the original filesystem error.
+        fn exists(&mut self, path: &PathBuf) -> Result<bool> {
+            Ok(path.try_exists()?)
+        }
+        // verus-boundary a80db434cd4b0d8c9d9bf399932c919de308f5cce6e857352bb103912d70d3ff Borrow the directory containing the destination, when present.
+        fn parent(path: &PathBuf) -> Option<&std::path::Path> {
+            path.parent()
+        }
+        // verus-boundary 41f25eff8ad0f5b0e93971aa68ad7bbe66532c416a5edaa27bb8efb1a06e1fb8 Create the existing private Scratch directory in the supplied parent.
+        fn scratch(&mut self, parent: &std::path::Path) -> Result<Scratch> {
+            Scratch::in_directory(parent)
+        }
+        // verus-boundary 1547fdafd698ae13c1105e2882341062ac76c5ab3f83095a49f7d4625ac76d60 Use worker_archive to obtain a verified payload and its transport or a cache miss.
+        fn transfer(
+            &mut self,
+            row: &Value,
+            temp: &Scratch,
+        ) -> Result<Option<(&'static str, PathBuf)>> {
+            worker_archive(row, temp)
+        }
+        // verus-boundary 042c54f78bcd13a07d1a1761f604964e8cb2010d8348f9a31ac9b4b6726599b8 Run the existing checkout verification against the plan source.
+        fn checkout(&mut self, source: &str) -> Result<()> {
+            verify_checkout(source)
+        }
+        // verus-boundary 4c1c4e6d68f9bf80514817dbd1675a77b6d547610621a550fd09098df79b621d Create the destination hard link without replacing a concurrent writer.
+        fn link(&mut self, payload: PathBuf, dest: PathBuf) -> Result<()> {
+            Ok(fs::hard_link(payload, dest)?)
+        }
+        // verus-boundary 70c0e98e8c6905d38096ed4d88fdcf6993e0ec5b8e6ebf2335af7973000c3ed4 Print the supplied transport, SHA-256 and byte count as the original JSON line.
+        fn receipt(&mut self, transport: &str, digest: &Value, size: &Value) {
+            println!(
+                "{}",
+                json!({"source":transport,"sha256":digest,"bytes":size})
+            );
+        }
     }
 
+    // verus-boundary af1b560ac3ec2f893578d1f704e325422e3da707ed4777ba4a5d2dc2e921ced9 Bind the OS arguments and filesystem operations to fetch_archive and convert its byte to ExitCode.
+    fn download(args: &[OsString]) -> Result<ExitCode> {
+        fetch_archive(&mut FetchFiles, args).map(ExitCode::from)
+    }
+
+    // verus-boundary 7435c9e82c6b3c1cccd8e1062d6d7df0268e5795480953681f7edec39c3c3299 Forward the download result and native failure code to fetch_status with the existing diagnostic stream.
     pub fn fetch_command(args: &[OsString]) -> ExitCode {
-        match download(args) {
-            Ok(code) => code,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
+        fetch_status(&mut ArchiveStreams, download(args), ExitCode::FAILURE)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct FetchProbe {
+        log: ArchiveProbe,
+        source: Option<&'static str>,
+        race: Option<PathBuf>,
+    }
+
+    #[cfg(test)]
+    impl ArchiveFetch<Value> for FetchProbe {
+        type Arg = OsString;
+        type Path = PathBuf;
+        type Parent = std::path::Path;
+        type Temp = Scratch;
+        fn resolve(&mut self, path: &OsString, receipts: &OsString) -> Result<ArchivePlan> {
+            self.log.hit("plan")?;
+            assert_eq!(path, "plan");
+            assert_eq!(receipts, "receipts");
+            Ok(ArchivePlan {
+                source: "checkout".into(),
+                rows: json!({"owner":{"sha256":"digest","bytes":5},"null":null}),
+                dag: Value::Null,
+                owners: Value::Null,
+                fallbacks: Value::Null,
+            })
+        }
+        fn owner(arg: &OsString) -> Option<&str> {
+            FetchFiles::owner(arg)
+        }
+        fn row<'a>(rows: &'a Value, key: &str) -> Option<&'a Value> {
+            FetchFiles::row(rows, key)
+        }
+        fn destination(&mut self, path: &OsString) -> Result<PathBuf> {
+            self.log.hit("absolute")?;
+            FetchFiles.destination(path)
+        }
+        fn exists(&mut self, path: &PathBuf) -> Result<bool> {
+            self.log.hit("exists")?;
+            FetchFiles.exists(path)
+        }
+        fn parent(path: &PathBuf) -> Option<&std::path::Path> {
+            FetchFiles::parent(path)
+        }
+        fn scratch(&mut self, parent: &std::path::Path) -> Result<Scratch> {
+            self.log.hit("scratch")?;
+            FetchFiles.scratch(parent)
+        }
+        fn transfer(
+            &mut self,
+            row: &Value,
+            temp: &Scratch,
+        ) -> Result<Option<(&'static str, PathBuf)>> {
+            self.log.hit("transfer")?;
+            if row.is_null() {
+                return Err("invalid row".into());
+            }
+            assert_eq!(row, &json!({"sha256":"digest","bytes":5}));
+            let path = temp.0.join("archive");
+            fs::write(&path, b"bytes")?;
+            Ok(self.source.map(|name| (name, path)))
+        }
+        fn checkout(&mut self, source: &str) -> Result<()> {
+            self.log.hit("checkout")?;
+            assert_eq!(source, "checkout");
+            if let Some(path) = &self.race {
+                fs::write(path, b"concurrent")?;
+            }
+            Ok(())
+        }
+        fn link(&mut self, payload: PathBuf, dest: PathBuf) -> Result<()> {
+            self.log.hit("link")?;
+            FetchFiles.link(payload, dest)
+        }
+        fn receipt(&mut self, transport: &str, digest: &Value, size: &Value) {
+            self.log.calls.push("receipt");
+            self.log.result = Some(json!([transport, digest, size]));
+        }
+    }
+
+    #[test]
+    fn worker_archive_fetch_first_error_and_owner() -> Result<()> {
+        use std::os::unix::ffi::OsStringExt;
+        let root = Scratch::named(&env::temp_dir(), "fetch-errors")?;
+        let dest = root.0.join("dest");
+        let mut args = [
+            "plan".into(),
+            "receipts".into(),
+            OsString::from_vec(vec![0xff]),
+            dest.clone().into_os_string(),
+            "extra".into(),
+        ];
+        let mut io = FetchProbe::default();
+        for n in [0, 1, 2, 3, 5] {
+            assert_eq!(
+                fetch_archive(&mut io, &args[..n]).unwrap_err().to_string(),
+                "usage: fetch-compiler-archive PLAN RECEIPTS OWNER DESTINATION"
+            );
+        }
+        assert!(io.log.calls.is_empty());
+        for (fail, expected) in [(Some("plan"), "plan"), (None, "invalid archive owner")] {
+            io.log.calls.clear();
+            io.log.fail = fail;
+            assert_eq!(
+                fetch_archive(&mut io, &args[..4]).unwrap_err().to_string(),
+                expected
+            );
+            assert_eq!(io.log.calls, ["plan"]);
+        }
+        let steps = [
+            "plan", "absolute", "exists", "scratch", "transfer", "checkout", "link",
+        ];
+        for (name, count, message) in [
+            ("missing", 1, "unknown archive owner"),
+            ("null", 5, "invalid row"),
+        ] {
+            io.log.calls.clear();
+            args[2] = name.into();
+            assert_eq!(
+                fetch_archive(&mut io, &args[..4]).unwrap_err().to_string(),
+                message
+            );
+            assert_eq!(io.log.calls, steps[..count]);
+        }
+        args[2] = "owner".into();
+        io.source = Some("actions-cache");
+        for (i, &fail) in steps.iter().enumerate() {
+            io.log.calls.clear();
+            io.log.fail = Some(fail);
+            let err = fetch_archive(&mut io, &args[..4]).unwrap_err();
+            assert_eq!(err.to_string(), fail);
+            assert_eq!(io.log.calls, steps[..=i]);
+            assert!(io.log.result.is_none());
+            assert!(fs::read_dir(&root.0)?.next().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_fetch_checkout_and_collision() -> Result<()> {
+        let root = Scratch::named(&env::temp_dir(), "fetch-checkout")?;
+        let dest = root.0.join("dest");
+        let args = [
+            "plan".into(),
+            "receipts".into(),
+            "owner".into(),
+            dest.clone().into_os_string(),
+        ];
+        for fail in [None, Some("checkout")] {
+            let mut io = FetchProbe::default();
+            io.log.fail = fail;
+            let mut messages = ArchiveLines::default();
+            let result = fetch_archive(&mut io, &args);
+            let code = fetch_status(&mut messages, result, 1);
+            assert_eq!(
+                io.log.calls,
+                [
+                    "plan", "absolute", "exists", "scratch", "transfer", "checkout"
+                ]
+            );
+            assert!(io.log.result.is_none());
+            assert!(fs::read_dir(&root.0)?.next().is_none());
+            if let Some(error) = fail {
+                assert_eq!(code, 1);
+                assert_eq!(messages.0, [Err(error.into())]);
+            } else {
+                assert_eq!(code, 4);
+                assert!(messages.0.is_empty());
             }
         }
+        let mut io = FetchProbe {
+            source: Some("actions-cache"),
+            race: Some(dest.clone()),
+            ..FetchProbe::default()
+        };
+        let err = fetch_archive(&mut io, &args).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(io.log.calls.last(), Some(&"link"));
+        io.log.calls.clear();
+        assert_eq!(
+            fetch_archive(&mut io, &args).unwrap_err().to_string(),
+            "compiler archive destination exists"
+        );
+        assert_eq!(io.log.calls, ["plan", "absolute", "exists"]);
+        assert!(io.log.result.is_none());
+        assert_eq!(fs::read(dest)?, b"concurrent");
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_fetch_link_before_receipt() -> Result<()> {
+        let root = Scratch::named(&env::temp_dir(), "fetch-success")?;
+        for source in ["github-release", "actions-cache"] {
+            let dest = root.0.join(source);
+            let args = [
+                "plan".into(),
+                "receipts".into(),
+                "owner".into(),
+                dest.clone().into_os_string(),
+            ];
+            let mut io = FetchProbe {
+                source: Some(source),
+                ..FetchProbe::default()
+            };
+            let mut messages = ArchiveLines::default();
+            assert_eq!(
+                fetch_status(&mut messages, fetch_archive(&mut io, &args), 1),
+                0
+            );
+            assert!(messages.0.is_empty());
+            assert_eq!(
+                io.log.calls,
+                [
+                    "plan", "absolute", "exists", "scratch", "transfer", "checkout", "link",
+                    "receipt"
+                ]
+            );
+            assert_eq!(io.log.result, Some(json!([source, "digest", 5])));
+            assert_eq!(fs::read(dest)?, b"bytes");
+        }
+        assert_eq!(fs::read_dir(&root.0)?.count(), 2);
+        Ok(())
     }
 
     pub(crate) fn coherent_units(
