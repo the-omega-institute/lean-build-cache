@@ -931,6 +931,126 @@ fn packaged_install<C: Console>(c: &mut C, args: &[C::Arg]) -> C::Code {
     install_base(c, rest, Some(m))
 }
 
+const PREPARE_USAGE: &str = "usage: prepare-sparse-base MODE";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Prepare:Console{
+    type Cmd;
+    type Term;
+    spec fn created(name:&str)->Self::Cmd;
+    spec fn extended(cmd:Self::Cmd,args:Seq<&str>)->Self::Cmd;
+    spec fn added(cmd:Self::Cmd,path:&Self::Path)->Self::Cmd;
+    spec fn current(&self)->Result<Self::Path,Self::Error>;
+    spec fn terminated(self,cmd:Self::Cmd)->(Self,Result<Self::Term,Self::Error>);
+    spec fn number(status:&Self::Term)->Option<i32>;
+    spec fn signal_of(status:&Self::Term)->Option<i32>;
+    spec fn error_line(self,name:Seq<char>,err:Self::Error)->Self;
+    fn command(name:&str)->(c:Self::Cmd) ensures c==Self::created(name);
+    fn args(c:&mut Self::Cmd,args:&[&str]) ensures *final(c)==Self::extended(*old(c),args@);
+    fn path(c:&mut Self::Cmd,p:&Self::Path) ensures *final(c)==Self::added(*old(c),p);
+    fn current_exe(&self)->(r:Result<Self::Path,Self::Error>) ensures r==self.current();
+    fn status(&mut self,cmd:Self::Cmd)->(r:Result<Self::Term,Self::Error>)
+        ensures (*final(self),r)==old(self).terminated(cmd);
+    fn code(s:&Self::Term)->(n:Option<i32>) ensures n==Self::number(s);
+    // Unix wait status has a bounded signal number. Only representability
+    // of the original 128 + signal expression is needed.
+    fn signal(s:&Self::Term)->(n:Option<i32>)
+        ensures n==Self::signal_of(s), n matches Some(k) ==> k<=i32::MAX-128;
+    fn prepare_error(&mut self,name:&str,e:Self::Error)
+        ensures *final(self)==old(self).error_line(name@,e);
+}
+spec fn sparse_cmd<C:Prepare>(env:&C,mode:&str)->Result<C::Cmd,C::Error>{
+    let cmd=C::extended(C::created("python3"),seq!["-I","-B","-c",C::source(),"prepare",mode]);
+    match packaged(env){
+        Err(e)=>Err(e),
+        Ok(dir)=>match env.current(){
+            Err(e)=>Err(e),
+            Ok(path)=>Ok(C::added(C::added(cmd,&dir),&path))
+        }
+    }
+}
+spec fn sparse_status<C:Prepare>(s:&C::Term)->u8{
+    match C::number(s){
+        Some(code)=>code as u8,
+        None=>match C::signal_of(s){None=>128u8,Some(k)=>(128+k) as u8},
+    }
+}
+spec fn prepared_sparse<C:Prepare>(c:C,args:Seq<C::Arg>)->(C,C::Code){
+    match (if args.len()==1{mode_of(args[0])}else{None}){
+        None=>(c.printed_usage(PREPARE_USAGE@),C::exit_code(2u8)),
+        Some(m)=>{
+            let (after,r)=match sparse_cmd(&c,m){
+                Err(e)=>(c,Err(e)),
+                Ok(cmd)=>c.terminated(cmd),
+            };
+            match r{
+                Err(e)=>(after.error_line("prepare-sparse-base"@,e),C::exit_code(2u8)),
+                Ok(s)=>(after,C::exit_code(sparse_status::<C>(&s))),
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Prepare: Console {
+    type Cmd;
+    type Term;
+    fn command(name: &str) -> Self::Cmd;
+    fn args(c: &mut Self::Cmd, args: &[&str]);
+    fn path(c: &mut Self::Cmd, p: &Self::Path);
+    fn current_exe(&self) -> Result<Self::Path, Self::Error>;
+    fn status(&mut self, cmd: Self::Cmd) -> Result<Self::Term, Self::Error>;
+    fn code(s: &Self::Term) -> Option<i32>;
+    fn signal(s: &Self::Term) -> Option<i32>;
+    fn prepare_error(&mut self, name: &str, e: Self::Error);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==sparse_cmd(c,mode),))]
+fn sparse_command<C: Prepare>(c: &C, mode: &str) -> Result<C::Cmd, C::Error> {
+    let mut command = C::command("python3");
+    C::args(
+        &mut command,
+        &["-I", "-B", "-c", C::script(), "prepare", mode],
+    );
+    C::path(&mut command, &packaged_inputs(c)?);
+    C::path(&mut command, &c.current_exe()?);
+    Ok(command)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==sparse_status::<C>(s),))]
+fn status_code<C: Prepare>(s: &C::Term) -> u8 {
+    if let Some(code) = C::code(s) {
+        return code as u8;
+    }
+    let signal = match C::signal(s) {
+        Some(n) => n,
+        None => 0,
+    };
+    (128 + signal) as u8
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(c),out)==prepared_sparse(*old(c),args@),
+))]
+fn prepare_sparse_entry<C: Prepare>(c: &mut C, args: &[C::Arg]) -> C::Code {
+    let Some(m) = (if args.len() == 1 {
+        mode(&args[0])
+    } else {
+        None
+    }) else {
+        c.usage(PREPARE_USAGE);
+        return C::exit(2);
+    };
+    let result = match sparse_command(c, m) {
+        Ok(cmd) => c.status(cmd),
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(s) => C::exit(status_code::<C>(&s)),
+        Err(e) => {
+            c.prepare_error("prepare-sparse-base", e);
+            C::exit(2)
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{
     check_marker, install, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
@@ -1120,36 +1240,46 @@ mod runtime {
         ExitCode::from(super::marker_status(args, |message| println!("{message}")))
     }
 
-    fn sparse_command(mode: &str) -> Result<Command> {
-        let mut command = Command::new("python3");
-        command
-            .args(["-I", "-B", "-c", super::observer_script(), "prepare", mode])
-            .arg(super::packaged_inputs(&Native)?)
-            .arg(std::env::current_exe()?);
-        Ok(command)
+    impl super::Prepare for Native {
+        type Cmd = Command;
+        type Term = std::process::ExitStatus;
+        // verus-boundary 0741b0a6eb09b583b7ea33f1dcf87a53881bd8287312b6cf4b074dc000f12f76 Forward the program name to Command::new.
+        fn command(name: &str) -> Command {
+            Command::new(name)
+        }
+        // verus-boundary 3b20c117cdaf05f307a3030677415db71b994a06d6b3dcbbaf2a8f122e212132 Append the supplied arguments via Command::args.
+        fn args(c: &mut Command, args: &[&str]) {
+            c.args(args);
+        }
+        // verus-boundary 9abe9ecc01c1267bf7c63d413a9682dab9d6582129f971d668097900d7c101c6 Forward the supplied OS path to Command::arg.
+        fn path(c: &mut Command, p: &PathBuf) {
+            c.arg(p);
+        }
+        // verus-boundary 9ea103f63e8b90d1cbffb243a0fbac7c072419997b0be69f1250aebc86f9a09f Observe the separate current_exe lookup for the final argument.
+        fn current_exe(&self) -> Result<PathBuf> {
+            Ok(std::env::current_exe()?)
+        }
+        // verus-boundary 98e6474005291851164b1c3b83f23944ea5b30d5b809b33fee88a9cc728253c1 Run Command::status and return the OS result.
+        fn status(&mut self, mut cmd: Command) -> Result<Self::Term> {
+            Ok(cmd.status()?)
+        }
+        // verus-boundary c58f19460a7e21f24dc7556bcd29b365aa88ee6cf9de4f0ecf1a0a7adb68c71e Read the native ExitStatus::code.
+        fn code(s: &Self::Term) -> Option<i32> {
+            s.code()
+        }
+        // verus-boundary b11f979aba08c3bcf2540d1d193d3778f6aafc97aceca58633eface7fa6d01da Read the bounded Unix signal number, for which 128 plus the signal fits i32.
+        fn signal(s: &Self::Term) -> Option<i32> {
+            s.signal()
+        }
+        // verus-boundary c11a7d9a69e2e110829f5e1202af4c2041079ca4874076b7f52e2038e1ba554f Format the supplied command name and error on stderr.
+        fn prepare_error(&mut self, name: &str, e: Self::Error) {
+            eprintln!("{name}: {e}");
+        }
     }
 
+    // verus-boundary 611aa8b1327b697ca936cb31ad70305dd9ba902dc9f82001ed218c87d5f1f7a2 Forward unmodified arguments to prepare_sparse_entry with the native context.
     pub fn prepare_sparse(args: &[OsString]) -> ExitCode {
-        let mode = match args {
-            [mode] if mode == "production" => "production",
-            [mode] if mode == "verification" => "verification",
-            _ => {
-                eprintln!("usage: prepare-sparse-base MODE");
-                return ExitCode::from(2);
-            }
-        };
-        let result = sparse_command(mode).and_then(|mut command| {
-            let status = command.status()?;
-            Ok(ExitCode::from(
-                status
-                    .code()
-                    .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8,
-            ))
-        });
-        result.unwrap_or_else(|error| {
-            eprintln!("prepare-sparse-base: {error}");
-            ExitCode::from(2)
-        })
+        super::prepare_sparse_entry(&mut Native, args)
     }
 
     pub fn prepare_release(args: &[OsString]) -> ExitCode {
@@ -1192,7 +1322,7 @@ mod runtime {
                 checkout == driver,
                 profile.join("mise.toml").is_file(),
             ) {
-                PrepareRoute::Sparse => sparse_command(mode)?,
+                PrepareRoute::Sparse => super::sparse_command(&Native, mode)?,
                 PrepareRoute::Verified => {
                     let mut command = Command::new("mise");
                     command
@@ -1363,6 +1493,112 @@ mod runtime {
                     output: Vec::new(),
                     failure,
                 }
+            }
+        }
+        #[derive(Default)]
+        struct Launch {
+            args: Vec<String>,
+            env: Vec<(String, String)>,
+        }
+        impl crate::sparse_base::Prepare for Process {
+            type Cmd = Launch;
+            type Term = (Option<i32>, Option<i32>);
+            fn command(name: &str) -> Launch {
+                Launch {
+                    args: vec![name.to_owned()],
+                    ..Launch::default()
+                }
+            }
+            fn args(cmd: &mut Launch, args: &[&str]) {
+                cmd.args.extend(args.iter().map(|s| s.to_string()));
+            }
+            fn path(cmd: &mut Launch, p: &Self::Path) {
+                cmd.args.push(p.to_str().unwrap().into());
+            }
+            fn current_exe(&self) -> Result<Self::Path> {
+                if self.failure == "second" {
+                    Err("second executable".into())
+                } else {
+                    Ok("/new/bin/publication".into())
+                }
+            }
+            fn status(&mut self, cmd: Launch) -> Result<Self::Term> {
+                self.args = cmd.args;
+                self.trace.push("status");
+                match self.failure {
+                    "status" => Err("status failed".into()),
+                    "signal" => Ok((None, Some(9))),
+                    "missing" => Ok((None, None)),
+                    _ => Ok((Some(7), None)),
+                }
+            }
+            fn code(s: &Self::Term) -> Option<i32> {
+                s.0
+            }
+            fn signal(s: &Self::Term) -> Option<i32> {
+                assert!(s.0.is_none());
+                s.1
+            }
+            fn prepare_error(&mut self, name: &str, e: Self::Error) {
+                self.trace.push("prepare error");
+                self.args.push(format!("{name}: {e}"));
+            }
+        }
+        #[test]
+        fn sparse_prepare_preserves_both_executable_reads_and_unix_status() {
+            for (failure, code) in [("", 7), ("signal", 137), ("missing", 128), ("status", 2)] {
+                let mut p = Process::new(b"", failure);
+                assert_eq!(
+                    crate::sparse_base::prepare_sparse_entry(&mut p, &["verification".into()]),
+                    code
+                );
+                assert_eq!(
+                    &p.args[..9],
+                    [
+                        "python3",
+                        "-I",
+                        "-B",
+                        "-c",
+                        "observer",
+                        "prepare",
+                        "verification",
+                        "/prefix/bin/../lib/publication/tools/scripts/worktree",
+                        "/new/bin/publication"
+                    ]
+                );
+                if failure == "status" {
+                    assert_eq!(p.args[9], "prepare-sparse-base: status failed");
+                    assert_eq!(p.trace, ["status", "prepare error"]);
+                } else {
+                    assert_eq!(p.trace, ["status"]);
+                    assert_eq!(p.args.len(), 9);
+                }
+            }
+        }
+        #[test]
+        fn sparse_prepare_stops_before_status_on_invalid_mode_or_path() {
+            for args in [
+                vec![],
+                vec!["dev".into()],
+                vec!["production".into(), "extra".into()],
+            ] {
+                let mut p = Process::new(b"", "exe");
+                assert_eq!(crate::sparse_base::prepare_sparse_entry(&mut p, &args), 2);
+                assert_eq!(p.trace, ["usage"]);
+                assert_eq!(p.args, ["usage: prepare-sparse-base MODE"]);
+            }
+            for (failure, msg) in [
+                ("exe", "no executable"),
+                ("parent", "missing compiler publication binary directory"),
+                ("second", "second executable"),
+            ] {
+                let mut p = Process::new(b"", failure);
+                assert_eq!(
+                    crate::sparse_base::prepare_sparse_entry(&mut p, &["production".into()]),
+                    2
+                );
+                assert_eq!(p.trace, ["prepare error"]);
+                assert_eq!(p.args, [format!("prepare-sparse-base: {msg}")]);
             }
         }
         impl crate::sparse_base::Console for Process {
