@@ -176,6 +176,230 @@ fn address_bytes<'a>(name: &'a [u8], prefix: &[u8], suffix: &[u8]) -> Option<&'a
     }
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+enum Asset<'a, T> {
+    Unrelated,
+    BadCatalog,
+    Catalog(T),
+    Unit(&'a str),
+}
+
+// A failed catalog must not fall through to a unit or trigger another read.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires load.requires(()),
+    ensures match out {
+        Asset::Unrelated=>catalog is None && archive is None,
+        Asset::BadCatalog=>catalog is Some && !(catalog.unwrap().spec_bytes()==sha.spec_bytes() &&
+            digest_bytes(catalog.unwrap().spec_bytes()) && 0<bytes<=134217728),
+        Asset::Catalog(v)=>catalog is Some && catalog.unwrap().spec_bytes()==sha.spec_bytes() &&
+            digest_bytes(catalog.unwrap().spec_bytes()) && 0<bytes<=134217728 && load.ensures((),v),
+        Asset::Unit(id)=>catalog is None && archive==Some(id),
+    },
+))]
+fn asset<'a, T, F: FnOnce() -> T>(
+    catalog: Option<&str>,
+    archive: Option<&'a str>,
+    sha: &str,
+    bytes: u64,
+    load: F,
+) -> Asset<'a, T> {
+    if let Some(id) = catalog {
+        if !catalog_address(id.as_bytes(), sha.as_bytes(), bytes) {
+            return Asset::BadCatalog;
+        }
+        return Asset::Catalog(load());
+    }
+    match archive {
+        Some(id) => Asset::Unit(id),
+        None => Asset::Unrelated,
+    }
+}
+
+type Catalogs<'a> = Vec<(&'a str, u64)>;
+type Seen<'a> = std::collections::BTreeSet<&'a str>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Listing:Sized{
+    spec fn identifier(&self)->Option<&str>;
+    spec fn checksum(&self)->Option<&str>;
+    spec fn length(&self)->u64;
+    spec fn keys(seen:&Seen)->Set<Seq<char>>;
+    fn fields(&self)->(out:(Option<&str>,Option<&str>,u64)) ensures out==(self.identifier(),self.checksum(),self.length());
+    fn start<'a>()->(out:Seen<'a>) ensures Self::keys(&out)==Set::<Seq<char>>::empty();
+    fn mark<'a>(seen:&mut Seen<'a>,id:&'a str)->(out:bool)
+        ensures out==!Self::keys(old(seen)).contains(id@),Self::keys(final(seen))==Self::keys(old(seen)).insert(id@);
+}
+spec fn ordered<T:Listing>(rows:Seq<T>,seen:Set<Seq<char>>,out:Seq<(&str,u64)>)->Result<Seq<(&str,u64)>,&'static str>
+    decreases rows.len()
+{
+    if rows.len()==0 {Ok(out)}
+    else{
+        let item=rows[0];
+        if item.identifier() is None {Err("invalid catalog id")}
+        else if item.checksum() is None {Err("invalid catalog digest")}
+        else{
+            let id=item.identifier().unwrap();
+            let sha=item.checksum().unwrap();
+            if !digest_bytes(id.spec_bytes()) || id.spec_bytes()!=sha.spec_bytes() || !(0<item.length()<=134217728){
+                Err("invalid compiler cache catalog")
+            } else {
+                ordered(rows.drop_first(),seen.insert(id@),if seen.contains(id@){out}else{out.push((id,item.length()))})
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Listing: Sized {
+    fn fields(&self) -> (Option<&str>, Option<&str>, u64);
+    fn start<'a>() -> Seen<'a>;
+    fn mark<'a>(seen: &mut Seen<'a>, id: &'a str) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    ordered(rows@,Set::empty(),Seq::empty())==match out{Err(e)=>Err(e),Ok(v)=>Ok(v@)},
+))]
+fn catalog_order<T: Listing>(rows: &[T]) -> Result<Catalogs<'_>, &'static str> {
+    let mut seen = T::start();
+    let mut out = Vec::new();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(rows@.skip(0)==rows@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(),
+         ordered(rows@.skip(i as int),T::keys(&seen),out@)==ordered(rows@,Set::empty(),Seq::empty()),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(rows@.skip(i as int)[0]==rows@[i as int]);
+            assert(rows@.skip(i as int).drop_first()==rows@.skip(i+1));
+        }
+        let (id, sha, size) = rows[i].fields();
+        let Some(id) = id else {
+            return Err("invalid catalog id");
+        };
+        let Some(sha) = sha else {
+            return Err("invalid catalog digest");
+        };
+        if !catalog_address(id.as_bytes(), sha.as_bytes(), size) {
+            return Err("invalid compiler cache catalog");
+        }
+        if T::mark(&mut seen, id) {
+            out.push((id, size));
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Reader<T,E>{
+    spec fn calls(&self)->Seq<(Seq<char>,u64,Result<Option<T>,E>)>;
+    fn read(&mut self,id:&str,size:u64)->(out:Result<Option<T>,E>)
+        ensures final(self).calls()==old(self).calls().push((id@,size,out));
+}
+
+spec fn fetched<T,E>(items:Seq<(&str,u64)>,calls:Seq<(Seq<char>,u64,Result<Option<T>,E>)>,values:Seq<T>,initial:Seq<T>)->bool
+    decreases items.len()
+{
+    if items.len()==0 {calls.len()==0 && values==initial}
+    else {
+        let request=items[0];
+        calls.len()>0 && calls.last().0==request.0@ && calls.last().1==request.1 &&
+        match calls.last().2{
+            Err(_)=>false,
+            Ok(None)=>fetched(items.drop_first(),calls.drop_last(),values,initial),
+            Ok(Some(value))=>values.len()>0 && values.last()==value && fetched(items.drop_first(),calls.drop_last(),values.drop_last(),initial),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Reader<T, E> {
+    fn read(&mut self, id: &str, size: u64) -> Result<Option<T>, E>;
+}
+
+// Catalogs are read newest first. Eviction skips just that entry, while
+// transport or decoding errors stop at the original failing read.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    final(reader).calls().take(old(reader).calls().len() as int)==old(reader).calls(),
+    ({
+        let calls=final(reader).calls().skip(old(reader).calls().len() as int);
+        match out {
+            Ok(())=>calls.len()==items.len() && fetched(items@,calls,final(values)@,old(values)@),
+            Err(e)=>exists |i:int| #![auto] 0<=i<items.len() && calls.len()==items.len()-i &&
+                calls.last()==(items@[i].0@,items@[i].1,Err::<Option<T>,E>(e)) &&
+                fetched(items@.skip(i+1),calls.drop_last(),final(values)@,old(values)@),
+        }
+    }),
+))]
+fn download<T, E, R: Reader<T, E>>(
+    reader: &mut R,
+    items: &[(&str, u64)],
+    values: &mut Vec<T>,
+) -> Result<(), E> {
+    let mut i = items.len();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(items@.skip(i as int)==Seq::<(&str,u64)>::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=items.len(),
+            reader.calls().len()==old(reader).calls().len()+items.len()-i,
+            reader.calls().take(old(reader).calls().len() as int)==old(reader).calls(),
+            fetched(items@.skip(i as int),reader.calls().skip(old(reader).calls().len() as int),values@,old(values)@),
+        decreases i,
+    ))]
+    while i > 0 {
+        i -= 1;
+        let (id, size) = items[i];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(items@.skip(i as int)[0]==items@[i as int]);
+            assert(items@.skip(i as int).drop_first()==items@.skip(i+1));
+        }
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<Seq<(Seq<char>, u64, Result<Option<T>, E>)>> =
+            verus_exec_expr!(Ghost(reader.calls()));
+        let response = reader.read(id, size);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let calls=reader.calls().skip(old(reader).calls().len() as int);
+            assert(calls.drop_last()==prior@.skip(old(reader).calls().len() as int));
+            assert(calls.last()==(id@,size,response));
+            assert(reader.calls().take(old(reader).calls().len() as int)==old(reader).calls());
+        }
+        match response {
+            Ok(Some(v)) => {
+                #[cfg(verus_keep_ghost)]
+                let prev: Ghost<Seq<T>> = verus_exec_expr!(Ghost(values@));
+                values.push(v);
+                #[cfg(verus_keep_ghost)]
+                proof! {vstd::assert_seqs_equal!(values@.drop_last(),prev@);assert(values@.last()==v);}
+            }
+            Ok(None) => {}
+            Err(e) => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let calls=reader.calls().skip(old(reader).calls().len() as int);
+                    assert(calls.last()==(items@[i as int].0@,items@[i as int].1,Err::<Option<T>,E>(e)));
+                }
+                return Err(e);
+            }
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(items@.skip(0)==items@);}
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -285,6 +509,35 @@ pub(crate) mod runtime {
         .ok()
     }
 
+    impl Listing for Value {
+        // verus-boundary 2aec64caefa3a71f3d0f002cad2d2c8fa14d58cf1d1b97cf4cc7977a300af5ab Observe the optional JSON id, sha256 and unsigned byte count, representing a missing size by zero.
+        fn fields(&self) -> (Option<&str>, Option<&str>, u64) {
+            (
+                self["id"].as_str(),
+                self["sha256"].as_str(),
+                self["bytes"].as_u64().unwrap_or(0),
+            )
+        }
+        // verus-boundary 7cf7ef9500314ac1eda73e397ab220b97588389b0f54323f258f7c22fcc23c9b Create an empty standard BTreeSet of borrowed catalog ids.
+        fn start<'a>() -> Seen<'a> {
+            BTreeSet::new()
+        }
+        // verus-boundary bf1969e7ffabcf7ebb1133c33bf6edcbfb2b6191a662706a0c026ac2d87d25c8 Observe BTreeSet insertion and novelty with string-content ordering.
+        fn mark<'a>(seen: &mut Seen<'a>, id: &'a str) -> bool {
+            seen.insert(id)
+        }
+    }
+
+    struct ActionCatalogs;
+    impl Reader<Value, Box<dyn std::error::Error>> for ActionCatalogs {
+        // verus-boundary b491114a70abfbf61fb2318f26d43c1ebc53cb8fda675893b3d5437a9a835cc9 Fetch the specified immutable cache object and pass a present byte slice to decode, preserving the transport and decoder errors.
+        fn read(&mut self, id: &str, size: u64) -> Result<Option<Value>> {
+            cache_catalog(id, size)?
+                .map(|bytes| decode(&bytes))
+                .transpose()
+        }
+    }
+
     impl Sources {
         fn actions(&mut self) -> Result<()> {
             let units = compiler_inventory("unit")?;
@@ -300,41 +553,30 @@ pub(crate) mod runtime {
                 return Ok(());
             }
             let catalogs = compiler_inventory("catalog")?;
-            let mut seen = BTreeSet::new();
-            let mut ordered = Vec::new();
-            for row in catalogs.as_array().ok_or("missing compiler catalogs")? {
-                let id = row["id"].as_str().ok_or("invalid catalog id")?;
-                let sha = row["sha256"].as_str().ok_or("invalid catalog digest")?;
-                let bytes = row["bytes"].as_u64().unwrap_or(0);
-                if !catalog_address(id.as_bytes(), sha.as_bytes(), bytes) {
-                    return Err("invalid compiler cache catalog".into());
-                }
-                if seen.insert(id) {
-                    ordered.push((id, bytes));
-                }
-            }
-            for (id, bytes) in ordered.into_iter().rev() {
-                if let Some(catalog) = cache_catalog(id, bytes)? {
-                    self.catalogs.push(decode(&catalog)?);
-                }
-            }
-            Ok(())
+            let ordered = catalog_order(catalogs.as_array().ok_or("missing compiler catalogs")?)?;
+            download(&mut ActionCatalogs, &ordered, &mut self.catalogs)
         }
 
-        fn release(&mut self, version: &str, name: &str, asset: &Value) -> Result<()> {
-            let raw = asset["digest"].as_str().unwrap_or_default();
+        // verus-boundary ed7caa8a3fe53b70bdf8a46c1ad23807c44cb60c19c53ed9206ae2104a0610f6 Extract the Release digest, size and two addresses, route read_bytes through asset and record its catalog or first BTreeMap archive entry using the original JSON fields.
+        fn release(&mut self, version: &str, name: &str, row: &Value) -> Result<()> {
+            let raw = row["digest"].as_str().unwrap_or_default();
             let sha = raw.strip_prefix("sha256:").unwrap_or(raw);
-            let bytes = asset["size"].as_u64().unwrap_or(0);
-            if let Some(id) = address(name, "compiler-units-", ".json") {
-                if !catalog_address(id.as_bytes(), sha.as_bytes(), bytes) {
-                    return Err("invalid compiler unit catalog".into());
+            let bytes = row["size"].as_u64().unwrap_or(0);
+            match asset(
+                address(name, "compiler-units-", ".json"),
+                address(name, "compiler-unit-", ".tar.gz"),
+                sha,
+                bytes,
+                || read_bytes(row).and_then(|bytes| decode(&bytes)),
+            ) {
+                Asset::Unrelated => {}
+                Asset::BadCatalog => return Err("invalid compiler unit catalog".into()),
+                Asset::Catalog(value) => self.catalogs.push(value?),
+                Asset::Unit(id) => {
+                    self.archives
+                        .entry(id.to_owned())
+                        .or_insert_with(|| json!({"version":version,"sha256":sha,"bytes":bytes}));
                 }
-                self.catalogs.push(decode(&read_bytes(asset)?)?);
-            } else if let Some(id) = address(name, "compiler-unit-", ".tar.gz") {
-                self.archives.entry(id.to_owned()).or_insert_with(|| {
-                    json!({
-                    "version":version,"sha256":sha,"bytes":bytes})
-                });
             }
             Ok(())
         }
@@ -505,6 +747,114 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn every_catalog_is_checked_before_reversing_first_occurrences() {
+            let a = "a".repeat(64);
+            let b = "b".repeat(64);
+            let first = json!({"id":a,"sha256":a,"bytes":5});
+            let second = json!({"id":b,"sha256":b,"bytes":6});
+            let duplicate = json!({"id":a,"sha256":a,"bytes":7});
+            let mut rows = vec![first, second, duplicate];
+            assert_eq!(
+                catalog_order(&rows).unwrap(),
+                [(a.as_str(), 5), (b.as_str(), 6)]
+            );
+            for (last, message) in [
+                (
+                    json!({"id":a,"sha256":b,"bytes":7}),
+                    "invalid compiler cache catalog",
+                ),
+                (json!({"id":a}), "invalid catalog digest"),
+                (json!({}), "invalid catalog id"),
+            ] {
+                rows[2] = last;
+                assert_eq!(catalog_order(&rows), Err(message));
+            }
+        }
+
+        #[test]
+        fn catalog_download_skips_evicted_and_preserves_only_the_successful_prefix() {
+            struct Cache {
+                requests: Vec<(String, u64)>,
+                fail: bool,
+            }
+            impl Reader<String, &'static str> for Cache {
+                fn read(
+                    &mut self,
+                    id: &str,
+                    size: u64,
+                ) -> std::result::Result<Option<String>, &'static str> {
+                    self.requests.push((id.to_owned(), size));
+                    match id {
+                        "gone" => Ok(None),
+                        "middle" if self.fail => Err("damaged"),
+                        _ => Ok(Some(id.to_owned())),
+                    }
+                }
+            }
+            for fail in [true, false] {
+                let mut cache = Cache {
+                    requests: Vec::new(),
+                    fail,
+                };
+                let input = [("first", 1), ("middle", 2), ("gone", 3), ("last", 4)];
+                let mut saved = vec!["existing".to_owned()];
+                let result = download(&mut cache, &input, &mut saved);
+                let calls: Vec<_> = input
+                    .iter()
+                    .rev()
+                    .take(if fail { 3 } else { 4 })
+                    .map(|(s, n)| (s.to_string(), *n))
+                    .collect();
+                assert_eq!(cache.requests, calls);
+                if fail {
+                    assert_eq!(result, Err("damaged"));
+                    assert_eq!(saved, ["existing", "last"]);
+                } else {
+                    assert_eq!(result, Ok(()));
+                    assert_eq!(saved, ["existing", "last", "middle", "first"]);
+                }
+            }
+        }
+
+        #[test]
+        fn release_catalog_checks_before_read_and_first_archive_wins() {
+            let hash = "b".repeat(64);
+            let id = hash.as_str();
+            let never = || -> u64 { panic!("read an invalid asset") };
+            assert!(matches!(asset(None, None, id, 0, never), Asset::Unrelated));
+            assert!(matches!(
+                asset(Some(id), Some(id), "", 13, never),
+                Asset::BadCatalog
+            ));
+            assert!(matches!(asset(None,Some(id),id,13,never),Asset::Unit(x) if x==id));
+            assert!(matches!(
+                asset(Some(id), None, id, 13, || Err::<u64, _>("decode")),
+                Asset::Catalog(Err("decode"))
+            ));
+            let mut sources = Sources::default();
+            let name = format!("compiler-unit-{id}.tar.gz");
+            sources
+                .release(
+                    "original",
+                    &name,
+                    &json!({"size":43,"digest":format!("sha256:{id}")}),
+                )
+                .unwrap();
+            sources
+                .release("new", &name, &json!({"size":12,"digest":"other"}))
+                .unwrap();
+            assert_eq!(
+                sources.archives[id],
+                json!({"version":"original","sha256":id,"bytes":43})
+            );
+            sources
+                .release("new", &format!("{name}.tmp"), &Value::Null)
+                .unwrap();
+            assert_eq!(sources.archives.len(), 1);
+            assert!(sources.catalogs.is_empty());
+        }
+
         #[test]
         fn catalog_stream_preserves_order_and_rejects_repeated_decoded_fields() {
             let raw = br#"{"units":{"second":{"deps":["z","a","z"]},"first":{}}}"#;
