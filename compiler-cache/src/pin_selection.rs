@@ -832,6 +832,131 @@ fn publication_refs<T: Tag, F: FnOnce(&str) -> Result<Vec<T>, T::Error>>(
     Ok(tags)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Release:Tag {
+fn raw(&self,key:&str)->(r:&[u8]) ensures r@==self.data(key@);
+fn flag(&self,key:&str)->(r:Option<bool>) ensures r==self.boolean(key@);
+fn assets(self)->(r:Option<Vec<Self>>) ensures self.listing()==match r{None=>None,Some(v)=>Some(v@)};
+fn path(tag:&str)->(r:String) ensures r@=="releases/tags/"@+tag@;
+fn wrong(tag:&str)->(r:Self::Error) ensures r==Self::mismatch(tag@);
+fn unexpected(tag:&str)->(r:Self::Error) ensures r==Self::invalid(tag@);
+fn duplicate(tag:&str)->(r:Self::Error) ensures r==Self::repeated(tag@);
+spec fn data(&self,key:Seq<char>)->Seq<u8>;
+spec fn boolean(&self,key:Seq<char>)->Option<bool>;
+spec fn listing(&self)->Option<Seq<Self>>;
+spec fn mismatch(tag:Seq<char>)->Self::Error;
+spec fn invalid(tag:Seq<char>)->Self::Error;
+spec fn repeated(tag:Seq<char>)->Self::Error;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Release: Tag {
+    fn raw(&self, key: &str) -> &[u8];
+    fn flag(&self, key: &str) -> Option<bool>;
+    fn assets(self) -> Option<Vec<Self>>;
+    fn path(tag: &str) -> String;
+    fn wrong(tag: &str) -> Self::Error;
+    fn unexpected(tag: &str) -> Self::Error;
+    fn duplicate(tag: &str) -> Self::Error;
+}
+
+const BAD_ASSETS: &str = "invalid Release assets";
+#[cfg(verus_keep_ghost)]
+verus! {
+type Assets<T>=Map<Seq<char>,T>;
+spec fn listed<T:Release>(rows:Seq<T>,table:Assets<T>,tag:Seq<char>)->Result<Assets<T>,T::Error>
+    decreases rows.len()
+{
+    if rows.len()==0{Ok(table)}else{
+        match T::string(&rows[0],"name"@){
+            Err(e)=>Err(e),
+            Ok(k)=>if table.contains_key(k@){Err(T::repeated(tag))}
+                else{listed(rows.drop_first(),table.insert(k@,rows[0]),tag)}
+        }
+    }
+}
+spec fn contents<T:Release>(r:Result<Catalog<T>,T::Error>)->Result<Assets<T>,T::Error>{
+    match r{Ok(table)=>Ok(T::entries(&table)),Err(e)=>Err(e)}
+}
+spec fn release_reply<T:Release>(r:Result<Option<T>,T::Error>,tag:&str)->Result<Assets<T>,T::Error>{
+    match r{
+        Err(e)=>Err(e),Ok(None)=>Ok(Map::empty()),Ok(Some(v))=>{
+            let draft=v.boolean("draft"@);
+            let pre=v.boolean("prerelease"@);
+            if v.data("tag_name"@)!=tag.spec_bytes(){Err(T::invalid(tag@))}
+            else if draft==Some(true) || (draft==Some(false) && pre==Some(true)){Ok(Map::empty())}
+            else if draft!=Some(false) || pre!=Some(false){Err(T::invalid(tag@))}
+            else{match v.listing(){
+                None=>Err(T::problem(BAD_ASSETS@)),Some(xs)=>listed(xs,Map::empty(),tag@)
+            }}
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    contents(r)==listed(rows@,Map::empty(),tag@),
+))]
+fn index_release<T: Release>(rows: Vec<T>, tag: &str) -> Result<Catalog<T>, T::Error> {
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(rows@.skip(0)==rows@);}
+    let mut items = rows;
+    let mut assets = T::empty();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=items.len(),
+            listed(items@.skip(i as int),T::entries(&assets),tag@)==listed(rows@,Map::empty(),tag@),
+        decreases items.len()-i,
+    ))]
+    while i < items.len() {
+        let name = items[i].text("name")?.to_owned();
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<Seq<T>> = verus_exec_expr!(Ghost(items@.skip(i as int)));
+        let item = T::take(&mut items[i]);
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(prior@.drop_first()==items@.skip(i+1));}
+        if T::insert(&mut assets, name, item).is_some() {
+            return Err(T::duplicate(tag));
+        }
+        i += 1;
+    }
+    Ok(assets)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires forall|path:&str| #[trigger] fetch.requires((path,)),
+    ensures if object.data("type"@)!="commit".spec_bytes() || object.data("sha"@)!=source.spec_bytes(){
+        r==Err(T::mismatch(tag@))
+    }else{exists|path:&str,reply| #[trigger] fetch.ensures((path,),reply)
+        && path@=="releases/tags/"@+tag@ && contents(r)==release_reply(reply,tag)},
+))]
+fn exact_release<T: Release, F: FnOnce(&str) -> Result<Option<T>, T::Error>>(
+    tag: &str,
+    source: &str,
+    object: &T,
+    fetch: F,
+) -> Result<Catalog<T>, T::Error> {
+    if !direct_tag(object.raw("type"), object.raw("sha"), source.as_bytes()) {
+        return Err(T::wrong(tag));
+    }
+    let Some(release) = fetch(T::path(tag).as_str())? else {
+        return Ok(T::empty());
+    };
+    match release_state(
+        release.raw("tag_name"),
+        tag.as_bytes(),
+        release.flag("draft"),
+        release.flag("prerelease"),
+    ) {
+        Admission::Reject => return Err(T::unexpected(tag)),
+        Admission::Skip => return Ok(T::empty()),
+        Admission::Accept => {}
+    }
+    let Some(rows) = release.assets() else {
+        return Err(T::failure(BAD_ASSETS));
+    };
+    index_release(rows, tag)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -910,43 +1035,47 @@ pub(crate) mod runtime {
         value.as_str().unwrap_or_default().as_bytes()
     }
 
+    impl super::Release for Value {
+        // verus-boundary f98691e38f2bd1b03bb2e9869e56a8e46276eba0e5baba9cf86254ad75027a81 Read the original byte projection of a JSON field.
+        fn raw(&self, key: &str) -> &[u8] {
+            bytes(&self[key])
+        }
+        // verus-boundary 05c89fb9ccc549299e8d0eaac4dc52a5313ad1252511038b86dcb0b275a6a9cf Observe a JSON boolean without coercion.
+        fn flag(&self, key: &str) -> Option<bool> {
+            self[key].as_bool()
+        }
+        // verus-boundary 71b4794f2b0fa876a41be0b55c5f453e18c0b29824fe2eddd70bf63bf0f77d9d Take the array out of the decoded assets field, preserving non-array absence.
+        fn assets(mut self) -> Option<Vec<Self>> {
+            match self["assets"].take() {
+                Value::Array(rows) => Some(rows),
+                _ => None,
+            }
+        }
+        // verus-boundary 9350c195b0a5e97e386f305f093c1422213807971f0a27a83d550c80c1d707f1 Format the GitHub release endpoint from the exact tag.
+        fn path(tag: &str) -> String {
+            format!("releases/tags/{tag}")
+        }
+        // verus-boundary 1ffbdc5f8dd1823e48502c965ac75e46e7ebd2932483cf5386ceb242cec0c3ba Format the tag source mismatch.
+        fn wrong(tag: &str) -> Self::Error {
+            format!("Release tag {tag} differs from its protected source").into()
+        }
+        // verus-boundary ee232deb22e03795b8337e309f26a7f301e068eb2751437ec66489d77fb041ac Format the malformed release diagnostic.
+        fn unexpected(tag: &str) -> Self::Error {
+            format!("unexpected Release for {tag}").into()
+        }
+        // verus-boundary 7b010b14f96061e4554436de7bdbef123a7db6e982628e2bf9d39a60a8e0dfa5 Format the duplicate asset diagnostic.
+        fn duplicate(tag: &str) -> Self::Error {
+            format!("duplicate Release asset name for {tag}").into()
+        }
+    }
+    // verus-boundary 12fe27703b876446f4cfb4a66662798d6c7a995343f8cb4e927ca4bd95d1734a Bind exact_release to the original optional Release request.
     pub(crate) fn exact_release(
         reads: &impl Reads,
         tag: &str,
         source: &str,
         object: &Value,
     ) -> PinResult<Rows> {
-        if !direct_tag(
-            bytes(&object["type"]),
-            bytes(&object["sha"]),
-            source.as_bytes(),
-        ) {
-            return Err(format!("Release tag {tag} differs from its protected source").into());
-        }
-        let mut assets = Rows::new();
-        let Some(mut release) = reads.optional(&format!("releases/tags/{tag}"))? else {
-            return Ok(assets);
-        };
-        match release_state(
-            bytes(&release["tag_name"]),
-            tag.as_bytes(),
-            release["draft"].as_bool(),
-            release["prerelease"].as_bool(),
-        ) {
-            Admission::Reject => return Err(format!("unexpected Release for {tag}").into()),
-            Admission::Skip => return Ok(assets),
-            Admission::Accept => {}
-        }
-        let Value::Array(rows) = release["assets"].take() else {
-            return Err("invalid Release assets".into());
-        };
-        for row in rows {
-            let name = field(&row, "name")?.to_owned();
-            if assets.insert(name, row).is_some() {
-                return Err(format!("duplicate Release asset name for {tag}").into());
-            }
-        }
-        Ok(assets)
+        super::exact_release(tag, source, object, |path| reads.optional(path))
     }
 
     // verus-boundary 24c4314eeedffdf91ed8cc926347d08ded8ff3c35b30dee63db4b35d14045ca8 Look up the exact key in the Release map and project serde fields for asset_metadata, retaining absence in the row argument.
@@ -1683,6 +1812,95 @@ pub(crate) mod runtime {
             })
             .unwrap_err();
             assert_eq!(error.to_string(), "page read failed");
+        }
+
+        #[test]
+        fn release_checks_direct_tag_before_fetch_and_flags_before_assets() {
+            let name = format!("lean-modules-{TIP}");
+            let none = Mock(RefCell::new(VecDeque::new()));
+            for object in [
+                json!({"type":"tag","sha":TIP}),
+                json!({"type":"commit","sha":OLD}),
+                Value::Null,
+            ] {
+                assert_eq!(
+                    exact_release(&none, &name, TIP, &object)
+                        .unwrap_err()
+                        .to_string(),
+                    format!("Release tag {name} differs from its protected source")
+                );
+            }
+            let object = &tag(TIP)["object"];
+            for (value, expected) in [
+                (None, None),
+                (Some(json!({"tag_name":name,"draft":true})), None),
+                (
+                    Some(json!({"tag_name":name,"draft":false,"prerelease":true,"assets":null})),
+                    None,
+                ),
+                (
+                    Some(json!({"tag_name":"wrong","draft":true})),
+                    Some(format!("unexpected Release for {name}")),
+                ),
+                (
+                    Some(json!({"tag_name":name,"prerelease":true})),
+                    Some(format!("unexpected Release for {name}")),
+                ),
+                (
+                    Some(json!({"tag_name":name,"draft":false,"prerelease":"false"})),
+                    Some(format!("unexpected Release for {name}")),
+                ),
+                (
+                    Some(json!({"tag_name":name,"draft":false,"prerelease":false,"assets":{}})),
+                    Some("invalid Release assets".to_owned()),
+                ),
+            ] {
+                let reads = Mock(RefCell::new([Release(TIP, value)].into()));
+                let got = exact_release(&reads, &name, TIP, object);
+                match expected {
+                    Some(message) => assert_eq!(got.unwrap_err().to_string(), message),
+                    None => assert!(got.unwrap().is_empty()),
+                }
+                assert!(reads.0.borrow().is_empty());
+            }
+            assert_eq!(
+                crate::pin_selection::exact_release(&name, TIP, object, |_| Err(
+                    "reading release".into()
+                ))
+                .unwrap_err()
+                .to_string(),
+                "reading release"
+            );
+        }
+        #[test]
+        fn release_keeps_exact_rows_and_stops_at_first_name_collision_or_field_error() {
+            let name = format!("lean-modules-{TIP}");
+            let object = &tag(TIP)["object"];
+            let first = json!({"name":"Asset","opaque":[5]});
+            let second = json!({"name":"asset","id":7});
+            let cases = [
+                release(TIP, json!([first, second])),
+                release(TIP, json!([first, {}, first])),
+                release(TIP, json!([first, first, {}])),
+            ];
+            let mock = Mock(RefCell::new(cases.into()));
+            assert_eq!(
+                exact_release(&mock, &name, TIP, object).unwrap(),
+                Rows::from([("Asset".into(), first), ("asset".into(), second)])
+            );
+            assert_eq!(
+                exact_release(&mock, &name, TIP, object)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid name"
+            );
+            assert_eq!(
+                exact_release(&mock, &name, TIP, object)
+                    .unwrap_err()
+                    .to_string(),
+                format!("duplicate Release asset name for {name}")
+            );
+            assert!(mock.0.borrow().is_empty());
         }
     }
 }
