@@ -5126,6 +5126,213 @@ fn choose_archive<'a, V: ArchiveRow<'a>, T: TraceIndex>(
     Ok(result)
 }
 
+// A descriptor is checked before any sidecar read. A failed second claim
+// must not replace the first digest for the same path.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait BackendIo<V:ReleaseRow>: Sized {
+    type Root: ?Sized;
+    spec fn stripped<'a>(text:&'a str,tail:PathText) -> Option<&'a str>;
+    spec fn sidecar(self,root:&Self::Root,path:PathText) -> (Self,RestoreResult<V,Vec<u8>>);
+    spec fn recorded(self,root:&Self::Root,path:PathText,digest:PathText) -> Self;
+    fn strip<'a>(text:&'a str,tail:&str) -> (r:Option<&'a str>)
+        ensures r==Self::stripped(text,tail@),
+            (r is Some)==(text@.len()>=tail@.len() && text@.skip(text@.len()-tail@.len())==tail@),
+            r is Some ==> text@==r.unwrap()@+tail@;
+    fn read_sidecar(&mut self,root:&Self::Root,path:&str) -> (r:RestoreResult<V,Vec<u8>>)
+        ensures (*final(self),r)==old(self).sidecar(root,path@);
+    fn record_hash(&mut self,root:&Self::Root,path:&str,digest:&str)
+        ensures *final(self)==old(self).recorded(root,path@,digest@);
+}
+spec fn lake_digest(d:&str)->bool {
+    let b=d.spec_bytes();
+    &&& b.len()==16
+    &&& forall|i:int| 0<=i<b.len() ==>
+        ('0' as u8 <= (#[trigger] b[i]) <= '9' as u8 || 'a' as u8 <= b[i] <= 'f' as u8)
+}
+spec fn claimed<'a,V:ArchiveRow<'a>,B:BackendIo<V>>(
+    io:B,root:&B::Root,path:PathText,suffix:PathText,value:&V,
+) -> (B,RestoreResult<V,()>) {
+    let descriptor=match value.text() {
+        None=>None, Some(s)=>B::stripped(s,"."@+suffix),
+    };
+    if descriptor is None || !lake_digest(descriptor.unwrap()) {
+        (io,Err(V::diagnostic("invalid Lake output descriptor for "@+path)))
+    } else {
+        let digest=descriptor.unwrap();
+        let (after,r)=io.sidecar(root,path+".hash"@);
+        match r {
+            Err(e)=>(after,Err(e)),
+            Ok(actual)=>if actual@!=digest.spec_bytes() {
+                (after,Err(V::diagnostic("Lake sidecar differs for "@+path)))
+            } else {(after.recorded(root,path,digest@),Ok(()))},
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait BackendIo<V: ReleaseRow>: Sized {
+    type Root: ?Sized;
+    fn strip<'a>(text: &'a str, tail: &str) -> Option<&'a str>;
+    fn read_sidecar(&mut self, root: &Self::Root, path: &str) -> RestoreResult<V, Vec<u8>>;
+    fn record_hash(&mut self, root: &Self::Root, path: &str, digest: &str);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==claimed(*old(io),root,path@,suffix@,value),
+))]
+fn claim_output<'a, V: ArchiveRow<'a>, B: BackendIo<V>>(
+    io: &mut B, root: &B::Root, path: &str, suffix: &str, value: &V,
+) -> RestoreResult<V, ()> {
+    let digest = match value.as_text() {
+        None => None,
+        Some(text) => B::strip(text, &with_suffix(".", suffix)),
+    };
+    let Some(hash) = digest else {
+        return Err(V::named_error("invalid Lake output descriptor for ", path));
+    };
+    if !lowercase_hex(hash.as_bytes(), 16) {
+        return Err(V::named_error("invalid Lake output descriptor for ", path));
+    }
+    let bytes = io.read_sidecar(root, &with_suffix(path, ".hash"))?;
+    if !equal_bytes(&bytes, hash.as_bytes()) {
+        return Err(V::named_error("Lake sidecar differs for ", path));
+    }
+    io.record_hash(root, path, hash);
+    Ok(())
+}
+
+// One ordered hash per file, then one status per plugin trace. The file
+// iterator is the value half of the BTreeMap used to send the keys to Lake.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait LakeBatch: Sized {
+    type Error;
+    type Values;
+    spec fn digests(&self) -> Seq<String>;
+    spec fn plugins(&self) -> nat;
+    spec fn answer(self) -> Result<Vec<String>,Self::Error>;
+    spec fn remaining(values:&Self::Values) -> Seq<String>;
+    spec fn mismatch() -> Self::Error;
+    fn file_count(&self) -> (n:usize) ensures n==self.digests().len();
+    fn trace_count(&self) -> (n:usize) ensures n==self.plugins();
+    fn read(self) -> (r:Result<(Vec<String>,Self::Values),Self::Error>)
+        ensures match r {
+            Err(e)=>self.answer()==Err(e),
+            Ok((lines,values))=>self.answer()==Ok(lines) && Self::remaining(&values)==self.digests()
+                && lines.len()>=self.digests().len(),
+        };
+    fn next_hash(values:&mut Self::Values) -> (hash:Option<String>)
+        requires Self::remaining(old(values)).len()>0,
+        ensures hash==Some(Self::remaining(old(values))[0]),
+            Self::remaining(final(values))==Self::remaining(old(values)).drop_first();
+    fn different() -> (e:Self::Error) ensures e==Self::mismatch();
+}
+
+spec fn same_hashes(expected:Seq<String>,actual:Seq<String>) -> bool decreases expected.len() {
+    expected.len()==0 || (actual.len()>0 && expected[0]@==actual[0]@
+        && same_hashes(expected.drop_first(),actual.drop_first()))
+}
+spec fn valid_plugins(lines:Seq<String>) -> bool decreases lines.len() {
+    lines.len()==0 || (lines[0]@=="valid"@ && valid_plugins(lines.drop_first()))
+}
+spec fn lake_result<B:LakeBatch>(batch:B) -> Result<(),B::Error> {
+    let n=batch.digests().len();
+    if n==0 {Ok(())} else {match batch.answer() {
+        Err(e)=>Err(e),
+        Ok(lines)=>if lines.len()==n+batch.plugins() && same_hashes(batch.digests(),lines@)
+            && valid_plugins(lines@.skip(n as int)) {Ok(())} else {Err(B::mismatch())},
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait LakeBatch: Sized {
+    type Error;
+    type Values;
+    fn file_count(&self) -> usize;
+    fn trace_count(&self) -> usize;
+    fn read(self) -> Result<(Vec<String>, Self::Values), Self::Error>;
+    fn next_hash(values: &mut Self::Values) -> Option<String>;
+    fn different() -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>
+    requires B::remaining(&expected).len()==count, count<=lines.len(),
+    ensures ok==same_hashes(B::remaining(&expected),lines@),
+))]
+fn matching_hashes<B: LakeBatch>(expected: B::Values, lines: &[String], count: usize) -> bool {
+    let mut values = expected;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(lines@.skip(0)==lines@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=count<=lines.len(), B::remaining(&values).len()==count-i,
+            same_hashes(B::remaining(&expected),lines@)
+                ==same_hashes(B::remaining(&values),lines@.skip(i as int)),
+        decreases count-i,
+    ))]
+    while i < count {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=lines@.skip(i as int);
+            assert(left[0]==lines@[i as int]);
+            assert(left.drop_first()==lines@.skip(i as int+1));
+        }
+        let Some(expected_hash) = B::next_hash(&mut values) else { return false };
+        if expected_hash.as_str() != lines[i].as_str() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>
+    requires count<=lines.len(),
+    ensures ok==valid_plugins(lines@.skip(count as int)),
+))]
+fn matching_traces(lines: &[String], count: usize) -> bool {
+    let mut i = count;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=lines.len(),
+            valid_plugins(lines@.skip(count as int))==valid_plugins(lines@.skip(i as int)),
+        decreases lines.len()-i,
+    ))]
+    while i < lines.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=lines@.skip(i as int);
+            assert(left[0]==lines@[i as int]);
+            assert(left.drop_first()==lines@.skip(i as int+1));
+        }
+        if lines[i].as_str() != "valid" {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==lake_result(batch)))]
+fn verify_backend<B: LakeBatch>(batch: B) -> Result<(), B::Error> {
+    let n = batch.file_count();
+    if n == 0 {
+        return Ok(());
+    }
+    let traces = batch.trace_count();
+    let (lines, expected) = batch.read()?;
+    if !backend_checked(
+        lines.len() - n == traces,
+        matching_hashes::<B>(expected, &lines, n),
+        matching_traces(&lines, n),
+    ) {
+        return Err(B::different());
+    }
+    Ok(())
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -9379,6 +9586,7 @@ pub mod runtime {
     }
 
     impl BackendChecks {
+        // verus-boundary b0e0056f34451a8469e4aa5e298b65f15405d2fdafeeacaa9b9bda4c1cb25b25 Pass the original JSON descriptor and host root into the checked sidecar claim.
         fn claim(
             &mut self,
             root: &std::path::Path,
@@ -9386,16 +9594,7 @@ pub mod runtime {
             suffix: &str,
             value: &Value,
         ) -> Result<()> {
-            let digest = value
-                .as_str()
-                .and_then(|s| s.strip_suffix(&format!(".{suffix}")))
-                .filter(|s| lowercase_hex(s.as_bytes(), 16))
-                .ok_or_else(|| format!("invalid Lake output descriptor for {file}"))?;
-            if fs::read(root.join(format!("{file}.hash")))? != digest.as_bytes() {
-                return Err(format!("Lake sidecar differs for {file}").into());
-            }
-            self.hashes.insert(root.join(file), digest.into());
-            Ok(())
+            claim_output(self, root, file, suffix, value)
         }
 
         fn collect(
@@ -9481,24 +9680,187 @@ pub mod runtime {
             }
             Ok(())
         }
+    }
 
-        fn verify(self, scratch: &std::path::Path) -> Result<()> {
-            if self.hashes.is_empty() {
-                return Ok(());
-            }
-            let files: Vec<_> = self.hashes.keys().collect();
-            let traces: Vec<_> = self.plugins.iter().collect();
-            let actual = crate::compiler_archive::runtime::readings(scratch, &files, &traces)?;
-            let (hashes, statuses) = actual.split_at(files.len());
-            if !backend_checked(
-                statuses.len() == traces.len(),
-                hashes.iter().eq(self.hashes.values()),
-                statuses.iter().all(|s| s == "valid"),
-            ) {
-                return Err("staged compiler output or plugin trace differs from Lake".into());
-            }
-            Ok(())
+    impl BackendIo<Value> for BackendChecks {
+        type Root = std::path::Path;
+        // verus-boundary 38ea0186bdf3decada908185f886fbe5af36866707a3bb4d2310d4d481ab3baa Borrow the UTF-8 prefix returned by the native exact str suffix operation.
+        fn strip<'a>(text: &'a str, tail: &str) -> Option<&'a str> {
+            text.strip_suffix(tail)
         }
+        // verus-boundary 0a60b1ba311f50ad9ee91806c24dee88ba472fb5377aadc9a712d827388084fe Read the supplied sidecar path as raw bytes and preserve filesystem errors.
+        fn read_sidecar(&mut self, root: &Self::Root, path: &str) -> Result<Vec<u8>> {
+            Ok(fs::read(root.join(path))?)
+        }
+        // verus-boundary 573f6f58ef0a8aa85a0a2330ed3a7d7334dce840fb862890f9db8de13e002bc3 Insert or replace the native PathBuf key with the accepted digest.
+        fn record_hash(&mut self, root: &Self::Root, path: &str, digest: &str) {
+            self.hashes.insert(root.join(path), digest.into());
+        }
+    }
+
+    struct LakeReadings<'a, F> {
+        checks: BackendChecks,
+        scratch: &'a std::path::Path,
+        reader: F,
+    }
+
+    impl<F> LakeBatch for LakeReadings<'_, F>
+    where
+        F: FnOnce(&std::path::Path, &[&PathBuf], &[&PathBuf]) -> Result<Vec<String>>,
+    {
+        type Error = Box<dyn Error>;
+        type Values = std::collections::btree_map::IntoValues<PathBuf, String>;
+        // verus-boundary 63a9f2950b78a0c0305953dcb61f9f2cac0d07bb839d12204eb69539d9d0f398 Query the length of the file map supplied to the Lake reader.
+        fn file_count(&self) -> usize {
+            self.checks.hashes.len()
+        }
+        // verus-boundary da768fc73ddb7f5ea39c123e1683c5f9cb83c396011df16a366bccd1781ce758 Query the number of plugin traces in collection order.
+        fn trace_count(&self) -> usize {
+            self.checks.plugins.len()
+        }
+        // verus-boundary c7067894f601464737d22c4eac5db91cd0fdcecccefded28566ea9b268ba22d3 Pass native ordered paths to compiler_archive::readings, which enforces the reply length, and retain the matching BTreeMap value iterator.
+        fn read(self) -> Result<(Vec<String>, Self::Values)> {
+            let files: Vec<_> = self.checks.hashes.keys().collect();
+            let traces: Vec<_> = self.checks.plugins.iter().collect();
+            let lines = (self.reader)(self.scratch, &files, &traces)?;
+            Ok((lines, self.checks.hashes.into_values()))
+        }
+        // verus-boundary c93895be883b1fe802eea8911f4ccf480ebfa726904684a84fcdf40d5d91f6b2 Take the next digest in the same native map order as the submitted file keys.
+        fn next_hash(values: &mut Self::Values) -> Option<String> {
+            values.next()
+        }
+        // verus-boundary dc3e254304b83a17a59a5bb3f6e41be659c9f4b178cc0926a562b5c08ebd3daa Box the original static Lake mismatch diagnostic.
+        fn different() -> Self::Error {
+            "staged compiler output or plugin trace differs from Lake".into()
+        }
+    }
+
+    impl BackendChecks {
+        // verus-boundary cbbfe2dbfc5b6319517aa11d4b7e48cf7a4756b2ace37c49ef779240db00b5a8 Attach the scratch path and native reader callable to the verified comparison.
+        fn verify_with(
+            self,
+            scratch: &std::path::Path,
+            reader: impl FnOnce(&std::path::Path, &[&PathBuf], &[&PathBuf]) -> Result<Vec<String>>,
+        ) -> Result<()> {
+            verify_backend(LakeReadings {
+                checks: self,
+                scratch,
+                reader,
+            })
+        }
+
+        // verus-boundary 5bcd186124d496c7012fb2b8c3e7caa4600f2da231b60a487b14167d21eabbf5 Bind the original compiler_archive::readings entry to verify_with.
+        fn verify(self, scratch: &std::path::Path) -> Result<()> {
+            self.verify_with(scratch, crate::compiler_archive::runtime::readings)
+        }
+    }
+
+    #[test]
+    fn worker_archive_backend_claim_sidecar() -> Result<()> {
+        let scratch = Scratch::named(&env::temp_dir(), "backend-claim")?;
+        let root = &scratch.0;
+        let mut checks = BackendChecks::default();
+        let file = "Ω.ir.sig";
+        let suffix = "ir.sig";
+        let sidecar = root.join("Ω.ir.sig.hash");
+        let label = json!("0123456789abcdef.ir.sig");
+        for v in [
+            Value::Null,
+            json!(5),
+            json!(""),
+            json!("0123456789abcde.ir.sig"),
+            json!("0123456789abcdef0.ir.sig"),
+            json!("0123456789abcdef.ir"),
+            json!("0123456789abcdefXir.sig"),
+            json!("0123456789abcdeF.ir.sig"),
+            json!("0123456789abcdeg.ir.sig"),
+            json!("0123456789abcdef.ir.sig\n"),
+            json!("0123456789abcdπ.ir.sig"),
+        ] {
+            assert_eq!(
+                checks
+                    .claim(root, file, suffix, &v)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid Lake output descriptor for Ω.ir.sig"
+            );
+        }
+        let err = checks.claim(root, file, suffix, &label).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        for wrong in ["", "0123456789abcdef\n", "0123456789abcde0"] {
+            fs::write(&sidecar, wrong)?;
+            assert_eq!(
+                checks
+                    .claim(root, file, suffix, &label)
+                    .unwrap_err()
+                    .to_string(),
+                "Lake sidecar differs for Ω.ir.sig"
+            );
+        }
+        assert!(checks.hashes.is_empty());
+        fs::write(&sidecar, "0123456789abcdef")?;
+        checks.claim(root, file, suffix, &label)?;
+        let replacement = json!("fedcba9876543210.ir.sig");
+        assert!(checks.claim(root, file, suffix, &replacement).is_err());
+        assert_eq!(checks.hashes[&root.join(file)], "0123456789abcdef");
+        fs::write(&sidecar, "fedcba9876543210")?;
+        checks.claim(root, file, suffix, &replacement)?;
+        assert_eq!(
+            checks.hashes,
+            BTreeMap::from([(root.join(file), "fedcba9876543210".to_string())])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_backend_reader_order() -> Result<()> {
+        use std::path::Path;
+        let root = Path::new("scratch");
+        BackendChecks {
+            hashes: BTreeMap::new(),
+            plugins: vec!["orphan".into()],
+        }
+        .verify_with(root, |_, _, _| panic!("empty inventory"))?;
+        let make = || BackendChecks {
+            hashes: BTreeMap::from([("z".into(), "second".into()), ("a".into(), "first".into())]),
+            plugins: vec!["z.trace".into(), "a.trace".into()],
+        };
+        let mismatch = "staged compiler output or plugin trace differs from Lake";
+        for (reply, want) in [
+            (Ok(["first", "second", "valid", "valid"]), None),
+            (Ok(["second", "first", "valid", "valid"]), Some(mismatch)),
+            (Ok(["first", "second", "valid", "invalid"]), Some(mismatch)),
+            (Ok(["first", "second", "VALID", "valid"]), Some(mismatch)),
+            (
+                Err("Lake hash reader failed"),
+                Some("Lake hash reader failed"),
+            ),
+            (
+                Err("incomplete Lake readings"),
+                Some("incomplete Lake readings"),
+            ),
+        ] {
+            let mut calls = 0;
+            let outcome = make().verify_with(root, |scratch, files, traces| {
+                calls += 1;
+                assert_eq!(scratch, root);
+                assert_eq!(files, [&PathBuf::from("a"), &PathBuf::from("z")]);
+                assert_eq!(
+                    traces,
+                    [&PathBuf::from("z.trace"), &PathBuf::from("a.trace")]
+                );
+                match reply {
+                    Ok(lines) => Ok(lines.into_iter().map(str::to_string).collect()),
+                    Err(message) => Err(message.into()),
+                }
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(outcome.err().map(|e| e.to_string()).as_deref(), want);
+        }
+        Ok(())
     }
 
     struct Disk;
