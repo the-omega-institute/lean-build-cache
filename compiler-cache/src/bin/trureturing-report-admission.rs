@@ -2685,6 +2685,102 @@ where
     Ok(owned)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Sidecar:Payload {
+    spec fn contents(self) -> Result<String,Self::Error>;
+    fn read_text(self) -> (r:Result<String,Self::Error>) ensures r==self.contents();
+}
+spec fn inspected_source<W:Walk>(document:W,source:W,module:Seq<char>,path:Seq<char>,inspected:Seq<char>)->Result<(),W::Error>
+    where W::File:Seekable<Error=W::Error>, ReportDocument:Document<W::File,W::Error>
+{
+    match checked_path(document) {
+        Err(e)=>Err(e),
+        Ok(file)=>match measured_document::<_,ReportDocument>(file){
+            Err(e)=>Err(e),
+            Ok((digest,doc))=>match fresh_digest(source){
+                Err(e)=>Err(e),
+                Ok(sha)=>{
+                    let row=doc.modules@[0];
+                    if doc.schema@==FORMAT@ && row.module@==module && row.source_path@==path &&
+                        row.source_sha256@=="sha256:"@+sha@ && digest@==inspected {Ok(())}
+                    else {Err(W::error("report does not identify the inspected document, current module and source"@))}
+                },
+            },
+        },
+    }
+}
+
+spec fn checked_lake<W:Walk,T:Trace+Document<W::File,W::Error>>(metadata:W,hash:W,zip:W,trace:W,lake:&str,z:Seq<char>,t:Seq<char>)->Result<(),W::Error>
+    where W::File:Sidecar<Error=W::Error>
+{
+    match checked_path(metadata){
+        Err(e)=>Err(e),Ok(file)=>match T::decoded(file){
+            Err(e)=>Err(e),Ok(fields)=>match checked_path(hash){
+                Err(e)=>Err(e),Ok(sidecar)=>match sidecar.contents(){
+                    Err(e)=>Err(e),Ok(text)=>lake_result(zip,trace,lake,&fields,text@,z,t),
+                },
+            },
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Sidecar: Payload {
+    fn read_text(self) -> std::result::Result<String, Self::Error>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Sidecar for File {
+    // verus-boundary 3ce6456d4adf9b23ae2d192ca0079b36c1f17310a2dddb03cb263de09699a768 Read all UTF-8 text from the supplied descriptor, preserving original bytes and native errors.
+    fn read_text(mut self) -> Result<String> {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut self, &mut text)?;
+        Ok(text)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==inspected_source(document,source,module@,path@,inspected@)))]
+fn check_document<W: Walk>(
+    document: W,
+    source: W,
+    module: &str,
+    path: &str,
+    inspected: &str,
+) -> std::result::Result<(), W::Error>
+where
+    W::File: Seekable<Error = W::Error>,
+    ReportDocument: Document<W::File, W::Error>,
+{
+    let (digest, doc) = inspection_document(regular(document)?)?;
+    let sha = digest_at(source)?;
+    if !identifies_document(&doc, module, path, sha.as_str(), digest.as_str(), inspected) {
+        return Err(W::invalid(
+            "report does not identify the inspected document, current module and source",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==checked_lake::<W,T>(metadata,hash,zip,trace,lake,z@,t@)))]
+fn check_lake<W: Walk, T: Trace + Document<W::File, W::Error>>(
+    metadata: W,
+    hash: W,
+    zip: W,
+    trace: W,
+    lake: &str,
+    z: &str,
+    t: &str,
+) -> std::result::Result<(), W::Error>
+where
+    W::File: Sidecar<Error = W::Error>,
+{
+    let fields: T = read(metadata)?;
+    let sidecar = regular(hash)?.read_text()?;
+    recheck_lake(zip, trace, lake, &fields, sidecar.as_str(), z, t)
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: JsonRequest = receive(input)?;
@@ -2740,30 +2836,19 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let (inspected_sha, lake_hash) = inspection(receive(input)?)
         .map_err(|error| format!("Inspector rejected the report: {error}"))?;
     let document_path = Path::new("inspection/raw-lean-report.json");
-    let document_file = regular(location(&request.work, document_path))?;
-    let (document_sha, document) = inspection_document(document_file)?;
-    let source_sha = digest_at(location(&request.root, Path::new(&request.source)))?;
-    if !identifies_document(
-        &document,
+    check_document(
+        location(&request.work, document_path),
+        location(&request.root, Path::new(&request.source)),
         &request.module,
         &request.source,
-        &source_sha,
-        &document_sha,
         &inspected_sha,
-    ) {
-        return Err(
-            "report does not identify the inspected document, current module and source".into(),
-        );
-    }
-    let lake_trace: Value = read(location(&request.work, &trace))?;
-    let mut sidecar = String::new();
-    std::io::Read::read_to_string(&mut regular(location(&request.work, &hash))?, &mut sidecar)?;
-    recheck_lake(
+    )?;
+    check_lake::<_, Value>(
+        location(&request.work, &trace),
+        location(&request.work, &hash),
         location(&request.work, &zip),
         location(&request.work, &trace),
         &lake_hash,
-        &lake_trace,
-        &sidecar,
         &zip_sha,
         &trace_sha,
     )?;
@@ -4521,5 +4606,79 @@ mod admission_tests {
             );
             assert_eq!(archive.checked.len(), 6);
         }
+    }
+
+    #[test]
+    fn source_read_follows_document_decode_and_precedes_any_identity_mismatch() {
+        let root = std::env::temp_dir().join(format!("report-identity-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let doc = Path::new("result");
+        let source = Path::new("A.lean");
+        let check = || {
+            check_document(
+                location(&root, doc),
+                location(&root, source),
+                "A",
+                "A.lean",
+                "inspected",
+            )
+            .unwrap_err()
+        };
+        fs::write(root.join(doc), b"null").unwrap();
+        assert!(check().is::<serde_json::Error>());
+        let invalid = json!({"schema":"incorrect","modules":[{"module":"B","source_path":"x","source_sha256":"unknown"}]});
+        fs::write(root.join(doc), invalid.to_string()).unwrap();
+        assert_eq!(
+            check().downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::write(root.join(source), b"").unwrap();
+        assert_eq!(
+            check().to_string(),
+            "report does not identify the inspected document, current module and source"
+        );
+        fs::remove_file(root.join(source)).unwrap();
+        fs::remove_file(root.join(doc)).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn trace_decode_and_sidecar_read_precede_even_an_invalid_lake_hash() {
+        let base = std::env::temp_dir().join(format!("report-sidecar-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let metadata = Path::new("meta");
+        let hash = Path::new("hash");
+        let check = || {
+            check_lake::<_, Value>(
+                location(&base, metadata),
+                location(&base, hash),
+                location(&base, Path::new("miss")),
+                location(&base, metadata),
+                "invalid",
+                "z",
+                "t",
+            )
+            .unwrap_err()
+        };
+        fs::write(base.join(metadata), b"{").unwrap();
+        assert!(check().is::<serde_json::Error>());
+        fs::write(base.join(metadata), b"{}").unwrap();
+        assert_eq!(
+            check().downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::write(base.join(hash), [0xff]).unwrap();
+        assert_eq!(
+            check().downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(base.join(hash), b"").unwrap();
+        assert_eq!(
+            check().to_string(),
+            "report differs from its Lake output or sidecar"
+        );
+        fs::remove_file(base.join(hash)).unwrap();
+        fs::remove_file(base.join(metadata)).unwrap();
+        fs::remove_dir(base).unwrap();
     }
 }
