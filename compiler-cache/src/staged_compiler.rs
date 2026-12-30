@@ -318,6 +318,263 @@ fn digest_bytes(raw: &[u8]) -> Option<&[u8]> {
     }
 }
 
+const CANDIDATE: &str = "candidate-index.json";
+const INDEX: &str = "index.json";
+const SCHEMA: &str = "lean-module-shards-v1";
+const CHANGED: &str = "staged index asset changed during lookup";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub(crate) trait IndexFields:ShardFields {
+    spec fn number(&self,name:Seq<char>)->u64;
+    spec fn address(&self)->Option<&str>;
+    fn number_field(&self,name:&str)->(n:u64) ensures n==self.number(name@);
+    fn text_field<'a>(&'a self,name:&str)->(s:Option<&'a str>) ensures s==self.at(name@).as_name();
+    fn checksum(&self)->(s:Option<&str>) ensures s==self.address();
+    fn copy_row(&self)->(v:Self) ensures v==*self;
+}
+
+spec fn equals<V:IndexFields>(v:&V,field:Seq<char>,value:Seq<char>)->bool {
+    match v.at(field).as_name(){None=>false,Some(text)=>text@==value}
+}
+spec fn published<V:IndexFields>(v:&V)->bool { equals(v,"state"@,"uploaded"@) }
+spec fn same_address<V:IndexFields>(first:&V,second:&V,sha:&str)->bool {
+    first.number("id"@)>0 && first.number("id"@)==second.number("id"@) &&
+    0<first.number("size"@)<=134217728 && first.number("size"@)==second.number("size"@) &&
+    published(first) && published(second) &&
+    first.address() is Some && first.address().unwrap()@==sha@
+}
+
+spec fn index_identity<V:IndexFields>(v:&V,tag:&str,source:Seq<u8>)->bool {
+    equals(v,"schema"@,SCHEMA@) && equals(v,"version"@,tag@) &&
+    v.at("source"@).as_name() is Some &&
+    v.at("source"@).as_name().unwrap().spec_bytes()==source &&
+    (v.item("kind"@) is None || equals(v,"kind"@,"compiler"@))
+}
+}
+#[cfg(not(verus_keep_ghost))]
+pub(crate) trait IndexFields: ShardFields {
+    fn number_field(&self, name: &str) -> u64;
+    fn text_field<'a>(&'a self, name: &str) -> Option<&'a str>;
+    fn checksum(&self) -> Option<&str>;
+    fn copy_row(&self) -> Self;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==equals(row,field@,expected@)))]
+fn text_matches<V: IndexFields>(row: &V, field: &str, expected: &str) -> bool {
+    match row.text_field(field) {
+        Some(value) => value == expected,
+        None => false,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok==match asset {Some(v)=>published(v),None=>false},
+))]
+fn uploaded<V: IndexFields>(asset: Option<&V>) -> bool {
+    match asset {
+        Some(v) => text_matches(v, "state", "uploaded"),
+        None => false,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok==same_address(selected,asset,address),
+))]
+fn unchanged<V: IndexFields>(selected: &V, asset: &V, address: &str) -> bool {
+    let same = match selected.checksum() {
+        Some(s) => s == address,
+        None => false,
+    };
+    same_index_asset(
+        selected.number_field("id"),
+        asset.number_field("id"),
+        selected.number_field("size"),
+        asset.number_field("size"),
+        same,
+        uploaded(Some(selected)) && uploaded(Some(asset)),
+    )
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==index_identity(index,tag,source@)))]
+fn identifies<V: IndexFields>(index: &V, tag: &str, source: &[u8]) -> bool {
+    text_matches(index, "schema", SCHEMA)
+        && text_matches(index, "version", tag)
+        && match index.text_field("source") {
+            None => false,
+            Some(s) => equal_bytes(s.as_bytes(), source),
+        }
+        && (!index.has_field("kind") || text_matches(index, "kind", "compiler"))
+}
+
+type IndexResult<O, T> = Result<T, <O as IndexRead>::Error>;
+#[cfg(verus_keep_ghost)]
+verus! {
+pub(crate) trait IndexRead:Sized {
+    type Row:IndexFields;
+    type Files;
+    type Error;
+    spec fn lookup(&self,tag:Seq<char>)->(Self,IndexResult<Self,Self::Files>);
+    spec fn item(files:&Self::Files,name:Seq<char>)->Option<&Self::Row>;
+    spec fn download(&self,tag:Seq<char>,row:&Self::Row,sha:Seq<char>)->IndexResult<Self,Self::Row>;
+    spec fn output(&self)->bool;
+    spec fn publish(&self,key:Seq<char>,sha:Seq<char>)->IndexResult<Self,()>;
+    spec fn message(reason:Seq<char>)->Self::Error;
+    spec fn incomplete_error(name:Seq<char>)->Self::Error;
+
+    fn files<'a>(&'a mut self,tag:&str)->(out:IndexResult<Self,&'a Self::Files>)
+        ensures (*final(self),match out {Err(e)=>Err(e),Ok(files)=>Ok(*files)})==old(self).lookup(tag@);
+    fn get<'a>(files:&'a Self::Files,name:&str)->(row:Option<&'a Self::Row>) ensures row==Self::item(files,name@);
+    fn read(&self,tag:&str,row:&Self::Row,sha:&str)->(out:IndexResult<Self,Self::Row>)
+        ensures out==self.download(tag@,row,sha@);
+    fn enabled(&self)->(yes:bool) ensures yes==self.output();
+    fn write(&self,key:&str,sha:&str)->(out:IndexResult<Self,()>) ensures out==self.publish(key@,sha@);
+    fn error(reason:&'static str)->(e:Self::Error) ensures e==Self::message(reason@);
+    fn incomplete(name:&str)->(e:Self::Error) ensures e==Self::incomplete_error(name@);
+}
+
+spec fn best<O:IndexRead>(files:&O::Files)->Option<(&'static str,O::Row)> {
+    let draft=O::item(files,CANDIDATE@);
+    let public=O::item(files,INDEX@);
+    if draft is Some && published(draft.unwrap()){Some((CANDIDATE,*draft.unwrap()))}
+    else if public is Some && published(public.unwrap()){Some((INDEX,*public.unwrap()))}
+    else{None}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+pub(crate) trait IndexRead: Sized {
+    type Row: IndexFields;
+    type Files;
+    type Error;
+    fn files<'a>(&'a mut self, tag: &str) -> IndexResult<Self, &'a Self::Files>;
+    fn get<'a>(files: &'a Self::Files, name: &str) -> Option<&'a Self::Row>;
+    fn read(&self, tag: &str, row: &Self::Row, sha: &str) -> IndexResult<Self, Self::Row>;
+    fn enabled(&self) -> bool;
+    fn write(&self, key: &str, sha: &str) -> IndexResult<Self, ()>;
+    fn error(reason: &'static str) -> Self::Error;
+    fn incomplete(name: &str) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==best::<O>(files)))]
+fn choose_index<O: IndexRead>(files: &O::Files) -> Option<(&'static str, O::Row)> {
+    let draft = O::get(files, CANDIDATE);
+    let public = O::get(files, INDEX);
+    match candidate(uploaded(draft), uploaded(public)) {
+        1 => Some((CANDIDATE, draft.unwrap().copy_row())),
+        2 => Some((INDEX, public.unwrap().copy_row())),
+        _ => None,
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn checked_index<O:IndexRead>(io:&O,tag:&str,source:Seq<u8>,name:&str,first:&O::Row,asset:&O::Row)->IndexResult<O,O::Row>{
+    match asset.address(){
+        None=>Err(O::incomplete_error(name@)),
+        Some(sha)=>if !same_address(first,asset,sha){Err(O::message(CHANGED@))}
+        else {match io.download(tag@,asset,sha@){
+            Err(e)=>Err(e),
+            Ok(index)=>if !index_identity(&index,tag,source){Err(O::message("module index identity differs from its version"@))}
+                else if io.output(){match io.publish("candidate_sha256"@,sha@){
+                    Err(e)=>Err(e),Ok(())=>Ok(index)
+                }}else{Ok(index)}
+        }}
+    }
+}
+
+spec fn rechecked<O:IndexRead>(io:&O,tag:&str,source:Seq<u8>,name:&str,first:&O::Row)->(O,IndexResult<O,Option<O::Row>>){
+    let (after,result)=io.lookup(tag@);
+    let out=match result {
+        Err(e)=>Err(e),
+        Ok(files)=>match O::item(&files,name@){
+            None=>Err(O::message(CHANGED@)),
+            Some(asset)=>match checked_index(&after,tag,source,name,first,asset){
+                Err(e)=>Err(e),Ok(index)=>Ok(Some(index))
+            }
+        }
+    };
+    (after,out)
+}
+pub(crate) closed spec fn lookup_index<O:IndexRead>(io:&O,tag:&str)->(O,IndexResult<O,Option<O::Row>>){
+    if !generation(tag.spec_bytes()) || tag.spec_bytes().len()!=53 {
+        (*io,Err(O::message("invalid staged module version"@)))
+    } else {
+        let (after,result)=io.lookup(tag@);
+        match result {
+            Err(e)=>(after,Err(e)),
+            Ok(files)=>match best::<O>(&files){
+                None=>(after,Ok(None)),
+                Some((name,first))=>rechecked(&after,tag,tag.spec_bytes().subrange(13,53),name,&first)
+            }
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==checked_index(io,tag,source@,name,selected,asset),
+))]
+fn read_index<O: IndexRead>(
+    io: &O,
+    tag: &str,
+    source: &[u8],
+    name: &str,
+    selected: &O::Row,
+    asset: &O::Row,
+) -> IndexResult<O, O::Row> {
+    let Some(address) = asset.checksum() else {
+        return Err(O::incomplete(name));
+    };
+    if !unchanged(selected, asset, address) {
+        return Err(O::error(CHANGED));
+    }
+    let index = io.read(tag, asset, address)?;
+    if !identifies(&index, tag, source) {
+        return Err(O::error("module index identity differs from its version"));
+    }
+    if io.enabled() {
+        io.write("candidate_sha256", address)?;
+    }
+    Ok(index)
+}
+
+// A prerelease may change between the two observations. Re-read only
+// the selected name. Never downgrade a changed candidate to index.json.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==rechecked(old(io),tag,source@,name,selected),
+))]
+fn recheck_index<O: IndexRead>(
+    io: &mut O,
+    tag: &str,
+    source: &[u8],
+    name: &str,
+    selected: &O::Row,
+) -> IndexResult<O, Option<O::Row>> {
+    let files = io.files(tag)?;
+    let Some(row) = O::get(files, name) else {
+        return Err(O::error(CHANGED));
+    };
+    let asset = row.copy_row();
+    Ok(Some(read_index(io, tag, source, name, selected, &asset)?))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(observer),out)==lookup_index(old(observer),tag),
+))]
+pub(crate) fn staged_index<O: IndexRead>(
+    observer: &mut O,
+    tag: &str,
+) -> IndexResult<O, Option<O::Row>> {
+    let Some(source) = source_bytes(tag.as_bytes()) else {
+        return Err(O::error("invalid staged module version"));
+    };
+    if tag.as_bytes().len() != 53 {
+        return Err(O::error("invalid staged module version"));
+    }
+    let Some((name, selected)) = choose_index::<O>(observer.files(tag)?) else {
+        return Ok(None);
+    };
+    recheck_index(observer, tag, source, name, &selected)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     pub(crate) use super::matches_plan;
@@ -336,9 +593,146 @@ pub mod runtime {
     use std::path::Path;
     use std::process::{Command, ExitCode};
 
-    const SCHEMA: &str = "lean-module-shards-v1";
-    const CANDIDATE: &str = "candidate-index.json";
-    const INDEX: &str = "index.json";
+    pub(crate) use super::staged_index;
+
+    #[test]
+    fn selected_index_must_survive_reobservation_before_digest_output() {
+        use std::cell::RefCell;
+        struct Probe {
+            views: [Value; 2],
+            calls: RefCell<Vec<String>>,
+            index: Value,
+            case: &'static str,
+        }
+        impl IndexRead for Probe {
+            type Row = Value;
+            type Files = Value;
+            type Error = Box<dyn Error>;
+            fn files<'a>(&'a mut self, tag: &str) -> Result<&'a Value> {
+                let events = self.calls.get_mut();
+                let pos = events.len();
+                assert_eq!(tag, format!("lean-modules-{}", "a".repeat(40)));
+                events.push("catalog".into());
+                if self.case == "first-timeout" || self.case == "second-timeout" && pos == 1 {
+                    return Err("catalog deadline".into());
+                }
+                Ok(&self.views[pos])
+            }
+            fn get<'a>(files: &'a Value, name: &str) -> Option<&'a Value> {
+                files.get(name)
+            }
+            fn read(&self, tag: &str, row: &Value, sha: &str) -> Result<Value> {
+                assert_eq!(tag, format!("lean-modules-{}", "a".repeat(40)));
+                assert_eq!(sha, "b".repeat(64));
+                assert_eq!(row["observation"], 2);
+                self.calls.borrow_mut().push(format!("read {}", row["id"]));
+                if self.case == "download" {
+                    return Err("asset deadline".into());
+                }
+                Ok(self.index.clone())
+            }
+            fn enabled(&self) -> bool {
+                self.case != "no-output"
+            }
+            fn write(&self, key: &str, sha: &str) -> Result<()> {
+                assert_eq!(key, "candidate_sha256");
+                assert_eq!(sha, "b".repeat(64));
+                self.calls.borrow_mut().push("write".into());
+                if self.case == "output-failure" {
+                    return Err("append failed".into());
+                }
+                Ok(())
+            }
+            fn error(reason: &'static str) -> Self::Error {
+                reason.into()
+            }
+            fn incomplete(name: &str) -> Self::Error {
+                format!("incomplete Release asset: {name}").into()
+            }
+        }
+        let source = "a".repeat(40);
+        let tag = format!("lean-modules-{source}");
+        let hash = "b".repeat(64);
+        let changed = "staged index asset changed during lookup";
+        let identity = "module index identity differs from its version";
+        for (case, expected, calls) in [
+            ("unaddressed", "invalid staged module version", ""),
+            ("overflow", "invalid staged module version", ""),
+            ("first-timeout", "catalog deadline", "catalog"),
+            ("absent", "none", "catalog"),
+            ("second-timeout", "catalog deadline", "catalog catalog"),
+            ("removed", changed, "catalog catalog"),
+            ("changed-id", changed, "catalog catalog"),
+            ("changed-size", changed, "catalog catalog"),
+            ("changed-state", changed, "catalog catalog"),
+            ("changed-digest", changed, "catalog catalog"),
+            (
+                "malformed",
+                "incomplete Release asset: candidate-index.json",
+                "catalog catalog",
+            ),
+            ("download", "asset deadline", "catalog catalog read 3"),
+            ("wrong-source", identity, "catalog catalog read 3"),
+            ("wrong-version", identity, "catalog catalog read 3"),
+            ("wrong-schema", identity, "catalog catalog read 3"),
+            ("wrong-kind", identity, "catalog catalog read 3"),
+            ("null-kind", identity, "catalog catalog read 3"),
+            (
+                "output-failure",
+                "append failed",
+                "catalog catalog read 3 write",
+            ),
+            ("no-output", "index", "catalog catalog read 3"),
+            ("legacy", "index", "catalog catalog read 3 write"),
+            ("both", "index", "catalog catalog read 3 write"),
+            ("public", "index", "catalog catalog read 4 write"),
+        ] {
+            let mut first = json!({(CANDIDATE):{"id":3,"state":"uploaded","size":9,"digest":hash},
+                (INDEX):{"id":4,"state":"uploaded","size":9,"digest":hash}});
+            let mut second = first.clone();
+            second[CANDIDATE]["digest"] = json!(format!("sha256:{hash}"));
+            second[CANDIDATE]["observation"] = json!(2);
+            second[INDEX]["observation"] = json!(2);
+            let mut request = tag.clone();
+            let mut index = json!({"version":tag,"source":source,"schema":"lean-module-shards-v1","kind":"compiler"});
+            match case {
+                "unaddressed" => request = "bad".into(),
+                "overflow" => request.push_str("-part-2"),
+                "absent" => first = json!({}),
+                "public" => first[CANDIDATE]["state"] = json!("starter"),
+                "removed" => {
+                    second.as_object_mut().unwrap().remove(CANDIDATE);
+                }
+                "changed-id" => second[CANDIDATE]["id"] = json!(4),
+                "changed-size" => second[CANDIDATE]["size"] = json!(10),
+                "changed-state" => second[CANDIDATE]["state"] = json!("starter"),
+                "changed-digest" => second[CANDIDATE]["digest"] = json!("c".repeat(64)),
+                "malformed" => second[CANDIDATE]["digest"] = json!("bad"),
+                "wrong-source" => index["source"] = json!("c".repeat(40)),
+                "wrong-version" => index["version"] = json!("other"),
+                "wrong-schema" => index["schema"] = json!("other"),
+                "wrong-kind" => index["kind"] = json!("report"),
+                "null-kind" => index["kind"] = Value::Null,
+                "legacy" => {
+                    index.as_object_mut().unwrap().remove("kind");
+                }
+                _ => {}
+            }
+            let mut io = Probe {
+                views: [first, second],
+                calls: RefCell::new(Vec::new()),
+                index: index.clone(),
+                case,
+            };
+            let outcome = staged_index(&mut io, &request);
+            assert_eq!(io.calls.into_inner().join(" "), calls, "{case}");
+            match expected {
+                "index" => assert_eq!(outcome.unwrap(), Some(index), "{case}"),
+                "none" => assert!(outcome.unwrap().is_none(), "{case}"),
+                error => assert_eq!(outcome.unwrap_err().to_string(), error, "{case}"),
+            }
+        }
+    }
 
     #[test]
     fn staged_tags_allow_only_exact_compiler_sources_and_canonical_parts() {
@@ -352,7 +746,7 @@ pub mod runtime {
             "-part-9999999999999999999999",
         ] {
             let owner = format!("{tag}{suffix}");
-            assert_eq!(source(&owner), Some(sha.as_str()));
+            assert_eq!(source_bytes(owner.as_bytes()), Some(sha.as_bytes()));
             assert!(shard_tag(&owner));
         }
         for suffix in [
@@ -367,7 +761,7 @@ pub mod runtime {
             "/",
         ] {
             let owner = format!("{tag}{suffix}");
-            assert_eq!(source(&owner), Some(sha.as_str()));
+            assert_eq!(source_bytes(owner.as_bytes()), Some(sha.as_bytes()));
             assert!(!shard_tag(&owner));
         }
         for bad in [
@@ -377,7 +771,7 @@ pub mod runtime {
             format!("lean-modules-{}", "x".repeat(40)),
             format!("lean-modules-{sha}").replacen("lean", "leAn", 1),
         ] {
-            assert_eq!(source(&bad), None);
+            assert_eq!(source_bytes(bad.as_bytes()), None);
             assert!(!shard_tag(&bad));
         }
     }
@@ -607,14 +1001,6 @@ pub mod runtime {
             .ok_or_else(|| format!("missing or invalid {key}").into())
     }
 
-    // verus-boundary 66c8900ef494bfaf1b09c066d7cf7bb73c0652e0626eccc2ef402f36e611fc97 Borrow the UTF-8 string selected by source_bytes after validating the compiler generation tag.
-    fn source(tag: &str) -> Option<&str> {
-        std::str::from_utf8(source_bytes(tag.as_bytes())?).ok()
-    }
-
-    fn uploaded(asset: Option<&Value>) -> bool {
-        asset.is_some_and(|asset| asset["state"] == "uploaded")
-    }
 
     // verus-boundary 7642de9ab512376ff8ccedfc3bd23ee81d4bb081ad6234defa5aa3f1ea6c8ff5 Read the JSON digest string and expose the ASCII slice selected by digest_bytes.
     pub(crate) fn digest(asset: &Value) -> Option<&str> {
@@ -641,48 +1027,57 @@ pub mod runtime {
         confirm_shards(observer, index["shards"].as_object().unwrap())
     }
 
-    // #668 and the exact reader emit the selected digest at the same point,
-    // after index identity and before either path checks or installs shards.
-    pub(crate) fn staged_index(observer: &mut Observer, tag: &str) -> Result<Option<Value>> {
-        let source = source(tag)
-            .filter(|_| tag.len() == 53)
-            .ok_or("invalid staged module version")?;
-        let catalog = observer.catalog(tag)?;
-        let name = match candidate(
-            uploaded(catalog.get(CANDIDATE)),
-            uploaded(catalog.get(INDEX)),
-        ) {
-            1 => CANDIDATE,
-            2 => INDEX,
-            _ => return Ok(None),
-        };
-        // A prerelease catalog is fetched again and can replace the selected asset.
-        let selected = catalog[name].clone();
-        const CHANGED: &str = "staged index asset changed during lookup";
-        let asset = observer.catalog(tag)?.get(name).cloned().ok_or(CHANGED)?;
-        let address = digest(&asset).ok_or_else(|| format!("incomplete Release asset: {name}"))?;
-        if !same_index_asset(
-            selected["id"].as_u64().unwrap_or(0),
-            asset["id"].as_u64().unwrap_or(0),
-            selected["size"].as_u64().unwrap_or(0),
-            asset["size"].as_u64().unwrap_or(0),
-            digest(&selected) == Some(address),
-            uploaded(Some(&selected)) && uploaded(Some(&asset)),
-        ) {
-            return Err(CHANGED.into());
+    impl IndexFields for Value {
+        // verus-boundary a5f3fa7d83f499873a04ccb9a7f0bd05be4aeb8662b32a3dac2245b161e18faa Observe the serde_json unsigned asset number or zero on a missing or nonnumeric field.
+        fn number_field(&self, name: &str) -> u64 {
+            self[name].as_u64().unwrap_or(0)
         }
-        let index = observer.index(tag, &asset, address)?;
-        if index["schema"] != SCHEMA
-            || index["version"] != tag
-            || index["source"] != source
-            || index.get("kind").is_some_and(|kind| kind != "compiler")
-        {
-            return Err("module index identity differs from its version".into());
+        // verus-boundary 31c4bd48cf242e181d4be4c40489aa7587be6918b5ec3957aafe9a12a40a3c1c Borrow an optional JSON string without coercing other values.
+        fn text_field<'a>(&'a self, name: &str) -> Option<&'a str> {
+            self[name].as_str()
         }
-        if env::var_os("GITHUB_OUTPUT").is_some_and(|output| !output.is_empty()) {
-            write_output("candidate_sha256", address)?;
+        // verus-boundary b76ce3212f5d8f8ac3154ad35c74dee49348f1b4916b548e3474af439f839ead Forward the JSON field to digest with the proved digest_bytes validator.
+        fn checksum(&self) -> Option<&str> {
+            digest(self)
         }
-        Ok(Some(index))
+        // verus-boundary 3a5528c68f14e3f428935d6e9d3896137ec976dd60c3303315ac45e18c4525b9 Clone the observed JSON row across catalog refresh.
+        fn copy_row(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    impl IndexRead for Observer<'_> {
+        type Row = Value;
+        type Files = Map<String, Value>;
+        type Error = Box<dyn Error>;
+        // verus-boundary 153167035ba986273afd4befc4dcbd8ece9b954d92767f4422b0cf2820ff9bfa Forward one lookup to Observer::catalog, preserving its snapshot and errors.
+        fn files<'a>(&'a mut self, tag: &str) -> Result<&'a Self::Files> {
+            self.catalog(tag)
+        }
+        // verus-boundary d6e8d67ee36cea571d199a8573982a206030cf7584ecc6120126408a6e13da6c Borrow the entry for the supplied name in the observed asset map.
+        fn get<'a>(files: &'a Self::Files, name: &str) -> Option<&'a Value> {
+            files.get(name)
+        }
+        // verus-boundary 948b9c102f4905357f13c1f25564975c64fbf1ba34e750ae1202560eb3e9e454 Use the existing bounded Observer::index reader on the second asset observation.
+        fn read(&self, tag: &str, row: &Value, sha: &str) -> Result<Value> {
+            self.index(tag, row, sha)
+        }
+        // verus-boundary 368e9ff3eca5e9dd747df47a6f3e7c7de908487fba0033a8f9e19017c721d8c5 Read whether the OS output path is defined and nonempty.
+        fn enabled(&self) -> bool {
+            env::var_os("GITHUB_OUTPUT").is_some_and(|output| !output.is_empty())
+        }
+        // verus-boundary 2862bd003a6ce9e64ea93a8cf7597ab4fa4bc9060d95f49944c19808250cc00b Forward the exact name and digest to the workflow file append operation.
+        fn write(&self, key: &str, sha: &str) -> Result<()> {
+            write_output(key, sha)
+        }
+        // verus-boundary b0942502bdfbb2d1f1b497af92740258e7000838605e49aefa5421b22e2fc266 Convert the supplied static error to a boxed diagnostic.
+        fn error(reason: &'static str) -> Self::Error {
+            reason.into()
+        }
+        // verus-boundary f8ab11ec8837fc71d47214c82392aa7c9d54ad5a4f34d79c7de76a4be55c3636 Format the original missing-digest diagnostic with the selected asset name.
+        fn incomplete(name: &str) -> Self::Error {
+            format!("incomplete Release asset: {name}").into()
+        }
     }
 
     pub(crate) fn truthy(value: &Value) -> bool {
