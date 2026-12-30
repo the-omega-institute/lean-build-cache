@@ -387,17 +387,17 @@ pub mod runtime {
     trait Remote:Sized{
         type Json;
         type Error;
-        spec fn resource(repo:&str,path:&str)->String;
+        spec fn resource(repo:&str,path:Seq<char>)->String;
         spec fn sent(self,program:&str,args:Seq<Seq<char>>)->(Self,Result<Reply,Self::Error>);
         spec fn message(bytes:Seq<u8>)->Self::Error;
         spec fn json(bytes:Seq<u8>)->Result<Self::Json,Self::Error>;
-        fn url(repo:&str,path:&str)->(s:String) ensures s==Self::resource(repo,path);
+        fn url(repo:&str,path:&str)->(s:String) ensures s==Self::resource(repo,path@);
         fn execute(&mut self,program:&str,args:[&str;6])->(r:Result<Reply,Self::Error>)
             ensures (*final(self),r)==old(self).sent(program,seq![args[0]@,args[1]@,args[2]@,args[3]@,args[4]@,args[5]@]);
         fn failure(bytes:&[u8])->(e:Self::Error) ensures e==Self::message(bytes@);
         fn decode(bytes:&[u8])->(r:Result<Self::Json,Self::Error>) ensures r==Self::json(bytes@);
     }
-    spec fn response<R:Remote>(io:R,repo:&str,path:&str)->(R,Result<R::Json,R::Error>){
+    spec fn response<R:Remote>(io:R,repo:&str,path:Seq<char>)->(R,Result<R::Json,R::Error>){
         let url=R::resource(repo,path);
         let (next,r)=io.sent("python3",seq!["-I"@,"-c"@,SUPERVISOR@,"gh"@,"api"@,url@]);
         (next,match r{
@@ -416,7 +416,7 @@ pub mod runtime {
         fn decode(bytes: &[u8]) -> Result<Self::Json, Self::Error>;
     }
 
-    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(io),r)==response(*old(io),repo,path),))]
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(io),r)==response(*old(io),repo,path@),))]
     fn api<R: Remote>(io: &mut R, repo: &str, path: &str) -> Result<R::Json, R::Error> {
         let url = R::url(repo, path);
         let child = io.execute(
@@ -529,28 +529,91 @@ pub mod runtime {
         }
     }
 
+    const WRONG_HISTORY: &str = "commit history does not bind the protected target";
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Lineage:Remote{
+        spec fn recent(target:&str)->Seq<char>;
+        spec fn comparison(ancestor:&str,target:&str)->Seq<char>;
+        spec fn denied(reason:&str)->Self::Error;
+        fn page(target:&str)->(s:String) ensures s@==Self::recent(target);
+        fn compare(ancestor:&str,target:&str)->(s:String) ensures s@==Self::comparison(ancestor,target);
+        fn reject(reason:&'static str)->(e:Self::Error) ensures e==Self::denied(reason);
+    }
+    spec fn ancestry<R:Lineage>(io:R,repo:&str,ancestor:&str,target:&str,reason:&str)->(R,Result<(),R::Error>)
+        where R::Json:History
+    {
+        if ancestor@==target@{(io,Ok(()))}
+        else{
+            let (next,page)=response(io,repo,R::recent(target));
+            match page{
+                Err(e)=>(next,Err(e)),
+                Ok(history)=>match in_history(&history,ancestor,target){
+                    None=>(next,Err(R::denied(WRONG_HISTORY))),
+                    Some(true)=>(next,Ok(())),
+                    Some(false)=>{
+                        let (last,diff)=response(next,repo,R::comparison(ancestor,target));
+                        (last,match diff{
+                            Err(e)=>Err(e),
+                            Ok(v)=>if v.merge_base()==Some(ancestor@){Ok(())}else{Err(R::denied(reason))},
+                        })
+                    }
+                }
+            }
+        }
+    }
+    }
     #[cfg(not(verus_keep_ghost))]
-    fn require_ancestor(
+    trait Lineage: Remote {
+        fn page(target: &str) -> String;
+        fn compare(ancestor: &str, target: &str) -> String;
+        fn reject(reason: &'static str) -> Self::Error;
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==ancestry(*old(io),repo,ancestor,target,reason),))]
+    fn require_ancestor<R: Lineage>(
+        io: &mut R,
         repo: &str,
         ancestor: &str,
         target: &str,
         reason: &'static str,
-    ) -> Outcome<()> {
+    ) -> Result<(), R::Error>
+    where
+        R::Json: History,
+    {
         if ancestor == target {
             return Ok(());
         }
-        let history = api(
-            &mut Native,
-            repo,
-            &format!("commits?sha={target}&per_page=100"),
-        )?;
+        let page = R::page(target);
+        let history = api(io, repo, page.as_str())?;
         match scan(&history, ancestor, target) {
-            None => return Err("commit history does not bind the protected target".into()),
+            None => return Err(R::reject(WRONG_HISTORY)),
             Some(true) => return Ok(()),
             Some(false) => {}
         }
-        let comparison = api(&mut Native, repo, &format!("compare/{ancestor}...{target}"))?;
-        Ok(require(named(comparison.common(), ancestor), reason)?)
+        let path = R::compare(ancestor, target);
+        let comparison = api(io, repo, path.as_str())?;
+        if !named(comparison.common(), ancestor) {
+            return Err(R::reject(reason));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Lineage for Native {
+        // verus-boundary a610b1c3ac89600e3c44e5b52cd22426f8de5babc0fda2df9277864b00359e9b Format the first hundred commits resource for the supplied target.
+        fn page(target: &str) -> String {
+            format!("commits?sha={target}&per_page=100")
+        }
+        // verus-boundary 4e199688bcb86abb2f93648a782be27c4f22aada8970702bc8fab08495cb25ff Format the compare resource with the supplied ancestor and target in order.
+        fn compare(ancestor: &str, target: &str) -> String {
+            format!("compare/{ancestor}...{target}")
+        }
+        // verus-boundary f70e8992af3008499ac54a811f13ac9a2494c2fba82a6efd973fdcacb1ab54ca Forward the lineage diagnostic to the same boxed native error conversion.
+        fn reject(reason: &'static str) -> Self::Error {
+            Self::refuse(reason)
+        }
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -626,6 +689,7 @@ pub mod runtime {
             .filter(|v| commit_id(v.as_bytes()))
             .ok_or("protected target has no commit identity")?;
         require_ancestor(
+            &mut Native,
             repo,
             field("base"),
             target_head,
@@ -680,6 +744,7 @@ pub mod runtime {
             "source run does not bind the PR head and workflow",
         )?;
         require_ancestor(
+            &mut Native,
             repo,
             &sha,
             target_head,
@@ -1027,6 +1092,78 @@ pub mod runtime {
                 json!({"merge_base_commit":{"sha":"a"}}).common(),
                 "a"
             ));
+        }
+        impl Lineage for Service {
+            fn page(target: &str) -> String {
+                Native::page(target)
+            }
+            fn compare(ancestor: &str, target: &str) -> String {
+                Native::compare(ancestor, target)
+            }
+            fn reject(reason: &'static str) -> Self::Error {
+                Native::reject(reason)
+            }
+        }
+        #[test]
+        fn equal_commits_skip_all_reads_and_a_bound_hit_needs_only_one_page() {
+            let mut io = Service::new(&[json!([{"sha":"T"},{"sha":"B"}])]);
+            require_ancestor(&mut io, "A/P", "T", "T", "outside").unwrap();
+            assert!(io.received.is_empty());
+            require_ancestor(&mut io, "A/P", "B", "T", "outside").unwrap();
+            assert_eq!(io.received, ["repos/A/P/commits?sha=T&per_page=100"]);
+        }
+        #[test]
+        fn a_mismatched_head_or_a_read_error_cannot_be_overridden_by_compare() {
+            let mut io = Service::new(&[json!([{"sha":"B"},{"sha":"T"}])]);
+            io.replies.push_back(Err("history unavailable".into()));
+            for msg in [
+                "commit history does not bind the protected target",
+                "history unavailable",
+            ] {
+                assert_eq!(
+                    require_ancestor(&mut io, "A/P", "B", "T", "outside")
+                        .unwrap_err()
+                        .to_string(),
+                    msg
+                );
+            }
+            assert_eq!(io.received, ["repos/A/P/commits?sha=T&per_page=100"; 2]);
+        }
+        #[test]
+        fn a_bound_miss_compares_in_ancestor_target_order_and_preserves_the_first_failure() {
+            for (comparison, error) in [
+                (Some(json!({"merge_base_commit":{"sha":"B"}})), None),
+                (
+                    Some(json!({"merge_base_commit":{"sha":"T"}})),
+                    Some("outside"),
+                ),
+                (Some(Value::Null), Some("outside")),
+                (None, Some("cannot compare")),
+            ] {
+                let mut io = Service::new(&[json!([{"sha":"T"}])]);
+                io.replies.push_back(match comparison {
+                    Some(v) => Ok(Reply {
+                        success: true,
+                        stdout: serde_json::to_vec(&v).unwrap(),
+                        stderr: vec![],
+                    }),
+                    None => Err("cannot compare".into()),
+                });
+                assert_eq!(
+                    require_ancestor(&mut io, "A/P", "B", "T", "outside")
+                        .err()
+                        .map(|e| e.to_string())
+                        .as_deref(),
+                    error
+                );
+                assert_eq!(
+                    io.received,
+                    [
+                        "repos/A/P/commits?sha=T&per_page=100",
+                        "repos/A/P/compare/B...T"
+                    ]
+                );
+            }
         }
     }
 }
