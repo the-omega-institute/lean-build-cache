@@ -2485,6 +2485,86 @@ fn report_plan<T: Reports>(input: ReportRequest) -> Published<T> {
     Ok(T::tag(value, index.version))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ShardCommand<T:Reports>:Sized {
+    spec fn read_file(&self)->(Self,Result<Vec<u8>,T::Fault>);
+    spec fn ordinary(bytes:Seq<u8>)->Result<Request,T::Fault>;
+    spec fn linked(bytes:Seq<u8>)->Result<ReportRequest,T::Fault>;
+    spec fn printed(&self,value:T::Value)->Self;
+    spec fn warned(&self,e:T::Fault)->Self;
+    fn read(&mut self)->(out:Result<Vec<u8>,T::Fault>) ensures (*final(self),out)==old(self).read_file();
+    fn decode(bytes:&[u8])->(out:Result<Request,T::Fault>) ensures out==Self::ordinary(bytes@);
+    fn report(bytes:&[u8])->(out:Result<ReportRequest,T::Fault>) ensures out==Self::linked(bytes@);
+    fn print(&mut self,value:T::Value) ensures *final(self)==old(self).printed(value);
+    fn warn(&mut self,error:T::Fault) ensures *final(self)==old(self).warned(error);
+}
+spec fn parsed<T:Reports,C:ShardCommand<T>>(data:Seq<u8>,bind:bool,out:Published<T>)->bool {
+    if bind {
+        match C::linked(data) {
+            Err(e)=>out==Err::<T::Value,T::Fault>(e), Ok(input)=>report_result::<T>(input,out),
+        }
+    } else {
+        match C::ordinary(data) {
+            Err(e)=>out==Err::<T::Value,T::Fault>(e), Ok(input)=>planned::<T>(input,out),
+        }
+    }
+}
+
+spec fn command_result<T:Reports,C:ShardCommand<T>>(io:C,bind:bool,last:C,code:u8)->bool {
+    let (next,read)=io.read_file();
+    match read {
+        Err(e)=>last==next.warned(e) && code==1,
+        Ok(data)=>exists|out:Published<T>| #[trigger] parsed::<T,C>(data@,bind,out) &&
+            match out {
+                Ok(value)=>last==next.printed(value) && code==0,
+                Err(e)=>last==next.warned(e) && code==1,
+            },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ShardCommand<T: Reports> {
+    fn read(&mut self) -> Result<Vec<u8>, T::Fault>;
+    fn decode(bytes: &[u8]) -> Result<Request, T::Fault>;
+    fn report(bytes: &[u8]) -> Result<ReportRequest, T::Fault>;
+    fn print(&mut self, value: T::Value);
+    fn warn(&mut self, error: T::Fault);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures parsed::<T,C>(data@,bind,out)))]
+fn from_bytes<T: Reports, C: ShardCommand<T>>(data: &[u8], bind: bool) -> Published<T> {
+    if bind {
+        report_plan::<T>(C::report(data)?)
+    } else {
+        plan::<T>(C::decode(data)?)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>
+    ensures command_result::<T,C>(*old(io),bind,*final(io),code),
+))]
+fn plan_command<T: Reports, C: ShardCommand<T>>(io: &mut C, bind: bool) -> u8 {
+    let data = match io.read() {
+        Ok(data) => data,
+        Err(e) => {
+            io.warn(e);
+            return 1;
+        }
+    };
+    match from_bytes::<T,C>(&data, bind) {
+        Ok(value) => {
+            io.print(value);
+            0
+        }
+        Err(e) => {
+            io.warn(e);
+            1
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -3407,22 +3487,116 @@ pub mod runtime {
         report_plan::<Native>(serde_json::from_value(request)?)
     }
 
-    pub fn run(file: &OsStr, bind_report: bool) -> ExitCode {
-        match fs::read(file).map_err(Into::into).and_then(|data| {
-            if bind_report {
-                report_plan::<Native>(serde_json::from_slice(&data)?)
-            } else {
-                plan::<Native>(serde_json::from_slice(&data)?)
-            }
-        }) {
-            Ok(value) => {
-                println!("{value}");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
+    struct CommandFile<'a>(&'a OsStr);
+
+    impl ShardCommand<Native> for CommandFile<'_> {
+        // verus-boundary da4d28c9b3913d54451904084af1200774372e23654fe934f59552c035bba6cb Read the named OS path once and box a native filesystem error.
+        fn read(&mut self) -> Result<Vec<u8>> {
+            Ok(fs::read(self.0)?)
         }
+
+        // verus-boundary e6bd92d1a5e9ebfe6f38925046aa1c94d2a6f043be4cba52cb3b4be0b44dfc81 Decode the supplied bytes directly as a serde_json planning request.
+        fn decode(bytes: &[u8]) -> Result<Request> {
+            Ok(serde_json::from_slice(bytes)?)
+        }
+
+        // verus-boundary 446ab10cfa4b49d7263e94695f5564bf0aead6568b0b6dedf1fbbc4de1c8023e Decode the supplied bytes directly as a serde_json report request.
+        fn report(bytes: &[u8]) -> Result<ReportRequest> {
+            Ok(serde_json::from_slice(bytes)?)
+        }
+
+        // verus-boundary f6a318252045ea93498d3344c0dae2a6f562a441fb27d557828c795f6a7bc221 Print the supplied JSON value to standard output with its original trailing newline.
+        fn print(&mut self, value: Value) {
+            println!("{value}");
+        }
+
+        // verus-boundary 8d15512c18cfde7f4272e360ca55983e45f0ad5fa8bb30a0e809d94e68f488d6 Write the selected diagnostic and newline to the standard error stream.
+        fn warn(&mut self, error: Box<dyn Error>) {
+            eprintln!("{error}");
+        }
+    }
+
+    // verus-boundary 8d41868a45906639b1a325cf6b93f3f159ea0a7b96266ed667f9bda369582853 Wrap the borrowed OS path and convert the checked command's exact status into ExitCode.
+    pub fn run(file: &OsStr, bind_report: bool) -> ExitCode {
+        ExitCode::from(plan_command::<Native, _>(&mut CommandFile(file), bind_report))
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct Captured {
+        input: Option<Result<Vec<u8>>>,
+        stdout: Vec<String>,
+        stderr: Vec<String>,
+    }
+
+    #[cfg(test)]
+    impl ShardCommand<Native> for Captured {
+        fn read(&mut self) -> Result<Vec<u8>> {
+            self.input.take().expect("read once")
+        }
+        fn decode(bytes: &[u8]) -> Result<Request> {
+            CommandFile::decode(bytes)
+        }
+        fn report(bytes: &[u8]) -> Result<ReportRequest> {
+            CommandFile::report(bytes)
+        }
+        fn print(&mut self, value: Value) {
+            self.stdout.push(format!("{value}\n"));
+        }
+        fn warn(&mut self, error: Box<dyn Error>) {
+            self.stderr.push(format!("{error}\n"));
+        }
+    }
+
+    #[cfg(test)]
+    fn command(input: Result<Vec<u8>>, bind: bool) -> (u8, Vec<String>, Vec<String>) {
+        let mut io = Captured { input: Some(input), ..Captured::default() };
+        let code = plan_command::<Native, _>(&mut io, bind);
+        assert!(io.input.is_none());
+        (code, io.stdout, io.stderr)
+    }
+
+    #[test]
+    fn command_preserves_read_and_json_diagnostics_for_either_route() {
+        for bind in [false, true] {
+            assert_eq!(command(Err("file unavailable".into()), bind),
+                       (1, vec![], vec!["file unavailable\n".to_owned()]));
+            assert_eq!(command(Ok(vec![b'{']), bind),
+                       (1, vec![], vec!["EOF while parsing an object at line 1 column 1\n".to_owned()]));
+        }
+    }
+
+    #[test]
+    fn command_uses_only_the_selected_planner_and_its_stdout() -> Result<()> {
+        let empty = json!({"kind":"compiler","capacity":1,"workers":1,
+            "mathlib":"m","mathlib_version":"m","targets":{}});
+        assert_eq!(command(Ok(serde_json::to_vec(&empty)?), false),
+                   (0, vec!["{\"lanes\":[],\"shards\":{},\"sizes\":{}}\n".to_owned()], vec![]));
+        let req = report_request();
+        let data = serde_json::to_vec(&req)?;
+        assert_eq!(command(Ok(data.clone()), false),
+                   (1, vec![], vec!["missing compiler groups\n".to_owned()]));
+        let (code, stdout, stderr) = command(Ok(data), true);
+        assert_eq!(code, 0);
+        assert!(stderr.is_empty());
+        assert_eq!(stdout.len(), 1);
+        assert!(stdout[0].ends_with('\n'));
+        let value: Value = serde_json::from_str(&stdout[0])?;
+        assert_eq!(value["compiler_version"], req["compiler_index"]["version"]);
+        assert_eq!(value["shards"]["G"]["key"], "base-report");
+        Ok(())
+    }
+
+    #[test]
+    fn command_reports_the_first_planner_failure_once_without_stdout() -> Result<()> {
+        let mut req = report_request();
+        req["compiler_index"]["kind"] = json!("report");
+        req["capacity"] = json!(0);
+        let data = serde_json::to_vec(&req)?;
+        assert_eq!(command(Ok(data.clone()), false),
+                   (1, vec![], vec!["invalid planning limits\n".to_owned()]));
+        assert_eq!(command(Ok(data), true),
+                   (1, vec![], vec!["report requires the compiler publication for this checkout\n".to_owned()]));
+        Ok(())
     }
 }
