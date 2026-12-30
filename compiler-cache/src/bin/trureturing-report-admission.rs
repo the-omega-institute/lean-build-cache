@@ -210,13 +210,12 @@ struct CompilerShard {
     members: Vec<String>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct Release {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct Release<U> {
     tag_name: String,
     draft: bool,
     prerelease: bool,
-    assets: Vec<Asset>,
+    assets: Vec<Asset<U>>,
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
@@ -234,29 +233,26 @@ struct GitHubError<V> {
     status: V,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct TagReference {
-    #[serde(rename = "ref")]
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "ref"))]
     name: String,
     object: TagObject,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct TagObject {
-    #[serde(rename = "type")]
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "type"))]
     kind: String,
     sha: String,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct Asset {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct Asset<U> {
     name: String,
     label: Option<String>,
-    #[serde(flatten)]
-    upload: serde_json::Map<String, Value>,
+    #[cfg_attr(not(verus_keep_ghost), serde(flatten))]
+    upload: U,
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
@@ -905,14 +901,16 @@ trait LookupCodec {
 
 #[cfg(not(verus_keep_ghost))]
 struct Native;
+#[cfg(not(verus_keep_ghost))]
+type UploadMap = serde_json::Map<String, Value>;
 
 #[cfg(not(verus_keep_ghost))]
 impl LookupCodec for Native {
-    type Release = Release;
+    type Release = Release<UploadMap>;
     type Value = Value;
     type Error = Box<dyn Error>;
-    // verus-boundary 972988a0616e1db5a95a184f79f2b792cb9eaeff8cc0157c722e660f03de2b11 Decode a Release with serde_json and box its exact JSON error.
-    fn read_release(body: &str) -> Result<Release> {
+    // verus-boundary 4f64b272f75b4617d4064178f0ec84fb928bc2a68df543e3b3976c7c2c970de8 Decode a Release with serde_json and box its exact JSON error.
+    fn read_release(body: &str) -> Result<Release<UploadMap>> {
         Ok(serde_json::from_str(body)?)
     }
     // verus-boundary 0ed970deb6bf554675619a3af310770b6a5ee4d5d614016c3e43b11462a604f1 Decode the original GitHub error with serde_json, preserving its optional status field.
@@ -999,32 +997,118 @@ fn companion_release<C: LookupCodec>(
     Err(C::failed(lookup.exit_code, status.as_str(), diagnostic))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait AssetTable<'a, U:'a>: Sized {
+    spec fn entries(self) -> Map<Seq<char>, Asset<U>>;
+    fn empty() -> (out:Self) ensures out.entries() == Map::empty();
+    fn put(&mut self, name:&'a str, asset:&'a Asset<U>) -> (prior:Option<&'a Asset<U>>)
+        ensures prior.is_some() == old(self).entries().contains_key(name@),
+            final(self).entries() == old(self).entries().insert(name@,*asset);
+}
+
+spec fn release_identified<U>(r:Release<U>, tag:TagReference, version:Seq<char>, source:Seq<char>) -> bool {
+    !r.draft && !r.prerelease && r.tag_name@ == version && tag.name@ == "refs/tags/"@ + version
+        && tag.object.kind@ == "commit"@ && tag.object.sha@ == source
+}
+
+spec fn distinct_names<U>(rows:Seq<Asset<U>>, count:int) -> bool {
+    forall |i:int, j:int| 0 <= i < j < count ==>
+        (#[trigger] rows[i]).name@ != (#[trigger] rows[j]).name@
+}
+
+spec fn indexed_assets<U>(rows:Seq<Asset<U>>, count:int, table:Map<Seq<char>,Asset<U>>) -> bool {
+    &&& forall|i:int| 0 <= i < count ==> table.contains_key((#[trigger] rows[i]).name@)
+            && table[rows[i].name@] == rows[i]
+    &&& forall|k:Seq<char>| #[trigger] table.contains_key(k) ==>
+            (exists|j:int| 0 <= j < count && (#[trigger] rows[j]).name@ == k)
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-fn release_assets<'a>(
-    release: &'a Release,
+trait AssetTable<'a, U: 'a>: Sized {
+    fn empty() -> Self;
+    fn put(&mut self, name: &'a str, asset: &'a Asset<U>) -> Option<&'a Asset<U>>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+type Assets<'a> = BTreeMap<&'a str, &'a Asset<UploadMap>>;
+
+#[cfg(not(verus_keep_ghost))]
+impl<'a> AssetTable<'a, UploadMap> for Assets<'a> {
+    // verus-boundary 66da03fb23a1fa10c96130d480c5ffcb0eb7a0526d85872cf722696dd6bcb529 Create an empty native BTreeMap for the release asset references.
+    fn empty() -> Self {
+        BTreeMap::new()
+    }
+    // verus-boundary 45d30b241809e2620966e193acc7463b4f374c4a594bd6ef8f73acb790558f70 Insert the supplied borrowed name and asset, returning the prior native BTreeMap value.
+    fn put(&mut self, name: &'a str, asset: &'a Asset<UploadMap>) -> Option<&'a Asset<UploadMap>> {
+        self.insert(name, asset)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    if !release_identified(*release,*reference,version@,source@) {
+        r == Err("release does not identify the published source")
+    } else if !distinct_names(release.assets@,release.assets.len() as int) {
+        r == Err("duplicate release asset")
+    } else {
+        r.is_ok() && indexed_assets(release.assets@,release.assets.len() as int,r.unwrap().entries())
+    }
+))]
+fn release_assets<'a, U: 'a, M: AssetTable<'a, U>>(
+    release: &'a Release<U>,
     reference: &TagReference,
     version: &str,
     source: &str,
-) -> Result<BTreeMap<&'a str, &'a Asset>> {
-    if release.draft
-        || release.prerelease
-        || !bound(
-            &[version, &format!("refs/tags/{version}"), "commit", source],
-            &[
-                &release.tag_name,
-                &reference.name,
-                &reference.object.kind,
-                &reference.object.sha,
-            ],
-        )
-    {
-        return Err("release does not identify the published source".into());
+) -> std::result::Result<M, &'static str> {
+    let invalid = "release does not identify the published source";
+    if release.draft || release.prerelease {
+        return Err(invalid);
     }
-    let mut assets = BTreeMap::new();
-    for asset in &release.assets {
-        if assets.insert(asset.name.as_str(), asset).is_some() {
-            return Err("duplicate release asset".into());
+    let mut tag = String::new();
+    tag.push_str("refs/tags/");
+    tag.push_str(version);
+    if release.tag_name.as_str() != version
+        || reference.name.as_str() != tag.as_str()
+        || reference.object.kind.as_str() != "commit"
+        || reference.object.sha.as_str() != source
+    {
+        return Err(invalid);
+    }
+    let rows = &release.assets;
+    let mut assets = M::empty();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= rows.len(), rows@ == release.assets@,
+            release_identified(*release,*reference,version@,source@),
+            distinct_names(rows@, i as int), indexed_assets(rows@,i as int,assets.entries()),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        let asset = &rows[i];
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Map<Seq<char>, Asset<U>>> = verus_exec_expr!(Ghost(assets.entries()));
+        if assets.put(asset.name.as_str(), asset).is_some() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let j=choose|j:int| 0 <= j < i && (#[trigger] rows@[j]).name@ == asset.name@;
+                assert(rows@[j].name@ == rows@[i as int].name@);
+                assert(!distinct_names(rows@,rows.len() as int));
+            }
+            return Err("duplicate release asset");
         }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|j:int| 0 <= j < i implies (#[trigger] rows@[j]).name@ != asset.name@ by {
+                assert(before@.contains_key(rows@[j].name@));
+            }
+            assert forall|k:Seq<char>| #[trigger] assets.entries().contains_key(k) implies
+                (exists|j:int| 0 <= j <= i && (#[trigger] rows@[j]).name@ == k) by {
+                if k == asset.name@ { assert(rows@[i as int].name@ == k); }
+                else { assert(before@.contains_key(k)); }
+            }
+        }
+        i += 1;
     }
     Ok(assets)
 }
@@ -1230,7 +1314,8 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let release = companion_release::<Native>(&request.release_lookup)?;
     send(output, json!({"tag": version}))?;
     let reference = receive(input)?;
-    let assets = release_assets(&release, &reference, &version, &request.compiler.source)?;
+    let assets: Assets<'_> =
+        release_assets(&release, &reference, &version, &request.compiler.source)?;
     let index = assets
         .get("index.json")
         .filter(|asset| asset.label.as_deref() == Some("verified-report-index"))
@@ -1777,5 +1862,64 @@ mod admission_tests {
             assert_eq!(authenticate(&mut file, bytes, &expected), want);
             assert_eq!(file.calls, ["metadata", "copy"]);
         }
+    }
+
+    #[test]
+    fn published_commit_identity_and_flags_precede_asset_collisions() {
+        let catalog = json!({"tag_name":"v1","draft":false,"prerelease":false,
+            "assets":[{"name":"x"},{"name":"x"}]});
+        let tag = json!({"ref":"refs/tags/v1","object":{"type":"commit","sha":"a"}});
+        for (pointer, invalid) in [
+            ("/draft", json!(true)),
+            ("/prerelease", json!(true)),
+            ("/tag_name", json!("V1")),
+            ("/ref", json!("v1")),
+            ("/object/type", json!("tag")),
+            ("/object/sha", json!("b")),
+        ] {
+            let mut r = catalog.clone();
+            let mut t = tag.clone();
+            *r.pointer_mut(pointer)
+                .or_else(|| t.pointer_mut(pointer))
+                .unwrap() = invalid;
+            let release: Release<UploadMap> = serde_json::from_value(r).unwrap();
+            let reference: TagReference = serde_json::from_value(t).unwrap();
+            assert_eq!(
+                release_assets::<_, Assets<'_>>(&release, &reference, "v1", "a").err(),
+                Some("release does not identify the published source")
+            );
+        }
+    }
+
+    #[test]
+    fn assets_borrow_every_row_by_exact_name_and_reject_unrelated_duplicates() {
+        let mut release: Release<UploadMap>=serde_json::from_value(json!({
+            "tag_name":"v1", "draft":false,"prerelease":false,
+            "assets":[{"name":"INDEX.json","label":"λ","id":1},{"name":""},{"name":"index.json","id":2}]
+        })).unwrap();
+        let tag: TagReference = serde_json::from_value(
+            json!({"ref":"refs/tags/v1","object":{"type":"commit","sha":"a"}}),
+        )
+        .unwrap();
+        let map: Assets<'_> = release_assets(&release, &tag, "v1", "a").unwrap();
+        assert_eq!(map.len(), 3);
+        for asset in &release.assets {
+            assert!(std::ptr::eq(map[asset.name.as_str()], asset));
+        }
+        assert_eq!(map["INDEX.json"].label.as_deref(), Some("λ"));
+        assert_eq!(map["index.json"].upload["id"], 2);
+        release
+            .assets
+            .push(serde_json::from_value(json!({"name":"INDEX.json","id":3})).unwrap());
+        assert_eq!(
+            release_assets::<_, Assets<'_>>(&release, &tag, "v1", "a").err(),
+            Some("duplicate release asset")
+        );
+        release.assets.clear();
+        assert!(
+            release_assets::<_, Assets<'_>>(&release, &tag, "v1", "a")
+                .unwrap()
+                .is_empty()
+        );
     }
 }
