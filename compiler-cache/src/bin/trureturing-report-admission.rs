@@ -3479,20 +3479,94 @@ where
     input.forward(output, &request, version.as_str(), &release)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Diagnostic: Sized {
+    type Message;
+    spec fn is_fallback(self)->bool;
+    spec fn reported(self,unsupported:bool)->Self::Message;
+    fn is_unsupported(&self)->(r:bool) ensures r==self.is_fallback();
+    fn report(&self,unsupported:bool)->(m:Self::Message) ensures m==self.reported(unsupported);
+}
+
+spec fn exit_status<E:Diagnostic,O:Output<Record=E::Message,Error=E>>(output:O,result:Result<(),E>)->(O,u8){
+    match result {
+        Ok(())=>(output,0u8),
+        Err(e)=>{
+            let other=e.is_fallback();
+            (sent(output,e.reported(other)).0,if other{2u8}else{1u8})
+        },
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-fn main() -> ExitCode {
-    let mut output = io::stdout().lock();
-    match run(&mut io::stdin().lock(), &mut output) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            let unsupported = error.is::<Unsupported>();
-            let _ = send(
-                &mut output,
-                json!({"error": error.to_string(), "unsupported": unsupported}),
-            );
-            ExitCode::from(if unsupported { 2 } else { 1 })
+trait Diagnostic: Sized {
+    type Message;
+    fn is_unsupported(&self) -> bool;
+    fn report(&self, unsupported: bool) -> Self::Message;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Diagnostic for Box<dyn Error> {
+    type Message = Value;
+    // verus-boundary edd7d52ee39029835726b7ec082c540fb2a978cbfadc8a97adaa9fdd3bb25467 Query the concrete Rust error type via Error::is without classifying diagnostic text.
+    fn is_unsupported(&self) -> bool {
+        self.is::<Unsupported>()
+    }
+    // verus-boundary 424600f437c40932be40ee9b5d846f1bf526b093c13c05e669a17a43ce8d3470 Encode the existing display text and supplied unsupported flag as a serde_json record.
+    fn report(&self, unsupported: bool) -> Value {
+        json!({"error":self.to_string(),"unsupported":unsupported})
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+    (*final(output),code)==exit_status(*old(output),result)
+))]
+fn finish<E: Diagnostic, O: Output<Record = E::Message, Error = E>>(
+    output: &mut O,
+    result: std::result::Result<(), E>,
+) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            let unsupported = e.is_unsupported();
+            let _ = send(output, e.report(unsupported));
+            if unsupported { 2 } else { 1 }
         }
     }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+    exists|mid:O,result:Result<(),I::Fault>| #[trigger] admitted(*old(input),*old(output),(*final(input),mid,result))
+        && (*final(output),code)==exit_status(mid,result)
+))]
+fn command<
+    I: Response<O> + Input<Query<I>, Error = I::Fault>,
+    O: Output<Record = I::Message, Error = I::Fault>,
+>(
+    input: &mut I,
+    output: &mut O,
+) -> u8
+where
+    CatalogIndex<I>: Document<I::File, I::Fault>,
+    I::Codec: LookupCodec<Release = Release<I::Raw>>,
+    I::Fault: Diagnostic<Message = I::Message>,
+{
+    let result = run(input, output);
+    #[cfg(verus_keep_ghost)]
+    let before: Ghost<O> = verus_exec_expr!(Ghost(*output));
+    let code = finish(output, result);
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(admitted(*old(input),*old(output),(*input,before@,result)));}
+    code
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 4f2154f92873dbe9689a108bdb53de5017da2b8f7fab7f31dfa484727147fa59 Lock the standard streams and convert the verified command status directly into the platform ExitCode.
+fn main() -> ExitCode {
+    let mut output = io::stdout().lock();
+    ExitCode::from(command(&mut io::stdin().lock(), &mut output))
 }
 
 #[cfg(any(test, verus_keep_ghost))]
@@ -5737,5 +5811,67 @@ mod admission_tests {
             output,
             format!("{}\n{}\n", json!({"tag":version}), json!({"index_asset":8})).as_bytes()
         );
+    }
+
+    #[test]
+    fn successful_exit_never_appends_an_extra_record() {
+        let mut bytes = b"prior\n".to_vec();
+        let status = finish::<Box<dyn Error>, _>(&mut bytes, Ok(()));
+        assert_eq!(status, 0);
+        assert_eq!(bytes, b"prior\n");
+    }
+
+    #[test]
+    fn error_exit_depends_on_type_even_if_error_text_is_identical() {
+        let message = "missing α\n\"component\"";
+        for (e, unsupported, status) in [
+            (Box::new(Unsupported(message)) as Box<dyn Error>, true, 2u8),
+            (message.into(), false, 1u8),
+        ] {
+            let mut output = vec![];
+            assert_eq!(finish(&mut output, Err(e)), status);
+            assert_eq!(
+                output,
+                format!("{}\n", json!({"error":message,"unsupported":unsupported})).as_bytes()
+            );
+            let mut short = &mut [0u8; 4][..];
+            let e: Box<dyn Error> = if unsupported {
+                Unsupported(message).into()
+            } else {
+                message.into()
+            };
+            assert_eq!(finish(&mut short, Err(e)), status);
+            assert!(short.is_empty());
+        }
+    }
+
+    #[test]
+    fn command_keeps_tag_and_appends_one_error_line_for_fallback_or_bad_reference() {
+        let (req, reference, version) = initial_records(json!([]));
+        for (target, code, message) in [
+            (
+                "commit",
+                2,
+                "promotion requires the rolling publication reader",
+            ),
+            ("tag", 1, "release does not identify the published source"),
+        ] {
+            let mut r = reference.clone();
+            r["object"]["type"] = json!(target);
+            let lines = format!("{req}\n{r}\n");
+            let mut input = std::io::Cursor::new(format!("{lines}next\n"));
+            let mut output = vec![];
+            assert_eq!(command(&mut input, &mut output), code);
+            assert_eq!(input.position(), lines.len() as u64);
+            assert_eq!(
+                output,
+                format!(
+                    "{}\n{}\n",
+                    json!({"tag":version}),
+                    json!({"error":message,"unsupported":code==2})
+                )
+                .as_bytes()
+            );
+        }
     }
 }
