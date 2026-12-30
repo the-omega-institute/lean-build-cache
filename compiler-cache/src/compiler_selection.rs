@@ -2045,6 +2045,310 @@ fn choose_cold<'a,V: ImportRows,I: Inspection<'a,V>>(
     }
 }
 
+struct Selected<V> {
+    inherited: Documents<V>,
+    rows: Documents<V>,
+    owners: Owners,
+    cold: Names,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Output<V>=(Map<Name,V>,Map<Name,V>,Ownership,Set<Name>);
+spec fn selected<V:ImportRows>(item:&Selected<V>)->Output<V>{
+    (V::documents(&item.inherited),V::documents(&item.rows),item.owners.deep_view(),item.cold.deep_view())
+}
+
+spec fn completion<V:ImportRows>(plan:&V,base:&V,prior:&Documents<V>,modules:&Documents<V>,
+    inherited:&Documents<V>,rows:&Documents<V>,owners:&Owners,bad:&Owners,cold:&Names)
+    ->InputResult<V,Output<V>>
+{
+    let next=if base.shape()==JsonShape::Null || !base.at("mathlib"@).equal_json(plan.at("mathlib"@)) {
+        Ok((V::documents(rows),owners.deep_view()))
+    } else {
+        fallbacks(base,prior,modules,bad.deep_view(),V::Ops::ordered(cold),V::documents(rows),owners.deep_view())
+    };
+    match next{
+        Err(e)=>Err(e),
+        Ok((data,refs))=>match retained(V::raw(inherited),cold.deep_view(),refs,Map::empty()){
+            Err(e)=>Err(e),
+            Ok(kept)=>Ok((kept,data,refs,cold.deep_view())),
+        }
+    }
+}
+
+spec fn final_selection<V:ImportRows>(plan:&V,base:&V,prior:&Documents<V>,modules:&Documents<V>,
+    inherited:&Documents<V>,rows:&Documents<V>,owners:&Owners,bad:&Owners,graph:&Graph,
+    marked:Set<Name>,out:InputResult<V,Output<V>>)->bool
+{
+    ||| out==Err(V::diagnostic("cyclic compiler imports"@)) &&
+        exists |reason:&'static str| #[trigger] crate::compiler_schedule::runtime::result_for(
+            graph.deep_view(),Err::<Vec<Names>,&'static str>(reason))
+    ||| exists|levels:Vec<Names>,cold:Names|
+        #[trigger] crate::compiler_schedule::runtime::result_for(
+            graph.deep_view(),Ok::<Vec<Names>,&'static str>(levels)) &&
+        cold.deep_view()==propagated::<V::Ops>(graph.deep_view(),levels@,marked) &&
+        #[trigger] completion(plan,base,prior,modules,inherited,rows,owners,bad,&cold)==out
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    completion(plan,base,prior,modules,&inherited,&rows,&owners,bad,&cold)==
+        match out{Err(e)=>Err(e),Ok(data)=>Ok(selected(&data))},
+))]
+fn complete_selection<V: ImportRows>(
+    plan: &V,
+    base: &V,
+    prior: &Documents<V>,
+    modules: &Documents<V>,
+    inherited: Documents<V>,
+    rows: Documents<V>,
+    owners: Owners,
+    bad: &Owners,
+    cold: Names,
+) -> InputResult<V, Selected<V>> {
+    let mut rows = rows;
+    let mut owners = owners;
+    seed_cold(plan, base, prior, modules, bad, &cold, &mut rows, &mut owners)?;
+    let inherited = retain_shards(inherited, &cold, &owners)?;
+    Ok(Selected { inherited, rows, owners, cold })
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    final_selection(plan,base,prior,modules,&inherited,&rows,&owners,bad,graph,cold.deep_view(),
+        match out{Err(e)=>Err(e),Ok(data)=>Ok(selected(&data))}),
+))]
+fn finish_selection<V: ImportRows>(
+    plan: &V,
+    base: &V,
+    prior: &Documents<V>,
+    modules: &Documents<V>,
+    inherited: Documents<V>,
+    rows: Documents<V>,
+    owners: Owners,
+    bad: &Owners,
+    graph: &Graph,
+    cold: Names,
+) -> InputResult<V, Selected<V>> {
+    let mut cold = cold;
+
+    if let Err(e) = invalidate::<V::Ops>(graph, &mut cold) {
+        return Err(V::problem(e));
+    }
+    let answer = complete_selection(plan, base, prior, modules, inherited, rows, owners, bad, cold);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(completion(plan,base,prior,modules,&inherited,&rows,&owners,bad,&cold)==
+            match answer{Err(e)=>Err(e),Ok(data)=>Ok(selected(&data))});
+    }
+    answer
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Plan:ImportRows{
+    spec fn decoded_table(&self)->InputResult<Self,Documents<Self>>;
+    spec fn base_result(&self)->InputResult<Self,()>;
+    fn decode_rows(&self)->(r:InputResult<Self,Documents<Self>>) ensures r==self.decoded_table();
+    fn check_base(&self)->(r:InputResult<Self,()>) ensures r==self.base_result();
+}
+
+trait Confirmation<V:Plan>:Sized{
+    spec fn confirmed(&self,shards:&Documents<V>)->(Self,InputResult<V,Documents<V>>);
+    fn confirm_prior(&mut self,shards:&Documents<V>)->(r:InputResult<V,Documents<V>>)
+        ensures (*final(self),r)==old(self).confirmed(shards);
+}
+
+spec fn current<V:Plan>(plan:&V,base:&V)->InputResult<V,Documents<V>>{
+    if !(plan.at("kind"@).as_name() matches Some(t) && t@=="compiler"@)
+        || plan.at("historical_index"@).shape()==JsonShape::Bool(true) {
+        Err(V::diagnostic("expected current compiler plan"@))
+    } else {match base.base_result(){
+        Err(e)=>Err(e),
+        Ok(())=>plan.at("targets"@).decoded_table(),
+    }}
+}
+
+spec fn catalog<V:Plan,I:Confirmation<V>>(base:&V,io:I,after:I,out:InputResult<V,Documents<V>>)->bool{
+    if base.shape()==JsonShape::Null {
+        after==io && (out matches Ok(rows) && V::documents(&rows)==Map::<Name,V>::empty())
+    } else {
+        match base.at("shards"@).decoded_table(){
+            Err(e)=>after==io && out==Err(e),
+            Ok(shards)=>(after,out)==io.confirmed(&shards),
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Plan: ImportRows {
+    fn decode_rows(&self) -> InputResult<Self, Documents<Self>>;
+    fn check_base(&self) -> InputResult<Self, ()>;
+}
+#[cfg(not(verus_keep_ghost))]
+trait Confirmation<V: Plan> {
+    fn confirm_prior(&mut self, shards: &Documents<V>) -> InputResult<V, Documents<V>>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==current(plan,base)))]
+fn current_targets<V: Plan>(plan: &V, base: &V) -> InputResult<V, Documents<V>> {
+    if !matches!(plan.text_field("kind"), Some(kind) if kind == "compiler")
+        || matches!(plan.get_field("historical_index").json_shape(), JsonShape::Bool(true))
+    {
+        return Err(V::problem("expected current compiler plan"));
+    }
+    base.check_base()?;
+    plan.get_field("targets").decode_rows()
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures catalog(base,*old(io),*final(io),out)))]
+fn prior_rows<V: Plan, I: Confirmation<V>>(base: &V, io: &mut I) -> InputResult<V, Documents<V>> {
+    if matches!(base.json_shape(), JsonShape::Null) {
+        Ok(V::blank())
+    } else {
+        io.confirm_prior(&base.get_field("shards").decode_rows()?)
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn committing<V:Plan,I:for<'a> Inspection<'a,V>>(
+    plan:&V,base:&V,prior:&Documents<V>,modules:&Documents<V>,targets:&Documents<V>,graph:&Graph,
+    inherited:&Documents<V>,rows:&Documents<V>,owners:&Owners,history:&Owners,
+    io:I,after:I,out:InputResult<V,Output<V>>)->bool
+{
+    ||| out matches Err(e) && choice(base,graph,targets,modules,rows,history,owners,io,after,Err(e))
+    ||| exists|cold:Names,bad:Owners,updated:Owners|
+        choice(base,graph,targets,modules,rows,history,owners,io,after,
+            Ok((cold.deep_view(),updated.deep_view(),bad.deep_view()))) &&
+        #[trigger] final_selection(plan,base,prior,modules,inherited,rows,&updated,&bad,graph,cold.deep_view(),out)
+}
+
+spec fn chosen<V:Plan,I:for<'a> Inspection<'a,V>>(
+    plan:&V,base:&V,prior:&Documents<V>,modules:&Documents<V>,targets:&Documents<V>,graph:&Graph,
+    inherited:&Documents<V>,io:I,after:I,out:InputResult<V,Output<V>>)->bool
+{
+    match seeds(targets,V::sorted(inherited),Map::empty(),Map::empty()) {
+        Err(e)=>io==after && out==Err(e),
+        Ok((rows,owners))=>match from_history(base,prior,V::sorted(targets),rows,owners,Map::empty()){
+            Err(e)=>io==after && out==Err(e),
+            Ok((data,refs,hist))=>exists|items:Documents<V>,initial:Owners,history:Owners|
+                V::documents(&items)==data && initial.deep_view()==refs && history.deep_view()==hist &&
+                #[trigger] committing(plan,base,prior,modules,targets,graph,inherited,
+                    &items,&initial,&history,io,after,out),
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    committing(plan,base,prior,modules,targets,graph,&inherited,&rows,&owners,history,
+        *old(io),*final(io),match out{Err(e)=>Err(e),Ok(data)=>Ok(selected(&data))}),
+))]
+fn choose_for_graph<V: Plan, I: for<'a> Inspection<'a,V>>(
+    plan: &V, base: &V, prior: &Documents<V>, modules: &Documents<V>,
+    targets: &Documents<V>, graph: &Graph, inherited: Documents<V>,
+    rows: Documents<V>, owners: Owners, history: &Owners, io: &mut I,
+) -> InputResult<V, Selected<V>> {
+    let mut owners = owners;
+    let (cold, unusable) = choose_cold(
+        base, graph, targets, modules, &rows, history, &mut owners, io,
+    )?;
+    finish_selection(plan, base, prior, modules, inherited, rows, owners, &unusable, graph, cold)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    chosen(plan,base,prior,modules,targets,graph,&inherited,*old(io),*final(io),
+        match out{Err(e)=>Err(e),Ok(data)=>Ok(selected(&data))}),
+))]
+fn choose_sources<V: Plan, I: for<'a> Inspection<'a,V>>(
+    plan: &V, base: &V, prior: &Documents<V>, modules: &Documents<V>,
+    targets: &Documents<V>, graph: &Graph, inherited: Documents<V>, io: &mut I,
+) -> InputResult<V, Selected<V>> {
+    let (mut rows, mut owners) = inherited_rows(targets, &inherited)?;
+    let historical = restore_history(base, prior, targets, &mut rows, &mut owners)?;
+    choose_for_graph(plan, base, prior, modules, targets, graph, inherited,
+        rows, owners, &historical, io)
+}
+
+struct Selection<V> {
+    graph: Graph,
+    basis: Names,
+    foundation: Names,
+    chosen: Selected<V>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type SelectionView<V>=(Indexed,Output<V>);
+
+spec fn selection_view<V: Plan>(s:&Selection<V>)->SelectionView<V>{
+    ((s.graph.deep_view(),s.basis.deep_view(),s.foundation.deep_view()),selected(&s.chosen))
+}
+
+spec fn after_confirm<V:Plan,I:Confirmation<V>+for<'a> Inspection<'a,V>>(
+    plan:&V,base:&V,modules:&Documents<V>,targets:&Documents<V>,graph:&Graph,
+    inherited:&Documents<V>,io:I,after:I,out:InputResult<V,Output<V>>)->bool
+{
+    ||| (out matches Err(e) && catalog::<V,I>(base,io,after,Err(e)))
+    ||| exists|middle:I,prior:Documents<V>| catalog(base,io,middle,Ok(prior)) &&
+        #[trigger] chosen(plan,base,&prior,modules,targets,graph,inherited,middle,after,out)
+}
+
+spec fn archives<V:Plan,I:Confirmation<V>+for<'a> Inspection<'a,V>>(
+    plan:&V,base:&V,modules:&Documents<V>,targets:&Documents<V>,graph:&Graph,
+    io:I,after:I,out:InputResult<V,Output<V>>)->bool
+{
+    match plan.at("inherited"@).decoded_table(){
+        Err(e)=>after==io && out==Err(e),
+        Ok(inherited)=>after_confirm(plan,base,modules,targets,graph,&inherited,io,after,out),
+    }
+}
+
+spec fn selection_result<V:Plan,I:Confirmation<V>+for<'a> Inspection<'a,V>>(
+    plan:&V,base:&V,modules:&Documents<V>,io:I,after:I,out:InputResult<V,SelectionView<V>>)->bool
+{
+    match current(plan,base){
+        Err(e)=>out==Err(e) && after==io,
+        Ok(targets)=>{
+            ||| (out matches Err(e) && after==io && inputs(&targets,modules,Err(e)))
+            ||| exists|graph:Graph,basis:Set<Name>,foundation:Set<Name>,selection:InputResult<V,Output<V>>|
+                #[trigger] inputs(&targets,modules,Ok((graph.deep_view(),basis,foundation))) &&
+                #[trigger] archives(plan,base,modules,&targets,&graph,io,after,selection) &&
+                out==match selection {
+                    Err(e)=>Err(e),
+                    Ok(data)=>Ok(((graph.deep_view(),basis,foundation),data)),
+                }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    archives(plan,base,modules,targets,graph,*old(io),*final(io),
+        match out{Err(e)=>Err(e),Ok(data)=>Ok(selected(&data))}),
+))]
+fn select_archives<V: Plan, I: Confirmation<V> + for<'a> Inspection<'a,V>>(
+    plan: &V, base: &V, modules: &Documents<V>, targets: &Documents<V>, graph: &Graph, io: &mut I,
+) -> InputResult<V, Selected<V>> {
+    let inherited = plan.get_field("inherited").decode_rows()?;
+    let prior = prior_rows(base, io)?;
+    choose_sources(plan, base, &prior, modules, targets, graph, inherited, io)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    selection_result(plan,base,modules,*old(io),*final(io),
+        match out{Err(e)=>Err(e),Ok(data)=>Ok(selection_view(&data))}),
+))]
+fn select<V: Plan, I: Confirmation<V> + for<'a> Inspection<'a,V>>(
+    plan: &V, base: &V, modules: &Documents<V>, io: &mut I,
+) -> InputResult<V, Selection<V>> {
+    let targets = current_targets(plan, base)?;
+    let (graph, basis, foundation) = dependencies(&targets, modules)?;
+    let chosen = select_archives(plan, base, modules, &targets, &graph, io)?;
+    Ok(Selection { graph, basis, foundation, chosen })
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2070,6 +2374,25 @@ pub mod runtime {
         plan: Value,
         base: Value,
         modules: Rows,
+    }
+
+    impl Plan for Value {
+        // verus-boundary 55c4aa16a75ecc749d1ffe114109051c2a78441613d2cabf8ff39e9f5fb8accc Decode the native ordered serde_json table, propagating its original type error.
+        fn decode_rows(&self) -> Result<Rows> {
+            Ok(serde_json::from_value(self.clone())?)
+        }
+
+        // verus-boundary fcdce69a45a9f2f0a07859dc926d6068c0a16f61f2d992804a0603935741072a Call the existing publication index validator for compiler inputs and propagate its exact result.
+        fn check_base(&self) -> Result<()> {
+            validate_base(self, "compiler")
+        }
+    }
+
+    impl Confirmation<Value> for Catalogs {
+        // verus-boundary 8893cef8d3d6bb7676e4a4ce0fa69e7aaf4b9a932cb0ff9d995f77c81b86da26 Forward the decoded release rows to the production catalog reader with report mode disabled.
+        fn confirm_prior(&mut self, shards: &Rows) -> Result<Rows> {
+            self.confirm(shards, false)
+        }
     }
 
     impl Input for Value {
@@ -2219,42 +2542,25 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary 38cd47bc87342cbe1294fcbd061b9b7d477879284283a226f5b2c58a8220b7c1 Decode serde_json module rows, preserving the original deserialization error, and pass the typed request to select.
+    // verus-boundary 9a3376a0a8ac7e728f4f1906bb66e7904f21e33c556e78227cd36221f77842a0 Decode module rows with serde_json before forwarding the typed request to the selection encoder.
     pub(crate) fn selection(plan: Value, base: Value, modules: &Value) -> Result<Value> {
-        select(Request {
+        encode_selection(Request {
             plan,
             base,
             modules: serde_json::from_value(modules.clone())?,
         })
     }
 
-    fn select(req: Request) -> Result<Value> {
+    // verus-boundary 1b8317a24f1432e85b4eae694d9775097292112ffeda1759c67bfd607e675cc5 Unpack the native request, forward the verified selection result or error, and serialize the plan, owners, rows, cold names and graph fields to the existing JSON shape.
+    fn encode_selection(req: Request) -> Result<Value> {
         let Request {
             mut plan,
             base,
             modules,
         } = req;
-        if plan["kind"] != "compiler" || plan["historical_index"] == true {
-            return Err("expected current compiler plan".into());
-        }
-        validate_base(&base, "compiler")?;
-        let targets: Rows = serde_json::from_value(plan["targets"].clone())?;
-        let (graph, basis, foundation) = dependencies(&targets, &modules)?;
-        let inherited: Rows = serde_json::from_value(plan["inherited"].clone())?;
-        let mut catalogs = Catalogs::default();
-        let prior = if base.is_null() {
-            Rows::new()
-        } else {
-            catalogs.confirm(&serde_json::from_value(base["shards"].clone())?, false)?
-        };
-        let (mut rows, mut owners) = inherited_rows(&targets, &inherited)?;
-        let historical = restore_history(&base, &prior, &targets, &mut rows, &mut owners)?;
-        let (mut cold, unusable) = choose_cold(
-            &base, &graph, &targets, &modules, &rows, &historical, &mut owners, &mut catalogs,
-        )?;
-        invalidate::<Graph>(&graph, &mut cold)?;
-        seed_cold(&plan, &base, &prior, &modules, &unusable, &cold, &mut rows, &mut owners)?;
-        let inherited = retain_shards(inherited, &cold, &owners)?;
+        let Selection { graph, basis, foundation, chosen } =
+            super::select(&plan, &base, &modules, &mut Catalogs::default())?;
+        let Selected { inherited, rows, owners, cold } = chosen;
         plan["inherited"] = json!(inherited);
         Ok(
             json!({"plan":plan,"seeds":{"owners":owners,"rows":rows},"cold":cold,
@@ -2262,9 +2568,9 @@ pub mod runtime {
         )
     }
 
-    // verus-boundary 959660ae247d7c7370ce3b5f0b000f92e40822749046c162571f3b8bd3d71ede Connect native file reads and strict serde request decoding to select and the verified worker result handler with selection-specific streams.
+    // verus-boundary 88452970f7e1a276fb247709e771331344bf2beba07c193ac2f295522bbfd54d Connect native file reads and strict serde request decoding to the verified selector and worker result handler with selection-specific streams.
     pub fn run(path: &OsStr) -> ExitCode {
-        let request = || -> Result<Value> { select(serde_json::from_slice(&fs::read(path)?)?) };
+        let request = || -> Result<Value> { encode_selection(serde_json::from_slice(&fs::read(path)?)?) };
         ExitCode::from(crate::compiler_workers::finish(
             request(),
             |value| println!("{value}"),
@@ -3190,6 +3496,210 @@ pub mod runtime {
         assert_eq!(err.to_string(), "fetch");
         assert_eq!(owners, history);
         assert_eq!(io.log, ["open", "fetch"]);
+        Ok(())
+    }
+
+    #[test]
+    fn finish_propagates_cold_members_before_filtering_otherwise_valid_groups() -> Result<()> {
+        let graph: Graph = serde_json::from_value(json!({"A":[],"B":["A"],"C":["B"],"D":[]}))?;
+        let inherited: Rows = serde_json::from_value(json!({
+            "g":{"version":"v","asset":"x","members":["C"]},
+            "h":{"version":"v","asset":"y","members":["D"]}
+        }))?;
+        let owners: Owners = serde_json::from_value(json!({"C":"v/x","D":"v/y"}))?;
+        let Selected {
+            inherited,
+            owners,
+            rows,
+            cold,
+        } = finish_selection(
+            &json!({}),
+            &Value::Null,
+            &Rows::new(),
+            &Rows::new(),
+            inherited,
+            Rows::new(),
+            owners,
+            &Owners::new(),
+            &graph,
+            Names::from(["A".to_string()]),
+        )?;
+        assert_eq!(cold, Names::from(["A", "B", "C"].map(String::from)));
+        assert_eq!(
+            json!(inherited),
+            json!({"h":{"version":"v","asset":"y","members":["D"]}})
+        );
+        assert_eq!(json!(owners), json!({"C":"v/x","D":"v/y"}));
+        assert!(rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn finish_preserves_cycle_then_seed_then_retention_error_order() -> Result<()> {
+        let base = json!({"targets":{"A":{"shard":"x"}}});
+        let prior = Rows::from([("x".to_string(), json!({}))]);
+        let modules = Rows::from([("A".to_string(), json!({}))]);
+        let inherited = Rows::from([("g".to_string(), json!({}))]);
+        let fail = |graph: &Graph, old: &Value| {
+            finish_selection(
+                &json!({}),
+                old,
+                &prior,
+                &modules,
+                inherited.clone(),
+                Rows::new(),
+                Owners::new(),
+                &Owners::new(),
+                graph,
+                Names::from(["A".to_string()]),
+            )
+            .err()
+            .unwrap()
+            .to_string()
+        };
+        let cycle: Graph = serde_json::from_value(json!({"A":["A"]}))?;
+        assert_eq!(fail(&cycle, &base), "cyclic compiler imports");
+        let graph: Graph = serde_json::from_value(json!({"A":[]}))?;
+        assert_eq!(fail(&graph, &base), "missing sha256");
+        assert_eq!(fail(&graph, &Value::Null), "missing version");
+        Ok(())
+    }
+
+    #[test]
+    fn current_plan_checks_kind_then_base_before_decoding_targets() -> Result<()> {
+        for plan in [
+            json!(null),
+            json!({"kind":false}),
+            json!({"kind":"report"}),
+            json!({"kind":"compiler","historical_index":true}),
+        ] {
+            assert_eq!(
+                current_targets(&plan, &json!({})).unwrap_err().to_string(),
+                "expected current compiler plan"
+            );
+        }
+        let plan = json!({"kind":"compiler","historical_index":1,"targets":false});
+        assert_eq!(
+            current_targets(&plan, &json!({})).unwrap_err().to_string(),
+            "invalid source"
+        );
+        let message = serde_json::from_value::<Rows>(json!(false))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            current_targets(&plan, &Value::Null)
+                .unwrap_err()
+                .to_string(),
+            message
+        );
+        let request = json!({"kind":"compiler","historical_index":"true","targets":{"A":{}}});
+        assert_eq!(
+            json!(current_targets(&request, &Value::Null)?),
+            request["targets"]
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    impl Confirmation<Value> for FakeCatalogs {
+        fn confirm_prior(&mut self, shards: &Rows) -> Result<Rows> {
+            self.event("confirm")?;
+            Ok(shards.clone())
+        }
+    }
+
+    #[test]
+    fn prior_rows_skip_null_base_and_decode_before_consulting_catalogs() -> Result<()> {
+        let mut io = FakeCatalogs {
+            fail: Some("confirm"),
+            ..Default::default()
+        };
+        assert!(prior_rows(&Value::Null, &mut io)?.is_empty());
+        let malformed = json!({"shards":false});
+        let message = serde_json::from_value::<Rows>(json!(false))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            prior_rows(&malformed, &mut io).unwrap_err().to_string(),
+            message
+        );
+        assert!(io.log.is_empty());
+        let old = json!({"shards":{"v":{"asset":"data"}}});
+        assert_eq!(
+            prior_rows(&old, &mut io).unwrap_err().to_string(),
+            "confirm"
+        );
+        io.fail = None;
+        assert_eq!(json!(prior_rows(&old, &mut io)?), old["shards"]);
+        assert_eq!(io.log, ["confirm", "confirm"]);
+        Ok(())
+    }
+
+    #[test]
+    fn selection_returns_only_whole_warm_groups_and_the_dependents_to_rebuild() -> Result<()> {
+        let valid = json!({"parts":["0000000000000001"],"imports":[],"native":false});
+        let plan = json!({
+            "kind":"compiler","trace":"keep",
+            "targets":{"A":{"deps":[],"shard":"g"},"B":{"deps":["A"],"shard":"h"},"C":{"deps":[],"shard":"k"}},
+            "inherited":{
+                "g":{"version":"v","asset":"a","sha256":"x","members":["A"],"compiler_evidence":{"archive":"x","modules":{"A":null}}},
+                "h":{"version":"v","asset":"b","sha256":"y","members":["B"],"compiler_evidence":{"archive":"y","modules":{"B":valid}}},
+                "k":{"version":"v","asset":"c","sha256":"z","members":["C"],"compiler_evidence":{"archive":"z","modules":{"C":valid}}}
+            }
+        });
+        let modules = json!({"A":{},"B":{},"C":{}});
+        let result = selection(plan.clone(), Value::Null, &modules)?;
+        let mut expected = plan.clone();
+        expected["inherited"] = json!({"k":plan["inherited"]["k"]});
+        assert_eq!(
+            result,
+            json!({"plan":expected,
+            "seeds":{"owners":{"B":"v/b","C":"v/c"},
+            "rows":{"v/a":plan["inherited"]["g"],"v/b":plan["inherited"]["h"],"v/c":plan["inherited"]["k"]}},
+            "graph":{"A":[],"B":["A"],"C":[]},"basis":[],"foundation":[],"cold":["A","B"]})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selection_orders_graph_inheritance_and_archive_errors_before_emission() {
+        let mut plan = json!({"kind":"compiler","targets":{"A":{"deps":["not-present"],"shard":"g"}},"inherited":false});
+        let fail = |p: &Value| {
+            selection(p.clone(), Value::Null, &json!({"A":{}}))
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(fail(&plan), "unknown compiler dependency");
+        plan["targets"]["A"]["deps"] = json!([]);
+        let message = serde_json::from_value::<Rows>(json!(false))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(fail(&plan), message);
+        plan["inherited"] = json!({"g":{"version":"v","asset":"x","members":["A","A"]}});
+        assert_eq!(fail(&plan), "inconsistent inherited ownership");
+        plan["inherited"]["g"]["members"] = json!(["A"]);
+        assert_eq!(fail(&plan), "missing sha256");
+    }
+
+    #[test]
+    fn selection_requires_confirmation_before_using_published_history() -> Result<()> {
+        let mut io = FakeCatalogs {
+            fail: Some("confirm"),
+            ..Default::default()
+        };
+        let plan = json!({"inherited":{}});
+        let base = json!({"targets":{"A":{"key":"old","shard":"g"}},"shards":{"g":{"version":"v","asset":"a"}},"compiler_imports_verified":1});
+        let targets: Rows = serde_json::from_value(json!({"A":{"key":"old","deps":[]}}))?;
+        let modules = Rows::from([("A".to_string(), json!({}))]);
+        let graph: Graph = serde_json::from_value(json!({"A":[]}))?;
+        let run = |io: &mut FakeCatalogs| select_archives(&plan, &base, &modules, &targets, &graph, io);
+        assert_eq!(run(&mut io).err().unwrap().to_string(), "confirm");
+        io.fail = None;
+        let chosen = run(&mut io)?;
+        assert_eq!(json!(chosen.owners), json!({"A":"v/a"}));
+        assert_eq!(json!(chosen.rows), json!({"v/a":base["shards"]["g"]}));
+        assert!(chosen.cold.is_empty());
+        assert_eq!(io.log, ["confirm", "confirm"]);
         Ok(())
     }
 }
