@@ -48,6 +48,75 @@ fn inventory<S: Checkout>(s: &mut S, scoped: bool) -> ResultOf<S, S::Paths> {
     s.list(args, false)
 }
 
+use std::collections::{BTreeMap, BTreeSet};
+type Sources = BTreeMap<String, String>;
+type Names = BTreeSet<String>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Spelling:Checkout{
+    fn starts(s:&str,p:&str)->(b:bool) ensures b==prefix(s@,p@);
+    fn ends(s:&str,p:&str)->(b:bool) ensures b==suffix(s@,p@);
+    spec fn uppercase(s:Text)->Text;
+    fn upper(s:&str)->(out:String) ensures out@==Self::uppercase(s@);
+    fn remember(names:&mut Names,n:String)->(fresh:bool)
+        ensures final(names).deep_view()==old(names).deep_view().insert(n@),fresh==!old(names).deep_view().contains(n@);
+    spec fn unsafe_path(p:Text)->Self::Fault;
+    fn reject(path:&str)->(e:Self::Fault) ensures e==Self::unsafe_path(path@);
+}
+spec fn prefix(s:Text,p:Text)->bool{p.len()<=s.len() && s.take(p.len() as int)==p}
+spec fn suffix(s:Text,p:Text)->bool{p.len()<=s.len() && s.skip(s.len()-p.len())==p}
+spec fn kept(path:Text,scoped:bool)->bool{
+    path=="Trureturing.lean"@ || (suffix(path,".lean"@) && (prefix(path,"D5/"@) || (scoped && prefix(path,"Reg/"@))))
+}
+spec fn policy_file(dir:Text,file:Text)->bool{
+    dir=="Meta"@ && prefix(file,"FILEMAP."@) && suffix(file,".toml"@)
+}
+spec fn checked<S:Spelling>(seen:Set<Text>,regular:bool,path:Text,dir:Text,file:Text,scoped:bool)
+    ->(Set<Text>,ResultOf<S,(bool,bool)>){
+    let key=S::uppercase(path);
+    if !regular || seen.contains(key){(seen,Err(S::unsafe_path(path)))}
+    else{(seen.insert(key),Ok((kept(path,scoped),policy_file(dir,file))))}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Spelling: Checkout {
+    fn starts(s: &str, p: &str) -> bool;
+    fn ends(s: &str, p: &str) -> bool;
+    fn upper(s: &str) -> String;
+    fn remember(names: &mut Names, n: String) -> bool;
+    fn reject(path: &str) -> Self::Fault;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (final(seen).deep_view(),out)==checked::<S>(old(seen).deep_view(),regular,path@,dir@,file@,scoped)
+))]
+fn admit<S: Spelling>(
+    seen: &mut Names,
+    regular: bool,
+    path: &str,
+    dir: &str,
+    file: &str,
+    scoped: bool,
+) -> ResultOf<S, (bool, bool)> {
+    if !regular {
+        return Err(S::reject(path));
+    }
+    let key = S::upper(path);
+    if !S::remember(seen, key) {
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_sets_equal!(seen.deep_view(),old(seen).deep_view());}
+        return Err(S::reject(path));
+    }
+    let managed = path == "Trureturing.lean" || S::starts(path, "D5/") && S::ends(path, ".lean");
+    let take = included(
+        managed,
+        S::starts(path, "Reg/") && S::ends(path, ".lean"),
+        scoped,
+    );
+    let policy = dir == "Meta" && S::starts(file, "FILEMAP.") && S::ends(file, ".toml");
+    Ok((take, policy))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -61,16 +130,8 @@ pub mod runtime {
         io::Errno,
     };
     use serde_json::{Value, json};
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        error::Error,
-        ffi::OsString,
-        fs::File,
-        io::Read,
-        process::ExitCode,
-    };
+    use std::{error::Error, ffi::OsString, fs::File, io::Read, process::ExitCode};
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    type Sources = BTreeMap<String, String>;
 
     struct Native;
     impl Checkout for Native {
@@ -82,6 +143,28 @@ pub mod runtime {
         }
     }
 
+    impl Spelling for Native {
+        // verus-boundary 5bd4cc660aeceb792669c1e008cac16e11d10ab62f98ba4c87435d49bb8cbf43 Match the native case-sensitive prefix on the borrowed text.
+        fn starts(s: &str, p: &str) -> bool {
+            s.starts_with(p)
+        }
+        // verus-boundary c923c85c1576d18c462932b2be8d3af5d0f8cf309372bbb14de5657158c239cf Match the native case-sensitive suffix on the borrowed text.
+        fn ends(s: &str, p: &str) -> bool {
+            s.ends_with(p)
+        }
+        // verus-boundary 0fe9c177d1da4761a0e44129097dcde593600e7ebc3e23dafa128d0912c1b109 Apply the original full Unicode uppercase mapping to the workspace path.
+        fn upper(s: &str) -> String {
+            s.to_uppercase()
+        }
+        // verus-boundary e7f089ef0af1d43b227c9efb95ea08f0e73e96da47be3b4e17dc7139f0c0969f Insert a native ordered-set key, returning whether it was new.
+        fn remember(names: &mut Names, n: String) -> bool {
+            names.insert(n)
+        }
+        // verus-boundary c15b10205ea002ad703073d1e6c74f4fdc30c45384bcc5a33d00434a88f351b4 Retain the original diagnostic and unmodified offending spelling.
+        fn reject(path: &str) -> Self::Fault {
+            format!("unsafe or duplicate workspace path: {path}").into()
+        }
+    }
     fn capture(scoped: bool) -> Result<Sources> {
         let root = File::open(".")?;
         let mut files = Sources::new();
@@ -102,20 +185,14 @@ pub mod runtime {
                 Err(Errno::NOENT) => continue,
                 other => other?,
             };
-            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-                || !seen.insert(path.to_uppercase())
-            {
-                return Err(format!("unsafe or duplicate workspace path: {path}").into());
-            }
-            let managed =
-                path == "Trureturing.lean" || path.starts_with("D5/") && path.ends_with(".lean");
-            let take = included(
-                managed,
-                path.starts_with("Reg/") && path.ends_with(".lean"),
+            let (take, policy) = admit::<Native>(
+                &mut seen,
+                FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
+                &path,
+                prefix,
+                base,
                 scoped,
-            );
-            let policy =
-                prefix == "Meta" && base.starts_with("FILEMAP.") && base.ends_with(".toml");
+            )?;
             if !take && !policy {
                 continue;
             }
@@ -264,6 +341,75 @@ pub mod runtime {
                 "index unavailable"
             );
             assert_eq!(s.calls, ["git false D5 Trureturing.lean :(glob)Meta/* Reg"]);
+        }
+        impl Spelling for Mock {
+            fn starts(s: &str, p: &str) -> bool {
+                Native::starts(s, p)
+            }
+            fn ends(s: &str, p: &str) -> bool {
+                Native::ends(s, p)
+            }
+            fn upper(s: &str) -> String {
+                Native::upper(s)
+            }
+            fn remember(names: &mut Names, n: String) -> bool {
+                Native::remember(names, n)
+            }
+            fn reject(path: &str) -> Self::Fault {
+                Native::reject(path)
+            }
+        }
+        #[test]
+        fn unsafe_type_and_case_collisions_fail_even_for_unselected_paths() {
+            let mut seen = Names::new();
+            let err =
+                admit::<Mock>(&mut seen, false, "D5/a.txt", "D5", "a.txt", false).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "unsafe or duplicate workspace path: D5/a.txt"
+            );
+            assert!(seen.is_empty());
+            assert_eq!(
+                admit::<Mock>(&mut seen, true, "D5/straße.txt", "D5", "straße.txt", false).unwrap(),
+                (false, false)
+            );
+            let err = admit::<Mock>(
+                &mut seen,
+                true,
+                "D5/STRASSE.txt",
+                "D5",
+                "STRASSE.txt",
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "unsafe or duplicate workspace path: D5/STRASSE.txt"
+            );
+            assert_eq!(seen, Names::from(["D5/STRASSE.TXT".into()]));
+        }
+        #[test]
+        fn managed_and_scoped_sources_are_distinct_from_exact_meta_policy_reads() {
+            for (path, scoped, take, policy) in [
+                ("Trureturing.lean", false, true, false),
+                ("D5/A.lean", false, true, false),
+                ("D5/B.LEAN", true, false, false),
+                ("Reg/X.lean", false, false, false),
+                ("Reg/X.lean", true, true, false),
+                ("RegX/Y.lean", true, false, false),
+                ("Meta/FILEMAP.X.toml", false, false, true),
+                ("Meta/FILEMAP.toml", true, false, true),
+                ("Meta/Sub/FILEMAP.X.toml", true, false, false),
+                ("Meta/filemap.X.toml", true, false, false),
+                ("Meta/FILEMAP.X.TOML", false, false, false),
+            ] {
+                let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+                assert_eq!(
+                    admit::<Mock>(&mut Names::new(), true, path, dir, name, scoped).unwrap(),
+                    (take, policy),
+                    "{path}"
+                );
+            }
         }
     }
 }
