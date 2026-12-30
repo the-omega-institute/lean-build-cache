@@ -65,7 +65,7 @@ fn address<V: IndexFields>(row: &V) -> Result<String, String> {
 use crate::compiler_schedule::runtime::{ScheduleOps, fronts};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(verus_keep_ghost)]
-use vstd::std_specs::iter::IteratorSpec;
+use vstd::{map::assert_maps_equal_internal, std_specs::iter::IteratorSpec, string::StringSliceAdditionalSpecFns};
 
 type Names = BTreeSet<String>;
 type Graph = BTreeMap<String, Names>;
@@ -183,6 +183,443 @@ fn invalidate<T: ScheduleOps>(graph: &Graph, cold: &mut Names) -> Result<(), &'s
     }
 }
 
+// Only the two top-level packages supply the shared facade basis.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok==(bytes@==root@ || (bytes.len()>root.len() && bytes@.take(root.len() as int)==root@
+        && bytes@[root.len() as int]==('.' as u8))),
+))]
+fn within(bytes: &[u8], root: &[u8]) -> bool {
+    if bytes.len() == root.len() {
+        return crate::publication_policy::equal_bytes(bytes, root);
+    }
+    bytes.len() > root.len()
+        && bytes[root.len()] == b'.'
+        && crate::publication_policy::equal_bytes(&bytes[..root.len()], root)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn basis_name(bytes:Seq<u8>)->bool{
+    let a="OmegaInit".spec_bytes();
+    let b="OmegaMathlib".spec_bytes();
+    bytes==a || bytes==b ||
+        (bytes.len()>a.len() && bytes.take(a.len() as int)==a && bytes[a.len() as int]==('.' as u8)) ||
+        (bytes.len()>b.len() && bytes.take(b.len() as int)==b && bytes[b.len() as int]==('.' as u8))
+}
+spec fn closure(g:Imports,basis:Set<Name>,all:Set<Name>) -> bool {
+    basis.subset_of(all) && (forall |n:Name| #[trigger] all.contains(n) ==>
+        g.contains_key(n) && g[n].subset_of(all))
+}
+spec fn minimal(g:Imports,basis:Set<Name>,all:Set<Name>) -> bool {
+    forall |b:Set<Name>| #[trigger] closure(g,basis,b) ==> all.subset_of(b)
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==basis_name(name.spec_bytes())))]
+fn in_basis(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    within(bytes, "OmegaInit".as_bytes()) || within(bytes, "OmegaMathlib".as_bytes())
+}
+
+#[cfg(verus_keep_ghost)]
+use crate::compiler_schedule::runtime::names_of;
+
+#[cfg_attr(verus_keep_ghost,verus_spec(
+    ensures final(stack).deep_view().to_set()==old(stack).deep_view().to_set().union(names.deep_view()),
+))]
+fn queue_names<'a, T: ScheduleOps>(stack: &mut Vec<&'a String>, names: &'a Names) {
+    let mut it = T::keys(names);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant stack.deep_view().to_set().union(names_of(it.remaining()))==
+            old(stack).deep_view().to_set().union(names.deep_view()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<(Seq<Name>,Seq<&String>)> = verus_exec_expr!(Ghost((stack.deep_view(),it.remaining())));
+        let Some(n) = it.next() else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_sets_equal!(stack.deep_view().to_set().union(names_of(before@.1)),stack.deep_view().to_set());
+            }
+            return;
+        };
+        stack.push(n);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(stack.deep_view()==before@.0.push(n@));
+            before@.0.lemma_push_to_set_commute(n@);
+            assert(names_of(before@.1)==names_of(it.remaining()).insert(n@));
+            vstd::assert_sets_equal!(stack.deep_view().to_set().union(names_of(it.remaining())),
+                before@.0.to_set().union(names_of(before@.1)));
+        }
+    }
+}
+
+// Follow imports transitively, including cycles. The separate graph check
+// rejects cycles after the original archive evidence has been considered.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match out {
+        Ok(all)=>closure(graph.deep_view(),basis.deep_view(),all.deep_view()) &&
+            minimal(graph.deep_view(),basis.deep_view(),all.deep_view()),
+        Err(e)=>e=="unknown compiler dependency" &&
+            !(exists|all:Set<Name>| #[trigger] closure(graph.deep_view(),basis.deep_view(),all)),
+    },
+))]
+fn foundation<T: ScheduleOps>(graph: &Graph, basis: &Names) -> Result<Names, &'static str> {
+    let mut found = Names::new();
+    let mut todo = Vec::new();
+    queue_names::<T>(&mut todo, basis);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(*graph);
+        vstd::assert_sets_equal!(found.deep_view(),Set::<Name>::empty());
+        vstd::assert_sets_equal!(todo.deep_view().to_set(),basis.deep_view());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            found.deep_view().subset_of(graph.deep_view().dom()),
+            basis.deep_view().subset_of(found.deep_view().union(todo.deep_view().to_set())),
+            forall |n:Name| #[trigger] found.deep_view().contains(n) ==>
+                graph.deep_view()[n].subset_of(found.deep_view().union(todo.deep_view().to_set())),
+            minimal(graph.deep_view(),basis.deep_view(),found.deep_view().union(todo.deep_view().to_set())),
+        decreases graph.deep_view().dom().difference(found.deep_view()).len(), todo.len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let prev: Ghost<(Set<Name>,Seq<Name>)> = verus_exec_expr!(Ghost((found.deep_view(),todo.deep_view())));
+        let Some(n) = todo.pop() else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_sets_equal!(found.deep_view().union(prev@.1.to_set()),found.deep_view());
+            }
+            return Ok(found);
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(prev@.1==todo.deep_view().push(n@));
+            todo.deep_view().lemma_push_to_set_commute(n@);
+            assert(prev@.1.to_set()==todo.deep_view().to_set().insert(n@));
+        }
+        if T::contains(&found, n) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_sets_equal!(found.deep_view().union(todo.deep_view().to_set()),
+                    prev@.0.union(prev@.1.to_set()));
+            }
+            continue;
+        }
+        if !T::has(graph, n) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall |a:Set<Name>| ! #[trigger] closure(graph.deep_view(),basis.deep_view(),a) by {
+                    if closure(graph.deep_view(),basis.deep_view(),a) {assert(a.contains(n@));}
+                }
+            }
+            return Err("unknown compiler dependency");
+        }
+        queue_names::<T>(&mut todo, T::parents(graph, n));
+        T::insert(&mut found, n);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let g=graph.deep_view();
+            let all=found.deep_view().union(todo.deep_view().to_set());
+            vstd::assert_sets_equal!(all,prev@.0.union(prev@.1.to_set()).union(g[n@]));
+            assert forall|a:Set<Name>| #[trigger] closure(g,basis.deep_view(),a) implies all.subset_of(a) by {
+                assert(prev@.0.union(prev@.1.to_set()).subset_of(a));
+                assert(a.contains(n@));
+            }
+            assert forall|k:Name| #[trigger] found.deep_view().contains(k) implies
+                g[k].subset_of(all) by {
+                if k!=n@ {assert(prev@.0.contains(k));}
+            }
+            let unseen=g.dom().difference(prev@.0);
+            vstd::assert_sets_equal!(g.dom().difference(found.deep_view()),unseen.remove(n@));
+            assert(unseen.contains(n@));
+        }
+    }
+}
+
+use crate::staged_compiler::{JsonShape, ReleaseRow};
+
+type Documents<V> = BTreeMap<String, V>;
+type Entries<'a, V> = std::collections::btree_map::Iter<'a, String, V>;
+type InputResult<V, T> = Result<T, <V as ReleaseRow>::Fault>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Input: ReleaseRow {
+    type Ops: ScheduleOps;
+    spec fn imports(&self)->InputResult<Self,Names>;
+    spec fn read(rows:&Documents<Self>,name:Name)->Option<&Self>;
+    spec fn sorted(rows:&Documents<Self>)->Seq<(&String,&Self)>;
+    fn decode_names(&self)->(r:InputResult<Self,Names>) ensures r==self.imports();
+    fn row<'a>(rows:&'a Documents<Self>,name:&String)->(r:Option<&'a Self>)
+        ensures r==Self::read(rows,name@);
+    fn entries(rows:&Documents<Self>)->(r:Entries<'_,Self>)
+        ensures r.remaining()==Self::sorted(rows);
+}
+
+spec fn missing_import<V:Input>(targets:&Documents<V>,deps:Set<Name>)->bool{
+    exists|d:Name| #[trigger] deps.contains(d) && V::read(targets,d).is_none()
+}
+
+spec fn imports_for<V:Input>(row:&V,name:Name,targets:&Documents<V>,modules:&Documents<V>)
+    -> InputResult<V,(Set<Name>,bool)>
+{
+    match row.at("deps"@).imports() {
+        Err(e)=>Err(e),
+        Ok(ids)=>match V::read(modules,name) {
+            None=>Err(V::diagnostic("missing compiler module"@)),
+            Some(m)=>{
+                let deps=if m.at("conditional_backends"@).shape()==JsonShape::Bool(true){
+                    ids.deep_view().insert("OmegaBuild.Plan"@)
+                }else{ids.deep_view()};
+                if missing_import(targets,deps) {
+                    Err(V::diagnostic("unknown compiler dependency"@))
+                } else {
+                    Ok((deps,match m.at("extra_builds"@).list(){Some(a)=>a.len()==2,None=>false}))
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Input: ReleaseRow {
+    type Ops: ScheduleOps;
+    fn decode_names(&self) -> InputResult<Self, Names>;
+    fn row<'a>(rows: &'a Documents<Self>, name: &String) -> Option<&'a Self>;
+    fn entries(rows: &Documents<Self>) -> Entries<'_, Self>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(b=>ensures
+    b==missing_import(targets,deps.deep_view()),
+))]
+fn missing<V: Input>(targets: &Documents<V>, deps: &Names) -> bool {
+    let mut it = V::Ops::keys(deps);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            names_of(it.remaining()).subset_of(deps.deep_view()),
+            forall|n:Name| #[trigger] deps.deep_view().contains(n) && V::read(targets,n).is_none() ==>
+                names_of(it.remaining()).contains(n),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Seq<&String>> = verus_exec_expr!(Ghost(it.remaining()));
+        let Some(d) = it.next() else {
+            return false;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(names_of(before@)==names_of(it.remaining()).insert(d@));
+            assert(deps.deep_view().contains(d@));
+        }
+        if V::row(targets, d).is_none() {
+            return true;
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    imports_for(row,name@,targets,modules)==match r {
+        Err(e)=>Err(e),
+        Ok((deps,facade))=>Ok((deps.deep_view(),facade)),
+    },
+))]
+fn imports<V: Input>(
+    row: &V,
+    name: &String,
+    targets: &Documents<V>,
+    modules: &Documents<V>,
+) -> InputResult<V, (Names, bool)> {
+    let mut deps = row.get_field("deps").decode_names()?;
+    let Some(module) = V::row(modules, name) else {
+        return Err(V::problem("missing compiler module"));
+    };
+    if matches!(
+        module.get_field("conditional_backends").json_shape(),
+        JsonShape::Bool(true)
+    ) {
+        let mut plan = String::new();
+        plan.push_str("OmegaBuild.Plan");
+        V::Ops::insert_owned(&mut deps, plan);
+    }
+    let facade = match module.get_field("extra_builds").array() {
+        Some(extra) => extra.len() == 2,
+        None => false,
+    };
+    if missing::<V>(targets, &deps) {
+        return Err(V::problem("unknown compiler dependency"));
+    }
+    Ok((deps, facade))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Indexed=(Imports,Set<Name>,Set<Name>);
+
+spec fn scanned<V:Input>(targets:&Documents<V>,modules:&Documents<V>,
+    rows:Seq<(&String,&V)>,g:Imports,facades:Set<Name>,basis:Set<Name>) -> InputResult<V,Indexed>
+    decreases rows.len()
+{
+    if rows.len()==0 { Ok((g,facades,basis)) }
+    else {
+        let name=rows[0].0@;
+        match imports_for(rows[0].1,name,targets,modules) {
+            Err(e)=>Err(e),
+            Ok((deps,facade))=>scanned(targets,modules,rows.drop_first(),g.insert(name,deps),
+                if facade {facades.insert(name)} else {facades},
+                if basis_name(vstd::utf8::encode_utf8(name)){basis.insert(name)} else {basis}),
+        }
+    }
+}
+
+spec fn linked(g:Imports,facades:Seq<Name>,basis:Set<Name>,found:Set<Name>)->Result<Imports,&'static str>
+    decreases facades.len()
+{
+    if facades.len()==0 {Ok(g)}
+    else {
+        let name=facades[0];
+        if found.contains(name) {linked(g,facades.drop_first(),basis,found)}
+        else if !g.contains_key(name) {Err("missing facade")}
+        else {linked(g.insert(name,g[name].union(basis)),facades.drop_first(),basis,found)}
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    scanned(targets,modules,V::sorted(targets),Map::empty(),Set::empty(),Set::empty())==
+        match out {Err(e)=>Err(e),Ok((g,f,b))=>Ok((g.deep_view(),f.deep_view(),b.deep_view()))},
+))]
+fn scan<V: Input>(targets: &Documents<V>, modules: &Documents<V>) -> InputResult<V, (Graph, Names, Names)> {
+    let mut graph = Graph::new();
+    let mut facades = Names::new();
+    let mut basis = Names::new();
+    let mut rows = V::entries(targets);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(graph);
+        vstd::assert_maps_equal!(graph.deep_view(),Map::<Name,Set<Name>>::empty());
+        vstd::assert_sets_equal!(facades.deep_view(),Set::<Name>::empty());
+        vstd::assert_sets_equal!(basis.deep_view(),Set::<Name>::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant scanned(targets,modules,rows.remaining(),graph.deep_view(),facades.deep_view(),basis.deep_view())
+            ==scanned(targets,modules,V::sorted(targets),Map::empty(),Set::empty(),Set::empty()),
+        decreases rows.remaining().len(),
+    ))]
+    loop {
+        let Some((name, row)) = rows.next() else {
+            return Ok((graph, facades, basis));
+        };
+        let (deps, facade) = imports(row, name, targets, modules)?;
+        if facade {
+            V::Ops::insert(&mut facades, name);
+        }
+        if in_basis(name) {
+            V::Ops::insert(&mut basis, name);
+        }
+        V::Ops::save_parents(&mut graph, name.clone(), deps);
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    linked(graph.deep_view(),T::ascending(facades.deep_view()),basis.deep_view(),found.deep_view())==
+        match out {Err(e)=>Err(e),Ok(g)=>Ok(g.deep_view())},
+    out matches Err(e) ==> e=="missing facade",
+))]
+fn link<T: ScheduleOps>(
+    graph: Graph, facades: Names, basis: &Names, found: &Names,
+) -> Result<Graph, &'static str> {
+    let mut current = graph;
+    let mut it = T::into_keys(facades);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant linked(current.deep_view(),T::rest(&it),basis.deep_view(),found.deep_view())==
+            linked(graph.deep_view(),T::ascending(facades.deep_view()),basis.deep_view(),found.deep_view()),
+        decreases T::rest(&it).len(),
+    ))]
+    loop {
+        let Some(name) = T::next_name(&mut it) else { return Ok(current) };
+        if !T::contains(found, &name) {
+            if !T::has(&current, &name) {
+                return Err("missing facade");
+            }
+            let mut row = T::copy(T::parents(&current, &name));
+            T::borrowed_extend(&mut row, basis);
+            T::save_parents(&mut current, name, row);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn assembled<T:ScheduleOps>(g:Imports,facades:Set<Name>,candidates:Set<Name>,out:Indexed)->bool{
+    let (graph,basis,found)=out;
+    &&& basis==(if facades.is_empty(){Set::empty()}else{candidates})
+    &&& closure(g,basis,found)
+    &&& minimal(g,basis,found)
+    &&& linked(g,T::ascending(facades),basis,found)==Ok::<Imports,&'static str>(graph)
+}
+spec fn basis_for(facades:Set<Name>,candidates:Set<Name>)->Set<Name>{
+    if facades.is_empty(){Set::empty()}else{candidates}
+}
+
+spec fn inputs<V:Input>(targets:&Documents<V>,modules:&Documents<V>,out:InputResult<V,Indexed>)->bool{
+    match scanned(targets,modules,V::sorted(targets),Map::empty(),Set::empty(),Set::empty()){
+        Err(e)=>out==Err::<Indexed,V::Fault>(e),
+        Ok((g,facades,candidates))=>{
+            let basis=basis_for(facades,candidates);
+            match out{
+                Ok(data)=>assembled::<V::Ops>(g,facades,candidates,data),
+                Err(e)=> (e==V::diagnostic("unknown compiler dependency"@) &&
+                            !(exists|all:Set<Name>| #[trigger] closure(g,basis,all))) ||
+                    (e==V::diagnostic("missing facade"@) && exists|f:Set<Name>| #[trigger] closure(g,basis,f)
+                        && minimal(g,basis,f) &&
+                        linked(g,V::Ops::ascending(facades),basis,f)==Err::<Imports,&'static str>("missing facade")),
+            }
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    inputs(targets,modules,match out {
+        Err(e)=>Err(e),
+        Ok((g,b,f))=>Ok((g.deep_view(),b.deep_view(),f.deep_view())),
+    }),
+))]
+fn dependencies<V: Input>(
+    targets: &Documents<V>, modules: &Documents<V>,
+) -> InputResult<V, (Graph, Names, Names)> {
+    let (graph, facades, candidates) = scan(targets, modules)?;
+    let basis = if V::Ops::len(&facades) == 0 {
+        let empty = Names::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_sets_equal!(empty.deep_view(),Set::<Name>::empty());}
+        empty
+    } else {
+        candidates
+    };
+    let found = match foundation::<V::Ops>(&graph, &basis) {
+        Err(e) => return Err(V::problem(e)),
+        Ok(found) => found,
+    };
+    let graph = match link::<V::Ops>(graph, facades, &basis, &found) {
+        Err(e) => {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(basis.deep_view()==basis_for(facades.deep_view(),candidates.deep_view()));
+                assert(closure(graph.deep_view(),basis.deep_view(),found.deep_view()));
+                assert(e=="missing facade");
+            }
+            return Err(V::problem(e));
+        }
+        Ok(graph) => graph,
+    };
+    Ok((graph, basis, found))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -211,45 +648,23 @@ pub mod runtime {
         modules: Rows,
     }
 
-    fn dependencies(targets: &Rows, modules: &Rows) -> Result<(Graph, Names, Names)> {
-        let mut graph = Graph::new();
-        let mut facades = Names::new();
-        for (n, r) in targets {
-            let mut deps: Names = serde_json::from_value(r["deps"].clone())?;
-            let m = modules.get(n).ok_or("missing compiler module")?;
-            if m["conditional_backends"] == true {
-                deps.insert("OmegaBuild.Plan".to_owned());
-            }
-            if m["extra_builds"].as_array().is_some_and(|a| a.len() == 2) {
-                facades.insert(n.clone());
-            }
-            if deps.iter().any(|d| !targets.contains_key(d)) {
-                return Err("unknown compiler dependency".into());
-            }
-            graph.insert(n.clone(), deps);
+    impl Input for Value {
+        type Ops = Graph;
+
+        // verus-boundary 88ee70c200c71998c557d650554362ac6641c585ac5b67fe8a2add524021755a Decode the JSON dependency array into the native sorted set, propagating serde type errors.
+        fn decode_names(&self) -> Result<Names> {
+            Ok(serde_json::from_value(self.clone())?)
         }
-        let basis: Names = targets
-            .keys()
-            .filter(|n| {
-                !facades.is_empty()
-                    && matches!(n.split('.').next(), Some("OmegaInit" | "OmegaMathlib"))
-            })
-            .cloned()
-            .collect();
-        let mut foundation = Names::new();
-        let mut todo: Vec<_> = basis.iter().cloned().collect();
-        while let Some(n) = todo.pop() {
-            if foundation.insert(n.clone()) {
-                todo.extend(graph[&n].iter().cloned());
-            }
+
+        // verus-boundary 7559c0b01c6d0ce094a437eb238f04edccc45aa2ee8ae16442525303a88e8122 Borrow an exact string key from the native module or target map.
+        fn row<'a>(rows: &'a Rows, name: &String) -> Option<&'a Value> {
+            rows.get(name)
         }
-        for n in facades.difference(&foundation) {
-            graph
-                .get_mut(n)
-                .ok_or("missing facade")?
-                .extend(basis.iter().cloned());
+
+        // verus-boundary 6a8228b78dc2c165eb69d7133fa6a4dc0f26906272ffea1cc2142c66d6ee9bbe Iterate each target and its row in the native BTreeMap order used for first errors.
+        fn entries(rows: &Rows) -> Entries<'_, Value> {
+            rows.iter()
         }
-        Ok((graph, basis, foundation))
     }
 
     struct Scratch(PathBuf);
@@ -595,5 +1010,103 @@ pub mod runtime {
             "cyclic compiler imports"
         );
         Ok(())
+    }
+
+    #[test]
+    fn dependency_basis_uses_whole_package_names_only_when_facades_exist() -> Result<()> {
+        let targets: Rows = serde_json::from_value(json!({
+            "OmegaInit":{"deps":["Nested","Nested"]},
+            "OmegaMathlib.Linear":{"deps":[]},
+            "OmegaInitX":{"deps":[]},
+            "x.OmegaMathlib":{"deps":[]},
+            "Nested":{"deps":["Leaf"]},
+            "Leaf":{"deps":[]},
+            "Facade":{"deps":["Leaf"]}
+        }))?;
+        let mut modules: Rows = targets.keys().map(|n| (n.clone(), json!({}))).collect();
+        let mut expected: Graph = serde_json::from_value(json!({
+            "OmegaInit":["Nested"],"OmegaMathlib.Linear":[],"OmegaInitX":[],"x.OmegaMathlib":[],
+            "Nested":["Leaf"],"Leaf":[],"Facade":["Leaf"]
+        }))?;
+        for wrong in [
+            json!(null),
+            json!(["x"]),
+            json!(["x", "y", "z"]),
+            json!("xy"),
+        ] {
+            modules.get_mut("Facade").unwrap()["extra_builds"] = wrong;
+            assert_eq!(
+                dependencies(&targets, &modules)?,
+                (expected.clone(), Names::new(), Names::new())
+            );
+        }
+        for n in ["Nested", "Facade"] {
+            modules.get_mut(n).unwrap()["extra_builds"] = json!([null, false]);
+        }
+        expected
+            .get_mut("Facade")
+            .unwrap()
+            .extend(["OmegaInit", "OmegaMathlib.Linear"].map(String::from));
+        let basis = Names::from(["OmegaInit", "OmegaMathlib.Linear"].map(String::from));
+        let all = Names::from(["OmegaInit", "OmegaMathlib.Linear", "Nested", "Leaf"].map(String::from));
+        assert_eq!(dependencies(&targets, &modules)?, (expected, basis, all));
+        Ok(())
+    }
+
+    #[test]
+    fn dependency_scan_preserves_first_error_and_only_true_adds_backend_plan() -> Result<()> {
+        let mut targets: Rows = serde_json::from_value(json!({"A":{"deps":false},"Z":{"deps":null}}))?;
+        let mut modules = Rows::new();
+        assert!(
+            dependencies(&targets, &modules)
+                .unwrap_err()
+                .is::<serde_json::Error>()
+        );
+        targets.insert("A".into(), json!({"deps":["missing"]}));
+        assert_eq!(
+            dependencies(&targets, &modules).unwrap_err().to_string(),
+            "missing compiler module"
+        );
+        modules.insert("A".into(), json!({}));
+        assert_eq!(
+            dependencies(&targets, &modules).unwrap_err().to_string(),
+            "unknown compiler dependency"
+        );
+        targets.remove("Z");
+        targets.insert("A".into(), json!({"deps":[]}));
+        for flag in [json!(false), json!(null), json!("true"), json!(1)] {
+            modules.insert("A".into(), json!({"conditional_backends":flag}));
+            assert!(dependencies(&targets, &modules)?.0["A"].is_empty());
+        }
+        modules.insert("A".into(), json!({"conditional_backends":true}));
+        assert_eq!(
+            dependencies(&targets, &modules).unwrap_err().to_string(),
+            "unknown compiler dependency"
+        );
+        targets.insert("OmegaBuild.Plan".into(), json!({"deps":[]}));
+        modules.insert("OmegaBuild.Plan".into(), json!({}));
+        assert_eq!(
+            dependencies(&targets, &modules)?.0["A"],
+            Names::from(["OmegaBuild.Plan".to_owned()])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dependency_foundation_closes_cycles_and_rejects_missing_graph_rows() {
+        let mut graph: Graph =
+            serde_json::from_value(json!({"A":["B","C"],"B":["C"],"C":["A"],"D":[]})).unwrap();
+        let basis = Names::from(["A".to_owned()]);
+        let all = Names::from(["A", "B", "C"].map(String::from));
+        assert_eq!(foundation::<Graph>(&graph, &basis), Ok(all.clone()));
+        assert_eq!(
+            link::<Graph>(graph.clone(), Names::from(["E".to_owned()]), &basis, &all),
+            Err("missing facade")
+        );
+        graph.remove("C");
+        assert_eq!(
+            foundation::<Graph>(&graph, &basis),
+            Err("unknown compiler dependency")
+        );
     }
 }
