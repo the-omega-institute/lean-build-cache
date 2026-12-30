@@ -659,6 +659,83 @@ fn restore<I: RestoreInputs>(
     Ok(Some(args))
 }
 
+const INCOMPLETE_PROMOTION: &str = "promotion requires kind and version";
+const BAD_OPERATION: &str = "unsupported module operation";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn expected_request<I:RestoreInputs>(io:I,op:Text,kind:Text,version:Text)->(I,Selection<I>) {
+    if op=="restore-published"@ {restored(io,kind,version)}
+    else if op=="module-plan"@ {
+        match requested(io,kind) {
+            (end,Err(e))=>(end,Err(e)),
+            (end,Ok(args))=>(end,Ok(Some(args))),
+        }
+    } else {
+        match io.checked(kind=="report"@) {
+            (end,Err(e))=>(end,Err(e)),
+            (next,Ok(()))=>match next.temporary() {
+                (end,Err(e))=>(end,Err(e)),
+                (end,Ok(dir))=>(end,if op=="module-stage"@ {
+                    Ok(Some(seq!["finish"@,"--stage-only"@,"--plan"@,
+                        I::joined(&dir,"module-plan.json"@),"--output"@,I::joined(&dir,"module-index.json"@)]))
+                } else if op=="module-promote"@ {
+                    if kind.len()==0 || version.len()==0 {Err(I::fault(INCOMPLETE_PROMOTION@))}
+                    else {Ok(Some(seq!["promote"@,"--kind"@,kind,"--version"@,version]))}
+                } else {Err(I::fault(BAD_OPERATION@))}),
+            },
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures (*final(io),selected::<I>(out))==expected_request(*old(io),op@,kind@,version@),
+))]
+fn request<I: RestoreInputs>(
+    io: &mut I, op: &str, kind: &str, version: &str,
+) -> Result<Option<Vec<String>>, I::Error> {
+    if op == "restore-published" {
+        return restore(io, kind, version);
+    }
+    if op == "module-plan" {
+        return Ok(Some(plan_args(io, kind)?));
+    }
+    io.publisher(kind == "report")?;
+    let temp = io.folder()?;
+    let plan = I::path(&temp, "module-plan.json");
+    let mut args = Vec::new();
+    if op == "module-stage" {
+        args.push("finish".to_owned());
+        args.push("--stage-only".to_owned());
+        args.push("--plan".to_owned());
+        args.push(plan);
+        args.push("--output".to_owned());
+        args.push(I::path(&temp, "module-index.json"));
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_seqs_equal!(args.deep_view(),seq!["finish"@,"--stage-only"@,"--plan"@,
+                I::joined(&temp,"module-plan.json"@),"--output"@,I::joined(&temp,"module-index.json"@)]);
+        }
+    } else if op == "module-promote" {
+        if kind.is_empty() || version.is_empty() {
+            return Err(I::failure(INCOMPLETE_PROMOTION));
+        }
+        args.push("promote".to_owned());
+        args.push("--kind".to_owned());
+        args.push(kind.to_owned());
+        args.push("--version".to_owned());
+        args.push(version.to_owned());
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_seqs_equal!(args.deep_view(),seq!["promote"@,"--kind"@,kind@,"--version"@,version@]);
+        }
+    } else {
+        return Err(I::failure(BAD_OPERATION));
+    }
+    Ok(Some(args))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -814,47 +891,6 @@ pub mod runtime {
         limits(&mut Native)
     }
 
-    fn request(op: &str, kind: &str, version: &str) -> Result<Option<Vec<String>>> {
-        if op == "restore-published" {
-            return restore(&mut Native, kind, version);
-        }
-        if op == "module-plan" {
-            return Ok(Some(plan_args(&mut Native, kind)?));
-        }
-        check_publisher(kind == "report")?;
-        let temp = PathBuf::from(env::var("RUNNER_TEMP")?);
-        let plan = temp.join("module-plan.json").to_string_lossy().into_owned();
-        let mut args = Vec::<String>::new();
-        match op {
-            "module-stage" => {
-                args.extend([
-                    "finish".into(),
-                    "--stage-only".into(),
-                    "--plan".into(),
-                    plan,
-                    "--output".into(),
-                    temp.join("module-index.json")
-                        .to_string_lossy()
-                        .into_owned(),
-                ]);
-            }
-            "module-promote" => {
-                if kind.is_empty() || version.is_empty() {
-                    return Err("promotion requires kind and version".into());
-                }
-                args.extend([
-                    "promote".into(),
-                    "--kind".into(),
-                    kind.into(),
-                    "--version".into(),
-                    version.into(),
-                ]);
-            }
-            _ => return Err("unsupported module operation".into()),
-        }
-        Ok(Some(args))
-    }
-
     fn report_promotion(version: &str) -> Result<()> {
         let mut output = Vec::new();
         io::stdin().read_to_end(&mut output)?;
@@ -913,7 +949,7 @@ pub mod runtime {
         }
         match args {
             [command, _] if command == "module-request" => {
-                let args = request(op, &kind, &version)?;
+                let args = request(&mut Native, op, &kind, &version)?;
                 let mut response = json!({"args":args});
                 // Omit the field on older layouts so the controller can use
                 // the same request protocol after rolling back this pin.
@@ -1181,6 +1217,63 @@ pub mod runtime {
             assert_eq!(restore(&mut io, "", "")?.unwrap(), ["restore"]);
             io.finished();
             Ok(())
+        }
+
+        #[test]
+        fn request_forwards_restore_and_plan_without_a_second_publisher_check() -> Result<()> {
+            let mut io = Inputs::new(RESTORE);
+            assert_eq!(request(&mut io, "restore-published", "", "v")?.unwrap(),
+                ["restore", "--version", "v", "--lake-seed", "--targets", "A", "B", "A"]);
+            io.finished();
+            let mut io = Inputs::new([("INPUT_TARGETS-FILE", "empty"), ("empty", "")]);
+            assert_eq!(request(&mut io, "restore-published", "compiler", "")?, None);
+            io.finished();
+            for kind in ["", "compiler", "report"] {
+                let mut io = Inputs::new(ADMIT);
+                io.words.pop_front();
+                if kind == "report" {
+                    io.words[0].0 = "report";
+                    io.words.pop_back();
+                }
+                let mut direct = Inputs { words: io.words.clone() };
+                assert_eq!(request(&mut io, "module-plan", kind, "")?, Some(plan_args(&mut direct, kind)?));
+                io.finished();
+                direct.finished();
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn stage_and_promote_keep_their_distinct_arguments_and_publishers() -> Result<()> {
+            for kind in ["compiler", "report"] {
+                let mut io = Inputs::new([(kind, ""), ("RUNNER_TEMP", "/x y")]);
+                assert_eq!(request(&mut io, "module-stage", kind, "")?.unwrap(), [
+                    "finish", "--stage-only", "--plan", "/x y/module-plan.json",
+                    "--output", "/x y/module-index.json",
+                ]);
+                io.finished();
+                let mut io = Inputs::new([(kind, ""), ("RUNNER_TEMP", "/x y")]);
+                assert_eq!(request(&mut io, "module-promote", kind, "v Ω")?.unwrap(),
+                    ["promote", "--kind", kind, "--version", "v Ω"]);
+                io.finished();
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn promotion_rejects_incomplete_inputs_only_after_publisher_and_directory() {
+            for (kind, version) in [("", ""), ("", "v"), ("compiler", "")] {
+                for i in 0..3 {
+                    let mut io = Inputs::new([("compiler", ""), ("RUNNER_TEMP", "")]);
+                    let expected = ["access", "temp", "promotion requires kind and version"][i];
+                    if i < 2 { io.words[i].1 = Err(expected); }
+                    assert_eq!(request(&mut io, "module-promote", kind, version).unwrap_err().to_string(), expected);
+                    assert_eq!(io.words.len(), usize::from(i == 0));
+                }
+            }
+            let mut io = Inputs::new([("compiler", ""), ("RUNNER_TEMP", "")]);
+            assert_eq!(request(&mut io, "unknown", "", "").unwrap_err().to_string(), "unsupported module operation");
+            io.finished();
         }
     }
 }
