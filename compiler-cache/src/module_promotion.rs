@@ -2424,6 +2424,630 @@ fn declared_inventory<P: ArchivePaths, V: MemberFile>(
     Ok(allowed)
 }
 
+// Keep the request order within each owner. Traversal between owners is
+// the original BTreeMap order, including which failure is observed first.
+use crate::staged_compiler::ReleaseRow;
+type MemberNames = std::collections::BTreeSet<String>;
+type OwnerGroups<'a> = std::collections::BTreeMap<&'a str, Vec<String>>;
+type OwnerBatch<'a> = (&'a str, Vec<String>);
+type Materialized<V> = std::collections::BTreeMap<String, V>;
+type RestoreResult<V, T> = Result<T, <V as ReleaseRow>::Fault>;
+
+struct RestoreInputs<'a, V> {
+    modules: &'a V,
+    owners: &'a V,
+    fallbacks: &'a V,
+    rows: &'a V,
+    coherent: Option<Option<bool>>,
+    candidates: bool,
+    alternate: bool,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Grouped = Map<PathText,Seq<PathText>>;
+trait RestoreJson: ReleaseRow {
+    spec fn invalid_owner(name:PathText) -> Self::Fault;
+    spec fn byte_count(&self) -> Option<u64>;
+    fn bad_owner(name:&str) -> (e:Self::Fault) ensures e==Self::invalid_owner(name@);
+    fn archive_size(&self) -> (n:Option<u64>) ensures n==self.byte_count();
+    fn remember(names:&mut MemberNames, name:String) -> (new:bool)
+        ensures new == !old(names).deep_view().contains(name@),
+            final(names).deep_view()==old(names).deep_view().insert(name@);
+    fn present(names:&MemberNames, name:&str) -> (yes:bool)
+        ensures yes == names.deep_view().contains(name@);
+    fn append<'a>(groups:&mut OwnerGroups<'a>, owner:&'a str, name:String)
+        ensures final(groups).deep_view() == add_member(old(groups).deep_view(),owner@,name@);
+}
+
+spec fn add_member(groups:Grouped, owner:PathText, name:PathText)
+    -> Grouped {
+    let prior = if groups.contains_key(owner) { groups[owner] } else { Seq::empty() };
+    groups.insert(owner, prior.push(name))
+}
+
+spec fn initial_members<V:RestoreJson>(modules:&V, prior:Set<PathText>, left:Seq<String>)
+    -> RestoreResult<V, Set<PathText>>
+    decreases left.len()
+{
+    if left.len()==0 { Ok(prior) }
+    else if modules.item(left[0]@) is None || prior.contains(left[0]@) {
+        Err(V::diagnostic("invalid installed compiler member"@))
+    } else { initial_members(modules,prior.insert(left[0]@),left.drop_first()) }
+}
+
+spec fn by_owner<'a,V:RestoreJson>(
+    modules:&V, owners:&'a V, rows:&V, installed:Set<PathText>,
+    seen:Set<PathText>, grouped:Grouped, left:Seq<String>,
+) -> RestoreResult<V,Grouped>
+    decreases left.len()
+{
+    if left.len()==0 { Ok(grouped) } else {
+        let name=left[0];
+        match owners.at(name@).as_name() {
+            None => Err(V::invalid_owner(name@)),
+            Some(key) => if modules.item(name@) is None || seen.contains(name@) || rows.item(key@) is None {
+                Err(V::diagnostic("invalid requested compiler member"@))
+            } else {
+                let next=if installed.contains(name@) { grouped } else { add_member(grouped,key@,name@) };
+                by_owner(modules,owners,rows,installed,seen.insert(name@),next,left.drop_first())
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait RestoreJson: ReleaseRow {
+    fn bad_owner(name: &str) -> Self::Fault;
+    fn archive_size(&self) -> Option<u64>;
+    fn remember(names: &mut MemberNames, name: String) -> bool;
+    fn present(names: &MemberNames, name: &str) -> bool;
+    fn append<'a>(groups: &mut OwnerGroups<'a>, owner: &'a str, name: String);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    initial_members(modules,Set::empty(),names@) == match out {
+        Err(e)=>Err(e), Ok(installed)=>Ok(installed.deep_view()),
+    },
+))]
+fn installed_members<V: RestoreJson>(
+    modules: &V, names: Vec<String>,
+) -> RestoreResult<V, MemberNames> {
+    let mut installed = MemberNames::new();
+    let mut it = names.into_iter();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(installed.deep_view() == Set::<PathText>::empty());
+        assert(it.remaining() == names@);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant initial_members(modules,Set::empty(),names@)
+            == initial_members(modules,installed.deep_view(),it.remaining()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some(name) = it.next() else { return Ok(installed) };
+        if !modules.has_field(name.as_str()) || !V::remember(&mut installed, name) {
+            return Err(V::problem("invalid installed compiler member"));
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    by_owner(modules,owners,rows,installed.deep_view(),Set::empty(),Map::empty(),names@) ==
+        match out { Err(e)=>Err(e), Ok(groups)=>Ok(groups.deep_view()) },
+))]
+fn group_members<'a, V: RestoreJson>(
+    modules: &V, owners: &'a V, rows: &V, installed: &MemberNames, names: Vec<String>,
+) -> RestoreResult<V, OwnerGroups<'a>> {
+    let mut seen = MemberNames::new();
+    let mut groups = OwnerGroups::new();
+    let mut it = names.into_iter();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(seen.deep_view() == Set::<PathText>::empty());
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(groups);
+        assert(groups.deep_view().dom() == Set::<PathText>::empty());
+        assert(groups.deep_view() == Grouped::empty());
+        assert(it.remaining() == names@);
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant by_owner(modules,owners,rows,installed.deep_view(),Set::empty(),Map::empty(),names@)
+            == by_owner(modules,owners,rows,installed.deep_view(),seen.deep_view(),groups.deep_view(),it.remaining()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some(name) = it.next() else { return Ok(groups) };
+        let Some(key) = owners.text_field(name.as_str()) else {
+            return Err(V::bad_owner(name.as_str()));
+        };
+        if !modules.has_field(name.as_str()) || !V::remember(&mut seen, name.clone())
+            || !rows.has_field(key)
+        {
+            return Err(V::problem("invalid requested compiler member"));
+        }
+        if !V::present(installed, name.as_str()) {
+            V::append(&mut groups, key, name);
+        }
+    }
+}
+
+struct Applied<V> {
+    restored: Materialized<V>,
+    skipped: MemberNames,
+    rebuild: MemberNames,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+struct Changes<V> {
+    restored: Map<String,V>,
+    skipped: Set<String>,
+    rebuild: Set<String>,
+}
+impl<V> Applied<V> {
+    spec fn changes(&self) -> Changes<V> {
+        Changes { restored:self.restored@, skipped:self.skipped@, rebuild:self.rebuild@ }
+    }
+}
+impl<V> Changes<V> {
+    spec fn add(self, records:Map<String,V>) -> Self {
+        Self { restored:self.restored.union_prefer_right(records), ..self }
+    }
+    spec fn skip(self, names:Seq<String>) -> Self {
+        Self { skipped:self.skipped.union(names.to_set()), ..self }
+    }
+    spec fn build(self, names:Seq<String>) -> Self {
+        Self { rebuild:self.rebuild.union(names.to_set()), ..self }
+    }
+}
+
+trait RestoreFields: RestoreJson {
+    spec fn records(&self) -> RestoreResult<Self, Materialized<Self>>;
+    spec fn names(&self) -> RestoreResult<Self, Vec<String>>;
+    spec fn receipt(installed:Set<PathText>, sets:Changes<Self>) -> Self;
+
+    fn restored(&mut self) -> (r:RestoreResult<Self, Materialized<Self>>)
+        ensures r==old(self).at("restored"@).records(),
+            final(self).at("skipped"@)==old(self).at("skipped"@),
+            final(self).at("conflicts"@)==old(self).at("conflicts"@);
+    fn take_names(&mut self, key:&str) -> (r:RestoreResult<Self, Vec<String>>)
+        ensures r==old(self).at(key@).names(),
+            key@!="conflicts"@ ==> final(self).at("conflicts"@)==old(self).at("conflicts"@);
+    fn merge(rows:&mut Materialized<Self>, extra:Materialized<Self>)
+        ensures final(rows)@==old(rows)@.union_prefer_right(extra@);
+    fn extend(names:&mut MemberNames, extra:Vec<String>)
+        ensures final(names)@==old(names)@.union(extra@.to_set());
+    fn include_keys(names:&mut MemberNames, rows:&Materialized<Self>)
+        ensures final(names).deep_view()==old(names).deep_view().union(rows@.dom().map(|s:String|s@));
+    fn report(installed:MemberNames, applied:Applied<Self>) -> (out:Self)
+        ensures out==Self::receipt(installed.deep_view(),applied.changes());
+}
+
+spec fn empty_list<V:RestoreFields>(v:&V) -> bool {
+    v.list() is Some && v.list().unwrap().len()==0
+}
+spec fn restored_once<V:RestoreFields>(prior:Changes<V>, result:V)
+    -> RestoreResult<V,(Changes<V>,Vec<String>)> {
+    match result.at("restored"@).records() {
+        Err(e)=>Err(e),
+        Ok(entries)=>match result.at("skipped"@).names() {
+            Err(e)=>Err(e),
+            Ok(skipped)=>match result.at("conflicts"@).names() {
+                Err(e)=>Err(e),
+                Ok(conflicts)=>Ok((prior.add(entries@).skip(skipped@),conflicts)),
+            }
+        }
+    }
+}
+spec fn restored_twice<V:RestoreFields>(prior:Changes<V>, result:V) -> RestoreResult<V,Changes<V>> {
+    if !empty_list(result.at("conflicts"@)) || !empty_list(result.at("skipped"@)) {
+        Err(V::diagnostic("failed to restore pinned compiler artifact"@))
+    } else {
+        match result.at("restored"@).records() {
+            Err(e)=>Err(e), Ok(entries)=>Ok(prior.add(entries@)),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait RestoreFields: RestoreJson {
+    fn restored(&mut self) -> RestoreResult<Self, Materialized<Self>>;
+    fn take_names(&mut self, key: &str) -> RestoreResult<Self, Vec<String>>;
+    fn merge(rows: &mut Materialized<Self>, extra: Materialized<Self>);
+    fn extend(names: &mut MemberNames, extra: Vec<String>);
+    fn include_keys(names: &mut MemberNames, rows: &Materialized<Self>);
+    fn report(installed: MemberNames, applied: Applied<Self>) -> Self;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    restored_once(before.changes(),data)==match out {
+        Err(e)=>Err(e), Ok((after,conflicts))=>Ok((after.changes(),conflicts)),
+    }
+))]
+fn initial_install<V: RestoreFields>(
+    before: Applied<V>, data: V,
+) -> RestoreResult<V, (Applied<V>, Vec<String>)> {
+    let mut applied = before;
+    let mut result = data;
+    V::merge(&mut applied.restored, result.restored()?);
+    V::extend(&mut applied.skipped, result.take_names("skipped")?);
+    let conflicts = result.take_names("conflicts")?;
+    Ok((applied, conflicts))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out==empty_list(value)))]
+fn empty_array<V: RestoreFields>(value: &V) -> bool {
+    match value.array() {
+        Some(list) => list.is_empty(),
+        None => false,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    restored_twice(before.changes(),data)==match out {
+        Err(e)=>Err(e), Ok(after)=>Ok(after.changes()),
+    }
+))]
+fn retried_install<V: RestoreFields>(
+    before: Applied<V>, data: V,
+) -> RestoreResult<V, Applied<V>> {
+    let mut applied = before;
+    let mut retry = data;
+    if !empty_array(retry.get_field("conflicts")) || !empty_array(retry.get_field("skipped")) {
+        return Err(V::problem("failed to restore pinned compiler artifact"));
+    }
+    V::merge(&mut applied.restored, retry.restored()?);
+    Ok(applied)
+}
+
+// Environment, file, transport and archive calls are effects. A group owns its
+// scratch directory until both installation attempts (if needed) are finished.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait RestoreIo<V:RestoreFields>: Sized {
+    type Location;
+    type Scratch;
+    type Archive;
+    spec fn cwd(self) -> (Self,RestoreResult<V,Self::Location>);
+    spec fn safe(self,dir:&Self::Location) -> (Self,RestoreResult<V,bool>);
+    spec fn create(self,dir:&Self::Location) -> (Self,RestoreResult<V,Self::Scratch>);
+    spec fn space(self,temp:&Self::Scratch,size:u64) -> (Self,RestoreResult<V,()>);
+    spec fn get(self,row:&V,temp:&Self::Scratch) -> (Self,RestoreResult<V,Option<Self::Archive>>);
+    spec fn installed(self,dir:&Self::Location,key:&str,archive:&Self::Archive,
+        names:Seq<String>,candidates:bool,verify_outputs:bool,replace:bool) -> (Self,RestoreResult<V,V>);
+    spec fn verified(self,source:&str) -> (Self,RestoreResult<V,()>);
+    spec fn cleared(self,dir:&Self::Location,names:Seq<String>,modules:&V) -> (Self,RestoreResult<V,()>);
+
+    fn location(&mut self) -> (r:RestoreResult<V,Self::Location>)
+        ensures (*final(self),r)==old(self).cwd();
+    fn is_directory(&mut self,dir:&Self::Location) -> (r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==old(self).safe(dir);
+    fn scratch(&mut self,dir:&Self::Location) -> (r:RestoreResult<V,Self::Scratch>)
+        ensures (*final(self),r)==old(self).create(dir);
+    fn check_space(&mut self,temp:&Self::Scratch,size:u64) -> (r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).space(temp,size);
+    fn download(&mut self,row:&V,temp:&Self::Scratch) -> (r:RestoreResult<V,Option<Self::Archive>>)
+        ensures (*final(self),r)==old(self).get(row,temp);
+    fn install(&mut self,dir:&Self::Location,key:&str,archive:&Self::Archive,
+        names:Vec<String>,candidates:bool,verify_outputs:bool,replace:bool) -> (r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).installed(dir,key,archive,names@,candidates,verify_outputs,replace);
+    fn verify(&mut self,source:&str) -> (r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).verified(source);
+    fn clear(&mut self,dir:&Self::Location,names:&[String],modules:&V) -> (r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).cleared(dir,names@,modules);
+}
+
+spec fn installation<V:RestoreFields,I:RestoreIo<V>>(
+    io:I, dir:&I::Location, source:&str, modules:&V, owner:&str, archive:&I::Archive,
+    names:Seq<String>, coherent:bool, candidates:bool, prior:Changes<V>,
+) -> (I,RestoreResult<V,Changes<V>>) {
+    let (read,data)=io.installed(dir,owner,archive,names,candidates,true,true);
+    match data {
+        Err(e)=>(read,Err(e)),
+        Ok(v)=>match restored_once(prior,v) {
+            Err(e)=>(read,Err(e)),
+            Ok((after,conflicts))=>if conflicts.len()==0 { (read,Ok(after)) } else {
+                let (checked,status)=read.verified(source);
+                match status {
+                    Err(e)=>(checked,Err(e)),
+                    Ok(())=>{
+                        let (cleared,r)=checked.cleared(dir,conflicts@,modules);
+                        match r {
+                            Err(e)=>(cleared,Err(e)),
+                            Ok(())=>if !coherent { (cleared,Ok(after.build(conflicts@))) }
+                            else {
+                                let (done,retry)=cleared.installed(dir,owner,archive,conflicts@,candidates,true,true);
+                                (done,match retry { Err(e)=>Err(e),Ok(v)=>restored_twice(after,v) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait RestoreIo<V: RestoreFields>: Sized {
+    type Location;
+    type Scratch;
+    type Archive;
+    fn location(&mut self) -> RestoreResult<V, Self::Location>;
+    fn is_directory(&mut self, dir: &Self::Location) -> RestoreResult<V, bool>;
+    fn scratch(&mut self, dir: &Self::Location) -> RestoreResult<V, Self::Scratch>;
+    fn check_space(&mut self, temp: &Self::Scratch, size: u64) -> RestoreResult<V, ()>;
+    fn download(&mut self, row: &V, temp: &Self::Scratch) -> RestoreResult<V, Option<Self::Archive>>;
+    fn install(
+        &mut self, dir: &Self::Location, key: &str, archive: &Self::Archive,
+        names: Vec<String>, candidates: bool, verify_outputs: bool, replace: bool,
+    ) -> RestoreResult<V, V>;
+    fn verify(&mut self, source: &str) -> RestoreResult<V, ()>;
+    fn clear(&mut self, dir: &Self::Location, names: &[String], modules: &V) -> RestoreResult<V, ()>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    installation(*old(io),dir,source,modules,owner,archive,names@,coherent,candidates,before.changes())
+        == (*final(io),match out { Err(e)=>Err(e),Ok(after)=>Ok(after.changes()) }),
+))]
+fn install_members<V: RestoreFields, I: RestoreIo<V>>(
+    io: &mut I, dir: &I::Location, source: &str, modules: &V, owner: &str, archive: &I::Archive,
+    names: Vec<String>, coherent: bool, candidates: bool, before: Applied<V>,
+) -> RestoreResult<V, Applied<V>> {
+    let data = io.install(dir, owner, archive, names, candidates, true, true)?;
+    let (mut applied, conflicts) = initial_install(before, data)?;
+    if conflicts.is_empty() {
+        return Ok(applied);
+    }
+    io.verify(source)?;
+    io.clear(dir, &conflicts, modules)?;
+    match unavailable(coherent, true, candidates) {
+        Unavailable::Rebuild => V::extend(&mut applied.rebuild, conflicts),
+        Unavailable::Retry => {
+            let retry = io.install(dir, owner, archive, conflicts, candidates, true, true)?;
+            return retried_install(applied, retry);
+        }
+        _ => unreachable!(),
+    }
+    Ok(applied)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn prepare_group<V:RestoreFields,I:RestoreIo<V>>(
+    io:I, dir:&I::Location, row:&V,
+) -> (I,RestoreResult<V,I::Scratch>) {
+    let (inspected,safe)=io.safe(dir);
+    match safe {
+        Err(e)=>(inspected,Err(e)),
+        Ok(false)=>(inspected,Err(V::diagnostic("unsafe Lake directory"@))),
+        Ok(true)=>{
+            let (created,scratch)=inspected.create(dir);
+            match scratch {
+                Err(e)=>(created,Err(e)),
+                Ok(temp)=>match row.byte_count() {
+                    None=>(created,Err(V::diagnostic("missing compiler archive size"@))),
+                    Some(size)=>{
+                        let (after,checked)=created.space(&temp,size);
+                        (after,match checked { Err(e)=>Err(e),Ok(())=>Ok(temp) })
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn applied_group<V:RestoreFields,I:RestoreIo<V>>(
+    io:I, dir:&I::Location, source:&str, input:&RestoreInputs<V>, owner:&str,
+    names:Seq<String>, coherent:bool, prior:Changes<V>,
+) -> (I,RestoreResult<V,Option<Changes<V>>>) {
+    let row=input.rows.at(owner@);
+    let (prepared,ready)=prepare_group(io,dir,row);
+    match ready {
+        Err(e)=>(prepared,Err(e)),
+        Ok(temp)=>{
+            let (read,payload)=prepared.get(row,&temp);
+            match payload {
+                Err(e)=>(read,Err(e)),
+                Ok(None)=>if !coherent { (read,Ok(Some(prior.build(names)))) }
+                else if input.candidates { (read,Ok(Some(prior.skip(names)))) }
+                else {
+                    let (checked,r)=read.verified(source);
+                    (checked,match r { Err(e)=>Err(e),Ok(())=>Ok(None) })
+                },
+                Ok(Some(archive))=>{
+                    let (after,r)=installation(read,dir,source,input.modules,owner,&archive,
+                        names,coherent,input.candidates,prior);
+                    (after,match r { Err(e)=>Err(e),Ok(changes)=>Ok(Some(changes)) })
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io),out)==prepare_group(*old(io),dir,row),
+))]
+fn reserve_archive<V: RestoreFields, I: RestoreIo<V>>(
+    io: &mut I, dir: &I::Location, row: &V,
+) -> RestoreResult<V, I::Scratch> {
+    if !io.is_directory(dir)? {
+        return Err(V::problem("unsafe Lake directory"));
+    }
+    let scratch = io.scratch(dir)?;
+    let Some(size) = row.archive_size() else {
+        return Err(V::problem("missing compiler archive size"));
+    };
+    io.check_space(&scratch, size)?;
+    Ok(scratch)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    applied_group(*old(io),dir,source,input,owner,names@,coherent,before.changes())
+        == (*final(io),match out {
+            Err(e)=>Err(e),Ok(None)=>Ok(None),Ok(Some(applied))=>Ok(Some(applied.changes())),
+        }),
+))]
+fn apply_group<V: RestoreFields, I: RestoreIo<V>>(
+    io: &mut I, dir: &I::Location, source: &str, input: &RestoreInputs<'_, V>,
+    owner: &str, names: Vec<String>, coherent: bool, before: Applied<V>,
+) -> RestoreResult<V, Option<Applied<V>>> {
+    let row = input.rows.get_field(owner);
+    let scratch = reserve_archive(io, dir, row)?;
+    let Some(archive) = io.download(row, &scratch)? else {
+        let mut applied = before;
+        match unavailable(coherent, false, input.candidates) {
+            Unavailable::Rebuild => V::extend(&mut applied.rebuild, names),
+            Unavailable::Skip => V::extend(&mut applied.skipped, names),
+            Unavailable::Missing => {
+                io.verify(source)?;
+                return Ok(None);
+            }
+            Unavailable::Retry => unreachable!(),
+        }
+        return Ok(Some(applied));
+    };
+    Ok(Some(install_members(
+        io, dir, source, input.modules, owner, &archive, names, coherent, input.candidates, before,
+    )?))
+}
+
+// Ascending UTF-8 owner keys, with each owner's request vector intact.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn owner_order(groups:Grouped, items:Seq<OwnerBatch>) -> bool {
+    &&& groups.dom() == items.map_values(|item:OwnerBatch| item.0@).to_set()
+    &&& forall|i:int| 0<=i<items.len() ==> groups[items[i].0@] == (#[trigger] items[i]).1.deep_view()
+    &&& forall|i:int,j:int| 0<=i<j<items.len() ==>
+        (#[trigger] items[i]).0@ != (#[trigger] items[j]).0@ &&
+        crate::compiler_keys::runtime::before(items[i].0@,items[j].0@)
+}
+trait OwnerOrder<'a>: Sized {
+    spec fn batches(groups:Grouped) -> Seq<OwnerBatch<'a>>;
+    spec fn remaining(&self) -> Seq<OwnerBatch<'a>>;
+    fn ordered(groups:OwnerGroups<'a>) -> (out:Self)
+        ensures out.remaining()==Self::batches(groups.deep_view()),
+            owner_order(groups.deep_view(),out.remaining());
+    fn next_owner(&mut self) -> (out:Option<OwnerBatch<'a>>)
+        ensures match out {
+            None=>old(self).remaining().len()==0,
+            Some(item)=>old(self).remaining().len()>0 && old(self).remaining()[0]==item
+                && final(self).remaining()==old(self).remaining().drop_first(),
+        };
+}
+
+spec fn install_sequence<V:RestoreFields,I:RestoreIo<V>>(
+    io:I, dir:&I::Location, source:&str, input:&RestoreInputs<V>,
+    coherent:bool, installed:Set<PathText>, changes:Changes<V>, items:Seq<OwnerBatch>,
+) -> (I,RestoreResult<V,Option<V>>)
+    decreases items.len()
+{
+    if items.len()==0 {
+        let complete=installed.union(changes.restored.dom().map(|s:String|s@));
+        let (done,r)=io.verified(source);
+        (done,match r { Err(e)=>Err(e),Ok(())=>Ok(Some(V::receipt(complete,changes))) })
+    } else {
+        let (after,r)=applied_group(io,dir,source,input,items[0].0,items[0].1@,coherent,changes);
+        match r {
+            Err(e)=>(after,Err(e)),
+            Ok(None)=>(after,Ok(None)),
+            Ok(Some(next))=>install_sequence(after,dir,source,input,coherent,installed,next,items.drop_first()),
+        }
+    }
+}
+spec fn no_changes<V>() -> Changes<V> {
+    Changes { restored: Map::empty(), skipped: Set::empty(), rebuild: Set::empty() }
+}
+spec fn apply_plan<'a,V:RestoreFields,I:RestoreIo<V>,O:OwnerOrder<'a>>(
+    io:I, source:&str, input:&RestoreInputs<'a,V>, previous:Seq<String>, requested:Seq<String>,
+) -> (I,RestoreResult<V,Option<V>>) {
+    let coherent=input.coherent.unwrap_or(Some(false));
+    if coherent is None { (io,Err(V::diagnostic("invalid compiler coherence flag"@))) }
+    else if input.alternate && !input.candidates {
+        (io,Err(V::diagnostic("fallback compiler inputs must be candidates"@)))
+    } else {
+        let owners=if input.alternate { input.fallbacks } else { input.owners };
+        match initial_members(input.modules,Set::empty(),previous) {
+            Err(e)=>(io,Err(e)),
+            Ok(installed)=>match by_owner(input.modules,owners,input.rows,installed,Set::empty(),Map::empty(),requested) {
+                Err(e)=>(io,Err(e)),
+                Ok(groups)=>{
+                    let (located,dir)=io.cwd();
+                    match dir {
+                        Err(e)=>(located,Err(e)),
+                        Ok(where_to)=>install_sequence(located,&where_to,source,input,coherent.unwrap(),
+                            installed,no_changes(),O::batches(groups)),
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait OwnerOrder<'a>: Sized {
+    fn ordered(groups: OwnerGroups<'a>) -> Self;
+    fn next_owner(&mut self) -> Option<OwnerBatch<'a>>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io),out)==install_sequence(*old(io),dir,source,input,coherent,previous.deep_view(),
+        no_changes(),order.remaining()),
+))]
+fn install_in_order<'a, V: RestoreFields, I: RestoreIo<V>, O: OwnerOrder<'a>>(
+    io: &mut I, dir: &I::Location, source: &str, input: &RestoreInputs<'a, V>,
+    coherent: bool, previous: MemberNames, order: O,
+) -> RestoreResult<V, Option<V>> {
+    let mut it = order;
+    let mut applied = Applied {
+        restored: Materialized::new(),
+        skipped: MemberNames::new(),
+        rebuild: MemberNames::new(),
+    };
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant install_sequence(*old(io),dir,source,input,coherent,previous.deep_view(),
+            no_changes(),order.remaining()) ==
+            install_sequence(*io,dir,source,input,coherent,previous.deep_view(),applied.changes(),it.remaining()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some((owner, names)) = it.next_owner() else {
+            let mut installed = previous;
+            V::include_keys(&mut installed, &applied.restored);
+            io.verify(source)?;
+            return Ok(Some(V::report(installed, applied)));
+        };
+        let Some(next) = apply_group(io, dir, source, input, owner, names, coherent, applied)? else {
+            return Ok(None);
+        };
+        applied = next;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io),out)==apply_plan::<V,I,O>(*old(io),source,input,previous@,requested@),
+))]
+fn apply_members<'a, V: RestoreFields, I: RestoreIo<V>, O: OwnerOrder<'a>>(
+    io: &mut I, source: &str, input: &RestoreInputs<'a, V>,
+    previous: Vec<String>, requested: Vec<String>,
+) -> RestoreResult<V, Option<V>> {
+    let Some(coherent) = input.coherent.unwrap_or(Some(false)) else {
+        return Err(V::problem("invalid compiler coherence flag"));
+    };
+    if input.alternate && !input.candidates {
+        return Err(V::problem("fallback compiler inputs must be candidates"));
+    }
+    let owners = if input.alternate { input.fallbacks } else { input.owners };
+    let installed = installed_members(input.modules, previous)?;
+    let groups = group_members(input.modules, owners, input.rows, &installed, requested)?;
+    let dir = io.location()?;
+    install_in_order(io, &dir, source, input, coherent, installed, O::ordered(groups))
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -7119,119 +7743,559 @@ pub mod runtime {
         apply_restore(&plan, &modules, req)
     }
 
+    impl RestoreJson for Value {
+        // verus-boundary 6f7df08b54cdc886e29d4f60d4c22ac1f27e78116512cbb40939da7a24e107fb Format the original dynamic diagnostic for the owner field rejected by group_members.
+        fn bad_owner(name: &str) -> Box<dyn Error> {
+            format!("invalid {name}").into()
+        }
+        // verus-boundary 021ff7e69053e04695bcec90ed5780ea305a3b0354a3225931fbd019be5d0cb2 Borrow the JSON unsigned byte count without treating a missing size as zero.
+        fn archive_size(&self) -> Option<u64> {
+            self["bytes"].as_u64()
+        }
+        // verus-boundary 3704a336c975c601d11a6fe743539ebf3916ea25e158ba2fa3d8bebfbd6e6653 Return the native BTreeSet insertion status for the uniqueness checks.
+        fn remember(names: &mut MemberNames, name: String) -> bool {
+            names.insert(name)
+        }
+        // verus-boundary de93c88c1d31c5dd65043783b3d0d37ae2fba33f52613cdc343930e717c79ae5 Query the installed BTreeSet with a borrowed name.
+        fn present(names: &MemberNames, name: &str) -> bool {
+            names.contains(name)
+        }
+        // verus-boundary f0b8119a9b02557f8c4c7bf51497a88f0356c998049ee300766a30dfa33dc0ec Append the string to the native BTreeMap entry in request order.
+        fn append<'a>(groups: &mut OwnerGroups<'a>, owner: &'a str, name: String) {
+            groups.entry(owner).or_default().push(name);
+        }
+    }
+
+    type Batches<'a> = std::collections::btree_map::IntoIter<&'a str, Vec<String>>;
+    impl<'a> OwnerOrder<'a> for Batches<'a> {
+        // verus-boundary 1803a077d82fbff9885ad9adbaac1bfa5824383452d99db0810622e8b3a81835 Consume the ordered BTreeMap as its native ascending iterator.
+        fn ordered(groups: OwnerGroups<'a>) -> Self {
+            groups.into_iter()
+        }
+        // verus-boundary 06cb703f13d29cc1b3eb9276fd38da41c4053f37e40683d8fc480fa0af3e3b91 Read one key and its original member vector from the native iterator.
+        fn next_owner(&mut self) -> Option<OwnerBatch<'a>> {
+            self.next()
+        }
+    }
+
+    impl RestoreFields for Value {
+        // verus-boundary eac5895464fb8a9e249ceaed4cdebecaf54fb050e87cca876b7c692e82393ae2 Move the restored field through serde_json into the original receipt map.
+        fn restored(&mut self) -> Result<Materialized<Self>> {
+            Ok(serde_json::from_value(self["restored"].take())?)
+        }
+        // verus-boundary b1713f7e6752a3cbc6f8ddb62a533ef6cbe4af669dff2421ccc289c04feeb47a Move the selected JSON string array into a vector and propagate serde errors.
+        fn take_names(&mut self, key: &str) -> Result<Vec<String>> {
+            Ok(serde_json::from_value(self[key].take())?)
+        }
+        // verus-boundary 4e2f466c4da17ee1ca99b6cdf32788c6e2298796f1c944a7a0d4ec573008623e Extend the native receipt map with the decoded rows, replacing equal keys.
+        fn merge(rows: &mut Materialized<Self>, extra: Materialized<Self>) {
+            rows.extend(extra);
+        }
+        // verus-boundary 83258999c0615f80f73307778a6fdc128912c9d5a4ca75ab6d066aa72bd34db5 Extend the original sorted set with the supplied names.
+        fn extend(names: &mut MemberNames, extra: Vec<String>) {
+            names.extend(extra);
+        }
+        // verus-boundary 8294d1f751485063ddbcf331f23fb04aa806f00ef8b7239c9a982e2447a1f7df Extend the installed BTreeSet with the native restored map keys.
+        fn include_keys(names: &mut MemberNames, rows: &Materialized<Self>) {
+            names.extend(rows.keys().cloned());
+        }
+        // verus-boundary 3afd2ba08343e27fa2743a63d6af218b570dc10146c0b02645339da768fd371d Serialize the four completion fields using their original serde_json names.
+        fn report(installed: MemberNames, applied: Applied<Self>) -> Self {
+            json!({"installed":installed,"restored":applied.restored,
+            "skipped":applied.skipped,"rebuild":applied.rebuild})
+        }
+    }
+
+    struct RestoreDirectory {
+        lake: PathBuf,
+        build: PathBuf,
+        destination: OsString,
+    }
+    struct CheckoutFiles<'a>(&'a ArchivePlan);
+    impl RestoreIo<Value> for CheckoutFiles<'_> {
+        type Location = RestoreDirectory;
+        type Scratch = Scratch;
+        type Archive = PathBuf;
+        // verus-boundary ec863b0816d2b412273e574186a8de5bc250ee9f5a2a5b91e9a078534c719d02 Resolve the current directory and the native Lake build destination.
+        fn location(&mut self) -> Result<RestoreDirectory> {
+            let lake = env::current_dir()?.join(".lake");
+            let build = lake.join("build");
+            let destination = build.clone().into_os_string();
+            Ok(RestoreDirectory {
+                lake,
+                build,
+                destination,
+            })
+        }
+        // verus-boundary 38367398ac14509af05ec0757071d3defd577deb450cec97e54a7fe71405de3f Observe the Lake directory metadata without following symlinks.
+        fn is_directory(&mut self, dir: &RestoreDirectory) -> Result<bool> {
+            Ok(fs::symlink_metadata(&dir.lake)?.is_dir())
+        }
+        // verus-boundary ecfd84e1ef15842edb824a82c26f2d60a6d18de07aed9a46d5ad68aa85053f3b Allocate an original Scratch directory under the observed Lake root.
+        fn scratch(&mut self, dir: &RestoreDirectory) -> Result<Scratch> {
+            Scratch::named(&dir.lake, "lean-compiler-download")
+        }
+        // verus-boundary e7ed33ed330f216a58e4e1ad02f756ca98930cdfc06179796e65b4e9d6dddaa3 Forward the archive size and native scratch path to check_space.
+        fn check_space(&mut self, temp: &Scratch, size: u64) -> Result<()> {
+            check_space(&temp.0, size)
+        }
+        // verus-boundary 6fed39171e47aa71fe59aa46eb64709fa96924f4fc0aa90be475e518e521d6d3 Forward worker_archive and project the private archive path.
+        fn download(&mut self, row: &Value, temp: &Scratch) -> Result<Option<PathBuf>> {
+            Ok(worker_archive(row, temp)?.map(|(_, archive)| archive))
+        }
+        // verus-boundary 736a275d3efa6e9988714372b55ac047a6c2f1263b789a6ad10ffdfd7fd1523b Bind read_archive to the plan and destination with the supplied flags and empty Lake seed set.
+        fn install(
+            &mut self,
+            dir: &RestoreDirectory,
+            key: &str,
+            archive: &PathBuf,
+            members: Vec<String>,
+            candidates: bool,
+            verify_outputs: bool,
+            restore: bool,
+        ) -> Result<Value> {
+            read_archive(
+                self.0,
+                key,
+                archive,
+                Some(RestoreRequest {
+                    members,
+                    candidates,
+                    lake_seeds: BTreeSet::new(),
+                    verify_outputs,
+                }),
+                Some((&dir.destination, restore)),
+            )
+        }
+        // verus-boundary 67fe4eb51382fd96281ad0379b03f576f0834d0e87d08137739c4231135106f9 Forward the pinned source to the existing checkout verifier.
+        fn verify(&mut self, source: &str) -> Result<()> {
+            verify_checkout(source)
+        }
+        // verus-boundary be5551721d131681c35445d7a8e27c922e5c924b911d403a4876952bd99d51e1 Call the original conflict remover with the native build path and selected names.
+        fn clear(
+            &mut self,
+            dir: &RestoreDirectory,
+            names: &[String],
+            modules: &Value,
+        ) -> Result<()> {
+            clear_conflicts(&dir.build, names, modules)
+        }
+    }
+
+    // verus-boundary 136f76e5d7c5fef6d69fff5a0a0d7b648162aba7b2f68feee3333373419d5f2e Borrow the original JSON fields and bind the ordered BTreeMap iterator to apply_members.
+    fn restore_with(
+        io: &mut impl RestoreIo<Value>,
+        plan: &ArchivePlan,
+        modules: &Value,
+        req: MemberRequest,
+    ) -> Result<Option<Value>> {
+        let input = RestoreInputs {
+            modules,
+            owners: &plan.owners,
+            fallbacks: &plan.fallbacks,
+            rows: &plan.rows,
+            coherent: plan.dag.get("coherent").map(Value::as_bool),
+            candidates: req.candidates,
+            alternate: req.fallbacks,
+        };
+        apply_members::<_, _, Batches<'_>>(io, &plan.source, &input, req.installed, req.members)
+    }
+
+    // verus-boundary 5ba267ae33a5840da512bb77f183a2799cf52660f1d35e6c3bd0d81eb203429b Bind the original plan and local filesystem operations to restore_with.
     pub(crate) fn apply_restore(
         plan: &ArchivePlan,
         modules: &Value,
         req: MemberRequest,
     ) -> Result<Option<Value>> {
-        let coherent = plan
-            .dag
-            .get("coherent")
-            .map_or(Some(false), Value::as_bool)
-            .ok_or("invalid compiler coherence flag")?;
-        if req.fallbacks && !req.candidates {
-            return Err("fallback compiler inputs must be candidates".into());
-        }
-        let owners = if req.fallbacks {
-            &plan.fallbacks
-        } else {
-            &plan.owners
-        };
-        let mut installed = BTreeSet::new();
-        for name in req.installed {
-            if modules.get(&name).is_none() || !installed.insert(name) {
-                return Err("invalid installed compiler member".into());
+        restore_with(&mut CheckoutFiles(plan), plan, modules, req)
+    }
+
+    #[cfg(test)]
+    mod restore_fixture {
+        use super::*;
+        use std::{cell::Cell, collections::VecDeque, rc::Rc};
+
+        pub(super) struct Temp(Rc<Cell<bool>>);
+        impl Drop for Temp {
+            fn drop(&mut self) {
+                assert!(self.0.replace(false));
             }
         }
-        let mut seen = BTreeSet::new();
-        let mut groups = BTreeMap::<&str, Vec<String>>::new();
-        for name in req.members {
-            let key = field(owners, &name)?;
-            if modules.get(&name).is_none()
-                || !seen.insert(name.clone())
-                || plan.rows.get(key).is_none()
-            {
-                return Err("invalid requested compiler member".into());
-            }
-            if !installed.contains(&name) {
-                groups.entry(key).or_default().push(name);
-            }
+
+        #[derive(Default)]
+        pub(super) struct Files {
+            pub log: Vec<String>,
+            pub results: VecDeque<Value>,
+            pub fail: Option<&'static str>,
+            pub unsafe_dir: bool,
+            live: Rc<Cell<bool>>,
         }
-        let mut restored = BTreeMap::new();
-        let mut rebuild = BTreeSet::new();
-        let mut skipped = BTreeSet::new();
-        let lake = env::current_dir()?.join(".lake");
-        let build = lake.join("build");
-        let destination = build.clone().into_os_string();
-        for (owner, names) in groups {
-            let row = &plan.rows[owner];
-            if !fs::symlink_metadata(&lake)?.is_dir() {
-                return Err("unsafe Lake directory".into());
+
+        impl Files {
+            pub fn run(&mut self, plan: &ArchivePlan, req: Value) -> Result<Option<Value>> {
+                let modules = json!({"A":{}, "B":null, "C":{}, "I":{}});
+                let out = restore_with(self, plan, &modules, serde_json::from_value(req)?);
+                assert!(!self.live.get());
+                out
             }
-            let scratch = Scratch::named(&lake, "lean-compiler-download")?;
-            check_space(
-                &scratch.0,
-                row["bytes"]
-                    .as_u64()
-                    .ok_or("missing compiler archive size")?,
-            )?;
-            let Some((_, archive)) = worker_archive(row, &scratch)? else {
-                match unavailable(coherent, false, req.candidates) {
-                    Unavailable::Rebuild => rebuild.extend(names),
-                    Unavailable::Skip => skipped.extend(names),
-                    Unavailable::Missing => {
-                        verify_checkout(&plan.source)?;
-                        return Ok(None);
-                    }
-                    Unavailable::Retry => unreachable!(),
+            fn event(&mut self, action: &str) -> Result<()> {
+                self.log.push(action.to_owned());
+                if self.fail == Some(action) {
+                    return Err(format!("failed {action}").into());
                 }
-                continue;
-            };
-            let install = |members| {
-                read_archive(
-                    plan,
-                    owner,
-                    &archive,
-                    Some(RestoreRequest {
-                        members,
-                        candidates: req.candidates,
-                        lake_seeds: BTreeSet::new(),
-                        verify_outputs: true,
-                    }),
-                    Some((&destination, true)),
-                )
-            };
-            let mut result = install(names)?;
-            restored.extend(serde_json::from_value::<BTreeMap<String, Value>>(
-                result["restored"].take(),
-            )?);
-            skipped.extend(serde_json::from_value::<Vec<String>>(
-                result["skipped"].take(),
-            )?);
-            let conflicts: Vec<String> = serde_json::from_value(result["conflicts"].take())?;
-            if !conflicts.is_empty() {
-                verify_checkout(&plan.source)?;
-                clear_conflicts(&build, &conflicts, modules)?;
-                match unavailable(coherent, true, req.candidates) {
-                    Unavailable::Rebuild => rebuild.extend(conflicts),
-                    Unavailable::Retry => {
-                        let mut retry = install(conflicts)?;
-                        if retry["conflicts"] != json!([]) || retry["skipped"] != json!([]) {
-                            return Err("failed to restore pinned compiler artifact".into());
-                        }
-                        restored.extend(serde_json::from_value::<BTreeMap<String, Value>>(
-                            retry["restored"].take(),
-                        )?);
-                    }
-                    _ => unreachable!(),
-                }
+                Ok(())
             }
         }
-        installed.extend(restored.keys().cloned());
-        verify_checkout(&plan.source)?;
-        Ok(Some(
-            json!({"installed":installed, "restored":restored, "skipped":skipped, "rebuild":rebuild}),
-        ))
+
+        impl RestoreIo<Value> for Files {
+            type Location = ();
+            type Scratch = Temp;
+            type Archive = String;
+            fn location(&mut self) -> Result<()> {
+                self.event("cwd")
+            }
+            fn is_directory(&mut self, _: &()) -> Result<bool> {
+                assert!(!self.live.get());
+                self.event("metadata")?;
+                Ok(!self.unsafe_dir)
+            }
+            fn scratch(&mut self, _: &()) -> Result<Temp> {
+                self.event("scratch")?;
+                assert!(!self.live.replace(true));
+                Ok(Temp(self.live.clone()))
+            }
+            fn check_space(&mut self, temp: &Temp, size: u64) -> Result<()> {
+                assert!(temp.0.get());
+                self.event(&format!("space {size}"))
+            }
+            fn download(&mut self, row: &Value, temp: &Temp) -> Result<Option<String>> {
+                assert!(temp.0.get());
+                let file = row["file"].as_str();
+                self.event(&format!("get {}", file.unwrap_or("miss")))?;
+                Ok(file.map(str::to_owned))
+            }
+            fn install(
+                &mut self,
+                _: &(),
+                key: &str,
+                file: &String,
+                members: Vec<String>,
+                candidates: bool,
+                verify_outputs: bool,
+                restore: bool,
+            ) -> Result<Value> {
+                assert!(self.live.get() && verify_outputs && restore);
+                assert_eq!(key, file);
+                self.event(&format!("install {key} {} {candidates}", members.join(",")))?;
+                Ok(self.results.pop_front().expect("unexpected installation"))
+            }
+            fn verify(&mut self, source: &str) -> Result<()> {
+                assert_eq!(source, "pin");
+                self.event("verify")
+            }
+            fn clear(&mut self, _: &(), names: &[String], modules: &Value) -> Result<()> {
+                assert!(self.live.get());
+                assert_eq!(modules.get("B"), Some(&Value::Null));
+                self.event(&format!("clear {}", names.join(",")))
+            }
+        }
+
+        pub fn plan(coherent: bool) -> ArchivePlan {
+            ArchivePlan {
+                source: "pin".into(),
+                dag: json!({"coherent":coherent}),
+                rows: json!({"a":{"bytes":1,"file":"a"},"z":{"bytes":2,"file":"z"}}),
+                owners: json!({"A":"z","B":"a","C":"a","I":"a"}),
+                fallbacks: json!({"B":"z","C":"z"}),
+            }
+        }
+        pub fn request(members: &[&str], candidates: bool) -> Value {
+            json!({"members":members,"installed":[],"candidates":candidates})
+        }
+        pub fn result(restored: Value, conflicts: &[&str]) -> Value {
+            json!({"restored":restored,"skipped":[],"conflicts":conflicts})
+        }
+    }
+
+    #[test]
+    fn worker_archive_restore_selection_and_first_error() -> Result<()> {
+        use restore_fixture::*;
+        let mut io = Files::default();
+        let mut p = plan(true);
+        let fallback = json!({"members":["absent"],"installed":["missing"],"fallbacks":true});
+        p.dag = json!({"coherent":null});
+        assert_eq!(
+            io.run(&p, fallback.clone()).unwrap_err().to_string(),
+            "invalid compiler coherence flag"
+        );
+        p.dag = json!({});
+        assert_eq!(
+            io.run(&p, fallback).unwrap_err().to_string(),
+            "fallback compiler inputs must be candidates"
+        );
+        for installed in [json!(["missing"]), json!(["B", "B"])] {
+            assert_eq!(
+                io.run(&p, json!({"members":["absent"],"installed":installed}))
+                    .unwrap_err()
+                    .to_string(),
+                "invalid installed compiler member"
+            );
+        }
+        assert_eq!(
+            io.run(&p, request(&["A", "absent"], false))
+                .unwrap_err()
+                .to_string(),
+            "invalid absent"
+        );
+        p.owners["X"] = json!("z");
+        for members in [vec!["X"], vec!["B", "B"]] {
+            assert_eq!(
+                io.run(&p, request(&members, false))
+                    .unwrap_err()
+                    .to_string(),
+                "invalid requested compiler member"
+            );
+        }
+        p.owners["I"] = json!("unknown");
+        assert_eq!(
+            io.run(&p, json!({"members":["I"],"installed":["I"]}))
+                .unwrap_err()
+                .to_string(),
+            "invalid requested compiler member"
+        );
+        assert!(io.log.is_empty());
+        assert_eq!(
+            io.run(&p, json!({"members":["B"],"installed":["B"]}))?,
+            Some(json!({"installed":["B"],"restored":{},"skipped":[],"rebuild":[]}))
+        );
+        assert_eq!(io.log, ["cwd", "verify"]);
+
+        let mut io = Files::default();
+        io.results.push_back(result(json!({"B":2,"C":3}), &[]));
+        let receipt = io.run(
+            &p,
+            json!({"members":["C","B"],"installed":[],"candidates":true,"fallbacks":true}),
+        )?;
+        assert_eq!(
+            io.log,
+            [
+                "cwd",
+                "metadata",
+                "scratch",
+                "space 2",
+                "get z",
+                "install z C,B true",
+                "verify"
+            ]
+        );
+        assert_eq!(receipt.unwrap()["installed"], json!(["B", "C"]));
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_restore_missing_and_receipts() -> Result<()> {
+        use restore_fixture::*;
+        for (coherent, candidate) in [(true, false), (true, true), (false, true), (false, false)] {
+            let mut p = plan(coherent);
+            if !coherent {
+                p.dag = json!({});
+            }
+            p.rows["a"] = json!({"bytes":1});
+            let mut io = Files::default();
+            io.results.push_back(result(json!({"A":42}), &[]));
+            let mut req = request(&["A", "B", "I"], candidate);
+            req["installed"] = json!(["I"]);
+            let receipt = io.run(&p, req)?;
+            if coherent && !candidate {
+                assert_eq!(receipt, None);
+                assert_eq!(
+                    io.log,
+                    [
+                        "cwd", "metadata", "scratch", "space 1", "get miss", "verify"
+                    ]
+                );
+            } else {
+                assert_eq!(
+                    receipt,
+                    Some(json!({"installed":["A","I"],"restored":{"A":42},
+                "skipped":if coherent {vec!["B"]}else{vec![]},
+                "rebuild":if coherent {vec![]}else{vec!["B"]}}))
+                );
+                assert_eq!(
+                    io.log,
+                    [
+                        "cwd",
+                        "metadata",
+                        "scratch",
+                        "space 1",
+                        "get miss",
+                        "metadata",
+                        "scratch",
+                        "space 2",
+                        "get z",
+                        if candidate {
+                            "install z A true"
+                        } else {
+                            "install z A false"
+                        },
+                        "verify"
+                    ]
+                );
+            }
+        }
+        let mut p = plan(true);
+        p.rows["a"]["bytes"] = Value::Null;
+        let mut io = Files::default();
+        io.unsafe_dir = true;
+        assert_eq!(
+            io.run(&p, request(&["B"], false)).unwrap_err().to_string(),
+            "unsafe Lake directory"
+        );
+        assert_eq!(io.log, ["cwd", "metadata"]);
+        let mut io = Files::default();
+        assert_eq!(
+            io.run(&p, request(&["B"], false)).unwrap_err().to_string(),
+            "missing compiler archive size"
+        );
+        assert_eq!(io.log, ["cwd", "metadata", "scratch"]);
+        p.rows["a"] = json!({"bytes":0});
+        let mut io = Files::default();
+        io.fail = Some("verify");
+        assert_eq!(
+            io.run(&p, request(&["B"], false)).unwrap_err().to_string(),
+            "failed verify"
+        );
+        assert_eq!(
+            io.log,
+            [
+                "cwd", "metadata", "scratch", "space 0", "get miss", "verify"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_restore_conflicts_and_failure_order() -> Result<()> {
+        use restore_fixture::*;
+        let request = request(&["A", "C", "B"], true);
+        let first = json!({"restored":{},"skipped":["C"],"conflicts":["B"]});
+        let retry = result(json!({"B":42}), &[]);
+        let last = result(json!({"A":42}), &[]);
+        let sequence = [
+            "cwd",
+            "metadata",
+            "scratch",
+            "space 1",
+            "get a",
+            "install a C,B true",
+            "verify",
+            "clear B",
+            "install a B true",
+            "metadata",
+            "scratch",
+            "space 2",
+            "get z",
+            "install z A true",
+            "verify",
+        ];
+        for coherent in [true, false] {
+            let mut io = Files::default();
+            io.results.push_back(first.clone());
+            if coherent {
+                io.results.push_back(retry.clone());
+            }
+            io.results.push_back(last.clone());
+            let receipt = io.run(&plan(coherent), request.clone())?;
+            let mut expected = sequence.to_vec();
+            if !coherent {
+                expected.remove(8);
+            }
+            assert_eq!(io.log, expected);
+            assert_eq!(
+                receipt,
+                Some(if coherent {
+                    json!({"installed":["A","B"],"restored":{"A":42,"B":42},"skipped":["C"],"rebuild":[]})
+                } else {
+                    json!({"installed":["A"],"restored":{"A":42},"skipped":["C"],"rebuild":["B"]})
+                })
+            );
+        }
+        for index in 0..=8 {
+            let mut io = Files::default();
+            io.results.push_back(first.clone());
+            io.fail = Some(sequence[index]);
+            assert_eq!(
+                io.run(&plan(true), request.clone())
+                    .unwrap_err()
+                    .to_string(),
+                format!("failed {}", sequence[index])
+            );
+            assert_eq!(io.log, sequence[..=index]);
+        }
+        for bad in [
+            json!({"conflicts":["B"],"skipped":[]}),
+            json!({"conflicts":[],"skipped":["B"]}),
+            json!({"conflicts":[]}),
+            json!({"skipped":[]}),
+            json!({"conflicts":null,"skipped":[]}),
+            json!({"conflicts":[],"skipped":{}}),
+        ] {
+            let mut io = Files::default();
+            io.results.extend([first.clone(), bad]);
+            assert_eq!(
+                io.run(&plan(true), request.clone())
+                    .unwrap_err()
+                    .to_string(),
+                "failed to restore pinned compiler artifact"
+            );
+            assert_eq!(io.log, sequence[..=8]);
+        }
+        for (bad, expected) in [
+            (
+                json!({"restored":false,"skipped":null,"conflicts":null}),
+                serde_json::from_value::<Materialized<Value>>(json!(false)).unwrap_err(),
+            ),
+            (
+                json!({"restored":{},"skipped":false,"conflicts":null}),
+                serde_json::from_value::<Vec<String>>(json!(false)).unwrap_err(),
+            ),
+            (
+                json!({"restored":{},"skipped":[],"conflicts":null}),
+                serde_json::from_value::<Vec<String>>(Value::Null).unwrap_err(),
+            ),
+        ] {
+            let mut io = Files::default();
+            io.results.push_back(bad);
+            assert_eq!(
+                io.run(&plan(true), request.clone())
+                    .unwrap_err()
+                    .to_string(),
+                expected.to_string()
+            );
+            assert_eq!(io.log, sequence[..=5]);
+        }
+        let mut io = Files::default();
+        io.fail = Some("verify");
+        io.results.push_back(last);
+        assert_eq!(
+            io.run(&plan(true), restore_fixture::request(&["A"], false))
+                .unwrap_err()
+                .to_string(),
+            "failed verify"
+        );
+        assert_eq!(
+            io.log,
+            [
+                "cwd",
+                "metadata",
+                "scratch",
+                "space 2",
+                "get z",
+                "install z A false",
+                "verify"
+            ]
+        );
+        Ok(())
     }
 
     fn snapshot_output(
