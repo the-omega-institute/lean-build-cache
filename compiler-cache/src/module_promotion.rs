@@ -13776,6 +13776,39 @@ fn check_published_identity<V: ReleaseRow>(
     Ok(())
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn publication_base<V:ManifestValue>(base:&V,kind:&str)->RestoreResult<V,()>{
+    if base.shape()==JsonShape::Null{Ok(())}
+    else{match base.at("source"@).as_name(){
+        None=>Err(V::diagnostic("invalid source"@)),
+        Some(source)=>match base.at("version"@).as_name(){
+            None=>Err(V::diagnostic("invalid version"@)),
+            Some(tag)=>if partial_tag(tag,source,kind@=="report"@)
+                && base.at("targets"@).object() && base.at("shards"@).object(){
+                published_identity(base,tag,source,kind)
+            }else{Err(V::diagnostic("invalid publication base"@))},
+        }
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==publication_base(base,kind)))]
+fn check_publication_base<V: ManifestValue>(base: &V, kind: &str) -> RestoreResult<V, ()> {
+    if matches!(base.json_shape(), JsonShape::Null) {
+        return Ok(());
+    }
+    let Some(source) = base.text_field("source") else { return Err(V::problem("invalid source")) };
+    let Some(tag) = base.text_field("version") else { return Err(V::problem("invalid version")) };
+    if !crate::publication_policy::addressed_tag(tag.as_bytes(), source.as_bytes(), kind == "report")
+        || !base.get_field("targets").is_map()
+        || !base.get_field("shards").is_map()
+    {
+        return Err(V::problem("invalid publication base"));
+    }
+    check_published_identity(base, tag, source, kind)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -16221,17 +16254,46 @@ pub mod runtime {
         Ok(())
     }
 
+    // verus-boundary 32999f744a3db60f6fa76684cf2c66d6897d0fb2c37433e2d123ae00bd5b312d Forward the native JSON base and kind to check_publication_base without interpretation.
     pub(crate) fn validate_base(base: &Value, kind: &str) -> Result<()> {
-        if !base.is_null() {
-            let source = field(base, "source")?;
-            let tag = field(base, "version")?;
-            if !addressed_tag(tag.as_bytes(), source.as_bytes(), kind == "report")
-                || !base["targets"].is_object()
-                || !base["shards"].is_object()
-            {
-                return Err("invalid publication base".into());
-            }
-            check_index_identity(base, tag, source, kind)?;
+        check_publication_base(base, kind)
+    }
+
+    #[test]
+    fn worker_archive_publication_base_shape_and_first_error() -> Result<()> {
+        let src = "a".repeat(40);
+        let tag = format!("lean-modules-{src}");
+        let mut base = json!({"schema":"lean-module-shards-v1","source":src,"version":tag,"targets":{},"shards":{}});
+        validate_base(&Value::Null, "compiler")?;
+        validate_base(&base, "compiler")?;
+        let err = |row: &Value| validate_base(row, "compiler").unwrap_err().to_string();
+        assert_eq!(err(&json!({})), "invalid source");
+        assert_eq!(err(&json!({"source":""})), "invalid version");
+        base["kind"] = Value::Null;
+        assert_eq!(err(&base), "published index identity differs from version");
+        for key in ["targets", "shards"] {
+            let mut wrong = base.clone();
+            wrong[key] = json!([]);
+            assert_eq!(err(&wrong), "invalid publication base");
+        }
+        base["kind"] = json!("report");
+        base["version"] = json!(format!("{tag}-report"));
+        validate_base(&base, "report")?;
+        assert_eq!(err(&base), "invalid publication base");
+        base.as_object_mut().unwrap().remove("kind");
+        assert_eq!(
+            validate_base(&base, "report").unwrap_err().to_string(),
+            "published index identity differs from version"
+        );
+        for source in [
+            "a".repeat(39),
+            "A".repeat(40),
+            "g".repeat(40),
+            "b".repeat(41),
+        ] {
+            base["source"] = json!(source);
+            base["version"] = json!(format!("lean-modules-{source}"));
+            assert_eq!(err(&base), "invalid publication base");
         }
         Ok(())
     }
