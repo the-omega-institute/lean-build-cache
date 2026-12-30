@@ -1370,6 +1370,217 @@ fn readings<R: Reader>(
     Ok(lines)
 }
 
+type Target<'a> = (&'a str, bool, bool, usize);
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Scan<'a>:Local{
+    type Targets;
+    type Rows;
+    type Pending;
+    spec fn remaining(it:&Self::Targets)->Seq<Target<'a>>;
+    spec fn rows(map:&Self::Rows)->Map<Seq<char>,Self::Doc>;
+    spec fn null()->Self::Doc;
+    spec fn waiting(it:&Self::Pending)->Seq<(&'a str,Self::Doc)>;
+    fn next(it:&mut Self::Targets)->(m:Option<Target<'a>>)
+        ensures (m is None)==(Self::remaining(old(it)).len()==0),
+            m is Some ==> m.unwrap()==Self::remaining(old(it))[0] &&
+                Self::remaining(final(it))==Self::remaining(old(it)).drop_first();
+    fn empty_rows()->(r:Self::Rows) ensures Self::rows(&r)==Map::empty();
+    fn blank()->(d:Self::Doc) ensures d==Self::null();
+    fn put(map:&mut Self::Rows,name:&'a str,doc:Self::Doc)
+        ensures Self::rows(final(map))==Self::rows(old(map)).insert(name@,doc);
+    fn into_pending(v:Vec<(&'a str,Self::Doc)>)->(it:Self::Pending) ensures Self::waiting(&it)==v@;
+    fn take(it:&mut Self::Pending)->(r:Option<(&'a str,Self::Doc)>)
+        ensures (r is None)==(Self::waiting(old(it)).len()==0),
+            r is Some ==> r.unwrap()==Self::waiting(old(it))[0] &&
+                Self::waiting(final(it))==Self::waiting(old(it)).drop_first();
+}
+
+type Work<'a,F>=(Map<Seq<char>,<F as Local>::Doc>,Seq<(&'a str,<F as Local>::Doc)>,
+    Seq<&'a <F as Local>::File>,Seq<&'a <F as Local>::File>);
+
+spec fn scheduled<'a,F:Scan<'a>>(files:&'a F,targets:Seq<Target<'a>>,work:Work<'a,F>)
+    ->Result<Work<'a,F>,F::Error>
+    decreases targets.len()
+{
+    if targets.len()==0 { Ok(work) } else {
+        let (name,plugin,conditional,extra)=targets[0];
+        let (rows,pending,products,traces)=work;
+        let initial=rows.insert(name@,F::null());
+        match module_files(files,name@,plugin,conditional,extra){
+            Err(e)=>Err(e),
+            Ok(None)=>scheduled(files,targets.drop_first(),(initial,pending,products,traces)),
+            Ok(Some((trace,row,parts)))=>scheduled(files,targets.drop_first(),
+                (initial,pending.push((name,row)),products+parts,traces.push(trace))),
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Scan<'a>: Local {
+    type Targets;
+    type Rows;
+    type Pending;
+    fn next(it: &mut Self::Targets) -> Option<Target<'a>>;
+    fn empty_rows() -> Self::Rows;
+    fn blank() -> Self::Doc;
+    fn put(map: &mut Self::Rows, name: &'a str, doc: Self::Doc);
+    fn into_pending(v: Vec<(&'a str, Self::Doc)>) -> Self::Pending;
+    fn take(it: &mut Self::Pending) -> Option<(&'a str, Self::Doc)>;
+}
+
+struct Batch<'a, F: Scan<'a>> {
+    rows: F::Rows,
+    pending: Vec<(&'a str, F::Doc)>,
+    products: Vec<&'a F::File>,
+    traces: Vec<&'a F::File>,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    scheduled(files,F::remaining(&start),(Map::empty(),Seq::empty(),Seq::empty(),Seq::empty()))==
+        match out {Err(e)=>Err(e), Ok(b)=>Ok((F::rows(&b.rows),b.pending@,b.products@,b.traces@))},
+    out is Ok ==> (out->Ok_0).pending.len()==(out->Ok_0).traces.len(),
+))]
+fn gather<'a, F: Scan<'a>>(files: &'a F, start: F::Targets) -> Result<Batch<'a, F>, F::Error> {
+    let mut rows = F::empty_rows();
+    let mut pending = Vec::new();
+    let mut products = Vec::new();
+    let mut traces = Vec::new();
+    let mut it = start;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            pending.len()==traces.len(),
+            scheduled(files,F::remaining(&start),(Map::empty(),Seq::empty(),Seq::empty(),Seq::empty()))==
+                scheduled(files,F::remaining(&it),(F::rows(&rows),pending@,products@,traces@)),
+        decreases F::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((name, plugin, conditional, extra)) = F::next(&mut it) else {
+            return Ok(Batch { rows, pending, products, traces });
+        };
+        F::put(&mut rows, name, F::blank());
+        if let Some((path, row, mut parts)) = candidate(files, name, plugin, conditional, extra)? {
+            products.append(&mut parts);
+            traces.push(path);
+            pending.push((name, row));
+        }
+    }
+}
+
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn confirmed<V:Trace>(expected:Seq<V>,hashes:Seq<String>,status:String)->bool{
+    vstd::utf8::encode_utf8(status@)=="valid".spec_bytes() && expected.len()>0 && expected.len()<=hashes.len() &&
+        all_match(expected,hashes,expected.len() as int)
+}
+
+spec fn accepted<'a,F:Scan<'a>>(rows:Map<Seq<char>,F::Doc>,pending:Seq<(&'a str,F::Doc)>,
+    hashes:Seq<String>,statuses:Seq<String>)->Result<Map<Seq<char>,F::Doc>,F::Error>
+    decreases pending.len()
+{
+    if pending.len()==0 || statuses.len()==0 { Ok(rows) } else {
+        let (name,row)=pending[0];
+        match row.at("parts"@).children(){
+            None=>Err(F::diagnostic(MISSING_PARTS@)),
+            Some(expected)=>{
+                let used=if expected.len()<hashes.len(){expected@.len()}else{hashes.len()};
+                let next=if confirmed(expected@,hashes,statuses[0]) {rows.insert(name@,row)}else{rows};
+                accepted::<F>(next,pending.drop_first(),hashes.skip(used as int),statuses.drop_first())
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    accepted::<F>(F::rows(&initial),pending@,all_hashes@,statuses@)==
+        match out{Err(e)=>Err(e),Ok(rows)=>Ok(F::rows(&rows))},
+))]
+fn apply_readings<'a, F: Scan<'a>>(
+    initial: F::Rows,
+    pending: Vec<(&'a str, F::Doc)>,
+    all_hashes: &[String],
+    statuses: &[String],
+) -> Result<F::Rows, F::Error> {
+    let mut rows = initial;
+    let mut it = F::into_pending(pending);
+    let mut hashes = all_hashes;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(statuses@.skip(0)==statuses@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            i<=statuses.len(),
+            accepted::<F>(F::rows(&initial),pending@,all_hashes@,statuses@)==
+                accepted::<F>(F::rows(&rows),F::waiting(&it),hashes@,statuses@.skip(i as int)),
+        decreases statuses.len()-i,
+    ))]
+    while i < statuses.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(statuses@.skip(i as int)[0]==statuses@[i as int]);
+            assert(statuses@.skip(i as int).drop_first()==statuses@.skip(i+1));
+        }
+        let Some((name, row)) = F::take(&mut it) else {
+            return Ok(rows);
+        };
+        let Some(expected) = row.field("parts").array() else {
+            return Err(F::problem(MISSING_PARTS));
+        };
+        let status = statuses[i].as_str();
+        let (used, valid) = confirm(expected, hashes, status);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(valid==confirmed(expected@,hashes@,statuses@[i as int]));
+        }
+        hashes = &hashes[used..];
+        if valid {
+            F::put(&mut rows, name, row);
+        }
+        i += 1;
+    }
+    Ok(rows)
+}
+
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn inspected<'a,F:Scan<'a>,R:Reader<File=F::File,Error=F::Error>>(files:&'a F,
+    targets:Seq<Target<'a>>,io:R)->(R,Result<Map<Seq<char>,F::Doc>,F::Error>)
+{
+    match scheduled(files,targets,(Map::empty(),Seq::empty(),Seq::empty(),Seq::empty())){
+        Err(e)=>(io,Err(e)),
+        Ok((rows,pending,products,traces))=>if pending.len()==0{(io,Ok(rows))}
+        else{
+            let (after,reply)=requested(io,products,traces);
+            (after,match reply{
+                Err(e)=>Err(e),
+                Ok(lines)=>accepted::<F>(rows,pending,lines@.take(products.len() as int),
+                    lines@.skip(products.len() as int)),
+            })
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    inspected(files,F::remaining(&targets),*old(io))==
+        (*final(io),match out{Ok(rows)=>Ok(F::rows(&rows)),Err(e)=>Err(e)}),
+))]
+fn read<'a, F: Scan<'a>, R: Reader<File = F::File, Error = F::Error>>(
+    files: &'a F, targets: F::Targets, io: &mut R,
+) -> Result<F::Rows, F::Error> {
+    let Batch { rows, pending, products, traces } = gather(files, targets)?;
+    if pending.is_empty() {
+        return Ok(rows);
+    }
+    let lines = readings(io, &products, &traces)?;
+    let hashes = &lines[..products.len()];
+    let statuses = &lines[products.len()..];
+    apply_readings::<F>(rows, pending, hashes, statuses)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1391,7 +1602,7 @@ pub mod runtime {
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
     #[derive(Deserialize)]
-    struct Module {
+    pub(super) struct Module {
         build: PathBuf,
         #[serde(default)]
         extra_builds: Vec<Value>,
@@ -1753,10 +1964,50 @@ pub mod runtime {
         }
     }
 
+    impl<'a> Scan<'a> for Files {
+        type Targets = std::collections::btree_map::Iter<'a, String, Module>;
+        type Rows = BTreeMap<&'a str, Value>;
+        type Pending = std::vec::IntoIter<(&'a str, Value)>;
+
+        // verus-boundary b0cd512b7b123068d68167eae1c4dd8c5f1d66f38c6797056355bddc56318192 Read the next native BTreeMap entry and project its borrowed name, two flags and build count.
+        fn next(it: &mut Self::Targets) -> Option<Target<'a>> {
+            it.next().map(|(name, module)| {
+                (
+                    name.as_str(),
+                    module.plugin_input,
+                    module.conditional_backends,
+                    module.extra_builds.len(),
+                )
+            })
+        }
+        // verus-boundary fb33bf9c330bc3e68e0f2b5bf37628641c3009ae3255048bbe0b273e6a631dd4 Construct an empty BTreeMap with the native order of borrowed module names.
+        fn empty_rows() -> Self::Rows {
+            BTreeMap::new()
+        }
+        // verus-boundary 96a813140831f89461b81db34d951c98dcb978d76a2fe280b88787ca46fdd0c1 Provide the serde_json null marker for a module without confirmed readings.
+        fn blank() -> Value {
+            Value::Null
+        }
+        // verus-boundary e5f245888b3ad6024f1e8694c0d244eb50991f236a46b88dfe41e5e64cab9d41 Insert the supplied module result in the native map, replacing any previous value.
+        fn put(map: &mut Self::Rows, name: &'a str, doc: Value) {
+            map.insert(name, doc);
+        }
+        // verus-boundary cf0c4067d29f849cbf596a8ff6c1c93d92eb20eecdb957dfa8122dc67a76c079 Consume the Rust vector into its ordered owning iterator without cloning JSON values.
+        fn into_pending(v: Vec<(&'a str, Value)>) -> Self::Pending {
+            v.into_iter()
+        }
+        // verus-boundary 077312cee10dc348c5d23f55bbeed48c9191b5e793b60039c49fd6dd930e4fc9 Move the next name and JSON row out of the native iterator.
+        fn take(it: &mut Self::Pending) -> Option<(&'a str, Value)> {
+            it.next()
+        }
+    }
+
+    // verus-boundary de67b5dca1499ad9b94a3ae9caba4a5b2c8f47de2b948b5fea8d4b61494fae2f Deserialize a serde_json request and forward it to the same archive reader as the CLI.
     pub(crate) fn inspect(request: Value) -> Result<Value> {
         read(serde_json::from_value(request)?)
     }
 
+    // verus-boundary 32196994e22d338e95eae8f0e6f5a36c01a8e089bfc5b654becf44fc6b2eb80c Allocate the private scratch directory, bind the verified extraction and batch reader to native files, and encode the result with its archive digest.
     fn read(req: Request) -> Result<Value> {
         let path = env::temp_dir()
             .canonicalize()?
@@ -1764,48 +2015,21 @@ pub mod runtime {
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         let dir = Scratch(path);
         let files = extract(&req, &dir.0)?;
-        let mut result = BTreeMap::new();
-        let mut pending = Vec::new();
-        let mut products = Vec::new();
-        let mut traces = Vec::new();
-        for (name, module) in &req.modules {
-            result.insert(name, Value::Null);
-            let Some((path, row, parts)) = candidate(
-                &files, name, module.plugin_input, module.conditional_backends, module.extra_builds.len()
-            )? else {
-                continue;
-            };
-            products.extend(parts);
-            traces.push(path);
-            pending.push((name, row));
-        }
-        if !pending.is_empty() {
-            let actual = readings(&dir.0, &products, &traces)?;
-            let (hashes, statuses) = actual.split_at(products.len());
-            let mut hashes = hashes;
-            for ((name, row), status) in pending.into_iter().zip(statuses) {
-                let expected = row["parts"].as_array().ok_or("missing parts")?;
-                let (used, valid) = confirm(expected, hashes, status);
-                hashes = &hashes[used..];
-                if valid {
-                    result.insert(name, row);
-                }
-            }
-        }
+        let result = super::read(
+            &files,
+            req.modules.iter(),
+            &mut Session { dir: &dir.0, launch: Lean },
+        )?;
         Ok(json!({"archive":req.sha256,"modules":result}))
     }
+    // verus-boundary 27638d6d4351101606898b73a5c8ecc18aea6ec810a8ef100712cf09a5842771 Bind file I/O, JSON decoding, the archive reader and native output streams to the verified worker result handler.
     pub fn run(path: &OsStr) -> ExitCode {
         let request = || -> Result<Value> { read(serde_json::from_slice(&fs::read(path)?)?) };
-        match request() {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("compiler archive: {e}");
-                ExitCode::FAILURE
-            }
-        }
+        ExitCode::from(crate::compiler_workers::finish(
+            request(),
+            |value| println!("{value}"),
+            |err| eprintln!("compiler archive: {err}"),
+        ))
     }
 
     #[cfg(test)]
@@ -1813,6 +2037,7 @@ pub mod runtime {
         fault: &'static str,
         events: Vec<&'static str>,
         stdout: Vec<u8>,
+        expected: Vec<u8>,
     }
 
     #[cfg(test)]
@@ -1850,11 +2075,7 @@ pub mod runtime {
         fn write(&mut self, input: u8, data: &[u8]) -> io::Result<()> {
             assert_eq!(input, 23);
             self.events.push("write");
-            assert_eq!(
-                data,
-                r#"{"files":["z.olean","中/a.olean"],"localTraces":["a.trace"],"traces":[]}"#
-                    .as_bytes()
-            );
+            assert_eq!(data, self.expected);
             if matches!(self.fault, "write" | "both") {
                 return Err(io::Error::other("write failed"));
             }
@@ -1881,6 +2102,7 @@ pub mod runtime {
                 fault,
                 events: Vec::new(),
                 stdout: stdout.to_vec(),
+                expected: r#"{"files":["z.olean","中/a.olean"],"localTraces":["a.trace"],"traces":[]}"#.as_bytes().to_vec(),
             },
         };
         let r = super::readings(
@@ -2477,5 +2699,163 @@ pub mod runtime {
         }
         assert_eq!(confirm(&expected, &readings[..3], "valid"), (3, false));
         assert_eq!(confirm::<Value>(&[], &readings, "valid"), (0, false));
+    }
+
+    #[cfg(test)]
+    fn archive_reader(request: Value) -> Session<'static, Script> {
+        Session {
+            dir: Path::new("tmp dir"),
+            launch: Script {
+                fault: "",
+                events: Vec::new(),
+                stdout: Vec::new(),
+                expected: serde_json::to_vec(&request).unwrap(),
+            },
+        }
+    }
+
+    #[test]
+    fn batch_skips_absent_or_malformed_traces_and_stops_before_launch_on_io_error() -> Result<()> {
+        let d = working_dir()?;
+        let mut io = archive_reader(Value::Null);
+        let mut files = Files::new();
+        let mut req = request("A", "pkg");
+        req.modules.extend(request("B", "pkg").modules);
+        req.modules.extend(request("C", "pkg").modules);
+        let empty = BTreeMap::new();
+        assert!(super::read(&files, empty.iter(), &mut io)?.is_empty());
+        let path = d.0.join("A.trace");
+        let late = d.0.join("C.trace");
+        files.insert(("A".into(), "trace".into()), path.clone());
+        files.insert(("C".into(), "trace".into()), late.clone());
+        fs::write(&path, b"{")?;
+        fs::write(&late, b"null")?;
+        assert_eq!(
+            super::read(&files, req.modules.iter(), &mut io)?,
+            BTreeMap::from([("A", Value::Null), ("B", Value::Null), ("C", Value::Null)])
+        );
+        fs::write(&path, serde_json::to_vec(&trace_doc(false))?)?;
+        files.insert(("A".into(), "olean".into()), d.0.join("A.olean"));
+        let hash = d.0.join("A.hash");
+        fs::write(&hash, b"0000000000000001")?;
+        files.insert(("A".into(), "olean.hash".into()), hash);
+        fs::remove_file(&late)?;
+        let err = super::read(&files, req.modules.iter(), &mut io).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        files.insert(("A".into(), "trace".into()), d.0.clone());
+        let first = super::read(&files, req.modules.iter(), &mut io).unwrap_err();
+        assert_eq!(
+            first.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::IsADirectory
+        );
+        assert!(io.launch.events.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn batch_keeps_module_boundaries_for_hashes_statuses_and_missing_rows() -> Result<()> {
+        let d = working_dir()?;
+        let mut files = Files::new();
+        let mut req = request("B", "pkg");
+        let mut products = Vec::new();
+        let mut traces = Vec::new();
+        let mut hashes = Vec::new();
+        for name in ["A", "C", "D"] {
+            req.modules.extend(request(name, "pkg").modules);
+            let modern = name == "A";
+            let trace = d.0.join(format!("{name}.trace"));
+            fs::write(&trace, serde_json::to_vec(&trace_doc(modern))?)?;
+            files.insert((name.to_owned(), "trace".into()), trace.clone());
+            traces.push(trace);
+            let suffixes = ["olean", "olean.server", "olean.private", "ir.sig", "ir"];
+            for (i, ext) in suffixes[..if modern { 5 } else { 1 }].iter().enumerate() {
+                let product = d.0.join(format!("{name}.{ext}"));
+                let sidecar = d.0.join(format!("{name}.{ext}.hash"));
+                let hash = format!("{:016x}", i + 1);
+                fs::write(&sidecar, &hash)?;
+                hashes.push(hash);
+                products.push(product.clone());
+                files.insert((name.to_owned(), ext.to_string()), product);
+                files.insert((name.to_owned(), format!("{ext}.hash")), sidecar);
+            }
+        }
+        let mut io = archive_reader(json!({"files":products,"localTraces":traces,"traces":[]}));
+        for (mismatch, status) in [(false, "valid"), (true, "valid"), (false, "Valid")] {
+            let mut lines = hashes.clone();
+            if mismatch {
+                lines[0] = "bad".into();
+            }
+            lines.extend(["valid", status, "valid"].map(str::to_owned));
+            io.launch.stdout = lines.join("\n").into_bytes();
+            io.launch.events.clear();
+            let rows = super::read(&files, req.modules.iter(), &mut io)?;
+            assert_eq!(io.launch.events, ["install", "start", "write", "wait"]);
+            assert_eq!(rows.len(), 4);
+            let single = json!({"parts":["0000000000000001"],"imports":[],"native":false});
+            assert_eq!(
+                rows["A"],
+                if mismatch {
+                    Value::Null
+                } else {
+                    json!({"parts":hashes[..5].to_vec(),"imports":[],"native":false})
+                }
+            );
+            assert_eq!(rows["B"], Value::Null);
+            assert_eq!(
+                rows["C"],
+                if status == "valid" {
+                    single.clone()
+                } else {
+                    Value::Null
+                }
+            );
+            assert_eq!(rows["D"], single);
+        }
+        for (fault, reason) in [
+            ("", INCOMPLETE),
+            ("status", FAILED_READER),
+            ("write", "write failed"),
+        ] {
+            io.launch.fault = fault;
+            io.launch.events.clear();
+            io.launch.stdout = b"one\nvalid\n".to_vec();
+            assert_eq!(
+                super::read(&files, req.modules.iter(), &mut io)
+                    .unwrap_err()
+                    .to_string(),
+                reason
+            );
+            assert_eq!(io.launch.events, ["install", "start", "write", "wait"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_entry_points_keep_empty_results_and_reject_unknown_request_fields() -> Result<()> {
+        let d = working_dir()?;
+        let bytes = packed(&[])?;
+        let r = write_request(&d.0, &bytes)?;
+        let mut req = json!({"archive":r.archive,"sha256":r.sha256,"members":["A"],"modules":{"A":{"build":"pkg"}}});
+        assert_eq!(
+            inspect(req.clone())?,
+            json!({"archive":r.sha256,"modules":{"A":null}})
+        );
+        req["unexpected"] = json!(true);
+        assert!(
+            inspect(req.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field")
+        );
+        let path = d.0.join("request.json");
+        fs::write(&path, serde_json::to_vec(&req)?)?;
+        assert_eq!(run(path.as_os_str()), ExitCode::FAILURE);
+        req.as_object_mut().unwrap().remove("unexpected");
+        fs::write(&path, serde_json::to_vec(&req)?)?;
+        assert_eq!(run(path.as_os_str()), ExitCode::SUCCESS);
+        Ok(())
     }
 }
