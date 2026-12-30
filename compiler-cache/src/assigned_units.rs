@@ -1031,6 +1031,284 @@ fn collect_traces<V: ReleaseRow, T: Traces<V>>(
     Ok(())
 }
 
+use crate::shard_plan::valid_name;
+
+const MISSING_STEPS: &str = "missing compiler assignment";
+const NO_STEPS: &str = "empty compiler assignment";
+const INVALID_UNIT: &str = "invalid unit";
+const INVALID_ROOTS: &str = "invalid compiler roots";
+const INVALID_MODULE: &str = "invalid compiler module";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Assignment:ReleaseRow{
+    spec fn decoded(&self)->Result<Vec<String>,Self::Fault>;
+    fn names(&self)->(r:Result<Vec<String>,Self::Fault>) ensures r==self.decoded();
+}
+spec fn included(members:Seq<String>,name:Seq<char>)->bool{
+    exists|i:int| 0<=i<members.len() && #[trigger] members[i]@==name
+}
+spec fn valid_roots(members:Seq<String>,roots:Seq<String>)->bool{
+    roots.len()>0 && forall|i:int| 0<=i<roots.len() ==> included(members,#[trigger] roots[i]@)
+}
+
+proof fn backend_failure<V:Assignment>(modules:&V,names:Seq<String>,k:int)
+    requires 0<=k<=names.len(),needs_other(modules,names.take(k)) is Err
+    ensures needs_other(modules,names)==needs_other(modules,names.take(k))
+    decreases names.len()-k
+{
+    if k<names.len(){
+        let next=names.take(k+1);
+        vstd::assert_seqs_equal!(next.drop_last(),names.take(k));
+        assert(needs_other(modules,next)==needs_other(modules,names.take(k)));
+        backend_failure(modules,names,k+1);
+    }else{vstd::assert_seqs_equal!(names.take(k),names);}
+}
+spec fn needs_other<V:Assignment>(modules:&V,names:Seq<String>)->Result<bool,V::Fault>
+    decreases names.len()
+{
+    if names.len()==0{Ok(false)}else{
+        match needs_other(modules,names.drop_last()){
+            Err(e)=>Err(e),
+            Ok(earlier)=>{
+                let name=names.last();
+                if !crate::shard_plan::module_name(vstd::utf8::encode_utf8(name@)){
+                    Err(V::diagnostic(INVALID_MODULE@))
+                }else{
+                    match modules.at(name@).at("extra_builds"@).list(){
+                        None=>Err(V::diagnostic(INVALID_BACKENDS@)),
+                        Some(extra)=>Ok(earlier||extra.len()>0),
+                    }
+                }
+            },
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Assignment: ReleaseRow {
+    fn names(&self) -> Result<Vec<String>, Self::Fault>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==included(members@,name@)))]
+fn member(members: &[String], name: &str) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(),forall|k:int|0<=k<i ==> #[trigger] members@[k]@!=name@,
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        if members[i].as_str() == name {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(members@[i as int]@==name@);}
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==valid_roots(members@,roots@)))]
+fn roots_in_unit(members: &[String], roots: &[String]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=roots.len(),forall|k:int|0<=k<i ==> included(members@,#[trigger] roots@[k]@),
+        decreases roots.len()-i,
+    ))]
+    while i < roots.len() {
+        if !member(members, roots[i].as_str()) {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(!included(members@,roots@[i as int]@));}
+            return false;
+        }
+        i += 1;
+    }
+    !roots.is_empty()
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==needs_other(modules,names@)))]
+fn backend_scan<V: Assignment>(modules: &V, names: &[String]) -> Result<bool, V::Fault> {
+    let mut special = false;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=names.len(),Ok(special)==needs_other(modules,names@.take(i as int)),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        let name = names[i].as_str();
+        let result = if !valid_name(name) {
+            Err(V::problem(INVALID_MODULE))
+        } else {
+            match supported(modules.get_field(name)) {
+                Err(e) => Err(e),
+                Ok(ok) => Ok(special || !ok),
+            }
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let next=names@.take(i+1);
+            vstd::assert_seqs_equal!(next.drop_last(),names@.take(i as int));
+            assert(next.last()==names@[i as int]);
+            assert(result==needs_other(modules,next));
+            if result is Err {backend_failure(modules,names@,i+1);}
+        }
+        special = result?;
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(names@.take(i as int),names@);}
+    Ok(special)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn step_needs_other<V:Assignment>(dag:&V,rows:&V,modules:&V,step:&V)->Result<bool,V::Fault>{
+    match step.at("unit"@).as_name(){
+        None=>Err(V::diagnostic(INVALID_UNIT@)),
+        Some(key)=>if rows.item(key@) is Some{Ok(false)}else{
+            let unit=dag.at("units"@).at(key@);
+            match unit.at("members"@).decoded(){
+                Err(e)=>Err(e),
+                Ok(members)=>match unit.at("roots"@).decoded(){
+                    Err(e)=>Err(e),
+                    Ok(roots)=>if !valid_roots(members@,roots@){Err(V::diagnostic(INVALID_ROOTS@))}
+                        else{match step.at("restore"@).decoded(){
+                            Err(e)=>Err(e),
+                            Ok(scope)=>match needs_other(modules,members@){
+                                Err(e)=>Err(e),
+                                Ok(own)=>match needs_other(modules,scope@){
+                                    Err(e)=>Err(e),
+                                    Ok(restore)=>Ok(own||restore),
+                                }
+                            }
+                        }},
+                }
+            }
+        }
+    }
+}
+spec fn special_steps<V:Assignment>(dag:&V,rows:&V,modules:&V,steps:Seq<V>)->Result<bool,V::Fault>
+    decreases steps.len()
+{
+    if steps.len()==0{Ok(false)}else{
+        match special_steps(dag,rows,modules,steps.drop_last()){
+            Err(e)=>Err(e),
+            Ok(earlier)=>match step_needs_other(dag,rows,modules,&steps.last()){
+                Err(e)=>Err(e),
+                Ok(current)=>Ok(earlier||current),
+            }
+        }
+    }
+}
+proof fn step_failure<V:Assignment>(dag:&V,rows:&V,modules:&V,steps:Seq<V>,k:int)
+    requires 0<=k<=steps.len(),special_steps(dag,rows,modules,steps.take(k)) is Err
+    ensures special_steps(dag,rows,modules,steps)==special_steps(dag,rows,modules,steps.take(k))
+    decreases steps.len()-k
+{
+    if k<steps.len(){
+        let next=steps.take(k+1);
+        vstd::assert_seqs_equal!(next.drop_last(),steps.take(k));
+        assert(special_steps(dag,rows,modules,next)==special_steps(dag,rows,modules,steps.take(k)));
+        step_failure(dag,rows,modules,steps,k+1);
+    }else{vstd::assert_seqs_equal!(steps.take(k),steps);}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==step_needs_other(dag,rows,modules,step)))]
+fn special_step<V: Assignment>(dag: &V, rows: &V, modules: &V, step: &V) -> Result<bool, V::Fault> {
+    let Some(key) = step.text_field("unit") else {
+        return Err(V::problem(INVALID_UNIT));
+    };
+    if rows.has_field(key) {
+        return Ok(false);
+    }
+    let unit = dag.get_field("units").get_field(key);
+    let members = unit.get_field("members").names()?;
+    let roots = unit.get_field("roots").names()?;
+    if !roots_in_unit(&members, &roots) {
+        return Err(V::problem(INVALID_ROOTS));
+    }
+    // The original iterator decoded restore before visiting the first member.
+    let scope = step.get_field("restore").names()?;
+    let own = backend_scan(modules, &members)?;
+    let restore = backend_scan(modules, &scope)?;
+    Ok(own || restore)
+}
+
+// Only a complete, valid assignment can choose the workspace worker. A
+// special module must not hide a subsequent invalid input or select exit
+// code 5 after any write.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==match inputs.at("steps"@).list(){
+        None=>Err(V::diagnostic(MISSING_STEPS@)),
+        Some(steps)=>if steps.len()==0{Err(V::diagnostic(NO_STEPS@))}
+        else{match special_steps(plan.at("compiler_dag"@),rows,modules,steps@){
+            Err(e)=>Err(e),
+            Ok(special)=>if plan.at("compiler_dag"@).at("coherent"@).shape()==JsonShape::Bool(true)
+                && plan.at("legacy"@).shape()==JsonShape::Null && !special {Ok(Some(steps))}else{Ok(None)},
+        }},
+    }
+))]
+fn preflight<'a, V: Assignment>(
+    plan: &V,
+    inputs: &'a V,
+    rows: &V,
+    modules: &V,
+) -> Result<Option<&'a [V]>, V::Fault> {
+    let Some(steps) = inputs.get_field("steps").array() else {
+        return Err(V::problem(MISSING_STEPS));
+    };
+    if steps.is_empty() {
+        return Err(V::problem(NO_STEPS));
+    }
+    let dag = plan.get_field("compiler_dag");
+    let mut special = false;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=steps.len(),steps.len()>0,
+            inputs.at("steps"@).list()==Some(steps),dag==plan.at("compiler_dag"@),
+            Ok(special)==special_steps(dag,rows,modules,steps@.take(i as int)),
+        decreases steps.len()-i,
+    ))]
+    while i < steps.len() {
+        let result = special_step(dag, rows, modules, &steps[i]);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let next=steps@.take(i+1);
+            vstd::assert_seqs_equal!(next.drop_last(),steps@.take(i as int));
+            assert(next.last()==steps@[i as int]);
+            assert(special_steps(dag,rows,modules,next)==match result{
+                Err(e)=>Err(e),Ok(value)=>Ok(special||value)
+            });
+        }
+        match result {
+            Err(e) => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(special_steps(dag,rows,modules,steps@.take(i+1))==Err(e));
+                    step_failure(dag,rows,modules,steps@,i+1);
+                    assert(special_steps(dag,rows,modules,steps@)==Err(e));
+                }
+                return Err(e);
+            }
+            Ok(other) => special |= other,
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(steps@.take(i as int),steps@);}
+    let coherent = matches!(
+        dag.get_field("coherent").json_shape(),
+        JsonShape::Bool(true)
+    );
+    let legacy = !matches!(plan.get_field("legacy").json_shape(), JsonShape::Null);
+    if ordinary_assignment(coherent, legacy, special) {
+        Ok(Some(steps))
+    } else {
+        Ok(None)
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1039,7 +1317,6 @@ pub mod runtime {
         ArchivePlan, MemberRequest, Scratch, apply_restore, checked_compiler_plan, field,
         plugin_paths, save_unit, share_snapshot, verify_checkout,
     };
-    use crate::shard_plan::valid_name;
     use serde_json::{Value, json};
     use std::{
         collections::BTreeMap,
@@ -1054,6 +1331,133 @@ pub mod runtime {
     // verus-boundary 5a4754a72527b1b7d9e671c90e728a21310cd7f569ecf787cf836df7fb4ddeca Decode the original ordered string array with serde_json, propagating its type errors.
     fn names(value: &Value) -> Result<Vec<String>> {
         Ok(serde_json::from_value(value.clone())?)
+    }
+
+    impl Assignment for Value {
+        // verus-boundary 58c334a632e9d8f6712f767af8433dbfdf57939916802c64af2ead1105a55e7f Use the existing serde_json decoder for each ordered assignment string array.
+        fn names(&self) -> Result<Vec<String>> {
+            names(self)
+        }
+    }
+
+    #[test]
+    fn only_a_complete_valid_assignment_may_select_the_legacy_worker() {
+        let plan = json!({"compiler_dag":{"coherent":true,"units":{
+            "u":{"members":["C","A.B"],"roots":["A.B","C","A.B"]},
+            "v":{"members":["D"],"roots":["D"]}}}});
+        let inputs =
+            json!({"steps":[{"unit":"done"},{"unit":"u","restore":["B"]},{"unit":"v","restore":[]}]});
+        let rows = json!({"done":null});
+        let modules = json!({"A.B":{"extra_builds":[]},"B":{"extra_builds":[]},"C":{"extra_builds":[]},"D":{"extra_builds":[]}});
+        let steps = preflight(&plan, &inputs, &rows, &modules).unwrap().unwrap();
+        assert!(std::ptr::eq(
+            steps,
+            inputs["steps"].as_array().unwrap().as_slice()
+        ));
+        for key in ["C", "A.B", "B", "D"] {
+            let mut altered = modules.clone();
+            altered[key]["extra_builds"] = json!(["native"]);
+            assert!(
+                preflight(&plan, &inputs, &rows, &altered)
+                    .unwrap()
+                    .is_none(),
+                "{key}"
+            );
+        }
+        for flag in [json!(false), json!(0), json!("true"), Value::Null] {
+            let mut other = plan.clone();
+            other["compiler_dag"]["coherent"] = flag;
+            assert!(
+                preflight(&other, &inputs, &rows, &modules)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let mut other = plan.clone();
+        other["legacy"] = json!(false);
+        assert!(
+            preflight(&other, &inputs, &rows, &modules)
+                .unwrap()
+                .is_none()
+        );
+        other["legacy"] = Value::Null;
+        assert!(
+            preflight(&other, &inputs, &rows, &modules)
+                .unwrap()
+                .is_some()
+        );
+        let mut special = modules.clone();
+        special["C"]["extra_builds"] = json!([true]);
+        for key in ["A.B", "B", "D"] {
+            let mut invalid = special.clone();
+            invalid[key]["extra_builds"] = Value::Null;
+            assert_eq!(
+                preflight(&plan, &inputs, &rows, &invalid)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid backend list"
+            );
+        }
+        let mut bad = inputs.clone();
+        bad["steps"][2]["unit"] = json!(false);
+        assert_eq!(
+            preflight(&plan, &bad, &rows, &special)
+                .unwrap_err()
+                .to_string(),
+            "invalid unit"
+        );
+    }
+    #[test]
+    fn preflight_preserves_root_and_restore_error_priority() {
+        let empty = json!({});
+        let plan = json!({"compiler_dag":{"coherent":false,"units":{"u":{"members":["A..B"],"roots":["A..B"]}}}});
+        for (steps, msg) in [
+            (json!(null), "missing compiler assignment"),
+            (json!([]), "empty compiler assignment"),
+            (json!([{}]), "invalid unit"),
+            (
+                json!([{"unit":"u","restore":[]}]),
+                "invalid compiler module",
+            ),
+        ] {
+            assert_eq!(
+                preflight(&plan, &json!({"steps":steps}), &empty, &empty)
+                    .unwrap_err()
+                    .to_string(),
+                msg
+            );
+        }
+        let input = json!({"steps":[{"unit":"u","restore":false}]});
+        let err = preflight(&plan, &input, &empty, &empty)
+            .unwrap_err()
+            .to_string();
+        assert!(err.starts_with("invalid type: boolean"), "{err}");
+        for roots in [json!([]), json!(["A..B", "outside"])] {
+            let mut plan = plan.clone();
+            plan["compiler_dag"]["units"]["u"]["roots"] = roots;
+            assert_eq!(
+                preflight(&plan, &input, &empty, &empty)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid compiler roots"
+            );
+        }
+        let mut plan = plan.clone();
+        plan["compiler_dag"]["units"]["u"] = json!({"members":["A"],"roots":["A"]});
+        let input = json!({"steps":[{"unit":"u","restore":["M."]}]});
+        assert_eq!(
+            preflight(&plan, &input, &empty, &empty)
+                .unwrap_err()
+                .to_string(),
+            "invalid backend list"
+        );
+        let modules = json!({"A":{"extra_builds":["native"]}});
+        assert_eq!(
+            preflight(&plan, &input, &empty, &modules)
+                .unwrap_err()
+                .to_string(),
+            "invalid compiler module"
+        );
     }
 
     impl PluginOrder for Value {
@@ -1999,36 +2403,9 @@ pub mod runtime {
         let inputs = restore_inputs(&plan, &order, rows.clone())?;
         let dag = &plan["compiler_dag"];
         let modules = crate::compiler_workers::runtime::checked_modules(dag)?;
-        let steps = inputs["steps"]
-            .as_array()
-            .ok_or("missing compiler assignment")?;
-        if steps.is_empty() {
-            return Err("empty compiler assignment".into());
-        }
-        // Reserve exit 5 for whole assignments that still need the workspace's original worker.
-        // A failure after the first write must never cause a second worker to run.
-        let mut special = false;
-        for step in steps {
-            let key = field(step, "unit")?;
-            if rows.get(key).is_some() {
-                continue;
-            }
-            let unit = &dag["units"][key];
-            let members = names(&unit["members"])?;
-            let roots = names(&unit["roots"])?;
-            if roots.is_empty() || !roots.iter().all(|root| members.contains(root)) {
-                return Err("invalid compiler roots".into());
-            }
-            for name in members.into_iter().chain(names(&step["restore"])?) {
-                if !valid_name(&name) {
-                    return Err("invalid compiler module".into());
-                }
-                special |= !supported(&modules[&name])?;
-            }
-        }
-        if !ordinary_assignment(dag["coherent"] == true, !plan["legacy"].is_null(), special) {
+        let Some(steps) = preflight(&plan, &inputs, &rows, &modules)? else {
             return Ok(ExitCode::from(5));
-        }
+        };
         crate::module_publication::runtime::check_compiler_worker()?;
         let dest = std::path::absolute(destination)?;
         if dest.try_exists()? {
