@@ -93,7 +93,10 @@ fn compiler_label(compiler: bool, verified: bool) -> bool {
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok ==> expected@ == calculated@ && expected@ == advertised@ && expected@.len() == 64,
     ok ==> forall|i: int| 0 <= i < 64 ==>
-       (('0' as u8) <= (#[trigger] expected@[i]) <= ('9' as u8) || ('a' as u8) <= expected@[i] <= ('f' as u8))
+       (('0' as u8) <= (#[trigger] expected@[i]) <= ('9' as u8) || ('a' as u8) <= expected@[i] <= ('f' as u8)),
+    expected@ == calculated@ && expected@ == advertised@ && expected@.len() == 64 &&
+        (forall|i: int| 0 <= i < 64 ==>
+            (48 <= (#[trigger] expected@[i]) <= 57 || 97 <= expected@[i] <= 102)) ==> ok,
 ))]
 fn verified_digest(expected: &[u8], calculated: &[u8], advertised: &[u8]) -> bool {
     lowercase_hex(expected, 64)
@@ -12325,6 +12328,367 @@ fn stage_module<V: StageItem, I: StageIo<V>>(
     let plan = io.decode(&bytes)?;
     let p = admit_stage(io, &plan, expected)?;
     stage_index(io, &plan, &p, parts, names)
+}
+
+// Only audit reads the final index a second time. Publishing checks for an
+// immutable conflict before writing a page or clearing any shard labels.
+struct Promotion<'a> {
+    tag: &'a str,
+    source: &'a str,
+    kind: &'a str,
+    report: bool,
+    audit: bool,
+    expected: &'a str,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PromotionValue:StageItem+ManifestValue {
+    spec fn zero_bytes(&self)->bool;
+    spec fn metadata_agrees(&self,bytes:Seq<u8>,digest:PathText)->bool;
+    spec fn reply(tag:PathText,status:PathText)->Self;
+    fn zero_size(&self)->(b:bool) ensures b==self.zero_bytes();
+    fn agrees(&self,bytes:&[u8],digest:&str)->(b:bool)
+        ensures b==self.metadata_agrees(bytes@,digest@);
+    fn digest_error(kind:&str)->(e:Self::Fault)
+        ensures e==Self::diagnostic(kind@+" publication requires the verified index digest"@);
+    fn summary(tag:&str,status:&str)->(row:Self) ensures row==Self::reply(tag@,status@);
+}
+
+trait PromotionIo<V:PromotionValue>:UnitPlanIo<V> {
+    type Pending;
+    spec fn payload(self,row:&V)->(Self,RestoreResult<V,Vec<u8>>);
+    spec fn hashed(data:Seq<u8>)->String;
+    spec fn history(self,index:&V,source:PathText)->(Self,RestoreResult<V,()>);
+    spec fn shards(self,index:&V,row:&V,report:bool,audit:bool)->(Self,RestoreResult<V,Self::Pending>);
+    spec fn page(self,index:&V,row:&V,report:bool)->(Self,RestoreResult<V,Option<(String,String)>>);
+    spec fn patched(self,id:u64,title:PathText,body:PathText)->(Self,RestoreResult<V,V>);
+    spec fn cleared(self,pending:Self::Pending)->(Self,RestoreResult<V,()>);
+    spec fn published(self,row:&V,tag:PathText,report:bool,bytes:Seq<u8>,digest:PathText)->(Self,RestoreResult<V,()>);
+    fn fetch_index(&mut self,row:&V)->(r:RestoreResult<V,Vec<u8>>)
+        ensures (*final(self),r)==old(self).payload(row);
+    fn checksum_of(data:&[u8])->(s:String) ensures s==Self::hashed(data@);
+    fn verify_history(&mut self,index:&V,source:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).history(index,source@);
+    fn inspect_shards(&mut self,index:&V,row:&V,report:bool,audit:bool)->(r:RestoreResult<V,Self::Pending>)
+        ensures (*final(self),r)==old(self).shards(index,row,report,audit);
+    fn plan_page(&mut self,index:&V,row:&V,report:bool)->(r:RestoreResult<V,Option<(String,String)>>)
+        ensures (*final(self),r)==old(self).page(index,row,report);
+    fn patch_page(&mut self,id:u64,title:&str,body:&str)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).patched(id,title@,body@);
+    fn clear(&mut self,pending:Self::Pending)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).cleared(pending);
+    fn finish_index_asset(&mut self,row:&V,tag:&str,report:bool,data:&[u8],digest:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).published(row,tag@,report,data@,digest@);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PromotionValue: StageItem + ManifestValue {
+    fn zero_size(&self) -> bool;
+    fn agrees(&self, bytes: &[u8], digest: &str) -> bool;
+    fn digest_error(kind: &str) -> Self::Fault;
+    fn summary(tag: &str, status: &str) -> Self;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PromotionIo<V: PromotionValue>: UnitPlanIo<V> {
+    type Pending;
+    fn fetch_index(&mut self, row: &V) -> RestoreResult<V, Vec<u8>>;
+    fn checksum_of(data: &[u8]) -> String;
+    fn verify_history(&mut self, index: &V, source: &str) -> RestoreResult<V, ()>;
+    fn inspect_shards(&mut self, index: &V, row: &V, report: bool, audit: bool) -> RestoreResult<V, Self::Pending>;
+    fn plan_page(&mut self, index: &V, row: &V, report: bool) -> RestoreResult<V, Option<(String, String)>>;
+    fn patch_page(&mut self, id: u64, title: &str, body: &str) -> RestoreResult<V, V>;
+    fn clear(&mut self, pending: Self::Pending) -> RestoreResult<V, ()>;
+    fn finish_index_asset(&mut self, row: &V, tag: &str, report: bool, data: &[u8], digest: &str) -> RestoreResult<V, ()>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn index_address<V:ManifestValue>(index:&V,p:Promotion)->bool{
+    &&& index.at("schema"@).as_name() matches Some(s) && s@=="lean-module-shards-v1"@
+    &&& index.at("version"@).as_name() matches Some(v) && v@==p.tag@
+    &&& index.at("source"@).as_name() matches Some(s) && s@==p.source@
+    &&& if index.item("kind"@).is_some() {
+        index.at("kind"@).as_name() matches Some(k) && k@==p.kind@
+    }else{!p.report}
+    &&& index.at("targets"@).object()
+}
+
+spec fn advertised_index<V:PromotionValue>(row:&V,expected:&str,hash:PathText,kind:PathText)->RestoreResult<V,()>{
+    match row.at("digest"@).as_name(){
+        None=>Err(V::diagnostic("invalid digest"@)),
+        Some(s)=>match V::stripped_sha(s){
+            None=>Err(V::diagnostic("missing asset digest"@)),
+            Some(sha)=>if archive_hex(expected) && expected.spec_bytes()==vstd::utf8::encode_utf8(hash)
+                && expected.spec_bytes()==sha.spec_bytes() {Ok(())}
+            else {Err(V::diagnostic(kind+" publication requires the verified index digest"@))},
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==index_address(index,*p)))]
+fn promotion_identity<V: ManifestValue>(index: &V, p: &Promotion) -> bool {
+    matches!(index.text_field("schema"), Some(s) if s == "lean-module-shards-v1")
+        && matches!(index.text_field("version"), Some(s) if s == p.tag)
+        && matches!(index.text_field("source"), Some(s) if s == p.source)
+        && (if index.has_field("kind") {
+            matches!(index.text_field("kind"), Some(s) if s == p.kind)
+        } else {
+            !p.report
+        })
+        && index.get_field("targets").is_map()
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==advertised_index(row,p.expected,hash@,p.kind@),
+))]
+fn promotion_digest<V: PromotionValue>(row: &V, hash: &str, p: &Promotion) -> RestoreResult<V, ()> {
+    let Some(raw) = row.text_field("digest") else { return Err(V::problem("invalid digest")) };
+    let Some(value) = V::sha_suffix(raw) else { return Err(V::problem("missing asset digest")) };
+    if !verified_digest(p.expected.as_bytes(), hash.as_bytes(), value.as_bytes()) {
+        return Err(V::digest_error(p.kind));
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn page_effect<V:PromotionValue,I:PromotionIo<V>>(io:I,index:&V,row:&V,p:Promotion)
+    ->(I,RestoreResult<V,()>){
+    match io.page(index,row,p.report){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(None))=>(a,Ok(())),
+        (a,Ok(Some((title,body))))=>{
+            let id=row.number("id"@);
+            if id==0 {(a,Err(V::diagnostic("invalid GitHub id"@)))}
+            else{match a.patched(id,title@,body@){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(saved))=>if saved.number("id"@)==0 {(b,Err(V::diagnostic("invalid GitHub id"@)))}
+                else if {
+                    &&& saved.number("id"@)==id
+                    &&& saved.at("tag_name"@).as_name() matches Some(t) && t@==p.tag@
+                    &&& saved.at("name"@).as_name() matches Some(t) && t@==title@
+                    &&& saved.at("body"@).as_name() matches Some(t) && t@==body@
+                }{(b,Ok(()))}else{(b,Err(V::diagnostic("module release page update did not persist"@)))},
+            }}
+        }
+    }
+}
+
+spec fn publication_slot<V:PromotionValue>(asset:&V,data:Seq<u8>,digest:PathText)->bool{
+    let state=asset.at("state"@).as_name();
+    ||| (state matches Some(s) && s@=="starter"@) && asset.zero_bytes()
+    ||| (state matches Some(s) && s@=="uploaded"@) && asset.metadata_agrees(data,digest)
+}
+
+spec fn index_publication<V:PromotionValue,I:PromotionIo<V>>(
+    io:I,index:&V,row:&V,asset:Option<&V>,p:Promotion,data:Seq<u8>,digest:PathText,pending:I::Pending,
+)->(I,RestoreResult<V,()>){
+    if asset matches Some(v) && !publication_slot(v,data,digest){
+        (io,Err(V::diagnostic("immutable Release asset conflicts: index.json"@)))
+    }else{match page_effect(io,index,row,p){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(()))=>match a.cleared(pending){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(()))=>b.published(row,p.tag@,p.report,data,digest),
+        }
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==page_effect(*old(io),index,row,*p),
+))]
+fn promotion_page<V: PromotionValue, I: PromotionIo<V>>(
+    io: &mut I, index: &V, row: &V, p: &Promotion,
+) -> RestoreResult<V, ()> {
+    let Some((title, body)) = io.plan_page(index, row, p.report)? else { return Ok(()) };
+    let Some(id) = github_id(row.number_field("id")) else { return Err(V::problem("invalid GitHub id")) };
+    let saved = io.patch_page(id, &title, &body)?;
+    let Some(actual) = github_id(saved.number_field("id")) else { return Err(V::problem("invalid GitHub id")) };
+    if actual != id
+        || !matches!(saved.text_field("tag_name"), Some(t) if t == p.tag)
+        || !matches!(saved.text_field("name"), Some(t) if t == title.as_str())
+        || !matches!(saved.text_field("body"), Some(t) if t == body.as_str())
+    {
+        return Err(V::problem("module release page update did not persist"));
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==publication_slot(asset,data@,digest@)))]
+fn writable_index<V: PromotionValue>(asset: &V, data: &[u8], digest: &str) -> bool {
+    let action = transfer(
+        true, true,
+        matches!(asset.text_field("state"), Some(s) if s == "starter"),
+        asset.zero_size(),
+        false,
+        matches!(asset.text_field("state"), Some(s) if s == "uploaded"),
+        asset.agrees(data, digest),
+    );
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_strlit("starter"); reveal_strlit("uploaded"); }
+    matches!(action, Transfer::ReadBack | Transfer::Recover)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==index_publication(*old(io),index,row,asset,*p,data@,digest@,pending),
+))]
+fn publish_index<V: PromotionValue, I: PromotionIo<V>>(
+    io: &mut I, index: &V, row: &V, asset: Option<&V>, p: &Promotion,
+    data: &[u8], digest: &str, pending: I::Pending,
+) -> RestoreResult<V, ()> {
+    if let Some(item) = asset {
+        if !writable_index(item, data, digest) {
+            return Err(V::problem("immutable Release asset conflicts: index.json"));
+        }
+    }
+    promotion_page(io, index, row, p)?;
+    io.clear(pending)?;
+    io.finish_index_asset(row, p.tag, p.report, data, digest)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn index_audit<V:PromotionValue,I:PromotionIo<V>>(
+    io:I,asset:Option<&V>,report:bool,data:Seq<u8>,digest:PathText,
+)->(I,RestoreResult<V,()>){
+    match asset {
+        None=>(io,Err(V::diagnostic("missing final index"@))),
+        Some(v)=>match io.payload(v){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(body))=>match v.at("name"@).as_name(){
+                None=>(a,Err(V::diagnostic("invalid name"@))),
+                Some(name)=>match v.at("label"@).as_name(){
+                    None=>(a,Err(V::diagnostic("invalid label"@))),
+                    Some(label)=>if {
+                        &&& body@==data && data.len()>0 && v.metadata_agrees(data,digest)
+                        &&& name.spec_bytes()=="index.json".spec_bytes()
+                        &&& label.spec_bytes()==if report {"verified-report-index".spec_bytes()}
+                            else{"verified-compiler-index".spec_bytes()}
+                    }{(a,Ok(()))}else{(a,Err(V::diagnostic("published index does not match verified bytes and label"@)))},
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==index_audit(*old(io),asset,report,data@,digest@),
+))]
+fn audit_index<V: PromotionValue, I: PromotionIo<V>>(
+    io: &mut I, asset: Option<&V>, report: bool, data: &[u8], digest: &str,
+) -> RestoreResult<V, ()> {
+    let Some(item) = asset else { return Err(V::problem("missing final index")) };
+    let body = io.fetch_index(item)?;
+    let same = item.agrees(data, digest);
+    let Some(name) = item.text_field("name") else { return Err(V::problem("invalid name")) };
+    let Some(label) = item.text_field("label") else { return Err(V::problem("invalid label")) };
+    let verified = crate::publication_policy::verified_index(name.as_bytes(), label.as_bytes(), report);
+    if !accepted(&body, data, same, verified) {
+        return Err(V::problem("published index does not match verified bytes and label"));
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn promotion_end<V:PromotionValue,I:PromotionIo<V>>(
+    io:I,row:&V,p:Promotion,asset:Option<&V>,data:Seq<u8>,index:&V,
+)->(I,RestoreResult<V,V>){
+    if !index_address(index,p){(io,Err(V::diagnostic("module index identity differs from its version"@)))}
+    else{match if p.report {io.history(index,p.source@)}else{(io,Ok(()))}{
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(()))=>match a.shards(index,row,p.report,p.audit){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(pending))=>{
+                let digest="sha256:"@+p.expected@;
+                let result=if p.audit {index_audit(b,asset,p.report,data,digest)}
+                    else{index_publication(b,index,row,asset,p,data,digest,pending)};
+                match result{
+                    (c,Err(e))=>(c,Err(e)),
+                    (c,Ok(()))=>(c,Ok(V::reply(p.tag@,if p.audit {"verified"@}else{"published"@}))),
+                }
+            }
+        }
+    }}
+}
+
+spec fn promotion_result<V:PromotionValue,I:PromotionIo<V>>(io:I,row:&V,p:Promotion,names:(&str,&str))
+    ->(I,RestoreResult<V,V>){
+    match row.indexed(){
+        Err(e)=>(io,Err(e)),
+        Ok(items)=>{
+            let candidate=match stage_uploaded(stage_named(items,names.0@)){
+                Some(item)=>Some(item),None=>stage_uploaded(stage_named(items,names.1@)),
+            };
+            match candidate {
+                None=>(io,Err(V::diagnostic("complete staged module index unavailable"@))),
+                Some(v)=>match io.payload(v){
+                    (a,Err(e))=>(a,Err(e)),
+                    (a,Ok(bytes))=>match advertised_index(v,p.expected,I::hashed(bytes@)@,p.kind@){
+                        Err(e)=>(a,Err(e)),
+                        Ok(())=>match a.decoded(bytes@){
+                            (b,Err(e))=>(b,Err(e)),
+                            (b,Ok(index))=>promotion_end(b,row,p,stage_named(items,names.1@),bytes@,&index),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==promotion_end(*old(io),row,*p,stage_named(V::ordered_assets(map),name@),data@,index),
+))]
+fn complete_promotion<V: PromotionValue, I: PromotionIo<V>>(
+    io: &mut I, row: &V, p: &Promotion, map: &UnitAssets<V>, name: &str, data: &[u8], index: &V,
+) -> RestoreResult<V, V> {
+    if !promotion_identity(index, p) {
+        return Err(V::problem("module index identity differs from its version"));
+    }
+    if p.report {
+        io.verify_history(index, p.source)?;
+    }
+    let pending = io.inspect_shards(index, row, p.report, p.audit)?;
+    let mut digest = "sha256:".to_string();
+    digest.push_str(p.expected);
+    let asset = V::by_name(map, name);
+    let status = if p.audit {
+        audit_index(io, asset, p.report, data, &digest)?;
+        "verified"
+    } else {
+        publish_index(io, index, row, asset, p, data, &digest, pending)?;
+        "published"
+    };
+    Ok(V::summary(p.tag, status))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==promotion_result(*old(io),row,*p,names),
+))]
+fn promote_index<V: PromotionValue, I: PromotionIo<V>>(
+    io: &mut I, row: &V, p: &Promotion, names: (&str, &str),
+) -> RestoreResult<V, V> {
+    let catalog = row.unit_assets()?;
+    let candidate = match uploaded_asset(&catalog, names.0) {
+        Some(asset) => asset,
+        None => match uploaded_asset(&catalog, names.1) {
+            Some(asset) => asset,
+            None => return Err(V::problem("complete staged module index unavailable")),
+        },
+    };
+    let data = io.fetch_index(candidate)?;
+    let hash = I::checksum_of(&data);
+    promotion_digest(candidate, &hash, p)?;
+    let index = io.decode(&data)?;
+    complete_promotion(io, row, p, &catalog, names.1, &data, &index)
 }
 
 // Both kinds pass through this reader. It does not perform a compiler
@@ -27134,6 +27498,90 @@ pub mod runtime {
             .ok_or_else(|| "module tag differs from its claimed source".into())
     }
 
+    impl PromotionValue for Value {
+        // verus-boundary 6dbf29fce5024bfd32271cd1b282407600c5a847d7d1d5ef8f97126b223d83c8 Observe serde integer equality to zero without mapping missing or floating-point sizes to zero.
+        fn zero_size(&self) -> bool {
+            self["size"] == 0
+        }
+        // verus-boundary 85669fc46f92d2f8f7413150b97a1792613c181e74631cf4ccc1370e4aa94e2d Forward the final asset JSON and verified bytes and digest to the existing matches adapter.
+        fn agrees(&self, bytes: &[u8], digest: &str) -> bool {
+            matches(self, bytes, digest)
+        }
+        // verus-boundary 76f4ae9c818d45b52989bb5ff66ab60b4bb637daa853879999862453bd57b70f Box the original diagnostic with its publication kind.
+        fn digest_error(kind: &str) -> Box<dyn Error> {
+            format!("{kind} publication requires the verified index digest").into()
+        }
+        // verus-boundary 6c5b0958c881a24d1a803c9da8105bfb193846af572fdc74c0f66064e3577c09 Construct the serde result using the selected tag and status.
+        fn summary(tag: &str, status: &str) -> Self {
+            json!({"version":tag,"status":status})
+        }
+    }
+    impl PromotionIo<Value> for UnitReceipts {
+        type Pending = BTreeMap<u64, Value>;
+        // verus-boundary 026f678283bbb00e9e3328a1cafba19da86acf50984f87f6439c27bfcc918c27 Read the selected asset through the original read_bytes transport.
+        fn fetch_index(&mut self, row: &Value) -> Result<Vec<u8>> {
+            read_bytes(row)
+        }
+        // verus-boundary 762a2def4e3fefcc72ec6c172013c2c425098c412590257999846d8de69a23af Compute the lowercase SHA-256 with the existing sha adapter.
+        fn checksum_of(data: &[u8]) -> String {
+            sha(data)
+        }
+        // verus-boundary 7adf5a29ee5b3782e916c22cf04f4913aee49b8ebbcebda3489c12b4fecc5f1a Forward the decoded index and source to report_history.
+        fn verify_history(&mut self, index: &Value, source: &str) -> Result<()> {
+            report_history(index, source)
+        }
+        // verus-boundary 1476d8e3adc32eacf77b2e3316add39f0f60b14795030d4582bbefd3b2d8f068 Forward both mode flags to check_shards and preserve its pending label map.
+        fn inspect_shards(
+            &mut self,
+            index: &Value,
+            row: &Value,
+            report: bool,
+            audit: bool,
+        ) -> Result<Self::Pending> {
+            check_shards(index, row, report, audit)
+        }
+        // verus-boundary 83d20f463fbd6bc7b4e624a32ed930cd825dfb061da909ef2c0d14d75c43bd40 Ask module_page to render or keep the release page with the original kind.
+        fn plan_page(
+            &mut self,
+            index: &Value,
+            row: &Value,
+            report: bool,
+        ) -> Result<Option<(String, String)>> {
+            crate::module_page::runtime::update(index, row, report)
+        }
+        // verus-boundary c0bca10badb55e3a8d3be2a998fc519ab8af77bfd2d22f434ce2d20818334875 Send the title and body in the original Release PATCH and decode its response through checked and serde.
+        fn patch_page(&mut self, id: u64, title: &str, body: &str) -> Result<Value> {
+            Ok(serde_json::from_slice(&checked(
+                api(&format!("releases/{id}"))
+                    .args([
+                        "-X",
+                        "PATCH",
+                        "-f",
+                        &format!("name={title}"),
+                        "-f",
+                        &format!("body={body}"),
+                    ])
+                    .output()?,
+            )?)?)
+        }
+        // verus-boundary 97f35ae06c7e2bb8a4314804e0bb1a0c4a366597ca251e9d1c33c04e0ae1f837 Pass the selected pending map unchanged to clear_labels.
+        fn clear(&mut self, pending: Self::Pending) -> Result<()> {
+            clear_labels(pending)
+        }
+        // verus-boundary bf901e19f5ed6685aa298f20b327a9a97780c50779f6584872e973398aaed2ae Forward the original release, tag, kind, bytes and digest to finalize.
+        fn finish_index_asset(
+            &mut self,
+            row: &Value,
+            tag: &str,
+            report: bool,
+            data: &[u8],
+            digest: &str,
+        ) -> Result<()> {
+            finalize(row, tag, report, data, digest)
+        }
+    }
+
+    // verus-boundary 0e488f074f97ef2e4d6780ab911aeafb5fd73349db0cd9e405296e796cd37f35 Bind native release JSON, promotion arguments and asset names to promote_index.
     fn promote(
         release: &Value,
         tag: &str,
@@ -27143,97 +27591,330 @@ pub mod runtime {
         audit: bool,
         expected: &str,
     ) -> Result<Value> {
-        let catalog = assets(release)?;
-        let candidate = [CANDIDATE, FINAL]
-            .into_iter()
-            .filter_map(|name| catalog.get(name))
-            .find(|a| a["state"] == "uploaded")
-            .ok_or("complete staged module index unavailable")?;
-        let data = read_bytes(candidate)?;
-        let hash = sha(&data);
-        let advertised = field(candidate, "digest")?
-            .strip_prefix("sha256:")
-            .ok_or("missing asset digest")?;
-        if !verified_digest(expected.as_bytes(), hash.as_bytes(), advertised.as_bytes()) {
-            return Err(format!("{kind} publication requires the verified index digest").into());
-        }
-        let index: Value = serde_json::from_slice(&data)?;
-        if index["schema"] != "lean-module-shards-v1"
-            || index["version"] != tag
-            || index["source"] != source
-            || index.get("kind").map_or(report, |k| k != kind)
-            || !index["targets"].is_object()
-        {
-            return Err("module index identity differs from its version".into());
-        }
-        if report {
-            report_history(&index, source)?;
-        }
-        let pending = check_shards(&index, release, report, audit)?;
-        let digest = format!("sha256:{expected}");
-        let status = if audit {
-            let asset = catalog.get(FINAL).ok_or("missing final index")?;
-            let body = read_bytes(asset)?;
-            if !accepted(
-                &body,
-                &data,
-                matches(asset, &data, &digest),
-                verified_index(
-                    field(asset, "name")?.as_bytes(),
-                    field(asset, "label")?.as_bytes(),
-                    report,
-                ),
-            ) {
-                return Err("published index does not match verified bytes and label".into());
+        promote_index(
+            &mut UnitReceipts,
+            release,
+            &Promotion {
+                tag,
+                source,
+                kind,
+                report,
+                audit,
+                expected,
+            },
+            (CANDIDATE, FINAL),
+        )
+    }
+
+    #[cfg(test)]
+    struct PromotionProbe {
+        trace: ArchiveProbe,
+        row: Value,
+        index: Value,
+        saved: Value,
+        report: bool,
+        audit: bool,
+        keep: bool,
+        mismatch: bool,
+    }
+    #[cfg(test)]
+    impl PromotionProbe {
+        fn new(report: bool, audit: bool) -> Self {
+            let kind = if report { "report" } else { "compiler" };
+            let index = json!({"version":"tag","source":"commit","kind":kind,"schema":"lean-module-shards-v1","targets":{}});
+            let digest = format!("sha256:{}", "a".repeat(64));
+            let row = json!({"id":17,"assets":[
+                {"name":"index.json","state":"uploaded","size":index.to_string().len(),"digest":digest,"label":format!("verified-{kind}-index")},
+                {"name":"candidate-index.json","state":"uploaded","digest":digest}
+            ]});
+            Self {
+                trace: ArchiveProbe::default(),
+                row,
+                index,
+                saved: json!({"id":17,"name":"title","body":"body\n","tag_name":"tag"}),
+                report,
+                audit,
+                keep: false,
+                mismatch: false,
             }
-            "verified"
-        } else {
-            if let Some(item) = catalog.get(FINAL) {
-                if !matches!(
-                    transfer(
-                        true,
-                        true,
-                        item["state"] == "starter",
-                        item["size"] == 0,
-                        false,
-                        item["state"] == "uploaded",
-                        matches(item, &data, &digest)
-                    ),
-                    Transfer::ReadBack | Transfer::Recover
-                ) {
-                    return Err("immutable Release asset conflicts: index.json".into());
-                }
+        }
+        fn run(&mut self) -> Result<Value> {
+            self.trace.calls.clear();
+            let p = Promotion {
+                tag: "tag",
+                source: "commit",
+                kind: if self.report { "report" } else { "compiler" },
+                report: self.report,
+                audit: self.audit,
+                expected: &"a".repeat(64),
+            };
+            let row = self.row.clone();
+            promote_index(self, &row, &p, (CANDIDATE, FINAL))
+        }
+        fn error(&mut self) -> String {
+            self.run().unwrap_err().to_string()
+        }
+    }
+    #[cfg(test)]
+    impl UnitPlanIo<Value> for PromotionProbe {
+        type Path = std::ffi::OsStr;
+        fn read(&mut self, _: &Self::Path) -> Result<Vec<u8>> {
+            panic!()
+        }
+        fn decode(&mut self, b: &[u8]) -> Result<Value> {
+            self.trace.hit("decode")?;
+            UnitReceipts.decode(b)
+        }
+        fn check_source(&mut self, _: &str) -> Result<()> {
+            panic!()
+        }
+        fn list(&mut self, _: &str) -> Result<Value> {
+            panic!()
+        }
+    }
+    #[cfg(test)]
+    impl PromotionIo<Value> for PromotionProbe {
+        type Pending = &'static str;
+        fn fetch_index(&mut self, row: &Value) -> Result<Vec<u8>> {
+            let named = match row["name"].as_str() {
+                Some("index.json") => "final",
+                Some("candidate-index.json") => "candidate",
+                _ => panic!(),
+            };
+            self.trace.hit(named)?;
+            let mut b = serde_json::to_vec(&self.index)?;
+            if named == "final" && self.mismatch {
+                b[0] = b' ';
             }
-            if let Some((title, body)) =
-                crate::module_page::runtime::update(&index, release, report)?
-            {
-                let id = identifier(release)?;
-                let updated: Value = serde_json::from_slice(&checked(
-                    api(&format!("releases/{id}"))
-                        .args([
-                            "-X",
-                            "PATCH",
-                            "-f",
-                            &format!("name={title}"),
-                            "-f",
-                            &format!("body={body}"),
-                        ])
-                        .output()?,
-                )?)?;
-                if identifier(&updated)? != id
-                    || updated["tag_name"] != tag
-                    || updated["name"] != title
-                    || updated["body"] != body
-                {
-                    return Err("module release page update did not persist".into());
-                }
-            }
-            clear_labels(pending)?;
-            // Replace a temporary index fingerprint directly with the acceptance label after readback.
-            finalize(release, tag, report, &data, &digest)?;
-            "published"
+            Ok(b)
+        }
+        fn checksum_of(_: &[u8]) -> String {
+            "a".repeat(64)
+        }
+        fn verify_history(&mut self, v: &Value, source: &str) -> Result<()> {
+            assert!(self.report);
+            assert_eq!(v, &self.index);
+            assert_eq!(source, "commit");
+            self.trace.hit("history")
+        }
+        fn inspect_shards(
+            &mut self,
+            index: &Value,
+            row: &Value,
+            r: bool,
+            a: bool,
+        ) -> Result<Self::Pending> {
+            assert_eq!((r, a), (self.report, self.audit));
+            assert_eq!(index, &self.index);
+            assert_eq!(row, &self.row);
+            self.trace.hit("shards")?;
+            Ok("pending")
+        }
+        fn plan_page(
+            &mut self,
+            index: &Value,
+            row: &Value,
+            r: bool,
+        ) -> Result<Option<(String, String)>> {
+            assert!(!self.audit);
+            assert_eq!(r, self.report);
+            assert_eq!(index, &self.index);
+            assert_eq!(row, &self.row);
+            self.trace.hit("page")?;
+            Ok((!self.keep).then(|| ("title".into(), "body\n".into())))
+        }
+        fn patch_page(&mut self, id: u64, title: &str, body: &str) -> Result<Value> {
+            assert_eq!((id, title, body), (17, "title", "body\n"));
+            self.trace.hit("patch")?;
+            Ok(self.saved.clone())
+        }
+        fn clear(&mut self, pending: Self::Pending) -> Result<()> {
+            assert!(!self.audit);
+            assert_eq!(pending, "pending");
+            self.trace.hit("clear")
+        }
+        fn finish_index_asset(
+            &mut self,
+            row: &Value,
+            tag: &str,
+            r: bool,
+            data: &[u8],
+            digest: &str,
+        ) -> Result<()> {
+            assert!(!self.audit);
+            assert_eq!(r, self.report);
+            assert_eq!(row, &self.row);
+            assert_eq!(tag, "tag");
+            assert_eq!(data, self.index.to_string().as_bytes());
+            assert_eq!(digest, format!("sha256:{}", "a".repeat(64)));
+            self.trace.hit("finish")
+        }
+    }
+
+    #[test]
+    fn worker_archive_promote_priority_and_digest() -> Result<()> {
+        let mut io = PromotionProbe::new(false, false);
+        let final_asset = io.row["assets"][0].clone();
+        io.row["assets"].as_array_mut().unwrap().push(final_asset);
+        assert_eq!(io.error(), "duplicate release asset");
+        assert!(io.trace.calls.is_empty());
+        let mut io = PromotionProbe::new(false, true);
+        io.row["assets"][1]["state"] = json!("starter");
+        assert_eq!(io.run()?, json!({"status":"verified","version":"tag"}));
+        assert_eq!(io.trace.calls, ["final", "decode", "shards", "final"]);
+        io.row["assets"][0]["state"] = Value::Null;
+        assert_eq!(io.error(), "complete staged module index unavailable");
+        assert!(io.trace.calls.is_empty());
+        for (v, error) in [
+            (Value::Null, "invalid digest"),
+            (json!("a".repeat(64)), "missing asset digest"),
+            (
+                json!(format!("sha256:{}", "b".repeat(64))),
+                "compiler publication requires the verified index digest",
+            ),
+        ] {
+            let mut io = PromotionProbe::new(false, false);
+            io.row["assets"][1]["digest"] = v;
+            assert_eq!(io.error(), error);
+            assert_eq!(io.trace.calls, ["candidate"]);
+        }
+        let io = PromotionProbe::new(true, false);
+        let p = Promotion {
+            tag: "tag",
+            source: "commit",
+            kind: "report",
+            report: true,
+            audit: false,
+            expected: &"a".repeat(64),
         };
-        Ok(json!({"version":tag,"status":status}))
+        assert_eq!(
+            promotion_digest(&io.row["assets"][1], &"c".repeat(64), &p)
+                .unwrap_err()
+                .to_string(),
+            "report publication requires the verified index digest"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_promote_identity_and_audit() -> Result<()> {
+        let invalid = "module index identity differs from its version";
+        for report in [false, true] {
+            for key in ["schema", "source", "version", "kind", "targets"] {
+                let mut io = PromotionProbe::new(report, true);
+                io.index[key] = Value::Null;
+                assert_eq!(io.error(), invalid);
+                assert_eq!(io.trace.calls, ["candidate", "decode"]);
+            }
+            let mut io = PromotionProbe::new(report, false);
+            io.index.as_object_mut().unwrap().remove("kind");
+            io.row["assets"].as_array_mut().unwrap().remove(0);
+            if report {
+                assert_eq!(io.error(), invalid);
+                assert_eq!(io.trace.calls, ["candidate", "decode"]);
+            } else {
+                assert_eq!(io.run()?["status"], "published");
+            }
+        }
+        let mut io = PromotionProbe::new(true, true);
+        let steps = ["candidate", "decode", "history", "shards", "final"];
+        assert_eq!(io.run()?, json!({"version":"tag","status":"verified"}));
+        assert_eq!(io.trace.calls, steps);
+        let mismatch = "published index does not match verified bytes and label";
+        io.mismatch = true;
+        assert_eq!(io.error(), mismatch);
+        io.row["assets"][0]["label"] = Value::Null;
+        assert_eq!(io.error(), "invalid label");
+        io.mismatch = false;
+        io.row["assets"][0]["label"] = json!("verified-compiler-index");
+        assert_eq!(io.error(), mismatch);
+        io.row["assets"][0]["label"] = json!("verified-report-index");
+        io.row["assets"][0]["size"] = json!(0);
+        assert_eq!(io.error(), mismatch);
+        assert_eq!(io.trace.calls, steps);
+        io.row["assets"].as_array_mut().unwrap().remove(0);
+        assert_eq!(io.error(), "missing final index");
+        assert_eq!(io.trace.calls, steps[..4]);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_promote_conflicts_and_starter() -> Result<()> {
+        let conflict = "immutable Release asset conflicts: index.json";
+        let mut io = PromotionProbe::new(false, false);
+        io.row["assets"][0]["state"] = json!("starter");
+        for size in [Value::Null, json!(0.0), json!("0"), json!(1)] {
+            io.row["assets"][0]["size"] = size;
+            assert_eq!(io.error(), conflict);
+            assert_eq!(io.trace.calls, ["candidate", "decode", "shards"]);
+        }
+        io.row["assets"][0].as_object_mut().unwrap().remove("size");
+        assert_eq!(io.error(), conflict);
+        io.row["assets"][0]["size"] = json!(0);
+        io.keep = true;
+        io.row["id"] = Value::Null;
+        assert_eq!(io.run()?, json!({"version":"tag","status":"published"}));
+        assert_eq!(
+            io.trace.calls,
+            ["candidate", "decode", "shards", "page", "clear", "finish"]
+        );
+        for key in ["state", "size", "digest"] {
+            let mut io = PromotionProbe::new(false, false);
+            io.row["assets"][0][key] = Value::Null;
+            assert_eq!(io.error(), conflict);
+            assert_eq!(io.trace.calls, ["candidate", "decode", "shards"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_promote_page_and_first_error() -> Result<()> {
+        let steps = [
+            "candidate",
+            "decode",
+            "history",
+            "shards",
+            "page",
+            "patch",
+            "clear",
+            "finish",
+        ];
+        let mut io = PromotionProbe::new(true, false);
+        assert_eq!(io.run()?, json!({"version":"tag","status":"published"}));
+        assert_eq!(io.trace.calls, steps);
+        for (i, &step) in steps.iter().enumerate() {
+            io.trace.fail = Some(step);
+            assert_eq!(io.error(), step);
+            assert_eq!(io.trace.calls, steps[..=i]);
+        }
+        for key in ["id", "tag_name", "name", "body"] {
+            let mut io = PromotionProbe::new(false, false);
+            io.saved[key] = if key == "id" {
+                json!(18)
+            } else {
+                json!("changed")
+            };
+            assert_eq!(io.error(), "module release page update did not persist");
+            assert_eq!(
+                io.trace.calls,
+                ["candidate", "decode", "shards", "page", "patch"]
+            );
+        }
+        let mut io = PromotionProbe::new(false, false);
+        io.saved = json!({});
+        assert_eq!(io.error(), "invalid GitHub id");
+        assert_eq!(io.trace.calls.last(), Some(&"patch"));
+        io.row["id"] = json!(0);
+        assert_eq!(io.error(), "invalid GitHub id");
+        assert_eq!(io.trace.calls.last(), Some(&"page"));
+        let mut io = PromotionProbe::new(true, true);
+        io.trace.fail = Some("final");
+        assert_eq!(io.error(), "final");
+        assert_eq!(
+            io.trace.calls,
+            ["candidate", "decode", "history", "shards", "final"]
+        );
+        Ok(())
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
