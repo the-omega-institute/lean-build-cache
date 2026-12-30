@@ -13742,6 +13742,40 @@ fn inspect_index_shards<'a, V: StageItem + SplitCleanup + Selection<'a> + Confir
     }
 }
 
+// Older compiler indices may omit kind. A present null is never an omission.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn published_identity<V:ReleaseRow>(index:&V,tag:&str,source:&str,kind:&str)->RestoreResult<V,()>{
+    if {
+        &&& index.at("schema"@).as_name() matches Some(s) && s@=="lean-module-shards-v1"@
+        &&& index.at("version"@).as_name() matches Some(v) && v@==tag@
+        &&& index.at("source"@).as_name() matches Some(s) && s@==source@
+        &&& if index.item("kind"@).is_some(){
+            index.at("kind"@).as_name() matches Some(k) && k@==kind@
+        }else{kind@=="compiler"@}
+    }{Ok(())}else{Err(V::diagnostic("published index identity differs from version"@))}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==published_identity(index,tag,source,kind)))]
+fn check_published_identity<V: ReleaseRow>(
+    index: &V, tag: &str, source: &str, kind: &str,
+) -> RestoreResult<V, ()> {
+    if !baseline_identity(
+        matches!(index.text_field("schema"), Some(s) if s == "lean-module-shards-v1"),
+        matches!(index.text_field("version"), Some(v) if v == tag),
+        matches!(index.text_field("source"), Some(s) if s == source),
+        if index.has_field("kind") {
+            matches!(index.text_field("kind"), Some(k) if k == kind)
+        } else {
+            kind == "compiler"
+        },
+    ) {
+        return Err(V::problem("published index identity differs from version"));
+    }
+    Ok(())
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -16154,14 +16188,35 @@ pub mod runtime {
         )
     }
 
+    // verus-boundary 1024f2b0bd4efa384ae21013ab7940fd857cf6c102e98343290437a9512afe14 Forward the native published index and all three unmodified identity strings to check_published_identity.
     pub(crate) fn check_index_identity(index: &Value, tag: &str, source: &str, kind: &str) -> Result<()> {
-        if !baseline_identity(
-            index["schema"] == "lean-module-shards-v1",
-            index["version"] == tag,
-            index["source"] == source,
-            index.get("kind").map_or(kind == "compiler", |v| v == kind),
-        ) {
-            return Err("published index identity differs from version".into());
+        check_published_identity(index, tag, source, kind)
+    }
+
+    #[test]
+    fn worker_archive_index_identity_missing_kind_and_exact_fields() -> Result<()> {
+        let row = json!({"schema":"lean-module-shards-v1","source":"α","version":"tag"});
+        let verify = |v: &Value, k: &str| check_index_identity(v, "tag", "α", k);
+        let reject = |v: &Value, k: &str| {
+            assert_eq!(
+                verify(v, k).unwrap_err().to_string(),
+                "published index identity differs from version"
+            )
+        };
+        verify(&row, "compiler")?;
+        reject(&row, "report");
+        reject(&row, "other");
+        for kind in ["compiler", "report", "other"] {
+            let mut index = row.clone();
+            index["kind"] = json!(kind);
+            verify(&index, kind)?;
+            for field in ["schema", "version", "source", "kind"] {
+                let mut bad = index.clone();
+                for value in [Value::Null, json!(false), json!("wrong")] {
+                    bad[field] = value;
+                    reject(&bad, kind);
+                }
+            }
         }
         Ok(())
     }
