@@ -555,12 +555,15 @@ fn observe<C: Observer>(
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Argument:Sized{
+    spec fn text(&self)->Option<&str>;
+    fn as_text(&self)->(r:Option<&str>) ensures r==self.text();
     spec fn encoded(&self)->Seq<u8>;
     fn bytes(&self)->(v:&[u8]) ensures v@==self.encoded();
 }
 }
 #[cfg(not(verus_keep_ghost))]
 trait Argument: Sized {
+    fn as_text(&self) -> Option<&str>;
     fn bytes(&self) -> &[u8];
 }
 const WRONG_WORKSPACE: &str = "sparse Release plan does not belong to this workspace";
@@ -726,6 +729,8 @@ trait Console:Installed{
     spec fn variable(&self,key:Seq<char>)->Option<Self::Arg>;
     spec fn printed_usage(self,msg:Seq<char>)->Self;
     spec fn selection_error(self,mode:Seq<char>,e:Self::Error)->Self;
+    spec fn install_error(self,prefix:Seq<char>,e:Self::Error)->Self;
+    fn failed_install(&mut self,prefix:&str,e:Self::Error) ensures *final(self)==old(self).install_error(prefix@,e);
     spec fn exit_code(n:u8)->Self::Code;
     fn value(&self,key:&str)->(r:Option<Self::Arg>) ensures r==self.variable(key@);
     fn usage(&mut self,msg:&str) ensures *final(self)==old(self).printed_usage(msg@);
@@ -760,6 +765,7 @@ trait Console: Installed {
     fn value(&self, key: &str) -> Option<Self::Arg>;
     fn usage(&mut self, msg: &str);
     fn failed_selection(&mut self, mode: &str, e: Self::Error);
+    fn failed_install(&mut self, prefix: &str, e: Self::Error);
     fn exit(n: u8) -> Self::Code;
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==mode_of(*arg),))]
@@ -815,6 +821,116 @@ fn select_unpacked<C: Console>(c: &mut C, args: &[C::Arg], named: bool) -> C::Co
     report_selection(c, r, "verification")
 }
 
+const INSTALL_USAGE: &str = "usage: install-sparse-base MODE TAG PRODUCER MANIFEST_SHA256";
+const INSTALL_ARGS: &str = "install-verification-base requires TAG PRODUCER MANIFEST_SHA256";
+const BAD_TAG: &str = "invalid verification tag";
+const BAD_PRODUCER: &str = "invalid verification producer";
+const BAD_DIGEST: &str = "invalid verification manifest digest";
+const BAD_IDENTITY: &str = "install-base requires an exact Release tag and producer commit";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn lower(s:Seq<u8>,width:int)->bool{
+    s.len()==width && forall|i:int|0<=i<s.len()==>
+        (48<=#[trigger] s[i]<=57 || 97<=s[i]<=102)
+}
+spec fn install_args<'a,A:Argument>(args:Seq<A>)->Result<(&'a str,&'a str,&'a str),&'static str>{
+    if args.len()!=3{Err(INSTALL_ARGS)}
+    else if args[0].text().is_none(){Err(BAD_TAG)}
+    else if args[1].text().is_none(){Err(BAD_PRODUCER)}
+    else if args[2].text().is_none(){Err(BAD_DIGEST)}
+    else{
+        let tag=args[0].text().unwrap();
+        let producer=args[1].text().unwrap();
+        let digest=args[2].text().unwrap();
+        if tag@.len()>0 && lower(producer.spec_bytes(),40) && lower(digest.spec_bytes(),64){
+            Ok((tag,producer,digest))
+        }else{Err(BAD_IDENTITY)}
+    }
+}
+spec fn installation_result<C:Console>(c:C,args:Seq<C::Arg>,m:Option<&str>)->(C,C::Code){
+    let (after,r)=match install_args(args){
+        Err(msg)=>(c,Err(C::Reader::message(msg@))),
+        Ok((tag,producer,digest))=>request(c,m,seq!["install",tag],Operation::Install{producer,digest}),
+    };
+    match r{
+        Ok(code)=>(after,code),
+        Err(e)=>(after.install_error(match m{Some(v) if v@=="production"@=>""@,_=>"verification: "@},e),C::exit_code(2u8)),
+    }
+}
+spec fn sparse_result<C:Console>(c:C,args:Seq<C::Arg>)->(C,C::Code){
+    match (if args.len()==0{None}else{mode_of(args[0])}){
+        None=>(c.printed_usage(INSTALL_USAGE@),C::exit_code(2u8)),
+        Some(m)=>installation_result(c,args.drop_first(),Some(m)),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==install_args(args@),))]
+fn install_identity<A: Argument>(args: &[A]) -> Result<(&str, &str, &str), &'static str> {
+    if args.len() != 3 {
+        return Err(INSTALL_ARGS);
+    }
+    let Some(tag) = args[0].as_text() else {
+        return Err(BAD_TAG);
+    };
+    let Some(producer) = args[1].as_text() else {
+        return Err(BAD_PRODUCER);
+    };
+    let Some(digest) = args[2].as_text() else {
+        return Err(BAD_DIGEST);
+    };
+    if tag.is_empty()
+        || !crate::publication_policy::commit_id(producer.as_bytes())
+        || !crate::publication_policy::lowercase_hex(digest.as_bytes(), 64)
+    {
+        return Err(BAD_IDENTITY);
+    }
+    Ok((tag, producer, digest))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(c),out)==installation_result(*old(c),args@,m),
+))]
+fn install_base<C: Console>(c: &mut C, args: &[C::Arg], m: Option<&str>) -> C::Code {
+    let r = match install_identity(args) {
+        Err(msg) => Err(C::Reader::error(msg)),
+        Ok((tag, producer, digest)) => {
+            let mut command = Vec::new();
+            command.push("install");
+            command.push(tag);
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(command@==seq!["install",tag]);}
+            invoke(c, m, command, Operation::Install { producer, digest })
+        }
+    };
+    match r {
+        Ok(code) => code,
+        Err(e) => {
+            let prefix = match m {
+                Some(x) if x == "production" => "",
+                _ => "verification: ",
+            };
+            c.failed_install(prefix, e);
+            C::exit(2)
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(c),out)==sparse_result(*old(c),args@),
+))]
+fn packaged_install<C: Console>(c: &mut C, args: &[C::Arg]) -> C::Code {
+    let Some(m) = (if args.is_empty() {
+        None
+    } else {
+        mode(&args[0])
+    }) else {
+        c.usage(INSTALL_USAGE);
+        return C::exit(2);
+    };
+    let rest = &args[1..args.len()];
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(rest@==args@.drop_first());}
+    install_base(c, rest, Some(m))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{
     check_marker, install, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
@@ -822,7 +938,9 @@ pub use runtime::{
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use super::{Observer, Operation, observe};
+    use super::Observer;
+    #[cfg(test)]
+    use super::{Operation, observe};
     #[cfg(test)]
     use super::{installation, select};
 
@@ -946,6 +1064,13 @@ mod runtime {
     }
 
     impl super::Console for Native {
+        // verus-boundary cc8337ed365ff5ed9581218ee5d1cf83fc1524499d772d1a974478e5d88a6f49 Render the supplied prefix and failure as the original JSON line on stdout.
+        fn failed_install(&mut self, prefix: &str, e: Self::Error) {
+            println!(
+                "LEAN_CACHE_INSTALL-BASE {}",
+                json!({"status":"failed","reason":format!("{prefix}{e}")})
+            );
+        }
         type Arg = OsString;
         // verus-boundary 9222a407a3a7412e9d10abe93d3b256d8c24dfaee789a8dcbd8497a20b63309f Read the named native environment value.
         fn value(&self, key: &str) -> Option<Self::Arg> {
@@ -972,73 +1097,19 @@ mod runtime {
         super::packaged_selector(&mut Native, args)
     }
 
-    fn install_base(args: &[OsString], mode: Option<&str>) -> ExitCode {
-        fn run(args: &[OsString], mode: Option<&str>) -> Result<ExitCode> {
-            let [tag, producer, digest] = args else {
-                return Err(
-                    "install-verification-base requires TAG PRODUCER MANIFEST_SHA256".into(),
-                );
-            };
-            let (tag, producer, digest) = (
-                tag.to_str().ok_or("invalid verification tag")?,
-                producer.to_str().ok_or("invalid verification producer")?,
-                digest
-                    .to_str()
-                    .ok_or("invalid verification manifest digest")?,
-            );
-            if tag.is_empty()
-                || !crate::publication_policy::commit_id(producer.as_bytes())
-                || digest.len() != 64
-                || !digest
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
-                return Err(
-                    "install-base requires an exact Release tag and producer commit".into(),
-                );
-            }
-            let mut command = vec!["install", tag];
-            let inputs;
-            if let Some(mode) = mode {
-                inputs = super::packaged_inputs(&Native)?;
-                let path = inputs
-                    .to_str()
-                    .ok_or("invalid installed publication path")?;
-                command.extend([mode, path]);
-            }
-            observe(
-                &mut Native,
-                &command,
-                Operation::Install { producer, digest },
-            )
-        }
-        run(args, mode).unwrap_or_else(|error| {
-            println!(
-                "LEAN_CACHE_INSTALL-BASE {}",
-                json!({"status":"failed","reason":format!("{}{error}", if mode == Some("production") { "" } else { "verification: " })})
-            );
-            ExitCode::from(2)
-        })
-    }
-
+    // verus-boundary 7174586196777c8b26a49781fd7c8394fb7d59ca723a7a3fb59313cc6d908f30 Forward the original arguments and implicit mode to install_base.
     pub fn install(args: &[OsString]) -> ExitCode {
-        install_base(args, None)
+        super::install_base(&mut Native, args, None)
     }
-
+    // verus-boundary e2b3bcf4a909ea420eea47df54c1543fd52b66d2be62fa26a8b1debc0634ae42 Forward the original packaged installer arguments unchanged.
     pub fn install_sparse(args: &[OsString]) -> ExitCode {
-        match args.split_first() {
-            Some((mode, rest)) if mode == "production" => install_base(rest, Some("production")),
-            Some((mode, rest)) if mode == "verification" => {
-                install_base(rest, Some("verification"))
-            }
-            _ => {
-                eprintln!("usage: install-sparse-base MODE TAG PRODUCER MANIFEST_SHA256");
-                ExitCode::from(2)
-            }
-        }
+        super::packaged_install(&mut Native, args)
     }
-
     impl super::Argument for OsString {
+        // verus-boundary d2c75991f3c88979d025adce18f53d5080d6eb4332a43d8d82219952acaa11e6 Borrow the original OS argument as UTF-8 with OsStr::to_str.
+        fn as_text(&self) -> Option<&str> {
+            self.to_str()
+        }
         // verus-boundary a9314ceec8a0a13b8395298f3053d4e0a4440da55f508a196c542afd9e232d20 Borrow OsString's native encoded bytes without a lossy UTF-8 conversion.
         fn bytes(&self) -> &[u8] {
             self.as_encoded_bytes()
@@ -1295,6 +1366,10 @@ mod runtime {
             }
         }
         impl crate::sparse_base::Console for Process {
+            fn failed_install(&mut self, prefix: &str, e: Self::Error) {
+                self.trace.push("install error");
+                self.args.push(format!("{prefix}{e}"));
+            }
             type Arg = std::ffi::OsString;
             fn value(&self, key: &str) -> Option<Self::Arg> {
                 assert_eq!(key, "LEAN_CACHE_RELEASE_SPARSE_ONLY");
@@ -1367,6 +1442,96 @@ mod runtime {
                     ["spawn", "close stdin", "close stdout", "wait", "print"]
                 );
             }
+        }
+        #[test]
+        fn install_validates_text_in_order_before_exact_identity_and_path() {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            let bad = OsString::from_vec(vec![0xff]);
+            let id = OsString::from("a".repeat(40));
+            let digest = OsString::from("0".repeat(64));
+            for (args, message) in [
+                (
+                    vec![],
+                    "install-verification-base requires TAG PRODUCER MANIFEST_SHA256",
+                ),
+                (
+                    vec![bad.clone(), bad.clone(), bad.clone()],
+                    "invalid verification tag",
+                ),
+                (
+                    vec!["".into(), bad.clone(), bad.clone()],
+                    "invalid verification producer",
+                ),
+                (
+                    vec!["tag".into(), "a".into(), bad],
+                    "invalid verification manifest digest",
+                ),
+                (
+                    vec!["".into(), id.clone(), digest.clone()],
+                    "install-base requires an exact Release tag and producer commit",
+                ),
+                (
+                    vec!["tag".into(), "a".repeat(39).into(), digest.clone()],
+                    "install-base requires an exact Release tag and producer commit",
+                ),
+                (
+                    vec!["tag".into(), id.clone(), "A".repeat(64).into()],
+                    "install-base requires an exact Release tag and producer commit",
+                ),
+                (
+                    vec!["tag".into(), id, "a".repeat(65).into()],
+                    "install-base requires an exact Release tag and producer commit",
+                ),
+            ] {
+                for mode in [None, Some("production"), Some("verification")] {
+                    let mut p = Process::new(b"", "exe");
+                    assert_eq!(crate::sparse_base::install_base(&mut p, &args, mode), 2);
+                    let prefix = if mode == Some("production") {
+                        ""
+                    } else {
+                        "verification: "
+                    };
+                    assert_eq!(p.trace, ["install error"]);
+                    assert_eq!(p.args, [format!("{prefix}{message}")]);
+                }
+            }
+        }
+        #[test]
+        fn packaged_install_sends_exact_tag_and_keeps_producer_and_digest_local() {
+            use crate::sparse_base::packaged_install;
+            for mode in ["production", "verification"] {
+                let mut p = Process::new(
+                    b"{\"kind\":\"result\",\"code\":5,\"receipt\":\"raw\\n\"}",
+                    "",
+                );
+                let args = [
+                    mode.into(),
+                    "release".into(),
+                    "1".repeat(40).into(),
+                    "f".repeat(64).into(),
+                ];
+                assert_eq!(packaged_install(&mut p, &args), 5);
+                assert_eq!(
+                    p.args,
+                    [
+                        "install",
+                        "release",
+                        mode,
+                        "/prefix/bin/../lib/publication/tools/scripts/worktree"
+                    ]
+                );
+                assert_eq!(
+                    p.trace,
+                    ["spawn", "close stdin", "close stdout", "wait", "print"]
+                );
+            }
+            let mut p = Process::new(b"", "exe");
+            assert_eq!(packaged_install(&mut p, &["other".into()]), 2);
+            assert_eq!(
+                p.args,
+                ["usage: install-sparse-base MODE TAG PRODUCER MANIFEST_SHA256"]
+            );
         }
         impl crate::sparse_base::Installed for Process {
             type Path = std::path::PathBuf;
