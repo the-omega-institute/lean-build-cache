@@ -630,6 +630,96 @@ fn assign<V: ReportValue>(targets: &mut V::Rows, members: &V, shard: &str) -> Ch
     Ok(())
 }
 
+struct Bound<R> {
+    targets: R,
+    groups: R,
+    inherited: R,
+    saved: R,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn bind_rows<V:ReportValue>(xs:Pairs<V>,b:&Basis<'_,V>,confirmed:&V::Rows,partials:&V::Rows,acc:Bound<Table<V>>)
+    ->Check<V,Bound<Table<V>>> decreases xs.len(){
+    if xs.len()==0{Ok(acc)}else{
+        let (key,shard)=xs[0];
+        let members=shard.at("members"@);
+        let (targets,r)=assigned(acc.targets,members,key);
+        match r{
+            Err(e)=>Err(e),
+            Ok(())=>{
+                let old=prior(b.resumed,b.checkpoint,b.previous,key);
+                let (inherited,saved)=match selected(&shard,old,confirmed,partials,key){
+                    None=>(acc.inherited,acc.saved),
+                    Some(row)=>(acc.inherited.insert(key,*row),if b.previous.at(key).same_json(row){
+                        acc.saved
+                    }else{acc.saved.insert(key,*row)}),
+                };
+                bind_rows(xs.drop_first(),b,confirmed,partials,Bound{targets,groups:acc.groups.insert(key,*members),inherited,saved})
+            }
+        }
+    }
+}
+spec fn distribution<V:ReportValue>(targets:Table<V>,allocation:&V,b:&Basis<'_,V>,confirmed:&V::Rows,partials:&V::Rows)
+    ->Check<V,Bound<Table<V>>>{
+    match allocation.at("shards"@).object(){
+        None=>Err(V::error(NO_SHARDS@)),
+        Some(map)=>bind_rows(planned::<V>(map),b,confirmed,partials,Bound{
+            targets,groups:Map::empty(),inherited:Map::empty(),saved:Map::empty()
+        })
+    }
+}
+spec fn bound<V:ReportValue>(targets:&V::Rows,groups:&V::Rows,inherited:&V::Rows,saved:&V::Rows)->Bound<Table<V>>{
+    Bound{targets:V::table(targets),groups:V::table(groups),inherited:V::table(inherited),saved:V::table(saved)}
+}
+spec fn bound_view<V:ReportValue>(r:Check<V,Bound<V::Rows>>)->Check<V,Bound<Table<V>>>{
+    match r{Err(e)=>Err(e),Ok(t)=>Ok(bound::<V>(&t.targets,&t.groups,&t.inherited,&t.saved))}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    bound_view::<V>(r)==distribution(V::table(&initial),allocation,b,confirmed,partials)
+))]
+fn distribute<V: ReportValue>(
+    initial: V::Rows,
+    allocation: &V,
+    b: &Basis<'_, V>,
+    confirmed: &V::Rows,
+    partials: &V::Rows,
+) -> Check<V, Bound<V::Rows>> {
+    let mut targets = initial;
+    let mut inherited = V::empty();
+    let mut groups = V::empty();
+    let mut saved = V::empty();
+    let Some(fields) = allocation.field("shards").fields() else {
+        return Err(V::failure(NO_SHARDS));
+    };
+    let mut it = V::shards(fields);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant distribution(V::table(&initial),allocation,b,confirmed,partials)==
+            bind_rows(V::rest(&it),b,confirmed,partials,bound::<V>(&targets,&groups,&inherited,&saved)),
+        decreases V::rest(&it).len(),
+    ))]
+    loop {
+        let Some((name, shard)) = V::step(&mut it) else {
+            return Ok(Bound {
+                targets,
+                groups,
+                inherited,
+                saved,
+            });
+        };
+        let members = shard.field("members");
+        V::insert(&mut groups, name, members);
+        assign(&mut targets, members, name.as_str())?;
+        let old = original(b.resumed, b.checkpoint, b.previous, name.as_str());
+        if let Some(row) = choose(shard, old, confirmed, partials, name.as_str()) {
+            V::insert(&mut inherited, name, row);
+            if !b.previous.field(name.as_str()).same(row) {
+                V::insert(&mut saved, name, row);
+            }
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -810,7 +900,7 @@ pub mod runtime {
             capacity,
             workers,
             compiler_index,
-            mut targets,
+            targets,
             base,
             checkpoint,
             confirmed,
@@ -845,26 +935,12 @@ pub mod runtime {
             &allocation,
             (confirmed, partials),
         )?;
-        let mut inherited = Rows::new();
-        let mut groups = Rows::new();
-        let mut saved = Rows::new();
-
-        for (name, shard) in allocation["shards"]
-            .as_object()
-            .ok_or("missing planned shards")?
-        {
-            let members = &shard["members"];
-            groups.insert(name.clone(), members.clone());
-            assign(&mut targets, members, name)?;
-            let old = original(resumed, &checkpoint, &previous, name);
-            let selected = choose(shard, old, &confirmed, &partials, name);
-            if let Some(row) = selected {
-                inherited.insert(name.clone(), row.clone());
-                if previous[name] != *row {
-                    saved.insert(name.clone(), row.clone());
-                }
-            }
-        }
+        let Bound {
+            targets,
+            groups,
+            inherited,
+            saved,
+        } = distribute(targets, &allocation, &basis, &confirmed, &partials)?;
         if !inherited.is_empty() {
             request["confirmed"] = json!(inherited.keys().collect::<Vec<_>>());
             allocation = bind_report(request.clone())?;
@@ -1517,6 +1593,52 @@ pub mod runtime {
                         json!({"shard":"X"})
                     }
                 );
+            }
+        }
+        #[test]
+        fn distribution_saves_only_inherited_rows_different_from_the_original_base() {
+            let (row, shard) = receipt();
+            let mut changed = row.clone();
+            changed["bytes"] = json!(9);
+            let previous = json!({"X":row});
+            let checkpoint = json!({"partials":{"X":changed}});
+            let targets = Rows::from([("A".into(), json!({})), ("B".into(), json!({}))]);
+            let plan = json!({"shards":{"X":shard}});
+            let confirmed = Rows::from([("X".into(), row.clone())]);
+            let same = distribute(
+                targets.clone(),
+                &plan,
+                &basis(&previous),
+                &confirmed,
+                &Rows::new(),
+            )
+            .unwrap();
+            assert_eq!(same.inherited, confirmed);
+            assert!(same.saved.is_empty());
+            assert_eq!(same.groups["X"], json!(["A", "B"]));
+            assert_eq!(same.targets["B"]["shard"], "X");
+            let b = Basis {
+                resumed: true,
+                checkpoint: &checkpoint,
+                ..basis(&previous)
+            };
+            let confirmed = Rows::from([("X".into(), changed)]);
+            let resumed = distribute(targets, &plan, &b, &confirmed, &Rows::new()).unwrap();
+            assert_eq!(resumed.inherited, confirmed);
+            assert_eq!(resumed.saved, confirmed);
+        }
+        #[test]
+        fn distribution_checks_shards_in_map_order_before_selecting_receipts() {
+            let b = basis(&Value::Null);
+            for (allocation, message) in [
+                (json!({}), "missing planned shards"),
+                (
+                    json!({"shards":{"B":{},"A":{"members":["absent"]}}}),
+                    "unknown member",
+                ),
+            ] {
+                let result = distribute(Rows::new(), &allocation, &b, &Rows::new(), &Rows::new());
+                assert_eq!(result.err().unwrap().to_string(), message);
             }
         }
     }
