@@ -264,8 +264,8 @@ spec fn probe<S:Store>(s:S,d:Name,name:Name,n:int)->(S,Result<Option<S::Item>,S:
         }
     }
 }
-spec fn located<S:Store>(s:S,d:&str,index:bool)->(S,Result<Option<S::Item>,S::Fault>){
-    if hex(d.spec_bytes(),64){probe(s,d@,key_name(d@,index),0)}
+spec fn located<S:Store>(s:S,d:Name,index:bool)->(S,Result<Option<S::Item>,S::Fault>){
+    if hex(vstd::utf8::encode_utf8(d),64){probe(s,d,key_name(d,index),0)}
     else{(s,Err(S::Item::reason(ADDRESS@)))}
 }
 }
@@ -296,7 +296,7 @@ fn load_bucket<S: Store>(remote: &mut S, tag: &str) -> Result<(), S::Fault> {
     Ok(())
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    located(*old(remote),digest,index)==(*final(remote),match out{
+    located(*old(remote),digest@,index)==(*final(remote),match out{
         Ok(Some(v))=>Ok(Some(*v)),Ok(None)=>Ok(None),Err(e)=>Err(e)
     }),
 ))]
@@ -318,7 +318,7 @@ fn locate<'a, S: Store>(
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant depth<=65,hex(digest.spec_bytes(),64),depth==0 ==> tag@==ROOT@,
             name@==key_name(digest@,index),
-            probe(*remote,digest@,name@,depth as int)==located(*old(remote),digest,index),
+            probe(*remote,digest@,name@,depth as int)==located(*old(remote),digest@,index),
         decreases 65-depth,
     ))]
     while depth <= 64 {
@@ -343,6 +343,110 @@ fn locate<'a, S: Store>(
         depth += 1;
     }
     Err(S::Item::error(EXHAUSTED))
+}
+
+type Volumes = BTreeMap<String, u64>;
+type Sizes<'a> = std::collections::btree_map::Iter<'a, String, u64>;
+const CHANGED: &str = "changed generation volume";
+const MISSING_RUN: &str = "missing checkpoint publisher";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait History:Store{
+    spec fn runs(&self)->Map<Name,Self::Item>;
+    spec fn remembered(self,path:Name,v:Self::Item)->Self;
+    spec fn sizes(m:&Volumes)->Map<Name,u64>;
+    spec fn ordered(m:&Volumes)->Seq<(String,u64)>;
+    spec fn left(it:&Sizes)->Seq<(String,u64)>;
+    fn empty_sizes()->(m:Volumes) ensures Self::sizes(&m)==Map::empty();
+    fn entries(m:&Volumes)->(it:Sizes) ensures Self::left(&it)==Self::ordered(m);
+    fn next<'a>(it:&mut Sizes<'a>)->(r:Option<(&'a String,&'a u64)>)
+        ensures match r{
+            None=>Self::left(old(it)).len()==0,
+            Some((k,v))=>Self::left(old(it)).len()>0 && Self::left(old(it))[0]==(*k,*v)
+                && Self::left(final(it))==Self::left(old(it)).drop_first(),
+        };
+    fn insert(m:&mut Volumes,k:&String,v:u64)
+        ensures Self::sizes(final(m))==Self::sizes(old(m)).insert(k@,v);
+    fn attempt(run:&str,n:&str)->(p:String) ensures p@==attempt_path(run@,n@);
+    fn cached(&self,path:&str)->(r:Option<Self::Item>)
+        ensures r==if self.runs().contains_key(path@){Some(self.runs()[path@])}else{None};
+    fn remember(&mut self,path:String,v:&Self::Item)
+        ensures *final(self)==old(self).remembered(path@,*v), final(self).runs()==old(self).runs().insert(path@,*v);
+}
+spec fn attempt_path(r:Name,n:Name)->Name{"actions/runs/"@+r+"/attempts/"@+n}
+spec fn publisher_result<S:History>(s:S,path:Name)->(S,Result<S::Item,S::Fault>){
+    if s.runs().contains_key(path){(s,Ok(s.runs()[path]))}
+    else{
+        let (after,r)=s.observed(path);
+        match r{
+            Err(e)=>(after,Err(e)),
+            Ok(None)=>(after,Err(S::Item::reason(MISSING_RUN@))),
+            Ok(Some(v))=>(after.remembered(path,v),Ok(v))
+        }
+    }
+}
+spec fn confirmed<S:History>(s:S,rows:Seq<(String,u64)>,done:Map<Name,u64>)->(S,Result<Map<Name,u64>,S::Fault>)
+    decreases rows.len()
+{
+    if rows.len()==0{(s,Ok(done))}else{
+        let (digest,size)=rows[0];
+        let (after,r)=located(s,digest@,false);
+        match r{
+            Err(e)=>(after,Err(e)),
+            Ok(None)=>confirmed(after,rows.drop_first(),done),
+            Ok(Some(v))=>if checked_id(v,digest@,size).is_none(){(after,Err(S::Item::reason(CHANGED@)))}
+                else{confirmed(after,rows.drop_first(),done.insert(digest@,size))},
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait History: Store {
+    fn empty_sizes() -> Volumes;
+    fn entries(m: &Volumes) -> Sizes<'_>;
+    fn next<'a>(it: &mut Sizes<'a>) -> Option<(&'a String, &'a u64)>;
+    fn insert(m: &mut Volumes, k: &String, v: u64);
+    fn attempt(run: &str, n: &str) -> String;
+    fn cached(&self, path: &str) -> Option<Self::Item>;
+    fn remember(&mut self, path: String, v: &Self::Item);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(s),out)==publisher_result(*old(s),attempt_path(run@,attempt@)),
+))]
+fn publisher<S: History>(s: &mut S, run: &str, attempt: &str) -> Result<S::Item, S::Fault> {
+    let path = S::attempt(run, attempt);
+    if let Some(record) = s.cached(path.as_str()) {
+        return Ok(record);
+    }
+    let Some(record) = s.optional(path.as_str())? else {
+        return Err(S::Item::error(MISSING_RUN));
+    };
+    s.remember(path, &record);
+    Ok(record)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(s),match out{Ok(m)=>Ok(S::sizes(&m)),Err(e)=>Err(e)})==confirmed(*old(s),S::ordered(sizes),Map::empty()),
+))]
+fn confirm<S: History>(s: &mut S, sizes: &Volumes) -> Result<Volumes, S::Fault> {
+    let mut found = S::empty_sizes();
+    let mut it = S::entries(sizes);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant confirmed(*s,S::left(&it),S::sizes(&found))==confirmed(*old(s),S::ordered(sizes),Map::empty()),
+        decreases S::left(&it).len(),
+    ))]
+    loop {
+        let Some((digest, size)) = S::next(&mut it) else {
+            return Ok(found);
+        };
+        let Some(asset) = locate(s, digest.as_str(), false)? else {
+            continue;
+        };
+        if checked(asset, digest.as_str(), *size).is_none() {
+            return Err(S::Item::error(CHANGED));
+        }
+        S::insert(&mut found, digest, *size);
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -407,7 +511,6 @@ pub(crate) mod runtime {
         }
     }
 
-    type Volumes = BTreeMap<String, u64>;
     struct Remote<F> {
         buckets: BTreeMap<String, Option<Bucket<Value>>>,
         runs: BTreeMap<String, Value>,
@@ -453,27 +556,37 @@ pub(crate) mod runtime {
             format!("releases/tags/{tag}")
         }
     }
+    impl<F: FnMut(&str) -> Result<Option<Value>>> History for Remote<F> {
+        // verus-boundary 51f84b43fb939d7cbf3e16c4d20b52207c0e1deadcb69c63d3be82a4b469eb30 Create the native empty BTreeMap for confirmed sizes.
+        fn empty_sizes() -> Volumes {
+            Volumes::new()
+        }
+        // verus-boundary 5f995ff240442e7bf761fbf180f2699e67750aba1bbab0a035758c47ebf309d5 Borrow the native BTreeMap iterator in ascending key order.
+        fn entries(m: &Volumes) -> Sizes<'_> {
+            m.iter()
+        }
+        // verus-boundary 462ec0c176c8ebce969f3bc51baa8b1da7176857abdb02e985e15bc9595c0baa Observe the next borrowed key and size from the native iterator.
+        fn next<'a>(it: &mut Sizes<'a>) -> Option<(&'a String, &'a u64)> {
+            it.next()
+        }
+        // verus-boundary 170b13b60ed23b2a567990ff72b27236099e5304c15b91d48112bbf9bdc59fc5 Copy the borrowed digest and insert the confirmed size in the native map.
+        fn insert(m: &mut Volumes, k: &String, v: u64) {
+            m.insert(k.clone(), v);
+        }
+        // verus-boundary 9d3667f7adc48c6a5d49b5720448ff9cedeee3e8aa0c949197d78602574eb380 Format the original run and attempt endpoint.
+        fn attempt(run: &str, n: &str) -> String {
+            format!("actions/runs/{run}/attempts/{n}")
+        }
+        // verus-boundary c2842c77a4ccbb6c9d712bb4c1df073aa3652b5ab7678e33b89192e1e3b45239 Clone the optional cached JSON record for this endpoint.
+        fn cached(&self, path: &str) -> Option<Value> {
+            self.runs.get(path).cloned()
+        }
+        // verus-boundary 52c43ccdd3f0c505366827470b847fc25fa149f1a8cce849482676b776daa14c Clone the supplied JSON record into the native endpoint cache.
+        fn remember(&mut self, path: String, v: &Value) {
+            self.runs.insert(path, v.clone());
+        }
+    }
     impl<F: FnMut(&str) -> Result<Option<Value>>> Remote<F> {
-        fn confirm(&mut self, sizes: &Volumes) -> Result<Volumes> {
-            let mut confirmed = Volumes::new();
-            for (digest, &size) in sizes {
-                let Some(asset) = locate(self, digest, false)? else {
-                    continue;
-                };
-                checked(asset, digest, size).ok_or("changed generation volume")?;
-                confirmed.insert(digest.clone(), size);
-            }
-            Ok(confirmed)
-        }
-        fn publisher(&mut self, run: &str, attempt: &str) -> Result<Value> {
-            let path = format!("actions/runs/{run}/attempts/{attempt}");
-            if let Some(record) = self.runs.get(&path) {
-                return Ok(record.clone());
-            }
-            let record = optional(&path)?.ok_or("missing checkpoint publisher")?;
-            self.runs.insert(path, record.clone());
-            Ok(record)
-        }
         fn receipt(&mut self, metadata: &Value) -> Result<Option<Value>> {
             let digest = metadata["digest"]
                 .as_str()
@@ -500,7 +613,7 @@ pub(crate) mod runtime {
                 return Ok(None);
             }
             crate::legacy_receipt::runtime::read_index(metadata, &out.stdout, |r, a| {
-                self.publisher(r, a)
+                publisher(self, r, a)
             })
         }
     }
@@ -604,7 +717,7 @@ pub(crate) mod runtime {
         req["snapshots"] = Value::Array(snapshots);
         req["confirmed"] = json!({});
         crate::compiler_legacy::runtime::select(serde_json::from_value(req)?, |sizes| {
-            remote.confirm(sizes)
+            confirm(&mut remote, sizes)
         })
     }
     pub fn run(path: &OsStr) -> ExitCode {
@@ -703,6 +816,73 @@ pub(crate) mod runtime {
                 "first read"
             );
             assert!(r.buckets.is_empty());
+        }
+        #[test]
+        fn publisher_reuses_only_successful_records_for_the_same_run_and_attempt() {
+            let mut calls = Vec::new();
+            let mut r = remote(|path| {
+                calls.push(path.to_owned());
+                match calls.len() {
+                    1 => Ok(None),
+                    2 => Err("publisher read failed".into()),
+                    n => Ok(Some(json!({"path":path,"read":n}))),
+                }
+            });
+            for reason in ["missing checkpoint publisher", "publisher read failed"] {
+                assert_eq!(
+                    publisher(&mut r, "12", "3").unwrap_err().to_string(),
+                    reason
+                );
+                assert!(r.runs.is_empty());
+            }
+            let first = publisher(&mut r, "12", "3").unwrap();
+            assert_eq!(first, json!({"path":"actions/runs/12/attempts/3","read":3}));
+            assert_eq!(publisher(&mut r, "12", "3").unwrap(), first);
+            assert_eq!(publisher(&mut r, "12", "4").unwrap()["read"], 4);
+            assert_eq!(publisher(&mut r, "1", "23").unwrap()["read"], 5);
+            assert_eq!(publisher(&mut r, "12", "3").unwrap(), first);
+            assert_eq!(r.runs.len(), 3);
+            assert_eq!(
+                calls,
+                [
+                    "actions/runs/12/attempts/3",
+                    "actions/runs/12/attempts/3",
+                    "actions/runs/12/attempts/3",
+                    "actions/runs/12/attempts/4",
+                    "actions/runs/1/attempts/23"
+                ]
+            );
+        }
+        #[test]
+        fn confirm_skips_missing_volumes_and_stops_on_the_first_sorted_error() {
+            let present = "b".repeat(64);
+            let absent = "a".repeat(64);
+            let mut reads = 0;
+            let mut r = remote(|path| {
+                assert_eq!(path, "releases/tags/lean-cache-objects-v1");
+                reads += 1;
+                let volume = json!({"name":present,"id":17,"digest":format!("sha256:{present}"),"size":13,"state":"uploaded"});
+                Ok(Some(release(ROOT, vec![volume])))
+            });
+            assert!(confirm(&mut r, &Volumes::new()).unwrap().is_empty());
+            assert!(r.buckets.is_empty());
+            let mut input = Volumes::from([(present.clone(), 13), (absent, 9)]);
+            assert_eq!(
+                confirm(&mut r, &input).unwrap(),
+                Volumes::from([(present.clone(), 13)])
+            );
+            input.insert("z".into(), 0);
+            input.insert(present.clone(), 14);
+            assert_eq!(
+                confirm(&mut r, &input).unwrap_err().to_string(),
+                "changed generation volume"
+            );
+            input.insert("0".into(), 1);
+            assert_eq!(
+                confirm(&mut r, &input).unwrap_err().to_string(),
+                "invalid generation address"
+            );
+            assert_eq!(reads, 1);
         }
         #[test]
         fn bucket_preserves_release_and_asset_first_errors() {
