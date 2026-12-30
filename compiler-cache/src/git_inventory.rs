@@ -140,6 +140,93 @@ fn tracked_mode<S: Fields>(meta: &str, links: bool, duplicate: bool) -> Option<&
     }
 }
 
+use std::collections::BTreeMap;
+type Paths = BTreeMap<String, Option<String>>;
+type Checked<S, T> = Result<T, <S as Entries>::Fault>;
+const INVALID_ENTRY: &str = "invalid Git entry";
+const INVALID_PATH: &str = "invalid Git path";
+#[cfg(verus_keep_ghost)]
+verus! {
+type Table=Map<Text,Option<Text>>;
+trait Entries:Fields{
+    type Fault;
+    spec fn message(s:Text)->Self::Fault;
+    spec fn unsupported(path:Text)->Self::Fault;
+    fn error(s:&'static str)->(r:Self::Fault) ensures r==Self::message(s@);
+    fn reject(path:&str)->(r:Self::Fault) ensures r==Self::unsupported(path@);
+    fn contains(paths:&Paths,path:&str)->(r:bool) ensures r==paths.deep_view().contains_key(path@);
+    fn insert(paths:&mut Paths,path:&str,mode:Option<&str>) requires !old(paths).deep_view().contains_key(path@),
+        ensures final(paths).deep_view()==old(paths).deep_view().insert(path@,mode.deep_view());
+}
+spec fn retained<S:Entries>(paths:Table,path:Text,mode:Option<Text>)->(Table,Checked<S,()>){
+    if !printable(path)|| !components::<S>(path){(paths,Err(S::message(INVALID_PATH@)))}
+    else if paths.contains_key(path){(paths,Ok(()))}
+    else{(paths.insert(path,mode),Ok(()))}
+}
+spec fn recorded<S:Entries>(paths:Table,row:Text,indexed:bool,links:bool)->(Table,Checked<S,()>){
+    if !indexed{retained::<S>(paths,row,None)}else{
+        match S::split(row,'\t'){
+            None=>(paths,Err(S::message(INVALID_ENTRY@))),
+            Some((meta,path))=>match allowed::<S>(meta,links,paths.contains_key(path)){
+                None=>(paths,Err(S::unsupported(path))),
+                Some(mode)=>retained::<S>(paths,path,Some(mode)),
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Entries: Fields {
+    type Fault;
+    fn error(s: &'static str) -> Self::Fault;
+    fn reject(path: &str) -> Self::Fault;
+    fn contains(paths: &Paths, path: &str) -> bool;
+    fn insert(paths: &mut Paths, path: &str, mode: Option<&str>);
+}
+#[cfg(not(verus_keep_ghost))]
+impl Entries for Native {
+    type Fault = Box<dyn std::error::Error>;
+    // verus-boundary dfda9fa252e06dafd03178a56ad73123f7e60efbb28c895ce9e039caaa993e3a Box the original static diagnostic using the standard error conversion.
+    fn error(s: &'static str) -> Self::Fault {
+        s.into()
+    }
+    // verus-boundary dd5a848c14ebe645802291870df1c93f393de2f28a4969b58c9333cc3ff1d3ff Preserve the original unsupported-entry diagnostic, including its unmodified path.
+    fn reject(path: &str) -> Self::Fault {
+        format!("unsupported index entry: {path}").into()
+    }
+    // verus-boundary 8819f88039112a0fddaa90944e84b8e87e28414c8a9302541c05b2743c8a0eeb Query the ordered map using borrowed, case-sensitive Git path text.
+    fn contains(paths: &Paths, path: &str) -> bool {
+        paths.contains_key(path)
+    }
+    // verus-boundary 88f285f4b9854e1eefbd701226f5c6203592f76c97fa67fe2cbc20a2bce475f2 Copy a previously absent key and its optional mode into the same native ordered map.
+    fn insert(paths: &mut Paths, path: &str, mode: Option<&str>) {
+        paths.insert(path.to_owned(), mode.map(str::to_owned));
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (final(paths).deep_view(),r)==recorded::<S>(old(paths).deep_view(),row@,indexed,links)
+))]
+fn record<S: Entries>(paths: &mut Paths, row: &str, indexed: bool, links: bool) -> Checked<S, ()> {
+    let (path, mode) = if indexed {
+        let Some((meta, path)) = S::cut(row, '\t') else {
+            return Err(S::error(INVALID_ENTRY));
+        };
+        let Some(mode) = tracked_mode::<S>(meta, links, S::contains(paths, path)) else {
+            return Err(S::reject(path));
+        };
+        (path, Some(mode))
+    } else {
+        (row, None)
+    };
+    if !valid_path::<S>(path) {
+        return Err(S::error(INVALID_PATH));
+    }
+    if indexed || !S::contains(paths, path) {
+        S::insert(paths, path, mode)
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub fn inventory(
     patterns: &[&str],
@@ -154,10 +241,10 @@ pub fn inventory(
         return Err("report workspace requires the Git checkout root".into());
     }
     let mut paths = std::collections::BTreeMap::new();
-    for tracked in [true, false] {
+    for indexed in [true, false] {
         let mut git = Command::new("git");
         git.args(["--no-optional-locks", "ls-files", "-z", "--full-name"]);
-        if tracked {
+        if indexed {
             git.arg("--stage");
         } else {
             git.args(["--others", "--exclude-standard"]);
@@ -171,21 +258,7 @@ pub fn inventory(
             return Err("git emitted an unterminated entry".into());
         }
         for row in rows.split_terminator('\0') {
-            let (path, mode) = if tracked {
-                let (meta, path) = row.split_once('\t').ok_or("invalid Git entry")?;
-                let Some(mode) =
-                    tracked_mode::<Native>(meta, allow_links, paths.contains_key(path))
-                else {
-                    return Err(format!("unsupported index entry: {path}").into());
-                };
-                (path, Some(mode.to_owned()))
-            } else {
-                (row, None)
-            };
-            if !valid_path::<Native>(path) {
-                return Err("invalid Git path".into());
-            }
-            paths.entry(path.to_owned()).or_insert(mode);
+            record::<Native>(&mut paths, row, indexed, allow_links)?;
         }
     }
     Ok(paths)
@@ -266,5 +339,46 @@ mod tests {
                 assert_eq!(tracked_mode::<Native>(&meta, links, true), None);
             }
         }
+    }
+    #[test]
+    fn tracked_metadata_and_duplicates_precede_path_validation_without_replacing_values() {
+        let mut paths = Paths::new();
+        record::<Native>(&mut paths, "100644 h 0\tA", true, false).unwrap();
+        let original = paths.clone();
+        for (row, error) in [
+            ("x", "invalid Git entry"),
+            ("100644 h 0\tA", "unsupported index entry: A"),
+            ("100755 h 0\tA", "unsupported index entry: A"),
+            ("120000 h 0\t../bad", "unsupported index entry: ../bad"),
+            ("100644 h 1\t", "unsupported index entry: "),
+            ("100644 h 0\t", "invalid Git path"),
+            ("100644 h 0\tA\tB", "invalid Git path"),
+            ("100644 h 0\t../bad", "invalid Git path"),
+        ] {
+            assert_eq!(
+                record::<Native>(&mut paths, row, true, false)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(paths, original);
+        }
+    }
+    #[test]
+    fn other_entries_preserve_the_first_mode_and_keep_case_sensitive_key_order() {
+        let mut paths = Paths::new();
+        record::<Native>(&mut paths, "120000 h 0\tz", true, true).unwrap();
+        for name in ["z", "a", "A", "a", "B", "z"] {
+            record::<Native>(&mut paths, name, false, false).unwrap()
+        }
+        assert_eq!(paths["z"].as_deref(), Some("120000"));
+        assert_eq!(paths.get("a"), Some(&None));
+        assert_eq!(
+            record::<Native>(&mut paths, "A\tB", false, true)
+                .unwrap_err()
+                .to_string(),
+            "invalid Git path"
+        );
+        assert_eq!(paths.into_keys().collect::<Vec<_>>(), ["A", "B", "a", "z"]);
     }
 }
