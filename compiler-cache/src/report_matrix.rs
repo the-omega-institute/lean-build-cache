@@ -45,6 +45,8 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn summary(shards:usize,lanes:usize)->Self;
+    fn job_summary(shards:usize,lanes:usize)->(r:Self) ensures r==Self::summary(shards,lanes);
     fn shard_count(fields:&Self::Fields)->(r:usize) ensures r==Self::object_keys(fields).len();
     fn source_matches(&self,source:&str)->(r:bool) ensures r==match self.as_name(){Some(s)=>s@==source@,None=>false};
     spec fn parsed_checkout(data:Seq<u8>)->Check<Self,Checkout<Self::Rows>>;
@@ -187,6 +189,7 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn job_summary(shards: usize, lanes: usize) -> Self;
     fn shard_count(fields: &Self::Fields) -> usize;
     fn source_matches(&self, source: &str) -> bool;
     fn decode_checkout(data: &Vec<u8>) -> Check<Self, Checkout<Self::Rows>>;
@@ -1778,6 +1781,59 @@ fn emit_matrix<V: ReportValue, C: Actions<V>>(c: &mut C, lanes: usize) -> Check<
     Ok(())
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn written_plan<V:ReportValue,C:Storage<V>+Actions<V>>(c:C,dir:C::Path,source:Text,plan:V,result:V,lanes:usize,shards:usize)
+    ->(C,Check<V,V>){
+    let (c,json)=c.serialized(plan);
+    match json{
+        Err(e)=>(c,Err(e)),
+        Ok(data)=>{
+            let (c,saved)=persisted::<V,C>(c,dir,data@,source,plan,*result.at("layout"@));
+            match saved{
+                Err(e)=>(c,Err(e)),
+                Ok(())=>{
+                    let (c,appended)=action_output::<V,C>(c,lanes);
+                    (c,match appended{Err(e)=>Err(e),Ok(())=>Ok(V::summary(shards,lanes))})
+                }
+            }
+        }
+    }
+}
+spec fn planned_checkout<V:ReportValue,C:Storage<V>+Actions<V>+CheckoutIo<V>>(c:C)->(C,Check<V,V>){
+    let (c,input)=job_input::<V,C>(c);
+    match input{
+        Err(e)=>(c,Err(e)),
+        Ok((source,dir,request))=>{
+            let (c,observations)=observed_result::<V,C>(c,request);
+            match observations{
+                Err(e)=>(c,Err(e)),
+                Ok(result)=>{
+                    let plan=result.at("plan"@);
+                    match counts(plan,source@){
+                        Err(e)=>(c,Err(e)),
+                        Ok((lanes,shards))=>written_plan::<V,C>(c,dir,source@,*plan,result,lanes,shards),
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(c),r)==planned_checkout::<V,C>(*old(c))))]
+fn checkout_plan<V: ReportValue, C: Storage<V> + Actions<V> + CheckoutIo<V>>(
+    c: &mut C,
+) -> Check<V, V> {
+    let (source, dir, input) = checkout_input::<V, _>(c)?;
+    let result = observed::<V, _>(c, input)?;
+    let plan = result.field("plan");
+    let (lanes, shards) = dimensions(plan, source.as_str())?;
+    let bytes = c.wire(plan)?;
+    persist(c, &dir, bytes.as_str(), source.as_str(), plan, &result)?;
+    emit_matrix::<V, _>(c, lanes)?;
+    Ok(V::job_summary(shards, lanes))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1791,6 +1847,10 @@ pub mod runtime {
     type Request = super::Request<Value, Rows>;
 
     impl ReportValue for Value {
+        // verus-boundary b93d45c9137274db2362bcf53fd1bf9c7b1a85c545faebe694d11b686b5d7c33 Serialize the supplied shard and lane counts in the original CLI summary.
+        fn job_summary(shards: usize, lanes: usize) -> Self {
+            json!({"shards":shards,"lanes":lanes})
+        }
         // verus-boundary 7c0935bcb5f3e3f0ecdd9a905ce7fa92d94df74229f40ecd91bf915a413c6162 Return the number of entries in the native JSON object.
         fn shard_count(fields: &Self::Fields) -> usize {
             fields.len()
@@ -2197,19 +2257,8 @@ pub mod runtime {
             write_matrix(file, indices, work)
         }
     }
-    fn checkout_plan() -> Result<Value> {
-        let (source, dir, input) = checkout_input::<Value, _>(&mut Native)?;
-        let result = observed::<Value, _>(&mut Native, input)?;
-        let plan = &result["plan"];
-        let (lanes, shards) = dimensions(plan, &source)?;
-        let bytes = Native.wire(plan)?;
-        persist(&mut Native, &dir, &bytes, &source, plan, &result)?;
-        emit_matrix::<Value, _>(&mut Native, lanes)?;
-        Ok(json!({"shards":shards,"lanes":lanes}))
-    }
-
     pub fn job() -> ExitCode {
-        output(checkout_plan())
+        output(checkout_plan::<Value, _>(&mut Native))
     }
 
     impl PlanFile<Value, &OsStr> for Native {
@@ -3718,6 +3767,71 @@ pub mod runtime {
             emit_matrix::<Value, _>(&mut w, 2).unwrap();
             assert_eq!(w.lines,b"matrix={\"lane\": []}\nhas_work=false\nmatrix={\"lane\": [0]}\nhas_work=true\nmatrix={\"lane\": [0, 1]}\nhas_work=true\n");
             assert_eq!(lane_numbers(20), (0..20).collect::<Vec<_>>());
+        }
+        #[test]
+        fn checkout_commits_the_observed_wire_plan_before_workflow_output() {
+            let mut w = Workspace::new();
+            w.output_path = Some(" out ".into());
+            let summary = checkout_plan::<Value, _>(&mut w).unwrap();
+            assert_eq!(summary, json!({"shards":2,"lanes":2}));
+            assert_eq!(
+                w.events,
+                [
+                    "capacity",
+                    "source",
+                    "RUNNER_TEMP",
+                    "stat /tmp/job",
+                    "mathlib",
+                    "targets",
+                    "git rev-parse --verify HEAD",
+                    "project",
+                    "compiler",
+                    "report",
+                    "restore",
+                    "confirm",
+                    "recover",
+                    "wire",
+                    "create",
+                    "write",
+                    "sync",
+                    "verify before",
+                    "publish",
+                    "verify after",
+                    "rename",
+                    "GITHUB_OUTPUT",
+                    "open output",
+                    "append"
+                ]
+            );
+            assert_eq!(w.data, "{\"key\":\"\\u03ba\"}\n");
+            assert_eq!(w.encoded, w.published["plan"]);
+            assert_eq!(w.published, explicit(&w.input).unwrap());
+            assert_eq!(w.lines, b"matrix={\"lane\": [0, 1]}\nhas_work=true\n");
+        }
+        #[test]
+        fn checkout_never_appends_before_rename_and_never_cleans_up_after_it() {
+            for failure in ["restore failed", "wire", "rename", "open output", "append"] {
+                let mut w = Workspace::new();
+                w.output_path = Some(" out ".into());
+                w.fail = Some(failure);
+                if failure == "restore failed" {
+                    w.recovered = None
+                }
+                assert_eq!(
+                    checkout_plan::<Value, _>(&mut w).unwrap_err().to_string(),
+                    failure
+                );
+                let called = |op: &str| w.events.iter().any(|s| s == op);
+                assert_eq!(
+                    called("create"),
+                    !matches!(failure, "restore failed" | "wire")
+                );
+                assert_eq!(
+                    called("GITHUB_OUTPUT"),
+                    matches!(failure, "open output" | "append")
+                );
+                assert_eq!(called("cleanup"), failure == "rename");
+            }
         }
     }
 }
