@@ -11,7 +11,8 @@ impl Drop for Fixture {
 
 impl Fixture {
     pub fn new(case: &str) -> Self {
-        let root = std::env::temp_dir().join(format!("lean-staged-{}-{case}", std::process::id()));
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let root = temp.join(format!("lean-staged-{}-{case}", std::process::id()));
         fs::create_dir(&root).unwrap();
         Self(root)
     }
