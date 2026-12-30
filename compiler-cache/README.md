@@ -22,7 +22,10 @@ and the artifacts needed to use it. Before import, the reader checks the ordered
 target list, file digest table and presence of mapping rows. It then asks Lake
 to verify the same targets with `--no-build`. Success requires the same mapping
 header and a nonempty collection of identical data rows, including duplicate
-counts. Data row order may differ.
+counts. Data row order may differ. This comparison uses the text lines as
+emitted by the trusted Lake writer and replay. It checks that data lines are
+present and equal. Lake supplies the JSONL format and parses it during staging
+and import.
 Lake selects the actual output locations and establishes freshness from the
 workspace inputs. Use the same pinned Lean toolchain and native build platform
 for both commands. To see output paths, run `lake --no-build -J query` with the
