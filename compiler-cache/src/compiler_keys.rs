@@ -5102,6 +5102,15 @@ pub mod runtime {
     {
         assert(failed_row::<V,S>(env,data,dir,graph,headers,order,prefix,log,e));
     }
+    spec fn completed_rows<V: KeyData, S: KeySource<V>>(
+        env: &Env, data: &V, dir: &S::Path, graph: Imports, headers: Imports,
+        order: Seq<Name>, prefix: Reads<V,S>, log: Reads<V,S>, end: V,
+    ) -> bool {
+        exists|table: TargetMap<V>|
+            #[trigger] key_rows::<V,S>(env, data, dir, graph, headers, order, prefix, log, Ok(table))
+            && end == data.with_keys(*env, table)
+    }
+
     spec fn graph_keys<V:KeyData,S:KeySource<V>>(env:&Env,data:&V,dir:&S::Path,prefix:Reads<V,S>,log:Reads<V,S>,out:KeyResult<V,(V,S::Path)>)->bool{
         match data.at("graph"@).decoded(){
             Err(e)=>prefix==log && out==Err(e),
@@ -5111,9 +5120,8 @@ pub mod runtime {
                     Err(e)=>prefix==log && out==Err(e),
                     Ok(order)=>precedence(graph.imports(),order) && order.to_set()==graph.imports().dom() && match out{
                         Err(e)=>key_rows::<V,S>(env,data,dir,graph.imports(),headers.imports(),order,prefix,log,Err(e)),
-                        Ok((end,p))=>p==*dir && exists|table:TargetMap<V>|
-                            #[trigger] key_rows::<V,S>(env,data,dir,graph.imports(),headers.imports(),order,prefix,log,Ok(table))
-                            && end==data.with_keys(*env,table),
+                        Ok((end,p))=>p==*dir && completed_rows::<V,S>(env,data,dir,
+                            graph.imports(),headers.imports(),order,prefix,log,end),
                     },
                 }
             }
@@ -5133,9 +5141,8 @@ pub mod runtime {
         ensures graph_keys::<V,S>(env, data, dir, prefix, log, Ok((data.with_keys(*env, table), *dir))),
     {
         // The table returned by build_keys witnesses the successful graph result.
-        assert(exists|rows: TargetMap<V>|
-            #[trigger] key_rows::<V,S>(env, data, dir, graph.imports(), headers.imports(), order, prefix, log, Ok(rows))
-            && data.with_keys(*env, table) == data.with_keys(*env, rows));
+        assert(completed_rows::<V,S>(env, data, dir, graph.imports(), headers.imports(),
+            order, prefix, log, data.with_keys(*env, table)));
     }
 
     spec fn keyed<V:KeyData,S:KeySource<V>>(args:Seq<S::Arg>,planning:bool,prefix:Reads<V,S>,log:Reads<V,S>,out:KeyResult<V,(V,S::Path)>)->bool{
