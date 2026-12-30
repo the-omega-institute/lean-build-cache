@@ -18,9 +18,11 @@ trureturing-compiler-publication compiler-artifact-facets restore facet_fixture 
 Use a clean workspace for the reader verification and a new scratch directory
 for each invocation. The writer also requires a new staging directory. The
 first command builds the package-qualified facets and stages the Lake mapping
-and the artifacts needed to use it. The reader checks the stage's target list
-and file digests, imports the mapping and asks Lake to verify the same targets
-with `--no-build`. It compares the replayed mappings before returning success.
+and the artifacts needed to use it. Before import, the reader checks the ordered
+target list, file digest table and presence of mapping rows. It then asks Lake
+to verify the same targets with `--no-build`. Success requires the same mapping
+header and a nonempty collection of identical data rows, including duplicate
+counts. Data row order may differ.
 Lake selects the actual output locations and establishes freshness from the
 workspace inputs. Use the same pinned Lean toolchain and native build platform
 for both commands. To see output paths, run `lake --no-build -J query` with the
