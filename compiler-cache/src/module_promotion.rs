@@ -6,6 +6,8 @@ pub(crate) mod compiler_checkpoint;
 use crate::publication_policy::{PLAN_ASSET, equal_bytes, lowercase_hex, release_metadata_size};
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (repository@ == expected@ && workflow)
@@ -133,6 +135,9 @@ fn all_confirmed(statuses: &[u8]) -> bool {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok ==> uploaded && size > 0 && digest@.len() == 64,
+    ok == (uploaded && size > 0 && digest@.len() == 64 &&
+        forall|j: int| 0 <= j < 64 ==>
+            (48 <= (#[trigger] digest@[j]) <= 57 || 97 <= digest@[j] <= 102)),
     ok ==> forall|i: int| 0 <= i < 64 ==>
         (('0' as u8) <= (#[trigger] digest@[i]) <= ('9' as u8)
          || ('a' as u8) <= digest@[i] <= ('f' as u8))
@@ -903,6 +908,285 @@ fn unit_header(magic: u32, end: u8, name: &[u8], fingerprint: &[u8]) -> bool {
     magic == 0x1f8b0808 && end == 0 && name.len() == 64 && equal_bytes(name, fingerprint)
 }
 
+// An archive may be an ordinary shard or an addressed compiler unit.
+// Keep absent and malformed cache_id distinct: only absence reuses the fingerprint.
+struct ArchiveFields<'a> {
+    digest: Option<&'a str>,
+    size: u64,
+    asset: Option<&'a str>,
+    fingerprint: Option<&'a str>,
+    version: Option<&'a str>,
+    cache_id: Option<Option<&'a str>>,
+    key: Option<&'a str>,
+}
+
+enum ArchiveSource<'a> {
+    Unit(&'a str),
+    Module(&'a str),
+}
+
+struct ArchiveRequest<'a> {
+    digest: &'a str,
+    size: u64,
+    fingerprint: Option<&'a str>,
+    source: ArchiveSource<'a>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn archive_hex(s: &str) -> bool {
+        let bytes = s.spec_bytes();
+        bytes.len() == 64 && forall|i: int| 0 <= i < 64 ==>
+            (48 <= (#[trigger] bytes[i]) <= 57 || 97 <= bytes[i] <= 102)
+    }
+
+    spec fn expected_unit<'a>(r: &ArchiveFields<'a>) -> Result<Option<&'a str>, &'static str> {
+        match r.asset {
+            None => Err("invalid asset"),
+            Some(name) => {
+                let bytes = name.spec_bytes();
+                if bytes.len() >= 14 && bytes.subrange(0, 14) == "compiler-unit-".spec_bytes() {
+                    match r.fingerprint {
+                        None => Err("invalid fingerprint"),
+                        Some(fp) => if archive_hex(fp) && bytes.len() == 85
+                            && bytes.subrange(14, 78) == fp.spec_bytes()
+                            && bytes.subrange(78, 85) == ".tar.gz".spec_bytes() {
+                            Ok(Some(fp))
+                        } else { Err("invalid compiler unit identity") },
+                    }
+                } else {
+                    match r.version {
+                        None => Err("invalid version"),
+                        Some(v) => if v@ == "actions-cache"@ {
+                            Err("missing compiler unit fingerprint")
+                        } else { Ok(None) },
+                    }
+                }
+            },
+        }
+    }
+
+    spec fn expected_request<'a>(r: &ArchiveFields<'a>) -> Result<ArchiveRequest<'a>, &'static str> {
+        match r.digest {
+            None => Err("invalid sha256"),
+            Some(digest) => if r.size == 0 || !archive_hex(digest) {
+                Err("invalid compiler download address")
+            } else {
+                match expected_unit(r) {
+                    Err(e) => Err(e),
+                    Ok(fp) => match r.version {
+                        None => Err("invalid version"),
+                        Some(v) => if v@ == "actions-cache"@ {
+                            match fp {
+                                None => Err("missing compiler unit fingerprint"),
+                                Some(name) => match r.cache_id.unwrap_or(Some(name)) {
+                                    None => Err("invalid cache_id"),
+                                    Some(id) => if archive_hex(id) {
+                                        Ok(ArchiveRequest { digest, size: r.size, fingerprint: fp,
+                                            source: ArchiveSource::Unit(id) })
+                                    } else { Err("invalid compiler cache ID") },
+                                }
+                            }
+                        } else {
+                            match r.key {
+                                None => Err("invalid key"),
+                                Some(key) => Ok(ArchiveRequest { digest, size: r.size,
+                                    fingerprint: fp, source: ArchiveSource::Module(key) }),
+                            }
+                        },
+                    },
+                }
+            },
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == expected_unit(r)))]
+fn archive_identity<'a>(r: &ArchiveFields<'a>) -> Result<Option<&'a str>, &'static str> {
+    let asset = r.asset.ok_or("invalid asset")?.as_bytes();
+    if asset.len() >= 14 && equal_bytes(&asset[..14], "compiler-unit-".as_bytes()) {
+        let fp = r.fingerprint.ok_or("invalid fingerprint")?;
+        if !lowercase_hex(fp.as_bytes(), 64)
+            || asset.len() != 85
+            || !equal_bytes(&asset[14..78], fp.as_bytes())
+            || !equal_bytes(&asset[78..85], ".tar.gz".as_bytes())
+        {
+            return Err("invalid compiler unit identity");
+        }
+        Ok(Some(fp))
+    } else if r.version.ok_or("invalid version")? == "actions-cache" {
+        Err("missing compiler unit fingerprint")
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == expected_request(r)))]
+fn archive_request<'a>(r: &ArchiveFields<'a>) -> Result<ArchiveRequest<'a>, &'static str> {
+    let digest = r.digest.ok_or("invalid sha256")?;
+    if !receipt_metadata(true, r.size, digest.as_bytes()) {
+        return Err("invalid compiler download address");
+    }
+    let fingerprint = archive_identity(r)?;
+    let source = if r.version.ok_or("invalid version")? == "actions-cache" {
+        let fp = fingerprint.ok_or("missing compiler unit fingerprint")?;
+        let id = r.cache_id.unwrap_or(Some(fp)).ok_or("invalid cache_id")?;
+        if !lowercase_hex(id.as_bytes(), 64) {
+            return Err("invalid compiler cache ID");
+        }
+        ArchiveSource::Unit(id)
+    } else {
+        ArchiveSource::Module(r.key.ok_or("invalid key")?)
+    };
+    Ok(ArchiveRequest { digest, size: r.size, fingerprint, source })
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == if magic == 0x1f8b0808 && end == 0 && name@.len() == 64 && name@ == fp@ {
+        Ok(())
+    } else { Err("compiler unit header differs from requested inputs") }
+))]
+fn archive_header(magic: u32, end: u8, name: &[u8], fp: &[u8]) -> Result<(), &'static str> {
+    if !unit_header(magic, end, name, fp) {
+        return Err("compiler unit header differs from requested inputs");
+    }
+    Ok(())
+}
+
+// The address is checked before any transport. The optional read is the
+// existing module_hit operation: it includes verification of "archive".
+// A Release read always targets a different file, even after an SDK failure.
+type WorkerOutput<E> = Result<Option<(&'static str, &'static str)>, E>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    trait ArchiveIo: Sized {
+        type Error;
+        spec fn failure(message: &str) -> Self::Error;
+        spec fn unit(self, id: &str, digest: &str, size: u64, file: &str) -> (Self, Result<bool, Self::Error>);
+        spec fn optional(self, key: &str, digest: &str, size: u64, file: &str) -> (Self, bool);
+        spec fn released(self, file: &str) -> (Self, Result<(), Self::Error>);
+        spec fn verified(self, file: &str, size: u64, digest: &str) -> (Self, Result<bool, Self::Error>);
+        spec fn checked(self, file: &str, fp: &str) -> (Self, Result<(), Self::Error>);
+
+        fn error(message: &'static str) -> (e: Self::Error)
+            ensures e == Self::failure(message);
+        fn get_unit(&mut self, id: &str, digest: &str, size: u64, file: &str) -> (r: Result<bool, Self::Error>)
+            ensures (*final(self), r) == old(self).unit(id, digest, size, file);
+        fn module_hit(&mut self, key: &str, digest: &str, size: u64, file: &str) -> (hit: bool)
+            ensures (*final(self), hit) == old(self).optional(key, digest, size, file);
+        fn fetch(&mut self, file: &str) -> (r: Result<(), Self::Error>)
+            ensures (*final(self), r) == old(self).released(file);
+        fn verify(&mut self, file: &str, size: u64, digest: &str) -> (r: Result<bool, Self::Error>)
+            ensures (*final(self), r) == old(self).verified(file, size, digest);
+        fn header(&mut self, file: &str, fp: &str) -> (r: Result<(), Self::Error>)
+            ensures (*final(self), r) == old(self).checked(file, fp);
+    }
+
+    spec fn complete_archive<I: ArchiveIo>(
+        io: I, fp: Option<&str>, transport: &'static str, file: &'static str,
+    ) -> (I, WorkerOutput<I::Error>) {
+        match fp {
+            None => (io, Ok(Some((transport, file)))),
+            Some(name) => {
+                let (after, status) = io.checked(file, name);
+                (after, match status {
+                    Err(e) => Err(e),
+                    Ok(()) => Ok(Some((transport, file))),
+                })
+            }
+        }
+    }
+
+    spec fn verified_archive<I: ArchiveIo>(
+        io: I, req: ArchiveRequest, transport: &'static str, file: &'static str, invalid: &'static str,
+    ) -> (I, WorkerOutput<I::Error>) {
+        let (after, checked) = io.verified(file, req.size, req.digest);
+        match checked {
+            Err(e) => (after, Err(e)),
+            Ok(false) => (after, Err(I::failure(invalid))),
+            Ok(true) => complete_archive(after, req.fingerprint, transport, file),
+        }
+    }
+
+    spec fn expected_archive<I: ArchiveIo>(io: I, row: &ArchiveFields) -> (I, WorkerOutput<I::Error>) {
+        match expected_request(row) {
+            Err(message) => (io, Err(I::failure(message))),
+            Ok(req) => match req.source {
+                ArchiveSource::Unit(id) => {
+                    let (after, result) = io.unit(id, req.digest, req.size, "archive");
+                    match result {
+                        Err(e) => (after, Err(e)),
+                        Ok(false) => (after, Ok(None)),
+                        Ok(true) => verified_archive(after, req, "actions-cache", "archive",
+                            "invalid compiler cache payload"),
+                    }
+                }
+                ArchiveSource::Module(key) => {
+                    let (after, hit) = io.optional(key, req.digest, req.size, "archive");
+                    if hit {
+                        complete_archive(after, req.fingerprint, "actions-cache", "archive")
+                    } else {
+                        let (fetched, result) = after.released("release");
+                        match result {
+                            Err(e) => (fetched, Err(e)),
+                            Ok(()) => verified_archive(fetched, req, "github-release", "release",
+                                "invalid compiler release payload"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ArchiveIo: Sized {
+    type Error;
+    fn error(message: &'static str) -> Self::Error;
+    fn get_unit(&mut self, id: &str, digest: &str, size: u64, file: &str) -> Result<bool, Self::Error>;
+    fn module_hit(&mut self, key: &str, digest: &str, size: u64, file: &str) -> bool;
+    fn fetch(&mut self, file: &str) -> Result<(), Self::Error>;
+    fn verify(&mut self, file: &str, size: u64, digest: &str) -> Result<bool, Self::Error>;
+    fn header(&mut self, file: &str, fp: &str) -> Result<(), Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io), out) == expected_archive(*old(io), row),
+))]
+fn read_worker_archive<I: ArchiveIo>(row: &ArchiveFields<'_>, io: &mut I) -> WorkerOutput<I::Error> {
+    let req = match archive_request(row) {
+        Ok(req) => req,
+        Err(message) => return Err(I::error(message)),
+    };
+    let mut transport = "actions-cache";
+    let mut payload = "archive";
+    match req.source {
+        ArchiveSource::Unit(id) => {
+            if !io.get_unit(id, req.digest, req.size, payload)? {
+                return Ok(None);
+            }
+            if !io.verify(payload, req.size, req.digest)? {
+                return Err(I::error("invalid compiler cache payload"));
+            }
+        }
+        ArchiveSource::Module(key) => {
+            if !io.module_hit(key, req.digest, req.size, payload) {
+                payload = "release";
+                io.fetch(payload)?;
+                if !io.verify(payload, req.size, req.digest)? {
+                    return Err(I::error("invalid compiler release payload"));
+                }
+                transport = "github-release";
+            }
+        }
+    }
+    if let Some(fp) = req.fingerprint {
+        io.header(payload, fp)?;
+    }
+    Ok(Some((transport, payload)))
+}
+
 // A duplicate name is an error even when the two GitHub rows are identical.
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -1100,6 +1384,16 @@ fn module_put_failed<P: FnOnce() -> bool>(flag: Option<&str>, put: P) -> bool {
 }
 
 // The optional module cache cannot supply a trusted archive on its own.
+#[cfg_attr(verus_keep_ghost, verus_spec(enabled => ensures
+    enabled == (flag is Some && flag->Some_0@ == "1"@)
+))]
+fn module_cache_enabled(flag: Option<&str>) -> bool {
+    match flag {
+        Some(v) => v == "1",
+        None => false,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(hit =>
     requires fetch.requires(()), valid_archive.requires(()),
     ensures hit ==> enabled && fetch.ensures((), true) && valid_archive.ensures((), true),
@@ -1111,6 +1405,13 @@ fn module_hit<G: FnOnce() -> bool, V: FnOnce() -> bool>(
     valid_archive: V,
 ) -> bool {
     enabled && fetch() && valid_archive()
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(hit => ensures
+    hit == (verified == Ok::<bool, E>(true))
+))]
+fn optional_payload<E>(verified: Result<bool, E>) -> bool {
+    matches!(verified, Ok(true))
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(seconds => ensures
@@ -4083,19 +4384,17 @@ pub mod runtime {
         })
     }
 
+    // verus-boundary 57f019773b4157e873ce36e57709c494d5997b674fe519464eb4dccf72ceac47 Read exactly 75 bytes from the file and pass the big-endian magic, terminator and name bytes to archive_header.
     fn check_unit_header(path: &std::path::Path, fp: &str) -> Result<()> {
         use std::io::Read;
         let mut header = [0u8; 75];
         fs::File::open(path)?.read_exact(&mut header)?;
-        if !unit_header(
+        Ok(archive_header(
             u32::from_be_bytes(header[..4].try_into()?),
             header[74],
             &header[10..74],
             fp.as_bytes(),
-        ) {
-            return Err("compiler unit header differs from requested inputs".into());
-        }
-        Ok(())
+        )?)
     }
 
     pub(crate) struct ArchivePlan {
@@ -4120,84 +4419,383 @@ pub mod runtime {
         })
     }
 
-    fn archive_unit(row: &Value) -> Result<Option<&str>> {
-        let asset = field(row, "asset")?;
-        if asset.starts_with("compiler-unit-") {
-            let fp = field(row, "fingerprint")?;
-            if !lowercase_hex(fp.as_bytes(), 64) || asset != format!("compiler-unit-{fp}.tar.gz") {
-                return Err("invalid compiler unit identity".into());
-            }
-            Ok(Some(fp))
-        } else if field(row, "version")? == "actions-cache" {
-            Err("missing compiler unit fingerprint".into())
-        } else {
-            Ok(None)
+    // verus-boundary d1fde86284e4070c61bb91bc247be324a4f5437fd2828c2c5c2b4efe496e27b6 Project serde_json values into borrowed fields without conflating absent and malformed cache_id values.
+    fn archive_fields(row: &Value) -> ArchiveFields<'_> {
+        ArchiveFields {
+            digest: row["sha256"].as_str(),
+            size: row["bytes"].as_u64().unwrap_or(0),
+            asset: row["asset"].as_str(),
+            fingerprint: row["fingerprint"].as_str(),
+            version: row["version"].as_str(),
+            cache_id: row.get("cache_id").map(Value::as_str),
+            key: row["key"].as_str(),
         }
     }
 
+    // verus-boundary da3a370a1f57ca84df556729657e625aaf352bde484c1e81f9432aa4a5bb3d19 Decode the JSON receipt and box the exact error returned by archive_identity.
+    fn archive_unit(row: &Value) -> Result<Option<&str>> {
+        Ok(archive_identity(&archive_fields(row))?)
+    }
+
+    struct WorkerFiles<'a, A, U, M, R> {
+        row: &'a Value,
+        scratch: &'a Scratch,
+        enabled: A,
+        unit: U,
+        module: M,
+        release: R,
+    }
+
+    impl<A, U, M, R> ArchiveIo for WorkerFiles<'_, A, U, M, R>
+    where
+        A: Fn() -> bool,
+        U: Fn(&str, &str, u64, &std::path::Path) -> Result<bool>,
+        M: Fn(&str, &str, &std::path::Path) -> bool,
+        R: Fn(&Value, &std::path::Path) -> Result<()>,
+    {
+        type Error = Box<dyn Error>;
+
+        // verus-boundary 1bc6a257f94b6d766ac17cc6dfd00d3adf49749a30cbdf56ac6dc73fdf1499e5 Convert the diagnostic selected by read_worker_archive into the runtime boxed error.
+        fn error(message: &'static str) -> Self::Error {
+            message.into()
+        }
+
+        // verus-boundary 3daf61186bf1ffc7f221240e47ddcd06b7290f8f829f1835fee8da6a72802a28 Join the selected scratch path and invoke the unit GET callback with its original address and size.
+        fn get_unit(&mut self, id: &str, digest: &str, size: u64, file: &str) -> Result<bool> {
+            (self.unit)(id, digest, size, &self.scratch.0.join(file))
+        }
+
+        // verus-boundary 954f889de3007f976a800e662c0f2c242d3509655a33b6a3e466829c1d4d9f0c Supply the environment, optional GET and streaming file verification callbacks to module_hit and optional_payload.
+        fn module_hit(&mut self, key: &str, digest: &str, size: u64, file: &str) -> bool {
+            let path = self.scratch.0.join(file);
+            module_hit(
+                (self.enabled)(),
+                || (self.module)(key, digest, &path),
+                || optional_payload(verified_payload(&path, size, digest)),
+            )
+        }
+
+        // verus-boundary 38fd34601f972228af2199ce64395335da9ff1385d3bfbf0372d52e5fcace61a Forward the original JSON row and the selected scratch path to the Release transport.
+        fn fetch(&mut self, file: &str) -> Result<()> {
+            (self.release)(self.row, &self.scratch.0.join(file))
+        }
+
+        // verus-boundary d4e7916dff9aea51d061b2e29004a2f700e8fadb39cdc79abf84b8fc58eed02f Resolve the scratch file and invoke verified_payload for its metadata and streamed digest.
+        fn verify(&mut self, file: &str, size: u64, digest: &str) -> Result<bool> {
+            verified_payload(&self.scratch.0.join(file), size, digest)
+        }
+
+        // verus-boundary 27c03868b21241e37222755632f4c37d4b8dedb3f821fef0b223ab57a624eab0 Open the selected scratch file through check_unit_header with the requested fingerprint.
+        fn header(&mut self, file: &str, fp: &str) -> Result<()> {
+            check_unit_header(&self.scratch.0.join(file), fp)
+        }
+    }
+
+    // verus-boundary f60c747c9656fa15c54e8c3d1bd1b5473d1ea806cf56fd06e27c346ddeecc40d Adapt serde_json and the native transport callbacks to read_worker_archive and return its selected filesystem path.
+    fn worker_archive_with(
+        row: &Value,
+        scratch: &Scratch,
+        enabled: impl Fn() -> bool,
+        unit: impl Fn(&str, &str, u64, &std::path::Path) -> Result<bool>,
+        module: impl Fn(&str, &str, &std::path::Path) -> bool,
+        release: impl Fn(&Value, &std::path::Path) -> Result<()>,
+    ) -> Result<Option<(&'static str, PathBuf)>> {
+        let mut io = WorkerFiles { row, scratch, enabled, unit, module, release };
+        Ok(read_worker_archive(&archive_fields(row), &mut io)?
+            .map(|(source, file)| (source, scratch.0.join(file))))
+    }
+
+    // verus-boundary 7810cd615698fdaabdeabe63e7391002042436ad165f1c08b229316d9e0b6aeb Wire the process environment, cache_get, SDK or original child exit status and Catalogs to the archive reader.
     fn worker_archive(row: &Value, scratch: &Scratch) -> Result<Option<(&'static str, PathBuf)>> {
-        let digest = field(row, "sha256")?;
-        let size = row["bytes"].as_u64().unwrap_or(0);
-        if !receipt_metadata(true, size, digest.as_bytes()) {
-            return Err("invalid compiler download address".into());
+        worker_archive_with(
+            row,
+            scratch,
+            || module_cache_enabled(env::var("LEAN_MODULE_ACTIONS_CACHE").ok().as_deref()),
+            |id, digest, size, file| cache_get("unit", id, digest, size, scratch, file),
+            |key, digest, file| {
+                cache_call(
+                    BOUND_CACHE,
+                    || checkpoint_sdk::runtime::module_get(key, digest, file).is_ok(),
+                    || {
+                        Command::new("node")
+                            .args([
+                                ".github/actions/lean-cache-shards/run.mjs",
+                                "module-get",
+                                key,
+                                digest,
+                            ])
+                            .arg(file)
+                            .output()
+                            .is_ok_and(|out| out.status.success())
+                    },
+                )
+            },
+            |receipt, payload| Catalogs::default().fetch_compiler(receipt, payload),
+        )
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_optional_cache_and_release() -> Result<()> {
+        use std::{cell::RefCell, io::Write};
+        assert!(module_cache_enabled(Some("1")));
+        for flag in [None, Some("true"), Some("1 ")] {
+            assert!(!module_cache_enabled(flag));
         }
-        let unit_fp = archive_unit(row)?;
-        let file = scratch.0.join("archive");
-        let mut transport = "actions-cache";
-        let mut payload = file.clone();
-        if field(row, "version")? == "actions-cache" {
-            let fp = unit_fp.ok_or("missing compiler unit fingerprint")?;
-            let id = match row.get("cache_id") {
-                Some(_) => field(row, "cache_id")?,
-                None => fp,
-            };
-            if !lowercase_hex(id.as_bytes(), 64) {
-                return Err("invalid compiler cache ID".into());
-            }
-            if !cache_get("unit", id, digest, size, scratch, &file)? {
-                return Ok(None);
-            }
-            if !verified_payload(&file, size, digest)? {
-                return Err("invalid compiler cache payload".into());
-            }
-        } else {
-            let key = field(row, "key")?;
-            let cached = module_hit(
-                env::var("LEAN_MODULE_ACTIONS_CACHE").as_deref() == Ok("1"),
-                || {
-                    cache_call(
-                        BOUND_CACHE,
-                        || checkpoint_sdk::runtime::module_get(key, digest, &file).is_ok(),
-                        || {
-                            Command::new("node")
-                                .args([
-                                    ".github/actions/lean-cache-shards/run.mjs",
-                                    "module-get",
-                                    key,
-                                    digest,
-                                ])
-                                .arg(&file)
-                                .output()
-                                .is_ok_and(|out| out.status.success())
-                        },
-                    )
+        let tag = format!("lean-modules-{}-part-2", "a".repeat(40));
+        let digest = sha(b"good");
+        let row = json!({"version":tag,"asset":"shard.tar.gz","key":"original-key",
+            "bytes":4,"sha256":digest});
+        assert_eq!(archive_unit(&row)?, None);
+        // An unsuccessful GET can leave a partial or even a complete archive.
+        // An exit-zero GET can also leave no file, a short file or wrong bytes.
+        for (enabled, code, cached, released, expected) in [
+            (true, 0, "good", "", "actions-cache"),
+            (false, 0, "", "good", "github-release"),
+            (true, 4, "go", "good", "github-release"),
+            (true, 5, "go", "good", "github-release"),
+            (true, 5, "good", "good", "github-release"),
+            (true, 0, "", "good", "github-release"),
+            (true, 0, "go", "good", "github-release"),
+            (true, 0, "evil", "good", "github-release"),
+            (true, 5, "good", "evil", "invalid compiler release payload"),
+            (true, 4, "good", "go", "invalid compiler release payload"),
+            (true, 4, "good", "", "release unavailable"),
+        ] {
+            let scratch = Scratch::named(&env::temp_dir(), "archive-optional")?;
+            let calls = RefCell::new(Vec::new());
+            let result = worker_archive_with(
+                &row,
+                &scratch,
+                || enabled,
+                |_, _, _, _| panic!("unexpected unit GET"),
+                |key, actual, file| {
+                    calls.borrow_mut().push("module-get");
+                    assert_eq!((key, actual), ("original-key", digest.as_str()));
+                    assert_eq!(file, scratch.0.join("archive"));
+                    if !cached.is_empty() {
+                        fs::write(file, cached).unwrap();
+                    }
+                    code == 0
                 },
-                || verified_payload(&file, size, digest).unwrap_or(false),
+                |owner, file| {
+                    calls.borrow_mut().push("release");
+                    assert_eq!(owner, &row);
+                    assert_eq!(owner["version"], tag);
+                    assert_eq!(file, scratch.0.join("release"));
+                    if released.is_empty() {
+                        return Err("release unavailable".into());
+                    }
+                    fs::File::create_new(file)?.write_all(released.as_bytes())?;
+                    Ok(())
+                },
             );
-            if !cached {
-                // A failed optional cache read may leave a partial archive.
-                payload = scratch.0.join("release");
-                Catalogs::default().fetch_compiler(row, &payload)?;
-                if !verified_payload(&payload, size, digest)? {
-                    return Err("invalid compiler release payload".into());
+            if expected == "actions-cache" {
+                assert_eq!(*calls.borrow(), ["module-get"]);
+                assert_eq!(result?, Some((expected, scratch.0.join("archive"))));
+            } else {
+                if enabled {
+                    assert_eq!(*calls.borrow(), ["module-get", "release"]);
+                } else {
+                    assert_eq!(*calls.borrow(), ["release"]);
                 }
-                transport = "github-release";
+                if expected == "github-release" {
+                    assert_eq!(result?, Some((expected, scratch.0.join("release"))));
+                } else {
+                    assert_eq!(result.unwrap_err().to_string(), expected);
+                }
+            }
+            if !cached.is_empty() {
+                assert_eq!(fs::read(scratch.0.join("archive"))?, cached.as_bytes());
             }
         }
-        if let Some(fp) = unit_fp {
-            check_unit_header(&payload, fp)?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_unit_and_catalog_status() -> Result<()> {
+        let fp = "a".repeat(64);
+        let id = "b".repeat(64);
+        let mut bytes = [0u8; 75];
+        bytes[..4].copy_from_slice(&0x1f8b0808u32.to_be_bytes());
+        bytes[10..74].copy_from_slice(fp.as_bytes());
+        let digest = sha(&bytes);
+        for code in [0, 4, 5] {
+            let scratch = Scratch::named(&env::temp_dir(), "archive-status")?;
+            let get = |file: &std::path::Path| {
+                get_with_retry(
+                    |_, payload, _| {
+                        fs::write(payload, bytes)?;
+                        get_exit(Some(code), || "GET failed: 5".into()).map(Some)
+                    },
+                    &scratch,
+                    file,
+                    Instant::now() + Duration::from_secs(60),
+                    Duration::from_secs(60),
+                )
+            };
+            let catalog = scratch.0.join("catalog");
+            let received = catalog_bytes(
+                &digest,
+                75,
+                || get(&catalog),
+                || Ok(fs::metadata(&catalog)?.len()),
+                || Ok(fs::read(&catalog)?),
+                |data| sha(data),
+                |message| message.into(),
+            );
+            match code {
+                0 => assert_eq!(received?, Some(bytes.to_vec())),
+                4 => assert_eq!(received?, None),
+                _ => assert_eq!(received.unwrap_err().to_string(), "GET failed: 5"),
+            }
+            assert_eq!(catalog.exists(), code == 0);
+            let mut row = json!({"version":"actions-cache","fingerprint":fp,
+                "asset":format!("compiler-unit-{fp}.tar.gz"),"bytes":75,"sha256":digest});
+            for address in [&fp, &id] {
+                if address == &id {
+                    row["cache_id"] = json!(id);
+                }
+                let file = scratch.0.join("archive");
+                let result = worker_archive_with(
+                    &row,
+                    &scratch,
+                    || panic!("unexpected module cache lookup"),
+                    |actual, hash, size, path| {
+                        assert_eq!(
+                            (actual, hash, size),
+                            (address.as_str(), digest.as_str(), 75)
+                        );
+                        assert_eq!(path, file);
+                        get(path)
+                    },
+                    |_, _, _| panic!("unexpected module GET"),
+                    |_, _| panic!("no Release fallback for units"),
+                );
+                match code {
+                    0 => {
+                        assert_eq!(result?, Some(("actions-cache", file.clone())));
+                        assert_eq!(fs::read(&file)?, bytes);
+                        fs::remove_file(file)?;
+                    }
+                    4 => assert_eq!(result?, None),
+                    _ => assert_eq!(result.unwrap_err().to_string(), "GET failed: 5"),
+                }
+                assert!(!scratch.0.join("archive").exists());
+            }
         }
-        Ok(Some((transport, payload)))
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_first_error_and_header() -> Result<()> {
+        let fp = "a".repeat(64);
+        let asset = format!("compiler-unit-{fp}.tar.gz");
+        let scratch = Scratch::named(&env::temp_dir(), "archive-header")?;
+        let mut row = json!({});
+        for (update, message) in [
+            (json!({}), "invalid sha256"),
+            (
+                json!({"sha256":"bad","bytes":75}),
+                "invalid compiler download address",
+            ),
+            (
+                json!({"sha256":fp,"bytes":0}),
+                "invalid compiler download address",
+            ),
+            (json!({"bytes":75}), "invalid asset"),
+            (json!({"asset":"compiler-unit-错"}), "invalid fingerprint"),
+            (json!({"fingerprint":fp}), "invalid compiler unit identity"),
+            (json!({"asset":asset}), "invalid version"),
+            (json!({"version":"release"}), "invalid key"),
+            (
+                json!({"version":"actions-cache","asset":"shard"}),
+                "missing compiler unit fingerprint",
+            ),
+            (json!({"asset":asset,"cache_id":null}), "invalid cache_id"),
+            (
+                json!({"cache_id":"A".repeat(64)}),
+                "invalid compiler cache ID",
+            ),
+        ] {
+            row.as_object_mut()
+                .unwrap()
+                .extend(update.as_object().unwrap().clone());
+            let err = worker_archive_with(
+                &row,
+                &scratch,
+                || panic!(),
+                |_, _, _, _| panic!(),
+                |_, _, _| panic!(),
+                |_, _| panic!(),
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), message);
+        }
+        assert_eq!(archive_unit(&row)?, Some(fp.as_str()));
+        row.as_object_mut().unwrap().remove("cache_id");
+        let mut header = [0u8; 75];
+        header[..4].copy_from_slice(&0x1f8b0808u32.to_be_bytes());
+        header[10..74].copy_from_slice(fp.as_bytes());
+        for offset in [0, 10, 74] {
+            let mut bad = header;
+            bad[offset] ^= 1;
+            for same_digest in [false, true] {
+                row["sha256"] = json!(sha(if same_digest { &bad } else { &header }));
+                let error = worker_archive_with(
+                    &row,
+                    &scratch,
+                    || panic!(),
+                    |_, _, _, path| {
+                        fs::write(path, bad)?;
+                        Ok(true)
+                    },
+                    |_, _, _| panic!(),
+                    |_, _| panic!(),
+                )
+                .unwrap_err();
+                let expected = if same_digest {
+                    "compiler unit header differs from requested inputs"
+                } else {
+                    "invalid compiler cache payload"
+                };
+                assert_eq!(error.to_string(), expected);
+            }
+        }
+        // A verified module payload is final. A bad header cannot cause a second GET.
+        row["version"] = json!(format!("lean-modules-{}", "a".repeat(40)));
+        row["key"] = json!("unit");
+        row["bytes"] = json!(74);
+        row["sha256"] = json!(sha(&header[..74]));
+        for hit in [true, false] {
+            let err = worker_archive_with(
+                &row,
+                &scratch,
+                || true,
+                |_, _, _, _| panic!(),
+                |_, _, file| {
+                    if hit {
+                        fs::write(file, &header[..74]).unwrap();
+                    } else {
+                        // The stale cache path has a complete header. Only the Release is short.
+                        fs::write(file, header).unwrap();
+                    }
+                    hit
+                },
+                |_, file| {
+                    assert!(!hit);
+                    Ok(fs::write(file, &header[..74])?)
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn plugin_paths(name: &str, root: &str, portable: bool) -> BTreeSet<String> {
