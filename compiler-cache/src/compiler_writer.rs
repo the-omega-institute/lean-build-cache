@@ -288,7 +288,7 @@ fn persist_plan<'a, I: Writer<'a>>(
 }
 
 use crate::compiler_recovery::{Catalog, CatalogIter, units};
-use crate::staged_compiler::ReleaseRow;
+use crate::staged_compiler::{JsonShape, ReleaseRow};
 
 type Seen<'a> = std::collections::BTreeSet<&'a str>;
 type Built<V, T> = Result<T, <V as Catalog>::Fault>;
@@ -500,13 +500,295 @@ fn catalog<V: Manifest + for<'a> CatalogIter<'a>>(plan: &V) -> Built<V, Option<V
     Ok(Some(doc.serialize_catalog()?))
 }
 
+type Work = Vec<(u64, String)>;
+
+struct Groups<V: ReleaseRow> {
+    groups: V::Assets,
+    partials: V::Assets,
+    missing: Work,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Shard:Manifest {
+    spec fn count(&self)->Option<u64>;
+    fn size(&self)->(n:Option<u64>) ensures n==self.count();
+    fn identical(&self,row:&Self)->(yes:bool) ensures yes==self.equal_json(row);
+}
+
+spec fn weight_of<V:Shard>(members:Seq<V>,name:Key,targets:&V,sizes:&V,total:u64)->Built<V,u64>
+    decreases members.len()
+{
+    if members.len()==0 {Ok(total)}
+    else {match members[0].text(){
+        None=>Err(V::message("invalid shard member"@)),
+        Some(member)=>{
+            let owner=targets.field(member@).field("shard"@).text();
+            if !(owner matches Some(s) && s@==name) {Err(V::message("wrong compiler shard owner"@))}
+            else {match sizes.field(member@).count(){
+                None=>Err(V::message("missing compiler size"@)),
+                Some(bytes)=>if total+bytes>u64::MAX {Err(V::message("compiler weight overflow"@))}
+                    else{weight_of(members.drop_first(),name,targets,sizes,(total+bytes) as u64)},
+            }}
+        }
+    }}
+}
+
+spec fn accounted<V:Shard>(rows:Items<V>,shards:&V)->bool decreases rows.len(){
+    rows.len()==0 || (shards.item(rows[0].0@).is_some() && accounted(rows.drop_first(),shards))
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Shard: Manifest {
+    fn size(&self) -> Option<u64>;
+    fn identical(&self, row: &Self) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==weight_of(members@,name@,targets,sizes,0)))]
+fn weight<V: Shard>(members: &[V], name: &str, targets: &V, sizes: &V) -> Built<V, u64> {
+    let mut total = 0u64;
+    let mut rest = members;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant weight_of(rest@,name@,targets,sizes,total)==weight_of(members@,name@,targets,sizes,0),
+        decreases rest.len(),
+    ))]
+    loop {
+        let Some((value, more)) = rest.split_first() else { return Ok(total); };
+        let Some(member) = value.string() else {
+            return Err(V::error("invalid shard member"));
+        };
+        let target = Catalog::get_field(targets, member);
+        if Catalog::get_field(target, "shard").string() != Some(name) {
+            return Err(V::error("wrong compiler shard owner"));
+        }
+        let Some(size) = Catalog::get_field(sizes, member).size() else {
+            return Err(V::error("missing compiler size"));
+        };
+        let Some(next) = total.checked_add(size) else {
+            return Err(V::error("compiler weight overflow"));
+        };
+        total = next;
+        rest = more;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==match existing.entries(){
+        None=>Err(V::message("missing compiler receipts"@)),
+        Some(rows)=>if accounted(rows,shards){Ok(())}else{Err(V::message("unknown inherited group"@))},
+    },
+))]
+fn known_groups<'a, V: Shard + CatalogIter<'a>>(existing: &'a V, shards: &V) -> Built<V, ()> {
+    let Some(mut it) = existing.iter_rows() else {
+        return Err(V::error("missing compiler receipts"));
+    };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant existing.entries() is Some,
+            accounted(existing.entries().unwrap(),shards)==accounted(V::remaining(&it),shards),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((name, _)) = V::next(&mut it) else { return Ok(()); };
+        if !shards.has_field(name.as_str()) {
+            return Err(V::error("unknown inherited group"));
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Assigned<V> = (Table<V>,Table<V>,Seq<(u64,String)>);
+
+spec fn group_rows<V:Shard>(
+    rows:Items<V>,targets:&V,sizes:&V,base:&V,existing:&V,state:Assigned<V>,
+)->Built<V,Assigned<V>> decreases rows.len(){
+    if rows.len()==0 {Ok(state)}
+    else {
+        let (name,row)=rows[0];
+        let members=row.field("members"@);
+        match members.list(){
+            None=>Err(V::message("missing shard members"@)),
+            Some(list)=>match weight_of(list@,name@,targets,sizes,0){
+                Err(e)=>Err(e),
+                Ok(size)=>{
+                    let (all,partial,missing)=state;
+                    let (more,waiting)=match existing.item(name@){
+                        None=>(partial,missing.push((size,*name))),
+                        Some(receipt)=>if base.field(name@).equal_json(receipt) {(partial,missing)}
+                            else{(partial.insert(name@,*receipt),missing)},
+                    };
+                    group_rows(rows.drop_first(),targets,sizes,base,existing,
+                        (all.insert(name@,*members),more,waiting))
+                },
+            },
+        }
+    }
+}
+
+spec fn grouped<'a,V:Shard+CatalogIter<'a>>(
+    shards:&'a V,existing:&'a V,targets:&V,sizes:&V,base:&V,
+)->Built<V,Assigned<V>> {
+    match shards.entries(){
+        None=>Err(V::message("missing compiler shards"@)),
+        Some(rows)=>match existing.entries(){
+            None=>Err(V::message("missing compiler receipts"@)),
+            Some(prior)=>if !accounted(prior,shards){Err(V::message("unknown inherited group"@))}
+                else{group_rows(rows,targets,sizes,base,existing,(Map::empty(),Map::empty(),Seq::empty()))},
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    grouped(shards,existing,targets,sizes,base)==match out {
+        Err(e)=>Err(e),Ok(g)=>Ok((V::table(&g.groups),V::table(&g.partials),g.missing@)),
+    },
+))]
+fn collect_groups<'a, V: Shard + CatalogIter<'a>>(
+    shards: &'a V, existing: &'a V, targets: &V, sizes: &V, base: &V,
+) -> Built<V, Groups<V>> {
+    let Some(mut it) = shards.iter_rows() else {
+        return Err(V::error("missing compiler shards"));
+    };
+    known_groups(existing, shards)?;
+    let mut groups = V::new_assets();
+    let mut partials = V::new_assets();
+    let mut missing = Vec::new();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant grouped(shards,existing,targets,sizes,base)==group_rows(
+            V::remaining(&it),targets,sizes,base,existing,(V::table(&groups),V::table(&partials),missing@)),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((name, shard)) = V::next(&mut it) else {
+            return Ok(Groups { groups, partials, missing });
+        };
+        let members = Catalog::get_field(shard, "members");
+        let Some(list) = members.array() else {
+            return Err(V::error("missing shard members"));
+        };
+        let size = weight(list, name.as_str(), targets, sizes)?;
+        V::register(&mut groups, name.as_str(), members);
+        if let Some(receipt) = existing.member(name.as_str()) {
+            if !Catalog::get_field(base, name.as_str()).identical(receipt) {
+                V::register(&mut partials, name.as_str(), receipt);
+            }
+        } else {
+            missing.push((size, name.clone()));
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn freshness<V:Shard>(req:&V,plan:&V)->Built<V,bool> {
+    match req.field("finished"@).shape(){
+        JsonShape::Bool(finished)=>match req.field("resumed"@).shape(){
+            JsonShape::Bool(resumed)=>{
+                let source_only=finished||resumed;
+                if plan.field("source_only"@).shape()!=JsonShape::Bool(source_only) ||
+                    !req.field("base"@).field("version"@).equal_json(plan.field("base_version"@)){
+                    Err(V::message("inconsistent compiler base or publication state"@))
+                } else {Ok(!source_only)}
+            },
+            _=>Err(V::message("missing checkpoint state"@)),
+        },
+        _=>Err(V::message("missing publication state"@)),
+    }
+}
+
+spec fn same_keys<V>(targets:Items<V>,modules:Items<V>)->bool decreases targets.len(){
+    if targets.len()==0 {modules.len()==0}
+    else {modules.len()>0 && targets[0].0@==modules[0].0@ &&
+        same_keys(targets.drop_first(),modules.drop_first())}
+}
+
+spec fn snapshot<'a,V:Shard+CatalogIter<'a>>(targets:&'a V,dag:&'a V)->Built<V,()> {
+    if dag.entries().is_none() {Err(V::message("missing compiler schedule"@))}
+    else {match targets.entries(){
+        None=>Err(V::message("missing compiler targets"@)),
+        Some(names)=>match dag.field("modules"@).entries(){
+            None=>Err(V::message("missing worker metadata"@)),
+            Some(rows)=>if same_keys(names,rows) && dag.field("files"@).entries().is_some() &&
+                dag.field("environment"@).list().is_some() && dag.field("seeds"@).entries().is_some(){
+                Ok(())
+            } else {Err(V::message("incomplete compiler worker snapshot"@))},
+        },
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==freshness(req,plan)))]
+fn fresh_plan<V: Shard>(req: &V, plan: &V) -> Built<V, bool> {
+    let JsonShape::Bool(finished) = Catalog::get_field(req, "finished").json_shape() else {
+        return Err(V::error("missing publication state"));
+    };
+    let JsonShape::Bool(resumed) = Catalog::get_field(req, "resumed").json_shape() else {
+        return Err(V::error("missing checkpoint state"));
+    };
+    let fresh = write_layout(finished, resumed);
+    let version = Catalog::get_field(Catalog::get_field(req, "base"), "version");
+    if !matches!(Catalog::get_field(plan, "source_only").json_shape(), JsonShape::Bool(b) if b != fresh)
+        || !version.identical(Catalog::get_field(plan, "base_version"))
+    {
+        return Err(V::error("inconsistent compiler base or publication state"));
+    }
+    Ok(fresh)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out == same_keys::<V>(V::remaining(&targets),V::remaining(&modules)),
+))]
+fn matching_keys<'a, V: CatalogIter<'a>>(targets: V::Iter, modules: V::Iter) -> bool {
+    let mut left = targets;
+    let mut right = modules;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant same_keys::<V>(V::remaining(&left),V::remaining(&right))==
+            same_keys::<V>(V::remaining(&targets),V::remaining(&modules)),
+        decreases V::remaining(&left).len(),
+    ))]
+    loop {
+        let Some((name, _)) = V::next(&mut left) else {
+            return V::next(&mut right).is_none();
+        };
+        let Some((module, _)) = V::next(&mut right) else {
+            return false;
+        };
+        if name != module {
+            return false;
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==snapshot(targets,dag)))]
+fn check_snapshot<'a, V: Shard + CatalogIter<'a>>(targets: &'a V, dag: &'a V) -> Built<V, ()> {
+    if dag.iter_rows().is_none() {
+        return Err(V::error("missing compiler schedule"));
+    }
+    let Some(names) = targets.iter_rows() else {
+        return Err(V::error("missing compiler targets"));
+    };
+    let Some(modules) = Catalog::get_field(dag, "modules").iter_rows() else {
+        return Err(V::error("missing worker metadata"));
+    };
+    if !matching_keys::<V>(names, modules)
+        || Catalog::get_field(dag, "files").iter_rows().is_none()
+        || Catalog::get_field(dag, "environment").array().is_none()
+        || Catalog::get_field(dag, "seeds").iter_rows().is_none()
+    {
+        return Err(V::error("incomplete compiler worker snapshot"));
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
     use crate::compiler_receipts::runtime::{Physical, select};
     use crate::module_promotion::runtime::{put_catalog, verify_checkout};
     use crate::staged_compiler::runtime::wire_json;
-    use serde_json::{Map, Value, json};
+    use serde_json::{Value, json};
     use std::{
         collections::{BTreeMap, BTreeSet},
         env,
@@ -555,71 +837,34 @@ pub(crate) mod runtime {
         }
     }
 
+    impl Shard for Value {
+        // verus-boundary 04c268f261a619f41e098f1779b5d29854636bcf47ab28ee6702a6185d65c132 Read the exact unsigned integer projection from serde_json without a fallback.
+        fn size(&self) -> Option<u64> {
+            self.as_u64()
+        }
+
+        // verus-boundary b1808c4b3cb6aa9d44b6807c7c17dd659499af3d160642229f3483ab391a612f Compare the supplied native JSON values by serde_json equality, including every field.
+        fn identical(&self, row: &Value) -> bool {
+            self == row
+        }
+    }
+
     pub(crate) fn compose(mut req: Value) -> Result<(Value, Option<Vec<u8>>)> {
         use crate::module_promotion::runtime::validate_layout;
         use crate::shard_plan::runtime::distribute;
         use crate::staged_compiler::runtime::fingerprint;
         use std::cmp::Reverse;
         let mut plan = req["plan"].take();
-        let finished = req["finished"]
-            .as_bool()
-            .ok_or("missing publication state")?;
-        let resumed = req["resumed"].as_bool().ok_or("missing checkpoint state")?;
-        let fresh = write_layout(finished, resumed);
-        if plan["source_only"] != !fresh || req["base"]["version"] != plan["base_version"] {
-            return Err("inconsistent compiler base or publication state".into());
-        }
+        let fresh = fresh_plan(&req, &plan)?;
         let mut dag = req["schedule"].take();
-        dag.as_object_mut()
-            .ok_or("missing compiler schedule")?
-            .remove("catalog");
-        let targets = plan["targets"]
-            .as_object()
-            .ok_or("missing compiler targets")?;
-        if !dag["modules"]
-            .as_object()
-            .ok_or("missing worker metadata")?
-            .keys()
-            .eq(targets.keys())
-            || !dag["files"].is_object()
-            || !dag["environment"].is_array()
-            || !dag["seeds"].is_object()
-        {
-            return Err("incomplete compiler worker snapshot".into());
-        }
+        check_snapshot(&plan["targets"], &dag)?;
+        dag.as_object_mut().ok_or("missing compiler schedule")?.remove("catalog");
+        let targets = plan["targets"].as_object().ok_or("missing compiler targets")?;
         let workers = usize::try_from(req["workers"].as_u64().ok_or("missing workers")?)?;
-        let mut groups = Map::new();
-        let mut missing = Vec::new();
-        let mut partials = Map::new();
-        let shards = plan["shards"]
-            .as_object()
-            .ok_or("missing compiler shards")?;
-        let existing = plan["inherited"]
-            .as_object()
-            .ok_or("missing compiler receipts")?;
-        if existing.keys().any(|n| !shards.contains_key(n)) {
-            return Err("unknown inherited group".into());
-        }
-        for (name, shard) in shards {
-            let mut weight = 0u64;
-            for member in shard["members"].as_array().ok_or("missing shard members")? {
-                let n = member.as_str().ok_or("invalid shard member")?;
-                if plan["targets"][n]["shard"] != name.as_str() {
-                    return Err("wrong compiler shard owner".into());
-                }
-                weight = weight
-                    .checked_add(req["sizes"][n].as_u64().ok_or("missing compiler size")?)
-                    .ok_or("compiler weight overflow")?;
-            }
-            groups.insert(name.clone(), shard["members"].clone());
-            if let Some(row) = existing.get(name) {
-                if req["base"]["shards"][name] != *row {
-                    partials.insert(name.clone(), row.clone());
-                }
-            } else {
-                missing.push((Reverse(weight), name.clone()));
-            }
-        }
+        let Groups { groups, partials, missing } = collect_groups(
+            &plan["shards"], &plan["inherited"], &plan["targets"], &req["sizes"], &req["base"]["shards"],
+        )?;
+        let missing = missing.into_iter().map(|(weight, name)| (Reverse(weight), name)).collect();
         let lanes = distribute(missing, workers)?;
         let inputs = targets
             .iter()
@@ -807,5 +1052,101 @@ pub(crate) mod runtime {
             plan["compiler_dag"]["units"][FIRST]["context"] = json!(4);
             assert_eq!(catalog(&plan).unwrap_err().to_string(), "missing checkpoint context");
         }
+    }
+
+    #[test]
+    fn groups_record_only_changed_receipts_and_schedule_only_missing_work() -> Result<()> {
+        let shards = json!({
+            "a":{"members":["A"]},"b":{"members":["B"]},"c":{"members":["C","D"]},"x":{"members":["X"]}
+        });
+        let owners = json!({
+            "A":{"shard":"a"},"B":{"shard":"b"},"C":{"shard":"c"},"D":{"shard":"c"},"X":{"shard":"x"}
+        });
+        let sizes = json!({"A":1,"B":99,"C":3,"D":4,"X":0});
+        let base = json!({"a":{"asset":"old"},"b":{"asset":"unchanged"}});
+        let receipts = json!({"a":{"asset":"new"},"b":{"asset":"unchanged"}});
+        let grouped = collect_groups(&shards, &receipts, &owners, &sizes, &base)?;
+        assert_eq!(json!(grouped.groups), json!({"a":["A"],"b":["B"],"c":["C","D"],"x":["X"]}));
+        assert_eq!(json!(grouped.partials), json!({"a":{"asset":"new"}}));
+        assert_eq!(grouped.missing, [(7, "c".to_string()), (0, "x".to_string())]);
+        Ok(())
+    }
+
+    #[test]
+    fn groups_validate_all_inherited_names_before_visiting_shard_members() {
+        let invalid = json!({"a":{"members":false}});
+        for (shards, existing, reason) in [
+            (json!(null), json!(null), "missing compiler shards"),
+            (invalid.clone(), json!(null), "missing compiler receipts"),
+            (invalid.clone(), json!({"a":null,"z":null}), "unknown inherited group"),
+            (invalid, json!({"a":null}), "missing shard members"),
+        ] {
+            assert_eq!(collect_groups(&shards, &existing, &Value::Null, &Value::Null, &Value::Null)
+                .err().unwrap().to_string(), reason);
+        }
+    }
+
+    #[test]
+    fn groups_check_owners_and_sum_sizes_even_for_inherited_members() -> Result<()> {
+        let shards = json!({"a":{"members":["A","B"]}});
+        let have = json!({"a":{"asset":"kept"}});
+        let targets = json!({"A":{"shard":"a"},"B":{"shard":"a"}});
+        let max = json!({"A":u64::MAX,"B":0});
+        let valid = collect_groups(&shards, &have, &targets, &max, &have)?;
+        assert!(valid.missing.is_empty() && valid.partials.is_empty());
+        for (shards, owners, sizes, reason) in [
+            (json!({"a":{"members":[1,"A"]}}), json!({}), json!({}), "invalid shard member"),
+            (shards.clone(), json!({"A":{"shard":"b"}}), json!({}), "wrong compiler shard owner"),
+            (shards.clone(), targets.clone(), json!({"A":1,"B":-1}), "missing compiler size"),
+            (shards, targets, json!({"A":u64::MAX,"B":1}), "compiler weight overflow"),
+        ] {
+            let result = collect_groups(&shards, &have, &owners, &sizes, &have);
+            assert_eq!(result.err().unwrap().to_string(), reason);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn state_requires_boolean_flags_and_the_exact_base_version() -> Result<()> {
+        let fail = |req: Value, plan: Value| fresh_plan(&req, &plan).unwrap_err().to_string();
+        assert_eq!(fail(json!({"finished":1}), Value::Null), "missing publication state");
+        assert_eq!(fail(json!({"finished":true,"resumed":null}), Value::Null), "missing checkpoint state");
+        for finished in [false, true] {
+            for resumed in [false, true] {
+                let req = json!({"finished":finished,"resumed":resumed,"base":{"version":"v"}});
+                let fresh = !finished && !resumed;
+                assert_eq!(fresh_plan(&req, &json!({"source_only":!fresh,"base_version":"v"}))?, fresh);
+                for plan in [
+                    json!({"base_version":"v"}),
+                    json!({"source_only":!fresh,"base_version":"other"}),
+                    json!({"source_only":fresh,"base_version":"v"}),
+                ] {
+                    assert_eq!(fail(req.clone(), plan), "inconsistent compiler base or publication state");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_requires_exact_module_keys_and_all_worker_metadata() -> Result<()> {
+        let targets = json!({"A":{},"B":{}});
+        let good = json!({"modules":{"B":[1],"A":[2]},"files":{},"environment":[],"seeds":{}});
+        check_snapshot(&targets, &good)?;
+        let fail = |t: &Value, dag: &Value| check_snapshot(t, dag).unwrap_err().to_string();
+        assert_eq!(fail(&Value::Null, &Value::Null), "missing compiler schedule");
+        assert_eq!(fail(&Value::Null, &json!({})), "missing compiler targets");
+        assert_eq!(fail(&targets, &json!({"modules":[]})), "missing worker metadata");
+        for (field, value) in [
+            ("modules", json!({"A":{}})),
+            ("modules", json!({"A":{},"B":{},"C":{}})),
+            ("modules", json!({"A":{},"C":{}})),
+            ("files", json!([])), ("environment", json!({})), ("seeds", json!(false)),
+        ] {
+            let mut bad = good.clone();
+            bad[field] = value;
+            assert_eq!(fail(&targets, &bad), "incomplete compiler worker snapshot");
+        }
+        Ok(())
     }
 }
