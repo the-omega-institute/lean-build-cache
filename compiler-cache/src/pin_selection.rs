@@ -1384,6 +1384,96 @@ fn observe<S: Inspect>(
     }
 }
 
+const LAYOUT: &str = "publication-layout.json";
+const BAD_PREFERENCE: &str = "COMPILER_RESUME_SOURCE must be a lowercase full commit SHA";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Picker:Inspect {
+type Cursor;
+fn hold(table:Listing<Self::Row>)->(r:Self::Cursor) ensures r==Self::held(table);
+fn earlier(&self,c:&Self::Cursor,m:Option<&str>)->(r:Result<Vec<String>,Self::Error>) ensures self.older_result(*c,label(m),r);
+fn renew(&self,c:&Self::Cursor,tip:&str,boundary:&Option<String>)->(r:Result<Vec<String>,Self::Error>) ensures self.refresh_result(*c,tip@,*boundary,r);
+fn sample(&self,c:&Self::Cursor,m:Option<&str>,q:Query)->(r:Result<Snapshot,Self::Error>) ensures self.observation(*c,label(m),q,r);
+fn index_error(tag:&str)->(r:Self::Error) ensures r==Self::bad_index(tag@);
+fn plan_error(tag:&str,name:&str)->(r:Self::Error) ensures r==Self::bad_plan(tag@,name@);
+spec fn held(table:Listing<Self::Row>)->Self::Cursor;
+spec fn older_result(&self,c:Self::Cursor,m:Option<Seq<char>>,r:Result<Vec<String>,Self::Error>)->bool;
+spec fn refresh_result(&self,c:Self::Cursor,tip:Seq<char>,boundary:Option<String>,r:Result<Vec<String>,Self::Error>)->bool;
+spec fn observation(&self,c:Self::Cursor,m:Option<Seq<char>>,q:Query,r:Result<Snapshot,Self::Error>)->bool;
+spec fn bad_index(tag:Seq<char>)->Self::Error;
+spec fn bad_plan(tag:Seq<char>,name:Seq<char>)->Self::Error;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Picker: Inspect {
+    type Cursor;
+    fn hold(table: Listing<Self::Row>) -> Self::Cursor;
+    fn earlier(&self, c: &Self::Cursor, m: Option<&str>) -> Result<Vec<String>, Self::Error>;
+    fn renew(
+        &self,
+        c: &Self::Cursor,
+        tip: &str,
+        boundary: &Option<String>,
+    ) -> Result<Vec<String>, Self::Error>;
+    fn sample(&self, c: &Self::Cursor, m: Option<&str>, q: Query) -> Result<Snapshot, Self::Error>;
+    fn index_error(tag: &str) -> Self::Error;
+    fn plan_error(tag: &str, name: &str) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures {
+    let tag="lean-modules-"@+source@;
+    r==match role{
+        Role::Published=>S::bad_index(tag),
+        Role::Candidate=>S::bad_plan(tag,CANDIDATE@),
+        Role::Layout=>S::bad_plan(tag,LAYOUT@),
+        Role::Plan=>S::bad_plan(tag,crate::publication_policy::PLAN_ASSET@),
+        Role::PendingIndex=>S::bad_plan(tag,index@),
+    }
+},))]
+fn mismatch<S: Picker>(source: &String, role: &Role, index: &str) -> S::Error {
+    let tag = S::name(source.as_str());
+    let name = match role {
+        Role::Published => return S::index_error(tag.as_str()),
+        Role::Candidate => CANDIDATE,
+        Role::Layout => LAYOUT,
+        Role::Plan => crate::publication_policy::PLAN_ASSET,
+        Role::PendingIndex => index,
+    };
+    S::plan_error(tag.as_str(), name)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    first_scan(*old(s),tip).0==*final(s),
+    first_scan(*old(s),tip).1 matches Err(e) ==> r==Err(e),
+    r is Ok ==> full_id(tip.spec_bytes()) && (preferred matches Some(id) ==> id.spec_bytes().len()>0 ==> full_id(id.spec_bytes())),
+    r matches Ok((Some(marker),selected)) ==> wire(marker)==tip.spec_bytes() ==> selected@==tip@,
+))]
+fn select<S: Picker>(
+    s: &mut S,
+    tip: &str,
+    preferred: Option<&str>,
+    index: &str,
+) -> Result<(Option<String>, String), S::Error> {
+    let Opening {
+        marker,
+        current,
+        recent,
+    } = opening(s, tip)?;
+    // All callbacks share the same listing until a successful refresh.
+    let refs = S::hold(current);
+    let reader = &*s;
+    choose(
+        tip,
+        preferred,
+        &recent,
+        || reader.earlier(&refs, borrowed(&marker)),
+        |published| reader.renew(&refs, tip, published),
+        |q| reader.sample(&refs, borrowed(&marker), q),
+        |source, role| mismatch::<S>(source, role, index),
+        || S::Row::failure(BAD_PREFERENCE),
+    )
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -1394,8 +1484,6 @@ pub(crate) mod runtime {
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
-
-    const LAYOUT: &str = "publication-layout.json";
 
     type Rows = BTreeMap<String, Value>;
 
@@ -1691,54 +1779,50 @@ pub(crate) mod runtime {
         }
     }
 
+    impl<R: Reads> super::Picker for Reader<'_, R> {
+        type Cursor = std::cell::RefCell<Listing<Value>>;
+        // verus-boundary 767b92bc9d4a727b74409354cc34d622d11a4007e2469d08dde8b979759bf267 Bind a single shared RefCell to the active tag listing.
+        fn hold(table: Listing<Self::Row>) -> Self::Cursor {
+            std::cell::RefCell::new(table)
+        }
+        // verus-boundary e802b9bbecf7fe07a11062272c00d854cc79732fec938da822f8d75e3950dc23 Supply the current remaining count to older without consuming a tag.
+        fn earlier(&self, c: &Self::Cursor, m: Option<&str>) -> Result<Vec<String>, Self::Error> {
+            older(&mut Reader(self.0), m, c.borrow().remaining)
+        }
+        // verus-boundary ba88cab60f0879ed8b6baaa934b7120c5076cb2c22e59e4d0bb20cd53c20bdd3 Lend the same listing to refresh for the selected publication boundary.
+        fn renew(
+            &self,
+            c: &Self::Cursor,
+            tip: &str,
+            boundary: &Option<String>,
+        ) -> Result<Vec<String>, Self::Error> {
+            refresh(&mut Reader(self.0), &mut *c.borrow_mut(), tip, boundary)
+        }
+        // verus-boundary 554f3662f0a8ef45775f1060e4dbeae4d2d917a83f25755a28964a84b908dfb9 Lend the current tag listing to observe for one query.
+        fn sample(
+            &self,
+            c: &Self::Cursor,
+            m: Option<&str>,
+            q: Query,
+        ) -> Result<Snapshot, Self::Error> {
+            observe(&mut Reader(self.0), &mut *c.borrow_mut(), m, q)
+        }
+        // verus-boundary ab74d7e60d2584120251688314078f17c62f706b185fab3963abeed68ce2d0db Render the index binding failure for the exact compiler tag.
+        fn index_error(tag: &str) -> Self::Error {
+            format!("compiler index differs from its source for {tag}").into()
+        }
+        // verus-boundary 3f68d3b261af04cd506158fdd389cbf518a0f228ef2e14dc65e7ede8651befe4 Render the selected document binding failure including its asset name.
+        fn plan_error(tag: &str, name: &str) -> Self::Error {
+            format!("compiler plan {tag}/{name} differs from its source").into()
+        }
+    }
+    // verus-boundary 71172deccaa604a716f575150632a72b7e06a403451b44039e05019cb2416b43 Bind the original Reads implementation and index asset name to verified select.
     pub(crate) fn select(
         reads: &impl Reads,
         tip: &str,
         preferred: Option<&str>,
     ) -> PinResult<(Option<String>, String)> {
-        let Opening {
-            marker,
-            current,
-            recent,
-        } = opening(&mut Reader(reads), tip)?;
-        let refs = std::cell::RefCell::new(current);
-        // A consumed tag remains distinct from an untagged commit, even on
-        // failure. Only a fresh listing permits another read of that tag.
-        choose(
-            tip,
-            preferred,
-            &recent,
-            || {
-                older(
-                    &mut Reader(reads),
-                    marker.as_deref(),
-                    refs.borrow().remaining,
-                )
-            },
-            |published| refresh(&mut Reader(reads), &mut *refs.borrow_mut(), tip, published),
-            |q| {
-                observe(
-                    &mut Reader(reads),
-                    &mut *refs.borrow_mut(),
-                    marker.as_deref(),
-                    q,
-                )
-            },
-            |source, role| {
-                let tag = format!("lean-modules-{source}");
-                let name = match role {
-                    Role::Published => {
-                        return format!("compiler index differs from its source for {tag}").into();
-                    }
-                    Role::Candidate => CANDIDATE,
-                    Role::Layout => LAYOUT,
-                    Role::Plan => PLAN_ASSET,
-                    Role::PendingIndex => INDEX_ASSET,
-                };
-                format!("compiler plan {tag}/{name} differs from its source").into()
-            },
-            || "COMPILER_RESUME_SOURCE must be a lowercase full commit SHA".into(),
-        )
+        super::select(&mut Reader(reads), tip, preferred, INDEX_ASSET)
     }
 
     #[cfg(test)]
@@ -2621,6 +2705,61 @@ pub(crate) mod runtime {
                 assert_eq!(result.err().unwrap().to_string(), msg);
                 assert_eq!(current.remaining, 0);
             }
+        }
+
+        #[test]
+        fn selection_rejects_bad_tip_before_api_and_marker_fault_before_resume_hint() {
+            let none = Mock(RefCell::new(VecDeque::new()));
+            assert_eq!(
+                select(&none, "bad", Some("bad")).unwrap_err().to_string(),
+                "invalid protected dev tip"
+            );
+            assert_eq!(
+                run(vec![Marker(json!({}))], Some("bad"))
+                    .unwrap_err()
+                    .to_string(),
+                "invalid publication marker refs"
+            );
+            assert_eq!(
+                run(vec![Marker(json!([])), Tags(vec![])], Some("bad"))
+                    .unwrap_err()
+                    .to_string(),
+                "COMPILER_RESUME_SOURCE must be a lowercase full commit SHA"
+            );
+        }
+        #[test]
+        fn selection_reports_the_exact_rejected_document_for_each_role() {
+            let bytes = plan(NEW).to_string().into_bytes();
+            for name in [
+                "candidate-index.json",
+                "publication-layout.json",
+                "compiler-plan-v2.json",
+                "index.json",
+            ] {
+                let calls = vec![
+                    Marker(json!([])),
+                    Tags(vec![]),
+                    Tags(vec![json!([tag(OLD)])]),
+                    History(TIP, None, vec![OLD]),
+                    release(OLD, json!([row(name, 2, &bytes)])),
+                    Asset(2, bytes.clone()),
+                ];
+                assert_eq!(
+                    run(calls, None).unwrap_err().to_string(),
+                    format!("compiler plan lean-modules-{OLD}/{name} differs from its source")
+                );
+            }
+            let calls = vec![
+                marker(OLD),
+                Tags(vec![json!([tag(OLD)])]),
+                History(TIP, Some(OLD), vec![TIP]),
+                release(OLD, json!([row("index.json", 2, &bytes)])),
+                Asset(2, bytes),
+            ];
+            assert_eq!(
+                run(calls, None).unwrap_err().to_string(),
+                format!("compiler index differs from its source for lean-modules-{OLD}")
+            );
         }
     }
 }
