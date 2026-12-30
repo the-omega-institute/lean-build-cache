@@ -796,12 +796,39 @@ spec fn branch(prefix:Name,name:Name,child:Name)->bool {
 }
 
 trait Branches:Namespaces {
+    spec fn pairs(map:Layout)->Bins;
+    fn empty()->(out:Groups) ensures out.deep_view()==Layout::empty(),Self::pairs(out.deep_view()).len()==0;
     spec fn direct(prefix:Name,name:Name)->Name;
     fn child(prefix:&str,name:&str)->(out:String)
         requires under(prefix@,name@),prefix@!=name@
         ensures out@==Self::direct(prefix@,name@), branch(prefix@,name@,out@);
     fn add(groups:&mut Groups,child:String,name:String)
-        ensures final(groups).deep_view()==appended(old(groups).deep_view(),child@,name@);
+        ensures final(groups).deep_view()==appended(old(groups).deep_view(),child@,name@),
+            cardinality(Self::pairs(final(groups).deep_view()))==cardinality(Self::pairs(old(groups).deep_view()))+1,
+            forall|m:Estimates|#[trigger] volume(Self::pairs(final(groups).deep_view()),m)==
+                volume(Self::pairs(old(groups).deep_view()),m)+bytes_of(m,seq![name@]);
+}
+
+spec fn byte_sequence(names:Seq<String>,sizes:Estimates)->nat
+    decreases names.len()
+{
+    if names.len()==0 {0}
+    else {bytes_of(sizes,seq![names[0]@])+byte_sequence(names.drop_first(),sizes)}
+}
+proof fn same_volume(names:Seq<String>,keys:Seq<Name>,sizes:Estimates)
+    requires names.len()==keys.len(),forall|i:int|0<=i<keys.len() ==> #[trigger] keys[i]==names[i]@
+    ensures byte_sequence(names,sizes)==bytes_of(sizes,keys)
+    decreases names.len()
+{
+    if names.len()>0 {
+        assert(keys[0]==names[0]@);
+        assert(seq![names[0]@].drop_first().len()==0);
+        reveal_with_fuel(bytes_of,2);
+        assert forall|i:int|0<=i<keys.drop_first().len() implies #[trigger] keys.drop_first()[i]==names.drop_first()[i]@ by {
+            assert(keys[i+1]==names[i+1]@);
+        }
+        same_volume(names.drop_first(),keys.drop_first(),sizes);
+    }
 }
 
 spec fn divided<T:Branches>(prefix:Name,names:Seq<String>,groups:Layout,keep:Seq<String>)
@@ -826,6 +853,7 @@ spec fn descendant_rows(prefix:Name,groups:Layout)->bool {
 
 #[cfg(not(verus_keep_ghost))]
 trait Branches: Namespaces {
+    fn empty() -> Groups;
     fn child(prefix: &str, name: &str) -> String;
     fn add(groups: &mut Groups, child: String, name: String);
 }
@@ -834,10 +862,12 @@ trait Branches: Namespaces {
     requires forall|i:int|0<=i<names.len() ==> under(prefix@,(#[trigger] names@[i])@),
     ensures (out.0.deep_view(),out.1@)==divided::<T>(prefix@,names@,Map::empty(),Seq::empty()),
         descendant_rows(prefix@,out.0.deep_view()),
+        cardinality(T::pairs(out.0.deep_view()))<=names.len(),
+        forall|m:Estimates|#[trigger] volume(T::pairs(out.0.deep_view()),m)<=byte_sequence(names@,m),
         forall|i:int|0<=i<out.1.len() ==> (#[trigger] out.1@[i])@==prefix@,
 ))]
 fn divide<T: Branches>(prefix: &str, names: Vec<String>) -> (Groups, Vec<String>) {
-    let mut branches = Groups::new();
+    let mut branches = T::empty();
     let mut keep = Vec::new();
     let mut it = names.into_iter();
     #[cfg(verus_keep_ghost)]
@@ -851,10 +881,14 @@ fn divide<T: Branches>(prefix: &str, names: Vec<String>) -> (Groups, Vec<String>
             divided::<T>(prefix@,it.remaining(),branches.deep_view(),keep@)==
                 divided::<T>(prefix@,names@,Map::empty(),Seq::empty()),
             descendant_rows(prefix@,branches.deep_view()),
+            cardinality(T::pairs(branches.deep_view()))+it.remaining().len()<=names.len(),
+            forall|m:Estimates|#[trigger] volume(T::pairs(branches.deep_view()),m)+byte_sequence(it.remaining(),m)<=byte_sequence(names@,m),
             forall|i:int|0<=i<keep.len() ==> (#[trigger] keep@[i])@==prefix@,
         decreases it.remaining().len(),
     ))]
     loop {
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<(Layout,Seq<String>)> = verus_exec_expr!(Ghost((branches.deep_view(),it.remaining())));
         let Some(name) = it.next() else { return (branches, keep) };
         if name.as_str() == prefix {
             keep.push(name);
@@ -866,6 +900,9 @@ fn divide<T: Branches>(prefix: &str, names: Vec<String>) -> (Groups, Vec<String>
             #[cfg(verus_keep_ghost)]
             proof! {
                 let rows=branches.deep_view();
+                assert forall|m:Estimates|#[trigger] volume(T::pairs(rows),m)+byte_sequence(it.remaining(),m)<=byte_sequence(names@,m) by {
+                    assert(volume(T::pairs(prior@.0),m)+byte_sequence(prior@.1,m)<=byte_sequence(names@,m));
+                }
                 assert forall|k:Name| #[trigger] rows.contains_key(k) implies {
                     &&& rows[k].len()>0
                     &&& k.len()>prefix@.len()
@@ -878,6 +915,446 @@ fn divide<T: Branches>(prefix: &str, names: Vec<String>) -> (Groups, Vec<String>
                         }
                     } else {assert(before@.contains_key(k));}
                 }
+            }
+        }
+    }
+}
+
+type Pending = Vec<(String, Vec<String>)>;
+type Ranked = Vec<(u64, String, Vec<String>)>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Bins = Seq<(String,Vec<String>)>;
+type Jobs = Seq<(u64,String,Vec<String>)>;
+
+spec fn bytes_of(sizes:Estimates,names:Seq<Name>)->nat decreases names.len() {
+    if names.len()==0 {0} else {
+        let bytes=if sizes.contains_key(names[0]) {sizes[names[0]]}else{0u64};
+        bytes as nat+bytes_of(sizes,names.drop_first())
+    }
+}
+
+proof fn total_correct(sizes:Estimates,names:Seq<Name>,start:u64,end:u64)
+    requires total_size(sizes,names,start)==Ok::<u64,&str>(end)
+    ensures bytes_of(sizes,names)+start==end
+    decreases names.len()
+{
+    if names.len()>0 {
+        total_correct(sizes,names.drop_first(),(start+sizes[names[0]]) as u64,end);
+    }
+}
+
+spec fn volume(rows:Bins,sizes:Estimates)->nat decreases rows.len() {
+    if rows.len()==0 {0}
+    else {bytes_of(sizes,rows[0].1.deep_view())+volume(rows.drop_first(),sizes)}
+}
+spec fn cardinality(rows:Bins)->nat decreases rows.len() {
+    if rows.len()==0 {0} else {rows[0].1@.len()+cardinality(rows.drop_first())}
+}
+spec fn ranked_bytes(rows:Jobs)->nat decreases rows.len() {
+    if rows.len()==0 {0} else {rows[0].0 as nat+ranked_bytes(rows.drop_first())}
+}
+spec fn ranked_count(rows:Jobs)->nat decreases rows.len() {
+    if rows.len()==0 {0} else {rows[0].2@.len()+ranked_count(rows.drop_first())}
+}
+spec fn proper(prefix:Name,names:Seq<String>)->bool {
+    prefix.len()<=usize::MAX && names.len()>0 && forall|j:int|0<=j<names.len() ==> under(prefix,(#[trigger] names[j])@)
+}
+spec fn ready_groups(xs:Bins)->bool {
+    forall|j:int|0<=j<xs.len() ==> proper((#[trigger] xs[j]).0@,xs[j].1@)
+}
+spec fn ranked_groups(xs:Jobs,parent:Name)->bool {
+    forall|j:int|0<=j<xs.len() ==> {
+        let row=#[trigger] xs[j];
+        row.1@.len()>parent.len() && proper(row.1@,row.2@)
+    }
+}
+
+// A pending member always advances to a strictly longer prefix. Even a
+// single child with every member still has strictly less work remaining.
+spec fn room(name:Name)->nat { (usize::MAX+1-name.len()) as nat }
+spec fn todo_cost(xs:Bins)->nat decreases xs.len() {
+    if xs.len()==0 {0}
+    else {todo_cost(xs.drop_last())+room(xs.last().0@)*xs.last().1@.len()}
+}
+
+spec fn map_rows(rows:Bins,groups:Layout)->bool {
+    &&& rows.len()==groups.len()
+    &&& forall|i:int|0<=i<rows.len() ==> {
+        let pair=#[trigger] rows[i];
+        pair.0@.len()<=usize::MAX && groups.contains_key(pair.0@) && pair.1.deep_view()==groups[pair.0@]
+    }
+    &&& forall|i:int|0<i<rows.len() ==> alphabetic(rows[i-1].0@,(#[trigger] rows[i]).0@)
+        && rows[i-1].0@!=rows[i].0@
+}
+
+trait Ranking:Branches {
+    spec fn alphabetized(names:Seq<String>)->Seq<Name>;
+    fn alphabetize(names:&mut Vec<String>)
+        ensures final(names).deep_view()==Self::alphabetized(old(names)@),
+            final(names)@.to_multiset()==old(names)@.to_multiset(),
+            forall|i:int|0<i<final(names).len() ==>
+                alphabetic(final(names)@[i-1]@,(#[trigger] final(names)@[i])@);
+    fn store(groups:&mut Groups,key:String,names:Vec<String>)->(prior:Option<Vec<String>>)
+        ensures final(groups).deep_view()==old(groups).deep_view().insert(key@,names.deep_view()),
+            prior.is_some()==old(groups).deep_view().contains_key(key@);
+    type Children;
+    spec fn left(it:&Self::Children)->Bins;
+    fn children(groups:Groups)->(it:Self::Children)
+        ensures Self::left(&it)==Self::pairs(groups.deep_view()),
+            map_rows(Self::left(&it),groups.deep_view());
+    fn take(it:&mut Self::Children)->(r:Option<(String,Vec<String>)>)
+        ensures match r {
+            Some(row)=>Self::left(old(it)).len()>0 && Self::left(old(it))[0]==row
+                && Self::left(final(it))==Self::left(old(it)).drop_first(),
+            None=>Self::left(old(it)).len()==0,
+        };
+    fn collect(map:Groups)->(out:Pending)
+        ensures out@==Self::pairs(map.deep_view()),map_rows(out@,map.deep_view());
+    spec fn ordered_branches(items:Jobs)->Jobs;
+    fn order(items:&mut Ranked)
+        ensures final(items)@==Self::ordered_branches(old(items)@),
+            final(items)@.to_multiset()==old(items)@.to_multiset(),
+            ranked_count(final(items)@)==ranked_count(old(items)@),
+            ranked_bytes(final(items)@)==ranked_bytes(old(items)@),
+            forall|p:Name|ranked_groups(old(items)@,p) ==> #[trigger] ranked_groups(final(items)@,p),
+            forall|i:int|0<i<final(items).len() ==> {
+                let item=#[trigger] final(items)@[i];
+                let prev=final(items)@[i-1];
+                precedes((prev.0,prev.1@),(item.0,item.1@))
+            };
+}
+spec fn weighted(xs:Bins,sizes:Estimates,done:Jobs)->Check<Jobs>
+    decreases xs.len()
+{
+    if xs.len()==0 {Ok(done)}
+    else {
+        let (key,members)=xs[0];
+        match total_size(sizes,members.deep_view(),0) {
+            Err(e)=>Err(e),
+            Ok(bytes)=>weighted(xs.drop_first(),sizes,done.push((bytes,key,members))),
+        }
+    }
+}
+
+proof fn ranking_push(rows:Jobs,item:(u64,String,Vec<String>))
+    ensures ranked_bytes(rows.push(item))==ranked_bytes(rows)+item.0,
+        ranked_count(rows.push(item))==ranked_count(rows)+item.2@.len(),
+    decreases rows.len()
+{
+    if rows.len()>0 {
+        assert(rows.push(item).drop_first()==rows.drop_first().push(item));
+        assert(rows.push(item)[0]==rows[0]);
+        ranking_push(rows.drop_first(),item);
+    } else {
+        assert(rows.push(item).drop_first().len()==0);
+        assert(rows.push(item)[0]==item);
+        reveal_with_fuel(ranked_bytes,2);
+        reveal_with_fuel(ranked_count,2);
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Ranking: Branches {
+    type Children;
+    fn children(groups: Groups) -> Self::Children;
+    fn take(it: &mut Self::Children) -> Option<(String, Vec<String>)>;
+    fn alphabetize(names: &mut Vec<String>);
+    fn store(groups: &mut Groups, key: String, names: Vec<String>) -> Option<Vec<String>>;
+    fn collect(map: Groups) -> Pending;
+    fn order(items: &mut Ranked);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires descendant_rows(_prefix@,branches.deep_view()),
+    ensures match out {
+        Err(e)=>weighted(T::pairs(branches.deep_view()),sizes.deep_view(),Seq::empty())==Err::<Jobs,&str>(e),
+        Ok(rows)=> {
+            &&& ranked_bytes(rows@)==volume(T::pairs(branches.deep_view()),sizes.deep_view())
+            &&& ranked_count(rows@)==cardinality(T::pairs(branches.deep_view()))
+            &&& ranked_groups(rows@,_prefix@)
+            &&& weighted(T::pairs(branches.deep_view()),sizes.deep_view(),Seq::empty()) matches Ok(unsorted)
+                && rows@==T::ordered_branches(unsorted)
+        },
+    },
+))]
+fn rank_children<T: Ranking>(sizes: &Sizes, _prefix: &str, branches: Groups) -> Check<Ranked> {
+    let mut ranked = Vec::new();
+    let mut it = T::children(branches);
+    #[cfg(verus_keep_ghost)]
+    let rows: Ghost<Bins> = verus_exec_expr!(Ghost(T::left(&it)));
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|i:int|0<=i<rows@.len() implies {
+            let pair=#[trigger] rows@[i];
+            pair.0@.len()>_prefix@.len() && proper(pair.0@,pair.1@)
+        } by {
+            let key=rows@[i].0@;
+            let list=rows@[i].1;
+            assert(branches.deep_view().contains_key(key));
+            assert(branches.deep_view()[key]==list.deep_view());
+            assert forall|j:int|0<=j<list.len() implies under(key,(#[trigger] list@[j])@) by {
+                assert(branches.deep_view()[key][j]==list@[j]@);
+                assert(branch(_prefix@,branches.deep_view()[key][j],key));
+            }
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            weighted(T::left(&it),sizes.deep_view(),ranked@)==weighted(rows@,sizes.deep_view(),Seq::empty()),
+            rows@==T::pairs(branches.deep_view()),
+            ranked_bytes(ranked@)+volume(T::left(&it),sizes.deep_view())==volume(rows@,sizes.deep_view()),
+            ranked_count(ranked@)+cardinality(T::left(&it))==cardinality(rows@),
+            ranked_groups(ranked@,_prefix@),
+            forall|i:int|0<=i<T::left(&it).len() ==> {
+                let pair=#[trigger] T::left(&it)[i];
+                pair.0@.len()>_prefix@.len() && proper(pair.0@,pair.1@)
+            },
+        decreases T::left(&it).len(),
+    ))]
+    loop {
+        let Some((child, members)) = T::take(&mut it) else {
+            T::order(&mut ranked);
+            return Ok(ranked);
+        };
+        let size = weight::<T>(sizes, &members)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            total_correct(sizes.deep_view(),members.deep_view(),0,size);
+            ranking_push(ranked@,(size,child,members));
+        }
+        ranked.push((size, child, members));
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn peeled(rows:Jobs,bytes:u64,limit:u64,pending:Bins,keep:Seq<String>)->(Bins,Seq<String>)
+    decreases rows.len()
+{
+    if rows.len()==0 {(pending,keep)}
+    else {
+        let (weight,child,branch)=rows[0];
+        if bytes>limit {
+            peeled(rows.drop_first(),(bytes-weight) as u64,limit,pending.push((child,branch)),keep)
+        } else {
+            peeled(rows.drop_first(),bytes,limit,pending,keep+branch@)
+        }
+    }
+}
+
+proof fn push_cost(todo:Bins,child:String,branch:Vec<String>,max_room:nat,rest:nat)
+    requires room(child@)<=max_room,ready_groups(todo),proper(child@,branch@)
+    ensures ready_groups(todo.push((child,branch))),
+        todo_cost(todo.push((child,branch)))+max_room*rest<=
+            todo_cost(todo)+max_room*(branch.len()+rest)
+{
+    let next=todo.push((child,branch));
+    assert(next.last()==(child,branch));
+    assert(next.drop_last()==todo);
+    assert forall|i:int|0<=i<next.len() implies proper((#[trigger] next[i]).0@,next[i].1@) by {
+        if i<todo.len() {assert(next[i]==todo[i]);}
+    }
+    assert(room(child@)*branch.len()+max_room*rest<=max_room*(branch.len()+rest))
+        by(nonlinear_arith) requires room(child@)<=max_room;
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires
+        ready_groups(old(pending)@),ranked_groups(ranked@,_prefix@),ranked_bytes(ranked@)<=bytes,
+    ensures
+        (final(pending)@,out@)==peeled(ranked@,bytes,capacity,old(pending)@,keep@),
+        ready_groups(final(pending)@),
+        todo_cost(final(pending)@)<=todo_cost(old(pending)@)+
+            ((room(_prefix@)-1) as nat)*ranked_count(ranked@),
+))]
+fn peel(
+    _prefix: &str,
+    ranked: Ranked,
+    bytes: u64,
+    capacity: u64,
+    pending: &mut Pending,
+    keep: Vec<String>,
+) -> Vec<String> {
+    let mut it = ranked.into_iter();
+    let mut left = bytes;
+    let mut retained = keep;
+    #[cfg(verus_keep_ghost)]
+    let allowance: Ghost<nat> = verus_exec_expr!(Ghost((room(_prefix@)-1) as nat));
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            allowance@==((room(_prefix@)-1) as nat),
+            ready_groups(pending@),ranked_groups(it.remaining(),_prefix@),
+            ranked_bytes(it.remaining())<=left,
+            peeled(it.remaining(),left,capacity,pending@,retained@)==
+                peeled(ranked@,bytes,capacity,old(pending)@,keep@),
+            todo_cost(pending@)+allowance@*ranked_count(it.remaining())<=
+                todo_cost(old(pending)@)+allowance@*ranked_count(ranked@),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some((size, child, mut branch)) = it.next() else { return retained };
+        if left > capacity {
+            #[cfg(verus_keep_ghost)]
+            proof! { push_cost(pending@,child,branch,allowance@,ranked_count(it.remaining())); }
+            pending.push((child, branch));
+            left -= size;
+        } else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let rest=ranked_count(it.remaining());
+                assert(allowance@*rest<=allowance@*(branch.len()+rest)) by(nonlinear_arith);
+            }
+            retained.append(&mut branch);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Split = (Bins,Name,Seq<String>);
+
+spec fn next_split<T:Ranking>(sizes:Estimates,prefix:Name,names:Vec<String>,capacity:u64,pending:Bins)
+    ->Check<Split>
+{
+    match total_size(sizes,names.deep_view(),0) {
+        Err(e)=>Err(e),
+        Ok(bytes)=>if names.len()>1 && bytes>capacity {
+            let (groups,keep)=divided::<T>(prefix,names@,Map::empty(),Seq::empty());
+            match weighted(T::pairs(groups),sizes,Seq::empty()) {
+                Err(e)=>Err(e),
+                Ok(work)=>{
+                    let (stack,retained)=peeled(T::ordered_branches(work),bytes,capacity,pending,keep);
+                    Ok((stack,prefix,retained))
+                },
+            }
+        } else {Ok((pending,if bytes>capacity {names@[0]@} else {prefix},names@))},
+    }
+}
+
+proof fn advances(prefix:Name,n:nat,removed:nat)
+    requires prefix.len()<=usize::MAX,0<n,removed<=n
+    ensures ((room(prefix)-1) as nat)*removed<room(prefix)*n
+{
+    assert(room(prefix)>0);
+    assert(((room(prefix)-1) as nat)*removed<room(prefix)*n) by(nonlinear_arith)
+        requires room(prefix)>0,0<n,removed<=n;
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires proper(prefix@,names@),ready_groups(old(pending)@),
+    ensures next_split::<T>(sizes.deep_view(),prefix@,names,capacity,old(pending)@)==match out {
+        Ok((key,members))=>Ok((final(pending)@,key@,members@)), Err(e)=>Err(e),
+    },
+    out is Ok ==> ready_groups(final(pending)@) &&
+        todo_cost(final(pending)@)<todo_cost(old(pending)@)+room(prefix@)*names.len(),
+))]
+fn split_next<T: Ranking>(
+    sizes: &Sizes,
+    prefix: String,
+    names: Vec<String>,
+    capacity: u64,
+    pending: &mut Pending,
+) -> Check<(String, Vec<String>)> {
+    let bytes = weight::<T>(sizes, &names)?;
+    #[cfg(verus_keep_ghost)]
+    proof! { advances(prefix@,names@.len(),0); }
+    if split_required(names.len(), bytes, capacity) {
+        let (branches, keep) = divide::<T>(&prefix, names);
+        let ranked = rank_children::<T>(sizes, &prefix, branches)?;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            total_correct(sizes.deep_view(),names.deep_view(),0,bytes);
+            same_volume(names@,names.deep_view(),sizes.deep_view());
+            assert(volume(T::pairs(branches.deep_view()),sizes.deep_view())<=
+                byte_sequence(names@,sizes.deep_view()));
+            advances(prefix@,names@.len(),ranked_count(ranked@));
+        }
+        let retained = peel(&prefix, ranked, bytes, capacity, pending, keep);
+        Ok((prefix, retained))
+    } else if bytes > capacity {
+        Ok((names[0].clone(), names))
+    } else {
+        Ok((prefix, names))
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+// None denotes a non-progressing step. The implementation proves it cannot
+// happen, including when a single deeper child retains every member.
+spec fn partitioned<T:Ranking>(sizes:Estimates,capacity:u64,todo:Bins,groups:Layout)
+    ->Option<Check<Layout>> decreases todo_cost(todo)
+{
+    if todo.len()==0 {Some(Ok(groups))}
+    else {
+        let (prefix,members)=todo.last();
+        match next_split::<T>(sizes,prefix@,members,capacity,todo.drop_last()) {
+            Err(e)=>Some(Err(e)),
+            Ok((stack,key,keep))=>{
+                if todo_cost(stack)>=todo_cost(todo) {None}
+                else if keep.len()==0 {partitioned::<T>(sizes,capacity,stack,groups)}
+                else if groups.contains_key(key) {Some(Err("colliding namespace groups"))}
+                else {partitioned::<T>(sizes,capacity,stack,groups.insert(key,T::alphabetized(keep)))}
+            },
+        }
+    }
+}
+
+spec fn layout_for<T:Ranking>(sizes:&Sizes,capacity:u64,previous:&History)->Option<Check<Layout>> {
+    let initial=seeded::<T>(T::entries(sizes),previous,Map::empty());
+    partitioned::<T>(sizes.deep_view(),capacity,T::pairs(initial),Map::empty())
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures layout_for::<T>(sizes,capacity,&previous)==Some(match out {
+        Ok(groups)=>Ok(groups.deep_view()),Err(e)=>Err(e),
+    }),
+))]
+fn partition<T: Ranking>(sizes: &Sizes, capacity: u64, previous: History) -> Check<Groups> {
+    let initial = initial_groups::<T>(sizes, &previous);
+    let mut pending = T::collect(initial);
+    let mut groups = T::empty();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|i:int|0<=i<pending.len() implies
+            proper((#[trigger] pending@[i]).0@,pending@[i].1@) by {
+            let k=pending@[i].0@;
+            let names=pending@[i].1;
+            assert(initial.deep_view().contains_key(k));
+            assert(initial.deep_view()[k]==names.deep_view());
+            assert forall|j:int|0<=j<names.len() implies under(k,(#[trigger] names@[j])@) by {
+                assert(initial.deep_view()[k][j]==names@[j]@);
+            }
+        }
+    }
+    // Separate the heaviest children until the remainder fits its old prefix.
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant ready_groups(pending@),
+            partitioned::<T>(sizes.deep_view(),capacity,pending@,groups.deep_view())==
+                layout_for::<T>(sizes,capacity,&previous),
+        decreases todo_cost(pending@),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Bins> = verus_exec_expr!(Ghost(pending@));
+        let Some((prefix, names)) = pending.pop() else { return Ok(groups) };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(before@.last()==(prefix,names));
+            assert(before@.drop_last()==pending@);
+            assert(proper(prefix@,names@));
+        }
+        let (key, mut retained) = split_next::<T>(sizes, prefix, names, capacity, &mut pending)?;
+        if !retained.is_empty() {
+            T::alphabetize(&mut retained);
+            if T::store(&mut groups, key, retained).is_some() {
+                return Err("colliding namespace groups");
             }
         }
     }
@@ -1108,6 +1585,9 @@ pub mod runtime {
     }
 
     impl Branches for Native {
+        // verus-boundary d935ebb9e65bbcc69f63220c7912b795baf310b40d60b5456bb54fe471d69ebc Construct the native ordered map whose entry sequence is empty.
+        fn empty() -> Groups { Groups::new() }
+
         // verus-boundary 56e3ee0e6af2f22e43d186bded61f51c8456e9c343711181585b8a7defb7a386 Slice at the proven dot after the prefix and use the native first-delimiter split to form the immediate child.
         fn child(prefix: &str, name: &str) -> String {
             let rest = &name[prefix.len() + 1..];
@@ -1136,42 +1616,98 @@ pub mod runtime {
         assert_eq!(next["A.B.Z"], ["A.B.Z"]);
     }
 
-    fn partition(sizes: &Sizes, capacity: u64, previous: History) -> Result<Groups> {
-        let initial = initial_groups::<Native>(sizes, &previous);
-        // Separate the heaviest children until the remainder fits its old prefix.
-        let mut pending: Vec<_> = initial.into_iter().collect();
-        let mut groups = Groups::new();
-        while let Some((prefix, names)) = pending.pop() {
-            let mut bytes = weight::<Native>(sizes, &names)?;
-            let (key, mut retained) = if split_required(names.len(), bytes, capacity) {
-                let (branches, mut keep) = divide::<Native>(&prefix, names);
-                let mut ranked = Vec::new();
-                for (child, branch) in branches {
-                    ranked.push((Reverse(weight::<Native>(sizes, &branch)?), child, branch));
-                }
-                ranked.sort_unstable();
-                for (Reverse(size), child, branch) in ranked {
-                    if bytes > capacity {
-                        pending.push((child, branch));
-                        bytes -= size;
-                    } else {
-                        keep.extend(branch);
-                    }
-                }
-                (prefix, keep)
-            } else if bytes > capacity {
-                (names[0].clone(), names)
-            } else {
-                (prefix, names)
-            };
-            if !retained.is_empty() {
-                retained.sort_unstable();
-                if groups.insert(key, retained).is_some() {
-                    return Err("colliding namespace groups".into());
-                }
-            }
+    impl Ranking for Native {
+        type Children = std::collections::btree_map::IntoIter<String, Vec<String>>;
+
+        // verus-boundary e3ae294a3b5079f8e97f4cd894b72c4b48e604b39ab7cd0b3cb2e22656daab99 Consume native BTreeMap entries in ascending key order.
+        fn children(groups: Groups) -> Self::Children {
+            groups.into_iter()
         }
-        Ok(groups)
+
+        // verus-boundary ce4aeb8fcf45f6e3bc4e9f24407cea7591beae7b38c157983cbafc95960842dd Move one native map iterator entry without copying its members.
+        fn take(it: &mut Self::Children) -> Option<(String, Vec<String>)> {
+            it.next()
+        }
+
+        // verus-boundary ba5ca7540bfed4b41ec6ad5fdb8a18d22932d223434232f5be476f9b928fe194 Native lexical sort, preserving the multiset of member strings.
+        fn alphabetize(names: &mut Vec<String>) {
+            names.sort_unstable();
+        }
+
+        // verus-boundary 081cf44380f75bddd0f8c7a5a5ae1dd44c3a14135401a374c19d088209548796 Move the sorted member list into the native BTreeMap and return any previous list.
+        fn store(groups: &mut Groups, key: String, names: Vec<String>) -> Option<Vec<String>> {
+            groups.insert(key, names)
+        }
+
+        // verus-boundary 5097101daa6778e861435ac516fe5fc0d97c953053fe5414f6cd2bf74e54c29d Consume the native BTreeMap in key order, moving every entry exactly once.
+        fn collect(map: Groups) -> Pending {
+            map.into_iter().collect()
+        }
+
+        // verus-boundary 0e144cf9376844d5db24b522bf2f5e4b9f87b59b3ee98cfcda0e960ef390b81b Native tuple sort by descending weight and ascending key then members.
+        fn order(items: &mut Ranked) {
+            items.sort_unstable_by(|a, b| (Reverse(a.0), &a.1, &a.2).cmp(&(Reverse(b.0), &b.1, &b.2)));
+        }
+    }
+
+    #[test]
+    fn rank_children_sorts_by_weight_then_by_full_child_name() {
+        let sizes = Sizes::from([
+            ("X.A".to_owned(), 2), ("X.B".to_owned(), 1), ("X.C".to_owned(), 3),
+            ("X.B.D".to_owned(), 2), ("X.E".to_owned(), 0),
+        ]);
+        let input = initial_groups::<Native>(&sizes, &History::Owner("X"));
+        let (groups, _) = divide::<Native>("X", input["X"].clone());
+        let rows = rank_children::<Native>(&sizes, "X", groups).unwrap();
+        assert_eq!(rows.iter().map(|v| (v.0, v.1.as_str())).collect::<Vec<_>>(),
+            [(3,"X.B"),(3,"X.C"),(2,"X.A"),(0,"X.E")]);
+        assert_eq!(rows[0].2, ["X.B", "X.B.D"]);
+    }
+
+    #[test]
+    fn rank_children_reports_the_first_invalid_weight_before_reordering() {
+        let sizes = Sizes::from([("X.B".to_owned(), u64::MAX), ("X.B.C".to_owned(), 1)]);
+        let groups = Groups::from([
+            ("X.A".into(), vec!["X.A".into()]),
+            ("X.B".into(), vec!["X.B".into(), "X.B.C".into()]),
+        ]);
+        assert_eq!(rank_children::<Native>(&sizes, "X", groups.clone()).unwrap_err(), "unknown module");
+        let mut sizes = sizes;
+        sizes.insert("X.A".into(), 1);
+        assert_eq!(rank_children::<Native>(&sizes, "X", groups).unwrap_err(), "shard size overflow");
+    }
+
+    #[test]
+    fn partition_stops_at_capacity_and_breaks_equal_weights_by_namespace() -> Result<()> {
+        let sizes = Sizes::from([
+            ("A".into(), 2), ("A.B".into(), 4), ("A.C".into(), 4), ("A.D".into(), 5),
+        ]);
+        let split = |limit| partition::<Native>(&sizes, limit, History::Owner("A"));
+        assert_eq!(json!(split(15)?), json!({"A":["A","A.B","A.C","A.D"]}));
+        assert_eq!(json!(split(10)?), json!({"A":["A","A.B","A.C"],"A.D":["A.D"]}));
+        assert_eq!(json!(split(9)?), json!({"A":["A","A.C"],"A.B":["A.B"],"A.D":["A.D"]}));
+        Ok(())
+    }
+
+    #[test]
+    fn partition_splits_a_heavy_descendant_and_keeps_the_oversized_leaf() -> Result<()> {
+        let sizes = Sizes::from([
+            ("A.B.X.D".into(), 9), ("A.B.Y".into(), 2), ("A.C".into(), 1),
+        ]);
+        let groups = partition::<Native>(&sizes, 3, History::Owner("A"))?;
+        assert_eq!(json!(groups), json!({"A":["A.C"],"A.B":["A.B.Y"],"A.B.X.D":["A.B.X.D"]}));
+        Ok(())
+    }
+
+    #[test]
+    fn partition_drops_empty_parents_and_rejects_overflow_before_dividing() -> Result<()> {
+        let mut sizes = Sizes::from([("A.B".into(),3), ("A.C".into(),4)]);
+        assert_eq!(json!(partition::<Native>(&sizes, 1, History::Owner("A"))?),
+            json!({"A.B":["A.B"],"A.C":["A.C"]}));
+        sizes.insert("A.B".into(), u64::MAX);
+        let error = partition::<Native>(&sizes, u64::MAX, History::Owner("A")).unwrap_err();
+        assert_eq!(error, "shard size overflow");
+        Ok(())
     }
 
     pub(crate) fn measured_children(
@@ -1185,7 +1721,7 @@ pub mod runtime {
             total = total.checked_add(*bytes).ok_or("measured size overflow")?;
         }
         // The archive header can be the sole reason a shard exceeds capacity.
-        let groups = partition(&sizes, measured_limit(capacity, total), History::Owner(parent))?;
+        let groups = partition::<Native>(&sizes, measured_limit(capacity, total), History::Owner(parent))?;
         let count = sizes.len();
         for members in groups.values() {
             if !smaller_group(members.len(), count)
@@ -1223,7 +1759,7 @@ pub mod runtime {
         let groups = match req.groups.take() {
             Some(g) => g,
             None if report => return Err("missing compiler groups".into()),
-            None => partition(&sizes, req.capacity, History::Index(&req.previous))?,
+            None => partition::<Native>(&sizes, req.capacity, History::Index(&req.previous))?,
         };
         if !req.confirmed.iter().all(|g| groups.contains_key(g)) {
             return Err("unknown confirmed group".into());
@@ -1289,7 +1825,7 @@ pub mod runtime {
                 return Err("duplicate cold member".into());
             }
         }
-        Ok(json!(partition(&sizes, capacity, History::Owner(owner))?))
+        Ok(json!(partition::<Native>(&sizes, capacity, History::Owner(owner))?))
     }
 
     pub(crate) fn bind_report(request: Value) -> Result<Value> {
