@@ -1025,6 +1025,78 @@ impl Manifest {
     }
 }
 
+use std::collections::BTreeMap;
+#[cfg(verus_keep_ghost)]
+use vstd::map::assert_maps_equal_internal;
+type Modules = BTreeMap<String, String>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Table=Map<Name,Name>;
+spec fn dotted(p:Name)->Name{
+    Seq::new(p.len(),|i:int| if p[i]=='/'{'.'}else{p[i]})
+}
+trait Index:Inputs{
+    fn dots(stem:&str)->(name:String) ensures name@==dotted(stem@);
+    fn known(modules:&Modules,name:&String)->(b:bool) ensures b==modules.deep_view().contains_key(name@);
+    fn store(modules:&mut Modules,name:String,path:String)
+        ensures final(modules).deep_view()==old(modules).deep_view().insert(name@,path@);
+    spec fn conflict(path:Name)->Self::Error;
+    fn invalid_module(path:&str)->(e:Self::Error) ensures e==Self::conflict(path@);
+}
+spec fn indexed<S:Index>(ps:Seq<Name>,table:Table)->Read<S,Table>
+    decreases ps.len()
+{
+    if ps.len()==0{Ok(table)}
+    else{
+        let p=ps[0];
+        match lean_stem(p){
+            None=>Err(S::conflict(p)),
+            Some(stem)=>if table.contains_key(dotted(stem)){Err(S::conflict(p))}
+                else{indexed::<S>(ps.drop_first(),table.insert(dotted(stem),p))},
+        }
+    }
+}
+spec fn index_view<S:Index>(r:Read<S,Modules>)->Read<S,Table>{
+    match r{Err(e)=>Err(e),Ok(m)=>Ok(m.deep_view())}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Index: Inputs {
+    fn dots(stem: &str) -> String;
+    fn known(modules: &Modules, name: &String) -> bool;
+    fn store(modules: &mut Modules, name: String, path: String);
+    fn invalid_module(path: &str) -> Self::Error;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures index_view::<S>(out)==indexed::<S>(S::ordered(paths.deep_view()),Map::empty())))]
+fn index<S: Index>(paths: Found) -> Read<S, Modules> {
+    let mut modules = Modules::new();
+    let mut it = S::files(paths);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(modules);
+        vstd::assert_maps_equal!(modules.deep_view(),Table::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant indexed::<S>(S::rest(&it),modules.deep_view())==indexed::<S>(S::ordered(paths.deep_view()),Map::empty()),
+        decreases S::rest(&it).len(),
+    ))]
+    loop {
+        let Some(path) = S::next(&mut it) else {
+            return Ok(modules);
+        };
+        let stem = S::strip(path.as_str());
+        let name = S::dots(match stem {
+            Some(v) => v,
+            None => "",
+        });
+        if !unique_module(stem.is_some(), S::known(&modules, &name)) {
+            return Err(S::invalid_module(path.as_str()));
+        }
+        S::store(&mut modules, name, path);
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1034,7 +1106,7 @@ pub mod runtime {
         io::Errno,
     };
     use serde::{Deserialize, Deserializer};
-    use std::{collections::BTreeMap, error::Error, fs::File, process::ExitCode};
+    use std::{error::Error, fs::File, process::ExitCode};
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     const DIRECTORY: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
@@ -1141,6 +1213,24 @@ pub mod runtime {
             p.rsplit_once('/')
         }
     }
+    impl Index for Native {
+        // verus-boundary 2bfdca4491fcfa208745b0896ee27ac2045ba0834088a6f6e5fe2dcedce169eb Replace each slash in the stripped stem with one dot, preserving the other characters.
+        fn dots(stem: &str) -> String {
+            stem.replace('/', ".")
+        }
+        // verus-boundary 86a4e698ea677c9203c9c118a43a8b730e705911fcbe73dc9eae87c968d113fe Query the exact native BTreeMap key without case folding.
+        fn known(modules: &Modules, name: &String) -> bool {
+            modules.contains_key(name)
+        }
+        // verus-boundary de80f862c1b47e2ccf97db44cb9c74b757d835468505066c9ecfb8c23e46cb5b Transfer ownership of the name and original path into the ordered map.
+        fn store(modules: &mut Modules, name: String, path: String) {
+            modules.insert(name, path);
+        }
+        // verus-boundary f5222d1f318882de2f412688907097d572a44c5083cda5e16d52f55c591fdb2c Preserve the failing path in the original module diagnostic.
+        fn invalid_module(path: &str) -> Self::Error {
+            format!("invalid or duplicate Lean module {path}").into()
+        }
+    }
     impl Inputs for Native {
         type Files = std::collections::btree_set::IntoIter<String>;
         // verus-boundary 8263bc5bfca2a2d620c897c682147989e746a3decfb46bd9f07d24d29fffae7d Transfer the ordered paths directly to the standard set iterator in ascending string order.
@@ -1219,16 +1309,9 @@ pub mod runtime {
         data.validate::<Native>()?;
         data.configure(&mut Native, &root, require_execution)?;
         data.inputs(&mut Native, &root, require_execution)?;
-        let mut modules = BTreeMap::new();
-        for path in data.report_modules.expand(&mut Native, &root)? {
-            let stem = path.strip_suffix(".lean");
-            let name = stem.unwrap_or_default().replace('/', ".");
-            if !unique_module(stem.is_some(), modules.contains_key(&name)) {
-                return Err(format!("invalid or duplicate Lean module {path}").into());
-            }
-            modules.insert(name, path);
-        }
-        Ok(Some(modules))
+        Ok(Some(index::<Native>(
+            data.report_modules.expand(&mut Native, &root)?,
+        )?))
     }
     pub fn run() -> ExitCode {
         use std::io::Write;
@@ -2091,6 +2174,44 @@ pub mod runtime {
                 m.inputs(&mut s, &0, true).unwrap_err().to_string(),
                 "missing required registration Z.lean"
             );
+        }
+        impl Index for Disk {
+            fn dots(stem: &str) -> String {
+                Native::dots(stem)
+            }
+            fn known(modules: &Modules, name: &String) -> bool {
+                Native::known(modules, name)
+            }
+            fn store(modules: &mut Modules, name: String, path: String) {
+                Native::store(modules, name, path)
+            }
+            fn invalid_module(path: &str) -> Self::Error {
+                Native::invalid_module(path)
+            }
+        }
+        #[test]
+        fn module_projection_strips_one_exact_suffix_and_keeps_case_and_original_paths() {
+            let input = ["A/β/M.lean", "a/β/M.lean", "N.lean.lean", ".lean"].map(String::from);
+            assert_eq!(
+                index::<Disk>(Found::from(input)).unwrap(),
+                Modules::from([
+                    ("A.β.M".into(), "A/β/M.lean".into()),
+                    ("a.β.M".into(), "a/β/M.lean".into()),
+                    ("N.lean".into(), "N.lean.lean".into()),
+                    ("".into(), ".lean".into()),
+                ])
+            );
+            assert!(index::<Disk>(Found::new()).unwrap().is_empty());
+        }
+        #[test]
+        fn module_collision_or_wrong_suffix_reports_first_path_in_set_order() {
+            for (last, want) in [("z.txt", "A/B.lean"), ("0.LEAN", "0.LEAN")] {
+                let set = Found::from(["A/B.lean", "A.B.lean", last].map(String::from));
+                assert_eq!(
+                    index::<Disk>(set).unwrap_err().to_string(),
+                    format!("invalid or duplicate Lean module {want}")
+                );
+            }
         }
     }
 }
