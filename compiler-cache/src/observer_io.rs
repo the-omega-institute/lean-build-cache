@@ -11,21 +11,154 @@ use std::io::{BufRead, Write};
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+// A returning native read consumes a positive line, reports EOF, or fails.
+// Termination assumes finitely many log lines before a reply, EOF or failure.
+// No limit is imposed on the peer by the runtime.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Source: Sized {
+    type Record;
+    type Error;
+    spec fn remaining(self) -> nat;
+    spec fn line(self) -> (Self, Result<(usize, String), Self::Error>);
+    spec fn parsed(text: Seq<char>) -> Result<Self::Record, Self::Error>;
+    spec fn text(record: Self::Record, key: Seq<char>) -> Option<Seq<char>>;
+    spec fn message(text: Seq<char>) -> Self::Error;
+
+    fn read_record(&mut self) -> (r: Result<(usize, String), Self::Error>)
+        ensures (*final(self),r)==old(self).line(),
+            r matches Ok((count,_)) && count > 0 ==> final(self).remaining()<old(self).remaining();
+    fn decode(text: &str) -> (r: Result<Self::Record,Self::Error>)
+        ensures r==Self::parsed(text@);
+    fn property<'a>(record:&'a Self::Record, key:&str) -> (r: Option<&'a str>)
+        ensures Self::text(*record,key@) == match r {Some(t)=>Some(t@),None=>None};
+    fn error(text:&'static str) -> (r: Self::Error)
+        ensures r==Self::message(text@);
+}
+
+trait Log: Sized {
+    type Error;
+    spec fn printed(self, text: Seq<char>) -> Self;
+    spec fn flushed(self) -> (Self, Result<(), Self::Error>);
+    fn show(&mut self,text:&str)
+        ensures *final(self)==old(self).printed(text@);
+    fn sync(&mut self) -> (r: Result<(),Self::Error>)
+        ensures (*final(self),r)==old(self).flushed();
+}
+
+spec fn observed<I:Source,L:Log<Error=I::Error>>(input:I,logs:L)
+    -> Option<(I,L,Result<I::Record,I::Error>)>
+    decreases input.remaining()
+{
+    match input.line(){
+        (next,Err(e)) => Some((next,logs,Err(e))),
+        (next,Ok((n,line))) => if n==0 {
+            Some((next,logs,Err(I::message("cache observation stream closed"@))))
+        } else {
+            match I::parsed(line@){
+                Err(e)=>Some((next,logs,Err(e))),
+                Ok(value)=>match I::text(value,"log"@){
+                    None=>Some((next,logs,Ok(value))),
+                    Some(text)=>match logs.printed(text).flushed(){
+                        (out,Err(e))=>Some((next,out,Err(e))),
+                        (out,Ok(()))=> if next.remaining()<input.remaining() {
+                            observed(next,out)
+                        }else{None},
+                    },
+                },
+            }
+        },
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn receive(reader: &mut impl BufRead) -> Result<Value> {
+trait Source {
+    type Record;
+    type Error;
+    fn read_record(&mut self) -> std::result::Result<(usize, String), Self::Error>;
+    fn decode(text: &str) -> std::result::Result<Self::Record, Self::Error>;
+    fn property<'a>(record: &'a Self::Record, key: &str) -> Option<&'a str>;
+    fn error(text: &'static str) -> Self::Error;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Log {
+    type Error;
+    fn show(&mut self, text: &str);
+    fn sync(&mut self) -> std::result::Result<(), Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r=>ensures
+    Some((*final(input),*final(logs),r))==observed(*old(input),*old(logs)),
+))]
+fn observe<I: Source, L: Log<Error = I::Error>>(
+    input: &mut I,
+    logs: &mut L,
+) -> std::result::Result<I::Record, I::Error> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            observed(*old(input),*old(logs))==observed(*input,*logs),
+        decreases input.remaining(),
+    ))]
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            return Err("cache observation stream closed".into());
+        let (count, line) = input.read_record()?;
+        if count == 0 {
+            return Err(I::error("cache observation stream closed"));
         }
-        let value: Value = serde_json::from_str(&line)?;
-        if let Some(log) = value.get("log").and_then(Value::as_str) {
-            print!("{log}");
-            std::io::stdout().flush()?;
+        let value = I::decode(line.as_str())?;
+        if let Some(log) = I::property(&value, "log") {
+            logs.show(log);
+            logs.sync()?;
         } else {
             return Ok(value);
         }
     }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<I: BufRead> Source for I {
+    type Record = Value;
+    type Error = Box<dyn std::error::Error>;
+    // verus-boundary 6f42139a077c8942b5d540aa4ff98900d431b6fc58d5d0d01b63c67f5b2572b2 Return one native BufRead line and its original count or I/O error. The log prefix is assumed finite for a terminating exchange.
+    fn read_record(&mut self) -> Result<(usize, String)> {
+        let mut line = String::new();
+        let count = self.read_line(&mut line)?;
+        Ok((count, line))
+    }
+    // verus-boundary 74a45502c68e2a3cbbe9e1580ebb709cd537d433523cfb5269252922bdab71c5 Deserialize the full UTF-8 line with serde_json, preserving its first parse error.
+    fn decode(text: &str) -> Result<Value> {
+        Ok(serde_json::from_str(text)?)
+    }
+    // verus-boundary abe1a8ec1226cbc6a23bafa2d9f25e50de45d2fed08339e0610c8b9531187551 Borrow the specified JSON property only when serde_json sees a string.
+    fn property<'a>(record: &'a Value, key: &str) -> Option<&'a str> {
+        record.get(key).and_then(Value::as_str)
+    }
+    // verus-boundary 00a2cc667d9709f3fc8c52a435c3b37f41b11408a7be7034eceb4b81d8216737 Box the supplied static stream diagnosis.
+    fn error(text: &'static str) -> Self::Error {
+        text.into()
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct Console;
+#[cfg(not(verus_keep_ghost))]
+impl Log for Console {
+    type Error = Box<dyn std::error::Error>;
+    // verus-boundary 9f96570e0c74ed7e7b27a20336d059a77bd9dae5349b08c4b16041e9745c4e4c Print the supplied text through the existing standard output macro, including its native panic behavior.
+    fn show(&mut self, text: &str) {
+        print!("{text}");
+    }
+    // verus-boundary d638a200e6d323a9f6b4fd47c2c30376b1d649adb5744fbb0fc3b288e3a731fc Return the native result of flushing standard output.
+    fn sync(&mut self) -> Result<()> {
+        Ok(std::io::stdout().flush()?)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 9ad8665f1f0c55c3fc8cafe458701b10be1c3b7512e872fda151e9a897fb6c58 Forward the supplied BufRead stream and the native console to the verified observation loop.
+pub(crate) fn receive(reader: &mut impl BufRead) -> Result<Value> {
+    observe(reader, &mut Console)
 }
 
 #[cfg(verus_keep_ghost)]
@@ -171,5 +304,122 @@ mod tests {
         assert_eq!(e.downcast_ref::<io::Error>().unwrap().to_string(), "flush");
         assert_eq!(w.bytes, b"true\n");
         assert_eq!(w.flushes, [5]);
+    }
+
+    #[test]
+    fn non_string_log_is_an_observation_and_later_input_stays_unread() {
+        for record in [
+            json!({"log":null,"n":1}),
+            json!({"log":42}),
+            json!({"log":["abc"]}),
+            json!({"Log":"T"}),
+            json!({"log":false}),
+            json!(null),
+        ] {
+            let line = format!("{record}\r\n");
+            let mut reader = io::Cursor::new(format!("{line}true"));
+            assert_eq!(receive(&mut reader).unwrap(), record);
+            assert_eq!(reader.position(), line.len() as u64);
+            assert_eq!(receive(&mut reader).unwrap(), json!(true));
+            assert_eq!(
+                receive(&mut reader).unwrap_err().to_string(),
+                "cache observation stream closed"
+            );
+        }
+    }
+
+    #[test]
+    fn receive_stops_on_the_first_line_or_json_error_and_preserves_eof() {
+        let mut input = &b"\xff\n\n{broken\n{\"log\":\"\"}\n"[..];
+        let err = receive(&mut input).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(input, b"\n{broken\n{\"log\":\"\"}\n");
+        assert!(
+            receive(&mut input)
+                .unwrap_err()
+                .downcast_ref::<serde_json::Error>()
+                .unwrap()
+                .is_eof()
+        );
+        assert!(
+            receive(&mut input)
+                .unwrap_err()
+                .downcast_ref::<serde_json::Error>()
+                .unwrap()
+                .is_syntax()
+        );
+        assert_eq!(input, b"{\"log\":\"\"}\n");
+        assert_eq!(
+            receive(&mut input).unwrap_err().to_string(),
+            "cache observation stream closed"
+        );
+        assert!(input.is_empty());
+    }
+
+    #[derive(Default)]
+    struct Logs {
+        events: Vec<Option<String>>,
+        stop_at: Option<usize>,
+    }
+
+    impl Log for Logs {
+        type Error = Box<dyn std::error::Error>;
+
+        fn show(&mut self, text: &str) {
+            self.events.push(Some(text.to_string()));
+        }
+        fn sync(&mut self) -> Result<()> {
+            self.events.push(None);
+            if Some(self.events.len()) == self.stop_at {
+                return Err(io::Error::other("flush").into());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn each_text_log_including_empty_is_printed_and_flushed_before_the_observation() {
+        let mut input =
+            &b"{\"log\":\"\",\"result\":7}\n{\"log\":\"\\u03b1\\n\\\"x\\\"\"}\n{\"log\":null}\n0\n"
+                [..];
+        let mut logs = Logs::default();
+        assert_eq!(observe(&mut input, &mut logs).unwrap(), json!({"log":null}));
+        assert_eq!(
+            logs.events,
+            [
+                Some("".to_string()),
+                None,
+                Some("α\n\"x\"".to_string()),
+                None
+            ]
+        );
+        assert_eq!(input, b"0\n");
+    }
+
+    #[test]
+    fn a_failed_log_flush_prevents_even_reading_the_next_line() {
+        let mut input = &b"{\"log\":\"before\"}\n{\"log\":\"end\"}\nbroken\n"[..];
+        let mut logs = Logs {
+            stop_at: Some(4),
+            ..Logs::default()
+        };
+        let err = observe(&mut input, &mut logs).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().to_string(),
+            "flush"
+        );
+        assert_eq!(input, b"broken\n");
+        assert_eq!(
+            logs.events,
+            [
+                Some("before".to_string()),
+                None,
+                Some("end".to_string()),
+                None
+            ]
+        );
     }
 }
