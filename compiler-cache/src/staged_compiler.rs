@@ -780,6 +780,132 @@ where
     Ok(missing.is_empty())
 }
 
+const STAGED_USAGE: &str = "usage: check-staged-compiler --repository ROOT --plan PLAN";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PlanRows<'a>: ShardRows<'a>{
+    type Fault;
+    spec fn plan_rows(&'a self,plan:&Self)->Result<Seq<&'a Self>,Self::Fault>;
+    fn checked_rows(&'a self,plan:&Self)->(out:Result<Self::Iter,Self::Fault>)
+        ensures self.plan_rows(plan)==match out {Err(e)=>Err(e),Ok(it)=>Ok(Self::remaining(&it))};
+}
+
+trait StagedCommand<'a>:IndexRead {
+    type Arg:'a;
+    spec fn argument(arg:&Self::Arg,name:Seq<char>)->bool;
+    spec fn start_at(root:&'a Self::Arg)->IndexResult<Self,Self>;
+    spec fn load_at(path:&Self::Arg)->IndexResult<Self,Self::Row>;
+    fn flag(arg:&Self::Arg,name:&str)->(ok:bool) ensures ok==Self::argument(arg,name@);
+    fn open(root:&'a Self::Arg)->(out:IndexResult<Self,Self>) ensures out==Self::start_at(root);
+    fn load(path:&Self::Arg)->(out:IndexResult<Self,Self::Row>) ensures out==Self::load_at(path);
+}
+
+spec fn staged_check<O:IndexRead>(io:&O,plan:&O::Row)->(O,IndexResult<O,bool>)
+    where O::Row:for<'a> PlanRows<'a, Fault=O::Error>
+{
+    if !equals(plan,"kind"@,"compiler"@){(*io,Err(O::message("expected a compiler publication plan"@)))}
+    else {match plan.at("version"@).as_name(){
+        None=>(*io,Err(O::message("missing or invalid version"@))),
+        Some(tag)=>{
+            let (after,result)=lookup_index(io,tag);
+            match result {
+                Err(e)=>(after,Err(e)),
+                Ok(None)=>(after,Ok(false)),
+                Ok(Some(index))=>match index.plan_rows(plan){
+                    Err(e)=>(after,Err(e)),
+                    Ok(rows)=>shard_result(&after,rows),
+                },
+            }
+        }
+    }}
+}
+
+spec fn stage_command<'a,O:StagedCommand<'a>>(args:Seq<O::Arg>)->IndexResult<O,()>
+    where O::Row:for<'b> PlanRows<'b, Fault=O::Error>
+{
+    if args.len()!=4 || !O::argument(&args[0],"--repository"@) || !O::argument(&args[2],"--plan"@){
+        Err(O::message(STAGED_USAGE@))
+    } else { match O::start_at(&args[1]){
+        Err(e)=>Err(e),
+        Ok(io)=>match O::load_at(&args[3]){
+            Err(e)=>Err(e),
+            Ok(plan)=>{
+                let (after,result)=staged_check(&io,&plan);
+                match result {
+                    Err(e)=>Err(e),
+                    Ok(done)=>after.publish("staged_complete"@,if done{"true"@}else{"false"@}),
+                }
+            }
+        }
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PlanRows<'a>: ShardRows<'a> {
+    type Fault;
+    fn checked_rows(&'a self, plan: &Self) -> Result<Self::Iter, Self::Fault>;
+}
+#[cfg(not(verus_keep_ghost))]
+trait StagedCommand<'a>: IndexRead {
+    type Arg: 'a;
+    fn flag(arg: &Self::Arg, name: &str) -> bool;
+    fn open(root: &'a Self::Arg) -> IndexResult<Self, Self>;
+    fn load(path: &Self::Arg) -> IndexResult<Self, Self::Row>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==staged_check(old(io),plan),
+))]
+fn check<O: IndexRead>(io: &mut O, plan: &O::Row) -> IndexResult<O, bool>
+where
+    O::Row: for<'a> PlanRows<'a, Fault = O::Error>,
+{
+    if !text_matches(plan, "kind", "compiler") {
+        return Err(O::error("expected a compiler publication plan"));
+    }
+    let Some(tag) = plan.text_field("version") else {
+        return Err(O::error("missing or invalid version"));
+    };
+    let Some(index) = staged_index(io, tag)? else {
+        return Ok(false);
+    };
+    let rows = index.checked_rows(plan)?;
+    confirm_shards(io, rows)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==stage_command::<O>(args@)))]
+fn execute<'a, O: StagedCommand<'a>>(args: &'a [O::Arg]) -> IndexResult<O, ()>
+where
+    O::Row: for<'b> PlanRows<'b, Fault = O::Error>,
+{
+    if args.len() != 4 || !O::flag(&args[0], "--repository") || !O::flag(&args[2], "--plan") {
+        return Err(O::error(STAGED_USAGE));
+    }
+    let mut io = O::open(&args[1])?;
+    let plan = O::load(&args[3])?;
+    let done = check(&mut io, &plan)?;
+    io.write("staged_complete", if done { "true" } else { "false" })
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>
+    requires forall|e:E| #[trigger] stderr.requires((e,)),
+    ensures match result {
+        Ok(())=>code==0,
+        Err(e)=>code==1 && stderr.ensures((e,),()),
+    },
+))]
+fn finish<E, F: FnOnce(E)>(result: Result<(), E>, stderr: F) -> u8 {
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            stderr(e);
+            1
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     pub(crate) use super::matches_plan;
@@ -804,8 +930,11 @@ pub mod runtime {
     mod shard_tests {
         use super::*;
 
-        #[derive(Default)]
+        #[derive(Default, Clone)]
         struct CatalogProbe {
+            trace: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+            index: Value,
+            fault: &'static str,
             snapshots: Vec<Value>,
             seen: Vec<String>,
         }
@@ -814,6 +943,7 @@ pub mod runtime {
             type Error = Box<dyn Error>;
             type Files = Value;
             fn files<'a>(&'a mut self, tag: &str) -> Result<&'a Value> {
+                self.trace.borrow_mut().push("catalog".into());
                 let n = self.seen.len();
                 self.seen.push(tag.to_owned());
                 let snapshot = &self.snapshots[n];
@@ -825,14 +955,30 @@ pub mod runtime {
             fn get<'a>(files: &'a Value, name: &str) -> Option<&'a Value> {
                 files.get(name)
             }
-            fn read(&self, _: &str, _: &Value, _: &str) -> Result<Value> {
-                panic!("shards require only metadata")
+            fn read(&self, tag: &str, file: &Value, digest: &str) -> Result<Value> {
+                assert_eq!(tag, self.index["version"]);
+                assert_eq!(file["id"], 4);
+                assert_eq!(digest, "f".repeat(64));
+                self.trace.borrow_mut().push("read".into());
+                Ok(self.index.clone())
             }
             fn enabled(&self) -> bool {
-                false
+                !self.index.is_null()
             }
-            fn write(&self, _: &str, _: &str) -> Result<()> {
-                panic!("unexpected output")
+            fn write(&self, name: &str, value: &str) -> Result<()> {
+                let (event, failure) = match name {
+                    "candidate_sha256" => {
+                        assert_eq!(value, "f".repeat(64));
+                        ("digest", "candidate-output")
+                    }
+                    "staged_complete" => (value, "output"),
+                    other => panic!("unexpected output: {other}"),
+                };
+                self.trace.borrow_mut().push(event.into());
+                if self.fault == failure {
+                    return Err("append failed".into());
+                }
+                Ok(())
             }
             fn error(reason: &'static str) -> Self::Error {
                 reason.into()
@@ -842,6 +988,144 @@ pub mod runtime {
             }
             fn incomplete(_: &str) -> Self::Error {
                 panic!("unexpected digest request")
+            }
+        }
+
+        impl<'a> StagedCommand<'a> for CatalogProbe {
+            type Arg = (&'static str, Self, Value);
+            fn flag(arg: &Self::Arg, name: &str) -> bool {
+                arg.0 == name
+            }
+            fn open(root: &'a Self::Arg) -> Result<Self> {
+                assert_eq!(root.0, "root");
+                root.1.trace.borrow_mut().push("open".into());
+                if root.1.fault == "start" {
+                    return Err("observer unavailable".into());
+                }
+                Ok(root.1.clone())
+            }
+            fn load(path: &Self::Arg) -> Result<Value> {
+                assert_eq!(path.0, "plan");
+                path.1.trace.borrow_mut().push("plan".into());
+                if path.1.fault == "plan" {
+                    return Err("plan timeout".into());
+                }
+                Ok(path.2.clone())
+            }
+        }
+
+        #[test]
+        fn command_checks_the_original_plan_before_reporting_completion() {
+            let source = "a".repeat(40);
+            let tag = format!("lean-modules-{source}");
+            let hash = "f".repeat(64);
+            let meta = json!({(CANDIDATE):{"id":4,"size":32,"state":"uploaded","digest":hash}});
+            let fingerprint = format!(
+                "{:x}",
+                Sha256::digest(br#"[["lean-module-shards-v1","compiler"],"m",[["A","k"]]]"#)
+            );
+            let base = json!({"schema":"lean-module-shards-v1","version":tag,"source":source,
+                "kind":"compiler","targets":{"A":{"key":"k","shard":"original"}},"mathlib":"m","compiler_dag":{"coherent":true}});
+            let mut index = base.clone();
+            index["targets"]["A"]["shard"] = json!("split");
+            index["compiler_imports_verified"] = json!(true);
+            index["shards"] = json!({"split":{"members":["A"],"fingerprint":fingerprint,"version":tag,"asset":"s","bytes":7,"sha256":hash}});
+            let shard = json!({"s":{"state":"uploaded","size":7,"digest":format!("sha256:{hash}")}});
+            let usage = "usage: check-staged-compiler --repository ROOT --plan PLAN";
+            for (case, expected, events) in [
+                ("short", usage, ""),
+                ("extra", usage, ""),
+                ("first-flag", usage, ""),
+                ("second-flag", usage, ""),
+                ("start", "observer unavailable", "open"),
+                ("plan", "plan timeout", "open plan"),
+                ("kind", "expected a compiler publication plan", "open plan"),
+                ("version", "missing or invalid version", "open plan"),
+                ("absent", "", "open plan catalog false"),
+                (
+                    "candidate-output",
+                    "append failed",
+                    "open plan catalog catalog read digest",
+                ),
+                (
+                    "plan-mismatch",
+                    "staged module inputs differ from publication plan: A",
+                    "open plan catalog catalog read digest",
+                ),
+                (
+                    "imports",
+                    "existing immutable compiler index has no verified import selection",
+                    "open plan catalog catalog read digest",
+                ),
+                (
+                    "conflict",
+                    "compiler shard conflicts with the staged index: s",
+                    "open plan catalog catalog read digest catalog catalog",
+                ),
+                (
+                    "missing",
+                    "",
+                    "open plan catalog catalog read digest catalog catalog false",
+                ),
+                (
+                    "output",
+                    "append failed",
+                    "open plan catalog catalog read digest catalog true",
+                ),
+                (
+                    "complete",
+                    "",
+                    "open plan catalog catalog read digest catalog true",
+                ),
+            ] {
+                let mut io = CatalogProbe {
+                    snapshots: vec![meta.clone(), meta.clone(), shard.clone(), shard.clone()],
+                    index: index.clone(),
+                    fault: case,
+                    ..Default::default()
+                };
+                let mut plan = base.clone();
+                match case {
+                    "kind" => {
+                        plan["kind"] = json!("report");
+                        plan["version"] = Value::Null;
+                    }
+                    "version" => plan["version"] = Value::Null,
+                    "absent" => io.snapshots[0] = json!({}),
+                    "plan-mismatch" => plan["targets"]["A"]["key"] = json!("changed"),
+                    "imports" => io.index["compiler_imports_verified"] = json!(false),
+                    "conflict" => io.snapshots[2] = json!({}),
+                    "missing" => {
+                        io.snapshots[2] = json!({});
+                        io.snapshots[3] = json!({});
+                    }
+                    _ => {}
+                }
+                let trace = io.trace.clone();
+                let mut args = vec![
+                    ("--repository", CatalogProbe::default(), Value::Null),
+                    ("root", io.clone(), Value::Null),
+                    ("--plan", CatalogProbe::default(), Value::Null),
+                    ("plan", io, plan),
+                ];
+                match case {
+                    "short" => args.truncate(3),
+                    "extra" => args.push(("extra", CatalogProbe::default(), Value::Null)),
+                    "first-flag" => args[0].0 = "--repo",
+                    "second-flag" => args[2].0 = "--file",
+                    _ => {}
+                }
+                let mut errors = Vec::new();
+                let code = finish(execute::<CatalogProbe>(&args), |e| {
+                    errors.push(e.to_string())
+                });
+                assert_eq!(trace.borrow().join(" "), events, "{case}");
+                assert_eq!(code, u8::from(!expected.is_empty()), "{case}");
+                if expected.is_empty() {
+                    assert!(errors.is_empty(), "{case}");
+                } else {
+                    assert_eq!(errors, [expected], "{case}");
+                }
             }
         }
 
@@ -1373,18 +1657,6 @@ pub mod runtime {
         Ok(())
     }
 
-    fn check(observer: &mut Observer, plan: &Value) -> Result<bool> {
-        if plan["kind"] != "compiler" {
-            return Err("expected a compiler publication plan".into());
-        }
-        let tag = field(plan, "version")?;
-        let Some(index) = staged_index(observer, tag)? else {
-            return Ok(false);
-        };
-        check_plan(plan, &index)?;
-        confirm_shards(observer, index["shards"].as_object().unwrap().values())
-    }
-
     impl IndexFields for Value {
         // verus-boundary a5f3fa7d83f499873a04ccb9a7f0bd05be4aeb8662b32a3dac2245b161e18faa Observe the serde_json unsigned asset number or zero on a missing or nonnumeric field.
         fn number_field(&self, name: &str) -> u64 {
@@ -1763,26 +2035,35 @@ pub mod runtime {
         }
     }
 
-    pub fn run(args: &[OsString]) -> ExitCode {
-        fn execute(args: &[OsString]) -> Result<()> {
-            let [repository, root, plan_arg, path] = args else {
-                return Err("usage: check-staged-compiler --repository ROOT --plan PLAN".into());
-            };
-            if repository != "--repository" || plan_arg != "--plan" {
-                return Err("usage: check-staged-compiler --repository ROOT --plan PLAN".into());
-            }
-            let mut observer = Observer::start(Path::new(root))?;
-            let plan = decode(&bounded_plan(Path::new(path))?)?;
-            let complete = check(&mut observer, &plan)?;
-            write_output("staged_complete", if complete { "true" } else { "false" })
+    impl<'a> PlanRows<'a> for Value {
+        type Fault = Box<dyn Error>;
+        // verus-boundary 9c93ff0caade8f693f2c3ede8e9245c5f30c61ec618d7a01bc969c37ff13e147 Forward to the existing check_plan validator and borrow the verified serde_json shard values in their native order.
+        fn checked_rows(&'a self, plan: &Self) -> Result<Self::Iter> {
+            check_plan(plan, self)?;
+            Ok(self["shards"].as_object().unwrap().values())
         }
+    }
 
-        match execute(args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
+    impl<'a> StagedCommand<'a> for Observer<'a> {
+        type Arg = OsString;
+        // verus-boundary de3ee7eb40c3e958951913a7ff808bed9b0f0a8b0f697207daa69e19b1bbc4d3 Compare an OS argument with the literal supplied by execute without lossy conversion.
+        fn flag(arg: &OsString, name: &str) -> bool {
+            arg == name
         }
+        // verus-boundary 0f37adb2ba76acd789e18067894c563bfc51657b484d898fd9750cc892336995 Convert the borrowed repository argument to a path and forward it to Observer::start.
+        fn open(root: &'a OsString) -> Result<Self> {
+            Self::start(Path::new(root))
+        }
+        // verus-boundary 30568370247b324d71d072b15fc5ebd88ed95ef2704458998e8cd007898655c9 Read the bounded original plan path and pass its bytes to the strict JSON decoder.
+        fn load(path: &OsString) -> Result<Value> {
+            decode(&bounded_plan(Path::new(path))?)
+        }
+    }
+
+    // verus-boundary 035811caf6545faeb94269e40a6c7b92703c735f8909c5f7d7db1fc7ceae30cf Supply the OS argument slice to execute and convert finish's status and diagnostic to ExitCode and standard error.
+    pub fn run(args: &[OsString]) -> ExitCode {
+        ExitCode::from(finish(execute::<Observer>(args), |error| {
+            eprintln!("{error}")
+        }))
     }
 }
