@@ -502,6 +502,201 @@ fn get<R: Remote>(io: &mut R, path: &str) -> Result<R::Data, Failure<R::Fault>> 
     }
 }
 
+#[cfg(verus_keep_ghost)]
+use crate::staged_compiler::nonempty;
+use crate::staged_compiler::{ReleaseRow, truthy};
+
+const DRAFT: &str = "missing module Release draft field";
+const ASSETS: &str = "invalid module Release assets";
+const NAME: &str = "invalid module Release asset name";
+const ID: &str = "missing module Release id";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Metadata:ReleaseRow{
+    spec fn object(&self)->bool;
+    fn is_object(&self)->(b:bool) ensures b==self.object();
+}
+spec fn valid_name<V:Metadata>(row:&V)->bool{
+    row.item("name"@) is Some && row.at("name"@).list() is None && !row.at("name"@).object()
+}
+spec fn metadata<V:Metadata>(v:&V,tag:Seq<char>)->Result<(),V::Fault>{
+    let same=match v.at("tag_name"@).as_name(){None=>false,Some(s)=>s@==tag};
+    if same && v.item("draft"@) is None{Err(V::diagnostic(DRAFT@))}
+    else if !same || nonempty(v.at("draft"@).shape()) || nonempty(v.at("prerelease"@).shape()){
+        Err(V::invalid_tag(tag))
+    }else{
+        match v.at("assets"@).list(){
+            None=>Err(V::diagnostic(ASSETS@)),
+            Some(rows)=>if exists|i:int|0<=i<rows.len() && !(#[trigger] valid_name(&rows@[i])){
+                Err(V::diagnostic(NAME@))
+            }else if v.item("id"@) is None{Err(V::diagnostic(ID@))}
+            else{Ok(())}
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Metadata: ReleaseRow {
+    fn is_object(&self) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==(
+    forall|i:int|0<=i<rows.len() ==> #[trigger] valid_name(&rows@[i])
+)))]
+fn names<V: Metadata>(rows: &[V]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(),forall|k:int|0<=k<i ==> #[trigger] valid_name(&rows@[k]),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        let row = &rows[i];
+        if !row.has_field("name")
+            || row.get_field("name").array().is_some()
+            || row.get_field("name").is_object()
+        {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(!valid_name(&rows@[i as int]));}
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==metadata(release,tag@)))]
+fn check_release<V: Metadata>(release: &V, tag: &str) -> Result<(), V::Fault> {
+    let same_tag = match release.text_field("tag_name") {
+        None => false,
+        Some(s) => s == tag,
+    };
+    if same_tag && !release.has_field("draft") {
+        return Err(V::problem(DRAFT));
+    }
+    let draft_truth = same_tag && truthy(release.get_field("draft"));
+    if !regular_release(
+        same_tag,
+        draft_truth,
+        truthy(release.get_field("prerelease")),
+    ) {
+        return Err(V::unexpected(tag));
+    }
+    let Some(assets) = release.get_field("assets").array() else {
+        return Err(V::problem(ASSETS));
+    };
+    if !names(assets) {
+        return Err(V::problem(NAME));
+    }
+    if !release.has_field("id") {
+        return Err(V::problem(ID));
+    }
+    Ok(())
+}
+
+const CREATE_PATH: &str = "releases";
+const CACHE_BODY: &str =
+    "CI uses this cache to restore compiled Lean modules. Available after index verification.";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Publication:Remote{
+    spec fn linked(&self,body:Seq<char>)->Seq<char>;
+    spec fn payload(&self,source:Seq<char>,tag:Seq<char>,body:Seq<char>)->Result<String,Self::Fault>;
+    spec fn printed(msg:Seq<char>)->Self::Fault;
+    spec fn lost(msg:Seq<char>,tag:Seq<char>)->Self::Fault;
+    fn link(&self,body:&str)->(s:String) ensures s@==self.linked(body@);
+    fn encode(&self,source:&str,tag:&str,body:&str)->(r:Result<String,Self::Fault>)
+        requires source@.len()>=8,
+        ensures r==self.payload(source@,tag@,body@);
+    fn error(msg:String)->(e:Self::Fault) ensures e==Self::printed(msg@);
+    fn no_release(msg:String,tag:&str)->(e:Self::Fault) ensures e==Self::lost(msg@,tag@);
+}
+
+spec fn reread<R:Publication>(io:R,path:Seq<char>,tag:Seq<char>,create:&Failure<R::Fault>)
+    ->(R,Result<R::Data,R::Fault>){
+    let (done,r)=fetched(io,path,0);
+    (done,match r {
+        Ok(row)=>Ok(row),
+        Err(e)=>if missing_error(&e){Err(R::lost(diagnostic_text(create),tag))}
+                else{Err(R::printed(diagnostic_text(&e)))},
+    })
+}
+spec fn created<R:Publication>(io:R,path:Seq<char>,tag:Seq<char>,source:Seq<char>,bound:bool)
+    ->(R,Result<R::Data,R::Fault>){
+    match io.payload(source,tag,if bound{CACHE_BODY@}else{io.linked(CACHE_BODY@)}){
+        Err(e)=>(io,Err(e)),
+        Ok(wire)=>{
+            let (sent,result)=requested(io,CREATE_PATH@,Some(wire@),0);
+            match result{
+                Ok(row)=>(sent,Ok(row)),
+                Err(e)=>if e is Http{reread(sent,path,tag,&e)}
+                         else{(sent,Err(R::printed(diagnostic_text(&e))))},
+            }
+        }
+    }
+}
+spec fn opened<R:Publication>(io:R,path:Seq<char>,tag:Seq<char>,source:Seq<char>,bound:bool)
+    ->(R,Result<R::Data,R::Fault>){
+    let (read,r)=fetched(io,path,0);
+    match r{
+        Ok(row)=>(read,Ok(row)),
+        Err(e)=>if missing_error(&e){created(read,path,tag,source,bound)}
+                 else{(read,Err(R::printed(diagnostic_text(&e))))},
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Publication: Remote {
+    fn link(&self, body: &str) -> String;
+    fn encode(&self, source: &str, tag: &str, body: &str) -> Result<String, Self::Fault>;
+    fn error(msg: String) -> Self::Fault;
+    fn no_release(msg: String, tag: &str) -> Self::Fault;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires source@.len()>=8,
+    ensures (*final(io),out)==opened(*old(io),path@,tag@,source@,bound),
+))]
+fn open_catalog<R: Publication>(
+    io: &mut R,
+    path: &str,
+    tag: &str,
+    source: &str,
+    bound: bool,
+) -> Result<R::Data, R::Fault> {
+    match get(io, path) {
+        Ok(release) => Ok(release),
+        Err(error) if matches!(error.action(Stage::Lookup), FailureAction::Create) => {
+            let body = if bound {
+                CACHE_BODY.to_string()
+            } else {
+                io.link(CACHE_BODY)
+            };
+            let wire = io.encode(source, tag, body.as_str())?;
+            match request(io, CREATE_PATH, Some(wire.as_str())) {
+                Ok(release) => Ok(release),
+                Err(create) if matches!(create.action(Stage::Create), FailureAction::Reread) => {
+                    match get(io, path) {
+                        Ok(release) => Ok(release),
+                        Err(read)
+                            if matches!(
+                                read.action(Stage::Reread),
+                                FailureAction::KeepCreateError
+                            ) =>
+                        {
+                            Err(R::no_release(create.diagnostic(), tag))
+                        }
+                        Err(read) => Err(R::error(read.diagnostic())),
+                    }
+                }
+                Err(error) => Err(R::error(error.diagnostic())),
+            }
+        }
+        Err(error) => Err(R::error(error.diagnostic())),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -690,14 +885,41 @@ pub mod runtime {
         }
     }
 
-    fn truthy(value: &Value) -> bool {
-        match value {
-            Value::Null | Value::Bool(false) => false,
-            Value::Bool(true) => true,
-            Value::Number(value) => value.as_f64() != Some(0.0),
-            Value::String(value) => !value.is_empty(),
-            Value::Array(value) => !value.is_empty(),
-            Value::Object(value) => !value.is_empty(),
+    impl Metadata for Value {
+        // verus-boundary 326383bb9decf1466ff345f1b3b19eb817a83771a7f6d737319830f4826269b6 Use serde_json object classification for a borrowed field.
+        fn is_object(&self) -> bool {
+            Value::is_object(self)
+        }
+    }
+
+    impl Publication for &Catalog<'_> {
+        // verus-boundary 82625019baa74652725759711ba7d18f3daa8bb47d2d145cd44b7260ca741c80 Format the original link to the current repository using its configured slug.
+        fn link(&self, body: &str) -> String {
+            format!(
+                "{body} [Download the latest Truth snapshot and DAG](https://github.com/{}/releases/latest)",
+                self.repository
+            )
+        }
+        // verus-boundary db296c38894fb430b6038320354ea0831a802f02114d8025a61de54e3106868c Encode the six original native JSON fields using the staged wire encoder and the eight-character title prefix.
+        fn encode(&self, source: &str, tag: &str, body: &str) -> Result<String> {
+            let prefix: String = source.chars().take(8).collect();
+            let payload = json!({
+                "tag_name": tag,
+                "name": format!("Lean compilation cache · {prefix}"),
+                "body":body,
+                "prerelease":false,
+                "target_commitish":source,
+                "make_latest":"false",
+            });
+            crate::staged_compiler::runtime::wire_json(&payload)
+        }
+        // verus-boundary ab4593e3071209131f0a237cab6af969b2f20c3ece77ee8d996801b4d4ee205a Box the selected diagnostic string without altering it.
+        fn error(msg: String) -> Fault {
+            msg.into()
+        }
+        // verus-boundary 201824bc328f8762be6f6030161aa1899d96e7c857a5b05c0e9305e0cd001963 Append the original tag-specific reread note to the selected create diagnostic.
+        fn no_release(msg: String, tag: &str) -> Fault {
+            format!("{msg}\nNo release for {tag} after the failed create request.").into()
         }
     }
 
@@ -717,74 +939,11 @@ pub mod runtime {
         let tag = format!("lean-modules-{source}");
         let path = format!("releases/tags/{tag}");
         let observer = Catalog::start(root)?;
-        let repo = &observer.repository;
-        let release = match get(&mut &observer, &path) {
-            Ok(release) => release,
-            Err(error) if matches!(error.action(Stage::Lookup), FailureAction::Create) => {
-                let payload = json!({
-                    "tag_name": tag,
-                    "name": format!("Lean compilation cache · {}", &source[..8]),
-                    "body": if option_env!("LEAN_CACHE_REPOSITORY").is_some() {
-                        "CI uses this cache to restore compiled Lean modules. Available after index verification.".to_owned()
-                    } else {
-                        format!("CI uses this cache to restore compiled Lean modules. Available after index verification. [Download the latest Truth snapshot and DAG](https://github.com/{repo}/releases/latest)")
-                    },
-                    "prerelease": false,
-                    "target_commitish": source,
-                    "make_latest": "false",
-                });
-                let wire = crate::staged_compiler::runtime::wire_json(&payload)?;
-                match request(&mut &observer, "releases", Some(&wire)) {
-                    Ok(release) => release,
-                    Err(create)
-                        if matches!(create.action(Stage::Create), FailureAction::Reread) =>
-                    {
-                        match get(&mut &observer, &path) {
-                            Ok(release) => release,
-                            Err(read)
-                                if matches!(
-                                    read.action(Stage::Reread),
-                                    FailureAction::KeepCreateError
-                                ) =>
-                            {
-                                return Err(format!(
-                                    "{}\nNo release for {tag} after the failed create request.",
-                                    create.diagnostic()
-                                )
-                                .into());
-                            }
-                            Err(read) => return Err(read.diagnostic().into()),
-                        }
-                    }
-                    Err(error) => return Err(error.diagnostic().into()),
-                }
-            }
-            Err(error) => return Err(error.diagnostic().into()),
-        };
-        let same_tag = release["tag_name"] == tag;
-        let draft = release.get("draft");
-        let draft_truth = match draft {
-            Some(value) if same_tag => truthy(value),
-            None if same_tag => return Err("missing module Release draft field".into()),
-            _ => false,
-        };
-        if !regular_release(same_tag, draft_truth, truthy(&release["prerelease"])) {
-            return Err(format!("unexpected module Release: {tag}").into());
-        }
-        let assets = release["assets"]
-            .as_array()
-            .ok_or("invalid module Release assets")?;
-        for asset in assets {
-            if asset
-                .get("name")
-                .is_none_or(|name| name.is_array() || name.is_object())
-            {
-                return Err("invalid module Release asset name".into());
-            }
-        }
-        if release.get("id").is_none() {
-            return Err("missing module Release id".into());
-        }
+        let release = open_catalog(
+            &mut &observer, &path, &tag, source,
+            option_env!("LEAN_CACHE_REPOSITORY").is_some(),
+        )?;
+        check_release(&release, &tag)?;
         println!("Opened compiler Release {tag} for the pinned plan.");
         Ok(())
     }
@@ -1091,6 +1250,133 @@ pub mod runtime {
             assert_eq!(io.advised, [(403, 0, 8194)]);
             assert!(io.waited.is_empty());
             assert_eq!(io.calls.len(), 4);
+        }
+
+        const SOURCE: &str = "12345678abcdef12345678abcdef12345678abcd";
+
+        fn catalog() -> Catalog<'static> {
+            Catalog {
+                root: Path::new("mock"),
+                repository: "owner/repo".to_owned(),
+                token: "token".into(),
+                deadline: Instant::now(),
+            }
+        }
+
+        impl Publication for Script {
+            fn link(&self, body: &str) -> String {
+                (&catalog()).link(body)
+            }
+            fn encode(&self, source: &str, tag: &str, body: &str) -> Result<String> {
+                (&catalog()).encode(source, tag, body)
+            }
+            fn error(msg: String) -> Fault {
+                <&Catalog as Publication>::error(msg)
+            }
+            fn no_release(msg: String, tag: &str) -> Fault {
+                <&Catalog as Publication>::no_release(msg, tag)
+            }
+        }
+
+        #[test]
+        fn create_is_followed_by_a_single_reread_on_an_ambiguous_failure() {
+            let tag = format!("lean-modules-{SOURCE}");
+            let path = format!("releases/tags/{tag}");
+            let lost =
+                format!("HTTP 422: response 422\nNo release for {tag} after the failed create request.");
+            for (codes, methods, expected) in [
+                (&[200][..], "G", None),
+                (&[404, 201], "GP", None),
+                (&[404, 422, 200], "GPG", None),
+                (&[404, 503, 200], "GPG", None),
+                (&[404, 422, 404], "GPG", Some(lost.as_str())),
+                (&[403], "G", Some("HTTP 403: response 403")),
+                (&[404, 422, 403], "GPG", Some("HTTP 403: response 403")),
+                (&[503, 200], "GG", None),
+            ] {
+                for bound in [true, false] {
+                    let mut io = Script::responses(codes);
+                    let result = open_catalog(&mut io, &path, &tag, SOURCE, bound);
+                    if let Some(error) = expected {
+                        assert_eq!(result.unwrap_err().to_string(), error);
+                    } else {
+                        assert_eq!(result.unwrap(), json!({"id":42}));
+                    }
+                    assert_eq!(io.calls.len(), methods.len());
+                    for ((uri, body, _), step) in io.calls.iter().zip(methods.chars()) {
+                        if step == 'G' {
+                            assert_eq!(uri, &path);
+                            assert!(body.is_none());
+                        } else {
+                            assert_eq!(uri, "releases");
+                            let suffix = if bound {
+                                ""
+                            } else {
+                                " [Download the latest Truth snapshot and DAG](https://github.com/owner/repo/releases/latest)"
+                            };
+                            let expected = format!(
+                                r#"{{"body":"CI uses this cache to restore compiled Lean modules. Available after index verification.{suffix}","make_latest":"false","name":"Lean compilation cache \u00b7 12345678","prerelease":false,"tag_name":"{tag}","target_commitish":"{SOURCE}"}}"#
+                            );
+                            assert_eq!(body.as_ref(), Some(&expected));
+                        }
+                    }
+                }
+            }
+
+            let mut lost_reply = Script::responses(&[404, 201, 200]);
+            lost_reply.replies[1] = Err(());
+            assert!(open_catalog(&mut lost_reply, &path, &tag, SOURCE, true).is_ok());
+            assert_eq!(lost_reply.calls.len(), 3);
+            assert_eq!(lost_reply.calls[2], (path.clone(), None, 120_000_000_000));
+            let mut malformed = Script::responses(&[404, 201]);
+            malformed.replies[1] = Ok((201, Headers::new(), b"<not-json>".to_vec()));
+            let err = open_catalog(&mut malformed, &path, &tag, SOURCE, true).unwrap_err();
+            assert_eq!(err.to_string(), "expected value at line 1 column 1");
+            assert_eq!(malformed.calls.len(), 2);
+        }
+
+        #[test]
+        fn metadata_rejection_preserves_the_first_fault_and_legacy_scalar_names() {
+            let tag = "lean-modules-aaa";
+            for flag in [
+                json!(false),
+                json!(0),
+                json!(-0.0),
+                json!(""),
+                json!([]),
+                json!({}),
+                Value::Null,
+            ] {
+                let release = json!({"tag_name":tag,"draft":flag,"prerelease":flag,"assets":[{"name":null},{"name":1},{"name":false},{"name":"x"}],"id":null});
+                assert!(check_release(&release, tag).is_ok());
+            }
+            let wrong = "unexpected module Release: lean-modules-aaa";
+            for (release, why) in [
+                (json!({}), wrong),
+                (json!({"tag_name":"lean-modules-aaa-part-2"}), wrong),
+                (json!({"tag_name":tag,"prerelease":true}), DRAFT),
+                (json!({"tag_name":tag,"draft":true}), wrong),
+                (
+                    json!({"tag_name":tag,"draft":false,"prerelease":"false"}),
+                    wrong,
+                ),
+                (json!({"tag_name":tag,"draft":false,"assets":{}}), ASSETS),
+                (
+                    json!({"tag_name":tag,"draft":false,"assets":[{"name":1},{}]}),
+                    NAME,
+                ),
+                (
+                    json!({"tag_name":tag,"draft":false,"assets":[{"name":[]}]}),
+                    NAME,
+                ),
+                (
+                    json!({"tag_name":tag,"draft":false,"assets":[{"name":{}}]}),
+                    NAME,
+                ),
+                (json!({"tag_name":tag,"draft":false,"assets":[]}), ID),
+            ] {
+                assert_eq!(check_release(&release, tag).unwrap_err().to_string(), why);
+            }
         }
     }
 }
