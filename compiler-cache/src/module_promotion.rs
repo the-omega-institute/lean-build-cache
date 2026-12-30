@@ -3048,6 +3048,95 @@ fn apply_members<'a, V: RestoreFields, I: RestoreIo<V>, O: OwnerOrder<'a>>(
     install_in_order(io, &dir, source, input, coherent, installed, O::ordered(groups))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait DiskErrors {
+    type Error;
+    spec fn failure(message:PathText) -> Self::Error;
+    spec fn no_space() -> Self::Error;
+    spec fn decoded(text:PathText) -> Result<u64,Self::Error>;
+    spec fn variable(key:PathText) -> Result<Option<String>,Self::Error>;
+    fn read(key:&str) -> (r:Result<Option<String>,Self::Error>) ensures r==Self::variable(key@);
+    fn parse(text:&str) -> (r:Result<u64,Self::Error>) ensures r==Self::decoded(text@);
+    fn blocks(bytes:u64, block:u64) -> (n:u64)
+        requires block>0, ensures n==(bytes as int+block-1)/(block as int);
+    fn invalid(message:&'static str) -> (e:Self::Error) ensures e==Self::failure(message@);
+    fn full() -> (e:Self::Error) ensures e==Self::no_space();
+}
+spec fn expected_allocation<D:DiskErrors>(
+    mib:Result<Option<String>,D::Error>, block:u64, available:u64, bytes:u64,
+) -> Result<(),D::Error> {
+    let supplied=match mib {
+        Err(e)=>Err(e), Ok(None)=>Ok(512u64), Ok(Some(text))=>D::decoded(text@),
+    };
+    match supplied {
+        Err(e)=>Err(e),
+        Ok(configured)=>{
+            let reserve=configured as int * 1048576;
+            if reserve>u64::MAX {Err(D::failure("compiler reserve overflow"@))}
+            else if block==0 {Err(D::failure("invalid compiler filesystem block size"@))}
+            else {
+                let needed=((bytes as int + block - 1) / (block as int)) * block;
+                let free=available as int * block;
+                if needed>u64::MAX {Err(D::failure("compiler allocation overflow"@))}
+                else if reserve+needed>free || reserve+needed>u64::MAX {Err(D::no_space())}
+                else {Ok(())}
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait DiskErrors {
+    type Error;
+    fn read(key: &str) -> Result<Option<String>, Self::Error>;
+    fn parse(text: &str) -> Result<u64, Self::Error>;
+    fn blocks(bytes: u64, block: u64) -> u64;
+    fn invalid(message: &'static str) -> Self::Error;
+    fn full() -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==expected_allocation::<D>(mib,block,available,bytes),
+))]
+fn check_capacity<D: DiskErrors>(
+    mib: Result<Option<String>, D::Error>, block: u64, available: u64, bytes: u64,
+) -> Result<(), D::Error> {
+    let configured = match mib? {
+        Some(text) => D::parse(text.as_str())?,
+        None => 512,
+    };
+    let Some(reserve) = configured.checked_mul(1024 * 1024) else {
+        return Err(D::invalid("compiler reserve overflow"));
+    };
+    if block == 0 {
+        return Err(D::invalid("invalid compiler filesystem block size"));
+    }
+    let Some(needed) = D::blocks(bytes, block).checked_mul(block) else {
+        return Err(D::invalid("compiler allocation overflow"));
+    };
+    let free = available.saturating_mul(block);
+    if !restore_space(free, reserve, needed) {
+        return Err(D::full());
+    }
+    Ok(())
+}
+
+// statvfs must succeed before the environment is consulted. Overlay writes
+// use the descriptor's fstatvfs result and the same allocation calculation.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out==match stat {
+        Err(e)=>Err(e),
+        Ok((block,available))=>expected_allocation::<D>(
+            D::variable("LEAN_CACHE_COMPILER_RESTORE_MIN_FREE_MIB"@),block,available,bytes),
+    }
+))]
+fn require_space<D: DiskErrors>(stat: Result<(u64, u64), D::Error>, bytes: u64) -> Result<(), D::Error> {
+    let (block, available) = stat?;
+    let setting = D::read("LEAN_CACHE_COMPILER_RESTORE_MIN_FREE_MIB");
+    check_capacity::<D>(setting, block, available, bytes)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -7127,31 +7216,133 @@ pub mod runtime {
         }
     }
 
-    fn check_space(dir: &std::path::Path, bytes: u64) -> Result<()> {
-        check_allocation(rustix::fs::statvfs(dir)?, bytes)
+    struct Disk;
+    impl DiskErrors for Disk {
+        type Error = Box<dyn Error>;
+        // verus-boundary 6a38248f4bc90e2f47919e440b2db5850e2da2e3c1de69bb1d1b61a984739647 Read the native environment, distinguishing absent variables from non-Unicode errors.
+        fn read(key: &str) -> Result<Option<String>> {
+            match env::var(key) {
+                Ok(text) => Ok(Some(text)),
+                Err(env::VarError::NotPresent) => Ok(None),
+                Err(err) => Err(err.into()),
+            }
+        }
+        // verus-boundary 5f5022e0c888faf22707f29df7269d0e0bab103e3d665e944909ed40da678c32 Use the original Rust u64 parser and preserve ParseIntError.
+        fn parse(text: &str) -> Result<u64> {
+            Ok(text.parse::<u64>()?)
+        }
+        // verus-boundary f2d21ad3e72f1d88aeb0fb2195673dfb660c575757eb9dce8aab97e5d3ae003f Use std u64::div_ceil with the verified positive filesystem fragment size.
+        fn blocks(bytes: u64, block: u64) -> u64 {
+            bytes.div_ceil(block)
+        }
+        // verus-boundary 301debdbc2b3b37bfb037a8a402305515ab0dde2956f99efc64bf27c16fefcfd Box the original static diagnostic chosen by check_capacity.
+        fn invalid(message: &'static str) -> Self::Error {
+            message.into()
+        }
+        // verus-boundary cd49d4e54d4eaa580c56a8e32ff8ca0c30d51f2f07e2cdbd13da6dcd51aabeb8 Represent storage exhaustion as the original OS error NOSPC.
+        fn full() -> Self::Error {
+            std::io::Error::from(rustix::io::Errno::NOSPC).into()
+        }
     }
 
+    // verus-boundary 8df1c2f064eb2864e6f645ac8c4838dc0427151718260741df88432480fff039 Pass the statvfs result or original error to require_space for the path being written.
+    fn check_space(dir: &std::path::Path, bytes: u64) -> Result<()> {
+        let stat = rustix::fs::statvfs(dir)
+            .map(|s| (s.f_frsize, s.f_bavail))
+            .map_err(Into::into);
+        require_space::<Disk>(stat, bytes)
+    }
+
+    // verus-boundary 1fed419abde6c335b6992098091e76c2535298b3d1973c3754b2735916263df7 Project fstatvfs fields from the open overlay directory into require_space.
     fn check_allocation(stat: rustix::fs::StatVfs, bytes: u64) -> Result<()> {
-        let reserve = match env::var("LEAN_CACHE_COMPILER_RESTORE_MIN_FREE_MIB") {
-            Ok(v) => v.parse::<u64>()?,
-            Err(env::VarError::NotPresent) => 512,
-            Err(err) => return Err(err.into()),
+        require_space::<Disk>(Ok((stat.f_frsize, stat.f_bavail)), bytes)
+    }
+
+    #[test]
+    fn worker_archive_allocation_reserve_and_first_error() {
+        let run = |setting: Option<&str>, block, free, size| {
+            check_capacity::<Disk>(Ok(setting.map(str::to_owned)), block, free, size)
+        };
+        let full = |e: Box<dyn Error>| {
+            assert_eq!(
+                e.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+                Some(rustix::io::Errno::NOSPC.raw_os_error())
+            )
+        };
+        assert!(run(None, 4096, 131073, 4096).is_ok());
+        full(run(None, 4096, 131073, 4097).unwrap_err());
+        assert!(run(None, 4096, 131072, 0).is_ok());
+        full(run(None, 4096, 131071, 0).unwrap_err());
+        assert!(run(Some("+0"), u64::MAX, 2, u64::MAX).is_ok());
+        full(run(Some("1"), u64::MAX, 2, u64::MAX).unwrap_err());
+        full(run(Some("1000000000"), 4096, 131073, 1).unwrap_err());
+        for bad in ["-1", "invalid", " 0", "18446744073709551616"] {
+            let err = run(Some(bad), 0, 0, 1).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::num::ParseIntError>(),
+                Some(&bad.parse::<u64>().unwrap_err())
+            );
         }
-        .checked_mul(1024 * 1024)
-        .ok_or("compiler reserve overflow")?;
-        let block = stat.f_frsize;
-        if block == 0 {
-            return Err("invalid compiler filesystem block size".into());
+        for (setting, block, size, expected) in [
+            ("18446744073709551615", 0, 0, "compiler reserve overflow"),
+            ("0", 0, 0, "invalid compiler filesystem block size"),
+            ("0", 2, u64::MAX, "compiler allocation overflow"),
+        ] {
+            assert_eq!(
+                run(Some(setting), block, u64::MAX, size)
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
         }
-        let needed = bytes
-            .div_ceil(block)
-            .checked_mul(block)
-            .ok_or("compiler allocation overflow")?;
-        let free = stat.f_bavail.saturating_mul(block);
-        if !restore_space(free, reserve, needed) {
-            return Err(std::io::Error::from(rustix::io::Errno::NOSPC).into());
+        assert_eq!(
+            check_capacity::<Disk>(Err("non-unicode setting".into()), 0, 0, 1)
+                .unwrap_err()
+                .to_string(),
+            "non-unicode setting"
+        );
+        assert_eq!(
+            require_space::<Disk>(Err("stat failed".into()), 1)
+                .unwrap_err()
+                .to_string(),
+            "stat failed"
+        );
+    }
+
+    #[test]
+    fn worker_archive_allocation_whole_blocks() {
+        for block in [1, 3, 512, 4096, 65536, u64::MAX] {
+            for bytes in [
+                0,
+                1,
+                block - 1,
+                block,
+                block.saturating_add(1),
+                u64::MAX - 1,
+                u64::MAX,
+            ] {
+                for available in [0, 1, 2, 131072, 131073, u64::MAX] {
+                    let size = u128::from(bytes);
+                    let unit = u128::from(block);
+                    let needed = (size + unit - 1) / unit * unit;
+                    let free = (u128::from(available) * unit).min(u128::from(u64::MAX));
+                    let r = check_capacity::<Disk>(Ok(None), block, available, bytes);
+                    assert_eq!(
+                        r.is_ok(),
+                        needed + 536870912 <= free,
+                        "{block} {bytes} {available}"
+                    );
+                    if needed > u128::from(u64::MAX) {
+                        assert_eq!(r.unwrap_err().to_string(), "compiler allocation overflow");
+                    } else if let Err(e) = r {
+                        assert_eq!(
+                            e.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+                            Some(rustix::io::Errno::NOSPC.raw_os_error())
+                        );
+                    }
+                }
+            }
         }
-        Ok(())
     }
 
     fn stage_selected(
