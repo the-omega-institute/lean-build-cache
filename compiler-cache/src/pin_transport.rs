@@ -477,11 +477,152 @@ fn read_once<S: Http>(
     classify::<S>(s.invoke(c, 120)?, json, optional, attempt)
 }
 
+const AFTER: &str = "retry-after";
+const EXHAUSTED: &str = "GitHub read attempts exhausted";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Retry:Http {
+fn headers(v:&mut Self::Response)->(r:&mut Headers) ensures Self::fields(r)==Self::head(*old(v)),Self::head(*final(v))==Self::fields(final(r));
+fn exceeded(msg:&str)->(r:bool) ensures r==Self::limited(msg@);
+fn suggest(&mut self,status:u16,h:&Headers,msg:&str,i:u8)->(r:Result<Option<u64>,Self::Error>) ensures (*final(self),r)==old(self).delay(status,Self::fields(h),msg@,i);
+fn explicit(h:&Headers)->(r:bool) ensures r==Self::fields(h).contains_key(AFTER@);
+fn left(&mut self,deadline:&Self::Deadline)->(r:u64) ensures (*final(self),r)==old(self).remaining(*deadline);
+fn sleep(&mut self,n:u64) ensures *final(self)==old(self).waited(n);
+fn refused(status:u16,msg:&str)->(r:Self::Error) ensures r==Self::refusal(status,msg@);
+fn budget(msg:&str)->(r:Self::Error) ensures r==Self::over(msg@);
+spec fn head(v:Self::Response)->Fields;
+spec fn limited(t:Text)->bool;
+spec fn delay(self,t:u16,h:Fields,msg:Text,n:u8)->(Self,Result<Option<u64>,Self::Error>);
+spec fn remaining(self,d:Self::Deadline)->(Self,u64);
+spec fn waited(self,n:u64)->Self;
+spec fn refusal(t:u16,msg:Text)->Self::Error;
+spec fn over(msg:Text)->Self::Error;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Retry: Http {
+    fn headers(v: &mut Self::Response) -> &mut Headers;
+    fn exceeded(msg: &str) -> bool;
+    fn suggest(
+        &mut self,
+        status: u16,
+        h: &Headers,
+        msg: &str,
+        i: u8,
+    ) -> Result<Option<u64>, Self::Error>;
+    fn explicit(h: &Headers) -> bool;
+    fn left(&mut self, deadline: &Self::Deadline) -> u64;
+    fn sleep(&mut self, n: u64);
+    fn refused(status: u16, msg: &str) -> Self::Error;
+    fn budget(msg: &str) -> Self::Error;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type ReadEnd<S>=Result<Option<<S as Http>::Response>,<S as Quota>::Error>;
+type Done<S>=(S,<S as Http>::Command,ReadEnd<S>);
+spec fn pause<S:Retry>(s:S,download:bool,status:u16,h:Fields,msg:Text,i:u8,d:S::Deadline)->(S,Result<(),S::Error>){
+    let (s,h,r)=if download && S::limited(msg){observed_quota(s,h)}else{(s,h,Ok(()))};
+    match r{Err(e)=>(s,Err(e)),Ok(())=>{
+        let (s,r)=s.delay(status,h,msg,i);
+        match r{Err(e)=>(s,Err(e)),Ok(None)=>(s,Err(S::refusal(status,msg))),Ok(Some(n))=>{
+            let (s,left)=s.remaining(d);
+            let minimum=if i==0{60u64}else if i==1{120u64}else if i==2{240u64}else{480u64};
+            let wait=if h.contains_key(AFTER@) || n>=minimum{n}else{minimum};
+            if wait>left{(s,Err(S::over(msg)))}else{(s.waited(wait),Ok(()))}
+        }}
+    }}
+}
+spec fn attempts<S:Retry>(s:S,c:S::Command,dir:Option<&S::Dir>,json:bool,optional:bool,i:u8,d:S::Deadline)->Done<S>
+    decreases 4-i
+{
+    if i>=4{(s,c,Err(S::error(EXHAUSTED@)))}else{
+        let (s,c,r)=tried(s,c,dir,json,optional,i);
+        match r{
+            Err(e)=>(s,c,Err(e)),Ok(Observation::Finished(v))=>(s,c,Ok(v)),Ok(Observation::Limited(v,m))=>{
+                let (s,r)=pause(s,dir.is_some(),S::http(v),S::head(v),m@,i,d);
+                match r{Err(e)=>(s,c,Err(e)),Ok(())=>attempts(s,c,dir,json,optional,(i+1) as u8,d)}
+            }
+        }
+    }
+}
+spec fn requested<S:Retry>(s:S,c:S::Command,dir:Option<&S::Dir>,json:bool,optional:bool)->Done<S>{
+    let (s,d)=s.started(3900);
+    attempts(s,c,dir,json,optional,0,d)
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires i<4,
+    ensures (*final(s),out)==pause(*old(s),download,status,S::fields(old(h)),msg@,i,*deadline),
+))]
+fn backoff<S: Retry>(
+    s: &mut S,
+    download: bool,
+    status: u16,
+    h: &mut Headers,
+    msg: &str,
+    i: u8,
+    deadline: &S::Deadline,
+) -> Result<(), S::Error> {
+    if download && S::exceeded(msg) {
+        quota(s, h)?;
+    }
+    let Some(delay) = s.suggest(status, h, msg, i)? else {
+        return Err(S::refused(status, msg));
+    };
+    let explicit = S::explicit(h);
+    let fallback = 60u64 << i;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(fallback==if i==0{60u64}else if i==1{120u64}else if i==2{240u64}else{480u64}) by(bit_vector)
+            requires i<4,fallback==60u64<<i;
+    }
+    let Some(seconds) = pin_wait(explicit, delay, fallback, s.left(deadline)) else {
+        // The Report coordinator consumes the original GitHub diagnostic.
+        return Err(S::budget(msg));
+    };
+    s.sleep(seconds);
+    Ok(())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(s),*final(c),out)==requested(*old(s),*old(c),dir,json,optional),
+))]
+fn gh<S: Retry>(
+    s: &mut S,
+    c: &mut S::Command,
+    dir: Option<&S::Dir>,
+    json: bool,
+    optional: bool,
+) -> Result<Option<S::Response>, S::Error> {
+    let deadline = s.deadline(65 * 60);
+    let mut i = 0u8;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=4,attempts(*s,*c,dir,json,optional,i,deadline)==requested(*old(s),*old(c),dir,json,optional),
+        decreases 4-i,
+    ))]
+    while i < 4 {
+        match read_once(s, c, dir, json, optional, i)? {
+            Observation::Finished(r) => return Ok(r),
+            Observation::Limited(mut v, m) => {
+                let status = S::status(&v);
+                backoff(
+                    s,
+                    dir.is_some(),
+                    status,
+                    S::headers(&mut v),
+                    m.as_str(),
+                    i,
+                    &deadline,
+                )?;
+            }
+        }
+        i += 1;
+    }
+    Err(S::problem(EXHAUSTED))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{
-        History, Observation, Wire, fetch_depth, has_next, history_plan, history_prefix, pin_wait,
-    };
+    use super::{History, Wire, fetch_depth, has_next, history_plan, history_prefix};
     use crate::{
         catalog_rate::runtime::retry_delay,
         catalog_transport::runtime::{Response, parse},
@@ -565,6 +706,53 @@ pub(crate) mod runtime {
         // verus-boundary acd9622c8b97940fcabfc1fe47c85b7f023ad201da9b35a96ee4a1fec89788b6 Convert the original static failure text to a boxed error.
         fn problem(msg: &'static str) -> Self::Error {
             msg.into()
+        }
+    }
+
+    use super::Headers;
+    impl super::Retry for Session<'_> {
+        // verus-boundary fd52f6ee0f2d4b1ae39553b8b44d00cdd3f81d6d0364422c1ed9a7940bcf10d8 Borrow just the response header map.
+        fn headers(v: &mut Self::Response) -> &mut Headers {
+            &mut v.headers
+        }
+        // verus-boundary f2ed7f81aa0f34b5c78c8797e72689c3a0893fc141cb412a020a918ef8e3a5c3 Observe the original case-insensitive rate limit substring.
+        fn exceeded(msg: &str) -> bool {
+            msg.to_ascii_lowercase().contains("api rate limit exceeded")
+        }
+        // verus-boundary b7b98eb9064a0bfcd9e23a55c6ef00e935661322828111ba57774e617679b13a Forward the complete rate-limit inputs to the existing catalog_rate delay function.
+        fn suggest(
+            &mut self,
+            status: u16,
+            h: &Headers,
+            msg: &str,
+            i: u8,
+        ) -> Result<Option<u64>, Self::Error> {
+            retry_delay(status, h, msg, i)
+        }
+        // verus-boundary d4fef5d2e297b201d6dfb0c219eaadaa6738575af19cc29579f855c1e2de7820 Observe Retry-After header presence, including empty values.
+        fn explicit(h: &Headers) -> bool {
+            h.contains_key(super::AFTER)
+        }
+        // verus-boundary b9d3e2802ac7f0818cbc10a11b9c9525caf6b59457abac1f7abeab2377ff360a Read the remaining monotonic whole seconds with saturating subtraction.
+        fn left(&mut self, deadline: &Self::Deadline) -> u64 {
+            deadline.saturating_duration_since(Instant::now()).as_secs()
+        }
+        // verus-boundary 69619e1448ff2d1aa7b0647548ec6eaff42d37b5062adb95acfcadddcfe71066 Print the retry diagnostic and invoke the bound wait with those seconds.
+        fn sleep(&mut self, n: u64) {
+            eprintln!("GitHub rate limit on compiler pin read, retry in {n}s");
+            (self.client.sleep)(Duration::from_secs(n));
+        }
+        // verus-boundary b7a1535ba601e77a53aec614bb4a82d8bd2d21944c64b2ba576db44f9f1bd63d Render the untyped refusal with its status and trimmed diagnostic.
+        fn refused(status: u16, msg: &str) -> Self::Error {
+            format!("GitHub read refused (HTTP {status}): {}", msg.trim()).into()
+        }
+        // verus-boundary dff73ec5ab97fb268a1ae00642ce6574b2f10347c80ebcfca20ca3dd16e307bb Preserve the GitHub diagnostic in the retry budget error.
+        fn budget(msg: &str) -> Self::Error {
+            format!(
+                "GitHub rate limit exceeds the pin retry budget: {}",
+                msg.trim()
+            )
+            .into()
         }
     }
 
@@ -683,51 +871,14 @@ pub(crate) mod runtime {
                 .body)
         }
 
+        // verus-boundary 4df56f939b0f952ec8d82a9d1a60ec4b5538d5d58e8a39c45748e20a9c27f4c4 Bind the original Json, Asset or Download mode and native command to the verified four-attempt reader.
         fn gh(&self, command: &mut Command, read: Read<'_>) -> PinResult<Option<Response>> {
-            let mut session = Session { client: self };
-            let deadline = super::Http::deadline(&mut session, 65 * 60);
             let (json, optional, dir) = match read {
                 Read::Json { optional } => (true, optional, None),
                 Read::Asset => (false, false, None),
                 Read::Download(d) => (false, false, Some(d)),
             };
-            for attempt in 0..4 {
-                let (mut result, message) =
-                    match super::read_once(&mut session, command, dir, json, optional, attempt)? {
-                        Observation::Finished(r) => return Ok(r),
-                        Observation::Limited(v, msg) => (v, msg),
-                    };
-                let status = result.status;
-                if matches!(read, Read::Download(_))
-                    && message
-                        .to_ascii_lowercase()
-                        .contains("api rate limit exceeded")
-                {
-                    super::quota(&mut session, &mut result.headers)?;
-                }
-                let Some(delay) = retry_delay(status, &result.headers, &message, attempt)? else {
-                    return Err(
-                        format!("GitHub read refused (HTTP {status}): {}", message.trim()).into(),
-                    );
-                };
-                let delay = pin_wait(
-                    result.headers.contains_key("retry-after"),
-                    delay,
-                    60 << attempt,
-                    deadline.saturating_duration_since(Instant::now()).as_secs(),
-                )
-                // The Report coordinator uses the GitHub diagnostic to decide
-                // whether the failed observation can be retried later.
-                .ok_or_else(|| {
-                    format!(
-                        "GitHub rate limit exceeds the pin retry budget: {}",
-                        message.trim()
-                    )
-                })?;
-                eprintln!("GitHub rate limit on compiler pin read, retry in {delay}s");
-                (self.sleep)(Duration::from_secs(delay));
-            }
-            Err("GitHub read attempts exhausted".into())
+            super::gh(&mut Session { client: self }, command, dir, json, optional)
         }
 
         // verus-boundary 5b4297dce1e6cdb1992ae584952c3adfa6de44afd9849ad548982b56d04a9f8c Decode one gh response using serde_json and supply its Link header to has_next.
@@ -1385,6 +1536,53 @@ pub(crate) mod runtime {
                 "GitHub read failed (HTTP 429): gh: API rate limit exceeded (HTTP 429)"
             );
             assert_eq!(*calls.lock().unwrap(), vec![120; 4]);
+        }
+        #[test]
+        fn retry_refusal_and_explicit_budget_keep_the_original_diagnostic() {
+            for (body, message, want) in [
+                (
+                    "HTTP/2 403\n\n",
+                    "  blocked  ",
+                    "GitHub read refused (HTTP 403): blocked",
+                ),
+                (
+                    "HTTP/2 429\nRetry-After: 3901\n\n",
+                    "  quota  ",
+                    "GitHub rate limit exceeds the pin retry budget: quota",
+                ),
+                (
+                    "HTTP/2 429\nRetry-After: never\n\n",
+                    "denied",
+                    "invalid GitHub Retry-After header",
+                ),
+            ] {
+                let client = mock(Path::new("."), move |_, _, _| Ok(output(1, body, message)));
+                let e = client.api("dev").unwrap_err();
+                assert_eq!(e.to_string(), want);
+                assert_eq!(http_status(e.as_ref()), None);
+            }
+        }
+        #[test]
+        fn retried_command_propagates_the_first_runner_error_instead_of_reusing_a_response() {
+            let calls = Arc::new(Mutex::new(0));
+            let log = calls.clone();
+            let mut client = mock(Path::new("."), move |program, args, seconds| {
+                assert_eq!((program, seconds), ("gh", 120));
+                assert_eq!(args, ["api", "--include", "repos/owner/repo/status"]);
+                let mut n = log.lock().unwrap();
+                *n += 1;
+                match *n {
+                    1 => Ok(output(1, "HTTP/2 403\nRetry-After: 1\n\n", "rate limit")),
+                    2 => Err("runner interrupted".into()),
+                    _ => panic!("continued after an I/O error"),
+                }
+            });
+            client.sleep = |delay| assert_eq!(delay.as_secs(), 1);
+            assert_eq!(
+                client.optional("status").unwrap_err().to_string(),
+                "runner interrupted"
+            );
+            assert_eq!(*calls.lock().unwrap(), 2);
         }
     }
 }
