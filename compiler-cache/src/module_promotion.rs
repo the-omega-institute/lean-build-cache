@@ -2202,7 +2202,10 @@ trait MemberFile: Sized {
     fn insert_root<'a>(roots:&mut BuildRoots<'a>, root:&'a str) -> (added:bool)
         ensures added == !old(roots)@.contains(root), final(roots)@ == old(roots)@.insert(root);
     fn ordered_roots<'a>(roots:BuildRoots<'a>) -> (rows:Vec<&'a str>)
-        ensures rows@ == Self::ordered(roots@), rows@.to_set() == roots@;
+        ensures rows@ == Self::ordered(roots@), rows@.to_set() == roots@,
+            forall|i:int,j:int| 0<=i<j<rows.len() ==>
+                (#[trigger] rows@[i])@!=(#[trigger] rows@[j])@ &&
+                crate::compiler_keys::runtime::before(rows@[i]@,rows@[j]@);
 }
 
 spec fn included<V:MemberFile>(items:Seq<V>, path:PathText) -> bool {
@@ -6280,6 +6283,256 @@ fn copy_checked<V: ReleaseRow, L: OverlayDir<V, Part: Copy>>(
     L::allocate(&dir, size)?;
     let mut file = L::begin(dir, name, input, meta)?;
     finish_overlay::<V, _>(&mut file, size)
+}
+
+type ArchiveFiles<'a> = std::collections::BTreeSet<&'a [u8]>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ManifestValue:OverlayOutput {
+    spec fn object(&self)->bool;
+    spec fn assembly(group:PathText,origins:&Self)->Self;
+    fn is_map(&self)->(ok:bool) ensures ok==self.object();
+    fn assembly_is(&self,group:&str,origins:&Self)->(ok:bool)
+        ensures ok==self.equal_json(&Self::assembly(group@,origins));
+    fn mark<'a>(paths:&mut ArchiveFiles<'a>,key:&'a [u8])->(added:bool)
+        ensures added==!old(paths).deep_view().contains(key@),final(paths).deep_view()==old(paths).deep_view().insert(key@);
+}
+spec fn indexed_names<'a,V:ManifestValue>(prior:Set<&'a str>,items:Seq<V>)
+    ->RestoreResult<V,Set<&'a str>> decreases items.len() {
+    if items.len()==0 {Ok(prior)}
+    else {match items[0].text() {
+        None=>Err(V::diagnostic("invalid member"@)),
+        Some(s)=>indexed_names(prior.insert(s),items.drop_first()),
+    }}
+}
+spec fn matching_names<V>(names:Seq<&str>,rows:ManifestRows<V>)->bool decreases names.len() {
+    if names.len()==0 {rows.len()==0}
+    else {rows.len()>0 && names[0]@==rows[0].0@
+        && matching_names(names.drop_first(),rows.drop_first())}
+}
+spec fn provenance<V:ManifestValue>(row:&V,first:&V)->RestoreResult<V,()> {
+    if row.item("origins"@) is None {Ok(())}
+    else {match row.at("group"@).text(){
+        None=>Err(V::diagnostic("invalid group"@)),
+        Some(group)=>{
+            let origins=row.at("origins"@);
+            if !origins.object() || !first.at("compiler_assembly"@).equal_json(&V::assembly(group@,origins)) {
+                Err(V::diagnostic("wrong compiler archive provenance"@))
+            }else{Ok(())}
+        }
+    }}
+}
+spec fn identity_result<V:ManifestValue>(row:&V,rows:ManifestRows<V>)->RestoreResult<V,()> {
+    match row.at("members"@).list() {
+        None=>Err(V::diagnostic("missing compiler members"@)),
+        Some(items)=>match indexed_names(Set::empty(),items@) {
+            Err(e)=>Err(e),
+            Ok(set)=>{
+                let names=V::ordered(set);
+                if names.len()==0 || names.len()!=items.len() || !matching_names(names,rows) || rows.len()==0 {
+                    Err(V::diagnostic("wrong compiler archive members"@))
+                } else {provenance(row,rows[0].1)}
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ManifestValue: OverlayOutput {
+    fn is_map(&self) -> bool;
+    fn assembly_is(&self, group: &str, origins: &Self) -> bool;
+    fn mark<'a>(paths: &mut ArchiveFiles<'a>, key: &'a [u8]) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    indexed_names(Set::empty(),items@)==match out {Err(e)=>Err(e),Ok(set)=>Ok(set@)},
+))]
+fn index_members<V: ManifestValue>(items: &[V]) -> RestoreResult<V, BuildRoots<'_>> {
+    let mut set = BuildRoots::new();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(items@.skip(0)==items@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=items.len(),indexed_names(Set::empty(),items@)==indexed_names(set@,items@.skip(i as int)),
+        decreases items.len()-i,
+    ))]
+    while i < items.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest=items@.skip(i as int);
+            assert(rest[0]==items@[i as int]);
+            assert(rest.drop_first()==items@.skip(i as int+1));
+        }
+        let Some(name) = items[i].as_text() else { return Err(V::problem("invalid member")) };
+        V::insert_root(&mut set, name);
+        i += 1;
+    }
+    Ok(set)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok==matching_names(names@,V::remaining(&it)),
+))]
+fn names_match<V: ManifestValue>(names: &[&str], it: ManifestIter<'_, V>) -> bool {
+    let mut rows = it;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(names@.skip(0)==names@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=names.len(), matching_names(names@,V::remaining(&it))==
+            matching_names(names@.skip(i as int),V::remaining(&rows)),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=names@.skip(i as int);
+            assert(left[0]==names@[i as int]);
+            assert(left.drop_first()==names@.skip(i as int+1));
+        }
+        let Some((key, _)) = V::member(&mut rows) else { return false };
+        if names[i] != key.as_str() { return false; }
+        i += 1;
+    }
+    V::member(&mut rows).is_none()
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==identity_result(row,V::members(manifest))))]
+fn manifest_identity<V: ManifestValue>(row: &V, manifest: &Materialized<V>) -> RestoreResult<V, ()> {
+    let Some(items) = row.get_field("members").array() else {
+        return Err(V::problem("missing compiler members"));
+    };
+    let names = V::ordered_roots(index_members(items)?);
+    if names.is_empty() || names.len() != items.len() || !names_match(&names, V::manifest_rows(manifest)) {
+        return Err(V::problem("wrong compiler archive members"));
+    }
+    let Some((_, first)) = V::member(&mut V::manifest_rows(manifest)) else {
+        return Err(V::problem("wrong compiler archive members"));
+    };
+    if row.has_field("origins") {
+        let Some(group) = row.get_field("group").as_text() else { return Err(V::problem("invalid group")) };
+        let origins = row.get_field("origins");
+        if !origins.is_map() || !first.get_field("compiler_assembly").assembly_is(group, origins) {
+            return Err(V::problem("wrong compiler archive provenance"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn listed_files<V:ManifestValue>(seen:Set<Seq<u8>>,items:Seq<V>,allowed:Set<PathText>)
+    ->RestoreResult<V,Set<Seq<u8>>> decreases items.len() {
+    if items.len()==0 {Ok(seen)}
+    else {match items[0].text() {
+        None=>Err(V::diagnostic("invalid compiler path"@)),
+        Some(s)=>{
+            let key=s.spec_bytes();
+            if !allowed.contains(s@) || seen.contains(key) {
+                Err(V::diagnostic("unsafe or repeated compiler file"@))
+            } else {listed_files(seen.insert(key),items.drop_first(),allowed)}
+        }
+    }}
+}
+spec fn member_inventory<V:ManifestValue>(
+    seen:Set<Seq<u8>>,name:&String,member:&V,combined:bool,host:PathText,
+) -> RestoreResult<V,Set<Seq<u8>>> {
+    if !crate::shard_plan::module_name(vstd::utf8::encode_utf8(name@)) {
+        Err(V::diagnostic("invalid compiler module name"@))
+    } else {match member.at("paths"@).list() {
+        Some(items) if items.len()>0=>match expected_files(name@,&archive_row(member),combined,true,host) {
+            Err(e)=>Err(V::diagnostic(e@)),
+            Ok(allowed)=>listed_files(seen,items@,allowed),
+        },
+        _=>Err(V::diagnostic("empty compiler file inventory"@)),
+    }}
+}
+spec fn archive_inventory<V:ManifestValue>(
+    seen:Set<Seq<u8>>,rows:ManifestRows<V>,combined:bool,host:PathText,
+) -> RestoreResult<V,Set<Seq<u8>>> decreases rows.len() {
+    if rows.len()==0 {Ok(seen)}
+    else {match member_inventory(seen,rows[0].0,rows[0].1,combined,host) {
+        Err(e)=>Err(e),
+        Ok(next)=>archive_inventory(next,rows.drop_first(),combined,host),
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    listed_files(prior.deep_view(),items@,allowed.names())==match out {Err(e)=>Err(e), Ok(p)=>Ok(p.deep_view())},
+))]
+fn check_member_files<'a,V: ManifestValue + ArchiveRow<'a>>(
+    prior: ArchiveFiles<'a>, items: &'a [V], allowed: &V::Inventory,
+) -> RestoreResult<V, ArchiveFiles<'a>> {
+    let mut seen = prior;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(items@.skip(0)==items@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=items.len(),
+            listed_files(prior.deep_view(),items@,allowed.names())==listed_files(seen.deep_view(),items@.skip(i as int),allowed.names()),
+        decreases items.len()-i,
+    ))]
+    while i < items.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest=items@.skip(i as int);
+            assert(rest[0]==items@[i as int]);
+            assert(rest.drop_first()==items@.skip(i as int+1));
+        }
+        let Some(path) = items[i].as_text() else { return Err(V::problem("invalid compiler path")) };
+        if !archive_owner(V::inventory_has(allowed, path), V::mark(&mut seen, path.as_bytes())) {
+            return Err(V::problem("unsafe or repeated compiler file"));
+        }
+        i += 1;
+    }
+    Ok(seen)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    member_inventory(prior.deep_view(),name,member,combined,host@)==match out {Err(e)=>Err(e),Ok(p)=>Ok(p.deep_view())},
+))]
+fn check_manifest_row<'a,V: ManifestValue + ArchiveRow<'a>>(
+    prior: ArchiveFiles<'a>, name: &String, member: &'a V, combined: bool, host: &str,
+) -> RestoreResult<V, ArchiveFiles<'a>> {
+    if !crate::shard_plan::valid_name(name) {
+        return Err(V::problem("invalid compiler module name"));
+    }
+    let files = match member.get_field("paths").array() {
+        Some(items) if !items.is_empty() => items,
+        _ => return Err(V::problem("empty compiler file inventory")),
+    };
+    let allowed = match declared_inventory::<V::Inventory, V>(name, &member_fields(member), combined, true, host) {
+        Ok(allowed) => allowed,
+        Err(e) => return Err(V::problem(e)),
+    };
+    check_member_files(prior, files, &allowed)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (match identity_result(row,V::members(manifest)){
+        Err(e)=>Err(e),Ok(())=>archive_inventory(Set::empty(),V::members(manifest),combined,host@),
+    })==match out {Err(e)=>Err(e),Ok(p)=>Ok(p.deep_view())},
+))]
+fn manifest_files<'a,V: ManifestValue + ArchiveRow<'a>>(
+    row: &V, manifest: &'a Materialized<V>, combined: bool, host: &str,
+) -> RestoreResult<V, ArchiveFiles<'a>> {
+    manifest_identity(row, manifest)?;
+    let mut rows = V::manifest_rows(manifest);
+    let mut paths = ArchiveFiles::new();
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(paths.deep_view()==Set::<Seq<u8>>::empty()); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant identity_result(row,V::members(manifest))==Ok(()),
+            archive_inventory(Set::empty(),V::members(manifest),combined,host@)
+            ==archive_inventory(paths.deep_view(),V::remaining(&rows),combined,host@),
+        decreases V::remaining(&rows).len(),
+    ))]
+    loop {
+        let Some((name, member)) = V::member(&mut rows) else { return Ok(paths) };
+        paths = check_manifest_row(paths, name, member, combined, host)?;
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
@@ -12678,6 +12931,130 @@ pub mod runtime {
         inspect_archive(resolved, key, archive, request, destination, None)
     }
 
+    impl ManifestValue for Value {
+        // verus-boundary 8d105992168a0fe485b068a480c3610654b3f7ed2b6f827d1fb8606b7e241432 Read the serde_json value's object tag.
+        fn is_map(&self) -> bool {
+            self.is_object()
+        }
+        // verus-boundary 5660fb57d8a3dccd68bb04f56fc56db5fbba02780fb728d0c5cabf5c83b8be57 Compare the exact serde_json object formed from group and origins using structural equality.
+        fn assembly_is(&self, group: &str, origins: &Self) -> bool {
+            *self == json!({"group":group,"origins":origins})
+        }
+        // verus-boundary de8c8ae60b302046cd9ee75200780e20340ea9fe7d5573c5cf0a50bf3c2bb6df Insert the borrowed, byte-exact path into the native BTreeSet and return its insertion flag.
+        fn mark<'a>(paths: &mut ArchiveFiles<'a>, key: &'a [u8]) -> bool {
+            paths.insert(key)
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_manifest_identity_and_provenance() -> Result<()> {
+        let mut row = json!({"members":["B","A"]});
+        let mut mf = BTreeMap::from([
+            ("A".to_string(), json!({"build":".","paths":["ir/A.c"]})),
+            ("B".into(), json!({"build":".","paths":["ir/B.c"]})),
+        ]);
+        let check = |row: &Value, m: &Materialized<Value>| {
+            manifest_files(row, m, false, env::consts::DLL_EXTENSION)
+                .map(|s| s.len())
+                .map_err(|e| e.to_string())
+        };
+        assert_eq!(check(&row, &mf), Ok(2));
+        for (members, error) in [
+            (Value::Null, "missing compiler members"),
+            (json!([]), "wrong compiler archive members"),
+            (json!(["A", "A", 2]), "invalid member"),
+            (json!(["A", "A", "B"]), "wrong compiler archive members"),
+            (json!(["A"]), "wrong compiler archive members"),
+            (json!(["B", "C"]), "wrong compiler archive members"),
+        ] {
+            assert_eq!(
+                check(&json!({"members":members,"origins":null}), &mf).unwrap_err(),
+                error
+            );
+        }
+        row["origins"] = json!([]);
+        assert_eq!(check(&row, &mf).unwrap_err(), "invalid group");
+        row["group"] = json!("g");
+        mf.get_mut("A").unwrap()["compiler_assembly"] = row.clone();
+        assert_eq!(
+            check(&row, &mf).unwrap_err(),
+            "wrong compiler archive provenance"
+        );
+        row["origins"] = json!({"A":1});
+        let assembly = json!({"group":"g","origins":{"A":1}});
+        mf.get_mut("B").unwrap()["compiler_assembly"] = assembly.clone();
+        assert_eq!(
+            check(&row, &mf).unwrap_err(),
+            "wrong compiler archive provenance"
+        );
+        mf.get_mut("A").unwrap()["compiler_assembly"] = assembly;
+        mf.get_mut("B").unwrap()["compiler_assembly"] = Value::Null;
+        assert_eq!(check(&row, &mf), Ok(2));
+        mf.get_mut("A").unwrap()["compiler_assembly"]["other"] = json!(0);
+        assert_eq!(
+            check(&row, &mf).unwrap_err(),
+            "wrong compiler archive provenance"
+        );
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_manifest_file_ownership() -> Result<()> {
+        for (name, entry, error) in [
+            ("A..B", json!({}), "invalid compiler module name"),
+            ("Ω", json!({}), "invalid compiler module name"),
+            (
+                "A-B._2",
+                json!({"paths":[]}),
+                "empty compiler file inventory",
+            ),
+            ("A", json!({"paths":[1]}), "invalid build"),
+            (
+                "A",
+                json!({"build":".","paths":[1]}),
+                "invalid compiler path",
+            ),
+            (
+                "A",
+                json!({"build":".","paths":["ir/B.c",1]}),
+                "unsafe or repeated compiler file",
+            ),
+            (
+                "A",
+                json!({"build":".","paths":["ir/A.c","ir/A.c"]}),
+                "unsafe or repeated compiler file",
+            ),
+            (
+                "A",
+                json!({"build":".","paths":["ir/A.c"],"report":true}),
+                "unexpected report in compiler shard",
+            ),
+        ] {
+            let mf = BTreeMap::from([(name.to_string(), entry)]);
+            assert_eq!(
+                manifest_files(
+                    &json!({"members":[name]}),
+                    &mf,
+                    false,
+                    env::consts::DLL_EXTENSION
+                )
+                .unwrap_err()
+                .to_string(),
+                error
+            );
+        }
+        let mf = BTreeMap::from([("-a._2".into(), json!({"build":".","paths":["ir/-a/_2.c"]}))]);
+        let valid = manifest_files(
+            &json!({"members":["-a._2"]}),
+            &mf,
+            true,
+            env::consts::DLL_EXTENSION,
+        )?;
+        assert_eq!(valid, BTreeSet::from([b"ir/-a/_2.c".as_slice()]));
+        Ok(())
+    }
+
     fn inspect_archive(
         resolved: &ArchivePlan,
         key: &str,
@@ -12744,52 +13121,12 @@ pub mod runtime {
             return Err("invalid shard manifest".into());
         }
         let manifest: BTreeMap<String, Value> = serde_json::from_reader(&mut first)?;
-        let names = row["members"]
-            .as_array()
-            .ok_or("missing compiler members")?;
-        let indexed = names
-            .iter()
-            .map(|n| n.as_str().ok_or("invalid member"))
-            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
-        if indexed.is_empty()
-            || indexed.len() != names.len()
-            || !indexed
-                .iter()
-                .copied()
-                .eq(manifest.keys().map(String::as_str))
-        {
-            return Err("wrong compiler archive members".into());
-        }
-        if let Some(origins) = row.get("origins") {
-            let group = field(row, "group")?;
-            if !origins.is_object()
-                || manifest[*indexed.first().unwrap()]["compiler_assembly"]
-                    != json!({"group":group,"origins":origins})
-            {
-                return Err("wrong compiler archive provenance".into());
-            }
-        }
-        let mut paths = BTreeSet::new();
-        for (name, member) in &manifest {
-            if !name.split('.').all(|p| {
-                !p.is_empty()
-                    && p.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            }) {
-                return Err("invalid compiler module name".into());
-            }
-            let files = member["paths"]
-                .as_array()
-                .filter(|v| !v.is_empty())
-                .ok_or("empty compiler file inventory")?;
-            let allowed = declared_paths(name, member, kind == Some("combined"), true)?;
-            for file in files {
-                let path = file.as_str().ok_or("invalid compiler path")?;
-                if !archive_owner(allowed.contains(path), paths.insert(path.as_bytes())) {
-                    return Err("unsafe or repeated compiler file".into());
-                }
-            }
-        }
+        let mut paths = manifest_files(
+            row,
+            &manifest,
+            kind == Some("combined"),
+            env::consts::DLL_EXTENSION,
+        )?;
         let verify = inspect_verification::<Value>(
             destination.is_some(),
             request.as_ref().map(|r| r.verify_outputs),
