@@ -45,6 +45,8 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn parsed_request(data:Seq<u8>)->Check<Self,Request<Self,Self::Rows>>;
+    fn decode_request(data:&Vec<u8>)->(r:Check<Self,Request<Self,Self::Rows>>) ensures r==Self::parsed_request(data@);
     spec fn empty_rows()->Self::Rows;
     spec fn publication(source:Text,mathlib:Text,revision:Text,capacity:u64,targets:Table<Self>,base:Self)->Self;
     fn encode_publication(source:&str,mathlib:&str,revision:&str,capacity:u64,targets:&Self::Rows,base:Self)
@@ -181,6 +183,7 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn decode_request(data: &Vec<u8>) -> Check<Self, Request<Self, Self::Rows>>;
     fn encode_publication(
         source: &str,
         mathlib: &str,
@@ -1290,6 +1293,45 @@ fn output<V: ReportValue, T, C: Console<V, T>>(c: &mut C, result: Check<V, T>, p
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PlanFile<V:ReportValue,P>:Sized {
+    spec fn loaded(self,path:P)->(Self,Check<V,Vec<u8>>);
+    fn load(&mut self,path:P)->(r:Check<V,Vec<u8>>) ensures (*final(self),r)==old(self).loaded(path);
+}
+spec fn explicit_result<V:ReportValue,P,C:PlanFile<V,P>+Observations<V>>(c:C,path:P)->(C,Check<V,V>){
+    let (c,data)=c.loaded(path);
+    match data {
+        Err(e)=>(c,Err(e)),
+        Ok(bytes)=>match V::parsed_request(bytes@){
+            Err(e)=>(c,Err(e)),
+            Ok(request)=>composed(c,request,false),
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait PlanFile<V: ReportValue, P> {
+    fn load(&mut self, path: P) -> Check<V, Vec<u8>>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures ({
+    let (next,result)=explicit_result::<V,P,C>(*old(c),path);
+    (*final(c),code)==displayed::<V,V,C>(next,result,"report publication"@)
+})))]
+fn run<V: ReportValue, P, C: PlanFile<V, P> + Observations<V> + Console<V, V>>(
+    c: &mut C,
+    path: P,
+) -> u8 {
+    let result = match c.load(path) {
+        Err(e) => Err(e),
+        Ok(data) => match V::decode_request(&data) {
+            Err(e) => Err(e),
+            Ok(request) => compose(c, request, false),
+        },
+    };
+    output::<V, _, _>(c, result, "report publication")
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1303,6 +1345,10 @@ pub mod runtime {
     type Request = super::Request<Value, Rows>;
 
     impl ReportValue for Value {
+        // verus-boundary 2d8b5e234b4ec67d12334553c5909cbd492f00e33ec35fc6bacaec8dc1c55561 Deserialize the explicit report request directly from the original file bytes with serde.
+        fn decode_request(data: &Vec<u8>) -> Result<Request> {
+            Ok(serde_json::from_slice(data)?)
+        }
         // verus-boundary 9a6bc961e91842aee917696b79df1d8d1d94569bc35e0a00bdb7ce9eaa0857ad Serialize the existing report publication inputs with the supplied base and projected targets.
         fn encode_publication(
             source: &str,
@@ -1687,14 +1733,15 @@ pub mod runtime {
         output(checkout_plan())
     }
 
+    impl PlanFile<Value, &OsStr> for Native {
+        // verus-boundary 4903e917792567320ab708bc025665826323cc1f01b43f9353116780ba0a7d82 Read the exact supplied OS path using fs::read and retain its native error.
+        fn load(&mut self, path: &OsStr) -> Result<Vec<u8>> {
+            Ok(fs::read(path)?)
+        }
+    }
+    // verus-boundary 10927104b796b196d8249a827d0e5ba880da62d9d38d1524ff058144d9471f75 Forward the explicit CLI input path and convert the verified status to ExitCode.
     pub fn run(path: &OsStr) -> ExitCode {
-        output(fs::read(path).map_err(Into::into).and_then(|data| {
-            compose(
-                &mut Native,
-                serde_json::from_slice::<Request>(&data)?,
-                false,
-            )
-        }))
+        ExitCode::from(super::run::<Value, _, _>(&mut Native, path))
     }
 
     impl<T: std::fmt::Display> Console<Value, T> for Native {
@@ -2554,6 +2601,7 @@ pub mod runtime {
         }
         struct Workspace {
             input: Value,
+            file: Option<Vec<u8>>,
             events: Vec<String>,
             compiler: Vec<u8>,
             recovered: Option<Value>,
@@ -2565,6 +2613,7 @@ pub mod runtime {
                 let compiler = serde_json::to_vec(&input["compiler_index"]).unwrap();
                 Self {
                     input,
+                    file: None,
                     compiler,
                     events: vec![],
                     recovered: Some(json!({"base":null,"layout":null})),
@@ -2728,6 +2777,49 @@ pub mod runtime {
                 1
             );
             assert_eq!(w.events, ["err report publication: first\nline\n"]);
+        }
+        impl PlanFile<Value, &str> for Workspace {
+            fn load(&mut self, path: &str) -> Result<Vec<u8>> {
+                self.events.push(format!("read {path}"));
+                self.file.take().ok_or_else(|| "read failed".into())
+            }
+        }
+        #[test]
+        fn run_reads_the_path_once_and_composes_without_live_observations() {
+            let mut w = Workspace::new();
+            w.file = Some(serde_json::to_vec(&w.input).unwrap());
+            let expected = explicit(&w.input).unwrap();
+            assert_eq!(super::super::run::<Value, _, _>(&mut w, "a path"), 0);
+            assert_eq!(
+                w.events,
+                ["read a path".to_owned(), format!("out {expected}\n")]
+            );
+        }
+        #[test]
+        fn run_reports_the_first_read_decode_or_planning_failure() {
+            let mut w = Workspace::new();
+            w.input["workers"] = json!(0);
+            let bad = serde_json::to_vec(&w.input).unwrap();
+            w.input["extra"] = json!(true);
+            for (bytes, reason) in [
+                (None, "read failed"),
+                (
+                    Some(serde_json::to_vec(&w.input).unwrap()),
+                    "unknown field `extra`",
+                ),
+                (Some(bad), "invalid report source or planning limits"),
+            ] {
+                w.file = bytes;
+                w.events.clear();
+                assert_eq!(super::super::run::<Value, _, _>(&mut w, "p"), 1);
+                assert_eq!(w.events.len(), 2);
+                assert_eq!(w.events[0], "read p");
+                assert!(
+                    w.events[1].starts_with(&format!("err report publication: {reason}")),
+                    "{:?}",
+                    w.events
+                );
+            }
         }
     }
 }
