@@ -915,6 +915,115 @@ pub mod runtime {
             format!("actions/runs/{run}/attempts/{attempt}")
         }
     }
+    const SCOPE: &str = "producer is outside the target dispatch scope";
+    const INPUTS: &str = "dispatch inputs differ from PR source";
+    const RUNTIME: &str = "invalid workflow runtime SHA";
+    const PIN: &str = "workflow is not the pinned target runtime";
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Environment:Lineage{
+        spec fn variable(self,key:&str)->(Self,Result<String,Self::Error>);
+        spec fn pinned(repo:&str,path:&str,reference:&str)->Seq<char>;
+        spec fn borrowed(value:&String)->&str;
+        fn var(&mut self,key:&str)->(r:Result<String,Self::Error>) ensures (*final(self),r)==old(self).variable(key);
+        fn workflow(repo:&str,path:&str,reference:&str)->(s:String) ensures s@==Self::pinned(repo,path,reference);
+        fn borrow(value:&String)->(s:&str) ensures s==Self::borrowed(value),s@==value@;
+    }
+    spec fn compared<E:Environment>(io:E,key:&str,expected:Seq<char>,reason:&str)->(E,Result<String,E::Error>){
+        let (next,r)=io.variable(key);
+        (next,match r{
+            Err(e)=>Err(e),
+            Ok(s)=>if s@==expected{Ok(s)}else{Err(E::denied(reason))},
+        })
+    }
+    spec fn runtime<E:Environment>(io:E,repo:&str,reference:&str)->(E,Result<(String,String),E::Error>){
+        match io.variable("GITHUB_SHA"){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(sha))=>if !nonzero(E::borrowed(&sha).spec_bytes()){(a,Err(E::denied(RUNTIME)))}
+            else{
+                match compared(a,"GITHUB_WORKFLOW_REF",E::pinned(repo,WORKFLOW,reference),PIN){
+                    (b,Err(e))=>(b,Err(e)),
+                    (b,Ok(workflow))=>match compared(b,"GITHUB_WORKFLOW_SHA",sha@,PIN){
+                        (c,Err(e))=>(c,Err(e)),
+                        (c,Ok(_))=>(c,Ok((sha,workflow))),
+                    }
+                }
+            }
+        }
+    }
+    spec fn dispatched<E:Environment>(io:E,src:&Identity,repo:&str)->(E,Result<(String,String),E::Error>){
+        match compared(io,"GITHUB_EVENT_NAME","workflow_dispatch"@,SCOPE){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(_))=>match compared(a,"GITHUB_REF",src.reference@,SCOPE){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(_))=>match compared(b,"SOURCE_REF",src.reference@,INPUTS){
+                    (c,Err(e))=>(c,Err(e)),
+                    (c,Ok(_))=>match compared(c,"SOURCE_SHA",src.merge@,INPUTS){
+                        (d,Err(e))=>(d,Err(e)),
+                        (d,Ok(_))=>runtime(d,repo,src.reference),
+                    }
+                }
+            }
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Environment: Lineage {
+        fn var(&mut self, key: &str) -> Result<String, Self::Error>;
+        fn workflow(repo: &str, path: &str, reference: &str) -> String;
+        fn borrow(value: &String) -> &str;
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==compared(*old(io),key,expected@,reason),))]
+    fn expect_var<E: Environment>(
+        io: &mut E,
+        key: &str,
+        expected: &str,
+        reason: &'static str,
+    ) -> Result<String, E::Error> {
+        let value = io.var(key)?;
+        if value.as_str() != expected {
+            return Err(E::reject(reason));
+        }
+        Ok(value)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==dispatched(*old(io),src,repo),))]
+    fn dispatch<E: Environment>(
+        io: &mut E,
+        src: &Identity,
+        repo: &str,
+    ) -> Result<(String, String), E::Error> {
+        expect_var(io, "GITHUB_EVENT_NAME", "workflow_dispatch", SCOPE)?;
+        expect_var(io, "GITHUB_REF", src.reference, SCOPE)?;
+        expect_var(io, "SOURCE_REF", src.reference, INPUTS)?;
+        expect_var(io, "SOURCE_SHA", src.merge, INPUTS)?;
+        let sha = io.var("GITHUB_SHA")?;
+        if !nonzero_oid(E::borrow(&sha)) {
+            return Err(E::reject(RUNTIME));
+        }
+        let path = E::workflow(repo, WORKFLOW, src.reference);
+        let workflow = expect_var(io, "GITHUB_WORKFLOW_REF", path.as_str(), PIN)?;
+        expect_var(io, "GITHUB_WORKFLOW_SHA", sha.as_str(), PIN)?;
+        Ok((sha, workflow))
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Environment for Native {
+        // verus-boundary 4c16bd1e9f4bb64a2d56df844cd76e284e86fbba04ff83d6cbee3a165ffafb4e Read the selected native environment variable and forward its Unicode or missing-variable error.
+        fn var(&mut self, key: &str) -> Outcome<String> {
+            Ok(env::var(key)?)
+        }
+        // verus-boundary cb2cbb9e6311c4bc9e345e690af07b4068ce5efa3513f4becaee623881fd91b6 Format the supplied repository, workflow path and reference with their literal slash and at sign.
+        fn workflow(repo: &str, path: &str, reference: &str) -> String {
+            format!("{repo}/{path}@{reference}")
+        }
+        // verus-boundary acd5153d7e896b3e3791b1ea85e5bfada600b219c8dbf91e1e30c4fc9771b713 Borrow the native string as an unchanged slice.
+        fn borrow(value: &String) -> &str {
+            value
+        }
+    }
     #[cfg(not(verus_keep_ghost))]
     pub fn context(root: &Path, mode: &OsStr) -> Outcome<Value> {
         let packing = mode == "pack";
@@ -925,23 +1034,7 @@ pub mod runtime {
         let field = |k: &str| source[k].as_str().unwrap();
         let reference = field("target_ref");
         let repo = field("repository");
-        require(
-            env::var("GITHUB_EVENT_NAME")? == "workflow_dispatch"
-                && env::var("GITHUB_REF")? == reference,
-            "producer is outside the target dispatch scope",
-        )?;
-        require(
-            env::var("SOURCE_REF")? == reference && env::var("SOURCE_SHA")? == field("merge"),
-            "dispatch inputs differ from PR source",
-        )?;
-        let sha = env::var("GITHUB_SHA")?;
-        require(nonzero_oid(&sha), "invalid workflow runtime SHA")?;
-        let workflow_ref = env::var("GITHUB_WORKFLOW_REF")?;
-        require(
-            workflow_ref == format!("{repo}/{WORKFLOW}@{reference}")
-                && env::var("GITHUB_WORKFLOW_SHA")? == sha,
-            "workflow is not the pinned target runtime",
-        )?;
+        let (sha, workflow_ref) = dispatch(&mut Native, &identity(&source), repo)?;
         let observe_git = |args: &[&str]| {
             git(root, args, &[]).map_err(|error| match error {
                 crate::Failure::Refused(reason) => reason,
@@ -1192,6 +1285,7 @@ pub mod runtime {
         }
         #[derive(Default)]
         struct Service {
+            variables: std::collections::VecDeque<(&'static str, Outcome<String>)>,
             received: Vec<String>,
             replies: std::collections::VecDeque<Outcome<Reply>>,
         }
@@ -1227,6 +1321,7 @@ pub mod runtime {
             fn new(values: &[Value]) -> Self {
                 Self {
                     received: vec![],
+                    variables: Default::default(),
                     replies: values
                         .iter()
                         .map(|v| {
@@ -1607,6 +1702,74 @@ pub mod runtime {
                 } else {
                     assert_eq!(r.unwrap_err().to_string(), PR_CHANGED);
                     assert_eq!(io.received.len(), 2);
+                }
+            }
+        }
+        impl Environment for Service {
+            fn var(&mut self, key: &str) -> Outcome<String> {
+                self.received.push(key.into());
+                let (expected, value) = self
+                    .variables
+                    .pop_front()
+                    .expect("unexpected environment read");
+                assert_eq!(key, expected);
+                value
+            }
+            fn workflow(repo: &str, path: &str, reference: &str) -> String {
+                Native::workflow(repo, path, reference)
+            }
+            fn borrow(value: &String) -> &str {
+                Native::borrow(value)
+            }
+        }
+        fn dispatch_inputs() -> [(&'static str, String); 7] {
+            [
+                ("GITHUB_EVENT_NAME", "workflow_dispatch".into()),
+                ("GITHUB_REF", "refs/heads/integration-q/s".into()),
+                ("SOURCE_REF", "refs/heads/integration-q/s".into()),
+                ("SOURCE_SHA", "b".repeat(40)),
+                ("GITHUB_SHA", "e".repeat(40)),
+                (
+                    "GITHUB_WORKFLOW_REF",
+                    "A-b/._P/.github/workflows/lean-cache-publish.yml@refs/heads/integration-q/s"
+                        .into(),
+                ),
+                ("GITHUB_WORKFLOW_SHA", "e".repeat(40)),
+            ]
+        }
+        fn dispatched_service() -> Service {
+            let mut io = Service::default();
+            io.variables
+                .extend(dispatch_inputs().map(|(k, v)| (k, Ok(v))));
+            io
+        }
+        #[test]
+        fn workflow_dispatch_binds_the_merge_input_and_distinct_target_runtime() {
+            let mut io = dispatched_service();
+            let (sha, path) = dispatch(&mut io, &identity(&source()), "A-b/._P").unwrap();
+            assert_eq!(sha, "e".repeat(40));
+            assert_eq!(path, dispatch_inputs()[5].1);
+            assert_eq!(io.received, dispatch_inputs().map(|(k, _)| k));
+        }
+        #[test]
+        fn dispatch_stops_before_reading_the_second_half_of_a_failed_pair() {
+            for (i, expected) in [SCOPE, SCOPE, INPUTS, INPUTS, RUNTIME, PIN, PIN]
+                .iter()
+                .enumerate()
+            {
+                for (answer, error) in [
+                    (Ok("0".repeat(40)), *expected),
+                    (Err("variable unavailable".into()), "variable unavailable"),
+                ] {
+                    let mut io = dispatched_service();
+                    io.variables[i].1 = answer;
+                    assert_eq!(
+                        dispatch(&mut io, &identity(&source()), "A-b/._P")
+                            .unwrap_err()
+                            .to_string(),
+                        error
+                    );
+                    assert_eq!(io.received.len(), i + 1);
                 }
             }
         }
