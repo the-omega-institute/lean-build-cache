@@ -11844,6 +11844,489 @@ fn read_index<V: IndexRows + for<'a> Selection<'a>, I: IndexSource<V>>(
     io.finish_index(&plan, &rows)
 }
 
+// Stage accepts both kinds. Unlike receipt recovery, it must observe HEAD
+// even when the publisher is rejected, before rejecting a malformed address.
+struct StageIdentity<'a> {
+    report: bool,
+    tag: &'a str,
+    source: &'a str,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn stage_named<'a,V:UnitPart>(rows:UnitItems<'a,V>,name:PathText)
+    ->Option<&'a V> decreases rows.len() {
+    if rows.len()==0 {None} else if rows[0].0@==name {Some(rows[0].1)}
+    else {stage_named(rows.drop_first(),name)}
+}
+
+trait StageItem:UnitPart {
+    spec fn vacant()->Self;
+    fn no_assets()->(v:Self) ensures v==Self::vacant();
+    fn by_name<'a>(map:&UnitAssets<'a,Self>,name:&str)->(v:Option<&'a Self>)
+        ensures v==stage_named(Self::ordered_assets(map),name@);
+}
+
+trait StageIo<V:StageItem>:UnitPlanIo<V>+UnitReleases<V> {
+    type Arg;
+    type File;
+    spec fn native(arg:&Self::Arg)->&Self::Path;
+    spec fn repository(self)->(Self,RestoreResult<V,String>);
+    spec fn publisher(self,report:bool)->(Self,RestoreResult<V,()>);
+    spec fn head(self)->(Self,RestoreResult<V,String>);
+    spec fn trimmed(head:PathText)->PathText;
+    spec fn origin(self,row:&V,tag:PathText,source:PathText)->(Self,RestoreResult<V,()>);
+    spec fn downloaded(self,asset:&V)->(Self,RestoreResult<V,Vec<u8>>);
+    spec fn assembled(self,plan:&V,rows:&V)->(Self,RestoreResult<V,Vec<u8>>);
+    spec fn resolved(self,plan:V,report:bool)->(Self,RestoreResult<V,Vec<u8>>);
+    spec fn compared(self,plan:&V,index:&V)->(Self,RestoreResult<V,()>);
+    spec fn audited(self,index:&V,row:&V,report:bool,audit:bool)->(Self,RestoreResult<V,()>);
+    spec fn created(self,tag:PathText,source:PathText,report:bool)->(Self,RestoreResult<V,V>);
+    spec fn digest(bytes:Seq<u8>)->String;
+    spec fn stored(self,row:&V,tag:PathText,name:PathText,data:Seq<u8>,digest:PathText)->(Self,RestoreResult<V,V>);
+    spec fn cached(self,tag:PathText,digest:PathText,data:Seq<u8>)->(Self,RestoreResult<V,()>);
+    spec fn output(self)->(Self,Option<Self::Arg>);
+    spec fn empty(path:&Self::Arg)->bool;
+    spec fn opened(self,path:Self::Arg)->(Self,RestoreResult<V,Self::File>);
+    spec fn line(self,file:Self::File,key:PathText,digest:PathText)->(Self,Self::File,RestoreResult<V,()>);
+
+    fn stage_path(arg:&Self::Arg)->(p:&Self::Path) ensures p==Self::native(arg);
+    fn repo(&mut self)->(r:RestoreResult<V,String>) ensures (*final(self),r)==old(self).repository();
+    fn authorize(&mut self,report:bool)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).publisher(report);
+    fn revision(&mut self)->(r:RestoreResult<V,String>) ensures (*final(self),r)==old(self).head();
+    fn trim_end(head:&str)->(s:&str) ensures s@==Self::trimmed(head@);
+    fn verify_origin(&mut self,row:&V,tag:&str,source:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).origin(row,tag@,source@);
+    fn download(&mut self,asset:&V)->(r:RestoreResult<V,Vec<u8>>)
+        ensures (*final(self),r)==old(self).downloaded(asset);
+    fn assemble_index(&mut self,plan:&V,rows:&V)->(r:RestoreResult<V,Vec<u8>>)
+        ensures (*final(self),r)==old(self).assembled(plan,rows);
+    fn resolve(&mut self,plan:V,report:bool)->(r:RestoreResult<V,Vec<u8>>)
+        ensures (*final(self),r)==old(self).resolved(plan,report);
+    fn compare_plan(&mut self,plan:&V,index:&V)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).compared(plan,index);
+    fn audit(&mut self,index:&V,row:&V,report:bool,strict:bool)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).audited(index,row,report,strict);
+    fn create(&mut self,tag:&str,source:&str,report:bool)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).created(tag@,source@,report);
+    fn hash(bytes:&[u8])->(s:String) ensures s==Self::digest(bytes@);
+    fn store(&mut self,row:&V,tag:&str,name:&str,data:&[u8],digest:&str)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).stored(row,tag@,name@,data@,digest@);
+    fn cache(&mut self,tag:&str,digest:&str,data:&[u8])->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).cached(tag@,digest@,data@);
+    fn output_path(&mut self)->(p:Option<Self::Arg>) ensures (*final(self),p)==old(self).output();
+    fn is_empty(path:&Self::Arg)->(b:bool) ensures b==Self::empty(path);
+    fn open(&mut self,path:Self::Arg)->(r:RestoreResult<V,Self::File>)
+        ensures (*final(self),r)==old(self).opened(path);
+    fn append(&mut self,file:&mut Self::File,key:&str,digest:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),*final(file),r)==old(self).line(*old(file),key@,digest@);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait StageItem: UnitPart {
+    fn no_assets() -> Self;
+    fn by_name<'a>(map: &UnitAssets<'a, Self>, name: &str) -> Option<&'a Self>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait StageIo<V: StageItem>: UnitPlanIo<V> + UnitReleases<V> {
+    type Arg;
+    type File;
+    fn stage_path(arg: &Self::Arg) -> &Self::Path;
+    fn repo(&mut self) -> RestoreResult<V, String>;
+    fn authorize(&mut self, report: bool) -> RestoreResult<V, ()>;
+    fn revision(&mut self) -> RestoreResult<V, String>;
+    fn trim_end(head: &str) -> &str;
+    fn verify_origin(&mut self, row: &V, tag: &str, source: &str) -> RestoreResult<V, ()>;
+    fn download(&mut self, asset: &V) -> RestoreResult<V, Vec<u8>>;
+    fn assemble_index(&mut self, plan: &V, rows: &V) -> RestoreResult<V, Vec<u8>>;
+    fn resolve(&mut self, plan: V, report: bool) -> RestoreResult<V, Vec<u8>>;
+    fn compare_plan(&mut self, plan: &V, index: &V) -> RestoreResult<V, ()>;
+    fn audit(&mut self, index: &V, row: &V, report: bool, strict: bool) -> RestoreResult<V, ()>;
+    fn create(&mut self, tag: &str, source: &str, report: bool) -> RestoreResult<V, V>;
+    fn hash(bytes: &[u8]) -> String;
+    fn store(&mut self, row: &V, tag: &str, name: &str, data: &[u8], digest: &str) -> RestoreResult<V, V>;
+    fn cache(&mut self, tag: &str, digest: &str, data: &[u8]) -> RestoreResult<V, ()>;
+    fn output_path(&mut self) -> Option<Self::Arg>;
+    fn is_empty(path: &Self::Arg) -> bool;
+    fn open(&mut self, path: Self::Arg) -> RestoreResult<V, Self::File>;
+    fn append(&mut self, file: &mut Self::File, key: &str, digest: &str) -> RestoreResult<V, ()>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn stage_header<V:ReleaseRow>(plan:&V)->RestoreResult<V,StageIdentity>{
+    match plan.at("kind"@).as_name(){
+        None=>Err(V::diagnostic("invalid kind"@)),
+        Some(kind)=>if kind@!="compiler"@ && kind@!="report"@{Err(V::diagnostic("invalid publication kind"@))}
+        else{match plan.at("version"@).as_name(){
+            None=>Err(V::diagnostic("invalid version"@)),
+            Some(tag)=>match plan.at("source"@).as_name(){
+                None=>Err(V::diagnostic("invalid source"@)),
+                Some(source)=>Ok(StageIdentity{report:kind@=="report"@,tag,source}),
+            }
+        }}
+    }
+}
+
+spec fn stage_permission<'a,V:StageItem,I:StageIo<V>>(io:I,plan:&'a V,expected:&str)
+    ->(I,RestoreResult<V,StageIdentity<'a>>){
+    match stage_header(plan){
+        Err(e)=>(io,Err(e)),
+        Ok(p)=>match io.repository(){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(repo))=>{
+                let (b,allowed)=a.publisher(p.report);
+                match b.head(){
+                    (c,Err(e))=>(c,Err(e)),
+                    (c,Ok(head))=>if {
+                        &&& vstd::utf8::encode_utf8(repo@)==expected.spec_bytes() && allowed is Ok
+                        &&& plan.at("schema"@).as_name() matches Some(s) && s@=="lean-module-shards-v1"@
+                        &&& partial_tag(p.tag,p.source,p.report)
+                        &&& vstd::utf8::encode_utf8(I::trimmed(head@))==p.source.spec_bytes()
+                    }{(c,Ok(p))}else{(c,Err(V::diagnostic("invalid publisher or checkout for staging"@)))}
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==stage_header(plan)))]
+fn stage_identity<V: ReleaseRow>(plan: &V) -> RestoreResult<V, StageIdentity<'_>> {
+    let Some(kind) = plan.text_field("kind") else { return Err(V::problem("invalid kind")) };
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_strlit("compiler"); reveal_strlit("report"); }
+    let report = if kind == "compiler" { false } else if kind == "report" { true }
+        else { return Err(V::problem("invalid publication kind")) };
+    let Some(tag) = plan.text_field("version") else { return Err(V::problem("invalid version")) };
+    let Some(source) = plan.text_field("source") else { return Err(V::problem("invalid source")) };
+    Ok(StageIdentity { report, tag, source })
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==stage_permission(*old(io),plan,expected),
+))]
+fn admit_stage<'a, V: StageItem, I: StageIo<V>>(
+    io: &mut I, plan: &'a V, expected: &str,
+) -> RestoreResult<V, StageIdentity<'a>> {
+    let p = stage_identity(plan)?;
+    let repo = io.repo()?;
+    let protected = writer(repo.as_str().as_bytes(), expected.as_bytes(), io.authorize(p.report).is_ok());
+    let head = io.revision()?;
+    if !matches!(plan.text_field("schema"), Some(s) if s == "lean-module-shards-v1")
+        || !stage_allowed(
+            protected,
+            crate::publication_policy::addressed_tag(p.tag.as_bytes(), p.source.as_bytes(), p.report),
+            I::trim_end(&head).as_bytes(),
+            p.source.as_bytes(),
+        )
+    {
+        return Err(V::problem("invalid publisher or checkout for staging"));
+    }
+    Ok(p)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn stage_uploaded<V:UnitPart>(row:Option<&V>)->Option<&V>{
+    match row {
+        Some(v) if (v.at("state"@).as_name() matches Some(s) && s@=="uploaded"@)=>Some(v),
+        _=>None,
+    }
+}
+
+spec fn stage_existing<'a,V:StageItem,I:StageIo<V>>(io:I,prior:Option<&'a V>,p:StageIdentity,names:(&str,&str))
+    ->(I,RestoreResult<V,Option<&'a V>>){
+    match prior {
+        None=>(io,Ok(None)),
+        Some(row)=>match io.origin(row,p.tag@,p.source@){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(()))=>match row.indexed(){
+                Err(e)=>(a,Err(e)),
+                Ok(items)=>(a,Ok(match stage_uploaded(stage_named(items,names.0@)){
+                    Some(v)=>Some(v),
+                    None=>stage_uploaded(stage_named(items,names.1@)),
+                })),
+            }
+        }
+    }
+}
+
+spec fn stage_input<V:StageItem,I:StageIo<V>>(io:I,plan:&V,report:bool,asset:Option<&V>,parts:Option<&I::Arg>)
+    ->(I,RestoreResult<V,Vec<u8>>){
+    match asset {
+        Some(v)=>io.downloaded(v),
+        None=>match parts {
+            None=>io.resolved(*plan,report),
+            Some(path)=>match io.raw(I::native(path)){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(bytes))=>match a.decoded(bytes@){
+                    (b,Err(e))=>(b,Err(e)),
+                    (b,Ok(rows))=>b.assembled(plan,&rows),
+                }
+            }
+        }
+    }
+}
+
+spec fn stage_checked<V:StageItem,I:StageIo<V>>(
+    io:I,plan:&V,report:bool,prior:Option<&V>,existing:bool,bytes:Seq<u8>,
+)->(I,RestoreResult<V,()>){
+    if bytes.len()>LIMIT {(io,Err(V::diagnostic("invalid candidate index size"@)))}
+    else{match io.decoded(bytes){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(index))=>match if existing {a.compared(plan,&index)}else{(a,Ok(()))}{
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(()))=>b.audited(&index,match prior{Some(v)=>v,None=>&V::vacant()},report,true),
+        }
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==stage_uploaded(stage_named(V::ordered_assets(map),name@))))]
+fn uploaded_asset<'a, V: StageItem>(map: &UnitAssets<'a, V>, name: &str) -> Option<&'a V> {
+    match V::by_name(map, name) {
+        Some(v) if matches!(v.text_field("state"), Some(s) if s == "uploaded") => Some(v),
+        _ => None,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==stage_existing(*old(io),prior,*p,names),
+))]
+fn existing_index<'a, V: StageItem, I: StageIo<V>>(
+    io: &mut I, prior: Option<&'a V>, p: &StageIdentity, names: (&str, &str),
+) -> RestoreResult<V, Option<&'a V>> {
+    let Some(row) = prior else { return Ok(None) };
+    io.verify_origin(row, p.tag, p.source)?;
+    let catalog = row.unit_assets()?;
+    if let Some(asset) = uploaded_asset(&catalog, names.0) {
+        return Ok(Some(asset));
+    }
+    Ok(uploaded_asset(&catalog, names.1))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==stage_input(*old(io),plan,report,asset,parts),
+))]
+fn candidate_bytes<V: StageItem, I: StageIo<V>>(
+    io: &mut I, plan: &V, report: bool, asset: Option<&V>, parts: Option<&I::Arg>,
+) -> RestoreResult<V, Vec<u8>> {
+    if let Some(v) = asset {
+        return io.download(v);
+    }
+    if let Some(file) = parts {
+        let bytes = io.read(I::stage_path(file))?;
+        let rows = io.decode(&bytes)?;
+        return io.assemble_index(plan, &rows);
+    }
+    io.resolve(plan.copy_row(), report)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==(size<=LIMIT)))]
+fn candidate_size(size: usize) -> bool {
+    size as u64 <= LIMIT
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==stage_checked(*old(io),plan,report,prior,existing,bytes@),
+))]
+fn check_candidate<V: StageItem, I: StageIo<V>>(
+    io: &mut I, plan: &V, report: bool, prior: Option<&V>, existing: bool, bytes: &[u8],
+) -> RestoreResult<V, ()> {
+    if !candidate_size(bytes.len()) {
+        return Err(V::problem("invalid candidate index size"));
+    }
+    let index = io.decode(bytes)?;
+    if existing {
+        io.compare_plan(plan, &index)?;
+    }
+    let empty = V::no_assets();
+    let row = match prior { Some(v) => v, None => &empty };
+    io.audit(&index, row, report, true)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn stage_release<V:StageItem,I:StageIo<V>>(io:I,prior:Option<V>,p:StageIdentity)
+    ->(I,RestoreResult<V,V>){
+    match prior{
+        Some(row)=>(io,Ok(row)),
+        None=>match io.created(p.tag@,p.source@,p.report){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(row))=>match a.origin(&row,p.tag@,p.source@){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(()))=>(b,Ok(row)),
+            }
+        }
+    }
+}
+
+spec fn stage_lines<V:StageItem,I:StageIo<V>>(io:I,existing:bool,report:bool,digest:PathText)
+    ->(I,RestoreResult<V,()>){
+    match io.output(){
+        (a,Some(path)) if !I::empty(&path)=>match a.opened(path){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(file))=>match if existing {b.line(file,"candidate_sha256"@,digest)}else{(b,file,Ok(()))}{
+                (c,_,Err(e))=>(c,Err(e)),
+                (c,next,Ok(()))=>if report {
+                    let (d,_,r)=c.line(next,"report_sha256"@,digest);
+                    (d,r)
+                }else{(c,Ok(()))},
+            }
+        },
+        (a,_)=>(a,Ok(())),
+    }
+}
+
+spec fn stage_persisted<V:StageItem,I:StageIo<V>>(
+    io:I,row:&V,p:StageIdentity,name:PathText,bytes:Seq<u8>,existing:bool,
+)->(I,RestoreResult<V,Vec<u8>>){
+    let digest=I::digest(bytes);
+    match io.stored(row,p.tag@,name,bytes,"sha256:"@+digest@){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(asset))=>match a.downloaded(&asset){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(body))=>if body@!=bytes {(b,Err(V::diagnostic("staged candidate readback differs"@)))}
+            else{match b.cached(p.tag@,digest@,body@){
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(()))=>match stage_lines::<V,I>(c,existing,p.report,digest@){
+                    (d,Err(e))=>(d,Err(e)),
+                    (d,Ok(()))=>(d,Ok(body)),
+                }
+            }}
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==stage_release(*old(io),prior,*p),
+))]
+fn stage_destination<V: StageItem, I: StageIo<V>>(
+    io: &mut I, prior: Option<V>, p: &StageIdentity,
+) -> RestoreResult<V, V> {
+    if let Some(row) = prior {
+        return Ok(row);
+    }
+    let row = io.create(p.tag, p.source, p.report)?;
+    io.verify_origin(&row, p.tag, p.source)?;
+    Ok(row)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==stage_lines::<V,I>(*old(io),existing,report,digest@),
+))]
+fn write_stage<V: StageItem, I: StageIo<V>>(
+    io: &mut I, existing: bool, report: bool, digest: &str,
+) -> RestoreResult<V, ()> {
+    let Some(path) = io.output_path() else { return Ok(()) };
+    if I::is_empty(&path) {
+        return Ok(());
+    }
+    // The original path is opened even if this run emits neither line.
+    let mut file = io.open(path)?;
+    if existing {
+        io.append(&mut file, "candidate_sha256", digest)?;
+    }
+    if report {
+        io.append(&mut file, "report_sha256", digest)?;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==stage_persisted(*old(io),row,*p,name@,bytes@,existing),
+))]
+fn store_candidate<V: StageItem, I: StageIo<V>>(
+    io: &mut I, row: &V, p: &StageIdentity, name: &str, bytes: &[u8], existing: bool,
+) -> RestoreResult<V, Vec<u8>> {
+    let digest = I::hash(bytes);
+    let mut label = "sha256:".to_string();
+    label.push_str(digest.as_str());
+    let stored = io.store(row, p.tag, name, bytes, &label)?;
+    let body = io.download(&stored)?;
+    if !equal_bytes(bytes, &body) {
+        return Err(V::problem("staged candidate readback differs"));
+    }
+    io.cache(p.tag, &digest, &body)?;
+    write_stage(io, existing, p.report, &digest)?;
+    Ok(body)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn stage_sequence<V:StageItem,I:StageIo<V>>(
+    io:I,plan:&V,p:StageIdentity,parts:Option<&I::Arg>,names:(&str,&str),
+)->(I,RestoreResult<V,Vec<u8>>){
+    match io.released(p.tag@){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(prior))=>match stage_existing(a,match prior{Some(v)=>Some(&v),None=>None},p,names){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(asset))=>match stage_input(b,plan,p.report,asset,parts){
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(bytes))=>match stage_checked(c,plan,p.report,match prior{Some(v)=>Some(&v),None=>None},asset.is_some(),bytes@){
+                    (d,Err(e))=>(d,Err(e)),
+                    (d,Ok(()))=>match stage_release(d,prior,p){
+                        (f,Err(e))=>(f,Err(e)),
+                        (f,Ok(row))=>stage_persisted(f,&row,p,names.0@,bytes@,asset.is_some()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+spec fn stage_request<V:StageItem,I:StageIo<V>>(io:I,args:Seq<I::Arg>,expected:&str,names:(&str,&str))
+    ->(I,RestoreResult<V,Vec<u8>>){
+    if args.len()!=1 && args.len()!=2 {(io,Err(V::diagnostic("usage: stage-module-index PLAN [PARTIALS]"@)))}
+    else{match io.raw(I::native(&args[0])){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(bytes))=>match a.decoded(bytes@){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(plan))=>match stage_permission(b,&plan,expected){
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(p))=>stage_sequence(c,&plan,p,if args.len()==2{Some(&args[1])}else{None},names),
+            }
+        }
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==stage_sequence(*old(io),plan,*p,parts,names),
+))]
+fn stage_index<V: StageItem, I: StageIo<V>>(
+    io: &mut I, plan: &V, p: &StageIdentity, parts: Option<&I::Arg>, names: (&str, &str),
+) -> RestoreResult<V, Vec<u8>> {
+    let prior = io.lookup(p.tag)?;
+    let asset = existing_index(io, prior.as_ref(), p, names)?;
+    let existing = asset.is_some();
+    let bytes = candidate_bytes(io, plan, p.report, asset, parts)?;
+    check_candidate(io, plan, p.report, prior.as_ref(), existing, &bytes)?;
+    let row = stage_destination(io, prior, p)?;
+    store_candidate(io, &row, p, names.0, &bytes, existing)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==stage_request::<V,I>(*old(io),args@,expected,names),
+))]
+fn stage_module<V: StageItem, I: StageIo<V>>(
+    io: &mut I, args: &[I::Arg], expected: &str, names: (&str, &str),
+) -> RestoreResult<V, Vec<u8>> {
+    if args.len() != 1 && args.len() != 2 {
+        return Err(V::problem("usage: stage-module-index PLAN [PARTIALS]"));
+    }
+    let parts = if args.len() == 2 { Some(&args[1]) } else { None };
+    let bytes = io.read(I::stage_path(&args[0]))?;
+    let plan = io.decode(&bytes)?;
+    let p = admit_stage(io, &plan, expected)?;
+    stage_index(io, &plan, &p, parts, names)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -25987,100 +26470,555 @@ pub mod runtime {
         check_source(&release, tag, source)
     }
 
-    fn stage_bytes(args: &[OsString]) -> Result<Vec<u8>> {
-        use crate::staged_compiler::runtime::{assemble, check_plan};
-        use std::io::Write;
-        let (plan_path, partials) = match args {
-            [path] => (path, None),
-            [path, receipts] => (path, Some(receipts)),
-            _ => return Err("usage: stage-module-index PLAN [PARTIALS]".into()),
-        };
-        let plan: Value = serde_json::from_slice(&fs::read(plan_path)?)?;
-        let report = match field(&plan, "kind")? {
-            "compiler" => false,
-            "report" => true,
-            _ => return Err("invalid publication kind".into()),
-        };
-        let tag = field(&plan, "version")?;
-        let source = field(&plan, "source")?;
-        let protected = writer(
-            env::var("GITHUB_REPOSITORY")?.as_bytes(),
-            REPO.as_bytes(),
-            check_publisher(report).is_ok(),
-        );
-        let head = String::from_utf8(checked(
-            Command::new("git").args(["rev-parse", "HEAD"]).output()?,
-        )?)?;
-        if plan["schema"] != "lean-module-shards-v1"
-            || !stage_allowed(
-                protected,
-                addressed_tag(tag.as_bytes(), source.as_bytes(), report),
-                head.trim_end().as_bytes(),
-                source.as_bytes(),
-            )
-        {
-            return Err("invalid publisher or checkout for staging".into());
+    impl StageItem for Value {
+        // verus-boundary 740328d29b9e44dc3dcd08cd7713d8ac5f275a0ba497e74649cbe7b8c06d0057 Construct the serde release with an empty assets array for shard audit.
+        fn no_assets() -> Self {
+            json!({"assets":[]})
         }
-        let prior = optional(&format!("releases/tags/{tag}"))?;
-        if let Some(r) = &prior {
-            check_source(r, tag, source)?;
+        // verus-boundary 8f4fb40b6c47eeb766c37a1269eb43d4f344c915c34bde1ff78add0368e4cd56 Read the unique entry from the native name-sorted asset map.
+        fn by_name<'a>(map: &UnitAssets<'a, Self>, name: &str) -> Option<&'a Self> {
+            map.get(name).copied()
         }
-        let existing = match &prior {
-            None => None,
-            Some(r) => {
-                let catalog = assets(r)?;
-                [CANDIDATE, FINAL]
-                    .into_iter()
-                    .filter_map(|n| catalog.get(n))
-                    .find(|v| v["state"] == "uploaded")
-                    .copied()
-            }
-        };
-        let bytes = match existing {
-            Some(asset) => read_bytes(asset)?,
-            None => match partials {
-                Some(file) => assemble(&plan, &serde_json::from_slice(&fs::read(file)?)?)?,
-                None => resolve_index(plan.clone(), report)?,
-            },
-        };
-        if bytes.len() as u64 > LIMIT {
-            return Err("invalid candidate index size".into());
+    }
+
+    impl StageIo<Value> for UnitReceipts {
+        type Arg = OsString;
+        type File = fs::File;
+        // verus-boundary d2cb460f399d617020905e58768fd88a2428f087cf207f5befd5b0e8ed5befb0 Borrow the original argument as an OS path without Unicode conversion.
+        fn stage_path(arg: &OsString) -> &std::ffi::OsStr {
+            arg.as_os_str()
         }
-        let index: Value = serde_json::from_slice(&bytes)?;
-        if existing.is_some() {
-            check_plan(&plan, &index)?;
+        // verus-boundary 8fb77543dff3f314383be2e998737b38a6b32f92033be6f8904b843cc88cf06f Read GITHUB_REPOSITORY with its native missing and non-Unicode errors.
+        fn repo(&mut self) -> Result<String> {
+            Ok(env::var("GITHUB_REPOSITORY")?)
         }
-        let empty = json!({"assets":[]});
-        check_shards(&index, prior.as_ref().unwrap_or(&empty), report, true)?;
-        let created;
-        let release = match prior.as_ref() {
-            Some(r) => r,
-            None => {
-                created = create_release(tag, source, report)?;
-                check_source(&created, tag, source)?;
-                &created
-            }
-        };
-        let digest = sha(&bytes);
-        let stored = store_index(release, tag, CANDIDATE, &bytes, &format!("sha256:{digest}"))?;
-        let body = read_bytes(&stored)?;
-        if !equal_bytes(&bytes, &body) {
-            return Err("staged candidate readback differs".into());
+        // verus-boundary 40cc24e09055b4db1bd075ce72f75dc60e94b57a734978b5f5fe8cdd612ac7c6 Forward the kind flag to check_publisher without interpreting its result.
+        fn authorize(&mut self, report: bool) -> Result<()> {
+            check_publisher(report)
         }
-        cache_candidate(tag, &digest, &body)?;
-        if let Some(path) = env::var_os("GITHUB_OUTPUT").filter(|p| !p.is_empty()) {
-            let mut file = fs::OpenOptions::new()
+        // verus-boundary 411eb602e325183da3d2b67dcc0f850101d26ffd78f1b051ad05044575479a99 Read git rev-parse HEAD through checked and decode its stdout as UTF-8.
+        fn revision(&mut self) -> Result<String> {
+            Ok(String::from_utf8(checked(
+                Command::new("git").args(["rev-parse", "HEAD"]).output()?,
+            )?)?)
+        }
+        // verus-boundary 76f428a10f564b2d3681618d73459fe440efe7e3ce40df6dfe1887beb812753b Borrow the slice returned by the standard Unicode trim_end operation.
+        fn trim_end(head: &str) -> &str {
+            head.trim_end()
+        }
+        // verus-boundary 78ec81cc5004074bf517032a10f189fcefbbf60e842b531d40f7ee0d2a6580bf Pass the release, tag and commit directly to check_source.
+        fn verify_origin(&mut self, row: &Value, tag: &str, source: &str) -> Result<()> {
+            check_source(row, tag, source)
+        }
+        // verus-boundary fb8b46b1c4d953ee27925405f37666be7e9836d7fed017b7b52dad370097812e Forward the selected JSON asset to read_bytes for the original transport and admission.
+        fn download(&mut self, asset: &Value) -> Result<Vec<u8>> {
+            read_bytes(asset)
+        }
+        // verus-boundary c51d8b14a1189d64150623ba845b7cd09cb731638371dda4638c12b0acbc2bc9 Forward the plan and decoded partials to the existing staged compiler assembler.
+        fn assemble_index(&mut self, plan: &Value, rows: &Value) -> Result<Vec<u8>> {
+            crate::staged_compiler::runtime::assemble(plan, rows)
+        }
+        // verus-boundary 3f44e409855ca67885a9601bd2bfba75302bb9d89ba7c53ebd41263b8440e5a9 Pass the owned plan and kind flag to resolve_index.
+        fn resolve(&mut self, plan: Value, report: bool) -> Result<Vec<u8>> {
+            resolve_index(plan, report)
+        }
+        // verus-boundary 7f60b46746281d8ddad7c2c838c879ab9b2316538df9ca40ada4ef5d5b3f426b Forward the plan and decoded index to the original check_plan.
+        fn compare_plan(&mut self, plan: &Value, index: &Value) -> Result<()> {
+            crate::staged_compiler::runtime::check_plan(plan, index)
+        }
+        // verus-boundary 735b9a7f527dbb895c1a5c4d6fca6da57fe86013c5b6ca4e501689c51601455c Use check_shards and discard only its successful audit map.
+        fn audit(&mut self, index: &Value, row: &Value, report: bool, strict: bool) -> Result<()> {
+            check_shards(index, row, report, strict).map(|_| ())
+        }
+        // verus-boundary 8d8492e35b412ea12bb80d3f821736a2ae6924fdb4351ed5bad6f5c6f057a0e2 Forward the original tag, commit and kind to create_release.
+        fn create(&mut self, tag: &str, source: &str, report: bool) -> Result<Value> {
+            create_release(tag, source, report)
+        }
+        // verus-boundary 5f2d52b5d204bc8b541597e005ccceb359f91f850e709edb7229b7ae72ed0d7b Use the existing sha2 lowercase digest of the unchanged bytes.
+        fn hash(bytes: &[u8]) -> String {
+            sha(bytes)
+        }
+        // verus-boundary 014fb89e523b2e69a5a4cd2ec7db55a1b59e01b5161c4ba1843ecd53b626682c Pass the release, address, exact bytes and prefixed digest to store_index.
+        fn store(
+            &mut self,
+            row: &Value,
+            tag: &str,
+            name: &str,
+            data: &[u8],
+            digest: &str,
+        ) -> Result<Value> {
+            store_index(row, tag, name, data, digest)
+        }
+        // verus-boundary 262c2dfc14d999d903f97812a334cd46de6df2557a4af8332ea83284f583897f Forward the tag, bare digest and readback to cache_candidate.
+        fn cache(&mut self, tag: &str, digest: &str, data: &[u8]) -> Result<()> {
+            cache_candidate(tag, digest, data)
+        }
+        // verus-boundary d7fc32fe31b765880988595c1f1f78703dcd637c940e6d724b87e9852bed9e96 Read GITHUB_OUTPUT as a native optional OS string.
+        fn output_path(&mut self) -> Option<OsString> {
+            env::var_os("GITHUB_OUTPUT")
+        }
+        // verus-boundary cdb7ae5f5f1a5031efb6145f2b6ad695f9576127041f58908b24f2f3b7c05652 Observe OsString emptiness without decoding the path.
+        fn is_empty(path: &OsString) -> bool {
+            path.is_empty()
+        }
+        // verus-boundary 921fe92ae7195cde468d32b0234d74089418cc6cbe338b497f640cfbf35dc446 Create or append to the given output path using native OpenOptions.
+        fn open(&mut self, path: OsString) -> Result<fs::File> {
+            Ok(fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(path)?;
-            if existing.is_some() {
-                writeln!(file, "candidate_sha256={digest}")?;
-            }
-            if report {
-                writeln!(file, "report_sha256={digest}")?;
+                .open(path)?)
+        }
+        // verus-boundary 22ed3578c02ae24130dd1b1de7e473a1fdb89b21c9f0652fdb8d64f8ef91f511 Write one supplied key and digest with the original equals separator and trailing newline.
+        fn append(&mut self, file: &mut fs::File, key: &str, digest: &str) -> Result<()> {
+            use std::io::Write;
+            Ok(writeln!(file, "{key}={digest}")?)
+        }
+    }
+
+    // verus-boundary a5a03701d6b3bbfaa4ba721890709bc2eb6cbcddaa5ce81ae3da2241c8808dbd Bind the native arguments, configured repository and candidate and final asset names to stage_module.
+    fn stage_bytes(args: &[OsString]) -> Result<Vec<u8>> {
+        stage_module(&mut UnitReceipts, args, REPO, (CANDIDATE, FINAL))
+    }
+
+    #[cfg(test)]
+    struct StageProbe {
+        trace: ArchiveProbe,
+        plan: Value,
+        prior: Option<Value>,
+        repo: String,
+        head: String,
+        output: Option<OsString>,
+        data: Vec<u8>,
+        body: Vec<u8>,
+        lines: Vec<String>,
+    }
+    #[cfg(test)]
+    impl StageProbe {
+        fn new(report: bool) -> Self {
+            let source = "a".repeat(40);
+            let version = format!(
+                "lean-modules-{source}{}",
+                if report { "-report" } else { "" }
+            );
+            let plan = json!({"kind":if report {"report"}else{"compiler"},"schema":"lean-module-shards-v1",
+            "source":source,"version":version});
+            let data = b" {\"index\":3}\n".to_vec();
+            Self {
+                trace: ArchiveProbe::default(),
+                plan,
+                prior: None,
+                repo: REPO.into(),
+                head: format!("{source}\u{2003}\r\n"),
+                output: Some("output".into()),
+                body: data.clone(),
+                data,
+                lines: vec![],
             }
         }
-        Ok(body)
+        fn run(&mut self, parts: bool) -> Result<Vec<u8>> {
+            let args = ["plan".into(), "partials".into()];
+            stage_module(
+                self,
+                &args[..if parts { 2 } else { 1 }],
+                REPO,
+                (CANDIDATE, FINAL),
+            )
+        }
+        fn report(&self) -> bool {
+            self.plan["kind"] == "report"
+        }
+        fn address(&self, tag: &str, source: &str) {
+            assert_eq!(tag, self.plan["version"]);
+            assert_eq!(source, self.plan["source"]);
+        }
+    }
+    #[cfg(test)]
+    impl UnitPlanIo<Value> for StageProbe {
+        type Path = std::ffi::OsStr;
+        fn read(&mut self, path: &Self::Path) -> Result<Vec<u8>> {
+            if path == "plan" {
+                self.trace.hit("read")?;
+                Ok(serde_json::to_vec(&self.plan)?)
+            } else {
+                assert_eq!(path, "partials");
+                self.trace.hit("parts")?;
+                Ok(b"[45]".to_vec())
+            }
+        }
+        fn decode(&mut self, b: &[u8]) -> Result<Value> {
+            self.trace.hit(if b == self.data {
+                "index"
+            } else if b == b"[45]" {
+                "rows"
+            } else {
+                "plan"
+            })?;
+            UnitReceipts.decode(b)
+        }
+        fn check_source(&mut self, _: &str) -> Result<()> {
+            panic!()
+        }
+        fn list(&mut self, _: &str) -> Result<Value> {
+            panic!()
+        }
+    }
+    #[cfg(test)]
+    impl UnitReleases<Value> for StageProbe {
+        fn lookup(&mut self, tag: &str) -> Result<Option<Value>> {
+            assert_eq!(tag, self.plan["version"]);
+            self.trace.hit("lookup")?;
+            Ok(self.prior.clone())
+        }
+    }
+    #[cfg(test)]
+    impl StageIo<Value> for StageProbe {
+        type Arg = OsString;
+        type File = usize;
+        fn stage_path(arg: &OsString) -> &std::ffi::OsStr {
+            UnitReceipts::stage_path(arg)
+        }
+        fn repo(&mut self) -> Result<String> {
+            self.trace.hit("repo")?;
+            Ok(self.repo.clone())
+        }
+        fn authorize(&mut self, r: bool) -> Result<()> {
+            assert_eq!(r, self.report());
+            self.trace.hit("publisher")
+        }
+        fn revision(&mut self) -> Result<String> {
+            self.trace.hit("head")?;
+            Ok(self.head.clone())
+        }
+        fn trim_end(s: &str) -> &str {
+            UnitReceipts::trim_end(s)
+        }
+        fn verify_origin(&mut self, row: &Value, tag: &str, source: &str) -> Result<()> {
+            self.address(tag, source);
+            if let Some(v) = &self.prior {
+                assert_eq!(v, row);
+                self.trace.hit("prior")
+            } else {
+                assert_eq!(row, &json!("created"));
+                self.trace.hit("created")
+            }
+        }
+        fn download(&mut self, v: &Value) -> Result<Vec<u8>> {
+            if v == "stored" {
+                self.trace.hit("readback")?;
+                return Ok(self.body.clone());
+            }
+            assert_eq!(v["state"], "uploaded");
+            self.trace.hit(match v["name"].as_str() {
+                Some("candidate-index.json") => "candidate",
+                Some("index.json") => "final",
+                _ => panic!(),
+            })?;
+            Ok(self.data.clone())
+        }
+        fn assemble_index(&mut self, p: &Value, rows: &Value) -> Result<Vec<u8>> {
+            assert_eq!(p, &self.plan);
+            assert_eq!(rows, &json!([45]));
+            self.trace.hit("assemble")?;
+            Ok(self.data.clone())
+        }
+        fn resolve(&mut self, p: Value, r: bool) -> Result<Vec<u8>> {
+            assert_eq!(p, self.plan);
+            assert_eq!(r, self.report());
+            self.trace.hit("resolve")?;
+            Ok(self.data.clone())
+        }
+        fn compare_plan(&mut self, p: &Value, index: &Value) -> Result<()> {
+            assert_eq!(p, &self.plan);
+            assert_eq!(index, &json!({"index":3}));
+            self.trace.hit("compare")
+        }
+        fn audit(&mut self, index: &Value, row: &Value, r: bool, b: bool) -> Result<()> {
+            assert_eq!(index, &json!({"index":3}));
+            assert_eq!(row, self.prior.as_ref().unwrap_or(&json!({"assets":[]})));
+            assert_eq!(r, self.report());
+            assert!(b);
+            self.trace.hit("shards")
+        }
+        fn create(&mut self, tag: &str, source: &str, r: bool) -> Result<Value> {
+            self.address(tag, source);
+            assert_eq!(r, self.report());
+            assert!(self.prior.is_none());
+            self.trace.hit("create")?;
+            Ok(json!("created"))
+        }
+        fn hash(b: &[u8]) -> String {
+            assert_eq!(b, b" {\"index\":3}\n");
+            "abc".into()
+        }
+        fn store(
+            &mut self,
+            row: &Value,
+            tag: &str,
+            name: &str,
+            b: &[u8],
+            d: &str,
+        ) -> Result<Value> {
+            assert_eq!(row, self.prior.as_ref().unwrap_or(&json!("created")));
+            assert_eq!(tag, self.plan["version"]);
+            assert_eq!(name, "candidate-index.json");
+            assert_eq!(b, self.data);
+            assert_eq!(d, "sha256:abc");
+            self.trace.hit("store")?;
+            Ok(json!("stored"))
+        }
+        fn cache(&mut self, tag: &str, d: &str, b: &[u8]) -> Result<()> {
+            assert_eq!(tag, self.plan["version"]);
+            assert_eq!(d, "abc");
+            assert_eq!(b, self.body);
+            self.trace.hit("cache")
+        }
+        fn output_path(&mut self) -> Option<OsString> {
+            self.trace.hit("output").unwrap();
+            self.output.clone()
+        }
+        fn is_empty(path: &OsString) -> bool {
+            UnitReceipts::is_empty(path)
+        }
+        fn open(&mut self, path: OsString) -> Result<usize> {
+            assert_eq!(path, "output");
+            self.trace.hit("open")?;
+            Ok(0)
+        }
+        fn append(&mut self, file: &mut usize, k: &str, d: &str) -> Result<()> {
+            assert_eq!(*file, self.lines.len());
+            self.trace.hit(match k {
+                "candidate_sha256" => "first",
+                "report_sha256" => "second",
+                _ => panic!(),
+            })?;
+            self.lines.push(format!("{k}={d}\n"));
+            *file += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn worker_archive_stage_admission_and_head() {
+        let mut io = StageProbe::new(false);
+        for args in [vec![], vec!["p".into(), "r".into(), "x".into()]] {
+            assert_eq!(
+                stage_module(&mut io, &args, REPO, (CANDIDATE, FINAL))
+                    .unwrap_err()
+                    .to_string(),
+                "usage: stage-module-index PLAN [PARTIALS]"
+            );
+        }
+        assert!(io.trace.calls.is_empty());
+        let denied = "invalid publisher or checkout for staging";
+        for (p, message) in [
+            (json!({}), "invalid kind"),
+            (json!({"kind":"other"}), "invalid publication kind"),
+            (json!({"kind":"compiler"}), "invalid version"),
+            (json!({"kind":"report","version":"v"}), "invalid source"),
+        ] {
+            io.plan = p;
+            io.trace.calls.clear();
+            assert_eq!(io.run(true).unwrap_err().to_string(), message);
+            assert_eq!(io.trace.calls, ["read", "plan"]);
+        }
+        for bad in [
+            "publisher",
+            "repo",
+            "head",
+            "schema",
+            "version",
+            "source",
+            "git",
+        ] {
+            let mut io = StageProbe::new(true);
+            match bad {
+                "publisher" => io.trace.fail = Some("publisher"),
+                "repo" => io.repo.push('!'),
+                "head" => io.head.insert(0, ' '),
+                "git" => {
+                    io.plan["schema"] = Value::Null;
+                    io.trace.fail = Some("head");
+                }
+                "source" => {
+                    let id = "A".repeat(40);
+                    io.plan["source"] = json!(id);
+                    io.head = id.clone();
+                    io.plan["version"] = json!(format!("lean-modules-{id}-report"));
+                }
+                _ => io.plan[bad] = json!("bad"),
+            }
+            assert_eq!(
+                io.run(false).unwrap_err().to_string(),
+                if bad == "git" { "head" } else { denied }
+            );
+            assert_eq!(
+                io.trace.calls,
+                ["read", "plan", "repo", "publisher", "head"]
+            );
+        }
+    }
+
+    #[test]
+    fn worker_archive_stage_uploaded_priority() -> Result<()> {
+        let candidate = json!({"name":"candidate-index.json","state":"uploaded"});
+        let published = json!({"name":"index.json","state":"uploaded"});
+        let starter = json!({"name":"candidate-index.json","state":"starter"});
+        for (assets, read) in [
+            (json!([published, candidate]), "candidate"),
+            (json!([starter, published]), "final"),
+        ] {
+            let mut io = StageProbe::new(true);
+            io.prior = Some(json!({"assets":assets}));
+            assert_eq!(io.run(true)?, io.body);
+            assert_eq!(
+                io.trace.calls,
+                [
+                    "read",
+                    "plan",
+                    "repo",
+                    "publisher",
+                    "head",
+                    "lookup",
+                    "prior",
+                    read,
+                    "index",
+                    "compare",
+                    "shards",
+                    "store",
+                    "readback",
+                    "cache",
+                    "output",
+                    "open",
+                    "first",
+                    "second"
+                ]
+            );
+            assert_eq!(io.lines, ["candidate_sha256=abc\n", "report_sha256=abc\n"]);
+        }
+        let mut io = StageProbe::new(false);
+        io.prior = Some(json!({"assets":[published]}));
+        assert_eq!(io.run(false)?, io.body);
+        assert_eq!(io.lines, ["candidate_sha256=abc\n"]);
+        let mut io = StageProbe::new(false);
+        io.prior = Some(json!({"assets":[candidate,published,published]}));
+        assert_eq!(
+            io.run(false).unwrap_err().to_string(),
+            "duplicate release asset"
+        );
+        assert_eq!(
+            io.trace.calls,
+            [
+                "read",
+                "plan",
+                "repo",
+                "publisher",
+                "head",
+                "lookup",
+                "prior"
+            ]
+        );
+        let mut io = StageProbe::new(false);
+        io.prior = Some(json!({"assets":[starter]}));
+        assert_eq!(io.run(true)?, io.data);
+        assert_eq!(
+            &io.trace.calls[6..],
+            [
+                "prior", "parts", "rows", "assemble", "index", "shards", "store", "readback",
+                "cache", "output", "open"
+            ]
+        );
+        assert!(io.lines.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_stage_fresh_and_readback() -> Result<()> {
+        assert!(candidate_size(0));
+        assert!(candidate_size(128 * 1024 * 1024));
+        assert!(!candidate_size(128 * 1024 * 1024 + 1));
+        for path in [None, Some(OsString::new())] {
+            let mut io = StageProbe::new(true);
+            io.output = path;
+            assert_eq!(io.run(false)?, io.data);
+            assert_eq!(
+                &io.trace.calls[5..],
+                [
+                    "lookup", "resolve", "index", "shards", "create", "created", "store",
+                    "readback", "cache", "output"
+                ]
+            );
+        }
+        let mut io = StageProbe::new(true);
+        assert_eq!(io.run(true)?, io.data);
+        assert_eq!(io.lines, ["report_sha256=abc\n"]);
+        let mut io = StageProbe::new(false);
+        io.data.clear();
+        assert!(
+            io.run(true)
+                .unwrap_err()
+                .downcast_ref::<serde_json::Error>()
+                .unwrap()
+                .is_eof()
+        );
+        assert_eq!(
+            &io.trace.calls[5..],
+            ["lookup", "parts", "rows", "assemble", "index"]
+        );
+        let mut io = StageProbe::new(false);
+        io.body[0] = b'\t';
+        assert_eq!(
+            io.run(false).unwrap_err().to_string(),
+            "staged candidate readback differs"
+        );
+        assert_eq!(
+            &io.trace.calls[5..],
+            [
+                "lookup", "resolve", "index", "shards", "create", "created", "store", "readback"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_stage_first_error_and_lines() {
+        for (existing, parts, trace) in [
+            (
+                true,
+                true,
+                "read plan repo publisher head lookup prior candidate index compare shards store readback cache output open first second",
+            ),
+            (
+                false,
+                true,
+                "read plan repo publisher head lookup parts rows assemble index shards create created store readback cache output open second",
+            ),
+            (
+                false,
+                false,
+                "read plan repo publisher head lookup resolve index shards create created store readback cache output open",
+            ),
+        ] {
+            let steps: Vec<_> = trace.split(' ').collect();
+            for (i, &name) in steps.iter().enumerate() {
+                if matches!(name, "publisher" | "output") {
+                    continue;
+                }
+                let mut io = StageProbe::new(parts);
+                if existing {
+                    io.prior = Some(
+                        json!({"assets":[{"name":"candidate-index.json","state":"uploaded"},{"name":"index.json","state":"uploaded"}]}),
+                    );
+                }
+                io.trace.fail = Some(name);
+                assert_eq!(io.run(parts).unwrap_err().to_string(), name);
+                assert_eq!(io.trace.calls, steps[..=i]);
+                if existing && name == "second" {
+                    assert_eq!(io.lines, ["candidate_sha256=abc\n"])
+                } else {
+                    assert!(io.lines.is_empty())
+                }
+            }
+        }
     }
 
     pub fn stage(args: &[OsString]) -> ExitCode {
