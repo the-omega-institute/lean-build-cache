@@ -74,6 +74,9 @@ fn part<S: Alphabet>(c: char) -> bool {
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Lex:Alphabet{
+    fn prefix<'a>(input:&'a str,t:&str)->(r:&'a str)
+        requires suffix(input@,t@),
+        ensures r@==input@.take(input@.len()-t@.len());
     spec fn trimmed(s:Text)->Text;
     fn trim(s:&str)->(r:&str) ensures r@==Self::trimmed(s@),r@.len()<=s@.len();
     fn strip<'a>(s:&'a str,p:&str)->(r:Option<&'a str>)
@@ -110,6 +113,7 @@ spec fn expanded<S:Lex>(s:Text,out:Text)->Text decreases s.len(){
 }
 #[cfg(not(verus_keep_ghost))]
 trait Lex: Alphabet {
+    fn prefix<'a>(input: &'a str, t: &str) -> &'a str;
     fn trim(s: &str) -> &str;
     fn strip<'a>(s: &'a str, p: &str) -> Option<&'a str>;
     fn head(s: &str) -> Option<(char, &str)>;
@@ -370,6 +374,76 @@ fn ident<S: Lex>(input: &str) -> (&str, bool) {
     }
 }
 
+type Scan<T> = Result<T, &'static str>;
+#[cfg(verus_keep_ghost)]
+verus! {
+type Step=(Text,Result<Text,Text>);
+spec fn taken(input:Text,t:Text)->Step{
+    (t,Ok(input.take(input.len()-t.len())))
+}
+spec fn next_word<S:Lex>(s:Text)->Step{
+    if s.len()==0{(s,Ok(""@))}
+    else if s[0]=='"' {
+        match string_end(s.drop_first(),false){
+            None=>(s,Err("unterminated string"@)),
+            Some(after)=>taken(s,after),
+        }
+    }else if s[0]==')' || s[0]=='}' || s[0]==']'{(s,Err("unbalanced header"@))}
+    else if s[0]!='«' && !initial::<S>(s[0]){taken(s,s.drop_first())}
+    else{
+        let (t,closed)=identifier::<S>(s);
+        if closed{taken(s,t)}else{(t,Err("unterminated identifier"@))}
+    }
+}
+spec fn scanned<S:Lex>(s:Text)->Option<Step>{
+    match skipped::<S>(s){
+        None=>None,
+        Some(None)=>Some((""@,Err("unterminated comment"@))),
+        Some(Some(t))=>Some(next_word::<S>(t)),
+    }
+}
+spec fn word_view(w:Scan<&str>)->Result<Text,Text>{
+    match w{Ok(t)=>Ok(t@),Err(e)=>Err(e@)}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires scanned::<S>((*old(src))@).is_some(),
+    ensures scanned::<S>((*old(src))@)==Some(((*final(src))@,word_view(out))),
+        (*final(src))@.len()<=(*old(src))@.len(),
+        out.is_ok() && out.unwrap()@.len()>0 ==> (*final(src))@.len()<(*old(src))@.len(),
+))]
+fn token<'a, S: Lex>(src: &mut &'a str) -> Scan<&'a str> {
+    #[cfg(verus_keep_ghost)]
+    proof! {reveal_strlit("");}
+    let Some(input) = skip::<S>(*src) else {
+        *src = "";
+        return Err("unterminated comment");
+    };
+    *src = input;
+    let Some((first, tail)) = S::head(input) else {
+        return Ok("");
+    };
+    if first == '"' {
+        let Some(after) = string_tail::<S>(tail) else {
+            return Err("unterminated string");
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {advance(input@,tail@,after@);}
+        *src = after;
+    } else if matches!(first, ')' | '}' | ']') {
+        return Err("unbalanced header");
+    } else if first != '«' && !start::<S>(first) {
+        *src = tail;
+    } else {
+        let (after, closed) = ident::<S>(input);
+        *src = after;
+        if !closed {
+            return Err("unterminated identifier");
+        }
+    }
+    Ok(S::prefix(input, *src))
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::*;
@@ -385,6 +459,10 @@ mod runtime {
         }
     }
     impl Lex for Native {
+        // verus-boundary 567cc3f4f0a380e03ddf50454d6b4763dd99f7e7908ec5afd2fe55327f3992d0 Borrow the UTF-8 prefix before a verified suffix of the original input.
+        fn prefix<'a>(input: &'a str, t: &str) -> &'a str {
+            &input[..input.len() - t.len()]
+        }
         // verus-boundary 004bb79ded97545c67f0e261467696ed1cf6dff711a2cf71c90793a2ab635fe0 Delegate leading Unicode whitespace removal to str::trim_start.
         fn trim(s: &str) -> &str {
             s.trim_start()
@@ -403,36 +481,6 @@ mod runtime {
             s.split_once(c)
         }
     }
-    // Stop after the first non-header command. Later quotations are not imports.
-    fn token<'a>(src: &mut &'a str) -> Result<&'a str> {
-        let Some(input) = skip::<Native>(src) else {
-            *src = "";
-            return Err("unterminated comment".into());
-        };
-        *src = input;
-        let Some((first, tail)) = Native::head(input) else {
-            return Ok("");
-        };
-        if first == '"' {
-            let after = string_tail::<Native>(tail).ok_or("unterminated string")?;
-            *src = after;
-            return Ok(&input[..input.len() - after.len()]);
-        }
-        if matches!(first, ')' | '}' | ']') {
-            return Err("unbalanced header".into());
-        }
-        if first != '\u{ab}' && !start::<Native>(first) {
-            *src = &input[first.len_utf8()..];
-        } else {
-            let (after, closed) = ident::<Native>(input);
-            *src = after;
-            if !closed {
-                return Err("unterminated identifier".into());
-            }
-        }
-        Ok(&input[..input.len() - src.len()])
-    }
-
     pub fn imports(src: &str) -> Result<Vec<String>> {
         parse(src, false)
     }
@@ -444,12 +492,12 @@ mod runtime {
     fn parse(mut src: &str, implicit_init: bool) -> Result<Vec<String>> {
         let mut names = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut word = token(&mut src)?;
+        let mut word = token::<Native>(&mut src)?;
         if word == "module" {
-            word = token(&mut src)?;
+            word = token::<Native>(&mut src)?;
         }
         if word == "prelude" {
-            word = token(&mut src)?;
+            word = token::<Native>(&mut src)?;
         } else if implicit_init {
             seen.insert(String::from("Init"));
             names.push(String::from("Init"));
@@ -457,15 +505,15 @@ mod runtime {
         loop {
             for modifier in ["public", "meta"] {
                 if word == modifier {
-                    word = token(&mut src)?
+                    word = token::<Native>(&mut src)?
                 }
             }
             if word != "import" {
                 return Ok(names);
             }
-            word = token(&mut src)?;
+            word = token::<Native>(&mut src)?;
             if word == "all" {
-                word = token(&mut src)?
+                word = token::<Native>(&mut src)?
             }
             if !word.starts_with(start::<Native>) && !word.starts_with('\u{ab}') {
                 return Err("expected import name".into());
@@ -474,7 +522,7 @@ mod runtime {
             if seen.insert(name.clone()) {
                 names.push(name);
             }
-            word = token(&mut src)?;
+            word = token::<Native>(&mut src)?;
         }
     }
     #[cfg(test)]
@@ -529,7 +577,7 @@ mod runtime {
             }
             let mut src = "/- /-𐐀-/";
             assert_eq!(
-                token(&mut src).unwrap_err().to_string(),
+                token::<Native>(&mut src).unwrap_err().to_string(),
                 "unterminated comment"
             );
             assert!(src.is_empty());
@@ -558,7 +606,7 @@ mod runtime {
             for quoted in ["\"\"", "\"α\\\"β\"", "\"𐐀\\\\\"", "\"/-\n--\""] {
                 let source = format!("{quoted}import B");
                 let mut s = source.as_str();
-                assert_eq!(token(&mut s).unwrap(), quoted);
+                assert_eq!(token::<Native>(&mut s).unwrap(), quoted);
                 assert_eq!(s, "import B");
             }
         }
@@ -567,7 +615,7 @@ mod runtime {
             for mut s in ["  \"", "--\n \"x\\\"", "/-b-/\"\\"] {
                 let expected = &s[s.find('"').unwrap()..];
                 assert_eq!(
-                    token(&mut s).unwrap_err().to_string(),
+                    token::<Native>(&mut s).unwrap_err().to_string(),
                     "unterminated string"
                 );
                 assert_eq!(s, expected);
@@ -578,7 +626,7 @@ mod runtime {
             for name in ["A.«b c»«x»'?!.", "«A.B»", "α\u{301}٢.Ⅷ!", "«»", "««a»"] {
                 let text = format!("{name}#end");
                 let mut s = text.as_str();
-                assert_eq!(token(&mut s).unwrap(), name);
+                assert_eq!(token::<Native>(&mut s).unwrap(), name);
                 assert_eq!(s, "#end");
             }
         }
@@ -586,10 +634,26 @@ mod runtime {
         fn unclosed_identifier_retains_the_unmatched_quote_after_a_valid_prefix() {
             for mut s in ["«tail", "A.«tail", " /-a-/ «α»β«tail"] {
                 assert_eq!(
-                    token(&mut s).unwrap_err().to_string(),
+                    token::<Native>(&mut s).unwrap_err().to_string(),
                     "unterminated identifier"
                 );
                 assert_eq!(s, "«tail");
+            }
+        }
+        #[test]
+        fn token_takes_one_nonstarter_scalar_and_stops_cleanly_at_eof() {
+            let mut s = " -- heading\n .?²🦉X/- eof -/";
+            for want in [".", "?", "²", "🦉", "X", "", ""] {
+                assert_eq!(token::<Native>(&mut s), Ok(want));
+            }
+            assert!(s.is_empty());
+        }
+        #[test]
+        fn token_rejects_each_unbalanced_closer_without_consuming_it_or_later_errors() {
+            for mut s in [") /-", "] /-", "} /-"] {
+                let before = s;
+                assert_eq!(token::<Native>(&mut s), Err("unbalanced header"));
+                assert_eq!(s, before);
             }
         }
     }
