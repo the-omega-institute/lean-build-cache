@@ -573,6 +573,65 @@ fn finish<'a, S: References>(initial: Utility<'a>, items: Chunks<'a>) -> Option<
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn start<'a,S:References>(b:Text,target:&str,tail:Seq<&'a str>)->Option<State<'a>>{
+    match basis_result::<S>(b,target){
+        None=>None,
+        Some((refutes,m))=>{
+            let refs=match m{None=>Set::empty(),Some(t)=>Set::empty().insert(t)};
+            completed::<S>(State{refs,refutes,result:None,claim:None},0,tail)
+        }
+    }
+}
+spec fn body<'a,S:References>(fields:Seq<&'a str>)->Option<State<'a>>{
+    if fields.len()<2{None}
+    else{
+        match (field(fields,"kind="@),S::stripped(fields[1],"basis="@)){
+            (Some(k),Some(raw))=>if !known(k){None}else{
+                match S::divided(raw,'='){
+                    None=>None,
+                    Some((basis,t))=>start::<S>(basis@,t,fields.drop_first().drop_first())
+                }
+            },
+            _=>None,
+        }
+    }
+}
+spec fn parsed<'a,S:References>(text:Text)->Option<State<'a>>{
+    match declaration::<S>(S::pieces(text,"\n"@)){
+        None=>None,
+        Some(line)=>body::<S>(S::pieces(line,"; "@))
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures utility(out)==parsed::<S>(text@)))]
+fn parse<S: References>(text: &str) -> Option<Utility<'_>> {
+    let mut fields = S::split(header::<S>(text)?, "; ");
+    let kind = line::<S>(&mut fields, "kind=")?;
+    if !supported(kind) {
+        return None;
+    }
+    let raw = S::strip(S::next(&mut fields)?, "basis=")?;
+    let (basis, target) = S::first(raw, '=')?;
+    let (refutes, reference) = base_reference::<S>(basis, target)?;
+    let mut refs = Names::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_sets_equal!(refs.deep_view(),Set::<Text>::empty());}
+    if let Some(name) = reference {
+        S::insert(&mut refs, name);
+    }
+    finish::<S>(
+        Utility {
+            refutes,
+            references: refs,
+            claim: None,
+            result: None,
+        },
+        fields,
+    )
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -653,28 +712,8 @@ pub mod runtime {
             set.insert(v);
         }
     }
-    fn parse(text: &str) -> Option<Utility<'_>> {
-        let mut fields = Native::split(header::<Native>(text)?, "; ");
-        let kind = fields.next()?.strip_prefix("kind=")?;
-        if !supported(kind) {
-            return None;
-        }
-        let (basis, target) = fields.next()?.strip_prefix("basis=")?.split_once('=')?;
-        let (refutes, reference) = base_reference::<Native>(basis, target)?;
-        let mut utility = Utility {
-            refutes,
-            references: Names::new(),
-            claim: None,
-            result: None,
-        };
-        if let Some(name) = reference {
-            utility.references.insert(name);
-        }
-        finish::<Native>(utility, fields)
-    }
-
     pub(crate) fn references(text: &str, root: bool) -> BTreeSet<String> {
-        let Some(u) = parse(text) else {
+        let Some(u) = parse::<Native>(text) else {
             return BTreeSet::new();
         };
         if root {
@@ -693,7 +732,9 @@ pub mod runtime {
             if !(path == "Trureturing.lean" || path.starts_with("D5/") && path.ends_with(".lean")) {
                 continue;
             }
-            let Some(u) = parse(text) else { continue };
+            let Some(u) = parse::<Native>(text) else {
+                continue;
+            };
             if !u.references.is_empty() {
                 scopes.insert(path, u.references);
             }
@@ -988,6 +1029,47 @@ pub mod runtime {
             }
             for tail in ["", "claim", "claim=bad", "claim=", "claim= D5/S1/A/C.c"] {
                 assert!(declaration(&format!("result={gid}; {tail}")).is_none());
+            }
+        }
+        #[test]
+        fn parse_preserves_the_basis_and_all_ordered_fields() {
+            let text = document(
+                "kind=checker; basis=refutes=gid:D5/S0/Bucket/A.a; premises=D5/S1/Area/B.b,D5/S1/Area/B.c; result=D5/X_Frontier/R.r; claim=D5/S2/Case/C.c",
+            );
+            let u = parse::<Native>(&text).unwrap();
+            assert!(u.refutes);
+            assert_eq!(u.claim.unwrap().value, "D5/S2/Case/C.c");
+            assert_eq!(u.result.unwrap().value, "D5/X_Frontier/R.r");
+            assert_eq!(
+                u.references,
+                Names::from([
+                    "D5.S0.Bucket.A".into(),
+                    "D5.S1.Area.B".into(),
+                    "D5.X_Frontier.R".into(),
+                    "D5.S2.Case.C".into()
+                ])
+            );
+            let other = document("kind=numeric-reduction; basis=terminal=task:D5-T0123");
+            let u = parse::<Native>(&other).unwrap();
+            assert!(
+                !u.refutes && u.references.is_empty() && u.result.is_none() && u.claim.is_none()
+            );
+        }
+        #[test]
+        fn parse_requires_the_exact_separator_and_discards_all_fields_after_any_error() {
+            let good = "kind=checker; basis=consumer=D5/S0/Bucket/A.a";
+            assert!(parse::<Native>(good).is_none());
+            for fields in [
+                "kind=checker".into(),
+                good.replace("; ", ";"),
+                good.replace("; ", ";  "),
+                good.replace("basis=", "base="),
+                good.replace("consumer=", "consumer:"),
+                format!("{good}; "),
+                format!("{good}; claim=D5/S0/Bucket/C.c; claim=D5/S0/Bucket/C.c"),
+                format!("{good}; premises=D5/S1/Area/B.b,"),
+            ] {
+                assert!(parse::<Native>(&document(&fields)).is_none(), "{fields:?}");
             }
         }
     }
