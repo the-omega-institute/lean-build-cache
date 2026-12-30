@@ -411,6 +411,13 @@
             "compiler_keys::runtime::resolve_scope_keeps_initial_header_and_stops_before_projection_on_first_error",
             "compiler_keys::runtime::resolve_scope_projects_expanded_targets_and_returns_only_transitive_extra_support",
             "compiler_keys::runtime::resolve_scope_restores_without_utility_inputs_and_preserves_original_targets_without_registration",
+            "compiler_keys::runtime::project_reports_preserve_inherited_registration_and_both_original_key_inputs",
+            "compiler_keys::runtime::project_reports_deduplicate_self_claims_and_skip_alternative_for_bound_registry",
+            "compiler_keys::runtime::project_reports_check_objects_then_graph_then_target_path_and_claim",
+            "compiler_keys::runtime::project_reports_check_alternate_key_before_registry_and_stop_in_dependency_order",
+            "compiler_workers::runtime::snapshot_decodes_all_fields_before_checking_the_local_environment",
+            "compiler_workers::runtime::snapshot_verifies_each_file_before_reading_any_module",
+            "compiler_workers::runtime::snapshot_requires_tuples_and_preserves_the_first_module_error",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
             "--exact"
