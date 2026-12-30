@@ -70,14 +70,18 @@ fn restore_target(wanted: bool, supporting: bool) -> bool {
     wanted || supporting
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(dir => ensures
-    dir == if package@ == "reg"@ { Ok::<&str,&str>("Reg") }
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn location<'a>(package:&str,interface:Option<&'a str>)->Result<&'a str,&'static str>{
+    if package@ == "reg"@ { Ok::<&str,&str>("Reg") }
     else if package@ == "leanInspectorInterface"@ {
         match interface { Some(p) => Ok(p), None => Err("invalid interface directory") }
     } else if package@ == "leanInspector"@ { Ok("tools/lean-inspector") }
     else if package@ == "regInspector"@ { Ok("tools/lean-inspector-reg") }
-    else { Ok(".") },
-))]
+    else { Ok(".") }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(dir=>ensures dir==location(package,interface)))]
 fn package_directory<'a>(
     package: &str,
     interface: Option<&'a str>,
@@ -124,8 +128,6 @@ pub mod runtime {
     use std::{env, error::Error, ffi::OsString, fs, path::Path, process::ExitCode};
     #[cfg(not(verus_keep_ghost))]
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    #[cfg(not(verus_keep_ghost))]
-    const OMEGA: &str = "the-omega-institute/omegamath";
 
     struct Package<V> {
         config: V,
@@ -134,47 +136,577 @@ pub mod runtime {
         complete: String,
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    enum PackageRead<V:KeyData>{
+        File(Name,Name,bool),
+        Json(Name,Name,KeyResult<V,V>),
+        Lean(Name,Name,KeyResult<V,V>),
+        Toml(Name,Name,KeyResult<V,V>),
+    }
+    type Journal<V>=Seq<PackageRead<V>>;
+    trait PackageFiles<V:KeyData>{
+        spec fn root_path(dir:Name)->bool;
+        fn root(dir:&str)->(r:bool) ensures r==Self::root_path(dir@);
+        fn lean(&mut self,dir:&str,path:&str)->(r:KeyResult<V,V>)
+            ensures final(self).journal()==old(self).journal().push(PackageRead::Lean(dir@,path@,r));
+        fn toml(&mut self,dir:&str,path:&str)->(r:KeyResult<V,V>)
+            ensures final(self).journal()==old(self).journal().push(PackageRead::Toml(dir@,path@,r));
+        spec fn journal(&self)->Journal<V>;
+        fn file(&mut self,dir:&str,path:&str)->(r:bool)
+            ensures final(self).journal()==old(self).journal().push(PackageRead::File(dir@,path@,r));
+        fn json(&mut self,dir:&str,path:&str)->(r:KeyResult<V,V>)
+            ensures final(self).journal()==old(self).journal().push(PackageRead::Json(dir@,path@,r));
+    }
+    spec fn accepted_url(url:Name)->bool{
+        url=="https://github.com/the-omega-institute/omegamath"@ ||
+        url=="https://github.com/the-omega-institute/omegamath.git"@
+    }
+    spec fn is_text<V:KeyData>(v:&V,text:Name)->bool{v.as_name() matches Some(s) && s@==text}
+    spec fn omega_row<V:KeyData>(v:&V)->bool{is_text(v.at("name"@),"omegamath"@)}
+    spec fn lock_ok<V:KeyData>(v:&V)->bool{
+        &&& is_text(v.at("type"@),"git"@)
+        &&& v.at("url"@).as_name() matches Some(s) && accepted_url(s@)
+        &&& v.at("subDir"@).json_null() || is_text(v.at("subDir"@),""@)
+        &&& v.at("rev"@).as_name() matches Some(rev) && rev@.len()>0
+    }
+    spec fn allowed_field(k:Name)->bool{k=="name"@ || k=="git"@ || k=="rev"@ || k=="scope"@}
+    // Only inspect fields up to the first unrecognized one, as in Iterator::all.
+    struct Fields<'a>{keys:Ghost<Seq<&'a str>>}
+    spec fn all_allowed(ks:Seq<Name>)->bool
+        decreases ks.len()
+    {
+        ks.len()==0 || (allowed_field(ks[0]) && all_allowed(ks.drop_first()))
+    }
+    spec fn requirement_ok<V:KeyData>(v:&V)->bool{
+        !omega_row(v) || (
+            (v.object_keys() matches Some(ks) && all_allowed(ks))
+            && match v.member("git"@){None=>true,Some(g)=>g.as_name() matches Some(s) && accepted_url(s@)}
+        )
+    }
+    spec fn first_omega<V:KeyData>(pkgs:Seq<V>,p:&V)->bool{
+        exists|i:int| 0<=i<pkgs.len() && #[trigger] pkgs[i]==*p && omega_row(p)
+            && forall|j:int| 0<=j<i ==> !omega_row(#[trigger] &pkgs[j])
+    }
+    spec fn receipt_ok<V:KeyData>(p:&V,rs:Seq<V>,receipt:&V)->bool{
+        &&& is_text(receipt.at("repository"@),"the-omega-institute/omegamath"@)
+        &&& p.at("rev"@).as_name() matches Some(rev) && is_text(receipt.at("source"@),rev@)
+        &&& forall|i:int| 0<=i<rs.len() ==> requirement_ok(#[trigger] &rs[i])
+    }
+    spec fn certified_read<V:KeyData>(p:&V,rs:Seq<V>,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,bool>)->bool{
+        let file="Meta/omegamath-release.json"@;
+        let marker="src/D5Checks/host_lake.py"@;
+        let checked=prior.push(PackageRead::File(""@,file,true));
+        let both=checked.push(PackageRead::File(""@,marker,true));
+        if !lock_ok(p){end==prior && out==Ok(false)}
+        else{
+            (out==Ok(false) && (end==prior.push(PackageRead::File(""@,file,false)) ||
+                end==checked.push(PackageRead::File(""@,marker,false)))) ||
+            (out matches Err(e) && end==both.push(PackageRead::Json(""@,file,Err(e)))) ||
+            (exists|receipt:V| end==#[trigger] both.push(PackageRead::Json(""@,file,Ok(receipt))) &&
+                out==Ok(receipt_ok(p,rs,&receipt)))
+        }
+    }
+    spec fn certification<V:KeyData>(ps:Seq<V>,rs:Seq<V>,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,bool>)->bool{
+        ((forall|i:int| 0<=i<ps.len() ==> !omega_row(#[trigger] &ps[i])) && out==Ok(false) && prior==end)
+        || exists|p:V| #[trigger] first_omega(ps,&p) && certified_read(&p,rs,prior,end,out)
+    }
+    }
     #[cfg(not(verus_keep_ghost))]
+    trait PackageFiles<V: KeyData> {
+        fn root(dir: &str) -> bool;
+        fn lean(&mut self, dir: &str, path: &str) -> KeyResult<V, V>;
+        fn toml(&mut self, dir: &str, path: &str) -> KeyResult<V, V>;
+        fn file(&mut self, dir: &str, path: &str) -> bool;
+        fn json(&mut self, dir: &str, path: &str) -> KeyResult<V, V>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl PackageFiles<Value> for Native {
+        // verus-boundary 956bda43dbf05ac1deb28b3fd6892ab2f04f34524089c86b087a52b5f21dafd4 Observe native Path component equality with the checkout root, including a trailing separator.
+        fn root(dir: &str) -> bool {
+            Path::new(dir) == Path::new(".")
+        }
+        // verus-boundary 4b0ac1f10d271a5dffd977453fbb6e19d6ea0856ba5a1a9a1e90773c3a5c9769 Pass the Lake DSL file to file_sha and serialize the original single-field JSON object.
+        fn lean(&mut self, dir: &str, path: &str) -> Result<Value> {
+            Ok(json!({"lakefile.lean":file_sha(&Path::new(dir).join(path))?}))
+        }
+        // verus-boundary f6ef2b38bbe96559be6bc4df80c48f6eeb248e0a3f2685c7650ed670105d37dd Read the selected UTF-8 file, decode TOML and convert to JSON with the native codecs.
+        fn toml(&mut self, dir: &str, path: &str) -> Result<Value> {
+            let input: toml::Value =
+                toml::from_str(&fs::read_to_string(Path::new(dir).join(path))?)?;
+            Ok(serde_json::to_value(input)?)
+        }
+        // verus-boundary cb2a128286cb2240a51a77c3105a3d8c2e08a6c4e0fb8e57b2e0baae852bb5aa Observe Path::is_file on the supplied directory and child path without following other inputs.
+        fn file(&mut self, dir: &str, path: &str) -> bool {
+            Path::new(dir).join(path).is_file()
+        }
+        // verus-boundary 92f89d8fdc3ac5c9da30f30d154b326229aedebda134628d6fbf274603f3598a Read the requested file and decode the original serde_json value, returning the native error.
+        fn json(&mut self, dir: &str, path: &str) -> Result<Value> {
+            Ok(serde_json::from_slice(&fs::read(
+                Path::new(dir).join(path),
+            )?)?)
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==accepted_url(url@)))]
     fn upstream(url: &str) -> bool {
-        url.strip_suffix(".git").unwrap_or(url)
-            == "https://github.com/the-omega-institute/omegamath"
+        url == "https://github.com/the-omega-institute/omegamath"
+            || url == "https://github.com/the-omega-institute/omegamath.git"
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==is_text(v,s@)))]
+    fn text_is<V: KeyData>(v: &V, s: &str) -> bool {
+        match v.label() {
+            Some(t) => t == s,
+            None => false,
+        }
     }
 
     #[cfg(not(verus_keep_ghost))]
-    fn certified(packages: &[Value], requirements: &[Value]) -> Result<bool> {
-        let Some(omega) = packages.iter().find(|p| p["name"] == "omegamath") else {
+    type Fields<'a> = serde_json::map::Keys<'a>;
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==all_allowed(V::remaining(&keys))))]
+    fn valid_fields<V: KeyData>(keys: Fields<'_>) -> bool {
+        let mut iter = keys;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant all_allowed(V::remaining(&keys))==all_allowed(V::remaining(&iter)),
+            decreases V::remaining(&iter).len(),
+        ))]
+        loop {
+            let Some(k) = V::next_field(&mut iter) else {
+                return true;
+            };
+            if k != "name" && k != "git" && k != "rev" && k != "scope" {
+                return false;
+            }
+        }
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok=>ensures ok==requirement_ok(v)))]
+    fn valid_requirement<V: KeyData>(v: &V) -> bool {
+        if !text_is(v.field("name"), "omegamath") {
+            return true;
+        }
+        let Some(keys) = v.fields() else {
+            return false;
+        };
+        if !valid_fields::<V>(keys) {
+            return false;
+        }
+        match v.entry("git") {
+            None => true,
+            Some(g) => match g.label() {
+                Some(url) => upstream(url),
+                None => false,
+            },
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        certified_read(omega,requirements@,old(io).journal(),final(io).journal(),out),
+    ))]
+    fn certify_lock<V: KeyData, S: PackageFiles<V>>(
+        omega: &V,
+        requirements: &[V],
+        io: &mut S,
+    ) -> KeyResult<V, bool> {
+        if !text_is(omega.field("type"), "git") {
+            return Ok(false);
+        }
+        let Some(url) = omega.field("url").label() else {
             return Ok(false);
         };
-        let file = Path::new("Meta/omegamath-release.json");
-        if omega["type"] != "git"
-            || !omega["url"].as_str().is_some_and(upstream)
-            || !matches!(&omega["subDir"], Value::Null) && omega["subDir"] != ""
-            || !omega["rev"].as_str().is_some_and(|s| !s.is_empty())
-            || !file.is_file()
-            || !Path::new("src/D5Checks/host_lake.py").is_file()
+        if !upstream(url) {
+            return Ok(false);
+        }
+        let sub = omega.field("subDir");
+        if !sub.null() && !text_is(sub, "") {
+            return Ok(false);
+        }
+        let Some(rev) = omega.field("rev").label() else {
+            return Ok(false);
+        };
+        let file = "Meta/omegamath-release.json";
+        if rev.is_empty() || !io.file("", file) || !io.file("", "src/D5Checks/host_lake.py") {
+            return Ok(false);
+        }
+        let receipt = io.json("", file)?;
+        if !text_is(receipt.field("repository"), "the-omega-institute/omegamath")
+            || !text_is(receipt.field("source"), rev)
         {
             return Ok(false);
         }
-        let receipt: Value = serde_json::from_slice(&fs::read(file)?)?;
-        Ok(receipt["repository"] == OMEGA
-            && receipt["source"] == omega["rev"]
-            && requirements
-                .iter()
-                .filter(|r| r["name"] == "omegamath")
-                .all(|r| {
-                    r.as_object().is_some_and(|obj| {
-                        obj.keys()
-                            .all(|k| matches!(k.as_str(), "name" | "git" | "rev" | "scope"))
-                    }) && r
-                        .get("git")
-                        .is_none_or(|g| g.as_str().is_some_and(upstream))
-                }))
+        Ok(valid_requirements(requirements))
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+        ok==(forall|i:int| 0<=i<requirements.len() ==> requirement_ok(#[trigger] &requirements@[i])),
+    ))]
+    fn valid_requirements<V: KeyData>(requirements: &[V]) -> bool {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=requirements.len(), forall|j:int| 0<=j<i ==> requirement_ok(#[trigger] &requirements@[j]),
+            decreases requirements.len()-i,
+        ))]
+        while i < requirements.len() {
+            if !valid_requirement(&requirements[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        certification(packages@,requirements@,old(io).journal(),final(io).journal(),out),
+    ))]
+    fn certified<V: KeyData, S: PackageFiles<V>>(
+        packages: &[V],
+        requirements: &[V],
+        io: &mut S,
+    ) -> KeyResult<V, bool> {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=packages.len(), io.journal()==old(io).journal(), forall|j:int| 0<=j<i ==> !omega_row(#[trigger] &packages@[j]),
+            decreases packages.len()-i,
+        ))]
+        while i < packages.len() {
+            let p = &packages[i];
+            if text_is(p.field("name"), "omegamath") {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(first_omega(packages@,p));}
+                let out = certify_lock(p, requirements, io);
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(certified_read(p,requirements@,old(io).journal(),io.journal(),out)); }
+                return out;
+            }
+            i += 1;
+        }
+        Ok(false)
     }
 
     #[cfg(not(verus_keep_ghost))]
     // verus-boundary 5dbed3766a6a087f49bfa5189de2be0af9b2144476c3577fd18bd92d439cc995 Read the supplied file bytes and format the sha2 SHA-256 digest in lowercase hexadecimal.
     pub(crate) fn file_sha(path: &Path) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
+    }
+
+    #[cfg(test)]
+    enum LakeRead {
+        Lean(&'static str, Result<Value>),
+        Toml(&'static str, Result<Value>),
+        File(&'static str, &'static str, bool),
+        Json(&'static str, &'static str, Result<Value>),
+    }
+    #[cfg(test)]
+    struct Lake(std::vec::IntoIter<LakeRead>);
+    #[cfg(test)]
+    impl PackageFiles<Value> for Lake {
+        fn root(dir: &str) -> bool {
+            Path::new(dir) == Path::new(".")
+        }
+        fn lean(&mut self, dir: &str, path: &str) -> Result<Value> {
+            let Some(LakeRead::Lean(d, v)) = self.0.next() else {
+                panic!("unexpected lean {dir}/{path}")
+            };
+            assert_eq!((dir, path), (d, "lakefile.lean"));
+            v
+        }
+        fn toml(&mut self, dir: &str, path: &str) -> Result<Value> {
+            let Some(LakeRead::Toml(d, v)) = self.0.next() else {
+                panic!("unexpected toml {dir}/{path}")
+            };
+            assert_eq!((dir, path), (d, "lakefile.toml"));
+            v
+        }
+        fn file(&mut self, dir: &str, path: &str) -> bool {
+            let Some(LakeRead::File(d, p, ok)) = self.0.next() else {
+                panic!("unexpected is_file {dir}/{path}")
+            };
+            assert_eq!((dir, path), (d, p));
+            ok
+        }
+        fn json(&mut self, dir: &str, path: &str) -> Result<Value> {
+            let Some(LakeRead::Json(d, p, v)) = self.0.next() else {
+                panic!("unexpected json {dir}/{path}")
+            };
+            assert_eq!((dir, path), (d, p));
+            v
+        }
+    }
+    #[cfg(test)]
+    fn certify_fixture(ps: &[Value], rs: &[Value], steps: Vec<LakeRead>) -> Result<bool> {
+        let mut io = Lake(steps.into_iter());
+        let out = certified(ps, rs, &mut io);
+        assert_eq!(io.0.len(), 0);
+        out
+    }
+    #[cfg(test)]
+    fn upstream_lock() -> Value {
+        json!({"name":"omegamath","type":"git","url":"https://github.com/the-omega-institute/omegamath.git","rev":"locked"})
+    }
+    #[cfg(test)]
+    fn certificate(receipt: Result<Value>) -> Vec<LakeRead> {
+        vec![
+            LakeRead::File("", "Meta/omegamath-release.json", true),
+            LakeRead::File("", "src/D5Checks/host_lake.py", true),
+            LakeRead::Json("", "Meta/omegamath-release.json", receipt),
+        ]
+    }
+    #[cfg(test)]
+    fn release_receipt() -> Value {
+        json!({"repository":"the-omega-institute/omegamath","source":"locked"})
+    }
+    #[cfg(test)]
+    #[test]
+    fn certified_checks_first_lock_before_receipt_and_marker() {
+        let good = upstream_lock();
+        assert!(!certify_fixture(&[json!({"name":"other"})], &[], vec![]).unwrap());
+        for (k, bad) in [
+            ("type", json!("path")),
+            ("url", Value::Null),
+            (
+                "url",
+                json!("https://github.com/the-omega-institute/omegamath.git.git"),
+            ),
+            (
+                "url",
+                json!("https://github.com/the-omega-institute/omegamath/"),
+            ),
+            ("subDir", json!("other")),
+            ("subDir", json!(false)),
+            ("rev", json!("")),
+            ("rev", json!(42)),
+        ] {
+            let mut p = good.clone();
+            p[k] = bad;
+            assert!(!certify_fixture(&[p, good.clone()], &[], vec![]).unwrap());
+        }
+        let ps = [good];
+        let file = "Meta/omegamath-release.json";
+        assert!(!certify_fixture(&ps, &[], vec![LakeRead::File("", file, false)]).unwrap());
+        assert!(
+            !certify_fixture(
+                &ps,
+                &[],
+                vec![
+                    LakeRead::File("", file, true),
+                    LakeRead::File("", "src/D5Checks/host_lake.py", false)
+                ]
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            certify_fixture(
+                &ps,
+                &[json!({"name":"omegamath","path":"bad"})],
+                certificate(Err("receipt read".into()))
+            )
+            .unwrap_err()
+            .to_string(),
+            "receipt read"
+        );
+        for field in ["repository", "source"] {
+            let mut r = release_receipt();
+            r[field] = json!("other");
+            assert!(!certify_fixture(&ps, &[], certificate(Ok(r))).unwrap());
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn certified_validates_every_matching_requirement_and_optional_git() {
+        let mut p = upstream_lock();
+        p["url"] = json!("https://github.com/the-omega-institute/omegamath");
+        p["subDir"] = json!("");
+        let ps = [json!({"name":"other"}), p];
+        let mut rs = vec![
+            json!({"name":"other","path":"local"}),
+            json!({"name":"omegamath","scope":"s","rev":"label"}),
+            json!({"name":"omegamath","git":ps[1]["url"]}),
+        ];
+        assert!(certify_fixture(&ps, &rs, certificate(Ok(release_receipt()))).unwrap());
+        for r in [
+            json!({"name":"omegamath","git":null}),
+            json!({"name":"omegamath","git":"other"}),
+            json!({"name":"omegamath","path":"local"}),
+        ] {
+            rs.push(r);
+            assert!(!certify_fixture(&ps, &rs, certificate(Ok(release_receipt()))).unwrap());
+            rs.pop();
+        }
+    }
+
+    #[cfg(test)]
+    fn lake_fixture(
+        package: &str,
+        interface: Option<&str>,
+        steps: Vec<LakeRead>,
+    ) -> Result<Package<Value>> {
+        let mut io = Lake(steps.into_iter());
+        let out = load_package(package, interface, &mut io);
+        assert_eq!(io.0.len(), 0);
+        out
+    }
+    #[cfg(test)]
+    fn from_manifest(
+        config: Value,
+        manifest: Value,
+        steps: Vec<LakeRead>,
+    ) -> Result<Package<Value>> {
+        let mut reads = vec![
+            LakeRead::File(".", "lakefile.lean", false),
+            LakeRead::Toml(".", Ok(config)),
+            LakeRead::File(".", "lake-manifest.json", true),
+            LakeRead::Json(".", "lake-manifest.json", Ok(manifest)),
+        ];
+        reads.extend(steps);
+        lake_fixture("sample", None, reads)
+    }
+    #[cfg(test)]
+    #[test]
+    fn package_load_preserves_directory_dsl_priority_and_first_io_error() {
+        use LakeRead::*;
+        let error = |res: Result<Package<Value>>| res.err().unwrap().to_string();
+        assert_eq!(
+            error(lake_fixture("leanInspectorInterface", None, vec![])),
+            "invalid interface directory"
+        );
+        assert_eq!(
+            error(lake_fixture(
+                "leanInspectorInterface",
+                Some("./"),
+                vec![
+                    File("./", "lakefile.lean", true),
+                    Lean("./", Ok(json!({"lakefile.lean":"digest"})))
+                ]
+            )),
+            "unknown compiler package: leanInspectorInterface"
+        );
+        assert_eq!(
+            error(lake_fixture(
+                "sample",
+                None,
+                vec![
+                    File(".", "lakefile.lean", false),
+                    Toml(".", Ok(json!({"name":"other"})))
+                ]
+            )),
+            "unknown compiler package: sample"
+        );
+        assert_eq!(
+            error(lake_fixture(
+                "reg",
+                None,
+                vec![
+                    File("Reg", "lakefile.lean", true),
+                    Lean("Reg", Err("dsl".into()))
+                ]
+            )),
+            "dsl"
+        );
+        assert_eq!(
+            error(lake_fixture(
+                "leanInspector",
+                None,
+                vec![
+                    File("tools/lean-inspector", "lakefile.lean", false),
+                    Toml("tools/lean-inspector", Err("toml".into()))
+                ]
+            )),
+            "toml"
+        );
+        assert_eq!(
+            error(lake_fixture(
+                "sample",
+                None,
+                vec![
+                    File(".", "lakefile.lean", false),
+                    Toml(".", Ok(json!({"name":"sample","require":false}))),
+                    File(".", "lake-manifest.json", true),
+                    Json(".", "lake-manifest.json", Err("manifest".into()))
+                ]
+            )),
+            "manifest"
+        );
+        let pkg = lake_fixture(
+            "leanInspectorInterface",
+            Some("iface"),
+            vec![
+                File("iface", "lakefile.lean", true),
+                Lean("iface", Ok(json!({"lakefile.lean":"digest"}))),
+                File("iface", "lake-manifest.json", false),
+            ],
+        )
+        .unwrap();
+        assert_eq!(pkg.config, json!({"lakefile.lean":"digest"}));
+        assert_eq!(pkg.complete, format!("{:x}", Sha256::digest(b"[{},[],[]]")));
+        assert_eq!(pkg.plain, pkg.complete);
+        assert_eq!(pkg.mathlib, pkg.complete);
+    }
+    #[cfg(test)]
+    #[test]
+    fn package_load_rejects_bad_arrays_missing_names_then_sorted_duplicates() {
+        let fail = |rs: Value, lock: Value| {
+            from_manifest(json!({"name":"sample","require":rs}), lock, vec![])
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        let array = "expected Lake configuration array";
+        assert_eq!(fail(json!(false), Value::Null), "invalid manifest");
+        assert_eq!(fail(json!([]), json!({"packages":null})), array);
+        assert_eq!(fail(json!({}), json!({"packages":[{}]})), array);
+        assert_eq!(
+            fail(json!([]), json!({"packages":[{"name":0}]})),
+            "missing package name"
+        );
+        let duplicate = json!({"packages":[{"name":"z"},{"name":"a"},{"name":"z","type":"path"}]});
+        assert_eq!(
+            fail(json!([{"name":null}]), duplicate.clone()),
+            "missing package name"
+        );
+        assert_eq!(fail(json!([]), duplicate), "duplicate package in manifest");
+    }
+    #[cfg(test)]
+    #[test]
+    fn package_load_hashes_original_lock_subsets_and_preserves_requirement_order() {
+        let lock = json!({"version":2,"packages":[{"name":"z","type":"path"},upstream_lock(),{"name":"a","type":"git"}]});
+        let config = json!({"name":"sample","require":[{"name":"z","path":"Z"},{"name":"a","path":""},{"name":"omegamath"},{"name":"z","path":"B"}]});
+        let pkg = from_manifest(
+            config.clone(),
+            lock.clone(),
+            certificate(Ok(release_receipt())),
+        )
+        .unwrap();
+        assert_eq!(pkg.config, config);
+        let digest = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
+        assert_eq!(
+            pkg.plain,
+            digest(
+                r#"[{"version":2},[{"name":"z","type":"path"}],[{"name":"z","path":"Z"},{"name":"z","path":"B"}]]"#
+            )
+        );
+        assert_eq!(
+            pkg.complete,
+            digest(
+                r#"[{"version":2},[{"name":"a","type":"git"},{"name":"omegamath","rev":"locked","type":"git","url":"https://github.com/the-omega-institute/omegamath.git"},{"name":"z","type":"path"}],[{"name":"z","path":"Z"},{"name":"a","path":""},{"name":"omegamath"},{"name":"z","path":"B"}]]"#
+            )
+        );
+        assert_eq!(
+            pkg.mathlib,
+            digest(
+                r#"[{"version":2},[{"name":"a","type":"git"},{"name":"z","type":"path"}],[{"name":"z","path":"Z"},{"name":"a","path":""},{"name":"z","path":"B"}]]"#
+            )
+        );
+        let missing = from_manifest(
+            config.clone(),
+            lock.clone(),
+            vec![LakeRead::File("", "Meta/omegamath-release.json", false)],
+        )
+        .unwrap();
+        assert_eq!(missing.mathlib, pkg.complete);
+        assert_eq!(missing.plain, pkg.plain);
+        assert_eq!(
+            from_manifest(config, lock, certificate(Err("receipt".into())))
+                .err()
+                .unwrap()
+                .to_string(),
+            "receipt"
+        );
     }
 
     #[cfg(test)]
@@ -260,76 +792,312 @@ pub mod runtime {
         );
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Manifest:KeyData{
+        fn by_name(xs:&mut Vec<Self>)->(r:()) requires named(old(xs)@), ensures xs_ordered(old(xs)@,final(xs)@) && final(xs)@==Self::ordered(old(xs)@);
+    }
+    spec fn named<V:KeyData>(xs:Seq<V>)->bool{
+        forall|i:int| 0<=i<xs.len() ==> (#[trigger] xs[i]).at("name"@).as_name().is_some()
+    }
+    spec fn name_at<V:KeyData>(xs:Seq<V>,i:int)->Name{xs[i].at("name"@).as_name().unwrap()@}
+    spec fn xs_ordered<V:KeyData>(xs:Seq<V>,ys:Seq<V>)->bool{
+        &&& named(ys)
+        &&& xs.to_multiset()==ys.to_multiset()
+        &&& forall|i:int,j:int| 0<=i<j<ys.len() ==> before(#[trigger] name_at(ys,i),#[trigger] name_at(ys,j))
+    }
+    spec fn repeated<V:KeyData>(xs:Seq<V>,i:int)->bool{name_at(xs,i-1)==name_at(xs,i)}
+    spec fn unique_names<V:KeyData>(xs:Seq<V>)->bool{
+        forall|i:int| 0<i<xs.len() ==> !#[trigger] repeated(xs,i)
+    }
+    spec fn check_names<V:KeyData>(ps:Seq<V>,rs:Seq<V>)->KeyResult<V,Seq<V>>{
+        if !named(ps) || !named(rs){Err(V::Graph::message("missing package name"@))}
+        else if !unique_names(V::ordered(ps)){Err(V::Graph::message("duplicate package in manifest"@))}
+        else{Ok(V::ordered(ps))}
+    }
+    spec fn values<V>(rows:Seq<&V>)->Seq<V>{rows.map_values(|x:&V|*x)}
+    spec fn keep_row<V:KeyData>(v:&V,mathlib:bool,requirement:bool)->bool{
+        if mathlib{!omega_row(v)}
+        else if requirement{v.at("path"@).as_name() matches Some(s) && s@.len()>0}
+        else{is_text(v.at("type"@),"path"@)}
+    }
+    spec fn selected<V:KeyData>(xs:Seq<V>,m:bool,r:bool)->Seq<V>
+        decreases xs.len()
+    {
+        if xs.len()==0{Seq::empty()}else{
+            let prev=selected(xs.drop_last(),m,r);
+            if keep_row(&xs.last(),m,r){prev.push(xs.last())}else{prev}
+        }
+    }
+    spec fn subset_hash<V:KeyData>(lock:&V,ps:Seq<V>,rs:Seq<V>,mathlib:bool)->KeyResult<V,String>{
+        lock.lock_input(selected(ps,mathlib,false),selected(rs,mathlib,true)).digest()
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Manifest: KeyData {
+        fn by_name(xs: &mut Vec<Self>) -> ();
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Manifest for Value {
+        // verus-boundary 2cd8dfdd341e3eda8042a22048b557e86088da8e5f63f4c2ab3aa1ca699f3141 Apply stable slice sort_by to the original name field, using Rust string order and preserving multiplicity.
+        fn by_name(xs: &mut Vec<Self>) -> () {
+            xs.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==named(xs@)))]
+    fn named_rows<V: KeyData>(xs: &[V]) -> bool {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=xs.len(),forall|j:int| 0<=j<i ==> (#[trigger] xs@[j]).at("name"@).as_name().is_some(),
+            decreases xs.len()-i,
+        ))]
+        while i < xs.len() {
+            if xs[i].field("name").label().is_none() {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>requires named(xs@), ensures ok==unique_names(xs@)))]
+    fn distinct_packages<V: KeyData>(xs: &[V]) -> bool {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant named(xs@),i<=xs.len(),forall|j:int| 0<j<i ==> !#[trigger] repeated(xs@,j),
+            decreases xs.len()-i,
+        ))]
+        while i < xs.len() {
+            if i > 0
+                && text_is(
+                    xs[i].field("name"),
+                    xs[i - 1].field("name").label().unwrap(),
+                )
+            {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(repeated(xs@,i as int));}
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        match out{
+            Err(e)=>check_names(old(ps)@,rs@)==Err(e),
+            Ok(())=>check_names(old(ps)@,rs@)==Ok(final(ps)@) && xs_ordered(old(ps)@,final(ps)@) && unique_names(final(ps)@),
+        },
+    ))]
+    fn order_packages<V: Manifest>(ps: &mut Vec<V>, rs: &[V]) -> KeyResult<V, ()> {
+        if !named_rows(ps.as_slice()) || !named_rows(rs) {
+            return Err(V::Graph::error("missing package name"));
+        }
+        V::by_name(ps);
+        if !distinct_packages(ps.as_slice()) {
+            return Err(V::Graph::error("duplicate package in manifest"));
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(rows=>ensures values(rows@)==selected(xs@,mathlib,requirement)))]
+    fn filtered_rows<V: KeyData>(xs: &[V], mathlib: bool, requirement: bool) -> Vec<&V> {
+        let mut rows = Vec::new();
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=xs.len(),values(rows@)==selected(xs@.take(i as int),mathlib,requirement),
+            decreases xs.len()-i,
+        ))]
+        while i < xs.len() {
+            let row = &xs[i];
+            let keep = if mathlib {
+                !text_is(row.field("name"), "omegamath")
+            } else if requirement {
+                match row.field("path").label() {
+                    Some(s) => !s.is_empty(),
+                    None => false,
+                }
+            } else {
+                text_is(row.field("type"), "path")
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(xs@.take(i+1).drop_last()==xs@.take(i as int));
+                assert(xs@.take(i+1).last()==*row);
+                assert(values(rows@.push(row))==values(rows@).push(*row));
+            }
+            if keep {
+                rows.push(row);
+            }
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(xs@.take(i as int)==xs@);}
+        rows
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==subset_hash(lock,ps@,rs@,mathlib)))]
+    fn subset_digest<V: KeyData>(
+        lock: &V,
+        ps: &[V],
+        rs: &[V],
+        mathlib: bool,
+    ) -> KeyResult<V, String> {
+        lock.subset_wire(
+            &filtered_rows(ps, mathlib, false),
+            &filtered_rows(rs, mathlib, true),
+        )
+        .hash()
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn pins<V:KeyData>(lock:V,ps:Seq<V>,rs:Seq<V>,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,(String,String,String)>)->bool{
+        match subset_hash(&lock,ps,rs,false){
+            Err(e)=>end==prior && out==Err(e),
+            Ok(plain)=>match lock.lock_input(ps,rs).digest(){
+                Err(e)=>end==prior && out==Err(e),
+                Ok(complete)=>
+                    (out matches Err(e) && certification(ps,rs,prior,end,Err(e))) ||
+                    (certification(ps,rs,prior,end,Ok(false)) &&
+                        out==Ok((plain,complete,complete))) ||
+                    (certification(ps,rs,prior,end,Ok(true)) && out==match subset_hash(&lock,ps,rs,true){
+                        Err(e)=>Err(e),Ok(mathlib)=>Ok((plain,complete,mathlib)),
+                    }),
+            }
+        }
+    }
+    spec fn package_pins<V:KeyData>(config:V,manifest:V,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
+        match manifest.lake_entries("packages"@){
+            Err(e)=>end==prior && out==Err(e),
+            Ok(ps)=>match manifest.without_packages(){
+                None=>end==prior && out==Err(V::Graph::message("invalid manifest"@)),
+                Some(lock)=>match config.lake_entries("require"@){
+                    Err(e)=>end==prior && out==Err(e),
+                    Ok(rs)=>match check_names(ps,rs){
+                        Err(e)=>end==prior && out==Err(e),
+                        Ok(sorted)=>xs_ordered(ps,sorted) && unique_names(sorted) && pins(lock,sorted,rs,prior,end,match out{Err(e)=>Err(e), Ok(p)=>Ok((p.plain,p.complete,p.mathlib))}) && (out matches Ok(p) ==> p.config==config),
+                    },
+                },
+            },
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        pins(*lock,packages@,requirements@,old(io).journal(),final(io).journal(),out),
+    ))]
+    fn make_pins<V: KeyData, S: PackageFiles<V>>(
+        lock: &V,
+        packages: &[V],
+        requirements: &[V],
+        io: &mut S,
+    ) -> KeyResult<V, (String, String, String)> {
+        let plain = subset_digest(lock, packages, requirements, false)?;
+        let complete = lock.full_wire(packages, requirements).hash()?;
+        let mathlib = if certified(packages, requirements, io)? {
+            subset_digest(lock, packages, requirements, true)?
+        } else {
+            complete.clone()
+        };
+        Ok((plain, complete, mathlib))
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        package_pins(config,manifest,old(io).journal(),final(io).journal(),out),
+    ))]
+    fn package_from_lock<V: Manifest, S: PackageFiles<V>>(
+        config: V,
+        manifest: V,
+        io: &mut S,
+    ) -> KeyResult<V, Package<V>> {
+        let mut packages = V::copy_rows(manifest.lake_rows("packages")?);
+        let Some(lock) = manifest.clear_packages() else {
+            return Err(V::Graph::error("invalid manifest"));
+        };
+        let requirements = config.lake_rows("require")?;
+        order_packages(&mut packages, requirements)?;
+        let (plain, complete, mathlib) = make_pins(&lock, packages.as_slice(), requirements, io)?;
+        Ok(Package {
+            config,
+            plain,
+            complete,
+            mathlib,
+        })
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn configuration<V:KeyData>(dir:Name,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,V>)->bool{
+        let dsl="lakefile.lean"@;
+        end==prior.push(PackageRead::File(dir,dsl,true)).push(PackageRead::Lean(dir,dsl,out))
+        || end==prior.push(PackageRead::File(dir,dsl,false)).push(PackageRead::Toml(dir,"lakefile.toml"@,out))
+    }
+    spec fn manifest_loaded<V:KeyData>(dir:Name,config:V,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
+        let file="lake-manifest.json"@;
+        let present=prior.push(PackageRead::File(dir,file,true));
+        (out matches Err(e) && end==present.push(PackageRead::Json(dir,file,Err(e))))
+        || (exists|lock:V| #[trigger] package_pins(config,lock,present.push(PackageRead::Json(dir,file,Ok(lock))),end,out))
+        || package_pins(config,V::empty_lock(),prior.push(PackageRead::File(dir,file,false)),end,out)
+    }
+    spec fn configured<V:KeyData,S:PackageFiles<V>>(package:Name,dir:Name,config:V,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
+        if S::root_path(dir) && !is_text(config.at("name"@),package){prior==end && out==Err(V::unknown(package))}
+        else{manifest_loaded(dir,config,prior,end,out)}
+    }
+    spec fn loaded<V:KeyData,S:PackageFiles<V>>(package:&str,interface:Option<&str>,prior:Journal<V>,end:Journal<V>,out:KeyResult<V,Package<V>>)->bool{
+        match location(package,interface){
+            Err(e)=>prior==end && out==Err(V::Graph::message(e@)),
+            Ok(dir)=>(out matches Err(e) && configuration(dir@,prior,end,Err(e))) ||
+                (exists|conf:V,after:Journal<V>| #[trigger] configuration(dir@,prior,after,Ok(conf))
+                    && configured::<V,S>(package@,dir@,conf,after,end,out)),
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        configuration(dir@,old(io).journal(),final(io).journal(),out),
+    ))]
+    fn read_config<V: KeyData, S: PackageFiles<V>>(dir: &str, io: &mut S) -> KeyResult<V, V> {
+        if io.file(dir, "lakefile.lean") {
+            io.lean(dir, "lakefile.lean")
+        } else {
+            io.toml(dir, "lakefile.toml")
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        configured::<V,S>(package@,dir@,config,old(io).journal(),final(io).journal(),out),
+    ))]
+    fn with_config<V: Manifest, S: PackageFiles<V>>(
+        package: &str,
+        dir: &str,
+        config: V,
+        io: &mut S,
+    ) -> KeyResult<V, Package<V>> {
+        if !known_package(S::root(dir), config.field("name").label(), package) {
+            return Err(V::unknown_package(package));
+        }
+        let file = "lake-manifest.json";
+        if io.file(dir, file) {
+            let lock = io.json(dir, file)?;
+            package_from_lock(config, lock, io)
+        } else {
+            package_from_lock(config, V::empty_object(), io)
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        loaded::<V,S>(package,interface,old(io).journal(),final(io).journal(),out),
+    ))]
+    fn load_package<V: Manifest, S: PackageFiles<V>>(
+        package: &str,
+        interface: Option<&str>,
+        io: &mut S,
+    ) -> KeyResult<V, Package<V>> {
+        let dir = match package_directory(package, interface) {
+            Ok(dir) => dir,
+            Err(e) => return Err(V::Graph::error(e)),
+        };
+        let config = read_config(dir, io)?;
+        with_config(package, dir, config, io)
+    }
     #[cfg(not(verus_keep_ghost))]
     impl Package<Value> {
+        // verus-boundary 0dfb3a7c0569e5155da9c6d39eda53fe260bf57abf1ac737c1b348cc8c51a3c1 Borrow the interface Path as optional UTF-8 and forward to load_package with the native file adapter.
         fn load(package: &str, interface: &Path) -> Result<Self> {
-            let dir = Path::new(package_directory(package, interface.to_str())?);
-            let dsl = dir.join("lakefile.lean");
-            let config = if dsl.is_file() {
-                json!({"lakefile.lean":file_sha(&dsl)?})
-            } else {
-                let input: toml::Value =
-                    toml::from_str(&fs::read_to_string(dir.join("lakefile.toml"))?)?;
-                serde_json::to_value(input)?
-            };
-            if !known_package(dir == Path::new("."), config["name"].as_str(), package) {
-                return Err(format!("unknown compiler package: {package}").into());
-            }
-            let file = dir.join("lake-manifest.json");
-            let mut lock: Value = if file.is_file() {
-                serde_json::from_slice(&fs::read(file)?)?
-            } else {
-                json!({})
-            };
-            let mut packages = rows(&lock, "packages")?.to_vec();
-            lock.as_object_mut()
-                .ok_or("invalid manifest")?
-                .remove("packages");
-            let requirements = rows(&config, "require")?;
-            if packages
-                .iter()
-                .chain(requirements)
-                .any(|p| !p["name"].is_string())
-            {
-                return Err("missing package name".into());
-            }
-            packages.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-            if packages.windows(2).any(|p| p[0]["name"] == p[1]["name"]) {
-                return Err("duplicate package in manifest".into());
-            }
-            let plain = fingerprint(&json!([
-                lock,
-                packages
-                    .iter()
-                    .filter(|p| p["type"] == "path")
-                    .collect::<Vec<_>>(),
-                requirements
-                    .iter()
-                    .filter(|p| p["path"].as_str().is_some_and(|s| !s.is_empty()))
-                    .collect::<Vec<_>>()
-            ]))?;
-            let complete = fingerprint(&json!([lock, packages, requirements]))?;
-            let mathlib = if certified(&packages, requirements)? {
-                fingerprint(&json!([
-                    lock,
-                    packages
-                        .iter()
-                        .filter(|p| p["name"] != "omegamath")
-                        .collect::<Vec<_>>(),
-                    requirements
-                        .iter()
-                        .filter(|p| p["name"] != "omegamath")
-                        .collect::<Vec<_>>()
-                ]))?
-            } else {
-                complete.clone()
-            };
-            Ok(Self {
-                config,
-                plain,
-                complete,
-                mathlib,
-            })
+            load_package(package, interface.to_str(), &mut Native)
         }
     }
     #[cfg(verus_keep_ghost)]
@@ -1568,20 +2336,127 @@ pub mod runtime {
         }
     }
 
+    // The native reader owns the platform lookup. Its two failure cases are
+    // modeled separately so a refusal keeps its original error identity.
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    struct EnvError { id:int }
+    enum Failure { Unsupported(String), Refused(EnvError) }
+    trait EnvironmentReader {
+        spec fn observation(&self,dir:Name,os:Name,arch:Name)->std::result::Result<Env,Failure>;
+        spec fn boxed(msg:Name)->EnvError;
+        fn read(self,dir:&str,os:&str,arch:&str)->(out:std::result::Result<Env,Failure>)
+            ensures out==self.observation(dir@,os@,arch@);
+        fn unsupported(msg:String)->(e:EnvError) ensures e==Self::boxed(msg@);
+    }
+    }
     #[cfg(not(verus_keep_ghost))]
+    type EnvError = Box<dyn Error>;
+    #[cfg(not(verus_keep_ghost))]
+    use crate::Failure;
+    #[cfg(not(verus_keep_ghost))]
+    trait EnvironmentReader {
+        fn read(self, dir: &str, os: &str, arch: &str) -> std::result::Result<Env, Failure>;
+        fn unsupported(msg: String) -> EnvError;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl EnvironmentReader for Native {
+        // verus-boundary 22056c6155de79af278d6d5cfa9432bbae342da4aab9606c54889ad1f2f2544d Pass the supplied directory, system and machine unchanged to the publication binary environment reader.
+        fn read(self, dir: &str, os: &str, arch: &str) -> std::result::Result<Env, Failure> {
+            crate::environment(
+                Path::new(dir),
+                crate::Platform {
+                    system: os.into(),
+                    machine: arch.into(),
+                },
+            )
+        }
+        // verus-boundary b6fee252efc565a56375f006d5742550f228b653da125aaddc85d1303fb6bb86 Box the original unsupported message using the standard library error conversion.
+        fn unsupported(msg: String) -> EnvError {
+            Box::<dyn Error>::from(msg)
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out==match reader.observation("."@,if os@=="macos"@ {"darwin"@} else {os@}, arch@){
+            Ok(value)=>Ok(value),
+            Err(Failure::Refused(e))=>Err(e),
+            Err(Failure::Unsupported(msg))=>Err(S::boxed(msg@)),
+        },
+    ))]
+    fn host_environment<S: EnvironmentReader>(
+        os: &str,
+        arch: &str,
+        reader: S,
+    ) -> std::result::Result<Env, EnvError> {
+        let system = if os == "macos" { "darwin" } else { os };
+        match reader.read(".", system, arch) {
+            Ok(value) => Ok(value),
+            Err(Failure::Refused(err)) => Err(err),
+            Err(Failure::Unsupported(msg)) => Err(S::unsupported(msg)),
+        }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 3bde8c3c5b4995fcc507aa1544df6b281cfb83ea413fa5754ddea4ef6993c850 Read std::env::consts OS and ARCH and forward both unchanged to host_environment with the native reader.
     pub(crate) fn current_environment() -> Result<crate::Environment> {
-        let platform = crate::Platform {
-            system: match env::consts::OS {
-                "macos" => "darwin",
-                os => os,
+        host_environment(env::consts::OS, env::consts::ARCH, Native)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn host_environment_maps_only_macos_and_preserves_refusals() {
+        struct PlatformRead(
+            &'static str,
+            &'static str,
+            std::result::Result<Env, Failure>,
+        );
+        impl EnvironmentReader for PlatformRead {
+            fn read(self, dir: &str, os: &str, arch: &str) -> std::result::Result<Env, Failure> {
+                assert_eq!((dir, os, arch), (".", self.0, self.1));
+                self.2
             }
-            .into(),
-            machine: env::consts::ARCH.into(),
-        };
-        crate::environment(Path::new("."), platform).map_err(|e| match e {
-            crate::Failure::Refused(err) => err,
-            crate::Failure::Unsupported(msg) => Box::<dyn Error>::from(msg),
-        })
+            fn unsupported(msg: String) -> EnvError {
+                <Native as EnvironmentReader>::unsupported(msg)
+            }
+        }
+        let env = (
+            "toolchain".to_owned(),
+            vec!["r/arm".to_owned()],
+            "platform".to_owned(),
+        );
+        assert_eq!(
+            host_environment(
+                "macos",
+                "aarch64",
+                PlatformRead("darwin", "aarch64", Ok(env.clone()))
+            )
+            .unwrap(),
+            env
+        );
+        let err = std::io::Error::other("refused");
+        let refused = host_environment(
+            "linux",
+            "x86_64",
+            PlatformRead("linux", "x86_64", Err(Failure::Refused(Box::new(err)))),
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .to_string(),
+            "refused"
+        );
+        let unsupported = host_environment(
+            "MacOS",
+            "other",
+            PlatformRead(
+                "MacOS",
+                "other",
+                Err(Failure::Unsupported("unsupported".into())),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(unsupported.to_string(), "unsupported");
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -1662,6 +2537,23 @@ pub mod runtime {
     }
     trait KeyData:Family{
         type Graph:ReadyGraph;
+        fn empty_object()->(r:Self) ensures r==Self::empty_lock();
+        fn unknown_package(name:&str)->(r:<Self::Graph as OrderGraph>::Fault) ensures r==Self::unknown(name@);
+        fn lake_rows<'a>(&'a self,field:&str)->(r:KeyResult<Self,&'a [Self]>) ensures match r{Err(e)=>self.lake_entries(field@)==Err(e),Ok(xs)=>self.lake_entries(field@)==Ok(xs@)};
+        fn copy_rows(xs:&[Self])->(r:Vec<Self>) ensures r@==xs@;
+        fn clear_packages(self)->(r:Option<Self>) ensures r==self.without_packages();
+        fn subset_wire(&self,ps:&Vec<&Self>,rs:&Vec<&Self>)->(r:Self) ensures r==self.lock_input(values(ps@),values(rs@));
+        fn full_wire(&self,ps:&[Self],rs:&[Self])->(r:Self) ensures r==self.lock_input(ps@,rs@);
+        fn null(&self)->(r:bool) ensures r==self.json_null();
+        fn entry<'a>(&'a self,key:&str)->(r:Option<&'a Self>) ensures r==self.member(key@);
+        spec fn remaining(iter:&Fields<'_>)->Seq<Name>;
+        fn fields(&self)->(r:Option<Fields<'_>>) ensures match r{None=>self.object_keys().is_none(),Some(xs)=>self.object_keys()==Some(Self::remaining(&xs))};
+        fn next_field<'a>(it:&mut Fields<'a>)->(r:Option<&'a str>)
+            ensures match r{
+                None=>Self::remaining(old(it)).len()==0,
+                Some(k)=>Self::remaining(old(it)).len()>0 && k@==Self::remaining(old(it))[0]
+                    && Self::remaining(final(it))==Self::remaining(old(it)).drop_first(),
+            };
         fn packages<'a>()->(r:Packages<'a,Self>) ensures Self::package_map(&r)==Map::empty();
         fn targets<'a>()->(r:Targets<'a,Self>) ensures Self::target_map(&r)==Map::empty();
         fn has_package(cache:&Packages<'_,Self>,owner:&str)->(r:bool) ensures r==Self::package_map(cache).contains_key(owner@);
@@ -1685,6 +2577,15 @@ pub mod runtime {
         spec fn with_keys(&self,env:Env,targets:TargetMap<Self>)->Self;
         spec fn at(&self,key:Name)->&Self;
         spec fn as_name(&self)->Option<&str>;
+        spec fn empty_lock()->Self;
+        spec fn unknown(name:Name)-><Self::Graph as OrderGraph>::Fault;
+        spec fn lake_entries(&self,field:Name)->KeyResult<Self,Seq<Self>>;
+        spec fn without_packages(&self)->Option<Self>;
+        spec fn ordered(ps:Seq<Self>)->Seq<Self>;
+        spec fn lock_input(&self,ps:Seq<Self>,rs:Seq<Self>)->Self;
+        spec fn json_null(&self)->bool;
+        spec fn member(&self,key:Name)->Option<&Self>;
+        spec fn object_keys(&self)->Option<Seq<Name>>;
         spec fn json_false(&self)->bool;
         spec fn settings(&self,name:Name)->KeyResult<Self,(Self,bool)>;
         spec fn target_map(table:&Targets<'_,Self>)->TargetMap<Self>;
@@ -1751,6 +2652,17 @@ pub mod runtime {
     #[cfg(not(verus_keep_ghost))]
     trait KeyData: Family {
         type Graph: ReadyGraph;
+        fn empty_object() -> Self;
+        fn unknown_package(name: &str) -> <Self::Graph as OrderGraph>::Fault;
+        fn lake_rows<'a>(&'a self, field: &str) -> KeyResult<Self, &'a [Self]>;
+        fn copy_rows(xs: &[Self]) -> Vec<Self>;
+        fn clear_packages(self) -> Option<Self>;
+        fn subset_wire(&self, ps: &Vec<&Self>, rs: &Vec<&Self>) -> Self;
+        fn full_wire(&self, ps: &[Self], rs: &[Self]) -> Self;
+        fn null(&self) -> bool;
+        fn entry<'a>(&'a self, key: &str) -> Option<&'a Self>;
+        fn fields(&self) -> Option<Fields<'_>>;
+        fn next_field<'a>(it: &mut Fields<'a>) -> Option<&'a str>;
         fn packages<'a>() -> Packages<'a, Self>;
         fn targets<'a>() -> Targets<'a, Self>;
         fn has_package(cache: &Packages<'_, Self>, owner: &str) -> bool;
@@ -1786,6 +2698,52 @@ pub mod runtime {
     #[cfg(not(verus_keep_ghost))]
     impl KeyData for Value {
         type Graph = BTreeMap<String, Vec<String>>;
+        // verus-boundary f10b6fae2e443f7118ab6492640b01a1e1f6dd5ca6ef00c3a6df885133252e03 Construct the original empty JSON object for absent manifests.
+        fn empty_object() -> Self {
+            json!({})
+        }
+        // verus-boundary 70f39ecc7b508991e06b72d849f3c2f246435f474397e7ef1e23f2f06edab252 Format and box the original unknown compiler package diagnostic.
+        fn unknown_package(name: &str) -> <Self::Graph as OrderGraph>::Fault {
+            format!("unknown compiler package: {name}").into()
+        }
+        // verus-boundary 22901ad833b9ebfc8f03a092496fecf2655b8eecef2863328653629dfe4b14eb Forward the existing module_settings::rows decoder, retaining missing and malformed array semantics.
+        fn lake_rows<'a>(&'a self, field: &str) -> KeyResult<Self, &'a [Self]> {
+            rows(self, field)
+        }
+        // verus-boundary f3dd5e61ba27714836344110a074d0c3ef68059879df9708b5f56b21be23a4ae Clone the native manifest array in stored order.
+        fn copy_rows(xs: &[Self]) -> Vec<Self> {
+            xs.to_vec()
+        }
+        // verus-boundary 8c780f65f0becd57674c567fb2df8380b921a0fa10c3fe671658c69257059c44 Remove the packages member using serde_json object mutation, retaining non-object absence.
+        fn clear_packages(self) -> Option<Self> {
+            let mut lock = self;
+            lock.as_object_mut()?.remove("packages");
+            Some(lock)
+        }
+        // verus-boundary e475e95d699bd17b1ce144e2450f7843fb4e88c67328c3270972272d44f5ae82 Serialize the manifest and both supplied borrowed row lists as one JSON triple.
+        fn subset_wire(&self, ps: &Vec<&Self>, rs: &Vec<&Self>) -> Self {
+            json!([self, ps, rs])
+        }
+        // verus-boundary 2dad8d2b5bf42bb02a1d085199a335002edd4f47453d59fc83ea2ab22f8a0583 Serialize the manifest and unchanged input slices as the original JSON triple.
+        fn full_wire(&self, ps: &[Self], rs: &[Self]) -> Self {
+            json!([self, ps, rs])
+        }
+        // verus-boundary c86a7a9c5fd1b928e13da44363e94a00394143ec0ca16920bd11971c96c47949 Observe the native JSON null variant without string coercion.
+        fn null(&self) -> bool {
+            self.is_null()
+        }
+        // verus-boundary 89fd00b0a5ddc07180098529af34733fa0352fc42588d80fed6dde645d7dbb1e Borrow an optional JSON member, preserving missing versus explicit null.
+        fn entry<'a>(&'a self, key: &str) -> Option<&'a Self> {
+            self.get(key)
+        }
+        // verus-boundary 5f965a273949af85181387caf101360967657498b66d6a417c8127951acf6b86 Borrow the native serde_json object key iterator without materializing or filtering the keys.
+        fn fields(&self) -> Option<Fields<'_>> {
+            self.as_object().map(|o| o.keys())
+        }
+        // verus-boundary 750dc21ce1618941a1b7523ca476ab735406147296c385c9f6eab990c3ad4313 Forward one native map key iterator step and borrow its string slice.
+        fn next_field<'a>(it: &mut Fields<'a>) -> Option<&'a str> {
+            it.next().map(String::as_str)
+        }
         // verus-boundary 3297c575c206800e4e7e87714f6bd012a7bc9ebf18d1c73f68e9a450447c8e77 Construct the empty borrowed-key package map.
         fn packages<'a>() -> Packages<'a, Self> {
             BTreeMap::new()
