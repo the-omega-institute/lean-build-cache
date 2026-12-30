@@ -358,6 +358,8 @@
             "assigned_units::runtime::late_hit_requires_an_uninstalled_unit_and_reverts_only_owners_on_a_miss",
             "assigned_units::runtime::worker_steps_restore_in_order_and_reuse_each_completed_result",
             "assigned_units::runtime::snapshot_must_share_then_recheck_before_recording_member_traces",
+            "assigned_units::runtime::assignment_command_checks_all_inputs_before_handoff_or_authorization",
+            "assigned_units::runtime::assignment_rejects_occupied_output_before_any_work_and_never_links_on_failure",
             "shard_plan::planned_and_assigned_names_keep_nonempty_ascii_segments",
             "module_page::runtime::compiler_links_belong_to_the_bound_repository",
             "source_graph::runtime::release_roots_follow_default_lake_targets",
