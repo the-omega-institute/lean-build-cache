@@ -630,9 +630,116 @@ fn check_history<R: History>(
     Ok(())
 }
 
+const RESTORE_MISSING: &str = "cold Release checkpoint artifact is missing verified shard material";
+const PACK_MISSING: &str = "cold Release checkpoint contains no verified shard material";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Material: History {
+    spec fn lookup(map: &Entries, key: Text) -> Option<Text>;
+    fn get<'a>(map: &'a Entries, key: &str) -> (d: Option<&'a str>)
+        ensures d.deep_view() == Self::lookup(map, key@);
+    fn equal(x: &Entries, y: &Entries) -> (b: bool)
+        ensures b == (Self::ordered(x) == Self::ordered(y));
+}
+
+spec fn exact_rows<R: Material>(xs: Pairs, verified: &Entries) -> nat
+    decreases xs.len()
+{
+    if xs.len() == 0 { 0 }
+    else {
+        let (key, digest) = xs[0];
+        (if R::lookup(verified, key@) == Some(digest@) { 1nat } else { 0nat })
+            + exact_rows::<R>(xs.drop_first(), verified)
+    }
+}
+
+spec fn checked<R: Material>(request: R::Value, staged: R::Value, selected: &Entries,
+    allowed: bool, restoring: bool) -> Result<Entries, R::Error>
+{
+    let record = if restoring { R::property(request, "previous"@) }
+        else { R::property(staged, "record"@) };
+    match selection::<R>(record, restoring) {
+        Err(e) => Err(e),
+        Ok(expected) => match R::decoded(R::property(staged, "verified"@)) {
+            Err(e) => Err(e),
+            Ok(verified) => {
+                let matching = if restoring { R::ordered(&expected) == R::ordered(selected) }
+                    else { original::<R>(record, R::property(request, "binding"@),
+                        R::property(request, "owner"@)) };
+                let n = R::ordered(&expected).len();
+                if allowed && matching && R::ordered(&verified).len() == n
+                    && exact_rows::<R>(R::ordered(&expected), &verified) == n
+                    && (restoring || n > 0) { Ok(expected) }
+                else { Err(R::message(if restoring { RESTORE_MISSING@ } else { PACK_MISSING@ })) }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Material: History {
+    fn get<'a>(map: &'a Entries, key: &str) -> Option<&'a str>;
+    fn equal(x: &Entries, y: &Entries) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(n => ensures
+    n == exact_rows::<R>(R::ordered(expected), verified),
+))]
+fn exact_count<R: Material>(expected: &Entries, verified: &Entries) -> usize {
+    let mut it = R::rows(expected);
+    let mut n = 0;
+    #[cfg(verus_keep_ghost)]
+    let bound = R::size(expected);
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            n + R::pending(&it).len() <= bound,
+            n + exact_rows::<R>(R::pending(&it), verified) == exact_rows::<R>(R::ordered(expected), verified),
+        decreases R::pending(&it).len(),
+    ))]
+    loop {
+        let Some((key, digest)) = R::next(&mut it) else {
+            return n;
+        };
+        if let Some(actual) = R::get(verified, key.as_str()) {
+            if actual == digest.as_str() {
+                n += 1;
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == checked::<R>(*request, *staged, selected, allowed, restoring),
+))]
+fn checked_material<R: Material>(
+    request: &R::Value, staged: &R::Value, selected: &Entries, allowed: bool, restoring: bool,
+) -> Result<Entries, R::Error> {
+    let record = if restoring { R::field(request, "previous") } else { R::field(staged, "record") };
+    let expected = entries::<R>(record, restoring)?;
+    let verified = R::decode(R::field(staged, "verified"))?;
+    let count = exact_count::<R>(&expected, &verified);
+    let matching = if restoring {
+        R::equal(&expected, selected)
+    } else {
+        matches::<R>(record, R::field(request, "binding"), R::field(request, "owner"))
+    };
+    if !commit(
+        allowed,
+        matching && R::size(&verified) == R::size(&expected),
+        R::size(&expected),
+        count,
+        restoring,
+    ) {
+        return Err(R::error(if restoring { RESTORE_MISSING } else { PACK_MISSING }));
+    }
+    Ok(expected)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{Entries, Environment, History, Records, Rows, authorize_run, check_history, commit, entries, env, matches, observer};
+    use super::{Entries, Environment, History, Material, Records, Rows, authorize_run, check_history, checked_material, entries, env, observer};
     use crate::observer_io::{receive, send};
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
@@ -728,6 +835,17 @@ pub mod runtime {
         }
     }
 
+    impl Material for Native {
+        // verus-boundary 45780cace348fdb346ac75bcb9ecc120505c0e21c38a7bee8febb3dc2d80f99c Borrow a native ordered map value by string key.
+        fn get<'a>(map: &'a Entries, key: &str) -> Option<&'a str> {
+            map.get(key).map(String::as_str)
+        }
+        // verus-boundary 1be2d9a180e3e705ab6f06cb47ee4ff03ec49c9151a979fa6b25aa0e14516a9f Compare native string maps for exact content equality.
+        fn equal(x: &Entries, y: &Entries) -> bool {
+            x == y
+        }
+    }
+
     fn sequence(
         reader: &mut impl BufRead,
         writer: &mut impl Write,
@@ -742,8 +860,6 @@ pub mod runtime {
             );
         }
         let request = receive(reader)?;
-        let identity = &request["binding"];
-        let owner = &request["owner"];
         let run = env(&mut io, "GITHUB_RUN_ID");
         let attempt = env(&mut io, "GITHUB_RUN_ATTEMPT");
         check_history::<Native>(&request, &reference, &scenario, &run, &attempt, manual, restoring)?;
@@ -755,34 +871,7 @@ pub mod runtime {
         };
         send(writer, &json!({"command": "stage", "entries": selection}))?;
         let staged = receive(reader)?;
-        let record = if restoring { prior } else { &staged["record"] };
-        let expected = entries::<Native>(record, restoring)?;
-        let verified: BTreeMap<String, String> =
-            serde_json::from_value(staged["verified"].clone())?;
-        // Count only exact expected keys with authenticated compressed bytes.
-        let count = expected
-            .iter()
-            .filter(|(key, digest)| verified.get(*key) == Some(*digest))
-            .count();
-        let matching = if restoring {
-            expected == selection
-        } else {
-            matches::<Native>(record, identity, owner)
-        };
-        if !commit(
-            allowed,
-            matching && verified.len() == expected.len(),
-            expected.len(),
-            count,
-            restoring,
-        ) {
-            return Err(if restoring {
-                "cold Release checkpoint artifact is missing verified shard material"
-            } else {
-                "cold Release checkpoint contains no verified shard material"
-            }
-            .into());
-        }
+        let expected = checked_material::<Native>(&request, &staged, &selection, allowed, restoring)?;
         send(writer, &json!({"command": "commit"}))?;
         let done = receive(reader)?;
         if done["committed"] != true {
@@ -837,7 +926,7 @@ pub mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use super::super::{branch_suffix, decimal, earlier, hex, manual};
+        use super::super::{branch_suffix, decimal, earlier, hex, manual, matches};
 
         #[test]
         fn reference_uses_one_nonempty_ascii_segment_between_fixed_parts() {
@@ -1100,6 +1189,57 @@ pub mod runtime {
                 assert_eq!(check(&bad, true, true).unwrap_err(),
                     "cold Release checkpoint has a different run or attempt", "{path}");
             }
+        }
+
+        #[test]
+        fn restore_requires_each_selected_key_and_digest_even_when_digests_repeat() -> Result<()> {
+            let mut req = request("17", "1");
+            let d = "0".repeat(64);
+            req["previous"]["entries"] = json!({"a":d,"b":d,"report":"f".repeat(64)});
+            let selected = entries::<Native>(&req["previous"], true)?;
+            let staged = json!({"verified":selected,"record":null});
+            let checked = checked_material::<Native>(&req, &staged, &selected, true, true)?;
+            assert_eq!(checked, selected);
+            assert_eq!(checked.len(), 2);
+            for wrong in [json!({"a":d}), json!({"a":d,"b":"X"}), json!({"a":d,"c":d}),
+                json!({"a":d,"b":d,"report":d})] {
+                let response = json!({"verified":wrong});
+                let error = checked_material::<Native>(&req, &response, &selected, true, true).unwrap_err();
+                assert_eq!(error.to_string(), "cold Release checkpoint artifact is missing verified shard material");
+            }
+            assert!(checked_material::<Native>(&req, &staged, &Entries::new(), true, true).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn pack_binds_current_record_and_requires_nonempty_material_but_restore_allows_empty() -> Result<()> {
+            let mut req = request("17", "2");
+            req["previous"]["entries"] = json!({"report":"1".repeat(64)});
+            let selected = Entries::new();
+            let empty = json!({"verified":{}});
+            assert!(checked_material::<Native>(&req, &empty, &selected, true, true)?.is_empty());
+            let mut staged = json!({"record":{"owner":req["owner"],"state":"resume",
+                "binding":req["binding"],"entries":{}},"verified":{}});
+            let check = |s:&Value, allow| checked_material::<Native>(&req, s, &selected, allow, false);
+            assert_eq!(check(&staged, true).unwrap_err().to_string(),
+                "cold Release checkpoint contains no verified shard material");
+            staged["record"]["entries"]["report"] = json!("0".repeat(64));
+            staged["verified"] = staged["record"]["entries"].clone();
+            assert_eq!(check(&staged, true)?["report"], "0".repeat(64));
+            assert!(check(&staged, false).is_err());
+            staged["record"]["owner"]["attempt"] = json!("2");
+            assert!(check(&staged, true).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn record_digest_fails_before_verified_decode_and_identity() {
+            let req = request("17", "1");
+            let mut staged = json!({"record":{"entries":{"a":""}},"verified":false});
+            let check = |s:&Value| checked_material::<Native>(&req, s, &Entries::new(), true, false);
+            assert_eq!(check(&staged).unwrap_err().to_string(), "invalid checkpoint digest");
+            staged["record"]["entries"]["a"] = json!("a".repeat(64));
+            assert!(check(&staged).unwrap_err().is::<serde_json::Error>());
         }
     }
 }
