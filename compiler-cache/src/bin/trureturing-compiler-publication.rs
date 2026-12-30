@@ -1931,14 +1931,56 @@ fn string<'a, V: PublishedAsset>(row: &'a V, field: &str) -> ReleaseResult<V, &'
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires match opened {
+        Ok(reader) => decode.requires((reader,)),
+        Err(_) => true,
+    },
+    ensures match opened {
+        Err(e) => out == Err(PublicationFailure::Refused(e)),
+        Ok(reader) => exists |decoded: std::result::Result<T, E>|
+            #[trigger] decode.ensures((reader,), decoded) &&
+            match decoded {
+                Ok(value) => out == Ok(value),
+                Err(e) => out == Err(PublicationFailure::Refused(e)),
+            },
+    },
+))]
+fn decode_stream<R, T, E, D>(
+    opened: std::result::Result<R, E>,
+    decode: D,
+) -> std::result::Result<T, PublicationFailure<E>>
+where
+    D: FnOnce(R) -> std::result::Result<T, E>,
+{
+    let reader = match opened {
+        Ok(reader) => reader,
+        Err(e) => return Err(refused(e)),
+    };
+    match decode(reader) {
+        Ok(value) => Ok(value),
+        Err(e) => Err(refused(e)),
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 440eb5dfec3e2b31b5e08c654c283e24801b2be71f4d8f57af5df507f26ce5b9 Bind decode_stream to serde_json::from_reader and box the original I/O and serde errors without string conversion.
+fn json_input<T: DeserializeOwned>(opened: io::Result<impl Read>) -> Result<T> {
+    decode_stream(opened.map_err(Box::<dyn Error>::from), |reader| {
+        serde_json::from_reader(reader).map_err(Into::into)
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary aeeb24f88f974b2a84655653a2ea591e7266d209fb74df779e97c14d77a90fbd Open the given path as a buffered native file and pass the open result to the shared JSON reader.
+fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    json_input(File::open(path).map(BufReader::new))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary ae60c43743badfbb63fb2db8b0c37add22771b22b68f70ac981c31c148805cec Supply the native locked standard input to the same JSON reader.
 fn request<T: DeserializeOwned>() -> Result<T> {
-    Ok(serde_json::from_reader(io::stdin().lock())?)
+    json_input(Ok(io::stdin().lock()))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2730,6 +2772,32 @@ mod tests {
 
     fn refused_with(result: Result<Value>, expected: &str) {
         assert!(matches!(result, Err(Failure::Refused(e)) if e.to_string() == expected));
+    }
+
+    #[test]
+    fn publication_input_refuses_open_errors_before_decoding() {
+        let failed = decode_stream(Err::<(), _>("open"), |()| -> std::result::Result<(), _> {
+            panic!("decoder called without a reader")
+        });
+        assert!(matches!(failed, Err(PublicationFailure::Refused("open"))));
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "index");
+        let result = json_input::<Value>(Err::<&[u8], _>(denied));
+        assert!(matches!(result, Err(Failure::Refused(e))
+            if e.downcast_ref::<io::Error>().is_some_and(|e|
+                e.kind() == io::ErrorKind::PermissionDenied && e.to_string() == "index")));
+    }
+
+    #[test]
+    fn publication_input_requires_one_complete_json_value_and_keeps_serde_errors() {
+        let input = br#"{"rows":[null,7]} "#;
+        let decoded = json_input::<Value>(Ok(BufReader::new(input.as_slice())));
+        assert!(matches!(decoded, Ok(v) if v == json!({"rows":[null,7]})));
+        for bytes in ["", "{", "null true", "[] !"] {
+            let expected = serde_json::from_reader::<_, Value>(bytes.as_bytes()).unwrap_err();
+            let result = json_input::<Value>(Ok(bytes.as_bytes()));
+            assert!(matches!(result, Err(Failure::Refused(e))
+                if e.is::<serde_json::Error>() && e.to_string() == expected.to_string()));
+        }
     }
 
     #[test]

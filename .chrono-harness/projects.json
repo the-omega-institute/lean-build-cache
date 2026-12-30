@@ -362,6 +362,8 @@
             "tests::compiler_requires_the_key_and_only_defaults_an_absent_compiler_input",
             "tests::compiler_distinguishes_missing_shards_from_separate_asset_owners",
             "tests::compiler_preserves_the_selected_json_and_checks_digest_before_byte_count",
+            "tests::publication_input_refuses_open_errors_before_decoding",
+            "tests::publication_input_requires_one_complete_json_value_and_keeps_serde_errors",
             "assigned_units::runtime::assigned_roots_keep_the_lake_scope_and_stop_on_failure",
             "assigned_units::runtime::restore_preserves_order_and_selects_the_requested_map",
             "assigned_units::runtime::restore_rejects_rebuilds_without_changing_the_installed_set",
