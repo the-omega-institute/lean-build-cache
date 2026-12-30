@@ -1871,65 +1871,385 @@ pub mod runtime {
         }
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn project_reports(input: Value) -> Result<Value> {
-        const REGISTRY: &str = "LeanInformationAudit.TemplateEnrollment";
-        const FORMAT: &str = "stratalint-raw-lean-report-v4";
-        let targets = input["targets"]
-            .as_object()
-            .ok_or("missing compiler targets")?;
-        let utilities = input["utilities"].as_object().ok_or("missing utilities")?;
-        let selected = input["selected"].as_object().ok_or("missing selection")?;
-        let mut graph = BTreeMap::new();
-        for (name, row) in targets {
-            graph.insert(name.clone(), serde_json::from_value(row["deps"].clone())?);
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn inherits(deps:Seq<Name>,seen:Set<Name>)->bool
+        decreases deps.len()
+    {
+        deps.len()>0 && (seen.contains(deps[0]) || inherits(deps.drop_first(),seen))
+    }
+    spec fn registrations(g:Imports,order:Seq<Name>,seen:Set<Name>)->Set<Name>
+        decreases order.len()
+    {
+        if order.len()==0{seen}
+        else{
+            let n=order[0];
+            let mark=n=="LeanInformationAuditInterface.Contract.Catalog"@ ||
+                n=="LeanInformationAuditInterface.Contract.Registration"@ || inherits(g[n],seen);
+            registrations(g,order.drop_first(),if mark{seen.insert(n)}else{seen})
         }
-        let mut registered = BTreeSet::new();
-        for name in dependency_order(&graph)? {
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==inherits(deps.deep_view(),seen.deep_view())))]
+    fn inherited_report<V: ScopeData>(deps: &Vec<String>, seen: &Ready<'_>) -> bool {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(deps.deep_view().skip(0)==deps.deep_view());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=deps.len(),inherits(deps.deep_view().skip(i as int),seen.deep_view())==inherits(deps.deep_view(),seen.deep_view()),
+            decreases deps.len()-i,
+        ))]
+        while i < deps.len() {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(deps.deep_view().skip(i as int)[0]==deps@[i as int]@);
+                assert(deps.deep_view().skip(i as int).drop_first()==deps.deep_view().skip(i+1));
+            }
+            if V::is_registered(seen, deps[i].as_str()) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        match derived(graph){
+            Err(e)=>out==Err(e),
+            Ok(order)=>out matches Ok(seen) && seen.deep_view()==registrations(graph.imports(),order,Set::empty()),
+        },
+    ))]
+    fn report_registrations<V: ScopeData>(graph: &V::Graph) -> KeyResult<V, Ready<'_>> {
+        let mut seen = Ready::new();
+        let order = dependency_order(graph)?;
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_sets_equal!(seen.deep_view(),Set::<Name>::empty());
+            assert(order.deep_view().skip(0)==order.deep_view());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=order.len(),derived(graph)==Ok(order.deep_view()),order.deep_view().to_set()==graph.imports().dom(),
+                registrations(graph.imports(),order.deep_view().skip(i as int),seen.deep_view())==
+                    registrations(graph.imports(),order.deep_view(),Set::empty()),
+            decreases order.len()-i,
+        ))]
+        while i < order.len() {
+            let name = order[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(order.deep_view()[i as int]==name@);
+                assert(order.deep_view().to_set().contains(name@));
+                assert(order.deep_view().skip(i as int)[0]==name@);
+                assert(order.deep_view().skip(i as int).drop_first()==order.deep_view().skip(i+1));
+            }
             if may_register(
                 name == "LeanInformationAuditInterface.Contract.Catalog",
                 name == "LeanInformationAuditInterface.Contract.Registration",
-                graph[name].iter().any(|n| registered.contains(n.as_str())),
+                inherited_report::<V>(V::dependencies(graph, name), &seen),
             ) {
-                registered.insert(name);
+                V::Graph::enqueue(&mut seen, name);
             }
+            i += 1;
         }
-        let mut reports = BTreeMap::new();
-        let mut empty = BTreeMap::new();
-        for (name, path) in selected {
-            let mut row = targets.get(name).ok_or("unknown report target")?.clone();
-            let utility = utilities
-                .get(path.as_str().ok_or("invalid report path")?)
-                .unwrap_or(&Value::Null);
-            let mut deps = BTreeSet::from([name.as_str()]);
-            if !utility.is_null() {
-                deps.insert(
-                    utility["claimModule"]
-                        .as_str()
-                        .ok_or("missing claim module")?,
-                );
-            }
-            let key = |deps: &BTreeSet<&str>| -> Result<String> {
-                let mut keys = Vec::new();
-                for n in deps {
-                    let compiler = targets
-                        .get(*n)
-                        .ok_or_else(|| format!("unknown report dependency {n}"))?;
-                    keys.push((*n, compiler["key"].as_str().ok_or("missing compiler key")?));
-                }
-                fingerprint(&json!(["report-v1", name, FORMAT, utility, keys]))
+        Ok(seen)
+    }
+    type DependencyIter<'a, 'b> = std::collections::btree_set::Iter<'a, &'b str>;
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn in_name_order(xs:Seq<Name>,names:Set<Name>)->bool{
+        &&& xs.to_set()==names
+        &&& xs.no_duplicates()
+        &&& forall|i:int,j:int| 0<=i<j<xs.len() ==> before(#[trigger] xs[i],#[trigger] xs[j])
+    }
+    spec fn wire_keys(keys:Seq<(&str,&str)>)->Seq<(Name,Name)>{
+        keys.map_values(|p:(&str,&str)|(p.0@,p.1@))
+    }
+    spec fn key_pairs<V:ScopeData>(targets:&V,names:Seq<Name>,pairs:Seq<(Name,Name)>)->KeyResult<V,Seq<(Name,Name)>>
+        decreases names.len()
+    {
+        if names.len()==0{Ok(pairs)}
+        else{match targets.member(names[0]){
+            None=>Err(V::unknown_dependency(names[0])),
+            Some(row)=>match row.at("key"@).as_name(){
+                None=>Err(V::Graph::message("missing compiler key"@)),
+                Some(key)=>key_pairs(targets,names.drop_first(),pairs.push((names[0],key@))),
+            },
+        }}
+    }
+    spec fn projected_key<V:ScopeData>(targets:&V,name:Name,utility:&V,names:Set<Name>)->KeyResult<V,String>{
+        match key_pairs(targets,V::ordered_names(names),Seq::empty()){
+            Err(e)=>Err(e),
+            Ok(keys)=>V::report_input_json("report-v1"@,name,"stratalint-raw-lean-report-v4"@,*utility,keys).digest(),
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        in_name_order(V::ordered_names(deps.deep_view()),deps.deep_view()),
+        out==projected_key(targets,name@,utility,deps.deep_view()),
+    ))]
+    fn report_key<V: ScopeData>(
+        targets: &V,
+        name: &str,
+        utility: &V,
+        deps: &Ready<'_>,
+    ) -> KeyResult<V, String> {
+        let mut keys: Vec<(&str, &str)> = Vec::new();
+        let mut it = V::dependency_iter(deps);
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(wire_keys(keys@)==Seq::<(Name,Name)>::empty());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant in_name_order(V::ordered_names(deps.deep_view()),deps.deep_view()),
+                key_pairs(targets,V::unread_deps(&it),wire_keys(keys@))==key_pairs(targets,V::ordered_names(deps.deep_view()),Seq::empty()),
+            decreases V::unread_deps(&it).len(),
+        ))]
+        loop {
+            let Some(n) = V::next_dependency(&mut it) else {
+                return V::report_wire(
+                    "report-v1",
+                    name,
+                    "stratalint-raw-lean-report-v4",
+                    utility,
+                    &keys,
+                )
+                .hash();
             };
-            if needs_registry(registered.contains(name.as_str()), deps.contains(REGISTRY)) {
-                // Only producer-checked empty input projections can use this alternative.
-                empty.insert(name, json!({"key":key(&deps)?,"deps":deps}));
-                deps.insert(REGISTRY);
-            }
-            row["compiler_input"] = row["key"].take();
-            row["key"] = json!(key(&deps)?);
-            row["report_inputs"] = json!(deps);
-            reports.insert(name, row);
+            let Some(compiler) = targets.entry(n) else {
+                return Err(V::unknown_report_input(n));
+            };
+            let Some(k) = compiler.field("key").label() else {
+                return Err(V::Graph::error("missing compiler key"));
+            };
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<Seq<(Name, Name)>> = verus_exec_expr!(Ghost(wire_keys(keys@)));
+            keys.push((n, k));
+            #[cfg(verus_keep_ghost)]
+            proof! {vstd::assert_seqs_equal!(wire_keys(keys@),prev@.push((n@,k@)));}
         }
-        Ok(json!({"targets":reports,"empty_projections":empty}))
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type ProjectedRow<V>=(KeyResult<V,V>,TargetMap<V>);
+    spec fn bound_report<V:ScopeData>(targets:&V,name:Name,row:V,utility:&V,deps:Set<Name>,empty:TargetMap<V>)->ProjectedRow<V>{
+        match projected_key(targets,name,utility,deps){
+            Err(e)=>(Err(e),empty),
+            Ok(key)=>{
+                let report=row.put("key"@,V::null_value()).put("compiler_input"@,*row.at("key"@))
+                    .put("key"@,V::key_string(key@)).put("report_inputs"@,V::names_array(V::ordered_names(deps)));
+                (Ok(report),empty)
+            }
+        }
+    }
+    spec fn bind_registry<V:ScopeData>(targets:&V,name:Name,row:V,utility:&V,deps:Set<Name>,registered:Set<Name>,empty:TargetMap<V>)->ProjectedRow<V>{
+        let registry="LeanInformationAudit.TemplateEnrollment"@;
+        if registered.contains(name) && !deps.contains(registry){
+            match projected_key(targets,name,utility,deps){
+                Err(e)=>(Err(e),empty),
+                Ok(key)=>bound_report(targets,name,row,utility,deps.insert(registry),
+                    empty.insert(name,V::empty_projection(key@,V::ordered_names(deps)))),
+            }
+        }else{bound_report(targets,name,row,utility,deps,empty)}
+    }
+    spec fn report_at<V:ScopeData>(targets:&V,utilities:&V,registered:Set<Name>,name:Name,path:&V,empty:TargetMap<V>)->ProjectedRow<V>{
+        match targets.member(name){
+            None=>(Err(V::Graph::message("unknown report target"@)),empty),
+            Some(row)=>match path.as_name(){
+                None=>(Err(V::Graph::message("invalid report path"@)),empty),
+                Some(p)=>{
+                    let utility=utilities.at(p@);
+                    let deps=Set::empty().insert(name);
+                    if utility.json_null(){bind_registry(targets,name,*row,utility,deps,registered,empty)}
+                    else{match utility.at("claimModule"@).as_name(){
+                        None=>(Err(V::Graph::message("missing claim module"@)),empty),
+                        Some(c)=>bind_registry(targets,name,*row,utility,deps.insert(c@),registered,empty),
+                    }}
+                }
+            },
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        (out,V::target_map(final(empty)))==report_at(targets,utilities,registered.deep_view(),name@,path,V::target_map(old(empty))),
+    ))]
+    fn project_row<'a, V: ScopeData>(
+        targets: &V,
+        utilities: &V,
+        registered: &Ready<'_>,
+        name: &'a str,
+        path: &V,
+        empty: &mut Targets<'a, V>,
+    ) -> KeyResult<V, V> {
+        let registry = "LeanInformationAudit.TemplateEnrollment";
+        let Some(target) = targets.entry(name) else {
+            return Err(V::Graph::error("unknown report target"));
+        };
+        let mut row = target.duplicate_json();
+        let Some(path) = path.label() else {
+            return Err(V::Graph::error("invalid report path"));
+        };
+        let utility = utilities.field(path);
+        let mut deps = Ready::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_sets_equal!(deps.deep_view(),Set::<Name>::empty());}
+        V::Graph::enqueue(&mut deps, name);
+        if !utility.null() {
+            let Some(claim) = utility.field("claimModule").label() else {
+                return Err(V::Graph::error("missing claim module"));
+            };
+            V::Graph::enqueue(&mut deps, claim);
+        }
+        if needs_registry(
+            V::is_registered(registered, name),
+            V::is_registered(&deps, registry),
+        ) {
+            // Only producer-checked empty input projections can use this alternative.
+            let key = report_key(targets, name, utility, &deps)?;
+            V::put_target(empty, name, V::empty_projection_json(&key, &deps));
+            V::Graph::enqueue(&mut deps, registry);
+        }
+        let compiler_input = row.take_json("key");
+        *row.edit_json("compiler_input") = compiler_input;
+        let key = report_key(targets, name, utility, &deps)?;
+        *row.edit_json("key") = V::key_json(&key);
+        *row.edit_json("report_inputs") = V::dependency_json(&deps);
+        Ok(row)
+    }
+    #[cfg(not(verus_keep_ghost))]
+    type ObjectIter<'a> = serde_json::map::Iter<'a>;
+    #[cfg(verus_keep_ghost)]
+    verus! {struct ObjectIter<'a>{names:Ghost<Seq<&'a str>>}}
+    enum SourceRows<'a, V> {
+        Scope(RowIter<'a, V>),
+        Projection(ObjectIter<'a>),
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn source_rows<'a,V:ScopeData>(items:&SourceRows<'a,V>)->InputPairs<'a,V>{
+        match items{SourceRows::Scope(it)=>V::inputs_left(it),SourceRows::Projection(it)=>V::object_left(it)}
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures match out{
+        None=>source_rows(old(items)).len()==0,
+        Some(p)=>source_rows(old(items)).len()>0 && p==source_rows(old(items))[0] &&
+            source_rows(final(items))==source_rows(old(items)).drop_first(),
+    }))]
+    fn next_source<'a, V: ScopeData>(items: &mut SourceRows<'a, V>) -> Option<(&'a String, &'a V)> {
+        match items {
+            SourceRows::Scope(it) => V::next_row(it),
+            SourceRows::Projection(it) => V::next_object(it),
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn projection_items<V:ScopeData>(targets:&V,utilities:&V,registered:Set<Name>,items:InputPairs<V>,
+                reports:TargetMap<V>,empty:TargetMap<V>)->KeyResult<V,V>
+        decreases items.len()
+    {
+        if items.len()==0{Ok(V::report_output(reports,empty))}else{
+            let (name,path)=items[0];
+            let (result,next)=report_at(targets,utilities,registered,name@,path,empty);
+            match result{
+                Err(e)=>Err(e),
+                Ok(row)=>projection_items(targets,utilities,registered,items.drop_first(),reports.insert(name@,row),next),
+            }
+        }
+    }
+    spec fn projection_graph<V:ScopeData>(targets:&V,utilities:&V,items:InputPairs<V>,graph:V::Graph,out:KeyResult<V,V>)->bool{
+        match derived(&graph){
+            Err(e)=>out==Err(e),
+            Ok(order)=>out==projection_items(targets,utilities,registrations(graph.imports(),order,Set::empty()),items,Map::empty(),Map::empty()),
+        }
+    }
+    spec fn checked_projection<V:ScopeData>(targets:&V,utilities:&V,items:InputPairs<V>,g:Imports,out:KeyResult<V,V>)->bool{
+        exists|graph:V::Graph| graph.imports()==g && #[trigger] projection_graph(targets,utilities,items,graph,out)
+    }
+    spec fn project_result<V:ScopeData>(input:&V,out:KeyResult<V,V>)->bool{
+        let targets=input.at("targets"@);
+        let utilities=input.at("utilities"@);
+        match targets.object_entries(){
+            None=>out==Err(V::Graph::message("missing compiler targets"@)),
+            Some(rows)=>if utilities.object_keys().is_none(){out==Err(V::Graph::message("missing utilities"@))}
+            else{match input.at("selected"@).object_entries(){
+                None=>out==Err(V::Graph::message("missing selection"@)),
+                Some(items)=>match report_graph_rows(rows,Map::empty()){
+                    Err(e)=>out==Err(e),
+                    Ok(g)=>checked_projection(targets,utilities,items,g,out),
+                },
+            }}
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out==projection_items(targets,utilities,registered.deep_view(),V::object_left(&selected),Map::empty(),Map::empty()),
+    ))]
+    fn project_selected<V: ScopeData>(
+        targets: &V,
+        utilities: &V,
+        registered: &Ready<'_>,
+        selected: ObjectIter<'_>,
+    ) -> KeyResult<V, V> {
+        let mut reports = V::targets();
+        let mut empty = V::targets();
+        let mut it = selected;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant projection_items(targets,utilities,registered.deep_view(),V::object_left(&it),V::target_map(&reports),V::target_map(&empty))==
+                        projection_items(targets,utilities,registered.deep_view(),V::object_left(&selected),Map::empty(),Map::empty()),
+            decreases V::object_left(&it).len(),
+        ))]
+        loop {
+            let Some((name, path)) = V::next_object(&mut it) else {
+                return Ok(V::projection_output(&reports, &empty));
+            };
+            let row = project_row(
+                targets,
+                utilities,
+                registered,
+                name.as_str(),
+                path,
+                &mut empty,
+            )?;
+            V::put_target(&mut reports, name.as_str(), row);
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        projection_graph(targets,utilities,V::object_left(&selected),graph,out),
+    ))]
+    fn project_graph<V: ScopeData>(
+        targets: &V,
+        utilities: &V,
+        selected: ObjectIter<'_>,
+        graph: V::Graph,
+    ) -> KeyResult<V, V> {
+        let registered = report_registrations::<V>(&graph)?;
+        project_selected(targets, utilities, &registered, selected)
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures project_result(&input,out)))]
+    fn project_reports<V: ScopeData>(input: V) -> KeyResult<V, V> {
+        let targets = input.field("targets");
+        let Some(rows) = targets.object_rows() else {
+            return Err(V::Graph::error("missing compiler targets"));
+        };
+        let utilities = input.field("utilities");
+        if utilities.fields().is_none() {
+            return Err(V::Graph::error("missing utilities"));
+        }
+        let Some(selected) = input.field("selected").object_rows() else {
+            return Err(V::Graph::error("missing selection"));
+        };
+        let graph = report_graph::<V>(SourceRows::Projection(rows))?;
+        let result = project_graph(targets, utilities, selected, graph);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(utilities.object_keys().is_some());
+            assert(targets==input.at("targets"@));
+            assert(utilities==input.at("utilities"@));
+            assert(targets.object_entries()==Some(V::object_left(&rows)));
+            assert(input.at("selected"@).object_entries()==Some(V::object_left(&selected)));
+            assert(report_graph_rows(V::object_left(&rows),Map::empty())==Ok(graph.imports()));
+            assert(projection_graph(targets,utilities,V::object_left(&selected),graph,result));
+            assert(checked_projection(targets,utilities,V::object_left(&selected),graph.imports(),result));
+            assert(project_result(&input,result));
+        }
+        result
     }
 
     type Roots = BTreeSet<String>;
@@ -2145,6 +2465,30 @@ pub mod runtime {
     type ReportPairs<'a>=Seq<(&'a String,&'a String)>;
     type InputPairs<'a,V>=Seq<(&'a String,&'a V)>;
     trait ScopeData:KeyData{
+        spec fn object_entries(&self)->Option<InputPairs<Self>>;
+        spec fn object_left<'a>(it:&ObjectIter<'a>)->InputPairs<'a,Self>;
+        spec fn report_output(rows:TargetMap<Self>,empty:TargetMap<Self>)->Self;
+        fn object_rows(&self)->(r:Option<ObjectIter<'_>>) ensures match r{None=>self.object_entries().is_none(),Some(it)=>self.object_entries()==Some(Self::object_left(&it))};
+        fn next_object<'a>(it:&mut ObjectIter<'a>)->(r:Option<(&'a String,&'a Self)>) ensures match r{None=>Self::object_left(old(it)).len()==0,Some(p)=>Self::object_left(old(it)).len()>0 && p==Self::object_left(old(it))[0] &&
+                  Self::object_left(final(it))==Self::object_left(old(it)).drop_first()};
+        fn projection_output(reports:&Targets<'_,Self>,empty:&Targets<'_,Self>)->(r:Self) ensures r==Self::report_output(Self::target_map(reports),Self::target_map(empty));
+        spec fn empty_projection(key:Name,names:Seq<Name>)->Self;
+        spec fn names_array(names:Seq<Name>)->Self;
+        spec fn key_string(key:Name)->Self;
+        fn duplicate_json(&self)->(r:Self) ensures r==*self;
+        fn empty_projection_json(key:&String,deps:&Ready<'_>)->(r:Self) ensures r==Self::empty_projection(key@,Self::ordered_names(deps.deep_view()));
+        fn dependency_json(deps:&Ready<'_>)->(r:Self) ensures r==Self::names_array(Self::ordered_names(deps.deep_view()));
+        fn key_json(key:&String)->(r:Self) ensures r==Self::key_string(key@);
+        spec fn ordered_names(names:Set<Name>)->Seq<Name>;
+        spec fn unread_deps<'a,'b>(it:&DependencyIter<'a,'b>)->Seq<Name>;
+        spec fn unknown_dependency(name:Name)-><Self::Graph as OrderGraph>::Fault;
+        spec fn report_input_json(version:Name,name:Name,format:Name,utility:Self,keys:Seq<(Name,Name)>)->Self;
+        fn dependency_iter<'a,'b>(deps:&'a Ready<'b>)->(r:DependencyIter<'a,'b>) ensures Self::unread_deps(&r)==Self::ordered_names(deps.deep_view()) && in_name_order(Self::unread_deps(&r),deps.deep_view());
+        fn next_dependency<'a,'b>(it:&mut DependencyIter<'a,'b>)->(r:Option<&'b str>) ensures match r{None=>Self::unread_deps(old(it)).len()==0,Some(s)=>Self::unread_deps(old(it)).len()>0 && s@==Self::unread_deps(old(it))[0] &&
+              Self::unread_deps(final(it))==Self::unread_deps(old(it)).drop_first()};
+        fn unknown_report_input(name:&str)->(r:<Self::Graph as OrderGraph>::Fault) ensures r==Self::unknown_dependency(name@);
+        fn report_wire(version:&str,name:&str,format:&str,utility:&Self,keys:&Vec<(&str,&str)>)->(r:Self) ensures r==Self::report_input_json(version@,name@,format@,*utility,wire_keys(keys@));
+        fn is_registered(entries:&Ready<'_>,name:&str)->(r:bool) ensures r==entries.deep_view().contains(name@);
         spec fn header(subset:Option<Vec<&String>>,roots:Set<Name>,wanted:Set<Name>,selected:Map<Name,Name>)->Self;
         spec fn reported_json(rows:Map<Name,Name>)->Self;
         spec fn encoded_rows(rows:Map<Name,Self>)->Self;
@@ -2227,6 +2571,24 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     trait ScopeData: KeyData {
+        fn object_rows(&self) -> Option<ObjectIter<'_>>;
+        fn next_object<'a>(it: &mut ObjectIter<'a>) -> Option<(&'a String, &'a Self)>;
+        fn projection_output(reports: &Targets<'_, Self>, empty: &Targets<'_, Self>) -> Self;
+        fn duplicate_json(&self) -> Self;
+        fn empty_projection_json(key: &String, deps: &Ready<'_>) -> Self;
+        fn dependency_json(deps: &Ready<'_>) -> Self;
+        fn key_json(key: &String) -> Self;
+        fn dependency_iter<'a, 'b>(deps: &'a Ready<'b>) -> DependencyIter<'a, 'b>;
+        fn next_dependency<'a, 'b>(it: &mut DependencyIter<'a, 'b>) -> Option<&'b str>;
+        fn unknown_report_input(name: &str) -> <Self::Graph as OrderGraph>::Fault;
+        fn report_wire(
+            version: &str,
+            name: &str,
+            format: &str,
+            utility: &Self,
+            keys: &Vec<(&str, &str)>,
+        ) -> Self;
+        fn is_registered(entries: &Ready<'_>, name: &str) -> bool;
         fn header_json(
             subset: &Option<Vec<&String>>,
             roots: &Roots,
@@ -2282,6 +2644,60 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     impl ScopeData for Value {
+        // verus-boundary 26bba79b9036e08a54e11c915d8a7eb95455f51b8ba327438feff8343ebbee37 Borrow the given serde_json object iterator with the original native key and value order.
+        fn object_rows(&self) -> Option<ObjectIter<'_>> {
+            self.as_object().map(|map| map.iter())
+        }
+        // verus-boundary 04c492bc6e47d76504270768695b9f7d178ce29d5d016615c25694f5047053ad Advance the native JSON iterator once and return the original borrowed name and row.
+        fn next_object<'a>(it: &mut ObjectIter<'a>) -> Option<(&'a String, &'a Self)> {
+            it.next()
+        }
+        // verus-boundary 16428376fd421bf02df285fa5c672a97d86954ea4271856be73e6aed2bc41184 Serialize the two native maps under the original targets and empty_projections field names.
+        fn projection_output(reports: &Targets<'_, Self>, empty: &Targets<'_, Self>) -> Self {
+            json!({"targets":reports,"empty_projections":empty})
+        }
+        // verus-boundary ab69392507dccc427426393a091c0be7b4d4dff6a5ece4e68e2216b1fb2d5a12 Clone the selected native JSON row without modifying the compiler target.
+        fn duplicate_json(&self) -> Self {
+            self.clone()
+        }
+        // verus-boundary 9a201070c736fd23be56cee0f8da2a2454993f06c56ebd8be31c495d98d7844c Serialize the original alternate projection key and ordered dependency set.
+        fn empty_projection_json(key: &String, deps: &Ready<'_>) -> Self {
+            json!({"key":key,"deps":deps})
+        }
+        // verus-boundary c2c1f0640596a0b3e6505d2b593f81d1b42b70be644063130e7fe86f39a85deb Serialize a native sorted set of borrowed dependency names as a JSON array.
+        fn dependency_json(deps: &Ready<'_>) -> Self {
+            json!(deps)
+        }
+        // verus-boundary 8ad3888f5309b64ef2cbb386e3435f4f0e4c708e179422af586128059d3c9161 Encode the supplied report key as a JSON string.
+        fn key_json(key: &String) -> Self {
+            json!(key)
+        }
+        // verus-boundary fa0001465a147d8f1cc824e74e6edd58beaa868aaabed602f1b2d5e829f8da37 Iterate the original native BTreeSet of borrowed names in sorted order.
+        fn dependency_iter<'a, 'b>(deps: &'a Ready<'b>) -> DependencyIter<'a, 'b> {
+            deps.iter()
+        }
+        // verus-boundary 9d82426c8822ba6669de56a73f611f548b030277647df1bcaa07d6c160ea8913 Borrow the next native set entry and advance the iterator once.
+        fn next_dependency<'a, 'b>(it: &mut DependencyIter<'a, 'b>) -> Option<&'b str> {
+            it.next().copied()
+        }
+        // verus-boundary 1068dc8a898f63a20ccb6312ddf251e2441c5f1d647108481add94a1192f261c Format the original missing dependency error using the supplied name.
+        fn unknown_report_input(name: &str) -> <Self::Graph as OrderGraph>::Fault {
+            format!("unknown report dependency {name}").into()
+        }
+        // verus-boundary f04808436f17659bdab8efdfb5ae3f0a10fb2c893022c1d6edf9f4c8968c278a Encode the five supplied values in the original compact report JSON array.
+        fn report_wire(
+            version: &str,
+            name: &str,
+            format: &str,
+            utility: &Self,
+            keys: &Vec<(&str, &str)>,
+        ) -> Self {
+            json!([version, name, format, utility, keys])
+        }
+        // verus-boundary 9e96a340260eebd7ae285d224ad10ab6f2b1d9376b3744402ceea1fa306e4b8c Observe native borrowed string membership without changing the original sorted set.
+        fn is_registered(entries: &Ready<'_>, name: &str) -> bool {
+            entries.contains(name)
+        }
         // verus-boundary 81f468d3500b9ffe4c3f5b221dddd78136a44b811ddeff74e652e65e847eaf67 Encode the original four initial scope fields before the workspace read.
         fn header_json(
             subset: &Option<Vec<&String>>,
@@ -2496,17 +2912,17 @@ pub mod runtime {
     }
     }
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-        report_graph_rows(V::input_pairs(rows),Map::empty())==match out{Err(e)=>Err(e),Ok(g)=>Ok(g.imports())},
+        report_graph_rows(source_rows(&rows),Map::empty())==match out{Err(e)=>Err(e),Ok(g)=>Ok(g.imports())},
     ))]
-    fn report_graph<V: ScopeData>(rows: &RowMap<V>) -> KeyResult<V, V::Graph> {
+    fn report_graph<V: ScopeData>(rows: SourceRows<'_, V>) -> KeyResult<V, V::Graph> {
         let mut graph = V::empty_graph();
-        let mut it = V::rows(rows);
+        let mut it = rows;
         #[cfg_attr(verus_keep_ghost,verus_spec(
-            invariant report_graph_rows(V::inputs_left(&it),graph.imports())==report_graph_rows(V::input_pairs(rows),Map::empty()),
-            decreases V::inputs_left(&it).len(),
+            invariant report_graph_rows(source_rows(&it),graph.imports())==report_graph_rows(source_rows(&rows),Map::empty()),
+            decreases source_rows(&it).len(),
         ))]
         loop {
-            let Some((name, row)) = V::next_row(&mut it) else {
+            let Some((name, row)) = next_source(&mut it) else {
                 return Ok(graph);
             };
             let deps = row.field("deps").names()?;
@@ -3358,7 +3774,7 @@ pub mod runtime {
             Some(m) => m,
             None => V::empty_reports(),
         };
-        let graph = report_graph(&req.targets)?;
+        let graph = report_graph(SourceRows::Scope(V::rows(&req.targets)))?;
         let wanted = wanted_reports::<V>(&graph, &reported, &req.requested)?;
         let selected = select_reports::<V>(&reported, &wanted);
         let roots = match &req.requested {
@@ -5868,5 +6284,128 @@ pub mod runtime {
         let out = scope_input(input.clone()).unwrap();
         assert_eq!(out["targets"], input["targets"]);
         assert!(out.get("reported").is_none() && out.get("utilities").is_none());
+    }
+    #[cfg(test)]
+    fn project_fixture() -> Value {
+        let registry = "LeanInformationAudit.TemplateEnrollment";
+        let contract = "LeanInformationAuditInterface.Contract.Registration";
+        json!({"targets":{"M":{"key":"k","deps":["N"]},"N":{"key":"b","deps":[contract]},
+            (contract):{"key":"c","deps":[]},(registry):{"key":"r","deps":[]},
+            "A":{"key":"a","deps":[]}},
+            "selected":{"A":"A.lean","M":"M.lean"},
+            "utilities":{"M.lean":{"claimModule":"A","modulePath":"M.lean"}}})
+    }
+    #[cfg(test)]
+    #[test]
+    fn project_reports_preserve_inherited_registration_and_both_original_key_inputs() {
+        let registry = "LeanInformationAudit.TemplateEnrollment";
+        let input = project_fixture();
+        let result = project_reports(input.clone()).unwrap();
+        assert_eq!(
+            result["targets"]["M"]["report_inputs"],
+            json!(["A", registry, "M"])
+        );
+        assert_eq!(result["targets"]["M"]["deps"], json!(["N"]));
+        assert_eq!(result["targets"]["M"]["compiler_input"], "k");
+        assert_eq!(result["targets"]["A"]["report_inputs"], json!(["A"]));
+        assert_eq!(result["targets"].as_object().unwrap().len(), 2);
+        assert_eq!(result["empty_projections"]["M"]["deps"], json!(["A", "M"]));
+        let digest = |keys: Value| {
+            let expected = json!([
+                "report-v1",
+                "M",
+                "stratalint-raw-lean-report-v4",
+                input["utilities"]["M.lean"],
+                keys
+            ]);
+            format!("{:x}", Sha256::digest(expected.to_string()))
+        };
+        assert_eq!(
+            result["targets"]["M"]["key"],
+            digest(json!([["A", "a"], [registry, "r"], ["M", "k"]]))
+        );
+        assert_eq!(
+            result["empty_projections"]["M"]["key"],
+            digest(json!([["A", "a"], ["M", "k"]]))
+        );
+    }
+    #[cfg(test)]
+    #[test]
+    fn project_reports_deduplicate_self_claims_and_skip_alternative_for_bound_registry() {
+        let registry = "LeanInformationAudit.TemplateEnrollment";
+        let catalog = "LeanInformationAuditInterface.Contract.Catalog";
+        let mut input = project_fixture();
+        input["targets"][catalog] = json!({"key":"catalog","deps":[]});
+        input["targets"]["N"]["deps"] = json!(["A", catalog, "A"]);
+        input["utilities"]["M.lean"]["claimModule"] = json!("M");
+        let same = project_reports(input.clone()).unwrap();
+        assert_eq!(
+            same["targets"]["M"]["report_inputs"],
+            json!([registry, "M"])
+        );
+        assert_eq!(same["empty_projections"]["M"]["deps"], json!(["M"]));
+        input["utilities"]["M.lean"]["claimModule"] = json!(registry);
+        let direct = project_reports(input.clone()).unwrap();
+        assert_eq!(direct["empty_projections"], json!({}));
+        assert_eq!(
+            direct["targets"]["M"]["report_inputs"],
+            json!([registry, "M"])
+        );
+        input["targets"]["N"]["deps"] = json!(["A"]);
+        input["utilities"]["M.lean"] = Value::Null;
+        let plain = project_reports(input).unwrap();
+        assert_eq!(plain["empty_projections"], json!({}));
+        assert_eq!(plain["targets"]["M"]["report_inputs"], json!(["M"]));
+    }
+    #[cfg(test)]
+    #[test]
+    fn project_reports_check_objects_then_graph_then_target_path_and_claim() {
+        let error = |v: &Value| project_reports(v.clone()).unwrap_err().to_string();
+        let mut bad = json!({});
+        assert_eq!(error(&bad), "missing compiler targets");
+        bad["targets"] = json!({"M":{"deps":42}});
+        assert_eq!(error(&bad), "missing utilities");
+        bad["utilities"] = json!({});
+        assert_eq!(error(&bad), "missing selection");
+        bad["selected"] = json!({"Unknown":false});
+        assert_eq!(
+            error(&bad),
+            serde_json::from_value::<Vec<String>>(json!(42))
+                .unwrap_err()
+                .to_string()
+        );
+        let mut input = project_fixture();
+        input["selected"] = bad["selected"].take();
+        input["targets"]["N"]["deps"] = json!(["M"]);
+        assert_eq!(error(&input), "cycle in compiler dependencies");
+        input["targets"]["N"]["deps"] = json!(["missing"]);
+        assert_eq!(error(&input), "missing dependency: missing");
+        input["targets"]["N"]["deps"] = json!([]);
+        assert_eq!(error(&input), "unknown report target");
+        input["selected"] = json!({"M":false});
+        assert_eq!(error(&input), "invalid report path");
+        input["selected"] = json!({"M":"M.lean"});
+        input["utilities"]["M.lean"]["claimModule"] = Value::Null;
+        assert_eq!(error(&input), "missing claim module");
+    }
+    #[cfg(test)]
+    #[test]
+    fn project_reports_check_alternate_key_before_registry_and_stop_in_dependency_order() {
+        let registry = "LeanInformationAudit.TemplateEnrollment";
+        let mut v = project_fixture();
+        let error = |v: &Value| project_reports(v.clone()).unwrap_err().to_string();
+        v["selected"] = json!({"M":"M.lean"});
+        v["targets"].as_object_mut().unwrap().remove(registry);
+        v["targets"]["M"]["key"] = Value::Null;
+        assert_eq!(error(&v), "missing compiler key");
+        v["utilities"]["M.lean"]["claimModule"] = json!("missing");
+        assert_eq!(error(&v), "missing compiler key");
+        v["utilities"]["M.lean"]["claimModule"] = json!("Absent");
+        assert_eq!(error(&v), "unknown report dependency Absent");
+        v["targets"]["M"]["key"] = json!("k");
+        v["utilities"]["M.lean"]["claimModule"] = json!("missing");
+        assert_eq!(error(&v), "unknown report dependency missing");
+        v["utilities"]["M.lean"]["claimModule"] = json!("A");
+        assert_eq!(error(&v), format!("unknown report dependency {registry}"));
     }
 }
