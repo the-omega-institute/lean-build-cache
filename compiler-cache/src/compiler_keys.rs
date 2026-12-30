@@ -5119,6 +5119,25 @@ pub mod runtime {
             }
         }
     }
+    proof fn completed_graph<V: KeyData, S: KeySource<V>>(
+        env: &Env, data: &V, dir: &S::Path, graph: &V::Graph, headers: &V::Graph,
+        order: Seq<Name>, prefix: Reads<V,S>, log: Reads<V,S>, table: TargetMap<V>,
+    )
+        requires
+            data.at("graph"@).decoded() == Ok(*graph),
+            data.at("external"@).decoded() == Ok(*headers),
+            derived(graph) == Ok(order),
+            precedence(graph.imports(), order),
+            order.to_set() == graph.imports().dom(),
+            key_rows::<V,S>(env, data, dir, graph.imports(), headers.imports(), order, prefix, log, Ok(table)),
+        ensures graph_keys::<V,S>(env, data, dir, prefix, log, Ok((data.with_keys(*env, table), *dir))),
+    {
+        // The table returned by build_keys witnesses the successful graph result.
+        assert(exists|rows: TargetMap<V>|
+            #[trigger] key_rows::<V,S>(env, data, dir, graph.imports(), headers.imports(), order, prefix, log, Ok(rows))
+            && data.with_keys(*env, table) == data.with_keys(*env, rows));
+    }
+
     spec fn keyed<V:KeyData,S:KeySource<V>>(args:Seq<S::Arg>,planning:bool,prefix:Reads<V,S>,log:Reads<V,S>,out:KeyResult<V,(V,S::Path)>)->bool{
         (out matches Err(e) && log==prefix.push(SourceStep::Environment(Err(e))))
         || exists|env:Env|{
@@ -5204,16 +5223,8 @@ pub mod runtime {
         let targets = build_keys(env, &data, &dir, &graph, &headers, &names, io)?;
         #[cfg(verus_keep_ghost)]
         proof! {
-            // The table returned by build_keys witnesses the successful graph result.
-            let table = V::target_map(&targets);
-            assert(key_rows::<V, S>(env, &data, &dir, graph.imports(), headers.imports(),
-                names.deep_view(), old(io).log(), io.log(), Ok(table)));
-            assert(exists|rows: TargetMap<V>|
-                #[trigger] key_rows::<V, S>(env, &data, &dir, graph.imports(), headers.imports(),
-                    names.deep_view(), old(io).log(), io.log(), Ok(rows))
-                && data.with_keys(*env, table) == data.with_keys(*env, rows));
-            assert(graph_keys::<V, S>(env, &data, &dir, old(io).log(), io.log(),
-                Ok((data.with_keys(*env, table), dir))));
+            completed_graph::<V, S>(env, &data, &dir, &graph, &headers, names.deep_view(),
+                old(io).log(), io.log(), V::target_map(&targets));
         }
         Ok((data.finish(env, &targets), dir))
     }
