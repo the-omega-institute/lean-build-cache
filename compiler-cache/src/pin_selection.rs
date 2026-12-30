@@ -695,6 +695,143 @@ fn marker_source<T: Reference, F: FnOnce(&str) -> Result<T, T::Error>>(
     marker_rows(rows, expected)
 }
 
+type Catalog<T> = std::collections::BTreeMap<String, T>;
+type Tags<T> = Catalog<Option<T>>;
+const TAGS_API: &str = "git/matching-refs/tags/lean-modules-?per_page=100";
+const TAG_PREFIX: &str = "refs/tags/lean-modules-";
+const INVALID_REFS: &str = "invalid publication refs";
+const MISSING_OBJECT: &str = "missing tag object";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Tag:Reference {
+fn strip<'a>(name:&'a str,prefix:&str)->(r:Option<&'a str>) ensures match r{None=> !prefixed(name@,prefix@),Some(s)=>prefixed(name@,prefix@)&&s@==name@.skip(prefix@.len() as int)};
+fn object(&self)->(r:Option<Self>) ensures r==self.tag_object();
+fn take(row:&mut Self)->(r:Self) ensures r==*old(row);
+fn empty<V>()->(r:Catalog<V>) ensures Self::entries(&r)==Map::empty();
+fn insert<V>(rows:&mut Catalog<V>,name:String,value:V)->(r:Option<V>) ensures r==lookup(Self::entries(old(rows)),name@),Self::entries(final(rows))==Self::entries(old(rows)).insert(name@,value);
+spec fn tag_object(&self)->Option<Self>;
+spec fn entries<V>(rows:&Catalog<V>)->Map<Seq<char>,V>;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Tag: Reference {
+    fn strip<'a>(name: &'a str, prefix: &str) -> Option<&'a str>;
+    fn object(&self) -> Option<Self>;
+    fn take(row: &mut Self) -> Self;
+    fn empty<V>() -> Catalog<V>;
+    fn insert<V>(rows: &mut Catalog<V>, name: String, value: V) -> Option<V>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Names<T>=Map<Seq<char>,Option<T>>;
+spec fn prefixed(s:Seq<char>,p:Seq<char>)->bool{
+    p.len()<=s.len() && s.take(p.len() as int)==p
+}
+spec fn lookup<V>(m:Map<Seq<char>,V>,k:Seq<char>)->Option<V>{
+    if m.contains_key(k){Some(m[k])}else{None}
+}
+spec fn tag_rows<T:Tag>(xs:Seq<T>,seen:Names<T>)->Result<Names<T>,T::Error>
+    decreases xs.len()
+{
+    if xs.len()==0{Ok(seen)}else{
+        match T::string(&xs[0],"ref"@){
+            Err(e)=>Err(e),
+            Ok(name)=>{
+                let key=name@.skip(TAG_PREFIX@.len() as int);
+                if prefixed(name@,TAG_PREFIX@) && full_id(vstd::utf8::encode_utf8(key)){
+                    match xs[0].tag_object(){
+                        None=>Err(T::problem(MISSING_OBJECT@)),
+                        Some(obj)=>tag_rows(xs.drop_first(),seen.insert(key,Some(obj))),
+                    }
+                }else{tag_rows(xs.drop_first(),seen)}
+            }
+        }
+    }
+}
+spec fn tag_pages<T:Tag>(pages:Seq<T>,seen:Names<T>)->Result<Names<T>,T::Error>
+    decreases pages.len()
+{
+    if pages.len()==0{Ok(seen)}else{match T::array(pages[0]){
+        None=>Err(T::problem(INVALID_REFS@)),
+        Some(page)=>match tag_rows(page,seen){
+            Err(e)=>Err(e),
+            Ok(next)=>tag_pages(pages.drop_first(),next),
+        }
+    }}
+}
+spec fn tagged<T:Tag>(out:Result<Tags<T>,T::Error>)->Result<Names<T>,T::Error>{
+    match out{Ok(v)=>Ok(T::entries(&v)),Err(e)=>Err(e)}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    tagged(r)==tag_rows(rows@,T::entries(&seen)),
+))]
+fn collect_tags<T: Tag>(rows: &[T], seen: Tags<T>) -> Result<Tags<T>, T::Error> {
+    let mut tags = seen;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(rows@.skip(0)==rows@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(),
+            tag_rows(rows@.skip(i as int),T::entries(&tags))==tag_rows(rows@,T::entries(&seen)),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(rows@.skip(i as int)[0]==rows@[i as int]);
+            assert(rows@.skip(i as int).drop_first()==rows@.skip(i+1));
+        }
+        let row = &rows[i];
+        let name = row.text("ref")?;
+        if let Some(source) = T::strip(name, TAG_PREFIX) {
+            if crate::publication_policy::commit_id(source.as_bytes()) {
+                let Some(object) = row.object() else {
+                    return Err(T::failure(MISSING_OBJECT));
+                };
+                T::insert(&mut tags, source.to_owned(), Some(object));
+            }
+        }
+        i += 1;
+    }
+    Ok(tags)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires fetch.requires((TAGS_API,)),
+    ensures exists|reply| #[trigger] fetch.ensures((TAGS_API,),reply) &&
+        tagged(r)==match reply{Err(e)=>Err(e),Ok(v)=>tag_pages(v@,Map::empty())},
+))]
+fn publication_refs<T: Tag, F: FnOnce(&str) -> Result<Vec<T>, T::Error>>(
+    fetch: F,
+) -> Result<Tags<T>, T::Error> {
+    let mut tags = T::empty();
+    let fetched = fetch(TAGS_API)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(fetched@.skip(0)==fetched@);}
+    let mut pages = fetched;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=pages.len(),fetch.ensures((TAGS_API,),Ok(fetched)),
+            tag_pages(pages@.skip(i as int),T::entries(&tags))==tag_pages(fetched@,Map::empty()),
+        decreases pages.len()-i,
+    ))]
+    while i < pages.len() {
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<Seq<T>> = verus_exec_expr!(Ghost(pages@.skip(i as int)));
+        let page = T::take(&mut pages[i]);
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(prior@.drop_first()==pages@.skip(i+1));}
+        let Some(rows) = page.rows() else {
+            return Err(T::failure(INVALID_REFS));
+        };
+        tags = collect_tags(rows, tags)?;
+        i += 1;
+    }
+    Ok(tags)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -738,24 +875,34 @@ pub(crate) mod runtime {
         super::marker_source(report, |path| reads.api(path))
     }
 
+    use super::Catalog;
+    impl super::Tag for Value {
+        // verus-boundary ce2e80669cc75e4b22d79e2d1abed31a588e048a63fc8cf6d61e8fc1ee556968 Borrow the native str::strip_prefix result with the supplied prefix.
+        fn strip<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+            name.strip_prefix(prefix)
+        }
+        // verus-boundary 7875834eab3169273d001b52bbc09272aa1749bb3261d0e7751a2868e7409074 Clone the object field when present, including explicit JSON null.
+        fn object(&self) -> Option<Self> {
+            self.get("object").cloned()
+        }
+        // verus-boundary 4929d631e359bad9307ca2f114e7cac30c098b85009a75e2f803eb826bb4fe80 Move the JSON value out of the consumed vector slot.
+        fn take(row: &mut Self) -> Self {
+            row.take()
+        }
+        // verus-boundary 48bfd5e676b68dffc0b39f1fb8da82debab7646adc7193c29e8de78546b6fa29 Construct an empty native map.
+        fn empty<V>() -> Catalog<V> {
+            BTreeMap::new()
+        }
+        // verus-boundary f15b5bd3d747d34491721bfec16c0fe624d806e43f0662e44ca7ec3c75501881 Insert the owned value into the native map and return the previous entry.
+        fn insert<V>(rows: &mut Catalog<V>, name: String, value: V) -> Option<V> {
+            rows.insert(name, value)
+        }
+    }
+    // verus-boundary 0aebda5f9584b7d701004b6aea1ace84a1e6316a61b7e7280eae5d7e6eead0f4 Bind publication_refs to the GitHub pages reader at its supplied endpoint.
     pub(crate) fn publication_refs(
         reads: &impl Reads,
     ) -> PinResult<BTreeMap<String, Option<Value>>> {
-        let mut refs = BTreeMap::new();
-        for page in reads.pages("git/matching-refs/tags/lean-modules-?per_page=100")? {
-            for row in page.as_array().ok_or("invalid publication refs")? {
-                if let Some(source) = field(row, "ref")?
-                    .strip_prefix("refs/tags/lean-modules-")
-                    .filter(|s| commit_id(s.as_bytes()))
-                {
-                    refs.insert(
-                        source.to_owned(),
-                        Some(row.get("object").ok_or("missing tag object")?.clone()),
-                    );
-                }
-            }
-        }
-        Ok(refs)
+        super::publication_refs(|path| reads.pages(path))
     }
 
     // verus-boundary 6f9c13294269659ea059c7c9238c6cd9ea4b58f979a04286b7ea8a47d36c6e0c Project a serde_json string as UTF-8 bytes and supply an empty slice for non-string values.
@@ -1480,6 +1627,62 @@ pub(crate) mod runtime {
                 .into(),
             ));
             assert_eq!(marker_source(&mock, false).unwrap(), None);
+        }
+
+        #[test]
+        fn tags_filter_full_lowercase_ids_and_replace_objects_across_pages() {
+            let mut overwrite = tag(TIP);
+            overwrite["object"] = Value::Null;
+            let pages = vec![
+                json!([
+                    {"ref":"refs/tags/lean-modules-"},
+                    {"ref":format!("refs/heads/lean-modules-{TIP}")},
+                    {"ref":format!("refs/tags/lean-modules-{}",TIP.to_uppercase())},
+                    {"ref":format!("refs/tags/lean-modules-{TIP}0")},
+                    tag(NEW),tag(TIP)
+                ]),
+                json!([]),
+                json!([overwrite]),
+            ];
+            let mock = Mock(RefCell::new([Tags(pages)].into()));
+            let got = publication_refs(&mock).unwrap();
+            assert_eq!(
+                got,
+                BTreeMap::from([
+                    (NEW.to_owned(), Some(tag(NEW)["object"].clone())),
+                    (TIP.to_owned(), Some(Value::Null))
+                ])
+            );
+            assert!(mock.0.borrow().is_empty());
+        }
+        #[test]
+        fn tag_listing_stops_at_the_first_bad_page_ref_or_matching_object() {
+            for (pages, message) in [
+                (
+                    vec![json!([tag(TIP)]), json!({}), json!([{}])],
+                    "invalid publication refs",
+                ),
+                (
+                    vec![json!([tag(TIP),{"ref":null}]), Value::Null],
+                    "invalid ref",
+                ),
+                (
+                    vec![
+                        json!([tag(TIP)]),
+                        json!([{"ref":format!("refs/tags/lean-modules-{TIP}")},{}]),
+                    ],
+                    "missing tag object",
+                ),
+            ] {
+                let mock = Mock(RefCell::new([Tags(pages)].into()));
+                assert_eq!(publication_refs(&mock).unwrap_err().to_string(), message);
+                assert!(mock.0.borrow().is_empty());
+            }
+            let error = crate::pin_selection::publication_refs::<Value, _>(|_| {
+                Err("page read failed".into())
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "page read failed");
         }
     }
 }
