@@ -1544,6 +1544,104 @@ mod legacy_tests {
             [(OsStr::new("TRURETURING_COMPILER_CACHE_COMPONENT"), None)]
         );
     }
+    impl Seed for Host {
+        fn approved(
+            program: &str,
+            flags: &[&str],
+            dir: &PathBuf,
+            script: &str,
+            root: &OsString,
+            args: &[OsString],
+        ) -> Command {
+            Native::approved(program, flags, dir, script, root, args)
+        }
+    }
+    fn try_reader(input: &[&str], index: Option<&str>) -> Option<Command> {
+        let args: Vec<OsString> = input.iter().map(OsString::from).collect();
+        let req = parse(&args).unwrap();
+        let mut io = Host {
+            files: vec![false],
+            ..Host::default()
+        };
+        let r = try_seed(
+            &mut io,
+            &"/component".into(),
+            &req,
+            &args,
+            index.map(OsString::from),
+        );
+        if let Some(result) = r {
+            assert_eq!(result.unwrap_err().to_string(), "exec failed");
+            assert!(io.command.is_some());
+        } else {
+            assert!(io.command.is_none() && io.seen.is_empty());
+        }
+        io.command
+    }
+    #[test]
+    fn approved_seed_needs_explicit_nonindexed_production_and_preserves_argv() {
+        let args = ["--repository", "workspace", "--approved-tag", "release"];
+        for index in [None, Some("1")] {
+            assert_eq!(try_reader(&args, index).unwrap().get_program(), "/bin/bash");
+        }
+        for index in ["", "0", "true"] {
+            let cmd = try_reader(&args, Some(index)).unwrap();
+            assert_eq!(cmd.get_program(), "python3");
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                [
+                    "-I",
+                    "-B",
+                    "/component/approved_seed.py",
+                    "workspace",
+                    "--repository",
+                    "workspace",
+                    "--approved-tag",
+                    "release"
+                ]
+            );
+        }
+        for option in [vec!["--indexed"], vec!["--mode", "candidate"]] {
+            let mut full = args.to_vec();
+            full.extend(option);
+            assert_eq!(
+                try_reader(&full, Some("0")).unwrap().get_program(),
+                "/bin/bash"
+            );
+        }
+    }
+    #[test]
+    fn candidate_accepts_only_plain_requests_for_the_two_original_prefixes() {
+        for tag in ["lean-cache-verify-v1-", "lean-cache-v2-x"] {
+            let args = [
+                "--mode",
+                "candidate",
+                "--source-commit",
+                "ref",
+                "--tag",
+                tag,
+            ];
+            for index in [None, Some("0")] {
+                let cmd = try_reader(&args, index).unwrap();
+                assert_eq!(cmd.get_program(), "python3");
+                assert_eq!(cmd.get_args().nth(3).unwrap(), ".");
+            }
+            assert!(try_reader(&args, Some("1")).is_none());
+            for option in [
+                vec!["--target", "M"],
+                vec!["--indexed"],
+                vec!["--source-ref", "r"],
+                vec!["--source-commit", ""],
+                vec!["--mode", "production"],
+                vec!["--tag", "lean-cache-verify-v1"],
+                vec!["--tag", "lean-cache-v3-x"],
+            ] {
+                let mut full = args.to_vec();
+                full.extend(option);
+                assert!(try_reader(&full, None).is_none());
+            }
+        }
+    }
     impl Fetch for Host {
         fn bytes(arg: &OsString) -> &[u8] {
             Native::bytes(arg)
@@ -1765,6 +1863,132 @@ impl Fetch for Native {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Seed: Legacy {
+    spec fn adapter(program:Text,flags:Seq<Text>,dir:Self::Dir,script:Text,root:Self::Arg,args:Seq<Self::Arg>)->Self::Command;
+    fn approved(program:&str,flags:&[&str],dir:&Self::Dir,script:&str,root:&Self::Arg,args:&[Self::Arg])->(cmd:Self::Command)
+        ensures cmd==Self::adapter(program@,flags.deep_view(),*dir,script@,*root,args@);
+}
+
+spec fn begins(tag:Seq<u8>,prefix:Seq<u8>)->bool {
+    tag.len()>=prefix.len() && tag.take(prefix.len() as int)==prefix
+}
+spec fn eligible_seed<A:Word>(q:Fields<A>,index:Option<A>)->bool {
+    let indexed=q.indexed || (index is Some && is_text(index.unwrap(),"1"@));
+    let approved=q.approved && is_text(q.mode,"production"@) && !indexed && index is Some;
+    let tag=vstd::utf8::encode_utf8(q.tag);
+    let candidate=is_text(q.mode,"candidate"@)
+        && (begins(tag,"lean-cache-verify-v1-".spec_bytes()) || begins(tag,"lean-cache-v2-".spec_bytes()))
+        && !is_text(q.source_commit,""@) && !indexed && !q.approved
+        && q.targets.len()==0 && is_text(q.source_ref,""@);
+    approved || candidate
+}
+
+spec fn seed_result<I:Seed>(io:I,dir:I::Dir,q:Fields<I::Arg>,args:Seq<I::Arg>,index:Option<I::Arg>)
+    -> (I,Option<Result<u8,I::Error>>) {
+    if eligible_seed(q,index) {
+        let cmd=I::adapter("python3"@,seq!["-I"@,"-B"@],dir,"approved_seed.py"@,q.root,args);
+        let (end,e)=io.executed(cmd);
+        (end,Some(Err(e)))
+    } else if q.approved {
+        let (end,r)=fallback(io,dir,args,false);
+        (end,Some(r))
+    } else {(io,None)}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Seed: Legacy {
+    fn approved(
+        program: &str,
+        flags: &[&str],
+        dir: &Self::Dir,
+        script: &str,
+        root: &Self::Arg,
+        args: &[Self::Arg],
+    ) -> Self::Command;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Seed for Native {
+    // verus-boundary 2f87c25b9151048ab4d4ebeb9e06edfa541a38064ed247ea11bc31c8e5bed96e Construct the isolated adapter command with the native checkout and original arguments.
+    fn approved(
+        program: &str,
+        flags: &[&str],
+        dir: &PathBuf,
+        script: &str,
+        root: &OsString,
+        args: &[OsString],
+    ) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.args(flags).arg(dir.join(script)).arg(root).args(args);
+        cmd
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==begins(tag@,prefix@)))]
+fn prefixed(tag: &[u8], prefix: &[u8]) -> bool {
+    if tag.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=prefix.len()<=tag.len(), forall|j:int| 0<=j<i ==> (#[trigger] tag@[j])==prefix@[j],
+        decreases prefix.len()-i,
+    ))]
+    while i < prefix.len() {
+        if tag[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(tag@.take(prefix.len() as int),prefix@);}
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==seed_result(*old(io),*dir,fields(*req),args@,index),
+))]
+fn try_seed<I: Seed>(
+    io: &mut I,
+    dir: &I::Dir,
+    req: &Query<I::Arg>,
+    args: &[I::Arg],
+    index: Option<I::Arg>,
+) -> Option<Result<u8, I::Error>> {
+    let indexed = req.indexed
+        || match &index {
+            Some(value) => matches_arg(value, "1"),
+            None => false,
+        };
+    let approved = route_policy::approved_seed(
+        req.approved,
+        matches_arg(&req.mode, "production"),
+        indexed || index.is_none(),
+    );
+    let tag = req.tag.as_str().as_bytes();
+    let candidate = route_policy::candidate_seed(
+        matches_arg(&req.mode, "candidate"),
+        prefixed(tag, "lean-cache-verify-v1-".as_bytes())
+            || prefixed(tag, "lean-cache-v2-".as_bytes()),
+        !matches_arg(&req.source_commit, ""),
+        !indexed && !req.approved && req.targets.is_empty() && matches_arg(&req.source_ref, ""),
+    );
+    if approved || candidate {
+        let flags: &[&str] = &["-I", "-B"];
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(flags.deep_view(),seq!["-I"@,"-B"@]);}
+        let cmd = I::approved("python3", flags, dir, "approved_seed.py", &req.root, args);
+        return Some(Err(io.exec(cmd)));
+    }
+    if req.approved {
+        return Some(compatibility(io, dir, args, false));
+    }
+    None
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn run() -> io::Result<u8> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -1789,28 +2013,8 @@ fn run() -> io::Result<u8> {
     let request = parse(&args);
     if let Some(req) = request.as_ref() {
         let configured_index = std::env::var_os("LEAN_CACHE_INDEXED");
-        let indexed = req.indexed || configured_index.as_deref() == Some(OsStr::new("1"));
-        let approved = route_policy::approved_seed(
-            req.approved,
-            req.mode == "production",
-            indexed || configured_index.is_none(),
-        );
-        let candidate = route_policy::candidate_seed(
-            req.mode == "candidate",
-            req.tag.starts_with("lean-cache-verify-v1-") || req.tag.starts_with("lean-cache-v2-"),
-            !req.source_commit.is_empty(),
-            !indexed && !req.approved && req.targets.is_empty() && req.source_ref.is_empty(),
-        );
-        if approved || candidate {
-            return Err(Command::new("python3")
-                .args(["-I", "-B"])
-                .arg(component.join("approved_seed.py"))
-                .arg(&req.root)
-                .args(&args)
-                .exec());
-        }
-        if req.approved {
-            return compatibility(&mut Native, &component, &args, false);
+        if let Some(result) = try_seed(&mut Native, &component, req, &args, configured_index) {
+            return result;
         }
     }
     match route(&mut Native, request.as_ref())? {
