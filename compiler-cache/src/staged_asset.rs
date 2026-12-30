@@ -283,11 +283,298 @@ fn finish_response<R: WireResponse>(
     Ok(Some(reply))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn letter_or_number(b:u8)->bool{
+    48<=b<=57 || 65<=b<=90 || 97<=b<=122
+}
+spec fn usable(part:&str)->bool{
+    part@!=""@ && part@!="."@ && part@!=".."@ &&
+    forall|i:int| 0<=i<part.spec_bytes().len() ==> {
+        let b=#[trigger] part.spec_bytes()[i];
+        letter_or_number(b) || b==45 || b==95 || b==46
+    }
+}
+spec fn graphic(s:Seq<u8>,url:bool)->bool{
+    forall|i:int| 0<=i<s.len() ==> 33<=(#[trigger] s[i])<=126 && (!url || s[i]!=92)
+}
+spec fn folded(b:u8)->u8{
+    if 65<=b<=90{(b+32) as u8}else{b}
+}
+spec fn at(s:Seq<u8>,start:int,needle:Seq<u8>)->bool{
+    0<=start && start+needle.len()<=s.len() &&
+        forall|k:int|0<=k<needle.len() ==> folded(s[start+k])==(#[trigger] needle[k])
+}
+spec fn separator(b:u8)->bool{ b==47 || b==63 || b==35 }
+spec fn end_of_authority(s:Seq<u8>,end:int)->bool{
+    8<=end<=s.len() && (end==s.len() || separator(s[end])) &&
+    forall|i:int|8<=i<end ==> !separator(#[trigger] s[i])
+}
+spec fn stop(s:Seq<u8>)->int{choose|i:int|end_of_authority(s,i)}
+spec fn label_byte(s:Seq<u8>,i:int,end:int)->bool{
+    let b=s[i];
+    letter_or_number(b) ||
+    (i>8 && i+1<end && (
+        (b==46 && s[i-1]!=46) ||
+        (b==45 && s[i-1]!=46 && s[i+1]!=46)
+    ))
+}
+spec fn permitted_host(s:Seq<u8>,end:int)->bool{
+    let suffix=".githubusercontent.com".spec_bytes();
+    8+suffix.len()<=end && at(s,end-suffix.len(),suffix) &&
+    forall|i:int| 8<=i<end ==> #[trigger] label_byte(s,i,end)
+}
+spec fn permitted_cdn(s:Seq<u8>)->bool{
+    let end=stop(s);
+    at(s,0,"https://".spec_bytes()) && graphic(s,true) &&
+    permitted_host(s, if at(s,end-4,":443".spec_bytes()){end-4}else{end})
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==letter_or_number(b)))]
+fn alphanumeric(b: u8) -> bool {
+    (b'0' <= b && b <= b'9') || (b'a' <= b && b <= b'z') || (b'A' <= b && b <= b'Z')
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==usable(s)))]
+fn segment(s: &str) -> bool {
+    if s == "" || s == "." || s == ".." {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=bytes.len(), bytes@==s.spec_bytes(),
+            forall|j:int|0<=j<i ==> letter_or_number(#[trigger] bytes@[j]) ||
+                bytes@[j]==45 || bytes@[j]==95 || bytes@[j]==46,
+        decreases bytes.len()-i,
+    ))]
+    while i < bytes.len() {
+        if !alphanumeric(bytes[i]) && !matches!(bytes[i], b'-' | b'_' | b'.') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==graphic(s@,url)))]
+fn graphic_ascii(s: &[u8], url: bool) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=s.len(),forall|j:int|0<=j<i ==> 33<=(#[trigger] s@[j])<=126 && (!url || s@[j]!=92),
+        decreases s.len()-i,
+    ))]
+    while i < s.len() {
+        if s[i] < 33 || s[i] > 126 || (url && s[i] == b'\\') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==at(s@,start as int,needle@)))]
+fn lowercase_at(s: &[u8], start: usize, needle: &[u8]) -> bool {
+    if start > s.len() || needle.len() > s.len() - start {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant start+needle.len()<=s.len(),i<=needle.len(),
+            forall|j:int|0<=j<i ==> folded(s@[start+j])==(#[trigger] needle@[j]),
+        decreases needle.len()-i,
+    ))]
+    while i < needle.len() {
+        let b = s[start + i];
+        let lower = if b'A' <= b && b <= b'Z' { b + 32 } else { b };
+        if lower != needle[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Only the authority before the first slash, query or fragment can select the CDN.
+#[cfg_attr(verus_keep_ghost,verus_spec(end=>requires s@.len()>=8,
+    ensures end==stop(s@),end_of_authority(s@,end as int),
+))]
+fn authority_end(s: &[u8]) -> usize {
+    let mut end = 8;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant 8<=end<=s.len(), forall|j:int|8<=j<end ==> !separator(#[trigger] s@[j]),
+        decreases s.len()-end,
+    ))]
+    while end < s.len() && !matches!(s[end], b'/' | b'?' | b'#') {
+        end += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(end_of_authority(s@,end as int));
+        assert(exists|k:int|end_of_authority(s@,k));
+        assert(end_of_authority(s@,stop(s@)));
+        if end<stop(s@){assert(!separator(s@[end as int]));}
+        if stop(s@)<end{assert(!separator(s@[stop(s@)]));}
+    }
+    end
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>requires end<=s@.len(),ensures ok==permitted_host(s@,end as int)))]
+fn cdn_host(s: &[u8], end: usize) -> bool {
+    let suffix = ".githubusercontent.com".as_bytes();
+    if end < 8 || suffix.len() > end - 8 || !lowercase_at(s, end - suffix.len(), suffix) {
+        return false;
+    }
+    let mut i = 8;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant 8<=i<=end<=s.len(), forall|j:int|8<=j<i ==> #[trigger] label_byte(s@,j,end as int),
+        decreases end-i,
+    ))]
+    while i < end {
+        let b = s[i];
+        if !alphanumeric(b) {
+            if i == 8
+                || i + 1 == end
+                || s[i - 1] == b'.'
+                || !(b == b'.' || (b == b'-' && s[i + 1] != b'.'))
+            {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(!label_byte(s@,i as int,end as int));}
+                return false;
+            }
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(label_byte(s@,i as int,end as int));}
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==permitted_cdn(url.spec_bytes())))]
+fn signed_address(url: &str) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {reveal_strlit("https://"); vstd::string::is_ascii_spec_bytes("https://");}
+    let s = url.as_bytes();
+    if !lowercase_at(s, 0, "https://".as_bytes()) || !graphic_ascii(s, true) {
+        return false;
+    }
+    let end = authority_end(s);
+    let host_end = if lowercase_at(s, end - 4, ":443".as_bytes()) {
+        end - 4
+    } else {
+        end
+    };
+    cdn_host(s, host_end)
+}
+
+const LIMIT: u64 = 128 * 1024 * 1024;
+const INVALID_ID: &str = "invalid Release asset identity";
+const INVALID_ADDRESS: &str = "invalid GitHub Release address";
+
+struct Asset {
+    id: u64,
+    size: u64,
+    public: String,
+    api: String,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait AssetFields:Sized{
+    type Fault;
+    spec fn integer(&self,key:Seq<char>)->Option<u64>;
+    spec fn filename(&self)->Option<&str>;
+    spec fn split(repo:&str)->Option<(&str,&str)>;
+    spec fn release_url(repo:&str,tag:&str,name:&str)->String;
+    spec fn api_url(repo:&str,id:u64)->String;
+    spec fn invalid(reason:Seq<char>)->Self::Fault;
+    fn number(&self,key:&str)->(n:Option<u64>) ensures n==self.integer(key@);
+    fn name(&self)->(s:Option<&str>) ensures s==self.filename();
+    fn repository(repo:&str)->(parts:Option<(&str,&str)>) ensures parts==Self::split(repo);
+    fn public(repo:&str,tag:&str,name:&str)->(s:String) ensures s==Self::release_url(repo,tag,name);
+    fn api(repo:&str,id:u64)->(s:String) ensures s==Self::api_url(repo,id);
+    fn failure(reason:&'static str)->(e:Self::Fault) ensures e==Self::invalid(reason@);
+}
+spec fn identity<I:AssetFields>(repo:&str,tag:&str,asset:&I)->Result<Asset,I::Fault>{
+    let invalid=Err(I::invalid(INVALID_ID@));
+    let bad_address=Err(I::invalid(INVALID_ADDRESS@));
+    match (asset.integer("id"@),asset.integer("size"@),asset.filename()){
+        (Some(id),Some(size),Some(name))=>
+            if id==0 || size==0 || size>LIMIT || !usable(name) {invalid}
+            else if !usable(tag){bad_address}
+            else {match I::split(repo){
+                Some((owner,project)) if usable(owner) && usable(project)=>
+                    Ok(Asset{id,size,public:I::release_url(repo,tag,name),api:I::api_url(repo,id)}),
+                _=>bad_address,
+            }},
+        _=>invalid,
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait AssetFields: Sized {
+    type Fault;
+    fn number(&self, key: &str) -> Option<u64>;
+    fn name(&self) -> Option<&str>;
+    fn repository(repo: &str) -> Option<(&str, &str)>;
+    fn public(repo: &str, tag: &str, name: &str) -> String;
+    fn api(repo: &str, id: u64) -> String;
+    fn failure(reason: &'static str) -> Self::Fault;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+impl Asset {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out==identity(repo,tag,asset),
+        out is Ok ==> 0<out->Ok_0.size<=LIMIT && out->Ok_0.id>0,
+    ))]
+    fn new<I: AssetFields>(repo: &str, tag: &str, asset: &I) -> Result<Self, I::Fault> {
+        let Some(id) = asset.number("id") else {
+            return Err(I::failure(INVALID_ID));
+        };
+        if id == 0 {
+            return Err(I::failure(INVALID_ID));
+        }
+        let Some(size) = asset.number("size") else {
+            return Err(I::failure(INVALID_ID));
+        };
+        if size == 0 || size > LIMIT {
+            return Err(I::failure(INVALID_ID));
+        }
+        let Some(name) = asset.name() else {
+            return Err(I::failure(INVALID_ID));
+        };
+        if !segment(name) {
+            return Err(I::failure(INVALID_ID));
+        }
+        if !segment(tag) {
+            return Err(I::failure(INVALID_ADDRESS));
+        }
+        let Some((owner, project)) = I::repository(repo) else {
+            return Err(I::failure(INVALID_ADDRESS));
+        };
+        if !segment(owner) || !segment(project) {
+            return Err(I::failure(INVALID_ADDRESS));
+        }
+        Ok(Self {
+            id,
+            size,
+            public: I::public(repo, tag, name),
+            api: I::api(repo, id),
+        })
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{Action, Fragment, WireResponse, append, authorize, finish_response, retry_seconds, route, wire_limit};
+    use super::{
+        Action, Asset, AssetFields, Fragment, WireResponse, append, authorize, finish_response,
+        retry_seconds, route, signed_address, wire_limit,
+    };
     #[cfg(test)]
-    use super::headers_only;
+    use super::{LIMIT, headers_only};
     use crate::catalog_rate::runtime::retry_delay;
     use crate::catalog_transport::runtime::{Response, parse};
     use serde_json::Value;
@@ -302,69 +589,34 @@ pub(crate) mod runtime {
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    const LIMIT: u64 = 128 * 1024 * 1024;
     const DEADLINE: &str = "Release operation deadline exhausted";
     const INTERRUPTED: &str = "GitHub connection interrupted";
 
-    fn segment(s: &str) -> bool {
-        !matches!(s, "" | "." | "..")
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    }
-
-    fn signed_address(url: &str) -> bool {
-        let Some((scheme, rest)) = url.split_once("://") else {
-            return false;
-        };
-        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-        let host = authority.strip_suffix(":443").unwrap_or(authority);
-        scheme.eq_ignore_ascii_case("https")
-            && url.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
-            && host
-                .to_ascii_lowercase()
-                .ends_with(".githubusercontent.com")
-            && host.split('.').all(|label| {
-                !label.is_empty()
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-    }
-
-    struct Asset {
-        id: u64,
-        size: u64,
-        public: String,
-        api: String,
-    }
-
-    impl Asset {
-        fn new(repo: &str, tag: &str, asset: &Value) -> Result<Self> {
-            let invalid = "invalid Release asset identity";
-            let id = asset["id"].as_u64().filter(|id| *id > 0).ok_or(invalid)?;
-            let size = asset["size"]
-                .as_u64()
-                .filter(|v| (1..=LIMIT).contains(v))
-                .ok_or(invalid)?;
-            let name = asset["name"]
-                .as_str()
-                .filter(|s| segment(s))
-                .ok_or(invalid)?;
-            if !segment(tag)
-                || !repo
-                    .split_once('/')
-                    .is_some_and(|(a, b)| segment(a) && segment(b))
-            {
-                return Err("invalid GitHub Release address".into());
-            }
-            Ok(Self {
-                id,
-                size,
-                public: format!("https://github.com/{repo}/releases/download/{tag}/{name}"),
-                api: format!("https://api.github.com/repos/{repo}/releases/assets/{id}"),
-            })
+    impl AssetFields for Value {
+        type Fault = Box<dyn Error>;
+        // verus-boundary b36650e29645349d9fb63bec6a6077186386bf19e831c580431dc475c6b3bb11 Observe the named unsigned integer via serde_json.
+        fn number(&self, key: &str) -> Option<u64> {
+            self[key].as_u64()
+        }
+        // verus-boundary f27663f4f481b2c773ca4a1aa4b1e0ca06188a62a171269866eb5cb29f97b2bb Borrow the JSON asset name via serde_json.
+        fn name(&self) -> Option<&str> {
+            self["name"].as_str()
+        }
+        // verus-boundary cb01894165fcd2ce7749ad204083bfe19e40c2050277209cd98180ca9fee1643 Split the native repository string at its first slash.
+        fn repository(repo: &str) -> Option<(&str, &str)> {
+            repo.split_once('/')
+        }
+        // verus-boundary dd0697d32e1809f58d70d052adb43107da4d386a9c03ab6ad9e683aeda1e6a4b Format the GitHub public URL from the verified repository, tag and name.
+        fn public(repo: &str, tag: &str, name: &str) -> String {
+            format!("https://github.com/{repo}/releases/download/{tag}/{name}")
+        }
+        // verus-boundary 61ebf051e99635f86d86bd5599d370c9d11db6c7cad27d6dc45552ba8651670f Format the GitHub asset API URL with the verified repository and ID.
+        fn api(repo: &str, id: u64) -> String {
+            format!("https://api.github.com/repos/{repo}/releases/assets/{id}")
+        }
+        // verus-boundary 398a3d548fe0284af2cbb40240d3d3a3d23e96ad5bad4fd51adc427aeeb9861b Convert the selected diagnostic to the transport error type.
+        fn failure(reason: &'static str) -> Self::Fault {
+            reason.into()
         }
     }
 
@@ -1117,6 +1369,83 @@ pub(crate) mod runtime {
                     .to_string()
                     .contains("beyond the remaining Release budget")
             );
+        }
+
+        #[test]
+        fn redirect_authority_ends_before_query_fragment_and_path() {
+            for url in [
+                "HTTPS://A-4.obj.GITHUBUSERCONTENT.COM:443?sig=x/y",
+                "https://x.githubusercontent.com#read",
+                "HtTpS://a--b.githubusercontent.com",
+                "https://X.githubusercontent.com:443/api?q=a%20b",
+            ] {
+                assert!(signed_address(url), "{url}");
+            }
+            for url in [
+                "",
+                "https://",
+                "https://:443",
+                "https://.githubusercontent.com",
+                "https://.x.githubusercontent.com/",
+                "https://x..githubusercontent.com",
+                "https://-x.githubusercontent.com/",
+                "https://x-.githubusercontent.com/",
+                "https://x.-y.githubusercontent.com/",
+                "https://x.y-.githubusercontent.com/",
+                "https://x_y.githubusercontent.com",
+                "https://x.githubusercontent.com:443:443",
+                "https://x.org?host=.githubusercontent.com",
+                "https://x.org#.githubusercontent.com",
+                "https://x.githubusercontent.com/a b",
+                "https://x.githubusercontent.com/\x7f",
+                "https://x.githubusercontent.com/\\",
+                "https://x.githubusercontent.com/é",
+            ] {
+                assert!(!signed_address(url), "{url}");
+            }
+        }
+
+        #[test]
+        fn asset_identity_preserves_original_urls_size_and_first_error() -> Result<()> {
+            let row = json!({"id":u64::MAX,"size":134217728,"name":"p_.0-a"});
+            let asset = Asset::new("owner-01/r_2", "v1.2", &row)?;
+            assert_eq!(asset.id, u64::MAX);
+            assert_eq!(asset.size, 134217728);
+            assert_eq!(
+                asset.public,
+                "https://github.com/owner-01/r_2/releases/download/v1.2/p_.0-a"
+            );
+            assert_eq!(
+                asset.api,
+                "https://api.github.com/repos/owner-01/r_2/releases/assets/18446744073709551615"
+            );
+            for value in [json!(0), json!(-1), json!(true), json!("1"), Value::Null] {
+                let mut invalid = row.clone();
+                invalid["id"] = value;
+                assert_eq!(
+                    Asset::new("bad", "..", &invalid).err().unwrap().to_string(),
+                    "invalid Release asset identity"
+                );
+            }
+            for part in ["", ".", "..", "a/b", "a#b", "a b", "a%2fb", "中"] {
+                let mut invalid = row.clone();
+                invalid["name"] = json!(part);
+                assert_eq!(
+                    Asset::new("bad", "..", &invalid).err().unwrap().to_string(),
+                    "invalid Release asset identity"
+                );
+                for (repo, tag) in [
+                    ("a/b".into(), part),
+                    (format!("{part}/r"), "v"),
+                    (format!("a/{part}"), "v"),
+                ] {
+                    assert_eq!(
+                        Asset::new(&repo, tag, &row).err().unwrap().to_string(),
+                        "invalid GitHub Release address"
+                    );
+                }
+            }
+            Ok(())
         }
 
         #[test]
