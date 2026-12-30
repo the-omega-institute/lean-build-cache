@@ -1229,11 +1229,193 @@ fn download_asset<R: WireResponse, I: AssetFields<Fault = R::Fault>, C: Download
     transfer_body::<R, C>(&asset, io)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Running:Sized{
+    type Status;
+    type Fault;
+    // The host clock is monotonic and a completed 1 ms sleep consumes
+    // at least one tick of a live window. OS wait and join must return.
+    spec fn ticks(self)->nat;
+    spec fn expired(self)->(Self,bool);
+    spec fn ready(self)->(Self,bool);
+    spec fn poll(self)->(Self,Result<Option<Self::Status>,Self::Fault>);
+    spec fn stopped(self)->(Self,Result<(),Self::Fault>);
+    spec fn deadline(self)->(Self,bool);
+    spec fn slept(self)->Self;
+    spec fn joined(self)->(Self,Result<Vec<u8>,Self::Fault>);
+    spec fn timeout()->Self::Fault;
+
+    fn past_limit(&mut self)->(b:bool) ensures (*final(self),b)==old(self).expired(),
+        !b ==> final(self).ticks()>0,final(self).ticks()<=old(self).ticks();
+    fn reader_ready(&mut self)->(b:bool) ensures (*final(self),b)==old(self).ready(),final(self).ticks()<=old(self).ticks();
+    fn try_wait(&mut self)->(r:Result<Option<Self::Status>,Self::Fault>)
+        ensures (*final(self),r)==old(self).poll(),final(self).ticks()<=old(self).ticks();
+    fn stop(&mut self)->(r:Result<(),Self::Fault>) ensures (*final(self),r)==old(self).stopped();
+    fn exhausted(&mut self)->(b:bool) ensures (*final(self),b)==old(self).deadline();
+    fn pause(&mut self) ensures *final(self)==old(self).slept(),final(self).ticks()<=old(self).ticks(),old(self).ticks()>0 ==> final(self).ticks()<old(self).ticks();
+    fn join(&mut self)->(r:Result<Vec<u8>,Self::Fault>) ensures (*final(self),r)==old(self).joined();
+    fn deadline_error()->(e:Self::Fault) ensures e==Self::timeout();
+}
+
+type Output<P>=Result<(Vec<u8>,Option<<P as Running>::Status>),<P as Running>::Fault>;
+spec fn collected<P:Running>(p:P,first:Result<Option<P::Status>,P::Fault>)->(P,Output<P>){
+    let (done,bytes)=p.joined();
+    (done,match first{
+        Err(e)=>Err(e),
+        Ok(status)=>match bytes{Err(e)=>Err(e),Ok(wire)=>Ok((wire,status))},
+    })
+}
+spec fn trip<P:Running>(p:P,bad_input:bool)->(P,Output<P>)
+    decreases p.ticks()
+{
+    let (observed,limit)=p.expired();
+    if limit || bad_input{
+        let (killed,waited)=observed.stopped();
+        let (timed,deadline)=killed.deadline();
+        collected(timed,if deadline{Err(P::timeout())}else{match waited{Err(e)=>Err(e),Ok(())=>Ok(None)}})
+    }else{
+        let (checked,ready)=observed.ready();
+        let (polled,status)=if ready{checked.poll()}else{(checked,Ok(None))};
+        match status{
+            Err(e)=>collected(polled.stopped().0,Err(e)),
+            Ok(Some(code))=>collected(polled,Ok(Some(code))),
+            Ok(None)=>{
+                let next=polled.slept();
+                if next.ticks()<p.ticks(){trip(next,bad_input)}else{collected(next,Err(P::timeout()))}
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Running: Sized {
+    type Status;
+    type Fault;
+    fn past_limit(&mut self) -> bool;
+    fn reader_ready(&mut self) -> bool;
+    fn try_wait(&mut self) -> Result<Option<Self::Status>, Self::Fault>;
+    fn stop(&mut self) -> Result<(), Self::Fault>;
+    fn exhausted(&mut self) -> bool;
+    fn pause(&mut self);
+    fn join(&mut self) -> Result<Vec<u8>, Self::Fault>;
+    fn deadline_error() -> Self::Fault;
+}
+
+// Always collect the reader before propagating a deadline or child-status
+// error. A secondary cleanup error cannot replace an earlier transport error.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(p),out)==collected(*old(p),status),
+    *final(p)==old(p).joined().0,
+    status is Err ==> out==Err(status->Err_0),
+))]
+fn collect<P: Running>(
+    p: &mut P,
+    status: Result<Option<P::Status>, P::Fault>,
+) -> Result<(Vec<u8>, Option<P::Status>), P::Fault> {
+    let bytes = p.join();
+    let code = status?;
+    Ok((bytes?, code))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(p),out)==trip(*old(p),bad_input),
+))]
+fn supervise<P: Running>(
+    p: &mut P,
+    bad_input: bool,
+) -> Result<(Vec<u8>, Option<P::Status>), P::Fault> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant trip(*old(p),bad_input)==trip(*p,bad_input),
+        decreases p.ticks(),
+    ))]
+    loop {
+        if p.past_limit() || bad_input {
+            let waited = p.stop();
+            let status = if p.exhausted() {
+                Err(P::deadline_error())
+            } else {
+                match waited {
+                    Ok(()) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            };
+            return collect(p, status);
+        }
+        if p.reader_ready() {
+            match p.try_wait() {
+                Err(e) => {
+                    let _ = p.stop();
+                    return collect(p, Err(e));
+                }
+                Ok(Some(code)) => return collect(p, Ok(Some(code))),
+                Ok(None) => {}
+            }
+        }
+        p.pause();
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Exchange:Sized{
+    type Job:Running;
+    type Response;
+    spec fn launch(self,req:Get,window:u64,cap:u64)->Result<(Self::Job,bool),<Self::Job as Running>::Fault>;
+    spec fn finished(req:Get,wire:Vec<u8>,status:Option<<Self::Job as Running>::Status>)->Result<Option<Self::Response>,<Self::Job as Running>::Fault>;
+    fn open(self,req:&Request,window:u64,cap:u64)->(out:Result<(Self::Job,bool),<Self::Job as Running>::Fault>)
+        requires req.cursor<req.size<=LIMIT,window==120,cap==req.size-req.cursor+131073,
+        ensures out==self.launch(sent(req),window,cap);
+    fn finish(req:&Request,wire:Vec<u8>,status:Option<<Self::Job as Running>::Status>)->(out:Result<Option<Self::Response>,<Self::Job as Running>::Fault>)
+        requires req.cursor<req.size<=LIMIT,
+        ensures out==Self::finished(sent(req),wire,status);
+}
+spec fn response_for<X:Exchange>(x:X,q:Get)->Result<Option<X::Response>,<X::Job as Running>::Fault>{
+    match x.launch(q,120,(q.3-q.2+131073) as u64){
+        Err(e)=>Err(e),
+        Ok((p,rejected))=>match trip(p,rejected).1{
+            Err(e)=>Err(e),
+            Ok((wire,status))=>X::finished(q,wire,status),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Exchange: Sized {
+    type Job: Running;
+    type Response;
+    fn open(
+        self,
+        req: &Request<'_>,
+        window: u64,
+        cap: u64,
+    ) -> Result<(Self::Job, bool), <Self::Job as Running>::Fault>;
+    fn finish(
+        req: &Request<'_>,
+        wire: Vec<u8>,
+        status: Option<<Self::Job as Running>::Status>,
+    ) -> Result<Option<Self::Response>, <Self::Job as Running>::Fault>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires req.cursor<req.size<=LIMIT,
+    ensures out==response_for(x,sent(req)),
+))]
+fn exchange<X: Exchange>(
+    x: X,
+    req: &Request<'_>,
+) -> Result<Option<X::Response>, <X::Job as Running>::Fault> {
+    let cap = wire_limit(req.size - req.cursor) + 1;
+    let (mut running, bad_input) = x.open(req, 120, cap)?;
+    let (wire, status) = supervise(&mut running, bad_input)?;
+    X::finish(req, wire, status)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{
         AssetFields, Client, DEADLINE, Downloader, Fragment, INTERRUPTED, Origin, Parser, Request,
-        WireResponse, decode_wire, download_asset, finish_response, options, wire_limit,
+        Exchange, Running, WireResponse, decode_wire, download_asset, exchange, finish_response, options,
     };
     #[cfg(test)]
     use super::{Asset, LIMIT, append, headers_only, request, signed_address};
@@ -1357,63 +1539,107 @@ pub(crate) mod runtime {
         decode_wire(wire, origin == Origin::Signed)
     }
 
-    // Bound stdout independently of curl's time limit, including when the peer
-    // omits Content-Length. Leave room for HTTP headers and rate-limit errors.
-    fn exchange(
-        root: &Path,
-        token: &str,
+    struct Curl<'a> {
+        root: &'a Path,
+        token: &'a str,
         deadline: Instant,
-        req: &Request<'_>,
-    ) -> Result<Option<Response>> {
-        let until = deadline.min(Instant::now() + Duration::from_secs(120));
-        let curl = command(
-            root,
-            token,
-            req,
-            until.saturating_duration_since(Instant::now()),
-        )?;
-        run_curl(curl, token, deadline, until, req)
+    }
+    struct Process {
+        child: std::process::Child,
+        reader: Option<thread::JoinHandle<std::io::Result<Vec<u8>>>>,
+        until: Instant,
+        deadline: Instant,
     }
 
-    fn run_curl(
-        mut curl: Command,
-        token: &str,
-        deadline: Instant,
-        until: Instant,
-        req: &Request<'_>,
-    ) -> Result<Option<Response>> {
-        use rustix::process::{Pid, Signal, kill_process_group};
-        let mut child = curl
-            .spawn()
-            .map_err(|_| "cannot start GitHub asset transport")?;
-        let remaining = req.size - req.cursor;
-        let limit = wire_limit(remaining);
-        let stdout = child.stdout.take().expect("piped curl output");
-        let input = child.stdin.take();
-        let authorization = input.map(|mut pipe| writeln!(pipe, "Authorization: Bearer {token}"));
-        let reader = thread::spawn(move || {
-            let mut wire = Vec::new();
-            stdout.take(limit + 1).read_to_end(&mut wire).map(|_| wire)
-        });
-        let status = loop {
-            if Instant::now() >= until || matches!(authorization, Some(Err(_))) {
-                let _ = kill_process_group(Pid::from_child(&child), Signal::KILL);
-                let _ = child.kill();
-                let _ = child.wait();
-                if Instant::now() >= deadline {
-                    return Err(DEADLINE.into());
-                }
-                break None;
-            }
-            if reader.is_finished() {
-                if let Some(status) = child.try_wait()? {
-                    break Some(status);
-                }
-            }
-            thread::sleep(Duration::from_millis(1));
-        };
-        let wire = reader.join().map_err(|_| INTERRUPTED)??;
-        finish_curl(req, wire, status)
+    impl Exchange for Curl<'_> {
+        type Job = Process;
+        type Response = Response;
+        // verus-boundary d18d88bd07f97ae52d9afca890380f644e9df3c0c5b78a3def4a96a44af0fe6a Bind the monotonic clock, checked command, credential pipe and bounded stdout reader to the native child.
+        fn open(self, req: &Request<'_>, window: u64, cap: u64) -> Result<(Process, bool)> {
+            let until = self
+                .deadline
+                .min(Instant::now() + Duration::from_secs(window));
+            let mut curl = command(
+                self.root,
+                self.token,
+                req,
+                until.saturating_duration_since(Instant::now()),
+            )?;
+            let mut child = curl
+                .spawn()
+                .map_err(|_| "cannot start GitHub asset transport")?;
+            let stdout = child.stdout.take().expect("piped curl output");
+            let input = child.stdin.take();
+            let authorization =
+                input.map(|mut pipe| writeln!(pipe, "Authorization: Bearer {}", self.token));
+            let reader = thread::spawn(move || {
+                let mut wire = Vec::new();
+                stdout.take(cap).read_to_end(&mut wire).map(|_| wire)
+            });
+            Ok((
+                Process {
+                    child,
+                    reader: Some(reader),
+                    until,
+                    deadline: self.deadline,
+                },
+                matches!(authorization, Some(Err(_))),
+            ))
+        }
+        // verus-boundary dd18b5194eee118f668122ef96004e081c271df03fe30e9b66ce7ab63bc22820 Pass the collected bytes and process status to the catalog transport adapter.
+        fn finish(
+            req: &Request<'_>,
+            wire: Vec<u8>,
+            status: Option<std::process::ExitStatus>,
+        ) -> Result<Option<Response>> {
+            finish_curl(req, wire, status)
+        }
+    }
+
+    impl Running for Process {
+        type Status = std::process::ExitStatus;
+        type Fault = Box<dyn Error>;
+        // verus-boundary 07cbe5b2bc926b313e2465f5e302486615051f2cac219b36490c801be15748eb Observe the local transport timeout using the OS monotonic clock.
+        fn past_limit(&mut self) -> bool {
+            Instant::now() >= self.until
+        }
+        // verus-boundary 31672e3454eb7dd72ae298352b622f91fae7566c6944366e3891e526a08e4418 Observe completion of the live stdout thread.
+        fn reader_ready(&mut self) -> bool {
+            self.reader.as_ref().expect("active reader").is_finished()
+        }
+        // verus-boundary 85e5312a6ce64057c1379276ac5e1162da7f7174ff87d76adb7cdca0c7c10f88 Observe child exit or the native status-read error.
+        fn try_wait(&mut self) -> Result<Option<Self::Status>> {
+            Ok(self.child.try_wait()?)
+        }
+        // verus-boundary e39bf7c190c8bcc32b0d243a820aa3c9d990da1c0cf6c5c76cf2ed0c09b0a804 Signal the process group and child, then wait and return the native wait result.
+        fn stop(&mut self) -> Result<()> {
+            use rustix::process::{Pid, Signal, kill_process_group};
+            let _ = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
+            let _ = self.child.kill();
+            self.child.wait()?;
+            Ok(())
+        }
+        // verus-boundary 64dad7638dfd16b88e850a8936566d59f0b971c588af742ba902ec13aee2dd58 Read the OS monotonic clock against the overall operation deadline.
+        fn exhausted(&mut self) -> bool {
+            Instant::now() >= self.deadline
+        }
+        // verus-boundary c832f35b8b8881f55e6957912abdc3370a29107e2cfed94f126f6949ae47dbbe Sleep for one millisecond between checks of the native process handles.
+        fn pause(&mut self) {
+            thread::sleep(Duration::from_millis(1))
+        }
+        // verus-boundary aa882339aa9245e9ff90bb7f28a716c943323b0f0f2cd08263c79d1449c7e193 Consume the reader handle, returning its bytes, I/O error or thread failure.
+        fn join(&mut self) -> Result<Vec<u8>> {
+            Ok(self
+                .reader
+                .take()
+                .expect("active reader")
+                .join()
+                .map_err(|_| INTERRUPTED)??)
+        }
+        // verus-boundary 30ec946c68827d97f5028db9c9c19849b1e6631b6fc66b9e44680bb3ad6b06b3 Convert the original deadline diagnostic into a native error.
+        fn deadline_error() -> Self::Fault {
+            DEADLINE.into()
+        }
     }
 
     impl WireResponse for Response {
@@ -1555,7 +1781,7 @@ pub(crate) mod runtime {
         )
     }
 
-    // verus-boundary d1d5bef6f64cfb0a98f2a32fb72be660117e9fb88b140c18c74669a6e321b570 Bind the native monotonic clock, sleep and exchange to the verified download entry.
+    // verus-boundary 7be90c0015ad6fd43601ecee724cc2e8fd258c8e6eb9df311f7c33c4db324233 Bind the native monotonic clock, sleep and exchange to the verified download entry.
     pub(crate) fn download(
         root: &Path,
         repo: &str,
@@ -1566,7 +1792,7 @@ pub(crate) mod runtime {
     ) -> Result<Vec<u8>> {
         let mut io = Transport {
             deadline,
-            fetch: |req: &Request<'_>| exchange(root, token, deadline, req),
+            fetch: |req: &Request<'_>| exchange(Curl { root, token, deadline }, req),
             sleep: thread::sleep,
         };
         download_asset::<Response, _, _>(repo, tag, asset, &mut io)
@@ -1595,6 +1821,192 @@ pub(crate) mod runtime {
                     .collect(),
                 body: body.to_vec(),
             }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Event {
+            Setup,
+            Deadline,
+            Poll,
+            Local,
+            Auth,
+            Wait,
+            Wire,
+            Success,
+            Delayed,
+        }
+        struct Script<'a> {
+            case: Event,
+            log: &'a mut Vec<&'static str>,
+            ticks: u8,
+        }
+        impl Running for Script<'_> {
+            type Status = std::process::ExitStatus;
+            type Fault = Box<dyn Error>;
+            fn past_limit(&mut self) -> bool {
+                self.log.push("time");
+                matches!(self.case, Event::Deadline | Event::Local | Event::Wait)
+            }
+            fn reader_ready(&mut self) -> bool {
+                self.log.push("reader");
+                self.case != Event::Delayed || self.ticks >= 1
+            }
+            fn try_wait(&mut self) -> Result<Option<Self::Status>> {
+                use std::os::unix::process::ExitStatusExt;
+                self.log.push("poll");
+                if self.case == Event::Poll {
+                    return Err("mock wait error".into());
+                }
+                if self.case == Event::Delayed && self.ticks < 2 {
+                    return Ok(None);
+                }
+                Ok(Some(std::process::ExitStatus::from_raw(0)))
+            }
+            fn stop(&mut self) -> Result<()> {
+                self.log.push("stop and wait");
+                if matches!(self.case, Event::Wait | Event::Deadline | Event::Poll) {
+                    return Err("wait failed".into());
+                }
+                Ok(())
+            }
+            fn exhausted(&mut self) -> bool {
+                self.log.push("budget");
+                self.case == Event::Deadline
+            }
+            fn pause(&mut self) {
+                self.log.push("sleep");
+                self.ticks += 1;
+                assert!(self.ticks <= 2);
+            }
+            fn join(&mut self) -> Result<Vec<u8>> {
+                self.log.push("join");
+                let mut wire = b"HTTP/2 206\r\nContent-Range: bytes 2-3/4\r\n\r\nc".to_vec();
+                match self.case {
+                    Event::Deadline | Event::Poll | Event::Wait | Event::Wire => {
+                        return Err("reader failed".into());
+                    }
+                    Event::Success | Event::Delayed => wire.push(b'd'),
+                    _ => {}
+                }
+                Ok(wire)
+            }
+            fn deadline_error() -> Self::Fault {
+                DEADLINE.into()
+            }
+        }
+
+        impl Exchange for Script<'_> {
+            type Job = Self;
+            type Response = Response;
+            fn open(self, req: &Request<'_>, window: u64, cap: u64) -> Result<(Self, bool)> {
+                self.log.push("open");
+                assert_eq!(req.origin, Origin::Api);
+                assert_eq!(
+                    (req.url, req.cursor, req.size, req.no_cache),
+                    ("mock", 2, 4, false)
+                );
+                assert_eq!((window, cap), (120, 131075));
+                if self.case == Event::Setup {
+                    return Err("cannot start GitHub asset transport".into());
+                }
+                let bad = self.case == Event::Auth;
+                Ok((self, bad))
+            }
+            fn finish(
+                req: &Request<'_>,
+                wire: Vec<u8>,
+                status: Option<std::process::ExitStatus>,
+            ) -> Result<Option<Response>> {
+                finish_curl(req, wire, status)
+            }
+        }
+
+        #[test]
+        fn transport_joins_before_delivering_the_first_error() {
+            let req = Request {
+                origin: Origin::Api,
+                url: "mock",
+                cursor: 2,
+                size: 4,
+                no_cache: false,
+            };
+            for (case, error, steps) in [
+                (
+                    Event::Deadline,
+                    DEADLINE,
+                    "open/time/stop and wait/budget/join",
+                ),
+                (
+                    Event::Poll,
+                    "mock wait error",
+                    "open/time/reader/poll/stop and wait/join",
+                ),
+                (
+                    Event::Wait,
+                    "wait failed",
+                    "open/time/stop and wait/budget/join",
+                ),
+                (Event::Wire, "reader failed", "open/time/reader/poll/join"),
+                (Event::Setup, "cannot start GitHub asset transport", "open"),
+            ] {
+                let mut log = Vec::new();
+                let err = exchange(
+                    Script {
+                        case,
+                        log: &mut log,
+                        ticks: 0,
+                    },
+                    &req,
+                )
+                .err()
+                .unwrap();
+                assert_eq!(err.to_string(), error);
+                assert_eq!(log.join("/"), steps, "{case:?}");
+            }
+        }
+
+        #[test]
+        fn transport_waits_for_both_handles_and_preserves_resumable_bytes() -> Result<()> {
+            let req = Request {
+                origin: Origin::Api,
+                url: "mock",
+                cursor: 2,
+                size: 4,
+                no_cache: false,
+            };
+            for (case, complete, steps) in [
+                (Event::Success, true, "open/time/reader/poll/join"),
+                (
+                    Event::Delayed,
+                    true,
+                    "open/time/reader/sleep/time/reader/poll/sleep/time/reader/poll/join",
+                ),
+                (Event::Local, false, "open/time/stop and wait/budget/join"),
+                (Event::Auth, false, "open/time/stop and wait/budget/join"),
+            ] {
+                let mut log = Vec::new();
+                let response = exchange(
+                    Script {
+                        case,
+                        log: &mut log,
+                        ticks: 0,
+                    },
+                    &req,
+                )?
+                .unwrap();
+                assert_eq!(log.join("/"), steps, "{case:?}");
+                let mut data = b"ab".to_vec();
+                assert_eq!(append(&mut data, 4, response)?, complete);
+                assert_eq!(
+                    data,
+                    if complete {
+                        b"abcd".to_vec()
+                    } else {
+                        b"abc".to_vec()
+                    }
+                );
+            }
+            Ok(())
         }
 
         #[test]
