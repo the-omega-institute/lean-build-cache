@@ -313,6 +313,18 @@ spec fn hex(s:Seq<u8>,width:nat)->bool{
     s.len()==width && forall|i:int|0<=i<s.len() ==> digit(#[trigger] s[i]) || 97<=s[i]<=102
 }
 trait Document:Wire {
+    spec fn count(&self)->Option<usize>;
+    spec fn array(&self)->Option<&[Self]>;
+    spec fn number(&self)->Option<u64>;
+    spec fn missing_or_null(&self)->bool;
+    spec fn present(&self,key:Name)->bool;
+    spec fn numbered(asset:Name,i:usize)->Name;
+    fn object_len(&self)->(n:Option<usize>) ensures n==self.count();
+    fn items(&self)->(xs:Option<&[Self]>) ensures xs==self.array();
+    fn unsigned(&self)->(n:Option<u64>) ensures n==self.number();
+    fn null(&self)->(b:bool) ensures b==self.missing_or_null();
+    fn has(&self,k:&str)->(b:bool) ensures b==self.present(k@);
+    fn part(asset:&str,i:usize)->(s:String) ensures s@==Self::numbered(asset@,i);
     spec fn rendered(tag:Name,partition:Name,format:Name,execution:Name)->String;
     spec fn suffix(branch:Name,test:Name)->Result<String,Self::Error>;
     fn render(tag:&str,partition:&str,format:&str,execution:&str)->(s:String) ensures s==Self::rendered(tag@,partition@,format@,execution@);
@@ -336,6 +348,12 @@ trait Document:Wire {
 }
 #[cfg(not(verus_keep_ghost))]
 trait Document: Wire {
+    fn object_len(&self) -> Option<usize>;
+    fn items(&self) -> Option<&[Self]>;
+    fn unsigned(&self) -> Option<u64>;
+    fn null(&self) -> bool;
+    fn has(&self, k: &str) -> bool;
+    fn part(asset: &str, i: usize) -> String;
     fn render(tag: &str, partition: &str, format: &str, execution: &str) -> String;
     fn test_suffix(branch: &str, test: &str) -> Result<String, Self::Error>;
     type Month;
@@ -623,6 +641,233 @@ fn manifest_namespace<V: Document>(
     Ok(address)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn digest_text<V:Document>(v:&V)->bool{
+    match v.string(){None=>false,Some(s)=>hex(s.spec_bytes(),64)}
+}
+spec fn size_of_entry<V:Document>(entry:&V,name:Name)->Option<u64>{
+    if entry.count()==Some(3usize) && (match entry.at("name"@).string(){Some(s)=>s@==name,None=>false}) &&
+        digest_text(&entry.at("sha256"@)){
+        entry.at("bytes"@).number()
+    }else{None}
+}
+spec fn sum_parts<V:Document>(rows:Seq<V>,asset:Name,i:nat,total:u64)->Option<u64>
+    decreases rows.len()-i
+{
+    if i>=rows.len(){Some(total)}else{
+        let n=if rows.len()==1{asset}else{V::numbered(asset,i as usize)};
+        match size_of_entry(&rows[i as int],n){
+            None=>None,
+            Some(size)=>if total<=99*1610612736 && 0<size<=1610612736{
+                sum_parts(rows,asset,i+1,(total+size) as u64)
+            }else{None},
+        }
+    }
+}
+spec fn parts_result<V:Document>(manifest:&V,layout:u8)->Result<&[V],V::Error>{
+    let asset=if layout==5{"lean-members"@}else{"lean-build.tgz"@};
+    let invalid=Err(V::message(PARTS@));
+    match manifest.at("parts"@).array(){
+        None=>invalid,
+        Some(rows)=>if !(1<=rows@.len()<=100){invalid}else{
+            match sum_parts(rows@,asset,0,0){
+                None=>invalid,
+                Some(total)=>if manifest.at("archive_bytes"@).number()==Some(total){Ok(rows)}
+                    else{Err(V::message("archive byte count does not match its parts"@))},
+            }
+        },
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==digest_text(value)))]
+fn digest<V: Document>(value: &V) -> bool {
+    match value.as_text() {
+        Some(s) => lowercase_hex(s.as_bytes(), 64),
+        None => false,
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==size_of_entry(entry,name@)))]
+fn entry_size<V: Document>(entry: &V, name: &str) -> Option<u64> {
+    if entry.object_len()? != 3
+        || !text_is(entry.field("name"), name)
+        || !digest(entry.field("sha256"))
+    {
+        return None;
+    }
+    entry.field("bytes").unsigned()
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==parts_result(manifest,layout),out matches Ok(xs) ==> 1<=xs.len()<=100,
+))]
+fn declared_parts<V: Document>(manifest: &V, layout: u8) -> Result<&[V], V::Error> {
+    let asset = if layout == 5 {
+        "lean-members"
+    } else {
+        "lean-build.tgz"
+    };
+    let Some(parts) = manifest.field("parts").items() else {
+        return Err(V::error(PARTS));
+    };
+    if parts.len() == 0 || parts.len() > 100 {
+        return Err(V::error(PARTS));
+    }
+    let mut total = 0u64;
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant 1<=parts.len()<=100,i<=parts.len(),manifest.at("parts"@).array()==Some(parts),
+            asset@==if layout==5{"lean-members"@}else{"lean-build.tgz"@},
+            sum_parts(parts@,asset@,i as nat,total)==sum_parts(parts@,asset@,0,0),
+        decreases parts.len()-i,
+    ))]
+    while i < parts.len() {
+        let name = if parts.len() == 1 {
+            asset.to_owned()
+        } else {
+            V::part(asset, i)
+        };
+        let Some(size) = entry_size(&parts[i], name.as_str()) else {
+            return Err(V::error(PARTS));
+        };
+        let Some(next) = add_part(total, size) else {
+            return Err(V::error(PARTS));
+        };
+        total = next;
+        i += 1;
+    }
+    if manifest.field("archive_bytes").unsigned() != Some(total) {
+        return Err(V::error("archive byte count does not match its parts"));
+    }
+    Ok(parts)
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn volume_result<V:Document>(partition:&str,key:&V,verify:bool,id:&str,m:&V)->Result<(),V::Error>{
+    let raw=m.at("volume_test_id"@);
+    let test=if raw.missing_or_null(){None}else{raw.string()};
+    if !raw.missing_or_null() && test.is_none(){Err(V::message(SCOPE@))}
+    else{match namespace_result(partition,key,verify,id,test,m.at("source_ref"@).string()){
+        Err(e)=>Err(e),
+        Ok(scope)=>{
+            let claimed=match m.at("volume_scope"@).string(){None=>""@,Some(s)=>s@};
+            let bytes=match m.at("archive_bytes"@).number(){None=>0u64,Some(n)=>n};
+            if vstd::utf8::encode_utf8(claimed)==vstd::utf8::encode_utf8(scope) && !m.present("parts"@) && 0<bytes<=100*1610612736 {Ok(())}
+            else{Err(V::message("invalid physical volume namespace or snapshot size"@))}
+        }
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==volume_result(partition,key,verification,id,manifest)))]
+fn check_volume<V: Document>(
+    partition: &str,
+    key: &V,
+    verification: bool,
+    id: &str,
+    manifest: &V,
+) -> Result<(), V::Error> {
+    let raw = manifest.field("volume_test_id");
+    let test = if raw.null() {
+        None
+    } else {
+        let Some(s) = raw.as_text() else {
+            return Err(V::error(SCOPE));
+        };
+        Some(s)
+    };
+    let scope = manifest_namespace(
+        partition,
+        key,
+        verification,
+        id,
+        test,
+        manifest.field("source_ref").as_text(),
+    )?;
+    let claimed = manifest.field("volume_scope").as_text().unwrap_or("");
+    if !physical_volume(
+        claimed.as_bytes(),
+        scope.as_str().as_bytes(),
+        manifest.has("parts"),
+        manifest.field("archive_bytes").unsigned().unwrap_or(0),
+    ) {
+        return Err(V::error(
+            "invalid physical volume namespace or snapshot size",
+        ));
+    }
+    Ok(())
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn valid_index<V:Document>(entry:&V)->bool{
+    match size_of_entry(entry,"index.json.gz"@){Some(n)=>0<n<=32*1024*1024,None=>false}
+}
+spec fn entries_result<'a,V:Document>(manifest:&'a V,layout:u8,partition:&str,key:&V,verify:bool,id:&str)
+    ->Result<Seq<&'a V>,V::Error>{
+    let parts:Result<Seq<&V>,V::Error>=if layout==6{
+        match volume_result(partition,key,verify,id,manifest){Err(e)=>Err(e),Ok(())=>Ok(Seq::empty())}
+    }else{
+        match parts_result(manifest,layout){
+            Err(e)=>Err(e),
+            Ok(xs)=>Ok(xs@.map_values(|v:V|&v)),
+        }
+    };
+    match parts{
+        Err(e)=>Err(e),
+        Ok(rows)=>if layout<5{Ok(rows)}
+        else if !digest_text(&manifest.at("archive_sha256"@)) || !digest_text(&manifest.at("lake_inputs_sha256"@)){
+            Err(V::message("invalid indexed archive or workspace digest"@))
+        }else if !valid_index(&manifest.at("index"@)){
+            Err(V::message("invalid Release index asset"@))
+        }else{Ok(rows.push(&manifest.at("index"@)))},
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    entries_result(manifest,layout,partition,key,verification,id)==match out{Ok(es)=>Ok(es@),Err(e)=>Err(e)},
+    out matches Ok(es) ==> es.len()<=101,
+))]
+fn declared_entries<'a, V: Document>(
+    manifest: &'a V,
+    layout: u8,
+    partition: &str,
+    key: &V,
+    verification: bool,
+    id: &str,
+) -> Result<Vec<&'a V>, V::Error> {
+    let mut entries = Vec::new();
+    if layout == 6 {
+        check_volume(partition, key, verification, id, manifest)?;
+    } else {
+        let parts = declared_parts(manifest, layout)?;
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=parts.len()<=100,entries.len()==i,forall|j:int|0<=j<i ==> *(#[trigger] entries@[j])==parts@[j],
+            decreases parts.len()-i,
+        ))]
+        while i < parts.len() {
+            entries.push(&parts[i]);
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(entries@==parts@.map_values(|v:V|&v)); }
+    }
+    if layout >= 5 {
+        if !digest(manifest.field("archive_sha256"))
+            || !digest(manifest.field("lake_inputs_sha256"))
+        {
+            return Err(V::error("invalid indexed archive or workspace digest"));
+        }
+        let index = manifest.field("index");
+        let Some(n) = entry_size(index, "index.json.gz") else {
+            return Err(V::error("invalid Release index asset"));
+        };
+        if !index_size(n) {
+            return Err(V::error("invalid Release index asset"));
+        }
+        entries.push(index);
+    }
+    Ok(entries)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -658,6 +903,30 @@ pub(crate) mod runtime {
     }
 
     impl Document for Value {
+        // verus-boundary 099d9ad54ea7c8e1bd901179c26f4378ad9a4de8784a79b57519117f961fc3d7 Read the native JSON object length only for the object variant.
+        fn object_len(&self) -> Option<usize> {
+            self.as_object().map(Map::len)
+        }
+        // verus-boundary 1dd61ad074feece22eeb5fc501ba90b3ed4ceca9b095d1ce0deaffac847f67b1 Borrow the native JSON array as an ordered slice.
+        fn items(&self) -> Option<&[Self]> {
+            self.as_array().map(Vec::as_slice)
+        }
+        // verus-boundary 52a254a041c2c451132eded99c41ad347076c87b4d180f69906c398e32bd5afd Use the serde_json unsigned integer projection with its existing type rules.
+        fn unsigned(&self) -> Option<u64> {
+            self.as_u64()
+        }
+        // verus-boundary c86a7a9c5fd1b928e13da44363e94a00394143ec0ca16920bd11971c96c47949 Observe the native JSON null variant.
+        fn null(&self) -> bool {
+            self.is_null()
+        }
+        // verus-boundary 311f291d3d597bafa62db99dfe685d90a099273dd066ad050e4a1c8864eee0cc Observe key presence in serde_json even when the associated value is null.
+        fn has(&self, k: &str) -> bool {
+            self.get(k).is_some()
+        }
+        // verus-boundary b26dd4b50fdf7ebefbe099a04e34095e01827fe215cb89ee79706916bfd16f8a Format the supplied asset and verified zero-based part number with two decimal digits.
+        fn part(asset: &str, i: usize) -> String {
+            format!("{asset}.part-{i:02}")
+        }
         // verus-boundary 841110e4dd50a04184decf015d17f25d0afbe599e0ab062c7080a7ef5d0aff39 Apply the original partition replacement and twelve-character precision with Rust string formatting.
         fn render(stem: &str, partition: &str, format: &str, execution: &str) -> String {
             let partition = partition.replace('/', "-");
@@ -850,104 +1119,6 @@ pub(crate) mod runtime {
     // verus-boundary 7427f3ba684a72163d728c85fd9b3690e7e2d499a948881f07699cca6653edd4 Bind the original serde_json result type to the verified byte decoder.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Value> {
         decode_wire::<Value>(bytes)
-    }
-
-    fn digest(value: &Value) -> bool {
-        value
-            .as_str()
-            .is_some_and(|s| lowercase_hex(s.as_bytes(), 64))
-    }
-
-    fn entry_size(entry: &Value, name: &str) -> Option<u64> {
-        if entry.as_object()?.len() != 3 || entry["name"] != name || !digest(&entry["sha256"]) {
-            return None;
-        }
-        entry["bytes"].as_u64()
-    }
-
-    fn declared_parts(manifest: &Value, layout: u8) -> Result<&[Value]> {
-        let asset = if layout == 5 {
-            "lean-members"
-        } else {
-            "lean-build.tgz"
-        };
-        let parts = manifest["parts"]
-            .as_array()
-            .filter(|parts| (1..=100).contains(&parts.len()))
-            .ok_or(PARTS)?;
-        let mut total = 0;
-        for (i, part) in parts.iter().enumerate() {
-            let name = if parts.len() == 1 {
-                asset.to_owned()
-            } else {
-                format!("{asset}.part-{i:02}")
-            };
-            total = add_part(total, entry_size(part, &name).ok_or(PARTS)?).ok_or(PARTS)?;
-        }
-        if manifest["archive_bytes"].as_u64() != Some(total) {
-            return Err("archive byte count does not match its parts".into());
-        }
-        Ok(parts)
-    }
-
-    fn check_volume(
-        partition: &str,
-        key: &Value,
-        verification: bool,
-        id: &str,
-        manifest: &Value,
-    ) -> Result<()> {
-        let test = match &manifest["volume_test_id"] {
-            Value::Null => None,
-            value => Some(value.as_str().ok_or(SCOPE)?),
-        };
-        let scope = namespace(
-            partition,
-            key,
-            verification,
-            id,
-            test,
-            manifest["source_ref"].as_str(),
-        )?;
-        if !physical_volume(
-            manifest["volume_scope"]
-                .as_str()
-                .unwrap_or_default()
-                .as_bytes(),
-            scope.as_bytes(),
-            manifest.get("parts").is_some(),
-            manifest["archive_bytes"].as_u64().unwrap_or_default(),
-        ) {
-            return Err("invalid physical volume namespace or snapshot size".into());
-        }
-        Ok(())
-    }
-
-    fn declared_entries<'a>(
-        manifest: &'a Value,
-        layout: u8,
-        partition: &str,
-        key: &Value,
-        verification: bool,
-        id: &str,
-    ) -> Result<Vec<&'a Value>> {
-        let mut entries = Vec::new();
-        if layout == 6 {
-            check_volume(partition, key, verification, id, manifest)?;
-        } else {
-            entries.extend(declared_parts(manifest, layout)?);
-        }
-        if layout >= 5 {
-            if !digest(&manifest["archive_sha256"]) || !digest(&manifest["lake_inputs_sha256"]) {
-                return Err("invalid indexed archive or workspace digest".into());
-            }
-            let index = &manifest["index"];
-            if !entry_size(index, "index.json.gz").is_some_and(index_size) {
-                return Err("invalid Release index asset".into());
-            }
-            entries.push(index);
-        }
-        Ok(entries)
     }
 
     fn inventory(metadata: &Value) -> Result<BTreeMap<&str, &Value>> {
@@ -1642,5 +1813,71 @@ mod tests {
                 super::SCOPE
             );
         }
+    }
+
+    #[test]
+    fn parts_reject_first_fault_before_digests_and_index() {
+        let (tag, mut m) = fixture(5);
+        m["parts"][0]["bytes"] = json!(0);
+        m["archive_bytes"] = json!(88);
+        m["archive_sha256"] = Value::Null;
+        m["index"]["bytes"] = json!(0);
+        assert_eq!(check(&tag, &m).unwrap_err().to_string(), super::PARTS);
+        m["parts"][0]["bytes"] = json!(1);
+        assert_eq!(
+            check(&tag, &m).unwrap_err().to_string(),
+            "archive byte count does not match its parts"
+        );
+        m["archive_bytes"] = json!(3);
+        assert_eq!(
+            check(&tag, &m).unwrap_err().to_string(),
+            "invalid indexed archive or workspace digest"
+        );
+        m["archive_sha256"] = json!("f".repeat(64));
+        assert_eq!(
+            check(&tag, &m).unwrap_err().to_string(),
+            "invalid Release index asset"
+        );
+        m["index"]["bytes"] = json!(1);
+        assert_eq!(check(&tag, &m).unwrap(), m);
+        for parts in [
+            json!([]),
+            Value::Null,
+            json!([entry("lean-members.part-00", 3)]),
+            json!([entry("lean-members", 1610612737)]),
+        ] {
+            m["parts"] = parts;
+            assert_eq!(check(&tag, &m).unwrap_err().to_string(), super::PARTS);
+        }
+        m["parts"] = json!([entry("lean-members", 3)]);
+        assert_eq!(check(&tag, &m).unwrap(), m);
+    }
+
+    #[test]
+    fn physical_scope_precedes_workspace_and_index_validation() {
+        let (tag, mut m) = fixture(6);
+        m["volume_test_id"] = json!(true);
+        m["parts"] = Value::Null;
+        m["lake_inputs_sha256"] = Value::Null;
+        m["index"]["bytes"] = json!(0);
+        assert_eq!(check(&tag, &m).unwrap_err().to_string(), super::SCOPE);
+        m["volume_test_id"] = json!(TEST);
+        assert_eq!(
+            check(&tag, &m).unwrap_err().to_string(),
+            "invalid physical volume namespace or snapshot size"
+        );
+        m.as_object_mut().unwrap().remove("parts");
+        assert_eq!(
+            check(&tag, &m).unwrap_err().to_string(),
+            "invalid indexed archive or workspace digest"
+        );
+        m["lake_inputs_sha256"] = json!("a".repeat(64));
+        assert_eq!(
+            check(&tag, &m).unwrap_err().to_string(),
+            "invalid Release index asset"
+        );
+        m["index"]["bytes"] = json!(1);
+        m["archive_bytes"] = json!(161061273600u64);
+        assert_eq!(check(&tag, &m).unwrap(), m);
     }
 }
