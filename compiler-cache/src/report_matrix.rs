@@ -45,6 +45,11 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn decoded(value:Self)->Check<Self,Self::Rows>;
+    fn decode(value:Self)->(r:Check<Self,Self::Rows>) ensures r==Self::decoded(value);
+    spec fn recovery_json(version:Text,source:Text,mathlib:Text,missing:Table<Self>,base:Self,source_only:bool)->Self;
+    fn recovery(version:&str,source:&str,mathlib:&str,missing:&Self::Rows,base:&Self,source_only:bool)->(r:Self)
+        ensures r==Self::recovery_json(version@,source@,mathlib@,Self::table(missing),*base,source_only);
     spec fn object_rows(fields:&Self::Fields)->Table<Self>;
     spec fn rest(it:&Shards<'_>)->Pairs<Self>;
     fn shards(fields:&Self::Fields)->(it:Shards<'_>) ensures
@@ -130,6 +135,15 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn decode(value: Self) -> Check<Self, Self::Rows>;
+    fn recovery(
+        version: &str,
+        source: &str,
+        mathlib: &str,
+        missing: &Self::Rows,
+        base: &Self,
+        source_only: bool,
+    ) -> Self;
     fn shards(fields: &Self::Fields) -> Shards<'_>;
     fn step<'a>(it: &mut Shards<'a>) -> Option<(&'a String, &'a Self)>;
     fn empty() -> Self::Rows;
@@ -461,6 +475,97 @@ fn missing<V: ReportValue>(fields: &V::Fields, confirmed: &V::Rows) -> V::Rows {
     }
 }
 
+const NO_SHARDS: &str = "missing planned shards";
+struct Basis<'a, V> {
+    version: &'a str,
+    source: &'a str,
+    mathlib: &'a str,
+    base: &'a V,
+    checkpoint: &'a V,
+    previous: &'a V,
+    finished: bool,
+    resumed: bool,
+}
+type Evidence<R> = (R, R);
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Observations<V:ReportValue>:Sized{
+    spec fn confirmed(self,rows:Table<V>,report:bool)->(Self,Check<V,V::Rows>);
+    fn confirm(&mut self,rows:&V::Rows,report:bool)->(r:Check<V,V::Rows>)
+        ensures (*final(self),r)==old(self).confirmed(V::table(rows),report);
+    spec fn recovered(self,request:V)->(Self,Check<V,V>);
+    fn recover(&mut self,request:&V)->(r:Check<V,V>)
+        ensures (*final(self),r)==old(self).recovered(*request);
+}
+spec fn observations<V:ReportValue,C:Observations<V>>(c:C,b:&Basis<'_,V>,live:bool,allocation:&V,initial:Evidence<V::Rows>)
+    ->(C,Check<V,Evidence<V::Rows>>){
+    if !live{(c,Ok(initial))}
+    else{match allocation.at("shards"@).object(){
+        None=>(c,Err(V::error(NO_SHARDS@))),
+        Some(fields)=>{
+            let xs=planned::<V>(fields);
+            let candidates=candidates_for(xs,b.resumed,b.checkpoint,b.previous,Map::empty());
+            let (c,result)=c.confirmed(candidates,true);
+            match result {
+                Err(e)=>(c,Err(e)),
+                Ok(rows)=>{
+                    let missing=missing_from::<V>(xs,&rows,Map::empty());
+                    if missing.is_empty(){(c,Ok((rows,initial.1)))}
+                    else{
+                        let request=V::recovery_json(b.version@,b.source@,b.mathlib@,missing,
+                            *b.base.at("version"@),b.finished || b.resumed);
+                        let (c,response)=c.recovered(request);
+                        (c,match response {
+                            Err(e)=>Err(e),
+                            Ok(data)=>match V::decoded(data){Err(e)=>Err(e),Ok(partials)=>Ok((rows,partials))}
+                        })
+                    }
+                }
+            }
+        }
+    }}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Observations<V: ReportValue> {
+    fn confirm(&mut self, rows: &V::Rows, report: bool) -> Check<V, V::Rows>;
+    fn recover(&mut self, request: &V) -> Check<V, V>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(c),r)==observations(*old(c),b,live,allocation,initial)
+))]
+fn observe_rows<V: ReportValue, C: Observations<V>>(
+    c: &mut C,
+    b: &Basis<'_, V>,
+    live: bool,
+    allocation: &V,
+    initial: Evidence<V::Rows>,
+) -> Check<V, Evidence<V::Rows>> {
+    if !live {
+        return Ok(initial);
+    }
+    let Some(fields) = allocation.field("shards").fields() else {
+        return Err(V::failure(NO_SHARDS));
+    };
+    let candidates = candidates(fields, b.resumed, b.checkpoint, b.previous);
+    let confirmed = c.confirm(&candidates, true)?;
+    let missing = missing::<V>(fields, &confirmed);
+    let partials = if V::is_empty_table(&missing) {
+        initial.1
+    } else {
+        let recovery = V::recovery(
+            b.version,
+            b.source,
+            b.mathlib,
+            &missing,
+            b.base.field("version"),
+            !historical_scan(b.finished, b.resumed),
+        );
+        V::decode(c.recover(&recovery)?)?
+    };
+    Ok((confirmed, partials))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -493,6 +598,22 @@ pub mod runtime {
     }
 
     impl ReportValue for Value {
+        // verus-boundary 211b64b90135a84bd6ec568cef687aec0224e46e9e3d16ae022c3eea75797c4e Decode the returned JSON table with serde_json, retaining its conversion diagnostic.
+        fn decode(value: Self) -> Result<Rows> {
+            serde_json::from_value(value).map_err(Into::into)
+        }
+        // verus-boundary bcb5516c767040f30dab1681ee7eb203f1f6d97eddd87fbd00ebe2c06165a4f5 Serialize the recovery request with the original schema, field names and order.
+        fn recovery(
+            version: &str,
+            source: &str,
+            mathlib: &str,
+            missing: &Rows,
+            base: &Self,
+            source_only: bool,
+        ) -> Self {
+            json!({"schema":"lean-module-shards-v1","version":version,"kind":"report",
+        "source":source,"mathlib":mathlib,"shards":missing,"base_version":base,"source_only":source_only})
+        }
         // verus-boundary eb2daad09f6607151fbea5f7c23853816d26bbb58cbadbf5bbb98d1a11dac13a Borrow the native JSON map iterator in serialization order.
         fn shards(fields: &Self::Fields) -> Shards<'_> {
             fields.iter()
@@ -598,6 +719,17 @@ pub mod runtime {
         }
     }
 
+    struct Native;
+    impl Observations<Value> for Native {
+        // verus-boundary 2918d4f8896268b43797424eb1f07ced36f2c15850321f061e7ab20b79c34a31 Forward the candidate rows and the report flag to the release confirmation operation.
+        fn confirm(&mut self, rows: &Rows, report: bool) -> Result<Rows> {
+            crate::module_promotion::runtime::confirmed_rows(rows, report)
+        }
+        // verus-boundary 78fc5591241b7ffbeff3fa27ee1f57d2bb3a43bb71e48021f133e29d4818b717 Forward the exact recovery document to the existing release reader.
+        fn recover(&mut self, request: &Value) -> Result<Value> {
+            crate::module_promotion::runtime::recover_rows(request)
+        }
+    }
     fn compose(req: Request, live: bool) -> Result<Value> {
         let Request {
             source,
@@ -609,8 +741,8 @@ pub mod runtime {
             mut targets,
             base,
             checkpoint,
-            mut confirmed,
-            mut partials,
+            confirmed,
+            partials,
         } = req;
         let (version, finished, resumed) =
             begin(workers, capacity, &source, &base, &targets, &checkpoint)?;
@@ -624,21 +756,23 @@ pub mod runtime {
             "compiler_index":compiler_index,"capacity":capacity,"workers":workers,"targets":targets,"previous":previous});
         let mut request = restore(resumed, request, &checkpoint, &base, &version)?;
         let mut allocation = bind_report(request.clone())?;
-        if live {
-            use crate::module_promotion::runtime::{confirmed_rows, recover_rows};
-            let planned = allocation["shards"]
-                .as_object()
-                .ok_or("missing planned shards")?;
-            let candidates = candidates(planned, resumed, &checkpoint, &previous);
-            confirmed = confirmed_rows(&candidates, true)?;
-            let missing = missing::<Value>(planned, &confirmed);
-            if !Value::is_empty_table(&missing) {
-                let recovery = json!({"schema":"lean-module-shards-v1","version":version,"kind":"report",
-                    "source":source,"mathlib":mathlib,"shards":missing,"base_version":base["version"],
-                    "source_only":!historical_scan(finished,resumed)});
-                partials = serde_json::from_value(recover_rows(&recovery)?)?;
-            }
-        }
+        let basis = Basis {
+            version: &version,
+            source: &source,
+            mathlib: &mathlib,
+            base: &base,
+            checkpoint: &checkpoint,
+            previous: &previous,
+            finished,
+            resumed,
+        };
+        let (confirmed, partials) = observe_rows(
+            &mut Native,
+            &basis,
+            live,
+            &allocation,
+            (confirmed, partials),
+        )?;
         let mut inherited = Rows::new();
         let mut groups = Rows::new();
         let mut saved = Rows::new();
@@ -1158,6 +1292,131 @@ pub mod runtime {
                 missing::<Value>(fields, &confirmed),
                 Rows::from([("B".into(), shard.clone()), ("C".into(), shard)])
             );
+        }
+        #[derive(Default)]
+        struct Reads {
+            confirmed: Rows,
+            fail: Option<&'static str>,
+            reply: Value,
+            calls: Vec<Value>,
+        }
+        impl Observations<Value> for Reads {
+            fn confirm(&mut self, rows: &Rows, report: bool) -> Result<Rows> {
+                self.calls.push(json!(["confirm", rows, report]));
+                if self.fail == Some("confirm") {
+                    return Err("confirmation failed".into());
+                }
+                Ok(self.confirmed.clone())
+            }
+            fn recover(&mut self, request: &Value) -> Result<Value> {
+                self.calls.push(json!(["recover", request]));
+                if self.fail == Some("recover") {
+                    return Err("recovery failed".into());
+                }
+                Ok(self.reply.clone())
+            }
+        }
+        fn basis<'a>(previous: &'a Value) -> Basis<'a, Value> {
+            Basis {
+                version: "tag",
+                source: "src",
+                mathlib: "m",
+                base: &Value::Null,
+                checkpoint: &Value::Null,
+                previous,
+                finished: false,
+                resumed: false,
+            }
+        }
+        #[test]
+        fn live_recovery_uses_only_missing_shards_and_scans_history_only_for_new_layouts() {
+            let (row, shard) = receipt();
+            let previous = json!({"A":row});
+            let allocation = json!({"shards":{"A":shard,"B":shard}});
+            for (finished, resumed, only) in [
+                (false, false, false),
+                (true, false, true),
+                (false, true, true),
+            ] {
+                let b = Basis {
+                    finished,
+                    resumed,
+                    ..basis(&previous)
+                };
+                let mut reads = Reads {
+                    confirmed: Rows::from([("A".into(), row.clone())]),
+                    reply: json!({"B":row}),
+                    ..Reads::default()
+                };
+                let (confirmed, partials) =
+                    observe_rows(&mut reads, &b, true, &allocation, Default::default()).unwrap();
+                assert_eq!(confirmed, reads.confirmed);
+                assert_eq!(partials, Rows::from([("B".into(), row.clone())]));
+                assert_eq!(
+                    reads.calls,
+                    [
+                        json!(["confirm",{"A":row},true]),
+                        json!(["recover",{
+            "schema":"lean-module-shards-v1","version":"tag","kind":"report","source":"src","mathlib":"m",
+            "shards":{"B":shard},"base_version":null,"source_only":only}])
+                    ]
+                );
+            }
+        }
+        #[test]
+        fn explicit_observations_skip_reads_and_complete_confirmation_keeps_the_supplied_partials()
+        {
+            let (row, shard) = receipt();
+            let previous = json!({"A":row});
+            let b = basis(&previous);
+            let initial = (Rows::new(), Rows::from([("B".into(), shard.clone())]));
+            let mut reads = Reads {
+                confirmed: Rows::from([("A".into(), row)]),
+                ..Reads::default()
+            };
+            assert_eq!(
+                observe_rows(&mut reads, &b, false, &Value::Null, initial.clone()).unwrap(),
+                initial
+            );
+            assert!(reads.calls.is_empty());
+            let result = observe_rows(
+                &mut reads,
+                &b,
+                true,
+                &json!({"shards":{"A":shard}}),
+                initial.clone(),
+            )
+            .unwrap();
+            assert_eq!(result, (reads.confirmed, initial.1));
+            assert_eq!(reads.calls, [json!(["confirm", previous, true])]);
+        }
+        #[test]
+        fn live_observation_stops_at_shape_confirmation_recovery_or_decode_error() {
+            let (_, shard) = receipt();
+            let b = basis(&Value::Null);
+            let allocation = json!({"shards":{"A":shard}});
+            let mut reads = Reads::default();
+            assert_eq!(
+                observe_rows(&mut reads, &b, true, &Value::Null, Default::default())
+                    .unwrap_err()
+                    .to_string(),
+                "missing planned shards"
+            );
+            assert!(reads.calls.is_empty());
+            for (fail, expected, n) in [
+                (Some("confirm"), "confirmation failed", 1),
+                (Some("recover"), "recovery failed", 2),
+                (None, "invalid type: null", 2),
+            ] {
+                let mut reads = Reads {
+                    fail,
+                    ..Reads::default()
+                };
+                let err = observe_rows(&mut reads, &b, true, &allocation, Default::default())
+                    .unwrap_err();
+                assert!(err.to_string().starts_with(expected), "{err}");
+                assert_eq!(reads.calls.len(), n);
+            }
         }
     }
 }
