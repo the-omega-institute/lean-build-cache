@@ -361,6 +361,12 @@
             "compiler_keys::runtime::keyed_targets_keep_eight_fields_original_import_order_and_single_package_load",
             "compiler_keys::runtime::keyed_targets_stop_on_first_environment_graph_or_native_input_error",
             "compiler_keys::runtime::keyed_targets_preserve_package_projection_header_and_file_error_order",
+            "compiler_keys::runtime::certified_checks_first_lock_before_receipt_and_marker",
+            "compiler_keys::runtime::certified_validates_every_matching_requirement_and_optional_git",
+            "compiler_keys::runtime::package_load_preserves_directory_dsl_priority_and_first_io_error",
+            "compiler_keys::runtime::package_load_rejects_bad_arrays_missing_names_then_sorted_duplicates",
+            "compiler_keys::runtime::package_load_hashes_original_lock_subsets_and_preserves_requirement_order",
+            "compiler_keys::runtime::host_environment_maps_only_macos_and_preserves_refusals",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
             "--exact"
