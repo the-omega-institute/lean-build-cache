@@ -668,6 +668,62 @@ fn derive<V: Request, S: Sources<V>>(s: &mut S, data: &V, interface: &S::Dir) ->
     Ok(V::finish(domain.as_str(), &targets))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Console<V:Request>:Sources<V>{
+    type Arg;
+    type Path;
+    spec fn directory(p:&Self::Path)->&Self::Dir;
+    fn path(p:&Self::Path)->(d:&Self::Dir) ensures d==Self::directory(p);
+    spec fn observed_graph(self,args:Seq<Self::Arg>)->(Self,Read<V,(V,Self::Path)>);
+    fn read(&mut self,args:&[Self::Arg])->(r:Read<V,(V,Self::Path)>)
+        ensures (*final(self),r)==old(self).observed_graph(args@);
+    spec fn printed(self,v:V)->Self;
+    fn stdout(&mut self,v:V) ensures *final(self)==old(self).printed(v);
+    spec fn diagnostic(self,prefix:Text,e:V::Fault)->Self;
+    fn stderr(&mut self,prefix:&str,e:V::Fault) ensures *final(self)==old(self).diagnostic(prefix@,e);
+}
+spec fn dispatched<V:Request,S:Console<V>>(s:S,args:Seq<S::Arg>)->(S,u8){
+    let (s,g)=s.observed_graph(args);
+    let (s,r)=match g{
+        Err(e)=>(s,Err(e)),
+        Ok((data,path))=>calculated::<V,S>(s,&data,S::directory(&path)),
+    };
+    match r{
+        Ok(v)=>(s.printed(v),0u8),
+        Err(e)=>(s.diagnostic("legacy checkpoint keys: "@,e),1u8),
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Console<V: Request>: Sources<V> {
+    type Arg;
+    type Path;
+    fn path(p: &Self::Path) -> &Self::Dir;
+    fn read(&mut self, args: &[Self::Arg]) -> Read<V, (V, Self::Path)>;
+    fn stdout(&mut self, v: V);
+    fn stderr(&mut self, prefix: &str, e: V::Fault);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures (*final(s),code)==dispatched::<V,S>(*old(s),args@)))]
+fn run<V: Request, S: Console<V>>(s: &mut S, args: &[S::Arg]) -> u8 {
+    let result = match s.read(args) {
+        Ok((data, path)) => derive(s, &data, S::path(&path)),
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(v) => {
+            s.stdout(v);
+            0
+        }
+        Err(e) => {
+            s.stderr("legacy checkpoint keys: ", e);
+            1
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -715,17 +771,9 @@ pub(crate) mod runtime {
         super::derive(&mut Native, data, interface)
     }
 
+    // verus-boundary a1e8b24867585d513932f42f18d05fae8c18e8752c50fe3fd7a9d60bf511ffef Bind the original arguments and output streams and convert the verified status byte to ExitCode.
     pub fn run(args: &[OsString]) -> ExitCode {
-        match graph(args).and_then(|(data, interface)| derive(&data, &interface)) {
-            Ok(result) => {
-                println!("{result}");
-                ExitCode::SUCCESS
-            }
-            Err(error) => {
-                eprintln!("legacy checkpoint keys: {error}");
-                ExitCode::FAILURE
-            }
-        }
+        ExitCode::from(super::run::<Value, _>(&mut Native, args))
     }
     impl Config for Value {
         // verus-boundary 2d69ef5107ea16c36efe665b121156af533876f3c9ac08abb4100f72cd4dc2fe Construct the same ordered Rust map for locks and configurations.
@@ -859,11 +907,35 @@ pub(crate) mod runtime {
             json!({"domain":domain,"targets":t})
         }
     }
+    impl Console<Value> for Native {
+        type Arg = OsString;
+        type Path = std::path::PathBuf;
+        // verus-boundary b745194a9586616b0956be2f9302c1d965e7bf6e8755cdcaba6f2211b9400af1 Borrow the original interface directory returned by the source graph.
+        fn path(p: &Self::Path) -> &Path {
+            p.as_path()
+        }
+        // verus-boundary adb17bb88bc72d4da15f009bcd95c4558c97623809f863047c1b86aea0d4eba8 Forward the original native arguments unchanged to the registered graph reader.
+        fn read(&mut self, args: &[OsString]) -> Result<(Value, Self::Path)> {
+            graph(args)
+        }
+        // verus-boundary 2fa45ab9dbf79d5db644ea31e97b8bb64407d06737974f16b17b1f9e415f7b43 Write the supplied JSON value and one newline to the original standard output.
+        fn stdout(&mut self, v: Value) {
+            println!("{v}");
+        }
+        // verus-boundary 7b9f64fd209b6a697b7653af540ed8eccad453215c10c5bebcfc67b77fe104eb Write the supplied prefix and error followed by one newline on standard error.
+        fn stderr(&mut self, prefix: &str, e: Box<dyn std::error::Error>) {
+            eprintln!("{prefix}{e}");
+        }
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         #[derive(Default)]
         struct Mock {
+            args: Vec<OsString>,
+            out: String,
+            err: String,
             reads: Vec<String>,
             fault: &'static str,
             parts: Vec<String>,
@@ -1300,6 +1372,58 @@ pub(crate) mod runtime {
             assert_eq!(io.reads.last().unwrap(), "source B.lean");
             let result = calculate(&mut workspace(), &json!({"graph":{}})).unwrap();
             assert_eq!(result["targets"], json!({}));
+        }
+        impl Console<Value> for Mock {
+            type Arg = OsString;
+            type Path = std::path::PathBuf;
+            fn path(p: &Self::Path) -> &Path {
+                p.as_path()
+            }
+            fn read(&mut self, args: &[OsString]) -> Result<(Value, Self::Path)> {
+                self.args = args.to_vec();
+                self.record("graph")?;
+                Ok((request(), "api".into()))
+            }
+            fn stdout(&mut self, v: Value) {
+                self.out.push_str(&format!("{v}\n"));
+            }
+            fn stderr(&mut self, prefix: &str, e: Box<dyn std::error::Error>) {
+                self.err.push_str(&format!("{prefix}{e}\n"));
+            }
+        }
+        #[test]
+        fn run_preserves_arguments_output_and_exit_status() {
+            let mut io = workspace();
+            let args = ["arg with spaces", "", "trailing"].map(OsString::from);
+            assert_eq!(super::super::run::<Value, _>(&mut io, &args), 0);
+            assert_eq!(io.args, args);
+            let mut reference = workspace();
+            let data = calculate(&mut reference, &request()).unwrap();
+            assert_eq!(io.out, format!("{data}\n"));
+            assert!(io.err.is_empty());
+            assert_eq!(io.reads[0], "graph");
+            assert_eq!(io.reads[1..], reference.reads);
+        }
+        #[test]
+        fn run_prints_only_the_first_graph_package_or_source_failure() {
+            for fault in [
+                "graph",
+                "authorize",
+                "lean Reg",
+                "source C.lean",
+                "source A.lean",
+            ] {
+                let mut io = workspace();
+                io.fault = fault;
+                assert_eq!(super::super::run::<Value, _>(&mut io, &[]), 1);
+                assert!(io.out.is_empty());
+                assert_eq!(io.err, format!("legacy checkpoint keys: failed {fault}\n"));
+                assert_eq!(io.reads.first().unwrap(), "graph");
+                assert_eq!(io.reads.last().unwrap(), fault);
+                if fault == "graph" {
+                    assert_eq!(io.reads, ["graph"]);
+                }
+            }
         }
     }
 }
