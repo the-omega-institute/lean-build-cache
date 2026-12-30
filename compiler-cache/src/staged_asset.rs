@@ -80,9 +80,214 @@ fn retry_seconds(attempt: u8) -> u8 {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+const BAD_LENGTH: &str = "Release asset Content-Length mismatch";
+const OVERSIZE: &str = "Release asset exceeded requested length";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Fragment:Sized {
+    type Fault;
+    spec fn code(&self)->u16;
+    spec fn field(&self,name:Seq<char>)->Option<&str>;
+    spec fn bytes(&self)->Seq<u8>;
+    spec fn formatted(cursor:u64,end:u64,total:u64)->Seq<char>;
+    spec fn number(value:Seq<char>)->Option<u64>;
+    spec fn range_error(code:u16)->Self::Fault;
+    spec fn error(message:Seq<char>)->Self::Fault;
+    fn status(&self)->(status:u16) ensures status==self.code();
+    fn header<'a>(&'a self,name:&str)->(out:Option<&'a str>) ensures out==self.field(name@);
+    fn body(self)->(out:Vec<u8>) ensures out@==self.bytes();
+    fn range(cursor:u64,end:u64,size:u64)->(s:String) ensures s@==Self::formatted(cursor,end,size);
+    fn parse_length(s:&str)->(out:Option<u64>) ensures out==Self::number(s@);
+    fn mismatch(status:u16)->(e:Self::Fault) ensures e==Self::range_error(status);
+    fn failure(reason:&'static str)->(e:Self::Fault) ensures e==Self::error(reason@);
+}
+
+spec fn numeric(bytes:Seq<u8>)->bool{
+    1<=bytes.len()<=18 && forall|i:int|0<=i<bytes.len() ==> 48<=(#[trigger] bytes[i])<=57
+}
+spec fn correct_range<R:Fragment>(reply:&R,cursor:u64,size:u64)->bool{
+    if cursor==0 { reply.code()==200 && reply.field("content-range"@) is None }
+    else {reply.code()==206 && match reply.field("content-range"@){
+        None=>false,Some(value)=>value@==R::formatted(cursor,(size-1) as u64,size),
+    }}
+}
+spec fn length_ok<R:Fragment>(reply:&R,remaining:u64)->bool{
+    match reply.field("content-length"@){
+        None=>true,
+        Some(v)=>numeric(v.spec_bytes()) && R::number(v@)==Some(remaining)
+    }
+}
+spec fn joined<R:Fragment>(prefix:Seq<u8>,size:u64,reply:&R)->(Seq<u8>,Result<bool,R::Fault>){
+    let cursor=prefix.len() as u64;
+    let left=(size-cursor) as u64;
+    if !correct_range(reply,cursor,size){(prefix,Err(R::range_error(reply.code())))}
+    else if !length_ok(reply,left){(prefix,Err(R::error(BAD_LENGTH@)))}
+    else if reply.bytes().len()>left{(prefix,Err(R::error(OVERSIZE@)))}
+    else {(prefix+reply.bytes(),Ok(prefix.len()+reply.bytes().len()==size))}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Fragment: Sized {
+    type Fault;
+    fn status(&self) -> u16;
+    fn header<'a>(&'a self, name: &str) -> Option<&'a str>;
+    fn body(self) -> Vec<u8>;
+    fn range(cursor: u64, end: u64, size: u64) -> String;
+    fn parse_length(s: &str) -> Option<u64>;
+    fn mismatch(status: u16) -> Self::Fault;
+    fn failure(reason: &'static str) -> Self::Fault;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==numeric(bytes@)))]
+fn decimal_header(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 18 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=bytes.len(),1<=bytes.len()<=18,
+            forall|j:int|0<=j<i ==> 48<=(#[trigger] bytes@[j])<=57,
+        decreases bytes.len()-i,
+    ))]
+    while i < bytes.len() {
+        if bytes[i] < b'0' || bytes[i] > b'9' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>requires cursor<size, ensures ok==correct_range(reply,cursor,size)))]
+fn range_ok<R: Fragment>(reply: &R, cursor: u64, size: u64) -> bool {
+    let header = reply.header("content-range");
+    let matches = if cursor == 0 {
+        header.is_none()
+    } else {
+        let expected = R::range(cursor, size - 1, size);
+        match header {
+            Some(value) => value == expected.as_str(),
+            None => false,
+        }
+    };
+    valid_range(cursor != 0, reply.status(), matches)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires old(data)@.len()<size<=134217728,
+    ensures (final(data)@,out)==joined(old(data)@,size,&reply),
+        final(data)@.len()<=size,
+        out is Err ==> final(data)@==old(data)@,
+        out is Ok ==> final(data)@==old(data)@+reply.bytes() && out->Ok_0==(final(data)@.len()==size),
+))]
+fn append<R: Fragment>(data: &mut Vec<u8>, size: u64, reply: R) -> Result<bool, R::Fault> {
+    let cursor = data.len() as u64;
+    if !range_ok(&reply, cursor, size) {
+        return Err(R::mismatch(reply.status()));
+    }
+    let remaining = size - cursor;
+    if let Some(value) = reply.header("content-length") {
+        if !decimal_header(value.as_bytes()) || R::parse_length(value) != Some(remaining) {
+            return Err(R::failure(BAD_LENGTH));
+        }
+    }
+    let body = reply.body();
+    if body.len() as u64 > remaining {
+        return Err(R::failure(OVERSIZE));
+    }
+    if data.is_empty() {
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(data@+body@==body@);}
+        *data = body;
+    } else {
+        data.extend_from_slice(&body);
+    }
+    Ok(data.len() as u64 == size)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait WireResponse:Fragment{
+    spec fn empty_body(self)->Self;
+    fn clear_body(self)->(out:Self)
+        ensures out==self.empty_body(),out.code()==self.code(),out.bytes().len()==0;
+    fn body_length(&self)->(len:usize) ensures len==self.bytes().len();
+}
+
+spec fn finished<R:WireResponse>(public:bool,signed:bool,remaining:u64,wire_len:u64,reply:Result<R,R::Fault>,code:Option<i32>,success:bool)->Result<Option<R>,R::Fault>{
+    let capped=wire_len>remaining+131072;
+    match reply {
+        Err(_)=>if capped{Err(R::error(OVERSIZE@))}else{Ok(None)},
+        Ok(r)=>{
+            let status=r.code();
+            let only_head=(signed && status==618 && code==Some(18)) ||
+                (public && (status==403 || status==404) && capped &&
+                 (code==Some(0) || code==Some(18) || code==Some(23)));
+            if only_head{Ok(Some(r.empty_body()))}
+            else if capped{Err(R::error(OVERSIZE@))}
+            else if success || (status==200 || status==206) && r.bytes().len()<remaining{Ok(Some(r))}
+            else{Ok(None)}
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait WireResponse: Fragment {
+    fn clear_body(self) -> Self;
+    fn body_length(&self) -> usize;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(limit=>requires remaining<=134217728,ensures limit==remaining+131072))]
+fn wire_limit(remaining: u64) -> u64 {
+    remaining + 128 * 1024
+}
+
+// The bounded reader permits one extra byte to distinguish truncation from
+// a response exactly at the cap. A failed process can supply only a partial body.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires remaining<=134217728,
+    ensures out==finished(public,signed,remaining,wire_len,parsed,code,success),
+))]
+fn finish_response<R: WireResponse>(
+    public: bool,
+    signed: bool,
+    remaining: u64,
+    wire_len: u64,
+    parsed: Result<R, R::Fault>,
+    code: Option<i32>,
+    success: bool,
+) -> Result<Option<R>, R::Fault> {
+    let capped = wire_len > wire_limit(remaining);
+    let Ok(reply) = parsed else {
+        if capped {
+            return Err(R::failure(OVERSIZE));
+        }
+        return Ok(None);
+    };
+    if let Some(exit) = code {
+        if headers_only(public, signed, reply.status(), exit, capped) {
+            return Ok(Some(reply.clear_body()));
+        }
+    }
+    if capped {
+        return Err(R::failure(OVERSIZE));
+    }
+    if !success && (!matches!(reply.status(), 200 | 206) || reply.body_length() as u64 >= remaining)
+    {
+        return Ok(None);
+    }
+    Ok(Some(reply))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{Action, authorize, headers_only, retry_seconds, route, valid_range};
+    use super::{Action, Fragment, WireResponse, append, authorize, finish_response, retry_seconds, route, wire_limit};
+    #[cfg(test)]
+    use super::headers_only;
     use crate::catalog_rate::runtime::retry_delay;
     use crate::catalog_transport::runtime::{Response, parse};
     use serde_json::Value;
@@ -310,7 +515,7 @@ pub(crate) mod runtime {
             .spawn()
             .map_err(|_| "cannot start GitHub asset transport")?;
         let remaining = req.size - req.cursor;
-        let limit = remaining + 128 * 1024;
+        let limit = wire_limit(remaining);
         let stdout = child.stdout.take().expect("piped curl output");
         let input = child.stdin.take();
         let authorization = input.map(|mut pipe| writeln!(pipe, "Authorization: Bearer {token}"));
@@ -339,45 +544,33 @@ pub(crate) mod runtime {
         finish_curl(req, wire, status)
     }
 
+    impl WireResponse for Response {
+        // verus-boundary cffcd3fed5be6fa700c8239c5c9f811fa9f380dcf45b70422044504f5f769dda Clear the native byte vector, retaining transport status and headers.
+        fn clear_body(mut self) -> Self {
+            self.body.clear();
+            self
+        }
+        // verus-boundary 4df2f064fef27d702d50c50c04b4722418fb95e2982e74e5bd5aec6bed6af9f3 Observe the native response byte count without consuming it.
+        fn body_length(&self) -> usize {
+            self.body.len()
+        }
+    }
+
+    // verus-boundary daf50c7ab3dc8515a021bcf57d359063342e876292b5bc81465f638576206368 Pass parser output, native exit code and wire length to the verified response decision.
     fn finish_curl(
         req: &Request<'_>,
         wire: Vec<u8>,
         status: Option<std::process::ExitStatus>,
     ) -> Result<Option<Response>> {
-        let remaining = req.size - req.cursor;
-        let limit = remaining + 128 * 1024;
-        let capped = wire.len() as u64 > limit;
-        let Ok(mut reply) = parse_asset(wire, req.origin) else {
-            if capped {
-                return Err("Release asset exceeded requested length".into());
-            }
-            return Ok(None);
-        };
-        // Curl may report a partial transfer (18) or a closed output pipe
-        // (23) when the bounded reader discards a large public error page.
-        if status.and_then(|s| s.code()).is_some_and(|exit| {
-            headers_only(
-                req.origin == Origin::Public,
-                req.origin == Origin::Signed,
-                reply.status,
-                exit,
-                capped,
-            )
-        }) {
-            reply.body.clear();
-            return Ok(Some(reply));
-        }
-        if capped {
-            return Err("Release asset exceeded requested length".into());
-        }
-        // curl reports short reads as nonzero. Retain only a partial body
-        // whose status and range will still be checked before advancing.
-        if !status.is_some_and(|s| s.success())
-            && (!matches!(reply.status, 200 | 206) || reply.body.len() as u64 >= remaining)
-        {
-            return Ok(None);
-        }
-        Ok(Some(reply))
+        finish_response(
+            req.origin == Origin::Public,
+            req.origin == Origin::Signed,
+            req.size - req.cursor,
+            wire.len() as u64,
+            parse_asset(wire, req.origin),
+            status.and_then(|s| s.code()),
+            status.is_some_and(|s| s.success()),
+        )
     }
 
     fn request(
@@ -420,34 +613,36 @@ pub(crate) mod runtime {
         unreachable!()
     }
 
-    fn append(data: &mut Vec<u8>, size: u64, reply: Response) -> Result<bool> {
-        let cursor = data.len() as u64;
-        let expected = (cursor != 0).then(|| format!("bytes {cursor}-{}/{size}", size - 1));
-        if !valid_range(
-            cursor != 0,
-            reply.status,
-            reply.headers.get("content-range") == expected.as_ref(),
-        ) {
-            return Err(format!("Release asset range mismatch (HTTP {})", reply.status).into());
+    impl Fragment for Response {
+        type Fault = Box<dyn Error>;
+        // verus-boundary 0570bfe355ab7df93f771b204d3e690d82108f450a5cb7343ebec14f75bc4cae Expose the transport status parsed by the catalog reader.
+        fn status(&self) -> u16 {
+            self.status
         }
-        let remaining = size - cursor;
-        if let Some(value) = reply.headers.get("content-length") {
-            if !(1..=18).contains(&value.len())
-                || !value.bytes().all(|b| b.is_ascii_digit())
-                || value.parse::<u64>().ok() != Some(remaining)
-            {
-                return Err("Release asset Content-Length mismatch".into());
-            }
+        // verus-boundary a74e72afe180a36091f863ba7d23ec0a76ed9a70e9f52f829da85e5ffabe5154 Borrow a native BTreeMap header by its normalized key.
+        fn header<'a>(&'a self, name: &str) -> Option<&'a str> {
+            self.headers.get(name).map(String::as_str)
         }
-        if reply.body.len() as u64 > remaining {
-            return Err("Release asset exceeded requested length".into());
+        // verus-boundary e1d9d97466cd3e22a56b4f3c47c1af99f84e2e6a2a913ead2e371b815b27c684 Move the native response body without copying.
+        fn body(self) -> Vec<u8> {
+            self.body
         }
-        if data.is_empty() {
-            *data = reply.body;
-        } else {
-            data.extend_from_slice(&reply.body);
+        // verus-boundary 63baef5245eb643a7c3bb8200038e2a0255dc4be5ea99832b379906071701d24 Format the HTTP byte range with the supplied start, inclusive end and total.
+        fn range(cursor: u64, end: u64, size: u64) -> String {
+            format!("bytes {cursor}-{end}/{size}")
         }
-        Ok(data.len() as u64 == size)
+        // verus-boundary 76af92995ff7e5cd59ba556e06fde7df0fe85eb8edea350b52460a1c7ec40435 Use the standard unsigned decimal parser on the screened Content-Length string.
+        fn parse_length(s: &str) -> Option<u64> {
+            s.parse::<u64>().ok()
+        }
+        // verus-boundary 2582cbdc69a5cd459b6a3056e67b275687918f5a719fb7abe5ddd826b27816a4 Format the existing range diagnostic with the observed status.
+        fn mismatch(status: u16) -> Self::Fault {
+            format!("Release asset range mismatch (HTTP {status})").into()
+        }
+        // verus-boundary 398a3d548fe0284af2cbb40240d3d3a3d23e96ad5bad4fd51adc427aeeb9861b Convert the supplied static diagnostic into the transport error type.
+        fn failure(reason: &'static str) -> Self::Fault {
+            reason.into()
+        }
     }
 
     fn transfer(
@@ -581,6 +776,102 @@ pub(crate) mod runtime {
                     .collect(),
                 body: body.to_vec(),
             }
+        }
+
+        #[test]
+        fn resumes_only_with_matching_headers_and_preserves_first_error() -> Result<()> {
+            let mut data = Vec::new();
+            assert!(!append(
+                &mut data,
+                4,
+                reply(200, &[("content-length", "000000000000000004")], b"ab")
+            )?);
+            let range = ("content-range", "bytes 2-3/4");
+            for invalid in ["", "+2", " 2", "2 ", "2a", "２", "0000000000000000002", "3"] {
+                let err = append(
+                    &mut data,
+                    4,
+                    reply(206, &[range, ("content-length", invalid)], b"cde"),
+                )
+                .unwrap_err();
+                assert_eq!(
+                    err.to_string(),
+                    "Release asset Content-Length mismatch",
+                    "{invalid}"
+                );
+                assert_eq!(data, b"ab");
+            }
+            let err = append(
+                &mut data,
+                4,
+                reply(200, &[range, ("content-length", "3")], b"cde"),
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), "Release asset range mismatch (HTTP 200)");
+            assert_eq!(data, b"ab");
+            assert!(!append(
+                &mut data,
+                4,
+                reply(206, &[range, ("content-length", "2")], b"")
+            )?);
+            assert_eq!(data, b"ab");
+            assert!(append(&mut data, 4, reply(206, &[range], b"cd"))?);
+            assert_eq!(data, b"abcd");
+            Ok(())
+        }
+
+        #[test]
+        fn wire_cap_and_failed_transfer_never_accept_a_complete_body() -> Result<()> {
+            use std::os::unix::process::ExitStatusExt;
+            let exit = |code| Some(std::process::ExitStatus::from_raw(code << 8));
+            let mut req = Request {
+                origin: Origin::Public,
+                url: "https://github.com/o/r/releases/download/tag/index.json",
+                cursor: 2,
+                size: 4,
+                no_cache: false,
+            };
+            let mut malformed = vec![b'x'; 131074];
+            assert!(finish_curl(&req, malformed.clone(), exit(0))?.is_none());
+            malformed.push(b'x');
+            assert_eq!(
+                finish_curl(&req, malformed, exit(0))
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "Release asset exceeded requested length"
+            );
+            let wire = b"HTTP/2 206\r\nContent-Range: bytes 2-3/4\r\n\r\ncd";
+            for failure in [None, exit(18), exit(23)] {
+                assert!(finish_curl(&req, wire.to_vec(), failure)?.is_none());
+                let partial = finish_curl(&req, wire[..wire.len() - 1].to_vec(), failure)?.unwrap();
+                let mut data = b"ab".to_vec();
+                assert!(!append(&mut data, 4, partial)?);
+                assert_eq!(data, b"abc");
+            }
+            assert_eq!(
+                finish_curl(&req, wire.to_vec(), exit(0))?.unwrap().body,
+                b"cd"
+            );
+            let mut denied = b"HTTP/2 403\r\nX: limit\r\n\r\n".to_vec();
+            denied.resize(131074, b'x');
+            assert!(finish_curl(&req, denied.clone(), exit(18))?.is_none());
+            denied.push(b'x');
+            for code in [0, 18, 23] {
+                let head = finish_curl(&req, denied.clone(), exit(code))?.unwrap();
+                assert_eq!(head.status, 403);
+                assert_eq!(head.headers["x"], "limit");
+                assert!(head.body.is_empty());
+            }
+            req.origin = Origin::Api;
+            assert_eq!(
+                finish_curl(&req, denied, exit(23))
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "Release asset exceeded requested length"
+            );
+            Ok(())
         }
 
         #[test]
