@@ -23,6 +23,45 @@ fn propagate(direct: bool, dependency: bool) -> bool {
     direct || dependency
 }
 
+use crate::staged_compiler::IndexFields;
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match row.at(k@).as_name() {
+        None => out matches Err(message) && message@ == "missing "@ + k@,
+        Some(s) => out == Ok(s),
+    },
+))]
+fn field<'a, V: IndexFields>(row: &'a V, k: &str) -> Result<&'a str, String> {
+    match row.text_field(k) {
+        Some(s) => Ok(s),
+        None => {
+            let mut message = String::new();
+            message.push_str("missing ");
+            message.push_str(k);
+            Err(message)
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match row.at("version"@).as_name() {
+        None => out matches Err(e) && e@ == "missing "@ + "version"@,
+        Some(tag) => match row.at("asset"@).as_name() {
+            None => out matches Err(e) && e@ == "missing "@ + "asset"@,
+            Some(asset) => out matches Ok(key) && key@ == tag@ + "/"@ + asset@,
+        },
+    },
+))]
+fn address<V: IndexFields>(row: &V) -> Result<String, String> {
+    let version = field(row, "version")?;
+    let asset = field(row, "asset")?;
+    let mut key = String::new();
+    key.push_str(version);
+    key.push_str("/");
+    key.push_str(asset);
+    Ok(key)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -52,17 +91,6 @@ pub mod runtime {
         plan: Value,
         base: Value,
         modules: Rows,
-    }
-
-    fn field<'a>(row: &'a Value, k: &str) -> Result<&'a str> {
-        row[k].as_str().ok_or_else(|| format!("missing {k}").into())
-    }
-    fn address(row: &Value) -> Result<String> {
-        Ok(format!(
-            "{}/{}",
-            field(row, "version")?,
-            field(row, "asset")?
-        ))
     }
 
     fn dependencies(targets: &Rows, modules: &Rows) -> Result<(Graph, Names, Names)> {
@@ -143,6 +171,7 @@ pub mod runtime {
 
     struct Scratch(PathBuf);
     impl Drop for Scratch {
+        // verus-boundary d95ef87b26a3a2c072150e1a4f9996f7c3335e62fce947c0982d0e6598c2d654 Ask the OS to delete the private selection directory on scope exit, including the error path. Drop cannot return cleanup errors.
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
@@ -205,6 +234,7 @@ pub mod runtime {
         Ok(records)
     }
 
+    // verus-boundary 38cd47bc87342cbe1294fcbd061b9b7d477879284283a226f5b2c58a8220b7c1 Decode serde_json module rows, preserving the original deserialization error, and pass the typed request to select.
     pub(crate) fn selection(plan: Value, base: Value, modules: &Value) -> Result<Value> {
         select(Request {
             plan,
@@ -332,17 +362,79 @@ pub mod runtime {
         )
     }
 
+    // verus-boundary 959660ae247d7c7370ce3b5f0b000f92e40822749046c162571f3b8bd3d71ede Connect native file reads and strict serde request decoding to select and the verified worker result handler with selection-specific streams.
     pub fn run(path: &OsStr) -> ExitCode {
         let request = || -> Result<Value> { select(serde_json::from_slice(&fs::read(path)?)?) };
-        match request() {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("compiler selection: {e}");
-                ExitCode::FAILURE
-            }
+        ExitCode::from(crate::compiler_workers::finish(
+            request(),
+            |value| println!("{value}"),
+            |err| eprintln!("compiler selection: {err}"),
+        ))
+    }
+
+    #[test]
+    fn address_requires_version_before_asset_and_keeps_literal_paths() {
+        for invalid in [json!(null), json!({}), json!({"version":0,"asset":2})] {
+            assert_eq!(address(&invalid).unwrap_err(), "missing version");
         }
+        assert_eq!(
+            address(&json!({"version":"v","asset":false})).unwrap_err(),
+            "missing asset"
+        );
+        assert_eq!(
+            field(&json!({"sha256":[]}), "sha256").unwrap_err(),
+            "missing sha256"
+        );
+        for (tag, asset, want) in [
+            ("", "", "/"),
+            ("v/a", "/β", "v/a//β"),
+            ("cache 版本", "1/2.tar.gz", "cache 版本/1/2.tar.gz"),
+        ] {
+            assert_eq!(
+                address(&json!({"version":tag,"asset":asset})).unwrap(),
+                want
+            );
+        }
+    }
+
+    #[test]
+    fn selection_keeps_empty_plan_and_decodes_modules_before_plan_validation() -> Result<()> {
+        let plan = json!({"kind":"compiler","targets":{},"inherited":{},"extra":"preserved"});
+        assert_eq!(
+            selection(plan.clone(), Value::Null, &json!({}))?,
+            json!({"plan":plan,"seeds":{"owners":{},"rows":{}},"cold":[],"graph":{},"basis":[],"foundation":[]})
+        );
+        let bad = selection(json!({}), Value::Null, &json!(null)).unwrap_err();
+        assert!(bad.is::<serde_json::Error>());
+        assert_eq!(
+            selection(json!({}), Value::Null, &json!({}))
+                .unwrap_err()
+                .to_string(),
+            "expected current compiler plan"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selection_cli_rejects_invalid_requests_and_cleans_its_scratch_directory() -> Result<()> {
+        let dir = env::temp_dir().join(format!(
+            "compiler-selection-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let scratch = Scratch(dir.clone());
+        let path = scratch.0.join("input.json");
+        assert_eq!(run(path.as_os_str()), ExitCode::FAILURE);
+        fs::write(&path, b"{")?;
+        assert_eq!(run(path.as_os_str()), ExitCode::FAILURE);
+        let mut req = json!({"plan":{"kind":"compiler","targets":{},"inherited":{}},"base":null,"modules":{},"extra":true});
+        fs::write(&path, serde_json::to_vec(&req)?)?;
+        assert_eq!(run(path.as_os_str()), ExitCode::FAILURE);
+        req.as_object_mut().unwrap().remove("extra");
+        fs::write(&path, serde_json::to_vec(&req)?)?;
+        assert_eq!(run(path.as_os_str()), ExitCode::SUCCESS);
+        drop(scratch);
+        assert!(!dir.try_exists()?);
+        Ok(())
     }
 }
