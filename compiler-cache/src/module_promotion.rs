@@ -13410,6 +13410,338 @@ fn collect_release_splits<V: SplitCleanup + for<'a> Selection<'a>, I: SplitSourc
     }
 }
 
+// A bad owner anywhere in the index must fail before the first Release read.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn shard_groups<'a,V:ReleaseRow>(
+    report:bool,groups:OwnerRows<'a,V>,left:ManifestRows<'a,V>,
+)->RestoreResult<V,OwnerRows<'a,V>> decreases left.len(){
+    if left.len()==0{Ok(groups)}
+    else{match left[0].1.at("version"@).as_name(){
+        None=>Err(V::diagnostic("invalid version"@)),
+        Some(owner)=>if !physical_tag(owner.spec_bytes(),report){
+            Err(V::diagnostic("invalid module cache release tag"@))
+        }else{shard_groups(report,with_receipt(groups,owner,left[0]),left.drop_first())},
+    }}
+}
+
+spec fn index_groups<'a,V:Selection<'a>>(index:&'a V,report:bool)->RestoreResult<V,OwnerRows<'a,V>>{
+    match index.at("shards"@).selected_rows(){
+        None=>Err(V::diagnostic("missing index shards"@)),
+        Some(rows)=>shard_groups(report,Map::empty(),rows),
+    }
+}
+
+spec fn public_owner<V:ReleaseRow>(release:&V,owner:&str)->bool{
+    &&& release.at("tag_name"@).as_name() matches Some(tag) && tag@==owner@
+    &&& release.at("draft"@).shape()==JsonShape::Bool(false)
+    &&& release.at("prerelease"@).shape()==JsonShape::Bool(false)
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    index_groups(index,report)==match out{Err(e)=>Err(e),Ok(groups)=>Ok(grouped_receipts(groups))},
+))]
+fn group_index_shards<'a, V: Selection<'a> + ConfirmationRows<'a>>(
+    index: &'a V, report: bool,
+) -> RestoreResult<V, ReceiptGroups<'a, V>> {
+    let mut groups = ReceiptGroups::new();
+    let Some(mut rows) = index.get_field("shards").selected_entries() else {
+        return Err(V::problem("missing index shards"));
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(grouped_receipts(groups)==Map::empty()); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant index_groups(index,report)==shard_groups(report,grouped_receipts(groups),V::unread(&rows)),
+        decreases V::unread(&rows).len(),
+    ))]
+    loop {
+        let Some((name, row)) = V::next_selected(&mut rows) else { return Ok(groups) };
+        let Some(owner) = row.text_field("version") else { return Err(V::problem("invalid version")) };
+        if !shard_owner(owner, report) {
+            return Err(V::problem("invalid module cache release tag"));
+        }
+        V::group_receipt(&mut groups, owner, name, row);
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==public_owner(release,owner)))]
+fn regular_shard_owner<V: ReleaseRow>(release: &V, owner: &str) -> bool {
+    let draft = match release.get_field("draft").json_shape() { JsonShape::Bool(b) => Some(b), _ => None };
+    let prerelease = match release.get_field("prerelease").json_shape() { JsonShape::Bool(b) => Some(b), _ => None };
+    regular_release(
+        matches!(release.text_field("tag_name"), Some(s) if s == owner),
+        draft,
+        prerelease,
+    )
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn shard_status<V:ReleaseRow>(asset:Option<&V>,row:&V,digest:&str)->u8{
+    match asset{
+        None=>0,
+        Some(v)=>if {
+            &&& v.at("state"@).as_name() matches Some(s) && s@=="uploaded"@
+            &&& v.at("size"@).equal_json(row.at("bytes"@))
+            &&& archive_hex(digest) && digest_field_matches(v.at("digest"@).as_name(),digest)
+        }{1}else{2},
+    }
+}
+
+spec fn shard_label<V:ReleaseRow>(asset:&V,row:&V,pending:Map<u64,V>)
+    ->(Map<u64,V>,RestoreResult<V,()>){
+    match row.at("fingerprint"@).as_name(){
+        None=>(pending,Err(V::diagnostic("invalid fingerprint"@))),
+        Some(fp)=>if marked_asset(asset,fp.spec_bytes()){pending_asset(pending,asset)}
+            else{(pending,Ok(()))},
+    }
+}
+
+type Confirmation<V> = (Map<u64,V>,Seq<u8>,RestoreResult<V,()>);
+
+spec fn staged_shard<V:StageItem+RestoreJson>(
+    catalog:UnitItems<V>,row:&V,audit:bool,pending:Map<u64,V>,statuses:Seq<u8>,
+)->Confirmation<V>{
+    match row.at("sha256"@).as_name(){
+        None=>(pending,statuses,Err(V::diagnostic("invalid sha256"@))),
+        Some(digest)=>if row.byte_count().is_none(){
+            (pending,statuses,Err(V::diagnostic("invalid shard size"@)))
+        }else{match row.at("asset"@).as_name(){
+            None=>(pending,statuses,Err(V::diagnostic("invalid asset"@))),
+            Some(name)=>{
+                let asset=stage_named(catalog,name@);
+                let status=shard_status(asset,row,digest);
+                let (next,result)=if !audit && status==1{shard_label(asset.unwrap(),row,pending)}
+                    else{(pending,Ok(()))};
+                (next,statuses.push(status),result)
+            },
+        }},
+    }
+}
+
+spec fn staged_rows<V:StageItem+RestoreJson>(
+    catalog:UnitItems<V>,left:ManifestRows<V>,audit:bool,pending:Map<u64,V>,statuses:Seq<u8>,
+)->Confirmation<V> decreases left.len(){
+    if left.len()==0{(pending,statuses,Ok(()))}
+    else{match staged_shard(catalog,left[0].1,audit,pending,statuses){
+        (p,s,Err(e))=>(p,s,Err(e)),
+        (p,s,Ok(()))=>staged_rows(catalog,left.drop_first(),audit,p,s),
+    }}
+}
+}
+
+// Checking as_u64 first makes the original numeric comparison equivalent to
+// JSON equality. An absent size cannot confirm a zero-byte shard.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (final(pending)@,final(statuses)@,out)==staged_shard(
+        V::ordered_assets(catalog),row,audit,old(pending)@,old(statuses)@),
+))]
+fn inspect_index_shard<V: StageItem + RestoreJson + SplitCleanup>(
+    catalog: &UnitAssets<V>, row: &V, audit: bool, pending: &mut PendingLabels<V>, statuses: &mut Vec<u8>,
+) -> RestoreResult<V, ()> {
+    let Some(digest) = row.text_field("sha256") else { return Err(V::problem("invalid sha256")) };
+    if row.archive_size().is_none() {
+        return Err(V::problem("invalid shard size"));
+    }
+    let Some(name) = row.text_field("asset") else { return Err(V::problem("invalid asset")) };
+    let asset = V::by_name(catalog, name);
+    let (uploaded, same_size) = match asset {
+        None => (false, false),
+        Some(a) => (matches!(a.text_field("state"), Some(s) if s == "uploaded"), a.same_size(row)),
+    };
+    let same_digest = lowercase_hex(digest.as_bytes(), 64) && match asset {
+        None => false,
+        Some(a) => shard_digest(a.text_field("digest"), digest),
+    };
+    let status = crate::staged_compiler::confirmation(asset.is_some(), uploaded, same_size, same_digest);
+    statuses.push(status);
+    if !audit && status == 1 {
+        let item = asset.unwrap();
+        let Some(fp) = row.text_field("fingerprint") else { return Err(V::problem("invalid fingerprint")) };
+        if temporary_label(label(item).as_bytes(), fp.as_bytes(), uploaded, status == 1) {
+            remember_asset(pending, item)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (final(pending)@,final(statuses)@,out)==staged_rows(
+        V::ordered_assets(catalog),entries@,audit,old(pending)@,old(statuses)@),
+))]
+fn inspect_owner_rows<V: StageItem + RestoreJson + SplitCleanup>(
+    catalog: &UnitAssets<V>, entries: &[(&String, &V)], audit: bool,
+    pending: &mut PendingLabels<V>, statuses: &mut Vec<u8>,
+) -> RestoreResult<V, ()> {
+    let mut rest = entries;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant staged_rows(V::ordered_assets(catalog),entries@,audit,old(pending)@,old(statuses)@)
+            ==staged_rows(V::ordered_assets(catalog),rest@,audit,pending@,statuses@),
+        decreases rest.len(),
+    ))]
+    while !rest.is_empty() {
+        inspect_index_shard(catalog, rest[0].1, audit, pending, statuses)?;
+        rest = &rest[1..];
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ShardIo<V:ReleaseRow>:Sized {
+    spec fn required_tag(self,tag:PathText)->(Self,RestoreResult<V,V>);
+    spec fn gathered(self,index:&V,release:&V,rows:Map<u64,V>)->CleanupResult<V,Self>;
+    fn shard_release(&mut self,tag:&str)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).required_tag(tag@);
+    fn gather_splits(&mut self,index:&V,release:&V,pending:&mut PendingLabels<V>)
+        ->(r:RestoreResult<V,()>)
+        ensures (*final(self),(final(pending)@,r))==old(self).gathered(index,release,old(pending)@);
+}
+
+spec fn inspected_release<V:StageItem+RestoreJson,I:ShardIo<V>>(
+    io:I,index:&V,release:&V,owner:&str,entries:ManifestRows<V>,audit:bool,
+    pending:Map<u64,V>,statuses:Seq<u8>,
+)->(I,Confirmation<V>){
+    match release.indexed(){
+        Err(e)=>(io,(pending,statuses,Err(e))),
+        Ok(catalog)=>match staged_rows(catalog,entries,audit,pending,statuses){
+            (p,s,Err(e))=>(io,(p,s,Err(e))),
+            (p,s,Ok(()))=>if audit{(io,(p,s,Ok(())))}
+            else{match index.at("version"@).as_name(){
+                None=>(io,(p,s,Err(V::diagnostic("invalid version"@)))),
+                Some(root)=>if owner@==root@{(io,(p,s,Ok(())))}
+                else{
+                    let (next,(after,r))=io.gathered(index,release,p);
+                    (next,(after,s,r))
+                }
+            }}
+        },
+    }
+}
+
+spec fn inspected_owner<V:StageItem+RestoreJson,I:ShardIo<V>>(
+    io:I,index:&V,primary:&V,owner:&str,entries:ManifestRows<V>,audit:bool,
+    pending:Map<u64,V>,statuses:Seq<u8>,
+)->(I,Confirmation<V>){
+    match index.at("version"@).as_name(){
+        None=>(io,(pending,statuses,Err(V::diagnostic("invalid version"@)))),
+        Some(root)=>if owner@==root@{
+            inspected_release(io,index,primary,owner,entries,audit,pending,statuses)
+        }else{match io.required_tag(owner@){
+            (a,Err(e))=>(a,(pending,statuses,Err(e))),
+            (a,Ok(other))=>if !public_owner(&other,owner){
+                (a,(pending,statuses,Err(V::diagnostic("invalid shard owner"@))))
+            }else{inspected_release(a,index,&other,owner,entries,audit,pending,statuses)},
+        }},
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ShardIo<V: ReleaseRow> {
+    fn shard_release(&mut self, tag: &str) -> RestoreResult<V, V>;
+    fn gather_splits(
+        &mut self, index: &V, release: &V, pending: &mut PendingLabels<V>,
+    ) -> RestoreResult<V, ()>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),(final(pending)@,final(statuses)@,out))==
+        inspected_owner(*old(io),index,primary,owner,entries@,audit,old(pending)@,old(statuses)@),
+))]
+fn inspect_shard_owner<V: StageItem + RestoreJson + SplitCleanup, I: ShardIo<V>>(
+    io: &mut I, index: &V, primary: &V, owner: &str, entries: &[(&String, &V)],
+    audit: bool, pending: &mut PendingLabels<V>, statuses: &mut Vec<u8>,
+) -> RestoreResult<V, ()> {
+    let Some(root) = index.text_field("version") else { return Err(V::problem("invalid version")) };
+    let other;
+    let release = if owner == root {
+        primary
+    } else {
+        other = io.shard_release(owner)?;
+        if !regular_shard_owner(&other, owner) {
+            return Err(V::problem("invalid shard owner"));
+        }
+        &other
+    };
+    let catalog = release.unit_assets()?;
+    inspect_owner_rows(&catalog, entries, audit, pending, statuses)?;
+    if !audit {
+        let Some(version) = index.text_field("version") else { return Err(V::problem("invalid version")) };
+        if owner != version {
+            io.gather_splits(index, release, pending)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type ShardCheck<V,I> = (I,RestoreResult<V,Map<u64,V>>);
+
+spec fn inspected_owners<V:StageItem+RestoreJson,I:ShardIo<V>>(
+    io:I,index:&V,primary:&V,audit:bool,owners:ReceiptOrder<V>,pending:Map<u64,V>,statuses:Seq<u8>,
+)->ShardCheck<V,I> decreases owners.len(){
+    if owners.len()==0{
+        if !(forall|i:int| 0<=i<statuses.len() ==> (#[trigger] statuses[i])==1){
+            (io,Err(V::diagnostic("staged module index references an unavailable shard"@)))
+        }else if audit{(io,Ok(pending))}
+        else{match io.gathered(index,primary,pending){
+            (a,(_,Err(e)))=>(a,Err(e)),
+            (a,(p,Ok(())))=>(a,Ok(p)),
+        }}
+    }else{
+        let (owner,entries)=owners[0];
+        match inspected_owner(io,index,primary,owner,entries@,audit,pending,statuses){
+            (a,(_,_,Err(e)))=>(a,Err(e)),
+            (a,(p,s,Ok(())))=>inspected_owners(a,index,primary,audit,owners.drop_first(),p,s),
+        }
+    }
+}
+
+spec fn shard_check<'a,V:StageItem+Selection<'a>+ConfirmationRows<'a>,I:ShardIo<V>>(
+    io:I,index:&'a V,primary:&V,report:bool,audit:bool,
+)->ShardCheck<V,I>{
+    match index_groups(index,report){
+        Err(e)=>(io,Err(e)),
+        Ok(groups)=>inspected_owners(io,index,primary,audit,V::in_owner_order(groups),Map::empty(),Seq::empty()),
+    }
+}
+}
+
+// An unavailable shard is reported only after the other owners have been
+// inspected. The primary split labels come last, even with no primary rows.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    shard_check(*old(io),index,primary,report,audit)==
+        (*final(io),match out{Err(e)=>Err(e),Ok(labels)=>Ok(labels@)}),
+))]
+fn inspect_index_shards<'a, V: StageItem + SplitCleanup + Selection<'a> + ConfirmationRows<'a>, I: ShardIo<V>>(
+    io: &mut I, index: &'a V, primary: &V, report: bool, audit: bool,
+) -> RestoreResult<V, PendingLabels<V>> {
+    let mut pending = PendingLabels::new();
+    let groups = group_index_shards(index, report)?;
+    let mut statuses = Vec::new();
+    let mut owners = V::receipt_owners(groups);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant shard_check(*old(io),index,primary,report,audit)==
+            inspected_owners(*io,index,primary,audit,V::pending_owners(&owners),pending@,statuses@),
+        decreases V::pending_owners(&owners).len(),
+    ))]
+    loop {
+        let Some((owner, rows)) = V::take_owner(&mut owners) else {
+            if !all_confirmed(&statuses) {
+                return Err(V::problem("staged module index references an unavailable shard"));
+            }
+            if !audit {
+                io.gather_splits(index, primary, &mut pending)?;
+            }
+            return Ok(pending);
+        };
+        inspect_shard_owner(io, index, primary, owner, &rows, audit, &mut pending, &mut statuses)?;
+    }
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -14214,7 +14546,6 @@ pub mod runtime {
     use crate::publication_policy::{
         Release, addressed_tag, commit_id, release_matches, verified_index,
     };
-    use crate::staged_compiler::confirmation;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
     use std::{
@@ -14358,73 +14689,271 @@ pub mod runtime {
         )
     }
 
+    impl ShardIo<Value> for UnitReceipts {
+        // verus-boundary 9ed5fe45c01f360a9fb21315e0dff05dde3543c6be68db8aba4c0e99efe94e3d Use the original required release lookup and its unmodified errors.
+        fn shard_release(&mut self, tag: &str) -> Result<Value> {
+            self.require_release(tag)
+        }
+
+        // verus-boundary 05d6b23280062c3b9ec6e715d6bbce1092908c7bac0955dfcc585f8bfd1605d9 Forward the current pending map to collect_splits for the specified release.
+        fn gather_splits(
+            &mut self,
+            index: &Value,
+            release: &Value,
+            pending: &mut PendingLabels<Value>,
+        ) -> Result<()> {
+            collect_splits(index, release, pending)
+        }
+    }
+
+    // verus-boundary 6411156eda0aa309adf5fcb4ce28c2923665b0fd13ac6d6a3a6de73f86672d11 Supply the native release client and JSON rows to inspect_index_shards.
     fn check_shards(
         index: &Value,
         primary: &Value,
         report: bool,
         audit: bool,
     ) -> Result<BTreeMap<u64, Value>> {
-        let mut pending = BTreeMap::new();
-        let mut groups: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
-        for row in index["shards"]
-            .as_object()
-            .ok_or("missing index shards")?
-            .values()
-        {
-            let owner = field(row, "version")?;
-            if !shard_owner(owner, report) {
-                return Err("invalid module cache release tag".into());
-            }
-            groups.entry(owner).or_default().push(row);
+        inspect_index_shards(&mut UnitReceipts, index, primary, report, audit)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct ShardProbe {
+        pages: BTreeMap<String, Result<Value>>,
+        calls: Vec<String>,
+        fail: Option<String>,
+    }
+    #[cfg(test)]
+    impl ShardProbe {
+        fn tag(ch: &str) -> String {
+            format!("lean-modules-{}", ch.repeat(40))
         }
-        let mut statuses = Vec::new();
-        for (owner, rows) in groups {
-            let other;
-            let release = if owner == field(index, "version")? {
-                primary
-            } else {
-                other = get(&format!("releases/tags/{owner}"))?;
-                if !regular(&other, owner) {
-                    return Err("invalid shard owner".into());
-                }
-                &other
+        fn row(tag: &str) -> Value {
+            json!({"version":tag,"bytes":0,"asset":"file","sha256":"a".repeat(64),"fingerprint":"f".repeat(64)})
+        }
+        fn page(tag: &str, id: u64) -> Value {
+            json!({"tag_name":tag,"prerelease":false,"draft":false,"assets":[{
+        "id":id,"state":"uploaded","name":"file","size":0,"label":"f".repeat(64),"digest":format!("sha256:{}","a".repeat(64))}]})
+        }
+    }
+    #[cfg(test)]
+    impl ShardIo<Value> for ShardProbe {
+        fn shard_release(&mut self, tag: &str) -> Result<Value> {
+            self.calls.push(format!("get {tag}"));
+            self.pages.remove(tag).unwrap()
+        }
+        fn gather_splits(
+            &mut self,
+            index: &Value,
+            release: &Value,
+            pending: &mut PendingLabels<Value>,
+        ) -> Result<()> {
+            assert!(index["shards"].is_object());
+            let tag = field(release, "tag_name")?;
+            self.calls.push(format!(
+                "split {tag} {:?}",
+                pending.keys().collect::<Vec<_>>()
+            ));
+            if self.fail.as_deref() == Some(tag) {
+                return Err("split".into());
+            }
+            pending.insert(9, json!(tag));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn worker_archive_check_shards_owner_order_and_audit() -> Result<()> {
+        let (a, b, c) = (
+            ShardProbe::tag("a"),
+            ShardProbe::tag("b"),
+            ShardProbe::tag("c"),
+        );
+        let index = json!({"version":b,"shards":{"A":ShardProbe::row(&c),"B":ShardProbe::row(&a),"C":ShardProbe::row(&b),"D":ShardProbe::row(&a)}});
+        let primary = ShardProbe::page(&b, 2);
+        let setup = || {
+            let mut io = ShardProbe::default();
+            for (name, id) in [(&a, 1), (&c, 3)] {
+                io.pages
+                    .insert(name.clone(), Ok(ShardProbe::page(name, id)));
+            }
+            io
+        };
+        let mut io = setup();
+        let pending = inspect_index_shards(&mut io, &index, &primary, false, false)?;
+        assert_eq!(
+            io.calls,
+            [
+                format!("get {a}"),
+                format!("split {a} [1]"),
+                format!("get {c}"),
+                format!("split {c} [1, 2, 3, 9]"),
+                format!("split {b} [1, 2, 3, 9]")
+            ]
+        );
+        assert_eq!(pending.len(), 4);
+        assert_eq!(pending[&9], b);
+        let mut audit = index.clone();
+        audit["shards"]["C"]["fingerprint"] = Value::Null;
+        let mut io = setup();
+        assert!(inspect_index_shards(&mut io, &audit, &primary, false, true)?.is_empty());
+        assert_eq!(io.calls, [format!("get {a}"), format!("get {c}")]);
+        let mut io = setup();
+        assert_eq!(
+            inspect_index_shards(&mut io, &json!({"shards":{}}), &primary, false, false)?[&9],
+            b
+        );
+        assert_eq!(io.calls, [format!("split {b} []")]);
+        let report = format!("{b}-report");
+        let index = json!({"version":report,"shards":{"A":ShardProbe::row(&report)}});
+        let mut io = ShardProbe::default();
+        assert!(
+            inspect_index_shards(&mut io, &index, &ShardProbe::page(&report, 1), true, true)?
+                .is_empty()
+        );
+        assert!(io.calls.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_check_shards_owner_and_release_failures() {
+        let (a, b) = (ShardProbe::tag("a"), ShardProbe::tag("b"));
+        let index = json!({"version":b,"shards":{"A":ShardProbe::row(&a),"B":ShardProbe::row(&a)}});
+        let mut io = ShardProbe::default();
+        let err = |io: &mut ShardProbe, plan: &Value| {
+            inspect_index_shards(io, plan, &Value::Null, false, false)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(err(&mut io, &Value::Null), "missing index shards");
+        let mut invalid = index.clone();
+        invalid["version"] = Value::Null;
+        assert_eq!(err(&mut io, &invalid), "invalid version");
+        for (owner, want) in [
+            (Value::Null, "invalid version"),
+            (
+                json!(format!("{a}-part-1")),
+                "invalid module cache release tag",
+            ),
+        ] {
+            let mut bad = index.clone();
+            bad["shards"]["B"]["version"] = owner;
+            assert_eq!(err(&mut io, &bad), want);
+        }
+        assert!(io.calls.is_empty());
+        io.pages.insert(a.clone(), Err("lookup".into()));
+        assert_eq!(err(&mut io, &index), "lookup");
+        for (k, v, want) in [
+            ("draft", Value::Null, "invalid shard owner"),
+            ("prerelease", json!(true), "invalid shard owner"),
+            ("tag_name", json!(b), "invalid shard owner"),
+            ("assets", Value::Null, "missing release assets"),
+            (
+                "assets",
+                json!([{"name":"x"},{"name":"x"}]),
+                "duplicate release asset",
+            ),
+        ] {
+            let mut bad = ShardProbe::page(&a, 1);
+            bad[k] = v;
+            io.pages.insert(a.clone(), Ok(bad));
+            assert_eq!(err(&mut io, &index), want);
+        }
+        assert_eq!(io.calls, vec![format!("get {a}"); 6]);
+    }
+
+    #[test]
+    fn worker_archive_check_shards_deferred_status_and_first_error() {
+        let (a, b, c) = (
+            ShardProbe::tag("a"),
+            ShardProbe::tag("b"),
+            ShardProbe::tag("c"),
+        );
+        let mut index = json!({"version":b,"shards":{"A":ShardProbe::row(&c),"B":ShardProbe::row(&a),"C":ShardProbe::row(&a)}});
+        index["shards"]["B"]["asset"] = json!("missing");
+        let check = |index: &Value, fail: Option<String>, calls: usize, expected: &str| {
+            let mut io = ShardProbe {
+                fail,
+                ..Default::default()
             };
-            let catalog = assets(release)?;
-            for row in rows {
-                let digest = field(row, "sha256")?;
-                let size = row["bytes"].as_u64().ok_or("invalid shard size")?;
-                let asset = catalog.get(field(row, "asset")?);
-                let status = confirmation(
-                    asset.is_some(),
-                    asset.is_some_and(|a| a["state"] == "uploaded"),
-                    asset.is_some_and(|a| a["size"] == size),
-                    lowercase_hex(digest.as_bytes(), 64)
-                        && asset.is_some_and(|a| a["digest"] == format!("sha256:{digest}")),
-                );
-                statuses.push(status);
-                if !audit && status == 1 {
-                    let asset = asset.unwrap();
-                    if temporary_label(
-                        label(*asset).as_bytes(),
-                        field(row, "fingerprint")?.as_bytes(),
-                        asset["state"] == "uploaded",
-                        status == 1,
-                    ) {
-                        pending.insert(identifier(asset)?, (*asset).clone());
-                    }
-                }
-            }
-            if !audit && owner != field(index, "version")? {
-                collect_splits(index, release, &mut pending)?;
-            }
+            io.pages.insert(a.clone(), Ok(ShardProbe::page(&a, 1)));
+            io.pages.insert(c.clone(), Ok(ShardProbe::page(&c, 3)));
+            assert_eq!(
+                inspect_index_shards(&mut io, index, &ShardProbe::page(&b, 2), false, false)
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+            assert_eq!(io.calls.len(), calls);
+        };
+        check(
+            &index,
+            None,
+            4,
+            "staged module index references an unavailable shard",
+        );
+        check(&index, Some(c.clone()), 4, "split");
+        index["shards"]["A"]["fingerprint"] = Value::Null;
+        check(&index, None, 3, "invalid fingerprint");
+        index["shards"]["C"]["bytes"] = Value::Null;
+        check(&index, None, 1, "invalid shard size");
+        index["shards"]["B"]["sha256"] = Value::Null;
+        check(&index, None, 1, "invalid sha256");
+        index["shards"]["B"] = ShardProbe::row(&a);
+        index["shards"]["C"] = ShardProbe::row(&a);
+        index["shards"]["A"] = ShardProbe::row(&c);
+        check(&index, Some(b.clone()), 5, "split");
+    }
+
+    #[test]
+    fn worker_archive_check_shards_bytes_and_labels() -> Result<()> {
+        let row = ShardProbe::row("owner");
+        let page = ShardProbe::page("owner", 7);
+        let inspect = |row: &Value, page: &Value, want: &str, status: &[u8], selected: bool| {
+            let mut pending = BTreeMap::new();
+            let mut seen = Vec::new();
+            let result =
+                inspect_index_shard(&assets(page).unwrap(), row, false, &mut pending, &mut seen);
+            assert_eq!(
+                result.err().map(|e| e.to_string()).unwrap_or_default(),
+                want
+            );
+            assert_eq!(seen, status);
+            assert_eq!(!pending.is_empty(), selected);
+        };
+        inspect(&row, &page, "", &[1], true);
+        let mut missing = row.clone();
+        missing["asset"] = json!("other");
+        missing["fingerprint"] = Value::Null;
+        inspect(&missing, &page, "", &[0], false);
+        missing["asset"] = Value::Null;
+        inspect(&missing, &page, "invalid asset", &[], false);
+        missing["bytes"] = json!("0");
+        inspect(&missing, &page, "invalid shard size", &[], false);
+        for (key, value) in [
+            ("size", Value::Null),
+            ("size", json!(0.0)),
+            ("size", json!(1)),
+            ("state", json!("partial")),
+            ("digest", json!("a".repeat(64))),
+        ] {
+            let mut bad = page.clone();
+            bad["assets"][0][key] = value;
+            inspect(&row, &bad, "", &[2], false);
         }
-        if !all_confirmed(&statuses) {
-            return Err("staged module index references an unavailable shard".into());
-        }
-        if !audit {
-            collect_splits(index, primary, &mut pending)?;
-        }
-        Ok(pending)
+        let mut bad = page.clone();
+        bad["assets"][0]["id"] = json!(0);
+        inspect(&row, &bad, "invalid GitHub id", &[1], false);
+        bad["assets"][0]["label"] = Value::Null;
+        inspect(&row, &bad, "", &[1], false);
+        let mut change = row.clone();
+        change["fingerprint"] = json!("short");
+        bad["assets"][0]["label"] = json!("short");
+        inspect(&change, &bad, "", &[1], false);
+        change["sha256"] = json!("A".repeat(64));
+        bad["assets"][0]["digest"] = json!(format!("sha256:{}", "A".repeat(64)));
+        inspect(&change, &bad, "", &[2], false);
+        Ok(())
     }
 
     impl SplitCleanup for Value {
