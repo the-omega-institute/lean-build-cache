@@ -235,6 +235,60 @@ fn valid_selector<S: Alphabet>(s: &str) -> bool {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn numbered(zone:Text)->bool{
+    zone=="S0"@ || zone=="S1"@ || zone=="S2"@ || zone=="S3"@ || zone=="S4"@
+}
+spec fn direct(zone:Text)->bool{
+    zone=="X_Assumptions"@ || zone=="X_Certificates"@ || zone=="X_Frontier"@
+}
+spec fn zone_ok(xs:Seq<&str>)->bool{
+    xs.len()>=2 && if numbered(xs[0]@){
+        xs.len()>=3 && (forall|i:int|1<=i<xs.len()-1 ==> capitalized((#[trigger] xs[i]).spec_bytes()))
+            && (forall|i:int|2<=i<xs.len()-1 ==> xs[i-1]@!=(#[trigger] xs[i])@)
+    }else{direct(xs[0]@) && xs.len()==2}
+}
+}
+// The final component is the module, not a bucket. It may repeat its parent.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==zone_ok(parts@)))]
+fn zone_allowed(parts: &[&str]) -> bool {
+    if parts.len() < 2 {
+        return false;
+    }
+    let zone = parts[0];
+    if !(zone == "S0" || zone == "S1" || zone == "S2" || zone == "S3" || zone == "S4") {
+        return (zone == "X_Assumptions" || zone == "X_Certificates" || zone == "X_Frontier")
+            && parts.len() == 2;
+    }
+    if parts.len() < 3 {
+        return false;
+    }
+    let mut i = 1;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant 1<=i<parts.len(),forall|j:int|1<=j<i ==> capitalized((#[trigger] parts@[j]).spec_bytes()),
+        decreases parts.len()-i,
+    ))]
+    while i < parts.len() - 1 {
+        if !camel(parts[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    let mut j = 2;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant 2<=j<parts.len(),forall|k:int|2<=k<j ==> parts@[k-1]@!=(#[trigger] parts@[k])@,
+        decreases parts.len()-j,
+    ))]
+    while j < parts.len() - 1 {
+        if parts[j - 1] == parts[j] {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -305,18 +359,8 @@ pub mod runtime {
         fn parse(value: &'a str) -> Option<Self> {
             let (stem, selector) = value.split_once('.')?;
             let parts: Vec<_> = stem.strip_prefix("D5/")?.split('/').collect();
-            let (module, dirs) = parts.split_last()?;
-            let (zone, buckets) = dirs.split_first()?;
-            let valid = match *zone {
-                "S0" | "S1" | "S2" | "S3" | "S4" => {
-                    !buckets.is_empty()
-                        && buckets.iter().all(|b| camel(b))
-                        && buckets.windows(2).all(|w| w[0] != w[1])
-                }
-                "X_Assumptions" | "X_Certificates" | "X_Frontier" => buckets.is_empty(),
-                _ => false,
-            };
-            if !valid || !camel(module) || !valid_selector::<Native>(selector) {
+            let module = parts.last()?;
+            if !zone_allowed(&parts) || !camel(module) || !valid_selector::<Native>(selector) {
                 return None;
             }
             Some(Self {
@@ -526,6 +570,27 @@ pub mod runtime {
             ] {
                 assert!(!valid_selector::<Native>(s), "{s}");
             }
+        }
+        #[test]
+        fn numbered_zones_need_camel_buckets_without_adjacent_repeats() {
+            for zone in ["S0", "S1", "S2", "S3", "S4"] {
+                assert!(zone_allowed(&[zone, "A", "A"]));
+                assert!(zone_allowed(&[zone, "A", "B", "A", "Module"]));
+                assert!(!zone_allowed(&[zone, "Module"]));
+                assert!(!zone_allowed(&[zone, "A", "A", "Module"]));
+                assert!(!zone_allowed(&[zone, "A", "bad", "Module"]));
+            }
+            assert!(!zone_allowed(&["S5", "A", "Module"]));
+        }
+        #[test]
+        fn direct_zones_forbid_buckets_and_still_need_a_module_component() {
+            for zone in ["X_Assumptions", "X_Certificates", "X_Frontier"] {
+                assert!(zone_allowed(&[zone, "Mod"]));
+                assert!(!zone_allowed(&[zone]));
+                assert!(!zone_allowed(&[zone, "Bucket", "Mod"]));
+            }
+            assert!(!zone_allowed(&[]));
+            assert!(!zone_allowed(&["X_FrontierX", "Mod"]));
         }
     }
 }
