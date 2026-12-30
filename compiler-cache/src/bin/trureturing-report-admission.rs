@@ -35,7 +35,6 @@ use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
-#[cfg(not(verus_keep_ghost))]
 const FORMAT: &str = "stratalint-raw-lean-report-v4";
 const SCHEMA: &str = "lean-module-shards-v1";
 #[cfg(not(verus_keep_ghost))]
@@ -1255,44 +1254,143 @@ fn release_assets<'a, U: 'a, M: AssetTable<'a, U>>(
     Ok(assets)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReportKeys:TargetFields {
+    type Data: Record<Error=Self::Error>;
+    spec fn local_record(domain:Seq<char>, module:Seq<char>, format:Seq<char>, current:Seq<char>) -> Self::Data;
+    fn local(domain:&str, module:&str, format:&str, current:&str) -> (r:Self::Data)
+        ensures r == Self::local_record(domain@,module@,format@,current@);
+}
+
+spec fn paired<T,S>(c:Index<T,S>,r:Index<T,S>,version:Seq<char>) -> bool {
+    r.schema@==c.schema@ && r.kind@=="report"@ && r.version@==version
+        && (match r.compiler_version { Some(v) => v@, None => ""@ }) == c.version@
+        && r.source@==c.source@ && r.mathlib@==c.mathlib@
+}
+
+spec fn encoded_key<V:Record>(value:V) -> Result<String,V::Error> {
+    match value.encoded() { Ok(data) => Ok(V::digest(data)), Err(e) => Err(e) }
+}
+
+spec fn local_inputs<F: ReportKeys>(fields:F,module:Seq<char>,current:Seq<char>) -> Result<bool,F::Error> {
+    let inputs = match fields.lookup("report_inputs"@) {
+        Some(value) => F::strings(value),
+        None => Err(F::message("missing report target field"@)),
+    };
+    match inputs {
+        Err(e) => Err(e),
+        Ok(rows) => {
+            let input = F::local_record("report-v1"@,module,FORMAT@,current);
+            match encoded_key(input) {
+                Err(e) => Err(e),
+                Ok(expected) => {
+                    if rows.len() != 1 || rows[0]@ != module { Ok(false) }
+                    else { match required_text(&fields,"key"@) {
+                        Err(e) => Err(F::message(e@)),
+                        Ok(k) => Ok(expected@ == k@),
+                    }}
+                }
+            }
+        }
+    }
+}
+
+spec fn compiler_id<F:TargetFields>(t:&Target<F>) -> Result<&str,&'static str> {
+    match t.fields.lookup("compiler_input"@) {
+        None => required_text(&t.fields, "key"@),
+        Some(value) => match F::string(value) {
+            Some(input) => Ok(input),
+            None => Err("invalid compiler input"),
+        },
+    }
+}
+
+spec fn exact_target<F:TargetFields>(c:Target<F>,r:Target<F>,current:Seq<char>)->Result<(),&'static str>{
+    match required_text(&r.fields,"compiler_input"@) {
+        Err(e)=>Err(e),
+        Ok(input)=>match compiler_id(&c) {
+            Err(e)=>Err(e),
+            Ok(actual)=>if c.shard@==r.shard@ && current==input@ && current==actual@ {
+                Ok(())
+            } else { Err("report differs from the admitted compiler target") },
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReportKeys: TargetFields {
+    type Data: Record<Error = Self::Error>;
+    fn local(domain: &str, module: &str, format: &str, current: &str) -> Self::Data;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl ReportKeys for JsonFields {
+    type Data = Value;
+    // verus-boundary 2f33f5309fa461c4accd4e0a901a16b3e80424b5d48bfa1ba18e041324511af3 Construct the fixed report JSON tuple, preserving null, nesting and the two module occurrences.
+    fn local(domain: &str, module: &str, format: &str, current: &str) -> Value {
+        json!([domain, module, format, null, [[module, current]]])
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok == paired(*compiler,*report,version@)))]
+fn paired_publication<T, S>(compiler: &Index<T, S>, report: &Index<T, S>, version: &str) -> bool {
+    let parent = match &report.compiler_version {
+        Some(v) => v.as_str(),
+        None => "",
+    };
+    report.schema.as_str() == compiler.schema.as_str()
+        && report.kind.as_str() == "report"
+        && report.version.as_str() == version
+        && parent == compiler.version.as_str()
+        && report.source.as_str() == compiler.source.as_str()
+        && report.mathlib.as_str() == compiler.mathlib.as_str()
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r == local_inputs(target.fields,module@,current@)))]
+fn local_report<F: ReportKeys>(
+    target: &Target<F>,
+    module: &str,
+    current: &str,
+) -> std::result::Result<bool, F::Error> {
+    let inputs = target.report_inputs()?;
+    let expected_key = key(F::local("report-v1", module, FORMAT, current))?;
+    if inputs.len() != 1 || inputs[0].as_str() != module {
+        return Ok(false);
+    }
+    match target.text("key") {
+        Err(e) => Err(F::error(e)),
+        Ok(k) => Ok(expected_key.as_str() == k),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r == exact_target(*compiler,*report,current@)))]
+fn paired_target<F: TargetFields>(
+    compiler: &Target<F>,
+    report: &Target<F>,
+    current: &str,
+) -> std::result::Result<(), &'static str> {
+    let input = report.text("compiler_input")?;
+    let expected = compiler.compiler_input()?;
+    if compiler.shard.as_str() != report.shard.as_str() || input != current || expected != current {
+        return Err("report differs from the admitted compiler target");
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn paired_shard(request: &JsonRequest, report: &JsonIndex, version: &str) -> Result<Shard> {
     let compiler = &request.compiler;
     let module = &request.module;
-    if !bound(
-        &[
-            &compiler.schema,
-            "report",
-            version,
-            &compiler.version,
-            &compiler.source,
-            &compiler.mathlib,
-        ],
-        &[
-            &report.schema,
-            &report.kind,
-            &report.version,
-            report.compiler_version.as_deref().unwrap_or_default(),
-            &report.source,
-            &report.mathlib,
-        ],
-    ) {
+    if !paired_publication(compiler, report, version) {
         return Err("unpaired report publication".into());
     }
     let target = report
         .targets
         .get(module)
         .ok_or(Unsupported("module needs the report selection reader"))?;
-    let inputs: Vec<String> = target.report_inputs()?;
-    let inputs: Vec<_> = inputs.iter().map(String::as_str).collect();
-    let expected_key = key(json!([
-        "report-v1",
-        module,
-        FORMAT,
-        null,
-        [[module, request.current]]
-    ]))?;
-    if !bound(&[module], &inputs) || !bound(&[&expected_key], &[target.text("key")?]) {
+    if !local_report(target, module, &request.current)? {
         return Err(Unsupported("module has additional report inputs").into());
     }
     let compiler_target = compiler
@@ -1300,17 +1398,7 @@ fn paired_shard(request: &JsonRequest, report: &JsonIndex, version: &str) -> Res
         .get(module)
         .ok_or("missing compiler target")?;
     let physical = &compiler_target.shard;
-    let target_input: &str = target.text("compiler_input")?;
-    if !bound(
-        &[physical, &request.current, &request.current],
-        &[
-            &target.shard,
-            target_input,
-            compiler_target.compiler_input()?,
-        ],
-    ) {
-        return Err("report differs from the admitted compiler target".into());
-    }
+    paired_target(compiler_target, target, &request.current)?;
     let compiler_shard = CompilerShard::deserialize(
         compiler
             .shards
@@ -2837,5 +2925,84 @@ mod admission_tests {
             Err("requested module absent from report archive")
         );
         assert_eq!(io.checked.len(), 6);
+    }
+
+    #[test]
+    fn pairing_requires_every_publication_field_and_treats_absent_parent_as_empty() {
+        let c:JsonIndex=serde_json::from_value(json!({"schema":"s","kind":"compiler","version":"v","source":"commit","mathlib":"math","targets":{}})).unwrap();
+        let row = json!({"schema":"s","kind":"report","version":"v-report","compiler_version":"v","source":"commit","mathlib":"math","targets":{}});
+        let parse = |value| serde_json::from_value::<JsonIndex>(value).unwrap();
+        assert!(paired_publication(&c, &parse(row.clone()), "v-report"));
+        for name in [
+            "schema",
+            "kind",
+            "version",
+            "compiler_version",
+            "source",
+            "mathlib",
+        ] {
+            let mut wrong = row.clone();
+            wrong[name] = json!("x");
+            assert!(!paired_publication(&c, &parse(wrong), "v-report"), "{name}");
+        }
+        let mut no_parent = row;
+        no_parent
+            .as_object_mut()
+            .unwrap()
+            .remove("compiler_version");
+        let report = parse(no_parent);
+        assert!(!paired_publication(&c, &report, "v-report"));
+        let mut empty = c;
+        empty.version.clear();
+        assert!(paired_publication(&empty, &report, "v-report"));
+    }
+
+    #[test]
+    fn only_local_inputs_read_the_target_key_and_use_the_original_digest() {
+        let mut t: Target<JsonFields> =
+            serde_json::from_value(json!({"shard":"root","report_inputs":["Root.Leaf","X"]}))
+                .unwrap();
+        let run = |target: &Target<JsonFields>| local_report(target, "Root.Leaf", &"c".repeat(64));
+        assert!(!run(&t).unwrap());
+        for value in [json!(["X"]), json!([]), json!(["Root.Leaf", "Root.Leaf"])] {
+            t.fields.insert("report_inputs".into(), value);
+            assert!(!run(&t).unwrap());
+        }
+        t.fields
+            .insert("report_inputs".into(), json!(["Root.Leaf"]));
+        assert_eq!(
+            run(&t).unwrap_err().to_string(),
+            "missing or invalid report target field"
+        );
+        t.fields.insert(
+            "key".into(),
+            json!("5d1bfdafd29e00c6733b9de8307877c8aa87f7828b6c7795dbb294c01c374df5"),
+        );
+        assert!(run(&t).unwrap());
+        assert!(!local_report(&t, "Root.Leaf", "other").unwrap());
+        t.fields.insert("report_inputs".into(), json!(null));
+        assert!(run(&t).unwrap_err().is::<serde_json::Error>());
+    }
+
+    #[test]
+    fn report_then_compiler_input_errors_precede_shard_divergence() {
+        let mut c: Target<JsonFields> =
+            serde_json::from_value(json!({"shard":"c","key":"old","compiler_input":null})).unwrap();
+        let mut r: Target<JsonFields> =
+            serde_json::from_value(json!({"shard":"r","key":"old"})).unwrap();
+        assert_eq!(
+            paired_target(&c, &r, "old"),
+            Err("missing or invalid report target field")
+        );
+        r.fields.insert("compiler_input".into(), json!("old"));
+        assert_eq!(paired_target(&c, &r, "old"), Err("invalid compiler input"));
+        c.fields.remove("compiler_input");
+        let different = Err("report differs from the admitted compiler target");
+        assert_eq!(paired_target(&c, &r, "old"), different);
+        r.shard = "c".into();
+        assert_eq!(paired_target(&c, &r, "old"), Ok(()));
+        assert_eq!(paired_target(&c, &r, "new"), different);
+        c.fields.insert("compiler_input".into(), json!("other"));
+        assert_eq!(paired_target(&c, &r, "old"), different);
     }
 }
