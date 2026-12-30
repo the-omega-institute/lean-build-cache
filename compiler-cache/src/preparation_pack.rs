@@ -301,6 +301,105 @@ pub mod runtime {
         }
     }
 
+    struct Pipes<W, R> {
+        input: W,
+        output: R,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Channel: Peer {
+        spec fn sent_record(self,key:Seq<char>,value:Self::V)->(Self,Result<(),<Self::V as Record>::Error>);
+        spec fn sent_flag(self,key:Seq<char>,value:bool)->(Self,Result<(),<Self::V as Record>::Error>);
+        fn send_record(&mut self,key:&str,value:&Self::V)->(r:Result<(),<Self::V as Record>::Error>)
+            ensures (*final(self),r)==old(self).sent_record(key@,*value);
+        fn send_flag(&mut self,key:&str,value:bool)->(r:Result<(),<Self::V as Record>::Error>)
+            ensures (*final(self),r)==old(self).sent_flag(key@,value);
+    }
+
+    spec fn packed<P:Channel>(p:P)->(P,Result<P::V,<P::V as Record>::Error>){
+        match p.sent_flag("pack"@,true){
+            (w,Err(e))=>(w,Err(e)),
+            (w,Ok(()))=>match observation(w){
+                (r,Err(e))=>(r,Err(e)),
+                (r,Ok(done))=>(r,material_result(done)),
+            }
+        }
+    }
+    spec fn authorize<P:Channel>(p:P,context:P::V,previous:bool)->(P,Result<P::V,<P::V as Record>::Error>){
+        match p.sent_record("context"@,context){
+            (w,Err(e))=>(w,Err(e)),
+            (w,Ok(()))=>match observation(w){
+                (r,Err(e))=>(r,Err(e)),
+                (r,Ok(layout))=>match layout_result(layout,context,previous){
+                    Err(e)=>(r,Err(e)),
+                    Ok(())=>packed(r),
+                }
+            }
+        }
+    }
+    spec fn exchanged<P:Channel>(p:P,context:P::V,sharded:bool,fixed:bool,previous:bool)
+        ->(P,Result<P::V,<P::V as Record>::Error>){
+        match observation(p){
+            (r,Err(e))=>(r,Err(e)),
+            (r,Ok(facts))=>match admissible(facts,sharded,fixed){
+                Err(e)=>(r,Err(e)),
+                Ok(())=>authorize(r,context,previous),
+            }
+        }
+    }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait Channel: Peer {
+        fn send_record(
+            &mut self,
+            key: &str,
+            value: &Self::V,
+        ) -> Result<(), <Self::V as Record>::Error>;
+        fn send_flag(&mut self, key: &str, value: bool) -> Result<(), <Self::V as Record>::Error>;
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl<W, R: std::io::BufRead> Peer for Pipes<W, R> {
+        type V = Value;
+        // verus-boundary 324e40dd0a8827da4cb8df5726dff13690c87a752f9b48abbc9e587e1a22868d Pass through the child output buffer to the observation reader.
+        fn receive(&mut self) -> Outcome<Value> {
+            self.output.receive()
+        }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl<W: Write, R: std::io::BufRead> Channel for Pipes<W, R> {
+        // verus-boundary 04071d44006ba16f9b6a5bdd7e16b6af3241c2c3ca9dc8700fbf5b79491d5056 Serialize the supplied key and JSON value through the existing observer_io::send protocol.
+        fn send_record(&mut self, key: &str, value: &Value) -> Outcome<()> {
+            observer_io::send(&mut self.input, &json!({(key):value}))
+        }
+        // verus-boundary a250782c3379877de88a89997150ef34b35ff40f3878a4dab60ae2070deb6bc7 Serialize the supplied key and Boolean through the existing observer_io::send protocol.
+        fn send_flag(&mut self, key: &str, value: bool) -> Outcome<()> {
+            observer_io::send(&mut self.input, &json!({(key):value}))
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(pipes),r)==exchanged(*old(pipes),*context,sharded,fixed,previous),
+    ))]
+    fn exchange<P: Channel>(
+        pipes: &mut P,
+        context: &P::V,
+        sharded: bool,
+        fixed: bool,
+        previous: bool,
+    ) -> Result<P::V, <P::V as Record>::Error> {
+        let facts = observed(pipes)?;
+        check_facts(&facts, sharded, fixed)?;
+        pipes.send_record("context", context)?;
+        let layout = observed(pipes)?;
+        check_layout(&layout, context, previous)?;
+        pipes.send_flag("pack", true)?;
+        let done = observed(pipes)?;
+        receipt(&done)
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub fn run(args: &[OsString]) -> Outcome<()> {
         let Arguments {
@@ -328,20 +427,19 @@ pub mod runtime {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
-        let mut input = child.stdin.take().unwrap();
-        let mut output = BufReader::new(child.stdout.take().unwrap());
-        let exchange = (|| -> Outcome<Value> {
-            let facts = observed(&mut output)?;
-            check_facts(&facts, anchor.is_some(), fixed)?;
-            observer_io::send(&mut input, &json!({"context":context}))?;
-            let layout = observed(&mut output)?;
-            check_layout(&layout, &context, previous.is_some())?;
-            observer_io::send(&mut input, &json!({"pack":true}))?;
-            let done = observed(&mut output)?;
-            receipt(&done)
-        })();
-        drop(input);
-        drop(output);
+        let mut pipes = Pipes {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+        };
+        let exchange = exchange(
+            &mut pipes,
+            &context,
+            anchor.is_some(),
+            fixed,
+            previous.is_some(),
+        );
+        drop(pipes.input);
+        drop(pipes.output);
         let status = child.wait()?;
         let material = exchange?;
         if !status.success() {
@@ -564,6 +662,96 @@ pub mod runtime {
                 assert_eq!(
                     receipt(&reply).unwrap_err().to_string(),
                     "missing material receipt"
+                );
+            }
+        }
+        const FACTS: &str = "{\"current_work\":true,\"build\":true,\"packages\":true}\n";
+        const LAYOUT: &str = "{\"owner_ref\":\"dev\"}\n";
+        const CONTEXT: &str = "{\"context\":{\"source\":{\"target_ref\":\"dev\"}}}\n";
+        const PACK: &str = "{\"pack\":true}\n";
+        fn context() -> Value {
+            json!({"source":{"target_ref":"dev"}})
+        }
+        #[test]
+        fn exchange_sends_context_then_pack_and_leaves_the_next_reply_unread() {
+            let input = format!("{FACTS}{LAYOUT}{{\"material\":{{\"size\":17}}}}\nnext\n");
+            let mut pipes = Pipes {
+                output: input.as_bytes(),
+                input: Vec::new(),
+            };
+            assert_eq!(
+                exchange(&mut pipes, &context(), true, true, true).unwrap(),
+                json!({"size":17})
+            );
+            assert_eq!(pipes.input, format!("{CONTEXT}{PACK}").as_bytes());
+            assert_eq!(pipes.output, b"next\n");
+        }
+        #[test]
+        fn exchange_cannot_send_pack_on_a_wrong_target_or_context_before_admission() {
+            for (prefix, expected, diagnosis) in [
+                ("{}\n".to_owned(), "", NO_WORK),
+                (format!("{FACTS}{{}}\n"), CONTEXT, WRONG_TARGET),
+                (
+                    format!("{FACTS}{{\"error\":\"invalid\"}}\n"),
+                    CONTEXT,
+                    "invalid",
+                ),
+            ] {
+                let input = format!("{prefix}{{\"material\":{{}}}}\n");
+                let mut pipes = Pipes {
+                    output: input.as_bytes(),
+                    input: Vec::new(),
+                };
+                assert_eq!(
+                    exchange(&mut pipes, &context(), true, true, true)
+                        .unwrap_err()
+                        .to_string(),
+                    diagnosis
+                );
+                assert_eq!(pipes.input, expected.as_bytes());
+                assert_eq!(pipes.output, b"{\"material\":{}}\n");
+            }
+        }
+        struct FailFlush {
+            remaining: u8,
+            bytes: Vec<u8>,
+        }
+        impl Write for FailFlush {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.remaining -= 1;
+                if self.remaining == 0 {
+                    Err(std::io::Error::other("flush failed"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        #[test]
+        fn exchange_preserves_flush_failure_before_reading_either_next_reply() {
+            let input = format!("{FACTS}{LAYOUT}{{\"error\":\"later\"}}\n");
+            for fail in [1, 2] {
+                let mut pipes = Pipes {
+                    output: input.as_bytes(),
+                    input: FailFlush {
+                        remaining: fail,
+                        bytes: Vec::new(),
+                    },
+                };
+                assert_eq!(
+                    exchange(&mut pipes, &context(), false, false, false)
+                        .unwrap_err()
+                        .to_string(),
+                    "flush failed"
+                );
+                let offset = FACTS.len() + if fail == 1 { 0 } else { LAYOUT.len() };
+                assert_eq!(pipes.output, &input.as_bytes()[offset..]);
+                assert_eq!(
+                    pipes.input.bytes,
+                    format!("{CONTEXT}{}", if fail == 1 { "" } else { PACK }).as_bytes()
                 );
             }
         }
