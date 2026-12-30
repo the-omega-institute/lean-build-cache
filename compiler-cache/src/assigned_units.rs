@@ -343,11 +343,200 @@ fn select_row<P: Selection>(plan: &mut P, key: &str, row: &P::Row, members: &[St
     proof! {vstd::assert_seqs_equal!(members@.take(i as int),members@);}
 }
 
+use crate::staged_compiler::JsonShape;
+
+const INITIALIZER: &str = "OmegaChecks.InitCompiler";
+const INIT_FACET: &str = "OmegaChecks.InitCompiler:shared";
+const INVALID_BACKENDS: &str = "invalid backend list";
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==match module.at("extra_builds"@).list(){
+        None=>Err(V::diagnostic(INVALID_BACKENDS@)),
+        Some(extra)=>Ok(extra.len()==0),
+    },
+))]
+fn supported<V: ReleaseRow>(module: &V) -> Result<bool, V::Fault> {
+    let Some(extra) = module.get_field("extra_builds").array() else {
+        return Err(V::problem(INVALID_BACKENDS));
+    };
+    Ok(extra.is_empty())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==(module.at("plugin_input"@).shape()==JsonShape::Bool(true))
+))]
+fn plugin_input<V: ReleaseRow>(module: &V) -> bool {
+    matches!(
+        module.get_field("plugin_input").json_shape(),
+        JsonShape::Bool(true)
+    )
+}
+
+// Sort module references before adding Lake facet suffixes. Sorting the
+// formatted targets instead would put A.B before A.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn lexical(a:Seq<char>,b:Seq<char>)->bool{
+    (a.len()<=b.len() && a==b.take(a.len() as int)) ||
+    exists|k:int| 0<=k<a.len() && k<b.len() && #[trigger] a.take(k)==b.take(k) && (a[k] as int)<(b[k] as int)
+}
+trait PluginOrder:ReleaseRow{
+    spec fn ordered(names:Seq<&String>)->Seq<&String>;
+    fn sort(names:&mut Vec<&String>)
+        ensures final(names)@==Self::ordered(old(names)@),
+            final(names)@.to_multiset()==old(names)@.to_multiset(),
+            final(names).len()==old(names).len(),
+            forall|i:int|0<i<final(names).len() ==>
+                lexical(final(names)@[i-1]@,#[trigger] final(names)@[i]@);
+}
+
+spec fn plugins<V:PluginOrder>(modules:&V,members:Seq<String>)->(Seq<&String>,bool)
+    decreases members.len()
+{
+    if members.len()==0{(Seq::empty(),false)}else{
+        let (names,init)=plugins(modules,members.drop_last());
+        let last=members.last();
+        if modules.at(last@).at("plugin_input"@).shape()==JsonShape::Bool(true){
+            (names.push(&last),init||last@==INITIALIZER@)
+        }else{(names,init)}
+    }
+}
+spec fn facets(names:Seq<&String>)->Seq<Seq<char>>{
+    Seq::new(names.len(),|i:int| "+"@+names[i]@+":c.o.export"@)
+}
+spec fn targets<V:PluginOrder>(modules:&V,members:Seq<String>)->Seq<Seq<char>>{
+    let (names,init)=plugins(modules,members);
+    let result=facets(V::ordered(names));
+    if init{result.push(INIT_FACET@)}else{result}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PluginOrder: ReleaseRow {
+    fn sort(names: &mut Vec<&String>);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out@.map_values(|s:String|s@)==targets(modules,members@),
+    V::ordered(plugins(modules,members@).0).to_multiset()==plugins(modules,members@).0.to_multiset(),
+    forall|i:int| 0<i<plugins(modules,members@).0.len()==>
+        lexical(V::ordered(plugins(modules,members@).0)[i-1]@,
+            #[trigger] V::ordered(plugins(modules,members@).0)[i]@),
+    out.len()==plugins(modules,members@).0.len()+if plugins(modules,members@).1 {1int}else{0int},
+))]
+fn plugin_targets<V: PluginOrder>(modules: &V, members: &[String]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut shared = false;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(),(names@,shared)==plugins(modules,members@.take(i as int)),
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        let name = &members[i];
+        let plugin = plugin_input(modules.get_field(name.as_str()));
+        shared |= shared_plugin(plugin, name.as_str() == INITIALIZER);
+        if plugin {
+            names.push(name);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let prefix=members@.take(i+1);
+            assert(prefix.last()==members@[i as int]);
+            vstd::assert_seqs_equal!(prefix.drop_last(),members@.take(i as int));
+            assert((names@,shared)==plugins(modules,prefix));
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(members@.take(i as int),members@);}
+    V::sort(&mut names);
+    let mut args: Vec<String> = Vec::new();
+    let mut j = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant j<=names.len(),args.len()==j,
+            names@==V::ordered(plugins(modules,members@).0),
+            names.len()==plugins(modules,members@).0.len(),
+            shared==plugins(modules,members@).1,
+            forall|k:int| 0<=k<j ==> #[trigger] args@[k]@=="+"@+names@[k]@+":c.o.export"@,
+        decreases names.len()-j,
+    ))]
+    while j < names.len() {
+        let mut arg = String::new();
+        arg.push_str("+");
+        arg.push_str(names[j].as_str());
+        arg.push_str(":c.o.export");
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(arg@=="+"@+names@[j as int]@+":c.o.export"@);}
+        args.push(arg);
+        j += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::assert_seqs_equal!(args@.map_values(|s:String|s@),facets(names@));
+    }
+    if shared {
+        let mut arg = String::new();
+        arg.push_str(INIT_FACET);
+        args.push(arg);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(args@.map_values(|s:String|s@),targets(modules,members@)); }
+    args
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PluginBuild:Sized {
+    type Status;
+    type Error;
+    spec fn response(self,args:Seq<Seq<char>>)->Result<(bool, Self::Status),Self::Error>;
+    spec fn failed(status:Self::Status)->Self::Error;
+    fn invoke(self,args:Vec<String>)->(out:Result<(bool,Self::Status),Self::Error>)
+        requires args.len()>0,
+        ensures out==self.response(args@.map_values(|s:String|s@));
+    fn problem(status:Self::Status)->(e:Self::Error) ensures e==Self::failed(status);
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait PluginBuild: Sized {
+    type Status;
+    type Error;
+    fn invoke(self, args: Vec<String>) -> Result<(bool, Self::Status), Self::Error>;
+    fn problem(status: Self::Status) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out=={
+        let args=targets(modules,members@);
+        if args.len()==0{Ok(())}else{
+            match worker.response(args){
+                Err(e)=>Err(e),
+                Ok((ok,status))=>if ok{Ok(())}else{Err(W::failed(status))},
+            }
+        }
+    }
+))]
+fn build_plugins<V: PluginOrder, W: PluginBuild>(
+    modules: &V,
+    members: &[String],
+    worker: W,
+) -> Result<(), W::Error> {
+    let args = plugin_targets(modules, members);
+    if args.is_empty() {
+        return Ok(());
+    }
+    let (ok, status) = worker.invoke(args)?;
+    if !ok {
+        return Err(W::problem(status));
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
     use crate::compiler_receipts::runtime::{checked as receipts, pending_unit, restore_inputs};
-    use crate::shard_plan::valid_name;
     use crate::module_promotion::{
         receipt_metadata,
         runtime::{
@@ -355,6 +544,7 @@ pub mod runtime {
             plugin_paths, save_unit, share_snapshot, verify_checkout,
         },
     };
+    use crate::shard_plan::valid_name;
     use serde_json::{Value, json};
     use std::{
         collections::BTreeMap,
@@ -366,15 +556,128 @@ pub mod runtime {
     };
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+    // verus-boundary 5a4754a72527b1b7d9e671c90e728a21310cd7f569ecf787cf836df7fb4ddeca Decode the original ordered string array with serde_json, propagating its type errors.
     fn names(value: &Value) -> Result<Vec<String>> {
         Ok(serde_json::from_value(value.clone())?)
     }
 
-    fn supported(module: &Value) -> Result<bool> {
-        let extra = module["extra_builds"]
-            .as_array()
-            .ok_or("invalid backend list")?;
-        Ok(extra.is_empty())
+    impl PluginOrder for Value {
+        // verus-boundary 62b6fdaafd04fefd9df647026c6e2d447ada6647ab9cba47cafa6d208d879790 Use Rust's native ascending String order on borrowed names, preserving multiplicity.
+        fn sort(names: &mut Vec<&String>) {
+            names.sort_unstable();
+        }
+    }
+
+    struct PluginCommand<F>(F);
+
+    impl<F: FnOnce(&mut Command) -> std::io::Result<std::process::ExitStatus>> PluginBuild
+        for PluginCommand<F>
+    {
+        type Status = std::process::ExitStatus;
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary 0b10b77ad81e69c0724e03e5ad4fb79704e1b22ef18da4c570a237767326396a Run one lake build with the ordered targets, forward stdout to stderr and observe the native command result.
+        fn invoke(self, targets: Vec<String>) -> Result<(bool, Self::Status)> {
+            let status = (self.0)(
+                Command::new("lake")
+                    .arg("build")
+                    .args(targets)
+                    .stdout(Stdio::from(std::io::stderr())),
+            )?;
+            Ok((status.success(), status))
+        }
+        // verus-boundary 000d1cd4755397490d9bf540f9bda4e7fce45e40757d1a1733b075f1eca28c0b Format the unsuccessful native child status in the original Lake diagnostic.
+        fn problem(status: Self::Status) -> Self::Error {
+            format!("assigned plugin build failed: {status}").into()
+        }
+    }
+
+    #[test]
+    fn assignment_fields_keep_order_and_require_an_array_of_backends() {
+        assert_eq!(
+            names(&json!(["B", "A", "B", ""])).unwrap(),
+            ["B", "A", "B", ""]
+        );
+        assert!(names(&json!([])).unwrap().is_empty());
+        for bad in [json!("A"), json!({"A":1}), json!(null), json!(["A", 1])] {
+            assert!(names(&bad).is_err(), "{bad}");
+        }
+        for module in [
+            json!({}),
+            json!({"extra_builds":null}),
+            json!({"extra_builds":{}}),
+            json!({"extra_builds":"C"}),
+        ] {
+            assert_eq!(
+                supported(&module).unwrap_err().to_string(),
+                "invalid backend list"
+            );
+        }
+        assert!(supported(&json!({"extra_builds":[]})).unwrap());
+        for item in [json!("native"), json!(null), json!(false)] {
+            assert!(!supported(&json!({"extra_builds":[item]})).unwrap());
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    #[test]
+    fn plugin_build_skips_empty_sets_and_forwards_one_ordered_command() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        let init = "OmegaChecks.InitCompiler";
+        let modules = json!({
+            "A":{"plugin_input":true},"A.B":{"plugin_input":true},
+            "Text":{"plugin_input":"true"},"Number":{"plugin_input":1},
+            "Other":{"plugin_input":false},(init):{"plugin_input":true}
+        });
+        for group in [vec![], vec!["Other", "Text", "Number", "Absent"]] {
+            let names: Vec<_> = group.into_iter().map(str::to_owned).collect();
+            build_plugins(
+                &modules,
+                &names,
+                PluginCommand(|_: &mut Command| -> std::io::Result<ExitStatus> {
+                    panic!("unexpected plugin invocation")
+                }),
+            )
+            .unwrap();
+        }
+        let names = [init, "A.B", "Other", "Number", "A", init, "Text", "A"].map(str::to_owned);
+        for code in [Some(0), Some(17), None] {
+            let mut calls = 0;
+            let result = build_plugins(
+                &modules,
+                &names,
+                PluginCommand(|cmd: &mut Command| {
+                    calls += 1;
+                    assert_eq!(cmd.get_program(), "lake");
+                    assert_eq!(
+                        cmd.get_args().collect::<Vec<_>>(),
+                        [
+                            "build",
+                            "+A:c.o.export",
+                            "+A:c.o.export",
+                            "+A.B:c.o.export",
+                            "+OmegaChecks.InitCompiler:c.o.export",
+                            "+OmegaChecks.InitCompiler:c.o.export",
+                            "OmegaChecks.InitCompiler:shared"
+                        ]
+                    );
+                    assert!(cmd.get_current_dir().is_none());
+                    match code {
+                        Some(n) => Ok(ExitStatus::from_raw(n << 8)),
+                        None => Err(std::io::Error::other("could not start Lake")),
+                    }
+                }),
+            );
+            assert_eq!(calls, 1);
+            match code {
+                Some(0) => result.unwrap(),
+                Some(_) => assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "assigned plugin build failed: exit status: 17"
+                ),
+                None => assert_eq!(result.unwrap_err().to_string(), "could not start Lake"),
+            }
+        }
     }
 
     fn trace_identities(modules: &Value, scope: &[String]) -> Result<BTreeMap<PathBuf, Value>> {
@@ -410,27 +713,6 @@ pub mod runtime {
         Ok(traces)
     }
 
-    fn plugin_targets(modules: &Value, members: &[String]) -> Vec<String> {
-        let mut plugins = Vec::new();
-        let mut shared = false;
-        for name in members {
-            let plugin = modules[name]["plugin_input"] == true;
-            shared |= shared_plugin(plugin, name == "OmegaChecks.InitCompiler");
-            if plugin {
-                plugins.push(name);
-            }
-        }
-        plugins.sort_unstable();
-        let mut targets: Vec<_> = plugins
-            .into_iter()
-            .map(|name| format!("+{name}:c.o.export"))
-            .collect();
-        if shared {
-            targets.push("OmegaChecks.InitCompiler:shared".to_owned());
-        }
-        targets
-    }
-
     #[cfg(test)]
     #[test]
     fn plugin_facets_follow_module_order_and_append_initializer_once() {
@@ -451,22 +733,6 @@ pub mod runtime {
                 "OmegaChecks.InitCompiler:shared"
             ]
         );
-    }
-
-    fn build_plugins(modules: &Value, members: &[String]) -> Result<()> {
-        let targets = plugin_targets(modules, members);
-        if targets.is_empty() {
-            return Ok(());
-        }
-        let status = Command::new("lake")
-            .arg("build")
-            .args(targets)
-            .stdout(Stdio::from(std::io::stderr()))
-            .status()?;
-        if !status.success() {
-            return Err(format!("assigned plugin build failed: {status}").into());
-        }
-        Ok(())
     }
 
     #[cfg(all(test, unix))]
@@ -980,7 +1246,7 @@ pub mod runtime {
             install(&selected, &modules, &mut installed, &members, true, true)?;
             check()?;
             build_roots(&modules, &names(&unit["roots"])?, Command::status)?;
-            build_plugins(&modules, &members)?;
+            build_plugins(&modules, &members, PluginCommand(Command::status))?;
             check()?;
             let saved = save_unit(
                 &source,
