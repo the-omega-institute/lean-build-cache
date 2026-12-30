@@ -1176,6 +1176,68 @@ fn require<S: Index>(s: &mut S) -> Read<S, ()> {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Output:Index{
+    type Status;
+    spec fn encoded(self,modules:Option<Table>)->(Self,Read<Self,Seq<u8>>);
+    fn encode(&mut self,modules:&Option<Modules>)->(r:Read<Self,Vec<u8>>)
+        ensures old(self).encoded(match *modules{None=>None,Some(m)=>Some(m.deep_view())})
+            ==(*final(self),match r{Err(e)=>Err(e),Ok(bytes)=>Ok(bytes@)});
+    spec fn written(self,bytes:Seq<u8>)->(Self,Read<Self,()>);
+    fn write(&mut self,bytes:&[u8])->(r:Read<Self,()>) ensures (*final(self),r)==old(self).written(bytes@);
+    spec fn reported(self,prefix:Name,e:Self::Error)->Self;
+    fn report(&mut self,prefix:&str,e:Self::Error) ensures *final(self)==old(self).reported(prefix@,e);
+    spec fn code(ok:bool)->Self::Status;
+    fn success()->(r:Self::Status) ensures r==Self::code(true);
+    fn failure_code()->(r:Self::Status) ensures r==Self::code(false);
+}
+spec fn emitted<S:Output>(s:S)->Validation<S>{
+    match registration_result::<S>(s,false){
+        None=>None,
+        Some((s,Err(e)))=>Some((s,Err(e))),
+        Some((s,Ok(m)))=>{
+            let (s,r)=s.encoded(m);
+            match r{Err(e)=>Some((s,Err(e))),Ok(bytes)=>Some(s.written(bytes))}
+        }
+    }
+}
+spec fn exit<S:Output>(s:S)->Option<(S,S::Status)>{
+    match emitted::<S>(s){
+        None=>None,
+        Some((t,Err(e)))=>Some((t.reported("report selection: "@,e),S::code(false))),
+        Some((t,Ok(())))=>Some((t,S::code(true))),
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Output: Index {
+    type Status;
+    fn encode(&mut self, modules: &Option<Modules>) -> Read<Self, Vec<u8>>;
+    fn write(&mut self, bytes: &[u8]) -> Read<Self, ()>;
+    fn report(&mut self, prefix: &str, e: Self::Error);
+    fn success() -> Self::Status;
+    fn failure_code() -> Self::Status;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures Some((*final(s),r))==emitted::<S>(*old(s))))]
+fn emit<S: Output>(s: &mut S) -> Read<S, ()> {
+    let bytes = {
+        let modules = read_modules(s)?;
+        s.encode(&modules)?
+    };
+    s.write(&bytes)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures Some((*final(s),r))==exit::<S>(*old(s))))]
+fn execute<S: Output>(s: &mut S) -> S::Status {
+    match emit(s) {
+        Ok(()) => S::success(),
+        Err(e) => {
+            s.report("report selection: ", e);
+            S::failure_code()
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1381,18 +1443,33 @@ pub mod runtime {
     pub(crate) fn require_execution() -> Result<()> {
         require(&mut Native)
     }
-    pub fn run() -> ExitCode {
-        use std::io::Write;
-        match modules()
-            .and_then(|m| Ok(serde_json::to_vec(&m)?))
-            .and_then(|bytes| Ok(std::io::stdout().lock().write_all(&bytes)?))
-        {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("report selection: {e}");
-                ExitCode::FAILURE
-            }
+    impl Output for Native {
+        type Status = ExitCode;
+        // verus-boundary 40c0a73cea473af2582e7a01130ceb0a1e185b8790e1474c8621dad9ed9af8b1 Serialize the optional ordered module map directly to the original compact JSON representation.
+        fn encode(&mut self, modules: &Option<Modules>) -> Result<Vec<u8>> {
+            Ok(serde_json::to_vec(modules)?)
         }
+        // verus-boundary e53624410ce5f3729f4884452fcf0475d2ee2955d9a84197d58ddd149ee6749f Write the supplied bytes to the locked standard output with no delimiter.
+        fn write(&mut self, bytes: &[u8]) -> Result<()> {
+            use std::io::Write;
+            Ok(std::io::stdout().lock().write_all(bytes)?)
+        }
+        // verus-boundary f7a92f4defa0a5895dbb9ad693bf2004e16480eadfbb51609f4c61d0dbf318f6 Emit the original report selection diagnostic on standard error.
+        fn report(&mut self, prefix: &str, e: Self::Error) {
+            eprintln!("{prefix}{e}");
+        }
+        // verus-boundary c06762880a0d2f1a93718ae1aaf29fe1a8289d22177d33c86f347b7be6b97411 Expose the native process success code.
+        fn success() -> ExitCode {
+            ExitCode::SUCCESS
+        }
+        // verus-boundary b576b1772e3fb3b2a729f09f8020a1fb069740102dbea39a45ccb4f02379a850 Expose the native process failure code.
+        fn failure_code() -> ExitCode {
+            ExitCode::FAILURE
+        }
+    }
+    // verus-boundary dec1caa483d8aafa80b3d2d3961f5ba0d07db8d9d6ae6f10df8a375109057948 Pass the native stream adapter to the verified report selection entry.
+    pub fn run() -> ExitCode {
+        execute(&mut Native)
     }
     #[cfg(test)]
     mod tests {
@@ -1502,6 +1579,7 @@ pub mod runtime {
         }
         #[derive(Default)]
         struct Disk {
+            stdout: Vec<u8>,
             fail: Option<&'static str>,
             data: Option<serde_json::Value>,
             rows: std::collections::VecDeque<std::result::Result<Listing, Errno>>,
@@ -2392,6 +2470,79 @@ pub mod runtime {
                 err
             );
             assert_eq!(require(&mut reader(data)).unwrap_err().to_string(), err);
+        }
+        impl Output for Disk {
+            type Status = ExitCode;
+            fn encode(&mut self, modules: &Option<Modules>) -> Result<Vec<u8>> {
+                self.calls.push("encode".into());
+                if self.fail == Some("encode") {
+                    return Err("encode failed".into());
+                }
+                Native.encode(modules)
+            }
+            fn write(&mut self, bytes: &[u8]) -> Result<()> {
+                self.calls.push("write".into());
+                self.stdout.extend_from_slice(bytes);
+                if self.fail == Some("write") {
+                    return Err("write failed".into());
+                }
+                Ok(())
+            }
+            fn report(&mut self, prefix: &str, e: Self::Error) {
+                self.calls.push(format!("{prefix}{e}"));
+            }
+            fn success() -> ExitCode {
+                Native::success()
+            }
+            fn failure_code() -> ExitCode {
+                Native::failure_code()
+            }
+        }
+        #[test]
+        fn command_writes_compact_json_without_line_feed_including_null_and_empty_map() {
+            for (mut s, bytes) in [
+                (
+                    Disk {
+                        kind: Some(Err(Errno::NOENT)),
+                        ..Default::default()
+                    },
+                    &b"null"[..],
+                ),
+                (reader(manifest()), &b"{}"[..]),
+                (reader(complete()), &br#"{"X.A":"X/A.lean"}"#[..]),
+            ] {
+                assert_eq!(execute(&mut s), ExitCode::SUCCESS);
+                assert_eq!(s.stdout, bytes);
+                assert_eq!(&s.calls[s.calls.len() - 2..], ["encode", "write"]);
+            }
+        }
+        #[test]
+        fn command_reports_the_first_failure_once_and_does_not_retry_output() {
+            for (stage, tail) in [
+                ("root", &["root", "report selection: root failed"][..]),
+                ("encode", &["encode", "report selection: encode failed"]),
+                (
+                    "write",
+                    &["encode", "write", "report selection: write failed"],
+                ),
+            ] {
+                let mut s = reader(manifest());
+                s.fail = Some(stage);
+                assert_eq!(execute(&mut s), ExitCode::FAILURE);
+                let calls = s
+                    .calls
+                    .iter()
+                    .filter(|c| {
+                        c.starts_with("report ")
+                            || c.as_str() == "encode"
+                            || c.as_str() == "write"
+                            || (stage == "root" && c.as_str() == "root")
+                    })
+                    .map(String::as_str)
+                    .collect::<Vec<_>>();
+                assert_eq!(calls, tail);
+                assert_eq!(s.stdout, if stage == "write" { &b"{}"[..] } else { &[] });
+            }
         }
     }
 }
