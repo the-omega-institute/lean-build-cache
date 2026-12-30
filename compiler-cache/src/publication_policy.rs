@@ -195,13 +195,18 @@ pub fn resolved_mathlib(names: &[&[u8]]) -> Option<usize> {
     }
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == (
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn ordinary_name(name: &[u8]) -> bool {
     name@.len() > 0 && name@[name@.len() as int - 1] != ('.' as u8)
     && forall|j: int| 0 <= j < name@.len() ==> (
         (('A' as u8) <= (#[trigger] name@[j]) <= ('Z' as u8) || ('a' as u8) <= name@[j] <= ('z' as u8) || name@[j] == ('_' as u8))
         || (j > 0 && name@[j - 1] != ('.' as u8) && (name@[j] == ('.' as u8) || ('0' as u8) <= name@[j] <= ('9' as u8)))
     )
-)))]
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == ordinary_name(name)))]
 pub fn ordinary_module(name: &[u8]) -> bool {
     if name.is_empty() || name[name.len() - 1] == ('.' as u8) {
         return false;
@@ -232,19 +237,24 @@ pub fn ordinary_module(name: &[u8]) -> bool {
     true
 }
 
-#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == {
+#[cfg(verus_keep_ghost)]
+verus! {
+pub open spec fn tag_matches(version: Seq<u8>, source: Seq<u8>, report: bool) -> bool {
     let prefix = "lean-modules-".spec_bytes();
     let suffix = if report { "-report".spec_bytes() } else { "".spec_bytes() };
-    let rest = version@.subrange(prefix.len() as int, version@.len() as int);
-    source@.len() == 40
-    && (forall|j: int| 0 <= j < source@.len() ==>
-        (('0' as u8) <= (#[trigger] source@[j]) <= ('9' as u8) || ('a' as u8) <= source@[j] <= ('f' as u8)))
-    && prefix.len() <= version@.len()
-    && version@.subrange(0, prefix.len() as int) == prefix
-    && rest.len() == source@.len() + suffix.len()
-    && rest.subrange(0, source@.len() as int) == source@
-    && rest.subrange(source@.len() as int, rest.len() as int) == suffix
-}))]
+    let rest = version.subrange(prefix.len() as int, version.len() as int);
+    source.len() == 40
+    && (forall|j: int| 0 <= j < source.len() ==>
+        (('0' as u8) <= (#[trigger] source[j]) <= ('9' as u8) || ('a' as u8) <= source[j] <= ('f' as u8)))
+    && prefix.len() <= version.len()
+    && version.subrange(0, prefix.len() as int) == prefix
+    && rest.len() == source.len() + suffix.len()
+    && rest.subrange(0, source.len() as int) == source
+    && rest.subrange(source.len() as int, rest.len() as int) == suffix
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == tag_matches(version@, source@, report)))]
 pub fn addressed_tag(version: &[u8], source: &[u8], report: bool) -> bool {
     let prefix = "lean-modules-".as_bytes();
     if !commit_id(source) || version.len() < prefix.len() {
