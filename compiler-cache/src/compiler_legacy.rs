@@ -519,9 +519,9 @@ trait Projection:Receipt{
     fn checked_size(m:&Volumes,k:&str)->(r:u64) requires Self::fields(m).contains_key(k@),ensures r==Self::fields(m)[k@];
 }
 trait Confirm<V:Record>:Sized{
-    spec fn query(self,offered:Sizes)->Result<Sizes,V::Fault>;
+    spec fn query(callback:Self,offered:Sizes)->Result<Sizes,V::Fault>;
     fn confirm(self,m:&Volumes)->(r:Result<Volumes,V::Fault>)
-        ensures self.query(V::fields(m))==match r{Ok(q)=>Ok(V::fields(&q)),Err(e)=>Err(e)};
+        ensures Self::query(self,V::fields(m))==match r{Ok(q)=>Ok(V::fields(&q)),Err(e)=>Err(e)};
 }
 spec fn intersection(q:Sizes,m:Sizes)->Sizes{
     q.restrict(q.dom().filter(|k:Text|lookup(m,k)==Some(q[k])))
@@ -554,7 +554,7 @@ spec fn selected<V:Projection,C:Confirm<V>>(req:Input<V>,g:&V::Graph,c:C)->Resul
     match crate::compiler_keys::runtime::derived(g){
         Err(e)=>Err(e),Ok(xs)=>match gathered(req.snapshots@,targets,blank()){
             Err(e)=>Err(e),Ok((rows,sizes))=>match closed_rows(xs,g.imports(),rows,sizes,blank()){
-                Err(e)=>Err(e),Ok(first)=>match c.query(first.1){
+                Err(e)=>Err(e),Ok(first)=>match C::query(c,first.1){
                     Err(e)=>Err(e),Ok(q)=>match closed_rows(xs,g.imports(),first.0,intersection(q,first.1),blank()){
                         Err(e)=>Err(e),Ok((checked,volumes))=>match filtered(V::ordered(checked),modules,volumes,blank()){
                             Err(e)=>Err(e),Ok(s)=>Ok(V::result(req.source@,s)),
@@ -674,6 +674,88 @@ fn ordered_selection<V: Projection, C: Confirm<V>>(
     let checked = closure(&order, graph, first.targets, &confirmed)?;
     let selected = project(&req.modules, checked)?;
     Ok(V::encode(req.source, selected))
+}
+
+const DIAGNOSTIC: &str = "legacy compiler inputs: ";
+type Failure<C, P> = <<C as Console<P>>::Value as Record>::Fault;
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Console<P>:Sized{
+    type Value:Projection;
+    spec fn read(self,p:P)->(Self,Result<Vec<u8>,Failure<Self,P>>);
+    spec fn decoded(b:Seq<u8>)->Result<Input<Self::Value>,Failure<Self,P>>;
+    spec fn printed(self,v:Self::Value)->Self;
+    spec fn failure(self,prefix:Text,e:Failure<Self,P>)->Self;
+    fn file(&mut self,p:P)->(r:Result<Vec<u8>,Failure<Self,P>>) ensures (*final(self),r)==old(self).read(p);
+    fn parse(b:&[u8])->(r:Result<Input<Self::Value>,Failure<Self,P>>) ensures r==Self::decoded(b@);
+    fn stdout(&mut self,v:Self::Value) ensures *final(self)==old(self).printed(v);
+    fn stderr(&mut self,prefix:&str,e:Failure<Self,P>) ensures *final(self)==old(self).failure(prefix@,e);
+}
+spec fn dispatched<P,C:Console<P>>(c:C,path:P,out:Result<C::Value,Failure<C,P>>)->bool{
+    match c.read(path).1{
+        Err(e)=>out==Err(e),
+        Ok(b)=>match C::decoded(b@){
+            Err(e)=>out==Err(e),
+            Ok(req)=>exists|empty:Volumes| C::Value::fields(&empty)==Map::empty() &&
+                #[trigger] decision(Input{confirmed:empty,..req},req.confirmed,out),
+        }
+    }
+}
+spec fn console_result<P,C:Console<P>>(c:C,r:Result<C::Value,Failure<C,P>>)->(C,u8){
+    match r{Ok(v)=>(c.printed(v),0u8),Err(e)=>(c.failure(DIAGNOSTIC@,e),1u8)}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Console<P>: Sized {
+    type Value: Projection;
+    fn file(&mut self, p: P) -> Result<Vec<u8>, Failure<Self, P>>;
+    fn parse(b: &[u8]) -> Result<Input<Self::Value>, Failure<Self, P>>;
+    fn stdout(&mut self, v: Self::Value);
+    fn stderr(&mut self, prefix: &str, e: Failure<Self, P>);
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+impl<V: Record> Confirm<V> for Volumes {
+    spec fn query(callback:Self,offered:Sizes)->Result<Sizes,V::Fault>{Ok(V::fields(&callback))}
+    fn confirm(self, _offered:&Volumes)->Result<Volumes,V::Fault>{Ok(self)}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+impl<V: Record> Confirm<V> for Volumes {
+    // verus-boundary 3376e2725e92c5da77eec4ff4b6613f08134d59b4a85ff07658b37ae8350b82b Forward the local saved sizes unchanged. The strict root checks the inherited Confirm::confirm postcondition.
+    fn confirm(self, _offered: &Volumes) -> Result<Volumes, V::Fault> {
+        Ok(self)
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures *final(c)==old(c).read(path).0,dispatched(*old(c),path,out)))]
+fn execute<P, C: Console<P>>(path: P, c: &mut C) -> Result<C::Value, Failure<C, P>> {
+    let bytes = c.file(path)?;
+    let mut req = C::parse(&bytes)?;
+    let mut saved = C::Value::empty();
+    std::mem::swap(&mut req.confirmed, &mut saved);
+    let result = select(req, saved);
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(decision(req,saved,result));}
+    result
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+    exists |r:Result<C::Value,Failure<C,P>>| #[trigger] dispatched(*old(c),path,r) &&
+        (*final(c),code)==console_result(old(c).read(path).0,r),
+))]
+fn run<P, C: Console<P>>(path: P, c: &mut C) -> u8 {
+    let r = execute(path, c);
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(dispatched(*old(c),path,r));}
+    match r {
+        Ok(v) => {
+            c.stdout(v);
+            0
+        }
+        Err(e) => {
+            c.stderr(DIAGNOSTIC, e);
+            1
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -817,22 +899,29 @@ pub(crate) mod runtime {
     ) -> Result<Value> {
         super::select(req, Query(confirm))
     }
-    pub fn run(path: &OsStr) -> ExitCode {
-        let execute = || -> Result<Value> {
-            let mut req: Request = serde_json::from_slice(&fs::read(path)?)?;
-            let confirmed = std::mem::take(&mut req.confirmed);
-            select(req, |_| Ok(confirmed))
-        };
-        match execute() {
-            Ok(value) => {
-                println!("{value}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("legacy compiler inputs: {e}");
-                ExitCode::FAILURE
-            }
+    struct Native;
+    impl Console<&OsStr> for Native {
+        type Value = Value;
+        // verus-boundary 11a4a83a0e887eea130edc9619334533b9929d8c2e11fc77abafec032f58f036 Read the requested local file and preserve its native I/O error.
+        fn file(&mut self, p: &OsStr) -> Result<Vec<u8>> {
+            Ok(fs::read(p)?)
         }
+        // verus-boundary e25f1dc729f84853c239e705a5ab4830a771bb64e6f24d49c4b06e05c2ee9bad Deserialize the supplied request bytes through the original serde_json codec.
+        fn parse(b: &[u8]) -> Result<Request> {
+            Ok(serde_json::from_slice(b)?)
+        }
+        // verus-boundary 2fa45ab9dbf79d5db644ea31e97b8bb64407d06737974f16b17b1f9e415f7b43 Print the native JSON display on stdout with one newline.
+        fn stdout(&mut self, v: Value) {
+            println!("{v}");
+        }
+        // verus-boundary 7b9f64fd209b6a697b7653af540ed8eccad453215c10c5bebcfc67b77fe104eb Print the supplied prefix and native error on stderr with one newline.
+        fn stderr(&mut self, prefix: &str, e: Box<dyn std::error::Error>) {
+            eprintln!("{prefix}{e}");
+        }
+    }
+    // verus-boundary 63caed1975760ae627f12a93c49850bcb633eb636b82b4d710a78e7563d6656f Bind the native path and streams and convert the verified exit byte to ExitCode.
+    pub fn run(path: &OsStr) -> ExitCode {
+        ExitCode::from(super::run(path, &mut Native))
     }
     #[cfg(test)]
     mod tests {
@@ -1054,6 +1143,72 @@ pub(crate) mod runtime {
             assert_eq!(got["volumes"], json!({("d".repeat(64)):4}));
             v["modules"]["B"]["extra_builds"] = json!(["obj"]);
             assert_eq!(local(v).unwrap()["targets"], json!({}));
+        }
+        #[derive(Default)]
+        struct Terminal {
+            input: Option<Vec<u8>>,
+            out: String,
+            err: String,
+        }
+        impl Console<&OsStr> for Terminal {
+            fn parse(b: &[u8]) -> Result<Request> {
+                Native::parse(b)
+            }
+            type Value = Value;
+            fn file(&mut self, path: &OsStr) -> Result<Vec<u8>> {
+                assert_eq!(path, OsStr::new("input"));
+                self.input.take().ok_or_else(|| "read failure".into())
+            }
+            fn stdout(&mut self, v: Value) {
+                self.out.push_str(&format!("{v}\n"));
+            }
+            fn stderr(&mut self, prefix: &str, e: Box<dyn std::error::Error>) {
+                self.err.push_str(&format!("{prefix}{e}\n"));
+            }
+        }
+        fn cli(input: Option<Vec<u8>>) -> (u8, String, String) {
+            let mut t = Terminal {
+                input,
+                ..Default::default()
+            };
+            let code = super::super::run(OsStr::new("input"), &mut t);
+            assert!(t.input.is_none());
+            (code, t.out, t.err)
+        }
+        #[test]
+        fn local_request_uses_saved_confirmation_and_exact_json_stdout() {
+            let mut v = sample();
+            v["confirmed"] = json!({("c".repeat(64)):3});
+            let wanted = json!({"source":v["source"],"targets":{"A":v["snapshots"][0]["targets"]["A"]},"volumes":v["confirmed"]});
+            assert_eq!(
+                cli(Some(serde_json::to_vec(&v).unwrap())),
+                (0, format!("{wanted}\n"), String::new())
+            );
+        }
+        #[test]
+        fn local_request_reports_read_parse_and_selection_errors_once() {
+            let mut v = sample();
+            v["source"] = json!("bad");
+            for (data, message) in [
+                (None, "read failure"),
+                (
+                    Some(b"{".to_vec()),
+                    "EOF while parsing an object at line 1 column 1",
+                ),
+                (
+                    Some(serde_json::to_vec(&v).unwrap()),
+                    "invalid legacy source",
+                ),
+            ] {
+                assert_eq!(
+                    cli(data),
+                    (
+                        1,
+                        String::new(),
+                        format!("legacy compiler inputs: {message}\n")
+                    )
+                );
+            }
         }
     }
 }
