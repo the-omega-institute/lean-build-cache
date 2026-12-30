@@ -14687,6 +14687,103 @@ fn layout_status<
     archive_line(streams, reply)
 }
 
+// Both commands evaluate the repository and publisher in this order.
+// Only the source reader rejects a denied writer before invoking Git.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn publisher_access<V:StageItem,I:StageIo<V>>(io:I,repo:&str,report:bool)
+    ->(I,RestoreResult<V,bool>){
+    match io.repository(){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(actual))=>{
+            let (b,allowed)=a.publisher(report);
+            (b,Ok(allowed is Ok && vstd::utf8::encode_utf8(actual@)==repo.spec_bytes()))
+        },
+    }
+}
+
+trait PublisherGit<V:StageItem>:StageIo<V>{
+    type Output;
+    spec fn launched(self,program:PathText,args:Seq<PathText>)->(Self,RestoreResult<V,Self::Output>);
+    spec fn checked_output(self,output:Self::Output)->(Self,RestoreResult<V,Vec<u8>>);
+    spec fn utf8(self,data:Seq<u8>)->(Self,RestoreResult<V,String>);
+    fn launch(&mut self,program:&str,args:[&str;3])->(r:RestoreResult<V,Self::Output>)
+        ensures (*final(self),r)==old(self).launched(program@,seq![args[0]@,args[1]@,args[2]@]);
+    fn git_stdout(&mut self,output:Self::Output)->(r:RestoreResult<V,Vec<u8>>)
+        ensures (*final(self),r)==old(self).checked_output(output);
+    fn git_text(&mut self,bytes:Vec<u8>)->(r:RestoreResult<V,String>)
+        ensures (*final(self),r)==old(self).utf8(bytes@);
+}
+
+spec fn verified_revision<V:StageItem,I:PublisherGit<V>>(io:I)->(I,RestoreResult<V,String>){
+    match io.launched("git"@,seq!["rev-parse"@,"--verify"@,"HEAD"@]){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(output))=>match a.checked_output(output){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(data))=>b.utf8(data@),
+        },
+    }
+}
+
+spec fn publisher_source<V:StageItem,I:PublisherGit<V>>(io:I,repo:&str,report:bool)
+    ->(I,RestoreResult<V,PathText>){
+    match publisher_access::<V,I>(io,repo,report){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(false))=>(a,Err(V::diagnostic("unexpected module publisher"@))),
+        (a,Ok(true))=>match verified_revision::<V,I>(a){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(head))=>match b.pinned(I::trimmed(head@)){
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(()))=>(c,Ok(I::trimmed(head@))),
+            },
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PublisherGit<V: StageItem>: StageIo<V> {
+    type Output;
+    fn launch(&mut self, program: &str, args: [&str; 3]) -> RestoreResult<V, Self::Output>;
+    fn git_stdout(&mut self, output: Self::Output) -> RestoreResult<V, Vec<u8>>;
+    fn git_text(&mut self, bytes: Vec<u8>) -> RestoreResult<V, String>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==publisher_access::<V,I>(*old(io),repo,report),
+))]
+fn publication_writer<V: StageItem, I: StageIo<V>>(
+    io: &mut I, repo: &str, report: bool,
+) -> RestoreResult<V, bool> {
+    let actual = io.repo()?;
+    Ok(writer(actual.as_str().as_bytes(), repo.as_bytes(), io.authorize(report).is_ok()))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==verified_revision::<V,I>(*old(io)),
+))]
+fn read_verified_head<V: StageItem, I: PublisherGit<V>>(io: &mut I) -> RestoreResult<V, String> {
+    let output = io.launch("git", ["rev-parse", "--verify", "HEAD"])?;
+    let bytes = io.git_stdout(output)?;
+    io.git_text(bytes)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    publisher_source::<V,I>(*old(io),repo,report)==
+        (*final(io),match out{Err(e)=>Err(e),Ok(source)=>Ok(source@)}),
+))]
+fn read_publication_source<V: StageItem, I: PublisherGit<V>>(
+    io: &mut I, repo: &str, report: bool,
+) -> RestoreResult<V, String> {
+    if !publication_writer(io, repo, report)? {
+        return Err(V::problem("unexpected module publisher"));
+    }
+    let head = read_verified_head(io)?;
+    let source = I::trim_end(head.as_str());
+    io.check_source(source)?;
+    Ok(source.to_string())
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -29895,26 +29992,121 @@ pub mod runtime {
         })
     }
 
+    impl PublisherGit<Value> for UnitReceipts {
+        type Output = Output;
+        // verus-boundary 8b66a1d83d4dc3179fa95b0b0cf52e486775cf7f4e00cef02c11944559063481 Run the supplied Git program and arguments through native Command::output.
+        fn launch(&mut self, program: &str, args: [&str; 3]) -> Result<Output> {
+            Ok(Command::new(program).args(args).output()?)
+        }
+        // verus-boundary 54932e042161bf23e20cb87ecaa262efdd1dea1edd04b6a824d761c76b8cb0a0 Forward the full process output to checked for the original status and stderr handling.
+        fn git_stdout(&mut self, output: Output) -> Result<Vec<u8>> {
+            checked(output)
+        }
+        // verus-boundary e1cf76ef9a5f8d07300928257e3b047f29d3d54cbc771a8719478e5dab6698cc Decode the unchanged successful stdout bytes with String::from_utf8.
+        fn git_text(&mut self, bytes: Vec<u8>) -> Result<String> {
+            Ok(String::from_utf8(bytes)?)
+        }
+    }
+
+    // verus-boundary 9d2c0d723e97ea9733966d5d0d6036a87f18d6ec128201075ed04f4e5af2f8c7 Forward the report flag to the common source reader.
     pub(crate) fn report_source() -> Result<String> {
         publication_source(true)
     }
 
+    // verus-boundary e784eb2ca8b10bd35723e6c77c0202b891e77dcd16b0b76084fb881851f529e8 Bind the configured repository and kind to read_publication_source.
     pub(crate) fn publication_source(report: bool) -> Result<String> {
-        if !writer(
-            env::var("GITHUB_REPOSITORY")?.as_bytes(),
-            REPO.as_bytes(),
-            check_publisher(report).is_ok(),
-        ) {
-            return Err("unexpected module publisher".into());
+        read_publication_source(&mut UnitReceipts, REPO, report)
+    }
+
+    #[cfg(test)]
+    impl PublisherGit<Value> for StageProbe {
+        type Output = Vec<u8>;
+        fn launch(&mut self, program: &str, args: [&str; 3]) -> Result<Vec<u8>> {
+            assert_eq!(program, "git");
+            assert_eq!(args, ["rev-parse", "--verify", "HEAD"]);
+            self.trace.hit("git")?;
+            Ok(self.data.clone())
         }
-        let head = String::from_utf8(checked(
-            Command::new("git")
-                .args(["rev-parse", "--verify", "HEAD"])
-                .output()?,
-        )?)?;
-        let source = head.trim_end();
-        verify_checkout(source)?;
-        Ok(source.to_owned())
+        fn git_stdout(&mut self, output: Vec<u8>) -> Result<Vec<u8>> {
+            assert_eq!(output, self.data);
+            self.trace.hit("status")?;
+            Ok(output)
+        }
+        fn git_text(&mut self, bytes: Vec<u8>) -> Result<String> {
+            assert_eq!(bytes, self.data);
+            self.trace.hit("utf8")?;
+            UnitReceipts.git_text(bytes)
+        }
+    }
+
+    #[test]
+    fn worker_archive_publication_source_permission_and_first_error() {
+        for report in [false, true] {
+            let mut io = StageProbe::new(report);
+            let steps = ["repo", "publisher", "git", "status", "utf8", "checkout"];
+            for (i, step) in steps.iter().enumerate() {
+                io.trace.calls.clear();
+                io.trace.fail = Some(step);
+                io.data = io.head.as_bytes().to_vec();
+                let error = read_publication_source(&mut io, REPO, report).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    if *step == "publisher" {
+                        "unexpected module publisher"
+                    } else {
+                        *step
+                    }
+                );
+                assert_eq!(io.trace.calls, &steps[..=i]);
+            }
+            io.trace.calls.clear();
+            io.trace.fail = Some("git");
+            io.repo.push(' ');
+            assert_eq!(
+                read_publication_source(&mut io, REPO, report)
+                    .unwrap_err()
+                    .to_string(),
+                "unexpected module publisher"
+            );
+            assert_eq!(io.trace.calls, ["repo", "publisher"]);
+        }
+    }
+
+    #[test]
+    fn worker_archive_publication_source_status_utf8_and_trim() -> Result<()> {
+        let mut io = StageProbe::new(true);
+        io.data = vec![0xff];
+        io.trace.fail = Some("status");
+        assert_eq!(
+            read_publication_source(&mut io, REPO, true)
+                .unwrap_err()
+                .to_string(),
+            "status"
+        );
+        assert_eq!(io.trace.calls, ["repo", "publisher", "git", "status"]);
+        io.trace.calls.clear();
+        io.trace.fail = None;
+        let error = read_publication_source(&mut io, REPO, true).unwrap_err();
+        assert!(error.is::<std::string::FromUtf8Error>());
+        assert_eq!(
+            io.trace.calls,
+            ["repo", "publisher", "git", "status", "utf8"]
+        );
+        for (raw, want) in [
+            (" leading β\u{2003}\t\r\n", " leading β"),
+            ("  \r\n", ""),
+            ("a\nb", "a\nb"),
+        ] {
+            io.trace.calls.clear();
+            io.head = raw.into();
+            io.data = raw.as_bytes().to_vec();
+            assert_eq!(read_publication_source(&mut io, REPO, true)?, want);
+            assert_eq!(
+                io.trace.calls,
+                ["repo", "publisher", "git", "status", "utf8", "checkout"]
+            );
+        }
+        Ok(())
     }
 
     struct CompilerMetadata<'a> {
@@ -30225,8 +30417,10 @@ pub mod runtime {
             })?;
             UnitReceipts.decode(b)
         }
-        fn check_source(&mut self, _: &str) -> Result<()> {
-            panic!()
+        fn check_source(&mut self, source: &str) -> Result<()> {
+            assert_eq!(self.trace.calls, ["repo", "publisher", "git", "status", "utf8"]);
+            assert_eq!(source, self.head.trim_end());
+            self.trace.hit("checkout")
         }
         fn list(&mut self, _: &str) -> Result<Value> {
             panic!()
