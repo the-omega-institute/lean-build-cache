@@ -86,7 +86,7 @@ trait Lex:Alphabet{
     spec fn split(s:Text,c:char)->Option<(Text,Text)>;
     fn cut(s:&str,c:char)->(r:Option<(&str,&str)>) ensures match r{
         None=>Self::split(s@,c)==None,
-        Some((a,b))=>Self::split(s@,c)==Some((a@,b@)) && s@==a@.push(c)+b@ && !a@.contains(c) && b@.len()<s@.len(),
+        Some((a,b))=>Self::split(s@,c)==Some((a@,b@)) && s@==a@.push(c)+b@ && suffix(s@,b@) && !a@.contains(c) && b@.len()<s@.len(),
     };
 }
 spec fn simple<S:Lex>(s:Text,first:bool)->bool decreases s.len(){
@@ -319,6 +319,57 @@ fn string_tail<S: Lex>(input: &str) -> Option<&str> {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn identifier<S:Lex>(s:Text)->(Text,bool) decreases s.len(){
+    if s.len()==0 {(s,true)}
+    else if s[0]=='«' {
+        match S::split(s,'»'){
+            Some((_,t)) if t.len()<s.len()=>identifier::<S>(t),
+            _=>(s,false),
+        }
+    }else if continuation::<S>(s[0]) || s[0]=='.' || s[0]=='?' || s[0]=='!' {
+        identifier::<S>(s.drop_first())
+    }else{(s,true)}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires input@.len()>0, input@[0]=='«' || initial::<S>(input@[0]),
+    ensures identifier::<S>(input@)==(out.0@,out.1), suffix(input@,out.0@),
+        out.1 ==> out.0@.len()<input@.len(),
+))]
+fn ident<S: Lex>(input: &str) -> (&str, bool) {
+    #[cfg(verus_keep_ghost)]
+    proof! {whole(input@);}
+    let mut s = input;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant suffix(input@,s@), identifier::<S>(input@)==identifier::<S>(s@),
+            s@.len()<input@.len() || (s@.len()>0 && (s@[0]=='«' || initial::<S>(s@[0]))),
+        decreases s@.len(),
+    ))]
+    loop {
+        let Some((c, t)) = S::head(s) else {
+            return (s, true);
+        };
+        if c == '«' {
+            let Some((_, after)) = S::cut(s, '»') else {
+                return (s, false);
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                advance(input@,s@,after@);
+            }
+            s = after;
+        } else if part::<S>(c) || matches!(c, '.' | '?' | '!') {
+            #[cfg(verus_keep_ghost)]
+            proof! {advance(input@,s@,t@);}
+            s = t;
+        } else {
+            return (s, true);
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::*;
@@ -373,14 +424,10 @@ mod runtime {
         if first != '\u{ab}' && !start::<Native>(first) {
             *src = &input[first.len_utf8()..];
         } else {
-            while let Some(c) = src.chars().next() {
-                if c == '\u{ab}' {
-                    *src = src.split_once('\u{bb}').ok_or("unterminated identifier")?.1;
-                } else if part::<Native>(c) || matches!(c, '.' | '?' | '!') {
-                    *src = &src[c.len_utf8()..];
-                } else {
-                    break;
-                }
+            let (after, closed) = ident::<Native>(input);
+            *src = after;
+            if !closed {
+                return Err("unterminated identifier".into());
             }
         }
         Ok(&input[..input.len() - src.len()])
@@ -524,6 +571,25 @@ mod runtime {
                     "unterminated string"
                 );
                 assert_eq!(s, expected);
+            }
+        }
+        #[test]
+        fn identifiers_consume_adjacent_quoted_segments_marks_and_punctuation() {
+            for name in ["A.«b c»«x»'?!.", "«A.B»", "α\u{301}٢.Ⅷ!", "«»", "««a»"] {
+                let text = format!("{name}#end");
+                let mut s = text.as_str();
+                assert_eq!(token(&mut s).unwrap(), name);
+                assert_eq!(s, "#end");
+            }
+        }
+        #[test]
+        fn unclosed_identifier_retains_the_unmatched_quote_after_a_valid_prefix() {
+            for mut s in ["«tail", "A.«tail", " /-a-/ «α»β«tail"] {
+                assert_eq!(
+                    token(&mut s).unwrap_err().to_string(),
+                    "unterminated identifier"
+                );
+                assert_eq!(s, "«tail");
             }
         }
     }
