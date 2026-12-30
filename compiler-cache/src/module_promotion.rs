@@ -2075,6 +2075,355 @@ fn plugin_inventory<P: ArchivePaths>(name: &str, root: &str, portable: bool, hos
     paths
 }
 
+// First collect build variants, then validate their path components. Reversing
+// those phases changes which error wins on a malformed archive.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn clean_at(s:Seq<u8>, i:int) -> bool {
+    &&& s[i] != 0 && s[i] != 92
+    &&& (s[i] != 47 || (i + 1 < s.len() && s[i+1] != 47))
+    &&& (i == 0 || s[i-1] == 47) ==> (
+        s[i] != 47 && (s[i] == 46 ==> (
+            i+1 < s.len() && s[i+1] != 47 &&
+            (s[i+1] == 46 ==> i+2 < s.len() && s[i+2] != 47))))
+}
+spec fn build_root(root:&str) -> bool {
+    let s = root.spec_bytes();
+    root@ == "."@ || (s.len() > 0 && forall|i:int| 0 <= i < s.len() ==> #[trigger] clean_at(s,i))
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures ok == build_root(root)))]
+fn valid_build_root(root: &str) -> bool {
+    if root == "." {
+        return true;
+    }
+    let s = root.as_bytes();
+    if s.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= s.len(), s@ == root.spec_bytes(), root@ != "."@, s.len() > 0,
+            forall |j:int| 0 <= j < i ==> #[trigger] clean_at(s@,j),
+        decreases s.len()-i,
+    ))]
+    while i < s.len() {
+        let c = s[i];
+        if c == 0 || c == b'\\'
+            || (c == b'/' && (i + 1 == s.len() || s[i + 1] == b'/'))
+        {
+            #[cfg(verus_keep_ghost)]
+            proof! { if build_root(root) { assert(clean_at(s@,i as int)); } }
+            return false;
+        }
+        if i == 0 || s[i - 1] == b'/' {
+            if c == b'/' || (c == b'.' && (i + 1 == s.len()
+                || s[i + 1] == b'/'
+                || (s[i + 1] == b'.' && (i + 2 == s.len() || s[i + 2] == b'/'))))
+            {
+                #[cfg(verus_keep_ghost)]
+                proof! { if build_root(root) { assert(clean_at(s@,i as int)); } }
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn add_hash(paths:Set<PathText>, file:PathText) -> Set<PathText> {
+    paths.insert(file + ".hash"@).insert(file)
+}
+spec fn build_files(paths:Set<PathText>, root:PathText, stem:PathText) -> Set<PathText> {
+    let prefix = path_prefix(root);
+    let lib = prefix + "lib/lean/"@ + stem;
+    let ir = prefix + "ir/"@ + stem;
+    let p = add_hash(paths, lib + ".olean"@);
+    let p = add_hash(p, lib + ".olean.server"@);
+    let p = add_hash(p, lib + ".olean.private"@);
+    let p = add_hash(p, lib + ".ilean"@);
+    let p = add_hash(p, lib + ".ir"@);
+    let p = add_hash(p, lib + ".ir.sig"@);
+    let p = add_hash(p, lib + ".trace"@);
+    let p = add_hash(p, ir + ".c"@);
+    add_hash(p, ir + ".bc"@)
+}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(paths).names() == add_hash(old(paths).names(), base@ + suffix@)
+))]
+fn add_build_file<P: ArchivePaths>(paths: &mut P, base: &str, suffix: &str) {
+    let file = with_suffix(base, suffix);
+    paths.add(with_suffix(&file, ".hash"));
+    paths.add(file);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(paths).names() == build_files(old(paths).names(), root@, stem@)
+))]
+fn add_build_files<P: ArchivePaths>(paths: &mut P, root: &str, stem: &str) {
+    let prefix = build_prefix(root);
+    let mut lib = with_suffix(&prefix, "lib/lean/");
+    lib.push_str(stem);
+    let mut ir = with_suffix(&prefix, "ir/");
+    ir.push_str(stem);
+    add_build_file(paths, &lib, ".olean");
+    add_build_file(paths, &lib, ".olean.server");
+    add_build_file(paths, &lib, ".olean.private");
+    add_build_file(paths, &lib, ".ilean");
+    add_build_file(paths, &lib, ".ir");
+    add_build_file(paths, &lib, ".ir.sig");
+    add_build_file(paths, &lib, ".trace");
+    add_build_file(paths, &ir, ".c");
+    add_build_file(paths, &ir, ".bc");
+}
+
+struct MemberFiles<'a, V> {
+    plugin: Option<Option<bool>>,
+    report: Option<Option<bool>>,
+    facts: bool,
+    primary: Option<&'a str>,
+    extras: Option<Option<&'a [V]>>,
+    paths: Option<&'a [V]>,
+}
+
+type BuildRoots<'a> = std::collections::BTreeSet<&'a str>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait MemberFile: Sized {
+    spec fn text(&self) -> Option<&str>;
+    spec fn ordered<'a>(roots:Set<&'a str>) -> Seq<&'a str>;
+    fn as_text(&self) -> (s: Option<&str>) ensures s == self.text();
+    fn roots<'a>(primary:&'a str) -> (r:BuildRoots<'a>) ensures r@ == set![primary];
+    fn insert_root<'a>(roots:&mut BuildRoots<'a>, root:&'a str) -> (added:bool)
+        ensures added == !old(roots)@.contains(root), final(roots)@ == old(roots)@.insert(root);
+    fn ordered_roots<'a>(roots:BuildRoots<'a>) -> (rows:Vec<&'a str>)
+        ensures rows@ == Self::ordered(roots@), rows@.to_set() == roots@;
+}
+
+spec fn included<V:MemberFile>(items:Seq<V>, path:PathText) -> bool {
+    exists|i:int| 0 <= i < items.len() && (#[trigger] items[i].text()) is Some
+        && items[i].text().unwrap()@ == path
+}
+
+spec fn collect_roots<'a,V:MemberFile>(
+    roots:Set<&'a str>, rest:Seq<V>
+) -> Result<Set<&'a str>, &'static str>
+    decreases rest.len()
+{
+    if rest.len() == 0 { Ok(roots) }
+    else { match rest[0].text() {
+        None => Err("invalid build root"),
+        Some(root) => if root@ == "."@ || roots.contains(root) {
+            Err("duplicate compiler build root")
+        } else { collect_roots(roots.insert(root), rest.drop_first()) }
+    }}
+}
+
+spec fn root_paths(roots:Seq<&str>, stem:PathText, paths:Set<PathText>)
+    -> Result<Set<PathText>, &'static str>
+    decreases roots.len()
+{
+    if roots.len() == 0 { Ok(paths) }
+    else if !build_root(roots[0]) { Err("invalid compiler build root") }
+    else { root_paths(roots.drop_first(), stem, build_files(paths,roots[0]@,stem)) }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait MemberFile: Sized {
+    fn as_text(&self) -> Option<&str>;
+    fn roots(primary: &str) -> BuildRoots<'_>;
+    fn insert_root<'a>(roots: &mut BuildRoots<'a>, root: &'a str) -> bool;
+    fn ordered_roots(roots: BuildRoots<'_>) -> Vec<&str>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(found => ensures found == included(items@, path@)))]
+fn lists_path<V: MemberFile>(items: &[V], path: &str) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= items.len(), forall|j:int| 0 <= j < i ==>
+            (#[trigger] items@[j].text()) is Some ==> items@[j].text().unwrap()@ != path@,
+        decreases items.len()-i,
+    ))]
+    while i < items.len() {
+        if let Some(value) = items[i].as_text() {
+            if value == path {
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(items@[i as int].text().unwrap()@ == path@); }
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    collect_roots(set![primary],extra@) == match out {
+        Ok(roots) => Ok(roots@), Err(e) => Err(e),
+    }
+))]
+fn collect_builds<'a, V: MemberFile>(
+    primary: &'a str, extra: &'a [V],
+) -> Result<BuildRoots<'a>, &'static str> {
+    let mut roots = V::roots(primary);
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(extra@.skip(0) == extra@); }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= extra.len(),
+            collect_roots(set![primary],extra@) == collect_roots(roots@,extra@.skip(i as int)),
+        decreases extra.len()-i,
+    ))]
+    while i < extra.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest = extra@.skip(i as int);
+            assert(rest[0] == extra@[i as int]);
+            assert(rest.drop_first() == extra@.skip(i as int + 1));
+        }
+        let root = extra[i].as_text().ok_or("invalid build root")?;
+        if root == "." || !V::insert_root(&mut roots, root) {
+            return Err("duplicate compiler build root");
+        }
+        i += 1;
+    }
+    Ok(roots)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    root_paths(roots@,stem@,Set::empty()) == match out {
+        Ok(files) => Ok(files.names()), Err(e) => Err(e),
+    }
+))]
+fn build_inventory<P: ArchivePaths>(roots: &[&str], stem: &str) -> Result<P, &'static str> {
+    let mut files = P::empty();
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(roots@.skip(0) == roots@); }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= roots.len(),
+            root_paths(roots@,stem@,Set::empty()) ==
+                root_paths(roots@.skip(i as int),stem@,files.names()),
+        decreases roots.len()-i,
+    ))]
+    while i < roots.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest = roots@.skip(i as int);
+            assert(rest[0] == roots@[i as int]);
+            assert(rest.drop_first() == roots@.skip(i as int + 1));
+        }
+        let root = roots[i];
+        if !valid_build_root(root) {
+            return Err("invalid compiler build root");
+        }
+        add_build_files(&mut files, root, stem);
+        i += 1;
+    }
+    Ok(files)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn listed_report<V:MemberFile>(
+    paths:Set<PathText>, files:Option<&[V]>, name:PathText,
+) -> Result<Set<PathText>, &'static str> {
+    let zip = "lean-inspector/modules/"@ + name + ".zip"@;
+    match files {
+        None => Err("missing report paths"),
+        Some(rows) => if included(rows@,zip) && included(rows@,zip+".hash"@)
+            && included(rows@,zip+".trace"@) {
+            Ok(companions(paths,zip))
+        } else { Err("incomplete combined report inventory") }
+    }
+}
+
+spec fn expected_files<V:MemberFile>(
+    name:PathText, row:&MemberFiles<V>, combined:bool, portable:bool, host:PathText,
+) -> Result<Set<PathText>, &'static str> {
+    let plugin = row.plugin.unwrap_or(Some(false));
+    let report = row.report.unwrap_or(Some(false));
+    if plugin is None || report is None { Err("invalid compiler archive flag") }
+    else if row.facts || (report.unwrap() && !combined) { Err("unexpected report in compiler shard") }
+    else if row.primary is None { Err("invalid build") }
+    else if row.extras == Some(None) { Err("invalid build variants") }
+    else {
+        let primary = row.primary.unwrap();
+        let extra = if row.extras is None { Seq::empty() } else { row.extras.unwrap().unwrap()@ };
+        match collect_roots(set![primary],extra) {
+            Err(e) => Err(e),
+            Ok(roots) => match root_paths(V::ordered(roots),path_stem(name),Set::empty()) {
+                Err(e) => Err(e),
+                Ok(base) => {
+                    let allowed = if plugin.unwrap() && (portable || extra.len()==0) {
+                        plugin_files(base,name,primary@,portable,host)
+                    } else { base };
+                    if report.unwrap() { listed_report(allowed,row.paths,name) } else { Ok(allowed) }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    listed_report(old(paths).names(),files,name@) == match out {
+        Ok(()) => Ok(final(paths).names()), Err(e) => Err(e),
+    }
+))]
+fn include_report<P: ArchivePaths, V: MemberFile>(
+    paths: &mut P, files: Option<&[V]>, name: &str,
+) -> Result<(), &'static str> {
+    let files = files.ok_or("missing report paths")?;
+    let mut zip = with_suffix("lean-inspector/modules/", name);
+    zip.push_str(".zip");
+    if !lists_path(files, &zip)
+        || !lists_path(files, &with_suffix(&zip, ".hash"))
+        || !lists_path(files, &with_suffix(&zip, ".trace"))
+    {
+        return Err("incomplete combined report inventory");
+    }
+    add_companions(paths, zip);
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    expected_files(name@,row,combined,portable,host@) == match out {
+        Ok(files) => Ok(files.names()), Err(e) => Err(e),
+    }
+))]
+fn declared_inventory<P: ArchivePaths, V: MemberFile>(
+    name: &str, row: &MemberFiles<'_, V>, combined: bool, portable: bool, host: &str,
+) -> Result<P, &'static str> {
+    let plugin = row.plugin.unwrap_or(Some(false)).ok_or("invalid compiler archive flag")?;
+    let report = row.report.unwrap_or(Some(false)).ok_or("invalid compiler archive flag")?;
+    if !archive_flags(combined, report, row.facts) {
+        return Err("unexpected report in compiler shard");
+    }
+    let primary = row.primary.ok_or("invalid build")?;
+    let extra: &[V] = match row.extras {
+        None => &[],
+        Some(entries) => entries.ok_or("invalid build variants")?,
+    };
+    let roots = V::ordered_roots(collect_builds(primary, extra)?);
+    let stem = module_stem(name);
+    let mut allowed = build_inventory(&roots, &stem)?;
+    // A portable archive may contain unselected siblings built on other hosts.
+    if plugin && (portable || extra.is_empty()) {
+        add_plugin_paths(&mut allowed, name, primary, portable, host);
+    }
+    if report {
+        include_report(&mut allowed, row.paths, name)?;
+    }
+    Ok(allowed)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -5647,48 +5996,61 @@ pub mod runtime {
         }
     }
 
+    impl MemberFile for Value {
+        // verus-boundary 97f314e11fe25e62dc14a04a0ee6bdbfd2fcfc75fc00cd08f448989ac7b1642a Read a borrowed string from a serde_json entry without accepting other JSON types.
+        fn as_text(&self) -> Option<&str> {
+            self.as_str()
+        }
+
+        // verus-boundary f3630b3fb63ae455b931532dfa6231988c6d6fda9fc4e8d9c50ffbf394bdd47b Construct the original native ordered set containing the primary build root.
+        fn roots(primary: &str) -> BuildRoots<'_> {
+            BTreeSet::from([primary])
+        }
+
+        // verus-boundary aabe7f30764e0927c3ee58f1b8231515a4c976fbba3438e4ce5513e5264290f8 Expose the insertion result of BTreeSet for the duplicate check in collect_builds.
+        fn insert_root<'a>(roots: &mut BuildRoots<'a>, root: &'a str) -> bool {
+            roots.insert(root)
+        }
+
+        // verus-boundary 46c794494f57d8ddde93b969cb8d5bb4b2018792b9d058f3fcd533007ebce100 Collect borrowed build roots in the native BTreeSet iteration order.
+        fn ordered_roots(roots: BuildRoots<'_>) -> Vec<&str> {
+            roots.into_iter().collect()
+        }
+    }
+
+    // verus-boundary 2efadf0cbea77fb609f19aa036500f7d8361b125703e6128f76f20cf3d1bda8b Project the original JSON fields and platform DLL extension for declared_inventory.
     fn declared_paths(
         name: &str,
         member: &Value,
         combined: bool,
         portable: bool,
     ) -> Result<BTreeSet<String>> {
-        let flag = |key: &str| {
-            member
-                .get(key)
-                .map_or(Some(false), Value::as_bool)
-                .ok_or("invalid compiler archive flag")
+        let row = MemberFiles {
+            plugin: member.get("plugin_input").map(Value::as_bool),
+            report: member.get("report").map(Value::as_bool),
+            facts: member.get("report_facts").is_some(),
+            primary: member["build"].as_str(),
+            extras: member
+                .get("extra_builds")
+                .map(|v| v.as_array().map(Vec::as_slice)),
+            paths: member["paths"].as_array().map(Vec::as_slice),
         };
-        let plugin = flag("plugin_input")?;
-        let report = flag("report")?;
-        if !archive_flags(combined, report, member.get("report_facts").is_some()) {
-            return Err("unexpected report in compiler shard".into());
-        }
-        let mut roots = BTreeSet::new();
-        let primary = field(member, "build")?;
-        roots.insert(primary);
-        if let Some(extra) = member.get("extra_builds") {
-            for root in extra.as_array().ok_or("invalid build variants")? {
-                let extra = root.as_str().ok_or("invalid build root")?;
-                if extra == "." || !roots.insert(extra) {
-                    return Err("duplicate compiler build root".into());
-                }
-            }
-        }
-        let stem = name.replace('.', "/");
-        let mut allowed = BTreeSet::new();
-        for root in roots {
-            let prefix = if root == "." {
-                String::new()
-            } else {
-                if root.contains(['\\', '\0'])
-                    || root.split('/').any(|p| matches!(p, "" | "." | ".."))
-                {
-                    return Err("invalid compiler build root".into());
-                }
-                format!("{root}/")
-            };
-            for (location, suffixes) in [
+        Ok(declared_inventory(
+            name,
+            &row,
+            combined,
+            portable,
+            env::consts::DLL_EXTENSION,
+        )?)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_declared_paths_and_reports() -> Result<()> {
+        let name = "OmegaChecks.InitCompiler";
+        let mut files = BTreeSet::new();
+        for root in ["", "nested/native/"] {
+            for (dir, extensions) in [
                 (
                     "lib/lean",
                     &[
@@ -5703,36 +6065,119 @@ pub mod runtime {
                 ),
                 ("ir", &["c", "bc"][..]),
             ] {
-                for suffix in suffixes {
-                    let file = format!("{prefix}{location}/{stem}.{suffix}");
-                    allowed.insert(format!("{file}.hash"));
-                    allowed.insert(file);
+                for extension in extensions {
+                    let output = format!("{root}{dir}/OmegaChecks/InitCompiler.{extension}");
+                    files.insert(format!("{output}.hash"));
+                    files.insert(output);
                 }
             }
         }
-        // A portable archive may contain unselected siblings built on other hosts.
-        if plugin
-            && (portable
-                || member
-                    .get("extra_builds")
-                    .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)))
-        {
-            allowed.extend(plugin_paths(name, primary, portable));
+        let mut member = json!({"build":".","extra_builds":["nested/native"],"plugin_input":true});
+        assert_eq!(declared_paths(name, &member, false, false)?, files);
+        files.extend(plugin_paths(name, ".", true));
+        assert_eq!(declared_paths(name, &member, false, true)?, files);
+        assert_eq!(files.len(), 48);
+        for suffix in [".zip", ".zip.hash", ".zip.trace"] {
+            files.insert(format!("lean-inspector/modules/{name}{suffix}"));
         }
-        if report {
-            let files = member["paths"].as_array().ok_or("missing report paths")?;
-            for suffix in [".zip", ".zip.hash", ".zip.trace"] {
-                let file = format!("lean-inspector/modules/{name}{suffix}");
-                if !files
-                    .iter()
-                    .any(|entry| entry.as_str() == Some(file.as_str()))
-                {
-                    return Err("incomplete combined report inventory".into());
+        member["report"] = json!(true);
+        let missing = |m: &Value| declared_paths(name, m, true, true).unwrap_err().to_string();
+        assert_eq!(missing(&member), "missing report paths");
+        let reports: Vec<String> = files
+            .iter()
+            .filter(|item| {
+                item.ends_with(".zip")
+                    || item.ends_with(".zip.hash")
+                    || item.ends_with(".zip.trace")
+            })
+            .cloned()
+            .collect();
+        for i in 0..reports.len() {
+            let mut incomplete = reports.clone();
+            incomplete.remove(i);
+            member["paths"] = json!(incomplete);
+            assert_eq!(missing(&member), "incomplete combined report inventory");
+        }
+        member["paths"] = json!([null, 42, reports[1], reports[0], reports[2]]);
+        assert_eq!(declared_paths(name, &member, true, true)?, files);
+        let mut single = json!({"build":".","plugin_input":true});
+        let mut expected = declared_paths(name, &json!({"build":"."}), false, false)?;
+        expected.extend(plugin_paths(name, ".", false));
+        assert_eq!(declared_paths(name, &single, false, false)?, expected);
+        single["extra_builds"] = json!([]);
+        assert_eq!(declared_paths(name, &single, false, false)?, expected);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_declared_first_error_and_roots() {
+        for (member, reason) in [
+            (
+                json!({"plugin_input":null,"report":true}),
+                "invalid compiler archive flag",
+            ),
+            (
+                json!({"report":0,"report_facts":false}),
+                "invalid compiler archive flag",
+            ),
+            (
+                json!({"report":true}),
+                "unexpected report in compiler shard",
+            ),
+            (
+                json!({"report_facts":null}),
+                "unexpected report in compiler shard",
+            ),
+            (json!({"build":null,"extra_builds":null}), "invalid build"),
+            (
+                json!({"build":"..","extra_builds":null}),
+                "invalid build variants",
+            ),
+            (
+                json!({"build":"..","extra_builds":[false,"."]}),
+                "invalid build root",
+            ),
+            (
+                json!({"build":"..","extra_builds":[".",false]}),
+                "duplicate compiler build root",
+            ),
+            (
+                json!({"build":"a","extra_builds":["a"]}),
+                "duplicate compiler build root",
+            ),
+            (
+                json!({"build":".","extra_builds":["bad//","bad//"]}),
+                "duplicate compiler build root",
+            ),
+            (
+                json!({"build":".","extra_builds":["a/b","a/../b"]}),
+                "invalid compiler build root",
+            ),
+        ] {
+            assert_eq!(
+                declared_paths("X", &member, false, true)
+                    .unwrap_err()
+                    .to_string(),
+                reason
+            );
+        }
+        // Compare the original split predicate across empty, dot, separator,
+        // NUL and non-ASCII components, including the special root ".".
+        let alphabet = ['.', '/', 'x', '\\', '\0', 'π'];
+        for len in 0..=5 {
+            for mut i in 0..alphabet.len().pow(len) {
+                let mut root = String::new();
+                for _ in 0..len {
+                    root.push(alphabet[i % alphabet.len()]);
+                    i /= alphabet.len();
                 }
-                allowed.insert(file);
+                let accepted = root == "."
+                    || (!root.contains(['\\', '\0'])
+                        && !root.split('/').any(|p| matches!(p, "" | "." | "..")));
+                assert_eq!(valid_build_root(&root), accepted, "{root:?}");
             }
         }
-        Ok(allowed)
     }
 
     #[derive(serde::Deserialize)]
