@@ -477,6 +477,191 @@ fn catalog_if_needed<T, F: FnOnce() -> T>(present: bool, load: F) -> Option<T> {
     if present { Some(load()) } else { None }
 }
 
+type Pairs<'a, V> = Vec<(&'a String, &'a V)>;
+type Decoded<V, T> = Result<T, <V as Catalog>::Fault>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Entries<'a,V> = Seq<(&'a String,&'a V)>;
+
+pub(crate) trait Catalog:Sized {
+    type Fault;
+    type Table;
+    spec fn message(reason:Seq<char>)->Self::Fault;
+    spec fn field(&self,name:Seq<char>)->&Self;
+    spec fn text(&self)->Option<&str>;
+    spec fn sorted(&self)->Option<Entries<'_,Self>>;
+    spec fn plain(&self,tag:Seq<char>,inputs:Entries<Self>)->Decoded<Self,String>;
+    spec fn linked(&self,tag:Seq<char>,inputs:Entries<Self>,ctx:Seq<char>)->Decoded<Self,String>;
+    spec fn row(inputs:Entries<Self>)->Self;
+    spec fn dependent(inputs:Entries<Self>,ctx:Seq<char>,deps:&Self)->Self;
+    spec fn view_map(rows:&Self::Table)->Map<Seq<char>,Self>;
+
+    fn error(reason:&'static str)->(e:Self::Fault) ensures e==Self::message(reason@);
+    fn get_field<'a>(&'a self,name:&str)->(v:&'a Self) ensures v==self.field(name@);
+    fn string(&self)->(s:Option<&str>) ensures s==self.text();
+    fn pairs(&self)->(p:Option<Pairs<'_,Self>>) ensures self.sorted()==match p {None=>None,Some(xs)=>Some(xs@)};
+    fn legacy_key(&self,tag:&str,pairs:&Pairs<Self>)->(k:Decoded<Self,String>)
+        ensures k==self.plain(tag@,pairs@);
+    fn coherent_key(&self,tag:&str,pairs:&Pairs<Self>,ctx:&str)->(k:Decoded<Self,String>)
+        ensures k==self.linked(tag@,pairs@,ctx@);
+    fn members(pairs:&Pairs<Self>)->(v:Self) ensures v==Self::row(pairs@);
+    fn with_deps(pairs:&Pairs<Self>,ctx:&str,deps:&Self)->(v:Self) ensures v==Self::dependent(pairs@,ctx@,deps);
+    fn new_rows()->(rows:Self::Table) ensures Self::view_map(&rows)==Map::<Seq<char>,Self>::empty();
+    fn write(rows:&mut Self::Table,key:&String,v:Self)
+        ensures Self::view_map(final(rows))==Self::view_map(old(rows)).insert(key@,v);
+}
+
+pub(crate) trait CatalogIter<'a>:Catalog+'a {
+    type Iter;
+    spec fn entries(&'a self)->Option<Entries<'a,Self>>;
+    spec fn remaining(it:&Self::Iter)->Entries<'a,Self>;
+    fn iter_rows(&'a self)->(it:Option<Self::Iter>)
+        ensures self.entries()==match it{None=>None,Some(i)=>Some(Self::remaining(&i))};
+    fn next(it:&mut Self::Iter)->(p:Option<(&'a String,&'a Self)>)
+        ensures match p{
+            None=>Self::remaining(old(it)).len()==0,
+            Some(pair)=>Self::remaining(old(it)).len()>0 && Self::remaining(old(it))[0]==pair &&
+                Self::remaining(final(it))==Self::remaining(old(it)).drop_first(),
+        };
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) trait Catalog: Sized {
+    type Fault;
+    type Table;
+    fn error(reason: &'static str) -> Self::Fault;
+    fn get_field<'a>(&'a self, name: &str) -> &'a Self;
+    fn string(&self) -> Option<&str>;
+    fn pairs(&self) -> Option<Pairs<'_, Self>>;
+    fn legacy_key(&self, tag: &str, pairs: &Pairs<Self>) -> Decoded<Self, String>;
+    fn coherent_key(&self, tag: &str, pairs: &Pairs<Self>, ctx: &str) -> Decoded<Self, String>;
+    fn members(pairs: &Pairs<Self>) -> Self;
+    fn with_deps(pairs: &Pairs<Self>, ctx: &str, deps: &Self) -> Self;
+    fn new_rows() -> Self::Table;
+    fn write(rows: &mut Self::Table, key: &String, v: Self);
+}
+#[cfg(not(verus_keep_ghost))]
+pub(crate) trait CatalogIter<'a>: Catalog + 'a {
+    type Iter;
+    fn iter_rows(&'a self) -> Option<Self::Iter>;
+    fn next(it: &mut Self::Iter) -> Option<(&'a String, &'a Self)>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn identity<V:Catalog>(mathlib:&V,key:&String,row:&V,coherent:bool)->Decoded<V,Option<V>> {
+    let inputs=if coherent {row.field("inputs"@)}else{row};
+    match inputs.sorted(){
+        None=>Err(V::message("invalid checkpoint inputs"@)),
+        Some(pairs)=>if coherent {
+            match row.field("context"@).text(){
+                None=>Err(V::message("missing checkpoint context"@)),
+                Some(ctx)=>if !digest_bytes(ctx.spec_bytes()){Err(V::message("invalid checkpoint context"@))}
+                else{match mathlib.linked("lean-compiler-unit-v3"@,pairs,ctx@){
+                    Err(e)=>Err(e),
+                    Ok(hash)=>if hash@==key@ {Ok(Some(V::dependent(pairs,ctx@,row.field("deps"@))))}
+                        else {Err(V::message("compiler unit inputs differ from catalog"@))}
+                }}
+            }
+        } else {
+            match mathlib.plain("lean-compiler-unit-v2"@,pairs){
+                Err(e)=>Err(e),
+                Ok(hash)=>if hash@==key@ {Ok(Some(V::row(pairs)))}
+                else{match mathlib.plain("lean-compiler-unit-v1"@,pairs){
+                    Err(e)=>Err(e),
+                    Ok(old_key)=>if old_key@==key@ {Ok(None)}
+                        else {Err(V::message("compiler unit inputs differ from catalog"@))}
+                }}
+            }
+        }
+    }
+}
+
+pub(crate) closed spec fn normalize<V:Catalog>(mathlib:&V,items:Entries<V>,coherent:bool,rows:Map<Seq<char>,V>)->Decoded<V,Map<Seq<char>,V>>
+    decreases items.len()
+{
+    if items.len()==0 {Ok(rows)}
+    else {
+        let (key,row)=items[0];
+        match identity(mathlib,key,row,coherent) {
+            Err(e)=>Err(e),
+            Ok(value)=>normalize(mathlib,items.drop_first(),coherent,match value{
+                None=>rows, Some(v)=>rows.insert(key@,v)
+            })
+        }
+    }
+}
+}
+
+// A v1 input can be recognized but has no compatible archive. Never try
+// this fallback for a v3 catalog or a failed v2 serialization.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==identity(mathlib,key,row,coherent)))]
+fn checked_unit<V: Catalog>(
+    mathlib: &V,
+    key: &String,
+    row: &V,
+    coherent: bool,
+) -> Decoded<V, Option<V>> {
+    let inputs = if coherent {
+        row.get_field("inputs")
+    } else {
+        row
+    };
+    let Some(pairs) = inputs.pairs() else {
+        return Err(V::error("invalid checkpoint inputs"));
+    };
+    if coherent {
+        let Some(ctx) = row.get_field("context").string() else {
+            return Err(V::error("missing checkpoint context"));
+        };
+        if !lowercase_hex(ctx.as_bytes(), 64) {
+            return Err(V::error("invalid checkpoint context"));
+        }
+        if &mathlib.coherent_key("lean-compiler-unit-v3", &pairs, ctx)? == key {
+            return Ok(Some(V::with_deps(&pairs, ctx, row.get_field("deps"))));
+        }
+    } else if &mathlib.legacy_key("lean-compiler-unit-v2", &pairs)? == key {
+        return Ok(Some(V::members(&pairs)));
+    } else if &mathlib.legacy_key("lean-compiler-unit-v1", &pairs)? == key {
+        return Ok(None);
+    }
+    Err(V::error("compiler unit inputs differ from catalog"))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (match out {Err(e)=>Err(e), Ok(rows)=>Ok(V::view_map(&rows))})==
+    match catalog.field("units"@).entries(){
+        None=>Err(V::message("invalid checkpoint units"@)),
+        Some(items)=>normalize(catalog.field("mathlib"@),items,coherent,Map::empty())
+    },
+))]
+pub(crate) fn units<'a, V: CatalogIter<'a>>(
+    catalog: &'a V,
+    coherent: bool,
+) -> Decoded<V, V::Table> {
+    let mut result = V::new_rows();
+    let mathlib = catalog.get_field("mathlib");
+    let Some(mut it) = catalog.get_field("units").iter_rows() else {
+        return Err(V::error("invalid checkpoint units"));
+    };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant catalog.field("units"@).entries() is Some, mathlib==catalog.field("mathlib"@),
+            normalize(mathlib,V::remaining(&it),coherent,V::view_map(&result))==
+            normalize(mathlib,catalog.field("units"@).entries().unwrap(),coherent,Map::empty()),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((key, row)) = V::next(&mut it) else {
+            return Ok(result);
+        };
+        if let Some(value) = checked_unit(mathlib, key, row, coherent)? {
+            V::write(&mut result, key, value);
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -671,45 +856,67 @@ pub(crate) mod runtime {
         }
     }
 
-    // Normalize legacy rows for the same dependency and checkpoint selector used
-    // by physical assembly. A v1 identity has no compatible archive.
-    pub(crate) fn units(catalog: &Value, coherent: bool) -> Result<Rows> {
-        let mut result = Rows::new();
-        let mathlib = &catalog["mathlib"];
-        for (key, row) in catalog["units"]
-            .as_object()
-            .ok_or("invalid checkpoint units")?
-        {
-            let inputs = if coherent { &row["inputs"] } else { row };
-            let inputs = inputs.as_object().ok_or("invalid checkpoint inputs")?;
-            let mut pairs = inputs.iter().collect::<Vec<_>>();
-            pairs.sort_unstable_by_key(|(n, _)| *n);
-            let members = pairs.iter().map(|(name, _)| *name).collect::<Vec<_>>();
-            let mut unit = json!({"members":members,"deps":[]});
-            let expected = if coherent {
-                let context = row["context"]
-                    .as_str()
-                    .ok_or("missing checkpoint context")?;
-                if !lowercase_hex(context.as_bytes(), 64) {
-                    return Err("invalid checkpoint context".into());
-                }
-                unit["context"] = json!(context);
-                unit["deps"] = row["deps"].clone();
-                fingerprint(&json!(["lean-compiler-unit-v3", mathlib, pairs, context]))?
-            } else {
-                fingerprint(&json!(["lean-compiler-unit-v2", mathlib, pairs]))?
-            };
-            if &expected != key {
-                if !coherent
-                    && &fingerprint(&json!(["lean-compiler-unit-v1", mathlib, pairs]))? == key
-                {
-                    continue;
-                }
-                return Err("compiler unit inputs differ from catalog".into());
-            }
-            result.insert(key.clone(), unit);
+    pub(crate) use super::units;
+    impl Catalog for Value {
+        type Fault = Box<dyn std::error::Error>;
+        type Table = Rows;
+        // verus-boundary ddfe562f545250a286fcc15b171231bbdb114926328da1cd58d518154f45a27f Convert the original static diagnostic to the runtime boxed error.
+        fn error(reason: &'static str) -> Self::Fault {
+            reason.into()
         }
-        Ok(result)
+        // verus-boundary 9955cdf366fcca0cdad8ba35f0d46d2cbfbead048a30db73d9229107de8d1b52 Borrow the value at a serde_json string index, using JSON null on absence.
+        fn get_field<'a>(&'a self, name: &str) -> &'a Self {
+            &self[name]
+        }
+        // verus-boundary 5dfbbfc86e57d1566e500706a70516686a9be8c8cc6391468554f8edfe251f7b Observe the optional string exposed by serde_json without coercion.
+        fn string(&self) -> Option<&str> {
+            self.as_str()
+        }
+        // verus-boundary 2064ad206fa58bbe71f0464f8ce30ae630e586206d8745ea4f76254e144dcfea Borrow a JSON object and use the standard ascending sort on the member names of its key/value pairs.
+        fn pairs(&self) -> Option<Pairs<'_, Self>> {
+            let mut pairs = self.as_object()?.iter().collect::<Vec<_>>();
+            pairs.sort_unstable_by_key(|(n, _)| *n);
+            Some(pairs)
+        }
+        // verus-boundary 6de3b33450de15fe010a0ce9d857a61d08998415cc493cd6271a1bf210239415 Serialize the supplied domain, mathlib value and ordered pairs and return the wire fingerprint or its error.
+        fn legacy_key(&self, tag: &str, pairs: &Pairs<Self>) -> Result<String> {
+            fingerprint(&json!([tag, self, pairs]))
+        }
+        // verus-boundary 11ef52562a65a2be288d2e2f1c8f5543ae26e7e12aed0e6d909d8a7ab8c148c4 Serialize the supplied domain, mathlib value, ordered pairs and context and return the wire fingerprint or its error.
+        fn coherent_key(&self, tag: &str, pairs: &Pairs<Self>, ctx: &str) -> Result<String> {
+            fingerprint(&json!([tag, self, pairs, ctx]))
+        }
+        // verus-boundary 00191ea62f659dcca5de4e1465e99ffae4b5da48af1d0791bc2e3acd5ae13f75 Serialize the keys of the supplied pairs in order as members, with an empty dependency array.
+        fn members(pairs: &Pairs<Self>) -> Self {
+            let members = pairs.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+            json!({"members":members,"deps":[]})
+        }
+        // verus-boundary 5ff3d125265180011a06f2cdc36f3d0e4f5a97cd7946ce5e3ece6c7f8bba9702 Serialize the same members with the supplied context and exact dependency JSON value.
+        fn with_deps(pairs: &Pairs<Self>, ctx: &str, deps: &Self) -> Self {
+            let mut unit = Self::members(pairs);
+            unit["context"] = json!(ctx);
+            unit["deps"] = deps.clone();
+            unit
+        }
+        // verus-boundary 577c5e9f09c02247785b74e7443179c328e63a5db4c1b243cd06c583c7616392 Allocate the empty serde_json object map.
+        fn new_rows() -> Rows {
+            Rows::new()
+        }
+        // verus-boundary bc60f237ce12b13d6e0c3e41296a94259b3c292c0d5d5f5e09d669dff252edbf Insert one JSON value under the owned copy of the supplied string key.
+        fn write(rows: &mut Rows, key: &String, v: Self) {
+            rows.insert(key.clone(), v);
+        }
+    }
+    impl<'a> CatalogIter<'a> for Value {
+        type Iter = serde_json::map::Iter<'a>;
+        // verus-boundary 070f59c958005961e3f42567049533860a0e16804339c9f61434c97ba09809bd Observe the optional serde_json object iterator in map order without materializing the catalog.
+        fn iter_rows(&'a self) -> Option<Self::Iter> {
+            self.as_object().map(Rows::iter)
+        }
+        // verus-boundary 8d5788e22699561922fb22d496a37f2c411302eea222ced75f6e9332b162feaf Advance the serde_json iterator by one key/value pair.
+        fn next(it: &mut Self::Iter) -> Option<(&'a String, &'a Self)> {
+            it.next()
+        }
     }
 
     pub(crate) fn recover(mut request: Value) -> Result<Value> {
@@ -836,6 +1043,81 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn catalog_addresses_separate_v1_v2_and_coherent_units() {
+            use sha2::{Digest, Sha256};
+            let hash = |wire: &str| format!("{:x}", Sha256::digest(wire.as_bytes()));
+            let old = hash(r#"["lean-compiler-unit-v1","m",[["A","a"],["Z","z"]]]"#);
+            let stable = hash(r#"["lean-compiler-unit-v2","m",[["A","a"],["Z","z"]]]"#);
+            let context = "a".repeat(64);
+            let current = hash(&format!(
+                r#"["lean-compiler-unit-v3","m",[["A","a"],["Z","z"]],"{context}"]"#
+            ));
+            let inputs = json!({"Z":"z","A":"a"});
+            let legacy =
+                json!({"mathlib":"m","units":{(old.clone()):inputs,(stable.clone()):inputs}});
+            let normalized = units(&legacy, false).unwrap();
+            assert_eq!(
+                Value::Object(normalized),
+                json!({(stable.clone()):{"members":["A","Z"],"deps":[]}})
+            );
+            let row = json!({"inputs":inputs,"deps":["z","a","z"],"context":context});
+            let mut catalog = json!({"mathlib":"m","units":{(current.clone()):row}});
+            assert_eq!(
+                Value::Object(units(&catalog, true).unwrap()),
+                json!({(current.clone()):{"members":["A","Z"],"deps":["z","a","z"],"context":context}})
+            );
+            for bad in [old.clone(), stable.clone()] {
+                assert_eq!(
+                    units(&json!({"mathlib":"m","units":{(bad):row}}), true)
+                        .unwrap_err()
+                        .to_string(),
+                    "compiler unit inputs differ from catalog"
+                );
+            }
+            catalog["units"][&current]["context"] = json!("b".repeat(64));
+            assert_eq!(
+                units(&catalog, true).unwrap_err().to_string(),
+                "compiler unit inputs differ from catalog"
+            );
+            assert_eq!(
+                units(&json!({"mathlib":"m","units":{(current):inputs}}), false)
+                    .unwrap_err()
+                    .to_string(),
+                "compiler unit inputs differ from catalog"
+            );
+        }
+
+        #[test]
+        fn catalog_first_malformed_row_stops_before_following_rows() {
+            assert!(units(&json!({"units":{}}), true).unwrap().is_empty());
+            assert_eq!(
+                units(&json!({"units":[]}), false).unwrap_err().to_string(),
+                "invalid checkpoint units"
+            );
+            for (bad, error) in [
+                (json!({"context":""}), "invalid checkpoint inputs"),
+                (
+                    json!({"inputs":{},"context":32}),
+                    "missing checkpoint context",
+                ),
+                (
+                    json!({"inputs":{},"context":"F".repeat(64)}),
+                    "invalid checkpoint context",
+                ),
+                (
+                    json!({"inputs":{},"context":"0".repeat(63)}),
+                    "invalid checkpoint context",
+                ),
+                (
+                    json!({"inputs":{},"context":"0".repeat(64)}),
+                    "compiler unit inputs differ from catalog",
+                ),
+            ] {
+                let input = json!({"mathlib":"m","units":{"A":bad,"Z":{"inputs":{},"context":"different"}}});
+                assert_eq!(units(&input, true).unwrap_err().to_string(), error);
+            }
+        }
         #[test]
         fn action_catalog_requires_units_and_retains_first_metadata() {
             let mut archives = Archives::<Value>::new();
