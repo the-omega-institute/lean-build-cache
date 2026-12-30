@@ -1065,6 +1065,90 @@ fn promoted_index<T: Promotion, F: FnOnce(&T) -> Result<T, T::Error>>(
     Ok(Some(read(index)?))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Slot:Tag {
+fn count(tags:&Tags<Self>)->(r:usize) ensures r==Self::entries(tags).dom().len();
+fn consume(tags:&mut Tags<Self>,source:&String)->(r:Option<Option<Self>>) ensures r==lookup(Self::entries(old(tags)),source@),Self::entries(final(tags))==consumed(Self::entries(old(tags)),source@);
+
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Slot: Tag {
+    fn count(tags: &Tags<Self>) -> usize;
+    fn consume(tags: &mut Tags<Self>, source: &String) -> Option<Option<Self>>;
+}
+
+const CONSUMED: &str = "compiler tag already read in this listing";
+
+// Reading a tag consumes its slot even if the subsequent Release read fails.
+// A listing is replaced as a whole when the resume walk starts.
+struct Listing<T> {
+    tags: Tags<T>,
+    remaining: usize,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn consumed<T>(m:Names<T>,k:Seq<char>)->Names<T>{
+    if m.contains_key(k){m.insert(k,None)}else{m}
+}
+spec fn unread<T>(m:Names<T>)->Set<Seq<char>>{m.dom().filter(|k| m[k] is Some)}
+spec fn counted<T:Slot>(b:Listing<T>)->bool{
+    let m=T::entries(&b.tags);
+    unread(m).len()<=b.remaining<=m.dom().len()
+}
+spec fn claimed<T:Slot>(m:Names<T>,k:Seq<char>)->Result<Option<T>,T::Error>{
+    match lookup(m,k){
+        None=>Ok(None),Some(None)=>Err(T::problem(CONSUMED@)),Some(Some(v))=>Ok(Some(v)),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        r.tags==tags,r.remaining==T::entries(&tags).dom().len(),counted(r),
+    ))]
+fn listing<T: Slot>(tags: Tags<T>) -> Listing<T> {
+    let remaining = T::count(&tags);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let m=T::entries(&tags);
+        assert(unread(m).subset_of(m.dom()));
+        vstd::set_lib::lemma_len_subset(unread(m),m.dom());
+    }
+    Listing { tags, remaining }
+}
+impl<T: Slot> Listing<T> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>
+        requires counted(*old(self)),
+        ensures counted(*final(self)),{
+            let m=T::entries(&old(self).tags);
+            &&& r==claimed(m,source@)
+            &&& T::entries(&final(self).tags)==consumed(m,source@)
+            &&& final(self).remaining as int==old(self).remaining as int-if unread(m).contains(source@){1int}else{0int}
+        },
+    ))]
+    fn claim(&mut self, source: &String) -> Result<Option<T>, T::Error> {
+        let slot = T::consume(&mut self.tags, source);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let m=T::entries(&old(self).tags);
+            let changed=T::entries(&self.tags);
+            vstd::assert_sets_equal!(changed.dom(),m.dom());
+            vstd::assert_sets_equal!(unread(changed),unread(m).remove(source@));
+            if !unread(m).contains(source@){
+                vstd::assert_sets_equal!(unread(m),unread(m).remove(source@));
+            }
+        }
+        let Some(item) = slot else {
+            return Ok(None);
+        };
+        let Some(object) = item else {
+            return Err(T::failure(CONSUMED));
+        };
+        self.remaining -= 1;
+        Ok(Some(object))
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -1301,6 +1385,17 @@ pub(crate) mod runtime {
         read_pending(first_pending(rows), |row| Ok(document(read_asset(reads, row)?)))
     }
 
+    impl super::Slot for Value {
+        // verus-boundary 7664dc048af0873c12bedccdaf78808e76cb7600321c1f8386aa290e26e8c76a Read the native map length.
+        fn count(tags: &super::Tags<Self>) -> usize {
+            tags.len()
+        }
+        // verus-boundary 40905f1cc68ab54d253812183e8a04551c70b2ec2987da318a31fcabde519c40 Take the value from an existing slot without deleting the key.
+        fn consume(tags: &mut super::Tags<Self>, source: &String) -> Option<Option<Self>> {
+            tags.get_mut(source).map(Option::take)
+        }
+    }
+
     pub(crate) fn select(
         reads: &impl Reads,
         tip: &str,
@@ -1310,10 +1405,9 @@ pub(crate) mod runtime {
             return Err("invalid protected dev tip".into());
         }
         let marker = marker_source(reads, false)?;
-        let refs = std::cell::RefCell::new(publication_refs(reads)?);
-        let remaining = std::cell::Cell::new(refs.borrow().len());
+        let refs = std::cell::RefCell::new(listing(publication_refs(reads)?));
         let mut recent = Vec::new();
-        if remaining.get() != 0 {
+        if refs.borrow().remaining != 0 {
             recent = reads.history(tip, marker.as_deref())?;
             recent.extend(marker.iter().cloned());
         }
@@ -1324,7 +1418,7 @@ pub(crate) mod runtime {
             preferred,
             &recent,
             || {
-                if let Some(boundary) = marker.as_deref().filter(|_| remaining.get() != 0) {
+                if let Some(boundary) = marker.as_deref().filter(|_| refs.borrow().remaining != 0) {
                     Ok(reads.history(boundary, None)?.into_iter().skip(1).collect())
                 } else {
                     Ok(Vec::new())
@@ -1337,16 +1431,13 @@ pub(crate) mod runtime {
                 }
                 let mut rows = reads.history(tip, published.as_deref())?;
                 rows.retain(|source| tags.contains_key(source));
-                remaining.set(tags.len());
-                refs.replace(tags);
+                refs.replace(listing(tags));
                 Ok(rows)
             },
             |Query { source, publishing }| {
-                let Some(object) = refs.borrow_mut().get_mut(source).map(Option::take) else {
+                let Some(object) = refs.borrow_mut().claim(source)? else {
                     return Ok(None);
                 };
-                let object = object.ok_or("compiler tag already read in this listing")?;
-                remaining.set(remaining.get() - 1);
                 let tag = format!("lean-modules-{source}");
                 let assets = exact_release(reads, &tag, source, &object)?;
                 let mark = if publishing { marker.as_deref() } else { None };
@@ -2101,6 +2192,41 @@ pub(crate) mod runtime {
                 "Release asset index.json differs from its digest or size"
             );
             assert!(mock.0.borrow().is_empty());
+        }
+
+        #[test]
+        fn claim_counts_null_once_and_distinguishes_absent_and_already_read_tags() {
+            let mut listing = listing(BTreeMap::from([
+                (OLD.to_owned(), Some(Value::Null)),
+                (TIP.to_owned(), Some(json!(3))),
+            ]));
+            assert_eq!(listing.remaining, 2);
+            assert_eq!(listing.claim(&BASE.to_owned()).unwrap(), None);
+            assert_eq!(listing.remaining, 2);
+            assert_eq!(listing.claim(&OLD.to_owned()).unwrap(), Some(Value::Null));
+            assert_eq!(listing.remaining, 1);
+            assert_eq!(
+                listing.claim(&OLD.to_owned()).unwrap_err().to_string(),
+                "compiler tag already read in this listing"
+            );
+            assert_eq!(listing.remaining, 1);
+            assert_eq!(listing.claim(&TIP.to_owned()).unwrap(), Some(json!(3)));
+            assert_eq!(listing.remaining, 0);
+            assert_eq!(listing.tags.len(), 2);
+        }
+
+        #[test]
+        fn repeated_history_entry_does_not_reopen_a_consumed_release() {
+            let calls = vec![
+                Marker(json!([])),
+                Tags(vec![json!([tag(OLD)])]),
+                History(TIP, None, vec![TIP, OLD, OLD]),
+                Release(OLD, None),
+            ];
+            assert_eq!(
+                run(calls, None).unwrap_err().to_string(),
+                "compiler tag already read in this listing"
+            );
         }
     }
 }
