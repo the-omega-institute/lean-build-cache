@@ -329,6 +329,118 @@ fn packages<V: Config, S: Files<V>>(s: &mut S, interface: &S::Dir) -> Read<V, Lo
     scan(s, dirs, exec.as_str())
 }
 
+type Targets<'a, V> = BTreeMap<&'a str, V>;
+#[cfg(verus_keep_ghost)]
+use crate::compiler_keys::runtime::before;
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Row:Config{
+    spec fn rows(t:&Targets<'_,Self>)->Entries<Self>;
+    fn get<'a>(t:&'a Targets<'_,Self>,k:&str)->(r:Option<&'a Self>) ensures match r{
+        Some(v)=>Self::rows(t).contains_key(k@) && *v==Self::rows(t)[k@],
+        None=>!Self::rows(t).contains_key(k@),
+    };
+    spec fn at(&self,k:Text)->&Self;
+    fn field<'a>(&'a self,k:&str)->(v:&'a Self) ensures v==self.at(k@);
+    fn less(a:&str,b:&str)->(ok:bool) ensures ok==(a@!=b@ && before(a@,b@));
+}
+spec fn ascending(xs:Seq<Text>,n:int)->bool{
+    forall|i:int| 1<=i<n ==> (xs[i-1]!=#[trigger] xs[i] && before(xs[i-1],xs[i]))
+}
+spec fn available<V>(xs:Seq<Text>,t:Entries<V>,n:int)->bool{
+    forall|i:int|0<=i<n ==> t.contains_key(#[trigger] xs[i])
+}
+spec fn pairs<V>(xs:Seq<(&String,&V)>)->Seq<(Text,V)>{
+    xs.map_values(|p:(&String,&V)|(p.0@,*p.1))
+}
+spec fn inputs<V:Row>(xs:Seq<Text>,t:Entries<V>)->Seq<(Text,V)>{
+    xs.map_values(|k:Text|(k,*t[k].at("key"@)))
+}
+spec fn required<V:Row>(xs:Seq<Text>,t:Entries<V>)->Read<V,Seq<(Text,V)>>{
+    if available(xs,t,xs.len() as int) && ascending(xs,xs.len() as int) {Ok(inputs(xs,t))}
+    else {Err(V::failure("incomplete or unordered legacy prerequisites"@))}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Row: Config {
+    fn get<'a>(t: &'a Targets<'_, Self>, k: &str) -> Option<&'a Self>;
+    fn field<'a>(&'a self, k: &str) -> &'a Self;
+    fn less(a: &str, b: &str) -> bool;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==ascending(deps.deep_view(),deps@.len() as int)))]
+fn ordered<V: Row>(deps: &[String]) -> bool {
+    let mut i = 1;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant 1<=i,ascending(deps.deep_view(),i as int),
+        decreases deps.len()-i,
+    ))]
+    while i < deps.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let xs=deps.deep_view();
+            assert(xs[i as int]==deps@[i as int]@);
+            assert(xs[i-1]==deps@[i-1]@);
+        }
+        if !V::less(deps[i - 1].as_str(), deps[i].as_str()) {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(!ascending(deps.deep_view(),deps@.len() as int));}
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    required::<V>(deps.deep_view(),V::rows(t))==match out{Err(e)=>Err(e),Ok(v)=>Ok(pairs(v@))},
+))]
+fn prerequisites<'a, 'b, V: Row>(
+    deps: &'a [String],
+    t: &'b Targets<'_, V>,
+) -> Read<V, Vec<(&'a String, &'b V)>> {
+    let mut keys = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant keys.len()<=i,i<=deps.len(),
+            (keys.len()==i)==available(deps.deep_view(),V::rows(t),i as int),
+            keys.len()==i ==> pairs(keys@)==inputs(deps.deep_view(),V::rows(t)).take(i as int),
+        decreases deps.len()-i,
+    ))]
+    while i < deps.len() {
+        let d = &deps[i];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let xs=deps.deep_view();
+            assert(xs[i as int]==d@);
+            assert(available(xs,V::rows(t),i+1)==(available(xs,V::rows(t),i as int) && V::rows(t).contains_key(d@)));
+        }
+        if let Some(target) = V::get(t, d.as_str()) {
+            let value = target.field("key");
+            #[cfg(verus_keep_ghost)]
+            let previous: Ghost<Seq<(&String, &V)>> = verus_exec_expr!(Ghost(keys@));
+            keys.push((d, value));
+            #[cfg(verus_keep_ghost)]
+            proof! {if keys.len()==i+1{
+                let all=inputs(deps.deep_view(),V::rows(t));
+                assert(all[i as int]==(d@,*value));
+                vstd::assert_seqs_equal!(pairs(keys@),all.take(i+1),j=>{
+                    if j<i {assert(keys@[j]==previous@[j]);assert(pairs(previous@)[j]==all[j]);}
+                    else {assert(j==i);assert(keys@[j]==(d,value));}
+                });
+            }}
+        }
+        i += 1;
+    }
+    if !complete(deps.len(), keys.len(), ordered::<V>(deps)) {
+        return Err(V::error("incomplete or unordered legacy prerequisites"));
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let all=inputs(deps.deep_view(),V::rows(t));
+        assert(all.len()==i);
+        assert(all.take(i as int)==all);
+    }
+    Ok(keys)
+}
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -385,13 +497,7 @@ pub(crate) mod runtime {
                 settings["require"] = require.clone();
             }
             let deps = &graph[name];
-            let keys: Vec<_> = deps
-                .iter()
-                .filter_map(|d| targets.get(d.as_str()).map(|t| (d, &t["key"])))
-                .collect();
-            if !complete(deps.len(), keys.len(), deps.windows(2).all(|p| p[0] < p[1])) {
-                return Err("incomplete or unordered legacy prerequisites".into());
-            }
+            let keys = prerequisites(deps, &targets)?;
             let key = fingerprint(&json!([
                 domain,
                 owner,
@@ -477,6 +583,20 @@ pub(crate) mod runtime {
         }
     }
 
+    impl Row for Value {
+        // verus-boundary f71a4eb05bfd26ad669551a8ef4e1b612edfe23f50a43cc63d1e5fb9987d6243 Look up a borrowed target by its exact name in the ordered target map.
+        fn get<'a>(t: &'a Targets<'_, Self>, k: &str) -> Option<&'a Self> {
+            t.get(k)
+        }
+        // verus-boundary c271c8a141ab50bd4d6828ec7b3261ae8d62a6e98eba948a21633057d118f77f Read JSON by string index with the original null fallback.
+        fn field<'a>(&'a self, k: &str) -> &'a Self {
+            &self[k]
+        }
+        // verus-boundary 3097fa1cd793091deddbee693373946deca4e4da1f8c1eee9a41403377ad9e4f Use native str ordering on the UTF-8 names already decoded from the graph.
+        fn less(a: &str, b: &str) -> bool {
+            a < b
+        }
+    }
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -675,6 +795,31 @@ pub(crate) mod runtime {
                 "unexpected package registration trureturing"
             );
             assert_eq!(io.reads, ["dsl? .", "toml ."]);
+        }
+        #[test]
+        fn prerequisites_require_every_target_and_strictly_increasing_names() {
+            let targets = Targets::from([("A", json!({"key":1})), ("B", json!({"key":2}))]);
+            for deps in [["A", "C"], ["A", "A"], ["B", "A"], ["C", "B"]] {
+                assert_eq!(
+                    prerequisites(&deps.map(String::from), &targets)
+                        .unwrap_err()
+                        .to_string(),
+                    "incomplete or unordered legacy prerequisites"
+                );
+            }
+        }
+        #[test]
+        fn prerequisites_keep_borrowed_key_pairs_in_order_including_null() {
+            let targets = Targets::from([
+                ("A", json!({"key":"a"})),
+                ("A.X", json!({})),
+                ("β", json!({"key":"b"})),
+            ]);
+            let deps = ["A", "A.X", "β"].map(String::from);
+            let got = prerequisites(&deps, &targets).unwrap();
+            assert_eq!(json!(got), json!([["A", "a"], ["A.X", null], ["β", "b"]]));
+            assert!(prerequisites(&[], &targets).unwrap().is_empty());
+            assert_eq!(prerequisites(&deps[1..2], &targets).unwrap().len(), 1);
         }
     }
 }
