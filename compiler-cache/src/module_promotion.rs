@@ -27021,13 +27021,57 @@ pub mod runtime {
         }
     }
 
+    // verus-boundary d9964ed8f9cacc30c4bec4d78e63c49119d0333411d7fd0c16690bafd2aa5756 Bind stage_bytes to output_receipts with the existing locked stdout and stderr adapters and convert the verified status to ExitCode.
     pub fn stage(args: &[OsString]) -> ExitCode {
-        use std::io::Write;
-        match stage_bytes(args).and_then(|data| Ok(std::io::stdout().lock().write_all(&data)?)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
+        ExitCode::from(output_receipts(&mut ArchiveStreams, stage_bytes(args)))
+    }
+
+    #[test]
+    fn worker_archive_stage_command_raw_output() {
+        // Invalid arity stops before any file or command can be used.
+        assert_eq!(stage(&[]), ExitCode::FAILURE);
+        #[derive(Default)]
+        struct Output {
+            data: Vec<u8>,
+            error: String,
+            broken: bool,
+        }
+        impl ReceiptSink<Box<dyn Error>> for Output {
+            fn write(&mut self, data: &[u8]) -> Result<()> {
+                assert!(self.data.is_empty());
+                if self.broken {
+                    self.data.extend_from_slice(&data[..3]);
+                    return Err("broken stdout".into());
+                }
+                self.data.extend_from_slice(data);
+                Ok(())
+            }
+            fn error(&mut self, e: Box<dyn Error>) {
+                self.error.push_str(&format!("{e}\n"))
+            }
+        }
+        let mut io = StageProbe::new(true);
+        io.prior = Some(json!({"assets":[{"name":"index.json","state":"uploaded"}]}));
+        io.trace.fail = Some("second");
+        let mut sink = Output::default();
+        assert_eq!(output_receipts(&mut sink, io.run(true)), 1);
+        assert_eq!(io.lines, ["candidate_sha256=abc\n"]);
+        assert_eq!(sink.error, "second\n");
+        assert!(sink.data.is_empty());
+        for broken in [false, true] {
+            let mut io = StageProbe::new(false);
+            let mut sink = Output {
+                broken,
+                ..Output::default()
+            };
+            assert_eq!(output_receipts(&mut sink, io.run(false)), u8::from(broken));
+            assert_eq!(io.trace.calls.last(), Some(&"open"));
+            if broken {
+                assert_eq!(sink.data, io.body[..3]);
+                assert_eq!(sink.error, "broken stdout\n");
+            } else {
+                assert_eq!(sink.data, io.body);
+                assert!(sink.error.is_empty());
             }
         }
     }
