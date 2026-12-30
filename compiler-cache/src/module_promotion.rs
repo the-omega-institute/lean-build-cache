@@ -8827,6 +8827,127 @@ fn fetch_status<V, E, T, C: ArchiveConsole<V, E>>(
     }
 }
 
+// A plan is checked before either the inventory or the checkout is trusted.
+// Keep raw file and JSON errors distinct from invalid plan fields.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait UnitPlanIo<V:ReleaseRow>:Sized {
+    type Path:?Sized;
+    spec fn raw(self,path:&Self::Path)->(Self,RestoreResult<V,Vec<u8>>);
+    spec fn decoded(self,bytes:Seq<u8>)->(Self,RestoreResult<V,V>);
+    spec fn pinned(self,source:PathText)->(Self,RestoreResult<V,()>);
+    spec fn inventory(self,kind:PathText)->(Self,RestoreResult<V,V>);
+    fn read(&mut self,path:&Self::Path)->(r:RestoreResult<V,Vec<u8>>)
+        ensures (*final(self),r)==old(self).raw(path);
+    fn decode(&mut self,bytes:&[u8])->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).decoded(bytes@);
+    fn check_source(&mut self,source:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).pinned(source@);
+    fn list(&mut self,kind:&str)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).inventory(kind@);
+}
+
+spec fn plan_identity<V:ReleaseRow>(plan:&V,source:&str)->bool {
+    let id=source.spec_bytes();
+    &&& id.len()==40
+    &&& forall|i:int| 0<=i<40 ==> (48<=(#[trigger] id[i])<=57 || 97<=id[i]<=102)
+    &&& plan.at("kind"@).as_name() matches Some(k) && k@=="compiler"@
+    &&& plan.at("schema"@).as_name() matches Some(s) && s@=="lean-module-shards-v1"@
+    &&& plan.at("version"@).as_name() matches Some(v) && v@=="lean-modules-"@+source@
+}
+
+spec fn checked_plan_input<V:ReleaseRow,I:UnitPlanIo<V>>(io:I,path:&I::Path)
+    ->(I,RestoreResult<V,(PathText,V)>){
+    match io.raw(path) {
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(bytes))=>match a.decoded(bytes@) {
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(plan))=>match plan.at("source"@).as_name() {
+                None=>(b,Err(V::diagnostic("invalid source"@))),
+                Some(source)=>if !plan_identity(&plan,source) {
+                    (b,Err(V::diagnostic("invalid compiler receipt plan"@)))
+                }else{match b.pinned(source@) {
+                    (c,Err(e))=>(c,Err(e)),
+                    (c,Ok(()))=>(c,Ok((source@,plan))),
+                }}
+            }
+        }
+    }
+}
+
+spec fn compiler_count<V:ManifestValue>(plan:&V)->RestoreResult<V,usize>{
+    let units=plan.at("compiler_dag"@).at("units"@);
+    match units.shape() {
+        JsonShape::Collection(n) if units.object()=>Ok(n),
+        _=>Err(V::diagnostic("missing compiler units"@)),
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait UnitPlanIo<V: ReleaseRow> {
+    type Path: ?Sized;
+    fn read(&mut self, path: &Self::Path) -> RestoreResult<V, Vec<u8>>;
+    fn decode(&mut self, bytes: &[u8]) -> RestoreResult<V, V>;
+    fn check_source(&mut self, source: &str) -> RestoreResult<V, ()>;
+    fn list(&mut self, kind: &str) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    checked_plan_input(*old(io),path)==(*final(io),match out {
+        Err(e)=>Err(e), Ok((source,plan))=>Ok((source@,plan)),
+    }),
+))]
+fn read_receipt_plan<V: ReleaseRow, I: UnitPlanIo<V>>(
+    io: &mut I, path: &I::Path,
+) -> RestoreResult<V, (String, V)> {
+    let plan = {
+        let bytes = io.read(path)?;
+        io.decode(&bytes)?
+    };
+    let Some(source) = plan.text_field("source") else { return Err(V::problem("invalid source")) };
+    if !crate::publication_policy::commit_id(source.as_bytes())
+        || !matches!(plan.text_field("kind"), Some(k) if k == "compiler")
+        || !matches!(plan.text_field("schema"), Some(s) if s == "lean-module-shards-v1")
+    {
+        return Err(V::problem("invalid compiler receipt plan"));
+    }
+    let mut version = "lean-modules-".to_string();
+    version.push_str(source);
+    if !matches!(plan.text_field("version"), Some(v) if v == version.as_str()) {
+        return Err(V::problem("invalid compiler receipt plan"));
+    }
+    io.check_source(source)?;
+    Ok((source.to_string(), plan))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==compiler_count(plan)))]
+fn compiler_unit_count<V: ManifestValue>(plan: &V) -> RestoreResult<V, usize> {
+    let units = plan.get_field("compiler_dag").get_field("units");
+    if units.is_map() {
+        if let JsonShape::Collection(n) = units.json_shape() {
+            return Ok(n);
+        }
+    }
+    Err(V::problem("missing compiler units"))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==match compiler_count(plan) {
+        Err(e)=>(*old(io),Err(e)),
+        Ok(0)=>(*old(io),Ok(V::empty_extra())),
+        Ok(_)=>old(io).inventory("unit"@),
+    },
+))]
+fn read_unit_entries<V: ManifestValue, I: UnitPlanIo<V>>(
+    io: &mut I, plan: &V,
+) -> RestoreResult<V, V> {
+    if compiler_unit_count(plan)? == 0 {
+        return Ok(V::default_extra());
+    }
+    io.list("unit")
+}
+
 // A missing DAG or a DAG object without units means no receipts. Malformed
 // values, including explicit null, still go through the existing unit reader.
 #[cfg(verus_keep_ghost)]
@@ -19246,15 +19367,9 @@ pub mod runtime {
         Ok(selected)
     }
 
+    // verus-boundary 7cbbdfe6f16c8dc7e6b6360df83f8cc2fe94bd111b70ed3d15159a632f9da638 Supply the plan and native unit inventory to read_unit_entries.
     pub(crate) fn unit_entries(plan: &Value) -> Result<Value> {
-        if plan["compiler_dag"]["units"]
-            .as_object()
-            .ok_or("missing compiler units")?
-            .is_empty()
-        {
-            return Ok(json!([]));
-        }
-        compiler_inventory("unit")
+        read_unit_entries(&mut UnitReceipts, plan)
     }
 
     fn historical_units(plan: &Value, entries: &Value) -> Result<Value> {
@@ -19331,21 +19446,161 @@ pub mod runtime {
         Ok(Value::Object(rows))
     }
 
-    pub(crate) fn checked_compiler_plan(path: &std::ffi::OsStr) -> Result<(String, Value)> {
-        let plan: Value = serde_json::from_slice(&fs::read(path)?)?;
-        let source = field(&plan, "source")?.to_owned();
-        if !commit_id(source.as_bytes())
-            || plan["kind"] != "compiler"
-            || plan["schema"] != "lean-module-shards-v1"
-            || plan["version"] != format!("lean-modules-{source}")
-        {
-            return Err("invalid compiler receipt plan".into());
+    impl UnitPlanIo<Value> for UnitReceipts {
+        type Path = std::ffi::OsStr;
+        // verus-boundary 1673bc86eeac210b35e54c82bed9441c8459ca5daaad04e0d4ee86f2382b7db5 Read the native file without changing its bytes or I/O error.
+        fn read(&mut self, path: &Self::Path) -> Result<Vec<u8>> {
+            Ok(fs::read(path)?)
         }
-        verify_checkout(&source)?;
-        Ok((source, plan))
+        // verus-boundary c16d0ccda56fa2442bd31030065dbdc4679e5bf6618b8b7b9ca54c05409d3153 Decode a serde_json value and preserve the first parser error.
+        fn decode(&mut self, bytes: &[u8]) -> Result<Value> {
+            Ok(serde_json::from_slice(bytes)?)
+        }
+        // verus-boundary 4bffc5911a2cf0e8d3bd930acc0456fc3e0074faab0f598ebe740d1eee19f5ef Forward the validated source to verify_checkout.
+        fn check_source(&mut self, source: &str) -> Result<()> {
+            verify_checkout(source)
+        }
+        // verus-boundary 466644f1ddc95c5d410693d7df3639aa6203684c119ecab04bb24b731365dcb6 Call the existing compiler_inventory transport and keep its row order.
+        fn list(&mut self, kind: &str) -> Result<Value> {
+            compiler_inventory(kind)
+        }
+    }
+
+    // verus-boundary cddac94b330fdc5121e3c55591936101b07580528a5e8c1d00ffa95e43ca0ec8 Forward the original OS path to read_receipt_plan with native file, JSON and checkout operations.
+    pub(crate) fn checked_compiler_plan(path: &std::ffi::OsStr) -> Result<(String, Value)> {
+        read_receipt_plan(&mut UnitReceipts, path)
     }
 
     struct UnitReceipts;
+
+    #[cfg(test)]
+    impl UnitPlanIo<Value> for ArchiveProbe {
+        type Path = std::ffi::OsStr;
+        fn read(&mut self, path: &Self::Path) -> Result<Vec<u8>> {
+            self.hit("read")?;
+            UnitReceipts.read(path)
+        }
+        fn decode(&mut self, bytes: &[u8]) -> Result<Value> {
+            self.hit("decode")?;
+            UnitReceipts.decode(bytes)
+        }
+        fn check_source(&mut self, source: &str) -> Result<()> {
+            self.hit("verify")?;
+            self.result = Some(json!(source));
+            Ok(())
+        }
+        fn list(&mut self, kind: &str) -> Result<Value> {
+            assert_eq!(kind, "unit");
+            self.hit("inventory")?;
+            Ok(json!(["last", "first", "last"]))
+        }
+    }
+
+    #[test]
+    fn worker_archive_plan_read_and_first_error() -> Result<()> {
+        let dir = Scratch::named(&env::temp_dir(), "receipt-plan-errors")?;
+        let path = dir.0.join("plan");
+        let mut io = ArchiveProbe::default();
+        let error = read_receipt_plan(&mut io, path.as_os_str()).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(io.calls, ["read"]);
+
+        fs::write(&path, b"{")?;
+        io.calls.clear();
+        let error = read_receipt_plan(&mut io, path.as_os_str()).unwrap_err();
+        assert!(error.downcast_ref::<serde_json::Error>().unwrap().is_eof());
+        assert_eq!(io.calls, ["read", "decode"]);
+        for plan in [json!({}), json!({"source":null}), json!({"source":true,"kind":"report"})] {
+            fs::write(&path, serde_json::to_vec(&plan)?)?;
+            io.calls.clear();
+            assert_eq!(
+                read_receipt_plan(&mut io, path.as_os_str()).unwrap_err().to_string(),
+                "invalid source"
+            );
+            assert_eq!(io.calls, ["read", "decode"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_plan_identity_before_checkout() -> Result<()> {
+        let dir = Scratch::named(&env::temp_dir(), "receipt-plan-identity")?;
+        let path = dir.0.join("plan");
+        let source = "0123456789abcdef0123456789abcdef01234567";
+        let valid = json!({
+            "source":source, "kind":"compiler", "schema":"lean-module-shards-v1",
+            "version":format!("lean-modules-{source}"), "opaque":[true, null],
+        });
+        for (key, value) in [
+            ("source", json!("a".repeat(39))),
+            ("source", json!("f".repeat(41))),
+            ("source", json!(source.to_uppercase())),
+            ("source", json!("g".repeat(40))),
+            ("source", json!("é".repeat(20))),
+            ("kind", json!("report")),
+            ("kind", Value::Null),
+            ("schema", json!("lean-module-shards-v2")),
+            ("schema", json!(1)),
+            ("version", json!(format!("lean-modules-{source}-report"))),
+            ("version", json!(format!("lean-modules-{}", "b".repeat(40)))),
+            ("version", Value::Null),
+        ] {
+            let mut plan = valid.clone();
+            if key == "source" {
+                plan["version"] = json!(format!("lean-modules-{}", value.as_str().unwrap()));
+            }
+            plan[key] = value;
+            fs::write(&path, serde_json::to_vec(&plan)?)?;
+            let mut io = ArchiveProbe::default();
+            assert_eq!(
+                read_receipt_plan(&mut io, path.as_os_str()).unwrap_err().to_string(),
+                "invalid compiler receipt plan",
+                "{plan}"
+            );
+            assert_eq!(io.calls, ["read", "decode"]);
+        }
+        fs::write(&path, format!("{valid}\n"))?;
+        let mut io = ArchiveProbe { fail: Some("verify"), ..ArchiveProbe::default() };
+        assert_eq!(
+            read_receipt_plan(&mut io, path.as_os_str()).unwrap_err().to_string(),
+            "verify"
+        );
+        assert_eq!(io.calls, ["read", "decode", "verify"]);
+        let mut io = ArchiveProbe::default();
+        assert_eq!(read_receipt_plan(&mut io, path.as_os_str())?, (source.into(), valid));
+        assert_eq!(io.calls, ["read", "decode", "verify"]);
+        assert_eq!(io.result, Some(json!(source)));
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_unit_entries_inventory_order() -> Result<()> {
+        let mut io = ArchiveProbe { fail: Some("inventory"), ..ArchiveProbe::default() };
+        for dag in [
+            Value::Null, json!({}), json!({"units":null}), json!({"units":[]}),
+            json!({"units":""}), json!({"units":1}), json!({"units":[{}]}),
+        ] {
+            let plan = json!({"compiler_dag":dag});
+            assert_eq!(
+                read_unit_entries(&mut io, &plan).unwrap_err().to_string(),
+                "missing compiler units"
+            );
+        }
+        let mut plan = json!({"compiler_dag":{"units":{}}});
+        assert_eq!(read_unit_entries(&mut io, &plan)?, json!([]));
+        assert!(io.calls.is_empty());
+        plan["compiler_dag"]["units"] = json!({"a":null, "b":{}});
+        assert_eq!(compiler_unit_count(&plan)?, 2);
+        assert_eq!(read_unit_entries(&mut io, &plan).unwrap_err().to_string(), "inventory");
+        assert_eq!(io.calls, ["inventory"]);
+        let mut io = ArchiveProbe::default();
+        assert_eq!(read_unit_entries(&mut io, &plan)?, json!(["last", "first", "last"]));
+        assert_eq!(io.calls, ["inventory"]);
+        Ok(())
+    }
 
     impl ReceiptSource<Value> for UnitReceipts {
         type Selected = crate::compiler_receipts::runtime::Selected;
