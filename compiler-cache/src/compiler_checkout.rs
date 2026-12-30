@@ -313,6 +313,106 @@ fn publish<P, I: PlanPublisher<P>>(
     io.outputs(lanes)
 }
 
+type Checked<S, T> = Result<T, <S as Setup>::Fault>;
+struct Start<D> {
+    capacity: u64,
+    workers: usize,
+    source: String,
+    dir: D,
+    mathlib: String,
+    version: String,
+}
+const NO_LOCK: &str = "missing mathlib manifest";
+#[cfg(verus_keep_ghost)]
+verus! {
+type Text=Seq<char>;
+trait Setup:Sized {
+    type Dir;
+    type Fault;
+    spec fn diagnostic(msg:Text)->Self::Fault;
+    spec fn limits_result(self)->(Self,Checked<Self,(u64,usize)>);
+    spec fn verification(self,source:Text)->(Self,Checked<Self,()>);
+    spec fn publisher(self,report:bool)->(Self,Checked<Self,String>);
+    spec fn directory_result(self)->(Self,Checked<Self,Self::Dir>);
+    spec fn lock_result(self)->(Self,Checked<Self,Option<(String,String)>>);
+    fn error(msg:&'static str)->(e:Self::Fault) ensures e==Self::diagnostic(msg@);
+    fn limits(&mut self)->(r:Checked<Self,(u64,usize)>) ensures (*final(self),r)==old(self).limits_result();
+    fn verify(&mut self,source:&str)->(r:Checked<Self,()>) ensures (*final(self),r)==old(self).verification(source@);
+    fn publication(&mut self,report:bool)->(r:Checked<Self,String>) ensures (*final(self),r)==old(self).publisher(report);
+    fn directory(&mut self)->(r:Checked<Self,Self::Dir>) ensures (*final(self),r)==old(self).directory_result();
+    fn read_lock(&mut self)->(r:Checked<Self,Option<(String,String)>>) ensures (*final(self),r)==old(self).lock_result();
+}
+spec fn pinned<S:Setup>(s:S,missed:Option<String>)->(S,Checked<S,String>){
+    match missed{
+        None=>s.publisher(false),
+        Some(source)=>{
+            let (s,r)=s.verification(source@);
+            (s,match r{Ok(())=>Ok(source),Err(e)=>Err(e)})
+        }
+    }
+}
+spec fn started<S:Setup>(s:S,missed:Option<String>)->(S,Checked<S,Start<S::Dir>>){
+    let (s,limits)=s.limits_result();
+    match limits{
+        Err(e)=>(s,Err(e)),
+        Ok((capacity,workers))=>{
+            let (s,source)=pinned(s,missed);
+            match source{
+                Err(e)=>(s,Err(e)),
+                Ok(source)=>{
+                    let (s,dir)=s.directory_result();
+                    match dir{
+                        Err(e)=>(s,Err(e)),
+                        Ok(dir)=>{
+                            let (s,lock)=s.lock_result();
+                            (s,match lock{
+                                Err(e)=>Err(e),
+                                Ok(None)=>Err(S::diagnostic(NO_LOCK@)),
+                                Ok(Some((mathlib,version)))=>Ok(Start{capacity,workers,source,dir,mathlib,version}),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Setup: Sized {
+    type Dir;
+    type Fault;
+    fn error(msg: &'static str) -> Self::Fault;
+    fn limits(&mut self) -> Checked<Self, (u64, usize)>;
+    fn verify(&mut self, source: &str) -> Checked<Self, ()>;
+    fn publication(&mut self, report: bool) -> Checked<Self, String>;
+    fn directory(&mut self) -> Checked<Self, Self::Dir>;
+    fn read_lock(&mut self) -> Checked<Self, Option<(String, String)>>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(s),r)==started(*old(s),missed)))]
+fn start<S: Setup>(s: &mut S, missed: Option<String>) -> Checked<S, Start<S::Dir>> {
+    let (capacity, workers) = s.limits()?;
+    let source = match missed {
+        Some(source) => {
+            s.verify(source.as_str())?;
+            source
+        }
+        None => s.publication(false)?,
+    };
+    let dir = s.directory()?;
+    let Some((mathlib, version)) = s.read_lock()? else {
+        return Err(S::error(NO_LOCK));
+    };
+    Ok(Start {
+        capacity,
+        workers,
+        source,
+        dir,
+        mathlib,
+        version,
+    })
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -332,18 +432,45 @@ pub(crate) mod runtime {
         Ok(dir)
     }
 
+    struct Native;
+    impl Setup for Native {
+        type Dir = PathBuf;
+        type Fault = Box<dyn std::error::Error>;
+        // verus-boundary d343ca18d69f9efc3928ccc7d1747c595c4870e81a59475412e0ce2cba16b5e0 Box the supplied static diagnostic without rewriting it.
+        fn error(msg: &'static str) -> Self::Fault {
+            msg.into()
+        }
+        // verus-boundary 1fecf1b03c4f5e5aba1939948eeaa14cbe21d4b3115902e25671b862028ac7cb Delegate plan admission, byte capacity and worker count to the existing limits reader.
+        fn limits(&mut self) -> Result<(u64, usize)> {
+            crate::module_publication::runtime::compiler_limits()
+        }
+        // verus-boundary 67fe4eb51382fd96281ad0379b03f576f0834d0e87d08137739c4231135106f9 Recheck the supplied source through the existing checkout verifier.
+        fn verify(&mut self, source: &str) -> Result<()> {
+            verify_checkout(source)
+        }
+        // verus-boundary d29b58f78999a7eacc66fba6af4142a9c5eb10752651dddff7969e8492036d7f Pass the requested publisher kind through to the existing source reader.
+        fn publication(&mut self, report: bool) -> Result<String> {
+            publication_source(report)
+        }
+        // verus-boundary c990f9121c0dd9be88712c2aa2a29e69bef9bee5d5724d0e1745edc9c5cd9b7e Use the same runner directory as the replay path, preserving its native validation errors.
+        fn directory(&mut self) -> Result<PathBuf> {
+            plan_directory()
+        }
+        // verus-boundary 7a391170fa5a44f5c94c239c58afd86f186742597ead4bd2d7cb71a6e237b5ed Return the manifest reader's optional pair unchanged, including absence and read errors.
+        fn read_lock(&mut self) -> Result<Option<(String, String)>> {
+            crate::module_page::runtime::mathlib()
+        }
+    }
+
     fn checkout(missed: Option<String>) -> Result<Value> {
-        let (capacity, workers) = crate::module_publication::runtime::compiler_limits()?;
-        let source = match missed {
-            Some(source) => {
-                verify_checkout(&source)?;
-                source
-            }
-            None => publication_source(false)?,
-        };
-        let dir = plan_directory()?;
-        let (mathlib, version) =
-            crate::module_page::runtime::mathlib()?.ok_or("missing mathlib manifest")?;
+        let Start {
+            capacity,
+            workers,
+            source,
+            dir,
+            mathlib,
+            version,
+        } = start(&mut Native, missed)?;
         let (mut keys, interface) = crate::compiler_keys::runtime::checkout_targets()?;
         let base = match baseline(&["compiler".into()])? {
             Some(bytes) => serde_json::from_slice(&bytes)?,
@@ -556,6 +683,102 @@ pub(crate) mod runtime {
             Err(e) => {
                 eprintln!("compiler checkout: {e}");
                 ExitCode::FAILURE
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        struct Host {
+            calls: Vec<&'static str>,
+            fail: Option<&'static str>,
+            lock: Option<(String, String)>,
+        }
+        impl Host {
+            fn new() -> Self {
+                Self {
+                    calls: vec![],
+                    fail: None,
+                    lock: Some(("lib".into(), "rev".into())),
+                }
+            }
+            fn step(&mut self, name: &'static str) -> Result<()> {
+                self.calls.push(name);
+                if self.fail == Some(name) {
+                    return Err(name.into());
+                }
+                Ok(())
+            }
+        }
+        impl Setup for Host {
+            type Dir = String;
+            type Fault = Box<dyn std::error::Error>;
+            fn error(msg: &'static str) -> Self::Fault {
+                msg.into()
+            }
+            fn limits(&mut self) -> Result<(u64, usize)> {
+                self.step("limits")?;
+                Ok((23, 2))
+            }
+            fn verify(&mut self, source: &str) -> Result<()> {
+                assert_eq!(source, "pinned");
+                self.step("verify")
+            }
+            fn publication(&mut self, report: bool) -> Result<String> {
+                assert!(!report);
+                self.step("publisher")?;
+                Ok("direct".into())
+            }
+            fn directory(&mut self) -> Result<String> {
+                self.step("directory")?;
+                Ok("runner".into())
+            }
+            fn read_lock(&mut self) -> Result<Option<(String, String)>> {
+                self.step("lock")?;
+                Ok(self.lock.clone())
+            }
+        }
+        #[test]
+        fn checkout_verifies_a_confirmed_miss_and_only_reads_the_publisher_for_direct_jobs() {
+            for (miss, source, read) in [
+                (Some("pinned".into()), "pinned", "verify"),
+                (None, "direct", "publisher"),
+            ] {
+                let mut h = Host::new();
+                let input = start(&mut h, miss).unwrap();
+                assert_eq!(h.calls, ["limits", read, "directory", "lock"]);
+                assert_eq!((input.capacity, input.workers), (23, 2));
+                assert_eq!(input.source, source);
+                assert_eq!(input.dir, "runner");
+                assert_eq!(input.mathlib, "lib");
+                assert_eq!(input.version, "rev");
+            }
+        }
+        #[test]
+        fn checkout_stops_on_each_setup_failure_and_distinguishes_a_missing_lock() {
+            for (miss, read) in [
+                (Some(String::from("pinned")), "verify"),
+                (None, "publisher"),
+            ] {
+                let sequence = ["limits", read, "directory", "lock"];
+                for (i, &failure) in sequence.iter().enumerate() {
+                    let mut h = Host::new();
+                    h.lock = None;
+                    h.fail = Some(failure);
+                    assert_eq!(
+                        start(&mut h, miss.clone()).err().unwrap().to_string(),
+                        failure
+                    );
+                    assert_eq!(h.calls, sequence[..=i]);
+                }
+                let mut h = Host::new();
+                h.lock = None;
+                assert_eq!(
+                    start(&mut h, miss).err().unwrap().to_string(),
+                    "missing mathlib manifest"
+                );
+                assert_eq!(h.calls, sequence);
             }
         }
     }
