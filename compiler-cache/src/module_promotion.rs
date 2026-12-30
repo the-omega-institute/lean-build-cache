@@ -1633,7 +1633,19 @@ where
         return Err(error("compiler catalog length mismatch"));
     }
     let bytes = read()?;
-    if bytes.len() as u64 != size || digest(&bytes).as_str() != id {
+    if bytes.len() as u64 != size || {
+        let actual = digest(&bytes);
+        let mismatch = actual.as_str() != id;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if !mismatch {
+                assert(exists|value: String| #[trigger] digest.ensures((&bytes,), value) && value@ == id@) by {
+                    assert(digest.ensures((&bytes,), actual) && actual@ == id@);
+                }
+            }
+        }
+        mismatch
+    } {
         return Err(error("compiler catalog digest mismatch"));
     }
     Ok(Some(bytes))
