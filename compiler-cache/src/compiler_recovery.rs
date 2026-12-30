@@ -1267,6 +1267,183 @@ fn selected_receipts<'a, V: Receipt + CatalogIter<'a>>(
     }
 }
 
+const V3: &str = "compiler-checkpoints-v3";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Project:Receipt {
+    type Queue;
+    spec fn rest(it:&Self::Queue)->Seq<Self>;
+    spec fn dag_of(units:Map<Seq<char>,Self>)->Self;
+    spec fn with_fallbacks(&self,rows:Map<Seq<char>,Self>)->Self;
+    fn ordered_catalogs(catalogs:Vec<Self>)->(it:Self::Queue)
+        ensures Self::rest(&it)==priority(catalogs@);
+    fn pop_catalog(it:&mut Self::Queue)->(v:Option<Self>)
+        ensures match v {
+            None=>Self::rest(old(it)).len()==0,
+            Some(row)=>Self::rest(old(it)).len()>0 && Self::rest(old(it))[0]==row &&
+                Self::rest(final(it))==Self::rest(old(it)).drop_first()
+        };
+    fn make_dag(rows:Self::Table)->(dag:Self) ensures dag==Self::dag_of(Self::view_map(&rows));
+    fn new_taken()->(taken:Taken) ensures Self::seen(&taken)==Set::<Seq<char>>::empty();
+    fn no_rows(rows:&Self::Table)->(b:bool) ensures b==(Self::view_map(rows).dom()==Set::<Seq<char>>::empty());
+    fn save_fallbacks(&mut self,rows:Self::Table)
+        ensures *final(self)==old(self).with_fallbacks(Self::view_map(&rows));
+}
+
+spec fn priority<V:Catalog>(catalogs:Seq<V>)->Seq<V>{
+    catalogs.filter(|v:V| linked_format(&v)) + catalogs.filter(|v:V| !linked_format(&v))
+}
+spec fn linked_format<V:Catalog>(v:&V)->bool{
+    match v.field("format"@).text() {None=>false,Some(s)=>s@==V3@}
+}
+spec fn catalog_step<'a,V:Project+CatalogIter<'a>>(catalog:&'a V,env:&str,cache:&Cache,
+    archives:&Archives<V>,cold:Targets,s:Saved<V>)->(Saved<V>,Decoded<V,()>)
+{
+    let mathlib=catalog.field("mathlib"@);
+    let coherent=linked_format(catalog);
+    match mathlib.text(){
+        None=>(s,Err(V::message("missing catalog mathlib"@))),
+        Some(name)=>if name@!=env@ {(s,Ok(()))}
+        else {match catalog.field("units"@).entries(){
+            None=>(s,Err(V::message("invalid checkpoint units"@))),
+            Some(items)=>match normalize(mathlib,items,coherent,Map::empty()){
+                Err(e)=>(s,Err(e)),
+                Ok(rows)=>{
+                    let dag=V::dag_of(rows);
+                    match V::selected(&dag,cache){
+                        Err(e)=>(s,Err(e)),
+                        Ok(picks)=>merge_choices(catalog,&dag,picks,archives,cold,coherent,s)
+                    }
+                }
+            }
+        }}
+    }
+}
+spec fn scan<V:Project+for<'a> CatalogIter<'a>>(catalogs:Seq<V>,env:&str,cache:&Cache,
+    archives:&Archives<V>,cold:Targets,s:Saved<V>)->Decoded<V,Saved<V>>
+    decreases catalogs.len()
+{
+    if catalogs.len()==0 {Ok(s)}
+    else {
+        match catalog_step(&catalogs[0],env,cache,archives,cold,s){
+            (_,Err(e))=>Err(e),
+            (next,Ok(()))=>scan(catalogs.drop_first(),env,cache,archives,cold,next)
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Project: Receipt {
+    type Queue;
+    fn ordered_catalogs(catalogs: Vec<Self>) -> Self::Queue;
+    fn pop_catalog(it: &mut Self::Queue) -> Option<Self>;
+    fn make_dag(rows: Self::Table) -> Self;
+    fn new_taken() -> Taken;
+    fn no_rows(rows: &Self::Table) -> bool;
+    fn save_fallbacks(&mut self, rows: Self::Table);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==linked_format(catalog)))]
+fn linked_catalog<V: Catalog>(catalog: &V) -> bool {
+    match catalog.get_field("format").string() {
+        Some(tag) => tag == V3,
+        None => false,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (state(final(claims)),out)==catalog_step(catalog,env,cache,archives,V::targets(cold),state(old(claims))),
+))]
+fn merge_catalog<'a, V: Project + CatalogIter<'a>>(
+    catalog: &'a V,
+    env: &str,
+    cache: &Cache,
+    archives: &Archives<V>,
+    cold: &Cold,
+    claims: &mut Claims<V>,
+) -> Decoded<V, ()> {
+    let Some(name) = catalog.get_field("mathlib").string() else {
+        return Err(V::error("missing catalog mathlib"));
+    };
+    if name != env {
+        return Ok(());
+    }
+    let coherent = linked_catalog(catalog);
+    let dag = V::make_dag(units(catalog, coherent)?);
+    selected_receipts(catalog, &dag, cache, archives, cold, coherent, claims)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (match out {Err(e)=>Err(e),Ok(c)=>Ok(state(&c))})==
+    scan(V::rest(&it),env,cache,archives,V::targets(cold),state(&claims)),
+))]
+fn merge_all<V: Project + for<'a> CatalogIter<'a>>(
+    it: V::Queue,
+    env: &str,
+    cache: &Cache,
+    archives: &Archives<V>,
+    cold: &Cold,
+    claims: Claims<V>,
+) -> Decoded<V, Claims<V>> {
+    let mut queue = it;
+    let mut acc = claims;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant scan(V::rest(&queue),env,cache,archives,V::targets(cold),state(&acc))==
+           scan(V::rest(&it),env,cache,archives,V::targets(cold),state(&claims)),
+        decreases V::rest(&queue).len(),
+    ))]
+    loop {
+        let Some(catalog) = V::pop_catalog(&mut queue) else {
+            return Ok(acc);
+        };
+        merge_catalog(&catalog, env, cache, archives, cold, &mut acc)?;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn restore<V:Project+for<'a> CatalogIter<'a>>(seeds:V,catalogs:Seq<V>,env:&str,cache:&Cache,archives:&Archives<V>,cold:Targets)->Decoded<V,V>{
+    let ordered=priority(catalogs);
+    let start=Saved{seeds,taken:Set::empty(),fallbacks:Map::empty()};
+    match scan(ordered,env,cache,archives,cold,start){
+        Err(e)=>Err(e),
+        Ok(end)=>Ok(if end.fallbacks.dom()==Set::<Seq<char>>::empty() {end.seeds}
+            else {end.seeds.with_fallbacks(end.fallbacks)})
+    }
+}
+}
+
+// Keep a pre-existing fallback table when no previous owner was displaced.
+// A replacement table is published only after the whole scan succeeds.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    restore(seeds,catalogs@,env,cache,archives,V::targets(cold))==out,
+))]
+fn restore_seeds<V: Project + for<'a> CatalogIter<'a>>(
+    seeds: V,
+    catalogs: Vec<V>,
+    env: &str,
+    cache: &Cache,
+    archives: &Archives<V>,
+    cold: &Cold,
+) -> Decoded<V, V> {
+    let claims = Claims {
+        seeds,
+        taken: V::new_taken(),
+        fallbacks: V::new_rows(),
+    };
+    let ordered = V::ordered_catalogs(catalogs);
+    let Claims {
+        mut seeds,
+        fallbacks,
+        ..
+    } = merge_all(ordered, env, cache, archives, cold, claims)?;
+    if !V::no_rows(&fallbacks) {
+        seeds.save_fallbacks(fallbacks);
+    }
+    Ok(seeds)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -1285,7 +1462,6 @@ pub(crate) mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     type Rows = Map<String, Value>;
-    const V3: &str = "compiler-checkpoints-v3";
 
     // A repeated input or dependency field must not silently replace its predecessor.
     struct Checked(Value);
@@ -1661,47 +1837,49 @@ pub(crate) mod runtime {
         }
     }
 
+    impl Project for Value {
+        type Queue = std::vec::IntoIter<Value>;
+        // verus-boundary f243f979e1e5b3879d1e76e461d11e83ce2489a6d919c7aaed408febd1ff5034 Use stable slice sorting with the proved linked_catalog predicate, then consume the resulting vector without cloning any catalog.
+        fn ordered_catalogs(mut catalogs: Vec<Self>) -> Self::Queue {
+            catalogs.sort_by_key(|c| !linked_catalog(c));
+            catalogs.into_iter()
+        }
+        // verus-boundary bceffd8dce27257dd8195c61d69ecbaa2f61015c6e0b563d502cfc0c583408f6 Consume a single catalog from the native ordered iterator.
+        fn pop_catalog(it: &mut Self::Queue) -> Option<Self> {
+            it.next()
+        }
+        // verus-boundary c4c729116c1ebfdb735b99522990c622749ca1a7cb26364a51fe2d49682d1556 Serialize the normalized unit map under compiler_dag.units for the existing selector.
+        fn make_dag(rows: Rows) -> Self {
+            json!({"compiler_dag":{"units":rows}})
+        }
+        // verus-boundary 0ecae9151d4060f65c12152c2bc442e24ac414dc9ae6651c27160d0817fc31b2 Create an empty standard set of selected names.
+        fn new_taken() -> Taken {
+            Taken::new()
+        }
+        // verus-boundary 5c89f3d4e548f75ebf2dbede9ead9d926cf5e9cecfe1fea7d660ab06c1b89973 Report serde_json map emptiness.
+        fn no_rows(rows: &Rows) -> bool {
+            rows.is_empty()
+        }
+        // verus-boundary 7146bcf6cbe0e8f43ebf4af709812f1b4ce31262b6a33af19fdf5e4bc7646b7a Move the supplied JSON object into the fallbacks entry of the seed object.
+        fn save_fallbacks(&mut self, rows: Rows) {
+            self["fallbacks"] = Value::Object(rows);
+        }
+    }
+    // verus-boundary 3c96e58a97ee021aef42c369c44ac17ffc5283565945d53675d5ce03c01b6ff0 Move the JSON seed map out of the schedule and pass the original catalogs, environment, available archive map and cold keys to restore_seeds, replacing only that map on success.
     fn apply_sources(
         mut schedule: Value,
-        (mathlib, cold, mut sources): (&str, Cold<'_>, Sources),
+        (mathlib, cold, sources): (&str, Cold<'_>, Sources),
     ) -> Result<Value> {
-        let mut claims = Claims {
-            seeds: schedule["seeds"].take(),
-            taken: BTreeSet::new(),
-            fallbacks: Rows::new(),
-        };
-        sources.catalogs.sort_by_key(|c| c["format"] != V3);
+        let seeds = schedule["seeds"].take();
         let cache = available(&sources.archives);
-
-        for catalog in sources.catalogs {
-            if catalog["mathlib"]
-                .as_str()
-                .ok_or("missing catalog mathlib")?
-                != mathlib
-            {
-                continue;
-            }
-            let coherent = catalog["format"] == V3;
-            let dag = json!({"compiler_dag":{"units":units(&catalog,coherent)?}});
-            selected_receipts(
-                &catalog,
-                &dag,
-                &cache,
-                &sources.archives,
-                &cold,
-                coherent,
-                &mut claims,
-            )?;
-        }
-        let Claims {
-            mut seeds,
-            fallbacks,
-            ..
-        } = claims;
-        if !fallbacks.is_empty() {
-            seeds["fallbacks"] = Value::Object(fallbacks);
-        }
-        schedule["seeds"] = seeds;
+        schedule["seeds"] = restore_seeds(
+            seeds,
+            sources.catalogs,
+            mathlib,
+            &cache,
+            &sources.archives,
+            &cold,
+        )?;
         Ok(schedule)
     }
 
@@ -1717,6 +1895,50 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn recovery_orders_catalogs_before_validation_and_preserves_untouched_fallbacks() {
+            let req = json!({"plan":{"mathlib":"m","targets":{"A":{"key":"a"}}},"schedule":{
+                "units":{"x":{"members":["A"]}},"seeds":{"owners":{},"rows":{},"fallbacks":{"old":"earlier"}}}});
+            let recover = |catalogs| {
+                recover_from(req.clone(), |_| {
+                    Ok(Sources {
+                        catalogs,
+                        archives: Archives::new(),
+                    })
+                })
+            };
+            let unrelated = json!({"mathlib":"foreign","units":false});
+            let empty = json!({"mathlib":"m","units":{}});
+            assert_eq!(
+                recover(vec![unrelated.clone(), empty]).unwrap(),
+                req["schedule"]
+            );
+            let early = json!({"mathlib":"m","units":[]});
+            let linked = json!({"mathlib":"m","format":V3,"units":{"x":{"inputs":{}}}});
+            let absent = json!({"format":V3});
+            assert_eq!(
+                recover(vec![
+                    unrelated,
+                    early.clone(),
+                    linked.clone(),
+                    absent.clone()
+                ])
+                .unwrap_err()
+                .to_string(),
+                "missing checkpoint context"
+            );
+            assert_eq!(
+                recover(vec![early.clone(), absent, linked])
+                    .unwrap_err()
+                    .to_string(),
+                "missing catalog mathlib"
+            );
+            assert_eq!(
+                recover(vec![early]).unwrap_err().to_string(),
+                "invalid checkpoint units"
+            );
+        }
+
         #[test]
         fn available_and_selected_require_positive_size_and_known_dependencies() {
             let digest = "e".repeat(64);
