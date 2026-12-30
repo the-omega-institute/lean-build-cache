@@ -187,16 +187,78 @@ pub mod runtime {
         }
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Output: Sized {
+        type Path;
+        type Fault;
+        spec fn variable(self,key:Seq<char>) -> (Self, Option<Self::Path>);
+        spec fn empty(path:&Self::Path) -> bool;
+        spec fn fault(msg:Seq<char>) -> Self::Fault;
+        spec fn appended(self,path:Self::Path,line:Seq<u8>) -> (Self,Result<(),Self::Fault>);
+
+        fn path(&mut self,key:&str) -> (p:Option<Self::Path>)
+            ensures (*final(self),p)==old(self).variable(key@);
+        fn is_empty(path:&Self::Path) -> (b:bool) ensures b==Self::empty(path);
+        fn error(msg:&'static str) -> (e:Self::Fault) ensures e==Self::fault(msg@);
+        fn append(&mut self,path:Self::Path,line:&[u8]) -> (r:Result<(),Self::Fault>)
+            ensures (*final(self),r)==old(self).appended(path,line@);
+    }
+    spec fn emitted<O:Output>(io:O,line:Seq<u8>) -> (O,Result<(),O::Fault>) {
+        let (after,path)=io.variable("GITHUB_OUTPUT"@);
+        match path {
+            Some(p) if !O::empty(&p) => after.appended(p,line),
+            _ => (after, Err(O::fault("GITHUB_OUTPUT is required"@))),
+        }
+    }
+    }
+
     #[cfg(not(verus_keep_ghost))]
-    fn emit(line: &[u8]) -> io::Result<()> {
-        let path = env::var_os("GITHUB_OUTPUT")
-            .filter(|path| !path.is_empty())
-            .ok_or_else(|| io::Error::other("GITHUB_OUTPUT is required"))?;
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?
-            .write_all(line)
+    trait Output {
+        type Path;
+        type Fault;
+        fn path(&mut self, key: &str) -> Option<Self::Path>;
+        fn is_empty(path: &Self::Path) -> bool;
+        fn error(msg: &'static str) -> Self::Fault;
+        fn append(&mut self, path: Self::Path, line: &[u8]) -> Result<(), Self::Fault>;
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(r=>ensures
+        (*final(io),r)==emitted(*old(io),line@)
+    ))]
+    fn emit<O: Output>(io: &mut O, line: &[u8]) -> Result<(), O::Fault> {
+        if let Some(path) = io.path("GITHUB_OUTPUT") {
+            if !O::is_empty(&path) {
+                return io.append(path, line);
+            }
+        }
+        Err(O::error("GITHUB_OUTPUT is required"))
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Output for Native {
+        type Path = OsString;
+        type Fault = io::Error;
+        // verus-boundary 3aad2a1b21cb0ea8c56bdd18a6db62058c8a237b71cba55b9b22a363953b1766 Read the supplied environment variable as an OS string, preserving non-UTF-8 paths.
+        fn path(&mut self, key: &str) -> Option<OsString> {
+            env::var_os(key)
+        }
+        // verus-boundary cdb7ae5f5f1a5031efb6145f2b6ad695f9576127041f58908b24f2f3b7c05652 Expose the platform OS string emptiness predicate.
+        fn is_empty(path: &OsString) -> bool {
+            path.is_empty()
+        }
+        // verus-boundary c00bcf05bb1a63db7f5102e3c375230f7e42dbab5bdec57528e9821e129a3dc7 Convert the supplied static diagnostic to the existing I/O error kind.
+        fn error(msg: &'static str) -> io::Error {
+            io::Error::other(msg)
+        }
+        // verus-boundary ce942bf1c92a148dc01b6b080123537df9075aa996a1ee45bd49dba19b708cd3 Open the supplied path in native create-and-append mode and write all supplied bytes or return the first open or write error.
+        fn append(&mut self, path: OsString, line: &[u8]) -> io::Result<()> {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?
+                .write_all(line)
+        }
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -215,7 +277,7 @@ pub mod runtime {
         if !Path::new(DRIVER).is_file() {
             return Ok(1);
         }
-        emit(b"supported=true\n")?;
+        emit(&mut Native, b"supported=true\n")?;
 
         let has_preparer = Path::new(PREPARER).is_file();
         if !has_preparer {
@@ -267,7 +329,7 @@ pub mod runtime {
             _ => (false, false),
         };
         if sparse_supported(has_preparer, same_checkout, valid_pin, matching_pin) {
-            emit(b"sparse=true\n")?;
+            emit(&mut Native, b"sparse=true\n")?;
         }
         Ok(0)
     }
@@ -349,6 +411,64 @@ pub mod runtime {
                     .to_string(),
                 "capture"
             );
+        }
+
+        #[test]
+        fn output_requires_a_nonempty_path_and_preserves_the_first_append_failure() {
+            struct Sink(Option<OsString>, usize, usize);
+            impl Output for Sink {
+                type Path = OsString;
+                type Fault = io::Error;
+                fn path(&mut self, key: &str) -> Option<OsString> {
+                    assert_eq!(key, "GITHUB_OUTPUT");
+                    self.1 += 1;
+                    self.0.clone()
+                }
+                fn is_empty(p: &OsString) -> bool {
+                    Native::is_empty(p)
+                }
+                fn error(s: &'static str) -> io::Error {
+                    Native::error(s)
+                }
+                fn append(&mut self, p: OsString, line: &[u8]) -> io::Result<()> {
+                    assert_eq!(Some(p), self.0);
+                    assert_eq!(line, b"supported=true\n");
+                    self.2 += 1;
+                    Err(io::Error::other("append"))
+                }
+            }
+            for value in [None, Some(OsString::new()), Some(" ".into())] {
+                let exists = value.as_deref() == Some(OsStr::new(" "));
+                let mut out = Sink(value, 0, 0);
+                let error = emit(&mut out, b"supported=true\n").unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    if exists {
+                        "append"
+                    } else {
+                        "GITHUB_OUTPUT is required"
+                    }
+                );
+                assert_eq!((out.1, out.2), (1, usize::from(exists)));
+            }
+        }
+
+        #[test]
+        fn native_output_creates_then_appends_without_truncating_or_adding_newlines() {
+            use std::fs;
+            let dir = env::temp_dir().join(format!("cold-output-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("output").into_os_string();
+            Native.append(path.clone(), b"other=1\n").unwrap();
+            Native.append(path.clone(), b"supported=true\n").unwrap();
+            Native.append(path.clone(), b"sparse=true\n").unwrap();
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                b"other=1\nsupported=true\nsparse=true\n"
+            );
+            assert!(Native.append(dir.clone().into_os_string(), b"x").is_err());
+            fs::remove_file(path).unwrap();
+            fs::remove_dir(dir).unwrap();
         }
     }
 }
