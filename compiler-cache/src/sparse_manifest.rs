@@ -61,6 +61,225 @@ fn index_size(size: u64) -> bool {
     size > 0 && size <= 32 * 1024 * 1024
 }
 
+// MapAccess exposes a name before its value. A duplicate must stop here,
+// even when reading that value would also fail.
+#[cfg(verus_keep_ghost)]
+verus! {
+type Fields<V,E> = Seq<Result<(String,Result<V,E>),E>>;
+trait ObjectReader<'de,V,E>{
+    type Object;
+    spec fn fields(&self)->Fields<V,E>;
+    spec fn current(&self)->Result<V,E>;
+    spec fn members(object:&Self::Object)->Map<Seq<char>,V>;
+    spec fn repeated(name:Seq<char>)->E;
+    fn empty()->(r:Self::Object) ensures Self::members(&r)==Map::empty();
+    fn key(&mut self)->(r:Result<Option<String>,E>)
+        ensures if old(self).fields().len()==0 { r==Ok(None) }
+            else { match old(self).fields()[0] {
+                Err(e)=>r==Err(e),
+                Ok((k,v))=>r==Ok(Some(k)) && final(self).current()==v &&
+                    final(self).fields()==old(self).fields().drop_first(),
+            }};
+    fn value(&mut self)->(r:Result<V,E>)
+        ensures r==old(self).current(),final(self).fields()==old(self).fields();
+    fn contains(obj:&Self::Object,k:&String)->(b:bool)
+        ensures b==Self::members(obj).contains_key(k@);
+    fn insert(obj:&mut Self::Object,k:String,v:V)
+        ensures Self::members(final(obj))==Self::members(old(obj)).insert(k@,v);
+    fn duplicate(k:&String)->(e:E) ensures e==Self::repeated(k@);
+}
+spec fn object_result<'de,V,E,A:ObjectReader<'de,V,E>>(fields:Fields<V,E>,seen:Map<Seq<char>,V>)
+    ->Result<Map<Seq<char>,V>,E>
+    decreases fields.len()
+{
+    if fields.len()==0 {Ok(seen)}else{
+        match fields[0] {
+            Err(e)=>Err(e),
+            Ok((k,entry))=>if seen.contains_key(k@){Err(A::repeated(k@))}else{
+                match entry{
+                    Err(e)=>Err(e),
+                    Ok(value)=>object_result::<V,E,A>(fields.drop_first(),seen.insert(k@,value)),
+                }
+            },
+        }
+    }
+}
+trait ArrayReader<'de,V,E>{
+    spec fn elements(&self)->Seq<Result<V,E>>;
+    fn element(&mut self)->(r:Result<Option<V>,E>)
+        ensures if old(self).elements().len()==0 {r==Ok(None)}
+            else {final(self).elements()==old(self).elements().drop_first() &&
+                match old(self).elements()[0]{
+                    Err(e)=>r==Err(e),Ok(v)=>r==Ok(Some(v)),
+                }};
+}
+spec fn array_result<V,E>(elements:Seq<Result<V,E>>,values:Seq<V>)->Result<Seq<V>,E>
+    decreases elements.len()
+{
+    if elements.len()==0 {Ok(values)}else{
+        match elements[0] {
+            Err(e)=>Err(e),Ok(v)=>array_result(elements.drop_first(),values.push(v)),
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ObjectReader<'de, V, E> {
+    type Object;
+    fn empty() -> Self::Object;
+    fn key(&mut self) -> Result<Option<String>, E>;
+    fn value(&mut self) -> Result<V, E>;
+    fn contains(obj: &Self::Object, k: &String) -> bool;
+    fn insert(obj: &mut Self::Object, k: String, v: V);
+    fn duplicate(k: &String) -> E;
+}
+#[cfg(not(verus_keep_ghost))]
+trait ArrayReader<'de, V, E> {
+    fn element(&mut self) -> Result<Option<V>, E>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    object_result::<V,E,A>(old(map).fields(),Map::empty())==
+        match out{Ok(obj)=>Ok(A::members(&obj)),Err(e)=>Err(e)},
+))]
+fn unique_object<'de, V, E, A: ObjectReader<'de, V, E>>(map: &mut A) -> Result<A::Object, E> {
+    let mut object = A::empty();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant object_result::<V,E,A>(map.fields(),A::members(&object))==object_result::<V,E,A>(old(map).fields(),Map::empty()),
+        decreases map.fields().len(),
+    ))]
+    loop {
+        let Some(key) = map.key()? else {
+            return Ok(object);
+        };
+        if A::contains(&object, &key) {
+            return Err(A::duplicate(&key));
+        }
+        A::insert(&mut object, key, map.value()?);
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    array_result(old(seq).elements(),Seq::empty())==match out{Ok(a)=>Ok(a@),Err(e)=>Err(e)},
+))]
+fn unique_array<'de, V, E, A: ArrayReader<'de, V, E>>(seq: &mut A) -> Result<Vec<V>, E> {
+    let mut array = Vec::new();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant array_result(seq.elements(),array@)==array_result(old(seq).elements(),Seq::empty()),
+        decreases seq.elements().len(),
+    ))]
+    loop {
+        let Some(item) = seq.element()? else {
+            return Ok(array);
+        };
+        array.push(item);
+    }
+}
+
+// Keep the four-byte BOM checks ahead of the overlapping UTF-16 prefixes.
+// Offsets are bytes in the original, already measured and hashed input.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn detection(b:Seq<u8>)->(usize,bool,usize){
+    let n=b.len();
+    if n>=4 && b[0]==0 && b[1]==0 && b[2]==254 && b[3]==255 {(4,false,4)}
+    else if n>=4 && b[0]==255 && b[1]==254 && b[2]==0 && b[3]==0 {(4,true,4)}
+    else if n>=2 && b[0]==254 && b[1]==255 {(2,false,2)}
+    else if n>=2 && b[0]==255 && b[1]==254 {(2,true,2)}
+    else if n>=4 && b[0]==0 && b[1]==0 {(4,false,0)}
+    else if n>=4 && b[1]==0 && b[2]==0 && b[3]==0 {(4,true,0)}
+    else if n>=2 && b[0]==0 {(2,false,0)}
+    else if n>=2 && b[1]==0 {(2,true,0)}
+    else if n>=3 && b[0]==239 && b[1]==187 && b[2]==191 {(1,false,3)}
+    else {(1,false,0)}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==detection(bytes@),out.2<=bytes.len(),out.0==1 || out.0==2 || out.0==4,
+))]
+fn encoding(bytes: &[u8]) -> (usize, bool, usize) {
+    let n = bytes.len();
+    if n >= 4 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0xfe && bytes[3] == 0xff {
+        (4, false, 4)
+    } else if n >= 4 && bytes[0] == 0xff && bytes[1] == 0xfe && bytes[2] == 0 && bytes[3] == 0 {
+        (4, true, 4)
+    } else if n >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff {
+        (2, false, 2)
+    } else if n >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe {
+        (2, true, 2)
+    } else if n >= 4 && bytes[0] == 0 && bytes[1] == 0 {
+        (4, false, 0)
+    } else if n >= 4 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 0 {
+        (4, true, 0)
+    } else if n >= 2 && bytes[0] == 0 {
+        (2, false, 0)
+    } else if n >= 2 && bytes[1] == 0 {
+        (2, true, 0)
+    } else if n >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        (1, false, 3)
+    } else {
+        (1, false, 0)
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Wire:Sized {
+    type Error;
+    spec fn message(reason:Seq<char>)->Self::Error;
+    spec fn utf8(bytes:Seq<u8>)->Result<Self,Self::Error>;
+    spec fn text(bytes:Seq<u8>,width:usize,little:bool)->Result<String,Self::Error>;
+    spec fn json(text:Seq<char>)->Result<Self,Self::Error>;
+    fn error(reason:&'static str)->(e:Self::Error) ensures e==Self::message(reason@);
+    fn parse_bytes(data:&[u8])->(v:Result<Self,Self::Error>) ensures v==Self::utf8(data@);
+    fn parse_text(s:&str)->(v:Result<Self,Self::Error>) ensures v==Self::json(s@);
+    fn le16(data:&[u8])->(r:Result<String,Self::Error>) requires data.len()%2==0, ensures r==Self::text(data@,2,true);
+    fn be16(data:&[u8])->(r:Result<String,Self::Error>) requires data.len()%2==0, ensures r==Self::text(data@,2,false);
+    fn le32(data:&[u8])->(r:Result<String,Self::Error>) requires data.len()%4==0, ensures r==Self::text(data@,4,true);
+    fn be32(data:&[u8])->(r:Result<String,Self::Error>) requires data.len()%4==0, ensures r==Self::text(data@,4,false);
+}
+spec fn decoded<V:Wire>(wire:Seq<u8>)->Result<V,V::Error>{
+    let (width,little,offset)=detection(wire);
+    let data=wire.skip(offset as int);
+    if width==1 {V::utf8(data)}
+    else if data.len() as nat%width as nat!=0 {Err(V::message("truncated manifest code unit"@))}
+    else {match V::text(data,width,little){
+        Err(e)=>Err(e),
+        Ok(s)=>V::json(s@),
+    }}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Wire: Sized {
+    type Error;
+    fn error(reason: &'static str) -> Self::Error;
+    fn parse_bytes(data: &[u8]) -> Result<Self, Self::Error>;
+    fn parse_text(s: &str) -> Result<Self, Self::Error>;
+    fn le16(data: &[u8]) -> Result<String, Self::Error>;
+    fn be16(data: &[u8]) -> Result<String, Self::Error>;
+    fn le32(data: &[u8]) -> Result<String, Self::Error>;
+    fn be32(data: &[u8]) -> Result<String, Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==decoded::<V>(bytes@)))]
+fn decode_wire<V: Wire>(bytes: &[u8]) -> Result<V, V::Error> {
+    let (width, little, offset) = encoding(bytes);
+    let data = &bytes[offset..bytes.len()];
+    if width == 1 {
+        return V::parse_bytes(data);
+    }
+    if data.len() % width != 0 {
+        return Err(V::error("truncated manifest code unit"));
+    }
+    let text = if width == 2 {
+        if little { V::le16(data) } else { V::be16(data) }
+    } else if little {
+        V::le32(data)
+    } else {
+        V::be32(data)
+    }?;
+    V::parse_text(text.as_str())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -202,8 +421,43 @@ pub(crate) mod runtime {
     struct Unique(Value);
 
     impl<'de> Deserialize<'de> for Unique {
+        // verus-boundary e6a9e421b5df260d0412ff1e73f2ebbcf418637f067079031b74c67f785a2912 Forward serde tokens to Reader and wrap the returned JSON value.
         fn deserialize<D: Deserializer<'de>>(decoder: D) -> std::result::Result<Self, D::Error> {
             decoder.deserialize_any(Reader).map(Self)
+        }
+    }
+
+    impl<'de, M: MapAccess<'de>> ObjectReader<'de, Value, M::Error> for M {
+        type Object = Map<String, Value>;
+        // verus-boundary e85e1bbbc934a9545297326003fb1b6bc8d60504f8944f7308ac62466828b8bb Construct the native empty JSON object.
+        fn empty() -> Self::Object {
+            Map::new()
+        }
+        // verus-boundary 6fe997585a92376e30de7fca2d9e2054f25ee02487721611ae2a6e4cd8035941 Request only the next decoded string key from serde MapAccess, preserving its error.
+        fn key(&mut self) -> std::result::Result<Option<String>, M::Error> {
+            self.next_key::<String>()
+        }
+        // verus-boundary 3ee0539676a1d1f99e1bd182100e8f23e7fb36cac5c4e08ddfd75ad3d4d0b9e6 Ask serde for the pending value through the same recursive Unique visitor.
+        fn value(&mut self) -> std::result::Result<Value, M::Error> {
+            self.next_value::<Unique>().map(|v| v.0)
+        }
+        // verus-boundary fb0baf18196a9258a51f1b5bdd51bba82699c52108333ba62e37ef571d927b6e Observe serde_json map membership by decoded string content.
+        fn contains(obj: &Self::Object, k: &String) -> bool {
+            obj.contains_key(k)
+        }
+        // verus-boundary 58601be5029edf003fb1bf25fec1a98c333b071cdfdb863a722178ad516af197 Store the supplied decoded name and value in the native JSON map.
+        fn insert(obj: &mut Self::Object, k: String, v: Value) {
+            obj.insert(k, v);
+        }
+        // verus-boundary edb5144eef89fc0a97c734445557e7b9722491822b9ea4dda08c3c26b01225c0 Format the original duplicate field diagnostic for serde.
+        fn duplicate(key: &String) -> M::Error {
+            de::Error::custom(format!("{key}: duplicate JSON field"))
+        }
+    }
+    impl<'de, S: SeqAccess<'de>> ArrayReader<'de, Value, S::Error> for S {
+        // verus-boundary a9d3ea058119287af71ccbc6d3d3f4aaf31091457db2afc0bace130afa7b366b Observe the next recursively decoded element or error from serde SeqAccess.
+        fn element(&mut self) -> std::result::Result<Option<Value>, S::Error> {
+            self.next_element::<Unique>().map(|v| v.map(|u| u.0))
         }
     }
 
@@ -212,46 +466,88 @@ pub(crate) mod runtime {
     impl<'de> Visitor<'de> for Reader {
         type Value = Value;
 
+        // verus-boundary 1474d7f876a796c01b8b9a645ebdb0d1983210283bd15a46ac484cfbc26d48f4 Write the original serde type description to the native formatter.
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             f.write_str("a JSON value with unique object keys")
         }
 
+        // verus-boundary 957dfb84e3ab5d9956ad681dc6a896be3ebfc8df06f47f21e6edbee0d4abfc2b Wrap the verified unique_object result with the JSON object constructor.
         fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> std::result::Result<Value, M::Error> {
-            let mut object = Map::new();
-            while let Some(key) = map.next_key::<String>()? {
-                if object.contains_key(&key) {
-                    return Err(de::Error::custom(format!("{key}: duplicate JSON field")));
-                }
-                object.insert(key, map.next_value::<Unique>()?.0);
-            }
-            Ok(Value::Object(object))
+            unique_object::<Value, M::Error, M>(&mut map).map(Value::Object)
         }
 
+        // verus-boundary 4c8acdeaaafba532e153dc45eb971e021ba331fab7198188d55ef5cf574c5264 Wrap the verified unique_array result with the JSON array constructor.
         fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> std::result::Result<Value, S::Error> {
-            let mut array = Vec::new();
-            while let Some(item) = seq.next_element::<Unique>()? {
-                array.push(item.0);
-            }
-            Ok(Value::Array(array))
+            unique_array::<Value, S::Error, S>(&mut seq).map(Value::Array)
         }
 
+        // verus-boundary b04c171d07d2d9b92806203045d9800680d7fa26665c4970ba96d83ffc3c5f5b Use the native JSON string conversion.
         fn visit_str<E>(self, s: &str) -> std::result::Result<Value, E> {
             Ok(s.into())
         }
+        // verus-boundary 091424f20ac7ce4baf18717bc8b31932fec8b4b41bb14b91c11ac189ca577180 Use the native JSON unsigned integer conversion.
         fn visit_u64<E>(self, n: u64) -> std::result::Result<Value, E> {
             Ok(n.into())
         }
+        // verus-boundary 5a88ee684e2bb2473a2abb8d91e76ef5b2db3a0c4ea7486fa25c4a77fd6568bc Use the native JSON signed integer conversion.
         fn visit_i64<E>(self, n: i64) -> std::result::Result<Value, E> {
             Ok(n.into())
         }
+        // verus-boundary df0804ed80fd5bbf95d24fef9f4fd2d9345893dffcdaf0f05c846bd7d7889e79 Use the native serde_json floating point conversion.
         fn visit_f64<E>(self, n: f64) -> std::result::Result<Value, E> {
             Ok(n.into())
         }
+        // verus-boundary 11549eee6bc06dcc36059136ec09477262226d9be1a44fea5220c321e653b60f Wrap the serde boolean in a native JSON value.
         fn visit_bool<E>(self, b: bool) -> std::result::Result<Value, E> {
             Ok(b.into())
         }
+        // verus-boundary 883583ed3bf49e97a1a38159ab0651bc577cf43d5f157054c68e0dd3a537f2b7 Return the native JSON null for the serde unit token.
         fn visit_unit<E>(self) -> std::result::Result<Value, E> {
             Ok(Value::Null)
+        }
+    }
+
+    impl Wire for Value {
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary fd46bce25cba812ad147bc657bb6c9bde2c987844c667f62021e12e5df7073f3 Box the original diagnostic supplied by decode_wire.
+        fn error(reason: &'static str) -> Self::Error {
+            reason.into()
+        }
+        // verus-boundary be99f80d3c11e76afcab295eb1bbea5389a342218e6b5028cdec982e66e23202 Decode the supplied UTF-8 bytes with the original recursive serde visitor and trailing-input check.
+        fn parse_bytes(data: &[u8]) -> Result<Value> {
+            Ok(serde_json::from_slice::<Unique>(data)?.0)
+        }
+        // verus-boundary e0cfa4840465402f49d114aa0add3cdde5628a415069ae3a8b923c1b0aa8d23c Parse the converted text with the same recursive serde visitor and trailing-input check.
+        fn parse_text(text: &str) -> Result<Value> {
+            Ok(serde_json::from_str::<Unique>(text)?.0)
+        }
+        // verus-boundary 4fdeeaeeb4416f19511b1ad1752592220039e3209fd9b47d8ce64b4532c2a4c9 On complete pairs, use native little-endian conversion and collect decode_utf16 through its first error.
+        fn le16(data: &[u8]) -> Result<String> {
+            let units = data
+                .chunks_exact(2)
+                .map(|p| u16::from_le_bytes([p[0], p[1]]));
+            Ok(char::decode_utf16(units).collect::<std::result::Result<String, _>>()?)
+        }
+        // verus-boundary c75472ef79bde5da1b129cbd29363bc231400ca765e6ef56976f122450b5dfeb On complete pairs, use native big-endian conversion and collect decode_utf16 through its first error.
+        fn be16(data: &[u8]) -> Result<String> {
+            let units = data
+                .chunks_exact(2)
+                .map(|p| u16::from_be_bytes([p[0], p[1]]));
+            Ok(char::decode_utf16(units).collect::<std::result::Result<String, _>>()?)
+        }
+        // verus-boundary a544c7e87063294c747464e6034d329f6ac7db319e010755381e6e483b35f71b On complete four-byte chunks, collect the native little-endian Unicode scalar conversions through their first error.
+        fn le32(data: &[u8]) -> Result<String> {
+            Ok(data
+                .chunks_exact(4)
+                .map(|p| char::try_from(u32::from_le_bytes([p[0], p[1], p[2], p[3]])))
+                .collect::<std::result::Result<String, _>>()?)
+        }
+        // verus-boundary bb0c5e3ab41380bc54146e2d470d4a927fc4d7ee56b9513307ab4da784e9b1fe On complete four-byte chunks, collect the native big-endian Unicode scalar conversions through their first error.
+        fn be32(data: &[u8]) -> Result<String> {
+            Ok(data
+                .chunks_exact(4)
+                .map(|p| char::try_from(u32::from_be_bytes([p[0], p[1], p[2], p[3]])))
+                .collect::<std::result::Result<String, _>>()?)
         }
     }
 
@@ -259,49 +555,9 @@ pub(crate) mod runtime {
     // character. The caller hashes and measures the wire bytes before decoding.
     // Both decoders retain serde_json's default recursion guard. Including the
     // root, the 128th nested object or array is rejected even in unused fields.
+    // verus-boundary 7427f3ba684a72163d728c85fd9b3690e7e2d499a948881f07699cca6653edd4 Bind the original serde_json result type to the verified byte decoder.
     pub(crate) fn decode(bytes: &[u8]) -> Result<Value> {
-        let (width, little, data) = match bytes {
-            [0, 0, 0xfe, 0xff, rest @ ..] => (4, false, rest),
-            [0xff, 0xfe, 0, 0, rest @ ..] => (4, true, rest),
-            [0xfe, 0xff, rest @ ..] => (2, false, rest),
-            [0xff, 0xfe, rest @ ..] => (2, true, rest),
-            [0, 0, _, _, ..] => (4, false, bytes),
-            [_, 0, 0, 0, ..] => (4, true, bytes),
-            [0, _, ..] => (2, false, bytes),
-            [_, 0, ..] => (2, true, bytes),
-            _ => {
-                let utf8 = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
-                return Ok(serde_json::from_slice::<Unique>(utf8)?.0);
-            }
-        };
-        if !data.len().is_multiple_of(width) {
-            return Err("truncated manifest code unit".into());
-        }
-        let mut text = String::new();
-        if width == 2 {
-            let units = data.chunks_exact(2).map(|pair| {
-                let word = [pair[0], pair[1]];
-                if little {
-                    u16::from_le_bytes(word)
-                } else {
-                    u16::from_be_bytes(word)
-                }
-            });
-            for character in char::decode_utf16(units) {
-                text.push(character?);
-            }
-        } else {
-            for chunk in data.chunks_exact(4) {
-                let word = chunk.try_into()?;
-                let scalar = if little {
-                    u32::from_le_bytes(word)
-                } else {
-                    u32::from_be_bytes(word)
-                };
-                text.push(char::try_from(scalar)?);
-            }
-        }
-        Ok(serde_json::from_str::<Unique>(&text)?.0)
+        decode_wire::<Value>(bytes)
     }
 
     fn digest(value: &Value) -> bool {
@@ -891,5 +1147,101 @@ mod tests {
                 assert_eq!(read(&meta).is_ok(), layout == 4, "{pointer}");
             }
         }
+    }
+
+    #[test]
+    fn decode_keeps_bom_precedence_and_both_byte_orders() {
+        let text = r#"{"tag":"𝄞β","values":[null,1,-2,0.25,true]}"#;
+        let want: Value = serde_json::from_str(text).unwrap();
+        for (mark, body) in [
+            (&[0xef, 0xbb, 0xbf][..], text.as_bytes().to_vec()),
+            (
+                &[0xfe, 0xff][..],
+                text.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+            ),
+            (
+                &[0xff, 0xfe][..],
+                text.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+            ),
+            (
+                &[0, 0, 0xfe, 0xff][..],
+                text.chars()
+                    .flat_map(|c| (c as u32).to_be_bytes())
+                    .collect(),
+            ),
+            (
+                &[0xff, 0xfe, 0, 0][..],
+                text.chars()
+                    .flat_map(|c| (c as u32).to_le_bytes())
+                    .collect(),
+            ),
+        ] {
+            assert_eq!(decode(&body).unwrap(), want);
+            assert_eq!(decode(&[mark, &body].concat()).unwrap(), want);
+        }
+        // Two leading zero bytes with fewer than four input bytes still select UTF-16.
+        assert!(
+            decode(&[0, 0])
+                .unwrap_err()
+                .to_string()
+                .contains("expected value")
+        );
+        assert_eq!(decode(&[0, b'1']).unwrap(), json!(1));
+        assert_eq!(decode(&[b'1', 0]).unwrap(), json!(1));
+        for bytes in [
+            &[0xfe, 0xff, 0][..],
+            &[0xff, 0xfe, 0, 0, 0, 0],
+            &[0, 0, 0, 0, 0],
+            &[b'[', 0, 0],
+            &[0, 0, 0xfe, 0xff, 0, 0, 0],
+        ] {
+            assert_eq!(
+                decode(bytes).unwrap_err().to_string(),
+                "truncated manifest code unit"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_orders_unit_errors_before_json_and_duplicate_keys_before_values() {
+        // The first character cannot begin JSON. The conversion error still wins.
+        for bytes in [
+            &[0xfe, 0xff, 0, b'?', 0xd8, 0x00][..],
+            &[0xff, 0xfe, b'?', 0, 0, 0xd8],
+        ] {
+            assert!(
+                decode(bytes)
+                    .unwrap_err()
+                    .is::<std::char::DecodeUtf16Error>()
+            );
+        }
+        for bytes in [
+            &[0, 0, 0, b'?', 0, 0x11, 0, 0][..],
+            &[b'?', 0, 0, 0, 0, 0xd8, 0, 0],
+        ] {
+            assert!(
+                decode(bytes)
+                    .unwrap_err()
+                    .is::<std::char::CharTryFromError>()
+            );
+        }
+        for src in [r#"{"x":1,"\u0078":!}"#, r#"[{"x":true,"x":[}"#] {
+            let err = decode(src.as_bytes()).unwrap_err().to_string();
+            assert!(err.starts_with("x: duplicate JSON field"), "{err}");
+        }
+        for src in [r#"{"x":!,"x":null}"#, r#"[true,!,{"x":1,"x":2}]"#] {
+            assert!(
+                decode(src.as_bytes())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("expected value")
+            );
+        }
+        assert!(
+            decode(b"{} {}")
+                .unwrap_err()
+                .to_string()
+                .contains("trailing characters")
+        );
     }
 }
