@@ -9409,6 +9409,311 @@ fn read_historical_units<'a, V: HistoryRow + Selection<'a>, I: HistorySource<V>>
     Ok(V::finish_rows(rows))
 }
 
+// Keep the initial cache decision separate from the physical scan. The
+// origin map lives for one scan and is indexed by the unprefixed digest.
+struct UnitRecovery<V, P> {
+    origins: Materialized<V>,
+    claims: P,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait CheckpointValue:UnitPart+ManifestValue+PackedValue {
+    spec fn scoped(self,source_only:bool)->Self;
+    spec fn annotated(self,sha:PathText,bytes:u64,tag:PathText)->Self;
+    fn scope_units(&mut self,source_only:bool)
+        ensures *final(self)==old(self).scoped(source_only);
+    fn annotate(self,sha:&str,bytes:u64,tag:&str)->(v:Self)
+        ensures v==self.annotated(sha@,bytes,tag@);
+    fn find_origin<'a>(map:&'a Materialized<Self>,sha:&str)->(r:Option<&'a Self>)
+        ensures match r{
+            None=> !Self::index(map).contains_key(sha@),
+            Some(v)=>Self::index(map).contains_key(sha@) && Self::index(map)[sha@]==*v,
+        };
+    fn keep_origin<'a>(map:&'a mut Materialized<Self>,sha:&str,value:Self)->(v:&'a Self)
+        requires !Self::index(old(map)).contains_key(sha@),
+        ensures Self::index(final(map))==Self::index(old(map)).insert(sha@,value), *v==value;
+}
+
+trait CheckpointSource<V:CheckpointValue>:UnitReleases<V>{
+    type Physical;
+    type Selected;
+    spec fn empty_claims()->Self::Physical;
+    spec fn count(selected:&Self::Selected)->nat;
+    spec fn selection(self,plan:&V,cache:&UnitInventory,claims:&Self::Physical)
+        ->(Self,RestoreResult<V,Self::Selected>);
+    spec fn candidates(self,plan:&V,report:bool)->(Self,RestoreResult<V,Vec<String>>);
+    spec fn fetched(self,id:u64,size:u64,offset:u64,next:u64)->(Self,RestoreResult<V,V>);
+    spec fn added(self,claims:Self::Physical,plan:&V,manifest:&V,name:PathText)
+        ->(Self,RestoreResult<V,(Self::Physical,V)>);
+
+    fn physical()->(p:Self::Physical) ensures p==Self::empty_claims();
+    fn length_of(selected:&Self::Selected)->(n:usize) ensures n==Self::count(selected);
+    fn choose(&mut self,plan:&V,cache:&UnitInventory,claims:&Self::Physical)
+        ->(r:RestoreResult<V,Self::Selected>) ensures (*final(self),r)==old(self).selection(plan,cache,claims);
+    fn tags(&mut self,plan:&V,report:bool)->(r:RestoreResult<V,Vec<String>>)
+        ensures (*final(self),r)==old(self).candidates(plan,report);
+    fn fetch_origin(&mut self,id:u64,size:u64,offset:u64,next:u64)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).fetched(id,size,offset,next);
+    fn add(&mut self,claims:Self::Physical,plan:&V,manifest:&V,name:&str)
+        ->(r:RestoreResult<V,(Self::Physical,V)>)
+        ensures (*final(self),r)==old(self).added(claims,plan,manifest,name@);
+}
+
+type ClaimState<V,P> = (Map<PathText,V>,P);
+type ScanResult<V,I> = (I,Seq<V>,RestoreResult<V,ClaimState<V,<I as CheckpointSource<V>>::Physical>>);
+impl<V:CheckpointValue,P> UnitRecovery<V,P> {
+    spec fn state(&self)->ClaimState<V,P>{(V::index(&self.origins),self.claims)}
+}
+spec fn scan_output<V:CheckpointValue,P>(r:RestoreResult<V,UnitRecovery<V,P>>)
+    ->RestoreResult<V,ClaimState<V,P>>{
+    match r {Err(e)=>Err(e),Ok(found)=>Ok(found.state())}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait CheckpointValue: UnitPart + ManifestValue + PackedValue {
+    fn scope_units(&mut self, source_only: bool);
+    fn annotate(self, sha: &str, bytes: u64, tag: &str) -> Self;
+    fn find_origin<'a>(map: &'a Materialized<Self>, sha: &str) -> Option<&'a Self>;
+    fn keep_origin<'a>(map: &'a mut Materialized<Self>, sha: &str, value: Self) -> &'a Self;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait CheckpointSource<V: CheckpointValue>: UnitReleases<V> {
+    type Physical;
+    type Selected;
+    fn physical() -> Self::Physical;
+    fn length_of(selected: &Self::Selected) -> usize;
+    fn choose(&mut self, plan: &V, cache: &UnitInventory, claims: &Self::Physical)
+        -> RestoreResult<V, Self::Selected>;
+    fn tags(&mut self, plan: &V, report: bool) -> RestoreResult<V, Vec<String>>;
+    fn fetch_origin(&mut self, id: u64, size: u64, offset: u64, next: u64) -> RestoreResult<V, V>;
+    fn add(&mut self, claims: Self::Physical, plan: &V, manifest: &V, name: &str)
+        -> RestoreResult<V, (Self::Physical, V)>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn checkpoint_address<'a,V:CheckpointValue>(name:&str,asset:&'a V)
+    ->RestoreResult<V,Option<(&'a str,u64)>>{
+    let prefix="compiler-shard-".spec_bytes();
+    if name.spec_bytes().len()<prefix.len() || name.spec_bytes().take(prefix.len() as int)!=prefix
+        || !(asset.at("state"@).as_name() matches Some(s) && s@=="uploaded"@) {Ok(None)}
+    else{ match asset.at("digest"@).as_name(){
+        None=>Err(V::diagnostic("invalid digest"@)),
+        Some(raw)=>{
+            let sha=bare_sha::<V>(raw);
+            let size=asset.number("size"@);
+            if size>0 && archive_hex(sha){Ok(Some((sha,size)))}
+            else{Err(V::diagnostic("invalid physical compiler checkpoint address"@))}
+        }
+    }}
+}
+
+spec fn physical_origin<V:CheckpointValue,I:CheckpointSource<V>>(
+    io:I,prior:Map<PathText,V>,asset:&V,sha:PathText,size:u64,
+)->(I,RestoreResult<V,V>){
+    if prior.contains_key(sha){(io,Ok(prior[sha]))}
+    else{
+        let id=asset.number("id"@);
+        if id==0 {(io,Err(V::diagnostic("invalid GitHub id"@)))}
+        else{io.fetched(id,if size>134217728 {134217728} else {size},0,32768)}
+    }
+}
+spec fn checkpoint_asset<V:CheckpointValue,I:CheckpointSource<V>>(
+    io:I,plan:&V,parts:Seq<V>,prior:ClaimState<V,I::Physical>,tag:PathText,name:&str,asset:&V,
+)->ScanResult<V,I>{
+    match checkpoint_address(name,asset){
+        Err(e)=>(io,parts,Err(e)), Ok(None)=>(io,parts,Ok(prior)),
+        Ok(Some((sha,size)))=>match physical_origin(io,prior.0,asset,sha@,size){
+            (a,Err(e))=>(a,parts,Err(e)),
+            (a,Ok(manifest))=>match a.added(prior.1,plan,&manifest,name@){
+                (b,Err(e))=>(b,parts,Err(e)),
+                (b,Ok((claims,row)))=>(b,parts.push(row.annotated(sha@,size,tag)),Ok((prior.0.insert(sha@,manifest),claims))),
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==checkpoint_address(name,asset)))]
+fn unit_checkpoint<'a, V: CheckpointValue>(
+    name: &str, asset: &'a V,
+) -> RestoreResult<V, Option<(&'a str, u64)>> {
+    let prefix = "compiler-shard-".as_bytes();
+    let bytes = name.as_bytes();
+    if bytes.len() < prefix.len() || !equal_bytes(&bytes[..prefix.len()], prefix)
+        || !matches!(asset.text_field("state"), Some(s) if s == "uploaded")
+    {
+        return Ok(None);
+    }
+    let Some(raw) = asset.text_field("digest") else { return Err(V::problem("invalid digest")) };
+    let sha = part_digest::<V>(raw);
+    let size = asset.number_field("size");
+    if !receipt_metadata(true, size, sha.as_bytes()) {
+        return Err(V::problem("invalid physical compiler checkpoint address"));
+    }
+    Ok(Some((sha, size)))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),final(parts)@,scan_output(out))==checkpoint_asset(
+        *old(io),plan,old(parts)@,prior.state(),tag@,name,asset),
+))]
+fn record_checkpoint<V: CheckpointValue, I: CheckpointSource<V>>(
+    io: &mut I, plan: &V, parts: &mut Vec<V>, prior: UnitRecovery<V, I::Physical>,
+    tag: &str, name: &str, asset: &V,
+) -> RestoreResult<V, UnitRecovery<V, I::Physical>> {
+    let Some((sha, size)) = unit_checkpoint(name, asset)? else { return Ok(prior) };
+    let UnitRecovery { mut origins, claims } = prior;
+    let manifest = match V::find_origin(&origins, sha) {
+        Some(value) => {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(V::index(&origins).insert(sha@,*value)==V::index(&origins)); }
+            value
+        }
+        None => {
+            let Some(id) = github_id(asset.number_field("id")) else {
+                return Err(V::problem("invalid GitHub id"));
+            };
+            let value = io.fetch_origin(id, size.min(LIMIT), 0, 32768)?;
+            V::keep_origin(&mut origins, sha, value)
+        }
+    };
+    let (claims, row) = io.add(claims, plan, manifest, name)?;
+    parts.push(row.annotate(sha, size, tag));
+    Ok(UnitRecovery { origins, claims })
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn checkpoint_assets<V:CheckpointValue,I:CheckpointSource<V>>(
+    io:I,plan:&V,parts:Seq<V>,prior:ClaimState<V,I::Physical>,tag:PathText,left:UnitItems<V>,
+)->ScanResult<V,I> decreases left.len(){
+    if left.len()==0 {(io,parts,Ok(prior))}
+    else{match checkpoint_asset(io,plan,parts,prior,tag,left[0].0,left[0].1){
+        (a,p,Err(e))=>(a,p,Err(e)),
+        (a,p,Ok(next))=>checkpoint_assets(a,plan,p,next,tag,left.drop_first()),
+    }}
+}
+spec fn checkpoint_tag<V:CheckpointValue,I:CheckpointSource<V>>(
+    io:I,plan:&V,parts:Seq<V>,prior:ClaimState<V,I::Physical>,tag:PathText,
+)->ScanResult<V,I>{
+    match io.released(tag){
+        (a,Err(e))=>(a,parts,Err(e)), (a,Ok(None))=>(a,parts,Ok(prior)),
+        (a,Ok(Some(release)))=>match part_index(&release,tag,"unexpected checkpoint release"@){
+            Err(e)=>(a,parts,Err(e)), Ok(files)=>checkpoint_assets(a,plan,parts,prior,tag,files),
+        },
+    }
+}
+spec fn checkpoint_tags<V:CheckpointValue,I:CheckpointSource<V>>(
+    io:I,plan:&V,parts:Seq<V>,prior:ClaimState<V,I::Physical>,left:Seq<String>,
+)->ScanResult<V,I> decreases left.len(){
+    if left.len()==0 {(io,parts,Ok(prior))}
+    else{match checkpoint_tag(io,plan,parts,prior,left[0]@){
+        (a,p,Err(e))=>(a,p,Err(e)),
+        (a,p,Ok(next))=>checkpoint_tags(a,plan,p,next,left.drop_first()),
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),final(parts)@,scan_output(out))==checkpoint_tag(
+        *old(io),plan,old(parts)@,initial.state(),tag@),
+))]
+fn scan_checkpoint<V: CheckpointValue, I: CheckpointSource<V>>(
+    io: &mut I, plan: &V, parts: &mut Vec<V>, initial: UnitRecovery<V, I::Physical>, tag: &str,
+) -> RestoreResult<V, UnitRecovery<V, I::Physical>> {
+    let Some(release) = io.lookup(tag)? else { return Ok(initial) };
+    let map = part_assets(&release, tag, "unexpected checkpoint release")?;
+    let mut it = V::first_asset(&map);
+    let mut state = initial;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant checkpoint_tag(*old(io),plan,old(parts)@,initial.state(),tag@)
+            ==checkpoint_assets(*io,plan,parts@,state.state(),tag@,V::pending_assets(&it)),
+        decreases V::pending_assets(&it).len(),
+    ))]
+    loop {
+        let Some((name, asset)) = V::take_asset(&mut it) else { return Ok(state) };
+        state = record_checkpoint(io, plan, parts, state, tag, name, asset)?;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),final(parts)@,scan_output(out))==checkpoint_tags(
+        *old(io),plan,old(parts)@,initial.state(),tags@),
+))]
+fn scan_checkpoints<V: CheckpointValue, I: CheckpointSource<V>>(
+    io: &mut I, plan: &V, parts: &mut Vec<V>, initial: UnitRecovery<V, I::Physical>, tags: Vec<String>,
+) -> RestoreResult<V, UnitRecovery<V, I::Physical>> {
+    let mut state = initial;
+    let mut it = tags.into_iter();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant checkpoint_tags(*old(io),plan,old(parts)@,initial.state(),tags@)
+            ==checkpoint_tags(*io,plan,parts@,state.state(),it.remaining()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some(tag) = it.next() else { return Ok(state) };
+        state = scan_checkpoint(io, plan, parts, state, tag.as_str())?;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn coherent_result<V:CheckpointValue,I:CheckpointSource<V>>(
+    io:I,plan:&V,entries:&V,parts:Seq<V>,
+)->(I,Seq<V>,RestoreResult<V,I::Selected>){
+    match compiler_count(plan){
+        Err(e)=>(io,parts,Err(e)),
+        Ok(count)=>match entries.validated(){
+            Err(e)=>(io,parts,Err(e)),
+            Ok(cache)=>{
+                let claims=I::empty_claims();
+                match io.selection(plan,&cache,&claims){
+                    (a,Err(e))=>(a,parts,Err(e)),
+                    (a,Ok(first))=>if I::count(&first)==count {(a,parts,Ok(first))}
+                    else{match a.candidates(plan,false){
+                        (b,Err(e))=>(b,parts,Err(e)),
+                        (b,Ok(tags))=>match checkpoint_tags(b,plan,parts,(Map::empty(),claims),tags@){
+                            (c,p,Err(e))=>(c,p,Err(e)),
+                            (c,p,Ok((_,found)))=>{
+                                let (d,r)=c.selection(plan,&cache,&found);
+                                (d,p,r)
+                            },
+                        }
+                    }}
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    *final(plan)==(*old(plan)).scoped(true),
+    (*final(io),final(parts)@,out)==coherent_result(*old(io),final(plan),entries,old(parts)@),
+))]
+fn read_coherent_units<V: CheckpointValue, I: CheckpointSource<V>>(
+    io: &mut I, plan: &mut V, entries: &V, parts: &mut Vec<V>,
+) -> RestoreResult<V, I::Selected> {
+    plan.scope_units(true);
+    let count = compiler_unit_count(plan)?;
+    let cache = entries.validate_inventory()?;
+    let claims = I::physical();
+    let first = io.choose(plan, &cache, &claims)?;
+    if I::length_of(&first) == count {
+        return Ok(first);
+    }
+    let found = {
+        let state = UnitRecovery { origins: V::blank(), claims };
+        let tags = io.tags(plan, false)?;
+        scan_checkpoints(io, plan, parts, state, tags)?.claims
+    };
+    io.choose(plan, &cache, &found)
+}
+
 // A missing DAG or a DAG object without units means no receipts. Malformed
 // values, including explicit null, still go through the existing unit reader.
 #[cfg(verus_keep_ghost)]
@@ -19771,61 +20076,329 @@ pub mod runtime {
         Ok(())
     }
 
+    impl CheckpointValue for Value {
+        // verus-boundary b2bf927558595e95e90fc9c86e5dbbfa4f645d78eb5032b14ee03d119f573f1d Set the JSON source_only flag to the value supplied by read_coherent_units.
+        fn scope_units(&mut self, source_only: bool) {
+            self["source_only"] = json!(source_only);
+        }
+        // verus-boundary 76ae0cd2a809ec739f56d498cedcd6c885f9979364d8847004070557001cc07f Copy the supplied digest, untruncated byte count and tag into the native physical descriptor.
+        fn annotate(mut self, sha: &str, bytes: u64, tag: &str) -> Value {
+            self["sha256"] = json!(sha);
+            self["bytes"] = json!(bytes);
+            self["version"] = json!(tag);
+            self
+        }
+        // verus-boundary e808debc564425546efe0833180f7e54b7e180f78e4c2d9c85ebb93bc81e24a4 Read one native BTreeMap entry by the borrowed digest.
+        fn find_origin<'a>(map: &'a Materialized<Self>, sha: &str) -> Option<&'a Value> {
+            map.get(sha)
+        }
+        // verus-boundary 7a5674a1075aac832f5a1610f5d379b99dcf01e1a41502a13dd577903d976858 Insert the first manifest under the previously absent digest and borrow it from the map.
+        fn keep_origin<'a>(map: &'a mut Materialized<Self>, sha: &str, value: Value) -> &'a Value {
+            map.entry(sha.to_owned()).or_insert(value)
+        }
+    }
+
+    impl CheckpointSource<Value> for UnitReceipts {
+        type Physical = crate::compiler_receipts::runtime::Physical;
+        type Selected = crate::compiler_receipts::runtime::Selected;
+        // verus-boundary fef7183f71a04d4ad0a7ce2f356f91a228c600874d9ac5e03dd89894c9322c93 Construct the original empty compiler_receipts::Physical accumulator.
+        fn physical() -> Self::Physical {
+            Self::Physical::default()
+        }
+        // verus-boundary 97a64318761ead8b08adc4a1773f33b57552e2dda5ba7ecbd377d928cae3d4db Read the native selected receipt count.
+        fn length_of(selected: &Self::Selected) -> usize {
+            selected.len()
+        }
+        // verus-boundary ddd8eccb38f347aba5f3c719658625cfc0bac2877fb12684ccb70b192dc6dbfa Forward the scoped plan, cache inventory and physical claims to compiler_receipts::select.
+        fn choose(
+            &mut self,
+            plan: &Value,
+            cache: &UnitInventory,
+            claims: &Self::Physical,
+        ) -> Result<Self::Selected> {
+            crate::compiler_receipts::runtime::select(plan, cache, claims)
+        }
+        // verus-boundary bae3c13a07f37d07df82b83a0257bbe7a0083a390173747e015232bc27e946d4 Use the original candidate_tags transport with the supplied plan and report flag.
+        fn tags(&mut self, plan: &Value, report: bool) -> Result<Vec<String>> {
+            candidate_tags(plan, report)
+        }
+        // verus-boundary dd88291a54d9507878afa998bcbb3c6e26789f850c39b3a66b2704252d4ab1d4 Give compiler_receipts::origin a fresh native cursor and the range selected by record_checkpoint.
+        fn fetch_origin(&mut self, id: u64, size: u64, offset: u64, next: u64) -> Result<Value> {
+            crate::compiler_receipts::runtime::origin(AssetRange {
+                id,
+                size,
+                offset,
+                next,
+                bytes: std::io::Cursor::default(),
+            })
+        }
+        // verus-boundary 56bf6a3e1d40f5048101b56d1d9355af13a8b20470cbd57b41b124af308d37eb Expose the claims and row returned by the native Physical::add call, preserving its first error.
+        fn add(
+            &mut self,
+            mut claims: Self::Physical,
+            plan: &Value,
+            manifest: &Value,
+            name: &str,
+        ) -> Result<(Self::Physical, Value)> {
+            let row = claims.add(plan, manifest, name)?;
+            Ok((claims, row))
+        }
+    }
+
+    // verus-boundary f29cdadda558008d5504c7136f6e706b5cc59194268928a50cee81db0f92df3c Pass the caller's mutable plan and parts and the original inventory to read_coherent_units.
     pub(crate) fn coherent_units(
         plan: &mut Value,
         entries: &Value,
         parts: &mut Vec<Value>,
     ) -> Result<crate::compiler_receipts::runtime::Selected> {
-        use crate::compiler_receipts::runtime::{Physical, inventory, origin, select};
-        plan["source_only"] = json!(true);
-        let count = plan["compiler_dag"]["units"]
-            .as_object()
-            .ok_or("missing compiler units")?
-            .len();
-        let cache = inventory(entries)?;
-        let mut physical = Physical::default();
-        let mut selected = select(plan, &cache, &physical)?;
-        if selected.len() != count {
-            let mut origins = BTreeMap::new();
-            for tag in candidate_tags(plan, false)? {
-                let Some(release) = optional(&format!("releases/tags/{tag}"))? else {
-                    continue;
-                };
-                if release["tag_name"] != tag || release["draft"] != false {
-                    return Err("unexpected checkpoint release".into());
-                }
-                for (name, asset) in assets(&release)? {
-                    if !name.starts_with("compiler-shard-") || asset["state"] != "uploaded" {
-                        continue;
-                    }
-                    let raw = field(asset, "digest")?;
-                    let sha = raw.strip_prefix("sha256:").unwrap_or(raw);
-                    let size = asset["size"].as_u64().unwrap_or(0);
-                    if !receipt_metadata(true, size, sha.as_bytes()) {
-                        return Err("invalid physical compiler checkpoint address".into());
-                    }
-                    let manifest = match origins.entry(sha.to_owned()) {
-                        std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(e) => {
-                            e.insert(origin(AssetRange {
-                                id: identifier(asset)?,
-                                size: size.min(LIMIT),
-                                offset: 0,
-                                next: 32768,
-                                bytes: std::io::Cursor::default(),
-                            })?)
-                        }
-                    };
-                    let mut row = physical.add(plan, manifest, name)?;
-                    row["sha256"] = json!(sha);
-                    row["bytes"] = json!(size);
-                    row["version"] = json!(tag);
-                    parts.push(row);
-                }
-            }
-            selected = select(plan, &cache, &physical)?;
+        read_coherent_units(&mut UnitReceipts, plan, entries, parts)
+    }
+
+    #[cfg(test)]
+    impl CheckpointSource<Value> for PartProbe {
+        type Physical = Vec<String>;
+        type Selected = Vec<String>;
+        fn physical() -> Self::Physical {
+            Vec::new()
         }
-        Ok(selected)
+        fn length_of(selected: &Self::Selected) -> usize {
+            selected.len()
+        }
+        fn choose(
+            &mut self,
+            plan: &Value,
+            cache: &UnitInventory,
+            claims: &Self::Physical,
+        ) -> Result<Self::Selected> {
+            assert_eq!(plan["source_only"], true);
+            let step = if self.calls.is_empty() {
+                "initial"
+            } else {
+                "again"
+            };
+            self.calls.push(step.into());
+            if self.fail.as_deref() == Some(step) {
+                return Err(step.into());
+            }
+            let mut selected: Vec<_> = cache.values().cloned().collect();
+            selected.extend_from_slice(claims);
+            Ok(selected)
+        }
+        fn tags(&mut self, plan: &Value, report: bool) -> Result<Vec<String>> {
+            assert_eq!(plan["source_only"], true);
+            assert!(!report);
+            self.calls.push("tags".into());
+            if self.fail.as_deref() == Some("tags") {
+                return Err("tags".into());
+            }
+            Ok(std::mem::take(&mut self.tags))
+        }
+        fn fetch_origin(&mut self, id: u64, size: u64, offset: u64, next: u64) -> Result<Value> {
+            assert_eq!((offset, next), (0, 32768));
+            self.calls.push(format!("read {id} {size}"));
+            if self.fail.as_deref() == Some("read") {
+                return Err("read".into());
+            }
+            Ok(json!({"origin":id}))
+        }
+        fn add(
+            &mut self,
+            mut claims: Self::Physical,
+            plan: &Value,
+            manifest: &Value,
+            name: &str,
+        ) -> Result<(Self::Physical, Value)> {
+            assert_eq!(plan["source_only"], true);
+            self.calls.push(name.into());
+            if self.fail.as_deref() == Some(name) {
+                return Err("add".into());
+            }
+            claims.push(name.into());
+            Ok((claims, json!({"origin":manifest["origin"],"asset":name})))
+        }
+    }
+
+    #[test]
+    fn worker_archive_coherent_cache_and_reselection() -> Result<()> {
+        let mut plan = json!({"source_only":false,"compiler_dag":{"units":{"a":{}}}});
+        let mut io = PartProbe::default();
+        let mut parts = vec![json!("prior")];
+        let entries = json!([
+            {"id":"1".repeat(64),"sha256":"a".repeat(64),"bytes":1},
+            {"id":"1".repeat(64),"sha256":"b".repeat(64),"bytes":1}
+        ]);
+        assert_eq!(
+            read_coherent_units(&mut io, &mut plan, &entries, &mut parts)?,
+            ["a".repeat(64)]
+        );
+        assert_eq!(io.calls, ["initial"]);
+        assert_eq!(plan["source_only"], true);
+        assert_eq!(parts, [json!("prior")]);
+
+        // Both missing and excess selections take the same second pass.
+        for units in [json!({}), json!({"a":{},"b":{}})] {
+            let mut io = PartProbe::default();
+            io.tags.push("absent".into());
+            plan["compiler_dag"]["units"] = units;
+            let result = read_coherent_units(&mut io, &mut plan, &entries, &mut parts)?;
+            assert_eq!(result, ["a".repeat(64)]);
+            assert_eq!(io.calls, ["initial", "tags", "absent", "again"]);
+            assert_eq!(parts, [json!("prior")]);
+        }
+        for (units, error) in [
+            (Value::Null, "missing compiler units"),
+            (json!({}), "invalid compiler cache inventory"),
+        ] {
+            let mut plan = json!({"compiler_dag":{"units":units}});
+            let mut io = PartProbe::default();
+            assert_eq!(
+                read_coherent_units(&mut io, &mut plan, &Value::Null, &mut parts)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(plan["source_only"], true);
+            assert!(io.calls.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_coherent_origins_and_part_order() -> Result<()> {
+        let mut io = PartProbe::default();
+        let mut plan = json!({"compiler_dag":{"units":{"a":{},"b":{}}}});
+        let digest = "f".repeat(64);
+        let file = json!({"name":"compiler-shard-a","state":"uploaded","id":3,"size":134217729_u64,"digest":format!("sha256:{digest}")});
+        let reused =
+            json!({"name":"compiler-shard-b","state":"uploaded","id":0,"size":31,"digest":digest});
+        io.append("r1", json!([reused,file,{"name":"compiler-shard","state":"uploaded"},{"name":"compiler-shard-x","state":"pending"}]));
+        io.tags.push("absent".into());
+        io.append("r2",json!([reused,{"name":"compiler-shard-λ","state":"uploaded","id":7,"size":5,"digest":"b".repeat(64)}]));
+        let mut parts = vec![json!("prior")];
+        let selected = read_coherent_units(&mut io, &mut plan, &json!([]), &mut parts)?;
+        assert_eq!(
+            io.calls,
+            [
+                "initial",
+                "tags",
+                "r1",
+                "read 3 134217728",
+                "compiler-shard-a",
+                "compiler-shard-b",
+                "absent",
+                "r2",
+                "compiler-shard-b",
+                "read 7 5",
+                "compiler-shard-λ",
+                "again"
+            ]
+        );
+        assert_eq!(
+            selected,
+            [
+                "compiler-shard-a",
+                "compiler-shard-b",
+                "compiler-shard-b",
+                "compiler-shard-λ"
+            ]
+        );
+        assert_eq!(
+            parts,
+            [
+                json!("prior"),
+                json!({"asset":"compiler-shard-a","origin":3,"version":"r1","bytes":134217729_u64,"sha256":digest}),
+                json!({"asset":"compiler-shard-b","origin":3,"version":"r1","bytes":31,"sha256":digest}),
+                json!({"asset":"compiler-shard-b","origin":3,"version":"r2","bytes":31,"sha256":digest}),
+                json!({"asset":"compiler-shard-λ","origin":7,"version":"r2","bytes":5,"sha256":"b".repeat(64)}),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_coherent_first_error_keeps_parts() {
+        let mut plan = json!({"compiler_dag":{"units":{"a":{}}}});
+        let first = json!({"name":"compiler-shard-a","state":"uploaded","size":5,"digest":"a".repeat(64),"id":1});
+        let second = json!({"name":"compiler-shard-b","state":"uploaded","size":7,"digest":"b".repeat(64),"id":2});
+        let trace = [
+            "initial",
+            "tags",
+            "r1",
+            "read 1 5",
+            "compiler-shard-a",
+            "read 2 7",
+            "compiler-shard-b",
+            "r2",
+            "again",
+        ];
+        for (fail, n, retained, error) in [
+            ("initial", 1, 0, "initial"),
+            ("tags", 2, 0, "tags"),
+            ("r1", 3, 0, "lookup failed"),
+            ("read", 4, 0, "read"),
+            ("compiler-shard-a", 5, 0, "add"),
+            ("compiler-shard-b", 7, 1, "add"),
+            ("r2", 8, 2, "lookup failed"),
+            ("again", 9, 2, "again"),
+        ] {
+            let mut io = PartProbe {
+                fail: Some(fail.into()),
+                ..PartProbe::default()
+            };
+            io.append("r1", json!([second, first]));
+            io.tags.push("r2".into());
+            let mut parts = vec![json!("prior")];
+            assert_eq!(
+                read_coherent_units(&mut io, &mut plan, &json!([]), &mut parts)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(io.calls, trace[..n]);
+            assert_eq!(parts.len(), retained + 1);
+            assert_eq!(parts[0], "prior");
+            if retained > 0 {
+                assert_eq!(parts[1]["asset"], "compiler-shard-a");
+            }
+        }
+        for (key, bad, error) in [
+            ("digest", Value::Null, "invalid digest"),
+            (
+                "digest",
+                json!("A".repeat(64)),
+                "invalid physical compiler checkpoint address",
+            ),
+            (
+                "size",
+                json!(0),
+                "invalid physical compiler checkpoint address",
+            ),
+            ("id", json!(0), "invalid GitHub id"),
+        ] {
+            let mut io = PartProbe::default();
+            let mut bad_file = first.clone();
+            bad_file[key] = bad;
+            io.append("r1", json!([bad_file]));
+            let mut parts = vec![];
+            assert_eq!(
+                read_coherent_units(&mut io, &mut plan, &json!([]), &mut parts)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(io.calls, trace[..3]);
+            assert!(parts.is_empty());
+        }
+        let mut io = PartProbe::default();
+        io.append("r1", Value::Null);
+        io.releases.get_mut("r1").unwrap()["draft"] = json!(true);
+        assert_eq!(
+            read_coherent_units(&mut io, &mut plan, &json!([]), &mut vec![])
+                .unwrap_err()
+                .to_string(),
+            "unexpected checkpoint release"
+        );
+        assert_eq!(io.calls, trace[..3]);
     }
 
     // verus-boundary 7cbbdfe6f16c8dc7e6b6360df83f8cc2fe94bd111b70ed3d15159a632f9da638 Supply the plan and native unit inventory to read_unit_entries.
