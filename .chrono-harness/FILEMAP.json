@@ -3105,6 +3105,10 @@
         },
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/shard_plan.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/staged_compiler.rs"
         },
         {
@@ -3135,6 +3139,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/publication_policy.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/shard_plan.rs"
         },
         {
           "kind": "runtime-input",
@@ -3432,6 +3440,10 @@
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/publication_policy.rs"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/shard_plan.rs"
         },
         {
           "kind": "runtime-input",
