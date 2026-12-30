@@ -109,25 +109,25 @@ fn known_package(root: bool, name: Option<&str>, package: &str) -> bool {
         }
 }
 
-#[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
+    #[cfg(not(verus_keep_ghost))]
     use crate::module_settings::{project, rows};
+    #[cfg(not(verus_keep_ghost))]
     use crate::staged_compiler::runtime::fingerprint;
+    #[cfg(not(verus_keep_ghost))]
     use serde_json::{Value, json};
+    #[cfg(not(verus_keep_ghost))]
     use sha2::{Digest, Sha256};
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        env,
-        error::Error,
-        ffi::OsString,
-        fs,
-        path::Path,
-        process::ExitCode,
-    };
+    use std::collections::{BTreeMap, BTreeSet};
+    #[cfg(not(verus_keep_ghost))]
+    use std::{env, error::Error, ffi::OsString, fs, path::Path, process::ExitCode};
+    #[cfg(not(verus_keep_ghost))]
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
+    #[cfg(not(verus_keep_ghost))]
     const OMEGA: &str = "the-omega-institute/omegamath";
 
+    #[cfg(not(verus_keep_ghost))]
     struct Package {
         config: Value,
         plain: String,
@@ -135,11 +135,13 @@ pub mod runtime {
         complete: String,
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn upstream(url: &str) -> bool {
         url.strip_suffix(".git").unwrap_or(url)
             == "https://github.com/the-omega-institute/omegamath"
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn certified(packages: &[Value], requirements: &[Value]) -> Result<bool> {
         let Some(omega) = packages.iter().find(|p| p["name"] == "omegamath") else {
             return Ok(false);
@@ -170,6 +172,7 @@ pub mod runtime {
                 }))
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub(crate) fn file_sha(path: &Path) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
     }
@@ -193,6 +196,71 @@ pub mod runtime {
         assert!(known_package(false, None, "leanInspectorInterface"));
     }
 
+    #[cfg(test)]
+    #[test]
+    fn import_closure_keeps_only_reachable_known_roots_and_handles_cycles() {
+        let graph: BTreeMap<String, Vec<String>> = BTreeMap::from([
+            ("a".into(), vec!["b".into(), "c".into()]),
+            ("b".into(), vec!["leaf".into(), "leaf".into()]),
+            ("c".into(), vec!["leaf".into()]),
+            ("leaf".into(), vec![]),
+            ("side".into(), vec![]),
+            ("cycle".into(), vec!["back".into()]),
+            ("back".into(), vec!["cycle".into()]),
+        ]);
+        let names = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(import_closure(&graph, &names(&["absent"])), names(&[]));
+        assert_eq!(
+            import_closure(&graph, &names(&["a", "absent", "b"])),
+            names(&["a", "b", "c", "leaf"])
+        );
+        assert_eq!(
+            import_closure(&graph, &names(&["c", "cycle"])),
+            names(&["c", "leaf", "back", "cycle"])
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn dependency_order_pops_smallest_ready_node_and_counts_repeated_edges() {
+        let graph: BTreeMap<String, Vec<String>> = BTreeMap::from([
+            ("z".into(), vec![]),
+            ("a".into(), vec!["b".into(), "b".into()]),
+            ("b".into(), vec![]),
+            ("join".into(), vec!["z".into(), "b".into(), "a".into()]),
+        ]);
+        assert_eq!(
+            dependency_order(&graph).unwrap(),
+            vec!["b", "a", "z", "join"]
+        );
+        let graph: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        assert!(dependency_order(&graph).unwrap().is_empty());
+    }
+    #[cfg(test)]
+    #[test]
+    fn dependency_order_checks_all_missing_edges_before_cycles() {
+        let mut graph: BTreeMap<String, Vec<String>> = BTreeMap::from([
+            ("loop".into(), vec!["loop".into()]),
+            ("b".into(), vec!["absent".into()]),
+            ("a".into(), vec!["loop".into(), "z".into(), "c".into()]),
+        ]);
+        assert_eq!(
+            dependency_order(&graph).unwrap_err().to_string(),
+            "missing dependency: z"
+        );
+        graph.remove("a");
+        assert_eq!(
+            dependency_order(&graph).unwrap_err().to_string(),
+            "missing dependency: absent"
+        );
+        graph.remove("b");
+        assert_eq!(
+            dependency_order(&graph).unwrap_err().to_string(),
+            "cycle in compiler dependencies"
+        );
+    }
+
+    #[cfg(not(verus_keep_ghost))]
     impl Package {
         fn load(package: &str, interface: &Path) -> Result<Self> {
             let dir = Path::new(package_directory(package, interface.to_str())?);
@@ -287,6 +355,7 @@ pub mod runtime {
         }
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub(crate) fn dependency_order(graph: &BTreeMap<String, Vec<String>>) -> Result<Vec<&str>> {
         let mut pending = BTreeMap::new();
         let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -320,6 +389,7 @@ pub mod runtime {
         Ok(order)
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn project_reports(input: Value) -> Result<Value> {
         const REGISTRY: &str = "LeanInformationAudit.TemplateEnrollment";
         const FORMAT: &str = "stratalint-raw-lean-report-v4";
@@ -380,23 +450,195 @@ pub mod runtime {
         Ok(json!({"targets":reports,"empty_projections":empty}))
     }
 
-    pub(crate) fn import_closure(
-        graph: &BTreeMap<String, Vec<String>>,
-        roots: &BTreeSet<String>,
-    ) -> BTreeSet<String> {
-        let mut pending: Vec<_> = roots
-            .iter()
-            .filter(|name| graph.contains_key(*name))
-            .collect();
-        let mut result = BTreeSet::new();
-        while let Some(name) = pending.pop() {
-            if result.insert(name.clone()) {
-                pending.extend(graph[name].iter());
+    type Roots = BTreeSet<String>;
+    type RootIter<'a> = std::collections::btree_set::Iter<'a, String>;
+    #[cfg(verus_keep_ghost)]
+    use vstd::{assert_seqs_equal_internal, assert_sets_equal_internal};
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Name=Seq<char>;
+    type Imports=Map<Name,Seq<Name>>;
+    pub(crate) open spec fn refs(xs:Seq<&String>)->Seq<Name>{xs.map_values(|s:&String|s@)}
+    pub(crate) trait KeyGraph:Sized{
+        spec fn imports(&self)->Imports;
+        spec fn remaining<'a>(it:&RootIter<'a>)->Seq<&'a String>;
+        fn roots<'a>(names:&'a Roots)->(it:RootIter<'a>)
+            ensures refs(Self::remaining(&it)).to_set()==names.deep_view();
+        fn next_root<'a>(it:&mut RootIter<'a>)->(r:Option<&'a String>)
+            ensures match r{
+                None=>Self::remaining(old(it)).len()==0,
+                Some(k)=>Self::remaining(old(it)).len()>0 && k==Self::remaining(old(it))[0]
+                    && Self::remaining(final(it))==Self::remaining(old(it)).drop_first(),
+            };
+        fn contains(&self,key:&String)->(r:bool)
+            ensures r==self.imports().contains_key(key@);
+        fn insert(names:&mut Roots,key:&String)->(r:bool)
+            ensures final(names).deep_view()==old(names).deep_view().insert(key@), r==!old(names).deep_view().contains(key@);
+        fn push_deps<'a>(&'a self,stack:&mut Vec<&'a String>,key:&String)
+            requires self.imports().contains_key(key@),
+            ensures refs(final(stack)@)==refs(old(stack)@)+self.imports()[key@];
+    }
+    pub(crate) open spec fn all_known(g:Imports)->bool {
+        forall|x:Name| #[trigger] g.contains_key(x) ==> g[x].to_set().subset_of(g.dom())
+    }
+    pub(crate) open spec fn follows(g:Imports,seen:Set<Name>,all:Set<Name>)->bool {
+        forall|x:Name| #[trigger] seen.contains(x) ==> g.contains_key(x) && g[x].to_set().subset_of(all)
+    }
+    pub(crate) open spec fn covers(g:Imports,start:Set<Name>,names:Set<Name>)->bool {
+        start.subset_of(names) && follows(g,names,names)
+    }
+    pub(crate) open spec fn minimal(g:Imports,start:Set<Name>,names:Set<Name>)->bool {
+        forall|other:Set<Name>| #[trigger] covers(g,start,other) ==> names.subset_of(other)
+    }
+    spec fn frontier(g:Imports,start:Set<Name>,seen:Set<Name>,stack:Seq<Name>)->bool{
+        let known=seen.union(stack.to_set());
+        &&& start.subset_of(known)
+        &&& known.subset_of(g.dom())
+        &&& follows(g,seen,known)
+        &&& minimal(g,start,known)
+    }
+    proof fn advance(g:Imports,start:Set<Name>,seen:Set<Name>,rest:Seq<Name>,x:Name)
+        requires all_known(g),frontier(g,start,seen,rest.push(x)),
+        ensures g.contains_key(x),
+            seen.contains(x) ==> frontier(g,start,seen,rest),
+            !seen.contains(x) ==> frontier(g,start,seen.insert(x),rest+g[x]),
+            !seen.contains(x) ==> g.dom().difference(seen.insert(x)).len()<g.dom().difference(seen).len(),
+    {
+        let prev=seen.union(rest.push(x).to_set());
+        rest.lemma_push_to_set_commute(x);
+        assert(prev.contains(x));
+        if seen.contains(x) {
+            vstd::assert_sets_equal!(prev,seen.union(rest.to_set()));
+        } else {
+            let next=seen.insert(x).union((rest+g[x]).to_set());
+            broadcast use vstd::seq_lib::lemma_seq_concat_contains_all_elements;
+            vstd::assert_sets_equal!((rest+g[x]).to_set(),rest.to_set().union(g[x].to_set()));
+            vstd::assert_sets_equal!(next,prev.union(g[x].to_set()));
+            assert(prev.subset_of(next));
+            assert forall|n:Name| #[trigger] seen.insert(x).contains(n) implies
+                g.contains_key(n) && g[n].to_set().subset_of(next) by {
+                if n!=x {assert(seen.contains(n));assert(g[n].to_set().subset_of(prev));}
+            }
+            assert forall|other:Set<Name>| #[trigger] covers(g,start,other) implies next.subset_of(other) by {
+                assert(prev.subset_of(other));
+                assert(other.contains(x));
+                assert(g[x].to_set().subset_of(other));
+            }
+            assert(g.dom().difference(seen).contains(x));
+            vstd::assert_sets_equal!(g.dom().difference(seen.insert(x)),g.dom().difference(seen).remove(x));
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    pub(crate) trait KeyGraph: Sized {
+        fn roots(names: &Roots) -> RootIter<'_>;
+        fn next_root<'a>(it: &mut RootIter<'a>) -> Option<&'a String>;
+        fn contains(&self, key: &String) -> bool;
+        fn insert(names: &mut Roots, key: &String) -> bool;
+        fn push_deps<'a>(&'a self, stack: &mut Vec<&'a String>, key: &String);
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl KeyGraph for BTreeMap<String, Vec<String>> {
+        // verus-boundary 01a2f9d6da13a7afec3e895aa768833c552d0f271e89ae6e188d29bb4abc9bbd Observe the std BTreeSet iterator for the requested root names.
+        fn roots(names: &Roots) -> RootIter<'_> {
+            names.iter()
+        }
+        // verus-boundary ea012da782dada871f235c6125c1f93a8a03f5c9b134a07d2d7a68a2beb48489 Advance the borrowed std BTreeSet iterator and expose its next element.
+        fn next_root<'a>(it: &mut RootIter<'a>) -> Option<&'a String> {
+            it.next()
+        }
+        // verus-boundary 9c960d4426cf73932d2a3e0c1a4c4e7ecdd474d9f5d6ec817e17cc4b6f9f0625 Use the native BTreeMap string lookup for graph membership.
+        fn contains(&self, key: &String) -> bool {
+            self.contains_key(key)
+        }
+        // verus-boundary faeb7823323368cf7b59e046704904e5e953fe990c986a55a5c1c4b26ba6989e Clone a name into the std BTreeSet and return its insertion result.
+        fn insert(names: &mut Roots, key: &String) -> bool {
+            names.insert(key.clone())
+        }
+        // verus-boundary 8f40f75773e5e494c7aa9edae491e41b02bac17e98739c9a05378a711270ac02 Extend the borrowed Vec with the existing dependency row in native Vec order, preserving repeats.
+        fn push_deps<'a>(&'a self, stack: &mut Vec<&'a String>, key: &String) {
+            stack.extend(self[key].iter())
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        refs(out@).to_set()==roots.deep_view().intersect(graph.imports().dom()),
+    ))]
+    fn known_roots<'a, G: KeyGraph>(graph: &G, roots: &'a Roots) -> Vec<&'a String> {
+        let mut pending = Vec::new();
+        let mut it = G::roots(roots);
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant refs(pending@).to_set().union(refs(G::remaining(&it)).to_set().intersect(graph.imports().dom()))
+                ==roots.deep_view().intersect(graph.imports().dom()),
+            decreases G::remaining(&it).len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<Seq<&String>> = verus_exec_expr!(Ghost(G::remaining(&it)));
+            let Some(name) = G::next_root(&mut it) else {
+                return pending;
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(refs(prev@).drop_first()==refs(G::remaining(&it)));
+                assert(refs(prev@)[0]==name@);
+                broadcast use vstd::seq_lib::lemma_seq_concat_contains_all_elements;
+                assert(refs(prev@)==seq![name@]+refs(G::remaining(&it)));
+                vstd::assert_sets_equal!(refs(prev@).to_set(),refs(G::remaining(&it)).to_set().insert(name@));
+            }
+            if graph.contains(name) {
+                #[cfg(verus_keep_ghost)]
+                let prior: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(refs(pending@)));
+                pending.push(name);
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(refs(pending@)==prior@.push(name@));
+                prior@.lemma_push_to_set_commute(name@);}
             }
         }
-        result
     }
 
+    // Every current caller has already checked all dependency edges. Unknown
+    // requested roots are ignored, but missing transitive imports are not.
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires all_known(graph.imports()),
+        ensures covers(graph.imports(),roots.deep_view().intersect(graph.imports().dom()),out.deep_view()),
+            minimal(graph.imports(),roots.deep_view().intersect(graph.imports().dom()),out.deep_view()),
+    ))]
+    pub(crate) fn import_closure<G: KeyGraph>(graph: &G, roots: &Roots) -> Roots {
+        let mut pending = known_roots(graph, roots);
+        let mut result = Roots::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_sets_equal!(result.deep_view(),Set::<Name>::empty());
+            let start=roots.deep_view().intersect(graph.imports().dom());
+            assert(minimal(graph.imports(),start,start));
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant all_known(graph.imports()),
+                frontier(graph.imports(),roots.deep_view().intersect(graph.imports().dom()),result.deep_view(),refs(pending@)),
+            decreases graph.imports().dom().difference(result.deep_view()).len(),pending.len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let prev: Ghost<(Seq<&String>, Set<Name>)> =
+                verus_exec_expr!(Ghost((pending@,result.deep_view())));
+            let Some(name) = pending.pop() else {
+                return result;
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(refs(prev@.0).last()==name@);vstd::assert_seqs_equal!(refs(prev@.0),refs(pending@).push(name@));
+                advance(graph.imports(),roots.deep_view().intersect(graph.imports().dom()),result.deep_view(),refs(pending@),name@);
+            }
+            if G::insert(&mut result, name) {
+                graph.push_deps(&mut pending, name);
+            } else {
+                #[cfg(verus_keep_ghost)]
+                proof! {vstd::assert_sets_equal!(prev@.1,result.deep_view());}
+            }
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
     #[derive(serde::Deserialize)]
     struct Scope {
         targets: BTreeMap<String, Value>,
@@ -412,6 +654,7 @@ pub mod runtime {
         restore_only: bool,
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn resolve_scope(mut req: Scope, checkout: bool) -> Result<Value> {
         let reported = req.reported.unwrap_or_default();
         let mut graph = BTreeMap::new();
@@ -541,6 +784,7 @@ pub mod runtime {
         Ok(output)
     }
 
+    #[cfg(not(verus_keep_ghost))]
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Checkout {
@@ -551,6 +795,7 @@ pub mod runtime {
         restore_only: bool,
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub(crate) fn checkout_reports(data: &[u8]) -> Result<Value> {
         let Checkout {
             targets,
@@ -574,6 +819,7 @@ pub mod runtime {
         )
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub fn checkout(file: &std::ffi::OsStr) -> ExitCode {
         report_result(
             fs::read(file)
@@ -582,6 +828,7 @@ pub mod runtime {
         )
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub fn report(file: &std::ffi::OsStr, scope: bool) -> ExitCode {
         report_result(fs::read(file).map_err(Into::into).and_then(|data| {
             if scope {
@@ -591,6 +838,7 @@ pub mod runtime {
             }
         }))
     }
+    #[cfg(not(verus_keep_ghost))]
     fn report_result(result: Result<Value>) -> ExitCode {
         match result {
             Ok(value) => {
@@ -604,6 +852,7 @@ pub mod runtime {
         }
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub(crate) fn current_environment() -> Result<crate::Environment> {
         let platform = crate::Platform {
             system: match env::consts::OS {
@@ -619,10 +868,12 @@ pub mod runtime {
         })
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub(crate) fn targets(args: &[OsString]) -> Result<Value> {
         keyed_targets(args, false).map(|(data, _)| data)
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub(crate) fn restore_targets(args: &[OsString]) -> Result<Value> {
         let with_reports = || -> Result<Option<Value>> {
             let Some(reported) = crate::report_selection::runtime::modules()? else {
@@ -681,10 +932,12 @@ pub mod runtime {
         }
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub(crate) fn checkout_targets() -> Result<(Value, std::path::PathBuf)> {
         keyed_targets(&[], true)
     }
 
+    #[cfg(not(verus_keep_ghost))]
     fn keyed_targets(args: &[OsString], planning: bool) -> Result<(Value, std::path::PathBuf)> {
         let environment = current_environment()?;
         let (mut data, interface) = crate::source_graph::runtime::graph_for(args, planning)?;
@@ -728,6 +981,7 @@ pub mod runtime {
         Ok((data, interface))
     }
 
+    #[cfg(not(verus_keep_ghost))]
     pub fn run(args: &[OsString]) -> ExitCode {
         match targets(args) {
             Ok(v) => {
