@@ -654,23 +654,11 @@ spec fn reuse<V:Input+Evidence>(row:&V,sha:&str,names:Set<Name>)->bool{
 }
 
 spec fn source_for<V:Input+Evidence>(row:&V,modules:&Documents<V>,out:InputResult<V,Source<V>>)->bool {
-    if (match row.at("version"@).as_name() { Some(v)=>v@=="actions-cache"@,None=>false }) {
-        out matches Ok(Source::Skip)
-    } else {
-        match row.at("sha256"@).as_name() {
-            None=>out matches Err(e) && e==V::diagnostic("missing sha256"@),
-            Some(sha)=>match row.at("members"@).imports(){
-                Err(error)=>out matches Err(e) && e==error,
-                Ok(all)=>{
-                    let names=requested(all.deep_view(),modules);
-                    if reuse(row,sha,names) {
-                        out matches Ok(Source::Cached(records)) && records==row.at("compiler_evidence"@).at("modules"@)
-                    } else {
-                        out matches Ok(Source::Inspect(digest,keep)) && digest==sha && keep.deep_view()==names
-                    }
-                }
-            }
-        }
+    decision(row,modules)==match out {
+        Err(e)=>Err(e),
+        Ok(Source::Skip)=>Ok(Decision::Skip),
+        Ok(Source::Cached(table))=>Ok(Decision::Cached(table)),
+        Ok(Source::Inspect(sha,names))=>Ok(Decision::Inspect(sha,names.deep_view())),
     }
 }
 }
@@ -913,6 +901,375 @@ fn subset<V: Input>(table: &V, names: &Names) -> InputResult<V, V::Assets> {
     }
 }
 
+type Pending<'a, V> = BTreeMap<&'a str, Vec<Part<'a, V>>>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Batch<V> = Seq<(String,V,Set<Name>)>;
+type Queue<V> = Map<Name,Batch<V>>;
+type Prepared<V> = (Map<Name,V>,Queue<V>);
+enum Decision<'a,V> {
+    Skip,
+    Cached(&'a V),
+    Inspect(&'a str, Set<Name>),
+}
+spec fn decision<'a,V:Input+Evidence>(row:&'a V,modules:&Documents<V>)->InputResult<V,Decision<'a,V>> {
+    if (match row.at("version"@).as_name() { Some(v)=>v@=="actions-cache"@,None=>false }) {
+        Ok(Decision::Skip)
+    } else {
+        match row.at("sha256"@).as_name() {
+            None=>Err(V::diagnostic("missing sha256"@)),
+            Some(sha)=>match row.at("members"@).imports(){
+                Err(error)=>Err(error),
+                Ok(all)=>{
+                    let names=requested(all.deep_view(),modules);
+                    if reuse(row,sha,names) {
+                        Ok(Decision::Cached(row.at("compiler_evidence"@).at("modules"@)))
+                    } else { Ok(Decision::Inspect(sha,names)) }
+                }
+            }
+        }
+    }
+}
+
+spec fn batch<V:Input>(parts:Seq<Part<V>>)->Batch<V>{
+    parts.map_values(|p:Part<V>|(*p.0,*p.1,p.2.deep_view()))
+}
+
+spec fn queued<V:Input>(pending:Queue<V>,sha:Name,key:&String,row:&V,names:Set<Name>)->Queue<V>{
+    let prior=if pending.contains_key(sha) {pending[sha]} else {Seq::empty()};
+    pending.insert(sha,prior.push((*key,*row,names)))
+}
+
+trait ArchiveRows: Input+Evidence {
+    spec fn documents(rows:&Documents<Self>)->Map<Name,Self>;
+    spec fn packed(data:Map<Name,Self>)->Self;
+    spec fn groups(rows:&Pending<Self>)->Queue<Self>;
+    fn blank()->(out:Documents<Self>)
+        ensures Self::documents(&out)==Map::<Name,Self>::empty();
+    fn put(rows:&mut Documents<Self>,name:&String,value:Self)
+        ensures Self::documents(final(rows))==Self::documents(old(rows)).insert(name@,value);
+    fn wrap(table:Self::Assets)->(v:Self)
+        ensures v==Self::packed(Self::table(&table));
+    fn pending<'a>()->(out:Pending<'a,Self>)
+        ensures Self::groups(&out)==Map::<Name,Batch<Self>>::empty();
+    fn append<'a>(rows:&mut Pending<'a,Self>,sha:&'a str,part:Part<'a,Self>)
+        ensures Self::groups(final(rows))==queued(Self::groups(old(rows)),sha@,part.0,part.1,part.2.deep_view());
+}
+
+spec fn prepared<V:ArchiveRows>(modules:&Documents<V>,rows:Seq<(&String,&V)>,
+    records:Map<Name,V>,pending:Queue<V>)->InputResult<V,Prepared<V>>
+    decreases rows.len()
+{
+    if rows.len()==0 { Ok((records,pending)) }
+    else {
+        let (key,row)=rows[0];
+        match decision(row,modules) {
+            Err(e)=>Err(e),
+            Ok(Decision::Skip)=>prepared(modules,rows.drop_first(),records,pending),
+            Ok(Decision::Cached(table))=>prepared(modules,rows.drop_first(),records.insert(key@,*table),pending),
+            Ok(Decision::Inspect(sha,names))=>prepared(modules,rows.drop_first(),records,queued(pending,sha@,key,row,names)),
+        }
+    }
+}
+
+spec fn distributed<V:ArchiveRows>(table:&V,entries:Batch<V>,records:Map<Name,V>)->InputResult<V,Map<Name,V>>
+    decreases entries.len()
+{
+    if entries.len()==0 { Ok(records) }
+    else {
+        match portion(table,entries[0].2){
+            Err(e)=>Err(e),
+            Ok(m)=>distributed(table,entries.drop_first(),records.insert(entries[0].0@,V::packed(m))),
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ArchiveRows: Input + Evidence {
+    fn blank() -> Documents<Self>;
+    fn put(rows: &mut Documents<Self>, name: &String, value: Self);
+    fn wrap(table: Self::Assets) -> Self;
+    fn pending<'a>() -> Pending<'a, Self>;
+    fn append<'a>(rows: &mut Pending<'a, Self>, sha: &'a str, part: Part<'a, Self>);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    prepared(modules,V::sorted(rows),Map::empty(),Map::empty())==
+        match out {Err(e)=>Err(e),Ok((r,p))=>Ok((V::documents(&r),V::groups(&p)))},
+    out matches Ok((r,p)) ==> forall|k:Name| #[trigger] V::groups(&p).contains_key(k) ==>
+        V::groups(&p)[k].len()>0,
+))]
+fn prepare<'a, V: ArchiveRows>(
+    rows: &'a Documents<V>,
+    modules: &Documents<V>,
+) -> InputResult<V, (Documents<V>, Pending<'a, V>)> {
+    let mut records = V::blank();
+    let mut pending = V::pending();
+    let mut it = V::entries(rows);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            prepared(modules,it.remaining(),V::documents(&records),V::groups(&pending))==
+                prepared(modules,V::sorted(rows),Map::empty(),Map::empty()),
+            forall|k:Name| #[trigger] V::groups(&pending).contains_key(k) ==> V::groups(&pending)[k].len()>0,
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some((key, row)) = it.next() else {
+            return Ok((records, pending));
+        };
+        match source(row, modules)? {
+            Source::Skip => continue,
+            Source::Cached(table) => V::put(&mut records, key, table.copy_row()),
+            Source::Inspect(sha, names) => V::append(&mut pending, sha, (key, row, names)),
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    distributed(table,batch(entries@),V::documents(old(records)))==
+        match out {Err(e)=>Err(e),Ok(())=>Ok(V::documents(final(records)))},
+))]
+fn distribute<V: ArchiveRows>(
+    records: &mut Documents<V>,
+    table: &V,
+    entries: Vec<Part<'_, V>>,
+) -> InputResult<V, ()> {
+    let mut it = entries.into_iter();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant distributed(table,batch(it.remaining()),V::documents(records))==
+            distributed(table,batch(entries@),V::documents(old(records))),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let prev: Ghost<Seq<Part<V>>> = verus_exec_expr!(Ghost(it.remaining()));
+        let Some((key, _, names)) = it.next() else {
+            return Ok(());
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(batch(prev@)[0]==(*key,*prev@[0].1,names.deep_view()));
+            vstd::assert_seqs_equal!(batch(prev@).drop_first(),batch(it.remaining()));
+        }
+        let portion = subset(table, &names)?;
+        V::put(records, key, V::wrap(portion));
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+type Groups<'a, V> = std::collections::btree_map::IntoIter<&'a str, Vec<Part<'a, V>>>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+// Each external operation supplies its own result and successor state.
+// Native iteration supplies ascending digest order with one batch per digest.
+trait Inspection<'a,V:ArchiveRows>: Sized {
+    type File;
+    type Order;
+    spec fn digests(queue: Queue<V>)->Seq<Name>;
+    spec fn remaining(it:&Self::Order)->Seq<Name>;
+    spec fn contents(it:&Self::Order)->Queue<V>;
+    spec fn opened(&self)->(Self,InputResult<V,Self::File>);
+    spec fn fetched(&self,row:&V,file:&Self::File)->(Self,InputResult<V,()>);
+    spec fn inspected(&self,file:&Self::File,sha:Name,members:&V,selected:Map<Name,V>)
+        ->(Self,InputResult<V,V>);
+    spec fn removed(&self,file:&Self::File)->(Self,InputResult<V,()>);
+    fn ordered(queue:Pending<'a,V>)->(it:Self::Order)
+        ensures
+            Self::remaining(&it)==Self::digests(V::groups(&queue)),
+            Self::contents(&it)==V::groups(&queue),
+            Self::digests(V::groups(&queue)).to_set()==V::groups(&queue).dom(),
+            Self::digests(V::groups(&queue)).no_duplicates();
+    fn next(it:&mut Self::Order)->(out:Option<(&'a str,Vec<Part<'a,V>>)>)
+        ensures match out{
+            None=>Self::remaining(old(it)).len()==0,
+            Some((sha,parts))=>Self::remaining(old(it)).len()>0 &&
+                Self::remaining(old(it))[0]==sha@ && batch(parts@)==Self::contents(old(it))[sha@] &&
+                Self::contents(final(it))==Self::contents(old(it)) &&
+                Self::remaining(final(it))==Self::remaining(old(it)).drop_first(),
+        };
+    fn open(&mut self)->(r:InputResult<V,Self::File>)
+        ensures (*final(self),r)==old(self).opened();
+    fn fetch(&mut self,row:&V,file:&Self::File)->(r:InputResult<V,()>)
+        ensures (*final(self),r)==old(self).fetched(row,file);
+    fn inspect(&mut self,file:&Self::File,sha:&str,members:&V,selected:V::Assets)->(r:InputResult<V,V>)
+        ensures (*final(self),r)==old(self).inspected(file,sha@,members,V::table(&selected));
+    fn remove(&mut self,file:&Self::File)->(r:InputResult<V,()>)
+        ensures (*final(self),r)==old(self).removed(file);
+}
+
+spec fn all_members<V:ArchiveRows>(parts:Batch<V>)->Set<Name>
+    decreases parts.len()
+{
+    if parts.len()==0 { Set::empty() }
+    else { all_members(parts.drop_last()).union(parts.last().2) }
+}
+
+proof fn batch_members<V:ArchiveRows>(parts:Seq<Part<V>>)
+    ensures membership(parts)==all_members(batch(parts))
+    decreases parts.len()
+{
+    if parts.len()>0 {
+        batch_members(parts.drop_last());
+        assert(batch(parts).last().2==parts.last().2.deep_view());
+        vstd::assert_seqs_equal!(batch(parts).drop_last(),batch(parts.drop_last()));
+    }
+}
+
+type Progress<V,I>=(I,InputResult<V,Map<Name,V>>);
+
+spec fn inspected_batch<'a,V:ArchiveRows,I:Inspection<'a,V>>(
+    io:I,file:&I::File,modules:&Documents<V>,sha:Name,parts:Batch<V>,records:Map<Name,V>,
+)->Progress<V,I>{
+    let row=&parts[0].1;
+    let selected=restricted(modules,all_members(parts),Map::empty());
+    match io.fetched(row,file) {
+        (after,Err(e))=>(after,Err(e)),
+        (after,Ok(()))=>match after.inspected(file,sha,row.at("members"@),selected) {
+            (read,Err(e))=>(read,Err(e)),
+            (read,Ok(value))=>match read.removed(file) {
+                (end,Err(e))=>(end,Err(e)),
+                (end,Ok(()))=>(end,distributed(value.at("modules"@),parts,records)),
+            }
+        }
+    }
+}
+
+spec fn inspected_all<'a,V:ArchiveRows,I:Inspection<'a,V>>(
+    io:I,file:&I::File,modules:&Documents<V>,keys:Seq<Name>,queue:Queue<V>,records:Map<Name,V>,
+)->Progress<V,I> decreases keys.len(){
+    if keys.len()==0 { (io,Ok(records)) }
+    else {
+        match inspected_batch(io,file,modules,keys[0],queue[keys[0]],records) {
+            (after,Err(e))=>(after,Err(e)),
+            (after,Ok(data))=>inspected_all(after,file,modules,keys.drop_first(),queue,data),
+        }
+    }
+}
+
+spec fn result<'a,V:ArchiveRows,I:Inspection<'a,V>>(
+    io:I,rows:&Documents<V>,modules:&Documents<V>,
+)->Progress<V,I>{
+    match prepared(modules,V::sorted(rows),Map::empty(),Map::empty()){
+        Err(e)=>(io,Err(e)),
+        Ok((data,queue))=>{
+            if queue.dom().is_empty(){ (io,Ok(data)) }
+            else {match io.opened(){
+                (after,Err(e))=>(after,Err(e)),
+                (after,Ok(file))=>inspected_all(after,&file,modules,I::digests(queue),queue,data),
+            }}
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Inspection<'a,V: ArchiveRows>: Sized {
+    type File;
+    type Order;
+    fn ordered(queue: Pending<'a, V>) -> Self::Order;
+    fn next(it: &mut Self::Order) -> Option<(&'a str, Vec<Part<'a, V>>)>;
+    fn open(&mut self) -> InputResult<V, Self::File>;
+    fn fetch(&mut self, row: &V, file: &Self::File) -> InputResult<V, ()>;
+    fn inspect(&mut self, file: &Self::File, sha: &str, members: &V, selected: V::Assets) -> InputResult<V, V>;
+    fn remove(&mut self, file: &Self::File) -> InputResult<V, ()>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires parts.len()>0,
+    ensures inspected_batch(*old(io),file,modules,sha@,batch(parts@),V::documents(old(records)))==
+        (*final(io),match out {Err(e)=>Err(e),Ok(())=>Ok(V::documents(final(records)))}),
+))]
+fn inspect_batch<'a,V: ArchiveRows, I: Inspection<'a,V>>(
+    io: &mut I,
+    file: &I::File,
+    modules: &Documents<V>,
+    sha: &str,
+    parts: Vec<Part<'_, V>>,
+    records: &mut Documents<V>,
+) -> InputResult<V, ()> {
+    let row = parts[0].1;
+    let selected = selected_modules(modules, &parts);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        batch_members(parts@);
+        assert(batch(parts@)[0].1==*row);
+    }
+    io.fetch(row, file)?;
+    let evidence = io.inspect(file, sha, row.get_field("members"), selected)?;
+    io.remove(file)?;
+    distribute(records, evidence.get_field("modules"), parts)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    result(*old(io),rows,modules)==(*final(io),match out {
+        Err(e)=>Err(e),Ok(data)=>Ok(V::documents(&data))
+    }),
+))]
+fn inspect_rows<'a,V: ArchiveRows, I: Inspection<'a,V>>(
+    rows: &'a Documents<V>,
+    modules: &Documents<V>,
+    io: &mut I,
+) -> InputResult<V, Documents<V>> {
+    let (mut records, pending) = prepare(rows, modules)?;
+    #[cfg(verus_keep_ghost)]
+    let queue: Ghost<Queue<V>> = verus_exec_expr!(Ghost(V::groups(&pending)));
+    let mut it = I::ordered(pending);
+    let Some(mut group) = I::next(&mut it) else {
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(queue@.dom().is_empty()); }
+        return Ok(records);
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(I::digests(queue@).contains(group.0@));
+        assert(queue@.contains_key(group.0@));
+        assert(batch(group.1@).len()==group.1@.len());
+        assert(!queue@.dom().is_empty());
+        vstd::assert_seqs_equal!(seq![group.0@]+I::remaining(&it),I::digests(queue@));
+        assert(I::remaining(&it).to_set().subset_of(queue@.dom()));
+    }
+    let file = io.open()?;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            group.1.len()>0,
+            queue@.contains_key(group.0@),
+            batch(group.1@)==queue@[group.0@],
+            I::contents(&it)==queue@,
+            I::remaining(&it).to_set().subset_of(queue@.dom()),
+            forall|k:Name| #[trigger] queue@.contains_key(k) ==> queue@[k].len()>0,
+            inspected_all(*io,&file,modules,seq![group.0@]+I::remaining(&it),queue@,V::documents(&records))==
+                result(*old(io),rows,modules),
+        decreases I::remaining(&it).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(I::remaining(&it)));
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert((seq![group.0@]+before@)[0]==group.0@);
+            vstd::assert_seqs_equal!((seq![group.0@]+before@).drop_first(),before@);
+        }
+        let (sha, parts) = group;
+        inspect_batch(io, &file, modules, sha, parts, &mut records)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(inspected_all(*io,&file,modules,before@,queue@,V::documents(&records))==result(*old(io),rows,modules)); }
+        let Some(next) = I::next(&mut it) else {
+            return Ok(records);
+        };
+        group = next;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(before@.contains(group.0@));
+            assert(queue@.contains_key(group.0@));
+            assert(batch(group.1@).len()==group.1@.len());
+            vstd::assert_seqs_equal!(seq![group.0@]+I::remaining(&it),before@);
+            assert(I::remaining(&it).to_set().subset_of(before@.to_set()));
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -960,6 +1317,33 @@ pub mod runtime {
         }
     }
 
+    impl ArchiveRows for Value {
+        // verus-boundary 9b5092cbe714fb7842828f3fa7008cf20b98038909124b2714d0da80a3843e14 Create the native empty ordered record map.
+        fn blank() -> Rows {
+            Rows::new()
+        }
+
+        // verus-boundary acbecddfd3174eca236ed327402770b71187b00cb3950658bfd1fcb6b2fa674f Clone the string key and store the value in the native ordered record map.
+        fn put(rows: &mut Rows, name: &String, value: Value) {
+            rows.insert(name.clone(), value);
+        }
+
+        // verus-boundary 485c7f52d251f2ec1664077ab147e682e3b6c98e3aedbe3a2788aafad1b784f6 Wrap a serde_json field map as an object without serializing it again.
+        fn wrap(table: Self::Assets) -> Value {
+            Value::Object(table)
+        }
+
+        // verus-boundary 43590b10624ad896bba855d8f62e46174b5d3595ce61b77de98494099e179174 Initialize an empty ordered map of borrowed digests to archive requests.
+        fn pending<'a>() -> Pending<'a, Value> {
+            Pending::new()
+        }
+
+        // verus-boundary 1ad76dca3d1d7d7e390dbfd7e7784cd7de7782025899df72a17b357ebc191e23 Append the original request to the native BTreeMap entry for its borrowed digest.
+        fn append<'a>(rows: &mut Pending<'a, Value>, sha: &'a str, part: Part<'a, Value>) {
+            rows.entry(sha).or_default().push(part);
+        }
+    }
+
     struct Scratch(PathBuf);
     impl Drop for Scratch {
         // verus-boundary d95ef87b26a3a2c072150e1a4f9996f7c3335e62fce947c0982d0e6598c2d654 Ask the OS to delete the private selection directory on scope exit, including the error path. Drop cannot return cleanup errors.
@@ -968,39 +1352,51 @@ pub mod runtime {
         }
     }
 
-    fn inspect_rows(rows: &Rows, modules: &Rows, catalogs: &mut Catalogs) -> Result<Rows> {
-        let mut records = Rows::new();
-        let mut pending: BTreeMap<&str, Vec<Part<'_, Value>>> = BTreeMap::new();
-        for (key, row) in rows {
-            match source(row, modules)? {
-                Source::Skip => continue,
-                Source::Cached(table) => {
-                    records.insert(key.clone(), table.clone());
-                }
-                Source::Inspect(sha, names) => pending.entry(sha).or_default().push((key, row, names)),
-            }
+    pub(super) struct Staging {
+        _dir: Scratch,
+        file: PathBuf,
+    }
+
+    impl<'a> Inspection<'a, Value> for Catalogs {
+        type File = Staging;
+
+        type Order = Groups<'a, Value>;
+        // verus-boundary 3285672eaeabead6b92cff562bce2f3e39fc71d25a938d9d012f8963389b1b0b Use the standard ordered map iterator over digest keys without copying borrowed rows.
+        fn ordered(queue: Pending<'a, Value>) -> Groups<'a, Value> {
+            queue.into_iter()
         }
-        if pending.is_empty() {
-            return Ok(records);
+        // verus-boundary 0adadc077a40d3b247dc66924c9f016e706c0f85cc7cffb9259387bb226c4bdc Advance that native iterator once, moving the digest and requested rows in ascending digest order.
+        fn next(it: &mut Groups<'a, Value>) -> Option<(&'a str, Vec<Part<'a, Value>>)> {
+            it.next()
         }
-        let path = env::temp_dir().join(format!("compiler-selection-{}", std::process::id()));
-        fs::DirBuilder::new().mode(0o700).create(&path)?;
-        let dir = Scratch(path);
-        let file = dir.0.join("archive");
-        for (sha, entries) in pending {
-            let row = entries[0].1;
-            let selected = selected_modules(modules, &entries);
-            catalogs.fetch_compiler(row, &file)?;
-            let evidence = inspect(
-                json!({"archive":file,"sha256":sha,"members":row["members"],"modules":selected}),
-            )?;
-            fs::remove_file(&file)?;
-            for (key, _, names) in entries {
-                let records_for_key = subset(&evidence["modules"], &names)?;
-                records.insert(key.clone(), Value::Object(records_for_key));
-            }
+        // verus-boundary 41662024aff76782c68651f2d4bd1e44c2e2eb85ee5e4f48cd955dac931786f1 Ask the OS to create the private 0700 staging directory and bind its archive path to the existing drop guard.
+        fn open(&mut self) -> Result<Staging> {
+            let path = env::temp_dir().join(format!("compiler-selection-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&path)?;
+            let dir = Scratch(path);
+            Ok(Staging {
+                file: dir.0.join("archive"),
+                _dir: dir,
+            })
         }
-        Ok(records)
+        // verus-boundary 39531281f85e0a0c68993f61047c798ab5629e558a752b6d34e905da68e89061 Forward the first release row and the private destination path to the native compiler archive fetcher.
+        fn fetch(&mut self, row: &Value, staging: &Staging) -> Result<()> {
+            self.fetch_compiler(row, &staging.file)
+        }
+        // verus-boundary 0c82d402420cf267fc3394577ae5295e7c5e3dcc3263ec13dcdbb9c0c2b6cacb Encode the selected modules, original members, path and digest for the existing archive inspector and forward its response.
+        fn inspect(
+            &mut self,
+            staging: &Staging,
+            sha: &str,
+            members: &Value,
+            selected: <Value as ReleaseRow>::Assets,
+        ) -> Result<Value> {
+            inspect(json!({"archive":staging.file,"sha256":sha,"members":members,"modules":selected}))
+        }
+        // verus-boundary 4baf59bb149e96245b8849974c99a8dacd8f3e2fb303eab71ca2a945c7ed5d52 Remove the archive from the private staging directory and propagate the native file error.
+        fn remove(&mut self, staging: &Staging) -> Result<()> {
+            Ok(fs::remove_file(&staging.file)?)
+        }
     }
 
     // verus-boundary 38cd47bc87342cbe1294fcbd061b9b7d477879284283a226f5b2c58a8220b7c1 Decode serde_json module rows, preserving the original deserialization error, and pass the typed request to select.
@@ -1491,6 +1887,152 @@ pub mod runtime {
         assert!(subset(&Value::Null, &Names::new())?.is_empty());
         let modules = Rows::new();
         assert!(selected_modules(&modules, &[]).is_empty());
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct FakeCatalogs {
+        fail: Option<&'static str>,
+        log: Vec<String>,
+        requests: Vec<Value>,
+    }
+
+    #[cfg(test)]
+    impl FakeCatalogs {
+        fn event(&mut self, name: &'static str) -> Result<()> {
+            self.log.push(name.to_string());
+            if self.fail == Some(name) {
+                return Err(name.into());
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    impl<'a> Inspection<'a, Value> for FakeCatalogs {
+        type File = ();
+        type Order = Groups<'a, Value>;
+        fn ordered(queue: Pending<'a, Value>) -> Self::Order {
+            <Catalogs as Inspection<'a, Value>>::ordered(queue)
+        }
+        fn next(it: &mut Self::Order) -> Option<(&'a str, Vec<Part<'a, Value>>)> {
+            <Catalogs as Inspection<'a, Value>>::next(it)
+        }
+        fn open(&mut self) -> Result<()> {
+            self.event("open")
+        }
+        fn fetch(&mut self, row: &Value, _: &()) -> Result<()> {
+            self.event("fetch")?;
+            self.log.push(row["asset"].as_str().unwrap().to_owned());
+            Ok(())
+        }
+        fn inspect(
+            &mut self,
+            _: &(),
+            sha: &str,
+            members: &Value,
+            selected: <Value as ReleaseRow>::Assets,
+        ) -> Result<Value> {
+            self.event("inspect")?;
+            self.requests.push(json!([sha, members, selected]));
+            if self.fail == Some("incomplete") {
+                return Ok(json!({"modules":{"A":null}}));
+            }
+            Ok(json!({"modules":{"A":null,"B":sha,"C":3,"unused":true}}))
+        }
+        fn remove(&mut self, _: &()) -> Result<()> {
+            self.event("remove")
+        }
+    }
+
+    #[test]
+    fn inspection_fetches_once_per_digest_in_order_and_retains_full_cached_rows() -> Result<()> {
+        let rows = serde_json::from_value(json!({
+            "z":{"sha256":"a","asset":"second-a","members":["A","B","removed"]},
+            "a":{"sha256":"z","asset":"first-z","members":["C"]},
+            "b":{"sha256":"a","asset":"first-a","members":["B","removed"]},
+            "skip":{"version":"actions-cache"},
+            "kept":{"sha256":"a","members":["B"],"compiler_evidence":{"archive":"a","modules":{"B":null,"extra":42}}}
+        }))?;
+        let modules = serde_json::from_value(json!({"A":1,"B":2,"C":3,"D":4}))?;
+        let mut io = FakeCatalogs::default();
+        let records = inspect_rows(&rows, &modules, &mut io)?;
+        assert_eq!(
+            io.log,
+            [
+                "open", "fetch", "first-a", "inspect", "remove", "fetch", "first-z", "inspect",
+                "remove"
+            ]
+        );
+        assert_eq!(
+            io.requests,
+            [
+                json!(["a",["B","removed"],{"A":1,"B":2}]),
+                json!(["z",["C"],{"C":3}]),
+            ]
+        );
+        assert_eq!(
+            json!(records),
+            json!({"a":{"C":3},"b":{"B":"a"},"z":{"A":null,"B":"a"},"kept":{"B":null,"extra":42}})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_avoids_scratch_for_cached_rows_or_any_input_error() -> Result<()> {
+        let modules = serde_json::from_value(json!({"A":1}))?;
+        let mut rows: Rows = serde_json::from_value(json!({"x":{"version":"actions-cache"},
+            "y":{"sha256":"a","members":["A"],"compiler_evidence":{"archive":"a","modules":{"A":null}}}}))?;
+        let mut io = FakeCatalogs {
+            fail: Some("open"),
+            ..Default::default()
+        };
+        assert!(inspect_rows(&Rows::new(), &modules, &mut io)?.is_empty());
+        assert_eq!(
+            json!(inspect_rows(&rows, &modules, &mut io)?),
+            json!({"y":{"A":null}})
+        );
+        rows.insert("a".into(), json!({"sha256":"b","members":["A"]}));
+        rows.insert("b".into(), json!({}));
+        rows.insert("c".into(), json!({"sha256":"a","members":5}));
+        assert_eq!(
+            inspect_rows(&rows, &modules, &mut io)
+                .unwrap_err()
+                .to_string(),
+            "missing sha256"
+        );
+        assert!(io.log.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn inspection_stops_on_the_first_io_or_missing_member_failure() -> Result<()> {
+        let rows = serde_json::from_value(json!({
+            "a":{"sha256":"1","asset":"first","members":["A","B"]},
+            "b":{"sha256":"2","asset":"later","members":["C"]},
+        }))?;
+        let modules = serde_json::from_value(json!({"A":1,"B":2,"C":3}))?;
+        let calls = ["open", "fetch", "first", "inspect", "remove"];
+        for (failure, count, want) in [
+            ("open", 1, "open"),
+            ("fetch", 2, "fetch"),
+            ("inspect", 4, "inspect"),
+            ("remove", 5, "remove"),
+            ("incomplete", 5, "incomplete compiler evidence"),
+        ] {
+            let mut io = FakeCatalogs {
+                fail: Some(failure),
+                ..Default::default()
+            };
+            assert_eq!(
+                inspect_rows(&rows, &modules, &mut io)
+                    .unwrap_err()
+                    .to_string(),
+                want
+            );
+            assert_eq!(io.log, calls[..count]);
+        }
         Ok(())
     }
 }
