@@ -1470,6 +1470,431 @@ fn unchanged<'a, P: Pinned<'a>>(before: &P, now: &P) -> Result<(), &'static str>
     Ok(())
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn cold(names:Seq<String>,installed:Seq<String>)->bool{
+    forall|j:int| 0<=j<names.len() ==> !included(installed,#[trigger] names[j]@)
+}
+spec fn including(installed:Seq<String>,names:Seq<String>)->Seq<String>
+    decreases names.len()
+{
+    if names.len()==0{installed}else{
+        let current=including(installed,names.drop_last());
+        if included(current,names.last()@){current}else{current.push(names.last())}
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==cold(names@,installed@)))]
+fn uninstalled(names: &[String], installed: &[String]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=names.len(),forall|j:int|0<=j<i ==> !included(installed@,#[trigger] names@[j]@),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        if member(installed, names[i].as_str()) {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(included(installed@,names@[i as int]@));}
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ensures final(installed)@==including(old(installed)@,old(names)@)))]
+fn mark_installed(installed: &mut Vec<String>, names: &mut Vec<String>) {
+    // Move the strings into the installed set without reordering duplicates.
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=names.len(),names.len()==old(names).len(),
+            forall|k:int| i<=k<names.len() ==> #[trigger] names@[k]==old(names)@[k],
+            installed@==including(old(installed)@,old(names)@.take(i as int)),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        #[cfg(verus_keep_ghost)]
+        proof!{assert(names@[i as int]==old(names)@[i as int]);}
+        if !member(installed, names[i].as_str()) {
+            let mut name = String::new();
+            std::mem::swap(&mut names[i], &mut name);
+            installed.push(name)
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let next=old(names)@.take(i+1);
+            assert(next.last()==old(names)@[i as int]);
+            vstd::assert_seqs_equal!(next.drop_last(),old(names)@.take(i as int));
+            assert(installed@==including(old(installed)@,next));
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(old(names)@.take(i as int),old(names)@);}
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+// The caller changes only the owner map back on a late miss. The selected
+// row remains available just as in the original worker.
+trait Checkpoint<V:Assignment>:Sized{
+    type Pins;
+    spec fn active(&self)->Seq<String>;
+    spec fn lookup_result(self,row:V)->(Self,Hit<V>);
+    spec fn previous(&self)->V;
+    spec fn chosen(self,key:Seq<char>,row:V,members:Seq<String>)->Self;
+    spec fn reverted(self,owners:V)->Self;
+    spec fn restored(self,scope:Seq<String>,optional:bool,alternate:bool)->(Self,Result<bool,V::Fault>);
+    spec fn confirmed(self,before:&Self::Pins,scope:Seq<String>)->(Self,Result<(),V::Fault>);
+    spec fn captured(self,members:Seq<String>)->(Self,Result<(),V::Fault>);
+    fn installed(&self)->(r:&[String]) ensures r@==self.active();
+    fn lookup(&mut self,row:V)->(r:Hit<V>) ensures (*final(self),r)==old(self).lookup_result(row);
+    fn owners(&self)->(r:V) ensures r==self.previous();
+    fn select(&mut self,key:&str,row:&V,members:&[String]) ensures *final(self)==old(self).chosen(key@,*row,members@);
+    fn revert(&mut self,owners:V) ensures *final(self)==old(self).reverted(owners);
+    fn restore(&mut self,scope:&[String],optional:bool,alternate:bool)->(r:Result<bool,V::Fault>)
+        ensures (*final(self),r)==old(self).restored(scope@,optional,alternate);
+    fn confirm(&mut self,before:&Self::Pins,scope:&[String])->(r:Result<(),V::Fault>)
+        ensures (*final(self),r)==old(self).confirmed(before,scope@);
+    fn capture(&mut self,members:&[String])->(r:Result<(),V::Fault>)
+        ensures (*final(self),r)==old(self).captured(members@);
+}
+
+spec fn checkpoint_result<V:Assignment,W:Checkpoint<V>>(io:W,key:Seq<char>,pending:&V,members:Seq<String>,
+    scope:Seq<String>,before:&W::Pins)->(W,Hit<V>){
+    if !cold(members,io.active()){(io,Ok(None))}
+    else{
+        let (after,result)=io.lookup_result(*pending);
+        match result{
+            Err(e)=>(after,Err(e)),
+            Ok(None)=>(after,Ok(None)),
+            Ok(Some(hit))=>{
+                let selected=after.chosen(key,hit,members);
+                let (attempt,r)=selected.restored(members,false,false);
+                match r{
+                    Err(e)=>(attempt,Err(e)),
+                    Ok(false)=>(attempt.reverted(after.previous()),Ok(None)),
+                    Ok(true)=>{
+                        let (checked,r)=attempt.confirmed(before,scope);
+                        match r{
+                            Err(e)=>(checked,Err(e)),
+                            Ok(())=>{
+                                let (pinned,r)=checked.captured(members);
+                                match r{Err(e)=>(pinned,Err(e)),Ok(())=>(pinned,Ok(Some(hit)))}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Checkpoint<V: Assignment>: Sized {
+    type Pins;
+    fn installed(&self) -> &[String];
+    fn lookup(&mut self, row: V) -> Hit<V>;
+    fn owners(&self) -> V;
+    fn select(&mut self, key: &str, row: &V, members: &[String]);
+    fn revert(&mut self, owners: V);
+    fn restore(
+        &mut self,
+        scope: &[String],
+        optional: bool,
+        alternate: bool,
+    ) -> Result<bool, V::Fault>;
+    fn confirm(&mut self, before: &Self::Pins, scope: &[String]) -> Result<(), V::Fault>;
+    fn capture(&mut self, members: &[String]) -> Result<(), V::Fault>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==checkpoint_result::<V,W>(*old(io),key@,pending,members@,scope@,before),
+    !cold(members@,old(io).active()) ==> *final(io)==*old(io) && out==Ok(None),
+))]
+fn try_checkpoint<V: Assignment, W: Checkpoint<V>>(
+    io: &mut W,
+    key: &str,
+    pending: &V,
+    members: &[String],
+    scope: &[String],
+    before: &W::Pins,
+) -> Hit<V> {
+    if !uninstalled(members, io.installed()) {
+        return Ok(None);
+    }
+    let Some(hit) = io.lookup(pending.copy_row())? else {
+        return Ok(None);
+    };
+    let owners = io.owners();
+    io.select(key, &hit, members);
+    if !io.restore(members, false, false)? {
+        io.revert(owners);
+        return Ok(None);
+    }
+    io.confirm(before, scope)?;
+    io.capture(members)?;
+    Ok(Some(hit))
+}
+
+const MISSING_REQUIRED: &str = "required compiler checkpoint is missing";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Compiler<V:Assignment>:Checkpoint<V>{
+    spec fn known(&self,key:Seq<char>)->Option<V>;
+    spec fn pinned(self,scope:Seq<String>)->(Self,Result<Self::Pins,V::Fault>);
+    spec fn pending(&self,key:Seq<char>)->Result<V,V::Fault>;
+    spec fn targets(self,roots:Seq<String>)->(Self,Result<(),V::Fault>);
+    spec fn built_plugins(self,members:Seq<String>)->(Self,Result<(),V::Fault>);
+    spec fn archived(self,key:Seq<char>,row:V,scope:Seq<String>,members:Seq<String>,before:&Self::Pins)->(Self,Result<V,V::Fault>);
+    spec fn installed_more(self,names:Seq<String>)->Self;
+    spec fn kept(self,key:Seq<char>,row:V)->Self;
+    spec fn done(self,key:Seq<char>,row:V)->Self;
+    fn received(&self,key:&str)->(row:Option<V>) ensures row==self.known(key@);
+    fn pin(&mut self,scope:&[String])->(r:Result<Self::Pins,V::Fault>) ensures (*final(self),r)==old(self).pinned(scope@);
+    fn prepare(&self,key:&str)->(r:Result<V,V::Fault>) ensures r==self.pending(key@);
+    fn roots(&mut self,roots:&[String])->(r:Result<(),V::Fault>) ensures (*final(self),r)==old(self).targets(roots@);
+    fn plugins(&mut self,members:&[String])->(r:Result<(),V::Fault>) ensures (*final(self),r)==old(self).built_plugins(members@);
+    fn save(&mut self,key:&str,row:V,scope:&[String],members:&[String],before:&Self::Pins)->(r:Result<V,V::Fault>)
+        ensures (*final(self),r)==old(self).archived(key@,row,scope@,members@,before);
+    fn include(&mut self,members:Vec<String>)
+        ensures *final(self)==old(self).installed_more(members@),final(self).active()==including(old(self).active(),members@);
+    fn remember(&mut self,key:&str,row:&V)
+        ensures *final(self)==old(self).kept(key@,*row),final(self).known(key@)==Some(*row);
+    fn finish(&mut self,key:&str,row:V) ensures *final(self)==old(self).done(key@,row);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Compiler<V: Assignment>: Checkpoint<V> {
+    fn received(&self, key: &str) -> Option<V>;
+    fn pin(&mut self, scope: &[String]) -> Result<Self::Pins, V::Fault>;
+    fn prepare(&self, key: &str) -> Result<V, V::Fault>;
+    fn roots(&mut self, roots: &[String]) -> Result<(), V::Fault>;
+    fn plugins(&mut self, members: &[String]) -> Result<(), V::Fault>;
+    fn save(
+        &mut self,
+        key: &str,
+        row: V,
+        scope: &[String],
+        members: &[String],
+        before: &Self::Pins,
+    ) -> Result<V, V::Fault>;
+    fn include(&mut self, members: Vec<String>);
+    fn remember(&mut self, key: &str, row: &V);
+    fn finish(&mut self, key: &str, row: V);
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn compile_result<V:Assignment,W:Compiler<V>>(io:W,unit:&V,members:Seq<String>,scope:Seq<String>,before:&W::Pins)
+    ->(W,Result<(),V::Fault>){
+    let (primary,r)=io.restored(members,true,false);
+    if r is Err { (primary,Err(r->Err_0)) } else {
+        let (fallback,r)=primary.restored(members,true,true);
+        if r is Err { (fallback,Err(r->Err_0)) } else {
+            let (checked,r)=fallback.confirmed(before,scope);
+            if r is Err { (checked,r) } else {
+                let roots=unit.at("roots"@).decoded();
+                if roots is Err { (checked,Err(roots->Err_0)) } else {
+                    let (built,r)=checked.targets((roots->Ok_0)@);
+                    if r is Err { (built,r) } else {
+                        let (plugins,r)=built.built_plugins(members);
+                        if r is Err { (plugins,r) } else {
+                            plugins.confirmed(before,scope)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn make_unit<V:Assignment,W:Compiler<V>>(io:W,key:Seq<char>,unit:&V,members:Seq<String>,scope:Seq<String>,before:&W::Pins)
+    ->(W,Result<V,V::Fault>){
+    let row=io.pending(key);
+    if row is Err { (io,row) } else {
+        let (probed,r)=checkpoint_result::<V,W>(io,key,&(row->Ok_0),members,scope,before);
+        match r{
+            Err(e)=>(probed,Err(e)),
+            Ok(Some(hit))=>(probed,Ok(hit)),
+            Ok(None)=>{
+                let (compiled,r)=compile_result::<V,W>(probed,unit,members,scope,before);
+                match r{
+                    Err(e)=>(compiled,Err(e)),
+                    Ok(())=>{
+                        let (saved,r)=compiled.archived(key,row->Ok_0,scope,members,before);
+                        match r{
+                            Err(e)=>(saved,Err(e)),
+                            Ok(value)=>(saved.chosen(key,value,members).installed_more(members),Ok(value)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn process_unit<V:Assignment,W:Compiler<V>>(io:W,dag:&V,step:&V)->(W,Result<(),V::Fault>){
+    let unit_name=step.at("unit"@).as_name();
+    if unit_name is None { (io,Err(V::diagnostic(INVALID_UNIT@))) } else {
+        let key=unit_name.unwrap()@;
+        let known=io.known(key);
+        if known is Some { (io.done(key,known.unwrap()),Ok(())) } else {
+            let unit=dag.at("units"@).at(key);
+            let members=unit.at("members"@).decoded();
+            if members is Err { (io,Err(members->Err_0)) } else {
+                let restore=step.at("restore"@).decoded();
+                if restore is Err { (io,Err(restore->Err_0)) } else {
+                    let scope=(restore->Ok_0)@;
+                    let (loaded,r)=io.restored(scope,false,false);
+                    match r{
+                        Err(e)=>(loaded,Err(e)),
+                        Ok(false)=>(loaded,Err(V::diagnostic(MISSING_REQUIRED@))),
+                        Ok(true)=>{
+                            let (pinned,r)=loaded.pinned(scope);
+                            match r{
+                                Err(e)=>(pinned,Err(e)),
+                                Ok(before)=>{
+                                    let (produced,r)=make_unit::<V,W>(pinned,key,unit,(members->Ok_0)@,scope,&before);
+                                    match r{
+                                        Err(e)=>(produced,Err(e)),
+                                        Ok(row)=>(produced.kept(key,row).done(key,row),Ok(()))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn processed_steps<V:Assignment,W:Compiler<V>>(io:W,dag:&V,steps:Seq<V>)->(W,Result<(),V::Fault>)
+    decreases steps.len()
+{
+    if steps.len()==0{(io,Ok(()))}else{
+        let (next,r)=process_unit::<V,W>(io,dag,&steps[0]);
+        if r is Err{(next,r)}else{processed_steps::<V,W>(next,dag,steps.drop_first())}
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==compile_result::<V,W>(*old(io),unit,members@,scope@,before),
+))]
+fn compile_unit<V: Assignment, W: Compiler<V>>(
+    io: &mut W,
+    unit: &V,
+    members: &[String],
+    scope: &[String],
+    before: &W::Pins,
+) -> Result<(), V::Fault> {
+    io.restore(members, true, false)?;
+    io.restore(members, true, true)?;
+    io.confirm(before, scope)?;
+    let roots = unit.get_field("roots").names()?;
+    io.roots(&roots)?;
+    io.plugins(members)?;
+    io.confirm(before, scope)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==make_unit::<V,W>(*old(io),key@,unit,members@,scope@,before),
+))]
+fn obtain_unit<V: Assignment, W: Compiler<V>>(
+    io: &mut W,
+    key: &str,
+    unit: &V,
+    members: Vec<String>,
+    scope: &[String],
+    before: &W::Pins,
+) -> Result<V, V::Fault> {
+    let row = io.prepare(key)?;
+    if let Some(hit) = try_checkpoint(io, key, &row, &members, scope, before)? {
+        return Ok(hit);
+    }
+    compile_unit(io, unit, &members, scope, before)?;
+    let saved = io.save(key, row, scope, &members, before)?;
+    io.select(key, &saved, &members);
+    io.include(members);
+    Ok(saved)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==process_unit::<V,W>(*old(io),dag,step),
+))]
+fn run_unit<V: Assignment, W: Compiler<V>>(io: &mut W, dag: &V, step: &V) -> Result<(), V::Fault> {
+    let Some(key) = step.text_field("unit") else {
+        return Err(V::problem(INVALID_UNIT));
+    };
+    if let Some(done) = io.received(key) {
+        io.finish(key, done);
+        return Ok(());
+    }
+    let unit = dag.get_field("units").get_field(key);
+    let members = unit.get_field("members").names()?;
+    let scope = step.get_field("restore").names()?;
+    if !io.restore(&scope, false, false)? {
+        return Err(V::problem(MISSING_REQUIRED));
+    }
+    let before = io.pin(&scope)?;
+    let row = obtain_unit(io, key, unit, members, &scope, &before)?;
+    io.remember(key, &row);
+    io.finish(key, row);
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==processed_steps::<V,W>(*old(io),dag,steps@),
+))]
+fn run_steps<V: Assignment, W: Compiler<V>>(
+    io: &mut W,
+    dag: &V,
+    steps: &[V],
+) -> Result<(), V::Fault> {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(steps@.skip(0),steps@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=steps.len(),
+            processed_steps::<V,W>(*io,dag,steps@.skip(i as int))==processed_steps::<V,W>(*old(io),dag,steps@),
+        decreases steps.len()-i,
+    ))]
+    while i < steps.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=steps@.skip(i as int);
+            assert(left[0]==steps@[i as int]);
+            vstd::assert_seqs_equal!(left.drop_first(),steps@.skip(i+1));
+            let (next,r)=process_unit::<V,W>(*io,dag,&steps@[i as int]);
+            assert(processed_steps::<V,W>(*io,dag,left)==if r is Err{(next,r)}else{processed_steps::<V,W>(next,dag,steps@.skip(i+1))});
+        }
+        run_unit(io, dag, &steps[i])?;
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(steps@.skip(i as int),Seq::<V>::empty());}
+    Ok(())
+}
+// save_unit invokes this callback on the packed snapshot before publishing it.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires share.requires(()),check.requires(()),pin.requires(()),
+    ensures out==Ok(()) ==> share.ensures((),Ok(())) && check.ensures((),Ok(())) && pin.ensures((),Ok(())),
+        out matches Err(e) ==> share.ensures((),Err(e))
+            || share.ensures((),Ok(())) && check.ensures((),Err(e))
+            || share.ensures((),Ok(())) && check.ensures((),Ok(())) && pin.ensures((),Err(e)),
+))]
+fn before_cache_write<E, S, C, P>(share: S, check: C, pin: P) -> Result<(), E>
+where
+    S: FnOnce() -> Result<(), E>,
+    C: FnOnce() -> Result<(), E>,
+    P: FnOnce() -> Result<(), E>,
+{
+    share()?;
+    check()?;
+    pin()
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2713,13 +3138,419 @@ pub mod runtime {
         );
     }
 
+    struct Workspace<'a, L> {
+        plan: &'a Value,
+        rows: Value,
+        completed: Value,
+        modules: &'a Value,
+        selected: ArchivePlan,
+        installed: Vec<String>,
+        pinned: BTreeMap<PathBuf, Value>,
+        lookup: bool,
+        bound: bool,
+        io: L,
+    }
+    impl<L: Lookup<Value>> Checkpoint<Value> for Workspace<'_, L> {
+        type Pins = BTreeMap<PathBuf, Value>;
+        // verus-boundary 6323bd0e404e010a616e610c53ac6499e302b26415cbae1be7db9f9183f8991f Borrow the native current installation list.
+        fn installed(&self) -> &[String] {
+            &self.installed
+        }
+        // verus-boundary 42180abcab9bcf53c3733a9eab97fa6d29033c30fdfb4f551f68187fab9e183a Bind the checked late_address path to the worker lookup flag and original transport.
+        fn lookup(&mut self, row: Value) -> Result<Option<Value>> {
+            late_address(row, &mut self.lookup, self.bound, &mut self.io)
+        }
+        // verus-boundary 1587e73c59d9ca20bc6b1c23fd890c36a58acce0ba1bc0ec4aea911ecc57d2e0 Copy the owner map for the original late-miss rollback.
+        fn owners(&self) -> Value {
+            self.selected.owners.clone()
+        }
+        // verus-boundary 7797b1f471d9f523631d9a3ed34043575bca0d4de5e888b55d7b74bd3eed6fea Forward one row and its members to the verified select_row operation.
+        fn select(&mut self, key: &str, row: &Value, members: &[String]) {
+            select_row(&mut self.selected, key, row, members)
+        }
+        // verus-boundary c8b0945b739f34fb0c1344c675590cd4af3090b66120d5837377d30d43dbf932 Restore only the native owner field from the saved JSON map.
+        fn revert(&mut self, owners: Value) {
+            self.selected.owners = owners
+        }
+        // verus-boundary d12db1a8f8b6b533fcff39fd03d0d41222c47e11ed14998253dd5d32dd54fb32 Bind the selected archive, modules and current installation list to install.
+        fn restore(&mut self, scope: &[String], optional: bool, alternate: bool) -> Result<bool> {
+            install(
+                &self.selected,
+                self.modules,
+                &mut self.installed,
+                scope,
+                optional,
+                alternate,
+            )
+        }
+        // verus-boundary f2271a88883a8f30a41cdd2126e7ef249573af3df3f83fea3ba908d74463a4d8 Reload the scope traces through trace_identities and compare with the pinned map using unchanged.
+        fn confirm(&mut self, before: &Self::Pins, scope: &[String]) -> Result<()> {
+            Ok(unchanged(before, &trace_identities(self.modules, scope)?)?)
+        }
+        // verus-boundary 049344e832169948031ef9770726f40b5cd8cf72705eac13814ffd5a767c2c1e Extend the native pinned map with the freshly read member traces.
+        fn capture(&mut self, members: &[String]) -> Result<()> {
+            self.pinned.extend(trace_identities(self.modules, members)?);
+            Ok(())
+        }
+    }
+    #[cfg(test)]
+    #[derive(Default)]
+    struct Probe {
+        events: Vec<String>,
+        receipts: Value,
+        completed: Value,
+        installed: Vec<String>,
+        stop: &'static str,
+        owners: Value,
+        selected: Value,
+    }
+    #[cfg(test)]
+    impl Checkpoint<Value> for Probe {
+        type Pins = &'static str;
+        fn installed(&self) -> &[String] {
+            &self.installed
+        }
+        fn lookup(&mut self, row: Value) -> Result<Option<Value>> {
+            assert_eq!(row, json!({"pending":true}));
+            self.events.push("lookup".into());
+            match self.stop {
+                "miss" | "root failure" | "plugin failure" | "save failure" => Ok(None),
+                "invalid" => Err("invalid".into()),
+                _ => Ok(Some(json!({"cache_id":"hit"}))),
+            }
+        }
+        fn owners(&self) -> Value {
+            self.owners.clone()
+        }
+        fn select(&mut self, key: &str, row: &Value, members: &[String]) {
+            assert_eq!(key, "key");
+            assert_eq!(members, ["X", "Y"]);
+            self.events.push("select".into());
+            self.owners = json!({"X":"key","Y":"key"});
+            self.selected = row.clone();
+        }
+        fn revert(&mut self, owners: Value) {
+            self.events.push("revert".into());
+            self.owners = owners
+        }
+        fn restore(&mut self, scope: &[String], optional: bool, alternate: bool) -> Result<bool> {
+            self.events.push(format!(
+                "restore:{optional}:{alternate}:{}",
+                scope.join(",")
+            ));
+            match self.stop {
+                "corrupt" => Err("corrupt".into()),
+                "required" if scope == ["P"] => Ok(false),
+                "gone" if !optional && scope == ["X", "Y"] => Ok(false),
+                _ => Ok(true),
+            }
+        }
+        fn confirm(&mut self, before: &Self::Pins, scope: &[String]) -> Result<()> {
+            self.events.push("confirm".into());
+            assert_eq!(*before, "pinned");
+            assert_eq!(scope, ["P"]);
+            if self.stop == "changed" {
+                return Err("changed".into());
+            }
+            Ok(())
+        }
+        fn capture(&mut self, members: &[String]) -> Result<()> {
+            self.events.push("capture".into());
+            assert_eq!(members, ["X", "Y"]);
+            if self.stop == "incomplete" {
+                return Err("incomplete".into());
+            }
+            Ok(())
+        }
+    }
+    #[test]
+    fn late_hit_requires_an_uninstalled_unit_and_reverts_only_owners_on_a_miss() {
+        let attempt = |io: &mut Probe| {
+            try_checkpoint(
+                io,
+                "key",
+                &json!({"pending":true}),
+                &["X", "Y"].map(str::to_owned),
+                &["P".to_owned()],
+                &"pinned",
+            )
+        };
+        for (stop, expected) in [
+            ("already", ""),
+            ("miss", "lookup"),
+            ("invalid", "lookup"),
+            ("corrupt", "lookup select restore:false:false:X,Y"),
+            ("gone", "lookup select restore:false:false:X,Y revert"),
+            ("changed", "lookup select restore:false:false:X,Y confirm"),
+            (
+                "incomplete",
+                "lookup select restore:false:false:X,Y confirm capture",
+            ),
+            (
+                "success",
+                "lookup select restore:false:false:X,Y confirm capture",
+            ),
+        ] {
+            let mut io = Probe {
+                stop,
+                installed: vec![if stop == "already" {
+                    "Y".into()
+                } else {
+                    "P".into()
+                }],
+                owners: json!({"X":"previous"}),
+                ..Default::default()
+            };
+            let reply = attempt(&mut io);
+            assert_eq!(io.events.join(" "), expected);
+            match stop {
+                "already" | "miss" | "gone" => assert!(reply.unwrap().is_none()),
+                "success" => assert_eq!(reply.unwrap(), Some(json!({"cache_id":"hit"}))),
+                _ => assert_eq!(reply.unwrap_err().to_string(), stop),
+            }
+            assert_eq!(
+                io.owners,
+                if matches!(stop, "already" | "miss" | "invalid" | "gone") {
+                    json!({"X":"previous"})
+                } else {
+                    json!({"X":"key","Y":"key"})
+                }
+            );
+            if stop == "gone" {
+                assert_eq!(io.selected, json!({"cache_id":"hit"}))
+            }
+        }
+        let mut installed = vec!["A".into(), "B".into()];
+        let mut names = vec!["B".into(), "C".into(), "D".into(), "C".into(), "A".into()];
+        mark_installed(&mut installed, &mut names);
+        assert_eq!(installed, ["A", "B", "C", "D"]);
+    }
+
+    impl<L: Lookup<Value>> Compiler<Value> for Workspace<'_, L> {
+        // verus-boundary 15cd2affed15c27efadd07fb20d1d0935933e7cdb410ede624595fcd031fdd4d Clone only the requested row from the native receipts object, preserving null as present.
+        fn received(&self, key: &str) -> Option<Value> {
+            self.rows.get(key).cloned()
+        }
+        // verus-boundary f626cba72df8add080eec67cf664bf47e5afd902424f7a5b68186f1087ad5386 Read the scope through trace_identities and pass it to pin_traces in the shared worker state.
+        fn pin(&mut self, scope: &[String]) -> Result<Self::Pins> {
+            let before = trace_identities(self.modules, scope)?;
+            pin_traces(&mut self.pinned, &before)?;
+            Ok(before)
+        }
+        // verus-boundary 94e1706446d789458321bda0c3f3adc36a4dbab3c29e5f919e08f6eb7312ad5e Forward the plan, current receipts and key to the original pending_unit operation.
+        fn prepare(&self, key: &str) -> Result<Value> {
+            pending_unit(self.plan, &self.rows, key)
+        }
+        // verus-boundary a43219c159eb499bfbd41678acb367d8a9a25c02f44a5cc9914d6ea67f01f093 Supply native command I/O to the verified build_roots loop.
+        fn roots(&mut self, roots: &[String]) -> Result<()> {
+            build_roots(self.modules, roots, Command::status)
+        }
+        // verus-boundary e992ff54108fdbd707be4f30237e926ed2e66b6443147e66d914b68a85856319 Supply the original Lake command to build_plugins.
+        fn plugins(&mut self, members: &[String]) -> Result<()> {
+            build_plugins(self.modules, members, PluginCommand(Command::status))
+        }
+        // verus-boundary 4e9c74e121e5557d16727e0df8dcb81109409c41bf02a7a602022955fb2c9f9f Pass the original inputs to save_unit and bind its before-save callback to the checked snapshot sequence.
+        fn save(
+            &mut self,
+            key: &str,
+            row: Value,
+            scope: &[String],
+            members: &[String],
+            before: &Self::Pins,
+        ) -> Result<Value> {
+            let modules = self.modules;
+            let pinned = &mut self.pinned;
+            save_unit(
+                &self.selected.source,
+                self.plan,
+                modules,
+                row,
+                key,
+                None,
+                |root, files, manifest| {
+                    before_cache_write(
+                        || share_snapshot(root, files, modules, manifest),
+                        || Ok(unchanged(before, &trace_identities(modules, scope)?)?),
+                        || {
+                            pinned.extend(trace_identities(modules, members)?);
+                            Ok(())
+                        },
+                    )
+                },
+            )
+        }
+        // verus-boundary 49a6da1f69219527f828c395c3085e0beee7cac806b1a8cb5030c9e2f4122560 Pass the worker installation list and owned member names to mark_installed.
+        fn include(&mut self, mut members: Vec<String>) {
+            mark_installed(&mut self.installed, &mut members)
+        }
+        // verus-boundary 425ba090fc10375e46582eb120cbe6b476d9bcea7f40f70e04416be178d0634f Clone one verified row into the worker receipt object for later units.
+        fn remember(&mut self, key: &str, row: &Value) {
+            self.rows[key] = row.clone()
+        }
+        // verus-boundary afa98c9e0af123ad7fec42d0a8dbe3457634af451c70eae13cfef8b3984cf805 Write the selected JSON value into the completed assignment by key.
+        fn finish(&mut self, key: &str, row: Value) {
+            self.completed[key] = row
+        }
+    }
+    #[cfg(test)]
+    impl Compiler<Value> for Probe {
+        fn received(&self, key: &str) -> Option<Value> {
+            self.receipts.get(key).cloned()
+        }
+        fn pin(&mut self, scope: &[String]) -> Result<Self::Pins> {
+            self.events.push("pin".into());
+            assert_eq!(scope, ["P"]);
+            Ok("pinned")
+        }
+        fn prepare(&self, key: &str) -> Result<Value> {
+            assert_eq!(key, "key");
+            Ok(json!({"pending":true}))
+        }
+        fn roots(&mut self, roots: &[String]) -> Result<()> {
+            self.events.push("roots".into());
+            assert_eq!(roots, ["Y"]);
+            if self.stop == "root failure" {
+                return Err("root failure".into());
+            }
+            Ok(())
+        }
+        fn plugins(&mut self, members: &[String]) -> Result<()> {
+            self.events.push("plugins".into());
+            assert_eq!(members, ["X", "Y"]);
+            if self.stop == "plugin failure" {
+                return Err("plugin failure".into());
+            }
+            Ok(())
+        }
+        fn save(
+            &mut self,
+            key: &str,
+            row: Value,
+            scope: &[String],
+            members: &[String],
+            before: &Self::Pins,
+        ) -> Result<Value> {
+            self.events.push("save".into());
+            assert_eq!(key, "key");
+            assert_eq!(row, json!({"pending":true}));
+            assert_eq!(scope, ["P"]);
+            assert_eq!(members, ["X", "Y"]);
+            assert_eq!(*before, "pinned");
+            if self.stop == "save failure" {
+                return Err("save failure".into());
+            }
+            Ok(json!({"saved":true}))
+        }
+        fn include(&mut self, mut members: Vec<String>) {
+            self.events.push("include".into());
+            mark_installed(&mut self.installed, &mut members);
+        }
+        fn remember(&mut self, key: &str, row: &Value) {
+            self.events.push("remember".into());
+            self.receipts[key] = row.clone();
+        }
+        fn finish(&mut self, key: &str, row: Value) {
+            self.events.push(format!("done:{key}"));
+            self.completed[key] = row;
+        }
+    }
+    #[test]
+    fn worker_steps_restore_in_order_and_reuse_each_completed_result() {
+        let dag = json!({"units":{"key":{"members":["X","Y"],"roots":["Y"]}}});
+        let step = json!({"unit":"key","restore":["P"]});
+        let steps = [json!({"unit":"old"}), step.clone(), step];
+        for stop in [
+            "success",
+            "miss",
+            "gone",
+            "required",
+            "root failure",
+            "plugin failure",
+            "save failure",
+        ] {
+            let mut io = Probe {
+                stop,
+                receipts: json!({"old":{"done":1}}),
+                completed: json!({}),
+                ..Default::default()
+            };
+            let result = run_steps(&mut io, &dag, &steps);
+            let prefix = "done:old restore:false:false:P";
+            let build = "restore:true:false:X,Y restore:true:true:X,Y confirm roots";
+            let events = io.events.join(" ");
+            if stop == "required" {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "required compiler checkpoint is missing"
+                );
+                assert_eq!(events, prefix);
+            } else if stop == "success" {
+                result.unwrap();
+                assert_eq!(
+                    events,
+                    format!(
+                        "{prefix} pin lookup select restore:false:false:X,Y confirm capture remember done:key done:key"
+                    )
+                );
+                assert_eq!(
+                    io.completed,
+                    json!({"old":{"done":1},"key":{"cache_id":"hit"}})
+                );
+            } else {
+                let late = if stop == "gone" {
+                    " select restore:false:false:X,Y revert"
+                } else {
+                    ""
+                };
+                let start = format!("{prefix} pin lookup{late} {build}");
+                if stop.ends_with("failure") {
+                    let tail = match stop {
+                        "root failure" => "",
+                        "plugin failure" => " plugins",
+                        _ => " plugins confirm save",
+                    };
+                    assert_eq!(events, format!("{start}{tail}"));
+                    assert_eq!(result.unwrap_err().to_string(), stop);
+                    assert_eq!(io.completed, json!({"old":{"done":1}}));
+                } else {
+                    result.unwrap();
+                    assert_eq!(
+                        events,
+                        format!(
+                            "{start} plugins confirm save select include remember done:key done:key"
+                        )
+                    );
+                    assert_eq!(io.installed, ["X", "Y"]);
+                    assert_eq!(io.receipts, io.completed);
+                    assert_eq!(io.completed, json!({"old":{"done":1},"key":{"saved":true}}));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_must_share_then_recheck_before_recording_member_traces() {
+        use std::cell::RefCell;
+        let stages = ["share", "check", "pin"];
+        for fail in 0..=3 {
+            let events = RefCell::new(Vec::new());
+            let record = |i: usize| {
+                events.borrow_mut().push(stages[i]);
+                if i == fail { Err(stages[i]) } else { Ok(()) }
+            };
+            let result = before_cache_write(|| record(0), || record(1), || record(2));
+            assert_eq!(result, stages.get(fail).map_or(Ok(()), |s| Err(*s)));
+            assert_eq!(events.into_inner(), stages[..(fail + 1).min(3)]);
+        }
+    }
+
     fn execute(args: &[OsString]) -> Result<ExitCode> {
         let [path, order, received, destination] = args else {
             return Err("usage: run-compiler-units PLAN ASSIGNMENT RECEIPTS OUTPUT".into());
         };
         let (source, plan) = checked_compiler_plan(path)?;
         let order = serde_json::from_slice(&fs::read(order)?)?;
-        let mut rows = receipts(&plan, &serde_json::from_slice(&fs::read(received)?)?)?;
+        let rows = receipts(&plan, &serde_json::from_slice(&fs::read(received)?)?)?;
         let inputs = restore_inputs(&plan, &order, rows.clone())?;
         let dag = &plan["compiler_dag"];
         let modules = crate::compiler_workers::runtime::checked_modules(dag)?;
@@ -2735,97 +3566,41 @@ pub mod runtime {
             dest.parent().ok_or("missing output parent")?,
             "lean-compiler-units",
         )?;
-        let mut lookup_io = CacheLookup {
+        let lookup_io = CacheLookup {
             root: &scratch.0,
             sdk: crate::module_promotion::checkpoint_sdk::runtime::lookup,
             run: Command::status,
             read: |path: &std::path::Path| fs::read(path),
             warn: |message: String| eprintln!("{message}"),
         };
-        let mut lookup = env::var("LEAN_COMPILER_UNIT_LOOKUP").as_deref() == Ok("1");
-        let mut installed = Vec::new();
-        let mut pinned = BTreeMap::new();
-        let mut completed = json!({});
-        let mut selected = ArchivePlan {
+        let lookup = env::var("LEAN_COMPILER_UNIT_LOOKUP").as_deref() == Ok("1");
+        let selected = ArchivePlan {
             source: source.clone(),
             dag: dag.clone(),
             owners: inputs["owners"].clone(),
             fallbacks: inputs["fallbacks"].clone(),
             rows: inputs["rows"].clone(),
         };
-        for step in steps {
-            let key = field(step, "unit")?;
-            if let Some(done) = rows.get(key) {
-                completed[key] = done.clone();
-                continue;
-            }
-            let unit = &dag["units"][key];
-            let members = names(&unit["members"])?;
-            let scope = names(&step["restore"])?;
-            if !install(&selected, &modules, &mut installed, &scope, false, false)? {
-                return Err("required compiler checkpoint is missing".into());
-            }
-            let before = trace_identities(&modules, &scope)?;
-            pin_traces(&mut pinned, &before)?;
-            let check = || -> Result<()> {
-                Ok(unchanged(&before, &trace_identities(&modules, &scope)?)?)
-            };
-            let row = pending_unit(&plan, &rows, key)?;
-            if members.iter().all(|name| !installed.contains(name)) {
-                if let Some(hit) = late_address(
-                    row.clone(),
-                    &mut lookup,
-                    option_env!("LEAN_CACHE_REPOSITORY").is_some(),
-                    &mut lookup_io,
-                )? {
-                    let old = selected.owners.clone();
-                    select_row(&mut selected, key, &hit, &members);
-                    if install(&selected, &modules, &mut installed, &members, false, false)? {
-                        check()?;
-                        pinned.extend(trace_identities(&modules, &members)?);
-                        rows[key] = hit.clone();
-                        completed[key] = hit;
-                        continue;
-                    }
-                    selected.owners = old;
-                }
-            }
-            install(&selected, &modules, &mut installed, &members, true, false)?;
-            install(&selected, &modules, &mut installed, &members, true, true)?;
-            check()?;
-            build_roots(&modules, &names(&unit["roots"])?, Command::status)?;
-            build_plugins(&modules, &members, PluginCommand(Command::status))?;
-            check()?;
-            let saved = save_unit(
-                &source,
-                &plan,
-                &modules,
-                row,
-                key,
-                None,
-                |root, files, manifest| {
-                    share_snapshot(root, files, &modules, manifest)?;
-                    check()?;
-                    pinned.extend(trace_identities(&modules, &members)?);
-                    Ok(())
-                },
-            )?;
-            select_row(&mut selected, key, &saved, &members);
-            for name in members {
-                if !installed.contains(&name) {
-                    installed.push(name);
-                }
-            }
-            rows[key] = saved.clone();
-            completed[key] = saved;
-        }
+        let mut work = Workspace {
+            plan: &plan,
+            rows,
+            completed: json!({}),
+            modules: &modules,
+            selected,
+            installed: Vec::new(),
+            pinned: BTreeMap::new(),
+            lookup,
+            bound: option_env!("LEAN_CACHE_REPOSITORY").is_some(),
+            io: lookup_io,
+        };
+        run_steps(&mut work, dag, steps)?;
         let output = scratch.0.join("result.json");
         let mut io = Output {
             write: |path: &PathBuf, data: &[u8]| fs::write(path, data),
             check: verify_checkout,
             link: |file: &PathBuf, dest: &PathBuf| fs::hard_link(file, dest),
         };
-        publish_assignment(&mut io, &completed, &source, &output, &dest)?;
+        publish_assignment(&mut io, &work.completed, &source, &output, &dest)?;
         Ok(ExitCode::SUCCESS)
     }
 
