@@ -815,6 +815,106 @@ pub mod runtime {
         }
     }
 
+    const BASE_HISTORY: &str = "B is not in the target history";
+    const RUNTIME_HISTORY: &str = "workflow runtime is outside target history";
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Routes:Lineage{
+        spec fn branch_path(name:&str)->Seq<char>;
+        spec fn pull_path(number:&str)->Seq<char>;
+        spec fn run_path(run:&str,attempt:&str)->Seq<char>;
+        fn branch(name:&str)->(s:String) ensures s@==Self::branch_path(name);
+        fn request(number:&str)->(s:String) ensures s@==Self::pull_path(number);
+        fn run(run:&str,attempt:&str)->(s:String) ensures s@==Self::run_path(run,attempt);
+    }
+
+    spec fn origin<R:Routes>(io:R,src:&Identity,repo:&str,packing:bool,sha:&str)->(R,Result<(),R::Error>)
+        where R::Json:History+PullJson+DispatchJson
+    {
+        let (b,target)=response(io,repo,R::branch_path(src.branch));
+        match target{
+            Err(e)=>(b,Err(e)),
+            Ok(t)=>match protected_head(t.target_fields()){
+                Err(m)=>(b,Err(R::denied(m))),
+                Ok(head)=>{
+                    let (h,base)=ancestry(b,repo,src.base,head,BASE_HISTORY);
+                    match base{
+                        Err(e)=>(h,Err(e)),
+                        Ok(())=>{
+                            let (p,pr)=response(h,repo,R::pull_path(src.pr));
+                            match pr{
+                                Err(e)=>(p,Err(e)),
+                                Ok(v)=>match pr_result(v.fields(),src,repo,packing){
+                                    Err(m)=>(p,Err(R::denied(m))),
+                                    Ok(())=>{
+                                        let (r,attempt)=response(p,repo,R::run_path(src.run,src.attempt));
+                                        match attempt{
+                                            Err(e)=>(r,Err(e)),
+                                            Ok(job)=>match job_result(job.source_job(),src){
+                                                Err(m)=>(r,Err(R::denied(m))),
+                                                Ok(())=>ancestry(r,repo,sha,head,RUNTIME_HISTORY),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Routes: Lineage {
+        fn branch(name: &str) -> String;
+        fn request(number: &str) -> String;
+        fn run(run: &str, attempt: &str) -> String;
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==origin(*old(io),src,repo,packing,sha),))]
+    fn verify_origin<R: Routes>(
+        io: &mut R,
+        src: &Identity,
+        repo: &str,
+        packing: bool,
+        sha: &str,
+    ) -> Result<(), R::Error>
+    where
+        R::Json: History + PullJson + DispatchJson,
+    {
+        let target = api(io, repo, R::branch(src.branch).as_str())?;
+        let head = match check_target(&target) {
+            Err(m) => return Err(R::reject(m)),
+            Ok(h) => h,
+        };
+        require_ancestor(io, repo, src.base, head, BASE_HISTORY)?;
+        let pr = api(io, repo, R::request(src.pr).as_str())?;
+        if let Err(m) = check_pr(&pr, src, repo, packing) {
+            return Err(R::reject(m));
+        }
+        let attempt = api(io, repo, R::run(src.run, src.attempt).as_str())?;
+        if let Err(m) = check_attempt(&attempt, src) {
+            return Err(R::reject(m));
+        }
+        require_ancestor(io, repo, sha, head, RUNTIME_HISTORY)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Routes for Native {
+        // verus-boundary d65f693a7acad8954e2d8873b71139b04b579c607233de4f8ce493c89284fb77 Format the branch resource with each literal slash in the branch replaced by %2F.
+        fn branch(name: &str) -> String {
+            format!("branches/{}", name.replace('/', "%2F"))
+        }
+        // verus-boundary c9921b932c862a3640da74d1d00b73ba8579155f7a39ef43a66d43610f2413c3 Format the pulls resource from the source PR number.
+        fn request(number: &str) -> String {
+            format!("pulls/{number}")
+        }
+        // verus-boundary be9b1829c8f377fab1f17ab85ac7d83182daccb708d5593e6db5eb8a353aee44 Format the attempts resource from the supplied run and attempt strings.
+        fn run(run: &str, attempt: &str) -> String {
+            format!("actions/runs/{run}/attempts/{attempt}")
+        }
+    }
     #[cfg(not(verus_keep_ghost))]
     pub fn context(root: &Path, mode: &OsStr) -> Outcome<Value> {
         let packing = mode == "pack";
@@ -863,40 +963,7 @@ pub mod runtime {
             env::var("GITHUB_REPOSITORY")? == repo,
             "foreign source repository",
         )?;
-        let branch = reference.strip_prefix("refs/heads/").unwrap();
-        let target = api(
-            &mut Native,
-            repo,
-            &format!("branches/{}", branch.replace('/', "%2F")),
-        )?;
-        let target_head = check_target(&target)?;
-        require_ancestor(
-            &mut Native,
-            repo,
-            field("base"),
-            target_head,
-            "B is not in the target history",
-        )?;
-
-        let pr = api(&mut Native, repo, &format!("pulls/{}", field("pr")))?;
-        check_pr(&pr, &identity(&source), repo, packing)?;
-        let attempt = api(
-            &mut Native,
-            repo,
-            &format!(
-                "actions/runs/{}/attempts/{}",
-                field("source_run"),
-                field("source_attempt")
-            ),
-        )?;
-        check_attempt(&attempt, &identity(&source))?;
-        require_ancestor(
-            &mut Native,
-            repo,
-            &sha,
-            target_head,
-            "workflow runtime is outside target history",
-        )?;
+        verify_origin(&mut Native, &identity(&source), repo, packing, &sha)?;
         Ok(
             json!({"source":source,"runtime":{"ref":reference,"sha":sha,"workflow_ref":workflow_ref,
             "workflow_sha":sha,"run":env::var("GITHUB_RUN_ID")?,"attempt":env::var("GITHUB_RUN_ATTEMPT")?}}),
@@ -1440,6 +1507,106 @@ pub mod runtime {
                         check_attempt(&a, &src),
                         Err("source run does not bind the PR head and workflow")
                     );
+                }
+            }
+        }
+        impl Routes for Service {
+            fn branch(name: &str) -> String {
+                Native::branch(name)
+            }
+            fn request(number: &str) -> String {
+                Native::request(number)
+            }
+            fn run(run: &str, attempt: &str) -> String {
+                Native::run(run, attempt)
+            }
+        }
+
+        fn chain() -> [Value; 7] {
+            let t = "d".repeat(40);
+            [
+                json!({"protected":true,"commit":{"sha":t}}),
+                json!([{"sha":t}]),
+                json!({"merge_base_commit":{"sha":"c".repeat(40)}}),
+                pull(),
+                attempt(),
+                json!([{"sha":t}]),
+                json!({"merge_base_commit":{"sha":"e".repeat(40)}}),
+            ]
+        }
+        fn observe(io: &mut Service, packing: bool) -> Outcome<()> {
+            verify_origin(
+                io,
+                &identity(&source()),
+                "A-b/._P",
+                packing,
+                &"e".repeat(40),
+            )
+        }
+        #[test]
+        fn branch_base_pr_attempt_and_runtime_use_the_original_paths_in_order() {
+            let mut io = Service::new(&chain());
+            observe(&mut io, false).unwrap();
+            let head = "d".repeat(40);
+            let page = format!("repos/A-b/._P/commits?sha={head}&per_page=100");
+            assert_eq!(
+                io.received,
+                [
+                    "repos/A-b/._P/branches/integration-q%2Fs".to_owned(),
+                    page.clone(),
+                    format!("repos/A-b/._P/compare/{}...{head}", "c".repeat(40)),
+                    "repos/A-b/._P/pulls/1".to_owned(),
+                    "repos/A-b/._P/actions/runs/42/attempts/2".to_owned(),
+                    page,
+                    format!("repos/A-b/._P/compare/{}...{head}", "e".repeat(40))
+                ]
+            );
+        }
+        #[test]
+        fn each_remote_failure_or_mismatch_suppresses_all_following_requests() {
+            for (i, error) in [
+                UNPROTECTED,
+                WRONG_HISTORY,
+                "B is not in the target history",
+                PR_NUMBER,
+                WRONG_ATTEMPT,
+                WRONG_HISTORY,
+                "workflow runtime is outside target history",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let mut responses = chain();
+                responses[i] = Value::Null;
+                let mut io = Service::new(&responses);
+                assert_eq!(observe(&mut io, false).unwrap_err().to_string(), *error);
+                assert_eq!(io.received.len(), i + 1);
+                let mut io = Service::new(&responses);
+                io.replies[i] = Err("offline".into());
+                assert_eq!(observe(&mut io, false).unwrap_err().to_string(), "offline");
+                assert_eq!(io.received.len(), i + 1);
+            }
+        }
+        #[test]
+        fn packing_passes_the_merged_pr_and_skips_both_equal_ancestry_reads() {
+            let mut p = pull();
+            p["labels"] = Value::Null;
+            p["state"] = json!("closed");
+            p["merged"] = json!(true);
+            let base = "c".repeat(40);
+            for packing in [false, true] {
+                let mut io = Service::new(&[
+                    json!({"protected":true,"commit":{"sha":base}}),
+                    p.clone(),
+                    attempt(),
+                ]);
+                let r = verify_origin(&mut io, &identity(&source()), "A-b/._P", packing, &base);
+                if packing {
+                    r.unwrap();
+                    assert_eq!(io.received.len(), 3);
+                } else {
+                    assert_eq!(r.unwrap_err().to_string(), PR_CHANGED);
+                    assert_eq!(io.received.len(), 2);
                 }
             }
         }
