@@ -32,18 +32,26 @@ fn unit_writer(owner: bool, parent: bool, child: bool, manual: bool) -> bool {
 
 // The expected repository and branch come from the installed publisher.
 // Neither is derived from the running workflow's claims.
-#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == ({
-    let reference = "refs/heads/"@ + branch@;
-    let prefix = expected@ + "/.github/workflows/"@;
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn authorized(report:bool,worker:bool,expected:Text,branch:Text,repo:Text,event:Text,
+    current:Text,git_ref:Text,protected:Text,enabled:Text)->bool {
+    let reference = "refs/heads/"@ + branch;
+    let prefix = expected + "/.github/workflows/"@;
     let parent = if report { "report-release-publish.yml@"@ } else { "cache-release-publish.yml@"@ };
-    let manual = event@ == "workflow_dispatch"@;
-    repo@ == expected@ && git_ref@ == reference
-        && protected@ == "true"@ && enabled@ == "true"@
-        && (current@ == prefix + parent + reference
-            || (worker && manual && current@ == prefix + "ci-lean-generation-compile.yml@"@ + reference))
-        && (event@ == "schedule"@ || manual || (report && event@ == "workflow_run"@)
-            || (!report && event@ == "push"@))
-})))]
+    let manual = event == "workflow_dispatch"@;
+    repo == expected && git_ref == reference
+        && protected == "true"@ && enabled == "true"@
+        && (current == prefix + parent + reference
+            || (worker && manual && current == prefix + "ci-lean-generation-compile.yml@"@ + reference))
+        && (event == "schedule"@ || manual || (report && event == "workflow_run"@)
+            || (!report && event == "push"@))
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==
+    authorized(report,worker,expected@,branch@,repo@,event@,current@,git_ref@,protected@,enabled@)
+))]
 fn check_writer(
     report: bool,
     worker: bool,
@@ -269,6 +277,8 @@ trait PlanInputs:Sized {
     spec fn formatted(n:u64)->Text;
     spec fn converted(n:u64)->Result<usize,Self::Error>;
     spec fn fault(msg:Text)->Self::Error;
+    spec fn rejected(branch:Text)->Self::Error;
+    fn denied(branch:&str)->(e:Self::Error) ensures e==Self::rejected(branch@);
     fn read(&mut self,key:&str)->(r:Result<String,Self::Error>)
         ensures (*final(self),r)==old(self).get(key@);
     fn publisher(&mut self,report:bool)->(r:Result<(),Self::Error>)
@@ -321,6 +331,7 @@ trait PlanInputs: Sized {
     fn path(dir: &Self::Folder, name: &str) -> String;
     fn decimal(n: u64) -> String;
     fn convert(n: u64) -> Result<usize, Self::Error>;
+    fn denied(branch: &str) -> Self::Error;
     fn failure(msg: &'static str) -> Self::Error;
 }
 
@@ -1049,6 +1060,59 @@ fn command<I: Command>(io: &mut I, args: &[I::Word]) -> u8 {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn writer_checks<I:PlanInputs>(io:I,report:bool,worker:bool,repo:Text,branch:Text)
+    ->(I,Result<(),I::Error>)
+{
+    match io.get("GITHUB_REPOSITORY"@) {
+        (end,Err(e))=>(end,Err(e)),
+        (a,Ok(owner))=>match a.get("GITHUB_EVENT_NAME"@) {
+            (end,Err(e))=>(end,Err(e)),
+            (b,Ok(event))=>match b.get("GITHUB_WORKFLOW_REF"@) {
+                (end,Err(e))=>(end,Err(e)),
+                (c,Ok(flow))=>match c.get("GITHUB_REF"@) {
+                    (end,Err(e))=>(end,Err(e)),
+                    (d,Ok(reference))=>match d.get("GITHUB_REF_PROTECTED"@) {
+                        (end,Err(e))=>(end,Err(e)),
+                        (f,Ok(protected))=>match f.get("STRATALINT_CACHE_WRITES"@) {
+                            (end,Err(e))=>(end,Err(e)),
+                            (end,Ok(enabled))=>(end,if authorized(report,worker,repo,branch,
+                                owner@,event@,flow@,reference@,protected@,enabled@) {
+                                Ok(())
+                            } else {Err(I::rejected(branch))}),
+                        },
+                    },
+                },
+            },
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures (*final(io),out)==writer_checks(*old(io),report,worker,repo@,branch@),
+))]
+fn writer_environment<I: PlanInputs>(
+    io: &mut I, report: bool, worker: bool, repo: &str, branch: &str,
+) -> Result<(), I::Error> {
+    if !check_writer(
+        report,
+        worker,
+        repo,
+        branch,
+        &io.read("GITHUB_REPOSITORY")?,
+        &io.read("GITHUB_EVENT_NAME")?,
+        &io.read("GITHUB_WORKFLOW_REF")?,
+        &io.read("GITHUB_REF")?,
+        &io.read("GITHUB_REF_PROTECTED")?,
+        &io.read("STRATALINT_CACHE_WRITES")?,
+    ) {
+        return Err(I::denied(branch));
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1071,34 +1135,16 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary 122bac92906136b0d2d3c98f4698834b34b6f63aa3c4d54d8ee5422dee4d7d40 Forward publisher environment reads for the requested publication type.
+    use crate::publication_policy::{BRANCH, REPO};
+
+    // verus-boundary 72560349f5e6da00f84c58b2e74d5c71c74e7e63cfd1267de79d8b00fb552bf9 Forward the installed repository, branch and selected publisher role to verified environment admission.
     pub(crate) fn check_publisher(report: bool) -> Result<()> {
-        writer_environment(report, false)
+        writer_environment(&mut Native, report, false, REPO, BRANCH)
     }
 
-    // verus-boundary cb4476ded9deb17245e2ca2ea2409ca6744794c8eb5e4eae4b69ed6bb73f8bca Forward the compiler worker's environment to the same reader.
+    // verus-boundary 50f833967c452783d5de662100a611c9214ad060a10ee98b159757bbad253aee Forward the installed repository and branch for verified compiler worker admission.
     pub(crate) fn check_compiler_worker() -> Result<()> {
-        writer_environment(false, true)
-    }
-
-    // verus-boundary cfd2b46b656db4c292c0078d3a6b1d91023140d9517793976c9a75b5b8a65ea5 Read the six Actions inputs, pass the installed policy to check_writer and translate denial into the CLI diagnostic.
-    fn writer_environment(report: bool, worker: bool) -> Result<()> {
-        use crate::publication_policy::{BRANCH, REPO};
-        if !check_writer(
-            report,
-            worker,
-            REPO,
-            BRANCH,
-            &input("GITHUB_REPOSITORY")?,
-            &input("GITHUB_EVENT_NAME")?,
-            &input("GITHUB_WORKFLOW_REF")?,
-            &input("GITHUB_REF")?,
-            &input("GITHUB_REF_PROTECTED")?,
-            &input("STRATALINT_CACHE_WRITES")?,
-        ) {
-            return Err(format!("shared cache writes require the protected {BRANCH} Release publisher").into());
-        }
-        Ok(())
+        writer_environment(&mut Native, false, true, REPO, BRANCH)
     }
 
     struct Native;
@@ -1152,6 +1198,11 @@ pub mod runtime {
         // verus-boundary 4d5118a6667dda6cf7e0bee260d2a895de18cfec85b0cd9fa7916727251d71f8 Use the checked u64 to usize conversion and preserve its native error.
         fn convert(n: u64) -> Result<usize> {
             Ok(usize::try_from(n)?)
+        }
+
+        // verus-boundary 9d952276a9f85e3c66d4a6fd33de7d6eb06cecab5a7944cbfe3fb495bcab6e81 Format the installed branch in the native protected Release publisher diagnostic.
+        fn denied(branch: &str) -> Self::Error {
+            format!("shared cache writes require the protected {branch} Release publisher").into()
         }
 
         // verus-boundary 897905e752ae455fab852935aac577ba1a60b33abeeb9d91702d0081477c52f7 Box a static diagnostic for the native CLI.
@@ -1350,6 +1401,9 @@ pub mod runtime {
             }
             fn convert(n: u64) -> Result<usize> {
                 Native::convert(n)
+            }
+            fn denied(branch: &str) -> Self::Error {
+                Native::denied(branch)
             }
             fn failure(msg: &'static str) -> Self::Error {
                 msg.into()
@@ -1825,6 +1879,82 @@ pub mod runtime {
             ]);
             io.words[2].1 = Err("refused");
             assert_eq!(invoke(&mut io, &["module-request","module-stage"]), 1);
+        }
+
+        const WRITER: [(&str, &str); 6] = [
+            ("GITHUB_REPOSITORY", "owner/project"),
+            ("GITHUB_EVENT_NAME", "push"),
+            ("GITHUB_WORKFLOW_REF", "owner/project/.github/workflows/cache-release-publish.yml@refs/heads/stable"),
+            ("GITHUB_REF", "refs/heads/stable"),
+            ("GITHUB_REF_PROTECTED", "true"),
+            ("STRATALINT_CACHE_WRITES", "true"),
+        ];
+
+        #[test]
+        fn writer_reads_each_action_input_once_before_deciding_and_propagates_the_first_error() -> Result<()> {
+            let mut io = Inputs::new(WRITER);
+            writer_environment(&mut io, false, false, "owner/project", "stable")?;
+            io.finished();
+            for i in 0..WRITER.len() {
+                let mut io = Inputs::new(WRITER);
+                io.words[0].1 = Ok("other/project");
+                io.words[i].1 = Err("input encoding");
+                let e = writer_environment(&mut io, false, false, "owner/project", "stable").unwrap_err();
+                assert_eq!(e.to_string(), "input encoding");
+                assert_eq!(io.words.len(), WRITER.len() - i - 1);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn writer_does_not_accept_repository_or_branch_from_the_workflow() {
+            let diagnostic = "shared cache writes require the protected stable Release publisher";
+            for i in 0..WRITER.len() {
+                let mut io = Inputs::new(WRITER);
+                io.words[i].1 = Ok("");
+                assert_eq!(writer_environment(&mut io, false, false, "owner/project", "stable")
+                    .unwrap_err().to_string(), diagnostic);
+                io.finished();
+            }
+            let mut io = Inputs::new(WRITER);
+            io.words[2].1 = Ok("owner/project/.github/workflows/cache-release-publish.yml@refs/heads/dev");
+            io.words[3].1 = Ok("refs/heads/dev");
+            assert_eq!(writer_environment(&mut io, false, false, "owner/project", "stable")
+                .unwrap_err().to_string(), diagnostic);
+            io.finished();
+            let mut io = Inputs::new(WRITER);
+            io.words[0].1 = Ok("other/project");
+            io.words[2].1 = Ok("other/project/.github/workflows/cache-release-publish.yml@refs/heads/stable");
+            assert_eq!(writer_environment(&mut io, false, false, "owner/project", "stable")
+                .unwrap_err().to_string(), diagnostic);
+            io.finished();
+        }
+
+        #[test]
+        fn writer_binds_publisher_and_child_workflows_to_their_original_events() {
+            let compiler = WRITER[2].1;
+            let reports = "owner/project/.github/workflows/report-release-publish.yml@refs/heads/stable";
+            let child = "owner/project/.github/workflows/ci-lean-generation-compile.yml@refs/heads/stable";
+            for (workflow, event, report, worker, expected) in [
+                (compiler, "schedule", false, false, true),
+                (compiler, "workflow_dispatch", false, false, true),
+                (compiler, "workflow_run", false, false, false),
+                (compiler, "push", false, true, true),
+                (reports, "workflow_run", true, false, true),
+                (reports, "push", true, false, false),
+                (reports, "schedule", false, false, false),
+                (child, "workflow_dispatch", false, true, true),
+                (child, "workflow_dispatch", false, false, false),
+                (child, "schedule", false, true, false),
+                (child, "push", false, true, false),
+            ] {
+                let mut io = Inputs::new(WRITER);
+                io.words[1].1 = Ok(event);
+                io.words[2].1 = Ok(workflow);
+                let result = writer_environment(&mut io, report, worker, "owner/project", "stable");
+                assert_eq!(result.is_ok(), expected, "{workflow} {event} {report} {worker}");
+                io.finished();
+            }
         }
     }
 }
