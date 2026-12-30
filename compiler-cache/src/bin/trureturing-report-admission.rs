@@ -200,8 +200,7 @@ struct Shard<S> {
     archive: S,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct CompilerShard {
     key: String,
     members: Vec<String>,
@@ -1472,6 +1471,80 @@ fn report_shard<F, S>(rows: &[Row<F>], shard: &Shard<S>, fp: &str, key: &str) ->
         && shard.asset.as_str() == expected.as_str()
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn member_present(names:Seq<String>,name:Seq<char>) -> bool {
+    exists|i:int| 0 <= i < names.len() && (#[trigger] names[i])@ == name
+}
+
+spec fn member_pair<F:TargetFields>(name:&str,r:Target<F>,c:Option<&Target<F>>,shard:CompilerShard,physical:&str)
+    -> Result<(),&'static str>
+{
+    let fail=Err("report shard member differs from the paired compiler");
+    let bytes=name.spec_bytes();
+    match c {
+        None => Err("missing paired compiler member"),
+        Some(row) => if bytes.len()==0 || !(forall|i:int| 0<=i<bytes.len() ==> #[trigger] module_byte(bytes,i)) {
+            fail
+        } else {
+            match required_text(&r.fields,"key"@) {
+                Err(e)=>Err(e),
+                Ok(k)=> if !lowercase(k.spec_bytes(),64) || !member_present(shard.members@,name@) {fail}
+                        else {match compiler_id(row) {
+                            Err(e)=>Err(e),
+                            Ok(input)=>match required_text(&r.fields,"compiler_input"@) {
+                                Err(e)=>Err(e),
+                                Ok(other)=>if physical@==row.shard@ && input@==other@ { Ok(()) } else { fail },
+                            },
+                        }},
+            }
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==member_present(names@,name@)))]
+fn includes_member(names: &[String], name: &str) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=names.len(), forall|j:int|0<=j<i ==> (#[trigger] names@[j])@!=name@,
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        if names[i].as_str() == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==member_pair(name,*target,compiler_target,*compiler_shard,physical)))]
+fn paired_member<F: TargetFields>(
+    name: &str,
+    target: &Target<F>,
+    compiler_target: Option<&Target<F>>,
+    compiler_shard: &CompilerShard,
+    physical: &str,
+) -> std::result::Result<(), &'static str> {
+    let Some(row) = compiler_target else {
+        return Err("missing paired compiler member");
+    };
+    let invalid = "report shard member differs from the paired compiler";
+    if !module_name(name)
+        || !hex(target.text("key")?, 64)
+        || !includes_member(&compiler_shard.members, name)
+    {
+        return Err(invalid);
+    }
+    let expected = row.compiler_input()?;
+    let observed = target.text("compiler_input")?;
+    if physical != row.shard.as_str() || expected != observed {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn paired_shard(
     request: &JsonRequest,
@@ -1518,20 +1591,13 @@ fn paired_shard(
         return Err("report shard differs from compiler membership or fingerprint".into());
     }
     for (name, target) in members {
-        let compiler_target = compiler
-            .targets
-            .get(name)
-            .ok_or("missing paired compiler member")?;
-        if !module_name(name)
-            || !hex(target.text("key")?, 64)
-            || !compiler_shard.members.contains(name)
-            || !bound(
-                &[physical, compiler_target.compiler_input()?],
-                &[&compiler_target.shard, target.text("compiler_input")?],
-            )
-        {
-            return Err("report shard member differs from the paired compiler".into());
-        }
+        paired_member(
+            name,
+            target,
+            compiler.targets.get(name),
+            &compiler_shard,
+            physical,
+        )?;
     }
     Ok(shard)
 }
@@ -3154,5 +3220,87 @@ mod admission_tests {
             wrong[name] = value;
             assert!(!check(wrong), "{name}");
         }
+    }
+
+    #[test]
+    fn member_lookup_precedes_spelling_and_key_checks_before_membership() {
+        let shard = CompilerShard {
+            key: "k".into(),
+            members: vec![],
+        };
+        let target: Target<JsonFields> = serde_json::from_value(json!({"shard":"s"})).unwrap();
+        let mismatch = Err("report shard member differs from the paired compiler");
+        assert_eq!(
+            paired_member("..", &target, None, &shard, "s"),
+            Err("missing paired compiler member")
+        );
+        assert_eq!(
+            paired_member("..", &target, Some(&target), &shard, "s"),
+            mismatch
+        );
+        assert_eq!(
+            paired_member("A", &target, Some(&target), &shard, "s"),
+            Err("missing or invalid report target field")
+        );
+        let valid: Target<JsonFields> =
+            serde_json::from_value(json!({"shard":"s","key":"a".repeat(64)})).unwrap();
+        assert_eq!(
+            paired_member("A", &valid, Some(&target), &shard, "s"),
+            mismatch
+        );
+    }
+
+    #[test]
+    fn member_uses_exact_name_lowercase_key_and_compiler_fallback_only() {
+        let mut shard = CompilerShard {
+            key: "k".into(),
+            members: vec!["A".into(), "1.b".into(), "1.B".into(), "1.B".into()],
+        };
+        let mut r: Target<JsonFields> =
+            serde_json::from_value(json!({"shard":"s","key":"a".repeat(64),"compiler_input":"id"}))
+                .unwrap();
+        let c: Target<JsonFields> =
+            serde_json::from_value(json!({"shard":"s","key":"id"})).unwrap();
+        let mismatch = Err("report shard member differs from the paired compiler");
+        assert_eq!(paired_member("1.B", &r, Some(&c), &shard, "s"), Ok(()));
+        assert_eq!(
+            paired_member("1.B", &r, Some(&c), &shard, "other"),
+            mismatch
+        );
+        shard.members.truncate(2);
+        assert_eq!(paired_member("1.B", &r, Some(&c), &shard, "s"), mismatch);
+        for k in ["F".repeat(64), "0".repeat(65), "0".repeat(63)] {
+            r.fields.insert("key".into(), json!(k));
+            assert_eq!(paired_member("1.b", &r, Some(&c), &shard, "s"), mismatch);
+        }
+    }
+
+    #[test]
+    fn member_compiler_input_error_precedes_report_input_and_physical_mismatch() {
+        let shard = CompilerShard {
+            key: "k".into(),
+            members: vec!["A".into()],
+        };
+        let mut r: Target<JsonFields> =
+            serde_json::from_value(json!({"shard":"s","key":"1".repeat(64)})).unwrap();
+        let mut c: Target<JsonFields> =
+            serde_json::from_value(json!({"shard":"other","compiler_input":null,"key":"old"}))
+                .unwrap();
+        assert_eq!(
+            paired_member("A", &r, Some(&c), &shard, "s"),
+            Err("invalid compiler input")
+        );
+        c.fields.insert("compiler_input".into(), json!("new"));
+        assert_eq!(
+            paired_member("A", &r, Some(&c), &shard, "s"),
+            Err("missing or invalid report target field")
+        );
+        r.fields.insert("compiler_input".into(), json!("old"));
+        assert_eq!(
+            paired_member("A", &r, Some(&c), &shard, "other"),
+            Err("report shard member differs from the paired compiler")
+        );
+        r.fields.insert("compiler_input".into(), json!("new"));
+        assert_eq!(paired_member("A", &r, Some(&c), &shard, "other"), Ok(()));
     }
 }
