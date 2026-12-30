@@ -141,6 +141,11 @@ pub(crate) mod runtime {
     trait PendingValue: Sized {
         type Fault;
         type Rows;
+
+        fn count_mut<'a,'b>(pending:&'b mut Counts<'a>,child:&str)->(r:Option<&'b mut usize>) ensures match r {Some(n)=>old(pending).deep_view().contains_key(child@) && *n==old(pending).deep_view()[child@] && final(pending).deep_view()==old(pending).deep_view().insert(child@,*final(n)),None=>!old(pending).deep_view().contains_key(child@)};
+        fn downstream<'a,'b>(reverse:&'b Reverse<'a>,key:&str)->(r:&'b [&'a str]) ensures r.deep_view()==children(reverse.deep_view(),key@);
+        fn dequeue<'a>(queue:&mut Ready<'a>)->(r:Option<&'a str>) ensures match r {Some(k)=>Self::queued(old(queue)).len()>0 && k@==Self::queued(old(queue))[0] && Self::queued(final(queue))==Self::queued(old(queue)).drop_first(), None=>Self::queued(old(queue)).len()==0};
+        fn processed(forwarded:&Forwarded<'_>)->(r:usize) ensures r==forwarded.deep_view().len();
         spec fn with_edges(&self,parents:Set<Name>)->Self;
         spec fn successors(&self)->Option<Seq<Name>>;
         spec fn appended(&self,key:Name)->Self;
@@ -255,7 +260,9 @@ pub(crate) mod runtime {
         spec fn ordered(rows:&'a Self::Rows)->Items<'a,Self>;
         spec fn remaining(it:&Self::Iter)->Items<'a,Self>;
         fn entries(rows:&'a Self::Rows)->(r:Self::Iter)
-            ensures Self::remaining(&r)==Self::ordered(rows);
+            ensures Self::remaining(&r)==Self::ordered(rows),
+                item_keys(Self::ordered(rows)).no_duplicates(),
+                item_keys(Self::ordered(rows)).to_set()==Self::table(rows).dom();
         fn next(it:&mut Self::Iter)->(r:Option<(&'a String,&'a Self)>)
             ensures match r {
                 None=>Self::remaining(old(it)).len()==0,
@@ -270,6 +277,10 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn count_mut<'a, 'b>(pending: &'b mut Counts<'a>, child: &str) -> Option<&'b mut usize>;
+        fn downstream<'a, 'b>(reverse: &'b Reverse<'a>, key: &str) -> &'b [&'a str];
+        fn dequeue<'a>(queue: &mut Ready<'a>) -> Option<&'a str>;
+        fn processed(forwarded: &Forwarded<'_>) -> usize;
         fn parents_of<'a, 'b>(seen: &'b Forwarded<'a>, dep: &str) -> Option<&'b Needed<'a>>;
         fn extend_parents<'a>(parents: &mut Needed<'a>, more: &Needed<'a>) -> ();
         fn forward<'a>(seen: &mut Forwarded<'a>, key: &'a str, parents: Needed<'a>) -> ();
@@ -329,6 +340,22 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary 59fa951ee2013b40ab13f703a5c28082a8a4d5c19a5ae12fb878c2b3f8075f28 Borrow the dependent count for one existing native map entry, exposing absence.
+        fn count_mut<'a, 'b>(pending: &'b mut Counts<'a>, child: &str) -> Option<&'b mut usize> {
+            pending.get_mut(child)
+        }
+        // verus-boundary b244b4589c9e094fa18be0acca9c45e17bc2ab09d4da67df87de304e3c47281a Expose the borrowed successor slice of a native map entry or an empty slice for absence.
+        fn downstream<'a, 'b>(reverse: &'b Reverse<'a>, key: &str) -> &'b [&'a str] {
+            reverse.get(key).map(Vec::as_slice).unwrap_or_default()
+        }
+        // verus-boundary b394532afc1aacccd0978a55e9bf15908f087642eff8ba6ae3246b03938d9708 Observe and remove the front of the original native VecDeque.
+        fn dequeue<'a>(queue: &mut Ready<'a>) -> Option<&'a str> {
+            queue.pop_front()
+        }
+        // verus-boundary ed171ba7824b87fdf827ab89a08f4dc15e26b13ebd8a8485d98db8e9a096a62e Read the number of native map keys visited by the traversal.
+        fn processed(forwarded: &Forwarded<'_>) -> usize {
+            forwarded.len()
+        }
         // verus-boundary 628f4e9b58ce62ee582067e9585144c95240b1cbf2f8a3d571e78b60156e5040 Borrow the previously forwarded parent set for the supplied key from the native map.
         fn parents_of<'a, 'b>(seen: &'b Forwarded<'a>, dep: &str) -> Option<&'b Needed<'a>> {
             seen.get(dep)
@@ -828,6 +855,139 @@ pub(crate) mod runtime {
     }
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn children(r:Incoming,k:Name)->Seq<Name> {
+        if r.contains_key(k) {r[k]} else {Seq::empty()}
+    }
+    spec fn sources_of(r:Incoming,n:Name)->Set<Name>{
+        r.dom().filter(|p:Name| r[p].to_set().contains(n))
+    }
+    spec fn sound_edges(r:Incoming,scope:Set<Name>)->bool {
+        forall|p:Name| #[trigger] r.contains_key(p) ==>
+            r[p].no_duplicates() && r[p].to_set().subset_of(scope)
+    }
+    spec fn initial_links(r:Incoming,d:Degrees,q:Seq<Name>)->bool{
+        &&& sound_edges(r,d.dom())
+        &&& forall|k:Name| #[trigger] d.contains_key(k) ==> d[k]==sources_of(r,k).len()
+        &&& q.no_duplicates()
+        &&& q.to_set()==d.dom().filter(|k:Name|d[k]==0)
+    }
+    spec fn item_keys<V:PendingValue>(items:Items<V>)->Seq<Name> {
+        items.map_values(|row:(&String,&V)|row.0@)
+    }
+
+    spec fn unindexed<V:PendingValue>(known:Set<Name>,it:Items<V>,done:Set<Name>)->bool{
+        let tail=item_keys(it);
+        tail.no_duplicates() && tail.to_set().disjoint(done) && known==tail.to_set().union(done)
+    }
+    proof fn indexing<V:PendingValue>(known:Set<Name>,it:Items<V>,done:Set<Name>)
+        requires unindexed(known,it,done), it.len()>0,
+        ensures !done.contains(it[0].0@),unindexed(known,it.drop_first(),done.insert(it[0].0@))
+    {
+        let all=item_keys(it);
+        let next=item_keys(it.drop_first());
+        vstd::assert_seqs_equal!(next,all.drop_first());
+        assert(all[0]==it[0].0@);
+        assert(all.to_set().contains(all[0]));
+        assert(!next.to_set().contains(all[0])) by {
+            if next.contains(all[0]) {
+                let j=choose|j:int| 0<=j<next.len() && next[j]==all[0];
+                assert(all[j+1]==all[0]);
+            }
+        }
+        assert(next.no_duplicates());
+        vstd::assert_sets_equal!(all.to_set(),next.to_set().insert(all[0]),x=>{
+            if all.contains(x) {
+                let j=choose|j:int| 0<=j<all.len() && all[j]==x;
+                if j>0 {assert(next[j-1]==x);}
+            } else if next.contains(x) {
+                let j=choose|j:int| 0<=j<next.len() && next[j]==x;
+                assert(all[j+1]==x);
+            }
+        });
+        vstd::assert_sets_equal!(known,next.to_set().union(done.insert(all[0])));
+    }
+
+    // The reverse map contains at most one occurrence of a child on each
+    // incoming edge. Count only distinct parent keys.
+    proof fn attached(r:Incoming,scope:Set<Name>,p:Name,key:Name)
+        requires sound_edges(r,scope),!sources_of(r,key).contains(p),
+        ensures sound_edges(connected(r,p,key),scope.insert(key)),
+            sources_of(connected(r,p,key),key)==sources_of(r,key).insert(p),
+            forall|n:Name| n!=key ==> #[trigger] sources_of(connected(r,p,key),n)==sources_of(r,n),
+    {
+        let next=connected(r,p,key);
+        assert(next[p]==children(r,p).push(key));
+        assert(!children(r,p).contains(key));
+        assert(children(r,p).no_duplicates());
+        assert(children(r,p).to_set().subset_of(scope));
+        assert(next[p].no_duplicates()) by {
+            assert forall|i:int,j:int| 0<=i<next[p].len() && 0<=j<next[p].len() && i!=j
+                implies #[trigger] next[p][i]!=#[trigger] next[p][j] by {
+                if i<children(r,p).len() {assert(children(r,p)[i]==next[p][i]);}
+                if j<children(r,p).len() {assert(children(r,p)[j]==next[p][j]);}
+            }
+        }
+        children(r,p).lemma_push_to_set_commute(key);
+        assert(next[p].to_set().subset_of(scope.insert(key)));
+        assert forall|x:Name| #[trigger] next.contains_key(x) implies
+            next[x].no_duplicates() && next[x].to_set().subset_of(scope.insert(key)) by {
+            if x!=p {assert(r.contains_key(x));}
+        }
+        vstd::assert_sets_equal!(sources_of(next,key),sources_of(r,key).insert(p));
+        assert forall|n:Name| n!=key implies #[trigger] sources_of(next,n)==sources_of(r,n) by {
+            vstd::assert_sets_equal!(sources_of(next,n),sources_of(r,n),x=>{
+                if x==p {assert(next[p].to_set().contains(n)==children(r,p).to_set().contains(n));}
+            });
+        }
+    }
+
+    proof fn counted<V:PendingValue>(known:Map<Name,V>,key:Name,deps:Seq<&str>,prior:Set<Name>,
+        r:Incoming,scope:Set<Name>,result:Incoming)
+        requires sound_edges(r,scope), sources_of(r,key)==prior,
+            reverse_edges(known,key,deps,prior,r)==Ok::<Incoming,V::Fault>(result),
+        ensures sound_edges(result,scope.insert(key)),sources_of(result,key).len()==prior.len()+deps.len(),
+            forall|n:Name| n!=key ==> #[trigger] sources_of(result,n)==sources_of(r,n),
+        decreases deps.len(),
+    {
+        if deps.len()==0 {
+            assert forall|p:Name| #[trigger] r.contains_key(p) implies
+                r[p].no_duplicates() && r[p].to_set().subset_of(scope.insert(key)) by {}
+        } else {
+            let dep=deps[0]@;
+            attached(r,scope,dep,key);
+            counted(known,key,deps.drop_first(),prior.insert(dep),connected(r,dep,key),scope.insert(key),result);
+            vstd::assert_sets_equal!(scope.insert(key).insert(key),scope.insert(key));
+        }
+    }
+
+    proof fn next_indexed<V:PendingValue>(known:Map<Name,V>,key:Name,deps:Seq<&str>,r:Incoming,d:Degrees,q:Seq<Name>,next:Incoming)
+        requires initial_links(r,d,q),!d.contains_key(key),deps.len()<=usize::MAX,
+            reverse_edges(known,key,deps,Set::empty(),r)==Ok::<Incoming,V::Fault>(next),
+        ensures initial_links(next,d.insert(key,deps.len() as usize),if deps.len()==0 {q.push(key)} else {q}),
+    {
+        vstd::assert_sets_equal!(sources_of(r,key),Set::<Name>::empty(),x=>{
+            if r.contains_key(x) {assert(r[x].to_set().subset_of(d.dom()));}
+        });
+        counted(known,key,deps,Set::empty(),r,d.dom(),next);
+        let after=d.insert(key,deps.len() as usize);
+        vstd::assert_sets_equal!(after.dom(),d.dom().insert(key));
+        assert forall|k:Name| #[trigger] after.contains_key(k) implies after[k]==sources_of(next,k).len() by {
+            if k!=key {assert(d.contains_key(k));}
+        }
+        if deps.len()==0 {
+            assert(!q.to_set().contains(key));
+            assert(!q.contains(key));
+            q.lemma_push_to_set_commute(key);
+            assert(q.push(key).no_duplicates());
+            vstd::assert_sets_equal!(q.push(key).to_set(),after.dom().filter(|n:Name|after[n]==0));
+        } else {
+            vstd::assert_sets_equal!(q.to_set(),after.dom().filter(|n:Name|after[n]==0));
+        }
+    }
+    }
+
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
         reverse_edges(V::table(units),key@,deps@,Set::empty(),old(reverse).deep_view())==
             match out {Ok(())=>Ok(final(reverse).deep_view()),Err(e)=>Err(e)},
@@ -869,6 +1029,7 @@ pub(crate) mod runtime {
     // Index every edge before entering the breadth-first loop, so even an
     // unreachable row with a malformed dependency fails before member checks.
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out matches Ok((r,d,q)) ==> initial_links(r.deep_view(),d.deep_view(),V::queued(&q)) && d.deep_view().dom()==V::table(units).dom(),
         indexed_units(V::table(units),V::ordered(units),(Map::empty(),Map::empty(),Seq::empty()))==
           match out {Ok((r,d,q))=>Ok((r.deep_view(),d.deep_view(),V::queued(&q))),Err(e)=>Err(e)},
     ))]
@@ -883,18 +1044,33 @@ pub(crate) mod runtime {
             vstd::std_specs::btree::lemma_btree_map_deepview_dom(pending);
             vstd::assert_maps_equal!(reverse.deep_view(),Incoming::empty());
             vstd::assert_maps_equal!(pending.deep_view(),Degrees::empty());
+            vstd::assert_sets_equal!(V::queued(&queue).to_set(),pending.deep_view().dom().filter(|k:Name|pending.deep_view()[k]==0));
+            vstd::assert_sets_equal!(V::table(units).dom(),item_keys(V::remaining(&it)).to_set().union(pending.deep_view().dom()));
         }
         #[cfg_attr(verus_keep_ghost,verus_spec(
-            invariant indexed_units(V::table(units),V::ordered(units),(Map::empty(),Map::empty(),Seq::empty()))==
+            invariant initial_links(reverse.deep_view(),pending.deep_view(),V::queued(&queue)),
+                unindexed(V::table(units).dom(),V::remaining(&it),pending.deep_view().dom()),
+                indexed_units(V::table(units),V::ordered(units),(Map::empty(),Map::empty(),Seq::empty()))==
                 indexed_units(V::table(units),V::remaining(&it),(reverse.deep_view(),pending.deep_view(),V::queued(&queue))),
             decreases V::remaining(&it).len(),
         ))]
         loop {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<Items<V>> = verus_exec_expr!(Ghost(V::remaining(&it)));
             let Some((key, unit)) = V::next(&mut it) else {
+                #[cfg(verus_keep_ghost)]
+                proof! {vstd::assert_sets_equal!(V::table(units).dom(),pending.deep_view().dom());}
                 return Ok((reverse, pending, queue));
             };
             let deps = names(unit.field("deps"))?;
+            #[cfg(verus_keep_ghost)]
+            let previous: Ghost<Incoming> = verus_exec_expr!(Ghost(reverse.deep_view()));
             link_unit::<V>(units, key.as_str(), &deps, &mut reverse)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                indexing(V::table(units).dom(),before@,pending.deep_view().dom());
+                next_indexed(V::table(units),key@,deps@,previous@,pending.deep_view(),V::queued(&queue),reverse.deep_view());
+            }
             if deps.len() == 0 {
                 V::enqueue(&mut queue, key.as_str());
             }
@@ -1075,35 +1251,304 @@ pub(crate) mod runtime {
         Ok(())
     }
 
-    // Traverse breadth-first in dependency order so each retained unit's
-    // list of direct successors follows the coordinator's original order.
-    #[cfg(not(verus_keep_ghost))]
-    fn collapse(units: &Rows, warm: &Rows, resume: bool, coherent: bool) -> Result<Rows> {
-        let (reverse, mut pending, mut queue) = index_units::<Value>(units)?;
-        let mut kept = Rows::new();
-        let mut forwarded = BTreeMap::<&str, BTreeSet<&str>>::new();
-        while let Some(key) = queue.pop_front() {
-            forward_unit(
-                &units[key],
-                key,
-                warm,
-                resume,
-                coherent,
-                &mut kept,
-                &mut forwarded,
-            )?;
-            for &child in reverse.get(key).into_iter().flatten() {
-                let n = pending.get_mut(child).ok_or("unknown dependent")?;
-                *n -= 1;
-                if *n == 0 {
-                    queue.push_back(child)
-                }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn positive(d:Degrees,xs:Seq<Name>)->bool {
+        xs.no_duplicates() && forall|k:Name| #[trigger] xs.to_set().contains(k) ==> d.contains_key(k) && d[k]>0
+    }
+    spec fn reduced_counts(d:Degrees,xs:Seq<Name>)->Degrees {
+        Map::new(d.dom(),|k:Name| if xs.to_set().contains(k) {(d[k]-1) as usize} else {d[k]})
+    }
+    spec fn enqueue_last(d:Degrees,q:Seq<Name>,xs:Seq<Name>)->Seq<Name>
+        decreases xs.len()
+    {
+        if xs.len()==0 {q}
+        else {
+            let prev=enqueue_last(d,q,xs.drop_last());
+            if d[xs.last()]==1 {prev.push(xs.last())} else {prev}
+        }
+    }
+    proof fn fewer(d:Degrees,q:Seq<Name>,xs:Seq<Name>,i:int)
+        requires positive(d,xs),0<=i<xs.len(),
+        ensures
+            reduced_counts(d,xs.take(i)).contains_key(xs[i]),
+            reduced_counts(d,xs.take(i))[xs[i]]==d[xs[i]],d[xs[i]]>0,
+            reduced_counts(d,xs.take(i+1))==reduced_counts(d,xs.take(i)).insert(xs[i],(d[xs[i]]-1) as usize),
+            enqueue_last(d,q,xs.take(i+1))==if d[xs[i]]==1 {
+                enqueue_last(d,q,xs.take(i)).push(xs[i])
+            } else {enqueue_last(d,q,xs.take(i))},
+    {
+        assert(xs.to_set().contains(xs[i]));
+        assert(!xs.take(i).to_set().contains(xs[i])) by {
+            if xs.take(i).contains(xs[i]) {
+                let j=choose|j:int|0<=j<i && xs.take(i)[j]==xs[i];
+                assert(xs[j]==xs[i]);
             }
         }
-        if forwarded.len() != units.len() {
-            return Err("compiler dependency cycle".into());
+        xs.lemma_take_succ_push(i);
+        xs.take(i).lemma_push_to_set_commute(xs[i]);
+        vstd::assert_maps_equal!(reduced_counts(d,xs.take(i+1)),reduced_counts(d,xs.take(i)).insert(xs[i],(d[xs[i]]-1) as usize));
+        assert(xs.take(i+1).drop_last()==xs.take(i));
+    }
+    }
+    // Keep the coordinator's FIFO order. Only the transition from one
+    // remaining prerequisite to zero appends a dependent to the queue.
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires positive(old(pending).deep_view(),xs.deep_view()),
+        ensures out.is_ok(),
+            final(pending).deep_view()==reduced_counts(old(pending).deep_view(),xs.deep_view()),
+            V::queued(final(queue))==enqueue_last(old(pending).deep_view(),V::queued(old(queue)),xs.deep_view()),
+    ))]
+    fn release_children<'a, V: PendingValue>(
+        xs: &[&'a str],
+        pending: &mut Counts<'a>,
+        queue: &mut Ready<'a>,
+    ) -> Checked<V, ()> {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_maps_equal!(pending.deep_view(),reduced_counts(pending.deep_view(),xs.deep_view().take(0)));
         }
-        Ok(kept)
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=xs.len(),positive(old(pending).deep_view(),xs.deep_view()),
+                pending.deep_view()==reduced_counts(old(pending).deep_view(),xs.deep_view().take(i as int)),
+                V::queued(queue)==enqueue_last(old(pending).deep_view(),V::queued(old(queue)),xs.deep_view().take(i as int)),
+            decreases xs.len()-i,
+        ))]
+        while i < xs.len() {
+            let child = xs[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(child@==xs.deep_view()[i as int]);
+                fewer(old(pending).deep_view(),V::queued(old(queue)),xs.deep_view(),i as int);
+            }
+            let Some(n) = V::count_mut(pending, child) else {
+                return Err(V::error("unknown dependent"));
+            };
+            *n -= 1;
+            if *n == 0 {
+                V::enqueue(queue, child);
+            }
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(xs.deep_view().take(i as int)==xs.deep_view());}
+        Ok(())
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn active_edges(r:Incoming,d:Degrees,q:Seq<Name>,done:Set<Name>)->bool {
+        &&& sound_edges(r,d.dom())
+        &&& done.subset_of(d.dom())
+        &&& forall|k:Name| #[trigger] done.contains(k) ==> d[k]==0
+        &&& forall|k:Name| #[trigger] d.contains_key(k) ==> d[k]==sources_of(r,k).difference(done).len()
+        &&& q.no_duplicates()
+        &&& q.to_set()==d.dom().filter(|k:Name|d[k]==0 && !done.contains(k))
+    }
+    proof fn initial_ready(r:Incoming,d:Degrees,q:Seq<Name>)
+        requires initial_links(r,d,q),
+        ensures active_edges(r,d,q,Set::empty()),
+    {
+        assert forall|k:Name| #[trigger] d.contains_key(k) implies d[k]==sources_of(r,k).difference(Set::empty()).len() by {
+            vstd::assert_sets_equal!(sources_of(r,k).difference(Set::empty()),sources_of(r,k));
+        }
+        vstd::assert_sets_equal!(q.to_set(),d.dom().filter(|k:Name| d[k]==0 && !Set::<Name>::empty().contains(k)));
+    }
+    proof fn queued_once(d:Degrees,q:Seq<Name>,xs:Seq<Name>)
+        requires q.no_duplicates(),xs.no_duplicates(),q.to_set().disjoint(xs.to_set()),
+        ensures
+            enqueue_last(d,q,xs).no_duplicates(),
+            enqueue_last(d,q,xs).to_set()==q.to_set().union(xs.to_set().filter(|k:Name|d[k]==1)),
+        decreases xs.len()
+    {
+        if xs.len()==0 {
+            vstd::assert_sets_equal!(q.to_set(),q.to_set().union(xs.to_set().filter(|k:Name|d[k]==1)));
+        } else {
+            let tail=xs.last();
+            let prev=xs.drop_last();
+            assert(prev.push(tail)==xs);
+            prev.lemma_push_to_set_commute(tail);
+            assert(prev.no_duplicates());
+            assert(!prev.to_set().contains(tail)) by {
+                if prev.contains(tail){
+                    let i=choose|i:int|0<=i<prev.len() && prev[i]==tail;
+                    assert(xs[i]==xs.last());
+                }
+            }
+            assert(q.to_set().disjoint(prev.to_set()));
+            queued_once(d,q,prev);
+            let before=enqueue_last(d,q,prev);
+            if d[tail]==1 {
+                assert(!before.to_set().contains(tail));
+                assert(!before.contains(tail));
+                assert(before.push(tail).no_duplicates());
+                before.lemma_push_to_set_commute(tail);
+            }
+            vstd::assert_sets_equal!(enqueue_last(d,q,xs).to_set(),q.to_set().union(xs.to_set().filter(|k:Name|d[k]==1)));
+        }
+    }
+    proof fn pop_names(q:Seq<Name>)
+        requires q.no_duplicates(),q.len()>0,
+        ensures q.drop_first().no_duplicates(),q.to_set().contains(q[0]),
+            q.drop_first().to_set()==q.to_set().remove(q[0]),
+    {
+        let next=q.drop_first();
+        assert(!next.to_set().contains(q[0])) by {
+            if next.contains(q[0]){
+                let i=choose|i:int|0<=i<next.len() && next[i]==q[0];
+                assert(q[i+1]==q[0]);
+            }
+        }
+        vstd::assert_sets_equal!(next.to_set(),q.to_set().remove(q[0]),k=>{
+            if next.contains(k) {
+                let j=choose|j:int|0<=j<next.len() && next[j]==k;
+                assert(q[j+1]==k);
+            } else if q.contains(k) {
+                let j=choose|j:int|0<=j<q.len() && q[j]==k;
+                if j>0 {assert(next[j-1]==k);}
+            }
+        });
+    }
+    proof fn next_ready(r:Incoming,d:Degrees,q:Seq<Name>,done:Set<Name>)
+        requires active_edges(r,d,q,done),q.len()>0,
+        ensures
+            d.contains_key(q[0]),!done.contains(q[0]),
+            positive(d,children(r,q[0])),
+            active_edges(r,reduced_counts(d,children(r,q[0])),
+                enqueue_last(d,q.drop_first(),children(r,q[0])),done.insert(q[0])),
+            d.dom().difference(done.insert(q[0])).len()<d.dom().difference(done).len(),
+    {
+        pop_names(q);
+        let key=q[0];
+        let xs=children(r,key);
+        let tail=q.drop_first();
+        let after=reduced_counts(d,xs);
+        let visited=done.insert(key);
+        visit_decreases(d.dom(),done,key);
+        assert(xs.to_set().subset_of(d.dom()));
+        assert(xs.no_duplicates());
+        assert forall|n:Name| #[trigger] xs.to_set().contains(n) implies d.contains_key(n) && d[n]>0 by {
+            assert(sources_of(r,n).difference(done).contains(key));
+            assert(sources_of(r,n).difference(done).len()>0);
+        }
+        assert(tail.to_set().disjoint(xs.to_set()));
+        queued_once(d,tail,xs);
+        assert(after.dom()==d.dom());
+        assert forall|n:Name| #[trigger] after.contains_key(n) implies after[n]==sources_of(r,n).difference(visited).len() by {
+            let old=sources_of(r,n).difference(done);
+            assert(d.contains_key(n));
+            assert(old.contains(key)==xs.to_set().contains(n));
+            vstd::assert_sets_equal!(sources_of(r,n).difference(visited),old.remove(key));
+        }
+        assert forall|n:Name| #[trigger] visited.contains(n) implies after[n]==0 by {
+            assert(d[n]==0);assert(!xs.to_set().contains(n));
+        }
+        vstd::assert_sets_equal!(enqueue_last(d,tail,xs).to_set(),
+            after.dom().filter(|k:Name|after[k]==0 && !visited.contains(k)),k=>{
+                if xs.to_set().contains(k) {assert(d[k]>0);assert(!visited.contains(k));}
+            });
+    }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    // The budget is ghost-only: every pop consumes one previously unseen
+    // unit. An empty queue before all units have been seen is the original
+    // cycle error, even if malformed members remain in that cycle.
+    spec fn drain<V:PendingValue>(known:Map<Name,V>,warm:Map<Name,V>,resume:bool,coherent:bool,links:Links,state:Retained<V>,left:nat)
+        ->Result<Map<Name,V>,V::Fault> decreases left
+    {
+        let (r,d,q)=links;
+        if q.len()==0 || left==0 {
+            if state.1.len()!=known.len() {Err(V::message("compiler dependency cycle"@))} else {Ok(state.0)}
+        } else {
+            let key=q[0];
+            let xs=children(r,key);
+            match reduced(&known[key],key,warm,resume,coherent,state) {
+                Err(e)=>Err(e),
+                Ok(next)=>drain(known,warm,resume,coherent,
+                    (r,reduced_counts(d,xs),enqueue_last(d,q.drop_first(),xs)),next,(left-1) as nat),
+            }
+        }
+    }
+    spec fn collapsed<'a,V:Entries<'a>>(units:&'a V::Rows,warm:&V::Rows,resume:bool,coherent:bool)
+        ->Result<Map<Name,V>,V::Fault>
+    {
+        let known=V::table(units);
+        match indexed_units(known,V::ordered(units),(Map::empty(),Map::empty(),Seq::empty())) {
+            Err(e)=>Err(e),
+            Ok(links)=>drain(known,V::table(warm),resume,coherent,links,(Map::empty(),Map::empty()),known.len()),
+        }
+    }
+    proof fn consumed_key<V:PendingValue>(unit:&V,key:Name,warm:Map<Name,V>,resume:bool,coherent:bool,prev:Retained<V>,next:Retained<V>)
+        requires reduced(unit,key,warm,resume,coherent,prev)==Ok::<Retained<V>,V::Fault>(next),
+        ensures next.1.dom()==prev.1.dom().insert(key),
+    {
+        vstd::assert_sets_equal!(next.1.dom(),prev.1.dom().insert(key));
+    }
+    }
+
+    // Traverse breadth-first in dependency order so each retained unit's
+    // list of direct successors follows the coordinator's original order.
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        collapsed::<V>(units,warm,resume,coherent)==match out {Ok(rows)=>Ok(V::table(&rows)),Err(e)=>Err(e)},
+    ))]
+    fn collapse<'a, V: Entries<'a>>(
+        units: &'a V::Rows,
+        warm: &V::Rows,
+        resume: bool,
+        coherent: bool,
+    ) -> Checked<V, V::Rows> {
+        let (reverse, mut pending, mut queue) = index_units::<V>(units)?;
+        let mut kept = V::new_map();
+        let mut forwarded = Forwarded::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(forwarded);
+            vstd::assert_maps_equal!(forwarded.deep_view(),Bypass::empty());
+            initial_ready(reverse.deep_view(),pending.deep_view(),V::queued(&queue));
+            vstd::assert_sets_equal!(V::table(units).dom().difference(forwarded.deep_view().dom()),V::table(units).dom());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant
+                pending.deep_view().dom()==V::table(units).dom(),
+                active_edges(reverse.deep_view(),pending.deep_view(),V::queued(&queue),forwarded.deep_view().dom()),
+                collapsed::<V>(units,warm,resume,coherent)==drain(V::table(units),V::table(warm),resume,coherent,
+                    (reverse.deep_view(),pending.deep_view(),V::queued(&queue)),
+                    (V::table(&kept),forwarded.deep_view()),V::table(units).dom().difference(forwarded.deep_view().dom()).len()),
+            decreases V::table(units).dom().difference(forwarded.deep_view().dom()).len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<(Seq<Name>, Degrees, Retained<V>)> = verus_exec_expr!(Ghost((
+                V::queued(&queue),
+                pending.deep_view(),
+                (V::table(&kept), forwarded.deep_view())
+            )));
+            let Some(key) = V::dequeue(&mut queue) else {
+                if V::processed(&forwarded) != V::length(units) {
+                    return Err(V::error("compiler dependency cycle"));
+                }
+                return Ok(kept);
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                next_ready(reverse.deep_view(),pending.deep_view(),before@.0,forwarded.deep_view().dom());
+                assert(V::table(units).contains_key(key@));
+                assert(V::table(units).dom().difference(forwarded.deep_view().dom()).len()>0);
+            }
+            let unit = V::indexed(units, key);
+            forward_unit(unit, key, warm, resume, coherent, &mut kept, &mut forwarded)?;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                consumed_key(unit,key@,V::table(warm),resume,coherent,before@.2,(V::table(&kept),forwarded.deep_view()));
+                let left=V::table(units).dom().difference(before@.2.1.dom());
+                vstd::assert_sets_equal!(V::table(units).dom().difference(forwarded.deep_view().dom()),left.remove(key@));
+                assert(left.contains(key@));
+            }
+            release_children::<V>(V::downstream(&reverse, key), &mut pending, &mut queue)?;
+        }
     }
 
     #[cfg(verus_keep_ghost)]
@@ -1712,7 +2157,7 @@ pub(crate) mod runtime {
             .map(rows)
             .transpose()?
             .unwrap_or(&empty);
-        let remaining = collapse(units, &warm, resume, coherent)?;
+        let remaining = collapse::<Value>(units, &warm, resume, coherent)?;
         let mut pending = schedule(&plan, &remaining, &splits, &complete)?;
         if let Some(receipts) = receipts {
             pending["receipts"] = receipts;
@@ -2513,19 +2958,20 @@ pub(crate) mod runtime {
                 "z":{"members":["Z"],"deps":["a"]}});
             let warm = json!({"B":"x","B2":"x","C":"y"});
             let units = rows(&graph).unwrap();
-            let result = collapse(units, rows(&warm).unwrap(), true, false).unwrap();
+            let result = collapse::<Value>(units, rows(&warm).unwrap(), true, false).unwrap();
             assert_eq!(result.len(), 3);
             assert_eq!(result["a"]["next"], json!(["z", "d"]));
             assert_eq!(result["d"]["deps"], json!(["a"]));
             assert_eq!(result["d"]["next"], json!([]));
             for (resume, coherent) in [(true, true), (false, false)] {
-                let result = collapse(units, rows(&warm).unwrap(), resume, coherent).unwrap();
+                let result =
+                    collapse::<Value>(units, rows(&warm).unwrap(), resume, coherent).unwrap();
                 assert_eq!(result.len(), 5);
                 assert_eq!(result["a"]["next"], json!(["b", "c", "z"]));
                 assert_eq!(result["d"]["deps"], json!(["b", "c"]));
             }
             let partial = json!({"B":"x","C":"y"});
-            let kept = collapse(units, rows(&partial).unwrap(), true, false).unwrap();
+            let kept = collapse::<Value>(units, rows(&partial).unwrap(), true, false).unwrap();
             assert!(kept.contains_key("b"));
             assert_eq!(kept["d"]["deps"], json!(["a", "b"]));
         }
@@ -2554,7 +3000,49 @@ pub(crate) mod runtime {
             let units = json!({"a":{"members":["A"],"deps":[]},"b":{"members":["B"],"deps":["a"]}});
             let warm = json!({"A":"x","B":"y"});
             assert!(
-                collapse(rows(&units).unwrap(), rows(&warm).unwrap(), true, false)
+                collapse::<Value>(rows(&units).unwrap(), rows(&warm).unwrap(), true, false)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        #[test]
+        fn collapse_waits_for_every_parent_before_enqueuing_once() {
+            let units = json!({
+                "a":{"members":["A"],"deps":[]},
+                "b":{"members":["B"],"deps":["a","c"]},
+                "c":{"members":["C"],"deps":[]},
+                "d":{"members":["D"],"deps":["a"]},
+                "e":{"members":["E"],"deps":["b","d"]},
+            });
+            let input = rows(&units).unwrap();
+            let (reverse, mut counts, mut queue) = index_units::<Value>(input).unwrap();
+            assert_eq!(queue, ["a", "c"]);
+            assert_eq!(reverse["a"], ["b", "d"]);
+            assert_eq!(counts["b"], 2);
+            let out = collapse::<Value>(input, &Rows::new(), false, false).unwrap();
+            assert_eq!(out["a"]["next"], json!(["d", "b"]));
+            assert_eq!(out["c"]["next"], json!(["b"]));
+            assert_eq!(out["e"]["deps"], json!(["b", "d"]));
+            for (unit, expected) in [
+                ("a", vec!["c", "d"]),
+                ("c", vec!["d", "b"]),
+                ("d", vec!["b"]),
+                ("b", vec!["e"]),
+                ("e", vec![]),
+            ] {
+                assert_eq!(Value::dequeue(&mut queue), Some(unit));
+                release_children::<Value>(
+                    Value::downstream(&reverse, unit),
+                    &mut counts,
+                    &mut queue,
+                )
+                .unwrap();
+                assert_eq!(queue, expected);
+            }
+            assert!(counts.values().all(|&d| d == 0));
+            assert!(
+                collapse::<Value>(&Rows::new(), &Rows::new(), true, false)
                     .unwrap()
                     .is_empty()
             );
@@ -2563,7 +3051,7 @@ pub(crate) mod runtime {
         #[test]
         fn collapse_rejects_bad_edges_before_empty_members_and_unprocessed_cycles() {
             let check = |v: Value| {
-                collapse(rows(&v).unwrap(), &Rows::new(), true, false)
+                collapse::<Value>(rows(&v).unwrap(), &Rows::new(), true, false)
                     .unwrap_err()
                     .to_string()
             };
@@ -2861,7 +3349,8 @@ pub(crate) mod runtime {
                 (true, true, false),
             ] {
                 let remaining =
-                    collapse(rows(&dag).unwrap(), rows(&warm).unwrap(), resume, coherent).unwrap();
+                    collapse::<Value>(rows(&dag).unwrap(), rows(&warm).unwrap(), resume, coherent)
+                        .unwrap();
                 assert_eq!(!remaining.contains_key("b"), omitted);
                 let out = schedule(&plan, &remaining, &splits, rows(&done).unwrap()).unwrap();
                 if omitted {
