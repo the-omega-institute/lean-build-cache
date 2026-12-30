@@ -413,6 +413,60 @@ fn start<S: Setup>(s: &mut S, missed: Option<String>) -> Checked<S, Start<S::Dir
     })
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Document:Sized{
+    spec fn absent()->Self;
+    fn null()->(v:Self) ensures v==Self::absent();
+}
+trait Inputs<V:Document>:Setup{
+    type Interface;
+    spec fn target_result(self)->(Self,Checked<Self,(V,Self::Interface)>);
+    spec fn baseline_result(self,kind:Text)->(Self,Checked<Self,Option<Vec<u8>>>);
+    spec fn decoded(data:Seq<u8>)->Checked<Self,V>;
+    fn targets(&mut self)->(r:Checked<Self,(V,Self::Interface)>) ensures (*final(self),r)==old(self).target_result();
+    fn base(&mut self,kind:&str)->(r:Checked<Self,Option<Vec<u8>>>) ensures (*final(self),r)==old(self).baseline_result(kind@);
+    fn decode(data:&[u8])->(r:Checked<Self,V>) ensures r==Self::decoded(data@);
+}
+spec fn inputs<S:Inputs<V>,V:Document>(s:S)->(S,Checked<S,(V,S::Interface,V)>){
+    let (s,targets)=s.target_result();
+    match targets{
+        Err(e)=>(s,Err(e)),
+        Ok((keys,interface))=>{
+            let (s,raw)=s.baseline_result("compiler"@);
+            (s,match raw{
+                Err(e)=>Err(e),
+                Ok(None)=>Ok((keys,interface,V::absent())),
+                Ok(Some(bytes))=>match S::decoded(bytes@){
+                    Err(e)=>Err(e),
+                    Ok(base)=>Ok((keys,interface,base))
+                }
+            })
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Document: Sized {
+    fn null() -> Self;
+}
+#[cfg(not(verus_keep_ghost))]
+trait Inputs<V: Document>: Setup {
+    type Interface;
+    fn targets(&mut self) -> Checked<Self, (V, Self::Interface)>;
+    fn base(&mut self, kind: &str) -> Checked<Self, Option<Vec<u8>>>;
+    fn decode(data: &[u8]) -> Checked<Self, V>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(s),r)==inputs::<S,V>(*old(s))))]
+fn read_inputs<S: Inputs<V>, V: Document>(s: &mut S) -> Checked<S, (V, S::Interface, V)> {
+    let (keys, interface) = s.targets()?;
+    let base = match s.base("compiler")? {
+        Some(bytes) => S::decode(bytes.as_slice())?,
+        None => V::null(),
+    };
+    Ok((keys, interface, base))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -462,6 +516,28 @@ pub(crate) mod runtime {
         }
     }
 
+    impl Document for Value {
+        // verus-boundary 02bab0e33ed90c195a36e32c67c5e23d98ddc9b77b03a601aafd35bf9d2aadfa Construct the native null sentinel used when no baseline is available.
+        fn null() -> Self {
+            Value::Null
+        }
+    }
+    impl Inputs<Value> for Native {
+        type Interface = PathBuf;
+        // verus-boundary 9276ef9262e4fbc8ef48db4d9f89dff1c2235590aa8077a14d41b40948863cd7 Forward both the target document and the checkout interface path unchanged.
+        fn targets(&mut self) -> Result<(Value, PathBuf)> {
+            crate::compiler_keys::runtime::checkout_targets()
+        }
+        // verus-boundary 8b357dbef0b4335bb6c0c2a70c2b0a4063c6092d1f8f1a65fe2a8deb189828e3 Send the single requested kind to the existing baseline reader as an OS string.
+        fn base(&mut self, kind: &str) -> Result<Option<Vec<u8>>> {
+            baseline(&[kind.into()])
+        }
+        // verus-boundary 84ef66c2cbaa453129f5f4ac960c714da3d30187e371ee9705ebc9999c010ca8 Deserialize all supplied baseline bytes with the original serde_json decoder.
+        fn decode(data: &[u8]) -> Result<Value> {
+            Ok(serde_json::from_slice(data)?)
+        }
+    }
+
     fn checkout(missed: Option<String>) -> Result<Value> {
         let Start {
             capacity,
@@ -471,11 +547,7 @@ pub(crate) mod runtime {
             mathlib,
             version,
         } = start(&mut Native, missed)?;
-        let (mut keys, interface) = crate::compiler_keys::runtime::checkout_targets()?;
-        let base = match baseline(&["compiler".into()])? {
-            Some(bytes) => serde_json::from_slice(&bytes)?,
-            None => Value::Null,
-        };
+        let (mut keys, interface, base) = read_inputs::<_, Value>(&mut Native)?;
         // A successful empty lookup is part of the saved plan. A failed
         // lookup must leave the plan independent of all historical rows.
         let legacy = if needs_history(
@@ -693,6 +765,8 @@ pub(crate) mod runtime {
         struct Host {
             calls: Vec<&'static str>,
             fail: Option<&'static str>,
+            keys: Value,
+            baseline: Option<Vec<u8>>,
             lock: Option<(String, String)>,
         }
         impl Host {
@@ -700,6 +774,8 @@ pub(crate) mod runtime {
                 Self {
                     calls: vec![],
                     fail: None,
+                    keys: json!({"targets":{"A":{}},"modules":{"A":"m"},"environment":"env"}),
+                    baseline: None,
                     lock: Some(("lib".into(), "rev".into())),
                 }
             }
@@ -779,6 +855,59 @@ pub(crate) mod runtime {
                     "missing mathlib manifest"
                 );
                 assert_eq!(h.calls, sequence);
+            }
+        }
+        impl Inputs<Value> for Host {
+            type Interface = String;
+            fn targets(&mut self) -> Result<(Value, String)> {
+                self.step("targets")?;
+                Ok((self.keys.clone(), "interface path".into()))
+            }
+            fn base(&mut self, kind: &str) -> Result<Option<Vec<u8>>> {
+                assert_eq!(kind, "compiler");
+                self.step("base")?;
+                Ok(self.baseline.clone())
+            }
+            fn decode(data: &[u8]) -> Result<Value> {
+                Native::decode(data)
+            }
+        }
+        #[test]
+        fn checkout_reads_targets_before_the_compiler_baseline_and_preserves_the_interface() {
+            let mut h = Host::new();
+            h.keys = json!({"targets":{"X":1},"environment":"a"});
+            for (raw, want) in [
+                (None, Value::Null),
+                (Some(b"null".to_vec()), Value::Null),
+                (
+                    Some(br#"{"version":"v1"}"#.to_vec()),
+                    json!({"version":"v1"}),
+                ),
+            ] {
+                h.baseline = raw;
+                h.calls.clear();
+                let (keys, path, base) = read_inputs(&mut h).unwrap();
+                assert_eq!(h.calls, ["targets", "base"]);
+                assert_eq!(keys, h.keys);
+                assert_eq!(path, "interface path");
+                assert_eq!(base, want);
+            }
+        }
+        #[test]
+        fn checkout_propagates_target_baseline_and_decode_failures_in_order() {
+            let mut h = Host::new();
+            h.baseline = Some(b"{}".to_vec());
+            for (step, n) in [("targets", 1), ("base", 2)] {
+                h.calls.clear();
+                h.fail = Some(step);
+                assert_eq!(read_inputs(&mut h).unwrap_err().to_string(), step);
+                assert_eq!(h.calls, ["targets", "base"][..n]);
+            }
+            h.fail = None;
+            for bytes in [vec![], b"{} trailing".to_vec(), vec![255]] {
+                h.baseline = Some(bytes);
+                let e = read_inputs(&mut h).unwrap_err();
+                assert!(e.downcast_ref::<serde_json::Error>().is_some(), "{e}");
             }
         }
     }
