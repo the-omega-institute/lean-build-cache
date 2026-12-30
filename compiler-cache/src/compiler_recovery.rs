@@ -671,14 +671,14 @@ type Targets = Map<Seq<char>,Seq<u8>>;
 trait Inputs:Catalog {
     spec fn object(&self)->bool;
     fn is_map(&self)->(out:bool) ensures out==self.object();
-    fn none(cold:&Cold)->(yes:bool) ensures yes==(Self::keys(cold).dom()==Set::<Seq<char>>::empty());
+    fn none(cold:&Cold)->(yes:bool) ensures yes==(Self::targets(cold).dom()==Set::<Seq<char>>::empty());
     spec fn list(&self)->Option<&[Self]>;
-    spec fn keys(cold:&Cold)->Targets;
+    spec fn targets(cold:&Cold)->Targets;
     fn array(&self)->(xs:Option<&[Self]>) ensures xs==self.list();
-    fn start_cold<'a>()->(cold:Cold<'a>) ensures Self::keys(&cold)==Targets::empty();
+    fn start_cold<'a>()->(cold:Cold<'a>) ensures Self::targets(&cold)==Targets::empty();
     fn add<'a>(cold:&mut Cold<'a>,name:&str,key:&'a str)->(duplicate:bool)
-        ensures duplicate==Self::keys(old(cold)).contains_key(name@),
-            Self::keys(final(cold))==Self::keys(old(cold)).insert(name@,key.spec_bytes());
+        ensures duplicate==Self::targets(old(cold)).contains_key(name@),
+            Self::targets(final(cold))==Self::targets(old(cold)).insert(name@,key.spec_bytes());
 }
 spec fn requested<V:Inputs>(plan:&V, members:Seq<V>,cold:Targets)->(Targets,Decoded<V,()>)
     decreases members.len()
@@ -723,7 +723,7 @@ trait Inputs: Catalog {
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    (V::keys(final(cold)),out)==requested(plan,members@,V::keys(old(cold))),
+    (V::targets(final(cold)),out)==requested(plan,members@,V::targets(old(cold))),
 ))]
 fn add_inputs<'a, V: Inputs>(plan: &'a V, members: &[V], cold: &mut Cold<'a>) -> Decoded<V, ()> {
     let mut i = 0;
@@ -731,7 +731,7 @@ fn add_inputs<'a, V: Inputs>(plan: &'a V, members: &[V], cold: &mut Cold<'a>) ->
     proof! {assert(members@.skip(0)==members@);}
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant i<=members.len(),
-          requested(plan,members@.skip(i as int),V::keys(cold))==requested(plan,members@,V::keys(old(cold))),
+          requested(plan,members@.skip(i as int),V::targets(cold))==requested(plan,members@,V::targets(old(cold))),
         decreases members.len()-i,
     ))]
     while i < members.len() {
@@ -760,7 +760,7 @@ fn add_inputs<'a, V: Inputs>(plan: &'a V, members: &[V], cold: &mut Cold<'a>) ->
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    (match out{Err(e)=>Err(e),Ok(cold)=>Ok(V::keys(&cold))})==
+    (match out{Err(e)=>Err(e),Ok(cold)=>Ok(V::targets(&cold))})==
     match schedule.field("units"@).entries(){
         None=>Err(V::message("invalid compiler schedule"@)),
         Some(items)=>requested_units(plan,items,Targets::empty())
@@ -776,7 +776,7 @@ fn cold_inputs<'a, 's, V: Inputs + CatalogIter<'s>>(
     };
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant schedule.field("units"@).entries() is Some,
-          requested_units(plan,V::remaining(&units),V::keys(&cold))==
+          requested_units(plan,V::remaining(&units),V::targets(&cold))==
           requested_units(plan,schedule.field("units"@).entries().unwrap(),Targets::empty()),
         decreases V::remaining(&units).len(),
     ))]
@@ -820,7 +820,7 @@ spec fn current_inputs<'a,'s,V:Inputs+CatalogIter<'s>>(plan:&'a V,schedule:&'s V
         Ok(Some((env,keys)))=>match out {
             Err(e)=>load.ensures((),Err::<S,V::Fault>(e)),
             Ok(None)=>false,
-            Ok(Some((mathlib,cold,sources)))=>mathlib==env && V::keys(&cold)==keys &&
+            Ok(Some((mathlib,cold,sources)))=>mathlib==env && V::targets(&cold)==keys &&
                 load.ensures((),Ok::<S,V::Fault>(sources))
         }
     },
@@ -913,8 +913,8 @@ trait Owners:Inputs {
     spec fn replaced(&self,name:Seq<char>,owner:Seq<char>)->Self;
     spec fn seen(taken:&Taken)->Set<Seq<char>>;
     fn wanted<'a>(cold:&Cold<'a>,name:&String)->(s:Option<&'a str>)
-        ensures (s is Some)==Self::keys(cold).contains_key(name@),
-            s is Some ==> s.unwrap().spec_bytes()==Self::keys(cold)[name@];
+        ensures (s is Some)==Self::targets(cold).contains_key(name@),
+            s is Some ==> s.unwrap().spec_bytes()==Self::targets(cold)[name@];
     fn previous<'a>(&'a self,name:&String)->(v:&'a Self) ensures v==self.prior(name@);
     fn taken(taken:&Taken,name:&String)->(b:bool) ensures b==Self::seen(taken).contains(name@);
     fn remember(taken:&mut Taken,name:&String)
@@ -975,7 +975,7 @@ trait Owners: Inputs {
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    (state(final(claims)),out)==accept(name@,input,V::keys(cold),coherent,owner@,state(old(claims))),
+    (state(final(claims)),out)==accept(name@,input,V::targets(cold),coherent,owner@,state(old(claims))),
 ))]
 fn claim_member<V: Owners>(
     name: &String,
@@ -1016,7 +1016,7 @@ fn claim_member<V: Owners>(
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
     (state(final(claims)),out)==match (if coherent {unit.field("inputs"@)}else{unit}).entries(){
         None=>(state(old(claims)),Err(V::message("invalid checkpoint inputs"@))),
-        Some(items)=>claim_entries(items,V::keys(cold),coherent,owner@,state(old(claims)),false),
+        Some(items)=>claim_entries(items,V::targets(cold),coherent,owner@,state(old(claims)),false),
     },
 ))]
 fn claim_members<'a, V: Owners + CatalogIter<'a>>(
@@ -1038,8 +1038,8 @@ fn claim_members<'a, V: Owners + CatalogIter<'a>>(
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant inputs.entries() is Some,
           inputs==if coherent {unit.field("inputs"@)}else{unit},
-          claim_entries(V::remaining(&it),V::keys(cold),coherent,owner@,state(claims),used)==
-          claim_entries(inputs.entries().unwrap(),V::keys(cold),coherent,owner@,state(old(claims)),false),
+          claim_entries(V::remaining(&it),V::targets(cold),coherent,owner@,state(claims),used)==
+          claim_entries(inputs.entries().unwrap(),V::targets(cold),coherent,owner@,state(old(claims)),false),
         decreases V::remaining(&it).len(),
     ))]
     loop {
@@ -1048,6 +1048,222 @@ fn claim_members<'a, V: Owners + CatalogIter<'a>>(
         };
         let took = claim_member(name, input, cold, coherent, owner, claims)?;
         used = used || took;
+    }
+}
+
+type Cache = std::collections::BTreeMap<String, String>;
+type ArchiveIter<'a, V> = std::collections::btree_map::Iter<'a, String, V>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Store:Listing {
+    spec fn listing(rows:&Archives<Self>)->Entries<'_,Self>;
+    spec fn unread<'a>(it:&ArchiveIter<'a,Self>)->Entries<'a,Self>;
+    spec fn cached(cache:&Cache)->Map<Seq<char>,Seq<char>>;
+    fn iter_archives<'a>(rows:&'a Archives<Self>)->(it:ArchiveIter<'a,Self>)
+        ensures Self::unread(&it)==Self::listing(rows);
+    fn next_archive<'a>(it:&mut ArchiveIter<'a,Self>)->(v:Option<(&'a String,&'a Self)>)
+        ensures match v {
+            None=>Self::unread(old(it)).len()==0,
+            Some(row)=>Self::unread(old(it)).len()>0 && Self::unread(old(it))[0]==row &&
+                Self::unread(final(it))==Self::unread(old(it)).drop_first()
+        };
+    fn empty_cache()->(cache:Cache) ensures Self::cached(&cache)==Map::<Seq<char>,Seq<char>>::empty();
+    fn insert(cache:&mut Cache,id:&String,sha:&str)
+        ensures Self::cached(final(cache))==Self::cached(old(cache)).insert(id@,sha@);
+}
+
+spec fn usable<V:Store>(items:Entries<V>,cache:Map<Seq<char>,Seq<char>>)->Map<Seq<char>,Seq<char>>
+    decreases items.len()
+{
+    if items.len()==0 {cache}
+    else{
+        let (id,row)=items[0];
+        let digest=row.checksum();
+        usable(items.drop_first(),
+            if digest is Some && digest_bytes(digest.unwrap().spec_bytes()) && row.length()>0 {
+                cache.insert(id@,digest.unwrap()@)
+            } else {cache})
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Store: Listing {
+    fn iter_archives<'a>(rows: &'a Archives<Self>) -> ArchiveIter<'a, Self>;
+    fn next_archive<'a>(it: &mut ArchiveIter<'a, Self>) -> Option<(&'a String, &'a Self)>;
+    fn empty_cache() -> Cache;
+    fn insert(cache: &mut Cache, id: &String, sha: &str);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    V::cached(&out)==usable(V::listing(archives),Map::empty()),
+))]
+fn available<V: Store>(archives: &Archives<V>) -> Cache {
+    let mut cache = V::empty_cache();
+    let mut it = V::iter_archives(archives);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant usable(V::unread(&it),V::cached(&cache))==usable(V::listing(archives),Map::empty()),
+        decreases V::unread(&it).len(),
+    ))]
+    loop {
+        let Some((id, row)) = V::next_archive(&mut it) else {
+            return cache;
+        };
+        let (_, sha, size) = row.fields();
+        if let Some(sha) = sha {
+            if lowercase_hex(sha.as_bytes(), 64) && size > 0 {
+                V::insert(&mut cache, id, sha);
+            }
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Pick=(String,(String,String));
+trait Receipt:Store+Owners {
+    type Choices;
+    spec fn asset_name(key:Seq<char>)->Seq<char>;
+    spec fn owner_name(version:Seq<char>,asset:Seq<char>)->Seq<char>;
+    spec fn lookup(archives:&Archives<Self>,id:Seq<char>)->&Self;
+    spec fn serialized(&self,asset:Seq<char>,key:Seq<char>,members:&Self)->Self;
+    spec fn addressed(self,id:Seq<char>)->Self;
+    spec fn recorded(&self,owner:Seq<char>,row:Self)->Self;
+    spec fn selected(dag:&Self,cache:&Cache)->Decoded<Self,Seq<Pick>>;
+    spec fn ordered_choices(it:&Self::Choices)->Seq<Pick>;
+
+    fn labels(version:&str,key:&String)->(r:(String,String))
+        ensures r.0@==Self::asset_name(key@),r.1@==Self::owner_name(version@,r.0@);
+    fn archive<'a>(archives:&'a Archives<Self>,id:&String)->(row:&'a Self)
+        ensures row==Self::lookup(archives,id@);
+    fn receipt(&self,asset:String,key:String,members:&Self)->(r:Self)
+        ensures r==self.serialized(asset@,key@,members);
+    fn add_id(self,id:String)->(r:Self)
+        ensures r==self.addressed(id@);
+    fn record_row(&mut self,owner:&String,row:Self)
+        ensures *final(self)==old(self).recorded(owner@,row);
+    fn choices(dag:&Self,cache:&Cache)->(result:Decoded<Self,Self::Choices>)
+        ensures Self::selected(dag,cache)==match result{Err(e)=>Err(e),Ok(it)=>Ok(Self::ordered_choices(&it))};
+    fn chosen(it:&mut Self::Choices)->(r:Option<Pick>)
+        ensures match r{
+            None=>Self::ordered_choices(old(it)).len()==0,
+            Some(k)=>Self::ordered_choices(old(it)).len()>0 && Self::ordered_choices(old(it))[0]==k &&
+                Self::ordered_choices(final(it))==Self::ordered_choices(old(it)).drop_first()
+        };
+}
+
+spec fn adopt<'a,V:Receipt+CatalogIter<'a>>(catalog:&'a V,dag:&V,key:&String,id:&String,archives:&Archives<V>,
+    cold:Targets,coherent:bool,s:Saved<V>)->(Saved<V>,Decoded<V,()>){
+    let archive=V::lookup(archives,id@);
+    match archive.field("version"@).text(){
+        None=>(s,Err(V::message("missing compiler version"@))),
+        Some(version)=>{
+            let asset=V::asset_name(key@);
+            let owner=V::owner_name(version@,asset);
+            let unit=catalog.field("units"@).field(key@);
+            match (if coherent{unit.field("inputs"@)}else{unit}).entries(){
+                None=>(s,Err(V::message("invalid checkpoint inputs"@))),
+                Some(items)=>match claim_entries(items,cold,coherent,owner,s,false){
+                    (next,Err(e))=>(next,Err(e)),
+                    (next,Ok(false))=>(next,Ok(())),
+                    (next,Ok(true))=>{
+                        let members=dag.field("compiler_dag"@).field("units"@).field(key@).field("members"@);
+                        let row=archive.serialized(asset,key@,members);
+                        (Saved{seeds:next.seeds.recorded(owner,if coherent {row.addressed(id@)}else{row}),
+                            taken:next.taken,fallbacks:next.fallbacks},Ok(()))
+                    }
+                }
+            }
+        }
+    }
+}
+
+spec fn merge_choices<'a,V:Receipt+CatalogIter<'a>>(catalog:&'a V,dag:&V,choices:Seq<Pick>,archives:&Archives<V>,
+    cold:Targets,coherent:bool,s:Saved<V>)->(Saved<V>,Decoded<V,()>)
+    decreases choices.len()
+{
+    if choices.len()==0 {(s,Ok(()))}
+    else{
+        match adopt(catalog,dag,&choices[0].0,&choices[0].1.0,archives,cold,coherent,s){
+            (next,Err(e))=>(next,Err(e)),
+            (next,Ok(()))=>merge_choices(catalog,dag,choices.drop_first(),archives,cold,coherent,next)
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Receipt: Store + Owners {
+    type Choices;
+    fn labels(version: &str, key: &String) -> (String, String);
+    fn archive<'a>(archives: &'a Archives<Self>, id: &String) -> &'a Self;
+    fn receipt(&self, asset: String, key: String, members: &Self) -> Self;
+    fn add_id(self, id: String) -> Self;
+    fn record_row(&mut self, owner: &String, row: Self);
+    fn choices(dag: &Self, cache: &Cache) -> Decoded<Self, Self::Choices>;
+    fn chosen(it: &mut Self::Choices) -> Option<(String, (String, String))>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (state(final(claims)),out)==adopt(catalog,dag,&key,&id,archives,V::targets(cold),coherent,state(old(claims))),
+))]
+fn adopt_receipt<'a, V: Receipt + CatalogIter<'a>>(
+    catalog: &'a V,
+    dag: &V,
+    key: String,
+    id: String,
+    archives: &Archives<V>,
+    cold: &Cold,
+    coherent: bool,
+    claims: &mut Claims<V>,
+) -> Decoded<V, ()> {
+    let archive = V::archive(archives, &id);
+    let Some(version) = archive.get_field("version").string() else {
+        return Err(V::error("missing compiler version"));
+    };
+    let (asset, owner) = V::labels(version, &key);
+    let unit = catalog.get_field("units").get_field(&key);
+    if claim_members(unit, cold, coherent, &owner, claims)? {
+        let members = dag
+            .get_field("compiler_dag")
+            .get_field("units")
+            .get_field(&key)
+            .get_field("members");
+        let mut row = archive.receipt(asset, key, members);
+        if coherent {
+            row = row.add_id(id);
+        }
+        claims.seeds.record_row(&owner, row);
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (state(final(claims)),out)==match V::selected(dag,cache){
+        Err(e)=>(state(old(claims)),Err(e)),
+        Ok(items)=>merge_choices(catalog,dag,items,archives,V::targets(cold),coherent,state(old(claims))),
+    },
+))]
+fn selected_receipts<'a, V: Receipt + CatalogIter<'a>>(
+    catalog: &'a V,
+    dag: &V,
+    cache: &Cache,
+    archives: &Archives<V>,
+    cold: &Cold,
+    coherent: bool,
+    claims: &mut Claims<V>,
+) -> Decoded<V, ()> {
+    let mut it = V::choices(dag, cache)?;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant V::selected(dag,cache) is Ok,
+            merge_choices(catalog,dag,V::ordered_choices(&it),archives,V::targets(cold),coherent,state(claims))==
+            merge_choices(catalog,dag,V::selected(dag,cache)->Ok_0,archives,V::targets(cold),coherent,state(old(claims))),
+        decreases V::ordered_choices(&it).len(),
+    ))]
+    loop {
+        let Some((key, (id, _))) = V::chosen(&mut it) else {
+            return Ok(());
+        };
+        adopt_receipt(catalog, dag, key, id, archives, cold, coherent, claims)?;
     }
 }
 
@@ -1385,6 +1601,66 @@ pub(crate) mod runtime {
         }
     }
 
+    impl Store for Value {
+        // verus-boundary 4fe5a30379427c017aadd8c4d579db24fc7cd9b62e3faa964c17fb20483630bf Borrow the original std archive map iterator in key order.
+        fn iter_archives<'a>(rows: &'a Archives<Self>) -> ArchiveIter<'a, Self> {
+            rows.iter()
+        }
+        // verus-boundary 15c5374c4331db3925622c6f2589e7735fd63e3d6b1d02ef3fdf698aacd9e958 Advance the native archive iterator by one key and JSON value.
+        fn next_archive<'a>(it: &mut ArchiveIter<'a, Self>) -> Option<(&'a String, &'a Self)> {
+            it.next()
+        }
+        // verus-boundary 2f995f3a218c8368f68b45e7aa41c0a0d00b8cf2c8b5b44de579b1a3cb11b18e Construct the empty std cache map.
+        fn empty_cache() -> Cache {
+            Cache::new()
+        }
+        // verus-boundary 15e19ef2f4eef3ab03d55910e73cd0144c77b81d3e2bfd1758b0610554c60755 Insert the owned copies of the observed id and digest in the std cache map.
+        fn insert(cache: &mut Cache, id: &String, sha: &str) {
+            cache.insert(id.clone(), sha.to_owned());
+        }
+    }
+
+    impl Receipt for Value {
+        type Choices = std::collections::btree_map::IntoIter<String, (String, String)>;
+        // verus-boundary c487f62ec557a30368c532ae09cfcdcc34c3e5fe462fa8986a1c19c7276d487f Use std formatting for the original compiler archive name and its version-prefixed owner.
+        fn labels(version: &str, key: &String) -> (String, String) {
+            let asset = format!("compiler-unit-{key}.tar.gz");
+            let owner = format!("{version}/{asset}");
+            (asset, owner)
+        }
+        // verus-boundary 6fd9a7d41b70abdf356c5ce162f8384895646fc6a5a66d4bd0bd1fec19604bcc Read the archive by id from the original map. The empty physical inventory makes select return only ids from available.
+        fn archive<'a>(archives: &'a Archives<Self>, id: &String) -> &'a Self {
+            &archives[id]
+        }
+        // verus-boundary 4720d4ae00a63b4d26aedd8b5b24aef1824a9f4c0a413711e090dc31b47a4515 Serialize the archive with its verified asset, key, compiler kind and normalized members, preserving unrelated fields.
+        fn receipt(&self, asset: String, key: String, members: &Self) -> Self {
+            let mut row = self.clone();
+            row["key"] = json!(asset);
+            row["asset"] = json!(asset);
+            row["fingerprint"] = json!(key);
+            row["artifact_kind"] = json!("compiler");
+            row["members"] = members.clone();
+            row
+        }
+        // verus-boundary ba8060a7ef70fdbbd8ad4583148deeea80f8ba07d87d4a1a5958912acac71d38 Serialize the selected archive id as the cache_id JSON field.
+        fn add_id(mut self, id: String) -> Self {
+            self["cache_id"] = json!(id);
+            self
+        }
+        // verus-boundary b9115cdc96063d57f57d823c4beda7a4db34a7164d3e40c7ab2318119623bc8f Write the supplied JSON receipt under its owner in the seed rows.
+        fn record_row(&mut self, owner: &String, row: Self) {
+            self["rows"][owner] = row;
+        }
+        // verus-boundary d4dea4b193972db42f68b788fb8e4611d405e6e53dd38cf535fcb9e96babee9b Invoke compiler_receipts::select with the original normalized DAG, filtered cache and empty physical inventory and expose its ordered result or first error.
+        fn choices(dag: &Self, cache: &Cache) -> Result<Self::Choices> {
+            Ok(select(dag, cache, &Physical::default())?.into_iter())
+        }
+        // verus-boundary 3fe773424803364bbd0ca397edafc0819ae48187fcb92c12b72db808c1f9cb71 Consume one key, id and digest from the native selected-receipts iterator.
+        fn chosen(it: &mut Self::Choices) -> Option<(String, (String, String))> {
+            it.next()
+        }
+    }
+
     fn apply_sources(
         mut schedule: Value,
         (mathlib, cold, mut sources): (&str, Cold<'_>, Sources),
@@ -1395,15 +1671,7 @@ pub(crate) mod runtime {
             fallbacks: Rows::new(),
         };
         sources.catalogs.sort_by_key(|c| c["format"] != V3);
-        let cache = sources
-            .archives
-            .iter()
-            .filter_map(|(id, row)| {
-                let sha = row["sha256"].as_str()?;
-                (lowercase_hex(sha.as_bytes(), 64) && row["bytes"].as_u64()? > 0)
-                    .then(|| (id.clone(), sha.to_owned()))
-            })
-            .collect();
+        let cache = available(&sources.archives);
 
         for catalog in sources.catalogs {
             if catalog["mathlib"]
@@ -1415,27 +1683,15 @@ pub(crate) mod runtime {
             }
             let coherent = catalog["format"] == V3;
             let dag = json!({"compiler_dag":{"units":units(&catalog,coherent)?}});
-            for (key, (id, _)) in select(&dag, &cache, &Physical::default())? {
-                let archive = &sources.archives[&id];
-                let version = archive["version"]
-                    .as_str()
-                    .ok_or("missing compiler version")?;
-                let asset = format!("compiler-unit-{key}.tar.gz");
-                let owner = format!("{version}/{asset}");
-                let unit = &catalog["units"][&key];
-                if claim_members(unit, &cold, coherent, &owner, &mut claims)? {
-                    let mut row = archive.clone();
-                    row["key"] = json!(asset);
-                    row["asset"] = json!(asset);
-                    row["fingerprint"] = json!(key);
-                    row["artifact_kind"] = json!("compiler");
-                    row["members"] = dag["compiler_dag"]["units"][&key]["members"].clone();
-                    if coherent {
-                        row["cache_id"] = json!(id);
-                    }
-                    claims.seeds["rows"][&owner] = row;
-                }
-            }
+            selected_receipts(
+                &catalog,
+                &dag,
+                &cache,
+                &sources.archives,
+                &cold,
+                coherent,
+                &mut claims,
+            )?;
         }
         let Claims {
             mut seeds,
@@ -1461,6 +1717,42 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn available_and_selected_require_positive_size_and_known_dependencies() {
+            let digest = "e".repeat(64);
+            let archives = Archives::from([
+                ("x".to_owned(), json!({"sha256":digest,"bytes":1})),
+                ("y".to_owned(), json!({"sha256":"e".repeat(63),"bytes":3})),
+                ("z".to_owned(), json!({"sha256":digest,"bytes":0})),
+                ("w".to_owned(), json!({"sha256":digest,"bytes":"5"})),
+                ("a".to_owned(), json!({"bytes":5})),
+            ]);
+            let cache = available(&archives);
+            assert_eq!(cache, Cache::from([("x".to_owned(), digest)]));
+            let mut claims = Claims {
+                seeds: json!({"owners":{},"rows":{}}),
+                taken: Taken::new(),
+                fallbacks: Rows::new(),
+            };
+            let mut check = |deps: Value| {
+                selected_receipts(
+                    &json!({}),
+                    &json!({"compiler_dag":{"units":{"x":{"members":["A"],"deps":deps}}}}),
+                    &cache,
+                    &archives,
+                    &Cold::new(),
+                    false,
+                    &mut claims,
+                )
+                .unwrap_err()
+                .to_string()
+            };
+            assert_eq!(check(json!(["unknown"])), "invalid compiler dependency");
+            assert_eq!(check(json!(["x"])), "compiler dependency cycle");
+            assert_eq!(check(json!([])), "missing compiler version");
+            assert_eq!(claims.seeds, json!({"owners":{},"rows":{}}));
+        }
+
         #[test]
         fn member_selection_checks_only_wanted_inputs_and_retains_first_owner() {
             let cold = Cold::from([("B".to_owned(), "b"), ("Z".to_owned(), "z")]);
