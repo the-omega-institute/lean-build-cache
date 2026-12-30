@@ -10514,6 +10514,233 @@ fn output_receipts<E, I: ReceiptSink<E>>(io: &mut I, input: Result<Vec<u8>, E>) 
     }
 }
 
+// Validate the entire receipt set before looking up any Release. Preserve
+// shard order within each physical owner and visit owners in key order.
+type ReceiptEntries<'a, V> = Vec<(&'a String, &'a V)>;
+type ReceiptGroups<'a, V> = std::collections::BTreeMap<&'a str, ReceiptEntries<'a, V>>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type OwnerRows<'a,V> = Map<&'a str,ManifestRows<'a,V>>;
+type ReceiptOrder<'a,V> = Seq<(&'a str,ReceiptEntries<'a,V>)>;
+
+spec fn grouped_receipts<'a,V>(groups:ReceiptGroups<'a,V>)->OwnerRows<'a,V>{
+    groups@.map_values(|entries:ReceiptEntries<'a,V>|entries@)
+}
+
+spec fn with_receipt<'a,V>(
+    groups:OwnerRows<'a,V>,owner:&'a str,entry:(&'a String,&'a V),
+)->OwnerRows<'a,V>{
+    let prior=if groups.contains_key(owner){groups[owner]}else{Seq::empty()};
+    groups.insert(owner,prior.push(entry))
+}
+
+spec fn receipt_order<'a,V>(groups:OwnerRows<'a,V>,items:ReceiptOrder<'a,V>)->bool{
+    &&& groups.dom()==items.map_values(|item:(&str,ReceiptEntries<V>)|item.0).to_set()
+    &&& forall|i:int| 0<=i<items.len() ==> groups[items[i].0]==(#[trigger] items[i]).1@
+    &&& forall|i:int,j:int| 0<=i<j<items.len()==>
+        (#[trigger] items[i]).0@ != (#[trigger] items[j]).0@ &&
+        crate::compiler_keys::runtime::before(items[i].0@,items[j].0@)
+}
+
+trait ConfirmationRows<'a>:ReportValue+'a {
+    type Owners;
+    spec fn in_owner_order(groups:OwnerRows<'a,Self>)->ReceiptOrder<'a,Self>;
+    spec fn pending_owners(it:&Self::Owners)->ReceiptOrder<'a,Self>;
+    fn group_receipt(groups:&mut ReceiptGroups<'a,Self>,owner:&'a str,name:&'a String,row:&'a Self)
+        ensures grouped_receipts(*final(groups))==with_receipt(grouped_receipts(*old(groups)),owner,(name,row));
+    fn receipt_owners(groups:ReceiptGroups<'a,Self>)->(it:Self::Owners)
+        ensures Self::pending_owners(&it)==Self::in_owner_order(grouped_receipts(groups)),
+            receipt_order(grouped_receipts(groups),Self::pending_owners(&it));
+    fn take_owner(it:&mut Self::Owners)->(out:Option<(&'a str,ReceiptEntries<'a,Self>)>)
+        ensures match out {
+            None=>Self::pending_owners(old(it)).len()==0,
+            Some(item)=>Self::pending_owners(old(it)).len()>0 && Self::pending_owners(old(it))[0]==item &&
+                Self::pending_owners(final(it))==Self::pending_owners(old(it)).drop_first(),
+        };
+}
+
+spec fn planned_owners<'a,V:ReportValue>(
+    report:bool,groups:OwnerRows<'a,V>,left:ManifestRows<'a,V>,
+)->RestoreResult<V,OwnerRows<'a,V>> decreases left.len(){
+    if left.len()==0{Ok(groups)}
+    else{match left[0].1.at("version"@).as_name(){
+        None=>Err(V::diagnostic("invalid version"@)),
+        Some(owner)=>if !physical_tag(owner.spec_bytes(),report){
+            Err(V::diagnostic("invalid receipt owner"@))
+        }else{planned_owners(report,with_receipt(groups,owner,left[0]),left.drop_first())},
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ConfirmationRows<'a>: ReportValue + 'a {
+    type Owners;
+    fn group_receipt(groups: &mut ReceiptGroups<'a, Self>, owner: &'a str, name: &'a String, row: &'a Self);
+    fn receipt_owners(groups: ReceiptGroups<'a, Self>) -> Self::Owners;
+    fn take_owner(it: &mut Self::Owners) -> Option<(&'a str, ReceiptEntries<'a, Self>)>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    planned_owners(report,Map::empty(),V::members(rows))==match out{
+        Err(e)=>Err(e),Ok(groups)=>Ok(grouped_receipts(groups)),
+    },
+))]
+fn group_receipts<'a, V: ConfirmationRows<'a>>(
+    rows: &'a Materialized<V>, report: bool,
+) -> RestoreResult<V, ReceiptGroups<'a, V>> {
+    let mut groups = ReceiptGroups::new();
+    let mut it = V::manifest_rows(rows);
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(grouped_receipts(groups) == Map::empty()); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant planned_owners(report,Map::empty(),V::members(rows))
+            ==planned_owners(report,grouped_receipts(groups),V::remaining(&it)),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((name, row)) = V::member(&mut it) else { return Ok(groups) };
+        let Some(owner) = row.text_field("version") else { return Err(V::problem("invalid version")) };
+        if !shard_owner(owner, report) {
+            return Err(V::problem("invalid receipt owner"));
+        }
+        V::group_receipt(&mut groups, owner, name, row);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn matches_receipt<V:ReportValue>(catalog:&Materialized<V>,row:&V)->RestoreResult<V,bool>{
+    match row.at("asset"@).as_name(){
+        None=>Err(V::diagnostic("invalid asset"@)),
+        Some(file)=>match row.at("sha256"@).as_name(){
+            None=>Err(V::diagnostic("invalid sha256"@)),
+            Some(sha)=>Ok(match V::row(catalog,file){
+                None=>false,
+                Some(asset)=> {
+                    &&& asset.at("state"@).as_name() matches Some(state) && state@=="uploaded"@
+                    &&& asset.at("size"@).equal_json(row.at("bytes"@))
+                    &&& archive_hex(sha)
+                    &&& digest_field_matches(asset.at("digest"@).as_name(),sha)
+                },
+            }),
+        }
+    }
+}
+
+spec fn confirmed_entries<V:ReportValue>(
+    catalog:&Materialized<V>,confirmed:Map<String,V>,entries:ManifestRows<V>,
+)->RestoreResult<V,Map<String,V>> decreases entries.len(){
+    if entries.len()==0{Ok(confirmed)}
+    else{match matches_receipt(catalog,entries[0].1){
+        Err(e)=>Err(e),
+        Ok(found)=>confirmed_entries(catalog,if found {
+            confirmed.insert(*entries[0].0,*entries[0].1)
+        }else{confirmed},entries.drop_first()),
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==matches_receipt(catalog,row)))]
+fn confirm_receipt<V: ReportValue>(catalog: &Materialized<V>, row: &V) -> RestoreResult<V, bool> {
+    let Some(file) = row.text_field("asset") else { return Err(V::problem("invalid asset")) };
+    let asset = V::lookup_member(catalog, file);
+    // Even when the file is absent, an invalid digest field is still an error.
+    let Some(sha) = row.text_field("sha256") else { return Err(V::problem("invalid sha256")) };
+    let (uploaded, same_size) = match asset {
+        None => (false, false),
+        Some(a) => (matches!(a.text_field("state"), Some(state) if state == "uploaded"), a.same_size(row)),
+    };
+    let same_digest = lowercase_hex(sha.as_bytes(), 64) && match asset {
+        None => false,
+        Some(a) => shard_digest(a.text_field("digest"), sha),
+    };
+    Ok(crate::staged_compiler::confirmation(asset.is_some(), uploaded, same_size, same_digest) == 1)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    confirmed_entries(catalog,initial@,entries@)==match out{Err(e)=>Err(e),Ok(m)=>Ok(m@)},
+))]
+fn confirm_entries<V: ReportValue>(
+    catalog: &Materialized<V>, initial: Materialized<V>, entries: &[(&String, &V)],
+) -> RestoreResult<V, Materialized<V>> {
+    let mut confirmed = initial;
+    let mut rest = entries;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant confirmed_entries(catalog,initial@,entries@)==confirmed_entries(catalog,confirmed@,rest@),
+        decreases rest.len(),
+    ))]
+    while !rest.is_empty() {
+        let (name, row) = rest[0];
+        if confirm_receipt(catalog, row)? {
+            V::record(&mut confirmed, name, row.copy_row());
+        }
+        rest = &rest[1..];
+    }
+    Ok(confirmed)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReceiptCatalog<V:ReportValue>:Sized {
+    spec fn fetched(self,owner:&str)->(Self,RestoreResult<V,Option<&Materialized<V>>>);
+    fn read_catalog<'a>(&'a mut self,owner:&str)->(r:RestoreResult<V,Option<&'a Materialized<V>>>)
+        ensures (*final(self),r)==old(self).fetched(owner);
+}
+
+type CatalogResult<V,I> = (I,RestoreResult<V,Map<String,V>>);
+
+spec fn confirmed_owners<V:ReportValue,I:ReceiptCatalog<V>>(
+    io:I,confirmed:Map<String,V>,owners:ReceiptOrder<V>,
+)->CatalogResult<V,I> decreases owners.len(){
+    if owners.len()==0{(io,Ok(confirmed))}
+    else{match io.fetched(owners[0].0){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(None))=>confirmed_owners(a,confirmed,owners.drop_first()),
+        (a,Ok(Some(catalog)))=>match confirmed_entries(catalog,confirmed,owners[0].1@){
+            Err(e)=>(a,Err(e)),
+            Ok(next)=>confirmed_owners(a,next,owners.drop_first()),
+        }
+    }}
+}
+
+spec fn receipt_confirmation<'a,V:ConfirmationRows<'a>,I:ReceiptCatalog<V>>(
+    io:I,rows:&'a Materialized<V>,report:bool,
+)->CatalogResult<V,I>{
+    match planned_owners(report,Map::empty(),V::members(rows)){
+        Err(e)=>(io,Err(e)),
+        Ok(groups)=>confirmed_owners(io,Map::empty(),V::in_owner_order(groups)),
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReceiptCatalog<V: ReportValue> {
+    fn read_catalog(&mut self, owner: &str) -> RestoreResult<V, Option<&Materialized<V>>>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    receipt_confirmation(*old(io),rows,report)==(*final(io),match out{Err(e)=>Err(e),Ok(m)=>Ok(m@)}),
+))]
+fn confirm_receipts<'a, V: ConfirmationRows<'a>, I: ReceiptCatalog<V>>(
+    io: &mut I, rows: &'a Materialized<V>, report: bool,
+) -> RestoreResult<V, Materialized<V>> {
+    let groups = group_receipts(rows, report)?;
+    let mut confirmed = Materialized::new();
+    let mut it = V::receipt_owners(groups);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant receipt_confirmation(*old(io),rows,report)
+            ==confirmed_owners(*io,confirmed@,V::pending_owners(&it)),
+        decreases V::pending_owners(&it).len(),
+    ))]
+    loop {
+        let Some((owner, entries)) = V::take_owner(&mut it) else { return Ok(confirmed) };
+        if let Some(catalog) = io.read_catalog(owner)? {
+            confirmed = confirm_entries(catalog, confirmed, &entries)?;
+        }
+    }
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -13629,48 +13856,287 @@ pub mod runtime {
             fetch_physical(&mut io, &archive_fields(row), report)
         }
 
+        // verus-boundary 622a108c4e2b996f4bc984cb439cfbd0b7c2dd48f200ada8fd7ecef608542c93 Supply this cached Release reader and unchanged receipt map and report mode to confirm_receipts.
         pub(crate) fn confirm(
             &mut self,
             rows: &BTreeMap<String, Value>,
             report: bool,
         ) -> Result<BTreeMap<String, Value>> {
-            let mut by_owner: BTreeMap<&str, Vec<(&String, &Value)>> = BTreeMap::new();
-            for (name, row) in rows {
-                let owner = field(row, "version")?;
-                if !shard_owner(owner, report) {
-                    return Err("invalid receipt owner".into());
-                }
-                by_owner.entry(owner).or_default().push((name, row));
-            }
-            let mut confirmed = BTreeMap::new();
-            for (owner, entries) in by_owner {
-                let Some(catalog) = self.lookup(owner)? else {
-                    continue;
-                };
-                for (name, row) in entries {
-                    let asset = catalog.get(field(row, "asset")?);
-                    let digest = field(row, "sha256")?;
-                    if confirmation(
-                        asset.is_some(),
-                        asset.is_some_and(|a| a["state"] == "uploaded"),
-                        asset.is_some_and(|a| a["size"] == row["bytes"]),
-                        lowercase_hex(digest.as_bytes(), 64)
-                            && asset.is_some_and(|a| a["digest"] == format!("sha256:{digest}")),
-                    ) == 1
-                    {
-                        confirmed.insert(name.clone(), row.clone());
-                    }
-                }
-            }
-            Ok(confirmed)
+            confirm_receipts(self, rows, report)
         }
     }
 
+    impl<'a> ConfirmationRows<'a> for Value {
+        type Owners = std::collections::btree_map::IntoIter<&'a str, ReceiptEntries<'a, Value>>;
+
+        // verus-boundary 1e616470b35eddd60e8a61fe48d8f8cf2f7bc5d8a24f9016b7f5f925e73486d6 Append the borrowed pair to the requested native BTreeMap entry, creating an empty vector on first use.
+        fn group_receipt(
+            groups: &mut ReceiptGroups<'a, Value>,
+            owner: &'a str,
+            name: &'a String,
+            row: &'a Value,
+        ) {
+            groups.entry(owner).or_default().push((name, row));
+        }
+
+        // verus-boundary 1e8b08be395e357e9d31feb08f1170c1343d796ba792736b7e9cac1200303ad8 Consume the native BTreeMap as its ascending owner iterator without copying its entries.
+        fn receipt_owners(groups: ReceiptGroups<'a, Value>) -> Self::Owners {
+            groups.into_iter()
+        }
+
+        // verus-boundary d0ed3cff1b0e2e5a1bd3c8f53576c1cbd3ea16241c781eda268ee6824abe566f Advance the native owner iterator once, retaining the original vector order.
+        fn take_owner(it: &mut Self::Owners) -> Option<(&'a str, ReceiptEntries<'a, Value>)> {
+            it.next()
+        }
+    }
+
+    impl ReceiptCatalog<Value> for Catalogs {
+        // verus-boundary 8fa46d4e119283bef3e997d90b9bf21768c01b67a721c3609de730510f551c1f Borrow the result of the existing cached lookup, preserving a recorded missing release and any request error.
+        fn read_catalog(&mut self, owner: &str) -> Result<Option<&Materialized<Value>>> {
+            self.lookup(owner)
+        }
+    }
+
+    // verus-boundary a6083203561ef16bdf4d06688621a04fac12684b80edbc28b0de78dc30c2f26e Provide a fresh native catalog to Catalogs::confirm for this independent selection.
     pub(crate) fn confirmed_rows(
         rows: &BTreeMap<String, Value>,
         report: bool,
     ) -> Result<BTreeMap<String, Value>> {
         Catalogs::default().confirm(rows, report)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct ConfirmationProbe {
+        catalogs: Catalogs,
+        owners: Vec<String>,
+        requests: Vec<String>,
+        releases: BTreeMap<String, Result<Option<Value>>>,
+    }
+
+    #[cfg(test)]
+    impl ReceiptCatalog<Value> for ConfirmationProbe {
+        fn read_catalog(&mut self, owner: &str) -> Result<Option<&Materialized<Value>>> {
+            self.owners.push(owner.to_owned());
+            self.catalogs.lookup_with(owner, |path| {
+                assert_eq!(path, format!("releases/tags/{owner}"));
+                self.requests.push(owner.to_owned());
+                self.releases
+                    .remove(owner)
+                    .expect("unexpected release request")
+            })
+        }
+    }
+
+    #[cfg(test)]
+    impl ConfirmationProbe {
+        fn tag(c: &str) -> String {
+            format!("lean-modules-{}", c.repeat(40))
+        }
+        fn row(tag: &str) -> Value {
+            json!({"version":tag,"asset":"x","bytes":3,"sha256":"c".repeat(64),"keep":["original"]})
+        }
+        fn file() -> Value {
+            json!({"name":"x","state":"uploaded","size":3,"digest":format!("sha256:{}", "c".repeat(64))})
+        }
+        fn page(&mut self, tag: &str, assets: Value) {
+            self.releases.insert(
+                tag.to_owned(),
+                Ok(Some(
+                    json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":assets}),
+                )),
+            );
+        }
+    }
+
+    #[test]
+    fn worker_archive_confirm_owner_preflight() -> Result<()> {
+        let a = ConfirmationProbe::tag("a");
+        let report = format!("{a}-report");
+        assert!(confirmed_rows(&BTreeMap::new(), true)?.is_empty());
+        for (owner, mode, msg) in [
+            (Value::Null, false, "invalid version"),
+            (json!(report), false, "invalid receipt owner"),
+            (json!(a), true, "invalid receipt owner"),
+            (json!(format!("{a}-part-1")), false, "invalid receipt owner"),
+            (
+                json!(format!("{a}-part-02")),
+                false,
+                "invalid receipt owner",
+            ),
+            (
+                json!(format!("{report}-part-2x")),
+                true,
+                "invalid receipt owner",
+            ),
+        ] {
+            let first = if mode { &report } else { &a };
+            let rows = BTreeMap::from([
+                ("A".into(), json!({"version":first})),
+                ("B".into(), json!({"version":owner})),
+            ]);
+            let mut io = ConfirmationProbe::default();
+            io.releases.insert(first.clone(), Err("lookup".into()));
+            assert_eq!(
+                confirm_receipts(&mut io, &rows, mode)
+                    .unwrap_err()
+                    .to_string(),
+                msg
+            );
+            assert!(io.owners.is_empty() && io.requests.is_empty() && io.catalogs.0.is_empty());
+        }
+        let part = format!("{report}-part-200000000000000000000");
+        let rows = BTreeMap::from([("A".into(), ConfirmationProbe::row(&part))]);
+        let mut io = ConfirmationProbe::default();
+        io.page(&part, json!([ConfirmationProbe::file()]));
+        assert_eq!(confirm_receipts(&mut io, &rows, true)?, rows);
+        assert_eq!(io.requests, [part]);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_confirm_order_and_cache() -> Result<()> {
+        let a = ConfirmationProbe::tag("a");
+        let b = format!("{}-part-2", ConfirmationProbe::tag("b"));
+        let c = ConfirmationProbe::tag("c");
+        let rows = BTreeMap::from([
+            ("A".into(), ConfirmationProbe::row(&b)),
+            ("B".into(), json!({"version":c})),
+            ("C".into(), ConfirmationProbe::row(&a)),
+            ("D".into(), ConfirmationProbe::row(&a)),
+        ]);
+        let mut io = ConfirmationProbe::default();
+        io.page(&a, json!([ConfirmationProbe::file()]));
+        io.releases.insert(b.clone(), Err("lookup b".into()));
+        assert_eq!(
+            confirm_receipts(&mut io, &rows, false)
+                .unwrap_err()
+                .to_string(),
+            "lookup b"
+        );
+        assert_eq!(io.owners, [&a, &b].map(String::as_str));
+        assert_eq!(io.requests, io.owners);
+        assert!(io.catalogs.0[&a].is_some());
+        assert!(!io.catalogs.0.contains_key(&b));
+        io.page(&b, json!([ConfirmationProbe::file()]));
+        io.releases.insert(c.clone(), Ok(None));
+        let mut expected = rows.clone();
+        expected.remove("B");
+        for _ in 0..2 {
+            io.owners.clear();
+            assert_eq!(confirm_receipts(&mut io, &rows, false)?, expected);
+            assert_eq!(io.owners, [&a, &b, &c].map(String::as_str));
+            assert!(io.catalogs.0[&c].is_none());
+        }
+        assert_eq!(io.requests, [&a, &b, &b, &c].map(String::as_str));
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_confirm_absent_and_first_error() -> Result<()> {
+        let a = ConfirmationProbe::tag("a");
+        let b = ConfirmationProbe::tag("b");
+        let missing = json!({"version":a});
+        let no_sha = json!({"version":a,"asset":"unknown"});
+        let mut io = ConfirmationProbe::default();
+        io.releases.insert(a.clone(), Ok(None));
+        let absent = BTreeMap::from([("zero".into(), missing.clone())]);
+        assert!(confirm_receipts(&mut io, &absent, false)?.is_empty());
+        let mut io = ConfirmationProbe::default();
+        io.page(&a, json!([]));
+        for (first, second, msg) in [
+            (&missing, &no_sha, "invalid asset"),
+            (&no_sha, &missing, "invalid sha256"),
+        ] {
+            io.owners.clear();
+            let rows = BTreeMap::from([
+                ("A".into(), json!({"version":b})),
+                ("B".into(), first.clone()),
+                ("C".into(), second.clone()),
+            ]);
+            assert_eq!(
+                confirm_receipts(&mut io, &rows, false)
+                    .unwrap_err()
+                    .to_string(),
+                msg
+            );
+            assert_eq!(io.owners, [a.as_str()]);
+            assert!(io.catalogs.0[&a].as_ref().unwrap().is_empty());
+        }
+        assert_eq!(io.requests, [a.as_str()]);
+        let mut io = ConfirmationProbe::default();
+        io.page(&a, json!([{"name":"x"},{"name":"x"}]));
+        assert_eq!(
+            confirm_receipts(&mut io, &absent, false)
+                .unwrap_err()
+                .to_string(),
+            "duplicate release asset"
+        );
+        assert!(io.catalogs.0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_confirm_exact_json_and_digest() -> Result<()> {
+        let tag = ConfirmationProbe::tag("a");
+        let accepts = |asset: Value, row: Value| -> Result<bool> {
+            let table = BTreeMap::from([("x".to_owned(), asset)]);
+            let mut io = ConfirmationProbe::default();
+            io.catalogs.0.insert(tag.clone(), Some(table));
+            let rows = BTreeMap::from([("A".into(), row)]);
+            let confirmed = confirm_receipts(&mut io, &rows, false)?;
+            assert!(io.requests.is_empty());
+            if confirmed.is_empty() {
+                return Ok(false);
+            }
+            assert_eq!(confirmed, rows);
+            Ok(true)
+        };
+        let file = ConfirmationProbe::file();
+        let row = ConfirmationProbe::row(&tag);
+        assert!(accepts(file.clone(), row.clone())?);
+        for (field, value) in [
+            ("digest", json!("c".repeat(64))),
+            ("digest", json!(format!("sha256:sha256:{}", "c".repeat(64)))),
+            ("digest", json!(format!("sha256:{}", "b".repeat(64)))),
+            ("digest", Value::Null),
+            ("size", json!("3")),
+            ("size", json!(4)),
+            ("state", json!("new")),
+        ] {
+            let mut asset = file.clone();
+            asset[field] = value;
+            assert!(!accepts(asset, row.clone())?);
+        }
+        for sha in ["c".repeat(63), "C".repeat(64), "c".repeat(65)] {
+            let mut asset = file.clone();
+            let mut r = row.clone();
+            asset["digest"] = json!(format!("sha256:{sha}"));
+            r["sha256"] = json!(sha);
+            assert!(!accepts(asset, r)?);
+        }
+        let mut different = row.clone();
+        different["asset"] = json!("absent");
+        assert!(!accepts(file.clone(), different)?);
+        // A missing size and zero would both decode to zero through number_field.
+        let mut missing = file.clone();
+        missing.as_object_mut().unwrap().remove("size");
+        let mut zero = row.clone();
+        zero["bytes"] = json!(0);
+        assert!(!accepts(missing, zero)?);
+        // Confirmation compares raw JSON, including null and a missing field read as null.
+        for value in [json!(0), json!("3"), json!({"size":3}), Value::Null] {
+            let mut asset = file.clone();
+            let mut r = row.clone();
+            if value.is_null() {
+                asset.as_object_mut().unwrap().remove("size");
+            } else {
+                asset["size"] = value.clone();
+            }
+            r["bytes"] = value;
+            assert!(accepts(asset, r)?);
+        }
+        Ok(())
     }
 
     impl PartialRow for Value {
