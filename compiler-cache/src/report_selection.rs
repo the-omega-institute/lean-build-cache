@@ -16,6 +16,85 @@ fn unique_module(lean: bool, duplicate: bool) -> bool {
     lean && !duplicate
 }
 
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+struct Item {
+    pattern: String,
+    optional: bool,
+}
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+struct Paths {
+    include: Vec<Item>,
+    exclude: Vec<String>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Name=Seq<char>;
+spec fn wanted(xs:Seq<Item>,p:Name)->bool{
+    exists|j:int| 0<=j<xs.len() && !(#[trigger] xs[j]).optional && xs[j].pattern@==p
+}
+spec fn member(xs:Seq<String>,k:Name)->bool{
+    exists|j:int| 0<=j<xs.len() && (#[trigger] xs[j])@==k
+}
+spec fn same(xs:Seq<String>,expected:Seq<&str>)->bool{
+    xs.len()==expected.len() && forall|i:int| 0<=i<expected.len() ==> member(xs,(#[trigger] expected[i])@)
+}
+}
+impl Paths {
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==wanted(self.include@,path@)))]
+    fn required(&self, path: &str) -> bool {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=self.include.len(),
+                forall|j:int| 0<=j<i ==> (#[trigger] self.include@[j]).optional || self.include@[j].pattern@!=path@,
+            decreases self.include.len()-i,
+        ))]
+        while i < self.include.len() {
+            let item = &self.include[i];
+            if !item.optional && item.pattern.as_str() == path {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==member(values@,k@)))]
+fn contains(values: &[String], k: &str) -> bool {
+    let mut j = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant j<=values.len(),forall|i:int|0<=i<j ==> (#[trigger] values@[i])@!=k@,
+        decreases values.len()-j,
+    ))]
+    while j < values.len() {
+        if values[j].as_str() == k {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==same(values@,expected@)))]
+fn exact(values: &[String], expected: &[&str]) -> bool {
+    if values.len() != expected.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=expected.len(),forall|j:int|0<=j<i ==> member(values@,(#[trigger] expected@[j])@),
+        decreases expected.len()-i,
+    ))]
+    while i < expected.len() {
+        if !contains(values, expected[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -40,18 +119,6 @@ pub mod runtime {
         .union(OFlags::CLOEXEC);
 
     #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Item {
-        pattern: String,
-        optional: bool,
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Paths {
-        include: Vec<Item>,
-        exclude: Vec<String>,
-    }
-    #[derive(Deserialize)]
     #[serde(deny_unknown_fields, rename_all = "kebab-case")]
     struct Scopes {
         lean_report: Paths,
@@ -66,6 +133,7 @@ pub mod runtime {
         environment: Vec<String>,
     }
     // Optional fields may be omitted, but explicit null is not a declaration.
+    // verus-boundary db59af1eae7eb6610ee5562b14e7b80be94ef528723b82a087694c8cf81c55b7 Decode the declared field directly as T through serde before wrapping in Some, retaining the original null and type errors.
     fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
         d: D,
     ) -> std::result::Result<Option<T>, D::Error> {
@@ -120,11 +188,6 @@ pub mod runtime {
                 matches_glob(pattern, "")?;
             }
             Ok(())
-        }
-        fn required(&self, path: &str) -> bool {
-            self.include
-                .iter()
-                .any(|i| !i.optional && i.pattern == path)
         }
         fn excluded(&self, path: &str) -> Result<bool> {
             for p in &self.exclude {
@@ -193,9 +256,6 @@ pub mod runtime {
         }
     }
 
-    fn exact(values: &[String], expected: &[&str]) -> bool {
-        values.len() == expected.len() && expected.iter().all(|x| values.iter().any(|v| v == x))
-    }
     pub(crate) fn modules() -> Result<Option<BTreeMap<String, String>>> {
         registered(false)
     }
@@ -293,6 +353,70 @@ pub mod runtime {
                 eprintln!("report selection: {e}");
                 ExitCode::FAILURE
             }
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+        fn paths(include: &[(&str, bool)], exclude: &[&str]) -> Paths {
+            Paths {
+                include: include
+                    .iter()
+                    .map(|(p, b)| Item {
+                        pattern: (*p).into(),
+                        optional: *b,
+                    })
+                    .collect(),
+                exclude: exclude.iter().map(|s| (*s).into()).collect(),
+            }
+        }
+        #[test]
+        fn required_is_literal_nonoptional_and_independent_of_exclusions() {
+            let p = paths(
+                &[("x.*", false), ("a", true), ("a", false), ("b", true)],
+                &["a"],
+            );
+            assert!(p.required("a"));
+            assert!(p.required("x.*"));
+            for path in ["A", "b", "x.lean", ""] {
+                assert!(!p.required(path));
+            }
+            assert!(!paths(&[], &[]).required("a"));
+        }
+        #[test]
+        fn exact_matches_declared_length_and_each_expected_name() {
+            let a = ["lean", "lake"].map(String::from);
+            assert!(exact(&a, &["lake", "lean"]));
+            assert!(exact(&[], &[]));
+            assert!(!exact(&a, &["lean"]));
+            assert!(!exact(&a, &["Lean", "lake"]));
+            assert!(!exact(
+                &["lean", "lean"].map(String::from),
+                &["lake", "lean"]
+            ));
+            // This private helper tests membership for each expected item, not multiplicities.
+            assert!(exact(&a, &["lean", "lean"]));
+        }
+        #[test]
+        fn optional_manifest_fields_allow_absence_but_reject_null_and_unknown_keys() {
+            let p = json!({"include":[],"exclude":[]});
+            let mut v = json!({"schema_version":1,"report_modules":p,"inspector_sources":p,"config_inputs":p,
+            "producer_scopes":{"lean-report":p,"scribe-content":p}});
+            let data: Manifest = serde_json::from_value(v.clone()).unwrap();
+            assert!(data.dependency_sources.is_none() && data.report_execution.is_none());
+            for k in ["dependency_sources", "report_execution", "unknown"] {
+                let mut bad = v.clone();
+                bad[k] = json!(null);
+                assert!(serde_json::from_value::<Manifest>(bad).is_err());
+            }
+            v["dependency_sources"] = p;
+            assert!(
+                serde_json::from_value::<Manifest>(v)
+                    .unwrap()
+                    .dependency_sources
+                    .is_some()
+            );
         }
     }
 }
