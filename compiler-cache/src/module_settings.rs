@@ -510,7 +510,7 @@ trait Settings:Scope{
 }
 spec fn excluded(k:Text)->bool{
     k=="require"@ || k=="lean_lib"@ || k=="lean_exe"@ || k=="defaultTargets"@ ||
-    k=="testDriver"@ || k=="lintDriver"@ || k=="keywords"@
+    k=="testDriver"@ || k=="lintDriver"@ || k=="keywords"@ || k=="version"@
 }
 spec fn retained<V:Settings>(v:&V,ks:Seq<Text>,base:V)->V
     decreases ks.len()
@@ -570,6 +570,7 @@ fn omit(k: &str) -> bool {
         || k == "testDriver"
         || k == "lintDriver"
         || k == "keywords"
+        || k == "version"
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==baseline(config)))]
@@ -771,7 +772,7 @@ mod tests {
             "lean_exe":[{"name":"exe","root":"A"},{"name":"ignored","weakLeanArgs":null}]
         });
         let before = original.clone();
-        let expected = json!({"name":"proj","version":"v","weakLeanArgs":["-j1"],
+        let expected = json!({"name":"proj","weakLeanArgs":["-j1"],
         "lean_lib":[{"name":"X"}],"lean_exe":[{"name":"exe","root":"A"}]});
         assert_eq!(project(&original, "A").unwrap(), (expected, false));
         assert_eq!(original, before);
@@ -782,6 +783,24 @@ mod tests {
         let custom = json!({"lean_exe":[{"name":"A","weakLeanArgs":["-j2"]}]});
         assert!(project(&custom, "A").unwrap().1);
         assert!(!project(&custom, "B").unwrap().1);
+    }
+    #[test]
+    fn package_version_does_not_change_module_settings() {
+        let original = json!({
+            "name":"proj","version":"0.7.0","leanOptions":{"maxRecDepth":512},
+            "lean_lib":[{"name":"A","version":"nested"}]
+        });
+        let baseline = project(&original, "A").unwrap();
+        let mut changed = original.clone();
+        changed["version"] = json!("0.7.1");
+        assert_eq!(project(&changed, "A").unwrap(), baseline);
+        changed.as_object_mut().unwrap().remove("version");
+        assert_eq!(project(&changed, "A").unwrap(), baseline);
+        changed["leanOptions"]["maxRecDepth"] = json!(1024);
+        assert_ne!(project(&changed, "A").unwrap(), baseline);
+        let mut changed = original.clone();
+        changed["lean_lib"][0]["version"] = json!("different");
+        assert_ne!(project(&changed, "A").unwrap(), baseline);
     }
     #[test]
     fn project_preserves_selection_before_scope_validation_and_first_error() {
