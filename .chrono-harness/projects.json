@@ -404,6 +404,13 @@
             "compiler_keys::runtime::workspace_checks_checkout_count_subset_and_decode_order",
             "compiler_keys::runtime::workspace_warns_only_on_restore_reader_failure_and_preserves_prior_inputs",
             "compiler_keys::runtime::scope_checks_all_claim_fields_before_filtering_outside_dependencies",
+            "compiler_keys::runtime::scope_expands_only_registered_requested_roots_before_projecting_claims",
+            "compiler_keys::runtime::scope_skips_expansion_without_scope_or_active_report_roots",
+            "compiler_keys::runtime::report_rows_preserve_first_decode_failure_and_missing_row_order",
+            "compiler_keys::runtime::report_rows_move_selected_values_collect_support_and_clear_only_reported_keys",
+            "compiler_keys::runtime::resolve_scope_keeps_initial_header_and_stops_before_projection_on_first_error",
+            "compiler_keys::runtime::resolve_scope_projects_expanded_targets_and_returns_only_transitive_extra_support",
+            "compiler_keys::runtime::resolve_scope_restores_without_utility_inputs_and_preserves_original_targets_without_registration",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
             "--exact"
