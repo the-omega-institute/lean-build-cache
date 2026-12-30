@@ -468,6 +468,111 @@ fn premises<S: References>(raw: &str, initial: Names) -> Option<Names> {
     }
 }
 
+struct Utility<'a> {
+    references: Names,
+    refutes: bool,
+    claim: Option<Gid<'a>>,
+    result: Option<Gid<'a>>,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+struct State<'a>{refs:Set<Text>,refutes:bool,claim:Option<Gid<'a>>,result:Option<Gid<'a>>}
+spec fn state<'a>(u:Utility<'a>)->State<'a>{
+    State{refs:u.references.deep_view(),refutes:u.refutes,claim:u.claim,result:u.result}
+}
+spec fn utility<'a>(u:Option<Utility<'a>>)->Option<State<'a>>{
+    match u{None=>None,Some(value)=>Some(state(value))}
+}
+spec fn position(key:Text)->u8{
+    if key=="instance"@{1}else if key=="premises"@{2}else if key=="result"@{3}else if key=="claim"@{4}else{0}
+}
+spec fn updated<'a,S:References>(u:State<'a>,prev:u8,t:&'a str)->Option<(State<'a>,u8)>{
+    match S::divided(t,'='){
+        None=>None,
+        Some((k,v))=>{
+            let n=position(k@);
+            if prev>=n || n>4{None}
+            else if n==2{
+                match collected::<S>(S::pieces(v@,","@),u.refs){
+                    None=>None,
+                    Some(refs)=>Some((State{refs,..u},n)),
+                }
+            }else{
+                match identifier::<S>(v){
+                    None=>None,
+                    Some(g)=>Some((State{refs:u.refs.insert(dotted(g.stem@)),refutes:u.refutes,
+                        result:if n==3{Some(g)}else{u.result},claim:if n==4{Some(g)}else{u.claim}},n)),
+                }
+            }
+        }
+    }
+}
+spec fn completed<'a,S:References>(u:State<'a>,prev:u8,items:Seq<&'a str>)->Option<State<'a>>
+    decreases items.len()
+{
+    if items.len()==0{Some(u)}
+    else{match updated::<S>(u,prev,items[0]){
+        None=>None,
+        Some((next,n))=>completed::<S>(next,n,items.drop_first()),
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    updated::<S>(state(initial),previous,field)==match out{None=>None,Some((v,n))=>Some((state(v),n))},
+))]
+fn update<'a, S: References>(
+    initial: Utility<'a>,
+    previous: u8,
+    field: &'a str,
+) -> Option<(Utility<'a>, u8)> {
+    let (name, raw) = S::first(field, '=')?;
+    let rank = if name == "instance" {
+        1
+    } else if name == "premises" {
+        2
+    } else if name == "result" {
+        3
+    } else if name == "claim" {
+        4
+    } else {
+        return None;
+    };
+    if !ordered(previous, rank) {
+        return None;
+    }
+    let mut u = initial;
+    if name == "premises" {
+        u.references = premises::<S>(raw, u.references)?;
+    } else {
+        let g = parse_gid::<S>(raw)?;
+        S::insert(&mut u.references, module::<S>(&g));
+        if name == "claim" {
+            u.claim = Some(g);
+        } else if name == "result" {
+            u.result = Some(g);
+        }
+    }
+    Some((u, rank))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures utility(out)==completed::<S>(state(initial),0,S::rest(&items))))]
+fn finish<'a, S: References>(initial: Utility<'a>, items: Chunks<'a>) -> Option<Utility<'a>> {
+    let mut fields = items;
+    let mut u = initial;
+    let mut previous = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant completed::<S>(state(initial),0,S::rest(&items))==completed::<S>(state(u),previous,S::rest(&fields)),
+        decreases S::rest(&fields).len(),
+    ))]
+    loop {
+        let Some(field) = S::next(&mut fields) else {
+            return Some(u);
+        };
+        let (next, rank) = update::<S>(u, previous, field)?;
+        previous = rank;
+        u = next;
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -548,15 +653,8 @@ pub mod runtime {
             set.insert(v);
         }
     }
-    #[derive(Default)]
-    struct Utility<'a> {
-        references: BTreeSet<String>,
-        refutes: bool,
-        claim: Option<Gid<'a>>,
-        result: Option<Gid<'a>>,
-    }
     fn parse(text: &str) -> Option<Utility<'_>> {
-        let mut fields = header::<Native>(text)?.split("; ");
+        let mut fields = Native::split(header::<Native>(text)?, "; ");
         let kind = fields.next()?.strip_prefix("kind=")?;
         if !supported(kind) {
             return None;
@@ -565,38 +663,14 @@ pub mod runtime {
         let (refutes, reference) = base_reference::<Native>(basis, target)?;
         let mut utility = Utility {
             refutes,
-            ..Utility::default()
+            references: Names::new(),
+            claim: None,
+            result: None,
         };
         if let Some(name) = reference {
             utility.references.insert(name);
         }
-        let mut previous = 0;
-        for field in fields {
-            let (name, raw) = field.split_once('=')?;
-            let rank = match name {
-                "instance" => 1,
-                "premises" => 2,
-                "result" => 3,
-                "claim" => 4,
-                _ => return None,
-            };
-            if !ordered(previous, rank) {
-                return None;
-            }
-            previous = rank;
-            if name == "premises" {
-                utility.references = premises::<Native>(raw, utility.references)?;
-            } else {
-                let gid = parse_gid::<Native>(raw)?;
-                utility.references.insert(module::<Native>(&gid));
-                match name {
-                    "claim" => utility.claim = Some(gid),
-                    "result" => utility.result = Some(gid),
-                    _ => {}
-                }
-            }
-        }
-        Some(utility)
+        finish::<Native>(utility, fields)
     }
 
     pub(crate) fn references(text: &str, root: bool) -> BTreeSet<String> {
@@ -867,6 +941,53 @@ pub mod runtime {
                 format!("{a},,{a}"),
             ] {
                 assert!(premises::<Native>(&raw, Names::new()).is_none(), "{raw:?}");
+            }
+        }
+        fn declaration(fields: &str) -> Option<Utility<'_>> {
+            finish::<Native>(
+                Utility {
+                    references: Names::from(["Basis".into()]),
+                    refutes: true,
+                    claim: None,
+                    result: None,
+                },
+                Native::split(fields, "; "),
+            )
+        }
+        #[test]
+        fn ordered_fields_keep_distinct_result_and_claim_selectors_and_the_basis() {
+            let u=declaration("instance=D5/S1/A/P.x; premises=D5/S1/A/Q.p,D5/S1/A/Q.q; result=D5/S1/A/R.r; claim=D5/S1/A/C.c").unwrap();
+            assert!(u.refutes);
+            assert_eq!(u.result.unwrap().selector, "r");
+            assert_eq!(u.claim.unwrap().selector, "c");
+            assert_eq!(
+                u.references,
+                Names::from([
+                    "Basis".into(),
+                    "D5.S1.A.P".into(),
+                    "D5.S1.A.Q".into(),
+                    "D5.S1.A.R".into(),
+                    "D5.S1.A.C".into()
+                ])
+            );
+            let u = declaration("claim=D5/S1/A/C.c").unwrap();
+            assert!(u.result.is_none() && u.claim.is_some());
+        }
+        #[test]
+        fn out_of_order_repeated_or_malformed_tail_fields_invalidate_the_declaration() {
+            let gid = "D5/S1/A/P.x";
+            for (a, b) in [
+                ("claim", "result"),
+                ("result", "premises"),
+                ("premises", "instance"),
+                ("instance", "instance"),
+                ("claim", "claim"),
+                ("result", "bad"),
+            ] {
+                assert!(declaration(&format!("{a}={gid}; {b}={gid}")).is_none());
+            }
+            for tail in ["", "claim", "claim=bad", "claim=", "claim= D5/S1/A/C.c"] {
+                assert!(declaration(&format!("result={gid}; {tail}")).is_none());
             }
         }
     }
