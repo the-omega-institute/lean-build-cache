@@ -5576,7 +5576,7 @@
         "verify.template-setup"
       ],
       "timeout_seconds": 30,
-      "output_limit_bytes": 65536
+      "output_limit_bytes": 655360
     },
     "test:cache-tests": {
       "operations": [
