@@ -608,7 +608,7 @@ trait Publication:Remote{
     spec fn lost(msg:Seq<char>,tag:Seq<char>)->Self::Fault;
     fn link(&self,body:&str)->(s:String) ensures s@==self.linked(body@);
     fn encode(&self,source:&str,tag:&str,body:&str)->(r:Result<String,Self::Fault>)
-        requires source@.len()>=8,
+        requires source.spec_bytes().len()==40,
         ensures r==self.payload(source@,tag@,body@);
     fn error(msg:String)->(e:Self::Fault) ensures e==Self::printed(msg@);
     fn no_release(msg:String,tag:&str)->(e:Self::Fault) ensures e==Self::lost(msg@,tag@);
@@ -655,7 +655,7 @@ trait Publication: Remote {
     fn no_release(msg: String, tag: &str) -> Self::Fault;
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires source@.len()>=8,
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires source.spec_bytes().len()==40,
     ensures (*final(io),out)==opened(*old(io),path@,tag@,source@,bound),
 ))]
 fn open_catalog<R: Publication>(
@@ -697,10 +697,287 @@ fn open_catalog<R: Publication>(
     }
 }
 
+const BAD_TIMEOUT: &str = "STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS must be 1..21600";
+const WRONG_REPO: &str = "unexpected compiler repository";
+const BAD_CREDENTIAL: &str = "invalid GitHub credential";
+const AUTH_FAILED: &str = "GitHub authentication failed";
+const AUTH_ARGS: [&str; 4] = ["auth", "token", "--hostname", "github.com"];
+type Token = Option<Result<String, ()>>;
+type Config<T> = (T, String, String);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Setup:Sized{
+    type Time;
+    type Fault;
+    spec fn expiry(self,seconds:u32)->(Self,Self::Time);
+    spec fn configured(self)->(Self,Option<Result<String,Self::Fault>>);
+    spec fn credential(self,key:Seq<char>)->(Self,Token);
+    spec fn invoked(self,args:Seq<&str>,until:&Self::Time)->(Self,Result<(bool,Vec<u8>),Self::Fault>);
+    spec fn trimmed(bytes:Seq<u8>)->Result<String,Self::Fault>;
+    spec fn failure(msg:Seq<char>)->Self::Fault;
+
+    fn limit(&mut self,seconds:u32)->(d:Self::Time)
+        requires 1<=seconds<=21600,ensures (*final(self),d)==old(self).expiry(seconds);
+    fn repo(&mut self)->(v:Option<Result<String,Self::Fault>>) ensures (*final(self),v)==old(self).configured();
+    fn token(&mut self,key:&str)->(v:Token) ensures (*final(self),v)==old(self).credential(key@);
+    fn auth(&mut self,args:&[&str],until:&Self::Time)->(v:Result<(bool,Vec<u8>),Self::Fault>)
+        ensures (*final(self),v)==old(self).invoked(args@,until);
+    fn text(bytes:&[u8])->(r:Result<String,Self::Fault>) ensures r==Self::trimmed(bytes@);
+    fn fail(reason:&'static str)->(e:Self::Fault) ensures e==Self::failure(reason@);
+}
+
+spec fn selected_token<S:Setup>(io:S,until:&S::Time,position:int)->(S,Result<String,S::Fault>)
+    decreases 2-position
+{
+    if position>=2{
+        let (called,r)=io.invoked(AUTH_ARGS@,until);
+        (called,match r{
+            Err(e)=>Err(e),
+            Ok((ok,bytes))=>if ok{S::trimmed(bytes@)}else{Err(S::failure(AUTH_FAILED@))},
+        })
+    }else{
+        let (read,token)=io.credential(if position==0{"GH_TOKEN"@}else{"GITHUB_TOKEN"@});
+        match token{
+            Some(Err(_))=>(read,Err(S::failure(BAD_CREDENTIAL@))),
+            Some(Ok(s)) if s@.len()>0=>(read,Ok(s)),
+            _=>selected_token(read,until,position+1),
+        }
+    }
+}
+
+spec fn seconds(raw:Option<&[u8]>)->Option<u32>{
+    match raw{
+        None=>Some(1800u32),
+        Some(bytes)=>match crate::operation_budget::timeout_prefix(bytes@,bytes.len() as nat){
+            Some(n) if n>0=>Some(n as u32),
+            _=>None
+        }
+    }
+}
+spec fn setup<S:Setup>(io:S,raw:Option<&[u8]>,expected:String,bound:bool)
+    ->(S,Result<Config<S::Time>,S::Fault>){
+    match seconds(raw){
+        None=>(io,Err(S::failure(BAD_TIMEOUT@))),
+        Some(secs)=>{
+            let (limited,until)=io.expiry(secs);
+            let (read,r)=limited.configured();
+            match r{
+                Some(Err(e))=>(read,Err(e)),
+                _=>{
+                    let repo=match r{Some(Ok(s))=>s,_=>expected};
+                    if bound && repo@!=expected@{
+                        (read,Err(S::failure(WRONG_REPO@)))
+                    }else{
+                        let (last,res)=selected_token(read,&until,0);
+                        (last,match res{Ok(token)=>Ok((until,repo,token)),Err(e)=>Err(e)})
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Setup: Sized {
+    type Time;
+    type Fault;
+    fn limit(&mut self, seconds: u32) -> Self::Time;
+    fn repo(&mut self) -> Option<Result<String, Self::Fault>>;
+    fn token(&mut self, key: &str) -> Token;
+    fn auth(&mut self, args: &[&str], until: &Self::Time) -> Result<(bool, Vec<u8>), Self::Fault>;
+    fn text(bytes: &[u8]) -> Result<String, Self::Fault>;
+    fn fail(reason: &'static str) -> Self::Fault;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==selected_token(*old(io),until,0)))]
+fn credentials<S: Setup>(io: &mut S, until: &S::Time) -> Result<String, S::Fault> {
+    let mut i = 0usize;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=2,selected_token(*old(io),until,0)==selected_token(*io,until,i as int),
+        decreases 2-i,
+    ))]
+    while i < 2 {
+        let name = if i == 0 { "GH_TOKEN" } else { "GITHUB_TOKEN" };
+        match io.token(name) {
+            Some(Ok(value)) if !value.is_empty() => return Ok(value),
+            Some(Err(_)) => return Err(S::fail(BAD_CREDENTIAL)),
+            _ => {}
+        }
+        i += 1;
+    }
+    let (success, bytes) = io.auth(&AUTH_ARGS, until)?;
+    if !success {
+        return Err(S::fail(AUTH_FAILED));
+    }
+    S::text(&bytes)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==setup(*old(io),raw,expected,bound)))]
+fn configure<S: Setup>(
+    io: &mut S,
+    raw: Option<&[u8]>,
+    expected: String,
+    bound: bool,
+) -> Result<Config<S::Time>, S::Fault> {
+    let Some(seconds) = crate::operation_budget::operation_timeout(raw) else {
+        return Err(S::fail(BAD_TIMEOUT));
+    };
+    let until = io.limit(seconds);
+    let repo = match io.repo() {
+        Some(Ok(value)) => {
+            if bound && value.as_str() != expected.as_str() {
+                return Err(S::fail(WRONG_REPO));
+            }
+            value
+        }
+        Some(Err(e)) => return Err(e),
+        None => expected,
+    };
+    let token = credentials(io, &until)?;
+    Ok((until, repo, token))
+}
+
+const USAGE: &str =
+    "usage: trureturing-compiler-publication open-release-catalog --repository PATH";
+const EXPECTED: &str = "expected --repository PATH";
+const HEAD_ERROR: &str = "git rev-parse HEAD failed";
+const BAD_TAG: &str = "invalid module cache release tag";
+const HEAD_ARGS: [&str; 2] = ["rev-parse", "HEAD"];
+
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires source.spec_bytes().len()==40,
+    ensures ({
+        let (after,result)=opened(*old(io),path@,tag@,source@,bound);
+        *final(io)==after && out==match result{Err(e)=>Err(e),Ok(row)=>metadata(&row,tag@)}
+    }),
+))]
+fn verified_release<R: Publication>(
+    io: &mut R,
+    path: &str,
+    tag: &str,
+    source: &str,
+    bound: bool,
+) -> Result<(), R::Fault>
+where
+    R::Data: Metadata<Fault = R::Fault>,
+{
+    let row = open_catalog(io, path, tag, source, bound)?;
+    check_release(&row, tag)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn pinned(source:&str)->bool{
+    let bytes=source.spec_bytes();
+    bytes.len()==40 && forall|i:int|0<=i<40 ==> 48<=(#[trigger] bytes[i])<=57 || 97<=bytes[i]<=102
+}
+trait Invocation:Sized{
+    type Arg;
+    type Code;
+    type Fault;
+    spec fn matches(arg:&Self::Arg,name:Seq<char>)->bool;
+    spec fn git(self,root:&Self::Arg,args:Seq<&str>)->(Self,Result<(bool,Vec<u8>),Self::Fault>);
+    spec fn text<'a>(bytes:Seq<u8>)->Result<&'a str,Self::Fault>;
+    spec fn failure(reason:Seq<char>)->Self::Fault;
+    spec fn checked(self,root:&Self::Arg,source:Seq<char>,tag:Seq<char>,path:Seq<char>,bound:bool)->(Self,Result<(),Self::Fault>);
+    spec fn opened(self,tag:Seq<char>)->Self::Code;
+    spec fn failed(self,error:Self::Fault)->Self::Code;
+    fn flag(arg:&Self::Arg,name:&str)->(b:bool) ensures b==Self::matches(arg,name@);
+    fn head(&mut self,root:&Self::Arg,args:&[&str])->(r:Result<(bool,Vec<u8>),Self::Fault>) ensures (*final(self),r)==old(self).git(root,args@);
+    fn trim(bytes:&[u8])->(r:Result<&str,Self::Fault>) ensures r==Self::text(bytes@);
+    fn fail(reason:&'static str)->(e:Self::Fault) ensures e==Self::failure(reason@);
+    fn tag(source:&str)->(s:String) ensures s@=="lean-modules-"@+source@;
+    fn path(tag:&str)->(s:String) ensures s@=="releases/tags/"@+tag@;
+    fn check(&mut self,root:&Self::Arg,source:&str,tag:&str,path:&str,bound:bool)->(r:Result<(),Self::Fault>)
+        requires pinned(source),tag@=="lean-modules-"@+source@,path@=="releases/tags/"@+tag@,
+        ensures (*final(self),r)==old(self).checked(root,source@,tag@,path@,bound);
+    fn success(self,tag:&str)->(code:Self::Code) ensures code==self.opened(tag@);
+    fn error(self,e:Self::Fault)->(code:Self::Code) ensures code==self.failed(e);
+}
+
+spec fn execute<C:Invocation>(io:C,args:&[C::Arg],bound:bool)->C::Code{
+    if args.len()!=2{io.failed(C::failure(USAGE@))}
+    else if !C::matches(&args@[0],"--repository"@){io.failed(C::failure(EXPECTED@))}
+    else{
+        let root=&args@[1];
+        let (read,result)=io.git(root,HEAD_ARGS@);
+        match result{
+            Err(e)=>read.failed(e),
+            Ok((false,_))=>read.failed(C::failure(HEAD_ERROR@)),
+            Ok((true,bytes))=>match C::text(bytes@){
+                Err(e)=>read.failed(e),
+                Ok(source)=>if !pinned(source){read.failed(C::failure(BAD_TAG@))}
+                else{
+                    let tag="lean-modules-"@+source@;
+                    let path="releases/tags/"@+tag;
+                    let (checked,r)=read.checked(root,source@,tag,path,bound);
+                    match r{Err(e)=>checked.failed(e),Ok(())=>checked.opened(tag)}
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Invocation: Sized {
+    type Arg;
+    type Code;
+    type Fault;
+    fn flag(arg: &Self::Arg, name: &str) -> bool;
+    fn head(&mut self, root: &Self::Arg, args: &[&str]) -> Result<(bool, Vec<u8>), Self::Fault>;
+    fn trim(bytes: &[u8]) -> Result<&str, Self::Fault>;
+    fn fail(reason: &'static str) -> Self::Fault;
+    fn tag(source: &str) -> String;
+    fn path(tag: &str) -> String;
+    fn check(
+        &mut self,
+        root: &Self::Arg,
+        source: &str,
+        tag: &str,
+        path: &str,
+        bound: bool,
+    ) -> Result<(), Self::Fault>;
+    fn success(self, tag: &str) -> Self::Code;
+    fn error(self, e: Self::Fault) -> Self::Code;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==execute(io,args,bound)))]
+fn run_command<C: Invocation>(mut io: C, args: &[C::Arg], bound: bool) -> C::Code {
+    if args.len() != 2 {
+        return io.error(C::fail(USAGE));
+    }
+    if !C::flag(&args[0], "--repository") {
+        return io.error(C::fail(EXPECTED));
+    }
+    let root = &args[1];
+    let bytes = match io.head(root, &HEAD_ARGS) {
+        Err(e) => return io.error(e),
+        Ok((false, _)) => return io.error(C::fail(HEAD_ERROR)),
+        Ok((true, bytes)) => bytes,
+    };
+    let source = match C::trim(&bytes) {
+        Err(e) => return io.error(e),
+        Ok(s) => s,
+    };
+    if !crate::publication_policy::commit_id(source.as_bytes()) {
+        return io.error(C::fail(BAD_TAG));
+    }
+    let tag = C::tag(source);
+    let path = C::path(tag.as_str());
+    match io.check(root, source, tag.as_str(), path.as_str(), bound) {
+        Err(e) => io.error(e),
+        Ok(()) => io.success(tag.as_str()),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
-    use crate::publication_policy::commit_id;
     use serde_json::{Value, json};
     use std::env;
     use std::error::Error;
@@ -745,6 +1022,42 @@ pub mod runtime {
         }
     }
 
+    impl Setup for &Path {
+        type Time = Instant;
+        type Fault = Fault;
+        // verus-boundary b053228f86acb279144bdefbc061615e2d4899c0ccc85f7c6933f482e6584ef2 Set a monotonic Instant from the validated seconds.
+        fn limit(&mut self, seconds: u32) -> Instant {
+            Instant::now() + Duration::from_secs(u64::from(seconds))
+        }
+        // verus-boundary 11cbd6c07134a77a5ee124025402a7d258f0cddae8ec297bbf1447315cada04c Read the optional native repository variable retaining VarError for non-Unicode data.
+        fn repo(&mut self) -> Option<Result<String>> {
+            env::var_os("STRATALINT_CACHE_REPO").map(|s| {
+                s.into_string()
+                    .map_err(|bad| env::VarError::NotUnicode(bad).into())
+            })
+        }
+        // verus-boundary e4a5232b9f83f8277827e9512e9fb6c89676ca42c732673dd995e2a25aca28e6 Observe the requested OS string through its native Unicode conversion.
+        fn token(&mut self, key: &str) -> Token {
+            env::var_os(key).map(|v| v.into_string().map_err(|_| ()))
+        }
+        // verus-boundary 88d2337fd07380621de60e0045b520e3f26a79458b68c2a01977dca892017a10 Run the supplied gh arguments in the checkout under the original deadline and return status and bytes.
+        fn auth(&mut self, args: &[&str], until: &Instant) -> Result<(bool, Vec<u8>)> {
+            let out = crate::operation_budget::output_until(
+                Command::new("gh").args(args).current_dir(*self),
+                *until,
+            )?;
+            Ok((out.status.success(), out.stdout))
+        }
+        // verus-boundary 605f053bbd502ae9151730c7ae0aa0cb03215aec08e4bdc1ee4fdaaa0fd3ce71 Decode UTF-8 and trim the successful command output.
+        fn text(bytes: &[u8]) -> Result<String> {
+            Ok(std::str::from_utf8(bytes)?.trim().to_owned())
+        }
+        // verus-boundary 81e6196ded509d470c130209f18c9b30666420b1d9fd7f234344cebf8eaf9e82 Box the chosen static credential or configuration diagnostic.
+        fn fail(reason: &'static str) -> Fault {
+            reason.into()
+        }
+    }
+
     pub(crate) struct Catalog<'a> {
         root: &'a Path,
         repository: String,
@@ -753,45 +1066,15 @@ pub mod runtime {
     }
 
     impl<'a> Catalog<'a> {
+        // verus-boundary 2dfbcb771746c43663aff8d19247001555ae8da389d4842f2f47f26584437082 Supply OS timeout bytes and compile-time bindings to configure and pack its returned fields with the checkout path.
         pub(crate) fn start(root: &'a Path) -> Result<Self> {
             let timeout = env::var_os("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS");
-            let seconds = crate::operation_budget::operation_timeout(
+            let (deadline, repository, token) = configure(
+                &mut &*root,
                 timeout.as_ref().map(|s| s.as_encoded_bytes()),
-            )
-            .ok_or("STRATALINT_LEAN_CACHE_RELEASE_TIMEOUT_SECONDS must be 1..21600")?;
-            let deadline = Instant::now() + Duration::from_secs(u64::from(seconds));
-            let repository = match env::var("STRATALINT_CACHE_REPO") {
-                Ok(value) => value,
-                Err(env::VarError::NotPresent) => crate::publication_policy::REPO.to_owned(),
-                Err(error) => return Err(error.into()),
-            };
-            if option_env!("LEAN_CACHE_REPOSITORY").is_some()
-                && !crate::publication_policy::equal_bytes(
-                    repository.as_bytes(),
-                    crate::publication_policy::REPO.as_bytes(),
-                )
-            {
-                return Err("unexpected compiler repository".into());
-            }
-            let token = ["GH_TOKEN", "GITHUB_TOKEN"]
-                .into_iter()
-                .find_map(|key| env::var_os(key).filter(|v| !v.is_empty()));
-            let token = if let Some(value) = token {
-                value
-                    .into_string()
-                    .map_err(|_| "invalid GitHub credential")?
-            } else {
-                let output = crate::operation_budget::output_until(
-                    Command::new("gh")
-                        .args(["auth", "token", "--hostname", "github.com"])
-                        .current_dir(root),
-                    deadline,
-                )?;
-                if !output.status.success() {
-                    return Err("GitHub authentication failed".into());
-                }
-                std::str::from_utf8(&output.stdout)?.trim().to_owned()
-            };
+                crate::publication_policy::REPO.to_owned(),
+                option_env!("LEAN_CACHE_REPOSITORY").is_some(),
+            )?;
             Ok(Self {
                 root,
                 repository,
@@ -923,49 +1206,67 @@ pub mod runtime {
         }
     }
 
-    fn open(root: &Path) -> Result<()> {
-        let output = Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(root)
-            .stderr(Stdio::inherit())
-            .output()?;
-        if !output.status.success() {
-            return Err("git rev-parse HEAD failed".into());
+    struct Cli;
+    impl Invocation for Cli {
+        type Arg = OsString;
+        type Code = ExitCode;
+        type Fault = Fault;
+        // verus-boundary de3ee7eb40c3e958951913a7ff808bed9b0f0a8b0f697207daa69e19b1bbc4d3 Compare the platform argument with the supplied option.
+        fn flag(arg: &OsString, name: &str) -> bool {
+            arg == name
         }
-        let source = std::str::from_utf8(&output.stdout)?.trim();
-        if !commit_id(source.as_bytes()) {
-            return Err("invalid module cache release tag".into());
+        // verus-boundary e1e89abf78e1b57a2b8e33adacbbe1f9fe0b8558f2bdf012433ab5c65152dda7 Run the supplied git arguments with inherited standard error in the selected checkout.
+        fn head(&mut self, root: &OsString, args: &[&str]) -> Result<(bool, Vec<u8>)> {
+            let output = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .stderr(Stdio::inherit())
+                .output()?;
+            Ok((output.status.success(), output.stdout))
         }
-        let tag = format!("lean-modules-{source}");
-        let path = format!("releases/tags/{tag}");
-        let observer = Catalog::start(root)?;
-        let release = open_catalog(
-            &mut &observer, &path, &tag, source,
-            option_env!("LEAN_CACHE_REPOSITORY").is_some(),
-        )?;
-        check_release(&release, &tag)?;
-        println!("Opened compiler Release {tag} for the pinned plan.");
-        Ok(())
+        // verus-boundary b30d284fdc66e2e107dd947ac52d3d2e72492d26dfca7c0020aa16acee73b288 Read UTF-8 and trim surrounding whitespace without changing the commit text.
+        fn trim(bytes: &[u8]) -> Result<&str> {
+            Ok(std::str::from_utf8(bytes)?.trim())
+        }
+        // verus-boundary 81e6196ded509d470c130209f18c9b30666420b1d9fd7f234344cebf8eaf9e82 Box the selected argument or revision diagnostic.
+        fn fail(reason: &'static str) -> Fault {
+            reason.into()
+        }
+        // verus-boundary 136ac3d0c09bf7603299da9b9a0dcfc2095777da57bc7e09f13420f4b8fb3c4c Format the original lean-modules tag using the pinned source.
+        fn tag(source: &str) -> String {
+            format!("lean-modules-{source}")
+        }
+        // verus-boundary 0cb0563720a4515d4f5e9b486eb4ee872e39d8e45343d39e3f6680070d6dbfcb Format the original lookup path for the selected tag.
+        fn path(tag: &str) -> String {
+            format!("releases/tags/{tag}")
+        }
+        // verus-boundary 72d5a6b60dd9553c25ad10f7c17470e0d8a9b34485e9aadc96dcd4772ab26d94 Borrow the catalog for the OS checkout and forward the bound context to verified_release.
+        fn check(
+            &mut self,
+            root: &OsString,
+            source: &str,
+            tag: &str,
+            path: &str,
+            bound: bool,
+        ) -> Result<()> {
+            let observer = Catalog::start(Path::new(root))?;
+            verified_release(&mut &observer, path, tag, source, bound)
+        }
+        // verus-boundary e5bc9671fba23bd000528c3eff70d99b1ec80a45d58d01940d48e75bec751677 Print the original message to standard output and return the native success code.
+        fn success(self, tag: &str) -> ExitCode {
+            println!("Opened compiler Release {tag} for the pinned plan.");
+            ExitCode::SUCCESS
+        }
+        // verus-boundary bc1b5720b078c69326255470de62a729fe9582f24c72d55c2000c780b9b73e66 Write the original diagnostic to standard error and return the native failure code.
+        fn error(self, e: Fault) -> ExitCode {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
     }
 
+    // verus-boundary 7bd20bc0711b5eb1c47fc7f7af1672acc7ff9937ac7fa4531e292b685162152e Forward OS arguments and the compile-time repository binding to run_command.
     pub fn run(args: &[OsString]) -> ExitCode {
-        let [option, root] = args else {
-            eprintln!(
-                "usage: trureturing-compiler-publication open-release-catalog --repository PATH"
-            );
-            return ExitCode::FAILURE;
-        };
-        if option != "--repository" {
-            eprintln!("expected --repository PATH");
-            return ExitCode::FAILURE;
-        }
-        match open(Path::new(root)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        }
+        run_command(Cli, args, option_env!("LEAN_CACHE_REPOSITORY").is_some())
     }
 
     #[cfg(test)]
@@ -1376,6 +1677,244 @@ pub mod runtime {
                 (json!({"tag_name":tag,"draft":false,"assets":[]}), ID),
             ] {
                 assert_eq!(check_release(&release, tag).unwrap_err().to_string(), why);
+            }
+        }
+
+        #[derive(Default)]
+        struct Environment {
+            reads: Vec<String>,
+            repo: Option<Result<String>>,
+            gh: Token,
+            github: Token,
+            fallback: Option<Result<(bool, Vec<u8>)>>,
+        }
+        impl Setup for Environment {
+            type Time = u32;
+            type Fault = Fault;
+            fn limit(&mut self, seconds: u32) -> u32 {
+                self.reads.push(format!("limit {seconds}"));
+                seconds
+            }
+            fn repo(&mut self) -> Option<Result<String>> {
+                self.reads.push("repo".into());
+                self.repo.take()
+            }
+            fn token(&mut self, key: &str) -> Token {
+                self.reads.push(key.into());
+                match key {
+                    "GH_TOKEN" => self.gh.take(),
+                    "GITHUB_TOKEN" => self.github.take(),
+                    _ => panic!("unexpected credential name"),
+                }
+            }
+            fn auth(&mut self, args: &[&str], until: &u32) -> Result<(bool, Vec<u8>)> {
+                self.reads.push(format!("gh {} {until}", args.join(" ")));
+                self.fallback
+                    .take()
+                    .expect("unexpected credential fallback")
+            }
+            fn text(raw: &[u8]) -> Result<String> {
+                <&Path as Setup>::text(raw)
+            }
+            fn fail(msg: &'static str) -> Fault {
+                <&Path as Setup>::fail(msg)
+            }
+        }
+
+        #[test]
+        fn start_rejects_budget_and_repository_errors_before_credential_access() {
+            for raw in ["", "0", "21601", "-1", " 2"] {
+                let mut env = Environment::default();
+                let e = configure(&mut env, Some(raw.as_bytes()), "repo".into(), true).unwrap_err();
+                assert_eq!(e.to_string(), BAD_TIMEOUT);
+                assert!(env.reads.is_empty());
+            }
+            for (value, expected) in [
+                (Err(Fault::from("not unicode")), "not unicode"),
+                (Ok("Repo".to_owned()), WRONG_REPO),
+            ] {
+                let mut env = Environment {
+                    repo: Some(value),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    configure(&mut env, Some(b"1"), "repo".into(), true)
+                        .unwrap_err()
+                        .to_string(),
+                    expected
+                );
+                assert_eq!(env.reads, ["limit 1", "repo"]);
+            }
+            let mut env = Environment {
+                repo: Some(Ok("other".into())),
+                gh: Some(Ok("first".into())),
+                github: Some(Ok("second".into())),
+                ..Default::default()
+            };
+            assert_eq!(
+                configure(&mut env, None, "repo".into(), false).unwrap(),
+                (1800, "other".into(), "first".into())
+            );
+            assert_eq!(env.reads, ["limit 1800", "repo", "GH_TOKEN"]);
+        }
+
+        #[test]
+        fn first_nonempty_credential_wins_even_on_an_encoding_failure() {
+            let mut env = Environment {
+                gh: Some(Err(())),
+                github: Some(Ok("second".into())),
+                ..Default::default()
+            };
+            assert_eq!(
+                configure(&mut env, None, "repo".into(), true)
+                    .unwrap_err()
+                    .to_string(),
+                BAD_CREDENTIAL
+            );
+            assert_eq!(env.reads, ["limit 1800", "repo", "GH_TOKEN"]);
+            env.gh = Some(Ok(String::new()));
+            assert_eq!(
+                configure(&mut env, Some(b"21600"), "repo".into(), true).unwrap(),
+                (21600, "repo".into(), "second".into())
+            );
+            for (fallback, answer) in [
+                (Ok((true, b"  ok \n".to_vec())), Ok("ok")),
+                (Ok((false, vec![255])), Err(AUTH_FAILED)),
+                (Err(Fault::from("timeout")), Err("timeout")),
+            ] {
+                let mut env = Environment {
+                    github: Some(Ok(String::new())),
+                    fallback: Some(fallback),
+                    ..Default::default()
+                };
+                let actual = configure(&mut env, Some(b"019"), "repo".into(), true)
+                    .map(|(_, _, s)| s)
+                    .map_err(|e| e.to_string());
+                assert_eq!(actual, answer.map(str::to_owned).map_err(str::to_owned));
+                assert_eq!(
+                    env.reads,
+                    [
+                        "limit 19",
+                        "repo",
+                        "GH_TOKEN",
+                        "GITHUB_TOKEN",
+                        "gh auth token --hostname github.com 19"
+                    ]
+                );
+            }
+        }
+
+        #[derive(Default)]
+        struct CommandMock {
+            git: Option<Result<(bool, Vec<u8>)>>,
+            api: Script,
+        }
+        impl Invocation for CommandMock {
+            type Arg = OsString;
+            type Code = (usize, usize, Result<String>);
+            type Fault = Fault;
+            fn flag(arg: &OsString, name: &str) -> bool {
+                Cli::flag(arg, name)
+            }
+            fn head(&mut self, root: &OsString, args: &[&str]) -> Result<(bool, Vec<u8>)> {
+                assert_eq!(root, "./checkout");
+                assert_eq!(args, ["rev-parse", "HEAD"]);
+                self.git.take().expect("unexpected git")
+            }
+            fn trim(bytes: &[u8]) -> Result<&str> {
+                Cli::trim(bytes)
+            }
+            fn fail(reason: &'static str) -> Fault {
+                Cli::fail(reason)
+            }
+            fn tag(source: &str) -> String {
+                Cli::tag(source)
+            }
+            fn path(tag: &str) -> String {
+                Cli::path(tag)
+            }
+            fn check(
+                &mut self,
+                root: &OsString,
+                source: &str,
+                tag: &str,
+                path: &str,
+                bound: bool,
+            ) -> Result<()> {
+                assert_eq!(root, "./checkout");
+                assert_eq!(source, SOURCE);
+                assert_eq!(tag, format!("lean-modules-{SOURCE}"));
+                assert_eq!(path, format!("releases/tags/{tag}"));
+                verified_release(&mut self.api, path, tag, source, bound)
+            }
+            fn success(self, tag: &str) -> Self::Code {
+                (
+                    self.git.is_none() as usize,
+                    self.api.calls.len(),
+                    Ok(tag.into()),
+                )
+            }
+            fn error(self, e: Fault) -> Self::Code {
+                (self.git.is_none() as usize, self.api.calls.len(), Err(e))
+            }
+        }
+
+        #[test]
+        fn opening_a_release_requires_a_pinned_head_and_the_checked_catalog() {
+            let args = [OsString::from("--repository"), OsString::from("./checkout")];
+            let bad = [OsString::from("--bad"), args[1].clone()];
+            let valid_head = || Ok((true, format!(" {SOURCE}\n").into_bytes()));
+            for (args, output, count, why) in [
+                (&args[..1], valid_head(), 0, USAGE),
+                (&bad[..], valid_head(), 0, EXPECTED),
+                (
+                    &args[..],
+                    Err(Fault::from("git unavailable")),
+                    1,
+                    "git unavailable",
+                ),
+                (&args[..], Ok((false, vec![255])), 1, HEAD_ERROR),
+                (
+                    &args[..],
+                    Ok((true, SOURCE.to_uppercase().into_bytes())),
+                    1,
+                    BAD_TAG,
+                ),
+                (&args[..], Ok((true, b"missing".to_vec())), 1, BAD_TAG),
+            ] {
+                let io = CommandMock {
+                    git: Some(output),
+                    api: Script::default(),
+                };
+                let (reads, requests, res) = run_command(io, args, true);
+                assert_eq!((reads, requests), (count, 0));
+                assert_eq!(res.unwrap_err().to_string(), why);
+            }
+            let tag = format!("lean-modules-{SOURCE}");
+            for valid in [true, false] {
+                let mut api = Script::responses(&[404, 422, 200]);
+                api.replies[2] = Ok((
+                    200,
+                    Headers::new(),
+                    serde_json::to_vec(&json!({
+                        "tag_name":tag,"draft":!valid,"id":1,"assets":[]
+                    }))
+                    .unwrap(),
+                ));
+                let io = CommandMock {
+                    git: Some(valid_head()),
+                    api,
+                };
+                let (reads, requests, res) = run_command(io, &args, true);
+                assert_eq!((reads, requests), (1, 3));
+                if valid {
+                    assert_eq!(res.unwrap(), tag)
+                } else {
+                    assert_eq!(
+                        res.unwrap_err().to_string(),
+                        format!("unexpected module Release: {tag}")
+                    )
+                }
             }
         }
     }
