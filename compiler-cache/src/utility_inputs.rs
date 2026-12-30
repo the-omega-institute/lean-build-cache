@@ -36,6 +36,100 @@ pub(crate) fn digits_only(digits: &[u8]) -> bool {
 }
 
 #[cfg(not(verus_keep_ghost))]
+type Chunks<'a> = std::str::Split<'a, &'static str>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Text=Seq<char>;
+struct Chunks<'a>{parts:Ghost<Seq<&'a str>>}
+spec fn view(r:Option<&str>)->Option<Text>{match r{None=>None,Some(t)=>Some(t@)}}
+spec fn after(s:Text,p:Text)->Option<Text>{
+    if p.len()<=s.len() && s.take(p.len() as int)==p{Some(s.skip(p.len() as int))}else{None}
+}
+trait Syntax:Sized{
+    spec fn pieces(text:Text,sep:Text)->Seq<Text>;
+    spec fn rest(it:&Chunks<'_>)->Seq<Text>;
+    fn split<'a>(text:&'a str,sep:&'static str)->(it:Chunks<'a>) ensures Self::rest(&it)==Self::pieces(text@,sep@);
+    fn next<'a>(it:&mut Chunks<'a>)->(r:Option<&'a str>) ensures match r{
+        None=>Self::rest(old(it)).len()==0,
+        Some(t)=>Self::rest(old(it)).len()>0 && t@==Self::rest(old(it))[0] && Self::rest(final(it))==Self::rest(old(it)).drop_first(),
+    };
+    fn strip<'a>(text:&'a str,p:&str)->(r:Option<&'a str>) ensures view(r)==after(text@,p@);
+    fn ends(s:&str,c:char)->(b:bool) ensures b==(s@.len()>0 && s@.last()==c);
+    spec fn last_split(s:Text,sep:Text)->Option<Text>;
+    fn before_last<'a>(s:&'a str,sep:&str)->(r:Option<&'a str>) ensures view(r)==Self::last_split(s@,sep@);
+    spec fn trimmed(t:Text)->Text;
+    fn trim(s:&str)->(r:&str) ensures r@==Self::trimmed(s@);
+}
+spec fn field(lines:Seq<Text>,p:Text)->Option<Text>{
+    if lines.len()==0{None}else{after(lines[0],p)}
+}
+spec fn declaration<S:Syntax>(lines:Seq<Text>)->Option<Text>{
+    let gid=field(lines,"/- GID: "@);
+    let lines=if lines.len()>0{lines.drop_first()}else{lines};
+    let g=field(lines,"   generality: "@);
+    let lines=if lines.len()>0{lines.drop_first()}else{lines};
+    let b=field(lines,"   mirror-B: "@);
+    let lines=if lines.len()>0{lines.drop_first()}else{lines};
+    let e=field(lines,"   mirror-E: "@);
+    let lines=if lines.len()>0{lines.drop_first()}else{lines};
+    let anchors=field(lines,"   anchors: ["@);
+    let lines=if lines.len()>0{lines.drop_first()}else{lines};
+    let utility=field(lines,"   utility: "@);
+    let lines=if lines.len()>0{lines.drop_first()}else{lines};
+    let tail=field(lines,"   digest: "@);
+    match (gid,g,b,e,anchors,tail){
+        (Some(id),Some(kind),Some(mb),Some(me),Some(a),Some(t))=>
+            if id.len()>0 && (kind=="G"@ || kind=="I"@ || kind=="E"@) && mb.len()>0 && me.len()>0 &&
+                a.len()>0 && a.last()==']' && (S::last_split(t," -/"@) matches Some(d) && S::trimmed(d).len()>0)
+            {utility}else{None},
+        _=>None,
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Syntax: Sized {
+    fn split<'a>(text: &'a str, sep: &'static str) -> Chunks<'a>;
+    fn next<'a>(it: &mut Chunks<'a>) -> Option<&'a str>;
+    fn strip<'a>(text: &'a str, p: &str) -> Option<&'a str>;
+    fn ends(s: &str, c: char) -> bool;
+    fn before_last<'a>(s: &'a str, sep: &str) -> Option<&'a str>;
+    fn trim(s: &str) -> &str;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    view(out)==field(S::rest(old(lines)),prefix@),
+    out.is_some() ==> S::rest(final(lines))==S::rest(old(lines)).drop_first(),
+))]
+fn line<'a, S: Syntax>(lines: &mut Chunks<'a>, prefix: &str) -> Option<&'a str> {
+    S::strip(S::next(lines)?, prefix)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures view(out)==declaration::<S>(S::pieces(text@,"\n"@))))]
+fn header<S: Syntax>(text: &str) -> Option<&str> {
+    let mut lines = S::split(text, "\n");
+    let gid = line::<S>(&mut lines, "/- GID: ")?;
+    let generality = line::<S>(&mut lines, "   generality: ")?;
+    let b = line::<S>(&mut lines, "   mirror-B: ")?;
+    let e = line::<S>(&mut lines, "   mirror-E: ")?;
+    let anchors = line::<S>(&mut lines, "   anchors: [")?;
+    if !S::ends(anchors, ']') {
+        return None;
+    }
+    let utility = line::<S>(&mut lines, "   utility: ")?;
+    let tail = line::<S>(&mut lines, "   digest: ")?;
+    let digest = S::before_last(tail, " -/")?;
+    if !gid.is_empty()
+        && (generality == "G" || generality == "I" || generality == "E")
+        && !b.is_empty()
+        && !e.is_empty()
+        && !S::trim(digest).is_empty()
+    {
+        Some(utility)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
     use crate::publication_policy::lowercase_hex;
@@ -51,29 +145,33 @@ pub mod runtime {
     use unicode_general_category::{GeneralCategory, get_general_category};
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-    fn header(text: &str) -> Option<&str> {
-        let mut lines = text.split('\n');
-        let gid = lines.next()?.strip_prefix("/- GID: ")?;
-        let generality = lines.next()?.strip_prefix("   generality: ")?;
-        let b = lines.next()?.strip_prefix("   mirror-B: ")?;
-        let e = lines.next()?.strip_prefix("   mirror-E: ")?;
-        lines
-            .next()?
-            .strip_prefix("   anchors: [")?
-            .strip_suffix(']')?;
-        let utility = lines.next()?.strip_prefix("   utility: ")?;
-        let (digest, _) = lines
-            .next()?
-            .strip_prefix("   digest: ")?
-            .rsplit_once(" -/")?;
-        (!gid.is_empty()
-            && matches!(generality, "G" | "I" | "E")
-            && !b.is_empty()
-            && !e.is_empty()
-            && !digest.trim().is_empty())
-        .then_some(utility)
+    struct Native;
+    impl Syntax for Native {
+        // verus-boundary cae80de5bb1c211ba5f676311c7ddf06f7c7258ad590da50a1e6de41935925ae Borrow the std split iterator over the supplied literal delimiter, retaining empty fields.
+        fn split<'a>(text: &'a str, sep: &'static str) -> Chunks<'a> {
+            text.split(sep)
+        }
+        // verus-boundary b7d42a44f7f8bf2fde6230affb7b6ca779831f451c25dd88dfdcf351b4018899 Advance the native iterator once and return its borrowed head, if present.
+        fn next<'a>(it: &mut Chunks<'a>) -> Option<&'a str> {
+            it.next()
+        }
+        // verus-boundary 501957f38f86520970b139ac539e94ce7c0e6523f009227a1d2a45ab55af42ab Use the standard library to strip the exact prefix, preserving the suffix verbatim.
+        fn strip<'a>(text: &'a str, p: &str) -> Option<&'a str> {
+            text.strip_prefix(p)
+        }
+        // verus-boundary fc98211b47be24a3481473ceef2af35e72d014f4187e16d27614aef63ab8dcd2 Use native str::ends_with on the supplied character.
+        fn ends(s: &str, c: char) -> bool {
+            s.ends_with(c)
+        }
+        // verus-boundary c9dcec2c5e221ecdffb63412224f15226279b7eca8b15a15500308e7a52dd1a6 Borrow the left component of the last native delimiter split.
+        fn before_last<'a>(s: &'a str, sep: &str) -> Option<&'a str> {
+            s.rsplit_once(sep).map(|(left, _)| left)
+        }
+        // verus-boundary a06d2a096edc4451a11e7cf63a16b5d8a1c69db72a389134a779581268e973b2 Borrow the native Unicode whitespace trim result.
+        fn trim(s: &str) -> &str {
+            s.trim()
+        }
     }
-
     fn camel(name: &str) -> bool {
         name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
             && name.bytes().all(|c| c.is_ascii_alphanumeric())
@@ -139,7 +237,7 @@ pub mod runtime {
         result: Option<Gid<'a>>,
     }
     fn parse(text: &str) -> Option<Utility<'_>> {
-        let mut fields = header(text)?.split("; ");
+        let mut fields = header::<Native>(text)?.split("; ");
         let kind = fields.next()?.strip_prefix("kind=")?;
         if !matches!(
             kind,
@@ -253,6 +351,51 @@ pub mod runtime {
             Err(e) => {
                 eprintln!("utility inputs: {e}");
                 ExitCode::FAILURE
+            }
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn document(fields: &str) -> String {
+            format!(
+                "/- GID: id\n   generality: G\n   mirror-B: b\n   mirror-E: e\n   anchors: []\n   utility: {fields}\n   digest: bound -/\n"
+            )
+        }
+        #[test]
+        fn header_keeps_the_exact_utility_and_the_last_digest_delimiter() {
+            for kind in ["G", "I", "E"] {
+                let text = document("  x; y  ")
+                    .replace("generality: G", &format!("generality: {kind}"))
+                    .replace("bound -/", " -/ other -/tail");
+                assert_eq!(header::<Native>(&text), Some("  x; y  "));
+            }
+            assert_eq!(
+                header::<Native>(&document("").replace("id", " ").replace("[]", "[a,b]")),
+                Some("")
+            );
+        }
+        #[test]
+        fn header_rejects_missing_lines_bad_anchors_and_blank_digests() {
+            let text = document("value");
+            for (old, new) in [
+                ("id", ""),
+                ("generality: G", "generality: g"),
+                ("mirror-B: b", "mirror-B: "),
+                ("mirror-E: e", "mirror-E: "),
+                ("[]", "[a] "),
+                ("   utility: ", "  utility: "),
+                ("bound -/", "bound"),
+                ("bound", " \u{2003}\t"),
+                ("\n", "\r\n"),
+            ] {
+                assert_eq!(header::<Native>(&text.replace(old, new)), None, "{new:?}");
+            }
+            for n in 0..7 {
+                assert_eq!(
+                    header::<Native>(&text.lines().take(n).collect::<Vec<_>>().join("\n")),
+                    None
+                );
             }
         }
     }
