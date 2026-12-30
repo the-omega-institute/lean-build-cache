@@ -449,6 +449,7 @@ trait Modules: Workspace {
     fn bind<'a>(paths: &mut Index<'a>, key: String, p: &'a String) -> bool;
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out matches Ok(index) ==> backed(index.deep_view(),files.deep_view()),
     module_paths::<S>(files.deep_view())==match out{Err(e)=>Err(e),Ok(m)=>Ok(m.deep_view())},
 ))]
 fn module_index<S: Modules>(files: &Sources) -> ResultOf<S, Index<'_>> {
@@ -460,13 +461,27 @@ fn module_index<S: Modules>(files: &Sources) -> ResultOf<S, Index<'_>> {
         vstd::assert_maps_equal!(paths.deep_view(),Table::empty());
     }
     #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant module_paths::<S>(files.deep_view())==indexed::<S>(S::keys_left(&it),paths.deep_view()),
+        invariant backed(paths.deep_view(),files.deep_view()), S::keys_left(&it).to_set().subset_of(files.deep_view().dom()), module_paths::<S>(files.deep_view())==indexed::<S>(S::keys_left(&it),paths.deep_view()),
         decreases S::keys_left(&it).len(),
     ))]
     loop {
+        #[cfg(verus_keep_ghost)]
+        let previous: Ghost<Seq<Text>> = verus_exec_expr!(Ghost(S::keys_left(&it)));
         let Some(path) = S::next_path(&mut it) else {
             return Ok(paths);
         };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(previous@.contains(path@));
+            assert(files.deep_view().contains_key(path@));
+            assert(S::keys_left(&it).to_set().subset_of(files.deep_view().dom())) by {
+                assert forall |x:Text| S::keys_left(&it).to_set().contains(x) implies files.deep_view().dom().contains(x) by {
+                    let j=choose|j:int|0<=j<S::keys_left(&it).len() && S::keys_left(&it)[j]==x;
+                    assert(previous@[j+1]==x);
+                    assert(previous@.contains(x));
+                }
+            }
+        }
         let Some(stem) = S::strip(path.as_str()) else {
             return Err(S::error("invalid module path"));
         };
@@ -679,6 +694,111 @@ fn enqueue<S: Header>(
     append::<S>(paths, name, refs, true, stack)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn backed(paths:Table,files:Table)->bool{
+    forall|k:Text| paths.contains_key(k) ==> files.contains_key(#[trigger] paths[k])
+}
+trait Traverse:Header{
+    fn source<'a>(files:&'a Sources,paths:&Index<'_>,name:&String)->(text:&'a str)
+        requires paths.deep_view().contains_key(name@),backed(paths.deep_view(),files.deep_view()),
+        ensures text@==files.deep_view()[paths.deep_view()[name@]];
+    fn root_name(roots:&Roots<'_>,name:&str)->(r:bool) ensures r==roots.deep_view().contains(name@);
+}
+spec fn walked<S:Traverse>(files:Table,paths:Table,roots:Set<Text>,pending:Seq<Text>,seen:Set<Text>)
+    ->ResultOf<S,Set<Text>>
+    decreases paths.dom().difference(seen).len(),pending.len()
+    via smaller::<S>
+{
+    if pending.len()==0{Ok(seen)}
+    else{
+        let k=pending.last();
+        let tail=pending.drop_last();
+        if seen.contains(k){walked::<S>(files,paths,roots,tail,seen)}
+        else if !paths.contains_key(k){Err(S::absent(k))}
+        else{
+            let (stack,r)=dependencies::<S>(paths.dom(),k,files[paths[k]],roots.contains(k),tail);
+            match r{Err(e)=>Err(e),Ok(())=>walked::<S>(files,paths,roots,stack,seen.insert(k))}
+        }
+    }
+}
+proof fn advance(all:Set<Text>,seen:Set<Text>,k:Text)
+    requires all.contains(k),!seen.contains(k),
+    ensures all.difference(seen.insert(k)).len()<all.difference(seen).len()
+{
+    assert(all.difference(seen).contains(k));
+    vstd::assert_sets_equal!(all.difference(seen.insert(k)),all.difference(seen).remove(k));
+}
+#[via_fn]
+proof fn smaller<S:Traverse>(files:Table,paths:Table,roots:Set<Text>,pending:Seq<Text>,seen:Set<Text>){
+    if pending.len()>0 && !seen.contains(pending.last()) && paths.contains_key(pending.last()){
+        advance(paths.dom(),seen,pending.last());
+    }
+}
+spec fn closure_view<S:Traverse>(r:ResultOf<S,Names>)->ResultOf<S,Set<Text>>{
+    match r{Err(e)=>Err(e),Ok(names)=>Ok(names.deep_view())}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Traverse: Header {
+    fn source<'a>(files: &'a Sources, paths: &Index<'_>, name: &String) -> &'a str;
+    fn root_name(roots: &Roots<'_>, name: &str) -> bool;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires backed(paths.deep_view(),files.deep_view()),pending.deep_view().to_set().subset_of(paths.deep_view().dom()),
+    ensures closure_view::<S>(out)==walked::<S>(files.deep_view(),paths.deep_view(),roots.deep_view(),pending.deep_view(),Set::empty()),
+))]
+fn closure<S: Traverse>(
+    files: &Sources,
+    paths: &Index<'_>,
+    roots: &Roots<'_>,
+    pending: Vec<String>,
+) -> ResultOf<S, Names> {
+    let mut stack = pending;
+    let mut seen = Names::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_sets_equal!(seen.deep_view(),Set::<Text>::empty());}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            backed(paths.deep_view(),files.deep_view()),
+            stack.deep_view().to_set().subset_of(paths.deep_view().dom()),
+            walked::<S>(files.deep_view(),paths.deep_view(),roots.deep_view(),stack.deep_view(),seen.deep_view())==
+                walked::<S>(files.deep_view(),paths.deep_view(),roots.deep_view(),pending.deep_view(),Set::empty()),
+        decreases paths.deep_view().dom().difference(seen.deep_view()).len(),stack.len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<(Seq<Text>, Set<Text>)> =
+            verus_exec_expr!(Ghost((stack.deep_view(), seen.deep_view())));
+        let Some(name) = stack.pop() else {
+            return Ok(seen);
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_seqs_equal!(prior@.0,stack.deep_view().push(name@));
+            stack.deep_view().lemma_push_to_set_commute(name@);
+            assert(paths.deep_view().contains_key(name@));
+            assert(prior@.0.last()==name@);
+            assert(prior@.0.drop_last()==stack.deep_view());
+        }
+        if !S::remember(&mut seen, name.clone()) {
+            #[cfg(verus_keep_ghost)]
+            proof! {vstd::assert_sets_equal!(seen.deep_view(),prior@.1);}
+            continue;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {advance(paths.deep_view().dom(),prior@.1,name@);}
+        let text = S::source(files, paths, &name);
+        enqueue::<S>(
+            paths,
+            name.as_str(),
+            text,
+            S::root_name(roots, name.as_str()),
+            &mut stack,
+        )?;
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -865,6 +985,16 @@ pub mod runtime {
             names.into_iter().collect()
         }
     }
+    impl Traverse for Native {
+        // verus-boundary aa57fe2c5eeb21b43ecc824a99f778ea5f99dff537ef04a31a0ac845fb4b9f64 Borrow text by the proven-present module name and its original key in the unchanged source table.
+        fn source<'a>(files: &'a Sources, paths: &Index<'_>, name: &String) -> &'a str {
+            &files[paths[name]]
+        }
+        // verus-boundary f4315071ab56268e7fbe4f58e2c1ab8bc7ebdc123993df2a0b9efa7f53635bbb Query the original set of requested targets independently of the traversal stack.
+        fn root_name(roots: &Roots<'_>, name: &str) -> bool {
+            roots.contains(name)
+        }
+    }
     pub(crate) fn workspace(args: &[OsString]) -> Result<Value> {
         let targets = match args {
             [] => return read(capture(&mut Native, false)?),
@@ -877,22 +1007,8 @@ pub mod runtime {
         }
         let mut files = capture(&mut Native, true)?;
         let paths = module_index::<Native>(&files)?;
-        let mut pending = queue::<Native>(&paths, &roots)?;
-        let mut seen = BTreeSet::new();
-        while let Some(name) = pending.pop() {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            let path = paths[&name];
-            let text = &files[path];
-            enqueue::<Native>(
-                &paths,
-                &name,
-                text,
-                roots.contains(name.as_str()),
-                &mut pending,
-            )?;
-        }
+        let pending = queue::<Native>(&paths, &roots)?;
+        let seen = closure::<Native>(&files, &paths, &roots, pending)?;
         drop(paths);
         files.retain(|path, _| {
             seen.contains(&path.strip_suffix(".lean").unwrap().replace('/', "."))
@@ -1432,6 +1548,11 @@ pub mod runtime {
             }
             fn imports(text: &str) -> Result<Vec<String>> {
                 match text {
+                    "cycle A" => Ok(vec!["D5.B".into(), "D5.C".into()]),
+                    "cycle B" => Ok(vec!["D5.A".into()]),
+                    "cycle C" => Ok(vec!["D5.B".into()]),
+                    "fail B" => Ok(vec!["D5.MissingB".into()]),
+                    "fail C" => Ok(vec!["D5.MissingC".into()]),
                     "broken" => Err("broken import".into()),
                     "conflict" => Ok(vec!["Reg.Missing".into()]),
                     "overlap" => Ok(vec!["D5.B".into(), "D5.A".into(), "D5.B".into()]),
@@ -1469,6 +1590,57 @@ pub mod runtime {
             stack.clear();
             enqueue::<Mock>(&paths, "Root", "overlap", false, &mut stack).unwrap();
             assert_eq!(stack, ["D5.A", "D5.B"]);
+        }
+        impl Traverse for Mock {
+            fn source<'a>(files: &'a Sources, paths: &Index<'_>, name: &String) -> &'a str {
+                Native::source(files, paths, name)
+            }
+            fn root_name(roots: &Roots<'_>, name: &str) -> bool {
+                Native::root_name(roots, name)
+            }
+        }
+        fn walk(files: &Sources, requested: &[&str]) -> Result<Names> {
+            let roots = requested.iter().copied().collect();
+            let paths = module_index::<Mock>(files)?;
+            let pending = queue::<Mock>(&paths, &roots)?;
+            closure::<Mock>(files, &paths, &roots, pending)
+        }
+        #[test]
+        fn closure_stops_cycles_and_deduplicates_a_shared_dependency() {
+            let files = Sources::from([
+                ("D5/A.lean".into(), "cycle A".into()),
+                ("D5/B.lean".into(), "cycle B".into()),
+                ("D5/C.lean".into(), "cycle C".into()),
+                ("D5/Never.lean".into(), "broken".into()),
+            ]);
+            assert_eq!(
+                walk(&files, &["D5.A"]).unwrap(),
+                names(&["D5.A", "D5.B", "D5.C"])
+            );
+        }
+        #[test]
+        fn closure_uses_lifo_error_order_and_only_requested_names_are_roots() {
+            let mut files = Sources::from([
+                ("D5/A.lean".into(), "cycle A".into()),
+                ("D5/B.lean".into(), "fail B".into()),
+                ("D5/C.lean".into(), "fail C".into()),
+            ]);
+            for roots in [&["D5.A"][..], &["D5.B", "D5.C"]] {
+                assert_eq!(
+                    walk(&files, roots).unwrap_err().to_string(),
+                    "missing dependency D5.MissingC of D5.C"
+                );
+            }
+            files.insert("D5/B.lean".into(), "".into());
+            files.insert("D5/C.lean".into(), "overlap".into());
+            assert_eq!(
+                walk(&files, &["D5.A"]).unwrap(),
+                names(&["D5.A", "D5.B", "D5.C"])
+            );
+            assert_eq!(
+                walk(&files, &["D5.A", "D5.C"]).unwrap_err().to_string(),
+                "missing dependency Reg.X of D5.C"
+            );
         }
     }
 }
