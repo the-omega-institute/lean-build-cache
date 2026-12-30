@@ -45,6 +45,11 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    type Rows;
+    spec fn lookup(rows:&Self::Rows,key:Text)->Option<&Self>;
+    fn get_field(&self,key:&str)->(r:Option<&Self>) ensures r==self.item(key@);
+    fn same(&self,other:&Self)->(r:bool) ensures r==self.same_json(other);
+    fn find<'a>(rows:&'a Self::Rows,key:&str)->(r:Option<&'a Self>) ensures r==Self::lookup(rows,key@);
     spec fn at(&self,key:Text)->&Self;
     spec fn item(&self,key:Text)->Option<&Self>;
     spec fn same_json(&self,other:&Self)->bool;
@@ -74,6 +79,10 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    type Rows;
+    fn get_field(&self, key: &str) -> Option<&Self>;
+    fn same(&self, other: &Self) -> bool;
+    fn find<'a>(rows: &'a Self::Rows, key: &str) -> Option<&'a Self>;
     fn matches(&self, shard: &Self, report: bool) -> bool;
     fn field(&self, key: &str) -> &Self;
     fn text(&self) -> Option<&str>;
@@ -96,6 +105,59 @@ fn eligible<V: ReportValue>(row: &V, shard: &V, confirmed: bool, partial: bool) 
         return false;
     };
     lowercase_hex(digest.as_bytes(), 64)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn prior<'a,V:ReportValue>(resumed:bool,checkpoint:&'a V,previous:&'a V,key:Text)->&'a V{
+    match checkpoint.at("partials"@).item(key) {
+        Some(saved) if resumed=>saved,
+        _=>previous.at(key),
+    }
+}
+spec fn selected<'a,V:ReportValue>(shard:&V,old:&V,confirmed:&'a V::Rows,partials:&'a V::Rows,key:Text)->Option<&'a V>{
+    match V::lookup(confirmed,key){
+        Some(row) if accepted(row,shard,row.same_json(old),false)=>Some(row),
+        _=>match V::lookup(partials,key){
+            Some(row) if accepted(row,shard,false,true)=>Some(row),
+            _=>None,
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost, verus_spec(row=>ensures row==prior(resumed,checkpoint,previous,key@)))]
+fn original<'a, V: ReportValue>(
+    resumed: bool,
+    checkpoint: &'a V,
+    previous: &'a V,
+    key: &str,
+) -> &'a V {
+    let saved = if resumed {
+        checkpoint.field("partials").get_field(key)
+    } else {
+        None
+    };
+    saved.unwrap_or(previous.field(key))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==selected(shard,old,confirmed,partials,key@)))]
+fn choose<'a, V: ReportValue>(
+    shard: &V,
+    old: &V,
+    confirmed: &'a V::Rows,
+    partials: &'a V::Rows,
+    key: &str,
+) -> Option<&'a V> {
+    if let Some(row) = V::find(confirmed, key) {
+        if eligible(row, shard, row.same(old), false) {
+            return Some(row);
+        }
+    }
+    if let Some(row) = V::find(partials, key) {
+        if eligible(row, shard, false, true) {
+            return Some(row);
+        }
+    }
+    None
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -130,6 +192,19 @@ pub mod runtime {
     }
 
     impl ReportValue for Value {
+        type Rows = Rows;
+        // verus-boundary 227e80fa2145bdc1f54d85751188ca713fd0a566abdb2e888920d8a5e2e470fe Preserve the difference between a missing JSON field and an explicit null.
+        fn get_field(&self, key: &str) -> Option<&Self> {
+            self.get(key)
+        }
+        // verus-boundary b8b9ef36ef01af937018873cdf15bbe7dfc1789968db8e592b8946fe1834412f Compare complete native JSON values, including receipt metadata.
+        fn same(&self, other: &Self) -> bool {
+            self == other
+        }
+        // verus-boundary 98d30b25312e02004f0585d4a2737028354e41a06335e6983d3caa1ae7701c37 Borrow the exact entry in the ordered observation table.
+        fn find<'a>(rows: &'a Rows, key: &str) -> Option<&'a Self> {
+            rows.get(key)
+        }
         // verus-boundary efdad667ccdb5d378a813072a51c2f543c9526eac6edba74eabeb1d90b858fb2 Forward the requested mode and both JSON values to staged_compiler's plan comparison.
         fn matches(&self, shard: &Self, report: bool) -> bool {
             matches_plan(self, shard, report)
@@ -202,12 +277,7 @@ pub mod runtime {
                 .ok_or("missing planned shards")?;
             let mut candidates = Rows::new();
             for (name, shard) in planned {
-                let old = if resumed {
-                    checkpoint["partials"].get(name)
-                } else {
-                    None
-                }
-                .unwrap_or(&previous[name]);
+                let old = original(resumed, &checkpoint, &previous, name);
                 if matches_plan(old, shard, true) {
                     candidates.insert(name.clone(), old.clone());
                 }
@@ -245,20 +315,8 @@ pub mod runtime {
                     .ok_or("unknown member")?;
                 target["shard"] = json!(name);
             }
-            let old = if resumed {
-                checkpoint["partials"].get(name)
-            } else {
-                None
-            }
-            .unwrap_or(&previous[name]);
-            let selected = confirmed
-                .get(name)
-                .filter(|row| eligible(*row, shard, *row == old, false))
-                .or_else(|| {
-                    partials
-                        .get(name)
-                        .filter(|row| eligible(*row, shard, false, true))
-                });
+            let old = original(resumed, &checkpoint, &previous, name);
+            let selected = choose(shard, old, &confirmed, &partials, name);
             if let Some(row) = selected {
                 inherited.insert(name.clone(), row.clone());
                 if previous[name] != *row {
@@ -545,6 +603,36 @@ pub mod runtime {
             let mut largest = row;
             largest["bytes"] = json!(u64::MAX);
             assert!(eligible(&largest, &shard, false, true));
+        }
+        #[test]
+        fn checkpoint_rows_override_previous_only_on_resume_and_even_when_null() {
+            let previous = json!({"A":"base","B":"fallback","C":"prior"});
+            let checkpoint = json!({"partials":{"A":"saved","C":null}});
+            assert_eq!(original(false, &checkpoint, &previous, "A"), "base");
+            assert_eq!(original(true, &checkpoint, &previous, "A"), "saved");
+            assert_eq!(original(true, &checkpoint, &previous, "B"), "fallback");
+            assert!(original(true, &checkpoint, &previous, "C").is_null());
+            assert!(original(true, &checkpoint, &previous, "D").is_null());
+        }
+        #[test]
+        fn selection_requires_the_exact_confirmed_row_before_falling_back_to_eligible_partials() {
+            let (row, shard) = receipt();
+            let mut replacement = row.clone();
+            replacement["bytes"] = json!(2);
+            let confirmed = Rows::from([("A".to_owned(), row.clone())]);
+            let mut partials = Rows::from([("A".to_owned(), replacement.clone())]);
+            assert_eq!(choose(&shard, &row, &confirmed, &partials, "A"), Some(&row));
+            assert_eq!(
+                choose(&shard, &replacement, &confirmed, &partials, "A"),
+                Some(&replacement)
+            );
+            assert_eq!(
+                choose(&shard, &Value::Null, &Rows::new(), &partials, "A"),
+                Some(&replacement)
+            );
+            partials.get_mut("A").unwrap()["bytes"] = json!(0);
+            assert!(choose(&shard, &replacement, &confirmed, &partials, "A").is_none());
+            assert!(choose(&shard, &row, &confirmed, &partials, "absent").is_none());
         }
     }
 }
