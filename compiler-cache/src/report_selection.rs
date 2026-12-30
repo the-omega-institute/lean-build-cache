@@ -217,6 +217,126 @@ fn add<S: Rules>(found: &mut Found, path: String, kind: S::Kind) -> Read<S, ()> 
     Ok(())
 }
 
+// A lookup may race a removal. Only ENOENT from openat/statat means absence.
+// A clone failure, including a clone error with the same code, is a hard error.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Directory:Rules{
+    type Handle;
+    type Code;
+    // Offset of the first slash in characters, or the length of an unsplit component.
+    spec fn slash(p:Name)->nat;
+    fn split(p:&str)->(r:Option<(&str,&str)>)
+        ensures match r {
+            Some((part,tail))=>Self::slash(p@)<p@.len() && part@==p@.take(Self::slash(p@) as int)
+                && tail@==p@.skip(Self::slash(p@) as int+1) && !part@.contains('/') && p@[Self::slash(p@) as int]=='/',
+            None=>Self::slash(p@)==p@.len() && !p@.contains('/'),
+        };
+    spec fn noent()->Self::Code;
+    fn missing(code:&Self::Code)->(b:bool) ensures b==(*code==Self::noent());
+    spec fn boxed(code:Self::Code)->Self::Error;
+    fn errno(code:Self::Code)->(e:Self::Error) ensures e==Self::boxed(code);
+    spec fn duplicate(self,root:Self::Handle)->(Self,Read<Self,Self::Handle>);
+    fn copy_root(&mut self,root:&Self::Handle)->(r:Read<Self,Self::Handle>)
+        ensures (*final(self),r)==old(self).duplicate(*root);
+    spec fn opened(self,d:Self::Handle,n:Name)->(Self,Result<Self::Handle,Self::Code>);
+    fn open_dir(&mut self,d:&Self::Handle,n:&str)->(r:Result<Self::Handle,Self::Code>)
+        ensures (*final(self),r)==old(self).opened(*d,n@);
+    spec fn observed(self,d:Self::Handle,n:Name)->(Self,Result<Self::Kind,Self::Code>);
+    fn stat(&mut self,d:&Self::Handle,n:&str)->(r:Result<Self::Kind,Self::Code>)
+        ensures (*final(self),r)==old(self).observed(*d,n@);
+}
+spec fn lookup<S:Directory,T>(r:Result<T,S::Code>)->Read<S,Option<T>>{
+    match r{
+        Ok(v)=>Ok(Some(v)),
+        Err(e)=>if e==S::noent(){Ok(None)}else{Err(S::boxed(e))},
+    }
+}
+spec fn descend<S:Directory>(s:S,d:S::Handle,p:Name)->(S,Read<S,Option<S::Handle>>)
+    decreases p.len()
+{
+    if p.len()==0{(s,Ok(Some(d)))}
+    else{
+        let i=S::slash(p);
+        let (part,tail)=if i<p.len(){(p.take(i as int),p.skip(i as int+1))}else{(p,Seq::empty())};
+        if part.len()==0{descend::<S>(s,d,tail)}
+        else{
+            let (s,r)=s.opened(d,part);
+            match lookup::<S,S::Handle>(r){
+                Ok(Some(next))=>descend::<S>(s,next,tail),
+                other=>(s,other),
+            }
+        }
+    }
+}
+spec fn resolved<S:Directory>(s:S,root:S::Handle,p:Name)->(S,Read<S,Option<S::Handle>>){
+    let (s,r)=s.duplicate(root);
+    match r{Err(e)=>(s,Err(e)),Ok(d)=>descend::<S>(s,d,p)}
+}
+spec fn inspected<S:Directory>(s:S,d:S::Handle,n:Name)->(S,Read<S,Option<S::Kind>>){
+    let (s,r)=s.observed(d,n);
+    (s,lookup::<S,S::Kind>(r))
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Directory: Rules {
+    type Handle;
+    type Code;
+    fn split(p: &str) -> Option<(&str, &str)>;
+    fn missing(code: &Self::Code) -> bool;
+    fn errno(code: Self::Code) -> Self::Error;
+    fn copy_root(&mut self, root: &Self::Handle) -> Result<Self::Handle, Self::Error>;
+    fn open_dir(&mut self, d: &Self::Handle, n: &str) -> Result<Self::Handle, Self::Code>;
+    fn stat(&mut self, d: &Self::Handle, n: &str) -> Result<Self::Kind, Self::Code>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==lookup::<S,T>(raw)))]
+fn optional<S: Directory, T>(raw: Result<T, S::Code>) -> Read<S, Option<T>> {
+    match raw {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => {
+            if S::missing(&e) {
+                Ok(None)
+            } else {
+                Err(S::errno(e))
+            }
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(s),out)==resolved::<S>(*old(s),*root,prefix@)))]
+fn resolve<S: Directory>(s: &mut S, root: &S::Handle, prefix: &str) -> Read<S, Option<S::Handle>> {
+    let mut dir = s.copy_root(root)?;
+    let mut rest = prefix;
+    #[cfg(verus_keep_ghost)]
+    proof! {reveal_strlit("");vstd::assert_seqs_equal!(""@,Seq::<char>::empty());}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant ""@==Seq::<char>::empty(),resolved::<S>(*old(s),*root,prefix@)==descend::<S>(*s,dir,rest@),
+        decreases rest@.len(),
+    ))]
+    while rest != "" {
+        let (part, tail) = match S::split(rest) {
+            Some(pair) => pair,
+            None => (rest, ""),
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if rest@.len()==0 {assert(rest@==Seq::<char>::empty());}
+            if part@.len()==0 {assert(part@==Seq::<char>::empty());}
+        }
+        rest = tail;
+        if part != "" {
+            match optional::<S, S::Handle>(s.open_dir(&dir, part))? {
+                None => return Ok(None),
+                Some(next) => dir = next,
+            }
+        }
+    }
+    Ok(Some(dir))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(s),out)==inspected::<S>(*old(s),*dir,name@)))]
+fn inspect<S: Directory>(s: &mut S, dir: &S::Handle, name: &str) -> Read<S, Option<S::Kind>> {
+    optional::<S, S::Kind>(s.stat(dir, name))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -275,23 +395,41 @@ pub mod runtime {
         report_execution: Option<Execution>,
     }
 
+    // verus-boundary f1c89bbac0d7def722dc79bbdae5da49ba491f963a5030d1dae610809b6cfe6f Preserve the public root-relative lookup used by the workspace inventory and report expansion.
     pub(crate) fn directory(root: &File, prefix: &str) -> Result<Option<File>> {
-        let mut dir = root.try_clone()?;
-        for part in prefix.split('/').filter(|s| !s.is_empty()) {
-            match fs::openat(&dir, part, DIRECTORY, Mode::empty()) {
-                Ok(fd) => dir = File::from(fd),
-                Err(Errno::NOENT) => return Ok(None),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(Some(dir))
+        resolve(&mut Native, root, prefix)
     }
-
+    // verus-boundary 81fb896e9b73f369637615b4b7ce9793db2d98ccc7731b9b0e0fcdd02083dae9 Forward the unchanged native handle and name to the no-follow lookup.
     fn file_type(dir: &File, name: &str) -> Result<Option<FileType>> {
-        match fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(st) => Ok(Some(FileType::from_raw_mode(st.st_mode))),
-            Err(Errno::NOENT) => Ok(None),
-            Err(e) => Err(e.into()),
+        inspect(&mut Native, dir, name)
+    }
+    impl Directory for Native {
+        type Handle = File;
+        type Code = Errno;
+        // verus-boundary 6ebc4002308650e73174c22163cb582a12fbdb9d136a7fd7d87a175f49ad1ee3 Split once at the first ASCII slash without normalizing, allocating or decoding again.
+        fn split(p: &str) -> Option<(&str, &str)> {
+            p.split_once('/')
+        }
+        // verus-boundary 86112c0b8d15bbdc3f6132818f9cce94c6c83fae91b9396e6b6ee7789a345449 Read the native rustix ENOENT discriminant.
+        fn missing(code: &Errno) -> bool {
+            *code == Errno::NOENT
+        }
+        // verus-boundary ccdd98ed8eca9baabeb17d2011916b30c936f7d21a2d4d8769c38a84fec6e3a5 Preserve the original boxed errno and native diagnostic.
+        fn errno(code: Errno) -> Self::Error {
+            code.into()
+        }
+        // verus-boundary 5dc98f8243f9f5fe9ea5a1cbbbc7ad1c3c193a4077aad305050c0060a2fbacdc Duplicate the input descriptor with the original IO error conversion.
+        fn copy_root(&mut self, root: &File) -> Result<File> {
+            Ok(root.try_clone()?)
+        }
+        // verus-boundary 87fd64ad9129506c555a93e753269666c23981cec4026899498de476b8acc400 Open one relative directory component with DIRECTORY, NOFOLLOW and CLOEXEC.
+        fn open_dir(&mut self, d: &File, n: &str) -> std::result::Result<File, Errno> {
+            fs::openat(d, n, DIRECTORY, Mode::empty()).map(File::from)
+        }
+        // verus-boundary 3a43228e04b30af1172bfd7313138cc212f8e385e4b214f9c68206a2f81c7db9 Read the directory entry mode without following links, preserving errno.
+        fn stat(&mut self, d: &File, n: &str) -> std::result::Result<FileType, Errno> {
+            fs::statat(d, n, AtFlags::SYMLINK_NOFOLLOW)
+                .map(|st| FileType::from_raw_mode(st.st_mode))
         }
     }
 
@@ -581,6 +719,130 @@ pub mod runtime {
                 add::<Native>(&mut set, "X".into(), FileType::RegularFile).unwrap();
             }
             assert_eq!(set, Found::from(["old".to_owned(), "X".to_owned()]));
+        }
+        #[derive(Default)]
+        struct Disk {
+            calls: Vec<String>,
+            fail_copy: bool,
+            open_error: Option<Errno>,
+            kind: Option<std::result::Result<FileType, Errno>>,
+        }
+        impl Rules for Disk {
+            type Error = Box<dyn Error>;
+            type Kind = FileType;
+            fn matches(p: &str, x: &str) -> Result<bool> {
+                Native::matches(p, x)
+            }
+            fn regular(k: &FileType) -> bool {
+                Native::regular(k)
+            }
+            fn reject(p: &str) -> Self::Error {
+                Native::reject(p)
+            }
+            fn insert(set: &mut Found, p: String) {
+                Native::insert(set, p)
+            }
+        }
+        impl Directory for Disk {
+            type Handle = usize;
+            type Code = Errno;
+            fn split(p: &str) -> Option<(&str, &str)> {
+                Native::split(p)
+            }
+            fn missing(code: &Errno) -> bool {
+                Native::missing(code)
+            }
+            fn errno(code: Errno) -> Self::Error {
+                Native::errno(code)
+            }
+            fn copy_root(&mut self, root: &usize) -> Result<usize> {
+                self.calls.push(format!("clone {root}"));
+                if self.fail_copy {
+                    Err(Errno::NOENT.into())
+                } else {
+                    Ok(*root + 1)
+                }
+            }
+            fn open_dir(&mut self, d: &usize, n: &str) -> std::result::Result<usize, Errno> {
+                self.calls.push(format!("open {d} {n}"));
+                if n == "bad" {
+                    return Err(self.open_error.unwrap());
+                }
+                Ok(*d + 1)
+            }
+            fn stat(&mut self, d: &usize, n: &str) -> std::result::Result<FileType, Errno> {
+                self.calls.push(format!("stat {d} {n}"));
+                self.kind.unwrap()
+            }
+        }
+        #[test]
+        fn directory_clones_before_any_lookup_and_skips_only_empty_parts() {
+            let mut s = Disk::default();
+            assert_eq!(resolve(&mut s, &5, "").unwrap(), Some(6));
+            assert_eq!(resolve(&mut s, &2, "///").unwrap(), Some(3));
+            assert_eq!(resolve(&mut s, &0, "/A//β/./B/").unwrap(), Some(5));
+            assert_eq!(
+                s.calls,
+                [
+                    "clone 5",
+                    "clone 2",
+                    "clone 0",
+                    "open 1 A",
+                    "open 2 β",
+                    "open 3 .",
+                    "open 4 B"
+                ]
+            );
+            assert!(DIRECTORY.contains(OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC));
+        }
+        #[test]
+        fn directory_only_treats_open_noent_as_absent_and_stops_at_first_error() {
+            for code in [Errno::NOENT, Errno::LOOP, Errno::ACCESS, Errno::NOTDIR] {
+                let mut s = Disk {
+                    open_error: Some(code),
+                    ..Default::default()
+                };
+                let result = resolve(&mut s, &0, "a/bad/never");
+                if code == Errno::NOENT {
+                    assert_eq!(result.unwrap(), None)
+                } else {
+                    assert_eq!(result.unwrap_err().downcast_ref::<Errno>(), Some(&code))
+                }
+                assert_eq!(s.calls, ["clone 0", "open 1 a", "open 2 bad"]);
+            }
+            let mut s = Disk {
+                fail_copy: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                resolve(&mut s, &0, "bad")
+                    .unwrap_err()
+                    .downcast_ref::<Errno>(),
+                Some(&Errno::NOENT)
+            );
+            assert_eq!(s.calls, ["clone 0"]);
+        }
+        #[test]
+        fn file_type_preserves_symlinks_disappearance_and_stat_errors() {
+            let mut s = Disk::default();
+            for kind in [
+                FileType::RegularFile,
+                FileType::Directory,
+                FileType::Symlink,
+            ] {
+                s.kind = Some(Ok(kind));
+                assert_eq!(inspect(&mut s, &4, "entry").unwrap(), Some(kind));
+            }
+            s.kind = Some(Err(Errno::NOENT));
+            assert_eq!(inspect(&mut s, &4, "entry").unwrap(), None);
+            s.kind = Some(Err(Errno::ACCESS));
+            assert_eq!(
+                inspect(&mut s, &4, "entry")
+                    .unwrap_err()
+                    .downcast_ref::<Errno>(),
+                Some(&Errno::ACCESS)
+            );
+            assert_eq!(s.calls, ["stat 4 entry"; 5]);
         }
     }
 }
