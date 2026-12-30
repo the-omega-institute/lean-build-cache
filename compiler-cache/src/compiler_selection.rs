@@ -1939,6 +1939,94 @@ fn retain_shards<V: ImportRows>(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+type Marking=(Set<Name>,Ownership,Ownership);
+
+spec fn based_on_archive<V:ImportRows>(graph:&Graph,owners:&Owners,rows:&Documents<V>,
+    inspected:&Documents<V>,records:&Documents<V>,bad:&Owners,
+    out:InputResult<V,Marking>)->bool
+{
+    match observed(V::owner_pairs(owners),rows,inspected,Map::empty(),Map::empty()){
+        Err(e)=>out==Err(e),
+        Ok((data,rejected))=>{
+            &&& data==V::documents(records)
+            &&& rejected==bad.deep_view()
+            &&& out==match changed_records(&classified(graph,records)){
+                Err(e)=>Err(e),
+                Ok(cold)=>Ok((cold,exclude(V::owner_pairs(bad),owners.deep_view()),rejected)),
+            }
+        }
+    }
+}
+
+spec fn choice<'a,V:ImportRows,I:Inspection<'a,V>>(
+    base:&V,graph:&Graph,targets:&Documents<V>,modules:&Documents<V>,rows:&'a Documents<V>,
+    history:&Owners,owners:&Owners,io:I,after:I,out:InputResult<V,Marking>)->bool
+{
+    if verified_imports(base) {
+        after==io && out==Ok((stale(V::sorted(targets),owners.deep_view(),history.deep_view(),Set::empty()),
+            owners.deep_view(),Map::empty()))
+    } else {
+        let (end,answer)=result(io,rows,modules);
+        after==end && match answer {
+            Err(e)=>out==Err(e),
+            Ok(data)=>exists|inspected:Documents<V>,records:Documents<V>,bad:Owners|
+                V::documents(&inspected)==data && #[trigger] based_on_archive(
+                    graph,owners,rows,&inspected,&records,&bad,out),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    choice(base,graph,targets,modules,rows,history,old(owners),*old(io),*final(io),
+        match out {Err(e)=>Err(e),Ok((cold,bad))=>Ok((cold.deep_view(),final(owners).deep_view(),bad.deep_view()))}),
+))]
+fn choose_cold<'a,V: ImportRows,I: Inspection<'a,V>>(
+    base: &V,
+    graph: &Graph,
+    targets: &Documents<V>,
+    modules: &Documents<V>,
+    rows: &'a Documents<V>,
+    history: &Owners,
+    owners: &mut Owners,
+    io: &mut I,
+) -> InputResult<V, (Names, Owners)> {
+    if imports_verified(base) {
+        let mut cold = Names::new();
+        let bad = Owners::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_sets_equal!(cold.deep_view(),Set::<Name>::empty());
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(bad);
+            vstd::assert_maps_equal!(bad.deep_view(),Map::<Name,Name>::empty());
+        }
+        mark_changed(targets, owners, history, &mut cold);
+        Ok((cold, bad))
+    } else {
+        let inspected = inspect_rows(rows, modules, io)?;
+        let (records, unusable) = match collect_evidence(owners, rows, &inspected) {
+            Err(e) => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(based_on_archive(graph,owners,rows,&inspected,&inspected,owners,Err(e)));
+                }
+                return Err(e);
+            }
+            Ok(pair) => pair,
+        };
+        remove_unusable::<V>(owners, &unusable);
+        let marked = cold_records(graph, records);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(based_on_archive(graph,old(owners),rows,&inspected,&records,&unusable,
+                match marked{Err(e)=>Err(e),Ok(cold)=>Ok((cold.deep_view(),owners.deep_view(),unusable.deep_view()))}));
+        }
+        Ok((marked?, unusable))
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2143,16 +2231,9 @@ pub mod runtime {
         };
         let (mut rows, mut owners) = inherited_rows(&targets, &inherited)?;
         let historical = restore_history(&base, &prior, &targets, &mut rows, &mut owners)?;
-        let (mut cold, unusable) = if imports_verified(&base) {
-            let mut cold = Names::new();
-            mark_changed(&targets, &owners, &historical, &mut cold);
-            (cold, Owners::new())
-        } else {
-            let inspected = inspect_rows(&rows, &modules, &mut catalogs)?;
-            let (records, unusable) = collect_evidence(&owners, &rows, &inspected)?;
-            remove_unusable::<Value>(&mut owners, &unusable);
-            (cold_records(&graph, records)?, unusable)
-        };
+        let (mut cold, unusable) = choose_cold(
+            &base, &graph, &targets, &modules, &rows, &historical, &mut owners, &mut catalogs,
+        )?;
         invalidate::<Graph>(&graph, &mut cold)?;
         seed_cold(&plan, &base, &prior, &modules, &unusable, &cold, &mut rows, &mut owners)?;
         let inherited = retain_shards(inherited, &cold, &owners)?;
@@ -3009,6 +3090,88 @@ pub mod runtime {
             .unwrap_err()
             .to_string();
         assert_eq!(check(shards), message);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_choice_verified_history_skips_archive_reads_only_for_matching_owners() -> Result<()> {
+        let graph: Graph = serde_json::from_value(json!({"A":[],"B":[],"C":[]}))?;
+        let targets: Rows = serde_json::from_value(json!({"A":{},"B":{},"C":{}}))?;
+        let history: Owners = serde_json::from_value(json!({"A":"x","B":"z","C":"x"}))?;
+        let mut owners: Owners = serde_json::from_value(json!({"A":"x","B":"y"}))?;
+        let rows = Rows::from([("x".to_string(), json!({}))]);
+        let mut io = FakeCatalogs::default();
+        let (cold, bad) = choose_cold(
+            &json!({"compiler_imports_verified":true}),
+            &graph,
+            &targets,
+            &targets,
+            &rows,
+            &history,
+            &mut owners,
+            &mut io,
+        )?;
+        assert_eq!(cold, Names::from(["B", "C"].map(String::from)));
+        assert!(bad.is_empty() && io.log.is_empty());
+        assert_eq!(json!(owners), json!({"A":"x","B":"y"}));
+        Ok(())
+    }
+
+    #[test]
+    fn cold_choice_unverified_history_removes_null_owner_and_keeps_proven_imports() -> Result<()> {
+        let graph: Graph = serde_json::from_value(json!({"A":[],"B":[],"C":[]}))?;
+        let targets: Rows = serde_json::from_value(json!({"A":{},"B":{},"C":{}}))?;
+        let history: Owners = serde_json::from_value(json!({"A":"x","B":"x"}))?;
+        let mut owners = history.clone();
+        let rows = Rows::from([(
+            "x".to_string(),
+            json!({"sha256":"sha","members":["A","B"],"compiler_evidence":{
+                "archive":"sha","modules":{"A":null,"B":{"parts":["0000000000000001"],"imports":[],"native":false}}
+            }}),
+        )]);
+        let mut io = FakeCatalogs::default();
+        let (cold, bad) = choose_cold(
+            &json!({"compiler_imports_verified":"1"}),
+            &graph,
+            &targets,
+            &targets,
+            &rows,
+            &history,
+            &mut owners,
+            &mut io,
+        )?;
+        assert_eq!(cold, Names::from(["A", "C"].map(String::from)));
+        assert_eq!(json!(owners), json!({"B":"x"}));
+        assert_eq!(json!(bad), json!({"A":"sha"}));
+        assert!(io.log.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn cold_choice_propagates_fetch_error_before_changing_owners() -> Result<()> {
+        let graph: Graph = serde_json::from_value(json!({"A":[]}))?;
+        let targets = Rows::from([("A".to_string(), json!({}))]);
+        let history: Owners = serde_json::from_value(json!({"A":"x"}))?;
+        let mut owners = history.clone();
+        let rows = Rows::from([("x".to_string(), json!({"sha256":"sha","members":["A"]}))]);
+        let mut io = FakeCatalogs {
+            fail: Some("fetch"),
+            ..Default::default()
+        };
+        let err = choose_cold(
+            &Value::Null,
+            &graph,
+            &targets,
+            &targets,
+            &rows,
+            &history,
+            &mut owners,
+            &mut io,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "fetch");
+        assert_eq!(owners, history);
+        assert_eq!(io.log, ["open", "fetch"]);
         Ok(())
     }
 }
