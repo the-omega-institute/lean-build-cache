@@ -940,6 +940,91 @@ impl Manifest {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Inputs:Config{
+    type Files;
+    spec fn ordered(paths:Set<Name>)->Seq<Name>;
+    spec fn rest(it:&Self::Files)->Seq<Name>;
+    fn files(paths:Found)->(it:Self::Files)
+        ensures Self::rest(&it)==Self::ordered(paths.deep_view()),Self::rest(&it).to_set()==paths.deep_view(),Self::rest(&it).no_duplicates();
+    fn next(it:&mut Self::Files)->(out:Option<String>) ensures match out{
+        None=>Self::rest(old(it)).len()==0,
+        Some(path)=>Self::rest(old(it)).len()>0 && path@==Self::rest(old(it))[0] && Self::rest(final(it))==Self::rest(old(it)).drop_first(),
+    };
+    fn strip(path:&str)->(stem:Option<&str>)
+        ensures lean_stem(path@)==match stem{None=>None,Some(n)=>Some(n@)};
+}
+spec fn lean_stem(p:Name)->Option<Name>{
+    let n=p.len()-".lean"@.len();
+    if n>=0 && p.skip(n)==".lean"@{Some(p.take(n))}else{None}
+}
+spec fn sources<S:Inputs>(ps:Seq<Name>)->Read<S,()> decreases ps.len(){
+    if ps.len()==0{Ok(())}
+    else if lean_stem(ps[0]).is_none(){Err(S::failure("non-Lean dependency source"@))}
+    else{sources::<S>(ps.drop_first())}
+}
+spec fn dependencies<S:Inputs>(s:S,root:S::Handle,m:Manifest)->Validation<S>{
+    match m.dependency_sources{
+        None=>Some((s,Ok(()))),
+        Some(ps)=>match expansion::<S>(s,root,ps){
+            None=>None,
+            Some((t,Err(e)))=>Some((t,Err(e))),
+            Some((t,Ok(names)))=>Some((t,sources::<S>(S::ordered(names)))),
+        }
+    }
+}
+spec fn inputs<S:Inputs>(s:S,root:S::Handle,m:Manifest,required:bool)->Validation<S>{
+    if !required{Some((s,Ok(())))}
+    else{match expansion::<S>(s,root,m.producer_scopes.lean_report){
+        None=>None,
+        Some((t,Err(e)))=>Some((t,Err(e))),
+        Some((t,Ok(_)))=>match expansion::<S>(t,root,m.inspector_sources){
+            None=>None,
+            Some((u,Err(e)))=>Some((u,Err(e))),
+            Some((u,Ok(_)))=>dependencies::<S>(u,root,m),
+        }
+    }}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Inputs: Config {
+    type Files;
+    fn files(paths: Found) -> Self::Files;
+    fn next(it: &mut Self::Files) -> Option<String>;
+    fn strip(path: &str) -> Option<&str>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==sources::<S>(S::ordered(paths.deep_view()))))]
+fn check_dependencies<S: Inputs>(paths: Found) -> Read<S, ()> {
+    let mut it = S::files(paths);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant sources::<S>(S::ordered(paths.deep_view()))==sources::<S>(S::rest(&it)),
+        decreases S::rest(&it).len(),
+    ))]
+    loop {
+        let Some(path) = S::next(&mut it) else {
+            return Ok(());
+        };
+        if S::strip(path.as_str()).is_none() {
+            return Err(S::error("non-Lean dependency source"));
+        }
+    }
+}
+impl Manifest {
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures Some((*final(s),r))==inputs::<S>(*old(s),*root,*self,required)))]
+    fn inputs<S: Inputs>(&self, s: &mut S, root: &S::Handle, required: bool) -> Read<S, ()> {
+        if required {
+            self.producer_scopes.lean_report.expand(s, root)?;
+            self.inspector_sources.expand(s, root)?;
+            if let Some(paths) = &self.dependency_sources {
+                check_dependencies::<S>(paths.expand(s, root)?)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1056,6 +1141,21 @@ pub mod runtime {
             p.rsplit_once('/')
         }
     }
+    impl Inputs for Native {
+        type Files = std::collections::btree_set::IntoIter<String>;
+        // verus-boundary 8263bc5bfca2a2d620c897c682147989e746a3decfb46bd9f07d24d29fffae7d Transfer the ordered paths directly to the standard set iterator in ascending string order.
+        fn files(paths: Found) -> Self::Files {
+            paths.into_iter()
+        }
+        // verus-boundary b1fb520b483f24fe422074011308cf50d3d544a1fcfc0ddfb9308011d025a1de Consume the next ordered string from this iterator.
+        fn next(it: &mut Self::Files) -> Option<String> {
+            it.next()
+        }
+        // verus-boundary b90a09dcee4fffa6e250e9b309dce9c5f87766278ebaa3ade55dcd69212b26b5 Borrow the stem after removing one exact case-sensitive Lean suffix.
+        fn strip(path: &str) -> Option<&str> {
+            path.strip_suffix(".lean")
+        }
+    }
     impl Config for Native {
         // verus-boundary 08f8b037bb42238960ecd9300c05002e4b248da4093280bc4b95ec6c53b8fecc Look up an exact borrowed string in the expanded native set.
         fn includes(paths: &Found, name: &str) -> bool {
@@ -1116,22 +1216,9 @@ pub mod runtime {
         let Some(data) = load(&mut Native, &root)? else {
             return Ok(None);
         };
-        let report = &data.producer_scopes.lean_report;
         data.validate::<Native>()?;
         data.configure(&mut Native, &root, require_execution)?;
-        if require_execution {
-            report.expand(&mut Native, &root)?;
-            data.inspector_sources.expand(&mut Native, &root)?;
-            if let Some(paths) = &data.dependency_sources {
-                if paths
-                    .expand(&mut Native, &root)?
-                    .iter()
-                    .any(|path| !path.ends_with(".lean"))
-                {
-                    return Err("non-Lean dependency source".into());
-                }
-            }
-        }
+        data.inputs(&mut Native, &root, require_execution)?;
         let mut modules = BTreeMap::new();
         for path in data.report_modules.expand(&mut Native, &root)? {
             let stem = path.strip_suffix(".lean");
@@ -1941,6 +2028,69 @@ pub mod runtime {
                 field[0] = field[1].clone();
                 assert!(!x.supported());
             }
+        }
+        impl Inputs for Disk {
+            type Files = <Native as Inputs>::Files;
+            fn files(paths: Found) -> Self::Files {
+                Native::files(paths)
+            }
+            fn next(it: &mut Self::Files) -> Option<String> {
+                Native::next(it)
+            }
+            fn strip(path: &str) -> Option<&str> {
+                Native::strip(path)
+            }
+        }
+        #[test]
+        fn input_expansion_is_execution_only_and_stops_at_first_missing_group() {
+            let mut m = declared();
+            m.producer_scopes.lean_report = paths(&[("report", false)], &[]);
+            m.inspector_sources = paths(&[("inspector", false)], &[]);
+            m.dependency_sources = Some(paths(&[("dependency", false)], &[]));
+            let mut s = Disk {
+                kind: Some(Err(Errno::NOENT)),
+                ..Default::default()
+            };
+            m.inputs(&mut s, &0, false).unwrap();
+            assert!(s.calls.is_empty());
+            for name in ["report", "inspector", "dependency"] {
+                assert_eq!(
+                    m.inputs(&mut s, &0, true).unwrap_err().to_string(),
+                    format!("missing required registration {name}")
+                );
+                assert_eq!(s.calls.last().unwrap(), &format!("stat 1 {name}"));
+                s.kinds.insert((1, name.into()), Ok(FileType::RegularFile));
+            }
+            assert_eq!(
+                m.inputs(&mut s, &0, true).unwrap_err().to_string(),
+                "non-Lean dependency source"
+            );
+            m.dependency_sources = None;
+            m.inputs(&mut s, &0, true).unwrap();
+        }
+        #[test]
+        fn dependency_suffix_is_case_sensitive_and_checked_after_complete_expansion() {
+            for k in ["a.LEAN", "a.lean.json", "lean"] {
+                assert_eq!(
+                    check_dependencies::<Native>(Found::from([k.to_owned()]))
+                        .unwrap_err()
+                        .to_string(),
+                    "non-Lean dependency source"
+                );
+            }
+            check_dependencies::<Native>(Found::from(["A.lean".into(), ".lean".into()])).unwrap();
+            let mut m = declared();
+            m.producer_scopes.lean_report = paths(&[], &[]);
+            m.dependency_sources = Some(paths(&[("A.txt", false), ("Z.lean", false)], &[]));
+            let mut s = Disk {
+                kind: Some(Ok(FileType::RegularFile)),
+                ..Default::default()
+            };
+            s.kinds.insert((1, "Z.lean".into()), Err(Errno::NOENT));
+            assert_eq!(
+                m.inputs(&mut s, &0, true).unwrap_err().to_string(),
+                "missing required registration Z.lean"
+            );
         }
     }
 }
