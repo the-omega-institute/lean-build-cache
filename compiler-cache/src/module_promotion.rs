@@ -5961,6 +5961,87 @@ fn selected_files<'a, V: for<'b> ArchiveRow<'b>, T: TraceIndex, I: Inspection<V>
     Ok(result)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait InventoryIo<V:ReleaseRow>: Sized {
+    type Arg;
+    type Plan;
+    type Request;
+    spec fn planned(self,path:&Self::Arg,receipts:&Self::Arg) -> (Self,RestoreResult<V,Self::Plan>);
+    spec fn decoded(self,file:&Self::Arg) -> (Self,RestoreResult<V,Self::Request>);
+    spec fn text(arg:&Self::Arg) -> Option<&str>;
+    spec fn inspected(self,plan:&Self::Plan,owner:&str,archive:&Self::Arg,
+        request:Option<Self::Request>,dest:Option<(&Self::Arg,bool)>) -> (Self,RestoreResult<V,V>);
+    fn plan(&mut self,path:&Self::Arg,receipts:&Self::Arg) -> (r:RestoreResult<V,Self::Plan>)
+        ensures (*final(self),r)==old(self).planned(path,receipts);
+    fn request(&mut self,file:&Self::Arg) -> (r:RestoreResult<V,Self::Request>)
+        ensures (*final(self),r)==old(self).decoded(file);
+    fn owner(arg:&Self::Arg) -> (s:Option<&str>) ensures s==Self::text(arg);
+    fn inspect(&mut self,plan:&Self::Plan,owner:&str,archive:&Self::Arg,
+        request:Option<Self::Request>,dest:Option<(&Self::Arg,bool)>) -> (r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).inspected(plan,owner,archive,request,dest);
+}
+
+spec fn inventory_result<V:ReleaseRow,I:InventoryIo<V>>(
+    io:I,args:Seq<I::Arg>,file:Option<&I::Arg>,dest:Option<(&I::Arg,bool)>,
+) -> (I,RestoreResult<V,V>) {
+    if args.len()!=4 {
+        (io,Err(V::diagnostic("usage: compiler-archive-inventory PLAN RECEIPTS OWNER ARCHIVE"@)))
+    } else {
+        let (after,r)=io.planned(&args[0],&args[1]);
+        match r {
+            Err(e)=>(after,Err(e)),
+            Ok(plan)=>{
+                let (ready,r)=match file {
+                    None=>(after,Ok(None)),
+                    Some(path)=>{
+                        let (next,r)=after.decoded(path);
+                        (next,match r {Err(e)=>Err(e),Ok(q)=>Ok(Some(q))})
+                    }
+                };
+                match r {
+                    Err(e)=>(ready,Err(e)),
+                    Ok(request)=>match I::text(&args[2]) {
+                        None=>(ready,Err(V::diagnostic("invalid owner"@))),
+                        Some(key)=>ready.inspected(&plan,key,&args[3],request,dest),
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait InventoryIo<V: ReleaseRow> {
+    type Arg;
+    type Plan;
+    type Request;
+    fn plan(&mut self, path: &Self::Arg, receipts: &Self::Arg) -> RestoreResult<V, Self::Plan>;
+    fn request(&mut self, file: &Self::Arg) -> RestoreResult<V, Self::Request>;
+    fn owner(arg: &Self::Arg) -> Option<&str>;
+    fn inspect(&mut self, plan: &Self::Plan, owner: &str, archive: &Self::Arg,
+        request: Option<Self::Request>, dest: Option<(&Self::Arg, bool)>) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==inventory_result(*old(io),args@,file,dest),
+))]
+fn inspect_inventory<V: ReleaseRow, I: InventoryIo<V>>(
+    io: &mut I, args: &[I::Arg], file: Option<&I::Arg>, dest: Option<(&I::Arg, bool)>,
+) -> RestoreResult<V, V> {
+    if args.len() != 4 {
+        return Err(V::problem("usage: compiler-archive-inventory PLAN RECEIPTS OWNER ARCHIVE"));
+    }
+    let plan = io.plan(&args[0], &args[1])?;
+    let request = match file {
+        None => None,
+        Some(path) => Some(io.request(path)?),
+    };
+    let Some(key) = I::owner(&args[2]) else { return Err(V::problem("invalid owner")) };
+    io.inspect(&plan, key, &args[3], request, dest)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -12012,27 +12093,167 @@ pub mod runtime {
         Ok(())
     }
 
+    struct Inventory;
+    impl InventoryIo<Value> for Inventory {
+        type Arg = OsString;
+        type Plan = ArchivePlan;
+        type Request = RestoreRequest;
+        // verus-boundary 3768243d6f2e0e0105f0368dade03d0da25ad95a3ef3b2ee531918724fe21314 Pass native plan and receipt paths to the original archive_plan reader.
+        fn plan(&mut self, path: &OsString, receipts: &OsString) -> Result<ArchivePlan> {
+            archive_plan(path, receipts)
+        }
+        // verus-boundary 5f50290bb2213a351251b42c32e6113786fc62df634f2cf7c3eef2f9acd8ef4e Read and deserialize one RestoreRequest, preserving filesystem and JSON errors.
+        fn request(&mut self, file: &OsString) -> Result<RestoreRequest> {
+            Ok(serde_json::from_slice(&fs::read(file)?)?)
+        }
+        // verus-boundary e9d98043dcd44d452056e0d758b9a7d4253b97d892611efe0321d3a1d1d99e1f Expose the optional UTF-8 view of the native owner argument.
+        fn owner(arg: &OsString) -> Option<&str> {
+            arg.to_str()
+        }
+        // verus-boundary 55d5045ec697e6c32da03fca93bcfa0ea10ff24969efb00807ea67875b4f4f45 Borrow the archive argument as a Path and forward the verified route to read_archive.
+        fn inspect(
+            &mut self,
+            plan: &ArchivePlan,
+            owner: &str,
+            archive: &OsString,
+            request: Option<RestoreRequest>,
+            destination: Option<(&OsString, bool)>,
+        ) -> Result<Value> {
+            read_archive(
+                plan,
+                owner,
+                std::path::Path::new(archive),
+                request,
+                destination,
+            )
+        }
+    }
+
+    // verus-boundary 681b6530f3b128986ad82e60721be77b8eda6228e1a0c028357ccf99b132f1bb Bind the native command arguments to the verified inventory sequence.
     fn inventory_archive(
         args: &[OsString],
         request: Option<&OsString>,
         destination: Option<(&OsString, bool)>,
     ) -> Result<Value> {
-        let [path, receipts, key, archive] = args else {
-            return Err("usage: compiler-archive-inventory PLAN RECEIPTS OWNER ARCHIVE".into());
-        };
-        let resolved = archive_plan(path, receipts)?;
-        let request = request
-            .map(|file| -> Result<RestoreRequest> { Ok(serde_json::from_slice(&fs::read(file)?)?) })
-            .transpose()?;
-        read_archive(
-            &resolved,
-            key.to_str().ok_or("invalid owner")?,
-            std::path::Path::new(archive),
-            request,
-            destination,
-        )
+        inspect_inventory(&mut Inventory, args, request, destination)
     }
 
+    #[cfg(test)]
+    mod inventory_fixture {
+        use super::*;
+        #[derive(Default)]
+        struct Log(Vec<&'static str>);
+        impl InventoryIo<Value> for Log {
+            type Arg = OsString;
+            type Plan = ();
+            type Request = String;
+            fn plan(&mut self, path: &OsString, receipts: &OsString) -> Result<()> {
+                self.0.push("plan");
+                assert_eq!(receipts, "receipts");
+                if path == "bad" {
+                    return Err("plan error".into());
+                }
+                assert_eq!(path, "ready");
+                Ok(())
+            }
+            fn request(&mut self, file: &OsString) -> Result<String> {
+                self.0.push("request");
+                if file == "bad" {
+                    return Err("request error".into());
+                }
+                assert_eq!(file, "request");
+                Ok("decoded".into())
+            }
+            fn owner(arg: &OsString) -> Option<&str> {
+                arg.to_str()
+            }
+            fn inspect(
+                &mut self,
+                _: &(),
+                owner: &str,
+                archive: &OsString,
+                request: Option<String>,
+                destination: Option<(&OsString, bool)>,
+            ) -> Result<Value> {
+                self.0.push("read");
+                if archive == "bad" {
+                    return Err("read error".into());
+                }
+                assert_eq!(archive, "archive");
+                if let Some((target, _)) = destination {
+                    assert_eq!(target, "target")
+                }
+                Ok(json!([
+                    owner,
+                    request,
+                    destination.map(|(_, restore)| restore)
+                ]))
+            }
+        }
+        pub(super) fn replay() -> Result<()> {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = OsString::from("bad");
+            let mut args = [
+                bad.clone(),
+                "receipts".into(),
+                OsString::from_vec(vec![0xff]),
+                "archive".into(),
+                "extra".into(),
+            ];
+            let mut io = Log::default();
+            for n in [0, 1, 2, 3, 5] {
+                assert_eq!(
+                    inspect_inventory(&mut io, &args[..n], Some(&bad), None)
+                        .unwrap_err()
+                        .to_string(),
+                    "usage: compiler-archive-inventory PLAN RECEIPTS OWNER ARCHIVE"
+                );
+            }
+            assert!(io.0.is_empty());
+            let args = &mut args[..4];
+            let mut fail =
+                |args: &[OsString], file: Option<&OsString>, msg: &str, events: &[&str]| {
+                    assert_eq!(
+                        inspect_inventory(&mut io, args, file, None)
+                            .unwrap_err()
+                            .to_string(),
+                        msg
+                    );
+                    assert_eq!(io.0, events);
+                    io.0.clear();
+                };
+            fail(args, Some(&bad), "plan error", &["plan"]);
+            args[0] = "ready".into();
+            fail(args, Some(&bad), "request error", &["plan", "request"]);
+            fail(args, None, "invalid owner", &["plan"]);
+            args[2] = "Ω".into();
+            args[3] = bad.clone();
+            fail(args, None, "read error", &["plan", "read"]);
+            args[3] = "archive".into();
+            assert_eq!(
+                inspect_inventory(&mut io, args, None, None)?,
+                json!(["Ω", null, null])
+            );
+            assert_eq!(io.0, ["plan", "read"]);
+            let target = OsString::from("target");
+            for dest in [None, Some((&target, false)), Some((&target, true))] {
+                io.0.clear();
+                assert_eq!(
+                    inspect_inventory(&mut io, args, Some(&"request".into()), dest)?,
+                    json!(["Ω", "decoded", dest.map(|(_, b)| b)])
+                );
+                assert_eq!(io.0, ["plan", "request", "read"]);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn worker_archive_inventory_route_and_first_error() -> Result<()> {
+        inventory_fixture::replay()
+    }
+
+    // verus-boundary 6fdbf24531fdee4e36c9ba98a60f264f1b1139c877f54940988c17bcbad2be4b Forward ordinary requests to the original archive inspector with no report extraction.
     fn read_archive(
         resolved: &ArchivePlan,
         key: &str,
