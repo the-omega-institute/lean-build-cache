@@ -68,6 +68,17 @@ pub mod runtime {
     #[cfg(verus_keep_ghost)]
     verus! {
     trait Frame:Sized{
+        spec fn reference(repo:&str,workflow:&str,target:&str)->String;
+        fn workflow(repo:&str,workflow:&str,target:&str)->(s:String) ensures s==Self::reference(repo,workflow,target);
+
+        spec fn size(self)->Option<usize>;
+        spec fn present(self,key:Seq<char>)->bool;
+        spec fn at(self,key:Seq<char>)->Self;
+        fn count(&self)->(n:Option<usize>) ensures n==self.size();
+        fn has(&self,key:&str)->(b:bool) ensures b==self.present(key@);
+        fn field<'a>(&'a self,key:&str)->(v:&'a Self) ensures *v==self.at(key@);
+        fn equal(&self,other:&Self)->(b:bool) ensures b==(*self==*other);
+
         spec fn divided(s:&str,sep:char)->Option<(&str,&str)>;
         spec fn suffix<'a>(s:&'a str,prefix:&str)->Option<&'a str>;
         fn split(s:&str,sep:char)->(r:Option<(&str,&str)>) ensures r==Self::divided(s,sep);
@@ -81,12 +92,37 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     trait Frame {
+        fn workflow(repo: &str, workflow: &str, target: &str) -> String;
+        fn count(&self) -> Option<usize>;
+        fn has(&self, key: &str) -> bool;
+        fn field<'a>(&'a self, key: &str) -> &'a Self;
+        fn equal(&self, other: &Self) -> bool;
         fn split(s: &str, sep: char) -> Option<(&str, &str)>;
         fn strip<'a>(s: &'a str, prefix: &str) -> Option<&'a str>;
         fn string<'a>(&'a self, key: &str) -> Option<&'a str>;
     }
     #[cfg(not(verus_keep_ghost))]
     impl Frame for Value {
+        // verus-boundary 643be37d145b5c5423008280ecc9359dc26486c9b898b253a1654b502ccae938 Format the native repository, workflow and target as repository/workflow@target.
+        fn workflow(repo: &str, workflow: &str, target: &str) -> String {
+            format!("{repo}/{workflow}@{target}")
+        }
+        // verus-boundary 2a3f2e8c899903731b477b5525c834991115bb8692e05289234240be0d473e80 Project the native JSON object length, or None for any other value.
+        fn count(&self) -> Option<usize> {
+            self.as_object().map(|o| o.len())
+        }
+        // verus-boundary f418d075fef5b0e0cf79d6666a3d3ca309ec5553eef0475d03d260bacbcef729 Use native JSON key presence, including explicit null.
+        fn has(&self, key: &str) -> bool {
+            self.get(key).is_some()
+        }
+        // verus-boundary 3fda317d82ca64cc3f51543a1659a0a958101109a76228b56d96f22318253150 Borrow the native JSON index result, including null for absent keys.
+        fn field<'a>(&'a self, key: &str) -> &'a Self {
+            &self[key]
+        }
+        // verus-boundary 6a9400ee85146b41c7c89b0dc30db076360cfaf8d854b112ad4eccdb3b9cce4f Use native JSON equality without converting field types.
+        fn equal(&self, other: &Self) -> bool {
+            self == other
+        }
         // verus-boundary 95923c37e813ef53b2ba836711bb6b69862a607d782ca09a0bf111366d602426 Use the native string split at the first matching scalar, preserving both substrings.
         fn split(s: &str, sep: char) -> Option<(&str, &str)> {
             s.split_once(sep)
@@ -204,53 +240,154 @@ pub mod runtime {
             && platform_part(arch)
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn identity(value: &Value, context: &Value) -> Outcome<()> {
-        let keys = ["source", "runtime", "partition", "elan_key"];
+    const BAD_FIELDS: &str = "invalid preparation identity fields";
+    const MISMATCH: &str = "preparation PR/head/target mismatch";
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn fields<V:Frame>(v:V)->bool{
+        v.size()==Some(4usize)&&v.present("source"@)&&v.present("runtime"@)&&v.present("partition"@)&&v.present("elan_key"@)
+    }
+    spec fn same_context<V:Frame>(source:V,context:V)->bool{
+        source.at("repository"@)==context.at("repository"@)&&source.at("pr"@)==context.at("pr"@)
+            &&source.at("head"@)==context.at("head"@)&&source.at("target_ref"@)==context.at("target_ref"@)
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==if fields(*value){Ok(())}else{Err(BAD_FIELDS)},))]
+    fn check_fields<V: Frame>(value: &V) -> Check {
         require(
-            value
-                .as_object()
-                .is_some_and(|v| v.len() == 4 && keys.iter().all(|k| v.contains_key(*k))),
-            "invalid preparation identity fields",
-        )?;
-        let source = &value["source"];
-        check_source(source)?;
+            value.count() == Some(4)
+                && value.has("source")
+                && value.has("runtime")
+                && value.has("partition")
+                && value.has("elan_key"),
+            BAD_FIELDS,
+        )
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==if same_context(*source,*context){Ok(())}else{Err(MISMATCH)},))]
+    fn check_context<V: Frame>(source: &V, context: &V) -> Check {
         require(
-            ["repository", "pr", "head", "target_ref"]
-                .iter()
-                .all(|k| source[*k] == context[*k]),
-            "preparation PR/head/target mismatch",
-        )?;
-        require(
-            native_identity(value),
-            "invalid preparation native identity",
-        )?;
-        let rt = &value["runtime"];
-        let keys = [
-            "ref",
-            "sha",
-            "workflow_ref",
-            "workflow_sha",
-            "run",
-            "attempt",
-        ];
-        let workflow = format!(
-            "{}/{}@{}",
+            source
+                .field("repository")
+                .equal(context.field("repository"))
+                && source.field("pr").equal(context.field("pr"))
+                && source.field("head").equal(context.field("head"))
+                && source
+                    .field("target_ref")
+                    .equal(context.field("target_ref")),
+            MISMATCH,
+        )
+    }
+
+    const BAD_RUNTIME: &str = "invalid producer runtime identity";
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn runtime_identity<V:Frame>(rt:&V,source:&V)->bool{
+        let location=V::reference(content(source,"repository"@),WORKFLOW,content(source,"target_ref"@));
+        rt.size()==Some(6usize)&&rt.present("ref"@)&&rt.present("sha"@)&&rt.present("workflow_ref"@)
+            &&rt.present("workflow_sha"@)&&rt.present("run"@)&&rt.present("attempt"@)
+            &&rt.at("ref"@)==source.at("target_ref"@)&&rt.at("sha"@)==rt.at("workflow_sha"@)
+            &&hex(content(rt,"sha"@).spec_bytes(),40)
+            &&positive(content(rt,"run"@).spec_bytes())&&positive(content(rt,"attempt"@).spec_bytes())
+            &&(rt.property("workflow_ref"@) matches Some(t) && t@==location@)
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==if runtime_identity(rt,source){Ok(())}else{Err(BAD_RUNTIME)},))]
+    fn check_runtime<V: Frame>(rt: &V, source: &V) -> Check {
+        let workflow = V::workflow(
             text(source, "repository"),
             WORKFLOW,
-            text(source, "target_ref")
+            text(source, "target_ref"),
         );
         require(
-            rt.as_object()
-                .is_some_and(|v| v.len() == 6 && keys.iter().all(|k| v.contains_key(*k)))
-                && rt["ref"] == source["target_ref"]
-                && rt["sha"] == rt["workflow_sha"]
+            rt.count() == Some(6)
+                && rt.has("ref")
+                && rt.has("sha")
+                && rt.has("workflow_ref")
+                && rt.has("workflow_sha")
+                && rt.has("run")
+                && rt.has("attempt")
+                && rt.field("ref").equal(source.field("target_ref"))
+                && rt.field("sha").equal(rt.field("workflow_sha"))
                 && commit_id(text(rt, "sha").as_bytes())
                 && positive_id(text(rt, "run"))
                 && positive_id(text(rt, "attempt"))
-                && rt["workflow_ref"] == workflow,
-            "invalid producer runtime identity",
-        )?;
+                && match rt.string("workflow_ref") {
+                    Some(s) => s == workflow.as_str(),
+                    None => false,
+                },
+            BAD_RUNTIME,
+        )
+    }
+
+    const BAD_NATIVE: &str = "invalid preparation native identity";
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Host:Sized{
+        type V:Frame;
+        type Error;
+        spec fn message(s:&str)->Self::Error;
+        spec fn validated(self,value:Self::V)->(Self,Result<(),Self::Error>);
+        fn reject(s:&'static str)->(e:Self::Error) ensures e==Self::message(s);
+        fn validate(&mut self,value:&Self::V)->(r:Result<(),Self::Error>)
+            ensures (*final(self),r)==old(self).validated(*value);
+    }
+
+    spec fn identity_result<H:Host>(io:H,value:&H::V,context:&H::V)->(H,Result<(),H::Error>){
+        let source=value.at("source"@);
+        if !fields(*value){(io,Err(H::message(BAD_FIELDS)))}
+        else {
+            let (next,r)=io.validated(source);
+            (next,match r{
+                Err(e)=>Err(e),
+                Ok(())=>if !same_context(source,*context){Err(H::message(MISMATCH))}
+                    else if !native(value){Err(H::message(BAD_NATIVE))}
+                    else if !runtime_identity(&value.at("runtime"@),&source){Err(H::message(BAD_RUNTIME))}
+                    else{Ok(())},
+            })
+        }
+    }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait Host {
+        type V: Frame;
+        type Error;
+        fn reject(s: &'static str) -> Self::Error;
+        fn validate(&mut self, value: &Self::V) -> Result<(), Self::Error>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    struct Native;
+    #[cfg(not(verus_keep_ghost))]
+    impl Host for Native {
+        type V = Value;
+        type Error = Box<dyn Error>;
+        // verus-boundary bec3c97e11864712af9ae8494e866e1c7e0a088d885ca8e79ebecd21c6d5328f Convert the original static diagnostic to a boxed native error.
+        fn reject(s: &'static str) -> Self::Error {
+            s.into()
+        }
+        // verus-boundary 5b1048c3144d78f612ee15f14cec87884a3525ff601c9ff71d7c47c6ad023387 Forward the source unchanged to pr_preparation::runtime::check_source and propagate its result. Native Git observations remain external.
+        fn validate(&mut self, value: &Value) -> Outcome<()> {
+            check_source(value)
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(io),r)==identity_result(*old(io),value,context),
+    ))]
+    fn identity<H: Host>(io: &mut H, value: &H::V, context: &H::V) -> Result<(), H::Error> {
+        if let Err(e) = check_fields(value) {
+            return Err(H::reject(e));
+        }
+        let source = value.field("source");
+        io.validate(source)?;
+        if let Err(e) = check_context(source, context) {
+            return Err(H::reject(e));
+        }
+        if !native_identity(value) {
+            return Err(H::reject(BAD_NATIVE));
+        }
+        if let Err(e) = check_runtime(value.field("runtime"), source) {
+            return Err(H::reject(e));
+        }
         Ok(())
     }
 
@@ -262,7 +399,7 @@ pub mod runtime {
             .strip_prefix("refs/heads/")
             .unwrap_or("");
         match text(facts, "operation") {
-            "identity" => identity(&facts["value"], &facts["context"])?,
+            "identity" => identity(&mut Native, &facts["value"], &facts["context"])?,
             "producer" => {
                 let run = &facts["producer"];
                 require(
@@ -468,6 +605,154 @@ pub mod runtime {
                 v["elan_key"] = json!(format!("elan-pinned-a-b-{bad}"));
                 assert!(!native_identity(&v));
             }
+        }
+        #[test]
+        fn identity_requires_exactly_the_four_keys_before_reading_a_source() {
+            let v = json!({"source":null,"runtime":null,"partition":false,"elan_key":""});
+            assert_eq!(check_fields(&v), Ok(()));
+            for field in ["source", "runtime", "partition", "elan_key"] {
+                let mut missing = v.clone();
+                missing.as_object_mut().unwrap().remove(field);
+                assert_eq!(
+                    check_fields(&missing),
+                    Err("invalid preparation identity fields")
+                );
+                missing["other"] = json!(1);
+                assert_eq!(check_fields(&missing), Err(BAD_FIELDS));
+            }
+            let mut extra = v;
+            extra["other"] = json!(true);
+            assert_eq!(check_fields(&extra), Err(BAD_FIELDS));
+            assert_eq!(check_fields(&json!([0, 0, 0, 0])), Err(BAD_FIELDS));
+        }
+        #[test]
+        fn context_matches_only_repository_pr_head_and_target_without_coercion() {
+            let source = json!({"repository":"Org/A","pr":"17","head":"abc","target_ref":"refs/heads/dev","base":"old"});
+            let mut context = source.clone();
+            context["base"] = json!("new");
+            context["merged"] = json!(true);
+            assert_eq!(check_context(&source, &context), Ok(()));
+            for field in ["repository", "pr", "head", "target_ref"] {
+                let mut other = context.clone();
+                other[field] = json!(17);
+                assert_eq!(
+                    check_context(&source, &other),
+                    Err("preparation PR/head/target mismatch")
+                );
+            }
+        }
+        fn source() -> Value {
+            json!({"repository":"Org/repo","pr":"7","head":"x","target_ref":"refs/heads/dev"})
+        }
+        fn runtime() -> Value {
+            json!({"ref":"refs/heads/dev","run":"18446744073709551616","attempt":"4","sha":"0".repeat(40),
+            "workflow_sha":"0".repeat(40),"workflow_ref":"Org/repo/.github/workflows/lean-cache-publish.yml@refs/heads/dev"})
+        }
+        #[test]
+        fn runtime_uses_exactly_six_fields_and_the_original_workflow_reference() {
+            let rt = runtime();
+            let src = source();
+            assert_eq!(check_runtime(&rt, &src), Ok(()));
+            for key in [
+                "ref",
+                "sha",
+                "workflow_ref",
+                "workflow_sha",
+                "run",
+                "attempt",
+            ] {
+                let mut other = rt.clone();
+                other.as_object_mut().unwrap().remove(key);
+                other["unexpected"] = json!(false);
+                assert_eq!(
+                    check_runtime(&other, &src),
+                    Err("invalid producer runtime identity")
+                );
+            }
+            let mut other = rt.clone();
+            other["extra"] = Value::Null;
+            assert_eq!(check_runtime(&other, &src), Err(BAD_RUNTIME));
+            for key in ["repository", "target_ref"] {
+                let mut wrong = src.clone();
+                wrong[key] = json!("different");
+                assert_eq!(check_runtime(&rt, &wrong), Err(BAD_RUNTIME));
+            }
+        }
+        #[test]
+        fn runtime_binds_both_commits_and_requires_positive_string_ids() {
+            let src = source();
+            for (key, value) in [
+                ("run", json!(1)),
+                ("attempt", json!("02")),
+                ("run", json!("0")),
+                ("ref", json!("dev")),
+                ("sha", json!("a".repeat(40))),
+                ("workflow_sha", json!("1".repeat(40))),
+                ("workflow_ref", json!("wrong")),
+            ] {
+                let mut rt = runtime();
+                rt[key] = value;
+                assert_eq!(check_runtime(&rt, &src), Err(BAD_RUNTIME));
+            }
+            let mut rt = runtime();
+            rt["sha"] = json!("A".repeat(40));
+            rt["workflow_sha"] = rt["sha"].clone();
+            assert_eq!(check_runtime(&rt, &src), Err(BAD_RUNTIME));
+        }
+        #[derive(Default)]
+        struct Mock {
+            seen: Vec<Value>,
+            fail: bool,
+        }
+        impl Host for Mock {
+            type V = Value;
+            type Error = &'static str;
+            fn reject(s: &'static str) -> Self::Error {
+                s
+            }
+            fn validate(&mut self, value: &Value) -> Result<(), Self::Error> {
+                self.seen.push(value.clone());
+                require(!self.fail, "source failure")
+            }
+        }
+        fn prepared() -> Value {
+            let mut v = platform();
+            v["source"] = source();
+            v["runtime"] = runtime();
+            v
+        }
+        #[test]
+        fn source_validation_runs_once_only_after_the_exact_field_check() {
+            let mut mock = Mock {
+                fail: true,
+                ..Mock::default()
+            };
+            assert_eq!(
+                identity(&mut mock, &json!({}), &Value::Null),
+                Err(BAD_FIELDS)
+            );
+            assert!(mock.seen.is_empty());
+            assert_eq!(
+                identity(&mut mock, &prepared(), &Value::Null),
+                Err("source failure")
+            );
+            assert_eq!(mock.seen, [source()]);
+        }
+        #[test]
+        fn identity_preserves_context_then_platform_then_runtime_failures() {
+            let mut mock = Mock::default();
+            let mut broken = prepared();
+            broken["runtime"] = Value::Null;
+            broken["elan_key"] = Value::Null;
+            assert_eq!(identity(&mut mock, &broken, &Value::Null), Err(MISMATCH));
+            assert_eq!(
+                identity(&mut mock, &broken, &source()),
+                Err("invalid preparation native identity")
+            );
+            broken["elan_key"] = prepared()["elan_key"].clone();
+            assert_eq!(identity(&mut mock, &broken, &source()), Err(BAD_RUNTIME));
+            assert_eq!(identity(&mut mock, &prepared(), &source()), Ok(()));
+            assert_eq!(mock.seen, vec![source(); 4]);
         }
     }
 }
