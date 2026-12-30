@@ -141,6 +141,13 @@ pub(crate) mod runtime {
     trait PendingValue: Sized {
         type Fault;
         type Rows;
+
+        fn edit<'a>(&'a mut self,key:&str)->(r:&'a mut Self) ensures *r==*old(self).at(key@),*final(self)==old(self).set_json(key@,*final(r));
+        fn into_value(rows:Self::Rows)->(r:Self) ensures r==Self::from_table(Self::table(&rows));
+        fn extend_rows(&mut self,items:Self::Rows)->(r:Option<()>) ensures match old(self).as_rows(){
+            None=>r.is_none() && *final(self)==*old(self),
+            Some(rows)=>r.is_some() && *final(self)==Self::from_table(Self::table(rows).union_prefer_right(Self::table(&items))),
+        };
         spec fn from_table(table:Map<Name,Self>)->Self;
         fn scoped_mut(&mut self)->(r:Option<&mut Self::Rows>) ensures match r {
             Some(table)=>old(self).at("shards"@).as_rows().is_some()
@@ -320,6 +327,9 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn edit<'a>(&'a mut self, key: &str) -> &'a mut Self;
+        fn into_value(rows: Self::Rows) -> Self;
+        fn extend_rows(&mut self, items: Self::Rows) -> Option<()>;
         fn scoped_mut(&mut self) -> Option<&mut Self::Rows>;
         fn source_only(&mut self, flag: bool) -> ();
         fn replace_shards(&mut self, value: Self) -> Self;
@@ -393,6 +403,18 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary f5eff50dfc90eb51da3b8ff8fe323a7f647cd42be16475b1f2df7407751ba75d Use serde_json mutable string indexing on the original object and insert null for an absent key.
+        fn edit<'a>(&'a mut self, key: &str) -> &'a mut Self {
+            &mut self[key]
+        }
+        // verus-boundary 9af78d4e6702c4125e5057a9530e9dc8d2381140f990ca728256d9ed694f6251 Move the supplied native map into a serde_json object without copying entries.
+        fn into_value(rows: Self::Rows) -> Self {
+            Value::Object(rows)
+        }
+        // verus-boundary 1f90875d3f118d6143ce7c3a7fbd93512026dfacc720b7284cf683335c3e948f Extend a native serde_json map with supplied entries, replacing overlapping keys, and preserve the optional object observation.
+        fn extend_rows(&mut self, items: Self::Rows) -> Option<()> {
+            self.as_object_mut().map(|table| table.extend(items))
+        }
         // verus-boundary b9227ed08b4f675270649af6abcc8fce159939630e80a0cf00c9099d7142fdfe Borrow the indexed serde_json shards object, exposing the null field inserted by mutable indexing on a missing key.
         fn scoped_mut(&mut self) -> Option<&mut Self::Rows> {
             self["shards"].as_object_mut()
@@ -2490,6 +2512,114 @@ pub(crate) mod runtime {
         )
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn extend_seeds<V:PendingValue>(seeds:&V,key:Name,entries:Map<Name,V>)->Checked<V,V> {
+        match seeds.at(key).as_rows() {
+            None=>Err(V::message("invalid compiler seeds"@)),
+            Some(rows)=>Ok(seeds.set_json(key,V::from_table(V::table(rows).union_prefer_right(entries)))),
+        }
+    }
+
+    spec fn patched<V:PendingValue>(p:&V,resume:bool,coherent:bool,remaining:Map<Name,V>,seeds:Seeds<V>)->Checked<V,V> {
+        let dag=p.at("compiler_dag"@);
+        if resume && !coherent && dag.item("seeds"@).is_some() {
+            let dag=dag.set_json("units"@,V::from_table(remaining));
+            match extend_seeds(dag.at("seeds"@),"rows"@,seeds.0) {
+                Err(e)=>Err(e),
+                Ok(plus)=>match extend_seeds(&plus,"owners"@,seeds.1) {
+                    Err(e)=>Err(e),
+                    Ok(done)=>Ok(p.set_json("compiler_dag"@,dag.set_json("seeds"@,done))),
+                }
+            }
+        } else {Ok(*p)}
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        patched(old(original),resume,coherent,V::table(&remaining),(V::table(&archives),V::table(&warm)))==
+            match out {Ok(())=>Ok(*final(original)),Err(e)=>Err(e)},
+    ))]
+    fn patch_resume<V: PendingValue>(
+        original: &mut V,
+        resume: bool,
+        coherent: bool,
+        remaining: V::Rows,
+        archives: V::Rows,
+        warm: V::Rows,
+    ) -> Checked<V, ()> {
+        if resume && !coherent && original.field("compiler_dag").lookup("seeds").is_some() {
+            let dag = original.edit("compiler_dag");
+            *dag.edit("units") = V::into_value(remaining);
+            let seeds = dag.edit("seeds");
+            if seeds.edit("rows").extend_rows(archives).is_none() {
+                return Err(V::error("invalid compiler seeds"));
+            }
+            if seeds.edit("owners").extend_rows(warm).is_none() {
+                return Err(V::error("invalid compiler seeds"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn output_plan<V:for<'a> Entries<'a>>(plan:&V,original:&V,resume:bool,coherent:bool,
+        splits:&BTreeMap<String,V>,complete:&V::Rows,receipts:Option<V>,out:Checked<V,(V,V)>)->bool {
+        let units=plan.at("compiler_dag"@).item("units"@);
+        match restored(plan,V::ordered(complete),(Map::empty(),Map::empty())) {
+            Err(e)=>out==Err(e),
+            Ok(seeds)=>if units.is_some() && units.unwrap().as_rows().is_none() {
+                out==Err(V::message("expected compiler map"@))
+            } else {
+                exists|graph:V::Rows,warm:V::Rows| {
+                    &&& V::table(&warm)==seeds.1
+                    &&& match units {None=>V::table(&graph)==Map::empty(),Some(v)=>v.as_rows()==Some(&graph)}
+                    &&& match #[trigger] collapsed::<V>(&graph,&warm,resume,coherent) {
+                        Err(e)=>out==Err(e),
+                        Ok(kept)=>exists|remaining:V::Rows| V::table(&remaining)==kept &&
+                            match #[trigger] scheduled::<V>(plan,&remaining,splits,complete) {
+                                Err(e)=>out==Err(e),
+                                Ok(pending)=>match patched(original,resume,coherent,kept,seeds) {
+                                    Err(e)=>out==Err(e),
+                                    Ok(saved)=>out==Ok((match receipts {
+                                        None=>pending,Some(r)=>pending.set_json("receipts"@,r),
+                                    },saved)),
+                                }
+                            }
+                    }
+                }
+            }
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        output_plan(plan,&original,resume,coherent,splits,complete,receipts,out),
+    ))]
+    fn pending_plan<V: for<'a> Entries<'a>>(
+        plan: &V,
+        original: V,
+        resume: bool,
+        coherent: bool,
+        splits: &BTreeMap<String, V>,
+        complete: &V::Rows,
+        receipts: Option<V>,
+    ) -> Checked<V, (V, V)> {
+        let mut original = original;
+        let (archives, warm) = recovered_seeds(plan, complete)?;
+        let empty = V::new_map();
+        let units = match plan.field("compiler_dag").lookup("units") {
+            Some(value) => rows(value)?,
+            None => &empty,
+        };
+        let remaining = collapse::<V>(units, &warm, resume, coherent)?;
+        let mut pending = schedule(plan, &remaining, splits, complete)?;
+        if let Some(receipts) = receipts {
+            *pending.edit("receipts") = receipts;
+        }
+        patch_resume(&mut original, resume, coherent, remaining, archives, warm)?;
+        Ok((pending, original))
+    }
+
     #[cfg(not(verus_keep_ghost))]
     fn execute(args: &[OsString]) -> Result<Value> {
         let (path, resume) = match args {
@@ -2497,7 +2627,7 @@ pub(crate) mod runtime {
             [path, option] if option == "--resume" => (path, true),
             _ => return Err("usage: compiler-pending-shards PLAN [--resume]".into()),
         };
-        let (source, mut original) = checked_compiler_plan(path)?;
+        let (source, original) = checked_compiler_plan(path)?;
         let mut plan = original.clone();
         let coherent = plan["compiler_dag"]["coherent"] == true;
         let mut receipts = None;
@@ -2513,28 +2643,9 @@ pub(crate) mod runtime {
             None
         };
         let (splits, complete) = recover(&mut plan, selected.as_ref(), &mut Published)?;
-        let (archives, warm) = recovered_seeds(&plan, &complete)?;
-        let empty = Rows::new();
-        let units = plan["compiler_dag"]
-            .get("units")
-            .map(rows)
-            .transpose()?
-            .unwrap_or(&empty);
-        let remaining = collapse::<Value>(units, &warm, resume, coherent)?;
-        let mut pending = schedule(&plan, &remaining, &splits, &complete)?;
-        if let Some(receipts) = receipts {
-            pending["receipts"] = receipts;
-        }
-        if resume && !coherent && original["compiler_dag"].get("seeds").is_some() {
-            let dag = &mut original["compiler_dag"];
-            dag["units"] = Value::Object(remaining);
-            for (field, entries) in [("rows", archives), ("owners", warm)] {
-                dag["seeds"][field]
-                    .as_object_mut()
-                    .ok_or("invalid compiler seeds")?
-                    .extend(entries);
-            }
-        }
+        let (pending, original) = pending_plan(
+            &plan, original, resume, coherent, &splits, &complete, receipts,
+        )?;
         verify_checkout(&source)?;
         if resume {
             Ok(json!({"pending":pending,"resume_plan":original}))
@@ -3476,6 +3587,139 @@ pub(crate) mod runtime {
             assert_eq!(finish::<Value, _, _>(Err("duplicate unit"), &mut io), 1);
             assert_eq!(io.events, ["duplicate unit"]);
             assert!(io.bytes.is_empty());
+        }
+
+        #[test]
+        fn resume_only_replaces_noncoherent_units_with_present_seeds_and_merges_in_order() {
+            let original = json!({"compiler_dag":{"units":{"old":{}},"seeds":{"rows":{"keep":0,"same":1},"owners":{"A":"prior","B":"keep"}}}});
+            let update = |p: &mut Value, resume, coherent| {
+                patch_resume(
+                    p,
+                    resume,
+                    coherent,
+                    rows(&json!({"left":{"deps":[]}})).unwrap().clone(),
+                    rows(&json!({"same":2,"new":3})).unwrap().clone(),
+                    rows(&json!({"A":"same","C":"new"})).unwrap().clone(),
+                )
+            };
+            for (resume, coherent) in [(false, false), (false, true), (true, true)] {
+                let mut p = original.clone();
+                update(&mut p, resume, coherent).unwrap();
+                assert_eq!(p, original);
+            }
+            let mut absent = json!({"compiler_dag":{"units":{"old":{}}}});
+            update(&mut absent, true, false).unwrap();
+            assert_eq!(absent, json!({"compiler_dag":{"units":{"old":{}}}}));
+            let mut p = original.clone();
+            update(&mut p, true, false).unwrap();
+            assert_eq!(
+                p,
+                json!({"compiler_dag":{"units":{"left":{"deps":[]}},"seeds":{"rows":{"keep":0,"same":2,"new":3},"owners":{"A":"same","B":"keep","C":"new"}}}})
+            );
+            let mut p = original.clone();
+            p["compiler_dag"]["seeds"]["rows"] = json!([]);
+            assert_eq!(
+                update(&mut p, true, false).unwrap_err().to_string(),
+                "invalid compiler seeds"
+            );
+            assert_eq!(
+                p["compiler_dag"]["seeds"]["owners"],
+                original["compiler_dag"]["seeds"]["owners"]
+            );
+            let mut p = original;
+            p["compiler_dag"]["seeds"]["owners"] = json!([]);
+            assert_eq!(
+                update(&mut p, true, false).unwrap_err().to_string(),
+                "invalid compiler seeds"
+            );
+            assert_eq!(p["compiler_dag"]["seeds"]["rows"]["same"], 2);
+            assert_eq!(p["compiler_dag"]["units"], json!({"left":{"deps":[]}}));
+        }
+
+        #[test]
+        fn pending_plan_keeps_original_metadata_and_only_rewrites_recovered_inputs() {
+            let original = json!({"version":"fixed","compiler_dag":{"units":{"a":{"members":["A"],"deps":[]},
+                "b":{"members":["B"],"deps":["a"]}},"seeds":{"rows":{},"owners":{}}}});
+            let mut p = original.clone();
+            p["targets"] = json!({"A":{"shard":"left","key":"old"}});
+            p["lanes"] = json!([["left"], ["right"]]);
+            p["shards"] = json!({"left":{"members":["A"]},"right":{"members":["B"]}});
+            let done = json!({"left":{"version":"v","asset":"part","members":["A"]}});
+            let completed = rows(&done).unwrap();
+            let call = |p: &Value, resume, coherent, receipts| {
+                pending_plan(
+                    p,
+                    original.clone(),
+                    resume,
+                    coherent,
+                    &Splits::new(),
+                    completed,
+                    receipts,
+                )
+                .unwrap()
+            };
+            let (pending, saved) = call(&p, true, false, None);
+            assert_eq!(
+                pending,
+                json!({"lanes":[1],"units":["b"],"lane_units":{"1":["b"]}})
+            );
+            assert_eq!(
+                saved,
+                json!({"version":"fixed","compiler_dag":{"units":{"b":{"members":["B"],"deps":[],"next":[]}},
+                "seeds":{"rows":{"v/part":done["left"]},"owners":{"A":"v/part"}}}})
+            );
+            for (resume, coherent) in [(false, false), (true, true)] {
+                let receipts = coherent.then(|| json!({"a":{"cache_id":"id"}}));
+                let (pending, saved) = call(&p, resume, coherent, receipts.clone());
+                assert_eq!(pending["units"], json!(["a", "b"]));
+                assert_eq!(pending.get("receipts"), receipts.as_ref());
+                assert_eq!(saved, original);
+            }
+            p["targets"]["A"]["compiler_input"] = json!("new");
+            let (pending, saved) = call(&p, true, false, None);
+            assert_eq!(pending["units"], json!(["a", "b"]));
+            assert_eq!(
+                saved["compiler_dag"]["seeds"],
+                original["compiler_dag"]["seeds"]
+            );
+        }
+
+        #[test]
+        fn pending_plan_rejects_bad_seeds_before_bad_graph_and_checks_schedule_before_merging() {
+            let check = |p: &Value, done: Value| {
+                pending_plan(
+                    p,
+                    p.clone(),
+                    true,
+                    false,
+                    &Splits::new(),
+                    rows(&done).unwrap(),
+                    None,
+                )
+            };
+            let mut p = json!({"compiler_dag":{"units":[],"seeds":{"rows":[]}}});
+            assert_eq!(
+                check(&p, json!({"x":{}})).unwrap_err().to_string(),
+                "expected compiler name"
+            );
+            assert_eq!(
+                check(&p, json!({})).unwrap_err().to_string(),
+                "expected compiler map"
+            );
+            p["compiler_dag"].as_object_mut().unwrap().remove("units");
+            assert_eq!(
+                check(&p, json!({})).unwrap_err().to_string(),
+                "missing lanes"
+            );
+            p["lanes"] = json!([]);
+            assert_eq!(
+                check(&p, json!({})).unwrap_err().to_string(),
+                "invalid compiler seeds"
+            );
+            p["compiler_dag"].as_object_mut().unwrap().remove("seeds");
+            let (pending, saved) = check(&p, json!({})).unwrap();
+            assert_eq!(pending, json!({"lanes":[],"units":[],"lane_units":{}}));
+            assert_eq!(saved, p);
         }
 
         enum Step {
