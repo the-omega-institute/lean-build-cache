@@ -58,6 +58,8 @@ pub mod runtime {
     verus! {
     trait Record: Sized {
         type Error;
+        spec fn is_true(self,key:Seq<char>)->bool;
+        fn flag_value(&self,key:&str)->(r:bool) ensures r==self.is_true(key@);
         spec fn message(text:Seq<char>)->Self::Error;
         spec fn string(self,key:Seq<char>)->Option<Seq<char>>;
         fn diagnose(text:&str)->(e:Self::Error) ensures e==Self::message(text@);
@@ -84,12 +86,17 @@ pub mod runtime {
     #[cfg(not(verus_keep_ghost))]
     trait Record: Sized {
         type Error;
+        fn flag_value(&self, key: &str) -> bool;
         fn diagnose(text: &str) -> Self::Error;
         fn text_field<'a>(&'a self, key: &str) -> Option<&'a str>;
     }
     #[cfg(not(verus_keep_ghost))]
     impl Record for Value {
         type Error = Box<dyn Error>;
+        // verus-boundary ea3a3090567874f61742bf5ba873241b77e1228acdb4dee1f2a66be229ed4d56 Project a JSON property through the native serde_json Boolean comparison, with no string or numeric coercion.
+        fn flag_value(&self, key: &str) -> bool {
+            self[key] == true
+        }
         // verus-boundary 704b58eef0490d426e4c2a5103385e3ea28fbc7171c2e6dbef2627cb11cf1e3c Box the supplied UTF-8 diagnostic with no added prefix.
         fn diagnose(text: &str) -> Self::Error {
             text.into()
@@ -205,6 +212,35 @@ pub mod runtime {
         false
     }
 
+    const NO_WORK: &str = "preparation has no current build-work fact";
+    const NO_DIRECTORIES: &str = "preparation native directories are unavailable";
+    const BAD_ANCHOR: &str = "sharded preparation requires a fixed dev history anchor";
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn admissible<V:Record>(facts:V,sharded:bool,fixed:bool)->Result<(),V::Error>{
+        if !facts.is_true("current_work"@) {Err(V::message(NO_WORK@))}
+        else if !(facts.is_true("packages"@)&&facts.is_true("build"@)){Err(V::message(NO_DIRECTORIES@))}
+        else if sharded&&!fixed {Err(V::message(BAD_ANCHOR@))}
+        else {Ok(())}
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==admissible(*facts,sharded,fixed),))]
+    fn check_facts<V: Record>(facts: &V, sharded: bool, fixed: bool) -> Result<(), V::Error> {
+        let work = facts.flag_value("current_work");
+        let packages = facts.flag_value("packages");
+        let build = facts.flag_value("build");
+        if material_ready(work, packages, build, sharded, fixed) {
+            return Ok(());
+        }
+        Err(V::diagnose(if !work {
+            NO_WORK
+        } else if !packages || !build {
+            NO_DIRECTORIES
+        } else {
+            BAD_ANCHOR
+        }))
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub fn run(args: &[OsString]) -> Outcome<()> {
         let Arguments {
@@ -236,19 +272,7 @@ pub mod runtime {
         let mut output = BufReader::new(child.stdout.take().unwrap());
         let exchange = (|| -> Outcome<Value> {
             let facts = observed(&mut output)?;
-            let work = facts["current_work"] == true;
-            let packages = facts["packages"] == true;
-            let build = facts["build"] == true;
-            if !material_ready(work, packages, build, anchor.is_some(), fixed) {
-                return Err(if !work {
-                    "preparation has no current build-work fact"
-                } else if !packages || !build {
-                    "preparation native directories are unavailable"
-                } else {
-                    "sharded preparation requires a fixed dev history anchor"
-                }
-                .into());
-            }
+            check_facts(&facts, anchor.is_some(), fixed)?;
             observer_io::send(&mut input, &json!({"context":context}))?;
             let layout = observed(&mut output)?;
             if !accepts_layout(
@@ -401,6 +425,47 @@ pub mod runtime {
                 observed(&mut bytes).unwrap_err().to_string(),
                 "cache observation stream closed"
             );
+        }
+        #[test]
+        fn facts_require_three_true_booleans_before_the_sharded_anchor() {
+            for mask in 0..32 {
+                let [w, p, b, s, a] = [1, 2, 4, 8, 16].map(|bit| mask & bit != 0);
+                let facts = json!({"current_work":w,"packages":p,"build":b});
+                let result = check_facts(&facts, s, a).map_err(|e| e.to_string());
+                let expected = if !w {
+                    Err("preparation has no current build-work fact")
+                } else if !(b && p) {
+                    Err("preparation native directories are unavailable")
+                } else if s && !a {
+                    Err("sharded preparation requires a fixed dev history anchor")
+                } else {
+                    Ok(())
+                };
+                assert_eq!(
+                    result.as_ref().map(|_| ()).map_err(String::as_str),
+                    expected,
+                    "mask {mask}"
+                );
+            }
+        }
+        #[test]
+        fn facts_do_not_coerce_strings_numbers_or_missing_directories() {
+            assert_eq!(
+                check_facts(&json!({"current_work":"true"}), true, false)
+                    .unwrap_err()
+                    .to_string(),
+                NO_WORK
+            );
+            for bad in [
+                json!({"current_work":true,"build":true}),
+                json!({"current_work":true,"build":1,"packages":true}),
+                json!({"current_work":true,"build":true,"packages":null}),
+            ] {
+                assert_eq!(
+                    check_facts(&bad, true, false).unwrap_err().to_string(),
+                    NO_DIRECTORIES
+                );
+            }
         }
     }
 }
