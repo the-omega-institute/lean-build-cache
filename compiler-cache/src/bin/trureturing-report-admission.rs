@@ -6,10 +6,9 @@ mod report_policy;
 #[path = "../report_glob.rs"]
 mod report_glob;
 
+use report_policy::bind_fields;
 #[cfg(not(verus_keep_ghost))]
-use report_policy::{
-    bind_archive, bind_archive_members, bind_fields, missing_report_release, selected,
-};
+use report_policy::{bind_archive, bind_archive_members, missing_report_release, selected};
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, de::DeserializeOwned};
 #[cfg(not(verus_keep_ghost))]
@@ -30,6 +29,10 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 #[cfg(not(verus_keep_ghost))]
 use std::process::ExitCode;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -279,26 +282,123 @@ struct Include {
     _optional: bool,
 }
 
-#[cfg(not(verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.len() == fields.len(),
+    forall|j: int| 0 <= j < fields.len() ==>
+        (#[trigger] out@[j])@ == fields@[j].spec_bytes(),
+))]
+fn field_bytes<'a>(fields: &[&'a str]) -> Vec<&'a [u8]> {
+    let mut out = Vec::with_capacity(fields.len());
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant out.len() <= fields.len(),
+            forall|j: int| 0 <= j < out.len() ==>
+                (#[trigger] out@[j])@ == fields@[j].spec_bytes(),
+        decreases fields.len() - out.len(),
+    ))]
+    while out.len() < fields.len() {
+        let bytes = fields[out.len()].as_bytes();
+        out.push(bytes);
+    }
+    out
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (
+    expected.len() == actual.len() &&
+    (forall|i: int| 0 <= i < expected.len() ==>
+        (#[trigger] expected@[i]).spec_bytes() == actual@[i].spec_bytes())
+)))]
 fn bound(expected: &[&str], actual: &[&str]) -> bool {
-    let expected: Vec<_> = expected.iter().map(|s| s.as_bytes()).collect();
-    let actual: Vec<_> = actual.iter().map(|s| s.as_bytes()).collect();
-    bind_fields(&expected, &actual)
+    let left = field_bytes(expected);
+    let right = field_bytes(actual);
+    let same = bind_fields(&left, &right);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if left.len() == right.len() {
+            if same {
+                assert forall|i: int| 0 <= i < expected.len() implies
+                    (#[trigger] expected@[i]).spec_bytes() == actual@[i].spec_bytes() by {
+                    assert(left@[i]@ == right@[i]@);
+                }
+            } else if forall|i: int| 0 <= i < expected.len() ==>
+                (#[trigger] expected@[i]).spec_bytes() == actual@[i].spec_bytes() {
+                assert forall|i: int| 0 <= i < left.len() implies
+                    (#[trigger] left@[i])@ == right@[i]@ by {
+                    assert(expected@[i].spec_bytes() == actual@[i].spec_bytes());
+                }
+            }
+        }
+    }
+    same
 }
 
-#[cfg(not(verus_keep_ghost))]
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn lower_hex(b: u8) -> bool {
+    b'0' <= b <= b'9' || b'a' <= b <= b'f'
+}
+
+spec fn module_byte(bytes: Seq<u8>, i: int) -> bool {
+    let b = bytes[i];
+    b'0' <= b <= b'9' || b'a' <= b <= b'z' || b'A' <= b <= b'Z' || b == b'_'
+    || (b == b'.' && 0 < i && bytes[i-1] != b'.' && i+1 < bytes.len())
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (
+    value.spec_bytes().len() == digits &&
+    (forall|i: int| 0 <= i < digits ==> lower_hex(#[trigger] value.spec_bytes()[i]))
+)))]
 fn hex(value: &str, digits: usize) -> bool {
-    value.len() == digits
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    let bytes = value.as_bytes();
+    if bytes.len() != digits {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= bytes.len(), bytes@ == value.spec_bytes(), bytes.len() == digits,
+            forall|j: int| 0 <= j < i ==> lower_hex(#[trigger] bytes@[j]),
+        decreases bytes.len() - i,
+    ))]
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(b'0' <= b && b <= b'9' || b'a' <= b && b <= b'f') {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
-#[cfg(not(verus_keep_ghost))]
+// The compiler request separately forbids initial digits. Paired members do not.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == (
+    value.spec_bytes().len() > 0 &&
+    (forall|i: int| 0 <= i < value.spec_bytes().len() ==> #[trigger] module_byte(value.spec_bytes(), i))
+)))]
 fn module_name(value: &str) -> bool {
-    value.split('.').all(|part| {
-        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    })
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= bytes.len(), bytes@ == value.spec_bytes(),
+            forall|j: int| 0 <= j < i ==> #[trigger] module_byte(bytes@, j),
+        decreases bytes.len() - i,
+    ))]
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(b'0' <= b && b <= b'9'
+            || b'a' <= b && b <= b'z'
+            || b'A' <= b && b <= b'Z'
+            || b == b'_'
+            || b == b'.' && i > 0 && bytes[i - 1] != b'.' && i + 1 < bytes.len())
+        {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(!module_byte(bytes@, i as int)); }
+            return false;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(module_byte(bytes@, i as int)); }
+        i += 1;
+    }
+    bytes.len() > 0
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -795,3 +895,44 @@ fn main() -> ExitCode {
 #[cfg(any(test, verus_keep_ghost))]
 #[path = "../../tests/report_admission/mod.rs"]
 mod tests;
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn fields_bind_exact_utf8_bytes_in_order_including_empty_fields() {
+        assert!(bound(&[], &[]));
+        let fields = ["α", "", "report", "α"];
+        assert!(bound(&fields, &fields));
+        assert!(!bound(&fields, &fields[..3]));
+        assert!(!bound(&fields[..3], &fields));
+        assert!(!bound(&fields, &["α", "report", "", "α"]));
+        assert!(!bound(&["a", "bc"], &["ab", "c"]));
+        assert!(!bound(&["é"], &["e\u{301}"]));
+    }
+
+    #[test]
+    fn hex_requires_exact_byte_width_and_lowercase() {
+        assert!(hex("", 0));
+        assert!(hex("0123456789abcdef", 16));
+        for width in [16, 40, 64] {
+            assert!(hex(&"f".repeat(width), width));
+            assert!(!hex(&"f".repeat(width - 1), width));
+            assert!(!hex(&"f".repeat(width + 1), width));
+        }
+        for value in ["0F", "A0", "0g", "0/", "0:", "00\n", "é"] {
+            assert!(!hex(value, value.len()), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn paired_names_allow_digits_but_no_empty_or_non_ascii_parts() {
+        for name in ["A", "_", "0.4x", "A.b2._9", "Z.a.z.9"] {
+            assert!(module_name(name), "{name}");
+        }
+        for name in ["", ".", ".A", "A.", "A..B", "A/B", "a-b", "a B", "α", "A.é"] {
+            assert!(!module_name(name), "{name}");
+        }
+    }
+}
