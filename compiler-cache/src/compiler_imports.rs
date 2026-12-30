@@ -641,25 +641,196 @@ pub mod runtime {
         }
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    enum Event<P,V,E>{
+        Read(P,Result<Vec<u8>,E>),
+        Decode(Seq<u8>,Result<Request<V>,E>),
+        Output(V),
+        Diagnostic(Name,E),
+    }
+    trait Console<P,V,E>{
+        spec fn events(&self)->Seq<Event<P,V,E>>;
+        fn read(&mut self,path:P)->(r:Result<Vec<u8>,E>)
+            ensures final(self).events()==old(self).events().push(Event::Read(path,r));
+        fn decode(&mut self,bytes:&[u8])->(r:Result<Request<V>,E>)
+            ensures final(self).events()==old(self).events().push(Event::Decode(bytes@,r));
+        fn stdout(&mut self,value:V)
+            ensures final(self).events()==old(self).events().push(Event::Output(value));
+        fn stderr(&mut self,prefix:&str,error:E)
+            ensures final(self).events()==old(self).events().push(Event::Diagnostic(prefix@,error));
+    }
+    spec fn finished<P,V:Archive,E>(path:P,log:Seq<Event<P,V,E>>,i:int,code:u8)->bool{
+        match log[i] {
+            Event::Read(p,r)=>p==path && match r{
+                Err(e)=>log.len()==i+2 && code==1 && log[i+1]==Event::<P,V,E>::Diagnostic("compiler imports: "@,e),
+                Ok(bytes)=>log.len()==i+3 && match log[i+1] {
+                    Event::Decode(b,input)=>b==bytes@ && match input{
+                        Err(e)=>code==1 && log[i+2]==Event::<P,V,E>::Diagnostic("compiler imports: "@,e),
+                        Ok(req)=>code==0 && log[i+2]==Event::<P,V,E>::Output(classified(&req.graph,&req.records)),
+                    },
+                    _=>false,
+                },
+            },
+            _=>false,
+        }
+    }
+    }
     #[cfg(not(verus_keep_ghost))]
-    pub fn run(path: &OsStr) -> ExitCode {
-        let input = || -> Result<Request<Value>, Box<dyn Error>> {
-            Ok(serde_json::from_slice(&fs::read(path)?)?)
+    trait Console<P, V, E> {
+        fn read(&mut self, path: P) -> Result<Vec<u8>, E>;
+        fn decode(&mut self, bytes: &[u8]) -> Result<Request<V>, E>;
+        fn stdout(&mut self, value: V);
+        fn stderr(&mut self, prefix: &str, error: E);
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Console<&OsStr, Value, Box<dyn Error>> for () {
+        // verus-boundary 56a7e41657fdbb8d5c7073775c25b3148f8268e91ef3e12231126481c1ae11d6 Expose the bytes or native I/O error from fs::read at the supplied OS path.
+        fn read(&mut self, path: &OsStr) -> Result<Vec<u8>, Box<dyn Error>> {
+            Ok(fs::read(path)?)
+        }
+        // verus-boundary 9d1f92100112eec3d1b60e5114294a22cbc70ece741c5b824cdde4b451c7994a Deserialize exactly the supplied request bytes through serde_json and box its original error.
+        fn decode(&mut self, bytes: &[u8]) -> Result<Request<Value>, Box<dyn Error>> {
+            Ok(serde_json::from_slice(bytes)?)
+        }
+        // verus-boundary 224b966c2f6c7702608cfba4c59b9445c36bde6a9d020c68b71466ca3ce7d431 Print the supplied JSON value using its native Display implementation and one newline.
+        fn stdout(&mut self, value: Value) {
+            println!("{value}");
+        }
+        // verus-boundary aca1d054c4783387b89bb75d8a5e55057d35a6ea40aefeb0e071703b3e891768 Display the supplied prefix and original error on stderr followed by one newline.
+        fn stderr(&mut self, prefix: &str, error: Box<dyn Error>) {
+            eprintln!("{prefix}{error}");
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+        old(io).events().is_prefix_of(final(io).events()),
+        finished(path,final(io).events(),old(io).events().len() as int,code),
+    ))]
+    fn run_imports<P, V: Archive, E, C: Console<P, V, E>>(path: P, io: &mut C) -> u8 {
+        let input = match io.read(path) {
+            Ok(bytes) => io.decode(&bytes),
+            Err(error) => Err(error),
         };
-        match input() {
+        match input {
             Ok(req) => {
-                println!("{}", classify(req));
-                ExitCode::SUCCESS
+                io.stdout(classify(req));
+                0
             }
-            Err(err) => {
-                eprintln!("compiler imports: {err}");
-                ExitCode::FAILURE
+            Err(error) => {
+                io.stderr("compiler imports: ", error);
+                1
             }
         }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary e33d414390445f0a00b45d10f1dbe4ab4fb1f5c812d47f6ec9399acbda4322bc Bind the OS path and standard streams to run_imports and convert its verified byte to ExitCode.
+    pub fn run(path: &OsStr) -> ExitCode {
+        ExitCode::from(run_imports(path, &mut ()))
     }
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[derive(Debug, PartialEq)]
+        enum Call {
+            Read(std::ffi::OsString),
+            Decode(Vec<u8>),
+            Stdout(String),
+            Stderr(String),
+        }
+        struct Streams {
+            bytes: Option<Result<Vec<u8>, Box<dyn Error>>>,
+            calls: Vec<Call>,
+        }
+        impl Console<&OsStr, Value, Box<dyn Error>> for Streams {
+            fn read(&mut self, path: &OsStr) -> Result<Vec<u8>, Box<dyn Error>> {
+                self.calls.push(Call::Read(path.to_owned()));
+                self.bytes.take().expect("unexpected second read")
+            }
+            fn decode(&mut self, bytes: &[u8]) -> Result<Request<Value>, Box<dyn Error>> {
+                self.calls.push(Call::Decode(bytes.to_vec()));
+                ().decode(bytes)
+            }
+            fn stdout(&mut self, value: Value) {
+                self.calls.push(Call::Stdout(format!("{value}\n")));
+            }
+            fn stderr(&mut self, prefix: &str, error: Box<dyn Error>) {
+                self.calls.push(Call::Stderr(format!("{prefix}{error}\n")));
+            }
+        }
+
+        #[test]
+        fn command_classifies_the_original_request_and_prints_one_json_line() {
+            let path = OsStr::new("input with spaces/imports.json");
+            for (req, out) in [
+                (
+                    classified_fixture(),
+                    "{\"mismatch\":[\"D\",\"H\"],\"unknown\":[\"F\",\"G\",\"I\"]}\n",
+                ),
+                (
+                    json!({"graph":{},"records":{}}),
+                    "{\"mismatch\":[],\"unknown\":[]}\n",
+                ),
+                (
+                    json!({"graph":{"B":[],"A":[]},"records":{"A":false,"B":null}}),
+                    "{\"mismatch\":[],\"unknown\":[\"A\",\"B\"]}\n",
+                ),
+            ] {
+                let bytes = format!("  {req}\n").into_bytes();
+                let mut io = Streams {
+                    bytes: Some(Ok(bytes.clone())),
+                    calls: Vec::new(),
+                };
+                assert_eq!(run_imports(path, &mut io), 0);
+                assert_eq!(
+                    io.calls,
+                    [
+                        Call::Read(path.to_owned()),
+                        Call::Decode(bytes),
+                        Call::Stdout(out.into())
+                    ]
+                );
+            }
+        }
+        #[test]
+        fn command_stops_at_read_or_decode_error_and_keeps_the_original_diagnostic() {
+            let path = OsStr::new("imports.json");
+            let mut io = Streams {
+                bytes: Some(Err("unreadable".into())),
+                calls: Vec::new(),
+            };
+            assert_eq!(run_imports(path, &mut io), 1);
+            assert_eq!(
+                io.calls,
+                [
+                    Call::Read(path.to_owned()),
+                    Call::Stderr("compiler imports: unreadable\n".into())
+                ]
+            );
+            for input in [
+                "{",
+                r#"{"graph":{}}"#,
+                r#"{"graph":{},"records":{},"extra":1}"#,
+                r#"{"graph":{"M":42},"records":{}}"#,
+                r#"{"graph":{},"records":{}} trailing"#,
+            ] {
+                let error = serde_json::from_str::<Request<Value>>(input).err().unwrap();
+                let bytes = input.as_bytes().to_vec();
+                let mut io = Streams {
+                    bytes: Some(Ok(bytes.clone())),
+                    calls: Vec::new(),
+                };
+                assert_eq!(run_imports(path, &mut io), 1);
+                assert_eq!(
+                    io.calls,
+                    [
+                        Call::Read(path.to_owned()),
+                        Call::Decode(bytes),
+                        Call::Stderr(format!("compiler imports: {error}\n"))
+                    ]
+                );
+            }
+        }
         fn classified_fixture() -> Value {
             let nil = "00000000000006bb";
             let public = "d636c7f9afd7b5da";
