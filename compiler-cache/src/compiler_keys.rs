@@ -127,9 +127,8 @@ pub mod runtime {
     #[cfg(not(verus_keep_ghost))]
     const OMEGA: &str = "the-omega-institute/omegamath";
 
-    #[cfg(not(verus_keep_ghost))]
-    struct Package {
-        config: Value,
+    struct Package<V> {
+        config: V,
         plain: String,
         mathlib: String,
         complete: String,
@@ -261,7 +260,7 @@ pub mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    impl Package {
+    impl Package<Value> {
         fn load(package: &str, interface: &Path) -> Result<Self> {
             let dir = Path::new(package_directory(package, interface.to_str())?);
             let dsl = dir.join("lakefile.lean");
@@ -331,27 +330,143 @@ pub mod runtime {
                 mathlib,
             })
         }
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn family(s:Name)->Name
+        decreases s.len()
+    {
+        if s.len()==0 || s[0]=='.' {Seq::empty()} else {seq![s[0]]+family(s.drop_first())}
+    }
+    trait Family:Sized{
+        fn head(name:&str)->(r:&str) ensures r@==family(name@);
+    }
+    spec fn library(n:Name)->bool{
+        n=="Mathlib"@ || n=="Archive"@ || n=="Counterexamples"@ || n=="Batteries"@ || n=="Qq"@ || n=="Aesop"@
+            || n=="ProofWidgets"@ || n=="ImportGraph"@ || n=="LeanSearchClient"@ || n=="Plausible"@ || n=="Cli"@
+    }
+    spec fn toolchain(n:Name)->bool{
+        n=="Init"@ || n=="Lean"@ || n=="Std"@ || n=="Lake"@
+    }
+    spec fn families(xs:Seq<String>,mathlib:bool,unknown:bool)->(bool,bool)
+        decreases xs.len()
+    {
+        if xs.len()==0 {(mathlib,unknown)}
+        else{
+            let n=family(xs[0]@);
+            families(xs.drop_first(),mathlib || library(n),unknown || (!toolchain(n) && !library(n)))
+        }
+    }
+    spec fn package_pin<V>(pkg:&Package<V>,custom:bool,xs:Seq<String>)->Name{
+        let f=families(xs,false,false);
+        if custom || f.1 {pkg.complete@} else if f.0{pkg.mathlib@} else {pkg.plain@}
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Family: Sized {
+        fn head(name: &str) -> &str;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Family for Value {
+        // verus-boundary bc3b931259d990d30723938e2b29baefd0c9afbc7427eb451787d2821f91b597 Borrow the first component from str::split on a period, retaining empty components.
+        fn head(name: &str) -> &str {
+            name.split('.').next().unwrap_or_default()
+        }
+    }
 
-        fn pin(&self, custom: bool, external: &[String]) -> &str {
+    impl<V: Family> Package<V> {
+        #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+            out@ == package_pin(self,custom,imports@),
+            custom ==> out@ == self.complete@,
+            out@ == self.complete@ || out@ == self.mathlib@ || out@ == self.plain@,
+        ))]
+        fn pin(&self, custom: bool, imports: &[String]) -> &str {
             let mut mathlib = false;
             let mut unknown = false;
-            for name in external {
-                match name.split('.').next().unwrap_or_default() {
-                    "Init" | "Lean" | "Std" | "Lake" => {}
-                    "Mathlib" | "Archive" | "Counterexamples" | "Batteries" | "Qq" | "Aesop"
-                    | "ProofWidgets" | "ImportGraph" | "LeanSearchClient" | "Plausible" | "Cli" => {
-                        mathlib = true
-                    }
-                    _ => unknown = true,
+            let mut i = 0;
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(imports@.skip(0)==imports@);}
+            #[cfg_attr(verus_keep_ghost,verus_spec(
+                invariant i<=imports.len(),families(imports@.skip(i as int),mathlib,unknown)==families(imports@,false,false),
+                decreases imports.len()-i,
+            ))]
+            while i < imports.len() {
+                let n = V::head(imports[i].as_str());
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(imports@.skip(i as int)[0]==imports@[i as int]);
+                    assert(imports@.skip(i as int).drop_first()==imports@.skip(i+1));
                 }
+                if n == "Init" || n == "Lean" || n == "Std" || n == "Lake" {
+                } else if n == "Mathlib"
+                    || n == "Archive"
+                    || n == "Counterexamples"
+                    || n == "Batteries"
+                    || n == "Qq"
+                    || n == "Aesop"
+                    || n == "ProofWidgets"
+                    || n == "ImportGraph"
+                    || n == "LeanSearchClient"
+                    || n == "Plausible"
+                    || n == "Cli"
+                {
+                    mathlib = true;
+                } else {
+                    unknown = true;
+                }
+                i += 1;
             }
             if requires_complete(custom, unknown) {
-                &self.complete
+                self.complete.as_str()
             } else if mathlib {
-                &self.mathlib
+                self.mathlib.as_str()
             } else {
-                &self.plain
+                self.plain.as_str()
             }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn package_pin_uses_full_lock_for_custom_or_any_unknown_import() {
+        let pkg = Package {
+            config: json!({}),
+            plain: "plain".into(),
+            mathlib: "math".into(),
+            complete: "all".into(),
+        };
+        let pin = |custom: bool, names: &[&str]| {
+            pkg.pin(
+                custom,
+                &names.iter().map(|x| x.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(pin(false, &[]), "plain");
+        assert_eq!(pin(true, &[]), "all");
+        assert_eq!(
+            pin(false, &["Init", "Lean.A", "Std", "Lake.Tools"]),
+            "plain"
+        );
+        for family in [
+            "Mathlib",
+            "Archive",
+            "Counterexamples",
+            "Batteries",
+            "Qq",
+            "Aesop",
+            "ProofWidgets",
+            "ImportGraph",
+            "LeanSearchClient",
+            "Plausible",
+            "Cli",
+        ] {
+            let qualified = format!("{family}.Data");
+            assert_eq!(pin(false, &["Lean", &qualified]), "math");
+            assert_eq!(pin(true, &[family]), "all");
+        }
+        for unknown in ["", "MathlibX", ".Lean", "Custom", "测试.A"] {
+            assert_eq!(pin(false, &[unknown, "Mathlib"]), "all");
+            assert_eq!(pin(false, &["Mathlib", unknown, "Std"]), "all");
         }
     }
 
