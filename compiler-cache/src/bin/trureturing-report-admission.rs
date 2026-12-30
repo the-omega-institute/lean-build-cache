@@ -38,7 +38,6 @@ use vstd::string::StringSliceAdditionalSpecFns;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 #[cfg(not(verus_keep_ghost))]
 const FORMAT: &str = "stratalint-raw-lean-report-v4";
-#[cfg(not(verus_keep_ghost))]
 const SCHEMA: &str = "lean-module-shards-v1";
 #[cfg(not(verus_keep_ghost))]
 const MANIFEST: &str = "shard-members.json";
@@ -60,18 +59,20 @@ impl fmt::Display for Unsupported {
 impl Error for Unsupported {}
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct Index {
+type JsonIndex = Index<BTreeMap<String, Target<JsonFields>>, JsonFields>;
+
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct Index<T, S> {
     schema: String,
     kind: String,
     version: String,
     source: String,
     mathlib: String,
     compiler_version: Option<String>,
-    targets: BTreeMap<String, Target<JsonFields>>,
+    targets: T,
     // A different shard can have a separate owner and need a different reader.
-    #[serde(default)]
-    shards: BTreeMap<String, Value>,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    shards: S,
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
@@ -323,15 +324,22 @@ impl<D: DigestText> Upload<D> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct Request {
-    root: PathBuf,
-    work: PathBuf,
+type JsonRequest =
+    Request<PathBuf, BTreeMap<String, Target<JsonFields>>, JsonFields, ReleaseLookup>;
+
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct Request<P, T, S, L> {
+    root: P,
+    work: P,
     module: String,
     source: String,
     current: String,
-    compiler: Index,
-    release_lookup: ReleaseLookup,
+    #[cfg_attr(
+        not(verus_keep_ghost),
+        serde(bound(deserialize = "Index<T, S>: Deserialize<'de>"))
+    )]
+    compiler: Index<T, S>,
+    release_lookup: L,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -568,33 +576,134 @@ fn authenticate(file: &mut File, bytes: u64, sha: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn validate_compiler(request: &Request) -> Result<()> {
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn identifier(bytes: Seq<u8>) -> bool {
+    bytes.len() > 0 &&
+    (forall|i: int| 0 <= i < bytes.len() ==> #[trigger] module_byte(bytes, i)) &&
+    (forall|i: int| 0 <= i < bytes.len() && (i == 0 || bytes[i-1] == b'.') ==>
+        !(b'0' <= #[trigger] bytes[i] <= b'9'))
+}
+
+spec fn matches_source(name: Seq<u8>, path: Seq<u8>) -> bool {
+    path.len() == name.len() + ".lean".spec_bytes().len() && path.skip(name.len() as int) == ".lean".spec_bytes()
+    && (forall |j:int| 0 <= j < name.len() ==> #[trigger] path[j] ==
+        (if name[j] == b'.' { b'/' } else { name[j] }))
+}
+
+spec fn lowercase(s:Seq<u8>, n:int)->bool {
+    s.len() == n && (forall|j:int| 0 <= j < n ==> lower_hex(#[trigger] s[j]))
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == identifier(name.spec_bytes())))]
+fn compiler_name(name: &str) -> bool {
+    if !module_name(name) {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= bytes.len(), bytes@ == name.spec_bytes(),
+            forall|j: int| 0 <= j < i && (j == 0 || bytes@[j-1] == b'.') ==>
+                !(b'0' <= #[trigger] bytes@[j] <= b'9'),
+        decreases bytes.len() - i,
+    ))]
+    while i < bytes.len() {
+        if (i == 0 || bytes[i - 1] == b'.') && b'0' <= bytes[i] && bytes[i] <= b'9' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == matches_source(module.spec_bytes(), path.spec_bytes())
+))]
+fn compiler_path(module: &str, path: &str) -> bool {
+    let name = module.as_bytes();
+    let source = path.as_bytes();
+    let suffix = ".lean".as_bytes();
+    if source.len() < name.len() || source.len() - name.len() != suffix.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= name.len(), name@ == module.spec_bytes(), source@ == path.spec_bytes(),
+            source.len() == name.len() + suffix.len(), suffix@ == ".lean".spec_bytes(),
+            forall|j:int| 0 <= j < i ==> #[trigger] source@[j] ==
+                (if name@[j] == b'.' { b'/' } else { name@[j] }),
+        decreases name.len() - i,
+    ))]
+    while i < name.len() {
+        let expected = if name[i] == b'.' { b'/' } else { name[i] };
+        if source[i] != expected {
+            return false;
+        }
+        i += 1;
+    }
+    let mut k = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant k <= suffix.len(), name@ == module.spec_bytes(), source@ == path.spec_bytes(),
+            source.len() == name.len() + suffix.len(), suffix@ == ".lean".spec_bytes(),
+            forall|j:int| 0 <= j < name.len() ==> #[trigger] source@[j] ==
+                (if name@[j] == b'.' { b'/' } else { name@[j] }),
+            forall|j:int| 0 <= j < k ==> (#[trigger] suffix@[j]) == source@[name.len() + j],
+        decreases suffix.len() - k,
+    ))]
+    while k < suffix.len() {
+        if source[name.len() + k] != suffix[k] {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(source@.skip(name.len() as int)[k as int] != suffix@[k as int]); }
+            return false;
+        }
+        k += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(source@.skip(name.len() as int), suffix@); }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn prerequisite<P,T,S,L>(r: Request<P,T,S,L>) -> bool {
+    let c = r.compiler;
+    let module = vstd::utf8::encode_utf8(r.module@);
+    identifier(module) && lowercase(vstd::utf8::encode_utf8(c.source@),40)
+    && lowercase(vstd::utf8::encode_utf8(c.mathlib@),40)
+    && lowercase(vstd::utf8::encode_utf8(r.current@),64)
+    && c.schema@ == SCHEMA@ && c.kind@ == "compiler"@
+    && c.version@ == "lean-modules-"@ + c.source@
+    && matches_source(module, vstd::utf8::encode_utf8(r.source@))
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r.is_ok() == prerequisite(*request),
+    r.is_err() ==> r.unwrap_err()@ == "invalid prerequisite compiler identity or source path"@,
+))]
+fn validate_compiler<P, T, S, L>(
+    request: &Request<P, T, S, L>,
+) -> std::result::Result<(), &'static str> {
     let compiler = &request.compiler;
-    if !module_name(&request.module)
-        || request
-            .module
-            .split('.')
-            .any(|part| part.as_bytes()[0].is_ascii_digit())
-        || !hex(&compiler.source, 40)
-        || !hex(&compiler.mathlib, 40)
-        || !hex(&request.current, 64)
-        || !bound(
-            &[
-                SCHEMA,
-                "compiler",
-                &format!("lean-modules-{}", compiler.source),
-                &format!("{}.lean", request.module.replace('.', "/")),
-            ],
-            &[
-                &compiler.schema,
-                &compiler.kind,
-                &compiler.version,
-                &request.source,
-            ],
-        )
+    let invalid = "invalid prerequisite compiler identity or source path";
+    if !compiler_name(request.module.as_str())
+        || !hex(compiler.source.as_str(), 40)
+        || !hex(compiler.mathlib.as_str(), 40)
+        || !hex(request.current.as_str(), 64)
     {
-        return Err("invalid prerequisite compiler identity or source path".into());
+        return Err(invalid);
+    }
+    let mut version = String::new();
+    version.push_str("lean-modules-");
+    version.push_str(compiler.source.as_str());
+    if compiler.schema.as_str() != SCHEMA
+        || compiler.kind.as_str() != "compiler"
+        || compiler.version.as_str() != version.as_str()
+        || !compiler_path(request.module.as_str(), request.source.as_str())
+    {
+        return Err(invalid);
     }
     Ok(())
 }
@@ -675,7 +784,7 @@ fn release_assets<'a>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn paired_shard(request: &Request, report: &Index, version: &str) -> Result<Shard> {
+fn paired_shard(request: &JsonRequest, report: &JsonIndex, version: &str) -> Result<Shard> {
     let compiler = &request.compiler;
     let module = &request.module;
     if !bound(
@@ -786,11 +895,20 @@ fn paired_shard(request: &Request, report: &Index, version: &str) -> Result<Shar
     Ok(shard)
 }
 
-#[cfg(not(verus_keep_ghost))]
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out@[0]@ == "lean-inspector/modules/"@ + module@ + ".zip"@,
+    out@[1]@ == out@[0]@ + ".hash"@,
+    out@[2]@ == out@[0]@ + ".trace"@,
+))]
 fn paths(module: &str) -> [String; 3] {
-    let zip = format!("lean-inspector/modules/{module}.zip");
-    let hash = format!("{zip}.hash");
-    let trace = format!("{zip}.trace");
+    let mut zip = String::new();
+    zip.push_str("lean-inspector/modules/");
+    zip.push_str(module);
+    zip.push_str(".zip");
+    let mut hash = zip.clone();
+    hash.push_str(".hash");
+    let mut trace = zip.clone();
+    trace.push_str(".trace");
     [zip, hash, trace]
 }
 
@@ -860,7 +978,7 @@ fn send(output: &mut impl Write, record: Value) -> Result<()> {
 
 #[cfg(not(verus_keep_ghost))]
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
-    let request: Request = receive(input)?;
+    let request: JsonRequest = receive(input)?;
     validate_compiler(&request)?;
     let version = format!("{}-report", request.compiler.version);
     let release = companion_release(&request.release_lookup)?;
@@ -882,7 +1000,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let mut index_file = regular(&request.work, Path::new("report-index.json"))?;
     authenticate(&mut index_file, index.size, index_sha)?;
     io::Seek::rewind(&mut index_file)?;
-    let report: Index = serde_json::from_reader(BufReader::new(index_file))?;
+    let report: JsonIndex = serde_json::from_reader(BufReader::new(index_file))?;
     let shard = paired_shard(&request, &report, &version)?;
     let asset = assets
         .get(shard.asset.as_str())
@@ -1129,5 +1247,102 @@ mod admission_tests {
         assert_eq!(target.report_inputs().unwrap(), ["b", "a", "b"]);
         target.fields.insert("report_inputs".into(), json!([]));
         assert!(target.report_inputs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn compiler_names_check_each_initial_and_require_the_exact_source_path() {
+        for name in ["", "1", "Root.0X", "A..B", "A.ℤ", "A.a.9z"] {
+            assert!(!compiler_name(name), "{name}");
+        }
+        assert!(compiler_name("_1.A2.Z"));
+        assert!(compiler_path("_1.A2.Z", "_1/A2/Z.lean"));
+        for path in [
+            "_1/A2/Z",
+            "_1/A2/Z.Lean",
+            "_1/A2/X.lean",
+            "_1.A2.Z.lean",
+            "_1/A2/Z.lean/",
+            "",
+        ] {
+            assert!(!compiler_path("_1.A2.Z", path), "{path}");
+        }
+    }
+
+    #[test]
+    fn compiler_requires_pinned_version_schema_and_all_three_lowercase_ids() {
+        for (error, expected) in [
+            (
+                serde_json::from_str::<JsonRequest>("null").err().unwrap(),
+                "Request",
+            ),
+            (
+                serde_json::from_str::<JsonIndex>("null").err().unwrap(),
+                "Index",
+            ),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                format!("invalid type: null, expected struct {expected} at line 1 column 4")
+            );
+        }
+        let source = "a".repeat(40);
+        let case = json!({
+            "root":"checkout", "work":"work", "module":"A.B","source":"A/B.lean",
+            "current": "b".repeat(64),
+            "compiler":{"schema":"lean-module-shards-v1","kind":"compiler",
+                        "version":format!("lean-modules-{source}"),"source":source,
+                        "mathlib":"c".repeat(40), "targets":{}},
+            "release_lookup":{"exit_code":1, "diagnostic":"later"}
+        });
+        let original: JsonRequest = serde_json::from_value(case.clone()).unwrap();
+        assert!(original.compiler.shards.is_empty());
+        assert_eq!(validate_compiler(&original), Ok(()));
+        for (pointer, value) in [
+            ("/compiler/schema", json!("lean-module-shards-v2")),
+            ("/compiler/kind", json!("report")),
+            (
+                "/compiler/version",
+                json!(format!("lean-modules-{source}-report")),
+            ),
+            ("/compiler/source", json!("d".repeat(40))),
+            ("/compiler/mathlib", json!("F".repeat(40))),
+            ("/current", json!("e".repeat(63))),
+            ("/source", json!("A.B.lean")),
+            ("/module", json!("A.D")),
+        ] {
+            let mut bad = case.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            let request: JsonRequest = serde_json::from_value(bad).unwrap();
+            assert_eq!(
+                validate_compiler(&request),
+                Err("invalid prerequisite compiler identity or source path"),
+                "{pointer}"
+            );
+        }
+        for (module, commit) in [
+            ("A.1X", source),
+            ("A.B", "A".repeat(40)),
+            ("A.B", "a".repeat(39)),
+        ] {
+            let mut bad = case.clone();
+            bad["module"] = json!(module);
+            bad["source"] = json!(format!("{}.lean", module.replace('.', "/")));
+            bad["compiler"]["source"] = json!(commit);
+            bad["compiler"]["version"] = json!(format!("lean-modules-{commit}"));
+            let request: JsonRequest = serde_json::from_value(bad).unwrap();
+            assert!(validate_compiler(&request).is_err());
+        }
+    }
+
+    #[test]
+    fn archive_names_keep_dots_and_sidecars_append_to_the_zip() {
+        assert_eq!(
+            paths("Root.Leaf"),
+            [
+                "lean-inspector/modules/Root.Leaf.zip",
+                "lean-inspector/modules/Root.Leaf.zip.hash",
+                "lean-inspector/modules/Root.Leaf.zip.trace"
+            ]
+        );
     }
 }
