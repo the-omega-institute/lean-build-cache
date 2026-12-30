@@ -580,6 +580,121 @@ where
     Ok((marker, selected))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Reference: Sized {
+type Error;
+fn rows(&self)->(r:Option<&[Self]>) ensures Self::array(*self)==match r{Some(v)=>Some(v@),None=>None};
+fn text(&self,key:&str)->(r:Result<&str,Self::Error>) ensures r==Self::string(self,key@);
+fn target(&self)->(r:Result<&str,Self::Error>) ensures r==Self::sha(self);
+fn failure(reason:&'static str)->(r:Self::Error) ensures r==Self::problem(reason@);
+spec fn array(row:Self)->Option<Seq<Self>>;
+spec fn string(row:&Self,key:Seq<char>)->Result<&str,Self::Error>;
+spec fn sha(row:&Self)->Result<&str,Self::Error>;
+spec fn problem(reason:Seq<char>)->Self::Error;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Reference: Sized {
+    type Error;
+    fn rows(&self) -> Option<&[Self]>;
+    fn text(&self, key: &str) -> Result<&str, Self::Error>;
+    fn target(&self) -> Result<&str, Self::Error>;
+    fn failure(reason: &'static str) -> Self::Error;
+}
+
+const MARKER_API: &str = "git/matching-refs/heads/lean-modules-published";
+const REPORT_API: &str = "git/matching-refs/heads/lean-modules-published-report";
+const MARKER_REF: &str = "refs/heads/lean-modules-published";
+const REPORT_REF: &str = "refs/heads/lean-modules-published-report";
+const INVALID_MARKERS: &str = "invalid publication marker refs";
+const INVALID_MARKER: &str = "expected one lowercase 40-hex publication marker";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn full_id(b:Seq<u8>)->bool{
+    b.len()==40 && forall|i:int|0<=i<40 ==> (48<=#[trigger] b[i]<=57 || 97<=b[i]<=102)
+}
+spec fn mark(m:Option<String>)->Option<Seq<char>> {
+    match m {None=>None,Some(s)=>Some(s@)}
+}
+spec fn mark_result<E>(r:Result<Option<String>,E>)->Result<Option<Seq<char>>,E>{
+    match r{Ok(m)=>Ok(mark(m)),Err(e)=>Err(e)}
+}
+spec fn markers<T:Reference>(rows:Seq<T>,expected:Seq<char>,seen:Option<Seq<char>>)->Result<Option<Seq<char>>,T::Error>
+    decreases rows.len()
+{
+    if rows.len()==0 {Ok(seen)}
+    else {match T::string(&rows[0],"ref"@){
+        Err(e)=>Err(e),
+        Ok(name)=>if name@!=expected {markers(rows.drop_first(),expected,seen)}
+            else {match T::sha(&rows[0]){
+                Err(e)=>Err(e),
+                Ok(sha)=>if seen is Some || !full_id(sha.spec_bytes()){Err(T::problem(INVALID_MARKER@))}
+                    else {markers(rows.drop_first(),expected,Some(sha@))}
+            }}
+    }}
+}
+spec fn marker_api(report:bool)->&'static str{if report{REPORT_API}else{MARKER_API}}
+spec fn marker_reply<T:Reference>(reply:Result<T,T::Error>,report:bool)->Result<Option<Seq<char>>,T::Error>{
+    match reply{
+        Err(e)=>Err(e),
+        Ok(v)=>match T::array(v){
+            None=>Err(T::problem(INVALID_MARKERS@)),
+            Some(rows)=>markers(rows,if report{REPORT_REF@}else{MARKER_REF@},None),
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    ensures mark_result(r)==markers(rows@,expected@,None)
+))]
+fn marker_rows<T: Reference>(rows: &[T], expected: &str) -> Result<Option<String>, T::Error> {
+    let mut marker = None;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(rows@.skip(0),rows@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(),markers(rows@.skip(i as int),expected@,mark(marker))==markers(rows@,expected@,None),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(rows@.skip(i as int)[0]==rows@[i as int]);
+            vstd::assert_seqs_equal!(rows@.skip(i as int).drop_first(),rows@.skip(i+1));
+        }
+        let row = &rows[i];
+        if row.text("ref")? == expected {
+            let sha = row.target()?;
+            if marker.is_some() || !crate::publication_policy::commit_id(sha.as_bytes()) {
+                return Err(T::failure(INVALID_MARKER));
+            }
+            marker = Some(sha.to_owned());
+        }
+        i += 1;
+    }
+    Ok(marker)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires fetch.requires((marker_api(report),)),
+    ensures exists|reply| #[trigger] fetch.ensures((marker_api(report),),reply)
+        && mark_result(r)==marker_reply(reply,report),
+))]
+fn marker_source<T: Reference, F: FnOnce(&str) -> Result<T, T::Error>>(
+    report: bool,
+    fetch: F,
+) -> Result<Option<String>, T::Error> {
+    let endpoint = if report { REPORT_API } else { MARKER_API };
+    let refs = fetch(endpoint)?;
+    let expected = if report { REPORT_REF } else { MARKER_REF };
+    let Some(rows) = refs.rows() else {
+        return Err(T::failure(INVALID_MARKERS));
+    };
+    marker_rows(rows, expected)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -598,25 +713,29 @@ pub(crate) mod runtime {
 
     type Rows = BTreeMap<String, Value>;
 
-    pub(crate) fn marker_source(reads: &impl Reads, report: bool) -> PinResult<Option<String>> {
-        let name = if report {
-            "heads/lean-modules-published-report"
-        } else {
-            "heads/lean-modules-published"
-        };
-        let refs = reads.api(&format!("git/matching-refs/{name}"))?;
-        let expected = format!("refs/{name}");
-        let mut marker = None;
-        for row in refs.as_array().ok_or("invalid publication marker refs")? {
-            if field(row, "ref")? == expected {
-                let sha = field(&row["object"], "sha")?;
-                if marker.is_some() || !commit_id(sha.as_bytes()) {
-                    return Err("expected one lowercase 40-hex publication marker".into());
-                }
-                marker = Some(sha.to_owned());
-            }
+    impl super::Reference for Value {
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary 8b9989854d8a714b35811872a933c9078198b4629c07208e38aef329e4b28873 Borrow the JSON array as a slice, retaining a non-array as None.
+        fn rows(&self) -> Option<&[Self]> {
+            self.as_array().map(Vec::as_slice)
         }
-        Ok(marker)
+        // verus-boundary 501ed2e15ac548c01284734decdcc723aced19472bb62f6c49c2705040666b72 Forward the existing required JSON string lookup and its diagnostic.
+        fn text(&self, key: &str) -> Result<&str, Self::Error> {
+            field(self, key)
+        }
+        // verus-boundary 7d357cda702282956ede5db9af0acd7a0b9bec2a7b4d4ee58e8801f179dfc10b Project the required object.sha string with the original field error.
+        fn target(&self) -> Result<&str, Self::Error> {
+            field(&self["object"], "sha")
+        }
+        // verus-boundary 7a48ff344ad050be3e5e229c277e50d51adf200610a8f359ff568d4b969cc173 Box the supplied static diagnostic.
+        fn failure(reason: &'static str) -> Self::Error {
+            reason.into()
+        }
+    }
+
+    // verus-boundary 9daf1e915c751dd7569fb91c72fd24960826e3b134e21bb1c12db2d35974cfc2 Bind the marker read to the original GitHub API with its endpoint supplied by marker_source.
+    pub(crate) fn marker_source(reads: &impl Reads, report: bool) -> PinResult<Option<String>> {
+        super::marker_source(report, |path| reads.api(path))
     }
 
     pub(crate) fn publication_refs(
@@ -1306,6 +1425,61 @@ pub(crate) mod runtime {
                 ];
                 assert!(run(calls, None).unwrap_err().to_string().contains(error));
             }
+        }
+
+        #[test]
+        fn requires_one_exact_marker_and_reads_sha_before_duplicate_check() {
+            let name = "refs/heads/lean-modules-published";
+            let valid = json!({"ref":name,"object":{"sha":TIP}});
+            for (input, message) in [
+                (json!({}), "invalid publication marker refs"),
+                (json!([valid, {}]), "invalid ref"),
+                (json!([valid,{"ref":name}]), "invalid sha"),
+                (
+                    json!([valid, valid]),
+                    "expected one lowercase 40-hex publication marker",
+                ),
+                (
+                    json!([{"ref":name,"object":{"sha":TIP.to_uppercase()}}]),
+                    "expected one lowercase 40-hex publication marker",
+                ),
+                (
+                    json!([{"ref":name,"object":{"sha":"a"}},{}]),
+                    "expected one lowercase 40-hex publication marker",
+                ),
+            ] {
+                let mock = Mock(RefCell::new([Marker(input)].into()));
+                assert_eq!(
+                    marker_source(&mock, false).unwrap_err().to_string(),
+                    message
+                );
+                assert!(mock.0.borrow().is_empty());
+            }
+        }
+
+        #[test]
+        fn report_marker_uses_its_own_exact_ref_and_forwards_api_errors() {
+            let input = json!([{"ref":"refs/heads/lean-modules-published"},{"ref":"refs/heads/lean-modules-published-report-copy"},{"ref":"refs/heads/lean-modules-published-report","object":{"sha":BASE}}]);
+            let chosen = crate::pin_selection::marker_source(true, |path| {
+                assert_eq!(
+                    path,
+                    "git/matching-refs/heads/lean-modules-published-report"
+                );
+                Ok(input.clone())
+            })
+            .unwrap();
+            assert_eq!(chosen.as_deref(), Some(BASE));
+            let failure = crate::pin_selection::marker_source::<Value, _>(false, |_| {
+                Err("marker unavailable".into())
+            });
+            assert_eq!(failure.unwrap_err().to_string(), "marker unavailable");
+            let mock = Mock(RefCell::new(
+                [Marker(
+                    json!([{"ref":"refs/heads/lean-modules-published-report"}]),
+                )]
+                .into(),
+            ));
+            assert_eq!(marker_source(&mock, false).unwrap(), None);
         }
     }
 }
