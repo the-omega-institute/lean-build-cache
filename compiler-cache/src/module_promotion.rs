@@ -7323,6 +7323,334 @@ fn inspect_contents<
     )
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ConflictFile<V:ReleaseRow>:LocalOutput<V> {
+    spec fn cloned(root:&Self::Dir)->RestoreResult<V,Self::Dir>;
+    spec fn unlinked(self,dir:&Self::Dir,base:Self::Part)->(Self,RestoreResult<V,()>);
+    fn copy_root(root:&Self::Dir)->(r:RestoreResult<V,Self::Dir>) ensures r==Self::cloned(root);
+    fn unlink(&mut self,dir:&Self::Dir,base:Self::Part)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).unlinked(dir,base);
+}
+spec fn conflict_file<V:ReleaseRow,L:ConflictFile<V>>(path:L,root:&L::Dir,remove:bool)
+    ->(L,RestoreResult<V,()>) {
+    match L::cloned(root) {
+        Err(e)=>(path,Err(e)),
+        Ok(fd)=>match path.parents(){
+            None=>(path,Err(V::diagnostic("missing compiler parent"@))),
+            Some(it)=>match parent_path::<V,L>(fd,L::remaining(&it)){
+                Err(e)=>(path,Err(e)),
+                Ok(None)=>(path,Ok(())),
+                Ok(Some(dir))=>match path.base(){
+                    None=>(path,Err(V::diagnostic("missing compiler file"@))),
+                    Some(base)=>match L::info(&dir,base){
+                        Err(e) if L::absent(&e)=>(path,Ok(())),
+                        Ok(info) if L::regular(&info)=>if remove {path.unlinked(&dir,base)} else {(path,Ok(()))},
+                        _=>(path,Err(V::diagnostic("unsafe local compiler artifact"@))),
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ConflictFile<V: ReleaseRow>: LocalOutput<V> {
+    fn copy_root(root: &Self::Dir) -> RestoreResult<V, Self::Dir>;
+    fn unlink(&mut self, dir: &Self::Dir, base: Self::Part) -> RestoreResult<V, ()>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(path),out)==conflict_file::<V,L>(*old(path),root,remove),
+))]
+fn clear_path<V: ReleaseRow, L: ConflictFile<V>>(
+    path: &mut L, root: &L::Dir, remove: bool,
+) -> RestoreResult<V, ()> {
+    let fd = L::copy_root(root)?;
+    let Some(parts) = path.parts() else { return Err(V::problem("missing compiler parent")) };
+    let Some(dir) = open_parents::<V, L>(fd, parts)? else { return Ok(()) };
+    let Some(base) = path.basename() else { return Err(V::problem("missing compiler file")) };
+    match L::stat(&dir, &base) {
+        Err(e) if L::not_found(&e) => return Ok(()),
+        Ok(info) if L::is_regular(&info) => (),
+        _ => return Err(V::problem("unsafe local compiler artifact")),
+    }
+    if remove {
+        path.unlink(&dir, base)?;
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ConflictTree<'a,V:ArchiveRow<'a>>:Sized {
+    type Root;
+    spec fn opened(self)->(Self,RestoreResult<V,Self::Root>);
+    spec fn visited(self,root:&Self::Root,path:PathText,remove:bool)->(Self,RestoreResult<V,()>);
+    fn open(&mut self)->(r:RestoreResult<V,Self::Root>) ensures (*final(self),r)==old(self).opened();
+    fn extend(files:&mut V::Inventory,more:V::Inventory)
+        ensures final(files).names()==old(files).names().union(more.names());
+    fn visit(&mut self,root:&Self::Root,path:&str,remove:bool)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).visited(root,path@,remove);
+}
+spec fn conflict_files<V:MemberFile+ReleaseRow>(
+    paths:Set<PathText>,names:Seq<String>,modules:&V,host:PathText,
+)->RestoreResult<V,Set<PathText>> decreases names.len() {
+    if names.len()==0 {Ok(paths)}
+    else {
+        let n=names[0]@;
+        match expected_files(n,&archive_row(modules.at(n)),false,false,host){
+            Err(e)=>Err(V::diagnostic(e@)),
+            Ok(more)=>conflict_files(paths.union(more),names.drop_first(),modules,host),
+        }
+    }
+}
+spec fn visit_files<'a,V:ArchiveRow<'a>,I:ConflictTree<'a,V>>(
+    io:I,root:&I::Root,paths:Seq<String>,remove:bool,
+)->(I,RestoreResult<V,()>) decreases paths.len() {
+    if paths.len()==0 {(io,Ok(()))}
+    else {
+        let (next,r)=io.visited(root,paths[0]@,remove);
+        match r {
+            Err(e)=>(next,Err(e)),
+            Ok(())=>visit_files::<V,I>(next,root,paths.drop_first(),remove),
+        }
+    }
+}
+spec fn cleared_outputs<'a,V:ArchiveRow<'a>,I:ConflictTree<'a,V>>(
+    io:I,names:Seq<String>,modules:&V,host:PathText,
+)->(I,RestoreResult<V,()>) {
+    let (ready,r)=io.opened();
+    match r {
+        Err(e)=>(ready,Err(e)),
+        Ok(root)=>match conflict_files(Set::empty(),names,modules,host) {
+            Err(e)=>(ready,Err(e)),
+            Ok(files)=>{
+                let paths=V::plugin_order(files);
+                let (next,r)=visit_files::<V,I>(ready,&root,paths,false);
+                match r {
+                    Err(e)=>(next,Err(e)),
+                    Ok(())=>visit_files::<V,I>(next,&root,paths,true),
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ConflictTree<'a, V: ArchiveRow<'a>> {
+    type Root;
+    fn open(&mut self) -> RestoreResult<V, Self::Root>;
+    fn extend(files: &mut V::Inventory, more: V::Inventory);
+    fn visit(&mut self, root: &Self::Root, path: &str, remove: bool) -> RestoreResult<V, ()>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    conflict_files(Set::empty(),names@,modules,host@)==match out {Err(e)=>Err(e),Ok(p)=>Ok(p.names())},
+))]
+fn conflicting_outputs<'a, V: ArchiveRow<'a>, I: ConflictTree<'a, V>>(
+    names: &[String], modules: &V, host: &str,
+) -> RestoreResult<V, V::Inventory> {
+    let mut files = V::Inventory::empty();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(names@.skip(0)==names@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=names.len(), conflict_files(Set::empty(),names@,modules,host@)==
+            conflict_files(files.names(),names@.skip(i as int),modules,host@),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest=names@.skip(i as int);
+            assert(rest[0]==names@[i as int]);
+            assert(rest.drop_first()==names@.skip(i as int+1));
+        }
+        let name = names[i].as_str();
+        let fields = member_fields(modules.get_field(name));
+        match declared_inventory::<V::Inventory, V>(name, &fields, false, false, host) {
+            Err(e) => return Err(V::problem(e)),
+            Ok(more) => I::extend(&mut files, more),
+        }
+        i += 1;
+    }
+    Ok(files)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==visit_files::<V,I>(*old(io),root,paths@,remove),
+))]
+fn visit_conflicts<'a, V: ArchiveRow<'a>, I: ConflictTree<'a, V>>(
+    io: &mut I, root: &I::Root, paths: &[String], remove: bool,
+) -> RestoreResult<V, ()> {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(paths@.skip(0)==paths@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=paths.len(), visit_files::<V,I>(*old(io),root,paths@,remove)==
+            visit_files::<V,I>(*io,root,paths@.skip(i as int),remove),
+        decreases paths.len()-i,
+    ))]
+    while i < paths.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest=paths@.skip(i as int);
+            assert(rest[0]==paths@[i as int]);
+            assert(rest.drop_first()==paths@.skip(i as int+1));
+        }
+        io.visit(root, paths[i].as_str(), remove)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==cleared_outputs(*old(io),names@,modules,host@),
+))]
+fn clear_outputs<'a, V: ArchiveRow<'a>, I: ConflictTree<'a, V>>(
+    io: &mut I, names: &[String], modules: &V, host: &str,
+) -> RestoreResult<V, ()> {
+    let root = io.open()?;
+    let paths = V::ordered_plugin(conflicting_outputs::<V, I>(names, modules, host)?);
+    // Check all siblings first, then recheck each leaf before unlinking.
+    visit_conflicts::<V, I>(io, &root, &paths, false)?;
+    visit_conflicts::<V, I>(io, &root, &paths, true)
+}
+
+// Preserve the shape used by inventory, the assigned worker and pending.
+// Transfer the selected JSON fields after receipt validation, without cloning the DAG.
+pub(crate) struct ResolvedArchive<V> {
+    pub(crate) source: String,
+    pub(crate) rows: V,
+    pub(crate) dag: V,
+    pub(crate) owners: V,
+    pub(crate) fallbacks: V,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ArchiveReader<V:OverlayOutput>: Sized {
+    type Arg;
+    type Request;
+    spec fn decoded(self,file:&Self::Arg) -> (Self,RestoreResult<V,Self::Request>);
+    spec fn planned(self,path:&Self::Arg) -> (Self,RestoreResult<V,(String,V)>);
+    spec fn parsed(self,file:&Self::Arg) -> (Self,RestoreResult<V,V>);
+    spec fn validated(self,plan:&V,receipts:&V) -> (Self,RestoreResult<V,V>);
+    spec fn resolved(self,plan:&V,order:&V,rows:V) -> (Self,RestoreResult<V,V>);
+    spec fn snapshot(self,dag:&V) -> (Self,RestoreResult<V,V>);
+    spec fn applied(self,plan:&ResolvedArchive<V>,modules:&V,req:Self::Request)
+        -> (Self,RestoreResult<V,Option<V>>);
+
+    fn read_request(&mut self,file:&Self::Arg) -> (r:RestoreResult<V,Self::Request>)
+        ensures (*final(self),r)==old(self).decoded(file);
+    fn read_plan(&mut self,path:&Self::Arg) -> (r:RestoreResult<V,(String,V)>)
+        ensures (*final(self),r)==old(self).planned(path);
+    fn read_receipts(&mut self,file:&Self::Arg) -> (r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).parsed(file);
+    fn check_rows(&mut self,plan:&V,receipts:&V) -> (r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).validated(plan,receipts);
+    fn inputs(&mut self,plan:&V,order:&V,rows:V) -> (r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).resolved(plan,order,rows);
+    fn take_field(value:&mut V,key:&str) -> (field:V)
+        ensures field==*old(value).at(key@),
+            forall|other:Seq<char>| other!=key@ ==> #[trigger] final(value).at(other)==old(value).at(other);
+    fn modules(&mut self,dag:&V) -> (r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).snapshot(dag);
+    fn apply(&mut self,plan:&ResolvedArchive<V>,modules:&V,req:Self::Request)
+        -> (r:RestoreResult<V,Option<V>>) ensures (*final(self),r)==old(self).applied(plan,modules,req);
+}
+
+spec fn archive_read<V:OverlayOutput,I:ArchiveReader<V>>(io:I,path:&I::Arg,file:&I::Arg)
+    -> (I,RestoreResult<V,ResolvedArchive<V>>) {
+    match io.planned(path) {
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok((source,plan)))=>match a.parsed(file) {
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(receipts))=>match b.validated(&plan,&receipts) {
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(rows))=>match c.resolved(&plan,&V::empty_extra(),rows) {
+                    (d,Err(e))=>(d,Err(e)),
+                    (d,Ok(inputs))=>(d,Ok(ResolvedArchive {
+                        source,rows:*inputs.at("rows"@),dag:*plan.at("compiler_dag"@),
+                        owners:*inputs.at("owners"@),fallbacks:*inputs.at("fallbacks"@),
+                    })),
+                }
+            }
+        }
+    }
+}
+
+spec fn restore_read<V:OverlayOutput,I:ArchiveReader<V>>(io:I,args:Seq<I::Arg>)
+    -> (I,RestoreResult<V,Option<V>>) {
+    if args.len()!=3 {
+        (io,Err(V::diagnostic("usage: restore-compiler-members PLAN RECEIPTS REQUEST"@)))
+    } else {
+        match io.decoded(&args[2]) {
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(request))=>match archive_read(a,&args[0],&args[1]) {
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(plan))=>match b.snapshot(&plan.dag) {
+                    (c,Err(e))=>(c,Err(e)),
+                    (c,Ok(modules))=>c.applied(&plan,&modules,request),
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ArchiveReader<V: OverlayOutput> {
+    type Arg;
+    type Request;
+    fn read_request(&mut self, file: &Self::Arg) -> RestoreResult<V, Self::Request>;
+    fn read_plan(&mut self, path: &Self::Arg) -> RestoreResult<V, (String, V)>;
+    fn read_receipts(&mut self, file: &Self::Arg) -> RestoreResult<V, V>;
+    fn check_rows(&mut self, plan: &V, receipts: &V) -> RestoreResult<V, V>;
+    fn inputs(&mut self, plan: &V, order: &V, rows: V) -> RestoreResult<V, V>;
+    fn take_field(value: &mut V, key: &str) -> V;
+    fn modules(&mut self, dag: &V) -> RestoreResult<V, V>;
+    fn apply(&mut self, plan: &ResolvedArchive<V>, modules: &V, req: Self::Request)
+        -> RestoreResult<V, Option<V>>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==archive_read(*old(io),path,file),
+))]
+fn load_archive<V: OverlayOutput, I: ArchiveReader<V>>(
+    io: &mut I, path: &I::Arg, file: &I::Arg,
+) -> RestoreResult<V, ResolvedArchive<V>> {
+    let (source, mut plan) = io.read_plan(path)?;
+    let received = {
+        let receipts = io.read_receipts(file)?;
+        io.check_rows(&plan, &receipts)?
+    };
+    let mut inputs = io.inputs(&plan, &V::default_extra(), received)?;
+    Ok(ResolvedArchive {
+        source,
+        rows: I::take_field(&mut inputs, "rows"),
+        dag: I::take_field(&mut plan, "compiler_dag"),
+        owners: I::take_field(&mut inputs, "owners"),
+        fallbacks: I::take_field(&mut inputs, "fallbacks"),
+    })
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==restore_read(*old(io),args@),
+))]
+fn restore_request<V: OverlayOutput, I: ArchiveReader<V>>(
+    io: &mut I, args: &[I::Arg],
+) -> RestoreResult<V, Option<V>> {
+    if args.len() != 3 {
+        return Err(V::problem("usage: restore-compiler-members PLAN RECEIPTS REQUEST"));
+    }
+    let req = io.read_request(&args[2])?;
+    let plan = load_archive(io, &args[0], &args[1])?;
+    let modules = io.modules(&plan.dag)?;
+    io.apply(&plan, &modules, req)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -10153,26 +10481,53 @@ pub mod runtime {
         )?)
     }
 
-    pub(crate) struct ArchivePlan {
-        pub(crate) source: String,
-        pub(crate) rows: Value,
-        pub(crate) dag: Value,
-        pub(crate) owners: Value,
-        pub(crate) fallbacks: Value,
-    }
+    pub(crate) type ArchivePlan = ResolvedArchive<Value>;
 
+    struct ArchiveSources;
+    impl ArchiveReader<Value> for ArchiveSources {
+        type Arg = OsString;
+        type Request = MemberRequest;
+        // verus-boundary 1707ffceab54143debe987ef4b526390736721a5bf1a698e03aa12f3d0f7c7b8 Read and deserialize MemberRequest with its existing serde field rules.
+        fn read_request(&mut self, file: &OsString) -> Result<MemberRequest> {
+            Ok(serde_json::from_slice(&fs::read(file)?)?)
+        }
+        // verus-boundary 2054feea5ae9b7f9d58e24245552a157110d749faabeaafab2a6ea7fd049a8e1 Forward the native path to checked_compiler_plan, including its original checkout check.
+        fn read_plan(&mut self, path: &OsString) -> Result<(String, Value)> {
+            checked_compiler_plan(path)
+        }
+        // verus-boundary 4dd9851e506ba642115afe4d73043048513fa12faf604f9b3d0200ad68012c66 Read the receipt file into a serde_json value.
+        fn read_receipts(&mut self, file: &OsString) -> Result<Value> {
+            Ok(serde_json::from_slice(&fs::read(file)?)?)
+        }
+        // verus-boundary 7000a77d2d6ce9aa7f53b91bbc9a8d38bb34f15b7782fa9369df7da4610f6475 Pass both JSON documents to the compiler_receipts checked reader.
+        fn check_rows(&mut self, plan: &Value, receipts: &Value) -> Result<Value> {
+            crate::compiler_receipts::runtime::checked(plan, receipts)
+        }
+        // verus-boundary d52494bea7ec876d08fb4476e18d93171d3544e2c5b990f9b45079587b3e68e0 Pass the checked rows and supplied order to compiler_receipts restore_inputs.
+        fn inputs(&mut self, plan: &Value, order: &Value, rows: Value) -> Result<Value> {
+            crate::compiler_receipts::runtime::restore_inputs(plan, order, rows)
+        }
+        // verus-boundary c99055ac6aa52254b0d28a2cb5cda7c178083dcd9978db140b1becb6489b4bc0 Move one serde_json object field, leaving every other key unchanged.
+        fn take_field(value: &mut Value, key: &str) -> Value {
+            value[key].take()
+        }
+        // verus-boundary 0f1312bde026ad53bb2ee756f2be58e9900c7cb8f28614f8ae7c10d056a97f8d Forward the compiler DAG to the original compiler_workers snapshot check.
+        fn modules(&mut self, dag: &Value) -> Result<Value> {
+            crate::compiler_workers::runtime::checked_modules(dag)
+        }
+        // verus-boundary 31468520de4070cb7069c2a0cced3efb8de66f905efe8370a23fda0a4145e659 Forward the resolved plan, module snapshot and request to apply_restore.
+        fn apply(
+            &mut self,
+            plan: &ArchivePlan,
+            modules: &Value,
+            req: MemberRequest,
+        ) -> Result<Option<Value>> {
+            apply_restore(plan, modules, req)
+        }
+    }
+    // verus-boundary 46a7c5573bfa6a850ed49c963c021e3b1990d4b5d15b766dd5a7d0e0d7cf9442 Bind native file paths to load_archive for inventory and download.
     fn archive_plan(path: &OsString, receipts: &OsString) -> Result<ArchivePlan> {
-        use crate::compiler_receipts::runtime::{checked as check_rows, restore_inputs};
-        let (source, mut plan) = checked_compiler_plan(path)?;
-        let received = check_rows(&plan, &serde_json::from_slice(&fs::read(receipts)?)?)?;
-        let mut inputs = restore_inputs(&plan, &json!([]), received)?;
-        Ok(ArchivePlan {
-            source,
-            rows: inputs["rows"].take(),
-            dag: plan["compiler_dag"].take(),
-            owners: inputs["owners"].take(),
-            fallbacks: inputs["fallbacks"].take(),
-        })
+        load_archive(&mut ArchiveSources, path, receipts)
     }
 
     // verus-boundary d1fde86284e4070c61bb91bc247be324a4f5437fd2828c2c5c2b4efe496e27b6 Project serde_json values into borrowed fields without conflating absent and malformed cache_id values.
@@ -14417,48 +14772,372 @@ pub mod runtime {
         pub(crate) fallbacks: bool,
     }
 
-    fn clear_conflicts(dest: &std::path::Path, names: &[String], modules: &Value) -> Result<()> {
-        use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat, unlinkat};
-        use rustix::io::Errno;
-        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
-        let root = open(dest, flags, Mode::empty())?;
-        let mut paths = BTreeSet::new();
-        for name in names {
-            paths.extend(declared_paths(name, &modules[name], false, false)?);
+    impl ConflictFile<Value> for LocalPaths<'_> {
+        // verus-boundary aa1dff825835a070484041b2d302bb5922e24003a61fcef0dabae7f88a310fb7 Duplicate the root file descriptor and forward its I/O error.
+        fn copy_root(root: &Self::Dir) -> Result<Self::Dir> {
+            Ok(root.try_clone()?)
         }
-        // Check all siblings before clearing any. Never traverse a link or remove a directory.
-        for remove in [false, true] {
-            'file: for path in &paths {
-                let mut dir = root.try_clone()?;
-                let path = std::path::Path::new(path);
-                for part in path.parent().ok_or("missing compiler parent")?.iter() {
-                    dir = match openat(&dir, part, flags, Mode::empty()) {
-                        Err(Errno::NOENT) => continue 'file,
-                        result => result?,
-                    };
-                }
-                let file = path.file_name().ok_or("missing compiler file")?;
-                match statat(&dir, file, AtFlags::SYMLINK_NOFOLLOW) {
-                    Err(Errno::NOENT) => continue,
-                    Ok(s) if FileType::from_raw_mode(s.st_mode) == FileType::RegularFile => (),
-                    _ => return Err("unsafe local compiler artifact".into()),
-                }
-                if remove {
-                    unlinkat(&dir, file, AtFlags::empty())?;
-                }
+        // verus-boundary 4ab0b1e03edc02635f000a8ada81ee8ac47158d560f6b2c4c9724f6d13a3363f Unlink this verified leaf relative to its parent with no directory removal flag.
+        fn unlink(&mut self, dir: &Self::Dir, base: Self::Part) -> Result<()> {
+            Ok(rustix::fs::unlinkat(
+                dir,
+                base,
+                rustix::fs::AtFlags::empty(),
+            )?)
+        }
+    }
+    struct LocalConflicts<'a>(&'a std::path::Path);
+    impl<'a> ConflictTree<'a, Value> for LocalConflicts<'_> {
+        type Root = rustix::fd::OwnedFd;
+        // verus-boundary a6d28c70567e4f19b38261b8afe04d08b2e542e42a6213b89fb91c78f35c7c54 Use LocalPaths to open the build root once with DIRECTORY and NOFOLLOW.
+        fn open(&mut self) -> Result<Self::Root> {
+            Ok(LocalPaths {
+                dest: self.0,
+                stage: self.0,
+                relative: self.0,
             }
+            .open_root()?)
+        }
+        // verus-boundary fe5cf3f0fc7bf63d8510e638bd6aa620a9774c747cb0bc46b24f43eb35d46044 Extend the sorted native set with the declared sibling paths.
+        fn extend(files: &mut MemberNames, more: MemberNames) {
+            files.extend(more)
+        }
+        // verus-boundary 91f7fa524888f77d92395e9327573bc00f231184986e85803e063c6575e209b2 Bind the borrowed relative path to clear_path under the already opened root.
+        fn visit(&mut self, root: &Self::Root, path: &str, remove: bool) -> Result<()> {
+            clear_path::<Value, _>(
+                &mut LocalPaths {
+                    dest: self.0,
+                    stage: self.0,
+                    relative: std::path::Path::new(path),
+                },
+                root,
+                remove,
+            )
+        }
+    }
+    // verus-boundary a7a1000da0c43f0af9f9c455e1087f45c48df9ce6b31fb47d9c98fb439e3d82f Supply the local build tree and the original target DLL extension to clear_outputs.
+    fn clear_conflicts(dest: &std::path::Path, names: &[String], modules: &Value) -> Result<()> {
+        clear_outputs(
+            &mut LocalConflicts(dest),
+            names,
+            modules,
+            env::consts::DLL_EXTENSION,
+        )
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_clear_checks_all_before_removal() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = Scratch::named(&env::temp_dir(), "compiler-conflicts")?;
+        let root = &temp.0;
+        fs::create_dir_all(root.join("ir"))?;
+        fs::create_dir_all(root.join("lib/lean"))?;
+        let first = root.join("ir/A.c");
+        let last = root.join("lib/lean/A.trace");
+        let sibling = root.join("lib/lean/C.olean");
+        fs::write(&first, b"stale")?;
+        fs::write(&sibling, b"sibling")?;
+        symlink(&sibling, &last)?;
+        let modules = json!({"A":{"build":"."}});
+        let names = ["A".to_owned(), "A".to_owned()];
+        assert_eq!(
+            clear_conflicts(root, &names, &modules)
+                .unwrap_err()
+                .to_string(),
+            "unsafe local compiler artifact"
+        );
+        assert_eq!(fs::read(&first)?, b"stale");
+        assert!(fs::symlink_metadata(&last)?.is_symlink());
+        fs::remove_file(&last)?;
+        fs::create_dir(&last)?;
+        assert_eq!(
+            clear_conflicts(root, &names, &modules)
+                .unwrap_err()
+                .to_string(),
+            "unsafe local compiler artifact"
+        );
+        assert!(first.exists() && last.is_dir());
+        fs::remove_dir(&last)?;
+        fs::write(&last, b"trace")?;
+        clear_conflicts(root, &names, &modules)?;
+        assert!(!first.try_exists()? && !last.try_exists()?);
+        clear_conflicts(root, &names, &modules)?;
+        assert_eq!(fs::read(&sibling)?, b"sibling");
+        Ok(())
+    }
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_clear_missing_and_parent_errors() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = Scratch::named(&env::temp_dir(), "compiler-conflict-tree")?;
+        let root = temp.0.join("build");
+        let names = ["A".to_owned(), "B".to_owned()];
+        let mut modules = json!({"A":{"build":".","extra_builds":["more"]},"B":{"build":false}});
+        let first = clear_conflicts(&root, &names, &modules).unwrap_err();
+        assert_eq!(
+            first.downcast_ref::<rustix::io::Errno>(),
+            Some(&rustix::io::Errno::NOENT)
+        );
+        fs::create_dir_all(root.join("ir"))?;
+        fs::create_dir_all(root.join("more/ir"))?;
+        fs::create_dir_all(temp.0.join("outside/lean"))?;
+        let primary = root.join("ir/A.c.hash");
+        let extra = root.join("more/ir/A.c");
+        let outside = temp.0.join("outside/lean/B.olean");
+        for p in [&primary, &extra, &outside] {
+            fs::write(p, b"untouched")?;
+        }
+        symlink(temp.0.join("outside"), root.join("lib"))?;
+        assert_eq!(
+            clear_conflicts(&root, &names, &modules)
+                .unwrap_err()
+                .to_string(),
+            "invalid build"
+        );
+        modules["B"]["build"] = json!(".");
+        let err = clear_conflicts(&root, &names, &modules).unwrap_err();
+        let os = err.downcast_ref::<rustix::io::Errno>().unwrap();
+        assert_ne!(*os, rustix::io::Errno::NOENT);
+        assert!(primary.exists() && extra.exists());
+        fs::remove_file(root.join("lib"))?;
+        clear_conflicts(&root, &names, &modules)?;
+        assert!(!primary.try_exists()? && !extra.try_exists()?);
+        assert_eq!(fs::read(&outside)?, b"untouched");
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_clear_passes_and_first_error() -> Result<()> {
+        #[derive(Default)]
+        struct Steps {
+            events: Vec<(String, bool)>,
+            stop: Option<usize>,
+        }
+        impl<'a> ConflictTree<'a, Value> for Steps {
+            type Root = ();
+            fn open(&mut self) -> Result<()> {
+                self.events.push(("root".into(), false));
+                Ok(())
+            }
+            fn extend(files: &mut MemberNames, more: MemberNames) {
+                files.extend(more)
+            }
+            fn visit(&mut self, _: &(), path: &str, remove: bool) -> Result<()> {
+                self.events.push((path.into(), remove));
+                if Some(self.events.len()) == self.stop {
+                    return Err(format!("failed {path} {remove}").into());
+                }
+                Ok(())
+            }
+        }
+        let names = ["B".into(), "A".into(), "A".into()];
+        let modules = json!({"B":{"build":"."},"A":{"build":".","extra_builds":["alt"]}});
+        let mut expected = vec![("root".to_string(), false)];
+        let mut all = declared_paths("A", &modules["A"], false, false)?;
+        all.extend(declared_paths("B", &modules["B"], false, false)?);
+        for remove in [false, true] {
+            for file in &all {
+                expected.push((file.clone(), remove));
+            }
+        }
+        let run = |io: &mut Steps| clear_outputs(io, &names, &modules, env::consts::DLL_EXTENSION);
+        let mut io = Steps::default();
+        run(&mut io)?;
+        assert_eq!(io.events, expected);
+        for stop in [2, 1 + all.len(), 2 + all.len(), expected.len()] {
+            let mut io = Steps {
+                stop: Some(stop),
+                ..Steps::default()
+            };
+            let (path, remove) = &expected[stop - 1];
+            assert_eq!(
+                run(&mut io).unwrap_err().to_string(),
+                format!("failed {path} {remove}")
+            );
+            assert_eq!(io.events, expected[..stop]);
         }
         Ok(())
     }
 
+    // verus-boundary c76451ac2cb3f737f5f7cf836a28f3100d0786cb1daae6bf56a053335367ca92 Bind the original OS arguments to the verified restore_request sequence.
     fn restore_members(args: &[OsString]) -> Result<Option<Value>> {
-        let [path, receipts, request] = args else {
-            return Err("usage: restore-compiler-members PLAN RECEIPTS REQUEST".into());
-        };
-        let req: MemberRequest = serde_json::from_slice(&fs::read(request)?)?;
-        let plan = archive_plan(path, receipts)?;
-        let modules = crate::compiler_workers::runtime::checked_modules(&plan.dag)?;
-        apply_restore(&plan, &modules, req)
+        restore_request(&mut ArchiveSources, args)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct ArchiveProbe {
+        calls: Vec<&'static str>,
+        fail: Option<&'static str>,
+        result: Option<Value>,
+    }
+    #[cfg(test)]
+    impl ArchiveProbe {
+        fn hit(&mut self, step: &'static str) -> Result<()> {
+            self.calls.push(step);
+            if self.fail == Some(step) {
+                return Err(step.into());
+            }
+            Ok(())
+        }
+    }
+    #[cfg(test)]
+    impl ArchiveReader<Value> for ArchiveProbe {
+        type Arg = OsString;
+        type Request = MemberRequest;
+        fn read_request(&mut self, file: &OsString) -> Result<MemberRequest> {
+            self.hit("request")?;
+            ArchiveSources.read_request(file)
+        }
+        fn read_plan(&mut self, path: &OsString) -> Result<(String, Value)> {
+            self.hit("plan")?;
+            assert_eq!(path, "plan");
+            Ok((
+                "source".into(),
+                json!({"compiler_dag":"dag","rows":"wrong"}),
+            ))
+        }
+        fn read_receipts(&mut self, file: &OsString) -> Result<Value> {
+            self.hit("receipts")?;
+            ArchiveSources.read_receipts(file)
+        }
+        fn check_rows(&mut self, plan: &Value, receipts: &Value) -> Result<Value> {
+            self.hit("checked")?;
+            assert_eq!(plan["compiler_dag"], "dag");
+            assert_eq!(receipts, &json!({"raw":7}));
+            Ok(json!("checked"))
+        }
+        fn inputs(&mut self, plan: &Value, order: &Value, rows: Value) -> Result<Value> {
+            self.hit("inputs")?;
+            assert_eq!(plan["compiler_dag"], "dag");
+            assert_eq!(order, &json!([]));
+            assert_eq!(rows, "checked");
+            Ok(
+                json!({"rows":"rows","owners":"owners","fallbacks":"fallbacks","compiler_dag":"wrong"}),
+            )
+        }
+        fn take_field(value: &mut Value, key: &str) -> Value {
+            ArchiveSources::take_field(value, key)
+        }
+        fn modules(&mut self, dag: &Value) -> Result<Value> {
+            self.hit("modules")?;
+            assert_eq!(dag, "dag");
+            Ok(json!("modules"))
+        }
+        fn apply(
+            &mut self,
+            plan: &ArchivePlan,
+            modules: &Value,
+            req: MemberRequest,
+        ) -> Result<Option<Value>> {
+            self.hit("apply")?;
+            assert_eq!(plan.source, "source");
+            assert_eq!(plan.rows, "rows");
+            assert_eq!(plan.dag, "dag");
+            assert_eq!(plan.owners, "owners");
+            assert_eq!(plan.fallbacks, "fallbacks");
+            assert_eq!(modules, "modules");
+            assert_eq!(req.members, ["B", "A"]);
+            assert_eq!(req.installed, ["C"]);
+            assert_eq!((req.candidates, req.fallbacks), (false, true));
+            Ok(self.result.take())
+        }
+    }
+
+    #[test]
+    fn worker_archive_reader_plan_and_first_error() -> Result<()> {
+        let dir = Scratch::named(&env::temp_dir(), "archive-reader-plan")?;
+        let path = OsString::from("plan");
+        let file = dir.0.join("receipts").into_os_string();
+        let mut io = ArchiveProbe::default();
+        fs::write(&file, b"[")?;
+        let err = load_archive(&mut io, &path, &file).err().unwrap();
+        assert!(err.is::<serde_json::Error>());
+        assert_eq!(io.calls, ["plan", "receipts"]);
+        fs::write(&file, br#"{"raw":7}"#)?;
+        let seq = ["plan", "receipts", "checked", "inputs"];
+        for (i, &step) in seq.iter().enumerate() {
+            let mut io = ArchiveProbe {
+                fail: Some(step),
+                ..Default::default()
+            };
+            let err = load_archive(&mut io, &path, &file).err().unwrap();
+            assert_eq!(err.to_string(), step);
+            assert_eq!(io.calls, seq[..=i]);
+        }
+        io.calls.clear();
+        let p = load_archive(&mut io, &path, &file)?;
+        assert_eq!(io.calls, seq);
+        assert_eq!(p.source, "source");
+        assert_eq!(p.dag, "dag");
+        assert_eq!(p.rows, "rows");
+        assert_eq!(p.owners, "owners");
+        assert_eq!(p.fallbacks, "fallbacks");
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_reader_request_and_restore() -> Result<()> {
+        let dir = Scratch::named(&env::temp_dir(), "archive-reader-restore")?;
+        let args = [
+            OsString::from("plan"),
+            dir.0.join("receipts").into_os_string(),
+            dir.0.join("request").into_os_string(),
+        ];
+        let mut io = ArchiveProbe::default();
+        for bad in [
+            &args[..2],
+            &[
+                args[0].clone(),
+                args[1].clone(),
+                args[2].clone(),
+                OsString::from("extra"),
+            ],
+        ] {
+            assert_eq!(
+                restore_request(&mut io, bad).unwrap_err().to_string(),
+                "usage: restore-compiler-members PLAN RECEIPTS REQUEST"
+            );
+        }
+        assert!(io.calls.is_empty());
+        fs::write(&args[2], br#"{"members":[],"installed":[],"extra":true}"#)?;
+        assert!(
+            restore_request(&mut io, &args)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown field")
+        );
+        assert_eq!(io.calls, ["request"]);
+        fs::write(
+            &args[2],
+            br#"{"members":["B","A"],"installed":["C"],"fallbacks":true}"#,
+        )?;
+        fs::write(&args[1], br#"{"raw":7}"#)?;
+        let seq = [
+            "request", "plan", "receipts", "checked", "inputs", "modules", "apply",
+        ];
+        for (i, &step) in seq.iter().enumerate() {
+            let mut io = ArchiveProbe {
+                fail: Some(step),
+                ..Default::default()
+            };
+            assert_eq!(
+                restore_request(&mut io, &args).unwrap_err().to_string(),
+                step
+            );
+            assert_eq!(io.calls, seq[..=i]);
+        }
+        for result in [None, Some(json!({"restored":["A"]}))] {
+            let mut io = ArchiveProbe {
+                result: result.clone(),
+                ..Default::default()
+            };
+            assert_eq!(restore_request(&mut io, &args)?, result);
+            assert_eq!(io.calls, seq);
+        }
+        Ok(())
     }
 
     impl RestoreJson for Value {
