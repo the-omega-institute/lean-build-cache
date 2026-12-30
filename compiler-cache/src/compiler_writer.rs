@@ -316,7 +316,7 @@ trait Manifest:Catalog+ReleaseRow {
         ensures catalog==Self::document(mathlib@,Self::view_map(&rows));
     fn validate(rows:Self::Table)->(r:Built<Self,()>)
         ensures r==Self::accepted(Self::view_map(&rows));
-    fn serialize_catalog(&self)->(out:Built<Self,Vec<u8>>) ensures out==self.wire();
+    fn wire_bytes(&self)->(out:Built<Self,Vec<u8>>) ensures out==self.wire();
 }
 
 spec fn collected<V:Manifest>(members:Seq<V>,targets:&V,seen:Set<Key>,inputs:Table<V>)
@@ -348,7 +348,7 @@ trait Manifest: Catalog + ReleaseRow {
     fn entry(inputs: Self::Assets, context: &Self, deps: &Self) -> Self;
     fn envelope(mathlib: &str, rows: Self::Table) -> Self;
     fn validate(rows: Self::Table) -> Built<Self, ()>;
-    fn serialize_catalog(&self) -> Built<Self, Vec<u8>>;
+    fn wire_bytes(&self) -> Built<Self, Vec<u8>>;
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
@@ -497,7 +497,7 @@ fn catalog<V: Manifest + for<'a> CatalogIter<'a>>(plan: &V) -> Built<V, Option<V
     };
     let rows = units(&doc, true)?;
     V::validate(rows)?;
-    Ok(Some(doc.serialize_catalog()?))
+    Ok(Some(doc.wire_bytes()?))
 }
 
 type Work = Vec<(u64, String)>;
@@ -782,6 +782,224 @@ fn check_snapshot<'a, V: Shard + CatalogIter<'a>>(targets: &'a V, dag: &'a V) ->
     Ok(())
 }
 
+type Lanes = Vec<Vec<String>>;
+type Output<V> = Built<V, (V, Option<Vec<u8>>)>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Publish:Shard {
+    spec fn stripped(&self)->Self;
+    spec fn jobs(work:Seq<(u64,String)>,workers:u64)->Built<Self,Lanes>;
+    spec fn converted(workers:u64)->Built<Self,usize>;
+    spec fn designed(&self,groups:Table<Self>,partials:Table<Self>)->Built<Self,Self>;
+    spec fn attached(&self,legacy:&Self)->Self;
+    spec fn validated(&self,plan:&Self,tag:Key)->Built<Self,()>;
+    spec fn combined(self,lanes:Lanes,dag:Self)->Self;
+    fn remove_catalog(&mut self)
+        ensures *final(self)==old(self).stripped();
+    fn convert(n:u64)->(r:Built<Self,usize>) ensures r==Self::converted(n), (r is Ok)==(n<=usize::MAX), r matches Ok(count) ==> count as u64==n;
+    fn distribute(work:Work,workers:usize)->(r:Built<Self,Lanes>)
+        ensures r==Self::jobs(work@,workers as u64);
+    fn design(&self,groups:Self::Assets,partials:Self::Assets)->(r:Built<Self,Self>)
+        ensures r==self.designed(Self::table(&groups),Self::table(&partials));
+    fn attach(&mut self,legacy:&Self)
+        ensures *final(self)==old(self).attached(legacy);
+    fn check(&self,plan:&Self,tag:&str)->(r:Built<Self,()>)
+        ensures r==self.validated(plan,tag@);
+    fn combine(self,lanes:Lanes,dag:Self)->(r:Self)
+        ensures r==self.combined(lanes,dag);
+}
+
+spec fn layout_bytes<V:Publish>(layout:&V,fresh:bool)->Built<V,Option<Vec<u8>>> {
+    if !fresh {Ok(None)}
+    else {match layout.wire(){
+        Err(e)=>Err(e),
+        Ok(bytes)=>if crate::publication_policy::metadata_fits("publication-layout.json",bytes.len() as u64) {
+            Ok(Some(bytes))
+        } else {Err(V::message("invalid compiler metadata size"@))},
+    }}
+}
+
+spec fn completed<'a,V:Publish+CatalogIter<'a>>(
+    plan:V,layout:V,legacy:&'a V,lanes:Lanes,dag:V,fresh:bool,
+)->Output<V> {
+    let keep=lanes.len()>0 && (legacy.entries() matches Some(rows) && rows.len()>0);
+    let p=if keep {plan.attached(legacy)}else{plan};
+    let l=if keep {layout.attached(legacy)}else{layout};
+    match p.field("version"@).text(){
+        None=>Err(V::message("missing compiler tag"@)),
+        Some(tag)=>match l.validated(&p,tag@){
+            Err(e)=>Err(e),
+            Ok(())=>match layout_bytes(&l,fresh){
+                Err(e)=>Err(e),
+                Ok(bytes)=>Ok((p.combined(lanes,dag),bytes)),
+            },
+        }
+    }
+}
+
+spec fn arranged<V:Publish+for<'a> CatalogIter<'a>>(
+    req:&V,plan:V,dag:V,fresh:bool,workers:usize,
+)->Output<V> {
+    match grouped(plan.field("shards"@),plan.field("inherited"@),plan.field("targets"@),
+        req.field("sizes"@),req.field("base"@).field("shards"@)){
+        Err(e)=>Err(e),
+        Ok((groups,partials,work))=>match V::jobs(work,workers as u64) {
+            Err(e)=>Err(e),
+            Ok(lanes)=>match plan.designed(groups,partials) {
+                Err(e)=>Err(e),
+                Ok(layout)=>completed(plan,layout,req.field("legacy"@),lanes,dag,fresh),
+            },
+        }
+    }
+}
+
+spec fn composed<V:Publish+for<'a> CatalogIter<'a>>(req:&V,plan:V,dag:V)->Output<V>{
+    match freshness(req,&plan) {
+        Err(e)=>Err(e),
+        Ok(fresh)=>match snapshot(plan.field("targets"@),&dag) {
+            Err(e)=>Err(e),
+            Ok(())=>match req.field("workers"@).count(){
+                None=>Err(V::message("missing workers"@)),
+                Some(n)=>match V::converted(n) {
+                    Err(e)=>Err(e),
+                    Ok(workers)=>arranged(req,plan,dag.stripped(),fresh,workers),
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Publish: Shard {
+    fn remove_catalog(&mut self);
+    fn convert(n: u64) -> Built<Self, usize>;
+    fn distribute(work: Work, workers: usize) -> Built<Self, Lanes>;
+    fn design(&self, groups: Self::Assets, partials: Self::Assets) -> Built<Self, Self>;
+    fn attach(&mut self, legacy: &Self);
+    fn check(&self, plan: &Self, tag: &str) -> Built<Self, ()>;
+    fn combine(self, lanes: Lanes, dag: Self) -> Self;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==layout_bytes(layout,fresh)))]
+fn new_layout<V: Publish>(layout: &V, fresh: bool) -> Built<V, Option<Vec<u8>>> {
+    if !fresh {
+        return Ok(None);
+    }
+    let bytes = layout.wire_bytes()?;
+    match encode("publication-layout.json", bytes) {
+        Ok(data) => Ok(Some(data)),
+        Err(message) => Err(V::error(message)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==completed(plan,layout,legacy,lanes,dag,fresh)))]
+fn complete<'a, V: Publish + CatalogIter<'a>>(
+    mut plan: V, mut layout: V, legacy: &'a V, lanes: Lanes, dag: V, fresh: bool,
+) -> Output<V> {
+    if !lanes.is_empty() {
+        if let Some(mut rows) = legacy.iter_rows() {
+            if V::next(&mut rows).is_some() {
+                layout.attach(legacy);
+                plan.attach(legacy);
+            }
+        }
+    }
+    let Some(tag) = Catalog::get_field(&plan, "version").string() else {
+        return Err(V::error("missing compiler tag"));
+    };
+    layout.check(&plan, tag)?;
+    let plan = plan.combine(lanes, dag);
+    Ok((plan, new_layout(&layout, fresh)?))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==arranged(req,plan,dag,fresh,workers)))]
+fn arrange<V: Publish + for<'a> CatalogIter<'a>>(
+    req: &V, plan: V, dag: V, fresh: bool, workers: usize,
+) -> Output<V> {
+    let Groups { groups, partials, missing } = collect_groups(
+        Catalog::get_field(&plan, "shards"), Catalog::get_field(&plan, "inherited"),
+        Catalog::get_field(&plan, "targets"), Catalog::get_field(req, "sizes"),
+        Catalog::get_field(Catalog::get_field(req, "base"), "shards"),
+    )?;
+    let lanes = V::distribute(missing, workers)?;
+    let layout = plan.design(groups, partials)?;
+    complete(plan, layout, Catalog::get_field(req, "legacy"), lanes, dag, fresh)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==composed(req,plan,dag)))]
+fn compose<V: Publish + for<'a> CatalogIter<'a>>(req: &V, plan: V, mut dag: V) -> Output<V> {
+    let fresh = fresh_plan(req, &plan)?;
+    check_snapshot(Catalog::get_field(&plan, "targets"), &dag)?;
+    dag.remove_catalog();
+    let Some(count) = Catalog::get_field(req, "workers").size() else {
+        return Err(V::error("missing workers"));
+    };
+    let workers = V::convert(count)?;
+    arrange(req, plan, dag, fresh, workers)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Console: Sized {
+    type Data;
+    type Err;
+    spec fn decoded(&self)->(Self,Result<Self::Data,Self::Err>);
+    spec fn planned(&self,value:Self::Data)->(Self,Result<(Self::Data,Option<Vec<u8>>),Self::Err>);
+    spec fn persisted(&self,plan:Self::Data,layout:Option<Vec<u8>>,full:bool)->(Self,Result<Option<Vec<u8>>,Self::Err>);
+    spec fn printed(&self,data:Seq<u8>)->(Self,Result<(),Self::Err>);
+    fn read(&mut self)->(r:Result<Self::Data,Self::Err>)
+        ensures (*final(self),r)==old(self).decoded();
+    fn plan(&mut self,data:Self::Data)->(r:Result<(Self::Data,Option<Vec<u8>>),Self::Err>)
+        ensures (*final(self),r)==old(self).planned(data);
+    fn persist(&mut self,plan:&Self::Data,layout:&Option<Vec<u8>>,full:bool)->(r:Result<Option<Vec<u8>>,Self::Err>)
+        ensures (*final(self),r)==old(self).persisted(*plan,*layout,full);
+    fn print(&mut self,data:&[u8])->(r:Result<(),Self::Err>)
+        ensures (*final(self),r)==old(self).printed(data@);
+}
+
+spec fn result_of<C:Console>(io:C,full:bool)->(C,Result<(),C::Err>){
+    match io.decoded() {
+        (first,Err(e))=>(first,Err(e)),
+        (first,Ok(data))=>{
+            let prepared=if full {first.planned(data)}else{(first,Ok((data,None)))};
+            match prepared {
+                (next,Err(e))=>(next,Err(e)),
+                (next,Ok((plan,layout)))=>match next.persisted(plan,layout,full) {
+                    (end,Err(e))=>(end,Err(e)),
+                    (end,Ok(None))=>(end,Ok(())),
+                    (end,Ok(Some(bytes)))=>end.printed(bytes@),
+                },
+            }
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Console {
+    type Data;
+    type Err;
+    fn read(&mut self) -> Result<Self::Data, Self::Err>;
+    fn plan(&mut self, data: Self::Data) -> Result<(Self::Data, Option<Vec<u8>>), Self::Err>;
+    fn persist(&mut self, plan: &Self::Data, layout: &Option<Vec<u8>>, full: bool)
+        -> Result<Option<Vec<u8>>, Self::Err>;
+    fn print(&mut self, data: &[u8]) -> Result<(), Self::Err>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==result_of(*old(io),full),
+))]
+fn publish<C: Console>(io: &mut C, full: bool) -> Result<(), C::Err> {
+    let input = io.read()?;
+    let (plan, layout) = if full { io.plan(input)? } else { (input, None) };
+    if let Some(bytes) = io.persist(&plan, &layout, full)? {
+        io.print(&bytes)?;
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -831,8 +1049,8 @@ pub(crate) mod runtime {
             Ok(())
         }
 
-        // verus-boundary 72c0d14a4901d424612abd26de8e0b0576ed0b8a2ad52ff529b87dda0cb2f39a Convert the existing wire_json result into UTF-8 bytes, propagating serialization errors.
-        fn serialize_catalog(&self) -> Result<Vec<u8>> {
+        // verus-boundary ee7ebfebf0d4736650785f346eaa56c46e91abda3138f128c140c59913332a2f Convert the existing wire_json result into UTF-8 bytes, propagating serialization errors.
+        fn wire_bytes(&self) -> Result<Vec<u8>> {
             Ok(wire_json(self)?.into_bytes())
         }
     }
@@ -849,56 +1067,61 @@ pub(crate) mod runtime {
         }
     }
 
-    pub(crate) fn compose(mut req: Value) -> Result<(Value, Option<Vec<u8>>)> {
-        use crate::module_promotion::runtime::validate_layout;
-        use crate::shard_plan::runtime::distribute;
-        use crate::staged_compiler::runtime::fingerprint;
-        use std::cmp::Reverse;
-        let mut plan = req["plan"].take();
-        let fresh = fresh_plan(&req, &plan)?;
-        let mut dag = req["schedule"].take();
-        check_snapshot(&plan["targets"], &dag)?;
-        dag.as_object_mut().ok_or("missing compiler schedule")?.remove("catalog");
-        let targets = plan["targets"].as_object().ok_or("missing compiler targets")?;
-        let workers = usize::try_from(req["workers"].as_u64().ok_or("missing workers")?)?;
-        let Groups { groups, partials, missing } = collect_groups(
-            &plan["shards"], &plan["inherited"], &plan["targets"], &req["sizes"], &req["base"]["shards"],
-        )?;
-        let missing = missing.into_iter().map(|(weight, name)| (Reverse(weight), name)).collect();
-        let lanes = distribute(missing, workers)?;
-        let inputs = targets
-            .iter()
-            .map(|(n, t)| json!([n, t["key"]]))
-            .collect::<Vec<_>>();
-        let fp = fingerprint(&json!([
-            ["lean-module-shards-v1", "compiler"],
-            plan["mathlib"],
-            inputs
-        ]))?;
-        let mut layout = json!({"version":plan["version"],"mathlib_version":plan["mathlib_version"],
-            "base_version":plan["base_version"],"kind":"compiler","capacity":plan["capacity"],
-            "partials":partials,"groups":groups,"fingerprint":fp});
-        if !lanes.is_empty() && req["legacy"].as_object().is_some_and(|obj| !obj.is_empty()) {
-            layout["legacy"] = req["legacy"].clone();
-            plan["legacy"] = req["legacy"].clone();
+    impl Publish for Value {
+        // verus-boundary b02b15ec9b99bb8d50fbedfd5e449e4cc1f7200201afeffa4cf59e71a83dd993 Remove only the catalog key from the already checked native JSON schedule object.
+        fn remove_catalog(&mut self) {
+            if let Some(fields) = self.as_object_mut() {
+                fields.remove("catalog");
+            }
         }
-        validate_layout(
-            &layout,
-            &plan,
-            plan["version"].as_str().ok_or("missing compiler tag")?,
-        )?;
-        plan["lanes"] = json!(lanes);
-        plan["source_only"] = json!(true);
-        plan["compiler_dag"] = dag;
-        let layout = if fresh {
-            Some(encode(
-                "publication-layout.json",
-                wire_json(&layout)?.into_bytes(),
-            )?)
-        } else {
-            None
-        };
-        Ok((plan, layout))
+
+        // verus-boundary 4d5118a6667dda6cf7e0bee260d2a895de18cfec85b0cd9fa7916727251d71f8 Use usize::try_from for the platform worker count and preserve the native conversion error.
+        fn convert(n: u64) -> Result<usize> {
+            Ok(usize::try_from(n)?)
+        }
+
+        // verus-boundary 704db6318f70628cd57843f98e0b79afce4ff7032e91adbcdfb5642ee26c0cbe Map the supplied weights to std::cmp::Reverse for the original shard allocator and forward its result.
+        fn distribute(work: Work, workers: usize) -> Result<Lanes> {
+            let missing = work.into_iter().map(|(weight, name)| (std::cmp::Reverse(weight), name)).collect();
+            crate::shard_plan::runtime::distribute(missing, workers)
+        }
+
+        // verus-boundary 3f7663b8519d42874b1b7f6c528103ba4fc461a33de2e8f2c055b24c06c0fd1d Serialize the ordered native target key pairs with the compiler domain, use the existing fingerprint implementation and encode the supplied layout fields.
+        fn design(&self, groups: Self::Assets, partials: Self::Assets) -> Result<Value> {
+            let targets = self["targets"].as_object().ok_or("missing compiler targets")?;
+            let inputs = targets.iter().map(|(name, target)| json!([name, target["key"]])).collect::<Vec<_>>();
+            let fp = crate::staged_compiler::runtime::fingerprint(&json!([
+                ["lean-module-shards-v1", "compiler"], self["mathlib"], inputs
+            ]))?;
+            Ok(json!({"version":self["version"],"mathlib_version":self["mathlib_version"],
+                "base_version":self["base_version"],"kind":"compiler","capacity":self["capacity"],
+                "partials":partials,"groups":groups,"fingerprint":fp}))
+        }
+
+        // verus-boundary 41371bb93fc33c060e2bcdb05553b2e1b8ac3a5b54caf9108e4f5c45ca787d94 Copy the supplied legacy JSON field into the destination object.
+        fn attach(&mut self, legacy: &Value) {
+            self["legacy"] = legacy.clone();
+        }
+
+        // verus-boundary 040319e31e0a3b76c4ec39b586256935efa281493f042de4194210e106c4e965 Forward the draft, plan and exact version string to the existing publication layout validator.
+        fn check(&self, plan: &Value, tag: &str) -> Result<()> {
+            crate::module_promotion::runtime::validate_layout(self, plan, tag)
+        }
+
+        // verus-boundary d9e246147dd092afb07ff82e9242e8e2da5474fbdd9ac362de9abea0c4d88a29 Serialize the lanes, true source-only flag and checked worker snapshot into the native compiler plan.
+        fn combine(mut self, lanes: Lanes, dag: Value) -> Value {
+            self["lanes"] = json!(lanes);
+            self["source_only"] = json!(true);
+            self["compiler_dag"] = dag;
+            self
+        }
+    }
+
+    // verus-boundary 27cb52cec6cdcc8b6eadd201490b7518903a00d5898e54194bd757922bfbb920 Move the two native JSON subtrees out of the request and pass them with the remaining fields to the checked composition routine.
+    pub(crate) fn compose(mut req: Value) -> Result<(Value, Option<Vec<u8>>)> {
+        let plan = req["plan"].take();
+        let dag = req["schedule"].take();
+        super::compose(&req, plan, dag)
     }
 
     struct Plan<'a>(&'a Value);
@@ -959,23 +1182,42 @@ pub(crate) mod runtime {
         let admission = crate::module_publication::runtime::admit_compiler_plan();
         persist_plan(&mut Plan(plan), admission, layout, full)
     }
-    pub fn run(path: &OsStr, full: bool) -> ExitCode {
-        let request = || -> Result<()> {
-            use std::io::Write;
-            let input = serde_json::from_slice(&fs::read(path)?)?;
-            let (plan, layout) = if full { compose(input)? } else { (input, None) };
-            if let Some(data) = persist(&plan, layout.as_deref(), full)? {
-                std::io::stdout().lock().write_all(&data)?;
-            }
-            Ok(())
-        };
-        match request() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("compiler catalog: {e}");
-                ExitCode::FAILURE
-            }
+
+    struct FileCommand<'a>(&'a OsStr);
+
+    impl Console for FileCommand<'_> {
+        type Data = Value;
+        type Err = Box<dyn std::error::Error>;
+
+        // verus-boundary 0573011dd96e19ecf709df6503c06553b562b0b9a2c0c7929216f294d02ede1a Read the supplied OS path and decode its JSON, preserving both I/O and decoding failures.
+        fn read(&mut self) -> Result<Value> {
+            Ok(serde_json::from_slice(&fs::read(self.0)?)?)
         }
+
+        // verus-boundary 6e8a8b8946f3869ad421f29063fb26f7d1d8010eace8939f372c5d2587ea7e70 Forward the decoded request to the compiler plan composer.
+        fn plan(&mut self, data: Value) -> Result<(Value, Option<Vec<u8>>)> {
+            compose(data)
+        }
+
+        // verus-boundary 51da811a79751e6c64532ea4b06478f9469d30c69baa5b13c89936079a2881ee Borrow the optional layout as a byte slice and forward the checked plan, layout and operation mode to persistence.
+        fn persist(&mut self, plan: &Value, layout: &Option<Vec<u8>>, full: bool) -> Result<Option<Vec<u8>>> {
+            persist(plan, layout.as_deref(), full)
+        }
+
+        // verus-boundary 0f2bac152708337f724735fc83599b1394554de9bce0097c8a4f770782371af4 Write every supplied byte to the native stdout lock and propagate any failure.
+        fn print(&mut self, data: &[u8]) -> Result<()> {
+            use std::io::Write;
+            Ok(std::io::stdout().lock().write_all(data)?)
+        }
+    }
+
+    // verus-boundary cf5e54040c170a4fa2ba0b7cc010caab2e3a83de980101f932ce27691a63ad7d Connect the command to the shared worker exit handler with the original compiler catalog diagnostic.
+    pub fn run(path: &OsStr, full: bool) -> ExitCode {
+        ExitCode::from(crate::compiler_workers::finish(
+            publish(&mut FileCommand(path), full),
+            |()| {},
+            |err| eprintln!("compiler catalog: {err}"),
+        ))
     }
 
     #[test]
@@ -1148,5 +1390,168 @@ pub(crate) mod runtime {
             assert_eq!(fail(&targets, &bad), "incomplete compiler worker snapshot");
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn example() -> Value {
+        json!({
+            "finished":false,"resumed":false,"workers":2,
+            "base":{"version":"before","shards":{"a":{"asset":"old"}}},
+            "plan":{"version":"new","mathlib":"m","mathlib_version":"v","capacity":5,
+                "source_only":false,"base_version":"before","kind":"compiler",
+                "targets":{"A":{"shard":"a","key":"a"},"B":{"shard":"b","key":"b"},"C":{"shard":"c","key":"c"}},
+                "shards":{"a":{"members":["A"]},"b":{"members":["B"]},"c":{"members":["C"]}},
+                "inherited":{"a":{"asset":"confirmed"}}},
+            "schedule":{"catalog":"temporary","modules":{"C":{},"B":{},"A":{}},
+                "seeds":{},"files":{},"environment":[],"coherent":true},
+            "legacy":{"old":"row"},"sizes":{"A":99,"B":1,"C":2}
+        })
+    }
+
+    #[test]
+    fn compose_fresh_layout_has_the_original_fingerprint_and_weighted_lanes() -> Result<()> {
+        let req = example();
+        let (plan, layout) = compose(req.clone())?;
+        let mut expected = req["plan"].clone();
+        expected["source_only"] = json!(true);
+        expected["lanes"] = json!([["c"],["b"]]);
+        expected["compiler_dag"] = req["schedule"].clone();
+        expected["compiler_dag"].as_object_mut().unwrap().remove("catalog");
+        expected["legacy"] = req["legacy"].clone();
+        assert_eq!(plan, expected);
+        let wire = json!({"version":"new","mathlib_version":"v","base_version":"before",
+            "capacity":5,"kind":"compiler","groups":{"a":["A"],"b":["B"],"c":["C"]},
+            "partials":{"a":{"asset":"confirmed"}},"legacy":{"old":"row"},
+            "fingerprint":"6bdab63a423ee2563e130d0f68416a698275c6d11a61e3b8de9d8d635497b5aa"});
+        assert_eq!(layout.unwrap(), serde_json::to_vec(&wire)?);
+        Ok(())
+    }
+
+    #[test]
+    fn compose_reuses_published_layouts_but_still_validates_them() -> Result<()> {
+        for (finished, resumed) in [(true,false),(false,true),(true,true)] {
+            let mut req = example();
+            req["finished"] = json!(finished);
+            req["resumed"] = json!(resumed);
+            req["plan"]["source_only"] = json!(true);
+            let (plan, layout) = compose(req.clone())?;
+            assert_eq!(plan["legacy"], req["legacy"]);
+            assert_eq!(layout, None);
+            req["plan"]["capacity"] = json!(0);
+            assert_eq!(compose(req).unwrap_err().to_string(), "module publication layout differs from checkout");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compose_skips_legacy_without_pending_groups_or_a_nonempty_object() -> Result<()> {
+        for legacy in [json!({}), json!([1]), Value::Null, json!({"old":"row"})] {
+            let mut req = example();
+            req["legacy"] = legacy.clone();
+            if legacy.get("old").is_some() {
+                req["plan"]["inherited"] = json!({"a":{},"b":{},"c":{}});
+            }
+            let (plan, bytes) = compose(req)?;
+            let layout: Value = serde_json::from_slice(&bytes.unwrap())?;
+            assert!(plan.get("legacy").is_none() && layout.get("legacy").is_none());
+            assert_eq!(plan["lanes"].as_array().unwrap().is_empty(), legacy.get("old").is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compose_reports_the_first_worker_group_balance_and_tag_failure() {
+        let fail = |req: &Value| compose(req.clone()).unwrap_err().to_string();
+        let mut req = example();
+        req["plan"]["version"] = Value::Null;
+        req["workers"] = Value::Null;
+        req["plan"]["inherited"]["z"] = json!({});
+        assert_eq!(fail(&req), "missing workers");
+        req["workers"] = json!(0);
+        assert_eq!(fail(&req), "unknown inherited group");
+        req["plan"]["inherited"].as_object_mut().unwrap().remove("z");
+        assert_eq!(fail(&req), "missing workers");
+        req["workers"] = json!(1);
+        req["sizes"]["B"] = json!(u64::MAX);
+        assert_eq!(fail(&req), "worker load overflow");
+        req["workers"] = json!(2);
+        assert_eq!(fail(&req), "missing compiler tag");
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct CommandLog {
+        calls: Vec<&'static str>,
+        full: bool,
+        failure: &'static str,
+        bytes: Vec<u8>,
+    }
+
+    #[cfg(test)]
+    impl CommandLog {
+        fn step(&mut self, name: &'static str) -> std::result::Result<(), &'static str> {
+            self.calls.push(name);
+            if self.failure == name { Err(name) } else { Ok(()) }
+        }
+    }
+
+    #[cfg(test)]
+    impl Console for CommandLog {
+        type Data = &'static str;
+        type Err = &'static str;
+
+        fn read(&mut self) -> std::result::Result<Self::Data, Self::Err> {
+            self.step("read")?;
+            Ok("input")
+        }
+
+        fn plan(&mut self, data: Self::Data) -> std::result::Result<(Self::Data, Option<Vec<u8>>), Self::Err> {
+            assert_eq!(data, "input");
+            self.step("plan")?;
+            Ok(("planned", Some(vec![7])))
+        }
+
+        fn persist(
+            &mut self, plan: &Self::Data, layout: &Option<Vec<u8>>, full: bool,
+        ) -> std::result::Result<Option<Vec<u8>>, Self::Err> {
+            assert_eq!(full, self.full);
+            assert_eq!(*plan, if full { "planned" } else { "input" });
+            assert_eq!(*layout, full.then(|| vec![7]));
+            self.step("persist")?;
+            Ok(full.then(|| vec![3,0,4]))
+        }
+
+        fn print(&mut self, data: &[u8]) -> std::result::Result<(), Self::Err> {
+            self.bytes.extend_from_slice(data);
+            self.step("print")
+        }
+    }
+
+    #[test]
+    fn writer_commands_route_only_full_requests_to_planning_and_stdout() {
+        for full in [false, true] {
+            let mut io = CommandLog { full, ..Default::default() };
+            assert_eq!(publish(&mut io, full), Ok(()));
+            if full {
+                assert_eq!(io.calls, ["read","plan","persist","print"]);
+                assert_eq!(io.bytes, [3,0,4]);
+            } else {
+                assert_eq!(io.calls, ["read","persist"]);
+                assert!(io.bytes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn writer_commands_propagate_read_plan_persist_and_output_errors_in_order() {
+        for full in [false, true] {
+            let expected: &[&str] = if full { &["read","plan","persist","print"] } else { &["read","persist"] };
+            for (i, &failure) in expected.iter().enumerate() {
+                let mut io = CommandLog { full, failure, ..Default::default() };
+                assert_eq!(publish(&mut io, full), Err(failure));
+                assert_eq!(io.calls, expected[..=i]);
+                assert_eq!(io.bytes.is_empty(), failure != "print");
+            }
+        }
     }
 }
