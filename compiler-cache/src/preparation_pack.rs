@@ -66,6 +66,10 @@ pub mod runtime {
         fn same(&self,v:&Self)->(b:bool) ensures b==(*self==*v);
         fn is_map(&self)->(b:bool) ensures b==self.object();
         fn duplicate(&self)->(v:Self) ensures v==*self;
+        spec fn replaced(self,key:Seq<char>,v:Self)->Self;
+        spec fn marked(self,key:Seq<char>,text:Seq<char>)->Self;
+        fn put(&mut self,key:&str,v:&Self) ensures *final(self)==old(self).replaced(key@,*v);
+        fn set_text(&mut self,key:&str,text:&str) ensures *final(self)==old(self).marked(key@,text@);
         spec fn message(text:Seq<char>)->Self::Error;
         spec fn string(self,key:Seq<char>)->Option<Seq<char>>;
         fn diagnose(text:&str)->(e:Self::Error) ensures e==Self::message(text@);
@@ -97,12 +101,22 @@ pub mod runtime {
         fn same(&self, v: &Self) -> bool;
         fn is_map(&self) -> bool;
         fn duplicate(&self) -> Self;
+        fn put(&mut self, key: &str, v: &Self);
+        fn set_text(&mut self, key: &str, text: &str);
         fn diagnose(text: &str) -> Self::Error;
         fn text_field<'a>(&'a self, key: &str) -> Option<&'a str>;
     }
     #[cfg(not(verus_keep_ghost))]
     impl Record for Value {
         type Error = Box<dyn Error>;
+        // verus-boundary 375d7a659da54d4a0655714047dbea06b0e5c64b611dc67c79601f631b93f0e6 Clone the supplied JSON property into the material object at the caller-selected key.
+        fn put(&mut self, key: &str, v: &Self) {
+            self[key] = v.clone();
+        }
+        // verus-boundary 5fc9ad58b22802077e15432f2ebb09c904bdacbf7814361293e08d35f99c42f0 Encode the supplied string and overwrite the specified property on the material object.
+        fn set_text(&mut self, key: &str, text: &str) {
+            self[key] = json!(text);
+        }
         // verus-boundary 9ee5f93a6c73e512f5b25d1511fd5b507414871ef2d5008a1785a6f87f1e1d7d Borrow a property through the native JSON index, including the null result for a missing key.
         fn get_field<'a>(&'a self, key: &str) -> &'a Self {
             &self[key]
@@ -476,6 +490,33 @@ pub mod runtime {
         Ok(material)
     }
 
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        r@ == if sharded {"lean-pr-preparation-shards-v1"@} else {"lean-pr-preparation"@},
+    ))]
+    fn namespace(sharded: bool) -> &'static str {
+        if sharded {
+            "lean-pr-preparation-shards-v1"
+        } else {
+            "lean-pr-preparation"
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn completion<V:Record>(material:V,context:V)->V{
+        material.replaced("source"@,context.field("source"@))
+                .replaced("runtime"@,context.field("runtime"@))
+                .marked("status"@,"packed"@)
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==completion(material,*context),))]
+    fn completed<V: Record>(material: V, context: &V) -> V {
+        let mut record = material;
+        record.put("source", context.get_field("source"));
+        record.put("runtime", context.get_field("runtime"));
+        record.set_text("status", "packed");
+        record
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub fn run(args: &[OsString]) -> Outcome<()> {
         let Arguments {
@@ -516,11 +557,7 @@ pub mod runtime {
         );
         let material = conclude(&mut child, pipes, exchange)?;
         let source = &context["source"];
-        let namespace = if anchor.is_some() {
-            "lean-pr-preparation-shards-v1"
-        } else {
-            "lean-pr-preparation"
-        };
+        let namespace = namespace(anchor.is_some());
         let name = format!(
             "{namespace}-{}-{}",
             source["pr"].as_str().unwrap(),
@@ -537,10 +574,7 @@ pub mod runtime {
                 .open(file)?
                 .write_all(lines.as_bytes())?;
         }
-        let mut receipt = material;
-        receipt["source"] = source.clone();
-        receipt["runtime"] = context["runtime"].clone();
-        receipt["status"] = json!("packed");
+        let receipt = completed(material, &context);
         print!("{lines}");
         println!("LEAN_PR_CACHE {receipt}");
         Ok(())
@@ -880,6 +914,24 @@ pub mod runtime {
                 "preparation archive writer failed"
             );
             assert_eq!(close(Some(true), Ok(material.clone())).unwrap(), material);
+        }
+        #[test]
+        fn sharded_and_plain_artifacts_use_distinct_original_namespaces() {
+            assert_eq!(namespace(true), "lean-pr-preparation-shards-v1");
+            assert_eq!(namespace(false), "lean-pr-preparation");
+        }
+        #[test]
+        fn completion_overwrites_only_source_runtime_and_status() {
+            let context = json!({"source":{"pr":"3"},"runtime":{"ref":"dev"},"other":42});
+            let material = json!({"source":true,"runtime":[],"status":"partial","bytes":5,"details":{"status":"original"}});
+            assert_eq!(
+                completed(material, &context),
+                json!({"source":{"pr":"3"},"runtime":{"ref":"dev"},"status":"packed","bytes":5,"details":{"status":"original"}})
+            );
+            assert_eq!(
+                completed(json!({}), &json!({})),
+                json!({"source":null,"runtime":null,"status":"packed"})
+            );
         }
     }
 }
