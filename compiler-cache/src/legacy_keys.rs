@@ -581,10 +581,97 @@ fn module<V: Module, S: Sources<V>>(
     Ok(V::target(key.as_str(), deps))
 }
 
+use crate::compiler_keys::runtime::dependency_order;
+#[cfg(verus_keep_ghost)]
+use crate::compiler_keys::runtime::derived;
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Request:Module{
+    spec fn decoded(&self)->Read<Self,Self::Graph>;
+    fn graph(&self)->(g:Read<Self,Self::Graph>) ensures g==self.decoded();
+    fn targets<'a>()->(t:Targets<'a,Self>) ensures Self::rows(&t)==Map::empty();
+    fn put<'a>(t:&mut Targets<'a,Self>,n:&'a str,row:Self)
+        ensures Self::rows(final(t))==Self::rows(old(t)).insert(n@,row);
+    spec fn response(d:Text,t:Entries<Self>)->Self;
+    fn finish(domain:&str,t:&Targets<'_,Self>)->(v:Self)
+        ensures v==Self::response(domain@,Self::rows(t));
+}
+spec fn generated<V:Request,S:Sources<V>>(s:S,data:&V,domain:Text,c:Entries<V>,
+    g:Map<Text,Seq<Text>>,xs:Seq<Text>,t:Entries<V>)->(S,Read<V,V>)
+    decreases xs.len()
+{
+    if xs.len()==0{(s,Ok(V::response(domain,t)))}
+    else{
+        let n=xs[0];
+        let row=data.at("modules"@).at(n);
+        let (s,r)=keyed::<V,S>(s,row,n,domain,c,g[n],t);
+        match r{
+            Err(e)=>(s,Err(e)),
+            Ok(v)=>generated::<V,S>(s,data,domain,c,g,xs.drop_first(),t.insert(n,v)),
+        }
+    }
+}
+spec fn calculated<V:Request,S:Sources<V>>(s:S,data:&V,interface:&S::Dir)->(S,Read<V,V>){
+    match data.at("graph"@).decoded(){
+        Err(e)=>(s,Err(e)),
+        Ok(g)=>{
+            let (s,r)=loaded::<V,S>(s,interface);
+            match r{
+                Err(e)=>(s,Err(e)),
+                Ok((d,c))=>match derived(&g){
+                    Err(e)=>(s,Err(e)),
+                    Ok(xs)=>generated::<V,S>(s,data,d@,c,g.imports(),xs,Map::empty()),
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Request: Module {
+    fn graph(&self) -> Read<Self, Self::Graph>;
+    fn targets<'a>() -> Targets<'a, Self>;
+    fn put<'a>(t: &mut Targets<'a, Self>, n: &'a str, row: Self);
+    fn finish(domain: &str, t: &Targets<'_, Self>) -> Self;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(s),out)==calculated::<V,S>(*old(s),data,interface)))]
+fn derive<V: Request, S: Sources<V>>(s: &mut S, data: &V, interface: &S::Dir) -> Read<V, V> {
+    let graph = data.field("graph").graph()?;
+    let (domain, configs) = packages(s, interface)?;
+    let mut targets = V::targets();
+    let names = dependency_order(&graph)?;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(names.deep_view().skip(0)==names.deep_view());}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=names.len(),names.deep_view().to_set()==graph.imports().dom(),
+            calculated::<V,S>(*old(s),data,interface)==generated::<V,S>(*s,data,domain@,V::entries(&configs),
+                graph.imports(),names.deep_view().skip(i as int),V::rows(&targets)),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        let name = names[i];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let xs=names.deep_view();
+            assert(xs[i as int]==name@);
+            assert(xs.to_set().contains(name@));
+            assert(xs.skip(i as int).drop_first()==xs.skip(i+1));
+        }
+        let row = data.field("modules").field(name);
+        let target = module(s, row, name, domain.as_str(), &configs, &graph, &targets)?;
+        V::put(&mut targets, name, target);
+        i += 1;
+    }
+    Ok(V::finish(domain.as_str(), &targets))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
-    use crate::compiler_keys::runtime::{current_environment, dependency_order, file_sha};
+    use crate::compiler_keys::runtime::{current_environment, file_sha};
     use crate::source_graph::runtime::graph;
     use crate::staged_compiler::runtime::fingerprint;
     use serde_json::{Value, json};
@@ -623,16 +710,9 @@ pub(crate) mod runtime {
         }
     }
 
+    // verus-boundary a51e620a77dc44e54781e779aa5a61a65ec836a1a3a5458334bd3624f6311542 Forward the checkout JSON and exact interface directory to verified derive with the native readers.
     pub(crate) fn derive(data: &Value, interface: &Path) -> Result<Value> {
-        let graph: BTreeMap<String, Vec<String>> = serde_json::from_value(data["graph"].clone())?;
-        let (domain, configs) = packages::<Value, _>(&mut Native, interface)?;
-        let mut targets: BTreeMap<&str, Value> = BTreeMap::new();
-        for name in dependency_order(&graph)? {
-            let row = &data["modules"][name];
-            let target = module(&mut Native, row, name, &domain, &configs, &graph, &targets)?;
-            targets.insert(name, target);
-        }
-        Ok(json!({"domain":domain,"targets":targets}))
+        super::derive(&mut Native, data, interface)
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
@@ -759,6 +839,24 @@ pub(crate) mod runtime {
         // verus-boundary 3e7735bbb8b8ed3104443eec76f4d20bad27637872e4739b021a53bf8f477d1c Forward the exact selected source path to the existing file digest reader.
         fn sha(&mut self, path: &str) -> Result<String> {
             file_sha(Path::new(path))
+        }
+    }
+    impl Request for Value {
+        // verus-boundary 83da42ec7449e4a98749b57ca668457686145407c11cbc179ec6f4dcc1f5bb5f Decode the selected JSON graph into the native ordered adjacency map.
+        fn graph(&self) -> Result<Self::Graph> {
+            Ok(serde_json::from_value(self.clone())?)
+        }
+        // verus-boundary 36fcf0800db2ee5548f333c4f893b8d4061637ea7d98e53384c37c83d221ee90 Create the native ordered target map with borrowed names.
+        fn targets<'a>() -> Targets<'a, Self> {
+            Targets::new()
+        }
+        // verus-boundary 380111ad32b6d600d1db8ca7b468bddf51bb151319ba74535ddba7d9c44524f0 Store one computed JSON target under its original borrowed name.
+        fn put<'a>(t: &mut Targets<'a, Self>, n: &'a str, row: Self) {
+            t.insert(n, row);
+        }
+        // verus-boundary 743b37015ddf6a113012c015461804533a14f3f488af9fc5a34a5c8d818ad671 Encode the same domain and complete target map in the original JSON result.
+        fn finish(domain: &str, t: &Targets<'_, Self>) -> Self {
+            json!({"domain":domain,"targets":t})
         }
     }
     #[cfg(test)]
@@ -1086,6 +1184,122 @@ pub(crate) mod runtime {
                 "failed source c.lean"
             );
             assert_eq!(io.reads, ["source c.lean"]);
+        }
+        fn request() -> Value {
+            json!({"graph":{"A":["B","C"],"B":["C"],"C":[]},"modules":{
+                "A":{"package":"trureturing","source":"A.lean","build":"a"},
+                "B":{"package":"reg","source":"B.lean","build":"b"},
+                "C":{"package":"trureturing","source":"C.lean","build":"c"}
+            }})
+        }
+        fn calculate(io: &mut Mock, data: &Value) -> Result<Value> {
+            super::super::derive(io, data, Path::new("api"))
+        }
+        #[test]
+        fn derive_in_dependency_order_binds_all_targets_and_locks() {
+            let mut io = workspace();
+            let data = request();
+            let result = calculate(&mut io, &data).unwrap();
+            assert_eq!(
+                &io.reads[io.reads.len() - 3..],
+                ["source C.lean", "source B.lean", "source A.lean"]
+            );
+            let domain = load(&mut workspace()).unwrap().0;
+            let root = fingerprint(
+                &json!({"name":"trureturing","require":[{"name":"x"}],"lean_lib":[],"lean_exe":[]}),
+            )
+            .unwrap();
+            let reg =
+                fingerprint(&json!({"lakefile.lean":"hash","lean_lib":[],"lean_exe":[]})).unwrap();
+            let c = fingerprint(&json!([
+                domain,
+                "trureturing",
+                "C.lean",
+                "c",
+                root,
+                "sha:C.lean",
+                []
+            ]))
+            .unwrap();
+            let b = fingerprint(&json!([
+                domain,
+                "reg",
+                "B.lean",
+                "b",
+                reg,
+                "sha:B.lean",
+                [["C", c]]
+            ]))
+            .unwrap();
+            let a = fingerprint(&json!([
+                domain,
+                "trureturing",
+                "A.lean",
+                "a",
+                root,
+                "sha:A.lean",
+                [["B", b], ["C", c]]
+            ]))
+            .unwrap();
+            assert_eq!(
+                result,
+                json!({"domain":domain,"targets":{"A":{"key":a,"deps":["B","C"]},"B":{"key":b,"deps":["C"]},"C":{"key":c,"deps":[]}}})
+            );
+            let mut changed = workspace();
+            changed.pins.remove(Path::new("api"));
+            let other = calculate(&mut changed, &data).unwrap();
+            assert_ne!(result["domain"], other["domain"]);
+            for n in ["A", "B", "C"] {
+                assert_ne!(result["targets"][n]["key"], other["targets"][n]["key"]);
+            }
+        }
+        #[test]
+        fn derive_decodes_before_packages_then_checks_order_before_reading_sources() {
+            let mut io = workspace();
+            io.fault = "authorize";
+            let invalid = json!({"graph":42});
+            let error = serde_json::from_value::<Table<Vec<String>>>(json!(42)).unwrap_err();
+            assert_eq!(
+                calculate(&mut io, &invalid).unwrap_err().to_string(),
+                error.to_string()
+            );
+            assert!(io.reads.is_empty());
+            let broken = json!({"graph":{"A":["A"],"B":["C"]}});
+            assert_eq!(
+                calculate(&mut io, &broken).unwrap_err().to_string(),
+                "failed authorize"
+            );
+            for (data, expected) in [
+                (broken, "missing dependency: C"),
+                (
+                    json!({"graph":{"A":["A"]}}),
+                    "cycle in compiler dependencies",
+                ),
+            ] {
+                let mut io = workspace();
+                assert_eq!(calculate(&mut io, &data).unwrap_err().to_string(), expected);
+                assert_eq!(io.reads.last().unwrap(), "toml api");
+            }
+            let mut io = workspace();
+            io.fault = "source B.lean";
+            assert_eq!(
+                calculate(&mut io, &request()).unwrap_err().to_string(),
+                "failed source B.lean"
+            );
+            assert_eq!(
+                &io.reads[io.reads.len() - 2..],
+                ["source C.lean", "source B.lean"]
+            );
+            let mut io = workspace();
+            let mut data = request();
+            data["graph"]["A"] = json!(["C", "B"]);
+            assert_eq!(
+                calculate(&mut io, &data).unwrap_err().to_string(),
+                "incomplete or unordered legacy prerequisites"
+            );
+            assert_eq!(io.reads.last().unwrap(), "source B.lean");
+            let result = calculate(&mut workspace(), &json!({"graph":{}})).unwrap();
+            assert_eq!(result["targets"], json!({}));
         }
     }
 }
