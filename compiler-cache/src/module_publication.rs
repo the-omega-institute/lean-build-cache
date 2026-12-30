@@ -875,6 +875,180 @@ fn report_promotion<I: StatusIO>(io: &mut I, version: &str) -> Result<(), I::Err
     Ok(())
 }
 
+const INVALID_KIND: &str = "invalid publication kind";
+const EXPECTED_OPERATION: &str = "expected module operation";
+const INVALID_STATUS: &str = "invalid exit code";
+const USAGE: &str = "expected module-request OPERATION or module-result OPERATION STATUS";
+const COLD: &str = "No published module cache yet. Continuing with the local Lean build.";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Command: RestoreInputs + StatusIO {
+    type Word;
+    spec fn unicode(s:&Self::Word)->Option<Text>;
+    spec fn number(s:Text)->Result<u8,Self::Error>;
+    spec fn support(&self,kind:Text,op:Text)->(Self,bool);
+    spec fn response(&self,args:Option<Arguments>,checkout:Option<bool>)->Self;
+    spec fn diagnostic(&self,e:Self::Error)->Self;
+    fn word(s:&Self::Word)->(r:Option<&str>) ensures r.deep_view()==Self::unicode(s);
+    fn status(s:&str)->(n:Result<u8,Self::Error>) ensures n==Self::number(s@);
+    fn checkout(&mut self,kind:&str,op:&str)->(b:bool)
+        ensures (*final(self),b)==old(self).support(kind@,op@);
+    fn reply(&mut self,args:Option<Vec<String>>,checkout:Option<bool>)
+        ensures *final(self)==old(self).response(args.deep_view(),checkout);
+    fn error(&mut self,e:Self::Error) ensures *final(self)==old(self).diagnostic(e);
+}
+
+spec fn completed<I:Command>(io:I,op:Text,kind:Text,version:Text,status:u8)->(I,Result<u8,I::Error>) {
+    if op=="restore-published"@ && status==3 && version.len()==0 {(io.printed(COLD@),Ok(0))}
+    else if status!=0 {(io,Ok(1))}
+    else if op=="module-promote"@ && kind=="compiler"@ {
+        match reported(io,version) {
+            (end,Err(e))=>(end,Err(e)),
+            (end,Ok(()))=>(end,Ok(0)),
+        }
+    } else {(io,Ok(0))}
+}
+
+spec fn answered<I:Command>(io:I,op:Text,kind:Text,version:Text)->(I,Result<u8,I::Error>) {
+    match expected_request(io,op,kind,version) {
+        (end,Err(e))=>(end,Err(e)),
+        (next,Ok(args))=>{
+            let (observed,supported)=next.support(kind,op);
+            (observed.response(args,if supported {Some(true)} else {None}),Ok(0))
+        },
+    }
+}
+
+spec fn routed<I:Command>(io:I,kind:Text,version:Text,args:Seq<I::Word>)->(I,Result<u8,I::Error>) {
+    match if args.len()>=2 {I::unicode(&args[1])} else {None} {
+        None=>(io,Err(I::fault(EXPECTED_OPERATION@))),
+        Some(op)=>if op!="module-plan"@ && op!="module-stage"@ && op!="module-promote"@
+            && op!="restore-published"@ {(io,Err(I::fault(BAD_OPERATION@)))}
+        else if args.len()==2 && I::unicode(&args[0])==Some("module-request"@) {
+            answered(io,op,kind,version)
+        } else if args.len()==3 && I::unicode(&args[0])==Some("module-result"@) {
+            match I::unicode(&args[2]) {
+                None=>(io,Err(I::fault(INVALID_STATUS@))),
+                Some(text)=>match I::number(text) {
+                    Err(e)=>(io,Err(e)),
+                    Ok(n)=>completed(io,op,kind,version,n),
+                }
+            }
+        } else {(io,Err(I::fault(USAGE@)))},
+    }
+}
+
+spec fn execution<I:Command>(io:I,args:Seq<I::Word>)->(I,Result<u8,I::Error>) {
+    match io.get("INPUT_KIND"@) {
+        (end,Err(e))=>(end,Err(e)),
+        (next,Ok(k))=>if k@.len()>0 && k@!="compiler"@ && k@!="report"@ {
+            (next,Err(I::fault(INVALID_KIND@)))
+        } else {match next.get("INPUT_VERSION"@) {
+            (end,Err(e))=>(end,Err(e)),
+            (start,Ok(v))=>routed(start,k@,v@,args),
+        }},
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Command: RestoreInputs + StatusIO {
+    type Word;
+    fn word(s: &Self::Word) -> Option<&str>;
+    fn status(s: &str) -> Result<u8, Self::Error>;
+    fn checkout(&mut self, kind: &str, op: &str) -> bool;
+    fn reply(&mut self, args: Option<Vec<String>>, checkout: Option<bool>);
+    fn error(&mut self, e: Self::Error);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures (*final(io),out)==completed(*old(io),op@,kind@,version@,status),
+))]
+fn result<I: Command>(
+    io: &mut I, op: &str, kind: &str, version: &str, status: u8,
+) -> Result<u8, I::Error> {
+    if optional_miss(op == "restore-published", status, !version.is_empty()) {
+        io.say(COLD);
+    } else if status != 0 {
+        return Ok(1);
+    } else if op == "module-promote" && kind == "compiler" {
+        report_promotion(io, version)?;
+    }
+    Ok(0)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures (*final(io),out)==answered(*old(io),op@,kind@,version@),
+))]
+fn answer<I: Command>(
+    io: &mut I, op: &str, kind: &str, version: &str,
+) -> Result<u8, I::Error> {
+    let args = request(io, op, kind, version)?;
+    // Omit the field on older layouts so the controller can use the
+    // same request protocol after rolling back this pin.
+    let checkout = if io.checkout(kind, op) { Some(true) } else { None };
+    io.reply(args, checkout);
+    Ok(0)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures (*final(io),out)==routed(*old(io),kind@,version@,args@),
+))]
+fn route<I: Command>(
+    io: &mut I, kind: &str, version: &str, args: &[I::Word],
+) -> Result<u8, I::Error> {
+    if args.len() < 2 {
+        return Err(I::failure(EXPECTED_OPERATION));
+    }
+    let op = match I::word(&args[1]) {
+        None => return Err(I::failure(EXPECTED_OPERATION)),
+        Some(op) => op,
+    };
+    if op != "module-plan" && op != "module-stage" && op != "module-promote" && op != "restore-published" {
+        return Err(I::failure(BAD_OPERATION));
+    }
+    if args.len() == 2 && I::word(&args[0]) == Some("module-request") {
+        answer(io, op, kind, version)
+    } else if args.len() == 3 && I::word(&args[0]) == Some("module-result") {
+        let code = match I::word(&args[2]) {
+            None => return Err(I::failure(INVALID_STATUS)),
+            Some(s) => I::status(s)?,
+        };
+        result(io, op, kind, version, code)
+    } else {
+        Err(I::failure(USAGE))
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures (*final(io),out)==execution(*old(io),args@),
+))]
+fn execute<I: Command>(io: &mut I, args: &[I::Word]) -> Result<u8, I::Error> {
+    let kind = io.read("INPUT_KIND")?;
+    if !kind.as_str().is_empty() && kind.as_str() != "compiler" && kind.as_str() != "report" {
+        return Err(I::failure(INVALID_KIND));
+    }
+    let version = io.read("INPUT_VERSION")?;
+    route(io, &kind, &version, args)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>
+    ensures (*final(io),code)==match execution(*old(io),args@) {
+        (end,Ok(n))=>(end,n),
+        (end,Err(e))=>(end.diagnostic(e),1u8),
+    },
+))]
+fn command<I: Command>(io: &mut I, args: &[I::Word]) -> u8 {
+    match execute(io, args) {
+        Ok(code) => code,
+        Err(e) => {
+            io.error(e);
+            1
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1089,60 +1263,45 @@ pub mod runtime {
         }
     }
 
-    fn execute(args: &[OsString]) -> Result<ExitCode> {
-        let kind = input("INPUT_KIND")?;
-        if !matches!(kind.as_str(), "" | "compiler" | "report") {
-            return Err("invalid publication kind".into());
-        }
-        let version = input("INPUT_VERSION")?;
-        let op = args
-            .get(1)
-            .and_then(|s| s.to_str())
-            .ok_or("expected module operation")?;
-        if !matches!(
-            op,
-            "module-plan" | "module-stage" | "module-promote" | "restore-published"
-        ) {
-            return Err("unsupported module operation".into());
-        }
-        match args {
-            [command, _] if command == "module-request" => {
-                let args = request(&mut Native, op, &kind, &version)?;
-                let mut response = json!({"args":args});
-                // Omit the field on older layouts so the controller can use
-                // the same request protocol after rolling back this pin.
-                if checkout_supported(&kind, op) {
-                    response["checkout"] = json!(true);
-                }
-                println!("{response}");
-            }
-            [command, _, code] if command == "module-result" => {
-                let status: u8 = code.to_str().ok_or("invalid exit code")?.parse()?;
-                if optional_miss(op == "restore-published", status, !version.is_empty()) {
-                    println!(
-                        "No published module cache yet. Continuing with the local Lean build."
-                    );
-                } else if status != 0 {
-                    return Ok(ExitCode::FAILURE);
-                } else if op == "module-promote" && kind == "compiler" {
-                    report_promotion(&mut Native, &version)?;
-                }
-            }
-            _ => {
-                return Err(
-                    "expected module-request OPERATION or module-result OPERATION STATUS".into(),
-                );
-            }
-        }
-        Ok(ExitCode::SUCCESS)
+    #[derive(serde::Serialize)]
+    struct Response {
+        args: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        checkout: Option<bool>,
     }
 
-    // verus-boundary e0de06f81104dab6551cb3391d752c3e64b7dadd176bb0a1aa77f877650ce666 Forward OS arguments and map execution errors to stderr and the CLI failure code.
+    impl Command for Native {
+        type Word = OsString;
+
+        // verus-boundary d5c709ce97b711c0a434e1d747b432e816de58487820806f284411332547833d Borrow a Unicode argument only when native OsString decoding succeeds.
+        fn word(s: &OsString) -> Option<&str> {
+            s.to_str()
+        }
+
+        // verus-boundary 582dd1b286aef1fb90f8dab0295c9d539e898206eec2e7dc68d5d0682d7fa266 Parse one native decimal u8 and retain the numeric parser error.
+        fn status(s: &str) -> Result<u8> {
+            Ok(s.parse()?)
+        }
+
+        // verus-boundary 8d6e893bccf5531df13e9754fe91d00fde86457a9f970c199641b849aea9dd16 Forward the original kind and operation to the checkout capability reader.
+        fn checkout(&mut self, kind: &str, op: &str) -> bool {
+            checkout_supported(kind, op)
+        }
+
+        // verus-boundary dc9d0b8cd0398df31900663eb9f5bbe220cdf3d1b4e97abc4f8e21bbfe2512c0 Serialize the verified response through serde, omitting an absent checkout field, and print one line.
+        fn reply(&mut self, args: Option<Vec<String>>, checkout: Option<bool>) {
+            println!("{}", json!(Response { args, checkout }));
+        }
+
+        // verus-boundary 22add33b08fc72414764f25ac24673c6842aac120d3c558cc0b346feabec6841 Format one native execution error on stderr.
+        fn error(&mut self, e: Self::Error) {
+            eprintln!("{e}");
+        }
+    }
+
+    // verus-boundary 503caca0985651cf058c88b010c62635c6b5f7aeb9cbc865d5cd3b7b0df86a7f Supply native arguments and streams and convert the verified command byte to ExitCode.
     pub fn run(args: &[OsString]) -> ExitCode {
-        execute(args).unwrap_or_else(|error| {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        })
+        ExitCode::from(command(&mut Native, args))
     }
 
     #[cfg(test)]
@@ -1544,6 +1703,128 @@ pub mod runtime {
                 io.finished();
             }
             Ok(())
+        }
+
+        impl Command for Inputs {
+            type Word = OsString;
+
+            fn word(s: &OsString) -> Option<&str> {
+                Native::word(s)
+            }
+            fn status(s: &str) -> Result<u8> {
+                Native::status(s)
+            }
+            fn checkout(&mut self, kind: &str, op: &str) -> bool {
+                self.step(&format!("checkout {kind} {op}")).unwrap() == "yes"
+            }
+            fn reply(&mut self, args: Option<Vec<String>>, checkout: Option<bool>) {
+                assert_eq!(json!(Response { args, checkout }).to_string(), self.step("json").unwrap());
+            }
+            fn error(&mut self, e: Self::Error) {
+                assert_eq!(self.step("error").unwrap(), e.to_string());
+            }
+        }
+
+        fn invoke(io: &mut Inputs, words: &[&str]) -> u8 {
+            let args: Vec<OsString> = words.iter().map(OsString::from).collect();
+            let code = command(io, &args);
+            io.finished();
+            code
+        }
+
+        #[test]
+        fn command_preserves_kind_version_operation_and_arity_error_precedence() {
+            let mut io = Inputs::new([("INPUT_KIND", "other"), ("error", "invalid publication kind")]);
+            assert_eq!(invoke(&mut io, &[]), 1);
+            for i in 0..2 {
+                let mut io = Inputs::new([("INPUT_KIND","compiler"), ("INPUT_VERSION","")]);
+                io.words[i].1 = Err("first read");
+                io.words.truncate(i+1);
+                io.words.push_back(("error", Ok("first read")));
+                assert_eq!(invoke(&mut io, &["invalid", "none"]), 1);
+            }
+            for (words, error) in [
+                (&[][..], "expected module operation"),
+                (&["module-result"][..], "expected module operation"),
+                (&["bad", "none"][..], "unsupported module operation"),
+                (&["module-request", "module-stage", "more"][..],
+                    "expected module-request OPERATION or module-result OPERATION STATUS"),
+                (&["module-result", "module-stage"][..],
+                    "expected module-request OPERATION or module-result OPERATION STATUS"),
+                (&["module-result", "module-stage", "256"][..], "number too large to fit in target type"),
+            ] {
+                let mut io = Inputs::new([("INPUT_KIND",""), ("INPUT_VERSION",""), ("error",error)]);
+                assert_eq!(invoke(&mut io, words), 1);
+            }
+        }
+
+        #[test]
+        fn command_distinguishes_non_unicode_operation_and_exit_code() {
+            use std::os::unix::ffi::OsStringExt;
+            for (i, error) in [(1, "expected module operation"), (2, "invalid exit code")] {
+                let mut words = ["module-result", "module-plan", "0"].map(OsString::from);
+                words[i] = OsString::from_vec(vec![0xff]);
+                let mut io = Inputs::new([("INPUT_KIND",""), ("INPUT_VERSION",""), ("error",error)]);
+                assert_eq!(command(&mut io, &words), 1);
+                io.finished();
+            }
+        }
+
+        #[test]
+        fn command_only_allows_an_unversioned_restore_to_miss() {
+            for (op, version, code, result) in [
+                ("restore-published", "", "3", 0),
+                ("restore-published", "v", "3", 1),
+                ("module-stage", "", "3", 1),
+                ("restore-published", "", "4", 1),
+                ("module-plan", "", "+0", 0),
+                ("module-stage", "", "255", 1),
+            ] {
+                let mut io = Inputs::new([("INPUT_KIND",""), ("INPUT_VERSION",version)]);
+                if result == 0 && code == "3" {
+                    io.words.push_back(("stdout", Ok("No published module cache yet. Continuing with the local Lean build.")));
+                }
+                assert_eq!(invoke(&mut io, &["module-result",op,code]), result);
+            }
+        }
+
+        #[test]
+        fn command_reports_only_successful_explicit_compiler_promotion() {
+            let mut io = Inputs::new([
+                ("INPUT_KIND","compiler"), ("INPUT_VERSION","v"), ("stdin",""), ("echo",""),
+                ("stdout", NEWER), ("summary","absent"),
+            ]);
+            io.data = br#"{"version":"v","status":"superseded"}"#.to_vec();
+            assert_eq!(invoke(&mut io, &["module-result","module-promote","0"]), 0);
+            for (kind, status, expected) in [("report","0",0), ("","0",0), ("compiler","1",1)] {
+                let mut io = Inputs::new([("INPUT_KIND",kind), ("INPUT_VERSION","v")]);
+                assert_eq!(invoke(&mut io, &["module-result","module-promote",status]), expected);
+            }
+            let mut io = Inputs::new([
+                ("INPUT_KIND","compiler"), ("INPUT_VERSION","v"), ("stdin",""), ("echo",""), ("error","broken pipe"),
+            ]);
+            io.words[3].1 = Err("broken pipe");
+            assert_eq!(invoke(&mut io, &["module-result","module-promote","0"]), 1);
+        }
+
+        #[test]
+        fn request_omits_checkout_for_old_layouts_and_preserves_null_targets() {
+            let mut io = Inputs::new([
+                ("INPUT_KIND","compiler"), ("INPUT_VERSION","v"), ("INPUT_TARGETS-FILE","list"),
+                ("list"," "), ("checkout compiler restore-published","no"), ("json",r#"{"args":null}"#),
+            ]);
+            assert_eq!(invoke(&mut io, &["module-request","restore-published"]), 0);
+            let mut io = Inputs::new([
+                ("INPUT_KIND","compiler"), ("INPUT_VERSION",""), ("compiler",""), ("RUNNER_TEMP","/t"),
+                ("SHARD_MIB","1"), ("LEAN_COMPILER_WORKERS","4"), ("checkout compiler module-plan","yes"),
+                ("json", r#"{"args":["plan","--kind","compiler","--capacity","1048576","--output","/t/module-plan.json","--prepare-release","--compiler-dag","--legacy-checkpoints","--workers","4"],"checkout":true}"#),
+            ]);
+            assert_eq!(invoke(&mut io, &["module-request","module-plan"]), 0);
+            let mut io = Inputs::new([
+                ("INPUT_KIND","compiler"), ("INPUT_VERSION",""), ("compiler",""), ("error","refused"),
+            ]);
+            io.words[2].1 = Err("refused");
+            assert_eq!(invoke(&mut io, &["module-request","module-stage"]), 1);
         }
     }
 }
