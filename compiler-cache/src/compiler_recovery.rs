@@ -1637,7 +1637,6 @@ pub(crate) mod runtime {
         }
     }
 
-    pub(crate) use super::units;
     impl Catalog for Value {
         type Fault = Box<dyn std::error::Error>;
         type Table = Rows;
