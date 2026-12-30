@@ -1477,7 +1477,7 @@ spec fn member_present(names:Seq<String>,name:Seq<char>) -> bool {
     exists|i:int| 0 <= i < names.len() && (#[trigger] names[i])@ == name
 }
 
-spec fn member_pair<F:TargetFields>(name:&str,r:Target<F>,c:Option<&Target<F>>,shard:CompilerShard,physical:&str)
+spec fn member_pair<F:TargetFields>(name:&str,r:Target<F>,c:Option<&Target<F>>,shard:CompilerShard,physical:Seq<char>)
     -> Result<(),&'static str>
 {
     let fail=Err("report shard member differs from the paired compiler");
@@ -1494,7 +1494,7 @@ spec fn member_pair<F:TargetFields>(name:&str,r:Target<F>,c:Option<&Target<F>>,s
                             Err(e)=>Err(e),
                             Ok(input)=>match required_text(&r.fields,"compiler_input"@) {
                                 Err(e)=>Err(e),
-                                Ok(other)=>if physical@==row.shard@ && input@==other@ { Ok(()) } else { fail },
+                                Ok(other)=>if physical==row.shard@ && input@==other@ { Ok(()) } else { fail },
                             },
                         }},
             }
@@ -1519,7 +1519,7 @@ fn includes_member(names: &[String], name: &str) -> bool {
     false
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==member_pair(name,*target,compiler_target,*compiler_shard,physical)))]
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==member_pair(name,*target,compiler_target,*compiler_shard,physical@)))]
 fn paired_member<F: TargetFields>(
     name: &str,
     target: &Target<F>,
@@ -1573,7 +1573,7 @@ spec fn in_shard<'a,F>(rows:Seq<Row<'a,F>>,key:Seq<char>,out:Seq<Row<'a,F>>) -> 
     }
 }
 
-spec fn validated_members<'a,F:TargetFields+'a,T:Targets<'a,F>>(rows:Seq<Row<'a,F>>,compiler:&'a T,shard:CompilerShard,physical:&str) -> Result<(),&'static str>
+spec fn validated_members<'a,F:TargetFields+'a,T:Targets<'a,F>>(rows:Seq<Row<'a,F>>,compiler:&'a T,shard:CompilerShard,physical:Seq<char>) -> Result<(),&'static str>
     decreases rows.len(),
 {
     if rows.len()==0 {Ok(())}
@@ -1634,7 +1634,7 @@ fn shard_members<'a, F: 'a, T: Targets<'a, F>>(targets: &'a T, physical: &str) -
     }
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==validated_members(members@,compiler,*shard,physical)))]
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==validated_members(members@,compiler,*shard,physical@)))]
 fn validate_members<'a, F: TargetFields + 'a, T: Targets<'a, F>>(
     members: &[Row<'a, F>],
     compiler: &'a T,
@@ -1645,8 +1645,8 @@ fn validate_members<'a, F: TargetFields + 'a, T: Targets<'a, F>>(
     #[cfg(verus_keep_ghost)]
     proof! { assert(members@.skip(0)==members@); }
     #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant i<=members.len(),validated_members(members@,compiler,*shard,physical)==
-            validated_members(members@.skip(i as int),compiler,*shard,physical),
+        invariant i<=members.len(),validated_members(members@,compiler,*shard,physical@)==
+            validated_members(members@.skip(i as int),compiler,*shard,physical@),
         decreases members.len()-i,
     ))]
     while i < members.len() {
@@ -1659,49 +1659,176 @@ fn validate_members<'a, F: TargetFields + 'a, T: Targets<'a, F>>(
     Ok(())
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Catalog: ReportKeys + Sized {
+    spec fn fallback(reason:Seq<char>)->Self::Error;
+    spec fn compiler_row(v:&Self::Value)->Result<CompilerShard,Self::Error>;
+    spec fn report_row(v:&Self::Value)->Result<Shard<Self>,Self::Error>;
+    spec fn record_for(schema:Seq<char>,kind:Seq<char>,mathlib:Seq<char>,pairs:KeyPairs)->Self::Data;
+    fn unsupported(reason:&'static str)->(e:Self::Error) ensures e==Self::fallback(reason@);
+    fn compiler(v:&Self::Value)->(r:Result<CompilerShard,Self::Error>) ensures r==Self::compiler_row(v);
+    fn report(v:&Self::Value)->(r:Result<Shard<Self>,Self::Error>) ensures r==Self::report_row(v);
+    fn record(schema:&str,kind:&str,mathlib:&str,pairs:&[Pair])->(r:Self::Data)
+        ensures r==Self::record_for(schema@,kind@,mathlib@,pairs_view(pairs@));
+}
+
+spec fn fingerprint_check<'a,F:Catalog+'a,T:Targets<'a,F>>(compiler:&'a Index<T,F>,report:&'a Index<T,F>,
+    physical:Seq<char>,tool:CompilerShard,shard:Shard<F>) -> Result<Shard<F>,F::Error> {
+    let rows = in_shard(report.targets.rows(),physical,Seq::empty());
+    match keys_for(rows,Seq::empty()) {
+        Err(e)=>Err(F::message(e@)),
+        Ok(pairs)=>match encoded_key(F::record_for(compiler.schema@,"report"@,compiler.mathlib@,pairs)) {
+            Err(e)=>Err(e),
+            Ok(fp)=> if !same_shard(rows,shard,fp@,tool.key@) {
+                Err(F::message("report shard differs from compiler membership or fingerprint"@))
+            } else {
+                match validated_members(rows,&compiler.targets,tool,physical) {
+                    Err(e)=>Err(F::message(e@)),
+                    Ok(())=>Ok(shard),
+                }
+            },
+        },
+    }
+}
+
+spec fn read_rows<'a,F:Catalog+'a,T:Targets<'a,F>>(compiler:&'a Index<T,F>,report:&'a Index<T,F>,physical:Seq<char>) -> Result<Shard<F>,F::Error> {
+    match compiler.shards.lookup(physical) {
+        None=>Err(F::message("missing paired compiler shard"@)),
+        Some(c)=>match F::compiler_row(c){
+            Err(e)=>Err(e),
+            Ok(tool)=>match report.shards.lookup(physical){
+                None=>Err(F::message("missing report shard"@)),
+                Some(r)=>match F::report_row(r) {
+                    Err(e)=>Err(e),
+                    Ok(shard)=>fingerprint_check(compiler,report,physical,tool,shard),
+                },
+            },
+        },
+    }
+}
+
+spec fn paired_result<'a,P,F:Catalog+'a,T:Targets<'a,F>,L>(req:&'a Request<P,T,F,L>,report:&'a Index<T,F>,version:Seq<char>) -> Result<Shard<F>,F::Error> {
+    let compiler=&req.compiler;
+    if !paired(*compiler,*report,version) {Err(F::message("unpaired report publication"@))}
+    else {
+        match report.targets.at(req.module@) {
+            None=>Err(F::fallback("module needs the report selection reader"@)),
+            Some(target)=>match local_inputs(target.fields,req.module@,req.current@) {
+                Err(e)=>Err(e),
+                Ok(false)=>Err(F::fallback("module has additional report inputs"@)),
+                Ok(true)=>match compiler.targets.at(req.module@){
+                    None=>Err(F::message("missing compiler target"@)),
+                    Some(row)=>match exact_target(*row,*target,req.current@) {
+                        Err(e)=>Err(F::message(e@)),
+                        Ok(())=>read_rows(compiler,report,row.shard@),
+                    },
+                },
+            }
+        }
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-fn paired_shard(
-    request: &JsonRequest,
-    report: &JsonIndex,
-    version: &str,
-) -> Result<Shard<JsonFields>> {
-    let compiler = &request.compiler;
-    let module = &request.module;
-    if !paired_publication(compiler, report, version) {
-        return Err("unpaired report publication".into());
+trait Catalog: ReportKeys + Sized {
+    fn unsupported(reason: &'static str) -> Self::Error;
+    fn compiler(v: &Self::Value) -> std::result::Result<CompilerShard, Self::Error>;
+    fn report(v: &Self::Value) -> std::result::Result<Shard<Self>, Self::Error>;
+    fn record(schema: &str, kind: &str, mathlib: &str, pairs: &[Pair]) -> Self::Data;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Catalog for JsonFields {
+    // verus-boundary 1230a0e649e0037ec066476eca95f5cf990682c70fe08424bf35dfe9323b349f Box the supplied fallback message in the original Unsupported error type.
+    fn unsupported(reason: &'static str) -> Box<dyn Error> {
+        Unsupported(reason).into()
     }
-    let target = report
-        .targets
-        .get(module)
-        .ok_or(Unsupported("module needs the report selection reader"))?;
-    if !local_report(target, module, &request.current)? {
-        return Err(Unsupported("module has additional report inputs").into());
+    // verus-boundary 81e29f2fe1272af147b0fd2996923bbf382b4603a52cebd04f4b77b016fd3aa1 Deserialize the selected JSON row using the original compiler shard schema and serde diagnostics.
+    fn compiler(v: &Value) -> Result<CompilerShard> {
+        Ok(CompilerShard::deserialize(v)?)
     }
-    let compiler_target = compiler
-        .targets
-        .get(module)
-        .ok_or("missing compiler target")?;
-    let physical = &compiler_target.shard;
-    paired_target(compiler_target, target, &request.current)?;
-    let compiler_shard = CompilerShard::deserialize(
-        compiler
-            .shards
-            .get(physical)
-            .ok_or("missing paired compiler shard")?,
-    )?;
-    let shard = Shard::deserialize(report.shards.get(physical).ok_or("missing report shard")?)?;
+    // verus-boundary dc6e05123797bf1ae82a16995be82a607974d37dd74524664cfafed53b8abcd0 Deserialize the selected JSON row as a report shard including flattened archive fields.
+    fn report(v: &Value) -> Result<Shard<Self>> {
+        Ok(Shard::deserialize(v)?)
+    }
+    // verus-boundary ed1b2d7c06868b85a08acc0f454e75b7d0aa8b77b2b54758c7f41538e00c6d85 Encode the fixed nested fingerprint tuple as JSON with the supplied schema, kind, mathlib and ordered pairs.
+    fn record(schema: &str, kind: &str, mathlib: &str, pairs: &[Pair]) -> Value {
+        json!([[schema, kind], mathlib, pairs])
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==fingerprint_check(compiler,report,physical@,*tool,shard)))]
+fn match_shard<'a, F: Catalog + 'a, T: Targets<'a, F>>(
+    compiler: &'a Index<T, F>,
+    report: &'a Index<T, F>,
+    physical: &str,
+    tool: &CompilerShard,
+    shard: Shard<F>,
+) -> std::result::Result<Shard<F>, F::Error> {
     let members = shard_members(&report.targets, physical);
-    let member_keys = member_keys(&members)?;
-    let fingerprint = key(json!([
-        [compiler.schema, "report"],
-        compiler.mathlib,
-        member_keys
-    ]))?;
-    if !report_shard(&members, &shard, &fingerprint, &compiler_shard.key) {
-        return Err("report shard differs from compiler membership or fingerprint".into());
+    let pairs = match member_keys(&members) {
+        Err(e) => return Err(F::error(e)),
+        Ok(keys) => keys,
+    };
+    let fingerprint = key(F::record(
+        compiler.schema.as_str(),
+        "report",
+        compiler.mathlib.as_str(),
+        &pairs,
+    ))?;
+    if !report_shard(&members, &shard, fingerprint.as_str(), tool.key.as_str()) {
+        return Err(F::error(
+            "report shard differs from compiler membership or fingerprint",
+        ));
     }
-    validate_members(&members, &compiler.targets, &compiler_shard, physical)?;
+    if let Err(e) = validate_members(&members, &compiler.targets, tool, physical) {
+        return Err(F::error(e));
+    }
     Ok(shard)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==read_rows(compiler,report,physical@)))]
+fn catalog_shard<'a, F: Catalog + 'a, T: Targets<'a, F>>(
+    compiler: &'a Index<T, F>,
+    report: &'a Index<T, F>,
+    physical: &str,
+) -> std::result::Result<Shard<F>, F::Error> {
+    let Some(raw) = compiler.shards.get(physical) else {
+        return Err(F::error("missing paired compiler shard"));
+    };
+    let tool = F::compiler(raw)?;
+    let Some(raw) = report.shards.get(physical) else {
+        return Err(F::error("missing report shard"));
+    };
+    let shard = F::report(raw)?;
+    match_shard(compiler, report, physical, &tool, shard)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==paired_result(request,report,version@)))]
+fn paired_shard<'a, P, F: Catalog + 'a, T: Targets<'a, F>, L>(
+    request: &'a Request<P, T, F, L>,
+    report: &'a Index<T, F>,
+    version: &str,
+) -> std::result::Result<Shard<F>, F::Error> {
+    let compiler = &request.compiler;
+    let module = request.module.as_str();
+    if !paired_publication(compiler, report, version) {
+        return Err(F::error("unpaired report publication"));
+    }
+    let Some(target) = report.targets.target(module) else {
+        return Err(F::unsupported("module needs the report selection reader"));
+    };
+    if !local_report(target, module, request.current.as_str())? {
+        return Err(F::unsupported("module has additional report inputs"));
+    }
+    let Some(row) = compiler.targets.target(module) else {
+        return Err(F::error("missing compiler target"));
+    };
+    if let Err(e) = paired_target(row, target, request.current.as_str()) {
+        return Err(F::error(e));
+    }
+    catalog_shard(compiler, report, row.shard.as_str())
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
@@ -3486,5 +3613,127 @@ mod admission_tests {
             Ok(())
         );
         assert_eq!(validate_members(&[], &compiler, &shard, "p"), Ok(()));
+    }
+
+    fn paired_indices() -> (JsonRequest, JsonIndex) {
+        let current = "c".repeat(64);
+        let id = "5d1bfdafd29e00c6733b9de8307877c8aa87f7828b6c7795dbb294c01c374df5";
+        let fp = "52767edc0688ec3ce07caad4d29a4eac8dd04308fb28f50727a6a3ba1e78fff3";
+        let req=serde_json::from_value(json!({
+            "compiler":{"schema":SCHEMA,"kind":"compiler","version":"v","source":"commit","mathlib":"b".repeat(40),
+                "targets":{"Root.Leaf":{"shard":"p","key":current}},
+                "shards":{"p":{"key":"tool","members":["Root.Leaf","Root.More"]}}},
+            "root":".","work":".","source":"Root/Leaf.lean","current":current,
+            "module":"Root.Leaf","release_lookup":{"exit_code":0,"diagnostic":""}
+        })).unwrap();
+        let report=serde_json::from_value(json!({
+            "schema":SCHEMA,"kind":"report","version":"v-report","source":"commit","mathlib":"b".repeat(40),"compiler_version":"v",
+            "targets":{"Root.Leaf":{"shard":"p","key":id,"compiler_input":current,"report_inputs":["Root.Leaf"]}},
+            "shards":{"p":{"artifact_kind":"report","key":"tool-report","asset":"tool-report",
+                "version":"another-owner","members":["Root.Leaf"],"fingerprint":fp,"bytes":17,"marker":null}}
+        })).unwrap();
+        (req, report)
+    }
+
+    #[test]
+    fn pairing_only_falls_back_for_unselected_or_nonlocal_report_inputs() {
+        let (mut req, mut report) = paired_indices();
+        req.compiler.targets.clear();
+        let mut row = report.targets.remove("Root.Leaf").unwrap();
+        let failure = |report: &JsonIndex, v: &str| {
+            let e = paired_shard(&req, report, v).err().unwrap();
+            (e.is::<Unsupported>(), e.to_string())
+        };
+        assert_eq!(
+            failure(&report, "bad"),
+            (false, "unpaired report publication".into())
+        );
+        assert_eq!(
+            failure(&report, "v-report"),
+            (true, "module needs the report selection reader".into())
+        );
+        row.fields.insert("report_inputs".into(), json!([]));
+        report.targets.insert("Root.Leaf".into(), row);
+        assert_eq!(
+            failure(&report, "v-report"),
+            (true, "module has additional report inputs".into())
+        );
+        report
+            .targets
+            .get_mut("Root.Leaf")
+            .unwrap()
+            .fields
+            .insert("report_inputs".into(), json!(null));
+        let (fallback, msg) = failure(&report, "v-report");
+        assert!(!fallback && msg.contains("null"), "{msg}");
+        report
+            .targets
+            .get_mut("Root.Leaf")
+            .unwrap()
+            .fields
+            .insert("report_inputs".into(), json!(["Root.Leaf"]));
+        assert_eq!(
+            failure(&report, "v-report"),
+            (false, "missing compiler target".into())
+        );
+    }
+
+    #[test]
+    fn pairing_checks_compiler_shard_and_decoder_before_report_lookup() {
+        let (mut req, mut report) = paired_indices();
+        let failure = |req: &JsonRequest, report: &JsonIndex| {
+            let e = paired_shard(req, report, "v-report").err().unwrap();
+            assert!(!e.is::<Unsupported>());
+            e.to_string()
+        };
+        let tool = req.compiler.shards.remove("p").unwrap();
+        report.shards.clear();
+        assert_eq!(failure(&req, &report), "missing paired compiler shard");
+        req.compiler.shards.insert("p".into(), Value::Null);
+        assert!(failure(&req, &report).contains("CompilerShard"));
+        req.compiler.shards.insert("p".into(), tool);
+        assert_eq!(failure(&req, &report), "missing report shard");
+        report.shards.insert("p".into(), Value::Null);
+        assert!(failure(&req, &report).contains("struct Shard"));
+    }
+
+    #[test]
+    fn pairing_retains_archive_and_owner_and_requires_keys_before_fingerprint_and_members() {
+        let (req, mut report) = paired_indices();
+        let admitted = paired_shard(&req, &report, "v-report").unwrap();
+        assert_eq!(admitted.version, "another-owner");
+        assert_eq!(admitted.archive["bytes"], 17);
+        assert_eq!(admitted.archive.get("marker"), Some(&Value::Null));
+        report.targets.insert(
+            "Z".into(),
+            serde_json::from_value(json!({"shard":"p"})).unwrap(),
+        );
+        let failure = |report: &JsonIndex| {
+            let e = paired_shard(&req, report, "v-report").err().unwrap();
+            assert!(!e.is::<Unsupported>());
+            e.to_string()
+        };
+        assert_eq!(failure(&report), "missing or invalid report target field");
+        report
+            .targets
+            .get_mut("Z")
+            .unwrap()
+            .fields
+            .insert("key".into(), json!("x"));
+        assert_eq!(
+            failure(&report),
+            "report shard differs from compiler membership or fingerprint"
+        );
+        report.shards.get_mut("p").unwrap()["members"] = json!(["Root.Leaf", "Z"]);
+        let pairs = json!([
+            [
+                "Root.Leaf",
+                report.targets["Root.Leaf"].text("key").unwrap()
+            ],
+            ["Z", "x"]
+        ]);
+        let expected = key(json!([[SCHEMA, "report"], "b".repeat(40), pairs])).unwrap();
+        report.shards.get_mut("p").unwrap()["fingerprint"] = json!(expected);
+        assert_eq!(failure(&report), "missing paired compiler member");
     }
 }
