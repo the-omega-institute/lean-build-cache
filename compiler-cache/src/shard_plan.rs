@@ -2094,6 +2094,397 @@ fn plan<T: Output>(mut req: Request) -> Published<T> {
     assemble::<T>(&req, sizes, groups, report)
 }
 
+const WRONG_COMPILER: &str = "report requires the compiler publication for this checkout";
+const AMBIGUOUS: &str = "ambiguous compiler shard membership";
+type Owners<'a> = BTreeMap<&'a String, &'a String>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn compiler_for(version:Seq<u8>,source:Seq<u8>)->bool {
+    let prefix="lean-modules-".spec_bytes();
+    let suffix="".spec_bytes();
+    let rest=version.subrange(prefix.len() as int,version.len() as int);
+    &&& source.len()==40
+    &&& forall|i:int|0<=i<source.len() ==> 48<=(#[trigger] source[i])<=57 || 97<=source[i]<=102
+    &&& prefix.len()<=version.len()
+    &&& version.subrange(0,prefix.len() as int)==prefix
+    &&& rest.len()==source.len()+suffix.len()
+    &&& rest.subrange(0,source.len() as int)==source
+    &&& rest.subrange(source.len() as int,rest.len() as int)==suffix
+}
+
+spec fn same_publication(req:&Request,index:&CompilerIndex,source:&String)->bool {
+    &&& req.kind@=="report"@ && req.compiler_keys.deep_view().len()==0
+    &&& index.schema@==SHARD_SCHEMA@
+    &&& match index.kind {Some(k)=>k@=="compiler"@, None=>true}
+    &&& compiler_for(vstd::utf8::encode_utf8(index.version@),vstd::utf8::encode_utf8(source@))
+    &&& vstd::utf8::encode_utf8(index.source@)==vstd::utf8::encode_utf8(source@)
+    &&& vstd::utf8::encode_utf8(index.mathlib@)==vstd::utf8::encode_utf8(req.mathlib@)
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==same_publication(req,index,source)))]
+fn accepts_compiler<T: Ranking>(req: &Request, index: &CompilerIndex, source: &String) -> bool {
+    use crate::publication_policy::addressed_tag;
+    if req.kind.as_str() != "report" || T::length(&req.compiler_keys) != 0
+        || index.schema.as_str() != SHARD_SCHEMA
+    {
+        return false;
+    }
+    let compiler = match &index.kind {
+        None => true,
+        Some(kind) => kind.as_str() == "compiler",
+    };
+    same_compiler(
+        compiler,
+        addressed_tag(index.version.as_str().as_bytes(), source.as_str().as_bytes(), false),
+        index.source.as_str().as_bytes(),
+        source.as_str().as_bytes(),
+        index.mathlib.as_str().as_bytes(),
+        req.mathlib.as_str().as_bytes(),
+    )
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Membership:Output {
+    fn targeted(rows:&BTreeMap<String,Target>,name:&String)->(ok:bool)
+        ensures ok==rows@.contains_key(*name);
+    fn assign<'a>(owners:&mut Owners<'a>,member:&'a String,name:&'a String)->(duplicate:bool)
+        ensures duplicate==old(owners).deep_view().contains_key(member@),
+            final(owners).deep_view()==old(owners).deep_view().insert(member@,name@);
+}
+
+spec fn add_owners(rows:&BTreeMap<String,Target>,group:Name,members:Seq<String>,owners:Map<Name,Name>)
+    ->Check<Map<Name,Name>> decreases members.len()
+{
+    if members.len()==0 {Ok(owners)}
+    else if !rows@.contains_key(members[0]) {add_owners(rows,group,members.drop_first(),owners)}
+    else if owners.contains_key(members[0]@) {Err(AMBIGUOUS)}
+    else {add_owners(rows,group,members.drop_first(),owners.insert(members[0]@,group))}
+}
+
+spec fn indexed_owners(rows:&BTreeMap<String,Target>,groups:Entries<CompilerShard>,owners:Map<Name,Name>)
+    ->Check<Map<Name,Name>> decreases groups.len()
+{
+    if groups.len()==0 {Ok(owners)}
+    else {
+        match add_owners(rows,groups[0].0@,groups[0].1.members@,owners) {
+            Err(e)=>Err(e),
+            Ok(next)=>indexed_owners(rows,groups.drop_first(),next),
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Membership: Output {
+    fn targeted(rows: &BTreeMap<String, Target>, name: &String) -> bool;
+    fn assign<'a>(owners: &mut Owners<'a>, member: &'a String, name: &'a String) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures add_owners(rows,group@,members@,old(owners).deep_view())==match out {
+        Err(e)=>Err(e),Ok(())=>Ok(final(owners).deep_view()),
+    },
+))]
+fn record_owners<'a, T: Membership>(
+    rows: &BTreeMap<String, Target>,
+    group: &'a String,
+    members: &'a [String],
+    owners: &mut Owners<'a>,
+) -> Check<()> {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(members@.skip(0),members@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(),
+            add_owners(rows,group@,members@.skip(i as int),owners.deep_view())==
+                add_owners(rows,group@,members@,old(owners).deep_view()),
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let tail=members@.skip(i as int);
+            assert(tail[0]==members@[i as int]);
+            assert(tail.drop_first()==members@.skip(i+1));
+        }
+        let member = &members[i];
+        if T::targeted(rows, member) && T::assign(owners, member, group) {
+            return Err(AMBIGUOUS);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures indexed_owners(&req.targets,T::entries(&index.shards),Map::empty())==match out {
+        Err(e)=>Err(e),Ok(map)=>Ok(map.deep_view()),
+    },
+))]
+fn ownership<'a, T: Membership>(req: &Request, index: &'a CompilerIndex) -> Check<Owners<'a>> {
+    let mut owners = Owners::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(owners);
+        vstd::assert_maps_equal!(owners.deep_view(),Map::<Name,Name>::empty());
+    }
+    let mut it = T::iter(&index.shards);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant indexed_owners(&req.targets,it.remaining(),owners.deep_view())==
+            indexed_owners(&req.targets,T::entries(&index.shards),Map::empty()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some((name, shard)) = it.next() else { return Ok(owners) };
+        record_owners::<T>(&req.targets, name, &shard.members, &mut owners)?;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Reports:Membership {
+    fn published<'a>(rows:&'a BTreeMap<String,CompilerTarget>,name:&String)->(out:Option<&'a CompilerTarget>)
+        ensures out==if rows@.contains_key(*name) {Some(&rows@[*name])} else {None};
+    fn owner<'a>(rows:&Owners<'a>,name:&String)->(out:Option<&'a String>)
+        ensures match out {
+            Some(s)=>rows.deep_view().contains_key(name@) && rows.deep_view()[name@]==s@,
+            None=>!rows.deep_view().contains_key(name@),
+        };
+    spec fn different(name:Name)->Self::Fault;
+    fn mismatch(name:&String)->(e:Self::Fault) ensures e==Self::different(name@);
+    fn same(saved:&Groups,groups:&Groups)->(eq:bool) ensures eq==(saved.deep_view()==groups.deep_view());
+    fn asset<'a>(index:&'a CompilerIndex,name:&String)->(out:Option<&'a String>)
+        ensures out==if index.shards@.contains_key(*name) {Some(&index.shards@[*name].key)} else {None};
+    fn bind(keys:&mut BTreeMap<String,String>,name:&String,key:&String)
+        ensures final(keys).deep_view()==old(keys).deep_view().insert(name@,key@);
+    spec fn versioned(value:Self::Value,tag:Name)->Self::Value;
+    fn tag(value:Self::Value,version:String)->(out:Self::Value)
+        ensures out==Self::versioned(value,version@);
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Reports: Membership {
+    fn published<'a>(rows: &'a BTreeMap<String, CompilerTarget>, name: &String) -> Option<&'a CompilerTarget>;
+    fn owner<'a>(rows: &Owners<'a>, name: &String) -> Option<&'a String>;
+    fn mismatch(name: &String) -> Self::Fault;
+    fn same(saved: &Groups, groups: &Groups) -> bool;
+    fn asset<'a>(index: &'a CompilerIndex, name: &String) -> Option<&'a String>;
+    fn bind(keys: &mut BTreeMap<String, String>, name: &String, key: &String);
+    fn tag(value: Self::Value, version: String) -> Self::Value;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn encoded_name(s:&String)->Seq<u8> {vstd::utf8::encode_utf8(s@)}
+
+spec fn target_owner<T:Reports>(index:&CompilerIndex,owners:Map<Name,Name>,name:&String,row:&Target)
+    ->Result<Name,T::Fault>
+{
+    if !index.targets@.contains_key(*name) {Err(T::error("missing compiler target"@))}
+    else if !owners.contains_key(name@) {Err(T::error("missing compiler shard member"@))}
+    else {
+        let target=index.targets@[*name];
+        let prior=match target.compiler_input {Some(s)=>s,None=>target.key};
+        let group=owners[name@];
+        match row.compiler_input {
+            None=>Err(T::error("missing compiler input"@)),
+            Some(input)=>if encoded_name(&input).len()>0 && encoded_name(&input)==encoded_name(&prior)
+                && encoded_name(&target.shard)==vstd::utf8::encode_utf8(group) {
+                Ok(group)
+            } else {Err(T::different(name@))},
+        }
+    }
+}
+
+spec fn report_layout<T:Reports>(index:&CompilerIndex,owners:Map<Name,Name>,targets:Entries<Target>,groups:Layout)
+    ->Result<Layout,T::Fault> decreases targets.len()
+{
+    if targets.len()==0 {Ok(groups)}
+    else {
+        let (name,row)=targets[0];
+        match target_owner::<T>(index,owners,name,row) {
+            Err(e)=>Err(e),
+            Ok(group)=>report_layout::<T>(index,owners,targets.drop_first(),appended(groups,group,name@)),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures target_owner::<T>(index,owners.deep_view(),name,row)==match out {
+        Ok(group)=>Ok(group@),Err(e)=>Err(e),
+    },
+))]
+fn report_owner<'a, T: Reports>(
+    index: &CompilerIndex, owners: &Owners<'a>, name: &String, row: &Target,
+) -> Result<&'a String, T::Fault> {
+    let Some(published) = T::published(&index.targets, name) else {
+        return Err(T::invalid("missing compiler target"));
+    };
+    let Some(owner) = T::owner(owners, name) else {
+        return Err(T::invalid("missing compiler shard member"));
+    };
+    let Some(input) = &row.compiler_input else {
+        return Err(T::invalid("missing compiler input"));
+    };
+    let prior = match &published.compiler_input {
+        Some(s) => s,
+        None => &published.key,
+    };
+    if !report_member(
+        input.as_str().as_bytes(), prior.as_str().as_bytes(),
+        published.shard.as_str().as_bytes(), owner.as_str().as_bytes(),
+    ) {
+        return Err(T::mismatch(name));
+    }
+    Ok(owner)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures report_layout::<T>(index,owners.deep_view(),T::entries(&req.targets),Map::empty())==
+        match out {Ok(groups)=>Ok(groups.deep_view()),Err(e)=>Err(e)},
+))]
+fn report_groups<T: Reports>(req: &Request, index: &CompilerIndex, owners: &Owners)
+    -> Result<Groups, T::Fault>
+{
+    let mut groups = T::empty();
+    let mut it = T::iter(&req.targets);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant report_layout::<T>(index,owners.deep_view(),it.remaining(),groups.deep_view())==
+            report_layout::<T>(index,owners.deep_view(),T::entries(&req.targets),Map::empty()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some((name, row)) = it.next() else { return Ok(groups) };
+        let owner = report_owner::<T>(index, owners, name, row)?;
+        T::append(&mut groups, owner, name);
+    }
+}
+
+const SAVED_LAYOUT: &str = "saved report layout differs from compiler groups";
+const NO_SHARD_KEY: &str = "missing compiler shard key";
+type Keys = BTreeMap<String, String>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn assigned_keys(index:&CompilerIndex,it:Entries<Vec<String>>,keys:Map<Name,Name>)->Check<Map<Name,Name>>
+    decreases it.len()
+{
+    if it.len()==0 {Ok(keys)}
+    else {
+        let name=it[0].0;
+        if !index.shards@.contains_key(*name) || index.shards@[*name].key@.len()==0 {
+            Err(NO_SHARD_KEY)
+        } else {
+            assigned_keys(index,it.drop_first(),keys.insert(name@,index.shards@[*name].key@))
+        }
+    }
+}
+
+spec fn report_keys<T:Reports>(index:&CompilerIndex,saved:&Option<Groups>,groups:&Groups,keys:Map<Name,Name>)
+    ->Check<Map<Name,Name>>
+{
+    if saved matches Some(prior) && prior.deep_view()!=groups.deep_view() {Err(SAVED_LAYOUT)}
+    else {assigned_keys(index,T::entries(groups),keys)}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures report_keys::<T>(index,saved,groups,old(keys).deep_view())==
+        match out {Ok(())=>Ok(final(keys).deep_view()),Err(e)=>Err(e)},
+))]
+fn match_keys<T: Reports>(
+    index: &CompilerIndex, saved: &Option<Groups>, groups: &Groups, keys: &mut Keys,
+) -> Check<()> {
+    if let Some(prior) = saved {
+        if !T::same(prior, groups) {
+            return Err(SAVED_LAYOUT);
+        }
+    }
+    let mut it = T::iter(groups);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant assigned_keys(index,it.remaining(),keys.deep_view())==
+            report_keys::<T>(index,saved,groups,old(keys).deep_view()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some((name, _)) = it.next() else { return Ok(()) };
+        let Some(key) = T::asset(index, name) else { return Err(NO_SHARD_KEY) };
+        if key.as_str().is_empty() {
+            return Err(NO_SHARD_KEY);
+        }
+        T::bind(keys, name, key);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn target_groups<T:Reports>(req:&Request,index:&CompilerIndex,source:&String)->Result<Layout,T::Fault> {
+    if !same_publication(req,index,source) {Err(T::error(WRONG_COMPILER@))}
+    else {
+        match indexed_owners(&req.targets,T::entries(&index.shards),Map::empty()) {
+            Err(e)=>Err(T::error(e@)),
+            Ok(owners)=>report_layout::<T>(index,owners,T::entries(&req.targets),Map::empty()),
+        }
+    }
+}
+
+spec fn stamped<T:Reports>(req:Request,version:Name,out:Published<T>)->bool {
+    exists|result:Published<T>| #[trigger] planned::<T>(req,result) &&
+        out==match result {
+            Err(e)=>Err(e),
+            Ok(v)=>Ok(T::versioned(v,version)),
+        }
+}
+
+spec fn generated<T:Reports>(req:Request,index:&CompilerIndex,groups:Groups,out:Published<T>)->bool {
+    match report_keys::<T>(index,&req.groups,&groups,req.compiler_keys.deep_view()) {
+        Err(e)=>out==Err::<T::Value,T::Fault>(T::error(e@)),
+        Ok(keys)=>exists|k:Keys| #[trigger] k.deep_view()==keys &&
+            stamped::<T>(Request{groups:Some(groups),compiler_keys:k,..req},index.version@,out),
+    }
+}
+
+spec fn report_result<T:Reports>(input:ReportRequest,out:Published<T>)->bool {
+    let index=&input.compiler_index;
+    match target_groups::<T>(&input.request,index,&input.source) {
+        Err(e)=>out==Err::<T::Value,T::Fault>(e),
+        Ok(layout)=>exists|g:Groups| #[trigger] g.deep_view()==layout &&
+            generated::<T>(input.request,index,g,out),
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures target_groups::<T>(req,index,source)==match out {Ok(g)=>Ok(g.deep_view()),Err(e)=>Err(e)},
+))]
+fn select_report<T: Reports>(req: &Request, index: &CompilerIndex, source: &String)
+    -> Result<Groups, T::Fault>
+{
+    if !accepts_compiler::<T>(req, index, source) {
+        return Err(T::invalid(WRONG_COMPILER));
+    }
+    let owners = match ownership::<T>(req, index) {
+        Err(e) => return Err(T::invalid(e)),
+        Ok(owners) => owners,
+    };
+    report_groups::<T>(req, index, &owners)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures report_result::<T>(input,out)))]
+fn report_plan<T: Reports>(input: ReportRequest) -> Published<T> {
+    let ReportRequest { source, compiler_index: index, request: mut req } = input;
+    let groups = select_report::<T>(&req, &index, &source)?;
+    if let Err(e) = match_keys::<T>(&index, &req.groups, &groups, &mut req.compiler_keys) {
+        return Err(T::invalid(e));
+    }
+    req.groups = Some(groups);
+    let value = plan::<T>(req)?;
+    Ok(T::tag(value, index.version))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2831,82 +3222,195 @@ pub mod runtime {
         Ok(json!(cold::<Native, Value>(owner, members, capacity)?))
     }
 
-    pub(crate) fn bind_report(request: Value) -> Result<Value> {
-        report_plan(serde_json::from_value(request)?)
+    impl Membership for Native {
+        // verus-boundary 0d7f3102429383e13586d7dff2bf3ea466a439bd9e1dbd6917a52a1720e888bd Query the current target map by the original member string.
+        fn targeted(rows: &BTreeMap<String, Target>, name: &String) -> bool {
+            rows.contains_key(name)
+        }
+
+        // verus-boundary abba1373289ec48897c0e88bfef4b7d6246a3e511e2d366bf49ffd9050310a25 Insert the borrowed member and owner into the ordered map and return prior presence.
+        fn assign<'a>(owners: &mut Owners<'a>, member: &'a String, name: &'a String) -> bool {
+            owners.insert(member, name).is_some()
+        }
     }
 
-    fn report_plan(input: ReportRequest) -> Result<Value> {
-        use crate::publication_policy::addressed_tag;
-        let ReportRequest {
-            source,
-            compiler_index: index,
-            request: mut req,
-        } = input;
-        if req.kind != "report"
-            || !req.compiler_keys.is_empty()
-            || index.schema != "lean-module-shards-v1"
-            || !same_compiler(
-                index.kind.as_deref().unwrap_or("compiler") == "compiler",
-                addressed_tag(index.version.as_bytes(), source.as_bytes(), false),
-                index.source.as_bytes(),
-                source.as_bytes(),
-                index.mathlib.as_bytes(),
-                req.mathlib.as_bytes(),
-            )
-        {
-            return Err("report requires the compiler publication for this checkout".into());
-        }
-        let mut ownership = BTreeMap::new();
-        for (name, shard) in &index.shards {
-            for member in &shard.members {
-                if req.targets.contains_key(member) && ownership.insert(member, name).is_some() {
-                    return Err("ambiguous compiler shard membership".into());
-                }
+    #[cfg(test)]
+    fn report_request() -> Value {
+        let source = "a".repeat(40);
+        json!({
+            "kind":"report","source":source,"mathlib":"math","mathlib_version":"v",
+            "workers":2,"capacity":32,
+            "targets":{"A":{"key":"a1","compiler_input":"input-a"},"B":{"key":"b2","compiler_input":"input-b"}},
+            "compiler_index":{
+                "source":source,"schema":"lean-module-shards-v1","version":format!("lean-modules-{source}"),"mathlib":"math",
+                "targets":{"A":{"key":"input-a","shard":"G"},"B":{"key":"old","compiler_input":"input-b","shard":"G"}},
+                "shards":{"G":{"members":["B","A","Other"],"key":"base"},"H":{"members":["Other"],"key":""}}
             }
+        })
+    }
+
+    #[test]
+    fn report_accepts_only_the_exact_compiler_and_keeps_historical_key_fallback() -> Result<()> {
+        let mut req = report_request();
+        let bound = bind_report(req.clone())?;
+        assert_eq!(bound["compiler_version"],req["compiler_index"]["version"]);
+        assert_eq!(bound["lanes"],json!([["G"]]));
+        assert_eq!(bound["shards"]["G"]["members"],json!(["A","B"]));
+        assert_eq!(bound["shards"]["G"]["key"],"base-report");
+        req["compiler_index"]["kind"] = json!("compiler");
+        assert_eq!(bind_report(req.clone())?, bound);
+        for (field, value) in [
+            ("kind", json!("report")), ("schema", json!("legacy")),
+            ("source", json!("b".repeat(40))), ("mathlib", json!("other")),
+            ("version",json!(format!("lean-modules-{}-report","a".repeat(40)))),
+        ] {
+            let mut bad = req.clone();
+            bad["compiler_index"][field] = value;
+            assert_eq!(bind_report(bad).unwrap_err().to_string(),
+                       "report requires the compiler publication for this checkout", "{field}");
         }
-        let mut groups = Groups::new();
-        for (name, row) in &req.targets {
-            let published = index.targets.get(name).ok_or("missing compiler target")?;
-            let owner = *ownership.get(name).ok_or("missing compiler shard member")?;
-            if !report_member(
-                row.compiler_input
-                    .as_deref()
-                    .ok_or("missing compiler input")?
-                    .as_bytes(),
-                published
-                    .compiler_input
-                    .as_ref()
-                    .unwrap_or(&published.key)
-                    .as_bytes(),
-                published.shard.as_bytes(),
-                owner.as_bytes(),
-            ) {
-                return Err(
-                    format!("compiler publication differs from report target {name}").into(),
-                );
-            }
-            groups.entry(owner.clone()).or_default().push(name.clone());
+        req["compiler_keys"] = json!({"G":"base"});
+        assert_eq!(bind_report(req).unwrap_err().to_string(),
+                   "report requires the compiler publication for this checkout");
+        Ok(())
+    }
+
+    #[test]
+    fn report_rejects_duplicate_selected_members_before_missing_targets() {
+        let mut req = report_request();
+        req["compiler_index"]["targets"] = json!({});
+        let error = |v: &Value| bind_report(v.clone()).unwrap_err().to_string();
+        for names in [json!(["A","A"]),json!(["A","B","B"])] {
+            req["compiler_index"]["shards"]["G"]["members"] = names;
+            assert_eq!(error(&req),"ambiguous compiler shard membership");
         }
-        if req.groups.as_ref().is_some_and(|saved| saved != &groups) {
-            return Err("saved report layout differs from compiler groups".into());
+        req["compiler_index"]["shards"]["G"]["members"] = json!(["A","B"]);
+        req["compiler_index"]["shards"]["H"]["members"] = json!(["A"]);
+        assert_eq!(error(&req),"ambiguous compiler shard membership");
+        req["compiler_index"]["shards"] = json!({});
+        assert_eq!(error(&req),"missing compiler target");
+    }
+
+    #[test]
+    fn report_checks_owner_then_input_and_only_then_the_saved_layout_and_keys() {
+        let mut req = report_request();
+        let error = |v: &Value| bind_report(v.clone()).unwrap_err().to_string();
+        req["groups"] = json!({"G":["B","A"]});
+        req["compiler_index"]["shards"]["G"]["key"] = json!("");
+        req["compiler_index"]["shards"]["G"]["members"] = json!(["B"]);
+        req["targets"]["A"]["compiler_input"] = Value::Null;
+        assert_eq!(error(&req),"missing compiler shard member");
+        req["compiler_index"]["shards"]["G"]["members"] = json!(["B","A"]);
+        assert_eq!(error(&req),"missing compiler input");
+        req["targets"]["A"]["compiler_input"] = json!("");
+        assert_eq!(error(&req),"compiler publication differs from report target A");
+        req["targets"]["A"]["compiler_input"] = json!("input-a");
+        req["compiler_index"]["targets"]["B"]["shard"] = json!("H");
+        assert_eq!(error(&req),"compiler publication differs from report target B");
+        req["compiler_index"]["targets"]["B"]["shard"] = json!("G");
+        assert_eq!(error(&req),"saved report layout differs from compiler groups");
+        req["groups"] = json!({"G":["A","B"]});
+        assert_eq!(error(&req),"missing compiler shard key");
+    }
+
+    impl Reports for Native {
+        // verus-boundary dd5c60dc08f0c28a185d38f8656ca470c59ca0dd228ec1bb5bfc1aa9a956cbc1 Look up the published target by name without coercing absent rows.
+        fn published<'a>(rows: &'a BTreeMap<String, CompilerTarget>, name: &String) -> Option<&'a CompilerTarget> {
+            rows.get(name)
         }
-        for name in groups.keys() {
-            let key = &index.shards[name].key;
-            if key.is_empty() {
-                return Err("missing compiler shard key".into());
-            }
-            req.compiler_keys.insert(name.clone(), key.clone());
+
+        // verus-boundary 6694aceae227d724bafb4ed9b7c99c533f6d219c55ce486a4d0fae08694312f2 Copy the optional borrowed group name from the ordered membership map.
+        fn owner<'a>(rows: &Owners<'a>, name: &String) -> Option<&'a String> {
+            rows.get(name).copied()
         }
-        req.groups = Some(groups);
-        let mut value = plan::<Native>(req)?;
-        value["compiler_version"] = Value::String(index.version);
-        Ok(value)
+
+        // verus-boundary 8b4065fc0a8f51bc57a4855b6c75a80c92b2ea783efb253713b8c37df5009a76 Format the original target-specific mismatch diagnostic with its exact name.
+        fn mismatch(name: &String) -> Self::Fault {
+            format!("compiler publication differs from report target {name}").into()
+        }
+
+        // verus-boundary f8c575992bcc063a4c899fcd74b3d2b22df1e5561362ad36f7d4e4413dd0c4a8 Compare native ordered maps including the saved member vector order.
+        fn same(saved: &Groups, groups: &Groups) -> bool {
+            saved == groups
+        }
+
+        // verus-boundary a1f3650420c8f68bfbd840ed2a301648c8eec702fdcd13bcb7d16f0ff29f5b5e Borrow the corresponding shard key using a native ordered map lookup.
+        fn asset<'a>(index: &'a CompilerIndex, name: &String) -> Option<&'a String> {
+            index.shards.get(name).map(|row| &row.key)
+        }
+
+        // verus-boundary 40c613f27e44175caf60e8832309c30fa8a6a1176a67e850a28c878c47e0a89f Copy the group and key into the compiler key map.
+        fn bind(keys: &mut BTreeMap<String, String>, name: &String, key: &String) {
+            keys.insert(name.clone(), key.clone());
+        }
+
+        // verus-boundary d404b1c039b5f130f5d97cc38c94aa2a0c3ca4908abdc5bfb4dfbc681851f49b Set the original compiler_version JSON field from the supplied version string.
+        fn tag(mut value: Value, version: String) -> Value {
+            value["compiler_version"] = Value::String(version);
+            value
+        }
+    }
+
+    #[test]
+    fn report_distinguishes_empty_compiler_input_from_absent_and_ignores_unselected_rows() -> Result<()> {
+        let mut req = report_request();
+        req["compiler_index"]["targets"]["A"]["compiler_input"] = json!("");
+        assert_eq!(bind_report(req.clone()).unwrap_err().to_string(),
+                   "compiler publication differs from report target A");
+        req["compiler_index"]["targets"]["A"]["compiler_input"] = Value::Null;
+        req["targets"].as_object_mut().unwrap().remove("B");
+        req["compiler_index"]["shards"]["H"]["members"] = json!(["B","B","Other"]);
+        req["groups"] = json!({"G":["A"]});
+        let out = bind_report(req)?;
+        assert_eq!(out["shards"]["G"]["members"],json!(["A"]));
+        assert!(out["shards"].get("H").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn report_forwards_the_saved_layout_and_runs_planner_after_all_key_checks() -> Result<()> {
+        let mut req = report_request();
+        req["compiler_index"]["shards"]["G"]["members"] = json!(["A"]);
+        req["compiler_index"]["shards"]["H"]["members"] = json!(["B"]);
+        req["compiler_index"]["targets"]["B"]["shard"] = json!("H");
+        req["groups"] = json!({"G":["A"],"H":["B"]});
+        req["confirmed"] = json!(["G"]);
+        req["workers"] = json!(0);
+        assert_eq!(bind_report(req.clone()).unwrap_err().to_string(),"missing compiler shard key");
+        req["compiler_index"]["shards"]["H"]["key"] = json!("second");
+        assert_eq!(bind_report(req.clone()).unwrap_err().to_string(),"invalid planning limits");
+        req["workers"] = json!(4);
+        let out = bind_report(req)?;
+        assert_eq!(out["lanes"],json!([["H"]]));
+        assert_eq!(out["shards"]["G"]["asset"],"base-report");
+        assert_eq!(out["shards"]["H"]["asset"],"second-report");
+        Ok(())
+    }
+
+    #[test]
+    fn report_decodes_before_validation_and_checks_each_target_in_key_order() {
+        let mut req = report_request();
+        req["kind"] = json!("compiler");
+        req["compiler_index"]["targets"]["B"]["key"] = Value::Null;
+        assert!(bind_report(req).unwrap_err().is::<serde_json::Error>());
+        let mut req = report_request();
+        req["compiler_index"]["targets"].as_object_mut().unwrap().remove("B");
+        req["targets"]["A"]["compiler_input"] = json!("mismatch");
+        assert_eq!(bind_report(req.clone()).unwrap_err().to_string(),
+                   "compiler publication differs from report target A");
+        req["targets"]["A"]["compiler_input"] = json!("input-a");
+        assert_eq!(bind_report(req).unwrap_err().to_string(),"missing compiler target");
+    }
+
+    // verus-boundary faddc074063afc103a479959ebefaac7975f37f3d94942d7e925f877de1ab8d4 Deserialize the original report request and forward it to the verified report planner.
+    pub(crate) fn bind_report(request: Value) -> Result<Value> {
+        report_plan::<Native>(serde_json::from_value(request)?)
     }
 
     pub fn run(file: &OsStr, bind_report: bool) -> ExitCode {
         match fs::read(file).map_err(Into::into).and_then(|data| {
             if bind_report {
-                report_plan(serde_json::from_slice(&data)?)
+                report_plan::<Native>(serde_json::from_slice(&data)?)
             } else {
                 plan::<Native>(serde_json::from_slice(&data)?)
             }
