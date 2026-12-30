@@ -664,10 +664,11 @@ trait Query<V:Graph>:Sized{
     fn execute(&mut self,args:&[&str])->(r:Result<Reply,V::Error>)
         ensures (*final(self),r)==old(self).sent(argv(args@));
 }
-spec fn graphql(owner:Name,name:Name,prefix:Name,cursor:Option<&str>)->Seq<Name>{
+spec fn arg_value(c:Option<&str>)->Option<Name>{match c{None=>None,Some(s)=>Some(s@)}}
+spec fn graphql(owner:Name,name:Name,prefix:Name,cursor:Option<Name>)->Seq<Name>{
     let args=seq!["api"@,"graphql"@,"-f"@,("query"@+"="@)+QUERY@,"-f"@,("owner"@+"="@)+owner,
         "-f"@,("name"@+"="@)+name,"-f"@,("prefix"@+"="@)+prefix];
-    match cursor{None=>args,Some(c)=>args.push("-f"@).push(("cursor"@+"="@)+c@)}
+    match cursor{None=>args,Some(c)=>args.push("-f"@).push(("cursor"@+"="@)+c)}
 }
 spec fn listed_page<V:Graph>(r:Result<Reply,V::Error>)->Result<V,V::Error>{
     match r{
@@ -686,7 +687,7 @@ spec fn listed_page<V:Graph>(r:Result<Reply,V::Error>)->Result<V,V::Error>{
         }}
     }
 }
-spec fn queried<V:Graph,Q:Query<V>>(q:Q,repo:&str,p:Name,cursor:Option<&str>)->(Q,Result<V,V::Error>){
+spec fn queried<V:Graph,Q:Query<V>>(q:Q,repo:&str,p:Name,cursor:Option<Name>)->(Q,Result<V,V::Error>){
     match V::parts(repo){
         None=>(q,Err(V::reason(BAD_REPOSITORY@))),
         Some((owner,name))=>{
@@ -711,7 +712,7 @@ trait Query<V: Graph>: Sized {
     fn execute(&mut self, args: &[&str]) -> Result<Reply, V::Error>;
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    (*final(q),out)==queried::<V,Q>(*old(q),repo,prefix@,cursor),
+    (*final(q),out)==queried::<V,Q>(*old(q),repo,prefix@,arg_value(cursor)),
 ))]
 fn page<V: Graph, Q: Query<V>>(
     q: &mut Q,
@@ -744,7 +745,7 @@ fn page<V: Graph, Q: Query<V>>(
         args.push(after.as_str());
     }
     #[cfg(verus_keep_ghost)]
-    proof! {vstd::assert_seqs_equal!(argv(args@),graphql(owner@,name@,prefix@,cursor));}
+    proof! {vstd::assert_seqs_equal!(argv(args@),graphql(owner@,name@,prefix@,arg_value(cursor)));}
     let out = q.execute(&args)?;
     if !out.success {
         return Err(V::error(LIST_FAILED));
@@ -914,19 +915,143 @@ where
     Ok(found)
 }
 
+type Seen = std::collections::BTreeSet<String>;
+const NO_PAGE: &str = "missing pagination";
+const NO_CURSOR: &str = "missing cursor";
+const REPEAT: &str = "repeated checkpoint cursor";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Pages:Graph{
+    spec fn seen(v:&Seen)->Set<Name>;
+    fn start()->(s:Seen) ensures Self::seen(&s)==Set::empty();
+    fn remember(s:&mut Seen,c:&str)->(fresh:bool)
+        ensures fresh== !Self::seen(old(s)).contains(c@),
+            Self::seen(final(s))==Self::seen(old(s)).insert(c@),
+            Self::seen(final(s)).len()<=usize::MAX,
+            fresh==>Self::seen(final(s)).len()==Self::seen(old(s)).len()+1;
+    fn no_keys(keys:&Wanted)->(empty:bool) ensures empty==(Self::members(keys)==Set::empty());
+}
+spec fn pending_page<V:Pages>(refs:V,seen:Set<Name>)->Result<Option<Name>,V::Error>{
+    let info=refs.field("pageInfo"@);
+    match info.field("hasNextPage"@).boolean(){
+        None=>Err(V::reason(NO_PAGE@)),
+        Some(false)=>Ok(None),
+        Some(true)=>match info.field("endCursor"@).string(){
+            Some(c) if c@.len()>0=>if seen.contains(c@){Err(V::reason(REPEAT@))}else{Ok(Some(c@))},
+            _=>Err(V::reason(NO_CURSOR@)),
+        },
+    }
+}
+spec fn current(x:Option<String>)->Option<Name>{match x{Some(s)=>Some(s@),None=>None}}
+// Each continued page added a distinct key to the native set. The extra
+// position covers the terminal page. No request count is imposed at runtime.
+spec fn traversal<S:History,D:Download<S>,Q:Query<S::Item>>(
+    s:S,d:D,q:Q,repo:&str,p:Name,w:Set<Name>,cursor:Option<Name>,seen:Set<Name>,prior:Seq<S::Item>,left:int,
+)->Option<(S,D,Q,Result<Seq<S::Item>,S::Fault>)> where S::Item:Pages
+    decreases left
+{
+    if left<=0{None}
+    else if w==Set::empty(){Some((s,d,q,Ok(prior)))}
+    else{
+        let (next,r)=queried::<S::Item,Q>(q,repo,p,cursor);
+        match r{
+            Err(e)=>Some((s,d,next,Err(e))),
+            Ok(refs)=>match refs.field("nodes"@).array(){
+                None=>Some((s,d,next,Err(S::Item::reason(NO_NODES@)))),
+                Some(nodes)=>{
+                    let (after,reader,result)=collected(s,d,p,w,nodes,prior);
+                    match result{
+                        Err(e)=>Some((after,reader,next,Err(e))),
+                        Ok(found)=>match pending_page(refs,seen){
+                            Err(e)=>Some((after,reader,next,Err(e))),
+                            Ok(None)=>Some((after,reader,next,Ok(found))),
+                            Ok(Some(c))=>traversal(after,reader,next,repo,p,w,Some(c),seen.insert(c),found,left-1),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Pages: Graph {
+    fn start() -> Seen;
+    fn remember(s: &mut Seen, c: &str) -> bool;
+    fn no_keys(keys: &Wanted) -> bool;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (match out{Err(e)=>Err(e),Ok(x)=>Ok(current(x))})==pending_page(*refs,V::seen(old(seen))),
+    match out{Ok(Some(c))=>V::seen(final(seen))==V::seen(old(seen)).insert(c@)
+        && V::seen(final(seen)).len()==V::seen(old(seen)).len()+1 && V::seen(final(seen)).len()<=usize::MAX,_=>true},
+))]
+fn next_page<V: Pages>(refs: &V, seen: &mut Seen) -> Result<Option<String>, V::Error> {
+    let info = refs.at("pageInfo");
+    let Some(next) = info.at("hasNextPage").flag() else {
+        return Err(V::error(NO_PAGE));
+    };
+    if !next {
+        return Ok(None);
+    }
+    let Some(after) = info.at("endCursor").text() else {
+        return Err(V::error(NO_CURSOR));
+    };
+    if after.is_empty() {
+        return Err(V::error(NO_CURSOR));
+    }
+    if !V::remember(seen, after) {
+        return Err(V::error(REPEAT));
+    }
+    Ok(Some(V::owned(after)))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    Some((*final(s),*final(d),*final(q),match out{Ok(v)=>Ok(v@),Err(e)=>Err(e)}))
+        ==traversal(*old(s),*old(d),*old(q),repo,prefix@,S::Item::members(wanted),None,Set::empty(),Seq::empty(),usize::MAX+1),
+))]
+fn scan<S: History, D: Download<S>, Q: Query<S::Item>>(
+    s: &mut S,
+    d: &mut D,
+    q: &mut Q,
+    repo: &str,
+    prefix: &str,
+    wanted: &Wanted,
+) -> Result<Vec<S::Item>, S::Fault>
+where
+    S::Item: Pages,
+{
+    let mut snapshots = Vec::new();
+    if S::Item::no_keys(wanted) {
+        return Ok(snapshots);
+    }
+    let mut cursor = None::<String>;
+    let mut seen = S::Item::start();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant S::Item::members(wanted)!=Set::empty(), S::Item::seen(&seen).len()<=usize::MAX,
+            traversal(*s,*d,*q,repo,prefix@,S::Item::members(wanted),current(cursor),S::Item::seen(&seen),snapshots@,usize::MAX+1-S::Item::seen(&seen).len())
+            ==traversal(*old(s),*old(d),*old(q),repo,prefix@,S::Item::members(wanted),None,Set::empty(),Seq::empty(),usize::MAX+1),
+        decreases usize::MAX-S::Item::seen(&seen).len(),
+    ))]
+    loop {
+        let after = match &cursor {
+            Some(c) => Some(c.as_str()),
+            None => None,
+        };
+        let refs = page::<S::Item, Q>(q, repo, prefix, after)?;
+        snapshots = collect_nodes(s, d, prefix, wanted, &refs, snapshots)?;
+        let Some(next) = next_page(&refs, &mut seen)? else {
+            return Ok(snapshots);
+        };
+        cursor = Some(next);
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
     use crate::module_promotion::runtime::{api, gh, optional};
 
     use serde_json::{Value, json};
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        error::Error,
-        ffi::OsStr,
-        fs,
-        process::ExitCode,
-    };
+    use std::{collections::BTreeMap, error::Error, ffi::OsStr, fs, process::ExitCode};
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
     impl Metadata for Value {
         type Error = Box<dyn Error>;
@@ -1168,6 +1293,20 @@ pub(crate) mod runtime {
             format!("lean-checkpoint-v1-{domain}-")
         }
     }
+    impl Pages for Value {
+        // verus-boundary 93e3ffcd80b02ec7ea21c2a2adeac3757857a486017e2a2df2508eae8e95ca2d Create the native empty set of pagination cursors.
+        fn start() -> Seen {
+            Seen::new()
+        }
+        // verus-boundary 5a5435aa832d75a30a0904b6afdaca6c2eaf37da0f26a818897dbcaf8af35400 Use native BTreeSet insertion and its fresh-key flag, assuming representable cardinality after insertion.
+        fn remember(s: &mut Seen, c: &str) -> bool {
+            s.insert(c.to_owned())
+        }
+        // verus-boundary 377fcd18a46a526a571935ba61765d5696fc7a9ece4b27df0742d148d447125d Observe native emptiness of the requested key set.
+        fn no_keys(keys: &Wanted) -> bool {
+            keys.is_empty()
+        }
+    }
     pub(crate) fn discover(mut req: Value) -> Result<Value> {
         let (prefix, wanted) = request(&req)?;
         let mut remote = Remote {
@@ -1175,39 +1314,14 @@ pub(crate) mod runtime {
             runs: BTreeMap::new(),
             get: optional,
         };
-        let mut snapshots = Vec::new();
-        if !wanted.is_empty() {
-            let mut cursor = None::<String>;
-            let mut seen = BTreeSet::new();
-            loop {
-                let refs: Value = page(
-                    &mut graphql_request,
-                    crate::publication_policy::REPO,
-                    &prefix,
-                    cursor.as_deref(),
-                )?;
-                snapshots = collect_nodes(
-                    &mut remote,
-                    &mut download,
-                    &prefix,
-                    &wanted,
-                    &refs,
-                    snapshots,
-                )?;
-                let info = &refs["pageInfo"];
-                if !info["hasNextPage"].as_bool().ok_or("missing pagination")? {
-                    break;
-                }
-                let after = info["endCursor"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("missing cursor")?;
-                if !seen.insert(after.to_owned()) {
-                    return Err("repeated checkpoint cursor".into());
-                }
-                cursor = Some(after.to_owned());
-            }
-        }
+        let snapshots = scan(
+            &mut remote,
+            &mut download,
+            &mut graphql_request,
+            crate::publication_policy::REPO,
+            &prefix,
+            &wanted,
+        )?;
         req["snapshots"] = Value::Array(snapshots);
         req["confirmed"] = json!({});
         crate::compiler_legacy::runtime::select(serde_json::from_value(req)?, |sizes| {
@@ -1747,6 +1861,98 @@ pub(crate) mod runtime {
                 "receipt failed"
             );
             assert_eq!(calls, 4);
+        }
+        #[test]
+        fn pagination_keeps_node_errors_ahead_of_cursor_errors_and_rejects_repeats() {
+            let mut s = remote(|_| panic!("unexpected bucket read"));
+            let mut d =
+                |_: &str, _: &str, _: &str| -> Result<Reply> { panic!("unexpected download") };
+            let keys = Wanted::from(["wanted"]);
+            let mut seen = Vec::new();
+            let mut q = |args: &[&str]| {
+                seen.push(args.last().unwrap().to_string());
+                Ok(reply(&refs_page(json!([]), true)))
+            };
+            assert!(
+                scan(&mut s, &mut d, &mut q, "a/b", "p-", &Wanted::new())
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                scan(&mut s, &mut d, &mut q, "a/b", "p-", &keys)
+                    .unwrap_err()
+                    .to_string(),
+                "repeated checkpoint cursor"
+            );
+            assert_eq!(seen, ["prefix=p-", "cursor=more"]);
+            for (refs, expected) in [
+                (json!({}), "missing ref list"),
+                (json!({"nodes":[]}), "missing pagination"),
+                (
+                    json!({"nodes":[],"pageInfo":{"hasNextPage":0}}),
+                    "missing pagination",
+                ),
+                (
+                    json!({"nodes":[],"pageInfo":{"hasNextPage":true}}),
+                    "missing cursor",
+                ),
+                (
+                    json!({"nodes":[],"pageInfo":{"hasNextPage":true,"endCursor":""}}),
+                    "missing cursor",
+                ),
+            ] {
+                let mut q = |_: &[&str]| Ok(reply(&json!({"data":{"repository":{"refs":refs}}})));
+                assert_eq!(
+                    scan(&mut s, &mut d, &mut q, "a/b", "p-", &keys)
+                        .unwrap_err()
+                        .to_string(),
+                    expected
+                );
+            }
+            let (meta, _) = checkpoint();
+            let refs = json!({"nodes":[tag(&meta,"p-")]});
+            let mut q = |_: &[&str]| Ok(reply(&json!({"data":{"repository":{"refs":refs}}})));
+            let mut s = remote(|_| Err("bucket read failed".into()));
+            let keys = Wanted::from([meta["advertised"][0].as_str().unwrap()]);
+            assert_eq!(
+                scan(&mut s, &mut d, &mut q, "a/b", "p-", &keys)
+                    .unwrap_err()
+                    .to_string(),
+                "bucket read failed"
+            );
+        }
+        #[test]
+        fn pagination_reads_all_distinct_cursors_and_ignores_the_last_end_cursor() {
+            let mut s = remote(|_| panic!("unexpected bucket read"));
+            let mut d =
+                |_: &str, _: &str, _: &str| -> Result<Reply> { panic!("unexpected download") };
+            let mut count = 0;
+            let mut q = |args: &[&str]| {
+                if count != 0 {
+                    assert_eq!(args.last().unwrap(), &format!("cursor={count}"));
+                }
+                count += 1;
+                let mut body = refs_page(json!([]), count <= 103);
+                body["data"]["repository"]["refs"]["pageInfo"]["endCursor"] = if count <= 103 {
+                    json!(count.to_string())
+                } else {
+                    Value::Null
+                };
+                Ok(reply(&body))
+            };
+            assert!(
+                scan(
+                    &mut s,
+                    &mut d,
+                    &mut q,
+                    "a/b",
+                    "p-",
+                    &Wanted::from(["wanted"])
+                )
+                .unwrap()
+                .is_empty()
+            );
+            assert_eq!(count, 104);
         }
         #[test]
         fn bucket_preserves_release_and_asset_first_errors() {
