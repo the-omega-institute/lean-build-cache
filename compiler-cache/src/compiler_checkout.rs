@@ -416,6 +416,9 @@ fn start<S: Setup>(s: &mut S, missed: Option<String>) -> Checked<S, Start<S::Dir
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Document:Sized{
+    spec fn object_size(self)->Option<usize>;
+    fn map_len(&self)->(n:Option<usize>) ensures n==self.object_size();
+    fn null_value(&self)->(yes:bool) ensures yes==(*self==Self::absent());
     spec fn member(self,name:Text)->Self;
     spec fn assigned(self,name:Text,value:Self)->Self;
     spec fn string_value(value:Text)->Self;
@@ -455,6 +458,8 @@ spec fn inputs<S:Inputs<V>,V:Document>(s:S)->(S,Checked<S,(V,S::Interface,V)>){
 }
 #[cfg(not(verus_keep_ghost))]
 trait Document: Sized {
+    fn map_len(&self) -> Option<usize>;
+    fn null_value(&self) -> bool;
     fn field(&self, name: &str) -> &Self;
     fn duplicate(&self) -> Self;
     fn put(&mut self, name: &str, value: Self);
@@ -517,6 +522,60 @@ fn lookup<S: Lookup<V>, V: Document>(
     s.discover(req)
 }
 
+const NO_TARGETS: &str = "missing targets";
+const CHECKPOINT_WARNING: &str = "Compiler checkpoints unavailable; continuing with Lake";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait History<V:Document>:Lookup<V>{
+    spec fn warning(self,prefix:Text,e:Self::Fault)->Self;
+    fn warn(&mut self,prefix:&str,e:Self::Fault)
+        ensures *final(self)==old(self).warning(prefix@,e);
+}
+spec fn historical<S:History<V>,V:Document>(s:S,base:V,keys:V,interface:S::Interface,source:Text)->(S,Checked<S,V>){
+    match keys.member("targets"@).object_size(){
+        None=>(s,Err(S::diagnostic(NO_TARGETS@))),
+        Some(count)=>if base==V::absent() && count>0{
+            let (s,r)=observed(s,keys,interface,source);
+            match r{
+                Ok(value)=>(s,Ok(value)),
+                Err(e)=>(s.warning(CHECKPOINT_WARNING@,e),Ok(V::absent())),
+            }
+        }else{(s,Ok(V::absent()))},
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait History<V: Document>: Lookup<V> {
+    fn warn(&mut self, prefix: &str, e: Self::Fault);
+}
+// A successful empty lookup is part of the saved plan. A failed
+// lookup must leave the plan independent of all historical rows.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==historical(*old(s),*base,*keys,*interface,source@)
+))]
+fn history<S: History<V>, V: Document>(
+    s: &mut S,
+    base: &V,
+    keys: &V,
+    interface: &S::Interface,
+    source: &str,
+) -> Checked<S, V> {
+    let has_base = !base.null_value();
+    let Some(count) = keys.field("targets").map_len() else {
+        return Err(S::error(NO_TARGETS));
+    };
+    if !needs_history(has_base, count) {
+        return Ok(V::null());
+    }
+    match lookup(s, keys, interface, source) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            s.warn(CHECKPOINT_WARNING, error);
+            Ok(V::null())
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -567,6 +626,14 @@ pub(crate) mod runtime {
     }
 
     impl Document for Value {
+        // verus-boundary 613dc09c61ffafa49342969dc26d8f31b110fb72d826b149ceb39ae14bb17801 Read the optional native object size without coercing non-object values.
+        fn map_len(&self) -> Option<usize> {
+            self.as_object().map(|m| m.len())
+        }
+        // verus-boundary 1531ccde150c1097f992c28f4f48522c719de9629d30385bdf8c4db1792e958f Query the JSON null tag on the native value.
+        fn null_value(&self) -> bool {
+            self.is_null()
+        }
         // verus-boundary 3807499ad901395041840383a2a50895fe458ee3424b862ddcd5031fcb2ffc93 Use serde_json's borrowed field projection, including its missing-field null.
         fn field(&self, name: &str) -> &Self {
             &self[name]
@@ -615,6 +682,13 @@ pub(crate) mod runtime {
         }
     }
 
+    impl History<Value> for Native {
+        // verus-boundary 18a7caa97b5e02971b61bd18ec3bb309230afb507cad1943bbd55ee17600499f Emit the supplied prefix and the original error on stderr with a single line ending.
+        fn warn(&mut self, prefix: &str, error: Self::Fault) {
+            eprintln!("{prefix}: {error}");
+        }
+    }
+
     fn checkout(missed: Option<String>) -> Result<Value> {
         let Start {
             capacity,
@@ -625,20 +699,7 @@ pub(crate) mod runtime {
             version,
         } = start(&mut Native, missed)?;
         let (mut keys, interface, base) = read_inputs::<_, Value>(&mut Native)?;
-        // A successful empty lookup is part of the saved plan. A failed
-        // lookup must leave the plan independent of all historical rows.
-        let legacy = if needs_history(
-            !base.is_null(),
-            keys["targets"].as_object().ok_or("missing targets")?.len(),
-        ) {
-            let observed = lookup(&mut Native, &keys, &interface, &source);
-            observed.unwrap_or_else(|error| {
-                eprintln!("Compiler checkpoints unavailable; continuing with Lake: {error}");
-                Value::Null
-            })
-        } else {
-            Value::Null
-        };
+        let legacy = history(&mut Native, &base, &keys, &interface, &source)?;
         let modules = keys["modules"].take();
         drop(keys["graph"].take());
         drop(keys["external"].take());
@@ -837,6 +898,7 @@ pub(crate) mod runtime {
         struct Host {
             calls: Vec<&'static str>,
             fail: Option<&'static str>,
+            warnings: Vec<String>,
             observed: Value,
             discovery: Option<Value>,
             keys: Value,
@@ -848,6 +910,7 @@ pub(crate) mod runtime {
                 Self {
                     calls: vec![],
                     fail: None,
+                    warnings: vec![],
                     observed: json!({}),
                     discovery: None,
                     keys: json!({"targets":{"A":{}},"modules":{"A":"m"},"environment":"env"}),
@@ -1025,6 +1088,76 @@ pub(crate) mod runtime {
                 let err = lookup(&mut h, &keys, &"interface path".into(), "direct").unwrap_err();
                 assert_eq!(err.to_string(), failure);
                 assert_eq!(h.calls, ["derive", "discover"][..n]);
+            }
+        }
+        impl History<Value> for Host {
+            fn warn(&mut self, prefix: &str, e: Self::Fault) {
+                self.calls.push("warning");
+                self.warnings.push(format!("{prefix}: {e}"));
+            }
+        }
+        #[test]
+        fn checkout_checks_target_shape_even_with_a_base_and_skips_only_unneeded_history() {
+            let mut h = Host::new();
+            let path = String::from("interface path");
+            for bad in [json!({}), json!({"targets":null}), json!({"targets":[]})] {
+                for base in [json!(null), json!({})] {
+                    assert_eq!(
+                        history(&mut h, &base, &bad, &path, "direct")
+                            .unwrap_err()
+                            .to_string(),
+                        "missing targets"
+                    );
+                }
+            }
+            for (base, keys) in [
+                (json!({}), h.keys.clone()),
+                (json!(false), h.keys.clone()),
+                (json!(null), json!({"targets":{}})),
+            ] {
+                assert_eq!(
+                    history(&mut h, &base, &keys, &path, "direct").unwrap(),
+                    Value::Null
+                );
+            }
+            assert!(h.calls.is_empty());
+        }
+        #[test]
+        fn checkout_keeps_empty_discovery_but_warns_exactly_once_on_either_lookup_failure() {
+            let path = String::from("interface path");
+            for value in [json!({}), json!({"found":[1]}), Value::Null] {
+                let mut h = Host::new();
+                h.observed = value.clone();
+                let keys = h.keys.clone();
+                assert_eq!(
+                    history(&mut h, &Value::Null, &keys, &path, "pinned").unwrap(),
+                    value
+                );
+                assert_eq!(h.calls, ["derive", "discover"]);
+                assert!(h.warnings.is_empty());
+            }
+            for failure in ["derive", "discover"] {
+                let mut h = Host::new();
+                h.fail = Some(failure);
+                let keys = h.keys.clone();
+                assert_eq!(
+                    history(&mut h, &Value::Null, &keys, &path, "direct").unwrap(),
+                    Value::Null
+                );
+                assert_eq!(
+                    h.warnings,
+                    [format!(
+                        "Compiler checkpoints unavailable; continuing with Lake: {failure}"
+                    )]
+                );
+                assert_eq!(
+                    h.calls,
+                    if failure == "derive" {
+                        vec!["derive", "warning"]
+                    } else {
+                        vec!["derive", "discover", "warning"]
+                    }
+                );
             }
         }
     }
