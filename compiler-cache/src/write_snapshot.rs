@@ -105,6 +105,249 @@ fn send<P: Port>(p: &mut P, command: &str) -> Reply<P, ()> {
     p.flush()
 }
 
+const EXPECT_STAGE: &str = "expected the staged verification snapshot";
+const EMPTY_STAGE: &str = "empty staged verification snapshot";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn delivered<P:Port,T>(p:P,command:Seq<char>,value:T)->(P,Reply<P,T>){
+    let (p,r)=sent(p,command);
+    (p,match r{Ok(())=>Ok(value),Err(e)=>Err(e)})
+}
+spec fn staged<P:Port>(p:P)->(P,Reply<P,(String,u64)>){
+    let (p,r)=received(p);
+    match r{
+        Err(e)=>(p,Err(e)),
+        Ok(Observation::Staged{tag,bytes})=>if tag@.len()==0 || bytes==0{
+            (p,Err(P::message(EMPTY_STAGE@)))
+        }else{delivered(p,"upload-draft"@,(tag,bytes))},
+        Ok(_)=>(p,Err(P::message(EXPECT_STAGE@))),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(p),r)==staged(*old(p))))]
+fn stage<P: Port>(p: &mut P) -> Reply<P, (String, u64)> {
+    let Observation::Staged {
+        tag,
+        bytes: archive,
+    } = receive(p)?
+    else {
+        return Err(P::error(EXPECT_STAGE));
+    };
+    if tag.is_empty() || archive == 0 {
+        return Err(P::error(EMPTY_STAGE));
+    }
+    send(p, "upload-draft")?;
+    Ok((tag, archive))
+}
+
+const EXPECT_DRAFT: &str = "expected the uploaded Release draft";
+const NO_DRAFT: &str = "uploaded Release draft identity is unavailable";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn identified<P:Port>(p:P,expected:Seq<u8>)->(P,Reply<P,bool>){
+    let (p,r)=received(p);
+    match r{
+        Err(e)=>(p,Err(e)),
+        Ok(Observation::Draft{tag,id,draft})=>
+            if draft && id>0 && expected==vstd::utf8::encode_utf8(tag@){
+                delivered(p,"restore-scoped"@,true)
+            }else{(p,Err(P::message(NO_DRAFT@)))},
+        Ok(_)=>(p,Err(P::message(EXPECT_DRAFT@))),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(p),r)==identified(*old(p),expected@)
+))]
+fn draft<P: Port>(p: &mut P, expected: &[u8]) -> Reply<P, bool> {
+    let Observation::Draft {
+        id,
+        tag: actual,
+        draft,
+    } = receive(p)?
+    else {
+        return Err(P::error(EXPECT_DRAFT));
+    };
+    let identified = crate::publication_policy::verification_draft(
+        expected,
+        actual.as_str().as_bytes(),
+        id,
+        draft,
+    );
+    if !identified {
+        return Err(P::error(NO_DRAFT));
+    }
+    send(p, "restore-scoped")?;
+    Ok(identified)
+}
+
+const EXPECT_SCOPED: &str = "expected the scoped verification restore";
+const NOT_SUBSET: &str = "indexed verification did not restore a strict subset";
+const DIFFERENT: &str = "scoped restore bytes differ from the producer";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn scoped_result<P:Port>(p:P,archive:u64)->(P,Reply<P,(u64,u64,bool)>){
+    let (p,r)=received(p);
+    match r{
+        Err(e)=>(p,Err(e)),
+        Ok(Observation::Scoped{modules,bytes,identical})=>
+            if modules==0 || bytes==0 || bytes>=archive{(p,Err(P::message(NOT_SUBSET@)))}
+            else if !identical{(p,Err(P::message(DIFFERENT@)))}
+            else{delivered(p,"restore-full"@,(modules,bytes,true))},
+        Ok(_)=>(p,Err(P::message(EXPECT_SCOPED@))),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(p),r)==scoped_result(*old(p),archive)
+))]
+fn scoped<P: Port>(p: &mut P, archive: u64) -> Reply<P, (u64, u64, bool)> {
+    let Observation::Scoped {
+        modules,
+        bytes,
+        identical,
+    } = receive(p)?
+    else {
+        return Err(P::error(EXPECT_SCOPED));
+    };
+    if modules == 0 || bytes == 0 || bytes >= archive {
+        return Err(P::error(NOT_SUBSET));
+    }
+    if !identical {
+        return Err(P::error(DIFFERENT));
+    }
+    send(p, "restore-full")?;
+    Ok((modules, bytes, identical))
+}
+
+const EXPECT_FULL: &str = "expected the full verification restore";
+const NOT_INSTALLED: &str = "native verification did not install the remote build";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn promoted<P:Port>(p:P,identified:bool,modules:u64,bytes:u64,archive:u64,identical:bool)->(P,Reply<P,()>){
+    let (p,r)=received(p);
+    match r{
+        Err(e)=>(p,Err(e)),
+        Ok(Observation::Restored{installed})=>
+            if identified && modules>0 && bytes>0 && bytes<archive && identical && installed{
+                sent(p,"promote"@)
+            }else{(p,Err(P::message(NOT_INSTALLED@)))},
+        Ok(_)=>(p,Err(P::message(EXPECT_FULL@))),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(p),r)==promoted(*old(p),identified,modules,bytes,archive,identical)
+))]
+fn promote<P: Port>(
+    p: &mut P,
+    identified: bool,
+    modules: u64,
+    bytes: u64,
+    archive: u64,
+    identical: bool,
+) -> Reply<P, ()> {
+    let Observation::Restored { installed } = receive(p)? else {
+        return Err(P::error(EXPECT_FULL));
+    };
+    if !crate::publication_policy::promote_verification(
+        identified, modules, bytes, archive, identical, installed,
+    ) {
+        return Err(P::error(NOT_INSTALLED));
+    }
+    send(p, "promote")
+}
+
+const EXPECT_PUBLISHED: &str = "expected the published snapshot read-back";
+const NOT_PUBLISHED: &str = "new snapshot is not readable as published";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn read_back<P:Port>(p:P,expected:Seq<u8>)->(P,Reply<P,()>){
+    let (p,r)=received(p);
+    match r{
+        Err(e)=>(p,Err(e)),
+        Ok(Observation::Published{tag,draft,confirmed,physical,previous})=>
+            if !confirmed || draft || expected!=vstd::utf8::encode_utf8(tag@){
+                (p,Err(P::message(NOT_PUBLISHED@)))
+            }else if physical && vstd::utf8::encode_utf8(previous@).len()>0{
+                sent(p,"retire"@)
+            }else{sent(p,"finish"@)},
+        Ok(_)=>(p,Err(P::message(EXPECT_PUBLISHED@))),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(p),r)==read_back(*old(p),expected@)
+))]
+fn published<P: Port>(p: &mut P, expected: &[u8]) -> Reply<P, ()> {
+    let Observation::Published {
+        tag: actual,
+        draft,
+        confirmed,
+        physical,
+        previous,
+    } = receive(p)?
+    else {
+        return Err(P::error(EXPECT_PUBLISHED));
+    };
+    if !confirmed
+        || draft
+        || !crate::publication_policy::equal_bytes(expected, actual.as_str().as_bytes())
+    {
+        return Err(P::error(NOT_PUBLISHED));
+    }
+    let retire = crate::publication_policy::retire_verification(
+        expected,
+        actual.as_str().as_bytes(),
+        draft,
+        confirmed,
+        physical,
+        previous.as_str().as_bytes(),
+    );
+    send(p, if retire { "retire" } else { "finish" })
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn transaction<P:Port>(p:P)->(P,Reply<P,()>){
+    let (p,r)=staged(p);
+    match r{
+        Err(e)=>(p,Err(e)),
+        Ok((tag,archive))=>{
+            let expected=vstd::utf8::encode_utf8(tag@);
+            let (p,r)=identified(p,expected);
+            match r{
+                Err(e)=>(p,Err(e)),
+                Ok(known)=>{
+                    let (p,r)=scoped_result(p,archive);
+                    match r{
+                        Err(e)=>(p,Err(e)),
+                        Ok((modules,bytes,same))=>{
+                            let (p,r)=promoted(p,known,modules,bytes,archive,same);
+                            match r{
+                                Err(e)=>(p,Err(e)),
+                                Ok(())=>read_back(p,expected),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(p),r)==transaction(*old(p))
+))]
+fn sequence<P: Port>(p: &mut P) -> Reply<P, ()> {
+    let (tag, archive) = stage(p)?;
+    let expected = tag.as_str().as_bytes();
+    let identified = draft(p, expected)?;
+    let (modules, bytes, identical) = scoped(p, archive)?;
+    promote(p, identified, modules, bytes, archive, identical)?;
+    published(p, expected)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -143,86 +386,18 @@ pub mod runtime {
         }
     }
 
-    fn sequence() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::publication_policy::*;
+    // verus-boundary e71fb22444524d0d00133ca8df8ece649485e88a10c0c67b439e910ceec8db0a Bind the original standard stream locks to the verified five-observation sequence.
+    fn native_sequence() -> Result<(), Box<dyn std::error::Error>> {
         let mut wire = Wire {
             input: io::stdin().lock(),
             output: io::stdout().lock(),
         };
-        let Observation::Staged {
-            tag,
-            bytes: archive,
-        } = receive(&mut wire)?
-        else {
-            return Err("expected the staged verification snapshot".into());
-        };
-        if tag.is_empty() || archive == 0 {
-            return Err("empty staged verification snapshot".into());
-        }
-        send(&mut wire, "upload-draft")?;
-        let Observation::Draft {
-            id,
-            tag: actual,
-            draft,
-        } = receive(&mut wire)?
-        else {
-            return Err("expected the uploaded Release draft".into());
-        };
-        let identified = verification_draft(tag.as_bytes(), actual.as_bytes(), id, draft);
-        if !identified {
-            return Err("uploaded Release draft identity is unavailable".into());
-        }
-        send(&mut wire, "restore-scoped")?;
-        let Observation::Scoped {
-            modules,
-            bytes,
-            identical,
-        } = receive(&mut wire)?
-        else {
-            return Err("expected the scoped verification restore".into());
-        };
-        if modules == 0 || bytes == 0 || bytes >= archive {
-            return Err("indexed verification did not restore a strict subset".into());
-        }
-        if !identical {
-            return Err("scoped restore bytes differ from the producer".into());
-        }
-        send(&mut wire, "restore-full")?;
-        let Observation::Restored { installed } = receive(&mut wire)? else {
-            return Err("expected the full verification restore".into());
-        };
-        if !promote_verification(identified, modules, bytes, archive, identical, installed) {
-            return Err("native verification did not install the remote build".into());
-        }
-        send(&mut wire, "promote")?;
-        let Observation::Published {
-            tag: actual,
-            draft,
-            confirmed,
-            physical,
-            previous,
-        } = receive(&mut wire)?
-        else {
-            return Err("expected the published snapshot read-back".into());
-        };
-        if !confirmed || draft || tag != actual {
-            return Err("new snapshot is not readable as published".into());
-        }
-        let retire = retire_verification(
-            tag.as_bytes(),
-            actual.as_bytes(),
-            draft,
-            confirmed,
-            physical,
-            previous.as_bytes(),
-        );
-        send(&mut wire, if retire { "retire" } else { "finish" })?;
-        Ok(())
+        super::sequence(&mut wire)
     }
 
     pub fn run(args: &[OsString], internal: bool) -> ExitCode {
         if internal && args.is_empty() {
-            return match sequence() {
+            return match native_sequence() {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("{error}");
@@ -360,6 +535,260 @@ pub mod runtime {
             );
             assert_eq!(io.output.bytes, b"promote\n");
             assert_eq!(io.output.flushes, [8]);
+        }
+        #[test]
+        fn staged_snapshot_requires_a_nonempty_tag_and_positive_archive_before_upload() {
+            for (line, message) in [
+                (
+                    r#"{"observed":"draft","tag":"x","id":1,"draft":true}"#,
+                    "expected the staged verification snapshot",
+                ),
+                (
+                    r#"{"observed":"staged","tag":"","bytes":1}"#,
+                    "empty staged verification snapshot",
+                ),
+                (
+                    r#"{"observed":"staged","tag":"x","bytes":0}"#,
+                    "empty staged verification snapshot",
+                ),
+            ] {
+                let mut io = stream(line.as_bytes());
+                assert_eq!(stage(&mut io).unwrap_err().to_string(), message);
+                assert!(io.output.bytes.is_empty() && io.output.flushes.is_empty());
+            }
+            let mut io = stream(br#"{"observed":"staged","tag":" ","bytes":18446744073709551615}"#);
+            assert_eq!(stage(&mut io).unwrap(), (" ".into(), u64::MAX));
+            assert_eq!(io.output.bytes, b"upload-draft\n");
+            assert_eq!(io.output.flushes, [13]);
+        }
+        #[test]
+        fn staged_upload_flush_failure_leaves_the_next_observation_unread() {
+            let mut io = stream(b"{\"observed\":\"staged\",\"tag\":\"x\",\"bytes\":1}\nnext");
+            io.output.flush_fail = Some(1);
+            assert_eq!(stage(&mut io).unwrap_err().to_string(), "flush failed");
+            assert_eq!(io.input, b"next");
+            assert_eq!(io.output.bytes, b"upload-draft\n");
+        }
+        #[test]
+        fn draft_identity_checks_the_exact_staged_tag_positive_id_and_draft_flag() {
+            for (tag, id, flag) in [
+                ("α", 0, false),
+                ("α", 0, true),
+                ("α", 1, false),
+                ("Α", 1, true),
+                ("α ", 1, true),
+                ("α", u64::MAX, true),
+            ] {
+                let line = serde_json::json!({"observed":"draft","tag":tag,"id":id,"draft":flag})
+                    .to_string();
+                let mut io = stream(line.as_bytes());
+                let r = draft(&mut io, "α".as_bytes());
+                if id == u64::MAX {
+                    assert!(r.unwrap());
+                    assert_eq!(io.output.bytes, b"restore-scoped\n");
+                    assert_eq!(io.output.flushes, [15]);
+                } else {
+                    assert_eq!(
+                        r.unwrap_err().to_string(),
+                        "uploaded Release draft identity is unavailable"
+                    );
+                    assert!(io.output.bytes.is_empty());
+                }
+            }
+        }
+        #[test]
+        fn draft_requires_its_own_observation_and_stops_on_the_scoped_command_error() {
+            let mut io = stream(br#"{"observed":"restored","installed":true}"#);
+            assert_eq!(
+                draft(&mut io, b"x").unwrap_err().to_string(),
+                "expected the uploaded Release draft"
+            );
+            assert!(io.output.flushes.is_empty());
+            let mut io = stream(br#"{"observed":"draft","id":1,"tag":"x","draft":true}"#);
+            io.output.write_fail = true;
+            assert_eq!(
+                draft(&mut io, b"x").unwrap_err().to_string(),
+                "write failed"
+            );
+            assert!(io.output.flushes.is_empty());
+        }
+        #[test]
+        fn scoped_restore_checks_strict_subset_before_the_byte_comparison() {
+            for (modules, bytes, same) in [
+                (0, 1, true),
+                (1, 0, true),
+                (1, 100, true),
+                (1, 101, true),
+                (0, 100, false),
+                (1, 100, false),
+                (1, 99, false),
+            ] {
+                let line=serde_json::json!({"observed":"scoped","modules":modules,"bytes":bytes,"identical":same}).to_string();
+                let mut io = stream(line.as_bytes());
+                assert_eq!(
+                    scoped(&mut io, 100).unwrap_err().to_string(),
+                    if bytes == 99 {
+                        "scoped restore bytes differ from the producer"
+                    } else {
+                        "indexed verification did not restore a strict subset"
+                    }
+                );
+                assert!(io.output.bytes.is_empty() && io.output.flushes.is_empty());
+            }
+        }
+        #[test]
+        fn scoped_restore_returns_the_original_counts_after_flushing_restore_full() {
+            let mut io =
+                stream(br#"{"observed":"scoped","modules":12,"bytes":99,"identical":true}"#);
+            assert_eq!(scoped(&mut io, 100).unwrap(), (12, 99, true));
+            assert_eq!(io.output.bytes, b"restore-full\n");
+            assert_eq!(io.output.flushes, [13]);
+            let mut io = stream(br#"{"observed":"restored","installed":true}"#);
+            assert_eq!(
+                scoped(&mut io, 100).unwrap_err().to_string(),
+                "expected the scoped verification restore"
+            );
+            assert!(io.output.bytes.is_empty());
+        }
+        #[test]
+        fn promotion_needs_the_identified_draft_scoped_evidence_and_full_install() {
+            let installed = br#"{"observed":"restored","installed":true}"#;
+            for (identified, modules, bytes, identical) in [
+                (false, 1, 1, true),
+                (true, 0, 1, true),
+                (true, 1, 0, true),
+                (true, 1, 2, true),
+                (true, 1, 1, false),
+            ] {
+                let mut io = stream(installed);
+                assert_eq!(
+                    promote(&mut io, identified, modules, bytes, 2, identical)
+                        .unwrap_err()
+                        .to_string(),
+                    "native verification did not install the remote build"
+                );
+                assert!(io.output.bytes.is_empty());
+            }
+            let mut io = stream(br#"{"observed":"restored","installed":false}"#);
+            assert_eq!(
+                promote(&mut io, true, 1, 1, 2, true)
+                    .unwrap_err()
+                    .to_string(),
+                "native verification did not install the remote build"
+            );
+            assert!(io.output.flushes.is_empty() && io.output.bytes.is_empty());
+        }
+        #[test]
+        fn promotion_requires_a_restored_observation_and_propagates_its_flush_failure() {
+            let mut io = stream(br#"{"observed":"staged","tag":"t","bytes":9}"#);
+            assert_eq!(
+                promote(&mut io, true, 1, 1, 2, true)
+                    .unwrap_err()
+                    .to_string(),
+                "expected the full verification restore"
+            );
+            assert!(io.output.bytes.is_empty());
+            let mut io = stream(br#"{"observed":"restored","installed":true}"#);
+            io.output.flush_fail = Some(1);
+            assert_eq!(
+                promote(&mut io, true, 1, 1, 2, true)
+                    .unwrap_err()
+                    .to_string(),
+                "flush failed"
+            );
+            assert_eq!(io.output.bytes, b"promote\n");
+            assert_eq!(io.output.flushes, [8]);
+        }
+        #[test]
+        fn readback_requires_confirmation_the_same_tag_and_a_public_release() {
+            for (actual, draft, confirmed) in
+                [("v", false, false), ("v", true, true), ("V", false, true)]
+            {
+                let line=serde_json::json!({"observed":"published","tag":actual,"draft":draft,"confirmed":confirmed,"physical":true,"previous":"old"}).to_string();
+                let mut io = stream(line.as_bytes());
+                assert_eq!(
+                    published(&mut io, b"v").unwrap_err().to_string(),
+                    "new snapshot is not readable as published"
+                );
+                assert!(io.output.bytes.is_empty() && io.output.flushes.is_empty());
+            }
+            let mut io = stream(br#"{"observed":"restored","installed":true}"#);
+            assert_eq!(
+                published(&mut io, b"v").unwrap_err().to_string(),
+                "expected the published snapshot read-back"
+            );
+            assert!(io.output.bytes.is_empty());
+        }
+        #[test]
+        fn retirement_requires_physical_readback_and_a_nonempty_untrimmed_predecessor() {
+            for (physical, previous, expected) in [
+                (true, "old", "retire\n"),
+                (true, " ", "retire\n"),
+                (true, "", "finish\n"),
+                (false, "old", "finish\n"),
+                (false, "", "finish\n"),
+            ] {
+                let line=serde_json::json!({"observed":"published","tag":"v","draft":false,"confirmed":true,"physical":physical,"previous":previous}).to_string();
+                let mut io = stream(line.as_bytes());
+                published(&mut io, b"v").unwrap();
+                assert_eq!(io.output.bytes, expected.as_bytes());
+                assert_eq!(io.output.flushes, [expected.len()]);
+            }
+        }
+        const LINES: [&str; 5] = [
+            r#"{"observed":"staged","tag":"v","bytes":100}"#,
+            r#"{"observed":"draft","tag":"v","id":7,"draft":true}"#,
+            r#"{"observed":"scoped","modules":2,"bytes":9,"identical":true}"#,
+            r#"{"observed":"restored","installed":true}"#,
+            r#"{"observed":"published","tag":"v","draft":false,"confirmed":true,"physical":true,"previous":"old"}"#,
+        ];
+        const COMMANDS: [&str; 5] = [
+            "upload-draft\n",
+            "restore-scoped\n",
+            "restore-full\n",
+            "promote\n",
+            "retire\n",
+        ];
+        #[test]
+        fn sequence_uses_five_observations_and_stops_each_failed_flush_before_the_next_read() {
+            let lines = LINES.join("\n") + "\ntrailing";
+            let mut io = stream(lines.as_bytes());
+            sequence(&mut io).unwrap();
+            assert_eq!(io.input, b"trailing");
+            assert_eq!(io.output.bytes, COMMANDS.concat().as_bytes());
+            assert_eq!(io.output.flushes, [13, 28, 41, 49, 56]);
+            for i in 1..=5 {
+                let mut io = stream(lines.as_bytes());
+                io.output.flush_fail = Some(i);
+                assert_eq!(sequence(&mut io).unwrap_err().to_string(), "flush failed");
+                let consumed = LINES[..i].join("\n").len() + 1;
+                assert_eq!(io.input, &lines.as_bytes()[consumed..]);
+                assert_eq!(io.output.bytes, COMMANDS[..i].concat().as_bytes());
+                assert_eq!(io.output.flushes.len(), i);
+            }
+        }
+        #[test]
+        fn sequence_propagates_each_read_error_after_exactly_the_already_flushed_commands() {
+            for i in 0..5 {
+                let prefix = LINES[..i]
+                    .iter()
+                    .map(|line| format!("{line}\n"))
+                    .collect::<String>();
+                let mut eof = stream(prefix.as_bytes());
+                assert_eq!(
+                    sequence(&mut eof).unwrap_err().to_string(),
+                    "verification writer lost its observation"
+                );
+                let eof_bytes = eof.output.bytes;
+                let bad = prefix + "{\"log\":\"not a reply\"}\ntrailing";
+                let mut io = stream(bad.as_bytes());
+                let err = sequence(&mut io).unwrap_err();
+                assert!(err.downcast_ref::<serde_json::Error>().is_some());
+                assert_eq!(io.input, b"trailing");
+                assert_eq!(io.output.bytes, COMMANDS[..i].concat().as_bytes());
+                assert_eq!(io.output.bytes, eof_bytes);
+                assert_eq!(io.output.flushes.len(), i);
+            }
         }
     }
 }
