@@ -2466,62 +2466,85 @@ pub mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    pub(crate) fn restore_targets(args: &[OsString]) -> Result<Value> {
-        let with_reports = || -> Result<Option<Value>> {
-            let Some(reported) = crate::report_selection::runtime::modules()? else {
-                return Ok(None);
-            };
-            if reported.is_empty() {
-                return Ok(None);
-            }
-            let roots: BTreeSet<String> = args
-                .iter()
-                .map(|s| s.to_str().map(str::to_owned).ok_or("invalid root"))
-                .collect::<std::result::Result<_, _>>()?;
-            // Utility claims can point outside the compiler imports of the requested roots.
-            let mut data = targets(&[])?;
-            if !roots.iter().all(|root| data["targets"].get(root).is_some()) {
-                return Ok(None);
-            }
-            let projection = resolve_scope(
-                Scope {
-                    targets: serde_json::from_value(data["targets"].clone())?,
-                    reported: Some(reported),
-                    requested: Some(roots.clone()),
-                    scope_roots: Some(roots),
-                    restore_only: true,
-                    scope_inputs: BTreeMap::new(),
-                    utilities: None,
-                    utility_error: false,
-                },
-                true,
-            )?;
-            let wanted: BTreeSet<String> = serde_json::from_value(projection["wanted"].clone())?;
-            let supporting: BTreeSet<String> =
-                serde_json::from_value(projection["supporting"].clone())?;
-            for (name, path) in projection["selected"]
-                .as_object()
-                .ok_or("invalid report scope")?
-            {
-                data["reports"][name] = projection["targets"][name].clone();
-                data["modules"][name]["report_utility"] =
-                    projection["utilities"][path.as_str().ok_or("invalid report path")?].clone();
-            }
-            // Keep the original compiler keys. Projected keys also bind the report inputs.
-            data["targets"]
-                .as_object_mut()
-                .ok_or("missing compiler targets")?
-                .retain(|name, _| restore_target(wanted.contains(name), supporting.contains(name)));
-            Ok(Some(data))
+    fn with_reports(args: &[OsString]) -> Result<Option<Value>> {
+        let Some(reported) = crate::report_selection::runtime::modules()? else {
+            return Ok(None);
         };
-        match with_reports() {
-            Ok(Some(targets)) => Ok(targets),
-            Ok(None) => targets(args),
+        if reported.is_empty() {
+            return Ok(None);
+        }
+        let roots: BTreeSet<String> = args
+            .iter()
+            .map(|s| s.to_str().map(str::to_owned).ok_or("invalid root"))
+            .collect::<std::result::Result<_, _>>()?;
+        // Utility claims can point outside the compiler imports of the requested roots.
+        let mut data = targets(&[])?;
+        if !roots.iter().all(|root| data["targets"].get(root).is_some()) {
+            return Ok(None);
+        }
+        let projection = resolve_scope(
+            Scope {
+                targets: serde_json::from_value(data["targets"].clone())?,
+                reported: Some(reported),
+                requested: Some(roots.clone()),
+                scope_roots: Some(roots),
+                restore_only: true,
+                scope_inputs: BTreeMap::new(),
+                utilities: None,
+                utility_error: false,
+            },
+            true,
+        )?;
+        let wanted: BTreeSet<String> = serde_json::from_value(projection["wanted"].clone())?;
+        let supporting: BTreeSet<String> =
+            serde_json::from_value(projection["supporting"].clone())?;
+        for (name, path) in projection["selected"]
+            .as_object()
+            .ok_or("invalid report scope")?
+        {
+            data["reports"][name] = projection["targets"][name].clone();
+            data["modules"][name]["report_utility"] =
+                projection["utilities"][path.as_str().ok_or("invalid report path")?].clone();
+        }
+        // Keep the original compiler keys. Projected keys also bind the report inputs.
+        data["targets"]
+            .as_object_mut()
+            .ok_or("missing compiler targets")?
+            .retain(|name, _| restore_target(wanted.contains(name), supporting.contains(name)));
+        Ok(Some(data))
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        match reported {
+            Ok(Some(value))=>out==Ok(value) && final(io).events()==old(io).events(),
+            Ok(None)=>final(io).events()==old(io).events().push(KeyEvent::Lookup(args@,out)),
+            Err(e)=>final(io).events()==old(io).events()
+                .push(KeyEvent::Diagnostic("Report scope unavailable; restoring compiler imports: "@,e))
+                .push(KeyEvent::Lookup(args@,out)),
+        },
+    ))]
+    fn restore_selection<A, V, E, C: KeyConsole<A, V, E>>(
+        args: &[A],
+        reported: std::result::Result<Option<V>, E>,
+        io: &mut C,
+    ) -> std::result::Result<V, E> {
+        match reported {
+            Ok(Some(data)) => Ok(data),
+            Ok(None) => io.lookup(args),
             Err(error) => {
-                eprintln!("Report scope unavailable; restoring compiler imports: {error}");
-                targets(args)
+                io.stderr(
+                    "Report scope unavailable; restoring compiler imports: ",
+                    error,
+                );
+                io.lookup(args)
             }
         }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 1af08bb877a6524b33fb304374c10a83a6584712f535c597bd27145f5119c795 Pass the native report result, original OS argument slice and its streams to verified restore_selection. The with_reports implementation remains a separate proof obligation.
+    pub(crate) fn restore_targets(args: &[OsString]) -> Result<Value> {
+        restore_selection(args, with_reports(args), &mut Native)
     }
 
     type Targets<'a, V> = BTreeMap<&'a str, V>;
@@ -3378,17 +3401,193 @@ pub mod runtime {
         );
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    enum KeyEvent<A,V,E>{
+        Lookup(Seq<A>,std::result::Result<V,E>),
+        Output(V),
+        Diagnostic(Name,E),
+    }
+    trait KeyConsole<A,V,E>{
+        spec fn events(&self)->Seq<KeyEvent<A,V,E>>;
+        fn lookup(&mut self,args:&[A])->(r:std::result::Result<V,E>)
+            ensures final(self).events()==old(self).events().push(KeyEvent::Lookup(args@,r));
+        fn stdout(&mut self,value:V)
+            ensures final(self).events()==old(self).events().push(KeyEvent::Output(value));
+        fn stderr(&mut self,prefix:&str,error:E)
+            ensures final(self).events()==old(self).events().push(KeyEvent::Diagnostic(prefix@,error));
+    }
+    spec fn issued<A,V,E>(args:Seq<A>,prior:Seq<KeyEvent<A,V,E>>,end:Seq<KeyEvent<A,V,E>>,code:u8)->bool{
+        (code==0 && exists|v:V| end==#[trigger] prior.push(KeyEvent::Lookup(args,Ok(v))).push(KeyEvent::Output(v))) ||
+        (code==1 && exists|e:E| end==#[trigger] prior.push(KeyEvent::Lookup(args,Err(e))).push(KeyEvent::Diagnostic(""@,e)))
+    }
+    }
     #[cfg(not(verus_keep_ghost))]
-    pub fn run(args: &[OsString]) -> ExitCode {
-        match targets(args) {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
+    trait KeyConsole<A, V, E> {
+        fn lookup(&mut self, args: &[A]) -> std::result::Result<V, E>;
+        fn stdout(&mut self, value: V);
+        fn stderr(&mut self, prefix: &str, error: E);
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl KeyConsole<OsString, Value, Box<dyn Error>> for Native {
+        // verus-boundary 2eb222a36ae9b5b0d8b6696849628caa7b76c91cfcf9dba2da33a999f098a795 Forward the supplied native root slice unchanged to the original targets reader.
+        fn lookup(&mut self, args: &[OsString]) -> Result<Value> {
+            targets(args)
+        }
+        // verus-boundary 224b966c2f6c7702608cfba4c59b9445c36bde6a9d020c68b71466ca3ce7d431 Use the native JSON display formatter on stdout followed by one newline.
+        fn stdout(&mut self, value: Value) {
+            println!("{value}");
+        }
+        // verus-boundary aca1d054c4783387b89bb75d8a5e55057d35a6ea40aefeb0e071703b3e891768 Display the supplied prefix and native error on stderr followed by one newline.
+        fn stderr(&mut self, prefix: &str, error: Box<dyn Error>) {
+            eprintln!("{prefix}{error}");
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+        issued(args@,old(io).events(),final(io).events(),code),
+    ))]
+    fn run_keys<A, V, E, C: KeyConsole<A, V, E>>(args: &[A], io: &mut C) -> u8 {
+        match io.lookup(args) {
+            Ok(value) => {
+                io.stdout(value);
+                0
             }
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
+            Err(error) => {
+                io.stderr("", error);
+                1
             }
         }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary e1ed7efe65ab53f06075a12e242d37757e91c8ce53f9ed732dc7373cc2c6220e Bind the native arguments and streams to run_keys and convert the verified byte to ExitCode.
+    pub fn run(args: &[OsString]) -> ExitCode {
+        ExitCode::from(run_keys(args, &mut Native))
+    }
+
+    #[cfg(test)]
+    #[derive(Debug, PartialEq)]
+    enum KeyCall {
+        Lookup(Vec<OsString>),
+        Stdout(String),
+        Stderr(String),
+    }
+    #[cfg(test)]
+    #[derive(Default)]
+    struct KeyMock {
+        calls: Vec<KeyCall>,
+        answer: Option<Result<Value>>,
+    }
+    #[cfg(test)]
+    impl KeyConsole<OsString, Value, Box<dyn Error>> for KeyMock {
+        fn lookup(&mut self, args: &[OsString]) -> Result<Value> {
+            self.calls.push(KeyCall::Lookup(args.to_vec()));
+            self.answer.take().expect("unexpected target lookup")
+        }
+        fn stdout(&mut self, value: Value) {
+            self.calls.push(KeyCall::Stdout(format!("{value}\n")));
+        }
+        fn stderr(&mut self, prefix: &str, error: Box<dyn Error>) {
+            self.calls
+                .push(KeyCall::Stderr(format!("{prefix}{error}\n")));
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn source_keys_emits_only_the_original_result_or_first_error() {
+        let args = vec![
+            OsString::from("Z"),
+            OsString::from("A"),
+            OsString::from("Z"),
+        ];
+        let mut io = KeyMock {
+            answer: Some(Ok(json!({"targets":{"Z":{"deps":["A","A"]}}}))),
+            ..Default::default()
+        };
+        assert_eq!(run_keys(&args, &mut io), 0);
+        assert_eq!(
+            io.calls,
+            vec![
+                KeyCall::Lookup(args),
+                KeyCall::Stdout("{\"targets\":{\"Z\":{\"deps\":[\"A\",\"A\"]}}}\n".into())
+            ]
+        );
+        let mut io = KeyMock {
+            answer: Some(Err("missing dependency: Z".into())),
+            ..Default::default()
+        };
+        assert_eq!(run_keys(&[], &mut io), 1);
+        assert_eq!(
+            io.calls,
+            vec![
+                KeyCall::Lookup(vec![]),
+                KeyCall::Stderr("missing dependency: Z\n".into())
+            ]
+        );
+    }
+    #[cfg(test)]
+    #[test]
+    fn restore_selection_keeps_reported_keys_or_silently_retries_the_original_roots() {
+        let args = vec!["Z".into(), "A".into(), "Z".into()];
+        let mut io = KeyMock::default();
+        let original =
+            json!({"targets":{"Z":{"key":"compiler"}},"reports":{"Z":{"key":"projected"}}});
+        assert_eq!(
+            restore_selection(&args, Ok(Some(original.clone())), &mut io).unwrap(),
+            original
+        );
+        assert!(io.calls.is_empty());
+        let fallback = json!({"targets":{"Z":{"key":"plain"}}});
+        io.answer = Some(Ok(fallback.clone()));
+        assert_eq!(
+            restore_selection(&args, Ok(None), &mut io).unwrap(),
+            fallback
+        );
+        assert_eq!(io.calls, vec![KeyCall::Lookup(args.clone())]);
+        let mut io = KeyMock {
+            answer: Some(Err("unknown root".into())),
+            ..Default::default()
+        };
+        assert_eq!(
+            restore_selection(&args, Ok(None), &mut io)
+                .unwrap_err()
+                .to_string(),
+            "unknown root"
+        );
+        assert_eq!(io.calls, vec![KeyCall::Lookup(args)]);
+    }
+    #[cfg(test)]
+    #[test]
+    fn restore_selection_warns_before_lookup_and_returns_the_first_fallback_error() {
+        #[cfg(unix)]
+        let bad_root = <OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff, b'A']);
+        #[cfg(not(unix))]
+        let bad_root = OsString::from("bad root");
+        let args = vec![OsString::from("B"), bad_root, OsString::from("B")];
+        let expected = vec![
+            KeyCall::Stderr(
+                "Report scope unavailable; restoring compiler imports: invalid root\n".into(),
+            ),
+            KeyCall::Lookup(args.clone()),
+        ];
+        let mut io = KeyMock {
+            answer: Some(Err(std::io::Error::other("source unavailable").into())),
+            ..Default::default()
+        };
+        let err = restore_selection(&args, Err("invalid root".into()), &mut io).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().to_string(),
+            "source unavailable"
+        );
+        assert_eq!(io.calls, expected);
+        let value = json!({"targets":{"B":{"key":"compiler"}}});
+        let mut io = KeyMock {
+            answer: Some(Ok(value.clone())),
+            ..Default::default()
+        };
+        assert_eq!(
+            restore_selection(&args, Err("invalid root".into()), &mut io).unwrap(),
+            value
+        );
+        assert_eq!(io.calls, expected);
     }
 }
