@@ -37,10 +37,97 @@ fn trusted(
     repository && dev && publisher && (manual || scheduled) && equal_bytes(source, advertised)
 }
 
+use crate::publication_policy::lowercase_hex;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+const BAD_PRODUCER: &str = "invalid checkpoint producer";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Field:Sized{
+    type Error;
+    spec fn text(&self)->Option<&str>;
+    spec fn array(&self)->Option<&[Self]>;
+    spec fn reason(s:Seq<char>)->Self::Error;
+    fn string(&self)->(r:Option<&str>) ensures r==self.text();
+    fn elements(&self)->(r:Option<&[Self]>) ensures r==self.array();
+    fn error(s:&'static str)->(e:Self::Error) ensures e==Self::reason(s@);
+}
+spec fn hexadecimal(s:&str,n:int)->bool{
+    s.spec_bytes().len()==n && forall |i:int|0<=i<n==>
+        (48<=#[trigger] s.spec_bytes()[i]<=57 || 97<=s.spec_bytes()[i]<=102)
+}
+spec fn address<V:Field>(v:&V)->Option<&str>{
+    match v.text(){Some(s) if hexadecimal(s,64)=>Some(s),_=>None}
+}
+spec fn producer(s:&str)->bool{
+    s.spec_bytes().len()>0 && s.spec_bytes()[0]!=48 &&
+        forall |i:int|0<=i<s.spec_bytes().len()==>48<=#[trigger] s.spec_bytes()[i]<=57
+}
+spec fn identifier<V:Field>(v:&V)->Result<&str,V::Error>{
+    match v.text(){Some(s) if producer(s)=>Ok(s),_=>Err(V::reason(BAD_PRODUCER@))}
+}
+spec fn string_values<V:Field>(rows:&[V])->Option<Seq<&str>>{
+    if forall|i:int|0<=i<rows.len()==>(#[trigger] rows@[i].text()).is_some(){
+        Some(rows@.map(|i:int,v:V|rows@[i].text().unwrap()))
+    }else{None}
+}
+spec fn list<V:Field>(v:&V)->Option<Seq<&str>>{
+    match v.array(){None=>None,Some(rows)=>string_values(rows)}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Field: Sized {
+    type Error;
+    fn string(&self) -> Option<&str>;
+    fn elements(&self) -> Option<&[Self]>;
+    fn error(s: &'static str) -> Self::Error;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==address(v)))]
+fn digest<V: Field>(v: &V) -> Option<&str> {
+    let s = v.string()?;
+    if lowercase_hex(s.as_bytes(), 64) {
+        Some(s)
+    } else {
+        None
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==identifier(v)))]
+fn valid_id<V: Field>(v: &V) -> Result<&str, V::Error> {
+    if let Some(s) = v.string() {
+        let bytes = s.as_bytes();
+        if !bytes.is_empty() && bytes[0] != b'0' && crate::utility_inputs::digits_only(bytes) {
+            return Ok(s);
+        }
+    }
+    Err(V::error(BAD_PRODUCER))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (match out{None=>None,Some(xs)=>Some(xs@)})==list(v),
+))]
+fn strings<V: Field>(v: &V) -> Option<Vec<&str>> {
+    let rows = v.elements()?;
+    let mut values = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(),values.len()==i,v.array()==Some(rows),
+            forall |j:int|0<=j<i==>rows@[j].text()==Some(#[trigger] values@[j]),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        values.push(rows[i].string()?);
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|j:int|0<=j<rows.len() implies (#[trigger] rows@[j].text()).is_some() by {assert(rows@[j].text()==Some(values@[j]));}
+        vstd::assert_seqs_equal!(values@,rows@.map(|i:int,x:V|rows@[i].text().unwrap()));
+    }
+    Some(values)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
-    use crate::publication_policy::lowercase_hex;
     use crate::sparse_manifest::{ArrayReader, ObjectReader, unique_array, unique_object};
     use serde::{
         Deserialize, Deserializer,
@@ -145,11 +232,20 @@ pub(crate) mod runtime {
         }
     }
 
-    fn digest(v: &Value) -> Option<&str> {
-        v.as_str().filter(|s| lowercase_hex(s.as_bytes(), 64))
-    }
-    fn strings(v: &Value) -> Option<Vec<&str>> {
-        v.as_array()?.iter().map(Value::as_str).collect()
+    impl Field for Value {
+        type Error = Box<dyn Error>;
+        // verus-boundary 5dfbbfc86e57d1566e500706a70516686a9be8c8cc6391468554f8edfe251f7b Borrow a JSON string without converting other JSON types.
+        fn string(&self) -> Option<&str> {
+            self.as_str()
+        }
+        // verus-boundary 5d5dc384f074c55cf1348c07e5b41cbc17939ec4112d5a129fabcefc5442bf36 Borrow the native JSON array as a slice.
+        fn elements(&self) -> Option<&[Self]> {
+            self.as_array().map(Vec::as_slice)
+        }
+        // verus-boundary e29680ffe243fa81e430662529b4f1603d751b024f2c6dda8d61fa8278b641b8 Convert the supplied static message to the original boxed error.
+        fn error(s: &'static str) -> Self::Error {
+            s.into()
+        }
     }
     enum Inventory<'a> {
         Keys(Vec<&'a str>),
@@ -228,13 +324,6 @@ pub(crate) mod runtime {
         keys.sort_unstable();
         Some(Inventory::Keys(keys))
     }
-    fn valid_id(v: &Value) -> Result<&str> {
-        v.as_str()
-            .filter(|x| {
-                !x.is_empty() && !x.starts_with('0') && x.bytes().all(|c| c.is_ascii_digit())
-            })
-            .ok_or_else(|| "invalid checkpoint producer".into())
-    }
     pub(crate) fn read_index(
         meta: &Value,
         bytes: &[u8],
@@ -303,6 +392,56 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn index_fields_require_exact_digest_and_preserve_string_order() {
+            let d = "0e".repeat(32);
+            assert_eq!(digest(&json!(d)), Some(d.as_str()));
+            for bad in [
+                json!(d.to_uppercase()),
+                json!("a".repeat(63)),
+                json!("a".repeat(65)),
+                json!(["f".repeat(64)]),
+                json!(0),
+            ] {
+                assert_eq!(digest(&bad), None);
+            }
+            assert_eq!(strings(&json!([])), Some(vec![]));
+            assert_eq!(
+                strings(&json!(["b", "", "α", "b"])),
+                Some(vec!["b", "", "α", "b"])
+            );
+            for bad in [
+                json!("a"),
+                json!(["ok", null]),
+                json!(["ok", 2]),
+                json!([[]]),
+            ] {
+                assert_eq!(strings(&bad), None);
+            }
+        }
+        #[test]
+        fn producer_ids_accept_unbounded_decimal_text_but_never_zero_or_leading_zero() {
+            for id in ["1", "10", "18446744073709551616000000000000000"] {
+                assert_eq!(valid_id(&json!(id)).unwrap(), id);
+            }
+            for bad in [
+                json!(0),
+                json!(1),
+                Value::Null,
+                json!(""),
+                json!("0"),
+                json!("01"),
+                json!("-1"),
+                json!("+1"),
+                json!("1 "),
+                json!("2０"),
+            ] {
+                assert_eq!(
+                    valid_id(&bad).unwrap_err().to_string(),
+                    "invalid checkpoint producer"
+                );
+            }
+        }
         #[test]
         fn unique_rejects_decoded_duplicate_names_before_reading_the_second_value() {
             for text in [
