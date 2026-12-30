@@ -928,6 +928,7 @@ pub(crate) mod runtime {
         Metadata(Name,Checked<V,(bool,bool)>),
         Manifest(Name,Checked<V,V>),
         Stamp(Name,Checked<V,String>),
+        Worker(Name,Seq<Seq<u8>>,Checked<V,bool>),
         Absolute(Seq<u8>,Checked<V,Seq<u8>>),
         Exists(Seq<u8>,Checked<V,bool>),
         Scratch(Seq<u8>,Name,Checked<V,Seq<u8>>),
@@ -5045,57 +5046,281 @@ pub(crate) mod runtime {
         Ok(receipt)
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn batch(args: &[OsString]) -> Result<Value> {
-        use std::{path::Path, process::Command};
-        let (source, requested, coherent) = batch_input(args, &mut Published)?;
-        let (path, receipts, result) = (&args[0], &args[2], &args[3]);
-        let script = "tools/scripts/worktree/lean_module_cache.py";
-        check_history(coherent, script, &mut Published)?;
-        let (result, scratch) = begin_receipt(result, &mut Published)?;
-        let mut completed = Vec::new();
-        for lane in &requested {
-            if coherent {
-                lane_layout(
-                    &[path.clone(), lane.to_string().into(), receipts.clone()],
-                    true,
-                    &mut Published,
-                    &mut Published,
-                )?;
-            } else {
-                let directory = Path::new(path)
-                    .parent()
-                    .ok_or("missing compiler plan parent")?;
-                let status = Command::new("python3")
-                    .args(["-B", script, "worker", "--plan"])
-                    .arg(path)
-                    .arg("--lane")
-                    .arg(lane.to_string())
-                    .arg("--receipts")
-                    .arg(receipts)
-                    .arg("--output")
-                    .arg(directory.join(format!("compiler-shards-{lane}")))
-                    .status()?;
-                if !status.success() {
-                    return Err("historical compiler worker failed".into());
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait BatchWorker<V:PendingValue>:ReceiptFiles<V>+Lane<V>{
+        spec fn literal(s:Name)->Self::Arg;
+        spec fn shard_dir(dir:&Self::Arg,lane:usize)->Self::Arg;
+        fn native(text:&str)->(a:Self::Arg)
+            ensures a==Self::literal(text@),Self::raw(&a)==vstd::utf8::encode_utf8(text@);
+        fn copy_arg(arg:&Self::Arg)->(a:Self::Arg) ensures a==*arg;
+        fn shard_path(dir:&Self::Arg,lane:usize)->(a:Self::Arg) ensures a==Self::shard_dir(dir,lane);
+        fn command(&mut self,program:&str,args:&[Self::Arg])->(r:Checked<V,bool>)
+            ensures final(self).log()==old(self).log().push(Observation::Worker(program@,args@.map_values(|a:Self::Arg|Self::raw(&a)),r));
+    }
+
+    spec fn legacy_call<V:PendingValue,C:BatchWorker<V>>(path:&C::Arg,receipts:&C::Arg,script:Name,lane:usize,
+        prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,out:Checked<V,()>)->bool {
+        match C::parent_of(path) {
+            None=>log==prefix && out==Err(V::message("missing compiler plan parent"@)),
+            Some(dir)=>{
+                let argv=seq![C::literal("-B"@),C::literal(script),C::literal("worker"@),C::literal("--plan"@),*path,
+                    C::literal("--lane"@),C::literal(V::decimal_key(lane as u64)),C::literal("--receipts"@),*receipts,
+                    C::literal("--output"@),C::shard_dir(&dir,lane)];
+                log.len()==prefix.len()+1 && match log.last(){
+                    Observation::Worker(exe,args,r)=>exe=="python3"@ && args==argv.map_values(|a:C::Arg|C::raw(&a))
+                        && log==prefix.push(log.last()) && out==match r {
+                            Err(e)=>Err(e),
+                            Ok(false)=>Err(V::message("historical compiler worker failed"@)),
+                            Ok(true)=>Ok(()),
+                        },
+                    _=>false,
                 }
             }
-            completed.push(*lane);
         }
-        finish_receipt(
-            &source,
-            requested.len(),
-            &completed,
-            &result,
-            &scratch,
-            &mut Published,
-        )
+    }
+
+    spec fn batch_member<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:Publication<V,Arg=C::Arg>>(
+        path:&C::Arg,receipts:&C::Arg,coherent:bool,script:Name,lane:usize,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,()>)->bool{
+        if coherent {
+            let args=seq![*path,C::literal(V::decimal_key(lane as u64)),*receipts];
+            match out{
+                Err(e)=>laid_out::<V,C,I>(args,true,prefix,log,before,after,Err(e)),
+                Ok(())=>exists|v:V| #[trigger] laid_out::<V,C,I>(args,true,prefix,log,before,after,Ok(v)),
+            }
+        } else {
+            before==after && legacy_call::<V,C>(path,receipts,script,lane,prefix,log,out)
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait BatchWorker<V: PendingValue>: ReceiptFiles<V> + Lane<V> {
+        fn native(text: &str) -> Self::Arg;
+        fn copy_arg(arg: &Self::Arg) -> Self::Arg;
+        fn shard_path(dir: &Self::Arg, lane: usize) -> Self::Arg;
+        fn command(&mut self, program: &str, args: &[Self::Arg]) -> Checked<V, bool>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl BatchWorker<Value> for Published {
+        // verus-boundary 55119292289166a3112c2ef4f57524d26b6c1a273f285e23e6f761fa2cc38335 Convert UTF-8 text to a native OsString without parsing or inspecting it.
+        fn native(text: &str) -> OsString {
+            text.into()
+        }
+        // verus-boundary beab67943c68f54db723767844bd7cd133d871ca1b258bc42a262fd03d10d50d Clone the supplied native OsString preserving all argument bytes.
+        fn copy_arg(arg: &OsString) -> OsString {
+            arg.clone()
+        }
+        // verus-boundary cf7371d41394da9d0ce34b8154d932914feed2b4ccc629d72b37c1f68aae2567 Apply the original compiler-shards-{lane} decimal format and Path::join to the supplied parent.
+        fn shard_path(dir: &OsString, lane: usize) -> OsString {
+            std::path::Path::new(dir)
+                .join(format!("compiler-shards-{lane}"))
+                .into_os_string()
+        }
+        // verus-boundary d3c2568e33c4560ff35c3d58460c4a9af8fdfb1995c27f3e930294bcefba3830 Run the supplied command and expose the process status success bit or OS error. The caller selects arguments and handles failure.
+        fn command(&mut self, program: &str, args: &[OsString]) -> Result<bool> {
+            Ok(std::process::Command::new(program)
+                .args(args)
+                .status()?
+                .success())
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        legacy_call::<V,C>(path,receipts,script@,lane,old(io).log(),final(io).log(),out),
+    ))]
+    fn historical_lane<V: PendingValue, C: BatchWorker<V>>(
+        path: &C::Arg,
+        receipts: &C::Arg,
+        script: &str,
+        lane: usize,
+        io: &mut C,
+    ) -> Checked<V, ()> {
+        let Some(directory) = C::parent(path) else {
+            return Err(V::error("missing compiler plan parent"));
+        };
+        let argv = [
+            C::native("-B"),
+            C::native(script),
+            C::native("worker"),
+            C::native("--plan"),
+            C::copy_arg(path),
+            C::native("--lane"),
+            C::native(V::decimal(lane as u64).as_str()),
+            C::native("--receipts"),
+            C::copy_arg(receipts),
+            C::native("--output"),
+            C::shard_path(&directory, lane),
+        ];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_seqs_equal!(argv@,seq![C::literal("-B"@),C::literal(script@),C::literal("worker"@),C::literal("--plan"@),*path,
+                C::literal("--lane"@),C::literal(V::decimal_key(lane as u64)),C::literal("--receipts"@),*receipts,
+                C::literal("--output"@),C::shard_dir(&directory,lane)]);
+        }
+        if !io.command("python3", &argv)? {
+            return Err(V::error("historical compiler worker failed"));
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        batch_member::<V,C,I>(path,receipts,coherent,script@,lane,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
+    ))]
+    fn run_member<V: for<'a> Entries<'a>, C: BatchWorker<V>, I: Publication<V, Arg = C::Arg>>(
+        path: &C::Arg,
+        receipts: &C::Arg,
+        coherent: bool,
+        script: &str,
+        lane: usize,
+        io: &mut C,
+        publisher: &mut I,
+    ) -> Checked<V, ()> {
+        if coherent {
+            let args = [
+                C::copy_arg(path),
+                C::native(V::decimal(lane as u64).as_str()),
+                C::copy_arg(receipts),
+            ];
+            #[cfg(verus_keep_ghost)]
+            proof! {vstd::assert_seqs_equal!(args@,seq![*path,C::literal(V::decimal_key(lane as u64)),*receipts]);}
+            lane_layout(&args, true, io, publisher)?;
+        } else {
+            historical_lane(path, receipts, script, lane, io)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn batch_prefix<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:Publication<V,Arg=C::Arg>>(
+        path:&C::Arg,receipts:&C::Arg,coherent:bool,script:Name,lanes:Seq<usize>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        before:PublishedSteps<V,I>,after:PublishedSteps<V,I>)->bool
+        decreases lanes.len()
+    {
+        if lanes.len()==0 {prefix==log && before==after}
+        else {
+            exists|seen:Seq<Observation<V>>,prior:PublishedSteps<V,I>|
+                batch_prefix::<V,C,I>(path,receipts,coherent,script,lanes.drop_last(),prefix,seen,before,prior)
+                && #[trigger] batch_member::<V,C,I>(path,receipts,coherent,script,lanes.last(),seen,log,prior,after,Ok(()))
+        }
+    }
+    spec fn batch_lanes<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:Publication<V,Arg=C::Arg>>(
+        path:&C::Arg,receipts:&C::Arg,coherent:bool,script:Name,lanes:Seq<usize>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,Vec<usize>>)->bool {
+        match out {
+            Ok(xs)=>xs@==lanes && batch_prefix::<V,C,I>(path,receipts,coherent,script,lanes,prefix,log,before,after),
+            Err(e)=>exists|i:int,seen:Seq<Observation<V>>,prior:PublishedSteps<V,I>| 0<=i<lanes.len() &&
+                #[trigger] batch_prefix::<V,C,I>(path,receipts,coherent,script,lanes.take(i),prefix,seen,before,prior)
+                && #[trigger] batch_member::<V,C,I>(path,receipts,coherent,script,lanes[i],seen,log,prior,after,Err(e)),
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        batch_lanes::<V,C,I>(path,receipts,coherent,script@,requested@,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
+    ))]
+    fn run_batch_lanes<
+        V: for<'a> Entries<'a>,
+        C: BatchWorker<V>,
+        I: Publication<V, Arg = C::Arg>,
+    >(
+        path: &C::Arg,
+        receipts: &C::Arg,
+        coherent: bool,
+        script: &str,
+        requested: &Vec<usize>,
+        io: &mut C,
+        publisher: &mut I,
+    ) -> Checked<V, Vec<usize>> {
+        let mut completed = Vec::new();
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=requested.len(),completed@==requested@.take(i as int),
+                batch_prefix::<V,C,I>(path,receipts,coherent,script@,requested@.take(i as int),old(io).log(),io.log(),old(publisher).steps(),publisher.steps()),
+            decreases requested.len()-i,
+        ))]
+        while i < requested.len() {
+            let lane = requested[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(requested@.take(i+1).drop_last()==requested@.take(i as int));
+                assert(requested@.take(i+1).last()==lane);
+                assert(completed@.push(lane)==requested@.take(i+1));
+            }
+            run_member(path, receipts, coherent, script, lane, io, publisher)?;
+            completed.push(lane);
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(requested@.take(i as int)==requested@);}
+        Ok(completed)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn workers_and_receipt<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:Publication<V,Arg=C::Arg>>(
+        path:&C::Arg,receipts:&C::Arg,source:&String,requested:&Vec<usize>,coherent:bool,script:Name,result:&C::Arg,scratch:&C::Scratch,
+        prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,V>)->bool{
+        (out matches Err(e) && batch_lanes::<V,C,I>(path,receipts,coherent,script,requested@,prefix,log,before,after,Err(e)))
+        || exists|seen:Seq<Observation<V>>,done:Vec<usize>|
+            #[trigger] batch_lanes::<V,C,I>(path,receipts,coherent,script,requested@,prefix,seen,before,after,Ok(done))
+            && done@==requested@ && receipt_closed::<V,C>(source,requested@.len() as usize,done@,result,scratch,seen,log,out)
+    }
+    spec fn reserved_batch<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:Publication<V,Arg=C::Arg>>(
+        args:Seq<C::Arg>,source:&String,requested:&Vec<usize>,coherent:bool,script:Name,prefix:Seq<Observation<V>>,
+        log:Seq<Observation<V>>,before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,V>)->bool{
+        (out matches Err(e) && before==after && receipt_open::<V,C>(&args[3],prefix,log,Err(e)))
+        || exists|seen:Seq<Observation<V>>,result:C::Arg,scratch:C::Scratch|
+            #[trigger] receipt_open::<V,C>(&args[3],prefix,seen,Ok((result,scratch)))
+            && workers_and_receipt::<V,C,I>(&args[0],&args[2],source,requested,coherent,script,&result,&scratch,seen,log,before,after,out)
+    }
+    spec fn selected_batch<V:for<'a> Entries<'a>,C:BatchWorker<V>,I:Publication<V,Arg=C::Arg>>(
+        args:Seq<C::Arg>,source:&String,requested:&Vec<usize>,coherent:bool,prefix:Seq<Observation<V>>,
+        log:Seq<Observation<V>>,before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,V>)->bool{
+        let script="tools/scripts/worktree/lean_module_cache.py"@;
+        (out matches Err(e) && before==after && history(coherent,script,prefix,log,Err(e)))
+        || exists|seen:Seq<Observation<V>>| #[trigger] history(coherent,script,prefix,seen,Ok(()))
+            && reserved_batch::<V,C,I>(args,source,requested,coherent,script,seen,log,before,after,out)
+    }
+    spec fn batch_result<V:for<'a> Entries<'a>,C:BatchWorker<V>+Assignments<V>,I:Publication<V,Arg=C::Arg>>(
+        args:Seq<C::Arg>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,V>)->bool{
+        (out matches Err(e) && before==after && batch_read::<V,C>(args,prefix,log,Err(e)))
+        || (args.len()==4 && exists|source:String,requested:Vec<usize>,coherent:bool,seen:Seq<Observation<V>>|
+            #[trigger] batch_read::<V,C>(args,prefix,seen,Ok((source,requested,coherent))) && requested@.len()>0
+            && selected_batch::<V,C,I>(args,&source,&requested,coherent,seen,log,before,after,out))
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        batch_result::<V,C,I>(args@,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
+    ))]
+    fn batch<
+        V: for<'a> Entries<'a>,
+        C: BatchWorker<V> + Assignments<V> + Historical<V>,
+        I: Publication<V, Arg = C::Arg>,
+    >(
+        args: &[C::Arg],
+        io: &mut C,
+        publisher: &mut I,
+    ) -> Checked<V, V> {
+        let (source, requested, coherent) = batch_input(args, io)?;
+        let (path, receipts, result) = (&args[0], &args[2], &args[3]);
+        let script = "tools/scripts/worktree/lean_module_cache.py";
+        check_history(coherent, script, io)?;
+        let (result, scratch) = begin_receipt(result, io)?;
+        let completed =
+            run_batch_lanes(path, receipts, coherent, script, &requested, io, publisher)?;
+        finish_receipt(&source, requested.len(), &completed, &result, &scratch, io)
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary e1febee627806b8960b5969f94f3fdc52bfe1b461db4240cec5bd96e8a03db73 Pass native OS arguments to batch and convert the verified write_result status to ExitCode.
+    // verus-boundary 4bcd6b91e784717b02d49ef48a52f3ffb60a1e953713c3426033f3bb16e5efcd Pass the native argv and I/O adapters to batch and convert the verified write_result status into ExitCode.
     pub fn batch_command(args: &[OsString]) -> ExitCode {
-        ExitCode::from(write_result(batch(args), &mut ()))
+        ExitCode::from(write_result(
+            batch(args, &mut Published, &mut Published),
+            &mut (),
+        ))
     }
 
     #[cfg(verus_keep_ghost)]
@@ -5795,6 +6020,7 @@ pub(crate) mod runtime {
         }
 
         enum Step {
+            Command(usize, Result<bool>),
             Absolute(Result<&'static str>),
             Exists(Result<bool>),
             Scratch(Result<()>),
@@ -6498,6 +6724,140 @@ pub(crate) mod runtime {
             assert_eq!(
                 finish(2, vec![verify(), wrote(), Link(Ok(()))]).unwrap(),
                 receipt
+            );
+        }
+
+        impl BatchWorker<Value> for Script {
+            fn native(text: &str) -> OsString {
+                Published::native(text)
+            }
+            fn copy_arg(arg: &OsString) -> OsString {
+                Published::copy_arg(arg)
+            }
+            fn shard_path(dir: &OsString, lane: usize) -> OsString {
+                Published::shard_path(dir, lane)
+            }
+            fn command(&mut self, program: &str, args: &[OsString]) -> Result<bool> {
+                let Some(Step::Command(lane, r)) = self.0.pop_front() else {
+                    panic!("unexpected worker invocation")
+                };
+                assert_eq!(program, "python3");
+                let expected = [
+                    "-B",
+                    HISTORICAL,
+                    "worker",
+                    "--plan",
+                    "plan",
+                    "--lane",
+                    &lane.to_string(),
+                    "--receipts",
+                    "receipts",
+                    "--output",
+                    &format!("compiler-shards-{lane}"),
+                ]
+                .map(OsString::from);
+                assert_eq!(args, expected);
+                r
+            }
+        }
+
+        fn scripted_batch(steps: Vec<Step>) -> Result<Value> {
+            let mut io = Script(steps.into());
+            let mut publisher = WorkerScript(Default::default());
+            let result = batch(&batch_args(), &mut io, &mut publisher);
+            assert!(io.0.is_empty() && publisher.0.is_empty());
+            result
+        }
+        fn open_steps() -> [Step; 3] {
+            use Step::*;
+            [
+                Absolute(Ok("/out/result")),
+                Exists(Ok(false)),
+                Scratch(Ok(())),
+            ]
+        }
+        fn historical_batch(assignment: Value) -> Vec<Step> {
+            use Step::*;
+            let mut steps = vec![
+                Plan(Ok(json!({"lanes":[["a"],["b"],["c"]]}))),
+                Assignment(assignment),
+            ];
+            steps.extend(historical_steps(
+                &"d".repeat(64),
+                Ok(format!("{}\n", "d".repeat(64))),
+            ));
+            steps
+        }
+        #[test]
+        fn batch_workers_preserve_assignment_order_and_stop_without_receipt_on_first_failure() {
+            use Step::*;
+            let mut steps = historical_batch(json!([1, 0]));
+            steps.extend(open_steps());
+            let expected = json!({"lanes":[1,0]});
+            steps.extend([
+                Command(1, Ok(true)),
+                Command(0, Ok(true)),
+                Verify(Ok(())),
+                Write(expected.clone(), Ok(())),
+                Link(Ok(())),
+            ]);
+            assert_eq!(scripted_batch(steps).unwrap(), expected);
+            for (status, error) in [
+                (Ok(false), "historical compiler worker failed"),
+                (Err("spawn".into()), "spawn"),
+            ] {
+                let mut steps = historical_batch(json!([0, 2, 1]));
+                steps.extend(open_steps());
+                steps.extend([Command(0, Ok(true)), Command(2, status)]);
+                assert_eq!(scripted_batch(steps).unwrap_err().to_string(), error);
+            }
+        }
+        #[test]
+        fn batch_stops_before_workers_for_an_existing_receipt_and_before_write_on_source_change() {
+            use Step::*;
+            let mut steps = historical_batch(json!([1]));
+            steps.extend([Absolute(Ok("/out/result")), Exists(Ok(true))]);
+            assert_eq!(
+                scripted_batch(steps).unwrap_err().to_string(),
+                "compiler batch receipt already exists"
+            );
+            let mut steps = historical_batch(json!([0]));
+            steps.extend(open_steps());
+            steps.extend([Command(0, Ok(true)), Verify(Err("checkout changed".into()))]);
+            assert_eq!(
+                scripted_batch(steps).unwrap_err().to_string(),
+                "checkout changed"
+            );
+            let mut io = Script(Default::default());
+            assert_eq!(
+                historical_lane(&"/".into(), &"receipts".into(), HISTORICAL, 1, &mut io)
+                    .unwrap_err()
+                    .to_string(),
+                "missing compiler plan parent"
+            );
+        }
+        #[test]
+        fn batch_coherent_runs_original_layout_without_historical_input_and_rechecks_before_link() {
+            use Step::*;
+            let ready = json!({"left":{"members":["A"],"assembly":"a"},"right":{"members":["B"],"assembly":"b"}});
+            let start = |xs: Value| {
+                let plan =
+                    json!({"compiler_dag":{"coherent":true},"lanes":[["left","right"],["extra"]]});
+                let mut steps = vec![Plan(Ok(plan)), Assignment(xs)];
+                steps.extend(open_steps());
+                steps.extend(lane_steps(&ready, ready.clone()));
+                steps.push(Verify(Ok(())));
+                steps
+            };
+            let mut steps = start(json!([0]));
+            let receipt = json!({"lanes":[0]});
+            steps.extend([Verify(Ok(())), Write(receipt.clone(), Ok(())), Link(Ok(()))]);
+            assert_eq!(scripted_batch(steps).unwrap(), receipt);
+            let mut steps = start(json!([0, 1]));
+            steps.push(Plan(Err("plan changed".into())));
+            assert_eq!(
+                scripted_batch(steps).unwrap_err().to_string(),
+                "plan changed"
             );
         }
 
