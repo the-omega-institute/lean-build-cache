@@ -720,7 +720,7 @@ where
         Err(error)=>out==1 && report.ensures((error,),()),
     },
 ))]
-fn finish<T, E, W: FnOnce(T), F: FnOnce(E)>(result: Result<T, E>, emit: W, report: F) -> u8 {
+pub(crate) fn finish<T, E, W: FnOnce(T), F: FnOnce(E)>(result: Result<T, E>, emit: W, report: F) -> u8 {
     match result {
         Ok(value) => {
             emit(value);
