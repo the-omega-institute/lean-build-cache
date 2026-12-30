@@ -800,16 +800,18 @@ fn options<T>(
 // The rate limiter has its own eight calls per GET, separate from body retries.
 #[cfg(verus_keep_ghost)]
 verus! {
+type Get=(Origin,Seq<char>,u64,u64,bool);
+spec fn sent(req:&Request)->Get{(req.origin,req.url@,req.cursor,req.size,req.no_cache)}
 trait Client<R:WireResponse>:Sized{
     spec fn clock(self)->(Self,u128);
-    spec fn response(self,req:&Request)->(Self,Result<Option<R>,R::Fault>);
+    spec fn response(self,req:Get)->(Self,Result<Option<R>,R::Fault>);
     spec fn advice(self,r:&R,len:usize,attempt:u8)->(Self,Result<Option<u64>,R::Fault>);
     spec fn slept(self,seconds:u64)->Self;
     spec fn exhausted(seconds:u64)->R::Fault;
     fn remaining(&mut self)->(n:u128) ensures (*final(self),n)==old(self).clock();
     fn get(&mut self,req:&Request)->(out:Result<Option<R>,R::Fault>)
         requires req.cursor<req.size<=LIMIT,
-        ensures (*final(self),out)==old(self).response(req);
+        ensures (*final(self),out)==old(self).response(sent(req));
     fn delay(&mut self,r:&R,len:usize,attempt:u8)->(out:Result<Option<u64>,R::Fault>)
         requires len<=r.bytes().len(), len<=8192, attempt<=7,
         ensures (*final(self),out)==old(self).advice(r,len,attempt);
@@ -820,7 +822,7 @@ trait Client<R:WireResponse>:Sized{
 spec fn message_length<R:WireResponse>(r:&R,api:bool)->usize{
     if !api{0usize}else if r.bytes().len()<8192{r.bytes().len() as usize}else{8192usize}
 }
-spec fn requested<R:WireResponse,C:Client<R>>(io:C,req:&Request,attempt:u8)->(C,Result<Option<R>,R::Fault>)
+spec fn requested<R:WireResponse,C:Client<R>>(io:C,req:Get,attempt:u8)->(C,Result<Option<R>,R::Fault>)
     decreases 7-attempt
 {
     let (timed,nanos)=io.clock();
@@ -829,7 +831,7 @@ spec fn requested<R:WireResponse,C:Client<R>>(io:C,req:&Request,attempt:u8)->(C,
         let (read,reply)=timed.response(req);
         match reply{
             Ok(Some(r))=>{
-                let len=message_length(&r,req.origin is Api);
+                let len=message_length(&r,req.0 is Api);
                 let (rated,advice)=read.advice(&r,len,attempt);
                 match advice{
                     Err(e)=>(rated,Err(e)),
@@ -856,7 +858,7 @@ trait Client<R: WireResponse>: Sized {
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>requires req.cursor<req.size<=LIMIT,
-    ensures (*final(io),out)==requested::<R,C>(*old(io),req,0),
+    ensures (*final(io),out)==requested::<R,C>(*old(io),sent(req),0),
 ))]
 fn request<R: WireResponse, C: Client<R>>(
     req: &Request<'_>,
@@ -865,7 +867,7 @@ fn request<R: WireResponse, C: Client<R>>(
     let mut attempt = 0u8;
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant attempt<=7,req.cursor<req.size<=LIMIT,
-            requested::<R,C>(*old(io),req,0)==requested::<R,C>(*io,req,attempt),
+            requested::<R,C>(*old(io),sent(req),0)==requested::<R,C>(*io,sent(req),attempt),
         decreases 7-attempt,
     ))]
     loop {
@@ -896,14 +898,345 @@ fn request<R: WireResponse, C: Client<R>>(
     }
 }
 
+const NO_LOCATION: &str = "unexpected GitHub Release download origin";
+const NO_SIGNED: &str = "missing Release asset redirect";
+const INTERRUPTED: &str = "GitHub connection interrupted";
+const SHORT_BODY: &str = "truncated Release asset";
+const RETRY_BUDGET: &str = "remaining Release budget exhausted before asset retry";
+
+struct Hop {
+    origin: Origin,
+    signed: Option<String>,
+    refresh: String,
+}
+enum Failure {
+    Interrupted,
+    Truncated,
+    Http(u16),
+}
+enum Progress {
+    Done,
+    Retry(Option<String>, Failure),
+    Again(Hop),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Downloader<R:WireResponse>:Client<R>{
+    spec fn fresh(self,id:u64,status:u16)->(Self,Seq<char>);
+    spec fn retry(self,id:u64,cursor:u64,seconds:u8)->Self;
+    spec fn http(status:u16)->R::Fault;
+    fn refresh(&mut self,id:u64,status:u16)->(s:String)
+        ensures (*final(self),s@)==old(self).fresh(id,status),s@.len()>0;
+    fn wait_retry(&mut self,id:u64,cursor:u64,seconds:u8)
+        ensures *final(self)==old(self).retry(id,cursor,seconds);
+    fn http_error(status:u16)->(e:R::Fault) ensures e==Self::http(status);
+}
+type Signed=Option<Seq<char>>;
+type Address=(Origin,Signed,Seq<char>);
+spec fn contents(s:Option<String>)->Signed{
+    match s{None=>None,Some(v)=>Some(v@)}
+}
+spec fn address(h:&Hop)->Address{(h.origin,contents(h.signed),h.refresh@)}
+spec fn start(s:Signed)->Address{(if s is Some{Origin::Signed}else{Origin::Public},s,Seq::empty())}
+spec fn rank(h:Address)->int{
+    (if h.2.len()==0{3int}else{0int})+match h.0{Origin::Public=>2int,Origin::Api=>1int,Origin::Signed=>0int}
+}
+enum Decision{Done,Retry(Signed,Failure),Again(Address)}
+spec fn progress<E>(p:Result<Progress,E>)->Result<Decision,E>{
+    match p{
+        Err(e)=>Err(e),
+        Ok(Progress::Done)=>Ok(Decision::Done),
+        Ok(Progress::Retry(s,f))=>Ok(Decision::Retry(contents(s),f)),
+        Ok(Progress::Again(h))=>Ok(Decision::Again(address(&h))),
+    }
+}
+spec fn destination(a:&Asset,h:Address)->Option<Seq<char>>{
+    match h.0{
+        Origin::Public=>Some(a.public@+h.2),
+        Origin::Api=>Some(a.api@+h.2),
+        Origin::Signed=>h.1,
+    }
+}
+spec fn response_step<R:WireResponse,C:Downloader<R>>(io:C,a:&Asset,h:Address,d:Seq<u8>,reply:R)
+    ->(C,Seq<u8>,Result<Decision,R::Fault>){
+    let status=reply.code();
+    let denied=status==401 || status==403 || status==404;
+    if 200<=status<300{
+        let (next,out)=joined(d,a.size,&reply);
+        (io,next,match out{
+            Err(e)=>Err(e),
+            Ok(true)=>Ok(Decision::Done),
+            Ok(false)=>Ok(Decision::Retry(h.1,Failure::Truncated)),
+        })
+    }else if h.0 is Public && denied{
+        (io,d,Ok(Decision::Again((Origin::Api,h.1,h.2))))
+    }else if !(h.0 is Signed) && status==302{
+        match reply.field("location"@){
+            Some(s) if permitted_cdn(s.spec_bytes())=>(io,d,Ok(Decision::Again((Origin::Signed,Some(s@),h.2)))),
+            _=>(io,d,Err(R::error(NO_LOCATION@))),
+        }
+    }else if h.0 is Signed && h.2.len()==0 && (denied || status==618){
+        let (after,q)=io.fresh(a.id,status);
+        (after,d,Ok(Decision::Again((Origin::Public,None,q))))
+    }else if status==500 || status==502 || status==503 || status==504{
+        (io,d,Ok(Decision::Retry(h.1,Failure::Http(status))))
+    }else{(io,d,Err(C::http(status)))}
+}
+spec fn hop_result<R:WireResponse,C:Downloader<R>>(io:C,a:&Asset,h:Address,d:Seq<u8>)
+    ->(C,Seq<u8>,Result<Decision,R::Fault>){
+    match destination(a,h){
+        None=>(io,d,Err(R::error(NO_SIGNED@))),
+        Some(url)=>{
+            let req=(h.0,url,d.len() as u64,a.size,h.2.len()>0 && !(h.0 is Signed));
+            let (got,r)=requested::<R,C>(io,req,0);
+            match r{
+                Err(e)=>(got,d,Err(e)),
+                Ok(None)=>(got,d,Ok(Decision::Retry(h.1,Failure::Interrupted))),
+                Ok(Some(reply))=>{
+                    let (timed,nanos)=got.clock();
+                    if nanos==0{(timed,d,Err(R::error(DEADLINE@)))}
+                    else{response_step::<R,C>(timed,a,h,d,reply)}
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Downloader<R: WireResponse>: Client<R> {
+    fn refresh(&mut self, id: u64, status: u16) -> String;
+    fn wait_retry(&mut self, id: u64, cursor: u64, seconds: u8);
+    fn http_error(status: u16) -> R::Fault;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires old(data)@.len()<asset.size<=LIMIT,
+    ensures (*final(io),final(data)@,progress(out))==response_step::<R,C>(*old(io),asset,address(&hop),old(data)@,reply),
+        match out{
+            Ok(Progress::Again(h))=>final(data)@==old(data)@ && rank(address(&h))<rank(address(&hop)),
+            Ok(Progress::Done)=>final(data)@.len()==asset.size,
+            Ok(Progress::Retry(_, _))=>final(data)@.len()<asset.size,
+            Err(_)=>final(data)@==old(data)@,
+        },
+))]
+fn respond<R: WireResponse, C: Downloader<R>>(
+    io: &mut C,
+    asset: &Asset,
+    hop: Hop,
+    data: &mut Vec<u8>,
+    reply: R,
+) -> Result<Progress, R::Fault> {
+    let status = reply.status();
+    let refreshed = !hop.refresh.is_empty();
+    match route(
+        status,
+        matches!(hop.origin, Origin::Public),
+        matches!(hop.origin, Origin::Signed),
+        refreshed,
+    ) {
+        Action::Body => {
+            if append(data, asset.size, reply)? {
+                Ok(Progress::Done)
+            } else {
+                Ok(Progress::Retry(hop.signed, Failure::Truncated))
+            }
+        }
+        Action::Api => Ok(Progress::Again(Hop {
+            origin: Origin::Api,
+            signed: hop.signed,
+            refresh: hop.refresh,
+        })),
+        Action::Redirect => {
+            let Some(url) = reply.header("location") else {
+                return Err(R::failure(NO_LOCATION));
+            };
+            if !signed_address(url) {
+                return Err(R::failure(NO_LOCATION));
+            }
+            Ok(Progress::Again(Hop {
+                origin: Origin::Signed,
+                signed: Some(url.to_owned()),
+                refresh: hop.refresh,
+            }))
+        }
+        Action::Refresh => Ok(Progress::Again(Hop {
+            origin: Origin::Public,
+            signed: None,
+            refresh: io.refresh(asset.id, status),
+        })),
+        Action::Retry => Ok(Progress::Retry(hop.signed, Failure::Http(status))),
+        Action::Reject => Err(C::http_error(status)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires old(data)@.len()<asset.size<=LIMIT,
+    ensures (*final(io),final(data)@,progress(out))==hop_result::<R,C>(*old(io),asset,address(&hop),old(data)@),
+        match out{
+            Ok(Progress::Again(h))=>final(data)@==old(data)@ && rank(address(&h))<rank(address(&hop)),
+            Ok(Progress::Done)=>final(data)@.len()==asset.size,
+            Ok(Progress::Retry(_, _))=>final(data)@.len()<asset.size,
+            Err(_)=>final(data)@==old(data)@,
+        },
+))]
+fn fetch_hop<R: WireResponse, C: Downloader<R>>(
+    io: &mut C,
+    asset: &Asset,
+    hop: Hop,
+    data: &mut Vec<u8>,
+) -> Result<Progress, R::Fault> {
+    let mut url = match hop.origin {
+        Origin::Public => asset.public.clone(),
+        Origin::Api => asset.api.clone(),
+        Origin::Signed => match &hop.signed {
+            Some(location) => location.clone(),
+            None => return Err(R::failure(NO_SIGNED)),
+        },
+    };
+    if !matches!(hop.origin, Origin::Signed) {
+        url.push_str(hop.refresh.as_str());
+    }
+    let req = Request {
+        origin: hop.origin,
+        url: url.as_str(),
+        cursor: data.len() as u64,
+        size: asset.size,
+        no_cache: !hop.refresh.is_empty() && !matches!(hop.origin, Origin::Signed),
+    };
+    let Some(reply) = request::<R, C>(&req, io)? else {
+        return Ok(Progress::Retry(hop.signed, Failure::Interrupted));
+    };
+    if io.remaining() == 0 {
+        return Err(R::failure(DEADLINE));
+    }
+    respond(io, asset, hop, data, reply)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn retry_delay_seconds(attempt:u8)->u8{
+    match attempt{0=>1,1=>2,2=>4,3=>8,_=>0}
+}
+spec fn cause<R:WireResponse,C:Downloader<R>>(why:Failure)->R::Fault{
+    match why{
+        Failure::Interrupted=>R::error(INTERRUPTED@),
+        Failure::Truncated=>R::error(SHORT_BODY@),
+        Failure::Http(status)=>C::http(status),
+    }
+}
+spec fn transferred<R:WireResponse,C:Downloader<R>>(io:C,a:&Asset,attempt:u8,h:Address,d:Seq<u8>)
+    ->(C,Result<Seq<u8>,R::Fault>)
+    decreases 4-attempt,rank(h)
+{
+    let (next,bytes,result)=hop_result::<R,C>(io,a,h,d);
+    match result{
+        Err(e)=>(next,Err(e)),
+        Ok(Decision::Done)=>(next,Ok(bytes)),
+        Ok(Decision::Again(dst))=>{
+            if rank(dst)<rank(h){
+                transferred::<R,C>(next,a,attempt,dst,bytes)
+            }else{(next,Err(R::error(NO_LOCATION@)))}
+        },
+        Ok(Decision::Retry(s,f))=>{
+            if attempt>=4{(next,Err(cause::<R,C>(f)))}
+            else{
+                let seconds=retry_delay_seconds(attempt);
+                let (timed,nanos)=next.clock();
+                if seconds*1000000000>=nanos{(timed,Err(R::error(RETRY_BUDGET@)))}
+                else{
+                    let slept=timed.retry(a.id,bytes.len() as u64,seconds);
+                    transferred::<R,C>(slept,a,(attempt+1) as u8,start(s),bytes)
+                }
+            }
+        }
+    }
+}
+spec fn received<E>(out:Result<Vec<u8>,E>)->Result<Seq<u8>,E>{
+    match out{Ok(bytes)=>Ok(bytes@),Err(e)=>Err(e)}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures address(&out)==start(contents(signed))))]
+fn first_hop(signed: Option<String>) -> Hop {
+    let origin = if signed.is_some() {
+        Origin::Signed
+    } else {
+        Origin::Public
+    };
+    Hop {
+        origin,
+        signed,
+        refresh: String::new(),
+    }
+}
+
+// Public -> API -> signed, with at most one fresh redirect per attempt.
+// Only a truncated body advances the cursor on the way to the next attempt.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires 0<asset.size<=LIMIT,
+    ensures (*final(io),received(out))==transferred::<R,C>(*old(io),asset,0,start(None),Seq::empty()),
+        out is Ok ==> out->Ok_0@.len()==asset.size,
+))]
+fn transfer_body<R: WireResponse, C: Downloader<R>>(
+    asset: &Asset,
+    io: &mut C,
+) -> Result<Vec<u8>, R::Fault> {
+    let mut data = Vec::new();
+    let mut hop = first_hop(None);
+    let mut attempt = 0u8;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant data@.len()<asset.size<=LIMIT,attempt<=4,
+            transferred::<R,C>(*old(io),asset,0,start(None),Seq::empty())==
+            transferred::<R,C>(*io,asset,attempt,address(&hop),data@),
+        decreases 4-attempt,rank(address(&hop)),
+    ))]
+    loop {
+        match fetch_hop::<R, C>(io, asset, hop, &mut data)? {
+            Progress::Done => return Ok(data),
+            Progress::Again(next) => hop = next,
+            Progress::Retry(signed, failure) => {
+                let seconds = retry_seconds(attempt);
+                if seconds == 0 {
+                    return Err(match failure {
+                        Failure::Interrupted => R::failure(INTERRUPTED),
+                        Failure::Truncated => R::failure(SHORT_BODY),
+                        Failure::Http(status) => C::http_error(status),
+                    });
+                }
+                if seconds as u128 * 1_000_000_000 >= io.remaining() {
+                    return Err(R::failure(RETRY_BUDGET));
+                }
+                io.wait_retry(asset.id, data.len() as u64, seconds);
+                attempt += 1;
+                hop = first_hop(signed);
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match identity(repo,tag,row){
+        Err(e)=>*final(io)==*old(io) && out==Err(e),
+        Ok(a)=>(*final(io),received(out))==transferred::<R,C>(*old(io),&a,0,start(None),Seq::empty()) &&
+            (out is Ok ==> out->Ok_0@.len()==a.size),
+    },
+))]
+fn download_asset<R: WireResponse, I: AssetFields<Fault = R::Fault>, C: Downloader<R>>(
+    repo: &str,
+    tag: &str,
+    row: &I,
+    io: &mut C,
+) -> Result<Vec<u8>, R::Fault> {
+    let asset = Asset::new(repo, tag, row)?;
+    transfer_body::<R, C>(&asset, io)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{
-        Action, Asset, AssetFields, Client, DEADLINE, Fragment, Origin, Parser, Request, WireResponse,
-        append, decode_wire, finish_response, options, request, retry_seconds, route, signed_address, wire_limit,
+        AssetFields, Client, DEADLINE, Downloader, Fragment, INTERRUPTED, Origin, Parser, Request,
+        WireResponse, decode_wire, download_asset, finish_response, options, wire_limit,
     };
     #[cfg(test)]
-    use super::{LIMIT, headers_only};
+    use super::{Asset, LIMIT, append, headers_only, request, signed_address};
     use crate::catalog_rate::runtime::retry_delay;
     use crate::catalog_transport::runtime::{Response, parse};
     use serde_json::Value;
@@ -918,7 +1251,6 @@ pub(crate) mod runtime {
     };
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    const INTERRUPTED: &str = "GitHub connection interrupted";
 
     impl AssetFields for Value {
         type Fault = Box<dyn Error>;
@@ -1153,6 +1485,27 @@ pub(crate) mod runtime {
         }
     }
 
+    impl<F, S> Downloader<Response> for Transport<F, S>
+    where
+        F: FnMut(&Request<'_>) -> Result<Option<Response>>,
+        S: FnMut(Duration),
+    {
+        // verus-boundary d17d2744c52695f95e9d13e43cb55e6f6ff33318d243cd8f228e11080203301e Report the expired location and format a nonempty cache-busting query with a native UUID.
+        fn refresh(&mut self, id: u64, status: u16) -> String {
+            eprintln!("Refreshing Release asset {id} redirect after HTTP {status}");
+            format!("?retry={}", uuid::Uuid::new_v4().simple())
+        }
+        // verus-boundary 6564db083164cac8edb18082e207248bb3c1088b74bb1fd99b36b0f60efeca66 Report the verified resume offset and invoke the supplied sleep with the selected seconds.
+        fn wait_retry(&mut self, id: u64, cursor: u64, seconds: u8) {
+            eprintln!("Retrying Release asset {id} at byte {cursor} in {seconds}s");
+            (self.sleep)(Duration::from_secs(u64::from(seconds)));
+        }
+        // verus-boundary f47bea2ac02240d92df57d2995bbf3a2f67288ed925b47f98c8992e15527914b Format the existing HTTP failure with the observed status.
+        fn http_error(status: u16) -> Box<dyn Error> {
+            format!("HTTP {status}: Release asset request failed").into()
+        }
+    }
+
     impl Fragment for Response {
         type Fault = Box<dyn Error>;
         // verus-boundary 0570bfe355ab7df93f771b204d3e690d82108f450a5cb7343ebec14f75bc4cae Expose the transport status parsed by the catalog reader.
@@ -1185,98 +1538,24 @@ pub(crate) mod runtime {
         }
     }
 
+    #[cfg(test)]
     fn transfer(
         asset: &Asset,
         deadline: Instant,
         fetch: impl FnMut(&Request<'_>) -> Result<Option<Response>>,
         sleep: impl FnMut(Duration),
     ) -> Result<Vec<u8>> {
-        let mut io = Transport { deadline, fetch, sleep };
-        let mut data = Vec::new();
-        let mut signed: Option<String> = None;
-        for attempt in 0..5 {
-            let mut origin = if signed.is_some() {
-                Origin::Signed
-            } else {
-                Origin::Public
-            };
-            let mut refresh = String::new();
-            let failure = loop {
-                let refreshed = !refresh.is_empty();
-                let url = match origin {
-                    Origin::Public => format!("{}{refresh}", asset.public),
-                    Origin::Api => format!("{}{refresh}", asset.api),
-                    Origin::Signed => signed.clone().ok_or("missing Release asset redirect")?,
-                };
-                let req = Request {
-                    origin,
-                    url: &url,
-                    cursor: data.len() as u64,
-                    size: asset.size,
-                    no_cache: refreshed && origin != Origin::Signed,
-                };
-                let Some(reply) = request::<Response, _>(&req, &mut io)? else {
-                    break INTERRUPTED.to_owned();
-                };
-                if Instant::now() >= deadline {
-                    return Err(DEADLINE.into());
-                }
-                let status = reply.status;
-                match route(
-                    status,
-                    origin == Origin::Public,
-                    origin == Origin::Signed,
-                    refreshed,
-                ) {
-                    Action::Body => {
-                        if append(&mut data, asset.size, reply)? {
-                            return Ok(data);
-                        }
-                        break "truncated Release asset".to_owned();
-                    }
-                    Action::Api => origin = Origin::Api,
-                    Action::Redirect => {
-                        let location = reply
-                            .headers
-                            .get("location")
-                            .filter(|s| signed_address(s))
-                            .ok_or("unexpected GitHub Release download origin")?;
-                        signed = Some(location.clone());
-                        origin = Origin::Signed;
-                    }
-                    Action::Refresh => {
-                        eprintln!(
-                            "Refreshing Release asset {} redirect after HTTP {status}",
-                            asset.id
-                        );
-                        signed = None;
-                        refresh = format!("?retry={}", uuid::Uuid::new_v4().simple());
-                        origin = Origin::Public;
-                    }
-                    Action::Retry => break format!("HTTP {status}: Release asset request failed"),
-                    Action::Reject => {
-                        return Err(format!("HTTP {status}: Release asset request failed").into());
-                    }
-                }
-            };
-            let seconds = retry_seconds(attempt);
-            if seconds == 0 {
-                return Err(failure.into());
-            }
-            let wait = Duration::from_secs(u64::from(seconds));
-            if wait >= deadline.saturating_duration_since(Instant::now()) {
-                return Err("remaining Release budget exhausted before asset retry".into());
-            }
-            eprintln!(
-                "Retrying Release asset {} at byte {} in {seconds}s",
-                asset.id,
-                data.len()
-            );
-            (io.sleep)(wait);
-        }
-        unreachable!()
+        super::transfer_body::<Response, _>(
+            asset,
+            &mut Transport {
+                deadline,
+                fetch,
+                sleep,
+            },
+        )
     }
 
+    // verus-boundary d1d5bef6f64cfb0a98f2a32fb72be660117e9fb88b140c18c74669a6e321b570 Bind the native monotonic clock, sleep and exchange to the verified download entry.
     pub(crate) fn download(
         root: &Path,
         repo: &str,
@@ -1285,13 +1564,12 @@ pub(crate) mod runtime {
         tag: &str,
         asset: &Value,
     ) -> Result<Vec<u8>> {
-        let asset = Asset::new(repo, tag, asset)?;
-        transfer(
-            &asset,
+        let mut io = Transport {
             deadline,
-            |req| exchange(root, token, deadline, req),
-            thread::sleep,
-        )
+            fetch: |req: &Request<'_>| exchange(root, token, deadline, req),
+            sleep: thread::sleep,
+        };
+        download_asset::<Response, _, _>(repo, tag, asset, &mut io)
     }
 
     #[cfg(test)]
@@ -1676,6 +1954,111 @@ pub(crate) mod runtime {
                 assert!(command(Path::new("."), token, &req, Duration::ZERO).is_err());
             }
             Ok(())
+        }
+
+        #[test]
+        fn retries_keep_validated_prefix_and_stop_at_the_original_failure() -> Result<()> {
+            let row = json!({"id":7,"size":4,"name":"index.json"});
+            let url = "https://objects.githubusercontent.com/index";
+            let mut calls = Vec::new();
+            let mut waits = Vec::new();
+            let mut io = Transport {
+                deadline: Instant::now() + Duration::from_secs(30),
+                fetch: |req: &Request<'_>| -> Result<Option<Response>> {
+                    calls.push((req.origin, req.cursor));
+                    if req.origin == Origin::Signed {
+                        assert_eq!(req.url, url);
+                    }
+                    Ok(match calls.len() {
+                        1 => Some(reply(302, &[("location", url)], b"")),
+                        2 => Some(reply(200, &[], b"a")),
+                        3 => None,
+                        4 => Some(reply(503, &[], b"not a body")),
+                        5 => Some(reply(206, &[("content-range", "bytes 1-3/4")], b"bc")),
+                        6 => Some(reply(206, &[("content-range", "bytes 3-3/4")], b"d")),
+                        _ => panic!("unexpected fetch"),
+                    })
+                },
+                sleep: |d: Duration| waits.push(d.as_secs()),
+            };
+            assert_eq!(
+                download_asset::<Response, _, _>("a/b", "..", &row, &mut io)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid GitHub Release address"
+            );
+            let data = download_asset::<Response, _, _>("a/b", "v1", &row, &mut io)?;
+            assert_eq!(data, b"abcd");
+            use Origin::{Public, Signed};
+            assert_eq!(
+                calls,
+                [
+                    (Public, 0),
+                    (Signed, 0),
+                    (Signed, 1),
+                    (Signed, 1),
+                    (Signed, 1),
+                    (Signed, 3)
+                ]
+            );
+            assert_eq!(waits, [1, 2, 4, 8]);
+            for (kind, expected) in [
+                (0, "GitHub connection interrupted"),
+                (1, "truncated Release asset"),
+                (2, "HTTP 504: Release asset request failed"),
+            ] {
+                let mut calls = 0;
+                let mut waits = Vec::new();
+                let err = transfer(
+                    &fixture(),
+                    Instant::now() + Duration::from_secs(30),
+                    |req| {
+                        calls += 1;
+                        assert_eq!(req.cursor, 0);
+                        Ok(match kind {
+                            0 => None,
+                            1 => Some(reply(200, &[], b"")),
+                            _ => Some(reply(504, &[], b"")),
+                        })
+                    },
+                    |d| waits.push(d.as_secs()),
+                )
+                .unwrap_err();
+                assert_eq!(err.to_string(), expected);
+                assert_eq!(calls, 5);
+                assert_eq!(waits, [1, 2, 4, 8]);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn one_refresh_per_attempt_then_fail_without_sleeping() {
+            let url = "https://objects.githubusercontent.com/index";
+            for (status, expected) in [
+                (618, "HTTP 618: Release asset request failed"),
+                (302, "HTTP 302: Release asset request failed"),
+            ] {
+                let mut calls = 0;
+                let err = transfer(
+                    &fixture(),
+                    Instant::now() + Duration::from_secs(30),
+                    |req| {
+                        calls += 1;
+                        assert_eq!(req.no_cache, matches!(calls, 4 | 5));
+                        Ok(Some(match calls {
+                            1 | 4 => reply(404, &[], b""),
+                            2 | 5 => reply(302, &[("location", url)], b""),
+                            3 => reply(618, &[], b""),
+                            6 => reply(status, &[("location", url)], b""),
+                            _ => panic!("unexpected redirect"),
+                        }))
+                    },
+                    |_| panic!("unexpected sleep"),
+                )
+                .unwrap_err();
+                assert_eq!(calls, 6);
+                assert_eq!(err.to_string(), expected);
+            }
         }
 
         #[test]
