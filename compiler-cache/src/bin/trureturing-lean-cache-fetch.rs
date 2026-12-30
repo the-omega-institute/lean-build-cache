@@ -10,7 +10,7 @@ mod route_policy;
 
 use route_policy::Route;
 #[cfg(not(verus_keep_ghost))]
-use serde_json::{Value, json};
+use serde_json::json;
 #[cfg(not(verus_keep_ghost))]
 use std::ffi::{OsStr, OsString};
 #[cfg(not(verus_keep_ghost))]
@@ -1147,9 +1147,149 @@ mod checkout_tests {
     }
 }
 
+const PREFIX: &str = "LEAN_CACHE_FETCH";
+const CI_REASON: &str = "CI does not consume Release seeds";
+const LINKED_REASON: &str = "linked worktree: release archive disabled";
+const SEEDED_REASON: &str = "Actions supplied an applicable seed";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Console:Platform {
+    spec fn emitted(self,prefix:Text,status:Text,reason:Text)->Self;
+    spec fn explanation(error:Self::Error)->Text;
+    fn print(&mut self,prefix:&str,status:&str,reason:&str)
+        ensures *final(self)==old(self).emitted(prefix@,status@,reason@);
+    fn describe(error:&Self::Error)->(msg:String)
+        ensures msg@==Self::explanation(*error);
+}
+
+spec fn reported<I:Console>(io:I,route:Route)->(I,u8){
+    match route {
+        Route::SkipCi=>(io.emitted(PREFIX@,"skipped"@,CI_REASON@),0),
+        Route::RefuseLinked=>(io.emitted(PREFIX@,"refused"@,LINKED_REASON@),1),
+        Route::SkipSeeded=>(io.emitted(PREFIX@,"skipped"@,SEEDED_REASON@),0),
+        _=>(io,0)
+    }
+}
+spec fn finished<I:Console>(io:I,result:Result<u8,I::Error>)->(I,u8){
+    match result {
+        Ok(code)=>(io,code),
+        Err(e)=>(io.emitted(PREFIX@,"miss"@,I::explanation(e)),1)
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-fn receipt(record: Value) {
-    println!("LEAN_CACHE_FETCH {record}");
+trait Console: Platform {
+    fn print(&mut self, prefix: &str, status: &str, reason: &str);
+    fn describe(error: &Self::Error) -> String;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>requires
+    route != Route::Compatibility, route != Route::Addressed,
+    ensures (*final(io),code)==reported(*old(io),route),
+))]
+fn receipt<I: Console>(io: &mut I, route: Route) -> u8 {
+    match route {
+        Route::SkipCi => io.print(PREFIX, "skipped", CI_REASON),
+        Route::RefuseLinked => {
+            io.print(PREFIX, "refused", LINKED_REASON);
+            return 1;
+        }
+        Route::SkipSeeded => io.print(PREFIX, "skipped", SEEDED_REASON),
+        _ => unreachable!(),
+    }
+    0
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+    (*final(io),code)==finished(*old(io),result),
+))]
+fn finish<I: Console>(io: &mut I, result: Result<u8, I::Error>) -> u8 {
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            let reason = I::describe(&error);
+            io.print(PREFIX, "miss", reason.as_str());
+            1
+        }
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 335cdc47327adc0cd5b92f986433f914bacdcc388bbbfabd390a19b1c47df20d Serialize the status and reason with the existing serde_json wire format.
+fn formatted(prefix: &str, status: &str, reason: &str) -> String {
+    let record = json!({"status":status, "reason":reason});
+    format!("{prefix} {record}")
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Console for Native {
+    // verus-boundary 54d8ec86d681ebeb6e84e959d185fe4ee899175280d40b7e5135ac9198798382 Print the serialized record with the original newline.
+    fn print(&mut self, prefix: &str, status: &str, reason: &str) {
+        println!("{}", formatted(prefix, status, reason));
+    }
+    // verus-boundary d9cd97f5bd54af6fd340715e8ea34404cc02e8236deaca420b52241bd1e65603 Render the native I/O error with its Display implementation.
+    fn describe(error: &io::Error) -> String {
+        error.to_string()
+    }
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    #[derive(Default)]
+    struct Messages(Vec<String>);
+    impl Platform for Messages {
+        type Arg = OsString;
+        type Error = io::Error;
+    }
+    impl Console for Messages {
+        fn print(&mut self, prefix: &str, status: &str, reason: &str) {
+            self.0.push(formatted(prefix, status, reason));
+        }
+        fn describe(error: &io::Error) -> String {
+            Native::describe(error)
+        }
+    }
+
+    #[test]
+    fn receipt_matches_each_original_status_reason_and_exit() {
+        for (route, code, line) in [
+            (
+                Route::SkipCi,
+                0,
+                r#"LEAN_CACHE_FETCH {"reason":"CI does not consume Release seeds","status":"skipped"}"#,
+            ),
+            (
+                Route::RefuseLinked,
+                1,
+                r#"LEAN_CACHE_FETCH {"reason":"linked worktree: release archive disabled","status":"refused"}"#,
+            ),
+            (
+                Route::SkipSeeded,
+                0,
+                r#"LEAN_CACHE_FETCH {"reason":"Actions supplied an applicable seed","status":"skipped"}"#,
+            ),
+        ] {
+            let mut io = Messages::default();
+            let result = receipt(&mut io, route);
+            assert_eq!(finish(&mut io, Ok(result)), code);
+            assert_eq!(io.0, [line]);
+        }
+    }
+
+    #[test]
+    fn prints_one_escaped_miss_for_io_errors_and_none_for_install_exits() {
+        let mut io = Messages::default();
+        assert_eq!(finish(&mut io, Ok(47)), 47);
+        assert!(io.0.is_empty());
+        assert_eq!(finish(&mut io, Err(io::Error::other("fault\n\"λ\""))), 1);
+        assert_eq!(
+            io.0,
+            [r#"LEAN_CACHE_FETCH {"reason":"fault\n\"λ\"","status":"miss"}"#]
+        );
+    }
 }
 
 const COMPONENT: &str = "TRURETURING_COMPILER_CACHE_COMPONENT";
@@ -1626,11 +1766,11 @@ impl Fetch for Native {
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn run() -> io::Result<ExitCode> {
+fn run() -> io::Result<u8> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 2 && args[0] == "--package-scripts" {
         package_scripts(&mut Native, &args[1], &SCRIPTS)?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(0);
     }
     let executable = std::env::current_exe()?;
     let component = executable
@@ -1641,10 +1781,10 @@ fn run() -> io::Result<ExitCode> {
         .first()
         .is_some_and(|arg| arg == "--compatibility-reader")
     {
-        return compatibility(&mut Native, &component, &args[1..], false).map(ExitCode::from);
+        return compatibility(&mut Native, &component, &args[1..], false);
     }
     if std::env::var_os("LEAN_COMPILER_CACHE").as_deref() == Some(OsStr::new("bundle")) {
-        return compatibility(&mut Native, &component, &args, true).map(ExitCode::from);
+        return compatibility(&mut Native, &component, &args, true);
     }
     let request = parse(&args);
     if let Some(req) = request.as_ref() {
@@ -1670,24 +1810,15 @@ fn run() -> io::Result<ExitCode> {
                 .exec());
         }
         if req.approved {
-            return compatibility(&mut Native, &component, &args, false).map(ExitCode::from);
+            return compatibility(&mut Native, &component, &args, false);
         }
     }
     match route(&mut Native, request.as_ref())? {
         Route::Compatibility => {
-            return compatibility(&mut Native, &component, &args, false).map(ExitCode::from);
+            return compatibility(&mut Native, &component, &args, false);
         }
-        Route::SkipCi => {
-            receipt(json!({"status":"skipped", "reason":"CI does not consume Release seeds"}))
-        }
-        Route::RefuseLinked => {
-            receipt(
-                json!({"status":"refused", "reason":"linked worktree: release archive disabled"}),
-            );
-            return Ok(ExitCode::FAILURE);
-        }
-        Route::SkipSeeded => {
-            receipt(json!({"status":"skipped", "reason":"Actions supplied an applicable seed"}))
+        kind @ (Route::SkipCi | Route::RefuseLinked | Route::SkipSeeded) => {
+            Ok(receipt(&mut Native, kind))
         }
         Route::Addressed => {
             let request = request.expect("addressed requests have parsed arguments");
@@ -1704,13 +1835,9 @@ fn run() -> io::Result<ExitCode> {
             ));
         }
     }
-    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(not(verus_keep_ghost))]
 fn main() -> ExitCode {
-    run().unwrap_or_else(|error| {
-        receipt(json!({"status":"miss","reason":error.to_string()}));
-        ExitCode::FAILURE
-    })
+    ExitCode::from(finish(&mut Native, run()))
 }
