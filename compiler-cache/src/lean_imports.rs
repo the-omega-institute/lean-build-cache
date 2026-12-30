@@ -13,34 +13,78 @@ pub fn resolved(present: bool, owned: bool, reference: bool) -> bool {
 pub use runtime::{imports, report_imports};
 
 #[cfg(not(verus_keep_ghost))]
+use unicode_general_category::GeneralCategory;
+#[cfg(verus_keep_ghost)]
+verus! {
+type Text=Seq<char>;
+// Native categories outside the accepted groups all reach the wildcard arm.
+enum GeneralCategory{
+    UppercaseLetter,LowercaseLetter,TitlecaseLetter,ModifierLetter,OtherLetter,LetterNumber,
+    DecimalNumber,NonspacingMark,SpacingMark,OtherNumber,Other,
+}
+trait Alphabet:Sized{
+    spec fn class(c:char)->GeneralCategory;
+    fn category(c:char)->(k:GeneralCategory) ensures k==Self::class(c);
+}
+spec fn initial<S:Alphabet>(c:char)->bool{
+    c=='_' || match S::class(c){
+        GeneralCategory::UppercaseLetter | GeneralCategory::LowercaseLetter | GeneralCategory::TitlecaseLetter |
+        GeneralCategory::ModifierLetter | GeneralCategory::OtherLetter | GeneralCategory::LetterNumber=>true,
+        _=>false,
+    }
+}
+spec fn continuation<S:Alphabet>(c:char)->bool{
+    initial::<S>(c) || c=='\'' || match S::class(c){
+        GeneralCategory::DecimalNumber | GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark |
+        GeneralCategory::OtherNumber=>true,
+        _=>false,
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Alphabet: Sized {
+    fn category(c: char) -> GeneralCategory;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==initial::<S>(c)))]
+fn start<S: Alphabet>(c: char) -> bool {
+    c == '_'
+        || matches!(
+            S::category(c),
+            GeneralCategory::UppercaseLetter
+                | GeneralCategory::LowercaseLetter
+                | GeneralCategory::TitlecaseLetter
+                | GeneralCategory::ModifierLetter
+                | GeneralCategory::OtherLetter
+                | GeneralCategory::LetterNumber
+        )
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==continuation::<S>(c)))]
+fn part<S: Alphabet>(c: char) -> bool {
+    start::<S>(c)
+        || c == '\''
+        || matches!(
+            S::category(c),
+            GeneralCategory::DecimalNumber
+                | GeneralCategory::NonspacingMark
+                | GeneralCategory::SpacingMark
+                | GeneralCategory::OtherNumber
+        )
+}
+
+#[cfg(not(verus_keep_ghost))]
 mod runtime {
+    use super::*;
     use std::collections::BTreeSet;
     use unicode_general_category::get_general_category;
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    fn start(c: char) -> bool {
-        use unicode_general_category::GeneralCategory::*;
-        c == '_'
-            || matches!(
-                get_general_category(c),
-                UppercaseLetter
-                    | LowercaseLetter
-                    | TitlecaseLetter
-                    | ModifierLetter
-                    | OtherLetter
-                    | LetterNumber
-            )
+    struct Native;
+    impl Alphabet for Native {
+        // verus-boundary e391b11dc30d34ae295bd3b08f45be4cfcc3263c5839601cac36869e557b8d02 Look up the pinned Unicode general category for the supplied scalar.
+        fn category(c: char) -> GeneralCategory {
+            get_general_category(c)
+        }
     }
-    fn part(c: char) -> bool {
-        use unicode_general_category::GeneralCategory::*;
-        start(c)
-            || c == '\''
-            || matches!(
-                get_general_category(c),
-                DecimalNumber | NonspacingMark | SpacingMark | OtherNumber
-            )
-    }
-
     // Stop after the first non-header command. Later quotations are not imports.
     fn token<'a>(src: &mut &'a str) -> Result<&'a str> {
         loop {
@@ -85,13 +129,13 @@ mod runtime {
         if matches!(first, ')' | '}' | ']') {
             return Err("unbalanced header".into());
         }
-        if first != '\u{ab}' && !start(first) {
+        if first != '\u{ab}' && !start::<Native>(first) {
             *src = &input[first.len_utf8()..];
         } else {
             while let Some(c) = src.chars().next() {
                 if c == '\u{ab}' {
                     *src = src.split_once('\u{bb}').ok_or("unterminated identifier")?.1;
-                } else if part(c) || matches!(c, '.' | '?' | '!') {
+                } else if part::<Native>(c) || matches!(c, '.' | '?' | '!') {
                     *src = &src[c.len_utf8()..];
                 } else {
                     break;
@@ -108,7 +152,7 @@ mod runtime {
                 break;
             };
             result.push_str(before);
-            if segment.starts_with(start) && segment.chars().all(part) {
+            if segment.starts_with(start::<Native>) && segment.chars().all(part::<Native>) {
                 result.push_str(segment)
             } else {
                 result.push('\u{ab}');
@@ -155,7 +199,7 @@ mod runtime {
             if word == "all" {
                 word = token(&mut src)?
             }
-            if !word.starts_with(start) && !word.starts_with('\u{ab}') {
+            if !word.starts_with(start::<Native>) && !word.starts_with('\u{ab}') {
                 return Err("expected import name".into());
             }
             let name = unquote(word);
@@ -163,6 +207,27 @@ mod runtime {
                 names.push(name);
             }
             word = token(&mut src)?;
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn starts_include_letter_numbers_underscore_and_supplementary_letters() {
+            for c in ['A', 'α', 'ǅ', 'ʰ', '漢', 'Ⅷ', '_', '\u{10400}'] {
+                assert!(start::<Native>(c), "{c:?}");
+                assert!(part::<Native>(c), "{c:?}");
+            }
+        }
+        #[test]
+        fn marks_digits_and_apostrophes_are_continuations_only() {
+            for c in ['0', '٢', '\u{301}', '\u{903}', '²', '\''] {
+                assert!(!start::<Native>(c), "{c:?}");
+                assert!(part::<Native>(c), "{c:?}");
+            }
+            for c in ['.', '?', '!', '«', '»', '\u{20dd}', '-', ' '] {
+                assert!(!start::<Native>(c) && !part::<Native>(c), "{c:?}");
+            }
         }
     }
 }
