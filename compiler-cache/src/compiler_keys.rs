@@ -5208,6 +5208,10 @@ pub mod runtime {
             let table = V::target_map(&targets);
             assert(key_rows::<V, S>(env, &data, &dir, graph.imports(), headers.imports(),
                 names.deep_view(), old(io).log(), io.log(), Ok(table)));
+            assert(exists|rows: TargetMap<V>|
+                #[trigger] key_rows::<V, S>(env, &data, &dir, graph.imports(), headers.imports(),
+                    names.deep_view(), old(io).log(), io.log(), Ok(rows))
+                && data.with_keys(*env, table) == data.with_keys(*env, rows));
             assert(graph_keys::<V, S>(env, &data, &dir, old(io).log(), io.log(),
                 Ok((data.with_keys(*env, table), dir))));
         }
