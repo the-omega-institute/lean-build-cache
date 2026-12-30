@@ -45,6 +45,14 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn string(s:Text)->Self;
+    fn encode_name(s:&str)->(r:Self) ensures r==Self::string(s@);
+    fn target<'a>(rows:&'a mut Self::Rows,name:&str)->(r:Option<&'a mut Self>)
+        ensures match r{
+            None=>!Self::table(old(rows)).contains_key(name@) && Self::table(final(rows))==Self::table(old(rows)),
+            Some(v)=>Self::table(old(rows)).contains_key(name@) && *v==Self::table(old(rows))[name@]
+                && Self::table(final(rows))==Self::table(old(rows)).insert(name@,*final(v)),
+        };
     spec fn decoded(value:Self)->Check<Self,Self::Rows>;
     fn decode(value:Self)->(r:Check<Self,Self::Rows>) ensures r==Self::decoded(value);
     spec fn recovery_json(version:Text,source:Text,mathlib:Text,missing:Table<Self>,base:Self,source_only:bool)->Self;
@@ -135,6 +143,8 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn encode_name(s: &str) -> Self;
+    fn target<'a>(rows: &'a mut Self::Rows, name: &str) -> Option<&'a mut Self>;
     fn decode(value: Self) -> Check<Self, Self::Rows>;
     fn recovery(
         version: &str,
@@ -566,6 +576,60 @@ fn observe_rows<V: ReportValue, C: Observations<V>>(
     Ok((confirmed, partials))
 }
 
+const NO_MEMBERS: &str = "missing members";
+const BAD_MEMBER: &str = "invalid member";
+const UNKNOWN_MEMBER: &str = "unknown member";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn annotated<V:ReportValue>(targets:Table<V>,members:Seq<V>,shard:Text)
+    ->(Table<V>,Check<V,()>) decreases members.len(){
+    if members.len()==0{(targets,Ok(()))}
+    else{match members[0].as_name(){
+        None=>(targets,Err(V::error(BAD_MEMBER@))),
+        Some(name)=>if !targets.contains_key(name@){(targets,Err(V::error(UNKNOWN_MEMBER@)))}
+        else{
+            let row=targets[name@].setting("shard"@,V::string(shard));
+            annotated(targets.insert(name@,row),members.drop_first(),shard)
+        }
+    }}
+}
+spec fn assigned<V:ReportValue>(targets:Table<V>,members:&V,shard:Text)->(Table<V>,Check<V,()>) {
+    match members.array(){
+        None=>(targets,Err(V::error(NO_MEMBERS@))),
+        Some(xs)=>annotated(targets,xs,shard),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (V::table(final(targets)),r)==assigned(V::table(old(targets)),members,shard@)
+))]
+fn assign<V: ReportValue>(targets: &mut V::Rows, members: &V, shard: &str) -> Check<V, ()> {
+    let Some(xs) = members.list() else {
+        return Err(V::failure(NO_MEMBERS));
+    };
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(xs@,xs@.skip(0));}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=xs.len(),
+            assigned(V::table(old(targets)),members,shard@)==annotated(V::table(targets),xs@.skip(i as int),shard@),
+        decreases xs.len()-i,
+    ))]
+    while i < xs.len() {
+        let Some(name) = xs[i].text() else {
+            return Err(V::failure(BAD_MEMBER));
+        };
+        let Some(target) = V::target(targets, name) else {
+            return Err(V::failure(UNKNOWN_MEMBER));
+        };
+        target.set_field("shard", V::encode_name(shard));
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(xs@.skip(i as int).drop_first(),xs@.skip(i+1));}
+        i += 1;
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -598,6 +662,14 @@ pub mod runtime {
     }
 
     impl ReportValue for Value {
+        // verus-boundary d6ad89bda2e5466a6fb16dc8fec5a2b961c5eca3bf45d46cfa9aa444060b1ac1 Encode the supplied shard name as a JSON string.
+        fn encode_name(s: &str) -> Self {
+            json!(s)
+        }
+        // verus-boundary 2600dafcc6a4edb326aa1d5aa4acdc10cd1b0fd5035c92c13d3ec5c2298956ce Borrow a mutable value at the exact target key without creating a missing target.
+        fn target<'a>(rows: &'a mut Rows, name: &str) -> Option<&'a mut Self> {
+            rows.get_mut(name)
+        }
         // verus-boundary 211b64b90135a84bd6ec568cef687aec0224e46e9e3d16ae022c3eea75797c4e Decode the returned JSON table with serde_json, retaining its conversion diagnostic.
         fn decode(value: Self) -> Result<Rows> {
             serde_json::from_value(value).map_err(Into::into)
@@ -783,12 +855,7 @@ pub mod runtime {
         {
             let members = &shard["members"];
             groups.insert(name.clone(), members.clone());
-            for member in members.as_array().ok_or("missing members")? {
-                let target = targets
-                    .get_mut(member.as_str().ok_or("invalid member")?)
-                    .ok_or("unknown member")?;
-                target["shard"] = json!(name);
-            }
+            assign(&mut targets, members, name)?;
             let old = original(resumed, &checkpoint, &previous, name);
             let selected = choose(shard, old, &confirmed, &partials, name);
             if let Some(row) = selected {
@@ -1416,6 +1483,40 @@ pub mod runtime {
                     .unwrap_err();
                 assert!(err.to_string().starts_with(expected), "{err}");
                 assert_eq!(reads.calls.len(), n);
+            }
+        }
+        #[test]
+        fn member_assignment_changes_only_the_named_targets_and_replaces_prior_shards() {
+            let mut targets = Rows::from([
+                ("A".into(), json!({"key":"a","shard":"old"})),
+                ("B".into(), json!({})),
+                ("C".into(), json!({})),
+            ]);
+            assign(&mut targets, &json!(["B", "A", "B"]), "new").unwrap();
+            assert_eq!(targets["A"], json!({"key":"a","shard":"new"}));
+            assert_eq!(targets["B"], json!({"shard":"new"}));
+            assert_eq!(targets["C"], json!({}));
+        }
+        #[test]
+        fn members_stop_at_first_shape_type_or_lookup_error_after_the_assigned_prefix() {
+            for (members, error) in [
+                (Value::Null, "missing members"),
+                (json!(["A", 0, "absent"]), "invalid member"),
+                (json!(["A", "absent", 0]), "unknown member"),
+            ] {
+                let mut targets = Rows::from([("A".into(), json!({}))]);
+                assert_eq!(
+                    assign(&mut targets, &members, "X").unwrap_err().to_string(),
+                    error
+                );
+                assert_eq!(
+                    targets["A"],
+                    if members.is_null() {
+                        json!({})
+                    } else {
+                        json!({"shard":"X"})
+                    }
+                );
             }
         }
     }
