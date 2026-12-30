@@ -796,11 +796,111 @@ fn options<T>(
     })
 }
 
+// Each clock, fetch, advice and wait observation advances the transport.
+// The rate limiter has its own eight calls per GET, separate from body retries.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Client<R:WireResponse>:Sized{
+    spec fn clock(self)->(Self,u128);
+    spec fn response(self,req:&Request)->(Self,Result<Option<R>,R::Fault>);
+    spec fn advice(self,r:&R,len:usize,attempt:u8)->(Self,Result<Option<u64>,R::Fault>);
+    spec fn slept(self,seconds:u64)->Self;
+    spec fn exhausted(seconds:u64)->R::Fault;
+    fn remaining(&mut self)->(n:u128) ensures (*final(self),n)==old(self).clock();
+    fn get(&mut self,req:&Request)->(out:Result<Option<R>,R::Fault>)
+        requires req.cursor<req.size<=LIMIT,
+        ensures (*final(self),out)==old(self).response(req);
+    fn delay(&mut self,r:&R,len:usize,attempt:u8)->(out:Result<Option<u64>,R::Fault>)
+        requires len<=r.bytes().len(), len<=8192, attempt<=7,
+        ensures (*final(self),out)==old(self).advice(r,len,attempt);
+    fn wait_rate(&mut self,seconds:u64) ensures *final(self)==old(self).slept(seconds);
+    fn rate_error(seconds:u64)->(e:R::Fault) ensures e==Self::exhausted(seconds);
+}
+
+spec fn message_length<R:WireResponse>(r:&R,api:bool)->usize{
+    if !api{0usize}else if r.bytes().len()<8192{r.bytes().len() as usize}else{8192usize}
+}
+spec fn requested<R:WireResponse,C:Client<R>>(io:C,req:&Request,attempt:u8)->(C,Result<Option<R>,R::Fault>)
+    decreases 7-attempt
+{
+    let (timed,nanos)=io.clock();
+    if nanos==0{(timed,Err(R::error(DEADLINE@)))}
+    else{
+        let (read,reply)=timed.response(req);
+        match reply{
+            Ok(Some(r))=>{
+                let len=message_length(&r,req.origin is Api);
+                let (rated,advice)=read.advice(&r,len,attempt);
+                match advice{
+                    Err(e)=>(rated,Err(e)),
+                    Ok(Some(seconds)) if attempt<7=>{
+                        let (checked,available)=rated.clock();
+                        if seconds*1000000000>=available{(checked,Err(C::exhausted(seconds)))}
+                        else{requested::<R,C>(checked.slept(seconds),req,(attempt+1) as u8)}
+                    },
+                    _=>(rated,Ok(Some(r))),
+                }
+            },
+            _=>(read,reply),
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Client<R: WireResponse>: Sized {
+    fn remaining(&mut self) -> u128;
+    fn get(&mut self, req: &Request<'_>) -> Result<Option<R>, R::Fault>;
+    fn delay(&mut self, r: &R, len: usize, attempt: u8) -> Result<Option<u64>, R::Fault>;
+    fn wait_rate(&mut self, seconds: u64);
+    fn rate_error(seconds: u64) -> R::Fault;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires req.cursor<req.size<=LIMIT,
+    ensures (*final(io),out)==requested::<R,C>(*old(io),req,0),
+))]
+fn request<R: WireResponse, C: Client<R>>(
+    req: &Request<'_>,
+    io: &mut C,
+) -> Result<Option<R>, R::Fault> {
+    let mut attempt = 0u8;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant attempt<=7,req.cursor<req.size<=LIMIT,
+            requested::<R,C>(*old(io),req,0)==requested::<R,C>(*io,req,attempt),
+        decreases 7-attempt,
+    ))]
+    loop {
+        if io.remaining() == 0 {
+            return Err(R::failure(DEADLINE));
+        }
+        let Some(reply) = io.get(req)? else {
+            return Ok(None);
+        };
+        let len = if matches!(req.origin, Origin::Api) {
+            let n = reply.body_length();
+            if n > 8192 { 8192 } else { n }
+        } else {
+            0
+        };
+        let delay = io.delay(&reply, len, attempt)?;
+        let Some(seconds) = delay else {
+            return Ok(Some(reply));
+        };
+        if attempt == 7 {
+            return Ok(Some(reply));
+        }
+        if seconds as u128 * 1_000_000_000 >= io.remaining() {
+            return Err(C::rate_error(seconds));
+        }
+        io.wait_rate(seconds);
+        attempt += 1;
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{
-        Action, Asset, AssetFields, DEADLINE, Fragment, Origin, Parser, Request, WireResponse,
-        append, decode_wire, finish_response, options, retry_seconds, route, signed_address, wire_limit,
+        Action, Asset, AssetFields, Client, DEADLINE, Fragment, Origin, Parser, Request, WireResponse,
+        append, decode_wire, finish_response, options, request, retry_seconds, route, signed_address, wire_limit,
     };
     #[cfg(test)]
     use super::{LIMIT, headers_only};
@@ -1013,44 +1113,44 @@ pub(crate) mod runtime {
         )
     }
 
-    fn request(
-        req: &Request<'_>,
+    struct Transport<F, S> {
         deadline: Instant,
-        fetch: &mut impl FnMut(&Request<'_>) -> Result<Option<Response>>,
-        sleep: &mut impl FnMut(Duration),
-    ) -> Result<Option<Response>> {
-        for attempt in 0..8 {
-            if Instant::now() >= deadline {
-                return Err(DEADLINE.into());
-            }
-            let Some(reply) = fetch(req)? else {
-                return Ok(None);
-            };
-            let message = if req.origin == Origin::Api {
-                &reply.body[..reply.body.len().min(8192)]
-            } else {
-                &[][..]
-            };
-            let delay = retry_delay(
-                reply.status,
-                &reply.headers,
-                &String::from_utf8_lossy(message),
-                attempt,
-            )?;
-            let Some(seconds) = delay.filter(|_| attempt < 7) else {
-                return Ok(Some(reply));
-            };
-            let wait = Duration::from_secs(seconds);
-            if wait >= deadline.saturating_duration_since(Instant::now()) {
-                return Err(format!(
-                    "GitHub rate limit requires {seconds}s beyond the remaining Release budget"
-                )
-                .into());
-            }
-            eprintln!("GitHub rate limit: waiting {seconds}s before retrying GET");
-            sleep(wait);
+        fetch: F,
+        sleep: S,
+    }
+    impl<F, S> Client<Response> for Transport<F, S>
+    where
+        F: FnMut(&Request<'_>) -> Result<Option<Response>>,
+        S: FnMut(Duration),
+    {
+        // verus-boundary 92bca2ea11cd7549c2e790f5dc79387d166a9bb502ac0ed00def34bf120e1a94 Read the monotonic deadline remainder as integer nanoseconds.
+        fn remaining(&mut self) -> u128 {
+            self.deadline
+                .saturating_duration_since(Instant::now())
+                .as_nanos()
         }
-        unreachable!()
+        // verus-boundary fa9380e2969784711e5f323815dcfc90a396e6c1831b121b29618526c0abe11d Forward this request to the original exchange or Rust test transport.
+        fn get(&mut self, req: &Request<'_>) -> Result<Option<Response>> {
+            (self.fetch)(req)
+        }
+        // verus-boundary 260d16d22669aaf972bda0ad8dc6ae4bd2dddb1e8e1f9d04754c700bdbbd889f Pass the verified response prefix to the existing catalog rate parser.
+        fn delay(&mut self, r: &Response, len: usize, attempt: u8) -> Result<Option<u64>> {
+            retry_delay(
+                r.status,
+                &r.headers,
+                &String::from_utf8_lossy(&r.body[..len]),
+                attempt,
+            )
+        }
+        // verus-boundary 8fe98e2807f92513d6be238b3126c3644ccfb56f73c6f750f3e3574356ed9eec Emit the rate-limit notice and sleep through the injected clock.
+        fn wait_rate(&mut self, seconds: u64) {
+            eprintln!("GitHub rate limit: waiting {seconds}s before retrying GET");
+            (self.sleep)(Duration::from_secs(seconds));
+        }
+        // verus-boundary 841a7216e8ddada56e32d94f3e5c8c21e8790489eb97094ab89d087540b77752 Format the original budget error with the observed wait.
+        fn rate_error(seconds: u64) -> Box<dyn Error> {
+            format!("GitHub rate limit requires {seconds}s beyond the remaining Release budget").into()
+        }
     }
 
     impl Fragment for Response {
@@ -1088,9 +1188,10 @@ pub(crate) mod runtime {
     fn transfer(
         asset: &Asset,
         deadline: Instant,
-        mut fetch: impl FnMut(&Request<'_>) -> Result<Option<Response>>,
-        mut sleep: impl FnMut(Duration),
+        fetch: impl FnMut(&Request<'_>) -> Result<Option<Response>>,
+        sleep: impl FnMut(Duration),
     ) -> Result<Vec<u8>> {
+        let mut io = Transport { deadline, fetch, sleep };
         let mut data = Vec::new();
         let mut signed: Option<String> = None;
         for attempt in 0..5 {
@@ -1114,7 +1215,7 @@ pub(crate) mod runtime {
                     size: asset.size,
                     no_cache: refreshed && origin != Origin::Signed,
                 };
-                let Some(reply) = request(&req, deadline, &mut fetch, &mut sleep)? else {
+                let Some(reply) = request::<Response, _>(&req, &mut io)? else {
                     break INTERRUPTED.to_owned();
                 };
                 if Instant::now() >= deadline {
@@ -1171,7 +1272,7 @@ pub(crate) mod runtime {
                 asset.id,
                 data.len()
             );
-            sleep(wait);
+            (io.sleep)(wait);
         }
         unreachable!()
     }
@@ -1648,6 +1749,113 @@ pub(crate) mod runtime {
                 )
                 .is_err()
             );
+        }
+
+        #[test]
+        fn rate_wait_preserves_attempt_limit_budget_and_body_scope() {
+            struct Fake {
+                origin: Origin,
+                clock: Vec<u128>,
+                calls: u8,
+                sleeps: Vec<u64>,
+                body_len: usize,
+                fail_last: bool,
+            }
+            impl Client<Response> for Fake {
+                fn remaining(&mut self) -> u128 {
+                    self.clock.pop().expect("unexpected clock read")
+                }
+                fn get(&mut self, req: &Request<'_>) -> Result<Option<Response>> {
+                    assert_eq!(
+                        (req.origin, req.url, req.cursor, req.size, req.no_cache),
+                        (self.origin, "same", 2, 4, true)
+                    );
+                    self.calls += 1;
+                    Ok(Some(reply(429, &[], &vec![b'x'; self.body_len])))
+                }
+                fn delay(&mut self, r: &Response, len: usize, attempt: u8) -> Result<Option<u64>> {
+                    assert_eq!(attempt + 1, self.calls);
+                    assert_eq!(r.status, 429);
+                    assert_eq!(
+                        len,
+                        if self.origin == Origin::Api {
+                            self.body_len.min(8192)
+                        } else {
+                            0
+                        }
+                    );
+                    if attempt == 7 && self.fail_last {
+                        return Err("bad rate header".into());
+                    }
+                    Ok(Some(1))
+                }
+                fn wait_rate(&mut self, seconds: u64) {
+                    self.sleeps.push(seconds)
+                }
+                fn rate_error(seconds: u64) -> Box<dyn Error> {
+                    assert_eq!(seconds, 1);
+                    "budget".into()
+                }
+            }
+            let call = |f: &mut Fake| {
+                let req = Request {
+                    origin: f.origin,
+                    url: "same",
+                    cursor: 2,
+                    size: 4,
+                    no_cache: true,
+                };
+                request::<Response, _>(&req, f)
+            };
+            for (origin, body_len) in [
+                (Origin::Public, 10),
+                (Origin::Api, 5),
+                (Origin::Api, 8193),
+                (Origin::Signed, 8192),
+            ] {
+                for fail_last in [false, true] {
+                    let mut f = Fake {
+                        origin,
+                        clock: vec![1_000_000_001; 15],
+                        calls: 0,
+                        sleeps: vec![],
+                        body_len,
+                        fail_last,
+                    };
+                    let result = call(&mut f);
+                    if fail_last {
+                        assert_eq!(result.err().unwrap().to_string(), "bad rate header");
+                    } else {
+                        assert_eq!(result.unwrap().unwrap().status, 429);
+                    }
+                    assert_eq!(f.calls, 8);
+                    assert_eq!(f.sleeps, vec![1; 7]);
+                    assert!(f.clock.is_empty());
+                }
+            }
+            for (clock, calls, sleeps, message) in [
+                (vec![0], 0, vec![], "Release operation deadline exhausted"),
+                (vec![1_000_000_000, 2_000_000_000], 1, vec![], "budget"),
+                (
+                    vec![0, 1_000_000_001, 2_000_000_000],
+                    1,
+                    vec![1],
+                    "Release operation deadline exhausted",
+                ),
+            ] {
+                let mut f = Fake {
+                    origin: Origin::Api,
+                    clock,
+                    calls: 0,
+                    sleeps: vec![],
+                    body_len: 0,
+                    fail_last: false,
+                };
+                assert_eq!(call(&mut f).err().unwrap().to_string(), message);
+                assert_eq!(f.calls, calls);
+                assert_eq!(f.sleeps, sleeps);
+                assert!(f.clock.is_empty());
+            }
         }
 
         #[test]
