@@ -141,6 +141,14 @@ pub(crate) mod runtime {
     trait PendingValue: Sized {
         type Fault;
         type Rows;
+        spec fn from_table(table:Map<Name,Self>)->Self;
+        fn scoped_mut(&mut self)->(r:Option<&mut Self::Rows>) ensures match r {
+            Some(table)=>old(self).at("shards"@).as_rows().is_some()
+                && *table==*old(self).at("shards"@).as_rows().unwrap()
+                && *final(self)==old(self).set_json("shards"@,Self::from_table(Self::table(final(table)))),
+            None=>old(self).at("shards"@).as_rows().is_none()
+                && *final(self)==old(self).set_json("shards"@,*old(self).at("shards"@)),
+        };
         spec fn set_json(&self,name:Name,value:Self)->Self;
         spec fn flag(value:bool)->Self;
         fn source_only(&mut self,flag:bool)->(r:()) ensures *final(self)==old(self).set_json("source_only"@,Self::flag(flag));
@@ -269,7 +277,28 @@ pub(crate) mod runtime {
         fn distinct_count(keys:&BTreeSet<String>) -> (r: usize)
             ensures r==keys.deep_view().len();
     }
+    spec fn inherited_hit<V:PendingValue>(prior:Map<Name,V>,key:Name,shard:&V)->bool {
+        prior.contains_key(key) && prior[key].fits(shard,false)
+    }
+    spec fn hit<V:PendingValue>(all:Map<Name,V>,prior:Map<Name,V>,key:Name)->bool {
+        all.contains_key(key) && inherited_hit(prior,key,&all[key])
+    }
+    spec fn unmatched<V:PendingValue>(all:Map<Name,V>,prior:Map<Name,V>)->Map<Name,V> {
+        Map::new(all.dom().filter(|k:Name| !hit(all,prior,k)),|k:Name|all[k])
+    }
+    spec fn hits<V:PendingValue>(all:Map<Name,V>,prior:Map<Name,V>,into:Map<Name,V>)->Map<Name,V> {
+        Map::new(into.dom().union(all.dom().filter(|k:Name| hit(all,prior,k))),
+            |k:Name|if hit(all,prior,k) {prior[k]} else {into[k]})
+    }
+
     trait Entries<'a>:PendingValue+'a {
+        fn retain_lookup(&mut self,inherited:&Self::Rows,complete:&mut Self::Rows)->(r:Option<usize>) ensures match old(self).as_rows() {
+            None=>r.is_none(),
+            Some(all)=> r.is_some() &&
+                r.unwrap()==unmatched(Self::table(all),Self::table(inherited)).len() &&
+                *final(self)==Self::from_table(unmatched(Self::table(all),Self::table(inherited))) &&
+                Self::table(final(complete))==hits(Self::table(all),Self::table(inherited),Self::table(old(complete))),
+        };
         type Iter;
         spec fn ordered(rows:&'a Self::Rows)->Items<'a,Self>;
         spec fn remaining(it:&Self::Iter)->Items<'a,Self>;
@@ -291,6 +320,7 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn scoped_mut(&mut self) -> Option<&mut Self::Rows>;
         fn source_only(&mut self, flag: bool) -> ();
         fn replace_shards(&mut self, value: Self) -> Self;
         fn copy_json(&self) -> Self;
@@ -349,6 +379,11 @@ pub(crate) mod runtime {
 
     #[cfg(not(verus_keep_ghost))]
     trait Entries<'a>: PendingValue + 'a {
+        fn retain_lookup(
+            &mut self,
+            inherited: &Self::Rows,
+            complete: &mut Self::Rows,
+        ) -> Option<usize>;
         type Iter;
         fn entries(rows: &'a Self::Rows) -> Self::Iter;
         fn next(it: &mut Self::Iter) -> Option<(&'a String, &'a Self)>;
@@ -358,6 +393,10 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary b9227ed08b4f675270649af6abcc8fce159939630e80a0cf00c9099d7142fdfe Borrow the indexed serde_json shards object, exposing the null field inserted by mutable indexing on a missing key.
+        fn scoped_mut(&mut self) -> Option<&mut Self::Rows> {
+            self["shards"].as_object_mut()
+        }
         // verus-boundary ae504d9aff41f8a1299083a90503d85972c75bcc9294228a56967df3ecd7d8a3 Set the original serde_json source_only field to the caller-supplied Boolean.
         fn source_only(&mut self, flag: bool) -> () {
             self["source_only"] = json!(flag);
@@ -588,6 +627,17 @@ pub(crate) mod runtime {
     #[cfg(not(verus_keep_ghost))]
     impl<'a> Entries<'a> for Value {
         type Iter = serde_json::map::Iter<'a>;
+        // verus-boundary c97d7deba9371ef5d0c220affc976e04017d880db94bb702cd07b84d9137439c Use serde_json Map::retain with the verified retain_pending callback, assuming a single visit per distinct key, then expose the native map length.
+        fn retain_lookup(
+            &mut self,
+            inherited: &Self::Rows,
+            complete: &mut Self::Rows,
+        ) -> Option<usize> {
+            self.as_object_mut().map(|remaining| {
+                remaining.retain(|name, shard| retain_pending(name, shard, inherited, complete));
+                remaining.len()
+            })
+        }
         // verus-boundary 9fa1b3ee5605fc65558fa3ddd2558697fc5d4e346dce8178867d0b6d38ce36af Borrow the installed serde_json map iterator in its native key order.
         fn entries(rows: &'a Self::Rows) -> Self::Iter {
             rows.iter()
@@ -666,10 +716,6 @@ pub(crate) mod runtime {
 
     #[cfg(verus_keep_ghost)]
     verus! {
-    spec fn inherited_hit<V:PendingValue>(prior:Map<Name,V>,key:Name,shard:&V)->bool {
-        prior.contains_key(key) && prior[key].fits(shard,false)
-    }
-
     spec fn applied_rows<V:PendingValue>(items:Items<V>,scope:Option<&V>,result:Map<Name,V>)->Map<Name,V>
         decreases items.len()
     {
@@ -864,36 +910,145 @@ pub(crate) mod runtime {
         Ok(splits)
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    fn recover<R: Recovery<Value>>(
-        plan: &mut Value,
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type Completion<V> = Checked<V,Map<Name,V>>;
+
+    spec fn read_scope<V:for<'a> Entries<'a>>(plan:&V,ready:&V,log:Seq<Observation<V>>,i:int,
+        end:&V,out:Completion<V>)->bool {
+        let prior=plan.at("inherited"@).as_rows();
+        let all=ready.as_rows();
+        if prior.is_none() {
+            log.len()==i && *end==*plan && out==Err(V::message("expected compiler map"@))
+        } else if all.is_none() {
+            log.len()==i && *end==*plan && out==Err(V::message("missing compiler shards"@))
+        } else {
+            let prior=V::table(prior.unwrap());
+            let all=V::table(all.unwrap());
+            let done=hits(all,prior,Map::empty());
+            let pending=unmatched(all,prior);
+            if pending.len()==0 {
+                log.len()==i && *end==*plan && out==Ok(done)
+            } else {
+                let query=plan.set_json("shards"@,V::from_table(pending));
+                log.len()==i+1 && match log[i] {
+                    Observation::Read(q,r)=>q==query && match r {
+                        Err(e)=>*end==q && out==Err(e),
+                        Ok(recovered)=>match recovered.as_rows() {
+                            None=>*end==q && out==Err(V::message("expected compiler map"@)),
+                            Some(items)=>*end==q.set_json("shards"@,*plan.at("shards"@)) &&
+                                out==Ok(applied_rows(V::ordered(items),Some(q.at("shards"@)),done)),
+                        },
+                    },
+                    _=>false,
+                }
+            }
+        }
+    }
+
+    spec fn completion<V:PendingValue>(r:Checked<V,V::Rows>)->Completion<V> {
+        match r {Err(e)=>Err(e),Ok(table)=>Ok(V::table(&table))}
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        final(io).log()==old(io).log() || final(io).log()==old(io).log().push(final(io).log().last()),
+        read_scope(old(plan),&ready,final(io).log(),old(io).log().len() as int,final(plan),completion::<V>(out)),
+    ))]
+    fn read_missing<V: for<'a> Entries<'a>, R: Recovery<V>>(
+        plan: &mut V,
+        ready: V,
+        io: &mut R,
+    ) -> Checked<V, V::Rows> {
+        let mut ready = ready;
+        let mut complete = V::new_map();
+        let inherited = rows(plan.field("inherited"))?;
+        let Some(remaining) = ready.retain_lookup(inherited, &mut complete) else {
+            return Err(V::error("missing compiler shards"));
+        };
+        if remaining != 0 {
+            let all = plan.replace_shards(ready);
+            let recovered = io.read(plan)?;
+            apply_rows(rows(&recovered)?, Some(plan.field("shards")), &mut complete);
+            plan.replace_shards(all);
+        }
+        Ok(complete)
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn overlay<V:for<'a> Entries<'a>>(p:&V,ready:&V,log:Seq<Observation<V>>,i:int,
+        end:&V,out:Completion<V>)->bool {
+        match p.at("shards"@).as_rows() {
+            None=>log.len()==i && *end==p.set_json("shards"@,*p.at("shards"@))
+                && out==Err(V::message("missing compiler shards"@)),
+            Some(table)=>match ready.as_rows() {
+                None=>log.len()==i && *end==p.set_json("shards"@,V::from_table(V::table(table)))
+                    && out==Err(V::message("expected compiler map"@)),
+                Some(additions)=>{
+                    let rows=applied_rows(V::ordered(additions),None,V::table(table));
+                    read_scope(&p.set_json("shards"@,V::from_table(rows)),ready,log,i,end,out)
+                }
+            }
+        }
+    }
+
+    spec fn receipt_phase<V:for<'a> Entries<'a>>(p:&V,selected:Option<&Selected>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        end:&V,out:Completion<V>)->bool {
+        let i=prefix.len() as int;
+        &&& prefix.is_prefix_of(log)
+        &&& match selected {
+            None=>read_scope(p,p.at("shards"@),log,i,end,out),
+            Some(u)=>i<log.len() && match log[i] {
+                Observation::Assembly(query,units,partial,r)=>query==*p && units==*u && partial && match r {
+                    Err(e)=>log.len()==i+1 && *end==*p && out==Err(e),
+                    Ok(ready)=>overlay(p,&ready,log,i+1,end,out),
+                },
+                _=>false,
+            }
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        receipt_phase(old(plan),selected,old(io).log(),final(io).log(),final(plan),completion::<V>(out)),
+    ))]
+    fn assembled_receipts<V: for<'a> Entries<'a>, R: Recovery<V>>(
+        plan: &mut V,
         selected: Option<&Selected>,
         io: &mut R,
-    ) -> Result<(Splits, Rows)> {
-        let splits = expand_ready(plan, selected, io)?;
+    ) -> Checked<V, V::Rows> {
         // An unassembled child still belongs to a pending lane, but has no
         // content address to look up until its inputs are known.
-        let mut ready = if let Some(units) = selected {
+        let ready = if let Some(units) = selected {
             io.assemble(plan, units, true)?
         } else {
-            plan["shards"].clone()
+            plan.field("shards").copy_json()
         };
         if selected.is_some() {
-            let scoped = plan["shards"]
-                .as_object_mut()
-                .ok_or("missing compiler shards")?;
-            apply_rows::<Value>(rows(&ready)?, None, scoped);
+            let Some(scoped) = plan.scoped_mut() else {
+                return Err(V::error("missing compiler shards"));
+            };
+            apply_rows::<V>(rows(&ready)?, None, scoped);
         }
-        let mut complete = Rows::new();
-        let inherited = rows(&plan["inherited"])?;
-        let remaining = ready.as_object_mut().ok_or("missing compiler shards")?;
-        remaining.retain(|name, shard| retain_pending(name, shard, inherited, &mut complete));
-        if !remaining.is_empty() {
-            let all = std::mem::replace(&mut plan["shards"], ready);
-            let recovered = io.read(plan)?;
-            apply_rows(rows(&recovered)?, Some(&plan["shards"]), &mut complete);
-            plan["shards"] = all;
-        }
+        read_missing(plan, ready, io)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        (out matches Err(e) && split_phase(old(plan),selected,old(io).log(),final(io).log(),final(plan),Err(e)))
+        || exists|log:Seq<Observation<V>>, expanded:V, splits:BTreeMap<String,V>|
+            #[trigger] split_phase(old(plan),selected,old(io).log(),log,&expanded,Ok(splits)) &&
+            match out {
+                Err(e)=>receipt_phase(&expanded,selected,log,final(io).log(),final(plan),Err(e)),
+                Ok((loaded,done))=>loaded==splits && receipt_phase(&expanded,selected,log,final(io).log(),final(plan),Ok(V::table(&done))),
+            },
+    ))]
+    fn recover<V: for<'a> Entries<'a>, R: Recovery<V>>(
+        plan: &mut V,
+        selected: Option<&Selected>,
+        io: &mut R,
+    ) -> Checked<V, (BTreeMap<String, V>, V::Rows)> {
+        let splits = expand_ready(plan, selected, io)?;
+        let complete = assembled_receipts(plan, selected, io)?;
         Ok((splits, complete))
     }
 
@@ -3334,6 +3489,49 @@ pub(crate) mod runtime {
                     &one,
                 );
             }
+        }
+
+        #[test]
+        fn recovery_preserves_scope_error_precedence_over_bad_inherited_receipts() {
+            use Step::Assemble;
+            let invalid = json!(false);
+            let empty = json!({});
+            for (shards, ready, expected) in [
+                (&invalid, &invalid, "missing compiler shards"),
+                (&empty, &invalid, "expected compiler map"),
+                (&empty, &empty, "expected compiler map"),
+            ] {
+                let mut plan = json!({"source_only":true,"shards":shards,"inherited":false});
+                let mut io = Script([Assemble(shards.clone(), Ok(ready.clone()))].into());
+                assert_eq!(
+                    assembled_receipts(&mut plan, Some(&selection()), &mut io)
+                        .unwrap_err()
+                        .to_string(),
+                    expected
+                );
+                assert_eq!(plan["shards"], *shards);
+                assert!(io.0.is_empty());
+            }
+
+            let mut plan = json!({"source_only":true,"shards":false,"inherited":false});
+            let mut io = Script([].into());
+            let mut check = |plan: &mut Value| {
+                assembled_receipts(plan, None, &mut io)
+                    .unwrap_err()
+                    .to_string()
+            };
+            assert_eq!(check(&mut plan), "expected compiler map");
+            plan["inherited"] = json!({});
+            assert_eq!(check(&mut plan), "missing compiler shards");
+            let mut plan = json!({"source_only":true,"inherited":{}});
+            let mut io = Script([Assemble(Value::Null, Ok(json!({})))].into());
+            assert_eq!(
+                assembled_receipts(&mut plan, Some(&selection()), &mut io)
+                    .unwrap_err()
+                    .to_string(),
+                "missing compiler shards"
+            );
+            assert_eq!(plan.get("shards"), Some(&Value::Null));
         }
 
         #[test]
