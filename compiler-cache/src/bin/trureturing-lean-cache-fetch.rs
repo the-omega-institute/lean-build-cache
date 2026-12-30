@@ -561,21 +561,161 @@ mod request_tests {
     }
 }
 
+type Reply = (bool, Vec<u8>, Vec<u8>);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Text = Seq<char>;
+
+trait Git: Sized {
+    type Root;
+    type Error;
+    spec fn invoked(self, program:Text, dir:Text, root:Self::Root, verb:Text, args:Seq<Text>)
+        -> (Self, Result<Reply,Self::Error>);
+    spec fn loss(bytes:Seq<u8>) -> Self::Error;
+    spec fn decoded(bytes:Seq<u8>) -> Result<String,Self::Error>;
+
+    fn capture(&mut self, program:&str, dir:&str, root:&Self::Root, verb:&str, args:&[&str])
+        -> (r:Result<Reply,Self::Error>)
+        ensures (*final(self),r) == old(self).invoked(program@,dir@,*root,verb@,args.deep_view());
+    fn stderr(bytes:&[u8]) -> (e:Self::Error) ensures e == Self::loss(bytes@);
+    fn stdout(bytes:Vec<u8>) -> (v:Result<String,Self::Error>) ensures v == Self::decoded(bytes@);
+}
+
+spec fn revision<G:Git>(io:G, root:G::Root, args:Seq<Text>) -> (G,Result<String,G::Error>) {
+    let (next,reply)=io.invoked("git"@,"-C"@,root,"rev-parse"@,args);
+    (next, match reply {
+        Err(e) => Err(e),
+        Ok((ok,output,error)) => if ok { G::decoded(output@) } else { Err(G::loss(error@)) }
+    })
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-fn git(root: &Path, args: &[&str]) -> io::Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .arg("rev-parse")
-        .args(args)
-        .output()?;
-    if !output.status.success() {
-        return Err(io::Error::other(String::from_utf8_lossy(&output.stderr)));
+trait Git {
+    type Root;
+    type Error;
+    fn capture(
+        &mut self,
+        program: &str,
+        dir: &str,
+        root: &Self::Root,
+        verb: &str,
+        args: &[&str],
+    ) -> Result<Reply, Self::Error>;
+    fn stderr(bytes: &[u8]) -> Self::Error;
+    fn stdout(bytes: Vec<u8>) -> Result<String, Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out) == revision(*old(io),*root,args.deep_view()),
+))]
+fn git<G: Git>(io: &mut G, root: &G::Root, args: &[&str]) -> Result<String, G::Error> {
+    let (ok, output, error) = io.capture("git", "-C", root, "rev-parse", args)?;
+    if !ok {
+        return Err(G::stderr(&error));
     }
-    Ok(String::from_utf8(output.stdout)
-        .map_err(io::Error::other)?
-        .trim_end()
-        .to_owned())
+    G::stdout(output)
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Git for Native {
+    type Root = PathBuf;
+    type Error = io::Error;
+
+    // verus-boundary 1ca5191a6541b31a425b08165e40fc8942284a0ad749c5539a6aa23e9d6f0017 Run the supplied native command and expose its status and both raw output streams.
+    fn capture(
+        &mut self,
+        program: &str,
+        dir: &str,
+        root: &PathBuf,
+        verb: &str,
+        args: &[&str],
+    ) -> io::Result<Reply> {
+        let output = Command::new(program)
+            .arg(dir)
+            .arg(root)
+            .arg(verb)
+            .args(args)
+            .output()?;
+        Ok((output.status.success(), output.stdout, output.stderr))
+    }
+    // verus-boundary 8865affa0e3b6bd7272b59393d91ba183840ee24da2da9613905925434564f11 Decode native stderr lossily as an I/O error, preserving its whitespace.
+    fn stderr(bytes: &[u8]) -> io::Error {
+        io::Error::other(String::from_utf8_lossy(bytes))
+    }
+    // verus-boundary c03dfe03a60caa81a359cb94dfcc977fef9162dc5b6b5973d72c793b3b1f69da Use strict UTF-8 decoding and Rust trim_end for the revision text.
+    fn stdout(bytes: Vec<u8>) -> io::Result<String> {
+        Ok(String::from_utf8(bytes)
+            .map_err(io::Error::other)?
+            .trim_end()
+            .to_owned())
+    }
+}
+
+#[cfg(test)]
+mod git_tests {
+    use super::*;
+
+    struct Runner(Option<io::Result<Reply>>);
+    impl Git for Runner {
+        type Root = PathBuf;
+        type Error = io::Error;
+        fn capture(
+            &mut self,
+            program: &str,
+            dir: &str,
+            root: &PathBuf,
+            verb: &str,
+            args: &[&str],
+        ) -> io::Result<Reply> {
+            assert_eq!((program, dir, verb), ("git", "-C", "rev-parse"));
+            assert_eq!(root, Path::new("a b"));
+            assert_eq!(args, ["--verify", "HEAD"]);
+            self.0.take().unwrap()
+        }
+        fn stderr(bytes: &[u8]) -> io::Error {
+            Native::stderr(bytes)
+        }
+        fn stdout(bytes: Vec<u8>) -> io::Result<String> {
+            Native::stdout(bytes)
+        }
+    }
+
+    fn head(reply: io::Result<Reply>) -> io::Result<String> {
+        git(
+            &mut Runner(Some(reply)),
+            &PathBuf::from("a b"),
+            &["--verify", "HEAD"],
+        )
+    }
+
+    #[test]
+    fn successful_revision_requires_utf8_and_only_trims_the_end() {
+        assert_eq!(
+            head(Ok((
+                true,
+                "  ref \t\n\u{2003}".as_bytes().to_vec(),
+                vec![0xff]
+            )))
+            .unwrap(),
+            "  ref"
+        );
+        let error = head(Ok((true, vec![0xff], b"unused".to_vec()))).unwrap_err();
+        assert!(error.get_ref().unwrap().is::<std::string::FromUtf8Error>());
+    }
+
+    #[test]
+    fn spawn_error_and_failed_status_preserve_distinct_diagnostics() {
+        assert_eq!(
+            head(Err(io::ErrorKind::NotFound.into()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        let error = head(Ok((false, vec![0xff], b"bad \xff\n".to_vec()))).unwrap_err();
+        assert_eq!(error.to_string(), "bad �\n");
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -598,10 +738,14 @@ fn route(request: Option<&Request>) -> io::Result<Route> {
         return Ok(Route::Compatibility);
     }
     let root = Path::new(&req.root).canonicalize()?;
-    let at_root = Path::new(&git(&root, &["--show-toplevel"])?) == root;
-    let common = git(&root, &["--path-format=absolute", "--git-common-dir"])?;
-    let linked = git(&root, &["--absolute-git-dir"])? != common;
-    let head = git(&root, &["--verify", "HEAD"])?;
+    let at_root = Path::new(&git(&mut Native, &root, &["--show-toplevel"])?) == root;
+    let common = git(
+        &mut Native,
+        &root,
+        &["--path-format=absolute", "--git-common-dir"],
+    )?;
+    let linked = git(&mut Native, &root, &["--absolute-git-dir"])? != common;
+    let head = git(&mut Native, &root, &["--verify", "HEAD"])?;
     let ci = std::env::var_os("GITHUB_ACTIONS").as_deref() == Some(OsStr::new("true"));
     let seeded = std::env::var("STRATALINT_ACTIONS_CACHE_SEEDED")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
