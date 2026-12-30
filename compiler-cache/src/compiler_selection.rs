@@ -1270,6 +1270,199 @@ fn inspect_rows<'a,V: ArchiveRows, I: Inspection<'a,V>>(
     }
 }
 
+type Owners = BTreeMap<String, String>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Ownership=Map<Name,Name>;
+
+trait OwnerRows:ArchiveRows {
+    spec fn member_list(&self)->InputResult<Self,Vec<String>>;
+    spec fn boxed(e:Name)->Self::Fault;
+    fn member_names(&self)->(out:InputResult<Self,Vec<String>>)
+        ensures out==self.member_list();
+    fn from_string(e:String)->(error:Self::Fault) ensures error==Self::boxed(e@);
+    fn owner<'a>(owners:&'a Owners,key:&String)->(out:Option<&'a String>)
+        ensures match out {
+            None=>!owners.deep_view().contains_key(key@),
+            Some(v)=>owners.deep_view().contains_key(key@) && v@==owners.deep_view()[key@],
+        };
+}
+
+spec fn location<V:OwnerRows>(row:&V)->InputResult<V,Name>{
+    match row.at("version"@).as_name(){
+        None=>Err(V::boxed("missing "@+"version"@)),
+        Some(tag)=>match row.at("asset"@).as_name(){
+            None=>Err(V::boxed("missing "@+"asset"@)),
+            Some(asset)=>Ok(tag@+"/"@+asset@),
+        }
+    }
+}
+
+spec fn belongs<V:OwnerRows>(targets:&Documents<V>,name:Name,group:Name)->bool{
+    match V::read(targets,name){
+        None=>false,
+        Some(t)=>match t.at("shard"@).as_name(){Some(g)=>g@==group,None=>false},
+    }
+}
+spec fn claimed<V:OwnerRows>(targets:&Documents<V>,group:Name,key:Name,members:Seq<String>,owners:Ownership)
+    ->InputResult<V,Ownership>
+    decreases members.len()
+{
+    if members.len()==0 {Ok(owners)}
+    else {
+        let n=members[0]@;
+        if !belongs(targets,n,group) || owners.contains_key(n) {
+            Err(V::diagnostic("inconsistent inherited ownership"@))
+        } else { claimed(targets,group,key,members.drop_first(),owners.insert(n,key)) }
+    }
+}
+
+spec fn seeds<V:OwnerRows>(targets:&Documents<V>,shards:Seq<(&String,&V)>,rows:Map<Name,V>,owners:Ownership)
+    ->InputResult<V,(Map<Name,V>,Ownership)>
+    decreases shards.len()
+{
+    if shards.len()==0 {Ok((rows,owners))}
+    else {
+        let (group,row)=shards[0];
+        match location(row){
+            Err(e)=>Err(e),
+            Ok(key)=>match row.at("members"@).member_list(){
+                Err(e)=>Err(e),
+                Ok(names)=>if names.len()==0 { Err(V::diagnostic("empty inherited shard"@)) }
+                else { match claimed(targets,group@,key,names@,owners) {
+                    Err(e)=>Err(e),
+                    Ok(next)=>seeds(targets,shards.drop_first(),rows.insert(key,*row),next),
+                }}
+            }
+        }
+    }
+}
+
+spec fn reusable(key:Name,members:Seq<String>,cold:Set<Name>,owners:Ownership)->bool {
+    forall|i:int| 0<=i<members.len() ==> {
+        let name=(#[trigger] members[i])@;
+        !cold.contains(name) && owners.contains_key(name) && owners[name]==key
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait OwnerRows: ArchiveRows {
+    fn member_names(&self) -> InputResult<Self, Vec<String>>;
+    fn from_string(e: String) -> Self::Fault;
+    fn owner<'a>(owners: &'a Owners, key: &String) -> Option<&'a String>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    location(row)==match out {Err(e)=>Err(e),Ok(key)=>Ok(key@)},
+))]
+fn archive_key<V: OwnerRows>(row: &V) -> InputResult<V, String> {
+    match address(row) {
+        Err(e) => Err(V::from_string(e)),
+        Ok(key) => Ok(key),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    claimed(targets,group@,key@,members@,old(owners).deep_view())==
+        match out {Err(e)=>Err(e),Ok(())=>Ok(final(owners).deep_view())},
+))]
+fn claim<V: OwnerRows>(
+    targets: &Documents<V>,
+    group: &String,
+    key: &String,
+    members: Vec<String>,
+    owners: &mut Owners,
+) -> InputResult<V, ()> {
+    let mut it = members.into_iter();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant claimed(targets,group@,key@,it.remaining(),owners.deep_view())==
+            claimed(targets,group@,key@,members@,old(owners).deep_view()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some(name) = it.next() else { return Ok(()) };
+        let Some(target) = V::row(targets, &name) else {
+            return Err(V::problem("inconsistent inherited ownership"));
+        };
+        let Some(tag) = target.text_field("shard") else {
+            return Err(V::problem("inconsistent inherited ownership"));
+        };
+        if tag != group.as_str() || V::owner(owners, &name).is_some() {
+            return Err(V::problem("inconsistent inherited ownership"));
+        }
+        V::Ops::save_identity(owners, &name, key.clone());
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    seeds(targets,V::sorted(inherited),Map::empty(),Map::empty())==match out {
+        Err(e)=>Err(e),Ok((r,o))=>Ok((V::documents(&r),o.deep_view())),
+    },
+))]
+fn inherited_rows<V: OwnerRows>(
+    targets: &Documents<V>,
+    inherited: &Documents<V>,
+) -> InputResult<V, (Documents<V>, Owners)> {
+    let mut rows = V::blank();
+    let mut owners = Owners::new();
+    let mut it = V::entries(inherited);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(owners);
+        vstd::assert_maps_equal!(owners.deep_view(),Map::<Name,Name>::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant seeds(targets,it.remaining(),V::documents(&rows),owners.deep_view())==
+            seeds(targets,V::sorted(inherited),Map::empty(),Map::empty()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some((group, row)) = it.next() else { return Ok((rows, owners)) };
+        let key = archive_key(row)?;
+        let members = row.get_field("members").member_names()?;
+        if members.is_empty() {
+            return Err(V::problem("empty inherited shard"));
+        }
+        claim(targets, group, &key, members, &mut owners)?;
+        V::put(&mut rows, &key, row.copy_row());
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok==reusable(key@,members@,cold.deep_view(),owners.deep_view()),
+))]
+fn keep_shard<V: OwnerRows>(key: &String, members: &[String], cold: &Names, owners: &Owners) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(),reusable(key@,members@.take(i as int),cold.deep_view(),owners.deep_view()),
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        let n = &members[i];
+        let same = match V::owner(owners,n) {
+            Some(owner) => V::Ops::equal(owner, key),
+            None => false,
+        };
+        if !accepted(V::Ops::contains(cold,n),same) {return false;}
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|j:int|0<=j<i+1 implies {
+                let name=(#[trigger] members@.take(i+1)[j])@;
+                !cold.deep_view().contains(name) && owners.deep_view().contains_key(name) &&
+                    owners.deep_view()[name]==key@
+            } by {
+                if j<i {assert(members@.take(i as int)[j]==members@[j]);}
+            }
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(members@.take(i as int)==members@);}
+    true
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1341,6 +1534,23 @@ pub mod runtime {
         // verus-boundary 1ad76dca3d1d7d7e390dbfd7e7784cd7de7782025899df72a17b357ebc191e23 Append the original request to the native BTreeMap entry for its borrowed digest.
         fn append<'a>(rows: &mut Pending<'a, Value>, sha: &'a str, part: Part<'a, Value>) {
             rows.entry(sha).or_default().push(part);
+        }
+    }
+
+    impl OwnerRows for Value {
+        // verus-boundary 70ac7297e074232b335b27b5369f4e0788a6417413d21e70f4156e0b9d07d2de Deserialize the native JSON string vector without removing duplicates or reordering members.
+        fn member_names(&self) -> Result<Vec<String>> {
+            Ok(serde_json::from_value(self.clone())?)
+        }
+
+        // verus-boundary 485ca7463c284197711dab78435daf407a4636c8a0b51ac35aaa869908dffa7b Convert an existing diagnostic into the native boxed error without changing its text.
+        fn from_string(e: String) -> Self::Fault {
+            e.into()
+        }
+
+        // verus-boundary ea138cde5447b84697595150bf6d06ebe6ecae97e36bb6ac9fa9209e787134a0 Look up the exact module key in the native archive ownership map.
+        fn owner<'a>(owners: &'a Owners, key: &String) -> Option<&'a String> {
+            owners.get(key)
         }
     }
 
@@ -1427,24 +1637,8 @@ pub mod runtime {
         } else {
             catalogs.confirm(&serde_json::from_value(base["shards"].clone())?, false)?
         };
-        let mut rows = Rows::new();
-        let mut owners = BTreeMap::<String, String>::new();
-        let mut historical = BTreeMap::new();
-        for (group, row) in &inherited {
-            let key = address(row)?;
-            let members: Vec<String> = serde_json::from_value(row["members"].clone())?;
-            if members.is_empty() {
-                return Err("empty inherited shard".into());
-            }
-            for n in members {
-                if targets.get(&n).is_none_or(|t| t["shard"] != *group)
-                    || owners.insert(n, key.clone()).is_some()
-                {
-                    return Err("inconsistent inherited ownership".into());
-                }
-            }
-            rows.insert(key, row.clone());
-        }
+        let (mut rows, mut owners) = inherited_rows(&targets, &inherited)?;
+        let mut historical = Owners::new();
         let previous = |name: &str| {
             base["targets"][name]["shard"]
                 .as_str()
@@ -1513,10 +1707,7 @@ pub mod runtime {
         for (name, row) in std::mem::take(&mut inherited) {
             let key = address(&row)?;
             let members: Vec<String> = serde_json::from_value(row["members"].clone())?;
-            if members
-                .iter()
-                .all(|n| accepted(cold.contains(n), owners.get(n) == Some(&key)))
-            {
+            if keep_shard::<Value>(&key, &members, &cold, &owners) {
                 inherited.insert(name, row);
             }
         }
@@ -2034,5 +2225,80 @@ pub mod runtime {
             assert_eq!(io.log, calls[..count]);
         }
         Ok(())
+    }
+
+    #[test]
+    fn inherited_shards_check_address_then_members_before_claiming_any_target() -> Result<()> {
+        let targets = Rows::new();
+        for (entry, want) in [
+            (json!({"members":false}), "missing version"),
+            (json!({"version":"v","members":[]}), "missing asset"),
+            (
+                json!({"version":"v","asset":"x","members":[]}),
+                "empty inherited shard",
+            ),
+            (
+                json!({"version":"v","asset":"x","members":["absent"]}),
+                "inconsistent inherited ownership",
+            ),
+        ] {
+            let rows = Rows::from([("group".to_owned(), entry)]);
+            assert_eq!(
+                inherited_rows(&targets, &rows).unwrap_err().to_string(),
+                want
+            );
+        }
+        let bad = serde_json::from_value(
+            json!({"a":{"version":"v","asset":"a","members":["unassigned",1]},"b":{}}),
+        )?;
+        assert!(
+            inherited_rows(&targets, &bad)
+                .unwrap_err()
+                .is::<serde_json::Error>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_ownership_rejects_duplicate_members_and_wrong_groups() -> Result<()> {
+        let targets: Rows =
+            serde_json::from_value(json!({"a":{"shard":"x"},"b":{"shard":"y"},"c":{"shard":false}}))?;
+        for members in [
+            json!(["a", "a"]),
+            json!(["a", "b"]),
+            json!(["c"]),
+            json!(["a", "d"]),
+        ] {
+            let inherited =
+                serde_json::from_value(json!({"x":{"version":"v","asset":"a","members":members}}))?;
+            assert_eq!(
+                inherited_rows(&targets, &inherited)
+                    .unwrap_err()
+                    .to_string(),
+                "inconsistent inherited ownership"
+            );
+        }
+        let entries = serde_json::from_value(
+            json!({"x":{"version":"v","asset":"a","members":["a"]},"y":{"version":"v","asset":"a","members":["b"]}}),
+        )?;
+        let (rows, owners) = inherited_rows(&targets, &entries)?;
+        assert_eq!(json!(rows), json!({"v/a":entries["y"]}));
+        assert_eq!(json!(owners), json!({"a":"v/a","b":"v/a"}));
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_shard_survives_only_when_all_members_still_use_this_archive() {
+        let key = "v/archive".to_owned();
+        let names = ["B", "A"].map(String::from);
+        let mut owners = Owners::from([(names[0].clone(), key.clone())]);
+        let mut cold = Names::new();
+        assert!(!keep_shard::<Value>(&key, &names, &cold, &owners));
+        owners.insert(names[1].clone(), "other".into());
+        assert!(!keep_shard::<Value>(&key, &names, &cold, &owners));
+        owners.insert(names[1].clone(), key.clone());
+        assert!(keep_shard::<Value>(&key, &names, &cold, &owners));
+        cold.insert(names[1].clone());
+        assert!(!keep_shard::<Value>(&key, &names, &cold, &owners));
     }
 }
