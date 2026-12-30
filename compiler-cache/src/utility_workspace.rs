@@ -117,6 +117,99 @@ fn admit<S: Spelling>(
     Ok((take, policy))
 }
 
+type Last<S> = Option<(String, Option<<S as Directories>::Handle>)>;
+#[cfg(verus_keep_ghost)]
+verus! {
+type Cached<S>=Option<(Text,Option<<S as Directories>::Handle>)>;
+trait Directories:Spelling{
+    type Handle;
+    type Code;
+    spec fn split(p:Text)->Option<(Text,Text)>;
+    fn separate(p:&str)->(r:Option<(&str,&str)>) ensures Self::split(p@)==match r{
+        Some((a,b))=>Some((a@,b@)),None=>None,
+    };
+    spec fn directory(self,root:Self::Handle,path:Text)->(Self,ResultOf<Self,Option<Self::Handle>>);
+    fn lookup(&mut self,root:&Self::Handle,p:&str)->(r:ResultOf<Self,Option<Self::Handle>>)
+        ensures (*final(self),r)==old(self).directory(*root,p@);
+    spec fn stat(self,d:Self::Handle,n:Text)->(Self,Result<bool,Self::Code>);
+    fn regular(&mut self,d:&Self::Handle,n:&str)->(r:Result<bool,Self::Code>) ensures (*final(self),r)==old(self).stat(*d,n@);
+    spec fn noent()->Self::Code;
+    fn missing(code:&Self::Code)->(b:bool) ensures b==(*code==Self::noent());
+    spec fn boxed(code:Self::Code)->Self::Fault;
+    fn errno(code:Self::Code)->(e:Self::Fault) ensures e==Self::boxed(code);
+}
+spec fn cached<S:Directories>(c:Last<S>)->Cached<S>{
+    match c{Some((p,h))=>Some((p@,h)),None=>None}
+}
+spec fn refreshed<S:Directories>(s:S,root:S::Handle,p:Text,last:Cached<S>)->(S,Cached<S>,ResultOf<S,()>){
+    if last matches Some((prior,_)) && prior==p{(s,last,Ok(()))}
+    else{
+        let (s,r)=s.directory(root,p);
+        match r{
+            Err(e)=>(s,last,Err(e)),
+            Ok(h)=>(s,Some((p,h)),Ok(())),
+        }
+    }
+}
+spec fn inspected<S:Directories>(s:S,d:S::Handle,n:Text)->(S,ResultOf<S,Option<bool>>){
+    let (s,r)=s.stat(d,n);
+    (s,match r{
+        Ok(b)=>Ok(Some(b)),
+        Err(e)=>if e==S::noent(){Ok(None)}else{Err(S::boxed(e))},
+    })
+}
+spec fn parts<S:Directories>(p:Text)->(Text,Text){
+    match S::split(p){Some(pair)=>pair,None=>(""@,p)}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Directories: Spelling {
+    type Handle;
+    type Code;
+    fn separate(p: &str) -> Option<(&str, &str)>;
+    fn lookup(&mut self, root: &Self::Handle, p: &str) -> ResultOf<Self, Option<Self::Handle>>;
+    fn regular(&mut self, d: &Self::Handle, n: &str) -> Result<bool, Self::Code>;
+    fn missing(code: &Self::Code) -> bool;
+    fn errno(code: Self::Code) -> Self::Fault;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(pair=>ensures (pair.0@,pair.1@)==parts::<S>(p@)))]
+fn split<S: Directories>(p: &str) -> (&str, &str) {
+    match S::separate(p) {
+        Some(pair) => pair,
+        None => ("", p),
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),cached::<S>(*final(last)),r)==refreshed::<S>(*old(s),*root,p@,cached::<S>(*old(last)))
+))]
+fn refresh<S: Directories>(
+    s: &mut S,
+    root: &S::Handle,
+    p: &str,
+    last: &mut Last<S>,
+) -> ResultOf<S, ()> {
+    if let Some((prior, _)) = &*last {
+        if prior.as_str() == p {
+            return Ok(());
+        }
+    }
+    *last = Some((p.to_owned(), s.lookup(root, p)?));
+    Ok(())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(s),r)==inspected::<S>(*old(s),*dir,name@)))]
+fn inspect<S: Directories>(s: &mut S, dir: &S::Handle, name: &str) -> ResultOf<S, Option<bool>> {
+    match s.regular(dir, name) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) => {
+            if S::missing(&e) {
+                Ok(None)
+            } else {
+                Err(S::errno(e))
+            }
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -165,34 +258,46 @@ pub mod runtime {
             format!("unsafe or duplicate workspace path: {path}").into()
         }
     }
+    impl Directories for Native {
+        type Handle = File;
+        type Code = Errno;
+        // verus-boundary 1f59c028abe00d86a8b19e61ff7de6e8e7775c7f74ada51ba1f44ee8c9fd2d8e Borrow both sides of the final native slash without normalizing.
+        fn separate(p: &str) -> Option<(&str, &str)> {
+            p.rsplit_once('/')
+        }
+        // verus-boundary 6d091de908898df67a16de7c456d03ee850d6745f8de1603ce3efb2b3bb2aaa4 Use the shared root-relative directory reader and its original missing-component behavior.
+        fn lookup(&mut self, root: &File, p: &str) -> Result<Option<File>> {
+            directory(root, p)
+        }
+        // verus-boundary 9e5bda7d73f3784b13f5fb952c1b1d8a5bd57b4b99134b44c3e4362611fc7002 Observe the native regular-file discriminant without following the final component.
+        fn regular(&mut self, d: &File, n: &str) -> std::result::Result<bool, Errno> {
+            fs::statat(d, n, AtFlags::SYMLINK_NOFOLLOW)
+                .map(|st| FileType::from_raw_mode(st.st_mode) == FileType::RegularFile)
+        }
+        // verus-boundary 86112c0b8d15bbdc3f6132818f9cce94c6c83fae91b9396e6b6ee7789a345449 Compare the original rustix status with ENOENT.
+        fn missing(code: &Errno) -> bool {
+            *code == Errno::NOENT
+        }
+        // verus-boundary b277cad5050e3979791e5e5a41312591dd0178cc52087d63f4830ffcf78d84ba Preserve the original native error conversion.
+        fn errno(code: Errno) -> Self::Fault {
+            code.into()
+        }
+    }
     fn capture(scoped: bool) -> Result<Sources> {
         let root = File::open(".")?;
         let mut files = Sources::new();
         let mut seen = BTreeSet::new();
         let mut last = None;
         for path in inventory(&mut Native, scoped)? {
-            let (prefix, base) = path.rsplit_once('/').unwrap_or(("", &path));
-            if last
-                .as_ref()
-                .is_none_or(|(p, _): &(String, Option<File>)| p != prefix)
-            {
-                last = Some((prefix.to_owned(), directory(&root, prefix)?));
-            }
+            let (prefix, base) = split::<Native>(&path);
+            refresh(&mut Native, &root, prefix, &mut last)?;
             let Some((_, Some(dir))) = &last else {
                 continue;
             };
-            let stat = match fs::statat(dir, base, AtFlags::SYMLINK_NOFOLLOW) {
-                Err(Errno::NOENT) => continue,
-                other => other?,
+            let Some(regular) = inspect(&mut Native, dir, base)? else {
+                continue;
             };
-            let (take, policy) = admit::<Native>(
-                &mut seen,
-                FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile,
-                &path,
-                prefix,
-                base,
-                scoped,
-            )?;
+            let (take, policy) = admit::<Native>(&mut seen, regular, &path, prefix, base, scoped)?;
             if !take && !policy {
                 continue;
             }
@@ -410,6 +515,75 @@ pub mod runtime {
                     "{path}"
                 );
             }
+        }
+        impl Directories for Mock {
+            type Handle = usize;
+            type Code = Errno;
+            fn separate(p: &str) -> Option<(&str, &str)> {
+                Native::separate(p)
+            }
+            fn lookup(&mut self, root: &usize, p: &str) -> Result<Option<usize>> {
+                self.calls.push(format!("dir {root} {p}"));
+                match p {
+                    "absent" => Ok(None),
+                    "broken" => Err("dir failed".into()),
+                    _ => Ok(Some(*root + 1)),
+                }
+            }
+            fn regular(&mut self, d: &usize, n: &str) -> std::result::Result<bool, Errno> {
+                self.calls.push(format!("stat {d} {n}"));
+                match n {
+                    "gone" => Err(Errno::NOENT),
+                    "denied" => Err(Errno::ACCESS),
+                    "link" => Ok(false),
+                    _ => Ok(true),
+                }
+            }
+            fn missing(code: &Errno) -> bool {
+                Native::missing(code)
+            }
+            fn errno(code: Errno) -> Self::Fault {
+                Native::errno(code)
+            }
+        }
+        #[test]
+        fn cache_reuses_only_consecutive_identical_prefixes_including_absence() {
+            let mut s = Mock::default();
+            let mut cache = None;
+            for p in ["a", "a", "A", "absent", "absent", "a"] {
+                refresh(&mut s, &3, p, &mut cache).unwrap();
+                assert_eq!(
+                    cache,
+                    Some((p.into(), if p == "absent" { None } else { Some(4) }))
+                );
+            }
+            assert_eq!(s.calls, ["dir 3 a", "dir 3 A", "dir 3 absent", "dir 3 a"]);
+            assert_eq!(
+                refresh(&mut s, &3, "broken", &mut cache)
+                    .unwrap_err()
+                    .to_string(),
+                "dir failed"
+            );
+            assert_eq!(cache, Some(("a".into(), Some(4))));
+            assert_eq!(split::<Mock>("a/b/c"), ("a/b", "c"));
+            assert_eq!(split::<Mock>("Trureturing.lean"), ("", "Trureturing.lean"));
+        }
+        #[test]
+        fn inspect_distinguishes_disappeared_irregular_and_inaccessible_paths() {
+            let mut s = Mock::default();
+            assert_eq!(inspect(&mut s, &2, "gone").unwrap(), None);
+            assert_eq!(inspect(&mut s, &2, "link").unwrap(), Some(false));
+            assert_eq!(inspect(&mut s, &2, "item").unwrap(), Some(true));
+            assert_eq!(
+                inspect(&mut s, &2, "denied")
+                    .unwrap_err()
+                    .downcast_ref::<Errno>(),
+                Some(&Errno::ACCESS)
+            );
+            assert_eq!(
+                s.calls,
+                ["stat 2 gone", "stat 2 link", "stat 2 item", "stat 2 denied"]
+            );
         }
     }
 }
