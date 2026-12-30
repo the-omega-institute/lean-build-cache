@@ -60,6 +60,12 @@ pub mod runtime {
         type Error;
         spec fn is_true(self,key:Seq<char>)->bool;
         fn flag_value(&self,key:&str)->(r:bool) ensures r==self.is_true(key@);
+        spec fn field(self,key:Seq<char>)->Self;
+        spec fn object(self)->bool;
+        fn get_field<'a>(&'a self,key:&str)->(v:&'a Self) ensures *v==self.field(key@);
+        fn same(&self,v:&Self)->(b:bool) ensures b==(*self==*v);
+        fn is_map(&self)->(b:bool) ensures b==self.object();
+        fn duplicate(&self)->(v:Self) ensures v==*self;
         spec fn message(text:Seq<char>)->Self::Error;
         spec fn string(self,key:Seq<char>)->Option<Seq<char>>;
         fn diagnose(text:&str)->(e:Self::Error) ensures e==Self::message(text@);
@@ -87,12 +93,32 @@ pub mod runtime {
     trait Record: Sized {
         type Error;
         fn flag_value(&self, key: &str) -> bool;
+        fn get_field<'a>(&'a self, key: &str) -> &'a Self;
+        fn same(&self, v: &Self) -> bool;
+        fn is_map(&self) -> bool;
+        fn duplicate(&self) -> Self;
         fn diagnose(text: &str) -> Self::Error;
         fn text_field<'a>(&'a self, key: &str) -> Option<&'a str>;
     }
     #[cfg(not(verus_keep_ghost))]
     impl Record for Value {
         type Error = Box<dyn Error>;
+        // verus-boundary 9ee5f93a6c73e512f5b25d1511fd5b507414871ef2d5008a1785a6f87f1e1d7d Borrow a property through the native JSON index, including the null result for a missing key.
+        fn get_field<'a>(&'a self, key: &str) -> &'a Self {
+            &self[key]
+        }
+        // verus-boundary 7f9c6e4c870424036ef8714f6aeed161d28ca9d412db55cdfa6550775ebc95ca Use serde_json value equality, including null and non-string values.
+        fn same(&self, v: &Self) -> bool {
+            self == v
+        }
+        // verus-boundary 8d105992168a0fe485b068a480c3610654b3f7ed2b6f827d1fb8606b7e241432 Read the object variant tag of the JSON value.
+        fn is_map(&self) -> bool {
+            self.is_object()
+        }
+        // verus-boundary d0167c310d430f32986591b9849e784e4634f359e15b84d27477622326c9cf9d Clone the complete JSON value via its native implementation.
+        fn duplicate(&self) -> Self {
+            self.clone()
+        }
         // verus-boundary ea3a3090567874f61742bf5ba873241b77e1228acdb4dee1f2a66be229ed4d56 Project a JSON property through the native serde_json Boolean comparison, with no string or numeric coercion.
         fn flag_value(&self, key: &str) -> bool {
             self[key] == true
@@ -241,6 +267,40 @@ pub mod runtime {
         }))
     }
 
+    const WRONG_TARGET: &str = "preparation base index belongs to a different target";
+    const NO_MATERIAL: &str = "missing material receipt";
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn layout_result<V:Record>(layout:V,context:V,supplied:bool)->Result<(),V::Error>{
+        if supplied && layout.field("owner_ref"@)!=context.field("source"@).field("target_ref"@){
+            Err(V::message(WRONG_TARGET@))
+        }else{Ok(())}
+    }
+    spec fn material_result<V:Record>(done:V)->Result<V,V::Error>{
+        let value=done.field("material"@);
+        if value.object(){Ok(value)}else{Err(V::message(NO_MATERIAL@))}
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==layout_result(*layout,*context,supplied),))]
+    fn check_layout<V: Record>(layout: &V, context: &V, supplied: bool) -> Result<(), V::Error> {
+        let owner = layout.get_field("owner_ref");
+        let target = context.get_field("source").get_field("target_ref");
+        if accepts_layout(supplied, owner.same(target)) {
+            Ok(())
+        } else {
+            Err(V::diagnose(WRONG_TARGET))
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==material_result(*done),))]
+    fn receipt<V: Record>(done: &V) -> Result<V, V::Error> {
+        let material = done.get_field("material");
+        if material.is_map() {
+            Ok(material.duplicate())
+        } else {
+            Err(V::diagnose(NO_MATERIAL))
+        }
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub fn run(args: &[OsString]) -> Outcome<()> {
         let Arguments {
@@ -275,18 +335,10 @@ pub mod runtime {
             check_facts(&facts, anchor.is_some(), fixed)?;
             observer_io::send(&mut input, &json!({"context":context}))?;
             let layout = observed(&mut output)?;
-            if !accepts_layout(
-                previous.is_some(),
-                layout["owner_ref"] == context["source"]["target_ref"],
-            ) {
-                return Err("preparation base index belongs to a different target".into());
-            }
+            check_layout(&layout, &context, previous.is_some())?;
             observer_io::send(&mut input, &json!({"pack":true}))?;
             let done = observed(&mut output)?;
-            done.get("material")
-                .filter(|v| v.is_object())
-                .cloned()
-                .ok_or("missing material receipt".into())
+            receipt(&done)
         })();
         drop(input);
         drop(output);
@@ -464,6 +516,54 @@ pub mod runtime {
                 assert_eq!(
                     check_facts(&bad, true, false).unwrap_err().to_string(),
                     NO_DIRECTORIES
+                );
+            }
+        }
+        #[test]
+        fn previous_index_requires_the_exact_source_target_only_when_supplied() {
+            let context = json!({"target_ref":"main","source":{"target_ref":"dev"}});
+            assert!(check_layout(&json!({"owner_ref":"dev"}), &context, true).is_ok());
+            for layout in [
+                json!({"owner_ref":"main"}),
+                json!({"owner_ref":"Dev"}),
+                json!({"owner_ref":["dev"]}),
+                json!({}),
+            ] {
+                assert!(check_layout(&layout, &context, false).is_ok());
+                assert_eq!(
+                    check_layout(&layout, &context, true)
+                        .unwrap_err()
+                        .to_string(),
+                    "preparation base index belongs to a different target"
+                );
+            }
+        }
+        #[test]
+        fn layout_compares_json_values_including_null_without_coercion() {
+            for key in [Value::Null, json!(1), json!({"a":true})] {
+                let context = json!({"source":{"target_ref":key}});
+                assert!(check_layout(&json!({"owner_ref":key}), &context, true).is_ok());
+                assert!(
+                    check_layout(&json!({"owner_ref":key.to_string()}), &context, true).is_err()
+                );
+            }
+            assert!(check_layout(&json!({}), &json!({"source":null}), true).is_ok());
+        }
+        #[test]
+        fn receipt_requires_an_object_and_returns_only_the_material_field() {
+            for v in [json!({}), json!({"extra":[1,2],"status":false})] {
+                assert_eq!(receipt(&json!({"material":v,"other":42})).unwrap(), v);
+            }
+            for reply in [
+                json!(false),
+                json!({}),
+                json!({"material":null}),
+                json!({"material":[]}),
+                json!({"material":"{}"}),
+            ] {
+                assert_eq!(
+                    receipt(&reply).unwrap_err().to_string(),
+                    "missing material receipt"
                 );
             }
         }
