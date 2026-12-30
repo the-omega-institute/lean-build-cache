@@ -592,6 +592,235 @@ fn record<V: Document>(doc: &V, plugin: bool, conditional: bool, extra: usize) -
     Some(V::row(parts, imports, native))
 }
 
+const OUTSIDE: &str = "module outside indexed compiler archive";
+const AMBIGUOUS: &str = "ambiguous compiler artifact";
+
+enum BuildPiece<Os> {
+    Normal(Os),
+    Current,
+    Parent,
+    Root,
+    Prefix,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Index<'a>: Sized {
+    type Modules;
+    type Path:'a;
+    type Pieces;
+    type Os;
+    type Table;
+    spec fn members(&self)->Set<Seq<char>>;
+    spec fn ordered(&self)->Seq<(&'a str,&'a Self::Path)>;
+    spec fn rest(iter:&Self::Modules)->Seq<(&'a str,&'a Self::Path)>;
+    spec fn path(p:&Self::Path)->Seq<BuildPiece<Self::Os>>;
+    spec fn left(iter:&Self::Pieces)->Seq<BuildPiece<Self::Os>>;
+    spec fn start()->Self::Path;
+    spec fn pushed(prefix:Self::Path,piece:Self::Os)->Self::Path;
+    spec fn lean(prefix:Self::Path,dir:Seq<char>,name:Seq<char>)->Self::Path;
+    spec fn key(prefix:&Self::Path,suffix:Seq<char>)->Seq<u8>;
+    spec fn table(t:&Self::Table)->Map<Seq<u8>,(Seq<char>,Seq<char>)>;
+
+    fn modules(&'a self)->(it:Self::Modules) ensures Self::rest(&it)==self.ordered();
+    fn next_module(it:&mut Self::Modules)->(row:Option<(&'a str,&'a Self::Path)>)
+        ensures
+            (row is None)==(Self::rest(old(it)).len()==0),
+            row is Some ==> row.unwrap()==Self::rest(old(it))[0] && Self::rest(final(it))==Self::rest(old(it)).drop_first();
+    fn member(&self,s:&str)->(ok:bool) ensures ok==self.members().contains(s@);
+    fn pieces(p:&'a Self::Path)->(it:Self::Pieces) ensures Self::left(&it)==Self::path(p);
+    fn next_piece(it:&mut Self::Pieces)->(piece:Option<BuildPiece<Self::Os>>)
+        ensures
+            (piece is None)==(Self::left(old(it)).len()==0),
+            piece is Some ==> piece.unwrap()==Self::left(old(it))[0] && Self::left(final(it))==Self::left(old(it)).drop_first();
+    fn new_path()->(p:Self::Path) ensures p==Self::start();
+    fn append(p:&mut Self::Path,piece:Self::Os) ensures *final(p)==Self::pushed(*old(p),piece);
+    fn module_path(p:&mut Self::Path,dir:&str,name:&str) ensures *final(p)==Self::lean(*old(p),dir@,name@);
+    fn table_new()->(t:Self::Table) ensures Self::table(&t)==Map::empty();
+    fn add(t:&mut Self::Table,p:&Self::Path,name:&str,suffix:String)->(replaced:Option<(String,String)>)
+        ensures
+            (replaced is Some)==Self::table(old(t)).contains_key(Self::key(p,suffix@)),
+            Self::table(final(t))==Self::table(old(t)).insert(Self::key(p,suffix@),(name@,suffix@));
+}
+
+spec fn allowed_name(s:Seq<u8>)->bool {
+    &&& s.len()>0
+    &&& s[0]!=46
+    &&& s.last()!=46
+    &&& forall|j:int|0<=j<s.len()==>(#[trigger] s[j])!=47 && (s[j]!=46 || j==0 || s[j-1]!=46)
+}
+spec fn directory<'a,I:Index<'a>>(pieces:Seq<BuildPiece<I::Os>>,root:I::Path)->Option<I::Path>
+    decreases pieces.len()
+{
+    if pieces.len()==0{Some(root)}else{
+        match pieces[0] {
+            BuildPiece::Normal(piece)=>directory::<I>(pieces.drop_first(),I::pushed(root,piece)),
+            BuildPiece::Current=>directory::<I>(pieces.drop_first(),root),
+            _=>None,
+        }
+    }
+}
+spec fn artifact_suffix(i:int)->Seq<char>{
+    if i==0{"trace"@}
+    else if i%2==1{PARTS@[(i-1)/2]@}
+    else{PARTS@[(i-1)/2]@+".hash"@}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Index<'a>: Sized {
+    type Modules;
+    type Path: 'a;
+    type Pieces;
+    type Os;
+    type Table;
+    fn modules(&'a self) -> Self::Modules;
+    fn next_module(it: &mut Self::Modules) -> Option<(&'a str, &'a Self::Path)>;
+    fn member(&self, s: &str) -> bool;
+    fn pieces(p: &'a Self::Path) -> Self::Pieces;
+    fn next_piece(it: &mut Self::Pieces) -> Option<BuildPiece<Self::Os>>;
+    fn new_path() -> Self::Path;
+    fn append(p: &mut Self::Path, piece: Self::Os);
+    fn module_path(p: &mut Self::Path, dir: &str, name: &str);
+    fn table_new() -> Self::Table;
+    fn add(t: &mut Self::Table, p: &Self::Path, name: &str, suffix: String) -> Option<(String, String)>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==allowed_name(name@)))]
+fn module_name(name: &[u8]) -> bool {
+    if name.is_empty() || name[0] == b'.' || name[name.len() - 1] == b'.' {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=name.len(),
+            forall|j:int|0<=j<i==>(#[trigger] name@[j])!=47 && (name@[j]!=46 || j==0 || name@[j-1]!=46),
+        decreases name.len()-i,
+    ))]
+    while i < name.len() {
+        if name[i] == b'/' || (name[i] == b'.' && i > 0 && name[i - 1] == b'.') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==directory::<I>(I::path(path),I::start())))]
+fn build_dir<'a, I: Index<'a>>(path: &'a I::Path) -> Option<I::Path> {
+    let mut prefix = I::new_path();
+    let mut it = I::pieces(path);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant directory::<I>(I::left(&it),prefix)==directory::<I>(I::path(path),I::start()),
+        decreases I::left(&it).len(),
+    ))]
+    loop {
+        match I::next_piece(&mut it) {
+            None => return Some(prefix),
+            Some(BuildPiece::Normal(os)) => I::append(&mut prefix, os),
+            Some(BuildPiece::Current) => {}
+            _ => return None,
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(s=>requires i<=10,ensures s@==artifact_suffix(i as int)))]
+fn suffix(i: usize) -> String {
+    let mut s = String::new();
+    if i == 0 {
+        s.push_str("trace");
+    } else {
+        s.push_str(PARTS[(i - 1) / 2]);
+        if i % 2 == 0 {
+            s.push_str(".hash");
+        }
+    }
+    s
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Entries=Map<Seq<u8>,(Seq<char>,Seq<char>)>;
+
+spec fn artifacts<'a,I:Index<'a>>(prefix:&I::Path,name:&str,i:int,t:Entries)->Result<Entries,&'static str>
+    decreases 11-i
+{
+    if i>=11 {Ok(t)}
+    else{
+        let ext=artifact_suffix(i);
+        let key=I::key(prefix,ext);
+        if t.contains_key(key) {Err(AMBIGUOUS)}
+        else {artifacts::<I>(prefix,name,i+1,t.insert(key,(name@,ext)))}
+    }
+}
+
+spec fn selection<'a,I:Index<'a>>(req:&I,mods:Seq<(&'a str,&'a I::Path)>,t:Entries)->Result<Entries,&'static str>
+    decreases mods.len()
+{
+    if mods.len()==0{Ok(t)}
+    else{
+        let (name,build)=mods[0];
+        if !req.members().contains(name@) || !allowed_name(name.spec_bytes()){Err(OUTSIDE)}
+        else { match directory::<I>(I::path(build),I::start()) {
+            None=>Err(OUTSIDE),
+            Some(base)=>match artifacts::<I>(&I::lean(base,"lib/lean"@,name@),name,0,t){
+                Err(e)=>Err(e),
+                Ok(next)=>selection(req,mods.drop_first(),next),
+            }
+        }}
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(result=>ensures
+    artifacts::<I>(prefix,name,0,I::table(old(entries)))==
+        match result{Err(e)=>Err(e),Ok(())=>Ok(I::table(final(entries)))},
+))]
+fn register_module<'a, I: Index<'a>>(
+    prefix: &I::Path,
+    name: &str,
+    entries: &mut I::Table,
+) -> Result<(), &'static str> {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=11,artifacts::<I>(prefix,name,i as int,I::table(entries))==
+            artifacts::<I>(prefix,name,0,I::table(old(entries))),
+        decreases 11-i,
+    ))]
+    while i < 11 {
+        if I::add(entries, prefix, name, suffix(i)).is_some() {
+            return Err(AMBIGUOUS);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(result=>ensures
+    selection(req,req.ordered(),Map::empty())==
+        match result{Err(e)=>Err(e),Ok(t)=>Ok(I::table(&t))},
+))]
+fn selected<'a, I: Index<'a>>(req: &'a I) -> Result<I::Table, &'static str> {
+    let mut entries = I::table_new();
+    let mut it = req.modules();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant selection(req,I::rest(&it),I::table(&entries))==selection(req,req.ordered(),Map::empty()),
+        decreases I::rest(&it).len(),
+    ))]
+    loop {
+        let Some((name, build)) = I::next_module(&mut it) else {
+            return Ok(entries);
+        };
+        if !req.member(name) || !module_name(name.as_bytes()) {
+            return Err(OUTSIDE);
+        }
+        let Some(mut prefix) = build_dir::<I>(build) else {
+            return Err(OUTSIDE);
+        };
+        I::module_path(&mut prefix, "lib/lean", name);
+        register_module::<I>(&prefix, name, &mut entries)?;
+    }
+}
+
 const FAILED_READER: &str = "Lake hash reader failed";
 const INCOMPLETE: &str = "incomplete Lake readings";
 const NO_INPUT: &str = "missing Lean reader input";
@@ -794,43 +1023,65 @@ pub mod runtime {
     }
     type Files = BTreeMap<(String, String), PathBuf>;
 
-    fn selected(req: &Request) -> Result<BTreeMap<Vec<u8>, (String, String)>> {
-        let mut entries = BTreeMap::new();
-        for (name, module) in &req.modules {
-            if !req.members.contains(name)
-                || name.contains('/')
-                || name.split('.').any(str::is_empty)
-                || module
-                    .build
-                    .components()
-                    .any(|p| !matches!(p, Component::Normal(_) | Component::CurDir))
-            {
-                return Err("module outside indexed compiler archive".into());
-            }
-            let mut prefix = PathBuf::new();
-            for p in module.build.components() {
-                if let Component::Normal(c) = p {
-                    prefix.push(c);
-                }
-            }
-            prefix.push("lib/lean");
-            prefix.push(name.replace('.', "/"));
-            for suffix in std::iter::once("trace".to_owned()).chain(
-                PARTS
-                    .iter()
-                    .flat_map(|p| [p.to_string(), format!("{p}.hash")]),
-            ) {
-                let key = prefix
-                    .with_extension(&suffix)
-                    .as_os_str()
-                    .as_encoded_bytes()
-                    .to_vec();
-                if entries.insert(key, (name.clone(), suffix)).is_some() {
-                    return Err("ambiguous compiler artifact".into());
-                }
-            }
+    impl<'a> Index<'a> for Request {
+        type Modules = std::collections::btree_map::Iter<'a, String, Module>;
+        type Path = PathBuf;
+        type Os = &'a OsStr;
+        type Pieces = std::path::Components<'a>;
+        type Table = BTreeMap<Vec<u8>, (String, String)>;
+        // verus-boundary 5ee1893f91979340426881195bb0adce9a9b8d20a4d135335b9e111168869208 Borrow the native BTreeMap iterator in module name order.
+        fn modules(&'a self) -> Self::Modules {
+            self.modules.iter()
         }
-        Ok(entries)
+        // verus-boundary 50f95e667629e0aa150a4510867ed1738efa727e2175a59b544580caaf21f4cb Return the next module name and build path without copying the module.
+        fn next_module(it: &mut Self::Modules) -> Option<(&'a str, &'a PathBuf)> {
+            it.next()
+                .map(|(name, module)| (name.as_str(), &module.build))
+        }
+        // verus-boundary 66a66334e1c966d87042158c9a5efe94f9a7c3e572770512f3811f879e0ec172 Observe membership in the supplied set of archive module names.
+        fn member(&self, s: &str) -> bool {
+            self.members.contains(s)
+        }
+        // verus-boundary 33e81b73fa1f3b3e09038dae0e1a06b37938cab92133ac41655c05aa567dd4f0 Borrow the native PathBuf component iterator without converting paths to UTF-8.
+        fn pieces(p: &'a PathBuf) -> Self::Pieces {
+            p.components()
+        }
+        // verus-boundary b9d6fa9a0ffcca2153bb42b86e2b6c17807a6cb9fa60ccf358b5351d0e7a7bdf Project each native Component variant one to one, preserving normal OS strings.
+        fn next_piece(it: &mut Self::Pieces) -> Option<BuildPiece<Self::Os>> {
+            Some(match it.next()? {
+                Component::Normal(s) => BuildPiece::Normal(s),
+                Component::CurDir => BuildPiece::Current,
+                Component::ParentDir => BuildPiece::Parent,
+                Component::RootDir => BuildPiece::Root,
+                Component::Prefix(_) => BuildPiece::Prefix,
+            })
+        }
+        // verus-boundary 1959de2344b0b39b70da74eab32e13eae1802d6bf56440c1f1f15a0956087dde Construct an empty native PathBuf.
+        fn new_path() -> PathBuf {
+            PathBuf::new()
+        }
+        // verus-boundary 7859cfff387177e741932f3d08b9d77b8619712e982f13e816aaddd20f2cbc50 Push the supplied normal OS component into the path buffer.
+        fn append(p: &mut PathBuf, piece: Self::Os) {
+            p.push(piece)
+        }
+        // verus-boundary 26fd51f359b65a4e37e0f0212a375f203d6c2303745f8251ed2594bd42768945 Append the supplied directory and dot-separated module path via native PathBuf operations.
+        fn module_path(p: &mut PathBuf, dir: &str, name: &str) {
+            p.push(dir);
+            p.push(name.replace('.', "/"));
+        }
+        // verus-boundary 23cc13d66b5eb432235198048998edc05b6912b158ebb6f54a0603be840d7ffe Create the native byte-keyed entry table.
+        fn table_new() -> Self::Table {
+            BTreeMap::new()
+        }
+        // verus-boundary c841a1be691eb50e60bf543d2fe073ef572c7f9a257491cfc1fec69180fc9930 Use PathBuf::with_extension and the original encoded path bytes for BTreeMap::insert.
+        fn add(t: &mut Self::Table, p: &PathBuf, name: &str, suffix: String) -> Option<(String, String)> {
+            let key = p
+                .with_extension(&suffix)
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec();
+            t.insert(key, (name.to_owned(), suffix))
+        }
     }
 
     fn extract(req: &Request, dir: &Path) -> Result<Files> {
@@ -1416,5 +1667,76 @@ pub mod runtime {
                 "{d}"
             );
         }
+    }
+
+    #[cfg(test)]
+    fn request(name: &str, build: &str) -> Request {
+        serde_json::from_value(json!({"archive":"archive","sha256":"","members":[name],"modules":{(name):{"build":build}}})).unwrap()
+    }
+
+    #[test]
+    fn selected_uses_only_indexed_relative_module_paths() {
+        for bad in ["", ".", "A..B", ".A", "A.", "A/B", "../A", "A/."] {
+            assert_eq!(
+                selected(&request(bad, "pkg")).unwrap_err(),
+                "module outside indexed compiler archive",
+                "{bad}"
+            );
+        }
+        for root in ["pkg/..", "../pkg", "/pkg", "root/../other"] {
+            assert_eq!(selected(&request("A", root)), Err(OUTSIDE), "{root}");
+        }
+        let mut req = request("A", "pkg");
+        req.members.clear();
+        assert_eq!(selected(&req), Err(OUTSIDE));
+        req.modules.clear();
+        assert!(selected(&req).unwrap().is_empty());
+        for root in ["", ".", "./", "./."] {
+            let table = selected(&request("λ.A-1", root)).unwrap();
+            assert_eq!(
+                table.get("lib/lean/λ/A-1.trace".as_bytes()),
+                Some(&("λ.A-1".to_string(), "trace".to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn selected_keeps_all_eleven_suffixes_and_stops_at_the_first_collision() {
+        let mut req = request("A.B", "./pkg//./dir");
+        let table = selected(&req).unwrap();
+        assert_eq!(table.len(), 11);
+        for ext in [
+            "trace",
+            "olean",
+            "olean.hash",
+            "olean.server",
+            "olean.server.hash",
+            "olean.private",
+            "olean.private.hash",
+            "ir.sig",
+            "ir.sig.hash",
+            "ir",
+            "ir.hash",
+        ] {
+            let path = format!("pkg/dir/lib/lean/A/B.{ext}");
+            assert_eq!(
+                table.get(path.as_bytes()),
+                Some(&("A.B".to_string(), ext.to_string()))
+            );
+        }
+        // Different roots and different names can address the same file.
+        req.members.insert("pkg.lib.lean.A.B".to_string());
+        let short = req.modules.get_mut("A.B").unwrap();
+        short.build = PathBuf::from("lib/lean/pkg");
+        req.modules.insert(
+            "pkg.lib.lean.A.B".to_string(),
+            serde_json::from_value(json!({"build":"."})).unwrap(),
+        );
+        assert_eq!(selected(&req), Err("ambiguous compiler artifact"));
+        req.modules.insert(
+            "zzz".to_string(),
+            serde_json::from_value(json!({"build":".."})).unwrap(),
+        );
+        assert_eq!(selected(&req), Err(AMBIGUOUS));
     }
 }
