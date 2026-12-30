@@ -737,12 +737,166 @@ fn checked_material<R: Material>(
     Ok(expected)
 }
 
+const DENIED: &str = "checkpoint artifacts require a protected cold Release verification run";
+const NOT_COMMITTED: &str = "checkpoint commit failed";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Protocol: Material {
+    spec fn blank() -> Entries;
+    spec fn instruction(cmd: Text, entries: Option<Pairs>) -> Self::Value;
+    fn empty() -> (m: Entries)
+        ensures m == Self::blank(), Self::ordered(&m).len() == 0;
+    fn stage(cmd: &str, selected: &Entries) -> (v: Self::Value)
+        ensures v == Self::instruction(cmd@, Some(Self::ordered(selected)));
+    fn command(cmd: &str) -> (v: Self::Value)
+        ensures v == Self::instruction(cmd@, None);
+    fn distinct(map: &Entries) -> (n: usize)
+        ensures n == Self::ordered(map).map(|_: int, p: (String, String)| p.1@).to_set().len();
+}
+
+trait Channel<R: Protocol>: Sized {
+    spec fn read(self) -> (Self, Result<R::Value, R::Error>);
+    spec fn write(self, v: R::Value) -> (Self, Result<(), R::Error>);
+    fn receive(&mut self) -> (r: Result<R::Value, R::Error>)
+        ensures (*final(self), r) == old(self).read();
+    fn send(&mut self, v: &R::Value) -> (r: Result<(), R::Error>)
+        ensures (*final(self), r) == old(self).write(*v);
+}
+
+spec fn finish<R: Protocol, H: Channel<R>>(h: H, m: &Entries) -> (H, Result<usize, R::Error>) {
+    let (sent, result) = h.write(R::instruction("commit"@, None));
+    match result {
+        Err(e) => (sent, Err(e)),
+        Ok(()) => {
+            let (end, reply) = sent.read();
+            match reply {
+                Err(e) => (end, Err(e)),
+                Ok(done) => if R::yes(R::property(done, "committed"@)) {
+                    let count = R::ordered(m).map(|_: int, p: (String, String)| p.1@).to_set().len();
+                    (end, Ok(count as usize))
+                } else { (end, Err(R::message(NOT_COMMITTED@))) },
+            }
+        },
+    }
+}
+
+spec fn exchange<R: Protocol, H: Channel<R>>(h: H, req: R::Value, m: &Entries,
+    allowed: bool, restoring: bool) -> (H, Result<usize, R::Error>)
+{
+    let (sent, result) = h.write(R::instruction("stage"@, Some(R::ordered(m))));
+    match result {
+        Err(e) => (sent, Err(e)),
+        Ok(()) => {
+            let (next, reply) = sent.read();
+            match reply {
+                Err(e) => (next, Err(e)),
+                Ok(staged) => match checked::<R>(req, staged, m, allowed, restoring) {
+                    Err(e) => (next, Err(e)),
+                    Ok(expected) => finish::<R, H>(next, &expected),
+                },
+            }
+        },
+    }
+}
+
+spec fn dialogue<R: Protocol, I: Environment, H: Channel<R>>(io: I, h: H,
+    branch: Text, restoring: bool) -> (I, H, Result<usize, R::Error>)
+{
+    let (a, reference, scenario, manual, allowed) = admission(io, branch);
+    if !allowed { (a, h, Err(R::message(DENIED@))) } else {
+        let (next, observed) = h.read();
+        match observed {
+            Err(e) => (a, next, Err(e)),
+            Ok(req) => {
+                let (b, run) = read(a, "GITHUB_RUN_ID"@);
+                let (c, attempt) = read(b, "GITHUB_RUN_ATTEMPT"@);
+                match lineage::<R>(req, reference, scenario, run, attempt, manual, restoring) {
+                    Err(e) => (c, next, Err(e)),
+                    Ok(()) => {
+                        let plan = if restoring { selection::<R>(R::property(req, "previous"@), true) }
+                            else { Ok(R::blank()) };
+                        match plan {
+                            Err(e) => (c, next, Err(e)),
+                            Ok(m) => {
+                                let (end, result) = exchange::<R, H>(next, req, &m, allowed, restoring);
+                                (c, end, result)
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Protocol: Material {
+    fn empty() -> Entries;
+    fn stage(cmd: &str, selected: &Entries) -> Self::Value;
+    fn command(cmd: &str) -> Self::Value;
+    fn distinct(map: &Entries) -> usize;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Channel<R: Protocol> {
+    fn receive(&mut self) -> Result<R::Value, R::Error>;
+    fn send(&mut self, v: &R::Value) -> Result<(), R::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(h), out) == finish::<R, H>(*old(h), expected),
+))]
+fn confirm<R: Protocol, H: Channel<R>>(h: &mut H, expected: &Entries) -> Result<usize, R::Error> {
+    h.send(&R::command("commit"))?;
+    let done = h.receive()?;
+    if !R::is_true(R::field(&done, "committed")) {
+        return Err(R::error(NOT_COMMITTED));
+    }
+    Ok(R::distinct(expected))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(h), out) == exchange::<R, H>(*old(h), *request, selected, allowed, restoring),
+))]
+fn stage<R: Protocol, H: Channel<R>>(
+    h: &mut H, request: &R::Value, selected: &Entries, allowed: bool, restoring: bool,
+) -> Result<usize, R::Error> {
+    h.send(&R::stage("stage", selected))?;
+    let staged = h.receive()?;
+    let expected = checked_material::<R>(request, &staged, selected, allowed, restoring)?;
+    confirm::<R, H>(h, &expected)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io), *final(h), out) == dialogue::<R, I, H>(*old(io), *old(h), branch@, restoring),
+))]
+fn sequence<R: Protocol, I: Environment, H: Channel<R>>(
+    io: &mut I, h: &mut H, branch: &str, restoring: bool,
+) -> Result<usize, R::Error> {
+    let (reference, scenario, manual, allowed) = authorize_run(io, branch);
+    if !allowed {
+        return Err(R::error(DENIED));
+    }
+    let request = h.receive()?;
+    let run = env(io, "GITHUB_RUN_ID");
+    let attempt = env(io, "GITHUB_RUN_ATTEMPT");
+    check_history::<R>(&request, &reference, &scenario, &run, &attempt, manual, restoring)?;
+    let selected = if restoring {
+        entries::<R>(R::field(&request, "previous"), true)?
+    } else {
+        R::empty()
+    };
+    stage::<R, H>(h, &request, &selected, allowed, restoring)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{Entries, Environment, History, Material, Records, Rows, authorize_run, check_history, checked_material, entries, env, observer};
+    use super::{Channel, Entries, Environment, History, Material, Protocol, Records, Rows, observer, sequence};
     use crate::observer_io::{receive, send};
     use serde_json::{Value, json};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     use std::ffi::OsString;
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, ExitCode, Stdio};
@@ -846,38 +1000,36 @@ pub mod runtime {
         }
     }
 
-    fn sequence(
-        reader: &mut impl BufRead,
-        writer: &mut impl Write,
-        restoring: bool,
-    ) -> Result<usize> {
-        let mut io = Native;
-        let (reference, scenario, manual, allowed) =
-            authorize_run(&mut io, crate::publication_policy::BRANCH);
-        if !allowed {
-            return Err(
-                "checkpoint artifacts require a protected cold Release verification run".into(),
-            );
+    impl Protocol for Native {
+        // verus-boundary 95516df5703dcc3a05236501e27a03ce44120f878feed30d1dd65a5a328883bd Construct the native empty ordered map.
+        fn empty() -> Entries {
+            Entries::new()
         }
-        let request = receive(reader)?;
-        let run = env(&mut io, "GITHUB_RUN_ID");
-        let attempt = env(&mut io, "GITHUB_RUN_ATTEMPT");
-        check_history::<Native>(&request, &reference, &scenario, &run, &attempt, manual, restoring)?;
-        let prior = &request["previous"];
-        let selection = if restoring {
-            entries::<Native>(prior, true)?
-        } else {
-            BTreeMap::new()
-        };
-        send(writer, &json!({"command": "stage", "entries": selection}))?;
-        let staged = receive(reader)?;
-        let expected = checked_material::<Native>(&request, &staged, &selection, allowed, restoring)?;
-        send(writer, &json!({"command": "commit"}))?;
-        let done = receive(reader)?;
-        if done["committed"] != true {
-            return Err("checkpoint commit failed".into());
+        // verus-boundary 0a7fcd7020fae2fde8ef17123b109fb4b940cf9993491126c6994985058c841f Serialize the supplied instruction and entries into the original JSON object.
+        fn stage(cmd: &str, selected: &Entries) -> Value {
+            json!({"command":cmd, "entries":selected})
         }
-        Ok(expected.values().collect::<BTreeSet<_>>().len())
+        // verus-boundary e76410c9c762d59f137381e926f316c053cf45b9e5bf2f2bc82028b519394338 Serialize the command string as a single native JSON property.
+        fn command(cmd: &str) -> Value {
+            json!({"command":cmd})
+        }
+        // verus-boundary 7766625d1d54562c70756de58a78d489c6d6d3e42a5bb7810f1eafe429b3d17e Read the cardinality of the native set of distinct borrowed values.
+        fn distinct(map: &Entries) -> usize {
+            map.values().collect::<BTreeSet<_>>().len()
+        }
+    }
+
+    struct Streams<R, W>(R, W);
+
+    impl<R: BufRead, W: Write> Channel<Native> for Streams<R, W> {
+        // verus-boundary 739451a7812cde105ad27ffe52efc4452fcf232b498f15f41eb99b94db2c7982 Use observer_io for one JSON observation including its existing log handling.
+        fn receive(&mut self) -> Result<Value> {
+            receive(&mut self.0)
+        }
+        // verus-boundary c1fae7d39049797702a0dc82d7a95f35a033637585612fe78d121a706f6f5800 Write and flush one JSON message through observer_io.
+        fn send(&mut self, v: &Value) -> Result<()> {
+            send(&mut self.1, v)
+        }
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
@@ -893,7 +1045,9 @@ pub mod runtime {
                 .spawn()?;
             let mut reader = BufReader::new(child.stdout.take().unwrap());
             let mut writer = child.stdin.take().unwrap();
-            let result = sequence(&mut reader, &mut writer, restoring);
+            let result = sequence::<Native, _, _>(
+                &mut Native, &mut Streams(&mut reader, &mut writer), crate::publication_policy::BRANCH, restoring,
+            );
             // Closing the command stream tells the observer to unwind its locks
             // and private extraction stage following any rejected observation.
             drop(writer);
@@ -926,7 +1080,7 @@ pub mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use super::super::{branch_suffix, decimal, earlier, hex, manual, matches};
+        use super::super::{authorize_run, branch_suffix, check_history, checked_material, decimal, earlier, entries, hex, manual, matches};
 
         #[test]
         fn reference_uses_one_nonempty_ascii_segment_between_fixed_parts() {
@@ -1240,6 +1394,108 @@ pub mod runtime {
             assert_eq!(check(&staged).unwrap_err().to_string(), "invalid checkpoint digest");
             staged["record"]["entries"]["a"] = json!("a".repeat(64));
             assert!(check(&staged).unwrap_err().is::<serde_json::Error>());
+        }
+
+        fn push_inputs(allow: bool, request: bool) -> Inputs<'static> {
+            let mut reads = vec![
+                ("GITHUB_REF", REF),
+                ("STRATALINT_SHARD_VERIFICATION", "release-none"),
+                ("STRATALINT_CACHE_SOURCE_REF", ""),
+                ("STRATALINT_CACHE_SOURCE_COMMIT", ""),
+                ("GITHUB_EVENT_NAME", "push"),
+                ("GITHUB_REF_PROTECTED", if allow { "true" } else { "" }),
+                ("STRATALINT_CACHE_WRITES", "true"),
+                ("GITHUB_EVENT_NAME", "push"),
+            ];
+            if request {
+                reads.extend([("GITHUB_RUN_ID", "17"), ("GITHUB_RUN_ATTEMPT", "0003")]);
+            }
+            Inputs(reads.into_iter())
+        }
+
+        fn wire(req: &Value, staged: &Value, ack: &Value) -> Vec<u8> {
+            format!("{req}\n{staged}\n{ack}\n").into_bytes()
+        }
+
+        #[test]
+        fn dialogue_restores_all_logical_keys_before_counting_distinct_digests() -> Result<()> {
+            let mut req = request("17", "1");
+            let d = "f".repeat(64);
+            let selected = json!({"a":d,"b":d,"c":"2".repeat(64)});
+            req["previous"]["entries"] = selected.clone();
+            req["previous"]["entries"]["report"] = json!("7".repeat(64));
+            let staged = json!({"verified":selected});
+            let input = wire(&req, &staged, &json!({"committed":true}));
+            let mut h = Streams(input.as_slice(), Vec::new());
+            let mut io = push_inputs(true, true);
+            let count = sequence::<Native, _, _>(&mut io, &mut h, "custom", true)?;
+            assert_eq!(count, 2);
+            assert!(h.0.is_empty());
+            assert_eq!(io.0.len(), 0);
+            assert_eq!(h.1, format!("{{\"command\":\"stage\",\"entries\":{selected}}}\n{{\"command\":\"commit\"}}\n").as_bytes());
+            Ok(())
+        }
+
+        #[test]
+        fn dialogue_packs_empty_selection_and_requires_a_boolean_ack_after_commit() {
+            let mut req = request("17", "1");
+            req["previous"] = Value::Null;
+            let entries = json!({"x":"f".repeat(64)});
+            let staged = json!({"verified":entries,"record":{
+                "state":"resume","binding":req["binding"],"owner":req["owner"],"entries":entries}});
+            for ack in [json!(true), json!(false), json!("true"), Value::Null] {
+                let input = wire(&req, &staged, &json!({"committed":ack}));
+                let mut h = Streams(input.as_slice(), Vec::new());
+                let count = sequence::<Native, _, _>(&mut push_inputs(true, true), &mut h, "custom", false);
+                if ack == true {
+                    assert_eq!(count.unwrap(), 1);
+                } else {
+                    assert_eq!(count.unwrap_err().to_string(), "checkpoint commit failed");
+                }
+                assert_eq!(h.1, b"{\"command\":\"stage\",\"entries\":{}}\n{\"command\":\"commit\"}\n");
+            }
+        }
+
+        struct StopAt(usize, usize, Vec<Value>);
+        impl Channel<Native> for StopAt {
+            fn receive(&mut self) -> Result<Value> {
+                self.0 += 1;
+                if self.0 == self.1 {
+                    return Err("read".into());
+                }
+                assert!(self.0 < self.1);
+                Ok(self.2.remove(0))
+            }
+            fn send(&mut self, v: &Value) -> Result<()> {
+                self.0 += 1;
+                assert_eq!(v["command"], if self.0 == 2 { "stage" } else { "commit" });
+                if self.0 == self.1 {
+                    return Err("write".into());
+                }
+                assert!(self.0 < self.1);
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn dialogue_stops_before_any_unauthorized_io_and_at_each_failed_exchange() {
+            let mut none = StopAt(0, 0, vec![]);
+            let denied = sequence::<Native, _, _>(&mut push_inputs(false, false), &mut none, "custom", true);
+            assert_eq!(denied.unwrap_err().to_string(), "checkpoint artifacts require a protected cold Release verification run");
+            assert_eq!(none.0, 0);
+            let req = request("17", "1");
+            let staged = json!({"verified":req["previous"]["entries"]});
+            for i in 1..=5 {
+                let mut io = push_inputs(true, i != 1);
+                let mut h = StopAt(0, i, vec![req.clone(), staged.clone()]);
+                let failure = sequence::<Native, _, _>(&mut io, &mut h, "custom", true).unwrap_err();
+                assert_eq!(failure.to_string(), if i % 2 == 0 { "write" } else { "read" });
+                assert_eq!(h.0, i);
+                assert_eq!(io.0.len(), 0);
+            }
+            let mut h = StopAt(0, 6, vec![req, json!({"verified":{}})]);
+            assert!(sequence::<Native, _, _>(&mut push_inputs(true, true), &mut h, "custom", true).is_err());
+            assert_eq!(h.0, 3);
         }
     }
 }
