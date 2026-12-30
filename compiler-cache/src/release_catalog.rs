@@ -279,6 +279,229 @@ fn lookup_result<V, E: Diagnostics>(result: Result<V, Failure<E>>, null: V) -> R
     }
 }
 
+// Rate-limit advice applies to both verbs. Only GET retries transient
+// server errors, and its counter belongs to the outer loop.
+const DEADLINE: &str = "Release operation deadline exhausted";
+const SECOND: u128 = 1_000_000_000;
+const MAX_TIMEOUT: u64 = 120_000_000_000;
+type Reply<H> = Result<(u16, H, Vec<u8>), ()>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Remote:Sized{
+    type Fault:Diagnostics;
+    type Data;
+    type Headers;
+    spec fn clock(self)->(Self,u128);
+    spec fn replied(self,path:Seq<char>,payload:Option<Seq<char>>,timeout:u64)->(Self,Reply<Self::Headers>);
+    spec fn decoded(bytes:Seq<u8>)->Result<Self::Data,Self::Fault>;
+    spec fn lossy(bytes:Seq<u8>)->String;
+    spec fn advice(self,status:u16,h:&Self::Headers,message:Seq<char>,attempt:u8)->(Self,Result<Option<u64>,Self::Fault>);
+    spec fn rated(self,seconds:u64,method:Seq<char>)->Self;
+    spec fn paused(self,path:Seq<char>,delay:u8,code:u16)->Self;
+    spec fn deadline()->Self::Fault;
+    spec fn exhausted(seconds:u64)->Self::Fault;
+    fn nanos(&mut self)->(n:u128) ensures (*final(self),n)==old(self).clock();
+    fn send(&mut self,path:&str,payload:Option<&str>,timeout:u64)->(r:Reply<Self::Headers>)
+        requires 0<timeout<=MAX_TIMEOUT,
+        ensures (*final(self),r)==old(self).replied(path@,body_text(payload),timeout);
+    fn decode(bytes:&[u8])->(r:Result<Self::Data,Self::Fault>) ensures r==Self::decoded(bytes@);
+    fn message(bytes:&[u8])->(s:String) requires bytes.len()<=8192,ensures s==Self::lossy(bytes@);
+    fn delay(&mut self,status:u16,h:&Self::Headers,message:&str,attempt:u8)->(r:Result<Option<u64>,Self::Fault>)
+        requires attempt<=7,ensures (*final(self),r)==old(self).advice(status,h,message@,attempt);
+    fn wait_rate(&mut self,seconds:u64,method:&str) ensures *final(self)==old(self).rated(seconds,method@);
+    fn wait_get(&mut self,path:&str,delay:u8,code:u16) ensures *final(self)==old(self).paused(path@,delay,code);
+    fn timeout()->(e:Self::Fault) ensures e==Self::deadline();
+    fn rate_error(seconds:u64)->(e:Self::Fault) ensures e==Self::exhausted(seconds);
+}
+
+spec fn body_text(body:Option<&str>)->Option<Seq<char>>{
+    match body {Some(s)=>Some(s@),None=>None}
+}
+
+spec fn time_left<R:Remote>(io:R)->(R,Result<u128,Failure<R::Fault>>){
+    let (timed,n)=io.clock();
+    (timed,if n==0{Err(Failure::Other(R::deadline()))}else{Ok(n)})
+}
+
+spec fn requested<R:Remote>(io:R,path:Seq<char>,payload:Option<Seq<char>>,attempt:u8)
+    ->(R,Result<R::Data,Failure<R::Fault>>)
+    decreases 7-attempt
+{
+    let (timed,available)=time_left(io);
+    match available{
+        Err(e)=>(timed,Err(e)),
+        Ok(n)=>{
+            let timeout=if n>MAX_TIMEOUT{MAX_TIMEOUT}else{n as u64};
+            let (sent,result)=timed.replied(path,payload,timeout);
+            match result {
+                Err(_)=>(sent,Err(Failure::Http(HttpFailure::Interrupted))),
+                Ok((code,h,body))=>if 200<=code<300{
+                    (sent,match R::decoded(body@){Ok(v)=>Ok(v),Err(e)=>Err(Failure::Other(e))})
+                }else{
+                    let msg=R::lossy(if body.len()>8192{body@.take(8192)}else{body@});
+                    let (rated,advice)=sent.advice(code,&h,msg@,attempt);
+                    match advice{
+                        Err(e)=>(rated,Err(Failure::Other(e))),
+                        Ok(Some(seconds)) if attempt<7=>{
+                            let (checked,left)=time_left(rated);
+                            match left{
+                                Err(e)=>(checked,Err(e)),
+                                Ok(budget)=>if seconds*1000000000>=budget{
+                                    (checked,Err(Failure::Other(R::exhausted(seconds))))
+                                }else{
+                                    let method=if payload is Some{"POST"@}else{"GET"@};
+                                    requested(checked.rated(seconds,method),path,payload,(attempt+1) as u8)
+                                }
+                            }
+                        },
+                        _=>(rated,Err(Failure::Http(HttpFailure::Response(code,msg)))),
+                    }
+                }
+            }
+        },
+    }
+}
+
+spec fn code(error:&HttpFailure)->u16{
+    match error{HttpFailure::Interrupted=>0u16,HttpFailure::Response(n,_)=>*n}
+}
+spec fn backoff(n:u16,attempt:u8)->u8{
+    if n==500||n==502||n==503||n==504{
+        if attempt==0{1u8}else if attempt==1{2u8}else if attempt==2{4u8}else{0u8}
+    }else{0u8}
+}
+spec fn fetched<R:Remote>(io:R,path:Seq<char>,attempt:u8)->(R,Result<R::Data,Failure<R::Fault>>)
+    decreases 3-attempt
+{
+    let (first,r)=requested(io,path,None,0);
+    match r {
+        Err(Failure::Http(e))=>{
+            let status=code(&e);
+            let delay=backoff(status,attempt);
+            if delay==0 || attempt>=3{(first,r)}else{
+                let (timed,left)=time_left(first);
+                match left{
+                    Err(exhausted)=>(timed,Err(exhausted)),
+                    Ok(n)=>if n<=delay*1000000000{(timed,r)}
+                    else{fetched(timed.paused(path,delay,status),path,(attempt+1) as u8)}
+                }
+            }
+        },
+        _=>(first,r)
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Remote: Sized {
+    type Fault: Diagnostics;
+    type Data;
+    type Headers;
+    fn nanos(&mut self) -> u128;
+    fn send(&mut self, path: &str, payload: Option<&str>, timeout: u64) -> Reply<Self::Headers>;
+    fn decode(bytes: &[u8]) -> Result<Self::Data, Self::Fault>;
+    fn message(bytes: &[u8]) -> String;
+    fn delay(
+        &mut self,
+        status: u16,
+        h: &Self::Headers,
+        message: &str,
+        attempt: u8,
+    ) -> Result<Option<u64>, Self::Fault>;
+    fn wait_rate(&mut self, seconds: u64, method: &str);
+    fn wait_get(&mut self, path: &str, delay: u8, code: u16);
+    fn timeout() -> Self::Fault;
+    fn rate_error(seconds: u64) -> Self::Fault;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==time_left(*old(io)),out is Ok ==> out->Ok_0>0,
+))]
+fn remaining<R: Remote>(io: &mut R) -> Result<u128, Failure<R::Fault>> {
+    let n = io.nanos();
+    if n == 0 {
+        Err(Failure::Other(R::timeout()))
+    } else {
+        Ok(n)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==requested(*old(io),path@,body_text(payload),0),
+))]
+fn request<R: Remote>(
+    io: &mut R,
+    path: &str,
+    payload: Option<&str>,
+) -> Result<R::Data, Failure<R::Fault>> {
+    let method = if payload.is_some() { "POST" } else { "GET" };
+    let mut attempt = 0u8;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant attempt<=7,
+            method@==if payload is Some{"POST"@}else{"GET"@},
+            requested(*old(io),path@,body_text(payload),0)==requested(*io,path@,body_text(payload),attempt),
+        decreases 7-attempt,
+    ))]
+    loop {
+        let left = remaining(io)?;
+        let timeout = if left > MAX_TIMEOUT as u128 {
+            MAX_TIMEOUT
+        } else {
+            left as u64
+        };
+        let Ok((status, headers, body)) = io.send(path, payload, timeout) else {
+            return Err(Failure::Http(HttpFailure::Interrupted));
+        };
+        if 200 <= status && status < 300 {
+            return match R::decode(&body) {
+                Ok(value) => Ok(value),
+                Err(e) => Err(Failure::Other(e)),
+            };
+        }
+        let msg = if body.len() > 8192 {
+            R::message(&body[..8192])
+        } else {
+            R::message(&body)
+        };
+        let delay = match io.delay(status, &headers, msg.as_str(), attempt) {
+            Ok(v) => v,
+            Err(e) => return Err(Failure::Other(e)),
+        };
+        let seconds = match delay {
+            Some(seconds) if attempt < 7 => seconds,
+            _ => return Err(Failure::Http(HttpFailure::Response(status, msg))),
+        };
+        if seconds as u128 * SECOND >= remaining(io)? {
+            return Err(Failure::Other(R::rate_error(seconds)));
+        }
+        io.wait_rate(seconds, method);
+        attempt += 1;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==fetched(*old(io),path@,0)))]
+fn get<R: Remote>(io: &mut R, path: &str) -> Result<R::Data, Failure<R::Fault>> {
+    let mut attempt = 0u8;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant attempt<=3,fetched(*old(io),path@,0)==fetched(*io,path@,attempt),
+        decreases 3-attempt,
+    ))]
+    loop {
+        let error = match request(io, path, None) {
+            Err(Failure::Http(e)) => e,
+            result => return result,
+        };
+        let status = error.status();
+        let delay = get_retry_delay(status, attempt);
+        if delay == 0 || remaining(io)? <= delay as u128 * SECOND {
+            return Err(Failure::Http(error));
+        }
+        io.wait_get(path, delay, status);
+        attempt += 1;
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -387,9 +610,9 @@ pub mod runtime {
             self.deadline
         }
 
-        // verus-boundary 3a58702ffe2a8c7c5c7793664775a308188122e17e35a07d9d9a6b881dbbbcc7 Format the tag path for get and adapt the verified lookup_result to serde_json null and a boxed error.
+        // verus-boundary 0b981422de796b0dad55639ced27ff1675afffd74df886cd0d8c112a417d7675 Use the formatted tag path for get and adapt lookup_result to serde_json null and a boxed error.
         pub(crate) fn lookup(&self, tag: &str) -> Result<Value> {
-            lookup_result(self.get(&format!("releases/tags/{tag}")), Value::Null).map_err(Into::into)
+            lookup_result(get(&mut &*self, &format!("releases/tags/{tag}")), Value::Null).map_err(Into::into)
         }
 
         // verus-boundary 7474de24fee234d31fc8d7d2573ce03b57d38b39e40f6fff22f12dff411e8500 Pass the exact catalog context, time limit, tag and asset to the staged download.
@@ -403,81 +626,67 @@ pub mod runtime {
                 asset,
             )
         }
+    }
 
-        fn remaining(&self) -> std::result::Result<Duration, Failure<Fault>> {
+    impl Remote for &Catalog<'_> {
+        type Fault = Fault;
+        type Data = Value;
+        type Headers = std::collections::BTreeMap<String, String>;
+
+        // verus-boundary 3ac3ce02bb26acd1b02bb2b1779c441fbbee75b6bf59ff04ac98e0553940e6db Read the remaining duration from the monotonic clock in nanoseconds.
+        fn nanos(&mut self) -> u128 {
             self.deadline
-                .checked_duration_since(Instant::now())
-                .filter(|v| !v.is_zero())
-                .ok_or_else(|| Failure::Other("Release operation deadline exhausted".into()))
+                .saturating_duration_since(Instant::now())
+                .as_nanos()
         }
-
-        fn request(
-            &self,
-            path: &str,
-            payload: Option<&str>,
-        ) -> std::result::Result<Value, Failure<Fault>> {
-            let method = if payload.is_some() { "POST" } else { "GET" };
-            for attempt in 0..8 {
-                let timeout = self.remaining()?.min(Duration::from_secs(120));
-                let response = crate::catalog_transport::runtime::request(
-                    self.root,
-                    &self.repository,
-                    path,
-                    &self.token,
-                    payload,
-                    timeout,
-                )
-                .map_err(|_| Failure::Http(HttpFailure::Interrupted))?;
-                let status = response.status;
-                if (200..300).contains(&status) {
-                    return serde_json::from_slice(&response.body)
-                        .map_err(|e| Failure::Other(e.into()));
-                }
-                let message =
-                    String::from_utf8_lossy(&response.body[..response.body.len().min(8192)])
-                        .into_owned();
-                let delay = crate::catalog_rate::runtime::retry_delay(
-                    status,
-                    &response.headers,
-                    &message,
-                    attempt,
-                )
-                .map_err(Failure::Other)?;
-                let Some(seconds) = delay.filter(|_| attempt < 7) else {
-                    return Err(Failure::Http(HttpFailure::Response(status, message)));
-                };
-                let wait = Duration::from_secs(seconds);
-                if wait >= self.remaining()? {
-                    return Err(Failure::Other(format!(
-                        "GitHub rate limit requires {seconds}s beyond the remaining Release budget"
-                    ).into()));
-                }
-                eprintln!("GitHub rate limit: waiting {seconds}s before retrying {method}");
-                std::thread::sleep(wait);
-            }
-            unreachable!()
+        // verus-boundary 1a3d927e2551f5a50b7f3dcb22c7557932c15b5cb233fd85adbaaeefd400ea0e Pass the original URL components and capped timeout to the catalog transport and project its raw response.
+        fn send(&mut self, path: &str, payload: Option<&str>, timeout: u64) -> Reply<Self::Headers> {
+            crate::catalog_transport::runtime::request(
+                self.root,
+                &self.repository,
+                path,
+                &self.token,
+                payload,
+                Duration::from_nanos(timeout),
+            )
+            .map(|r| (r.status, r.headers, r.body))
+            .map_err(|_| ())
         }
-
-        fn get(&self, path: &str) -> std::result::Result<Value, Failure<Fault>> {
-            for attempt in 0..4 {
-                let error = match self.request(path, None) {
-                    Err(Failure::Http(error)) => error,
-                    result => return result,
-                };
-                let delay = get_retry_delay(error.status(), attempt);
-                if delay == 0 {
-                    return Err(Failure::Http(error));
-                }
-                if self.remaining()? <= Duration::from_secs(u64::from(delay)) {
-                    return Err(Failure::Http(error));
-                }
-                eprintln!(
-                    "Retrying GET {path} in {delay}s after HTTP {}.",
-                    error.status()
-                );
-                std::thread::sleep(Duration::from_secs(u64::from(delay)));
-            }
-            unreachable!()
+        // verus-boundary 8c1bc96d8bffca2717b047fa2d9a9310847d4990141130ea280f1a75438e1f53 Decode the complete successful response using serde_json.
+        fn decode(bytes: &[u8]) -> Result<Value> {
+            Ok(serde_json::from_slice(bytes)?)
+        }
+        // verus-boundary 7c32281378ef905415a060e35579d5cde296e4238b985c28c13f503e5eda17b3 Use the native lossy UTF-8 conversion on the bounded error slice.
+        fn message(bytes: &[u8]) -> String {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        // verus-boundary f39668360a54a0bc7e45985011879d8f141a75b662aeb02279dee0a38db92438 Invoke the shared catalog rate policy with the supplied status, headers, error text and attempt.
+        fn delay(
+            &mut self,
+            status: u16,
+            h: &Self::Headers,
+            message: &str,
+            attempt: u8,
+        ) -> Result<Option<u64>> {
+            crate::catalog_rate::runtime::retry_delay(status, h, message, attempt)
+        }
+        // verus-boundary 36dc2cc0c10b81a575e2d7c49a96653d9ea60c8bac6bd66458ae2eb71f9ac229 Write the rate diagnostic and sleep for the authorized duration.
+        fn wait_rate(&mut self, seconds: u64, method: &str) {
+            eprintln!("GitHub rate limit: waiting {seconds}s before retrying {method}");
+            std::thread::sleep(Duration::from_secs(seconds));
+        }
+        // verus-boundary 0709e478616d6d39c0e573a4423221f6ca5651a8ba3a988e8418ff777a2ee786 Write the GET retry diagnostic and sleep for the supplied number of seconds.
+        fn wait_get(&mut self, path: &str, delay: u8, code: u16) {
+            eprintln!("Retrying GET {path} in {delay}s after HTTP {code}.");
+            std::thread::sleep(Duration::from_secs(u64::from(delay)));
+        }
+        // verus-boundary 2e6f30343f551fec02cd4c00448a0e4765e52bfc7c0189379522e4014b66b718 Box the catalog deadline diagnostic.
+        fn timeout() -> Fault {
+            DEADLINE.into()
+        }
+        // verus-boundary e4ef76000ef2f57cec5ad83258068ca4a03886f3c212fbbde7b47a1d8e90e496 Format the original rate budget diagnostic with the rejected duration.
+        fn rate_error(seconds: u64) -> Fault {
+            format!("GitHub rate limit requires {seconds}s beyond the remaining Release budget").into()
         }
     }
 
@@ -509,7 +718,7 @@ pub mod runtime {
         let path = format!("releases/tags/{tag}");
         let observer = Catalog::start(root)?;
         let repo = &observer.repository;
-        let release = match observer.get(&path) {
+        let release = match get(&mut &observer, &path) {
             Ok(release) => release,
             Err(error) if matches!(error.action(Stage::Lookup), FailureAction::Create) => {
                 let payload = json!({
@@ -525,12 +734,12 @@ pub mod runtime {
                     "make_latest": "false",
                 });
                 let wire = crate::staged_compiler::runtime::wire_json(&payload)?;
-                match observer.request("releases", Some(&wire)) {
+                match request(&mut &observer, "releases", Some(&wire)) {
                     Ok(release) => release,
                     Err(create)
                         if matches!(create.action(Stage::Create), FailureAction::Reread) =>
                     {
-                        match observer.get(&path) {
+                        match get(&mut &observer, &path) {
                             Ok(release) => release,
                             Err(read)
                                 if matches!(
@@ -695,6 +904,193 @@ pub mod runtime {
                 let msg = err.diagnostic();
                 assert_eq!(read(Err(err)).unwrap_err(), msg);
             }
+        }
+
+        type Headers = std::collections::BTreeMap<String, String>;
+        #[derive(Default)]
+        struct Script {
+            replies: std::collections::VecDeque<Reply<Headers>>,
+            clock: std::collections::VecDeque<u128>,
+            calls: Vec<(String, Option<String>, u64)>,
+            waited: Vec<String>,
+            advised: Vec<(u16, u8, usize)>,
+        }
+        impl Script {
+            fn responses(codes: &[u16]) -> Self {
+                let mut io = Self::default();
+                for &code in codes {
+                    let mut h = Headers::new();
+                    if code == 429 {
+                        h.insert("retry-after".into(), "2".into());
+                    }
+                    let body = if code == 200 || code == 201 {
+                        br#"{"id":42}"#.to_vec()
+                    } else {
+                        format!("response {code}").into_bytes()
+                    };
+                    io.replies.push_back(Ok((code, h, body)));
+                }
+                io
+            }
+            fn bad_header(&mut self) {
+                self.replies
+                    .back_mut()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .1
+                    .insert("retry-after".into(), "invalid".into());
+            }
+        }
+        impl Remote for Script {
+            type Fault = Fault;
+            type Data = Value;
+            type Headers = Headers;
+            fn nanos(&mut self) -> u128 {
+                self.clock.pop_front().unwrap_or(200 * SECOND)
+            }
+            fn send(&mut self, path: &str, payload: Option<&str>, timeout: u64) -> Reply<Headers> {
+                self.calls
+                    .push((path.to_owned(), payload.map(str::to_owned), timeout));
+                self.replies.pop_front().expect("unexpected request")
+            }
+            fn decode(bytes: &[u8]) -> Result<Value> {
+                <&Catalog as Remote>::decode(bytes)
+            }
+            fn message(bytes: &[u8]) -> String {
+                <&Catalog as Remote>::message(bytes)
+            }
+            fn delay(
+                &mut self,
+                status: u16,
+                h: &Headers,
+                message: &str,
+                attempt: u8,
+            ) -> Result<Option<u64>> {
+                self.advised.push((status, attempt, message.len()));
+                crate::catalog_rate::runtime::retry_delay(status, h, message, attempt)
+            }
+            fn wait_rate(&mut self, seconds: u64, method: &str) {
+                self.waited.push(format!("{method} {seconds}"))
+            }
+            fn wait_get(&mut self, path: &str, delay: u8, code: u16) {
+                self.waited.push(format!("{path} {code} {delay}"))
+            }
+            fn timeout() -> Fault {
+                <&Catalog as Remote>::timeout()
+            }
+            fn rate_error(seconds: u64) -> Fault {
+                <&Catalog as Remote>::rate_error(seconds)
+            }
+        }
+
+        #[test]
+        fn get_retries_server_failures_but_post_only_retries_rate_limits() {
+            let path = "releases/tags/t";
+            let mut io = Script::responses(&[500, 502, 504, 503]);
+            assert_eq!(
+                get(&mut io, path).unwrap_err().diagnostic(),
+                "HTTP 503: response 503"
+            );
+            assert_eq!(io.calls, vec![(path.to_owned(), None, 120_000_000_000); 4]);
+            assert_eq!(
+                io.waited,
+                [
+                    "releases/tags/t 500 1",
+                    "releases/tags/t 502 2",
+                    "releases/tags/t 504 4"
+                ]
+            );
+            let mut io = Script::responses(&[429, 503, 429, 200]);
+            assert_eq!(get(&mut io, path).ok(), Some(json!({"id":42})));
+            assert_eq!(io.waited, ["GET 2", "releases/tags/t 503 1", "GET 2"]);
+            assert_eq!(io.advised, [(429, 0, 12), (503, 1, 12), (429, 0, 12)]);
+            let mut io = Script::responses(&[429, 503]);
+            assert_eq!(
+                request(&mut io, "releases", Some("{}"))
+                    .unwrap_err()
+                    .diagnostic(),
+                "HTTP 503: response 503"
+            );
+            assert_eq!(
+                io.calls,
+                vec![("releases".into(), Some("{}".into()), 120_000_000_000); 2]
+            );
+            assert_eq!(io.waited, ["POST 2"]);
+        }
+
+        #[test]
+        fn read_uses_the_last_rate_header_and_at_most_seven_waits() {
+            for invalid in [false, true] {
+                let mut io = Script::responses(&[429; 8]);
+                if invalid {
+                    io.bad_header()
+                }
+                let expected = if invalid {
+                    "invalid GitHub Retry-After header"
+                } else {
+                    "HTTP 429: response 429"
+                };
+                assert_eq!(get(&mut io, "tag").unwrap_err().diagnostic(), expected);
+                assert_eq!(io.waited, ["GET 2"; 7]);
+                assert_eq!(io.calls.len(), 8);
+                assert_eq!(io.advised.last(), Some(&(429, 7, 12)));
+            }
+        }
+
+        #[test]
+        fn retries_do_not_spend_the_last_nanosecond() {
+            for (code, budget, err) in [
+                (503, 0, DEADLINE),
+                (503, SECOND, "HTTP 503: response 503"),
+                (429, 0, DEADLINE),
+                (
+                    429,
+                    2 * SECOND,
+                    "GitHub rate limit requires 2s beyond the remaining Release budget",
+                ),
+            ] {
+                let mut io = Script::responses(&[code]);
+                io.clock.extend([10 * SECOND + 1, budget]);
+                assert_eq!(get(&mut io, "tag").unwrap_err().diagnostic(), err);
+                assert_eq!(io.calls, [("tag".into(), None, 10_000_000_001)]);
+                assert!(io.waited.is_empty());
+            }
+            let mut io = Script::responses(&[503, 200]);
+            io.clock.extend([SECOND + 2, SECOND + 1, 0]);
+            assert_eq!(get(&mut io, "tag").unwrap_err().diagnostic(), DEADLINE);
+            assert_eq!(io.waited, ["tag 503 1"]);
+            assert_eq!(io.calls.len(), 1);
+            assert_eq!(io.replies.len(), 1);
+        }
+
+        #[test]
+        fn diagnosis_truncates_bytes_before_decoding_only_for_failed_responses() {
+            let mut io = Script::default();
+            let mut body = vec![b'a'; 8191];
+            body.extend("α!".as_bytes());
+            io.replies.push_back(Ok((403, Headers::new(), body)));
+            io.replies.push_back(Ok((
+                200,
+                Headers::new(),
+                vec![b' '; 8193].into_iter().chain([b'4', b'2']).collect(),
+            )));
+            io.replies
+                .push_back(Ok((201, Headers::new(), b"{".to_vec())));
+            io.replies.push_back(Err(()));
+            assert_eq!(
+                get(&mut io, "t").unwrap_err().diagnostic(),
+                format!("HTTP 403: {}�", "a".repeat(8191))
+            );
+            assert_eq!(get(&mut io, "t").ok(), Some(json!(42)));
+            assert!(matches!(
+                request(&mut io, "releases", Some("{}")),
+                Err(Failure::Other(_))
+            ));
+            assert_eq!(get(&mut io, "t").unwrap_err().diagnostic(), INTERRUPTED);
+            assert_eq!(io.advised, [(403, 0, 8194)]);
+            assert!(io.waited.is_empty());
+            assert_eq!(io.calls.len(), 4);
         }
     }
 }
