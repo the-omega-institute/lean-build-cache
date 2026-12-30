@@ -616,6 +616,151 @@ fn restore<S: Restore>(s: &mut S, id: &str, name: &str) -> Result<String, S::Err
     Ok(S::trim(raw.as_str()))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Output:Sized {
+type Error;
+type File;
+type Path;
+fn open(&mut self)->(r:Result<Self::File,Self::Error>) ensures (*final(self),r)==old(self).opened();
+fn line(source:&str)->(r:String) ensures r@==source@+"\n"@;
+fn limit(&mut self,prior:u64,data:&str)->(r:Result<(),Self::Error>) ensures (*final(self),r)==old(self).checked(prior,data@);
+fn directory(&self,name:&str)->(r:Self::Path) ensures r==self.base(name@);
+fn child(dir:&Self::Path,name:&str)->(r:Self::Path) ensures r==Self::leaf(*dir,name@);
+fn mkdir(&mut self,dir:&Self::Path,mode:u32)->(r:Result<(),Self::Error>) ensures (*final(self),r)==old(self).created(*dir,mode);
+fn exists(e:&Self::Error)->(r:bool) ensures r==Self::already(*e);
+fn is_dir(&mut self,dir:&Self::Path)->(r:Result<bool,Self::Error>) ensures (*final(self),r)==old(self).observed(*dir);
+fn create(&mut self,path:&Self::Path,mode:u32)->(r:Result<Self::File,Self::Error>) ensures (*final(self),r)==old(self).exclusive(*path,mode);
+fn write(&mut self,file:&mut Self::File,data:&str)->(r:Result<(),Self::Error>) ensures (*final(self),r)==old(self).written(*old(file),data@);
+fn fields(&mut self,file:&mut Self::File,data:&str)->(r:Result<(),Self::Error>) ensures (*final(self),r)==old(self).appended(*old(file),data@);
+fn remove(&mut self,path:Self::Path)->(r:Result<(),Self::Error>) ensures (*final(self),r)==old(self).removed(path);
+spec fn opened(self)->(Self,Result<Self::File,Self::Error>);
+spec fn checked(self,prior:u64,data:Seq<char>)->(Self,Result<(),Self::Error>);
+spec fn base(&self,name:Seq<char>)->Self::Path;
+spec fn leaf(dir:Self::Path,name:Seq<char>)->Self::Path;
+spec fn created(self,dir:Self::Path,mode:u32)->(Self,Result<(),Self::Error>);
+spec fn already(e:Self::Error)->bool;
+spec fn observed(self,dir:Self::Path)->(Self,Result<bool,Self::Error>);
+spec fn exclusive(self,path:Self::Path,mode:u32)->(Self,Result<Self::File,Self::Error>);
+spec fn written(self,file:Self::File,line:Seq<char>)->(Self,Result<(),Self::Error>);
+spec fn appended(self,file:Self::File,fields:Seq<char>)->(Self,Result<(),Self::Error>);
+spec fn removed(self,path:Self::Path)->(Self,Result<(),Self::Error>);
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Output: Sized {
+    type Error;
+    type File;
+    type Path;
+    fn open(&mut self) -> Result<Self::File, Self::Error>;
+    fn line(source: &str) -> String;
+    fn limit(&mut self, prior: u64, data: &str) -> Result<(), Self::Error>;
+    fn directory(&self, name: &str) -> Self::Path;
+    fn child(dir: &Self::Path, name: &str) -> Self::Path;
+    fn mkdir(&mut self, dir: &Self::Path, mode: u32) -> Result<(), Self::Error>;
+    fn exists(e: &Self::Error) -> bool;
+    fn is_dir(&mut self, dir: &Self::Path) -> Result<bool, Self::Error>;
+    fn create(&mut self, path: &Self::Path, mode: u32) -> Result<Self::File, Self::Error>;
+    fn write(&mut self, file: &mut Self::File, data: &str) -> Result<(), Self::Error>;
+    fn fields(&mut self, file: &mut Self::File, data: &str) -> Result<(), Self::Error>;
+    fn remove(&mut self, path: Self::Path) -> Result<(), Self::Error>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Written<S>=(S,Result<(),<S as Output>::Error>);
+spec fn prepared<S:Output>(s:S,dir:S::Path)->Written<S>{
+    let (s,r)=s.created(dir,448);
+    match r{
+        Ok(())=>(s,Ok(())),
+        Err(e)=>if !S::already(e){(s,Err(e))}else{
+            let (s,d)=s.observed(dir);
+            (s,match d{Err(f)=>Err(f),Ok(false)=>Err(e),Ok(true)=>Ok(())})
+        }
+    }
+}
+spec fn committed<S:Output>(s:S,file:S::Path,out:S::File,line:Seq<char>,fields:Seq<char>)->Written<S>{
+    let (s,r)=s.exclusive(file,384);
+    match r{Err(e)=>(s,Err(e)),Ok(target)=>{
+        let (s,r)=s.written(target,line);
+        let (s,r)=match r{Err(e)=>(s,Err(e)),Ok(())=>s.appended(out,fields)};
+        match r{
+            Ok(())=>(s,Ok(())),
+            Err(e)=>{
+                let (s,rm)=s.removed(file);
+                (s,match rm{Ok(())=>Err(e),Err(cleanup)=>Err(cleanup)})
+            }
+        }
+    }}
+}
+spec fn emitted<S:Output>(s:S,source:Option<&str>,fields:Seq<char>)->Written<S>{
+    let (s,r)=s.opened();
+    match r{Err(e)=>(s,Err(e)),Ok(out)=>match source{
+        None=>s.appended(out,fields),
+        Some(id)=>{
+            let line=id@+"\n"@;
+            let (s,r)=s.checked(0,line);
+            match r{Err(e)=>(s,Err(e)),Ok(())=>{
+                let dir=s.base("pin"@);
+                let (s,r)=prepared(s,dir);
+                match r{Err(e)=>(s,Err(e)),Ok(())=>committed(s,S::leaf(dir,"source"@),out,line,fields)}
+            }}
+        }
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(s),r)==prepared(*old(s),*dir)))]
+fn prepare<S: Output>(s: &mut S, dir: &S::Path) -> Result<(), S::Error> {
+    match s.mkdir(dir, 0o700) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if S::exists(&e) && s.is_dir(dir)? {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==committed(*old(s),file,out,line@,fields@),
+))]
+fn commit<S: Output>(
+    s: &mut S,
+    file: S::Path,
+    out: S::File,
+    line: &str,
+    fields: &str,
+) -> Result<(), S::Error> {
+    let mut output = out;
+    let mut target = s.create(&file, 0o600)?;
+    let result = match s.write(&mut target, line) {
+        Ok(()) => s.fields(&mut output, fields),
+        Err(e) => Err(e),
+    };
+    if let Err(error) = result {
+        s.remove(file)?;
+        return Err(error);
+    }
+    Ok(())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==emitted(*old(s),source,fields@),
+))]
+fn emit<S: Output>(s: &mut S, source: Option<&str>, fields: &str) -> Result<(), S::Error> {
+    let mut output = s.open()?;
+    let Some(source) = source else {
+        return s.fields(&mut output, fields);
+    };
+    let line = S::line(source);
+    s.limit(0, line.as_str())?;
+    let dir = s.directory("pin");
+    prepare(s, &dir)?;
+    let file = S::child(&dir, "source");
+    commit(s, file, output, line.as_str(), fields)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{Decision, Pin, Start, bind, decide, protected_tip, workflow_environment};
@@ -795,39 +940,77 @@ pub(crate) mod runtime {
         Ok(())
     }
 
+    struct Destination<'a> {
+        temp: &'a Path,
+        output: &'a Path,
+    }
+    impl super::Output for Destination<'_> {
+        type Error = std::io::Error;
+        type File = fs::File;
+        type Path = PathBuf;
+        // verus-boundary df2c4279b71c4442fe75331aff8543e741a53e8d19b5769b8c3c7e22581dc7e7 Open the existing command file in append mode.
+        fn open(&mut self) -> Result<Self::File, Self::Error> {
+            fs::OpenOptions::new().append(true).open(self.output)
+        }
+        // verus-boundary 11700ac124eb6eb641600d3fca601b49139ba55a0297e8bae310aa69574a839d Format the source with the original single trailing line feed.
+        fn line(source: &str) -> String {
+            format!("{source}\n")
+        }
+        // verus-boundary 878ff3d1337eb859505419bf39e21617e9ab6aae9ff5716652750577fe3da23d Forward to the file size and resource limit check.
+        fn limit(&mut self, prior: u64, data: &str) -> Result<(), Self::Error> {
+            check_size(prior, data)
+        }
+        // verus-boundary 0dbc995c72f8fa4ba6a84dcdf0925d5f9547a14a9d05fcd4b6b6391d4b5a15a0 Resolve the relative directory under the supplied temporary root.
+        fn directory(&self, name: &str) -> Self::Path {
+            self.temp.join(name)
+        }
+        // verus-boundary 76ba48b675e7ca13ec9c2c5cc8f4d9f7e52a8cebd6011525b3698477d1d76758 Join the supplied filename to the pin directory.
+        fn child(dir: &Self::Path, name: &str) -> Self::Path {
+            dir.join(name)
+        }
+        // verus-boundary 64cdb8e96e1c8584acfd7130962b57880300db50f49336239dc2dbc2e93068f0 Execute a single directory creation with the supplied mode.
+        fn mkdir(&mut self, dir: &Self::Path, mode: u32) -> Result<(), Self::Error> {
+            fs::DirBuilder::new().mode(mode).create(dir)
+        }
+        // verus-boundary 8b3e3aff970db98a0c218bac3bb72140bd07a44ef8f52497c899c2031ad82472 Observe the native AlreadyExists error kind.
+        fn exists(e: &Self::Error) -> bool {
+            e.kind() == std::io::ErrorKind::AlreadyExists
+        }
+        // verus-boundary 0cea9073b174e58705903fb74e06fb0bdbd20c5f456a06c1d40ac00bcf643a89 Read the directory type without following a final symlink.
+        fn is_dir(&mut self, dir: &Self::Path) -> Result<bool, Self::Error> {
+            Ok(fs::symlink_metadata(dir)?.is_dir())
+        }
+        // verus-boundary 77a0d5f36d2dca6c097c054066648c479580bf1e808503ee72933bf64a3c2695 Exclusively create a writable pin with the specified mode.
+        fn create(&mut self, path: &Self::Path, mode: u32) -> Result<Self::File, Self::Error> {
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(mode)
+                .open(path)
+        }
+        // verus-boundary 8594a52043db2942dc64a03eb488140f24ada1ad08c606cbc106e4edc23bdf92 Write the complete UTF-8 line to the new file.
+        fn write(&mut self, file: &mut Self::File, data: &str) -> Result<(), Self::Error> {
+            file.write_all(data.as_bytes())
+        }
+        // verus-boundary ce44210d54c0dd2a1aa82f03db0efdf8024f137867054739c01bbab8b66750fc Forward to the original append and incomplete-field rollback operation.
+        fn fields(&mut self, file: &mut Self::File, data: &str) -> Result<(), Self::Error> {
+            append(file, data)
+        }
+        // verus-boundary ea06a7d35dd970206adaec1e69c4c81cd7ae50feaaf3be3a979343be1066ab23 Remove the supplied pin path and propagate the native result.
+        fn remove(&mut self, path: Self::Path) -> Result<(), Self::Error> {
+            fs::remove_file(path)
+        }
+    }
+    // verus-boundary 6632f7563a8dbd2224c135ef33192cb03261d2e276f8edcd259b58ea2f775db8 Bind the run paths to emit and propagate its original I/O error as a boxed error.
     fn emit(run: &Run<'_>, source: Option<&str>, fields: &str) -> PinResult<()> {
-        let mut output = fs::OpenOptions::new().append(true).open(run.output)?;
-        let Some(source) = source else {
-            append(&mut output, fields)?;
-            return Ok(());
-        };
-        let line = format!("{source}\n");
-        check_size(0, &line)?;
-        let dir = run.temp.join("pin");
-        match fs::DirBuilder::new().mode(0o700).create(&dir) {
-            Ok(()) => (),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::AlreadyExists
-                    && fs::symlink_metadata(&dir)?.is_dir() =>
-            {
-                ()
-            }
-            Err(e) => return Err(e.into()),
-        }
-        let file = dir.join("source");
-        let mut target = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&file)?;
-        if let Err(error) = target
-            .write_all(line.as_bytes())
-            .and_then(|()| append(&mut output, fields))
-        {
-            fs::remove_file(file)?;
-            return Err(error.into());
-        }
-        Ok(())
+        Ok(super::emit(
+            &mut Destination {
+                temp: run.temp,
+                output: run.output,
+            },
+            source,
+            fields,
+        )?)
     }
 
     fn pin(reads: &impl Reads, run: &Run<'_>) -> PinResult<()> {
@@ -1608,6 +1791,142 @@ pub(crate) mod runtime {
                 "not-an-id"
             );
             assert_eq!(fs::read_to_string(output).unwrap(), "earlier=kept\n");
+        }
+
+        #[derive(Default)]
+        struct CommandFile {
+            stop: &'static str,
+            cleanup_fails: bool,
+            existing: bool,
+            not_dir: bool,
+            calls: Vec<&'static str>,
+        }
+        impl CommandFile {
+            fn step(&mut self, name: &'static str) -> Result<(), &'static str> {
+                self.calls.push(name);
+                if name == self.stop || name == "remove" && self.cleanup_fails {
+                    Err(name)
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        impl super::super::Output for CommandFile {
+            type File = u8;
+            type Path = u8;
+            type Error = &'static str;
+            fn open(&mut self) -> Result<u8, Self::Error> {
+                self.step("open")?;
+                Ok(1)
+            }
+            fn line(s: &str) -> String {
+                format!("{s}\n")
+            }
+            fn limit(&mut self, prior: u64, data: &str) -> Result<(), Self::Error> {
+                assert_eq!((prior, data), (0, "src\n"));
+                self.step("limit")
+            }
+            fn directory(&self, name: &str) -> u8 {
+                assert_eq!(name, "pin");
+                2
+            }
+            fn child(dir: &u8, name: &str) -> u8 {
+                assert_eq!((*dir, name), (2, "source"));
+                3
+            }
+            fn mkdir(&mut self, dir: &u8, mode: u32) -> Result<(), Self::Error> {
+                assert_eq!((*dir, mode), (2, 0o700));
+                self.step("mkdir")?;
+                if self.existing {
+                    Err("already exists")
+                } else {
+                    Ok(())
+                }
+            }
+            fn exists(e: &&'static str) -> bool {
+                *e == "already exists"
+            }
+            fn is_dir(&mut self, dir: &u8) -> Result<bool, Self::Error> {
+                assert_eq!(*dir, 2);
+                self.step("stat")?;
+                Ok(!self.not_dir)
+            }
+            fn create(&mut self, p: &u8, mode: u32) -> Result<u8, Self::Error> {
+                assert_eq!((*p, mode), (3, 0o600));
+                self.step("create")?;
+                Ok(4)
+            }
+            fn write(&mut self, file: &mut u8, data: &str) -> Result<(), Self::Error> {
+                assert_eq!((*file, data), (4, "src\n"));
+                self.step("write")
+            }
+            fn fields(&mut self, file: &mut u8, data: &str) -> Result<(), Self::Error> {
+                assert_eq!((*file, data), (1, "fields"));
+                self.step("append")
+            }
+            fn remove(&mut self, file: u8) -> Result<(), Self::Error> {
+                assert_eq!(file, 3);
+                self.step("remove")
+            }
+        }
+        #[test]
+        fn emit_rolls_back_only_a_new_pin_and_reports_cleanup_failure_first() {
+            let steps = ["open", "limit", "mkdir", "create", "write", "append"];
+            for (i, &stop) in steps.iter().enumerate() {
+                for cleanup_fails in [false, true] {
+                    let mut io = CommandFile {
+                        stop,
+                        cleanup_fails,
+                        ..Default::default()
+                    };
+                    let mut expected = steps[..=i].to_vec();
+                    if i >= 4 {
+                        expected.push("remove");
+                    }
+                    let expected_error = if i >= 4 && cleanup_fails {
+                        "remove"
+                    } else {
+                        stop
+                    };
+                    assert_eq!(
+                        super::super::emit(&mut io, Some("src"), "fields"),
+                        Err(expected_error)
+                    );
+                    assert_eq!(io.calls, expected);
+                }
+            }
+        }
+        #[test]
+        fn emit_checks_existing_directory_and_skips_pin_io_without_source() {
+            for (stop, not_dir, result) in [
+                ("", false, Ok(())),
+                ("", true, Err("already exists")),
+                ("stat", false, Err("stat")),
+            ] {
+                let mut io = CommandFile {
+                    existing: true,
+                    stop,
+                    not_dir,
+                    ..Default::default()
+                };
+                assert_eq!(super::super::emit(&mut io, Some("src"), "fields"), result);
+                if result.is_ok() {
+                    assert_eq!(
+                        io.calls,
+                        [
+                            "open", "limit", "mkdir", "stat", "create", "write", "append"
+                        ]
+                    );
+                } else {
+                    assert_eq!(io.calls, ["open", "limit", "mkdir", "stat"]);
+                }
+            }
+            let mut io = CommandFile {
+                stop: "append",
+                ..Default::default()
+            };
+            assert_eq!(super::super::emit(&mut io, None, "fields"), Err("append"));
+            assert_eq!(io.calls, ["open", "append"]);
         }
     }
 }
