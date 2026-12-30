@@ -7651,6 +7651,175 @@ fn restore_request<V: OverlayOutput, I: ArchiveReader<V>>(
     io.apply(&plan, &modules, req)
 }
 
+// Compare the descriptor observed before the copy with the path observed
+// after it. Preserve subsecond changes even when both lengths still match.
+struct OutputStamp {
+    device: u64,
+    inode: u64,
+    size: u64,
+    mtime: i64,
+    mtime_ns: i64,
+    ctime: i64,
+    ctime_ns: i64,
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(same=>ensures same==(*left==*right)))]
+fn same_output(left: &OutputStamp, right: &OutputStamp) -> bool {
+    left.device == right.device && left.inode == right.inode && left.size == right.size
+        && left.mtime == right.mtime && left.mtime_ns == right.mtime_ns
+        && left.ctime == right.ctime && left.ctime_ns == right.ctime_ns
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait SnapshotWrite<V:ReleaseRow>: Sized {
+    type Mode;
+    type Output;
+    spec fn first(self) -> (Self,RestoreResult<V,(bool,OutputStamp,Self::Mode)>);
+    spec fn has_parent(&self) -> bool;
+    spec fn parent_created(self) -> (Self,RestoreResult<V,()>);
+    spec fn reserved(self,size:u64) -> (Self,RestoreResult<V,()>);
+    spec fn opened(self) -> (Self,RestoreResult<V,Self::Output>);
+    spec fn transferred(self,out:Self::Output) -> (Self,RestoreResult<V,(Self::Output,u64)>);
+    spec fn last(self) -> (Self,RestoreResult<V,(bool,OutputStamp)>);
+    spec fn permitted(self,out:Self::Output,mode:Self::Mode) -> (Self,RestoreResult<V,()>);
+
+    fn before(&mut self) -> (r:RestoreResult<V,(bool,OutputStamp,Self::Mode)>)
+        ensures (*final(self),r)==old(self).first();
+    fn parent(&self) -> (yes:bool) ensures yes==self.has_parent();
+    fn mkdir(&mut self) -> (r:RestoreResult<V,()>) requires old(self).has_parent(),
+        ensures (*final(self),r)==old(self).parent_created();
+    fn space(&mut self,size:u64) -> (r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).reserved(size);
+    fn create_new(&mut self) -> (r:RestoreResult<V,Self::Output>)
+        ensures (*final(self),r)==old(self).opened();
+    fn copy_to(&mut self,out:Self::Output) -> (r:RestoreResult<V,(Self::Output,u64)>)
+        ensures (*final(self),r)==old(self).transferred(out);
+    fn after(&mut self) -> (r:RestoreResult<V,(bool,OutputStamp)>)
+        ensures (*final(self),r)==old(self).last();
+    fn set_mode(&mut self,out:Self::Output,mode:Self::Mode) -> (r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).permitted(out,mode);
+}
+
+spec fn saved_output<V:ReleaseRow,W:SnapshotWrite<V>>(io:W) -> (W,RestoreResult<V,()>) {
+    match io.first() {
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok((false,_,_)))=>(a,Err(V::diagnostic("invalid local compiler output"@))),
+        (a,Ok((true,before,mode)))=>if !a.has_parent() {
+            (a,Err(V::diagnostic("missing temporary directory"@)))
+        } else {match a.parent_created() {
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(()))=>match b.reserved(before.size) {
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(()))=>match c.opened() {
+                    (d,Err(e))=>(d,Err(e)),
+                    (d,Ok(file))=>match d.transferred(file) {
+                        (f,Err(e))=>(f,Err(e)),
+                        (f,Ok((dest,n)))=>match f.last() {
+                            (g,Err(e))=>(g,Err(e)),
+                            (g,Ok((regular,after)))=>if regular && before==after && n==before.size {
+                                g.permitted(dest,mode)
+                            } else {(g,Err(V::diagnostic("compiler output changed during snapshot"@)))}
+                        }
+                    }
+                }
+            }
+        }}
+    }
+}
+
+trait SnapshotPath<V:ReleaseRow>:LocalOutput<V> {
+    type Writer:SnapshotWrite<V>;
+    spec fn leaf(dir:&Self::Dir,name:Self::Part)->Result<Self::File,Self::OsError>;
+    spec fn writer(&self,file:Self::File)->Self::Writer;
+    fn open_leaf(dir:&Self::Dir,name:Self::Part)->(r:Result<Self::File,Self::OsError>)
+        ensures r==Self::leaf(dir,name);
+    fn writer_for(&self,file:Self::File)->(w:Self::Writer) ensures w==self.writer(file);
+}
+
+spec fn snapshot_path<V:ReleaseRow,L:SnapshotPath<V>>(path:&L) -> RestoreResult<V,bool> {
+    match path.root() {
+        Err(e)=>Err(L::raised(e)),
+        Ok(root)=>match path.parents() {
+            None=>Err(V::diagnostic("invalid output path"@)),
+            Some(parts)=>match parent_path::<V,L>(root,L::remaining(&parts)) {
+                Err(e)=>Err(e),
+                Ok(None)=>Ok(false),
+                Ok(Some(dir))=>match path.base() {
+                    None=>Err(V::diagnostic("invalid output file"@)),
+                    Some(name)=>match looked_up::<V,L,_>(L::leaf(&dir,name)) {
+                        Err(e)=>Err(e),
+                        Ok(None)=>Ok(false),
+                        Ok(Some(file))=>match saved_output(path.writer(file)).1 {
+                            Err(e)=>Err(e),Ok(())=>Ok(true)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait SnapshotWrite<V: ReleaseRow> {
+    type Mode;
+    type Output;
+    fn before(&mut self) -> RestoreResult<V, (bool, OutputStamp, Self::Mode)>;
+    fn parent(&self) -> bool;
+    fn mkdir(&mut self) -> RestoreResult<V, ()>;
+    fn space(&mut self, size: u64) -> RestoreResult<V, ()>;
+    fn create_new(&mut self) -> RestoreResult<V, Self::Output>;
+    fn copy_to(&mut self, out: Self::Output) -> RestoreResult<V, (Self::Output, u64)>;
+    fn after(&mut self) -> RestoreResult<V, (bool, OutputStamp)>;
+    fn set_mode(&mut self, out: Self::Output, mode: Self::Mode) -> RestoreResult<V, ()>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait SnapshotPath<V: ReleaseRow>: LocalOutput<V> {
+    type Writer: SnapshotWrite<V>;
+    fn open_leaf(dir: &Self::Dir, name: Self::Part) -> Result<Self::File, Self::OsError>;
+    fn writer_for(&self, file: Self::File) -> Self::Writer;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==saved_output(*old(io)),
+))]
+fn save_snapshot<V: ReleaseRow, W: SnapshotWrite<V>>(io: &mut W) -> RestoreResult<V, ()> {
+    let (regular, before, mode) = io.before()?;
+    if !regular {
+        return Err(V::problem("invalid local compiler output"));
+    }
+    if !io.parent() {
+        return Err(V::problem("missing temporary directory"));
+    }
+    io.mkdir()?;
+    io.space(before.size)?;
+    let target = io.create_new()?;
+    let (target, copied) = io.copy_to(target)?;
+    let (regular, after) = io.after()?;
+    if !packable(regular, same_output(&before, &after), before.size, copied) {
+        return Err(V::problem("compiler output changed during snapshot"));
+    }
+    io.set_mode(target, mode)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==snapshot_path(path)))]
+fn snapshot_file<V: ReleaseRow, L: SnapshotPath<V>>(path: &L) -> RestoreResult<V, bool> {
+    let root = match path.open_root() {
+        Err(e) => return Err(L::raise(e)),
+        Ok(dir) => dir,
+    };
+    let Some(parts) = path.parts() else { return Err(V::problem("invalid output path")) };
+    let Some(dir) = open_parents::<V, L>(root, parts)? else { return Ok(false) };
+    let Some(base) = path.basename() else { return Err(V::problem("invalid output file")) };
+    let Some(file) = optional_local::<V, L, _>(L::open_leaf(&dir, base))? else {
+        return Ok(false);
+    };
+    save_snapshot(&mut path.writer_for(file))?;
+    Ok(true)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -12765,11 +12934,9 @@ pub mod runtime {
         fn is_regular(info: &Self::Info) -> bool {
             *info == rustix::fs::FileType::RegularFile
         }
-        // verus-boundary 9972c2a25515a2fc4a12fe3d00a1718e5497bf8497f385ef3144319f4500f180 Reopen the observed leaf with NOFOLLOW and NONBLOCK on the parent descriptor.
+        // verus-boundary 6a3d6d9080d732492a07296f6619a3cd2b142dda918ece2410f4df7d523988ee Reopen the observed leaf with NOFOLLOW and NONBLOCK on the parent descriptor.
         fn open_file(dir: &Self::Dir, base: Self::Part) -> Result<fs::File> {
-            use rustix::fs::{Mode, OFlags, openat};
-            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-            Ok(fs::File::from(openat(dir, base, flags, Mode::empty())?))
+            Ok(Self::open_leaf(dir, base)?)
         }
         // verus-boundary 61d715b529582611604b2fab1d7f2fad4031a32245d72077973f957d2757a3fc Read the opened file descriptor's native regular-file predicate.
         fn still_regular(file: &fs::File) -> Result<bool> {
@@ -15695,59 +15862,263 @@ pub mod runtime {
         Ok(())
     }
 
+    struct Snapshot<'a> {
+        input: fs::File,
+        root: &'a std::path::Path,
+        relative: &'a std::path::Path,
+        private: &'a std::path::Path,
+        target: PathBuf,
+    }
+    impl<'a> SnapshotPath<Value> for LocalPaths<'a> {
+        type Writer = Snapshot<'a>;
+        // verus-boundary 7c68c7cb3f9412112c163bde1e18a7444c202c32e336944afa7ca78384a6a604 Open the leaf with openat NOFOLLOW and NONBLOCK, preserving raw errno for optional_local.
+        fn open_leaf(
+            dir: &Self::Dir,
+            name: Self::Part,
+        ) -> std::result::Result<Self::File, Self::OsError> {
+            use rustix::fs::{Mode, OFlags, openat};
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+            openat(dir, name, flags, Mode::empty()).map(fs::File::from)
+        }
+        // verus-boundary e3560f010a2af92141aea79036f7c9023c2a9637c60f8ba4c140e74287649839 Bind the opened descriptor and the original source and private paths to the snapshot writer.
+        fn writer_for(&self, input: fs::File) -> Snapshot<'a> {
+            Snapshot {
+                input,
+                root: self.dest,
+                relative: self.relative,
+                private: self.stage,
+                target: self.stage.join(self.relative),
+            }
+        }
+    }
+    // verus-boundary 478011f98399bbc81fc39a48ca3fa23de529a53353725f499e7521c996e03b39 Project device, inode, byte count and both timestamp pairs from native metadata.
+    fn output_stamp(m: &fs::Metadata) -> OutputStamp {
+        use std::os::unix::fs::MetadataExt;
+        OutputStamp {
+            device: m.dev(),
+            inode: m.ino(),
+            size: m.len(),
+            mtime: m.mtime(),
+            mtime_ns: m.mtime_nsec(),
+            ctime: m.ctime(),
+            ctime_ns: m.ctime_nsec(),
+        }
+    }
+    impl SnapshotWrite<Value> for Snapshot<'_> {
+        type Mode = fs::Permissions;
+        type Output = fs::File;
+        // verus-boundary 86c7126173600b7a72f5859eadf408542678e4a89b44d71345c85b9e5a618505 Read the original descriptor metadata, including the permissions to restore.
+        fn before(&mut self) -> Result<(bool, OutputStamp, fs::Permissions)> {
+            let m = self.input.metadata()?;
+            Ok((m.is_file(), output_stamp(&m), m.permissions()))
+        }
+        // verus-boundary 5c2ba5c022ce76ea6db80f2a75d991cf9e4dbf6ee8ca1651d69f97390a8c0917 Expose Path::parent availability on the private output path.
+        fn parent(&self) -> bool {
+            self.target.parent().is_some()
+        }
+        // verus-boundary 32d230dd65eb0a743ed11a4162a38cbc225a8f7ac676f77a13a18bc72f2461f9 Create the checked private parent directory and propagate the filesystem error.
+        fn mkdir(&mut self) -> Result<()> {
+            Ok(fs::create_dir_all(
+                self.target.parent().expect("checked target parent"),
+            )?)
+        }
+        // verus-boundary ebba44ae263a3d6d4941207441347c71f04974d43b4c0856df253a49496461b1 Pass the private directory and original byte count to check_space.
+        fn space(&mut self, size: u64) -> Result<()> {
+            check_space(self.private, size)
+        }
+        // verus-boundary b5ed44c284a5753a612a201cf4885ad2d8da8eee0dc417968db4c6e2f7760e86 Create a fresh private file without overwriting an existing snapshot.
+        fn create_new(&mut self) -> Result<fs::File> {
+            Ok(fs::File::create_new(&self.target)?)
+        }
+        // verus-boundary 6d09f92f0c7da15264bc0760fddd1ecf760ee49e4fe31b436950f6a677c76295 Stream the opened file and return the original std::io::copy count and handle.
+        fn copy_to(&mut self, mut out: fs::File) -> Result<(fs::File, u64)> {
+            let bytes = std::io::copy(&mut self.input, &mut out)?;
+            Ok((out, bytes))
+        }
+        // verus-boundary 98b07f636cf7fcac9a34c48d397d77722bd1dacb1bd72eb830d94e59dd58a22a Read the current source path metadata without following a replaced symlink.
+        fn after(&mut self) -> Result<(bool, OutputStamp)> {
+            let m = fs::symlink_metadata(self.root.join(self.relative))?;
+            Ok((m.is_file(), output_stamp(&m)))
+        }
+        // verus-boundary 116b0db7d12f1da9e5bba1732fd2cbcb9a14a5c3088934412ec2bf69ffe51461 Set the checked output handle's original permissions.
+        fn set_mode(&mut self, out: fs::File, mode: fs::Permissions) -> Result<()> {
+            Ok(out.set_permissions(mode)?)
+        }
+    }
+    // verus-boundary c2b2653296bdcbb6be04940a6a894f5a493b130e454bb815463f3ad811a071e6 Bind the original local root, private destination and native relative path to snapshot_file.
     fn snapshot_output(
         root: &std::path::Path,
         private: &std::path::Path,
         path: &str,
     ) -> Result<bool> {
-        use rustix::fs::{Mode, OFlags, open, openat};
-        use rustix::io::Errno;
-        use std::os::unix::fs::MetadataExt;
-        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-        let mut dir = open(root, flags | OFlags::DIRECTORY, Mode::empty())?;
-        let relative = std::path::Path::new(path);
-        for part in relative.parent().ok_or("invalid output path")?.iter() {
-            dir = match openat(&dir, part, flags | OFlags::DIRECTORY, Mode::empty()) {
-                Err(Errno::NOENT) => return Ok(false),
-                other => other?,
+        snapshot_file(&LocalPaths {
+            dest: root,
+            stage: private,
+            relative: std::path::Path::new(path),
+        })
+    }
+
+    #[test]
+    fn worker_archive_snapshot_paths_and_copy() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let temp = Scratch::named(&env::temp_dir(), "snapshot-paths")?;
+        let root = temp.0.join("root");
+        let private = temp.0.join("private");
+        let copy = |p| snapshot_output(&root, &private, p);
+        let key = "lib/路径/A.olean";
+        assert_eq!(
+            copy(key).unwrap_err().downcast_ref::<rustix::io::Errno>(),
+            Some(&rustix::io::Errno::NOENT)
+        );
+        fs::create_dir(&root)?;
+        assert!(!copy(key)?);
+        assert_eq!(copy("").unwrap_err().to_string(), "invalid output path");
+        assert_eq!(copy(".").unwrap_err().to_string(), "invalid output file");
+        fs::create_dir_all(root.join("lib/路径"))?;
+        assert!(!copy(key)?);
+        assert_eq!(
+            copy("lib/路径").unwrap_err().to_string(),
+            "invalid local compiler output"
+        );
+        symlink("lib", root.join("alias"))?;
+        assert!(copy("alias/路径/A.olean").is_err());
+        symlink("absent", root.join("link"))?;
+        assert!(copy("link").is_err());
+        symlink(&root, temp.0.join("other"))?;
+        assert!(snapshot_output(&temp.0.join("other"), &private, key).is_err());
+        assert!(!private.exists());
+        fs::write(root.join(key), b"exact\0bytes")?;
+        fs::set_permissions(root.join(key), fs::Permissions::from_mode(0o751))?;
+        assert!(copy(key)?);
+        assert_eq!(fs::read(private.join(key))?, b"exact\0bytes");
+        assert_eq!(
+            fs::metadata(private.join(key))?.permissions().mode() & 0o777,
+            0o751
+        );
+        fs::write(root.join(key), "changed")?;
+        assert_eq!(
+            copy(key)
+                .unwrap_err()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(private.join(key))?, b"exact\0bytes");
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_snapshot_races_and_first_error() -> Result<()> {
+        struct Writer {
+            calls: Vec<&'static str>,
+            fail: &'static str,
+            change: &'static str,
+        }
+        impl Writer {
+            fn hit(&mut self, label: &'static str) -> Result<()> {
+                self.calls.push(label);
+                if self.fail == label {
+                    return Err(label.into());
+                }
+                Ok(())
+            }
+            fn original() -> OutputStamp {
+                OutputStamp {
+                    device: 1,
+                    inode: 2,
+                    size: 3,
+                    mtime: 4,
+                    mtime_ns: 5,
+                    ctime: 6,
+                    ctime_ns: 7,
+                }
+            }
+        }
+        impl SnapshotWrite<Value> for Writer {
+            type Mode = u32;
+            type Output = u8;
+            fn before(&mut self) -> Result<(bool, OutputStamp, u32)> {
+                self.hit("metadata")?;
+                Ok((true, Self::original(), 0o751))
+            }
+            fn parent(&self) -> bool {
+                self.change != "parent"
+            }
+            fn mkdir(&mut self) -> Result<()> {
+                self.hit("mkdir")
+            }
+            fn space(&mut self, size: u64) -> Result<()> {
+                assert_eq!(size, 3);
+                self.hit("space")
+            }
+            fn create_new(&mut self) -> Result<u8> {
+                self.hit("create")?;
+                Ok(8)
+            }
+            fn copy_to(&mut self, out: u8) -> Result<(u8, u64)> {
+                assert_eq!(out, 8);
+                self.hit("copy")?;
+                Ok((9, if self.change == "short" { 2 } else { 3 }))
+            }
+            fn after(&mut self) -> Result<(bool, OutputStamp)> {
+                self.hit("recheck")?;
+                let mut m = Self::original();
+                match self.change {
+                    "device" => m.device += 1,
+                    "inode" => m.inode += 1,
+                    "size" => m.size += 1,
+                    "mtime" => m.mtime -= 1,
+                    "mtime_ns" => m.mtime_ns -= 1,
+                    "ctime" => m.ctime -= 1,
+                    "ctime_ns" => m.ctime_ns -= 1,
+                    _ => {}
+                }
+                Ok((self.change != "link", m))
+            }
+            fn set_mode(&mut self, out: u8, mode: u32) -> Result<()> {
+                assert_eq!((out, mode), (9, 0o751));
+                self.hit("chmod")
+            }
+        }
+        let steps = [
+            "metadata", "mkdir", "space", "create", "copy", "recheck", "chmod",
+        ];
+        for (i, &fail) in steps.iter().enumerate() {
+            let mut io = Writer {
+                calls: vec![],
+                fail,
+                change: "",
             };
+            assert_eq!(save_snapshot(&mut io).unwrap_err().to_string(), fail);
+            assert_eq!(io.calls, steps[..=i]);
         }
-        let name = relative.file_name().ok_or("invalid output file")?;
-        let mut file = match openat(&dir, name, flags | OFlags::NONBLOCK, Mode::empty()) {
-            Err(Errno::NOENT) => return Ok(false),
-            other => fs::File::from(other?),
+        for change in [
+            "parent", "short", "link", "device", "inode", "size", "mtime", "mtime_ns", "ctime",
+            "ctime_ns",
+        ] {
+            let mut io = Writer {
+                calls: vec![],
+                fail: "",
+                change,
+            };
+            let err = save_snapshot(&mut io).unwrap_err();
+            if change == "parent" {
+                assert_eq!(err.to_string(), "missing temporary directory");
+                assert_eq!(io.calls, steps[..1]);
+            } else {
+                assert_eq!(err.to_string(), "compiler output changed during snapshot");
+                assert_eq!(io.calls, steps[..6]);
+            }
+        }
+        let mut io = Writer {
+            calls: vec![],
+            fail: "",
+            change: "",
         };
-        let before = file.metadata()?;
-        if !before.is_file() {
-            return Err("invalid local compiler output".into());
-        }
-        let target = private.join(relative);
-        fs::create_dir_all(target.parent().ok_or("missing temporary directory")?)?;
-        check_space(private, before.len())?;
-        let mut output = fs::File::create_new(target)?;
-        let copied = std::io::copy(&mut file, &mut output)?;
-        let after = fs::symlink_metadata(root.join(relative))?;
-        let identity = |m: &fs::Metadata| {
-            (
-                m.dev(),
-                m.ino(),
-                m.len(),
-                m.mtime(),
-                m.mtime_nsec(),
-                m.ctime(),
-                m.ctime_nsec(),
-            )
-        };
-        if !packable(
-            after.is_file(),
-            identity(&before) == identity(&after),
-            before.len(),
-            copied,
-        ) {
-            return Err("compiler output changed during snapshot".into());
-        }
-        output.set_permissions(before.permissions())?;
-        Ok(true)
+        save_snapshot(&mut io)?;
+        assert_eq!(io.calls, steps);
+        Ok(())
     }
 
     fn pack_manifest(
