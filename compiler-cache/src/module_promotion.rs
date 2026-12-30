@@ -12865,6 +12865,77 @@ fn execute_promotion<V: StageItem, I: PromotionCommand<V>>(
     promote_version(io, kind, report, audit, tag)
 }
 
+// Check the compiler identity before reading the previous report. Either
+// ancestor is valid, but a missing merge base is a malformed comparison.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReportAncestry<V:ReleaseRow>:Sized {
+    spec fn prior(self,report:bool)->(Self,RestoreResult<V,Option<(String,V)>>);
+    spec fn compared_at(self,path:PathText)->(Self,RestoreResult<V,V>);
+    fn prior_release(&mut self,report:bool)->(r:RestoreResult<V,Option<(String,V)>>)
+        ensures (*final(self),r)==old(self).prior(report);
+    fn comparison(&mut self,path:&str)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).compared_at(path@);
+}
+
+spec fn report_lineage<V:ReleaseRow,I:ReportAncestry<V>>(
+    io:I,index:&V,source:PathText,
+)->(I,RestoreResult<V,()>){
+    if !(index.at("compiler_version"@).as_name() matches Some(v) && v@=="lean-modules-"@+source) {
+        (io,Err(V::diagnostic("report index differs from its compiler source"@)))
+    }else{match io.prior(true){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(None))=>(a,Ok(())),
+        (a,Ok(Some((current,_))))=>if current@==source {(a,Ok(()))}
+        else{match a.compared_at("compare/"@+current@+"..."@+source+"?per_page=1"@){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(row))=>match row.at("merge_base_commit"@).at("sha"@).as_name(){
+                None=>(b,Err(V::diagnostic("invalid sha"@))),
+                Some(base)=>if base@==current@ || base@==source {(b,Ok(()))}
+                    else{(b,Err(V::diagnostic("divergent report publication"@)))},
+            }
+        }},
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReportAncestry<V: ReleaseRow> {
+    fn prior_release(&mut self, report: bool) -> RestoreResult<V, Option<(String, V)>>;
+    fn comparison(&mut self, path: &str) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==report_lineage(*old(io),index,source@),
+))]
+fn check_report_lineage<V: ReleaseRow, I: ReportAncestry<V>>(
+    io: &mut I, index: &V, source: &str,
+) -> RestoreResult<V, ()> {
+    let mut version = "lean-modules-".to_string();
+    version.push_str(source);
+    let matches = matches!(index.text_field("compiler_version"), Some(s) if s == version.as_str());
+    if !history(true, matches, false, false, false) {
+        return Err(V::problem("report index differs from its compiler source"));
+    }
+    let Some((current, _)) = io.prior_release(true)? else { return Ok(()) };
+    if current.as_str() == source {
+        return Ok(());
+    }
+    let mut path = "compare/".to_string();
+    path.push_str(current.as_str());
+    path.push_str("...");
+    path.push_str(source);
+    path.push_str("?per_page=1");
+    let comparison = io.comparison(&path)?;
+    let Some(base) = comparison.get_field("merge_base_commit").text_field("sha") else {
+        return Err(V::problem("invalid sha"));
+    };
+    if !history(true, matches, true, base == current.as_str(), base == source) {
+        return Err(V::problem("divergent report publication"));
+    }
+    Ok(())
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -15002,20 +15073,108 @@ pub mod runtime {
         }
     }
 
+    impl ReportAncestry<Value> for UnitReceipts {
+        // verus-boundary be8f0c2431027697f12c5d6c07a582a28f616a64be67891b5fc5eb8cd376c722 Forward the report selector to the existing Git and Release lookup, including its first error.
+        fn prior_release(&mut self, report: bool) -> Result<Option<(String, Value)>> {
+            previous_publication(report)
+        }
+        // verus-boundary 133aa0d5a16fe28f1682cf892945d7c8f4cedb20f9ea9c3cd8d63fa8f3472dcd Read the exact comparison path supplied by check_report_lineage through the GitHub JSON client.
+        fn comparison(&mut self, path: &str) -> Result<Value> {
+            get(path)
+        }
+    }
+
+    // verus-boundary ea7b2c954a190ef89f2a98d6827bcc594351f14e948038b1ecf72a94b6da4de0 Bind check_report_lineage to the native publication reader and boxed JSON errors.
     fn report_history(index: &Value, source: &str) -> Result<()> {
-        let matches = index["compiler_version"] == format!("lean-modules-{source}");
-        if !history(true, matches, false, false, false) {
-            return Err("report index differs from its compiler source".into());
+        check_report_lineage(&mut UnitReceipts, index, source)
+    }
+
+    #[test]
+    fn worker_archive_report_history_queries_and_first_error() {
+        struct HistoryProbe {
+            previous: Result<Option<&'static str>>,
+            comparison: Result<Value>,
+            calls: Vec<String>,
         }
-        let Some((current, _)) = previous_publication(true)?.filter(|(c, _)| c != source) else {
-            return Ok(());
+        impl ReportAncestry<Value> for HistoryProbe {
+            fn prior_release(&mut self, report: bool) -> Result<Option<(String, Value)>> {
+                assert!(report);
+                self.calls.push("report".into());
+                Ok(
+                    std::mem::replace(&mut self.previous, Err("second read".into()))?
+                        .map(|s| (s.to_owned(), Value::Null)),
+                )
+            }
+            fn comparison(&mut self, path: &str) -> Result<Value> {
+                self.calls.push(path.into());
+                std::mem::replace(&mut self.comparison, Err("second compare".into()))
+            }
+        }
+        let run = |index: &Value, previous, comparison, want: &str, calls: &[&str]| {
+            let mut io = HistoryProbe {
+                previous,
+                comparison,
+                calls: vec![],
+            };
+            let got = check_report_lineage(&mut io, index, "α").map_err(|e| e.to_string());
+            assert_eq!(
+                got,
+                if want.is_empty() {
+                    Ok(())
+                } else {
+                    Err(want.to_string())
+                }
+            );
+            assert_eq!(io.calls, calls);
         };
-        let comparison = get(&format!("compare/{current}...{source}?per_page=1"))?;
-        let base = field(&comparison["merge_base_commit"], "sha")?;
-        if !history(true, matches, true, base == current, base == source) {
-            return Err("divergent report publication".into());
+        for index in [
+            json!({}),
+            json!({"compiler_version":null}),
+            json!({"compiler_version":"lean-modules-α-report"}),
+        ] {
+            run(
+                &index,
+                Err("prior".into()),
+                Err("compare".into()),
+                "report index differs from its compiler source",
+                &[],
+            );
         }
-        Ok(())
+        let index = json!({"compiler_version":"lean-modules-α"});
+        run(
+            &index,
+            Err("prior".into()),
+            Err("compare".into()),
+            "prior",
+            &["report"],
+        );
+        for prior in [None, Some("α")] {
+            run(&index, Ok(prior), Err("compare".into()), "", &["report"]);
+        }
+        let compare = |answer, expected| {
+            run(
+                &index,
+                Ok(Some("old")),
+                answer,
+                expected,
+                &["report", "compare/old...α?per_page=1"],
+            )
+        };
+        compare(Err("compare".into()), "compare");
+        for row in [
+            json!({}),
+            json!({"merge_base_commit":{"sha":null}}),
+            json!({"merge_base_commit":{"sha":7}}),
+        ] {
+            compare(Ok(row), "invalid sha");
+        }
+        for (sha, expected) in [
+            ("old", ""),
+            ("α", ""),
+            ("neither", "divergent report publication"),
+        ] {
+            compare(Ok(json!({"merge_base_commit":{"sha":sha}})), expected);
+        }
     }
 
     // verus-boundary dfd5f7e6ced077d7c5a84510c26c8b0307d7fd125b6d51785ba8a0359285e472 Project four final asset JSON fields to the same_asset predicate used by store_index.
