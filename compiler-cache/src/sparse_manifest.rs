@@ -313,6 +313,33 @@ spec fn hex(s:Seq<u8>,width:nat)->bool{
     s.len()==width && forall|i:int|0<=i<s.len() ==> digit(#[trigger] s[i]) || 97<=s[i]<=102
 }
 trait Document:Wire {
+    fn insert_id(ids:&mut BTreeSet<u64>,id:u64)->(fresh:bool)
+        ensures fresh==!old(ids)@.contains(id),final(ids)@==old(ids)@.insert(id);
+    spec fn table<'a>(m:&Assets<'a,Self>)->Map<Name,&'a Self>;
+    spec fn ordered<'a>(m:Map<Name,&'a Self>)->Seq<&'a Self>;
+    spec fn left<'a,'b>(it:&AssetValues<'a,'b,Self>)->Seq<&'b Self>;
+    spec fn same(&self,other:&Self)->bool;
+    spec fn is_false(&self)->bool;
+    spec fn sha(bytes:Seq<u8>)->Name;
+    spec fn without<'a>(s:&'a str,prefix:Name)->Option<&'a str>;
+    fn empty_assets<'a>()->(m:Assets<'a,Self>) ensures Self::table(&m)==Map::empty();
+    fn add_asset<'a>(m:&mut Assets<'a,Self>,k:&'a str,v:&'a Self)->(dup:bool)
+        ensures dup==Self::table(old(m)).contains_key(k@),Self::table(final(m))==Self::table(old(m)).insert(k@,v);
+    fn lookup<'a>(m:&Assets<'a,Self>,key:&str)->(out:Option<&'a Self>)
+        ensures out==if Self::table(m).contains_key(key@){Some(Self::table(m)[key@])}else{None};
+    fn asset_count(m:&Assets<Self>)->(n:usize) ensures n==Self::table(m).dom().len();
+    fn asset_values<'a,'b>(m:&'a Assets<'b,Self>)->(it:AssetValues<'a,'b,Self>)
+        ensures Self::left(&it)==Self::ordered(Self::table(m));
+    fn next_asset<'a,'b>(it:&mut AssetValues<'a,'b,Self>)->(x:Option<&'b Self>)
+        ensures match x {
+            None=>Self::left(old(it)).len()==0,
+            Some(v)=>Self::left(old(it)).len()>0 && Self::left(old(it))[0]==v &&
+                Self::left(final(it))==Self::left(old(it)).drop_first(),
+        };
+    fn equal(&self,v:&Self)->(b:bool) ensures b==self.same(v);
+    fn published(&self)->(b:bool) ensures b==self.is_false();
+    fn wire_digest(bytes:&[u8])->(s:String) ensures s@==Self::sha(bytes@);
+    fn strip<'a>(s:&'a str,prefix:&str)->(out:Option<&'a str>) ensures out==Self::without(s,prefix@);
     spec fn count(&self)->Option<usize>;
     spec fn array(&self)->Option<&[Self]>;
     spec fn number(&self)->Option<u64>;
@@ -348,6 +375,17 @@ trait Document:Wire {
 }
 #[cfg(not(verus_keep_ghost))]
 trait Document: Wire {
+    fn insert_id(ids: &mut BTreeSet<u64>, id: u64) -> bool;
+    fn empty_assets<'a>() -> Assets<'a, Self>;
+    fn add_asset<'a>(m: &mut Assets<'a, Self>, k: &'a str, v: &'a Self) -> bool;
+    fn lookup<'a>(m: &Assets<'a, Self>, key: &str) -> Option<&'a Self>;
+    fn asset_count(m: &Assets<Self>) -> usize;
+    fn asset_values<'a, 'b>(m: &'a Assets<'b, Self>) -> AssetValues<'a, 'b, Self>;
+    fn next_asset<'a, 'b>(it: &mut AssetValues<'a, 'b, Self>) -> Option<&'b Self>;
+    fn equal(&self, v: &Self) -> bool;
+    fn published(&self) -> bool;
+    fn wire_digest(bytes: &[u8]) -> String;
+    fn strip<'a>(s: &'a str, prefix: &str) -> Option<&'a str>;
     fn object_len(&self) -> Option<usize>;
     fn items(&self) -> Option<&[Self]>;
     fn unsigned(&self) -> Option<u64>;
@@ -868,6 +906,390 @@ fn declared_entries<'a, V: Document>(
     Ok(entries)
 }
 
+use std::collections::{BTreeMap, BTreeSet};
+type Assets<'a, V> = BTreeMap<&'a str, &'a V>;
+type AssetValues<'a, 'b, V> = std::collections::btree_map::Values<'a, &'b str, &'b V>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Catalog<'a,V>=Map<Name,&'a V>;
+spec fn listed<'a,V:Document>(items:Seq<V>,i:nat,m:Catalog<'a,V>)->Result<Catalog<'a,V>,V::Error>
+    decreases items.len()-i
+{
+    if i>=items.len(){Ok(m)}else{
+        let row=items[i as int];
+        match row.at("name"@).string(){
+            None=>Err(V::message(INVENTORY@)),
+            Some(k)=>if m.contains_key(k@){Err(V::message(INVENTORY@))}
+                else{listed(items,i+1,m.insert(k@,&row))},
+        }
+    }
+}
+spec fn inventory_result<V:Document>(m:&V)->Result<Catalog<V>,V::Error>{
+    if m.count().is_none(){Err(V::message(INVENTORY@))}
+    else if !m.present("assets"@){Ok(Map::empty())}
+    else{match m.at("assets"@).array(){
+        None=>Err(V::message(INVENTORY@)),Some(items)=>listed(items@,0,Map::empty()),
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    inventory_result(metadata)==match out{Ok(m)=>Ok(V::table(&m)),Err(e)=>Err(e)},
+))]
+fn inventory<V: Document>(metadata: &V) -> Result<Assets<'_, V>, V::Error> {
+    let mut assets = V::empty_assets();
+    if metadata.object_len().is_none() {
+        return Err(V::error(INVENTORY));
+    }
+    if !metadata.has("assets") {
+        return Ok(assets);
+    }
+    let Some(items) = metadata.field("assets").items() else {
+        return Err(V::error(INVENTORY));
+    };
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=items.len(),listed(items@,i as nat,V::table(&assets))==inventory_result(metadata),
+        decreases items.len()-i,
+    ))]
+    while i < items.len() {
+        let item = &items[i];
+        let Some(name) = item.field("name").as_text() else {
+            return Err(V::error(INVENTORY));
+        };
+        if V::add_asset(&mut assets, name, item) {
+            return Err(V::error(INVENTORY));
+        }
+        i += 1;
+    }
+    Ok(assets)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==match inventory_result(metadata){Ok(_)=>Ok(()),Err(e)=>Err(e)}))]
+fn preflight<V: Document>(metadata: &V) -> Result<(), V::Error> {
+    inventory(metadata)?;
+    Ok(())
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn ids_ok<V:Document>(items:Seq<&V>,ids:Set<u64>)->bool
+    decreases items.len()
+{
+    if items.len()==0{true}else{
+        match items[0].at("id"@).number(){
+            None=>false,Some(id)=>id>0 && !ids.contains(id) && ids_ok(items.drop_first(),ids.insert(id)),
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==ids_ok(V::ordered(V::table(assets)),Set::empty())))]
+fn asset_ids<V: Document>(assets: &Assets<V>) -> bool {
+    let mut ids = BTreeSet::new();
+    let mut it = V::asset_values(assets);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant ids_ok(V::left(&it),ids@)==ids_ok(V::ordered(V::table(assets)),Set::empty()),
+        decreases V::left(&it).len(),
+    ))]
+    loop {
+        let Some(asset) = V::next_asset(&mut it) else {
+            return true;
+        };
+        let Some(id) = asset.field("id").unsigned() else {
+            return false;
+        };
+        if id == 0 || !V::insert_id(&mut ids, id) {
+            return false;
+        }
+    }
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn member<V:Document>(assets:Catalog<V>,entry:&V)->bool{
+    match entry.at("name"@).string(){None=>false,Some(name)=>assets.contains_key(name@)}
+}
+spec fn includes<V:Document>(assets:Catalog<V>,entries:Seq<&V>)->bool{
+    forall|i:int|0<=i<entries.len() ==> member(assets,#[trigger] entries[i])
+}
+spec fn transfer<V:Document>(asset:&V,entry:&V)->Result<(),V::Error>{
+    let bad=Err(V::message(DIGEST@));
+    match entry.at("sha256"@).string(){
+        None=>bad,
+        Some(sha)=>match asset.at("digest"@).string(){
+            None=>bad,
+            Some(s)=>match V::without(s,"sha256:"@){
+                None=>bad,
+                Some(actual)=>if actual@!=sha@{bad}
+                else if asset.at("size"@).number()!=entry.at("bytes"@).number(){Err(V::message("transferred asset size mismatch"@))}
+                else{Ok(())},
+            },
+        },
+    }
+}
+spec fn transfers<V:Document>(assets:Catalog<V>,entries:Seq<&V>,i:nat)->Result<(),V::Error>
+    decreases entries.len()-i
+{
+    if i>=entries.len(){Ok(())}else{
+        let entry=entries[i as int];
+        let name=entry.at("name"@).string()->Some_0;
+        match transfer(assets[name@],entry){
+            Err(e)=>Err(e),Ok(())=>transfers(assets,entries,i+1),
+        }
+    }
+}
+spec fn checked_assets<V:Document>(assets:Catalog<V>,entries:Seq<&V>,indexed:bool,length:usize)->Result<(),V::Error>{
+    if assets.dom().len()!=entries.len()+1 || !includes(assets,entries){Err(V::message(INVENTORY@))}
+    else if indexed && assets[MANIFEST@].at("size"@).number()!=Some(length as u64){Err(V::message("transferred manifest size mismatch"@))}
+    else if indexed && !ids_ok(V::ordered(assets),Set::empty()){Err(V::message("invalid indexed Release asset identities"@))}
+    else{transfers(assets,entries,0)}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==includes(V::table(assets),entries@)))]
+fn names_present<V: Document>(assets: &Assets<V>, entries: &[&V]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=entries.len(),forall|j:int|0<=j<i ==> member(V::table(assets),#[trigger] entries@[j]),
+        decreases entries.len()-i,
+    ))]
+    while i < entries.len() {
+        let Some(name) = entries[i].field("name").as_text() else {
+            return false;
+        };
+        if V::lookup(assets, name).is_none() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==transfer(asset,entry)))]
+fn check_transfer<V: Document>(asset: &V, entry: &V) -> Result<(), V::Error> {
+    let Some(sha) = entry.field("sha256").as_text() else {
+        return Err(V::error(DIGEST));
+    };
+    let Some(digest) = asset.field("digest").as_text() else {
+        return Err(V::error(DIGEST));
+    };
+    let Some(actual) = V::strip(digest, "sha256:") else {
+        return Err(V::error(DIGEST));
+    };
+    if actual != sha {
+        return Err(V::error(DIGEST));
+    }
+    if asset.field("size").unsigned() != entry.field("bytes").unsigned() {
+        return Err(V::error("transferred asset size mismatch"));
+    }
+    Ok(())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires V::table(assets).contains_key(MANIFEST@),entries.len()<=101,
+    ensures out==checked_assets(V::table(assets),entries@,indexed,length),
+))]
+fn check_assets<V: Document>(
+    assets: &Assets<V>,
+    entries: &[&V],
+    indexed: bool,
+    length: usize,
+) -> Result<(), V::Error> {
+    if V::asset_count(assets) != entries.len() + 1 || !names_present(assets, entries) {
+        return Err(V::error(INVENTORY));
+    }
+    if indexed {
+        if V::lookup(assets, MANIFEST)
+            .unwrap()
+            .field("size")
+            .unsigned()
+            != Some(length as u64)
+        {
+            return Err(V::error("transferred manifest size mismatch"));
+        }
+        if !asset_ids(assets) {
+            return Err(V::error("invalid indexed Release asset identities"));
+        }
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=entries.len(),includes(V::table(assets),entries@),
+            transfers(V::table(assets),entries@,i as nat)==checked_assets(V::table(assets),entries@,indexed,length),
+        decreases entries.len()-i,
+    ))]
+    while i < entries.len() {
+        let entry = entries[i];
+        let Some(name) = entry.field("name").as_text() else {
+            return Err(V::error(INVENTORY));
+        };
+        let asset = V::lookup(assets, name).unwrap();
+        check_transfer(asset, entry)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn schema<V:Document>(v:&V)->Option<u8>{
+    let name=v.at("schema"@);
+    if is_text(&name,"lean-release-seed-v4"){Some(4u8)}
+    else if is_text(&name,"lean-release-seed-v5"){Some(5u8)}
+    else if is_text(&name,"lean-release-seed-v6"){Some(6u8)}
+    else{None}
+}
+spec fn attributed_id<'a,V:Document>(m:&'a V,layout:u8,partition:&str,tag:&str,key:&V,verify:bool)->Result<&'a str,V::Error>{
+    let fail=Err(V::message(ATTRIBUTION@));
+    match (m.at("producer_commit_sha"@).string(),m.at("publication_id"@).string()){
+        (Some(commit),Some(id))=>match prefix_result(partition,key,verify,layout){
+            Err(e)=>Err(e),
+            Ok(start)=>match m.at("partition"@).string(){
+                None=>fail,
+                Some(p)=>if p.spec_bytes()==partition.spec_bytes() &&
+                    tag.spec_bytes()==vstd::utf8::encode_utf8(start@+id@) &&
+                    m.at("cache_key"@).same(key) && hex(commit.spec_bytes(),40) && publication::<V>(id){
+                        match identity(m,id,commit){Err(e)=>Err(e),Ok(())=>Ok(id)}
+                    }else{fail},
+            },
+        },
+        _=>fail,
+    }
+}
+spec fn validated<V:Document>(m:&V,assets:Catalog<V>,partition:&str,tag:&str,key:&V,verify:bool,length:usize)->Result<(),V::Error>{
+    if m.count().is_none(){Err(V::message("snapshot manifest must be an object"@))}
+    else {match schema(m){
+        None=>Err(V::message(ATTRIBUTION@)),
+        Some(layout)=>match attributed_id(m,layout,partition,tag,key,verify){
+            Err(e)=>Err(e),
+            Ok(id)=>match entries_result(m,layout,partition,key,verify,id){
+                Err(e)=>Err(e),
+                Ok(entries)=>match checked_assets(assets,entries,layout>=5,length){
+                    Err(e)=>Err(e),
+                    Ok(())=>if !m.present("volume_scope"@) || m.at("volume_scope"@).string().is_some(){Ok(())}
+                        else{Err(V::message("candidate volume_scope must be a string"@))},
+                },
+            },
+        }
+    }}
+}
+spec fn snapshot_result<V:Document>(partition:&str,tag:&str,key:&V,verify:bool,meta:&V,wire:Seq<u8>)->Result<V,V::Error>{
+    if !meta.at("draft"@).is_false() || !is_text(&meta.at("tag_name"@),tag){Err(V::message("snapshot is not published"@))}
+    else{match inventory_result(meta){
+        Err(e)=>Err(e),
+        Ok(assets)=>if !assets.contains_key(MANIFEST@) ||
+            !(match assets[MANIFEST@].at("digest"@).string(){Some(s)=>s@==V::sha(wire),None=>false}){
+            Err(V::message(DIGEST@))
+        }else{match decoded::<V>(wire){
+            Err(e)=>Err(e),
+            Ok(m)=>match validated(&m,assets,partition,tag,key,verify,wire.len() as usize){
+                Err(e)=>Err(e),Ok(())=>Ok(m),
+            },
+        }},
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==attributed_id(manifest,layout,partition,tag,key,verification)))]
+fn bind_id<'a, V: Document>(
+    manifest: &'a V,
+    layout: u8,
+    partition: &str,
+    tag: &str,
+    key: &V,
+    verification: bool,
+) -> Result<&'a str, V::Error> {
+    let Some(commit) = manifest.field("producer_commit_sha").as_text() else {
+        return Err(V::error(ATTRIBUTION));
+    };
+    let Some(id) = manifest.field("publication_id").as_text() else {
+        return Err(V::error(ATTRIBUTION));
+    };
+    let mut expected = manifest_prefix(partition, key, verification, layout)?;
+    expected.push_str(id);
+    let Some(p) = manifest.field("partition").as_text() else {
+        return Err(V::error(ATTRIBUTION));
+    };
+    if !attributed(
+        p.as_bytes(),
+        partition.as_bytes(),
+        tag.as_bytes(),
+        expected.as_str().as_bytes(),
+        manifest.field("cache_key").equal(key),
+        commit_id(commit.as_bytes()),
+        valid_id::<V>(id),
+    ) {
+        return Err(V::error(ATTRIBUTION));
+    }
+    check_identity(manifest, id, commit)?;
+    Ok(id)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires V::table(assets).contains_key(MANIFEST@),
+    ensures out==validated(manifest,V::table(assets),partition,tag,key,verification,length),
+))]
+fn validate_manifest<V: Document>(
+    manifest: &V,
+    assets: &Assets<V>,
+    partition: &str,
+    tag: &str,
+    key: &V,
+    verification: bool,
+    length: usize,
+) -> Result<(), V::Error> {
+    if manifest.object_len().is_none() {
+        return Err(V::error("snapshot manifest must be an object"));
+    }
+    let name = manifest.field("schema");
+    let layout = if text_is(name, "lean-release-seed-v4") {
+        4
+    } else if text_is(name, "lean-release-seed-v5") {
+        5
+    } else if text_is(name, "lean-release-seed-v6") {
+        6
+    } else {
+        return Err(V::error(ATTRIBUTION));
+    };
+    let id = bind_id(manifest, layout, partition, tag, key, verification)?;
+    let entries = declared_entries(manifest, layout, partition, key, verification, id)?;
+    check_assets(assets, &entries, layout >= 5, length)?;
+    // Default only absent scopes. Explicit null must still fail.
+    let present = manifest.has("volume_scope");
+    if !candidate_scope(
+        present,
+        present && manifest.field("volume_scope").as_text().is_some(),
+    ) {
+        return Err(V::error("candidate volume_scope must be a string"));
+    }
+    Ok(())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==snapshot_result(partition,tag,key,verification,metadata,bytes@)))]
+fn authenticate<V: Document>(
+    partition: &str,
+    tag: &str,
+    key: &V,
+    verification: bool,
+    metadata: &V,
+    bytes: &[u8],
+) -> Result<V, V::Error> {
+    if !metadata.field("draft").published() || !text_is(metadata.field("tag_name"), tag) {
+        return Err(V::error("snapshot is not published"));
+    }
+    let assets = inventory(metadata)?;
+    let Some(manifest_asset) = V::lookup(&assets, MANIFEST) else {
+        return Err(V::error(DIGEST));
+    };
+    if !text_is(
+        manifest_asset.field("digest"),
+        V::wire_digest(bytes).as_str(),
+    ) {
+        return Err(V::error(DIGEST));
+    }
+    let manifest = decode_wire::<V>(bytes)?;
+    validate_manifest(
+        &manifest,
+        &assets,
+        partition,
+        tag,
+        key,
+        verification,
+        bytes.len(),
+    )?;
+    Ok(manifest)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -875,7 +1297,7 @@ pub(crate) mod runtime {
     use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
     use serde_json::{Map, Value};
     use sha2::{Digest, Sha256};
-    use std::collections::{BTreeMap, BTreeSet};
+
     use std::fmt;
     use time::{Date, Month, Time};
 
@@ -903,6 +1325,50 @@ pub(crate) mod runtime {
     }
 
     impl Document for Value {
+        // verus-boundary f1bf9e768383c097ce56301a7c16aa2add40b5e71974c3f9d6b4178fb560897a Report the original insertion result of the native set of numeric asset identifiers.
+        fn insert_id(ids: &mut BTreeSet<u64>, id: u64) -> bool {
+            ids.insert(id)
+        }
+        // verus-boundary 428e6e9d8fbf2ef25a5b3061061610a884709ecde9ad66b43941f2814268ddd7 Create the empty standard ordered map of borrowed release names.
+        fn empty_assets<'a>() -> Assets<'a, Self> {
+            BTreeMap::new()
+        }
+        // verus-boundary 56a2beaff954ebe956478c1a20500fac7299bb09d82838c63601f20b295adc01 Store one borrowed release item and observe replacement by exact string key.
+        fn add_asset<'a>(m: &mut Assets<'a, Self>, k: &'a str, v: &'a Self) -> bool {
+            m.insert(k, v).is_some()
+        }
+        // verus-boundary d1afcb3f2a95efe7dc882ec987276f221a0c401891e71edc6e074db717909d32 Borrow the native metadata row by string key.
+        fn lookup<'a>(m: &Assets<'a, Self>, key: &str) -> Option<&'a Self> {
+            m.get(key).copied()
+        }
+        // verus-boundary 88269e2186730e2cd442cf01ddf0dca422de9eebd2d32db68f144209cc0309d2 Observe the number of entries in the ordered release map.
+        fn asset_count(m: &Assets<Self>) -> usize {
+            m.len()
+        }
+        // verus-boundary 735ba84f71c89160556c2d1cefabcd28cd97d29d84898810ffe4c36afcf41631 Iterate the native asset values in the order of their names.
+        fn asset_values<'a, 'b>(m: &'a Assets<'b, Self>) -> AssetValues<'a, 'b, Self> {
+            m.values()
+        }
+        // verus-boundary 007d3ab17b0c25f916578b0ec835e07189790451fcb9d536285c874f839ddbab Advance one element of the native BTreeMap value iterator.
+        fn next_asset<'a, 'b>(it: &mut AssetValues<'a, 'b, Self>) -> Option<&'b Self> {
+            it.next().copied()
+        }
+        // verus-boundary 12c4cab712d5dd2d8d56a679bf46787ef121348f82f13095e81a53c951b79bae Use serde_json equality for the two supplied JSON values.
+        fn equal(&self, v: &Self) -> bool {
+            self == v
+        }
+        // verus-boundary 7ced17db93f6c62e745bf36c698e0169c2ea75bbc9ffb85708aeffdddf3c8faf Compare the original JSON draft field with the boolean false.
+        fn published(&self) -> bool {
+            *self == false
+        }
+        // verus-boundary f0f6caf3218180c61831a58f4cb8b26700e2cf881591507d74a4477a4d3a9830 Compute SHA-256 over the unchanged downloaded bytes and return its original prefixed string.
+        fn wire_digest(bytes: &[u8]) -> String {
+            format!("sha256:{:x}", Sha256::digest(bytes))
+        }
+        // verus-boundary 0dc2571382d8fa6034ffc2a9d3c2658d6478c8f346e1344c48ee1c193dbe023b Expose the standard string prefix removal result.
+        fn strip<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+            s.strip_prefix(prefix)
+        }
         // verus-boundary 099d9ad54ea7c8e1bd901179c26f4378ad9a4de8784a79b57519117f961fc3d7 Read the native JSON object length only for the object variant.
         fn object_len(&self) -> Option<usize> {
             self.as_object().map(Map::len)
@@ -1121,72 +1587,14 @@ pub(crate) mod runtime {
         decode_wire::<Value>(bytes)
     }
 
-    fn inventory(metadata: &Value) -> Result<BTreeMap<&str, &Value>> {
-        let mut assets = BTreeMap::new();
-        if let Some(items) = metadata.as_object().ok_or(INVENTORY)?.get("assets") {
-            for item in items.as_array().ok_or(INVENTORY)? {
-                let name = item["name"].as_str().ok_or(INVENTORY)?;
-                if assets.insert(name, item).is_some() {
-                    return Err(INVENTORY.into());
-                }
-            }
-        }
-        Ok(assets)
-    }
-
     /// Check asset list structure and unique names before downloading manifest.json.
+    // verus-boundary 2371f2dfa28a5a9958293030e6441b17675b41384fe1da08e4addfaa17caf1c7 Pass the native metadata directly to verified preflight.
     pub(crate) fn validate_assets(metadata: &Value) -> Result<()> {
-        inventory(metadata).map(|_| ())
-    }
-
-    fn check_assets(
-        assets: &BTreeMap<&str, &Value>,
-        entries: &[&Value],
-        indexed: bool,
-        length: usize,
-    ) -> Result<()> {
-        // Declared names are distinct by construction, including the index and manifest.
-        if assets.len() != entries.len() + 1
-            || entries.iter().any(|e| {
-                e["name"]
-                    .as_str()
-                    .is_none_or(|name| !assets.contains_key(name))
-            })
-        {
-            return Err(INVENTORY.into());
-        }
-        if indexed {
-            if assets[MANIFEST]["size"].as_u64() != Some(length as u64) {
-                return Err("transferred manifest size mismatch".into());
-            }
-            let mut ids = BTreeSet::new();
-            for asset in assets.values() {
-                if !asset["id"]
-                    .as_u64()
-                    .is_some_and(|id| id > 0 && ids.insert(id))
-                {
-                    return Err("invalid indexed Release asset identities".into());
-                }
-            }
-        }
-        for entry in entries {
-            let asset = assets[entry["name"].as_str().ok_or(INVENTORY)?];
-            let sha = entry["sha256"].as_str().ok_or(DIGEST)?;
-            if asset["digest"]
-                .as_str()
-                .and_then(|s| s.strip_prefix("sha256:"))
-                != Some(sha)
-            {
-                return Err(DIGEST.into());
-            }
-            if asset["size"].as_u64() != entry["bytes"].as_u64() {
-                return Err("transferred asset size mismatch".into());
-            }
-        }
-        Ok(())
+        preflight(metadata)
     }
 
     /// Authenticate the manifest and its declared inventory without fetching archive or index bytes.
+    // verus-boundary b30507f3070fe1b89a1887a777432328eccf02b004fdda53f8dd156635807894 Bind serde_json to the verified release authentication path.
     pub(crate) fn snapshot(
         partition: &str,
         tag: &str,
@@ -1195,52 +1603,7 @@ pub(crate) mod runtime {
         metadata: &Value,
         bytes: &[u8],
     ) -> Result<Value> {
-        if metadata["draft"] != false || metadata["tag_name"] != tag {
-            return Err("snapshot is not published".into());
-        }
-        let assets = inventory(metadata)?;
-        let manifest_asset = assets.get(MANIFEST).ok_or(DIGEST)?;
-        if manifest_asset["digest"] != format!("sha256:{:x}", Sha256::digest(bytes)) {
-            return Err(DIGEST.into());
-        }
-        let manifest = decode(bytes)?;
-        if !manifest.is_object() {
-            return Err("snapshot manifest must be an object".into());
-        }
-        let layout = match manifest["schema"].as_str() {
-            Some("lean-release-seed-v4") => 4,
-            Some("lean-release-seed-v5") => 5,
-            Some("lean-release-seed-v6") => 6,
-            _ => return Err(ATTRIBUTION.into()),
-        };
-        let commit = manifest["producer_commit_sha"]
-            .as_str()
-            .ok_or(ATTRIBUTION)?;
-        let id = manifest["publication_id"].as_str().ok_or(ATTRIBUTION)?;
-        let expected = prefix(partition, key, verification, layout)? + id;
-        if !attributed(
-            manifest["partition"]
-                .as_str()
-                .ok_or(ATTRIBUTION)?
-                .as_bytes(),
-            partition.as_bytes(),
-            tag.as_bytes(),
-            expected.as_bytes(),
-            &manifest["cache_key"] == key,
-            commit_id(commit.as_bytes()),
-            valid_publication_id(id),
-        ) {
-            return Err(ATTRIBUTION.into());
-        }
-        check_identity(&manifest, id, commit)?;
-        let entries = declared_entries(&manifest, layout, partition, key, verification, id)?;
-        check_assets(&assets, &entries, layout >= 5, bytes.len())?;
-        // The observer sends a string for every candidate, defaulting only absent scopes.
-        let scope = manifest.get("volume_scope");
-        if !candidate_scope(scope.is_some(), scope.is_some_and(Value::is_string)) {
-            return Err("candidate volume_scope must be a string".into());
-        }
-        Ok(manifest)
+        authenticate(partition, tag, key, verification, metadata, bytes)
     }
 }
 
@@ -1879,5 +2242,63 @@ mod tests {
         m["index"]["bytes"] = json!(1);
         m["archive_bytes"] = json!(161061273600u64);
         assert_eq!(check(&tag, &m).unwrap(), m);
+    }
+
+    #[test]
+    fn snapshot_checks_publication_inventory_and_raw_digest_before_decode() {
+        let (tag, m) = fixture(5);
+        let raw = b"{";
+        let mut meta = metadata(&tag, &m, raw);
+        meta["draft"] = json!(true);
+        meta["assets"][1]["name"] = json!("manifest.json");
+        meta["assets"][0]["digest"] = Value::Null;
+        let fail = |data: &Value| {
+            snapshot(PARTITION, &tag, &key(), true, data, raw)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(fail(&meta), "snapshot is not published");
+        meta["draft"] = json!(false);
+        assert_eq!(fail(&meta), super::INVENTORY);
+        meta["assets"][1]["name"] = json!("other");
+        assert_eq!(fail(&meta), super::DIGEST);
+        let good = metadata(&tag, &m, raw);
+        assert_eq!(fail(&good), decode(raw).unwrap_err().to_string());
+        for raw in [b"null".as_slice(), b"[]", b"1"] {
+            let meta = metadata(&tag, &m, raw);
+            let e = snapshot(PARTITION, &tag, &key(), true, &meta, raw).unwrap_err();
+            assert_eq!(e.to_string(), "snapshot manifest must be an object");
+        }
+    }
+    #[test]
+    fn indexed_metadata_checks_names_then_size_ids_and_each_transfer_before_scope() {
+        let (tag, mut m) = fixture(5);
+        m["volume_scope"] = Value::Null;
+        let bytes = serde_json::to_vec(&m).unwrap();
+        let good = metadata(&tag, &m, &bytes);
+        let fail = |v: &Value| {
+            snapshot(PARTITION, &tag, &key(), true, v, &bytes)
+                .unwrap_err()
+                .to_string()
+        };
+        let mut meta = good.clone();
+        meta["assets"][3]["name"] = json!("wrong");
+        meta["assets"][0]["size"] = json!(0);
+        meta["assets"][2]["id"] = meta["assets"][1]["id"].clone();
+        meta["assets"][1]["digest"] = json!("sha256:wrong");
+        meta["assets"][1]["size"] = json!(0);
+        meta["assets"][2]["digest"] = Value::Null;
+        assert_eq!(fail(&meta), super::INVENTORY);
+        meta["assets"][3] = good["assets"][3].clone();
+        assert_eq!(fail(&meta), "transferred manifest size mismatch");
+        meta["assets"][0] = good["assets"][0].clone();
+        assert_eq!(fail(&meta), "invalid indexed Release asset identities");
+        meta["assets"][2]["id"] = good["assets"][2]["id"].clone();
+        assert_eq!(fail(&meta), super::DIGEST);
+        meta["assets"][1]["digest"] = good["assets"][1]["digest"].clone();
+        assert_eq!(fail(&meta), "transferred asset size mismatch");
+        meta["assets"][1] = good["assets"][1].clone();
+        assert_eq!(fail(&meta), super::DIGEST);
+        assert_eq!(fail(&good), "candidate volume_scope must be a string");
     }
 }
