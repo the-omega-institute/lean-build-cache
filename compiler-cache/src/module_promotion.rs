@@ -3137,6 +3137,540 @@ fn require_space<D: DiskErrors>(stat: Result<(u64, u64), D::Error>, bytes: u64) 
     check_capacity::<D>(setting, block, available, bytes)
 }
 
+type PendingFiles<'a> = std::collections::BTreeSet<&'a str>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait FileLists<'a>: MemberFile + ReleaseRow + 'a {
+    type Values;
+    spec fn arrays(&'a self) -> Option<Seq<&'a Self>>;
+    spec fn left(it:&Self::Values) -> Seq<&'a Self>;
+    fn values(&'a self) -> (r:Option<Self::Values>) ensures
+        self.arrays()==match r {None=>None, Some(it)=>Some(Self::left(&it))};
+    fn next_files(it:&mut Self::Values) -> (r:Option<&'a Self>)
+        ensures match r {
+            None=>Self::left(old(it)).len()==0,
+            Some(files)=>Self::left(old(it)).len()>0 && files==Self::left(old(it))[0]
+                && Self::left(final(it))==Self::left(old(it)).drop_first(),
+        };
+}
+spec fn add_selection<'a,V:MemberFile+ReleaseRow>(
+    paths:Set<&'a str>, left:Seq<V>,
+) -> RestoreResult<V, Set<&'a str>>
+    decreases left.len()
+{
+    if left.len()==0 {Ok(paths)}
+    else {match left[0].text(){
+        None=>Err(V::diagnostic("invalid selected file"@)),
+        Some(path)=>add_selection(paths.insert(path),left.drop_first()),
+    }}
+}
+
+spec fn selected_paths<'a,V:MemberFile+ReleaseRow>(
+    paths:Set<&'a str>, lists:Seq<&V>,
+) -> RestoreResult<V, Set<&'a str>>
+    decreases lists.len()
+{
+    if lists.len()==0 {Ok(paths)}
+    else {match lists[0].list() {
+        None=>Err(V::diagnostic("invalid selected files"@)),
+        Some(files)=>match add_selection(paths,files@) {
+            Err(e)=>Err(e),
+            Ok(next)=>selected_paths(next,lists.drop_first()),
+        }
+    }}
+}
+spec fn requested_files<'a,V:FileLists<'a>>(result:&'a V) -> RestoreResult<V, Set<&'a str>> {
+    match result.at("selected"@).arrays() {
+        None=>Err(V::diagnostic("missing compiler selection"@)),
+        Some(lists)=>selected_paths(Set::empty(),lists),
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait FileLists<'a>: MemberFile + ReleaseRow + 'a {
+    type Values;
+    fn values(&'a self) -> Option<Self::Values>;
+    fn next_files(it: &mut Self::Values) -> Option<&'a Self>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out=>ensures
+    add_selection(prior@,files@)==match out {Err(e)=>Err(e),Ok(p)=>Ok(p@)},
+))]
+fn add_selected_files<'a, V: MemberFile + ReleaseRow>(
+    prior: PendingFiles<'a>, files: &'a [V],
+) -> RestoreResult<V, PendingFiles<'a>> {
+    let mut pending = prior;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(files@.skip(0)==files@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=files.len(),
+            add_selection(prior@,files@)==add_selection(pending@,files@.skip(i as int)),
+        decreases files.len()-i,
+    ))]
+    while i < files.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let rest=files@.skip(i as int);
+            assert(rest[0]==files@[i as int]);
+            assert(rest.drop_first()==files@.skip(i as int+1));
+        }
+        let Some(path) = files[i].as_text() else {
+            return Err(V::problem("invalid selected file"));
+        };
+        V::insert_root(&mut pending, path);
+        i += 1;
+    }
+    Ok(pending)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out=>ensures
+    requested_files(result)==match out {Err(e)=>Err(e),Ok(p)=>Ok(p@)},
+))]
+fn pending_files<'a, V: FileLists<'a>>(result: &'a V) -> RestoreResult<V, PendingFiles<'a>> {
+    let Some(mut lists) = result.get_field("selected").values() else {
+        return Err(V::problem("missing compiler selection"));
+    };
+    let mut pending = PendingFiles::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant requested_files(result)==selected_paths(pending@,V::left(&lists)),
+        decreases V::left(&lists).len(),
+    ))]
+    loop {
+        let Some(files) = V::next_files(&mut lists) else { return Ok(pending) };
+        let Some(items) = files.array() else {
+            return Err(V::problem("invalid selected files"));
+        };
+        pending = add_selected_files(pending, items)?;
+    }
+}
+
+// The stream is consumed in archive order, not selection order. A pending
+// name is removed only on its first occurrence, before allocating its output.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Staging<V:ReleaseRow>: Sized {
+    type Reader;
+    type Entry;
+    type File;
+    type Target;
+    type Parent: ?Sized;
+    spec fn opened(self,mode:u32) -> RestoreResult<V,Self::Reader>;
+    spec fn unread(reader:&Self::Reader) -> Seq<RestoreResult<V,Self::Entry>>;
+    spec fn path(entry:&Self::Entry) -> RestoreResult<V,&str>;
+    spec fn size(entry:&Self::Entry) -> u64;
+    spec fn space(entry:&Self::Entry,bytes:u64) -> RestoreResult<V,()>;
+    spec fn target(entry:&Self::Entry,path:&str) -> Self::Target;
+    spec fn parent(location:&Self::Target) -> Option<&Self::Parent>;
+    spec fn created(location:&Self::Target,parent:&Self::Parent) -> RestoreResult<V,Self::File>;
+    spec fn copied(entry:Self::Entry,output:Self::File) -> RestoreResult<V,(Self::Entry,Self::File,u64)>;
+    spec fn regular(entry:&Self::Entry) -> bool;
+    spec fn permissions(entry:&Self::Entry) -> RestoreResult<V,u32>;
+    spec fn changed(output:Self::File,mode:u32) -> RestoreResult<V,()>;
+    fn count(pending:&PendingFiles) -> (n:usize) ensures n==pending@.len();
+
+    fn open(self,mode:u32) -> (r:RestoreResult<V,Self::Reader>) ensures r==self.opened(mode);
+    fn advance(it:&mut Self::Reader) -> (r:Option<RestoreResult<V,Self::Entry>>)
+        ensures match r {
+            None=>Self::unread(old(it)).len()==0,
+            Some(item)=>Self::unread(old(it)).len()>0 && item==Self::unread(old(it))[0] &&
+                Self::unread(final(it))==Self::unread(old(it)).drop_first(),
+        };
+    fn take<'a>(entry:&Self::Entry,pending:&mut PendingFiles<'a>)
+        -> (r:RestoreResult<V,Option<&'a str>>) ensures
+        match Self::path(entry) {
+            Err(e)=>r==Err(e) && final(pending)@==old(pending)@,
+            Ok(path)=>if old(pending)@.contains(path) {
+                final(pending)@==old(pending)@.remove(path) && r==Ok(Some(path))
+            } else { final(pending)@==old(pending)@ && r==Ok(None) },
+        };
+    fn length(entry:&Self::Entry) -> (n:u64) ensures n==Self::size(entry);
+    fn check(entry:&Self::Entry,bytes:u64) -> (r:RestoreResult<V,()>) ensures r==Self::space(entry,bytes);
+    fn join(entry:&Self::Entry,path:&str) -> (out:Self::Target) ensures out==Self::target(entry,path);
+    fn parent_dir(location:&Self::Target) -> (p:Option<&Self::Parent>) ensures p==Self::parent(location);
+    fn create(location:&Self::Target,parent:&Self::Parent) -> (r:RestoreResult<V,Self::File>)
+        ensures r==Self::created(location,parent);
+    fn copy(entry:Self::Entry,output:Self::File) -> (r:RestoreResult<V,(Self::Entry,Self::File,u64)>)
+        ensures r==Self::copied(entry,output);
+    fn is_file(entry:&Self::Entry) -> (yes:bool) ensures yes==Self::regular(entry);
+    fn mode(entry:&Self::Entry) -> (r:RestoreResult<V,u32>) ensures r==Self::permissions(entry);
+    fn chmod(output:Self::File,mode:u32) -> (r:RestoreResult<V,()>) ensures r==Self::changed(output,mode);
+}
+
+spec fn staged_entry<V:ReleaseRow,S:Staging<V>>(entry:S::Entry,path:&str) -> RestoreResult<V,()> {
+    let location=S::target(&entry,path);
+    match S::space(&entry,S::size(&entry)) {
+        Err(e)=>Err(e),
+        Ok(())=>if S::parent(&location) is None { Err(V::diagnostic("missing output parent"@)) }
+        else { match S::created(&location,S::parent(&location).unwrap()) {
+            Err(e)=>Err(e),
+            Ok(file)=>match S::copied(entry,file) {
+                Err(e)=>Err(e),
+                Ok((after,out,n))=>if !S::regular(&after) || S::size(&after)!=n {
+                    Err(V::diagnostic("invalid staged compiler output"@))
+                } else { match S::permissions(&after) {
+                    Err(e)=>Err(e), Ok(mode)=>S::changed(out,mode & 0o777u32),
+                }}
+            }
+        }}
+    }
+}
+spec fn stage_end<V:ReleaseRow>(verified:bool,complete:bool) -> RestoreResult<V,()> {
+    if verified && complete {Ok(())} else {Err(V::diagnostic("missing or unchecked staged compiler output"@))}
+}
+spec fn stage_walk<V:ReleaseRow,S:Staging<V>>(
+    items:Seq<RestoreResult<V,S::Entry>>, pending:Set<&str>, verified:bool,
+) -> RestoreResult<V,()>
+    decreases items.len()
+{
+    if items.len()==0 { stage_end::<V>(verified,pending.len()==0) }
+    else { match items[0] {
+        Err(e)=>Err(e),
+        Ok(entry)=>match S::path(&entry) {
+            Err(e)=>Err(e),
+            Ok(path)=>if !pending.contains(path) {
+                stage_walk::<V,S>(items.drop_first(),pending,verified)
+            } else {match staged_entry::<V,S>(entry,path){
+                Err(e)=>Err(e),
+                Ok(())=>{
+                    let next=pending.remove(path);
+                    if next.len()==0 { stage_end::<V>(verified,true) }
+                    else { stage_walk::<V,S>(items.drop_first(),next,verified) }
+                }
+            }}
+        }
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Staging<V: ReleaseRow>: Sized {
+    type Reader;
+    type Entry;
+    type File;
+    type Target;
+    type Parent: ?Sized;
+    fn count(pending: &PendingFiles<'_>) -> usize;
+    fn open(self, mode: u32) -> RestoreResult<V, Self::Reader>;
+    fn advance(it: &mut Self::Reader) -> Option<RestoreResult<V, Self::Entry>>;
+    fn take<'a>(entry: &Self::Entry, pending: &mut PendingFiles<'a>) -> RestoreResult<V, Option<&'a str>>;
+    fn length(entry: &Self::Entry) -> u64;
+    fn check(entry: &Self::Entry, bytes: u64) -> RestoreResult<V, ()>;
+    fn join(entry: &Self::Entry, path: &str) -> Self::Target;
+    fn parent_dir(location: &Self::Target) -> Option<&Self::Parent>;
+    fn create(location: &Self::Target, parent: &Self::Parent) -> RestoreResult<V, Self::File>;
+    fn copy(entry: Self::Entry, output: Self::File) -> RestoreResult<V, (Self::Entry, Self::File, u64)>;
+    fn is_file(entry: &Self::Entry) -> bool;
+    fn mode(entry: &Self::Entry) -> RestoreResult<V, u32>;
+    fn chmod(output: Self::File, mode: u32) -> RestoreResult<V, ()>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==staged_entry::<V,S>(entry,path)))]
+fn extract_selected<V: ReleaseRow, S: Staging<V>>(entry: S::Entry, path: &str) -> RestoreResult<V, ()> {
+    let target = S::join(&entry, path);
+    S::check(&entry, S::length(&entry))?;
+    let Some(parent) = S::parent_dir(&target) else {
+        return Err(V::problem("missing output parent"));
+    };
+    let file = S::create(&target, parent)?;
+    let (after, output, count) = S::copy(entry, file)?;
+    if !staged_output(S::is_file(&after), S::length(&after), count) {
+        return Err(V::problem("invalid staged compiler output"));
+    }
+    S::chmod(output, S::mode(&after)? & 0o777)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==stage_walk::<V,S>(S::unread(&reader),files@,verified),
+))]
+fn stage_entries<V: ReleaseRow, S: Staging<V>>(
+    reader: S::Reader, files: PendingFiles<'_>, verified: bool,
+) -> RestoreResult<V, ()> {
+    let mut it = reader;
+    let mut pending = files;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant_except_break stage_walk::<V,S>(S::unread(&reader),files@,verified)
+            ==stage_walk::<V,S>(S::unread(&it),pending@,verified),
+        ensures stage_walk::<V,S>(S::unread(&reader),files@,verified)
+            ==stage_end::<V>(verified,pending@.len()==0),
+        decreases S::unread(&it).len(),
+    ))]
+    loop {
+        let Some(item) = S::advance(&mut it) else { break };
+        let entry = item?;
+        let Some(path) = S::take(&entry, &mut pending)? else { continue };
+        extract_selected::<V, S>(entry, path)?;
+        if pending.is_empty() {
+            break;
+        }
+    }
+    if !stage_complete(verified, S::count(&pending)) {
+        return Err(V::problem("missing or unchecked staged compiler output"));
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==match requested_files(result) {
+        Err(e)=>Err(e),
+        Ok(paths)=>match source.opened(0o700) {
+            Err(e)=>Err(e),Ok(reader)=>stage_walk::<V,S>(S::unread(&reader),paths,verified),
+        }
+    },
+))]
+fn stage_selection<'a, V: FileLists<'a>, S: Staging<V>>(
+    source: S, result: &'a V, verified: bool,
+) -> RestoreResult<V, ()> {
+    let pending = pending_files(result)?;
+    // Reopen the private copy only after the inventory has passed.
+    let reader = source.open(0o700)?;
+    stage_entries::<V, S>(reader, pending, verified)
+}
+
+// Only absence while looking up the root, parent or leaf metadata is a
+// cache miss. Reopening or reading a previously observed file can still fail.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait LocalOutput<V:ReleaseRow>: Sized {
+    type Dir;
+    type Parts;
+    type Part;
+    type OsError;
+    type Info;
+    type File;
+    spec fn absent(error:&Self::OsError) -> bool;
+    spec fn raised(error:Self::OsError) -> V::Fault;
+    spec fn root(&self) -> Result<Self::Dir,Self::OsError>;
+    spec fn parents(&self) -> Option<Self::Parts>;
+    spec fn remaining(it:&Self::Parts) -> Seq<Self::Part>;
+    spec fn child(dir:&Self::Dir,part:Self::Part) -> Result<Self::Dir,Self::OsError>;
+    spec fn base(&self) -> Option<Self::Part>;
+    spec fn info(dir:&Self::Dir,base:Self::Part) -> Result<Self::Info,Self::OsError>;
+    spec fn link(info:&Self::Info) -> bool;
+    spec fn regular(info:&Self::Info) -> bool;
+    spec fn local(dir:&Self::Dir,base:Self::Part) -> RestoreResult<V,Self::File>;
+    spec fn checked(file:&Self::File) -> RestoreResult<V,bool>;
+    spec fn staged(&self) -> RestoreResult<V,Self::File>;
+    spec fn json(file:Self::File) -> RestoreResult<V,V>;
+    spec fn size(file:&Self::File) -> RestoreResult<V,u64>;
+    spec fn sha(file:Self::File) -> RestoreResult<V,[u8;32]>;
+
+    fn not_found(error:&Self::OsError) -> (r:bool) ensures r==Self::absent(error);
+    fn raise(error:Self::OsError) -> (e:V::Fault) ensures e==Self::raised(error);
+    fn open_root(&self) -> (r:Result<Self::Dir,Self::OsError>) ensures r==self.root();
+    fn parts(&self) -> (r:Option<Self::Parts>) ensures r==self.parents();
+    fn next(it:&mut Self::Parts) -> (r:Option<Self::Part>)
+        ensures match r {
+            None=>Self::remaining(old(it)).len()==0,
+            Some(part)=>Self::remaining(old(it)).len()>0 && part==Self::remaining(old(it))[0] &&
+                Self::remaining(final(it))==Self::remaining(old(it)).drop_first(),
+        };
+    fn open_child(dir:&Self::Dir,part:Self::Part) -> (r:Result<Self::Dir,Self::OsError>)
+        ensures r==Self::child(dir,part);
+    fn basename(&self) -> (r:Option<Self::Part>) ensures r==self.base();
+    fn stat(dir:&Self::Dir,base:&Self::Part) -> (r:Result<Self::Info,Self::OsError>)
+        ensures r==Self::info(dir,*base);
+    fn is_link(info:&Self::Info) -> (r:bool) ensures r==Self::link(info);
+    fn is_regular(info:&Self::Info) -> (r:bool) ensures r==Self::regular(info);
+    fn open_file(dir:&Self::Dir,base:Self::Part) -> (r:RestoreResult<V,Self::File>)
+        ensures r==Self::local(dir,base);
+    fn still_regular(file:&Self::File) -> (r:RestoreResult<V,bool>) ensures r==Self::checked(file);
+    fn open_staged(&self) -> (r:RestoreResult<V,Self::File>) ensures r==self.staged();
+    fn read_json(file:Self::File) -> (r:RestoreResult<V,V>) ensures r==Self::json(file);
+    fn len(file:&Self::File) -> (r:RestoreResult<V,u64>) ensures r==Self::size(file);
+    fn digest(file:Self::File) -> (r:RestoreResult<V,[u8;32]>) ensures r==Self::sha(file);
+}
+
+spec fn looked_up<V:ReleaseRow,L:LocalOutput<V>,T>(r:Result<T,L::OsError>)
+    -> RestoreResult<V,Option<T>> {
+    match r {
+        Err(e)=>if L::absent(&e) {Ok(None)} else {Err(L::raised(e))},
+        Ok(v)=>Ok(Some(v)),
+    }
+}
+spec fn parent_path<V:ReleaseRow,L:LocalOutput<V>>(dir:L::Dir,remaining:Seq<L::Part>)
+    -> RestoreResult<V,Option<L::Dir>>
+    decreases remaining.len()
+{
+    if remaining.len()==0 {Ok(Some(dir))}
+    else {match looked_up::<V,L,_>(L::child(&dir,remaining[0])) {
+        Err(e)=>Err(e), Ok(None)=>Ok(None),
+        Ok(Some(next))=>parent_path::<V,L>(next,remaining.drop_first()),
+    }}
+}
+spec fn trace_same<V:ReleaseRow>(existing:&V,published:&V)->bool {
+    &&& published.at("depHash"@).as_name() is Some
+    &&& existing.at("schemaVersion"@).equal_json(published.at("schemaVersion"@))
+    &&& existing.at("depHash"@).equal_json(published.at("depHash"@))
+    &&& existing.at("outputs"@).equal_json(published.at("outputs"@))
+}
+spec fn compared<V:ReleaseRow,L:LocalOutput<V>>(local:L::File,staged:L::File,trace:bool)
+    -> RestoreResult<V,bool> {
+    if trace {
+        match L::json(local){
+            Err(_)=>Ok(false),
+            Ok(existing)=>match L::json(staged){
+                Err(e)=>Err(e),Ok(published)=>Ok(trace_same(&existing,&published)),
+            }
+        }
+    } else {match L::size(&local){
+        Err(e)=>Err(e),
+        Ok(n)=>match L::size(&staged){
+            Err(e)=>Err(e),Ok(m)=>if n!=m {Ok(false)} else {match L::sha(local){
+                Err(e)=>Err(e),
+                Ok(a)=>match L::sha(staged){
+                    Err(e)=>Err(e),Ok(b)=>Ok(a@==b@),
+                }
+            }}
+        }
+    }}
+}
+spec fn existing_output<V:ReleaseRow,L:LocalOutput<V>>(io:&L,dir:L::Dir,trace:bool)
+    -> RestoreResult<V,Option<bool>> {
+    match io.base(){
+        None=>Err(V::diagnostic("invalid local file"@)),
+        Some(base)=>match looked_up::<V,L,_>(L::info(&dir,base)) {
+            Err(e)=>Err(e),Ok(None)=>Ok(None),
+            Ok(Some(info))=>if L::link(&info) {Err(V::diagnostic("unsafe local compiler link"@))}
+                else if !L::regular(&info) {Ok(Some(false))}
+                else {match L::local(&dir,base){
+                    Err(e)=>Err(e),
+                    Ok(file)=>match L::checked(&file){
+                        Err(e)=>Err(e),
+                        Ok(false)=>Err(V::diagnostic("changed local compiler output"@)),
+                        Ok(true)=>match io.staged(){
+                            Err(e)=>Err(e),
+                            Ok(staged)=>match compared::<V,L>(file,staged,trace){
+                                Err(e)=>Err(e),Ok(b)=>Ok(Some(b)),
+                            }
+                        }
+                    }
+                }}
+        }
+    }
+}
+spec fn local_result<V:ReleaseRow,L:LocalOutput<V>>(io:&L,trace:bool) -> RestoreResult<V,Option<bool>> {
+    match looked_up::<V,L,_>(io.root()){
+        Err(e)=>Err(e),Ok(None)=>Ok(None),
+        Ok(Some(root))=>match io.parents(){
+            None=>Err(V::diagnostic("missing local parent"@)),
+            Some(parts)=>match parent_path::<V,L>(root,L::remaining(&parts)) {
+                Err(e)=>Err(e),Ok(None)=>Ok(None),
+                Ok(Some(dir))=>existing_output::<V,L>(io,dir,trace),
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait LocalOutput<V: ReleaseRow>: Sized {
+    type Dir;
+    type Parts;
+    type Part;
+    type OsError;
+    type Info;
+    type File;
+    fn not_found(error: &Self::OsError) -> bool;
+    fn raise(error: Self::OsError) -> V::Fault;
+    fn open_root(&self) -> Result<Self::Dir, Self::OsError>;
+    fn parts(&self) -> Option<Self::Parts>;
+    fn next(it: &mut Self::Parts) -> Option<Self::Part>;
+    fn open_child(dir: &Self::Dir, part: Self::Part) -> Result<Self::Dir, Self::OsError>;
+    fn basename(&self) -> Option<Self::Part>;
+    fn stat(dir: &Self::Dir, base: &Self::Part) -> Result<Self::Info, Self::OsError>;
+    fn is_link(info: &Self::Info) -> bool;
+    fn is_regular(info: &Self::Info) -> bool;
+    fn open_file(dir: &Self::Dir, base: Self::Part) -> RestoreResult<V, Self::File>;
+    fn still_regular(file: &Self::File) -> RestoreResult<V, bool>;
+    fn open_staged(&self) -> RestoreResult<V, Self::File>;
+    fn read_json(file: Self::File) -> RestoreResult<V, V>;
+    fn len(file: &Self::File) -> RestoreResult<V, u64>;
+    fn digest(file: Self::File) -> RestoreResult<V, [u8; 32]>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==looked_up::<V,L,_>(r)))]
+fn optional_local<V: ReleaseRow, L: LocalOutput<V>, T>(
+    r: Result<T, L::OsError>,
+) -> RestoreResult<V, Option<T>> {
+    match r {
+        Ok(value) => Ok(Some(value)),
+        Err(e) => if L::not_found(&e) { Ok(None) } else { Err(L::raise(e)) },
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==parent_path::<V,L>(root,L::remaining(&parts)),
+))]
+fn open_parents<V: ReleaseRow, L: LocalOutput<V>>(
+    root: L::Dir, parts: L::Parts,
+) -> RestoreResult<V, Option<L::Dir>> {
+    let mut dir = root;
+    let mut it = parts;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant parent_path::<V,L>(root,L::remaining(&parts))==parent_path::<V,L>(dir,L::remaining(&it)),
+        decreases L::remaining(&it).len(),
+    ))]
+    loop {
+        let Some(part) = L::next(&mut it) else { return Ok(Some(dir)) };
+        let Some(next) = optional_local::<V, L, _>(L::open_child(&dir, part))? else {
+            return Ok(None);
+        };
+        dir = next;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==compared::<V,L>(local,staged,trace)))]
+fn compare_files<V: ReleaseRow, L: LocalOutput<V>>(
+    local: L::File, staged: L::File, trace: bool,
+) -> RestoreResult<V, bool> {
+    if trace {
+        let Ok(existing) = L::read_json(local) else { return Ok(false) };
+        let published = L::read_json(staged)?;
+        return Ok(published.string_field("depHash")
+            && existing.same_field(&published, "schemaVersion")
+            && existing.same_field(&published, "depHash")
+            && existing.same_field(&published, "outputs"));
+    }
+    if L::len(&local)? != L::len(&staged)? {
+        return Ok(false);
+    }
+    let left = L::digest(local)?;
+    let right = L::digest(staged)?;
+    Ok(equal_bytes(&left, &right))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==existing_output::<V,L>(io,dir,trace)))]
+fn compare_existing<V: ReleaseRow, L: LocalOutput<V>>(
+    io: &L, dir: L::Dir, trace: bool,
+) -> RestoreResult<V, Option<bool>> {
+    let Some(base) = io.basename() else { return Err(V::problem("invalid local file")) };
+    let Some(info) = optional_local::<V, L, _>(L::stat(&dir, &base))? else {
+        return Ok(None);
+    };
+    if L::is_link(&info) {
+        return Err(V::problem("unsafe local compiler link"));
+    }
+    if !L::is_regular(&info) {
+        return Ok(Some(false));
+    }
+    let local = L::open_file(&dir, base)?;
+    if !L::still_regular(&local)? {
+        return Err(V::problem("changed local compiler output"));
+    }
+    let staged = io.open_staged()?;
+    Ok(Some(compare_files::<V, L>(local, staged, trace)?))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==local_result::<V,L>(io,trace)))]
+fn match_selected<V: ReleaseRow, L: LocalOutput<V>>(io: &L, trace: bool) -> RestoreResult<V, Option<bool>> {
+    let Some(root) = optional_local::<V, L, _>(io.open_root())? else { return Ok(None) };
+    let Some(parts) = io.parts() else { return Err(V::problem("missing local parent")) };
+    let Some(dir) = open_parents::<V, L>(root, parts)? else { return Ok(None) };
+    compare_existing::<V, L>(io, dir, trace)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -7345,108 +7879,459 @@ pub mod runtime {
         }
     }
 
+    impl<'a> FileLists<'a> for Value {
+        type Values = serde_json::map::Values<'a>;
+        // verus-boundary 815a0a4b73f3a4c58ff21908c1785ccf26e572a5d45c8fc420309732f67fa5e7 Borrow the native serde_json object value iterator if the selection is an object.
+        fn values(&'a self) -> Option<Self::Values> {
+            self.as_object().map(|rows| rows.values())
+        }
+        // verus-boundary 186d8e0a5b3d87ae790cd9f7c509278bf3e07fe2a6961734ea96e67f93f76122 Expose the next array candidate in serde_json iteration order.
+        fn next_files(it: &mut Self::Values) -> Option<&'a Self> {
+            it.next()
+        }
+    }
+
+    type PrivateArchive = flate2::read::GzDecoder<fs::File>;
+    type SpaceCheck = fn(&std::path::Path, u64) -> Result<()>;
+    struct StageSource<'a> {
+        copy: &'a std::path::Path,
+        root: &'a std::path::Path,
+        archive: &'a mut Option<tar::Archive<PrivateArchive>>,
+        check: SpaceCheck,
+    }
+    struct AtRoot<'a, T> {
+        root: &'a std::path::Path,
+        item: T,
+        check: SpaceCheck,
+    }
+    impl<'a> Staging<Value> for StageSource<'a> {
+        type Reader = AtRoot<'a, tar::Entries<'a, PrivateArchive>>;
+        type Entry = AtRoot<'a, tar::Entry<'a, PrivateArchive>>;
+        type File = fs::File;
+        type Target = PathBuf;
+        type Parent = std::path::Path;
+        // verus-boundary 889c4e9c4033c65538dd18917a75bc32dc91b07fbd9472ceae5c15770d8d5a4a Observe the native borrowed-path BTreeSet cardinality.
+        fn count(pending: &PendingFiles<'_>) -> usize {
+            pending.len()
+        }
+        // verus-boundary ed973bf4218cc97d9ca1fbfe46ac65eaac043c8e9179d83fea34deaa1b1013ee Create the directory with the supplied mode and open a streaming gzip tar iterator on the private copy.
+        fn open(self, mode: u32) -> Result<Self::Reader> {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(mode).create(self.root)?;
+            let decoder = flate2::read::GzDecoder::new(fs::File::open(self.copy)?);
+            let tar = self.archive.insert(tar::Archive::new(decoder));
+            Ok(AtRoot {
+                root: self.root,
+                item: tar.entries()?,
+                check: self.check,
+            })
+        }
+        // verus-boundary a3dbf7e8f5f4ef1d06a671398ce28d6a10e0702137c38604266825d4d2329054 Forward one tar entry or its I/O error, retaining the root and check_space callback.
+        fn advance(it: &mut Self::Reader) -> Option<Result<Self::Entry>> {
+            it.item.next().map(|entry| {
+                Ok(AtRoot {
+                    root: it.root,
+                    item: entry?,
+                    check: it.check,
+                })
+            })
+        }
+        // verus-boundary 8cd028d5ef987d46ea34f03967c0ee66872375a461964a8f7cf861c403397c27 Decode the tar path as UTF-8 and take that exact key from the native pending set.
+        fn take<'b>(
+            entry: &Self::Entry,
+            pending: &mut PendingFiles<'b>,
+        ) -> Result<Option<&'b str>> {
+            let name = entry.item.path_bytes();
+            Ok(pending.take(std::str::from_utf8(&name)?))
+        }
+        // verus-boundary 0dcbe65831012ea3727e3bb1df9a41eece18eb85f8ae97b3e28f592e4ea79a2f Observe the current tar entry size.
+        fn length(entry: &Self::Entry) -> u64 {
+            entry.item.size()
+        }
+        // verus-boundary 37587847c682525c943671851c9c2dbf0d61f2681b66f95f953d4e80392ac72b Forward the selected byte count and native output root to check_space.
+        fn check(entry: &Self::Entry, bytes: u64) -> Result<()> {
+            (entry.check)(entry.root, bytes)
+        }
+        // verus-boundary 826a1e480a55eabf4c07c57566438e09e77276218e5f31ad002a5d87724dcd70 Join the matched original path to the private output root.
+        fn join(entry: &Self::Entry, path: &str) -> PathBuf {
+            entry.root.join(path)
+        }
+        // verus-boundary 0b32497c8d00a2ab6ef4a275bb6e9827062f3658bdb62d4f284ca6e8fdf36a8e Borrow the native path parent or expose its absence.
+        fn parent_dir(target: &PathBuf) -> Option<&std::path::Path> {
+            target.parent()
+        }
+        // verus-boundary 8b04db1d11e453fb61b297a5e79ac687545f21643cfb041a8c03125ac907aa4e Create parent directories and open a new output exclusively.
+        fn create(target: &PathBuf, parent: &std::path::Path) -> Result<fs::File> {
+            fs::create_dir_all(parent)?;
+            Ok(fs::File::create_new(target)?)
+        }
+        // verus-boundary d9d42af56504e0588fc25be31e9730aa549ba769778f3529d961e98b75348a58 Stream std::io::copy from tar into the output and expose the actual byte count.
+        fn copy(
+            mut entry: Self::Entry,
+            mut output: fs::File,
+        ) -> Result<(Self::Entry, fs::File, u64)> {
+            let count = std::io::copy(&mut entry.item, &mut output)?;
+            Ok((entry, output, count))
+        }
+        // verus-boundary ed8af47cb9f1e653c0797686382d134cf5c65d8db1f3c62e122f7432b16eaa9b Observe the tar header regular-file flag.
+        fn is_file(entry: &Self::Entry) -> bool {
+            entry.item.header().entry_type().is_file()
+        }
+        // verus-boundary d7471e91177367c0e2336f76065a6afa5611d527409126659a329c4edcb83a0a Read the native tar permissions or return the header error.
+        fn mode(entry: &Self::Entry) -> Result<u32> {
+            Ok(entry.item.header().mode()?)
+        }
+        // verus-boundary 0cc29bc411fbecbc7a68fad3a2933865211aa24f21f4192b1ccb2b967808c420 Apply the mode masked by extract_selected to the open output file.
+        fn chmod(output: fs::File, mode: u32) -> Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            Ok(output.set_permissions(fs::Permissions::from_mode(mode))?)
+        }
+    }
+
+    // verus-boundary 0c5a3d92d6c25e0cf04a5bc3c6753a31b1dda7d237d1976f09dbb1a01dbf3d9d Bind the private gzip archive, destination path and check_space to stage_selection.
     fn stage_selected(
         copy: &std::path::Path,
         root: &std::path::Path,
         result: &Value,
         verified: bool,
     ) -> Result<()> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let mut pending = BTreeSet::new();
-        for files in result["selected"]
-            .as_object()
-            .ok_or("missing compiler selection")?
-            .values()
-        {
-            for file in files.as_array().ok_or("invalid selected files")? {
-                pending.insert(file.as_str().ok_or("invalid selected file")?);
-            }
+        stage_selection(
+            StageSource {
+                copy,
+                root,
+                archive: &mut None,
+                check: check_space,
+            },
+            result,
+            verified,
+        )
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_stage_selection_and_first_error() -> Result<()> {
+        let temp = Scratch::new()?;
+        let copy = temp.0.join("missing");
+        let root = temp.0.join("selected");
+        for (value, expected) in [
+            (Value::Null, "missing compiler selection"),
+            (json!({"selected":[]}), "missing compiler selection"),
+            (json!({"selected":{"a":1}}), "invalid selected files"),
+            (
+                json!({"selected":{"a":[null],"b":null}}),
+                "invalid selected file",
+            ),
+            (
+                json!({"selected":{"a":["ir/A.c"],"z":[42]}}),
+                "invalid selected file",
+            ),
+        ] {
+            assert_eq!(
+                stage_selected(&copy, &root, &value, true)
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+            assert!(!root.try_exists()?);
         }
-        // Reopen the private copy only after all traces and the inventory have passed.
-        fs::DirBuilder::new().mode(0o700).create(root)?;
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(copy)?));
-        for entry in tar.entries()? {
-            let mut entry = entry?;
-            let name = entry.path_bytes();
-            let Some(path) = pending.take(std::str::from_utf8(&name)?) else {
-                continue;
-            };
-            let target = root.join(path);
-            check_space(root, entry.size())?;
-            fs::create_dir_all(target.parent().ok_or("missing output parent")?)?;
-            let mut output = fs::File::create_new(&target)?;
-            let count = std::io::copy(&mut entry, &mut output)?;
-            if !staged_output(entry.header().entry_type().is_file(), entry.size(), count) {
-                return Err("invalid staged compiler output".into());
-            }
-            output.set_permissions(fs::Permissions::from_mode(entry.header().mode()? & 0o777))?;
-            if pending.is_empty() {
-                break;
-            }
-        }
-        if !stage_complete(verified, pending.len()) {
-            return Err("missing or unchecked staged compiler output".into());
-        }
+        let empty = json!({"selected":{}});
+        let err = stage_selected(&copy, &root, &empty, true).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(root.is_dir());
+        let err = stage_selected(&copy, &root, &empty, true).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
         Ok(())
     }
 
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_stage_private_copy_and_completion() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = Scratch::new()?;
+        let copy = temp.0.join("copy");
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            fs::File::create_new(&copy)?,
+            flate2::Compression::fast(),
+        ));
+        for (name, data) in [
+            ("ignored", "not selected"),
+            ("ir/A.c", "first"),
+            ("ir/A.c", "second"),
+            ("ir/B.c", "other"),
+            ("directory", ""),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o7644);
+            if data.is_empty() {
+                header.set_entry_type(tar::EntryType::Directory);
+            }
+            header.set_cksum();
+            tar.append_data(&mut header, name, data.as_bytes())?;
+        }
+        tar.into_inner()?.finish()?;
+        let run = |name: &str, selected: Value, verified, check: SpaceCheck| {
+            let root = temp.0.join(name);
+            let result = stage_selection(
+                StageSource {
+                    copy: &copy,
+                    root: &root,
+                    archive: &mut None,
+                    check,
+                },
+                &json!({"selected":selected}),
+                verified,
+            );
+            (root, result)
+        };
+        let both = json!({"a":["ir/B.c","ir/A.c"],"b":["ir/A.c"]});
+        let (dir, r) = run("all", both.clone(), true, |_, n| {
+            assert_eq!(n, 5);
+            Ok(())
+        });
+        r?;
+        assert_eq!(fs::read(dir.join("ir/A.c"))?, b"first");
+        assert_eq!(fs::read(dir.join("ir/B.c"))?, b"other");
+        assert!(!dir.join("ignored").try_exists()?);
+        assert_eq!(
+            fs::metadata(dir.join("ir/A.c"))?.permissions().mode() & 0o7777,
+            0o644
+        );
+        assert_eq!(fs::metadata(&dir)?.permissions().mode() & 0o777, 0o700);
+        let (dir, r) = run("deny", both, false, |_, _| Err("no room".into()));
+        assert_eq!(r.unwrap_err().to_string(), "no room");
+        assert!(!dir.join("ir").try_exists()?);
+        for (case, files, verified, written) in [
+            ("unchecked", json!({"a":["ir/A.c"]}), false, true),
+            ("missing", json!({"a":["missing"]}), true, false),
+            ("unchecked-empty", json!({}), false, false),
+        ] {
+            let (dir, out) = run(case, files, verified, |_, _| Ok(()));
+            assert_eq!(
+                out.unwrap_err().to_string(),
+                "missing or unchecked staged compiler output"
+            );
+            assert_eq!(dir.join("ir/A.c").try_exists()?, written);
+        }
+        let (_, r) = run("non-file", json!({"a":["directory"]}), true, |_, _| Ok(()));
+        assert_eq!(r.unwrap_err().to_string(), "invalid staged compiler output");
+        Ok(())
+    }
+
+    struct LocalPaths<'a> {
+        dest: &'a std::path::Path,
+        stage: &'a std::path::Path,
+        relative: &'a std::path::Path,
+    }
+
+    impl<'a> LocalOutput<Value> for LocalPaths<'a> {
+        type Dir = rustix::fd::OwnedFd;
+        type Parts = std::path::Iter<'a>;
+        type Part = &'a std::ffi::OsStr;
+        type OsError = rustix::io::Errno;
+        type Info = rustix::fs::FileType;
+        type File = fs::File;
+        // verus-boundary 0d41272d4f206d8117ee389b19375afeb5d37ad86e12a915bd29ece5f21955bd Compare the native errno to rustix NOENT for optional_local.
+        fn not_found(e: &Self::OsError) -> bool {
+            *e == rustix::io::Errno::NOENT
+        }
+        // verus-boundary e5f8f7af8d8a315efbcd78c0c32587e9f46d8de97baf2e33a5b1651709c22e6d Box the original rustix lookup error.
+        fn raise(e: Self::OsError) -> Box<dyn Error> {
+            e.into()
+        }
+        // verus-boundary 06fc68c5c2456cdc7737d68021adc49475252fdfa74f54188322355cf6de7497 Open the local directory with DIRECTORY and NOFOLLOW.
+        fn open_root(&self) -> std::result::Result<Self::Dir, Self::OsError> {
+            use rustix::fs::{Mode, OFlags, open};
+            open(
+                self.dest,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY,
+                Mode::empty(),
+            )
+        }
+        // verus-boundary 44de0aafab054378b3580cacd3dbef5ebf174c358152d477fdd50b61a3bdca56 Borrow native parent components from the relative path.
+        fn parts(&self) -> Option<Self::Parts> {
+            self.relative.parent().map(std::path::Path::iter)
+        }
+        // verus-boundary 3e7c33ae7a6bb7701fc817e5535430093596e6d5fe6e6ea120e20998e463edcb Return the next borrowed OsStr from the path iterator.
+        fn next(it: &mut Self::Parts) -> Option<Self::Part> {
+            it.next()
+        }
+        // verus-boundary e5435110c9edf34533f715bd7260855df628383cd460e03f8a625766cf296c9d Open one child directory relative to its parent descriptor with NOFOLLOW.
+        fn open_child(
+            dir: &Self::Dir,
+            part: Self::Part,
+        ) -> std::result::Result<Self::Dir, Self::OsError> {
+            use rustix::fs::{Mode, OFlags, openat};
+            openat(
+                dir,
+                part,
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::DIRECTORY,
+                Mode::empty(),
+            )
+        }
+        // verus-boundary f4d8cc3aad2ae902ae5d06a0b9e550fad4d59e437654aebed3c41701eb49a840 Borrow the native path leaf, preserving an absent name.
+        fn basename(&self) -> Option<Self::Part> {
+            self.relative.file_name()
+        }
+        // verus-boundary 74f019d1ea008ed0774286a85854572a72dec60b90f4c4ec9cff56f57ab6f57e Observe the native file type via statat with SYMLINK_NOFOLLOW.
+        fn stat(
+            dir: &Self::Dir,
+            base: &Self::Part,
+        ) -> std::result::Result<Self::Info, Self::OsError> {
+            use rustix::fs::{AtFlags, FileType, statat};
+            Ok(FileType::from_raw_mode(
+                statat(dir, *base, AtFlags::SYMLINK_NOFOLLOW)?.st_mode,
+            ))
+        }
+        // verus-boundary ea8e4d14c6eed14b4f39dabc4f31ad0eee601b3d9f360254ec01455f9c8d19e2 Expose rustix FileType::Symlink to compare_existing.
+        fn is_link(info: &Self::Info) -> bool {
+            *info == rustix::fs::FileType::Symlink
+        }
+        // verus-boundary 460625017efb67af130f6a1ecdc76bd93882b79b21839fb7903d71fea5eb46e6 Expose rustix FileType::RegularFile to compare_existing.
+        fn is_regular(info: &Self::Info) -> bool {
+            *info == rustix::fs::FileType::RegularFile
+        }
+        // verus-boundary 9972c2a25515a2fc4a12fe3d00a1718e5497bf8497f385ef3144319f4500f180 Reopen the observed leaf with NOFOLLOW and NONBLOCK on the parent descriptor.
+        fn open_file(dir: &Self::Dir, base: Self::Part) -> Result<fs::File> {
+            use rustix::fs::{Mode, OFlags, openat};
+            let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+            Ok(fs::File::from(openat(dir, base, flags, Mode::empty())?))
+        }
+        // verus-boundary 61d715b529582611604b2fab1d7f2fad4031a32245d72077973f957d2757a3fc Read the opened file descriptor's native regular-file predicate.
+        fn still_regular(file: &fs::File) -> Result<bool> {
+            Ok(file.metadata()?.is_file())
+        }
+        // verus-boundary 45fe30c57ee8f09365b703fa41a203e73c4ecec99a3cb3a74c6c2f6b3605f21d Open the corresponding file in the private staging directory.
+        fn open_staged(&self) -> Result<fs::File> {
+            Ok(fs::File::open(self.stage.join(self.relative))?)
+        }
+        // verus-boundary 9a4ad193fdd56b7fadae105c4b5481811ad341f63cf8aeda7ec1d472970c413f Stream a trace through the original buffered serde_json reader.
+        fn read_json(file: fs::File) -> Result<Value> {
+            Ok(serde_json::from_reader(std::io::BufReader::new(file))?)
+        }
+        // verus-boundary c257df554d479ca95f8957f742a45d89c13e82520f608c9a6b149b522c1f18a6 Read the opened file's byte length via metadata.
+        fn len(file: &fs::File) -> Result<u64> {
+            Ok(file.metadata()?.len())
+        }
+        // verus-boundary bfe51763d30e86ff91b6b38c21c8368a7235741ceecd9478f781b91b03a6e013 Stream the original file into sha2 and expose the 32 digest bytes.
+        fn digest(mut file: fs::File) -> Result<[u8; 32]> {
+            let mut hash = Sha256::new();
+            std::io::copy(&mut file, &mut hash)?;
+            Ok(hash.finalize().into())
+        }
+    }
+
+    // verus-boundary 8d0eebb760ff8f2e5b6e9dd1308bc68a4cf1462a6b8154296d2473eb759d2b91 Bind the existing paths to the verified local lookup and comparison.
     fn local_match(
         dest: &std::path::Path,
         stage: &std::path::Path,
         path: &str,
         trace: bool,
     ) -> Result<Option<bool>> {
-        use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
-        use rustix::io::Errno;
-        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-        let mut dir = match open(dest, flags | OFlags::DIRECTORY, Mode::empty()) {
-            Err(Errno::NOENT) => return Ok(None),
-            other => other?,
-        };
-        let relative = std::path::Path::new(path);
-        for component in relative.parent().ok_or("missing local parent")?.iter() {
-            dir = match openat(&dir, component, flags | OFlags::DIRECTORY, Mode::empty()) {
-                Err(Errno::NOENT) => return Ok(None),
-                other => other?,
-            };
+        match_selected::<Value, _>(
+            &LocalPaths {
+                dest,
+                stage,
+                relative: std::path::Path::new(path),
+            },
+            trace,
+        )
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_local_absence_links_and_bytes() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = Scratch::new()?;
+        let live = temp.0.join("live");
+        let stage = temp.0.join("stage");
+        let compare = |name| local_match(&live, &stage, name, false);
+        let leaf = "lib/lean/A.olean";
+        assert_eq!(compare(leaf)?, None);
+        fs::create_dir(&live)?;
+        assert_eq!(compare(leaf)?, None);
+        assert_eq!(compare("").unwrap_err().to_string(), "missing local parent");
+        assert_eq!(compare(".").unwrap_err().to_string(), "invalid local file");
+        fs::create_dir_all(live.join("lib/lean"))?;
+        assert_eq!(compare(leaf)?, None);
+        assert_eq!(compare("lib/lean")?, Some(false));
+        symlink("lib", live.join("linked"))?;
+        assert!(compare("linked/lean/A.olean").is_err());
+        symlink("missing", live.join("lib/lean/link"))?;
+        assert_eq!(
+            compare("lib/lean/link").unwrap_err().to_string(),
+            "unsafe local compiler link"
+        );
+        fs::write(live.join(leaf), b"local")?;
+        let err = compare(leaf).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        fs::create_dir_all(stage.join("lib/lean"))?;
+        for (bytes, expected) in [("x", false), ("other", false), ("local", true)] {
+            fs::write(stage.join(leaf), bytes)?;
+            assert_eq!(compare(leaf)?, Some(expected));
         }
-        let base = relative.file_name().ok_or("invalid local file")?;
-        let info = match statat(&dir, base, AtFlags::SYMLINK_NOFOLLOW) {
-            Err(Errno::NOENT) => return Ok(None),
-            other => other?,
-        };
-        match FileType::from_raw_mode(info.st_mode) {
-            FileType::Symlink => return Err("unsafe local compiler link".into()),
-            FileType::RegularFile => (),
-            _ => return Ok(Some(false)),
+        let alias = temp.0.join("alias");
+        symlink(&live, &alias)?;
+        assert!(local_match(&alias, &stage, leaf, false).is_err());
+        assert_eq!(fs::read(live.join(leaf))?, b"local");
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_local_trace_contract() -> Result<()> {
+        let temp = Scratch::new()?;
+        let live = temp.0.join("local");
+        let stage = temp.0.join("stage");
+        let name = "A.trace";
+        fs::create_dir(&live)?;
+        fs::create_dir(&stage)?;
+        let compare = || local_match(&live, &stage, name, true);
+        fs::write(live.join(name), b"{")?;
+        fs::write(stage.join(name), b"?")?;
+        assert_eq!(compare()?, Some(false));
+        let base = json!({"schemaVersion":1,"depHash":"id","outputs":[1,2],"log":"local"});
+        fs::write(live.join(name), serde_json::to_vec(&base)?)?;
+        assert!(
+            compare()
+                .unwrap_err()
+                .downcast_ref::<serde_json::Error>()
+                .is_some()
+        );
+        for (field, value, expected) in [
+            ("schemaVersion", json!(2), false),
+            ("depHash", json!("different"), false),
+            ("outputs", json!([2, 1]), false),
+            ("log", json!("new"), true),
+        ] {
+            let mut published = base.clone();
+            published[field] = value;
+            fs::write(stage.join(name), serde_json::to_vec(&published)?)?;
+            assert_eq!(compare()?, Some(expected), "{field}");
         }
-        let local = fs::File::from(openat(&dir, base, flags | OFlags::NONBLOCK, Mode::empty())?);
-        if !local.metadata()?.is_file() {
-            return Err("changed local compiler output".into());
+        for (value, expected) in [
+            (json!({}), false),
+            (json!({"depHash":7}), false),
+            (json!({"depHash":"id"}), true),
+        ] {
+            let wire = serde_json::to_vec(&value)?;
+            fs::write(live.join(name), &wire)?;
+            fs::write(stage.join(name), &wire)?;
+            assert_eq!(compare()?, Some(expected));
         }
-        let staged = fs::File::open(stage.join(relative))?;
-        if trace {
-            let Ok(existing) = serde_json::from_reader::<_, Value>(std::io::BufReader::new(local))
-            else {
-                return Ok(Some(false));
-            };
-            let published: Value = serde_json::from_reader(std::io::BufReader::new(staged))?;
-            return Ok(Some(
-                published["depHash"].is_string()
-                    && ["schemaVersion", "depHash", "outputs"]
-                        .iter()
-                        .all(|key| existing[*key] == published[*key]),
-            ));
-        }
-        let digest = |mut file: fs::File| -> Result<_> {
-            let mut hash = Sha256::new();
-            std::io::copy(&mut file, &mut hash)?;
-            Ok(hash.finalize())
-        };
-        Ok(Some(
-            local.metadata()?.len() == staged.metadata()?.len()
-                && digest(local)? == digest(staged)?,
-        ))
+        fs::write(stage.join(name), br#"{"depHash":"id","outputs":null}"#)?;
+        assert_eq!(compare()?, Some(true));
+        assert_eq!(local_match(&live, &stage, name, false)?, Some(false));
+        Ok(())
     }
 
     fn copy_overlay(
