@@ -269,6 +269,139 @@ fn selected_text<S: Reader>(
     Ok(if take { Some(text) } else { None })
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::map::assert_maps_equal_internal;
+#[cfg(verus_keep_ghost)]
+verus! {
+type Table=Map<Text,Text>;
+type Visit<S>=(S,Cached<S>,Set<Text>,ResultOf<S,Option<String>>);
+trait Workspace:Reader{
+    spec fn rooted(self)->(Self,ResultOf<Self,Self::Handle>);
+    fn root(&mut self)->(r:ResultOf<Self,Self::Handle>) ensures (*final(self),r)==old(self).rooted();
+    spec fn paths(it:&Self::Paths)->Seq<String>;
+    fn next(it:&mut Self::Paths)->(path:Option<String>) ensures match path{
+        None=>Self::paths(old(it)).len()==0,
+        Some(p)=>Self::paths(old(it)).len()>0 && p==Self::paths(old(it))[0] &&
+            Self::paths(final(it))==Self::paths(old(it)).drop_first(),
+    };
+    fn store(files:&mut Sources,p:String,text:String)
+        ensures final(files).deep_view()==old(files).deep_view().insert(p@,text@);
+}
+spec fn visited<S:Workspace>(s:S,root:S::Handle,last:Cached<S>,seen:Set<Text>,path:Text,scoped:bool)->Visit<S>{
+    let (dir,base)=parts::<S>(path);
+    let (s,last,r)=refreshed::<S>(s,root,dir,last);
+    match r{
+        Err(e)=>(s,last,seen,Err(e)),
+        Ok(())=>match last{
+            Some((_,Some(h)))=>{
+                let (s,r)=inspected::<S>(s,h,base);
+                match r{
+                    Err(e)=>(s,last,seen,Err(e)),
+                    Ok(None)=>(s,last,seen,Ok(None)),
+                    Ok(Some(regular))=>{
+                        let (seen,r)=checked::<S>(seen,regular,path,dir,base,scoped);
+                        match r{
+                            Err(e)=>(s,last,seen,Err(e)),
+                            Ok((take,policy))=>{
+                                let (s,r)=read_result::<S>(s,h,base,take,policy);
+                                (s,last,seen,r)
+                            }
+                        }
+                    }
+                }
+            }
+            _=>(s,last,seen,Ok(None)),
+        }
+    }
+}
+spec fn gathered<S:Workspace>(s:S,root:S::Handle,last:Cached<S>,seen:Set<Text>,files:Table,paths:Seq<String>,scoped:bool)
+    ->(S,ResultOf<S,Table>) decreases paths.len()
+{
+    if paths.len()==0{(s,Ok(files))}
+    else{
+        let path=paths[0]@;
+        let (s,last,seen,r)=visited::<S>(s,root,last,seen,path,scoped);
+        match r{
+            Err(e)=>(s,Err(e)),
+            Ok(text)=>{
+                let files=match text{Some(v)=>files.insert(path,v@),None=>files};
+                gathered::<S>(s,root,last,seen,files,paths.drop_first(),scoped)
+            }
+        }
+    }
+}
+spec fn captured<S:Workspace>(s:S,scoped:bool)->(S,ResultOf<S,Table>){
+    let (s,r)=s.rooted();
+    match r{
+        Err(e)=>(s,Err(e)),
+        Ok(root)=>{
+            let (s,r)=inventory_result::<S>(s,scoped);
+            match r{
+                Err(e)=>(s,Err(e)),
+                Ok(it)=>gathered::<S>(s,root,None,Set::empty(),Map::empty(),S::paths(&it),scoped),
+            }
+        }
+    }
+}
+spec fn table_view<S:Workspace>(r:ResultOf<S,Sources>)->ResultOf<S,Table>{
+    match r{Err(e)=>Err(e),Ok(m)=>Ok(m.deep_view())}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Workspace: Reader {
+    fn root(&mut self) -> ResultOf<Self, Self::Handle>;
+    fn next(it: &mut Self::Paths) -> Option<String>;
+    fn store(files: &mut Sources, p: String, text: String);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(s),cached::<S>(*final(last)),final(seen).deep_view(),out)==visited::<S>(*old(s),*root,cached::<S>(*old(last)),old(seen).deep_view(),path@,scoped),
+))]
+fn visit<S: Workspace>(
+    s: &mut S,
+    root: &S::Handle,
+    last: &mut Last<S>,
+    seen: &mut Names,
+    path: &str,
+    scoped: bool,
+) -> ResultOf<S, Option<String>> {
+    let (prefix, base) = split::<S>(path);
+    refresh(s, root, prefix, last)?;
+    let Some((_, Some(dir))) = &*last else {
+        return Ok(None);
+    };
+    let Some(regular) = inspect(s, dir, base)? else {
+        return Ok(None);
+    };
+    let (take, policy) = admit::<S>(seen, regular, path, prefix, base, scoped)?;
+    selected_text(s, dir, base, take, policy)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(s),table_view::<S>(out))==captured::<S>(*old(s),scoped)))]
+fn capture<S: Workspace>(s: &mut S, scoped: bool) -> ResultOf<S, Sources> {
+    let root = s.root()?;
+    let mut files = Sources::new();
+    let mut seen = Names::new();
+    let mut last = None;
+    let mut paths = inventory(s, scoped)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(files);
+        vstd::assert_maps_equal!(files.deep_view(),Table::empty());
+        vstd::assert_sets_equal!(seen.deep_view(),Set::<Text>::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant captured::<S>(*old(s),scoped)==gathered::<S>(*s,root,cached::<S>(last),seen.deep_view(),files.deep_view(),S::paths(&paths),scoped),
+        decreases S::paths(&paths).len(),
+    ))]
+    loop {
+        let Some(path) = S::next(&mut paths) else {
+            return Ok(files);
+        };
+        if let Some(text) = visit(s, &root, &mut last, &mut seen, path.as_str(), scoped)? {
+            S::store(&mut files, path, text);
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -367,31 +500,24 @@ pub mod runtime {
             Ok(text)
         }
     }
-    fn capture(scoped: bool) -> Result<Sources> {
-        let root = File::open(".")?;
-        let mut files = Sources::new();
-        let mut seen = BTreeSet::new();
-        let mut last = None;
-        for path in inventory(&mut Native, scoped)? {
-            let (prefix, base) = split::<Native>(&path);
-            refresh(&mut Native, &root, prefix, &mut last)?;
-            let Some((_, Some(dir))) = &last else {
-                continue;
-            };
-            let Some(regular) = inspect(&mut Native, dir, base)? else {
-                continue;
-            };
-            let (take, policy) = admit::<Native>(&mut seen, regular, &path, prefix, base, scoped)?;
-            if let Some(text) = selected_text(&mut Native, dir, base, take, policy)? {
-                files.insert(path, text);
-            }
+    impl Workspace for Native {
+        // verus-boundary 121c600f064399aa286b27550666fb7643815d9613165bb2a6fc5d524a330bf6 Open the current workspace root before the Git request.
+        fn root(&mut self) -> Result<File> {
+            Ok(File::open(".")?)
         }
-        Ok(files)
+        // verus-boundary 6fb275a43586ab405c70d6c543040f978db4cd39350270a97e319635373c7fc3 Consume one path from the original ordered Git inventory iterator.
+        fn next(it: &mut Self::Paths) -> Option<String> {
+            it.next()
+        }
+        // verus-boundary ccead89a2001f88ef4f570da3294d364d8b19b7bec6c45d3c11fff40db2b8542 Retain the original path and byte-preserving UTF-8 text in the native ordered table.
+        fn store(files: &mut Sources, p: String, text: String) {
+            files.insert(p, text);
+        }
     }
 
     pub(crate) fn workspace(args: &[OsString]) -> Result<Value> {
         let targets = match args {
-            [] => return read(capture(false)?),
+            [] => return read(capture(&mut Native, false)?),
             [flag, names] if flag == "--targets" => names.to_str().ok_or("invalid targets")?,
             _ => return Err("usage: report-utility-workspace [--targets MODULES]".into()),
         };
@@ -399,7 +525,7 @@ pub mod runtime {
         if roots.is_empty() {
             return Err("no targets".into());
         }
-        let mut files = capture(true)?;
+        let mut files = capture(&mut Native, true)?;
         let mut paths = BTreeMap::new();
         for path in files.keys() {
             let module = path
@@ -725,6 +851,105 @@ pub mod runtime {
                     }
                     assert_eq!(s.calls, ["open 0 path", "metadata 1", "read 1"][..count]);
                 }
+            }
+        }
+        impl Workspace for Mock {
+            fn root(&mut self) -> Result<usize> {
+                self.calls.push("root".into());
+                if self.fail == Some("root") {
+                    return Err("root failed".into());
+                }
+                Ok(0)
+            }
+            fn next(it: &mut Self::Paths) -> Option<String> {
+                it.next()
+            }
+            fn store(files: &mut Sources, p: String, text: String) {
+                Native::store(files, p, text)
+            }
+        }
+        fn checkout(paths: &[&str]) -> Mock {
+            Mock {
+                paths: paths.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            }
+        }
+        #[test]
+        fn capture_retains_only_selected_text_and_reads_meta_in_inventory_order() {
+            let mut s = checkout(&[
+                "D5/A.lean",
+                "D5/B.txt",
+                "D5/gone",
+                "Meta/FILEMAP.a.toml",
+                "Reg/X.lean",
+                "absent/a",
+                "absent/b",
+            ]);
+            assert_eq!(
+                capture(&mut s, true).unwrap(),
+                Sources::from([
+                    ("D5/A.lean".into(), "text\r\n".into()),
+                    ("Reg/X.lean".into(), "text\r\n".into())
+                ])
+            );
+            assert_eq!(
+                s.calls,
+                [
+                    "root",
+                    "git false D5 Trureturing.lean :(glob)Meta/* Reg",
+                    "dir 0 D5",
+                    "stat 1 A.lean",
+                    "open 1 A.lean",
+                    "metadata 2",
+                    "read 2",
+                    "stat 1 B.txt",
+                    "stat 1 gone",
+                    "dir 0 Meta",
+                    "stat 1 FILEMAP.a.toml",
+                    "open 1 FILEMAP.a.toml",
+                    "metadata 2",
+                    "read 2",
+                    "dir 0 Reg",
+                    "stat 1 X.lean",
+                    "open 1 X.lean",
+                    "metadata 2",
+                    "read 2",
+                    "dir 0 absent"
+                ]
+            );
+        }
+        #[test]
+        fn capture_opens_root_before_inventory_and_preserves_the_first_io_failure() {
+            for (stage, n, msg) in [
+                ("root", 1, "root failed"),
+                ("git", 2, "index unavailable"),
+                ("read", 7, "read failed"),
+            ] {
+                let mut s = checkout(&["Meta/FILEMAP.a.toml", "broken/A"]);
+                s.fail = Some(stage);
+                assert_eq!(capture(&mut s, false).unwrap_err().to_string(), msg);
+                assert_eq!(s.calls.len(), n);
+            }
+        }
+        #[test]
+        fn capture_rejects_unselected_duplicates_and_nonfiles_before_later_errors() {
+            for (names, error) in [
+                (
+                    &["D5/Unused", "D5/unused", "broken/Z"][..],
+                    "unsafe or duplicate workspace path: D5/unused",
+                ),
+                (
+                    &["Meta/link", "broken/Z"],
+                    "unsafe or duplicate workspace path: Meta/link",
+                ),
+            ] {
+                let mut s = checkout(names);
+                assert_eq!(capture(&mut s, false).unwrap_err().to_string(), error);
+                assert!(
+                    !s.calls
+                        .iter()
+                        .any(|c| c.starts_with("open ") || c == "dir 0 broken")
+                );
             }
         }
     }
