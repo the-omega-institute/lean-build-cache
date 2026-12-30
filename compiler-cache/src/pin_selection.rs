@@ -957,6 +957,114 @@ fn exact_release<T: Release, F: FnOnce(&str) -> Result<Option<T>, T::Error>>(
     index_release(rows, tag)
 }
 
+const CANDIDATE: &str = "candidate-index.json";
+const RECEIPT: &str = "published.json";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Promotion:Release {
+fn upload<'a>(m:&'a Catalog<Self>,name:&str)->(r:Result<Option<&'a Self>,Self::Error>) ensures r==Self::metadata(m,name@);
+fn evidence(&self,tag:&str)->(r:Result<Vec<u8>,Self::Error>) ensures r==self.serialized(tag@);
+fn matches(&self,data:&[u8])->(r:bool) ensures r==self.verified(data@);
+fn different(tag:&str)->(r:Self::Error) ensures r==Self::unbound(tag@);
+spec fn metadata(m:&Catalog<Self>,name:Seq<char>)->Result<Option<&Self>,Self::Error>;
+spec fn serialized(&self,tag:Seq<char>)->Result<Vec<u8>,Self::Error>;
+spec fn verified(&self,data:Seq<u8>)->bool;
+spec fn unbound(tag:Seq<char>)->Self::Error;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Promotion: Release {
+    fn upload<'a>(m: &'a Catalog<Self>, name: &str) -> Result<Option<&'a Self>, Self::Error>;
+    fn evidence(&self, tag: &str) -> Result<Vec<u8>, Self::Error>;
+    fn matches(&self, data: &[u8]) -> bool;
+    fn different(tag: &str) -> Self::Error;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn promotion<'a,T:Promotion>(tag:Seq<char>,source:&str,assets:&'a Catalog<T>,marker:Option<&str>,report:bool,name:Seq<char>)->Result<Option<&'a T>,T::Error>{
+    match T::metadata(assets,name){
+        Err(e)=>Err(e),
+        Ok(None)=>match T::metadata(assets,CANDIDATE@){Err(e)=>Err(e),_=>Ok(None)},
+        Ok(Some(index))=>{
+            let label=if report{"verified-report-index".spec_bytes()}else{"verified-compiler-index".spec_bytes()};
+            let required=!(marker matches Some(id) && id.spec_bytes()==source.spec_bytes()) && index.data("label"@)!=label;
+            if !required && !report{Ok(Some(index))}
+            else{match T::metadata(assets,RECEIPT@){
+                Err(e)=>Err(e),
+                Ok(None)=>if required{Ok(None)}else{Ok(Some(index))},
+                Ok(Some(receipt))=>match index.serialized(tag){
+                    Err(e)=>Err(e),
+                    Ok(b)=>if receipt.verified(b@){Ok(Some(index))}else{Err(T::unbound(tag))},
+                },
+            }}
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r==promotion(tag@,source,assets,marker,report,name@),
+))]
+fn admitted_index<'a, T: Promotion>(
+    tag: &str,
+    source: &str,
+    assets: &'a Catalog<T>,
+    marker: Option<&str>,
+    report: bool,
+    name: &str,
+) -> Result<Option<&'a T>, T::Error> {
+    let Some(index) = T::upload(assets, name)? else {
+        T::upload(assets, CANDIDATE)?;
+        return Ok(None);
+    };
+    let mark = match marker {
+        Some(s) => Some(s.as_bytes()),
+        None => None,
+    };
+    let required = needs_receipt(mark, source.as_bytes(), index.raw("label"), report);
+    // A supplied report receipt is binding even for a labeled index.
+    if check_receipt(report, required) {
+        let valid = if let Some(receipt) = T::upload(assets, RECEIPT)? {
+            let evidence = index.evidence(tag)?;
+            Some(receipt.matches(evidence.as_slice()))
+        } else {
+            None
+        };
+        match receipt_status(required, valid) {
+            Admission::Reject => return Err(T::different(tag)),
+            Admission::Skip => return Ok(None),
+            Admission::Accept => (),
+        }
+    }
+    Ok(Some(index))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires forall|row:&T| #[trigger] read.requires((row,)),
+    ensures match promotion(tag@,source,assets,marker,report,name@){
+        Err(e)=>r==Err(e),
+        Ok(None)=>r==Ok(None),
+        Ok(Some(index))=>match r{
+            Err(e)=>read.ensures((index,),Err(e)),
+            Ok(Some(v))=>read.ensures((index,),Ok(v)),
+            Ok(None)=>false,
+        },
+    }
+))]
+fn promoted_index<T: Promotion, F: FnOnce(&T) -> Result<T, T::Error>>(
+    tag: &str,
+    source: &str,
+    assets: &Catalog<T>,
+    marker: Option<&str>,
+    report: bool,
+    name: &str,
+    read: F,
+) -> Result<Option<T>, T::Error> {
+    let Some(index) = admitted_index(tag, source, assets, marker, report, name)? else {
+        return Ok(None);
+    };
+    Ok(Some(read(index)?))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -969,9 +1077,7 @@ pub(crate) mod runtime {
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
 
-    const CANDIDATE: &str = "candidate-index.json";
     const LAYOUT: &str = "publication-layout.json";
-    const RECEIPT: &str = "published.json";
 
     type Rows = BTreeMap<String, Value>;
 
@@ -1149,7 +1255,27 @@ pub(crate) mod runtime {
         }
     }
 
-    // Report receipts, when present, bind the index even after the label is set.
+    impl super::Promotion for Value {
+        // verus-boundary c86729744eb326be717571ee389e67183126ed5c73efe8e147860710773ac6e5 Forward exact-key lookup and the existing upload metadata validation.
+        fn upload<'a>(m: &'a Catalog<Self>, name: &str) -> Result<Option<&'a Self>, Self::Error> {
+            uploaded(m, name)
+        }
+        // verus-boundary e7b75932774f8f39fe4f9e6c36c3bb448c4db31d7ff2479e6cf04b4a283a68a2 Encode the original digest and version fields with serde_json, preserving encoding errors.
+        fn evidence(&self, tag: &str) -> Result<Vec<u8>, Self::Error> {
+            Ok(serde_json::to_vec(
+                &json!({"index_digest": self["digest"], "version": tag}),
+            )?)
+        }
+        // verus-boundary 895c920b8c8d48bf17ab718155fc4d9ef05152f508260927c8baaf6198810b06 Use the existing length and SHA-256 check on the receipt evidence bytes.
+        fn matches(&self, data: &[u8]) -> bool {
+            authentic(self, data)
+        }
+        // verus-boundary 08c08e42f0badcc23cfd3900ae6165671229c51cf496f21910ae6cd7c1982ae2 Format the original promotion mismatch diagnostic.
+        fn different(tag: &str) -> Self::Error {
+            format!("promotion differs from its index for {tag}").into()
+        }
+    }
+    // verus-boundary ee964ce909eabba2845745f5f808848cdaf44c221e9b5cca652b09ffa636b6bf Supply INDEX_ASSET and bind the selected row to read_asset with the original reader.
     pub(crate) fn promoted_index(
         reads: &impl Reads,
         tag: &str,
@@ -1158,33 +1284,9 @@ pub(crate) mod runtime {
         marker: Option<&str>,
         report: bool,
     ) -> PinResult<Option<Value>> {
-        let Some(index) = uploaded(assets, INDEX_ASSET)? else {
-            uploaded(assets, CANDIDATE)?;
-            return Ok(None);
-        };
-        let required = needs_receipt(
-            marker.map(str::as_bytes),
-            source.as_bytes(),
-            bytes(&index["label"]),
-            report,
-        );
-        if check_receipt(report, required) {
-            let valid = if let Some(receipt) = uploaded(assets, RECEIPT)? {
-                let evidence =
-                    serde_json::to_vec(&json!({"index_digest": index["digest"], "version": tag}))?;
-                Some(authentic(receipt, &evidence))
-            } else {
-                None
-            };
-            match receipt_status(required, valid) {
-                Admission::Reject => {
-                    return Err(format!("promotion differs from its index for {tag}").into());
-                }
-                Admission::Skip => return Ok(None),
-                Admission::Accept => (),
-            }
-        }
-        Ok(Some(read_asset(reads, index)?))
+        super::promoted_index(tag, source, assets, marker, report, INDEX_ASSET, |index| {
+            read_asset(reads, index)
+        })
     }
 
     // verus-boundary ab901e660c7865018bf5e5f45a43fe3ab0cff3724dc21dbfe47aeb01ef516abb Project the four catalog slots and bind the single selected document download to read_pending.
@@ -1899,6 +2001,104 @@ pub(crate) mod runtime {
                     .unwrap_err()
                     .to_string(),
                 format!("duplicate Release asset name for {name}")
+            );
+            assert!(mock.0.borrow().is_empty());
+        }
+
+        #[test]
+        fn report_receipts_bind_marked_and_labeled_indexes_before_reading_bytes() {
+            let name = format!("lean-modules-{OLD}");
+            let mut index = row(INDEX_ASSET, 42, b"{}");
+            let bad = row(RECEIPT, 3, b"wrong");
+            let none = Mock(RefCell::new(VecDeque::new()));
+            for marker in [None, Some(OLD)] {
+                index["label"] = if marker.is_some() {
+                    Value::Null
+                } else {
+                    json!("verified-report-index")
+                };
+                let mut assets = Rows::from([
+                    (INDEX_ASSET.to_owned(), index.clone()),
+                    (RECEIPT.to_owned(), bad.clone()),
+                ]);
+                assert_eq!(
+                    promoted_index(&none, &name, OLD, &assets, marker, true)
+                        .unwrap_err()
+                        .to_string(),
+                    format!("promotion differs from its index for {name}")
+                );
+                assets.remove(RECEIPT);
+                let mock = Mock(RefCell::new([Asset(42, b"{}".to_vec())].into()));
+                assert_eq!(
+                    promoted_index(&mock, &name, OLD, &assets, marker, true).unwrap(),
+                    Some(json!({}))
+                );
+                assert!(mock.0.borrow().is_empty());
+            }
+            index["label"] = json!("verified-compiler-index");
+            let mut assets = Rows::from([
+                (INDEX_ASSET.to_owned(), index),
+                (RECEIPT.to_owned(), json!({})),
+            ]);
+            let mock = Mock(RefCell::new([Asset(42, b"{}".to_vec())].into()));
+            assert_eq!(
+                promoted_index(&mock, &name, OLD, &assets, None, false).unwrap(),
+                Some(json!({}))
+            );
+            assert!(mock.0.borrow().is_empty());
+            assets.insert(INDEX_ASSET.to_owned(), row(INDEX_ASSET, 42, b"{}"));
+            assert_eq!(
+                promoted_index(&none, &name, OLD, &assets, Some(OLD), true)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid Release metadata for published.json"
+            );
+        }
+
+        #[test]
+        fn missing_index_checks_candidate_and_unmarked_release_waits_for_bound_receipt() {
+            let name = format!("lean-modules-{TIP}");
+            let none = Mock(RefCell::new(VecDeque::new()));
+            let mut assets = Rows::from([
+                (CANDIDATE.to_owned(), json!({})),
+                (INDEX_ASSET.to_owned(), json!({})),
+            ]);
+            assert_eq!(
+                promoted_index(&none, &name, TIP, &assets, None, false)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid Release metadata for index.json"
+            );
+            assets.remove(INDEX_ASSET);
+            assert_eq!(
+                promoted_index(&none, &name, TIP, &assets, None, false)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid Release metadata for candidate-index.json"
+            );
+            let index = row(INDEX_ASSET, 4, b"{}");
+            let evidence = format!(
+                "{{\"index_digest\":{},\"version\":\"lean-modules-{TIP}\"}}",
+                index["digest"]
+            );
+            assets.insert(INDEX_ASSET.into(), index);
+            assert_eq!(
+                promoted_index(&none, &name, TIP, &assets, Some(OLD), false).unwrap(),
+                None
+            );
+            assets.insert(RECEIPT.into(), row(RECEIPT, 7, evidence.as_bytes()));
+            let mock = Mock(RefCell::new(
+                [Asset(4, b"{}".to_vec()), Asset(4, b"[]".to_vec())].into(),
+            ));
+            assert_eq!(
+                promoted_index(&mock, &name, TIP, &assets, Some(OLD), false).unwrap(),
+                Some(json!({}))
+            );
+            assert_eq!(
+                promoted_index(&mock, &name, TIP, &assets, None, true)
+                    .unwrap_err()
+                    .to_string(),
+                "Release asset index.json differs from its digest or size"
             );
             assert!(mock.0.borrow().is_empty());
         }
