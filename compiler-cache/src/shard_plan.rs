@@ -631,6 +631,258 @@ fn estimates<T: Measurements>(req: &Request) -> Check<Sizes> {
     }
 }
 
+enum History<'a> {
+    Owner(&'a str),
+    Index(&'a BTreeMap<String, Previous>),
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Layout = Map<Name,Seq<Name>>;
+
+spec fn published(history:&History,prefix:Name)->bool {
+    match history {
+        History::Owner(owner)=>owner@==prefix,
+        History::Index(rows)=>exists|k:String|#[trigger] rows@.contains_key(k) && k@==prefix,
+    }
+}
+
+spec fn direct_parent(name:Name,prefix:Name)->bool {
+    &&& prefix.len()<name.len()
+    &&& name.take(prefix.len() as int)==prefix
+    &&& name[prefix.len() as int]=='.'
+    &&& forall|j:int|prefix.len()<j<name.len() ==> #[trigger] name[j]!='.'
+}
+
+spec fn appended(rows:Layout,key:Name,name:Name)->Layout {
+    let prior=if rows.contains_key(key) {rows[key]}else{Seq::empty()};
+    rows.insert(key,prior.push(name))
+}
+
+trait Namespaces:Measurements {
+    spec fn parent_of(name:Name)->Option<Name>;
+    fn parent(name:&str)->(out:Option<&str>)
+        ensures match out {
+            Some(prefix)=>Self::parent_of(name@)==Some(prefix@) && direct_parent(name@,prefix@),
+            None=>Self::parent_of(name@)==None && !name@.contains('.'),
+        };
+    fn indexed(rows:&BTreeMap<String,Previous>,prefix:&str)->(yes:bool)
+        ensures yes==published(&History::Index(rows),prefix@);
+    fn append(groups:&mut Groups,prefix:&str,name:&String)
+        ensures final(groups).deep_view()==appended(old(groups).deep_view(),prefix@,name@);
+}
+
+spec fn owned(groups:Layout)->bool {
+    forall|k:Name|#[trigger] groups.contains_key(k) ==> {
+        &&& groups[k].len()>0
+        &&& forall|i:int|0<=i<groups[k].len() ==> under(k,#[trigger] groups[k][i])
+    }
+}
+
+proof fn add_owner(groups:Layout,k:Name,name:Name)
+    requires owned(groups),under(k,name)
+    ensures owned(appended(groups,k,name))
+{
+    let rows=appended(groups,k,name);
+    assert forall|p:Name|#[trigger] rows.contains_key(p) implies {
+        &&& rows[p].len()>0
+        &&& forall|i:int|0<=i<rows[p].len() ==> under(p,#[trigger] rows[p][i])
+    } by {
+        if k==p {
+            assert forall|i:int|0<=i<rows[p].len() implies under(p,#[trigger] rows[p][i]) by {
+                if i+1==rows[p].len() { assert(rows[p][i]==name); }
+                else { assert(groups.contains_key(p));assert(rows[p][i]==groups[p][i]); }
+            }
+        } else { assert(groups.contains_key(p)); }
+    }
+}
+
+spec fn starting_prefix<T:Namespaces>(past:&History,name:Name)->Name
+    decreases name.len()
+{
+    if published(past,name) {name} else {
+        match T::parent_of(name) {
+            None=>name,
+            Some(prefix)=>if prefix.len()<name.len() {starting_prefix::<T>(past,prefix)}else{name},
+        }
+    }
+}
+spec fn seeded<T:Namespaces>(items:Entries<u64>,previous:&History,groups:Layout)
+    ->Layout decreases items.len()
+{
+    if items.len()==0 {groups}
+    else {
+        let name=items[0].0@;
+        seeded::<T>(items.drop_first(),previous,appended(groups,starting_prefix::<T>(previous,name),name))
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Namespaces: Measurements {
+    fn parent(name: &str) -> Option<&str>;
+    fn indexed(rows: &BTreeMap<String, Previous>, prefix: &str) -> bool;
+    fn append(groups: &mut Groups, prefix: &str, name: &String);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out=>ensures
+    out@==starting_prefix::<T>(past,name@), out@.len()<=name@.len(),
+    out@==name@.take(out@.len() as int),
+    out@.len()<name@.len() ==> name@[out@.len() as int]=='.',
+    published(past,out@) || !out@.contains('.'),
+))]
+fn prefix_for<'a, T: Namespaces>(name: &'a str, past: &History) -> &'a str {
+    let mut prefix = name;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant prefix@.len()<=name@.len(),
+            prefix@==name@.take(prefix@.len() as int),
+            prefix@.len()<name@.len() ==> name@[prefix@.len() as int]=='.',
+            starting_prefix::<T>(past,prefix@)==starting_prefix::<T>(past,name@),
+        decreases prefix@.len(),
+    ))]
+    loop {
+        let known = match past {
+            History::Owner(owner) => *owner == prefix,
+            History::Index(rows) => T::indexed(rows, prefix),
+        };
+        if known {
+            return prefix;
+        }
+        let Some(parent) = T::parent(prefix) else { return prefix };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(prefix@[parent@.len() as int]==name@[parent@.len() as int]);
+            vstd::assert_seqs_equal!(parent@,name@.take(parent@.len() as int));
+        }
+        prefix = parent;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out.deep_view()==seeded::<T>(T::entries(sizes),past,Map::empty()),owned(out.deep_view()),
+))]
+fn initial_groups<T: Namespaces>(sizes: &Sizes, past: &History) -> Groups {
+    let mut groups = Groups::new();
+    let mut rows = T::iter(sizes);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(groups);
+        vstd::assert_maps_equal!(groups.deep_view(),Layout::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant owned(groups.deep_view()),seeded::<T>(rows.remaining(),past,groups.deep_view())==
+            seeded::<T>(T::entries(sizes),past,Map::empty()),
+        decreases rows.remaining().len(),
+    ))]
+    loop {
+        let Some((name, _)) = rows.next() else { return groups };
+        let prefix = prefix_for::<T>(name, past);
+        #[cfg(verus_keep_ghost)]
+        proof! { add_owner(groups.deep_view(),prefix@,name@); }
+        T::append(&mut groups, prefix, name);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn under(prefix:Name,name:Name)->bool {
+    prefix.len()<=name.len() && prefix==name.take(prefix.len() as int) &&
+        (prefix.len()==name.len() || name[prefix.len() as int]=='.')
+}
+spec fn branch(prefix:Name,name:Name,child:Name)->bool {
+    &&& prefix.len()<child.len()
+    &&& under(child,name)
+    &&& forall|j:int|prefix.len()<j<child.len() ==> #[trigger] name[j]!='.'
+}
+
+trait Branches:Namespaces {
+    spec fn direct(prefix:Name,name:Name)->Name;
+    fn child(prefix:&str,name:&str)->(out:String)
+        requires under(prefix@,name@),prefix@!=name@
+        ensures out@==Self::direct(prefix@,name@), branch(prefix@,name@,out@);
+    fn add(groups:&mut Groups,child:String,name:String)
+        ensures final(groups).deep_view()==appended(old(groups).deep_view(),child@,name@);
+}
+
+spec fn divided<T:Branches>(prefix:Name,names:Seq<String>,groups:Layout,keep:Seq<String>)
+    -> (Layout,Seq<String>) decreases names.len()
+{
+    if names.len()==0 {(groups,keep)}
+    else if names[0]@==prefix {divided::<T>(prefix,names.drop_first(),groups,keep.push(names[0]))}
+    else {
+        let child=T::direct(prefix,names[0]@);
+        divided::<T>(prefix,names.drop_first(),appended(groups,child,names[0]@),keep)
+    }
+}
+
+spec fn descendant_rows(prefix:Name,groups:Layout)->bool {
+    forall|k:Name|#[trigger] groups.contains_key(k) ==> {
+        &&& groups[k].len()>0
+        &&& k.len()>prefix.len()
+        &&& forall|i:int|0<=i<groups[k].len() ==> branch(prefix,#[trigger] groups[k][i],k)
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Branches: Namespaces {
+    fn child(prefix: &str, name: &str) -> String;
+    fn add(groups: &mut Groups, child: String, name: String);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires forall|i:int|0<=i<names.len() ==> under(prefix@,(#[trigger] names@[i])@),
+    ensures (out.0.deep_view(),out.1@)==divided::<T>(prefix@,names@,Map::empty(),Seq::empty()),
+        descendant_rows(prefix@,out.0.deep_view()),
+        forall|i:int|0<=i<out.1.len() ==> (#[trigger] out.1@[i])@==prefix@,
+))]
+fn divide<T: Branches>(prefix: &str, names: Vec<String>) -> (Groups, Vec<String>) {
+    let mut branches = Groups::new();
+    let mut keep = Vec::new();
+    let mut it = names.into_iter();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(branches);
+        vstd::assert_maps_equal!(branches.deep_view(),Layout::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            forall|i:int|0<=i<it.remaining().len() ==> under(prefix@,(#[trigger] it.remaining()[i])@),
+            divided::<T>(prefix@,it.remaining(),branches.deep_view(),keep@)==
+                divided::<T>(prefix@,names@,Map::empty(),Seq::empty()),
+            descendant_rows(prefix@,branches.deep_view()),
+            forall|i:int|0<=i<keep.len() ==> (#[trigger] keep@[i])@==prefix@,
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some(name) = it.next() else { return (branches, keep) };
+        if name.as_str() == prefix {
+            keep.push(name);
+        } else {
+            let child = T::child(prefix, &name);
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<Layout> = verus_exec_expr!(Ghost(branches.deep_view()));
+            T::add(&mut branches, child, name);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let rows=branches.deep_view();
+                assert forall|k:Name| #[trigger] rows.contains_key(k) implies {
+                    &&& rows[k].len()>0
+                    &&& k.len()>prefix@.len()
+                    &&& forall|i:int|0<=i<rows[k].len() ==> branch(prefix@,#[trigger] rows[k][i],k)
+                } by {
+                    if k==child@ {
+                        assert forall|i:int|0<=i<rows[k].len() implies branch(prefix@,#[trigger] rows[k][i],k) by {
+                            if i+1==rows[k].len() {assert(rows[k][i]==name@);}
+                            else {assert(before@.contains_key(k));assert(rows[k][i]==before@[k][i]);}
+                        }
+                    } else {assert(before@.contains_key(k));}
+                }
+            }
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -807,41 +1059,92 @@ pub mod runtime {
         assert_eq!(estimates::<Native>(&req), Ok(Sizes::from([("A.B".to_owned(),712650)])));
     }
 
-    fn partition(sizes: &Sizes, capacity: u64, previous: impl Fn(&str) -> bool) -> Result<Groups> {
-        let mut initial = Groups::new();
-        for name in sizes.keys() {
-            let mut prefix = name.as_str();
-            while !previous(prefix) {
-                let Some((parent, _)) = prefix.rsplit_once('.') else {
-                    break;
-                };
-                prefix = parent;
-            }
-            initial
-                .entry(prefix.to_owned())
-                .or_default()
-                .push(name.clone());
+    impl Namespaces for Native {
+        // verus-boundary cb99849b8c327fe18468e45b2c6fcad4504a06da8aa0c275eb171fa8046796a3 Borrow the portion before the last literal dot using str::rsplit_once.
+        fn parent(name: &str) -> Option<&str> {
+            name.rsplit_once('.').map(|(parent, _)| parent)
         }
+
+        // verus-boundary 2e6bc71369c3a8c0464f05eb29b5971ad67c152da750d53991d507c048e3a762 Query the previous native map with a borrowed namespace key.
+        fn indexed(rows: &BTreeMap<String, Previous>, prefix: &str) -> bool {
+            rows.contains_key(prefix)
+        }
+
+        // verus-boundary 12b672079f8f63ddd9d14d0bbf68a12da8e3e006daadef1cc600494196191544 Copy one key and append one member to a native ordered map entry.
+        fn append(groups: &mut Groups, prefix: &str, name: &String) {
+            groups.entry(prefix.to_owned()).or_default().push(name.clone());
+        }
+    }
+
+    #[test]
+    fn initial_layout_uses_the_nearest_previous_namespace_or_the_first_segment() {
+        let request = estimate_request(json!({}), json!({
+            "A":{"members":[],"bytes":8}, "A.B":{"members":[],"bytes":5},
+            "A.B.C":{"members":[],"bytes":3}, "A.B.C.D":{"members":[],"bytes":1},
+            "Other":{"members":[],"bytes":2}
+        }), Value::Null);
+        let sizes = ["A.B.C.D", "A.Beta.X", "A.B.C", "B.D.C", "B", "B.C", "A.B.X", "A.B.C.E"]
+            .map(|s| (s.to_owned(), 1));
+        let groups = initial_groups::<Native>(&Sizes::from(sizes), &History::Index(&request.previous));
+        assert_eq!(groups.len(), 5);
+        assert_eq!(groups["A"], ["A.Beta.X"]);
+        assert_eq!(groups["A.B"], ["A.B.X"]);
+        assert_eq!(groups["A.B.C"], ["A.B.C", "A.B.C.E"]);
+        assert_eq!(groups["A.B.C.D"], ["A.B.C.D"]);
+        assert_eq!(groups["B"], ["B", "B.C", "B.D.C"]);
+    }
+
+    #[test]
+    fn initial_layout_checks_exact_owner_and_does_not_match_partial_segments() {
+        let names = ["A.A.B", "A.A", "A.Aa", "A", "AB.A", "X.Y"];
+        let sizes = Sizes::from(names.map(|s| (s.to_owned(), 1)));
+        let groups = initial_groups::<Native>(&sizes, &History::Owner("A.A"));
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups["A.A"], ["A.A", "A.A.B"]);
+        assert_eq!(groups["A"], ["A", "A.Aa"]);
+        assert_eq!(groups["AB"], ["AB.A"]);
+        assert_eq!(groups["X"], ["X.Y"]);
+        assert!(initial_groups::<Native>(&Sizes::new(), &History::Owner("A")).is_empty());
+    }
+
+    impl Branches for Native {
+        // verus-boundary 56e3ee0e6af2f22e43d186bded61f51c8456e9c343711181585b8a7defb7a386 Slice at the proven dot after the prefix and use the native first-delimiter split to form the immediate child.
+        fn child(prefix: &str, name: &str) -> String {
+            let rest = &name[prefix.len() + 1..];
+            let child = rest.split_once('.').map_or(rest, |(part, _)| part);
+            format!("{prefix}.{child}")
+        }
+
+        // verus-boundary 0bb75fb4f02db6b167b3dc7041cc2aa297cee10dae187a893d6e4a2db92d33a9 Move the child key and module into the native ordered map entry preserving insertion order.
+        fn add(groups: &mut Groups, child: String, name: String) {
+            groups.entry(child).or_default().push(name);
+        }
+    }
+
+    #[test]
+    fn division_keeps_the_exact_prefix_and_separates_only_direct_children() {
+        let names = ["A.B.Z", "A", "A.B", "A.B.C.D", "A.C", "A.Beta", "A.C.D"];
+        let (children, retained) = divide::<Native>("A", names.map(str::to_owned).to_vec());
+        assert_eq!(retained, ["A"]);
+        assert_eq!(children.len(), 3);
+        assert_eq!(children["A.B"], ["A.B.Z", "A.B", "A.B.C.D"]);
+        assert_eq!(children["A.C"], ["A.C", "A.C.D"]);
+        assert_eq!(children["A.Beta"], ["A.Beta"]);
+        let (next, retained) = divide::<Native>("A.B", children["A.B"].clone());
+        assert_eq!(retained, ["A.B"]);
+        assert_eq!(next["A.B.C"], ["A.B.C.D"]);
+        assert_eq!(next["A.B.Z"], ["A.B.Z"]);
+    }
+
+    fn partition(sizes: &Sizes, capacity: u64, previous: History) -> Result<Groups> {
+        let initial = initial_groups::<Native>(sizes, &previous);
         // Separate the heaviest children until the remainder fits its old prefix.
         let mut pending: Vec<_> = initial.into_iter().collect();
         let mut groups = Groups::new();
         while let Some((prefix, names)) = pending.pop() {
             let mut bytes = weight::<Native>(sizes, &names)?;
             let (key, mut retained) = if split_required(names.len(), bytes, capacity) {
-                let mut branches = Groups::new();
-                let mut keep = Vec::new();
-                for name in names {
-                    if name == prefix {
-                        keep.push(name);
-                        continue;
-                    }
-                    let rest = &name[prefix.len() + 1..];
-                    let child = rest.split_once('.').map_or(rest, |(part, _)| part);
-                    branches
-                        .entry(format!("{prefix}.{child}"))
-                        .or_default()
-                        .push(name);
-                }
+                let (branches, mut keep) = divide::<Native>(&prefix, names);
                 let mut ranked = Vec::new();
                 for (child, branch) in branches {
                     ranked.push((Reverse(weight::<Native>(sizes, &branch)?), child, branch));
@@ -882,9 +1185,7 @@ pub mod runtime {
             total = total.checked_add(*bytes).ok_or("measured size overflow")?;
         }
         // The archive header can be the sole reason a shard exceeds capacity.
-        let groups = partition(&sizes, measured_limit(capacity, total), |prefix| {
-            prefix == parent
-        })?;
+        let groups = partition(&sizes, measured_limit(capacity, total), History::Owner(parent))?;
         let count = sizes.len();
         for members in groups.values() {
             if !smaller_group(members.len(), count)
@@ -922,9 +1223,7 @@ pub mod runtime {
         let groups = match req.groups.take() {
             Some(g) => g,
             None if report => return Err("missing compiler groups".into()),
-            None => partition(&sizes, req.capacity, |prefix| {
-                req.previous.contains_key(prefix)
-            })?,
+            None => partition(&sizes, req.capacity, History::Index(&req.previous))?,
         };
         if !req.confirmed.iter().all(|g| groups.contains_key(g)) {
             return Err("unknown confirmed group".into());
@@ -990,7 +1289,7 @@ pub mod runtime {
                 return Err("duplicate cold member".into());
             }
         }
-        Ok(json!(partition(&sizes, capacity, |prefix| prefix == owner)?))
+        Ok(json!(partition(&sizes, capacity, History::Owner(owner))?))
     }
 
     pub(crate) fn bind_report(request: Value) -> Result<Value> {
