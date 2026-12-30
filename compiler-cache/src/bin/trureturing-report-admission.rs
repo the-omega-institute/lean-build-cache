@@ -3238,6 +3238,103 @@ where
     )
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Download:Publication+Input<(),Error=Self::Fault>+Input<Unpacked,Error=Self::Fault>+Input<Observations,Error=Self::Fault>{
+    spec fn index_record(id:u64)->Self::Message;
+    fn index_message(id:u64)->(m:Self::Message) ensures m==Self::index_record(id);
+}
+
+spec fn downloaded<I:Download,O:Output<Record=I::Message,Error=I::Fault>>(
+    io:I,output:O,req:Query<I>,assets:Map<Seq<char>,Asset<I::Raw>>,version:Seq<char>,size:u64,sha:Seq<u8>)->(I,O,Check<I,()>)
+    where CatalogIndex<I>:Document<I::File,I::Fault>
+{
+    match received::<(),I>(io) {
+        (a,Err(e))=>(a,output,Err(e)),
+        (a,Ok(()))=>match a.opened(req.work,"report-index.json"@){
+            (b,Err(e))=>(b,output,Err(e)),
+            (b,Ok(file))=>match verified_index::<_,CatalogIndex<I>>(file,size,sha){
+                Err(e)=>(b,output,Err(e)),
+                Ok(report)=>archive_exchange(b,output,req,assets,version,report),
+            },
+        },
+    }
+}
+spec fn index_exchange<I:Download,O:Output<Record=I::Message,Error=I::Fault>>(
+    io:I,output:O,req:Query<I>,assets:Map<Seq<char>,Asset<I::Raw>>,version:Seq<char>)->(I,O,Check<I,()>)
+    where CatalogIndex<I>:Document<I::File,I::Fault>
+{
+    match index_candidate(assets){
+        Err(e)=>(io,output,Err(I::Fields::fallback(e@))),
+        Ok(raw)=>match raw.upload(){
+            Err(e)=>(io,output,Err(e)),
+            Ok(index)=>if !upload_valid(index,134217728u64){
+                (io,output,Err(I::Fields::message("invalid report release asset metadata"@)))
+            } else {
+                match sent(output,I::index_record(index.id)){
+                    (next,Err(e))=>(io,next,Err(e)),
+                    (next,Ok(()))=>downloaded(io,next,req,assets,version,index.size,index.digest.bytes().skip("sha256:".spec_bytes().len() as int)),
+                }
+            },
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Download:
+    Publication
+    + Input<(), Error = Self::Fault>
+    + Input<Unpacked, Error = Self::Fault>
+    + Input<Observations, Error = Self::Fault>
+{
+    fn index_message(id: u64) -> Self::Message;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<I: BufRead> Download for I {
+    // verus-boundary 9cd8da9408e9301b9b4bc96e58935b861338615992896197667994bebebebfde Encode the supplied numeric id under the original index_asset key.
+    fn index_message(id: u64) -> Value {
+        json!({"index_asset":id})
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),*final(output),r)==index_exchange(*old(io),*old(output),*req,assets.entries(),version@)
+))]
+fn request_index<
+    'a,
+    I: Download,
+    O: Output<Record = I::Message, Error = I::Fault>,
+    M: AssetTable<'a, I::Raw>,
+>(
+    io: &mut I,
+    output: &mut O,
+    req: &Query<I>,
+    assets: &M,
+    version: &str,
+) -> Check<I, ()>
+where
+    I::Raw: 'a,
+    CatalogIndex<I>: Document<I::File, I::Fault>,
+{
+    let raw = match index_upload(assets) {
+        Err(e) => return Err(I::Fields::unsupported(e)),
+        Ok(v) => v,
+    };
+    let index = raw.deserialize_upload()?;
+    let sha = match index.sha256(MAX_METADATA) {
+        Err(e) => return Err(I::Fields::error(e)),
+        Ok(digest) => digest,
+    };
+    send(output, I::index_message(index.id))?;
+    // Only open the index after the caller has confirmed the completed download.
+    receive::<(), _>(io)?;
+    let file = io.open_file(&req.work, "report-index.json")?;
+    let report: CatalogIndex<I> = read_index(file, index.size, sha)?;
+    request_archive(io, output, req, assets, version, &report)
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: JsonRequest = receive(input)?;
@@ -3248,16 +3345,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let reference = receive(input)?;
     let assets: Assets<'_> =
         release_assets(&release, &reference, &version, &request.compiler.source)?;
-    let index = index_upload(&assets).map_err(Unsupported)?;
-    let index = index.deserialize_upload()?;
-    let index_sha = index.sha256(MAX_METADATA)?;
-    send(output, json!({"index_asset": index.id}))?;
-
-    // The next observation is sent after the index download has completed.
-    receive::<(), _>(input)?;
-    let index_file = regular(location(&request.work, Path::new("report-index.json")))?;
-    let report: JsonIndex = read_index(index_file, index.size, index_sha)?;
-    request_archive(input, output, &request, &assets, &version, &report)
+    request_index(input, output, &request, &assets, &version)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -5369,5 +5457,67 @@ mod admission_tests {
         assert_eq!(input.position(), 5);
         let expected = json!({"archive_asset":12,"unpack":{"sha256":sha,"bytes":17,"manifest_path":"shard-members.json","manifest_max_bytes":134217728}});
         assert_eq!(output, format!("{expected}\n").as_bytes());
+    }
+
+    #[test]
+    fn index_request_requires_the_verified_asset_before_output_or_acknowledgement() {
+        let (req, _) = paired_indices();
+        let mut input = std::io::Cursor::new(b"null\n");
+        let mut output = vec![];
+        for (name, size, fallback) in [("other", 17, true), ("index.json", 134217729, false)] {
+            let raw:Asset<UploadMap>=serde_json::from_value(json!({"name":name,"label":"verified-report-index",
+                "size":size,"id":13,"state":"uploaded","digest":format!("sha256:{}","1".repeat(64))})).unwrap();
+            let table: Assets<'_> = BTreeMap::from([(raw.name.as_str(), &raw)]);
+            let e = request_index(&mut input, &mut output, &req, &table, "v-report").unwrap_err();
+            assert_eq!(e.is::<Unsupported>(), fallback);
+            if !fallback {
+                assert_eq!(e.to_string(), "invalid report release asset metadata");
+            }
+            assert!(output.is_empty());
+            assert_eq!(input.position(), 0);
+        }
+    }
+
+    #[test]
+    fn index_request_flush_precedes_null_acknowledgement_and_work_file_authentication() {
+        let (mut req, _) = paired_indices();
+        let base = std::env::temp_dir().join(format!("admission-index-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        req.work = base.clone();
+        let data = b"null";
+        let raw:Asset<UploadMap>=serde_json::from_value(json!({"name":"index.json","label":"verified-report-index",
+            "size":4,"id":13,"state":"uploaded","digest":format!("sha256:{:x}",Sha256::digest(data))})).unwrap();
+        let table: Assets<'_> = BTreeMap::from([(raw.name.as_str(), &raw)]);
+        let mut input = std::io::Cursor::new(b"null\nnext");
+        let mut short = &mut [0u8; 2][..];
+        let e = request_index(&mut input, &mut short, &req, &table, "v-report").unwrap_err();
+        assert_eq!(
+            e.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert_eq!(input.position(), 0);
+        let run = |body: &str| {
+            let mut input = std::io::Cursor::new(format!("{body}\nnext"));
+            let mut out = vec![];
+            let err = request_index(&mut input, &mut out, &req, &table, "v-report").unwrap_err();
+            assert_eq!(out, b"{\"index_asset\":13}\n");
+            assert_eq!(input.position(), body.len() as u64 + 1);
+            err
+        };
+        assert!(run("{}").is::<serde_json::Error>());
+        assert_eq!(
+            run("null").downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        let path = base.join("report-index.json");
+        fs::write(&path, b"null\n").unwrap();
+        assert_eq!(
+            run("null").to_string(),
+            "report asset length differs from the publication"
+        );
+        fs::write(&path, data).unwrap();
+        assert!(run("null").to_string().contains("struct Index"));
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(base).unwrap();
     }
 }
