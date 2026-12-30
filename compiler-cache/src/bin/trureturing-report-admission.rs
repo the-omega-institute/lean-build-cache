@@ -37,9 +37,7 @@ use vstd::string::StringSliceAdditionalSpecFns;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const FORMAT: &str = "stratalint-raw-lean-report-v4";
 const SCHEMA: &str = "lean-module-shards-v1";
-#[cfg(not(verus_keep_ghost))]
 const MANIFEST: &str = "shard-members.json";
-#[cfg(not(verus_keep_ghost))]
 const MAX_METADATA: u64 = 128 * 1024 * 1024;
 
 #[cfg(not(verus_keep_ghost))]
@@ -3141,6 +3139,105 @@ fn accept_staged<
     inspect(io, output, dir, root, module, source, owned)
 }
 
+type CatalogIndex<I> = Index<<I as Publication>::Table, <I as Publication>::Fields>;
+type Query<I> = Request<
+    <I as Inspector>::Path,
+    <I as Publication>::Table,
+    <I as Publication>::Fields,
+    ReleaseLookup,
+>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Publication:Staging{
+    type Table:for<'b> Targets<'b,Self::Fields>;
+    type Fields:ArchiveFields<Error=Self::Fault>+'static;
+    type Raw:UploadFields<Error=Self::Fault>;
+    spec fn archive_record(id:u64,bytes:u64,sha:Seq<char>,manifest:Seq<char>,limit:u64)->Self::Message;
+    fn archive_message(id:u64,bytes:u64,sha:&str,manifest:&str,limit:u64)->(m:Self::Message)
+        ensures m==Self::archive_record(id,bytes,sha@,manifest@,limit);
+}
+
+spec fn archive_exchange<I:Publication+Input<Unpacked,Error=I::Fault>+Input<Observations,Error=I::Fault>,O:Output<Record=I::Message,Error=I::Fault>>(
+    io:I,output:O,req:Query<I>,assets:Map<Seq<char>,Asset<I::Raw>>,version:Seq<char>,report:CatalogIndex<I>)->(I,O,Check<I,()>) {
+    match paired_result(&req,&report,version) {
+        Err(e)=>(io,output,Err(e)),
+        Ok(shard)=>match shard_candidate(assets,shard,version){
+            Err(e)=>(io,output,Err(I::Fields::fallback(e@))),
+            Ok(asset)=>match descriptor(&shard.archive,asset){
+                Err(e)=>(io,output,Err(e)),
+                Ok((id,bytes,sha))=>match sent(output,I::archive_record(id,bytes,sha@,"shard-members.json"@,134217728u64)){
+                    (out,Err(e))=>(io,out,Err(e)),
+                    (out,Ok(()))=>staging_result(io,out,req.work,req.root,req.module@,req.source@,shard.members@,bytes,sha@),
+                },
+            },
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Publication: Staging {
+    type Table: for<'b> Targets<'b, Self::Fields>;
+    type Fields: ArchiveFields<Error = Self::Fault> + 'static;
+    type Raw: UploadFields<Error = Self::Fault>;
+    fn archive_message(id: u64, bytes: u64, sha: &str, manifest: &str, limit: u64)
+    -> Self::Message;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<I: BufRead> Publication for I {
+    type Table = BTreeMap<String, Target<JsonFields>>;
+    type Fields = JsonFields;
+    type Raw = UploadMap;
+    // verus-boundary 0a2cab81f18f98ed3205500f65942b0278f34d8c58ee616c69e27be1ef7c2da7 Encode the original archive_asset and nested unpack fields with the supplied id, length, digest, manifest and limit.
+    fn archive_message(id: u64, bytes: u64, sha: &str, manifest: &str, limit: u64) -> Value {
+        json!({"archive_asset":id,"unpack":{"sha256":sha,"bytes":bytes,"manifest_path":manifest,"manifest_max_bytes":limit}})
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),*final(output),r)==archive_exchange(*old(io),*old(output),*req,assets.entries(),version@,*report)
+))]
+fn request_archive<
+    'a,
+    I: Publication + Input<Unpacked, Error = I::Fault> + Input<Observations, Error = I::Fault>,
+    O: Output<Record = I::Message, Error = I::Fault>,
+    M: AssetTable<'a, I::Raw>,
+>(
+    io: &mut I,
+    output: &mut O,
+    req: &Query<I>,
+    assets: &M,
+    version: &str,
+    report: &CatalogIndex<I>,
+) -> Check<I, ()>
+where
+    I::Raw: 'a,
+{
+    let shard = paired_shard(req, report, version)?;
+    let asset = match shard_upload(assets, &shard, version) {
+        Err(e) => return Err(I::Fields::unsupported(e)),
+        Ok(v) => v,
+    };
+    let (id, bytes, sha) = archive_descriptor(&shard.archive, asset)?;
+    send(
+        output,
+        I::archive_message(id, bytes, sha, MANIFEST, MAX_METADATA),
+    )?;
+    accept_staged(
+        io,
+        output,
+        &req.work,
+        &req.root,
+        req.module.as_str(),
+        req.source.as_str(),
+        &shard.members,
+        bytes,
+        sha,
+    )
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: JsonRequest = receive(input)?;
@@ -3160,28 +3257,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     receive::<(), _>(input)?;
     let index_file = regular(location(&request.work, Path::new("report-index.json")))?;
     let report: JsonIndex = read_index(index_file, index.size, index_sha)?;
-    let shard = paired_shard(&request, &report, &version)?;
-    let asset = shard_upload(&assets, &shard, &version).map_err(Unsupported)?;
-    let (asset_id, bytes, sha) = archive_descriptor(&shard.archive, asset)?;
-    send(
-        output,
-        json!({"archive_asset": asset_id, "unpack": {
-            "sha256": sha, "bytes": bytes, "manifest_path": MANIFEST,
-            "manifest_max_bytes": MAX_METADATA,
-        }}),
-    )?;
-
-    accept_staged(
-        input,
-        output,
-        &request.work,
-        &request.root,
-        &request.module,
-        &request.source,
-        &shard.members,
-        bytes,
-        sha,
-    )
+    request_archive(input, output, &request, &assets, &version, &report)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -5228,5 +5304,70 @@ mod admission_tests {
             fs::remove_file(manifest).unwrap();
             fs::remove_dir(root).unwrap();
         });
+    }
+
+    #[test]
+    fn archive_exchange_checks_owner_before_metadata_and_sends_no_partial_request() {
+        let (req, mut report) = paired_indices();
+        let raw: Asset<UploadMap> =
+            serde_json::from_value(json!({"name":"tool-report","id":false})).unwrap();
+        let table: Assets<'_> = BTreeMap::from([(raw.name.as_str(), &raw)]);
+        let failure = |r: &JsonIndex| {
+            let mut input = std::io::Cursor::new(b"unread\n");
+            let mut output = vec![];
+            let error =
+                request_archive(&mut input, &mut output, &req, &table, "v-report", r).unwrap_err();
+            assert!(output.is_empty());
+            assert_eq!(input.position(), 0);
+            (error.is::<Unsupported>(), error.to_string())
+        };
+        assert_eq!(
+            failure(&report),
+            (
+                true,
+                "report shard uses a separate publication owner".into()
+            )
+        );
+        let row = report.shards.get_mut("p").unwrap();
+        row["version"] = json!("v-report");
+        assert_eq!(
+            failure(&report),
+            (false, "invalid report shard digest".into())
+        );
+        report.shards.get_mut("p").unwrap()["sha256"] = json!("a".repeat(64));
+        assert_eq!(
+            failure(&report),
+            (
+                false,
+                raw.upload.deserialize_upload().err().unwrap().to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn archive_exchange_writes_the_full_descriptor_before_reading_unpack() {
+        let (req, mut report) = paired_indices();
+        let row = report.shards.get_mut("p").unwrap();
+        row["version"] = json!("v-report");
+        let sha = "a".repeat(64);
+        row["sha256"] = json!(sha);
+        let asset:Asset<UploadMap>=serde_json::from_value(json!({"name":"tool-report","id":12,"size":17,"state":"uploaded","digest":format!("sha256:{sha}")})).unwrap();
+        let table: Assets<'_> = BTreeMap::from([(asset.name.as_str(), &asset)]);
+        let mut input = std::io::Cursor::new(b"null\nnext");
+        let mut output = &mut [0u8; 2][..];
+        let e = request_archive(&mut input, &mut output, &req, &table, "v-report", &report)
+            .unwrap_err();
+        assert_eq!(
+            e.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert_eq!(input.position(), 0);
+        let mut output = vec![];
+        let e = request_archive(&mut input, &mut output, &req, &table, "v-report", &report)
+            .unwrap_err();
+        assert!(e.is::<serde_json::Error>());
+        assert_eq!(input.position(), 5);
+        let expected = json!({"archive_asset":12,"unpack":{"sha256":sha,"bytes":17,"manifest_path":"shard-members.json","manifest_max_bytes":134217728}});
+        assert_eq!(output, format!("{expected}\n").as_bytes());
     }
 }
