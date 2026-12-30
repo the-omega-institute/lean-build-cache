@@ -141,6 +141,10 @@ pub(crate) mod runtime {
     trait PendingValue: Sized {
         type Fault;
         type Rows;
+        spec fn worker_json(saved:usize)->Self;
+        spec fn layout_json(lane:usize,assigned:Seq<Name>,pending:Seq<Name>,shards:Self,complete:Map<Name,Self>,splits:&BTreeMap<String,Self>)->Self;
+        fn worker_result(saved:usize)->(r:Self) ensures r==Self::worker_json(saved);
+        fn layout_result(lane:usize,assigned:&Vec<&String>,pending:&Vec<&String>,shards:&Self,complete:&Self::Rows,splits:&BTreeMap<String,Self>)->(r:Self) ensures r==Self::layout_json(lane,assigned.deep_view(),pending.deep_view(),*shards,Self::table(complete),splits);
         spec fn with_lane(&self,lane:usize,assigned:Seq<Name>)->Self;
         spec fn empty_list()->Self;
         fn set_lane(&mut self,lane:usize,assigned:&Vec<&String>)->(r:()) ensures *final(self)==old(self).with_lane(lane,assigned.deep_view());
@@ -344,6 +348,15 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn worker_result(saved: usize) -> Self;
+        fn layout_result(
+            lane: usize,
+            assigned: &Vec<&String>,
+            pending: &Vec<&String>,
+            shards: &Self,
+            complete: &Self::Rows,
+            splits: &BTreeMap<String, Self>,
+        ) -> Self;
         fn set_lane(&mut self, lane: usize, assigned: &Vec<&String>) -> ();
         fn empty_order() -> Self;
         fn remove_group(remaining: &mut Self::Rows, key: &String) -> ();
@@ -430,6 +443,21 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary 9d3c0d8a25efa19ec64618d8cd251dff7eff520af4dc2656e602e92ec1e86925 Encode the worker response with zero compiled modules and the supplied physical shard count.
+        fn worker_result(saved: usize) -> Self {
+            json!({"compiled_modules":0,"saved_shards":saved})
+        }
+        // verus-boundary 3004b985c52b54ff829483d19675ed2dc9709881ffe9e8b9612af2feaf6c09b3 Encode the six supplied layout fields with serde_json in the original wire format.
+        fn layout_result(
+            lane: usize,
+            assigned: &Vec<&String>,
+            pending: &Vec<&String>,
+            shards: &Self,
+            complete: &Self::Rows,
+            splits: &BTreeMap<String, Self>,
+        ) -> Self {
+            json!({"lane":lane,"assigned":assigned,"pending":pending,"shards":shards,"complete":complete,"splits":splits})
+        }
         // verus-boundary 9105bbc675242f3aa38720cac756ddd5a976092ac3804225375b53f7db0c4b68 Serialize the assigned string references into the existing lane array at the validated lane index.
         fn set_lane(&mut self, lane: usize, assigned: &Vec<&String>) -> () {
             self["lanes"][lane] = json!(assigned);
@@ -869,6 +897,7 @@ pub(crate) mod runtime {
     type Selected=BTreeMap<String,(String,String)>;
     enum Observation<V:PendingValue> {
         Plan(Seq<u8>,Checked<V,(String,V)>),
+        Checked(V,Seq<u8>,Checked<V,V>),
         Inventory(V,Checked<V,V>),
         Select(V,V,Seq<V>,V,Seq<V>,Checked<V,Selected>),
         Receipts(V,Selected,V,Seq<V>,Checked<V,V>),
@@ -3281,52 +3310,241 @@ pub(crate) mod runtime {
         Ok(saved)
     }
 
+    type LaneInput<V> = (String, V, usize, Vec<String>, <V as PendingValue>::Rows, V);
+    type LaneReady<V> = (V, BTreeMap<String, V>, <V as PendingValue>::Rows);
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Lane<V:PendingValue>:Checkout<V>{
+        spec fn as_text(arg:&Self::Arg)->Option<&str>;
+        spec fn parsed_lane(s:Name)->Checked<V,usize>;
+        fn arg_text(arg:&Self::Arg)->(s:Option<&str>) ensures s==Self::as_text(arg);
+        fn parse_index(s:&str)->(r:Checked<V,usize>) ensures r==Self::parsed_lane(s@);
+        fn read_checked(&mut self,plan:&V,path:&Self::Arg)->(r:Checked<V,V>)
+            ensures final(self).log()==old(self).log().push(Observation::Checked(*plan,Self::raw(path),r));
+    }
+
+    spec fn read_lane<V:PendingValue,C:Lane<V>>(args:Seq<C::Arg>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        out:Checked<V,LaneInput<V>>)->bool {
+        let i=prefix.len() as int;
+        &&& prefix.is_prefix_of(log)
+        &&& if args.len()!=3 {
+            log==prefix && out==Err(V::message("usage: compiler-lane-layout PLAN LANE RECEIPTS"@))
+        } else {
+            i<log.len() && match log[i] {
+                Observation::Plan(path,loaded)=>path==C::raw(&args[0]) && match loaded {
+                    Err(e)=>log.len()==i+1 && out==Err(e),
+                    Ok((source,p))=>match C::as_text(&args[1]){
+                        None=>log.len()==i+1 && out==Err(V::message("invalid compiler lane"@)),
+                        Some(text)=>match C::parsed_lane(text@) {
+                            Err(e)=>log.len()==i+1 && out==Err(e),
+                            Ok(index)=>match lane_scope(&p,index){
+                                Err(e)=>log.len()==i+1 && out==Err(e),
+                                Ok((groups,scope))=>log.len()==i+2 && match log[i+1] {
+                                    Observation::Checked(q,file,r)=>q==p && file==C::raw(&args[2]) && match r {
+                                        Err(e)=>out==Err(e),
+                                        Ok(v)=>out matches Ok((s,plan,l,xs,rows,checked)) &&
+                                            s==source && plan==p && l==index && xs.deep_view()==groups && V::table(&rows)==scope && checked==v,
+                                    },
+                                    _=>false,
+                                }
+                            }
+                        }
+                    }
+                },
+                _=>false,
+            }
+        }
+    }
+    }
+
     #[cfg(not(verus_keep_ghost))]
-    fn lane_layout(args: &[OsString], run: bool) -> Result<Value> {
-        let [path, lane, receipts] = args else {
-            return Err("usage: compiler-lane-layout PLAN LANE RECEIPTS".into());
+    trait Lane<V: PendingValue>: Checkout<V> {
+        fn arg_text(arg: &Self::Arg) -> Option<&str>;
+        fn parse_index(s: &str) -> Checked<V, usize>;
+        fn read_checked(&mut self, plan: &V, path: &Self::Arg) -> Checked<V, V>;
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Lane<Value> for Published {
+        // verus-boundary 1f106409759e508e808a0d0dd25620f341babb419fc610d5505b1fa8f5a079f6 Borrow the OS argument as Unicode via OsStr::to_str, leaving invalid input handling to lane_input.
+        fn arg_text(arg: &OsString) -> Option<&str> {
+            arg.to_str()
+        }
+        // verus-boundary 0843b8e1f2295f08ebe51228bf945c27929c0bfebab6140905f7a55bc994c09a Forward Rust's str::parse::<usize> result and native parse error without a range policy.
+        fn parse_index(s: &str) -> Result<usize> {
+            Ok(s.parse::<usize>()?)
+        }
+        // verus-boundary a11eeb0d72ff0d80fb907de250fc96b07dca25039ec89c7462746101d37c32d1 Read the receipt file, deserialize JSON and forward compiler_receipts::checked for the supplied plan.
+        fn read_checked(&mut self, plan: &Value, path: &OsString) -> Result<Value> {
+            crate::compiler_receipts::runtime::checked(
+                plan,
+                &serde_json::from_slice(&std::fs::read(path)?)?,
+            )
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        read_lane::<V,C>(args@,old(io).log(),final(io).log(),out),
+        out.is_ok()==>args.len()==3,
+    ))]
+    fn lane_input<V: PendingValue, C: Lane<V>>(
+        args: &[C::Arg],
+        io: &mut C,
+    ) -> Checked<V, LaneInput<V>> {
+        if args.len() != 3 {
+            return Err(V::error("usage: compiler-lane-layout PLAN LANE RECEIPTS"));
+        }
+        let (source, plan) = io.checked(&args[0])?;
+        let Some(text) = C::arg_text(&args[1]) else {
+            return Err(V::error("invalid compiler lane"));
         };
-        let (source, mut plan) = checked_compiler_plan(path)?;
-        let lane = lane
-            .to_str()
-            .ok_or("invalid compiler lane")?
-            .parse::<usize>()?;
-        let (groups, scoped) = assigned_groups(&plan, lane)?;
-        let checked = crate::compiler_receipts::runtime::checked(
-            &plan,
-            &serde_json::from_slice(&std::fs::read(receipts)?)?,
-        )?;
-        let coherent = plan["compiler_dag"]["coherent"] == true;
-        let selected = checked_selection(&checked, coherent)?;
-        let all = std::mem::replace(&mut plan["shards"], Value::Object(scoped));
-        let (splits, complete) = recover(&mut plan, coherent.then_some(&selected), &mut Published)?;
-        let assigned = lane_children(&splits, &groups)?;
-        let pending = pending_children(&plan, coherent, &complete, &assigned)?;
-        verify_checkout(&source)?;
+        let lane = C::parse_index(text)?;
+        let (groups, scope) = assigned_groups(&plan, lane)?;
+        let checked = io.read_checked(&plan, &args[2])?;
+        Ok((source, plan, lane, groups, scope, checked))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn lane_recovery<V:for<'a> Entries<'a>>(plan:&V,scope:V::Rows,checked:&V,coherent:bool,prefix:Seq<Observation<V>>,
+        log:Seq<Observation<V>>,end:&V,out:Checked<V,LaneReady<V>>)->bool {
+        match chosen(checked,coherent) {
+            Err(e)=>*plan==*end && log==prefix && out==Err(e),
+            Ok(m)=>exists|selection:Selected| selection.deep_view()==m &&
+                recovered_lane(plan,scope,coherent,&selection,prefix,log,end,out),
+        }
+    }
+
+    spec fn recovered_lane<V:for<'a> Entries<'a>>(plan:&V,scope:V::Rows,coherent:bool,selection:&Selected,prefix:Seq<Observation<V>>,
+        log:Seq<Observation<V>>,end:&V,out:Checked<V,LaneReady<V>>)->bool {
+        let scoped=plan.set_json("shards"@,V::from_table(V::table(&scope)));
+        let selected=if coherent {Some(selection)}else{None};
+        match out{
+            Err(e)=>recovery(&scoped,selected,prefix,log,end,Err(e)),
+            Ok((all,splits,complete))=>all==*plan.at("shards"@) && recovery(&scoped,selected,prefix,log,end,Ok((splits,complete))),
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        lane_recovery(old(plan),scope,checked,coherent,old(io).log(),final(io).log(),final(plan),out),
+    ))]
+    fn recover_lane<V: for<'a> Entries<'a>, C: Recovery<V>>(
+        plan: &mut V,
+        scope: V::Rows,
+        checked: &V,
+        coherent: bool,
+        io: &mut C,
+    ) -> Checked<V, LaneReady<V>> {
+        let selected = checked_selection(checked, coherent)?;
+        let all = plan.replace_shards(V::into_value(scope));
+        let (splits, complete) = recover(plan, if coherent { Some(&selected) } else { None }, io)?;
+        Ok((all, splits, complete))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn lane_result<V:for<'a> Entries<'a>,I:Publication<V>>(source:&String,plan:&V,all:V,groups:Seq<Name>,lane:usize,checked:&V,arg:&I::Arg,
+        coherent:bool,splits:&BTreeMap<String,V>,complete:Map<Name,V>,run:bool,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,V>)->bool {
+        match assigned_children(splits,groups,Seq::empty()) {
+            Err(e)=>log==prefix && before==after && out==Err(e),
+            Ok(assigned)=>match missing_children(plan,coherent,complete,assigned,Seq::empty()) {
+                Err(e)=>log==prefix && before==after && out==Err(e),
+                Ok(pending)=> (out matches Err(e) && before==after && log==prefix.push(Observation::Verify(source@,Err(e))))
+                || (log==prefix.push(Observation::Verify(source@,Ok(()))) &&
+                    if !run {
+                        before==after && out==Ok(V::layout_json(lane,assigned,pending,*plan.at("shards"@),complete,splits))
+                    } else {
+                        match checked_worker(plan,coherent,assigned.len() as usize,complete.len() as usize,pending.len() as usize){
+                            Err(e)=>before==after && out==Err(e),
+                            Ok(())=>match out{
+                                Err(e)=>publication::<V,I>(plan,all,groups,source,checked,lane,arg,assigned,pending,before,after,Err(e)),
+                                Ok(v)=>exists|n:usize| v==V::worker_json(n) && #[trigger] publication::<V,I>(plan,all,groups,source,checked,lane,arg,assigned,pending,before,after,Ok(n)),
+                            },
+                        }
+                    })
+            }
+        }
+    }
+
+    spec fn lane_execution<V:for<'a> Entries<'a>,I:Publication<V>>(source:&String,plan:&V,lane:usize,groups:Seq<Name>,scope:V::Rows,checked:&V,
+        arg:&I::Arg,run:bool,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,V>)->bool {
+        let coherent=plan.at("compiler_dag"@).at("coherent"@).equal_json(&V::flag(true));
+        (out matches Err(e) && before==after && exists|end:V| #[trigger] lane_recovery(plan,scope,checked,coherent,prefix,log,&end,Err(e)))
+        || exists|end:V,seen:Seq<Observation<V>>,all:V,splits:BTreeMap<String,V>,complete:V::Rows|
+            #[trigger] lane_recovery(plan,scope,checked,coherent,prefix,seen,&end,Ok((all,splits,complete))) &&
+            lane_result::<V,I>(source,&end,all,groups,lane,checked,arg,coherent,&splits,V::table(&complete),run,seen,log,before,after,out)
+    }
+
+    spec fn laid_out<V:for<'a> Entries<'a>,C:Lane<V>,I:Publication<V,Arg=C::Arg>>(args:Seq<C::Arg>,run:bool,
+        prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,before:PublishedSteps<V,I>,after:PublishedSteps<V,I>,out:Checked<V,V>)->bool {
+        (out matches Err(e) && before==after && read_lane::<V,C>(args,prefix,log,Err(e)))
+        || (args.len()==3 && exists|source:String,plan:V,lane:usize,groups:Vec<String>,scope:V::Rows,checked:V,seen:Seq<Observation<V>>|
+            #[trigger] read_lane::<V,C>(args,prefix,seen,Ok((source,plan,lane,groups,scope,checked))) &&
+            lane_execution::<V,I>(&source,&plan,lane,groups.deep_view(),scope,&checked,&args[1],run,seen,log,before,after,out))
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        lane_result::<V,I>(source,&plan,all,groups.deep_view(),lane,checked,arg,coherent,splits,V::table(complete),run,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
+    ))]
+    fn finish_lane<V: for<'a> Entries<'a>, C: Lane<V>, I: Publication<V, Arg = C::Arg>>(
+        source: &String,
+        plan: V,
+        all: V,
+        groups: &Vec<String>,
+        lane: usize,
+        checked: &V,
+        arg: &C::Arg,
+        coherent: bool,
+        splits: &BTreeMap<String, V>,
+        complete: &V::Rows,
+        run: bool,
+        io: &mut C,
+        publisher: &mut I,
+    ) -> Checked<V, V> {
+        let assigned = lane_children(splits, groups)?;
+        let pending = pending_children(&plan, coherent, complete, &assigned)?;
+        io.verify(source.as_str())?;
         if run {
             check_worker_layout(
                 &plan,
                 coherent,
                 assigned.len(),
-                complete.len(),
+                V::length(complete),
                 pending.len(),
             )?;
             let saved = publish_lane(
-                plan,
-                all,
-                &groups,
-                &source,
-                &checked,
-                lane,
-                &args[1],
-                &assigned,
-                &pending,
-                &mut Published,
+                plan, all, groups, source, checked, lane, arg, &assigned, &pending, publisher,
             )?;
-            return Ok(json!({"compiled_modules":0,"saved_shards":saved}));
+            return Ok(V::worker_result(saved));
         }
-        Ok(
-            json!({"lane":lane,"assigned":assigned,"pending":pending,"shards":plan["shards"],"complete":complete,"splits":splits}),
+        Ok(V::layout_result(
+            lane,
+            &assigned,
+            &pending,
+            plan.field("shards"),
+            complete,
+            splits,
+        ))
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        laid_out::<V,C,I>(args@,run,old(io).log(),final(io).log(),old(publisher).steps(),final(publisher).steps(),out),
+    ))]
+    fn lane_layout<V: for<'a> Entries<'a>, C: Lane<V>, I: Publication<V, Arg = C::Arg>>(
+        args: &[C::Arg],
+        run: bool,
+        io: &mut C,
+        publisher: &mut I,
+    ) -> Checked<V, V> {
+        let (source, mut plan, lane, groups, scope, checked) = lane_input(args, io)?;
+        let coherent = plan.field("compiler_dag").field("coherent").is_true();
+        let (all, splits, complete) = recover_lane(&mut plan, scope, &checked, coherent, io)?;
+        finish_lane(
+            &source, plan, all, &groups, lane, &checked, &args[1], coherent, &splits, &complete,
+            run, io, publisher,
         )
     }
 
@@ -4319,15 +4537,21 @@ pub(crate) mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary e6f9c74ac44bf2e9fcd5dde6bc7abc92cbdba4f780d6da648195b972248c9a18 Pass the original OS arguments to lane_layout in layout-only mode and convert the verified write_result status to ExitCode.
+    // verus-boundary 06218b87f70567c316d24d54413e713c522732c83fc9324061aa723744e06db0 Pass native OS arguments to lane_layout in layout-only mode and convert the verified write_result status into ExitCode.
     pub fn lane_command(args: &[OsString]) -> ExitCode {
-        ExitCode::from(write_result(lane_layout(args, false), &mut ()))
+        ExitCode::from(write_result(
+            lane_layout(args, false, &mut Published, &mut Published),
+            &mut (),
+        ))
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary ef72af7102c196bcbfbfc16db49682768545800fabbbd8188185930610d71663 Pass the original OS arguments to lane_layout in worker mode and convert the verified write_result status to ExitCode.
+    // verus-boundary 056df1b4c2adc6b78a5bf878f1a49b39fbf6dc7fe402c72fc41efee7873fcef1 Pass native OS arguments to lane_layout in worker mode and convert the verified write_result status into ExitCode.
     pub fn worker_command(args: &[OsString]) -> ExitCode {
-        ExitCode::from(write_result(lane_layout(args, true), &mut ()))
+        ExitCode::from(write_result(
+            lane_layout(args, true, &mut Published, &mut Published),
+            &mut (),
+        ))
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -4390,6 +4614,8 @@ pub(crate) mod runtime {
                 lane_layout(
                     &[path.clone(), lane.to_string().into(), receipts.clone()],
                     true,
+                    &mut Published,
+                    &mut Published,
                 )?;
             } else {
                 let directory = Path::new(path)
@@ -5125,6 +5351,7 @@ pub(crate) mod runtime {
         }
 
         enum Step {
+            Checked(Result<Value>),
             Plan(Result<Value>),
             Inventory(Result<Value>),
             Select(Result<Selected>),
@@ -5353,6 +5580,153 @@ pub(crate) mod runtime {
                 assert!(io.0.is_empty());
                 assert_eq!(err.to_string(), reason);
             }
+        }
+
+        impl Lane<Value> for Script {
+            fn arg_text(arg: &OsString) -> Option<&str> {
+                Published::arg_text(arg)
+            }
+            fn parse_index(s: &str) -> Result<usize> {
+                Published::parse_index(s)
+            }
+            fn read_checked(&mut self, plan: &Value, path: &OsString) -> Result<Value> {
+                assert_eq!(path, "receipts");
+                assert!(plan.get("source_only").is_none());
+                let Some(Step::Checked(r)) = self.0.pop_front() else {
+                    panic!("unexpected receipt check")
+                };
+                r
+            }
+        }
+        fn layout(
+            args: &[&str],
+            run: bool,
+            steps: Vec<Step>,
+            worker: Vec<WorkerStep>,
+        ) -> Result<Value> {
+            let mut io = Script(steps.into());
+            let mut publisher = WorkerScript(worker.into());
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            let result = lane_layout(&args, run, &mut io, &mut publisher);
+            assert!(io.0.is_empty() && publisher.0.is_empty());
+            result
+        }
+
+        #[test]
+        fn lane_layout_checks_plan_before_lane_then_checks_receipts_before_recovery() {
+            use Step::*;
+            let plan = || {
+                Plan(Ok(
+                    json!({"lanes":[["x"],[],["y"]],"shards":{"x":{}},"compiler_dag":{"coherent":true}}),
+                ))
+            };
+            assert_eq!(
+                layout(&[], true, vec![], vec![]).unwrap_err().to_string(),
+                "usage: compiler-lane-layout PLAN LANE RECEIPTS"
+            );
+            for (id, steps, expected) in [
+                ("?", vec![Plan(Err("bad plan".into()))], "bad plan"),
+                ("?", vec![plan()], "invalid digit found in string"),
+                ("1", vec![plan()], "invalid compiler lane"),
+                ("2", vec![plan()], "unknown assigned shard"),
+                ("3", vec![plan()], "unknown compiler lane"),
+                (
+                    "0",
+                    vec![plan(), Checked(Err("bad JSON".into()))],
+                    "bad JSON",
+                ),
+                (
+                    "0",
+                    vec![plan(), Checked(Ok(json!([])))],
+                    "expected compiler map",
+                ),
+            ] {
+                assert_eq!(
+                    layout(&["plan", id, "receipts"], true, steps, vec![])
+                        .unwrap_err()
+                        .to_string(),
+                    expected
+                );
+            }
+        }
+
+        fn lane_steps(ready: &Value, read: Value) -> Vec<Step> {
+            use Step::*;
+            let shards = json!({"left":{"members":["A"]},"right":{"members":["B"]}});
+            let p = json!({"lanes":[["left","right"]],"compiler_dag":{"coherent":true},"shards":shards,"inherited":{}});
+            vec![
+                Plan(Ok(p)),
+                Checked(Ok(json!({"unit":{"cache_id":"cache","sha256":"receipt"}}))),
+                Assemble(shards.clone(), Ok(ready.clone())),
+                Load(ready.clone(), Ok(Splits::new())),
+                Expand(shards.clone(), Splits::new(), shards.clone(), Ok(())),
+                Assemble(shards, Ok(ready.clone())),
+                Read(ready.clone(), Ok(read)),
+            ]
+        }
+
+        #[test]
+        fn lane_layout_stops_on_missing_receipts_and_checks_source_before_publishing() {
+            use Step::*;
+            let args = &["plan", "0", "receipts"];
+            let ready = json!({"left":{"members":["A"],"assembly":"a"},"right":{"members":["B"],"assembly":"b"}});
+            let left = json!({"left":ready["left"]});
+            assert_eq!(
+                layout(args, true, lane_steps(&left, json!({})), vec![])
+                    .unwrap_err()
+                    .to_string(),
+                "missing receipts for compiler shard right"
+            );
+            let mut changed = lane_steps(&ready, left.clone());
+            changed.push(Verify(Err("checkout changed".into())));
+            assert_eq!(
+                layout(args, true, changed, vec![]).unwrap_err().to_string(),
+                "checkout changed"
+            );
+            let mut query = lane_steps(&ready, left.clone());
+            query.push(Verify(Ok(())));
+            assert_eq!(
+                layout(args, false, query, vec![]).unwrap(),
+                json!({"lane":0,"assigned":["left","right"],"pending":["right"],"shards":ready,"complete":left,"splits":{}})
+            );
+        }
+
+        #[test]
+        fn lane_worker_skips_full_hits_and_authorizes_only_after_layout_checks() {
+            use Step::*;
+            let args = &["plan", "0", "receipts"];
+            let ready = json!({"left":{"members":["A"],"assembly":"a"},"right":{"members":["B"],"assembly":"b"}});
+            let mut hit = lane_steps(&ready, ready.clone());
+            hit.push(Verify(Ok(())));
+            assert_eq!(
+                layout(args, true, hit, vec![]).unwrap(),
+                json!({"compiled_modules":0,"saved_shards":0})
+            );
+            let mut duplicate = lane_steps(&ready, json!({}));
+            let Plan(Ok(p)) = &mut duplicate[0] else {
+                unreachable!()
+            };
+            p["lanes"] = json!([["left", "right"], ["right"]]);
+            duplicate.push(Verify(Ok(())));
+            assert_eq!(
+                layout(args, true, duplicate, vec![])
+                    .unwrap_err()
+                    .to_string(),
+                "invalid coherent compiler lane"
+            );
+            let mut cold = lane_steps(&ready, json!({}));
+            cold.push(Verify(Ok(())));
+            assert_eq!(
+                layout(
+                    args,
+                    true,
+                    cold,
+                    vec![WorkerStep::Authorize(Err("denied".into()))]
+                )
+                .unwrap_err()
+                .to_string(),
+                "denied"
+            );
         }
 
         fn selection() -> Selected {
