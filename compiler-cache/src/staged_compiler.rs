@@ -219,7 +219,7 @@ spec fn generation(tag:Seq<u8>)->bool{
         hex_of_length(tag.subrange(13,53),40)
 }
 
-spec fn valid_part(suffix:Seq<u8>)->bool{
+pub(crate) open spec fn valid_part(suffix:Seq<u8>)->bool{
     suffix.len()==0 || (suffix.len()>6 && suffix.take(6)=="-part-".spec_bytes() &&
         suffix[6]!=('0' as u8) && (suffix.len()>7 || suffix[6]!=('1' as u8)) &&
         forall |j:int| 6<=j<suffix.len()==>('0' as u8)<=(#[trigger] suffix[j])<=('9' as u8))
@@ -257,7 +257,7 @@ fn source_bytes(tag: &[u8]) -> Option<&[u8]> {
 // Parts use decimal names without a machine-integer limit. The first part
 // belongs to the generation tag itself, never "-part-1".
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==valid_part(suffix@)))]
-fn canonical_part(suffix: &[u8]) -> bool {
+pub(crate) fn canonical_part(suffix: &[u8]) -> bool {
     if suffix.is_empty() {
         return true;
     }
