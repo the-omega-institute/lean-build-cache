@@ -1462,13 +1462,12 @@ impl Header {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct Index {
-    #[serde(flatten)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct Index<V> {
+    #[cfg_attr(not(verus_keep_ghost), serde(flatten))]
     header: Header,
-    targets: BTreeMap<String, Value>,
-    shards: BTreeMap<String, Value>,
+    targets: BTreeMap<String, V>,
+    shards: BTreeMap<String, V>,
 }
 
 #[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
@@ -1485,13 +1484,12 @@ struct CompilerDag<V> {
     modules: BTreeMap<String, V>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct CompilerRequest {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct CompilerRequest<V> {
     module: String,
     version: String,
     checkout: Checkout,
-    assets: Assets<Value>,
+    assets: Assets<V>,
 }
 
 // The producer's seven-slot compiler DAG module row.
@@ -1581,80 +1579,338 @@ fn ordinary_module<'a, V: PlanRow>(plan: &'a Plan<V>, module: &str, source: &str
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn compiler(request: CompilerRequest, index: Index, plan: Plan<Value>) -> Result<Value> {
-    let checkout = request.checkout;
-    let module = request.module;
-    let version = request.version.as_bytes();
-    let mathlib = checkout
-        .environment
-        .1
-        .first()
-        .and_then(|partition| partition.split_once('/'))
-        .map(|(revision, _)| revision)
-        .ok_or("invalid resolved mathlib revision")?;
-    if !policy::addressed_tag(version, checkout.source.as_bytes(), false)
-        || !policy::compiler_headers(
-            &index.header.facts(),
-            &plan.header.facts(),
-            checkout.source.as_bytes(),
-            version,
-            mathlib.as_bytes(),
-        )
-    {
-        return Err("compiler publication identity mismatch".into());
+const INVALID_REVISION: &str = "invalid resolved mathlib revision";
+const WRONG_IDENTITY: &str = "compiler publication identity mismatch";
+const NEEDS_BACKENDS: &str = "module has dependency or backend obligations";
+const INPUT_MISMATCH: &str = "compiler inputs do not match the published plan";
+const NO_SHARD: &str = "shard missing from index";
+const OTHER_OWNER: &str = "shard uses a separate publication owner";
+const NO_BYTES: &str = "missing shard byte count";
+type JsonResult<V, T> = std::result::Result<T, <V as ReleaseRow>::Fault>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait CompilerRow: PlanRow {
+    spec fn local_bytes(env: &Environment) -> JsonResult<Self, Vec<u8>>;
+    spec fn wire_bytes(&self) -> JsonResult<Self, Vec<u8>>;
+    spec fn encoded(header: Header) -> JsonResult<Self, Self>;
+    spec fn response(header: Self, env: Self, asset: &Self, sha: Seq<char>, bytes: &Self) -> Self;
+
+    fn local(env: &Environment) -> (r: JsonResult<Self, Vec<u8>>) ensures r == Self::local_bytes(env);
+    fn wire(&self) -> (r: JsonResult<Self, Vec<u8>>) ensures r == self.wire_bytes();
+    fn encode_header(header: Header) -> (r: JsonResult<Self, Self>) ensures r == Self::encoded(header);
+    fn reply(header: Self, env: Self, asset: &Self, sha: &str, bytes: &Self) -> (r: Self)
+        ensures r == Self::response(header, env, asset, sha@, bytes);
+}
+
+spec fn revision_prefix(bytes: Seq<u8>, i: int) -> Option<Seq<u8>>
+    decreases bytes.len() - i
+{
+    if i < 0 || i >= bytes.len() { None }
+    else if bytes[i] == b'/' { Some(bytes.take(i)) }
+    else { revision_prefix(bytes, i + 1) }
+}
+
+spec fn revision_of(parts: Seq<String>) -> Option<Seq<u8>> {
+    if parts.len() == 0 { None }
+    else { revision_prefix(vstd::utf8::encode_utf8(parts[0]@), 0) }
+}
+
+spec fn matches_header(h: &Header, source: Seq<u8>, version: Seq<u8>, rev: Seq<u8>) -> bool {
+    &&& vstd::utf8::encode_utf8(h.schema@) == "lean-module-shards-v1".spec_bytes()
+    &&& vstd::utf8::encode_utf8(h.kind@) == "compiler".spec_bytes()
+    &&& vstd::utf8::encode_utf8(h.source@) == source
+    &&& vstd::utf8::encode_utf8(h.version@) == version
+    &&& vstd::utf8::encode_utf8(h.mathlib@) == rev
+}
+
+spec fn rejection<V: CompilerRow>(reason: &str) -> PublicationFailure<V::Fault> {
+    PublicationFailure::Refused(V::diagnostic(reason@))
+}
+
+spec fn missing_field<V: CompilerRow>(name: &str) -> PublicationFailure<V::Fault> {
+    PublicationFailure::Refused(V::diagnostic("missing or invalid "@ + name@))
+}
+
+// Both serializations precede the input comparison, even if a key differs.
+spec fn matching_inputs<V: CompilerRow>(checkout: &Checkout, env: &V, target: &V, graph: &V,
+    input: &str) -> ReleaseResult<V, V> {
+    let current = vstd::utf8::encode_utf8(checkout.input.compiler_input@);
+    match graph.at("key"@).as_name() {
+        None => Err(missing_field::<V>("key")),
+        Some(key) => match V::local_bytes(&checkout.environment) {
+            Err(e) => Err(PublicationFailure::Refused(e)),
+            Ok(local) => match env.wire_bytes() {
+                Err(e) => Err(PublicationFailure::Refused(e)),
+                Ok(plan) => if key.spec_bytes() == current && input.spec_bytes() == current && plan@ == local@ {
+                    Ok(*target)
+                } else { Err(rejection::<V>(INPUT_MISMATCH)) },
+            },
+        },
     }
-    let Some(graph) = ordinary_module(&plan, &module, &checkout.input.source) else {
-        return unsupported("module has dependency or backend obligations");
-    };
-    let Some((indexed_module, target)) = index.targets.get_key_value(&module) else {
-        return Err("compiler inputs do not match the published plan".into());
+}
+
+spec fn checked_target<V: CompilerRow>(q: &CompilerRequest<V>, index: &Index<V>, env: &V, graph: &V)
+    -> ReleaseResult<V, V> {
+    let targets = V::directory(&index.targets);
+    if !targets.contains_key(q.module@) { Err(rejection::<V>(INPUT_MISMATCH)) }
+    else {
+        let t = targets[q.module@];
+        match t.at("key"@).as_name() {
+            None => Err(missing_field::<V>("key")),
+            Some(key) => if t.item("compiler_input"@).is_none() {
+                matching_inputs(&q.checkout, env, &t, graph, key)
+            } else { match t.at("compiler_input"@).as_name() {
+                None => Err(rejection::<V>(INPUT_MISMATCH)),
+                Some(input) => matching_inputs(&q.checkout, env, &t, graph, input),
+            }},
+        }
+    }
+}
+
+spec fn shard_reply<V: CompilerRow>(plan: &Plan<V>, asset: &V, shard: &V) -> ReleaseResult<V, V> {
+    match V::encoded(plan.header) {
+        Err(e) => Err(PublicationFailure::Refused(e)),
+        Ok(header) => match shard.at("sha256"@).as_name() {
+            None => Err(missing_field::<V>("sha256")),
+            Some(sha) => if shard.item("bytes"@).is_none() { Err(rejection::<V>(NO_BYTES)) }
+                else { Ok(V::response(header, plan.compiler_dag.environment, asset, sha@, shard.at("bytes"@))) },
+        },
+    }
+}
+
+spec fn owner_result<V: CompilerRow>(q: &CompilerRequest<V>, plan: &Plan<V>, shard: &V,
+    out: ReleaseResult<V, V>) -> bool {
+    let assets = V::directory(&q.assets);
+    match shard.at("asset"@).as_name() {
+        None => out == Err(missing_field::<V>("asset")),
+        Some(name) => if !assets.contains_key(name@) { fallback(out, OTHER_OWNER) }
+        else {
+            let asset = assets[name@];
+            match shard.at("version"@).as_name() {
+                None => out == Err(missing_field::<V>("version")),
+                Some(owner) => match asset.at("name"@).as_name() {
+                    None => out == Err(missing_field::<V>("name")),
+                    Some(actual) => if owner.spec_bytes() != vstd::utf8::encode_utf8(q.version@)
+                        || actual.spec_bytes() != name.spec_bytes() { fallback(out, OTHER_OWNER) }
+                        else { out == shard_reply(plan, &asset, shard) },
+                },
+            }
+        },
+    }
+}
+
+spec fn shard_result<V: CompilerRow>(q: &CompilerRequest<V>, index: &Index<V>, plan: &Plan<V>,
+    target: &V, out: ReleaseResult<V, V>) -> bool {
+    let shards = V::directory(&index.shards);
+    match target.at("shard"@).as_name() {
+        None => out == Err(missing_field::<V>("shard")),
+        Some(name) => if !shards.contains_key(name@) { out == Err(rejection::<V>(NO_SHARD)) }
+            else { owner_result(q, plan, &shards[name@], out) },
+    }
+}
+
+spec fn compiler_result<V: CompilerRow>(q: &CompilerRequest<V>, index: &Index<V>, plan: &Plan<V>,
+    out: ReleaseResult<V, V>) -> bool {
+    let source = vstd::utf8::encode_utf8(q.checkout.source@);
+    let version = vstd::utf8::encode_utf8(q.version@);
+    match revision_of(q.checkout.environment.1@) {
+        None => out == Err(rejection::<V>(INVALID_REVISION)),
+        Some(rev) => if !policy::tag_matches(version, source, false)
+            || !matches_header(&index.header, source, version, rev)
+            || !matches_header(&plan.header, source, version, rev) {
+            out == Err(rejection::<V>(WRONG_IDENTITY))
+        } else {
+            match independent_module(plan, q.module@, vstd::utf8::encode_utf8(q.checkout.input.source@)) {
+                None => fallback(out, NEEDS_BACKENDS),
+                Some(graph) => match checked_target(q, index, &plan.compiler_dag.environment, &graph) {
+                    Err(e) => out == Err(e),
+                    Ok(target) => shard_result(q, index, plan, &target, out),
+                },
+            }
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait CompilerRow: PlanRow {
+    fn local(env: &Environment) -> JsonResult<Self, Vec<u8>>;
+    fn wire(&self) -> JsonResult<Self, Vec<u8>>;
+    fn encode_header(header: Header) -> JsonResult<Self, Self>;
+    fn reply(header: Self, env: Self, asset: &Self, sha: &str, bytes: &Self) -> Self;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl CompilerRow for Value {
+    // verus-boundary b482992fa1341a77ac7a14b0c56485e30879bcf1c892c148c89c283e03fb5fda Encode the local environment tuple with serde_json and preserve the native error.
+    fn local(env: &Environment) -> JsonResult<Self, Vec<u8>> {
+        Ok(serde_json::to_vec(env)?)
+    }
+
+    // verus-boundary a67398a8a40a071c497fe8bd93288fdf05968ffef0b435adf18804b03332947b Serialize the plan environment value with the same native JSON encoder.
+    fn wire(&self) -> JsonResult<Self, Vec<u8>> {
+        Ok(serde_json::to_vec(self)?)
+    }
+
+    // verus-boundary d8a2a24c1c982fafb4c5cf29c1adb7bb06b5b5020f8f264b020cf864b9a58780 Convert the typed plan header to its serde_json representation.
+    fn encode_header(header: Header) -> JsonResult<Self, Self> {
+        Ok(serde_json::to_value(header)?)
+    }
+
+    // verus-boundary 77dd5cbc878d98c02bc0532df1b9e8aa1fcf31f2ccc0db6c07954e08164c43c7 Pack the selected fields and the plan environment into the original JSON response for exact.py.
+    fn reply(mut header: Self, env: Self, asset: &Self, sha: &str, bytes: &Self) -> Self {
+        header["compiler_dag"] = json!({"environment": env});
+        json!({"asset":asset, "sha256":sha, "bytes":bytes, "plan":header})
+    }
+}
+
+// Only the first partition supplies the revision. Keep the original first slash rule.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    revision_of(parts@) == match out { Some(rev) => Some(rev@), None => None },
+))]
+fn partition_revision(parts: &[String]) -> Option<&[u8]> {
+    if parts.is_empty() {
+        return None;
+    }
+    let bytes = parts[0].as_str().as_bytes();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= bytes.len(), revision_prefix(bytes@, i as int) == revision_of(parts@),
+        decreases bytes.len() - i,
+    ))]
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            return Some(&bytes[..i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    checked_target(request, index, env, graph) == match out { Err(e) => Err(e), Ok(target) => Ok(*target) },
+))]
+fn compiler_target<'a, V: CompilerRow>(
+    request: &CompilerRequest<V>,
+    index: &'a Index<V>,
+    env: &V,
+    graph: &V,
+) -> ReleaseResult<V, &'a V> {
+    let module = request.module.as_str();
+    let Some((indexed_module, target)) = V::keyed(&index.targets, module) else {
+        return Err(refused(V::problem(INPUT_MISMATCH)));
     };
     let key = string(target, "key")?;
-    let index_input = match target.get("compiler_input") {
-        None => key,
-        Some(value) => value
-            .as_str()
-            .ok_or("compiler inputs do not match the published plan")?,
+    let index_input = if target.has_field("compiler_input") {
+        let Some(input) = target.text_field("compiler_input") else {
+            return Err(refused(V::problem(INPUT_MISMATCH)));
+        };
+        input
+    } else {
+        key
+    };
+    let graph_key = string(graph, "key")?;
+    let local = match V::local(&request.checkout.environment) {
+        Ok(bytes) => bytes,
+        Err(e) => return Err(refused(e)),
+    };
+    let published = match env.wire() {
+        Ok(bytes) => bytes,
+        Err(e) => return Err(refused(e)),
     };
     if !policy::compiler_inputs(
         module.as_bytes(),
-        indexed_module.as_bytes(),
-        checkout.input.compiler_input.as_bytes(),
-        string(graph, "key")?.as_bytes(),
+        indexed_module.as_str().as_bytes(),
+        request.checkout.input.compiler_input.as_str().as_bytes(),
+        graph_key.as_bytes(),
         index_input.as_bytes(),
-        &serde_json::to_vec(&checkout.environment)?,
-        &serde_json::to_vec(&plan.compiler_dag.environment)?,
+        &local,
+        &published,
     ) {
-        return Err("compiler inputs do not match the published plan".into());
+        return Err(refused(V::problem(INPUT_MISMATCH)));
     }
+    Ok(target)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    shard_result(request, index, &plan, target, out),
+))]
+fn compiler_shard<V: CompilerRow>(
+    request: &CompilerRequest<V>,
+    index: &Index<V>,
+    plan: Plan<V>,
+    target: &V,
+) -> ReleaseResult<V, V> {
     let target_shard = string(target, "shard")?;
-    let (shard_id, shard) = index
-        .shards
-        .get_key_value(target_shard)
-        .ok_or("shard missing from index")?;
+    let Some((shard_id, shard)) = V::keyed(&index.shards, target_shard) else {
+        return Err(refused(V::problem(NO_SHARD)));
+    };
     let asset_name = string(shard, "asset")?;
-    let Some(asset) = request.assets.get(asset_name) else {
-        return unsupported("shard uses a separate publication owner");
+    let Some(asset) = V::lookup(&request.assets, asset_name) else {
+        return unsupported(OTHER_OWNER);
     };
     if !policy::physical_owner(
         target_shard.as_bytes(),
-        shard_id.as_bytes(),
+        shard_id.as_str().as_bytes(),
         string(shard, "version")?.as_bytes(),
-        version,
+        request.version.as_str().as_bytes(),
         asset_name.as_bytes(),
         string(asset, "name")?.as_bytes(),
     ) {
-        return unsupported("shard uses a separate publication owner");
+        return unsupported(OTHER_OWNER);
     }
-    let mut plan_header = serde_json::to_value(plan.header)?;
-    plan_header["compiler_dag"] = json!({"environment": plan.compiler_dag.environment});
-    Ok(json!({
-        "asset": asset,
-        "sha256": string(shard, "sha256")?,
-        "bytes": shard.get("bytes").ok_or("missing shard byte count")?,
-        "plan": plan_header
-    }))
+    let header = match V::encode_header(plan.header) {
+        Ok(value) => value,
+        Err(e) => return Err(refused(e)),
+    };
+    let sha = string(shard, "sha256")?;
+    if !shard.has_field("bytes") {
+        return Err(refused(V::problem(NO_BYTES)));
+    }
+    Ok(V::reply(
+        header,
+        plan.compiler_dag.environment,
+        asset,
+        sha,
+        shard.get_field("bytes"),
+    ))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    compiler_result(&request, &index, &plan, out),
+))]
+fn compiler<V: CompilerRow>(
+    request: CompilerRequest<V>,
+    index: Index<V>,
+    plan: Plan<V>,
+) -> ReleaseResult<V, V> {
+    let checkout = &request.checkout;
+    let version = request.version.as_str().as_bytes();
+    let source = checkout.source.as_str().as_bytes();
+    let Some(mathlib) = partition_revision(&checkout.environment.1) else {
+        return Err(refused(V::problem(INVALID_REVISION)));
+    };
+    if !policy::addressed_tag(version, source, false)
+        || !policy::compiler_headers(
+            &index.header.facts(),
+            &plan.header.facts(),
+            source,
+            version,
+            mathlib,
+        )
+    {
+        return Err(refused(V::problem(WRONG_IDENTITY)));
+    }
+    let Some(graph) = ordinary_module(
+        &plan,
+        request.module.as_str(),
+        checkout.input.source.as_str(),
+    ) else {
+        return unsupported(NEEDS_BACKENDS);
+    };
+    let target = compiler_target(&request, &index, &plan.compiler_dag.environment, graph)?;
+    compiler_shard(&request, &index, plan, target)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
@@ -1709,7 +1965,7 @@ fn run(args: &[OsString]) -> Result<Value> {
             Ok(serde_json::to_value(release::<Value>(request()?)?)?)
         }
         [command, index, plan] if command == "compiler" => {
-            compiler(request()?, read(Path::new(index))?, read(Path::new(plan))?)
+            compiler::<Value>(request()?, read(Path::new(index))?, read(Path::new(plan))?)
         }
         _ => Err(
             "usage: trureturing-compiler-publication checkout|environment|recheck|release|compiler"
@@ -2449,6 +2705,152 @@ mod tests {
             if s == "module has dependency or backend obligations"));
         assert!(matches!(run(module_plan()), Err(Failure::Refused(e))
             if e.to_string() == "compiler inputs do not match the published plan"));
+    }
+
+    fn compiler_case() -> (CompilerRequest<Value>, Index<Value>, Plan<Value>) {
+        let plan = module_plan();
+        let request = CompilerRequest {
+            module: "A".into(),
+            version: plan.header.version.clone(),
+            checkout: snapshot(),
+            assets: BTreeMap::from([("part.tgz".into(), json!({"name":"part.tgz","id":13}))]),
+        };
+        let index = Index {
+            header: module_plan().header,
+            targets: BTreeMap::from([("A".into(), json!({"key":"hash","shard":"group"}))]),
+            shards: BTreeMap::from([(
+                "group".into(),
+                json!({
+                    "asset":"part.tgz", "version":request.version, "sha256":"digest", "bytes":42
+                }),
+            )]),
+        };
+        (request, index, plan)
+    }
+
+    fn refused_with(result: Result<Value>, expected: &str) {
+        assert!(matches!(result, Err(Failure::Refused(e)) if e.to_string() == expected));
+    }
+
+    #[test]
+    fn compiler_uses_the_first_partition_and_first_slash_before_matching_headers() {
+        let parts = ["版本/linux/arm64".into(), "second/host".into()];
+        assert_eq!(partition_revision(&parts), Some("版本".as_bytes()));
+        assert_eq!(partition_revision(&["/".into()]), Some("".as_bytes()));
+        for parts in [vec![], vec!["invalid".into(), "no-packages/host".into()]] {
+            let (mut request, mut index, plan) = compiler_case();
+            request.checkout.environment.1 = parts;
+            index.header.source.clear();
+            refused_with(
+                compiler(request, index, plan),
+                "invalid resolved mathlib revision",
+            );
+        }
+        let (request, mut index, plan) = compiler_case();
+        index.header.mathlib = "different".into();
+        refused_with(
+            compiler(request, index, plan),
+            "compiler publication identity mismatch",
+        );
+    }
+
+    #[test]
+    fn compiler_requires_the_key_and_only_defaults_an_absent_compiler_input() {
+        let (request, mut index, plan) = compiler_case();
+        index.targets.insert(
+            "A".into(),
+            json!({"key":"old","compiler_input":"hash","shard":"group"}),
+        );
+        assert!(compiler(request, index, plan).is_ok());
+        let (request, mut index, plan) = compiler_case();
+        index
+            .targets
+            .insert("A".into(), json!({"compiler_input":"hash"}));
+        refused_with(compiler(request, index, plan), "missing or invalid key");
+        for value in [json!(null), json!(false), json!("old")] {
+            let (request, mut index, plan) = compiler_case();
+            index.targets.get_mut("A").unwrap()["compiler_input"] = value;
+            refused_with(
+                compiler(request, index, plan),
+                "compiler inputs do not match the published plan",
+            );
+        }
+        let (request, index, mut plan) = compiler_case();
+        plan.compiler_dag.environment[2] = json!("other");
+        refused_with(
+            compiler(request, index, plan),
+            "compiler inputs do not match the published plan",
+        );
+        let (request, index, mut plan) = compiler_case();
+        plan.targets.get_mut("A").unwrap()["key"] = json!("stale");
+        refused_with(
+            compiler(request, index, plan),
+            "compiler inputs do not match the published plan",
+        );
+    }
+
+    #[test]
+    fn compiler_distinguishes_missing_shards_from_separate_asset_owners() {
+        let (request, mut index, plan) = compiler_case();
+        index.shards.clear();
+        refused_with(compiler(request, index, plan), "shard missing from index");
+        for case in 0..3 {
+            let (mut request, mut index, plan) = compiler_case();
+            let shard = index.shards.get_mut("group").unwrap();
+            match case {
+                0 => {
+                    request.assets.clear();
+                    *shard = json!({"asset":"part.tgz"});
+                }
+                1 => shard["version"] = json!("other"),
+                _ => request.assets.get_mut("part.tgz").unwrap()["name"] = json!("other"),
+            }
+            assert!(
+                matches!(compiler(request, index, plan), Err(Failure::Unsupported(s))
+                if s == "shard uses a separate publication owner")
+            );
+        }
+        let (mut request, mut index, plan) = compiler_case();
+        request.assets.insert("part.tgz".into(), json!({}));
+        index.shards.get_mut("group").unwrap()["version"] = json!("other");
+        refused_with(compiler(request, index, plan), "missing or invalid name");
+    }
+
+    #[test]
+    fn compiler_preserves_the_selected_json_and_checks_digest_before_byte_count() {
+        let (request, index, plan) = compiler_case();
+        assert_eq!(
+            compiler(request, index, plan).ok(),
+            Some(json!({
+                "asset":{"name":"part.tgz","id":13},"sha256":"digest","bytes":42,
+                "plan":{"schema":"lean-module-shards-v1","kind":"compiler","source":REV,
+                    "version":format!("lean-modules-{REV}"),"mathlib":"no-packages",
+                    "compiler_dag":{"environment":snapshot().environment}}
+            }))
+        );
+        let (request, mut index, plan) = compiler_case();
+        index.shards.get_mut("group").unwrap()["bytes"] = Value::Null;
+        assert_eq!(
+            compiler(request, index, plan).ok().unwrap().get("bytes"),
+            Some(&Value::Null)
+        );
+        for (remove_hash, reason) in [
+            (true, "missing or invalid sha256"),
+            (false, "missing shard byte count"),
+        ] {
+            let (request, mut index, plan) = compiler_case();
+            let fields = index
+                .shards
+                .get_mut("group")
+                .unwrap()
+                .as_object_mut()
+                .unwrap();
+            fields.remove("bytes");
+            if remove_hash {
+                fields.remove("sha256");
+            }
+            refused_with(compiler(request, index, plan), reason);
+        }
     }
 
     #[derive(Default)]
