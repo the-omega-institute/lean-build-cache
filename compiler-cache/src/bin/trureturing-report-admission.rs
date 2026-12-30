@@ -2565,6 +2565,64 @@ where
     Ok(())
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Seekable: Payload {
+    spec fn rewound(self)->Result<Self,Self::Error>;
+    fn rewind(self)->(r:Result<Self,Self::Error>) ensures r==self.rewound();
+}
+
+spec fn decoded_start<F:Seekable,D:Document<F,F::Error>>(file:F)->Result<D,F::Error>{
+    match file.rewound() {Err(e)=>Err(e),Ok(start)=>D::decoded(start)}
+}
+
+spec fn verified_index<F:Seekable,D:Document<F,F::Error>>(file:F,size:u64,sha:Seq<u8>)->Result<D,F::Error>{
+    let (after,check)=authenticated(file,size,sha);
+    match check{Err(e)=>Err(e),Ok(())=>decoded_start(after)}
+}
+spec fn measured_document<F:Seekable,D:Document<F,F::Error>>(file:F)->Result<(String,D),F::Error>{
+    let (after,check)=measured(file);
+    match check{
+        Err(e)=>Err(e),
+        Ok((_,sha))=>match decoded_start(after){Err(e)=>Err(e),Ok(d)=>Ok((sha,d))},
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Seekable: Payload + Sized {
+    fn rewind(self) -> std::result::Result<Self, Self::Error>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Seekable for File {
+    // verus-boundary 71a26d08d60e8bdd6f0fbca28182d85f96732bceed2c39ae21349b3feb75c0f9 Rewind the same native file descriptor and propagate any seek error.
+    fn rewind(mut self) -> Result<Self> {
+        io::Seek::rewind(&mut self)?;
+        Ok(self)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==verified_index(file,size,sha.spec_bytes())))]
+fn read_index<F: Seekable, D: Document<F, F::Error>>(
+    file: F,
+    size: u64,
+    sha: &str,
+) -> std::result::Result<D, F::Error> {
+    let mut index = file;
+    authenticate(&mut index, size, sha)?;
+    D::from_file(index.rewind()?)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==measured_document(file)))]
+fn inspection_document<F: Seekable, D: Document<F, F::Error>>(
+    file: F,
+) -> std::result::Result<(String, D), F::Error> {
+    let mut document = file;
+    let digest = sha256(&mut document)?.1;
+    Ok((digest, D::from_file(document.rewind()?)?))
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: JsonRequest = receive(input)?;
@@ -2582,10 +2640,8 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
 
     // The next observation is sent after the index download has completed.
     receive::<(), _>(input)?;
-    let mut index_file = regular(location(&request.work, Path::new("report-index.json")))?;
-    authenticate(&mut index_file, index.size, index_sha)?;
-    io::Seek::rewind(&mut index_file)?;
-    let report: JsonIndex = serde_json::from_reader(BufReader::new(index_file))?;
+    let index_file = regular(location(&request.work, Path::new("report-index.json")))?;
+    let report: JsonIndex = read_index(index_file, index.size, index_sha)?;
     let shard = paired_shard(&request, &report, &version)?;
     let asset = shard_upload(&assets, &shard, &version).map_err(Unsupported)?;
     let (asset_id, bytes, sha) = archive_descriptor(&shard.archive, asset)?;
@@ -2629,15 +2685,9 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let (inspected_sha, lake_hash) = inspection(receive(input)?)
         .map_err(|error| format!("Inspector rejected the report: {error}"))?;
     let document_path = Path::new("inspection/raw-lean-report.json");
-    let mut document_file = regular(location(&request.work, document_path))?;
-    let document_sha = sha256(&mut document_file)?.1;
-    io::Seek::rewind(&mut document_file)?;
-    let document: ReportDocument = serde_json::from_reader(BufReader::new(document_file))?;
-    let source_sha = sha256(&mut regular(location(
-        &request.root,
-        Path::new(&request.source),
-    ))?)?
-    .1;
+    let document_file = regular(location(&request.work, document_path))?;
+    let (document_sha, document) = inspection_document(document_file)?;
+    let source_sha = digest_at(location(&request.root, Path::new(&request.source)))?;
     if !identifies_document(
         &document,
         &request.module,
@@ -4269,5 +4319,72 @@ mod admission_tests {
         fs::remove_file(base.join("zip")).unwrap();
         fs::remove_file(base.join("trace")).unwrap();
         fs::remove_dir(base).unwrap();
+    }
+
+    impl Seekable for Observed {
+        fn rewind(mut self) -> std::result::Result<Self, Self::Error> {
+            if self.calls.first() == Some(&"unseekable") {
+                return Err("rewind");
+            }
+            self.calls.push("rewind");
+            Ok(self)
+        }
+    }
+    #[derive(PartialEq, Debug)]
+    struct Decoded(Vec<&'static str>);
+    impl Document<Observed, &'static str> for Decoded {
+        fn from_file(mut file: Observed) -> std::result::Result<Self, &'static str> {
+            if file.calls.last() != Some(&"rewind") {
+                return Err("not rewound");
+            }
+            if file.calls.first() == Some(&"broken") {
+                return Err("decode");
+            }
+            file.calls.push("decode");
+            Ok(Decoded(file.calls))
+        }
+    }
+    fn seek_probe(flags: Vec<&'static str>) -> Observed {
+        Observed {
+            metadata: Ok(4),
+            copied: Ok((4, "a".repeat(64))),
+            calls: flags,
+        }
+    }
+    #[test]
+    fn index_authenticates_the_same_descriptor_before_rewind_and_decode() {
+        let sha = "a".repeat(64);
+        let parse = |file| read_index::<_, Decoded>(file, 4, &sha);
+        assert_eq!(
+            parse(seek_probe(vec![])),
+            Ok(Decoded(vec!["metadata", "copy", "rewind", "decode"]))
+        );
+        assert_eq!(parse(seek_probe(vec!["unseekable"])), Err("rewind"));
+        assert_eq!(parse(seek_probe(vec!["broken"])), Err("decode"));
+        let mut bad = seek_probe(vec!["unseekable"]);
+        bad.copied = Ok((4, "b".repeat(64)));
+        assert_eq!(
+            parse(bad),
+            Err("report asset length or digest differs from the publication")
+        );
+        let mut bad = seek_probe(vec!["broken"]);
+        bad.metadata = Err("stat");
+        assert_eq!(parse(bad), Err("stat"));
+    }
+
+    #[test]
+    fn inspected_document_hashes_before_rewind_without_requesting_metadata() {
+        let parse = |file| inspection_document::<_, Decoded>(file);
+        let mut probe = seek_probe(vec![]);
+        probe.metadata = Err("metadata not requested");
+        assert_eq!(
+            parse(probe),
+            Ok(("a".repeat(64), Decoded(vec!["copy", "rewind", "decode"])))
+        );
+        assert_eq!(parse(seek_probe(vec!["unseekable"])), Err("rewind"));
+        assert_eq!(parse(seek_probe(vec!["broken"])), Err("decode"));
+        let mut bad = seek_probe(vec!["unseekable"]);
+        bad.copied = Err("read");
+        assert_eq!(parse(bad), Err("read"));
     }
 }
