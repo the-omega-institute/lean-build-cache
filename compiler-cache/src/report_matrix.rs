@@ -45,6 +45,9 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn deserialized(bytes:Seq<u8>)->Check<Self,Self>;
+    fn deserialize_value(bytes:&Vec<u8>)->(r:Check<Self,Self>) ensures r==Self::deserialized(bytes@);
+    fn compiler_tag(source:&str)->(tag:String) ensures tag@=="lean-modules-"@+source@;
     spec fn target_bytes(rows:Table<Self>)->Check<Self,Vec<u8>>;
     fn encode_targets(rows:&Self::Rows)->(r:Check<Self,Vec<u8>>) ensures r==Self::target_bytes(Self::table(rows));
     spec fn taken(self,key:Text)->(Self,Self);
@@ -174,6 +177,8 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn deserialize_value(bytes: &Vec<u8>) -> Check<Self, Self>;
+    fn compiler_tag(source: &str) -> String;
     fn encode_targets(rows: &Self::Rows) -> Check<Self, Vec<u8>>;
     fn take_field(&mut self, key: &str) -> Self;
     fn retain_reports(rows: &mut Self::Rows);
@@ -1084,6 +1089,57 @@ fn project_targets<V: ReportValue, C: Projection<V>>(
     Ok(targets)
 }
 
+const NO_COMPILER: &str = "missing published compiler index for checkout";
+const NO_REPORT: &str = "missing requested report baseline";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Releases<V:ReportValue>:Sized{
+    spec fn baseline(self,kind:Text,version:Option<Text>)->(Self,Check<V,Option<Vec<u8>>>);
+    fn read(&mut self,kind:&str,version:Option<String>)->(r:Check<V,Option<Vec<u8>>>)
+        ensures (*final(self),r)==old(self).baseline(kind@,version.deep_view());
+}
+spec fn baselines<V:ReportValue,C:Releases<V>>(c:C,source:Text,version:Option<Text>)->(C,Check<V,(Vec<u8>,V)>){
+    let (c,compiler)=c.baseline("compiler"@,Some("lean-modules-"@+source));
+    match compiler{
+        Err(e)=>(c,Err(e)),
+        Ok(None)=>(c,Err(V::error(NO_COMPILER@))),
+        Ok(Some(data))=>{
+            let (c,report)=c.baseline("report"@,version);
+            (c,match report{
+                Err(e)=>Err(e),
+                Ok(None)=>if version.is_some(){Err(V::error(NO_REPORT@))}else{Ok((data,V::absent()))},
+                Ok(Some(bytes))=>match V::deserialized(bytes@){
+                    Err(e)=>Err(e),Ok(value)=>Ok((data,value)),
+                }
+            })
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Releases<V: ReportValue> {
+    fn read(&mut self, kind: &str, version: Option<String>) -> Check<V, Option<Vec<u8>>>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(c),r)==baselines::<V,C>(*old(c),source@,version.deep_view())
+))]
+fn read_bases<V: ReportValue, C: Releases<V>>(
+    c: &mut C,
+    source: &str,
+    version: Option<String>,
+) -> Check<V, (Vec<u8>, V)> {
+    let Some(compiler) = c.read("compiler", Some(V::compiler_tag(source)))? else {
+        return Err(V::failure(NO_COMPILER));
+    };
+    let explicit = version.is_some();
+    let base = match c.read("report", version)? {
+        Some(bytes) => V::deserialize_value(&bytes)?,
+        None if explicit => return Err(V::failure(NO_REPORT)),
+        None => V::no_layout(),
+    };
+    Ok((compiler, base))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1098,6 +1154,14 @@ pub mod runtime {
     type Request = super::Request<Value, Rows>;
 
     impl ReportValue for Value {
+        // verus-boundary ed43ca2460562ca38436429d3d064ac5daa38c1f428faea147502f5e1b500697 Deserialize the exact response bytes with the existing JSON codec.
+        fn deserialize_value(bytes: &Vec<u8>) -> Result<Self> {
+            serde_json::from_slice(bytes).map_err(Into::into)
+        }
+        // verus-boundary 27486312ca15e0db7b3c13ea9258d6fd7ddf63d6ff05f04dc6cb9868053a6072 Format the compiler release tag without the report suffix.
+        fn compiler_tag(source: &str) -> String {
+            format!("lean-modules-{source}")
+        }
         // verus-boundary 0d93008ba19cb65fb592c41e3e7a1a1e6b54bc5dfe433b35110165d7eacaab61 Use the existing serde_json codec for the checkout target envelope.
         fn encode_targets(rows: &Rows) -> Result<Vec<u8>> {
             serde_json::to_vec(&json!({"targets":rows})).map_err(Into::into)
@@ -1352,8 +1416,16 @@ pub mod runtime {
             crate::compiler_keys::runtime::checkout_reports(data)
         }
     }
+    impl Releases<Value> for Native {
+        // verus-boundary 079c270d0b4b11b4acf48234b13b03b92fffcbf3d91ad2bd602d560bd1e321cb Encode the original kind and optional version as native OS arguments for baseline.
+        fn read(&mut self, kind: &str, version: Option<String>) -> Result<Option<Vec<u8>>> {
+            let mut args = vec![kind.into()];
+            args.extend(version.into_iter().map(std::ffi::OsString::from));
+            crate::module_promotion::runtime::baseline(&args)
+        }
+    }
     fn observed(input: Checkout) -> Result<Value> {
-        use crate::module_promotion::runtime::{baseline, publication_inputs};
+        use crate::module_promotion::runtime::publication_inputs;
         let Checkout {
             targets,
             base_version,
@@ -1364,18 +1436,7 @@ pub mod runtime {
         } = input;
         let source = read_head::<Value, _>(&mut Native, workers, capacity)?;
         let targets = project_targets::<Value, _>(&mut Native, &targets)?;
-        let compiler = baseline(&["compiler".into(), format!("lean-modules-{source}").into()])?
-            .ok_or("missing published compiler index for checkout")?;
-        let mut args = vec!["report".into()];
-        let explicit = base_version.is_some();
-        if let Some(version) = base_version {
-            args.push(version.into())
-        }
-        let base = match baseline(&args)? {
-            Some(bytes) => serde_json::from_slice(&bytes)?,
-            None if explicit => return Err("missing requested report baseline".into()),
-            None => Value::Null,
-        };
+        let (compiler, base) = read_bases::<Value, _>(&mut Native, &source, base_version)?;
         let mut recovered =
             publication_inputs(json!({"kind":"report","source":source,"mathlib":mathlib,
             "mathlib_version":mathlib_version,"capacity":capacity,"targets":targets,"base":base}))?;
@@ -2290,6 +2351,70 @@ pub mod runtime {
                 project_targets::<Value, _>(&mut reader, &Rows::new())
                     .unwrap()
                     .is_empty()
+            );
+        }
+        #[derive(Default)]
+        struct ReleasesMock {
+            compiler: Option<Vec<u8>>,
+            report: Option<Vec<u8>>,
+            calls: Vec<(String, Option<String>)>,
+        }
+        impl Releases<Value> for ReleasesMock {
+            fn read(&mut self, kind: &str, version: Option<String>) -> Result<Option<Vec<u8>>> {
+                self.calls.push((kind.to_owned(), version));
+                match kind {
+                    "compiler" => Ok(self.compiler.take()),
+                    "report" => Ok(self.report.take()),
+                    _ => panic!("wrong kind"),
+                }
+            }
+        }
+        #[test]
+        fn baselines_require_the_current_compiler_first_and_only_demand_explicit_reports() {
+            let mut r = ReleasesMock::default();
+            assert_eq!(
+                read_bases::<Value, _>(&mut r, "src", Some("tag".into()))
+                    .unwrap_err()
+                    .to_string(),
+                "missing published compiler index for checkout"
+            );
+            assert_eq!(
+                r.calls,
+                [("compiler".into(), Some("lean-modules-src".into()))]
+            );
+            r.compiler = Some(vec![255]);
+            assert_eq!(
+                read_bases::<Value, _>(&mut r, "src", None).unwrap(),
+                (vec![255], Value::Null)
+            );
+            assert_eq!(r.calls.last().unwrap(), &("report".into(), None));
+            r.compiler = Some(vec![]);
+            assert_eq!(
+                read_bases::<Value, _>(&mut r, "src", Some("".into()))
+                    .unwrap_err()
+                    .to_string(),
+                "missing requested report baseline"
+            );
+            assert_eq!(r.calls.last().unwrap(), &("report".into(), Some("".into())));
+        }
+        #[test]
+        fn report_baseline_decodes_before_the_compiler_and_keeps_explicit_version_bytes() {
+            let mut r = ReleasesMock {
+                compiler: Some(vec![255]),
+                report: Some(b"{".to_vec()),
+                ..ReleasesMock::default()
+            };
+            let e = read_bases::<Value, _>(&mut r, "src", Some(" v ".into())).unwrap_err();
+            assert!(e.to_string().contains("EOF while parsing an object"), "{e}");
+            assert_eq!(
+                r.calls.last().unwrap(),
+                &("report".into(), Some(" v ".into()))
+            );
+            r.compiler = Some(vec![255]);
+            r.report = Some(br#"{"v":2}"#.to_vec());
+            assert_eq!(
+                read_bases::<Value, _>(&mut r, "src", None).unwrap(),
+                (vec![255], json!({"v":2}))
             );
         }
     }
