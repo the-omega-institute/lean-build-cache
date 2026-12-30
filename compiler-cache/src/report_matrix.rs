@@ -45,6 +45,21 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    type Fault;
+    type Fields;
+    spec fn error(msg:Text)->Self::Fault;
+    spec fn validated(&self,kind:Text)->Check<Self,()>;
+    spec fn object(&self)->Option<&Self::Fields>;
+    spec fn object_keys(map:&Self::Fields)->Seq<Text>;
+    spec fn keys(rows:&Self::Rows)->Seq<Text>;
+    spec fn null(&self)->bool;
+    fn failure(msg:&'static str)->(e:Self::Fault) ensures e==Self::error(msg@);
+    fn validate(&self,kind:&str)->(r:Check<Self,()>) ensures r==self.validated(kind@);
+    fn fields(&self)->(r:Option<&Self::Fields>) ensures r==self.object();
+    fn same_keys(prior:&Self::Fields,targets:&Self::Rows)->(ok:bool)
+        ensures ok==(Self::object_keys(prior)==Self::keys(targets));
+    fn is_json_null(&self)->(ok:bool) ensures ok==self.null();
+    fn version(source:&str)->(v:String) ensures v@=="lean-modules-"@+source@+"-report"@;
     type Rows;
     spec fn lookup(rows:&Self::Rows,key:Text)->Option<&Self>;
     fn get_field(&self,key:&str)->(r:Option<&Self>) ensures r==self.item(key@);
@@ -79,6 +94,14 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    type Fault;
+    type Fields;
+    fn failure(msg: &'static str) -> Self::Fault;
+    fn validate(&self, kind: &str) -> Check<Self, ()>;
+    fn fields(&self) -> Option<&Self::Fields>;
+    fn same_keys(prior: &Self::Fields, targets: &Self::Rows) -> bool;
+    fn is_json_null(&self) -> bool;
+    fn version(source: &str) -> String;
     type Rows;
     fn get_field(&self, key: &str) -> Option<&Self>;
     fn same(&self, other: &Self) -> bool;
@@ -160,6 +183,61 @@ fn choose<'a, V: ReportValue>(
     None
 }
 
+type Check<V, T> = std::result::Result<T, <V as ReportValue>::Fault>;
+const BAD_LIMITS: &str = "invalid report source or planning limits";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn done<V:ReportValue>(base:&V,source:Text,targets:&V::Rows)->bool{
+    (match base.at("source"@).as_name(){Some(s)=>s@==source,None=>false})
+    && match base.at("targets"@).object(){
+        Some(prior)=>V::object_keys(prior)==V::keys(targets),None=>false,
+    }
+}
+spec fn started<V:ReportValue>(workers:u64,capacity:u64,source:&str,base:&V,targets:&V::Rows,checkpoint:&V)
+    ->Check<V,(Text,bool,bool)>{
+    if !(1<=workers<=256 && capacity>0 && hex(source.spec_bytes(),40)){
+        Err(V::error(BAD_LIMITS@))
+    }else{match base.validated("report"@){
+        Err(e)=>Err(e),
+        Ok(())=>{
+            let finished=done(base,source@,targets);
+            Ok(("lean-modules-"@+source@+"-report"@,finished,!checkpoint.null() && !finished))
+        }
+    }}
+}
+spec fn start_view<V:ReportValue>(r:Check<V,(String,bool,bool)>)->Check<V,(Text,bool,bool)>{
+    match r{Err(e)=>Err(e),Ok((tag,f,c))=>Ok((tag@,f,c))}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    start_view::<V>(r)==started(workers,capacity,source,base,targets,checkpoint)
+))]
+fn begin<V: ReportValue>(
+    workers: u64,
+    capacity: u64,
+    source: &str,
+    base: &V,
+    targets: &V::Rows,
+    checkpoint: &V,
+) -> Check<V, (String, bool, bool)> {
+    if !matrix_limit(workers) || capacity == 0 || !lowercase_hex(source.as_bytes(), 40) {
+        return Err(V::failure(BAD_LIMITS));
+    }
+    base.validate("report")?;
+    let version = V::version(source);
+    let same = match base.field("source").text() {
+        Some(s) => s == source,
+        None => false,
+    };
+    let finished = same
+        && match base.field("targets").fields() {
+            Some(prior) => V::same_keys(prior, targets),
+            None => false,
+        };
+    let resumed = !checkpoint.is_json_null() && !finished;
+    Ok((version, finished, resumed))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -192,6 +270,32 @@ pub mod runtime {
     }
 
     impl ReportValue for Value {
+        type Fault = Box<dyn Error>;
+        type Fields = serde_json::Map<String, Value>;
+        // verus-boundary e958b22ea01057db0313cf03903b904eebb7388c2527119c9a6c3f6591ad63e5 Box the supplied static diagnostic without changing its text.
+        fn failure(msg: &'static str) -> Self::Fault {
+            msg.into()
+        }
+        // verus-boundary 2cde7f96217bc0be5a84ff3ed9f5dd03d07e343441e0e02ff534c772dc939b65 Forward the base and kind to the existing publication validator.
+        fn validate(&self, kind: &str) -> Result<()> {
+            validate_base(self, kind)
+        }
+        // verus-boundary 67ad2b85c2eb490ae8eaa9d7683d93fa7b9ac062a84c5a135ec208e6112f4712 Borrow the native JSON object without reordering its entries.
+        fn fields(&self) -> Option<&Self::Fields> {
+            self.as_object()
+        }
+        // verus-boundary e188aec0f8e88bc5ad52c759d8325ab2e1f9a52f01c5767427194ecdad671d26 Compare the two ordered key iterators with Iterator::eq.
+        fn same_keys(prior: &Self::Fields, targets: &Rows) -> bool {
+            prior.keys().eq(targets.keys())
+        }
+        // verus-boundary 1c34cbcd6aa90b1f746a4548b9411c79e73868c49aee181198f9ff77013f567d Read the JSON null discriminant without treating empty maps as null.
+        fn is_json_null(&self) -> bool {
+            self.is_null()
+        }
+        // verus-boundary ae965d2795c4a776541b8b60926d3d0471bff8eaa3588253055dabf60687764c Format the exact release tag around the supplied source string.
+        fn version(source: &str) -> String {
+            format!("lean-modules-{source}-report")
+        }
         type Rows = Rows;
         // verus-boundary 227e80fa2145bdc1f54d85751188ca713fd0a566abdb2e888920d8a5e2e470fe Preserve the difference between a missing JSON field and an explicit null.
         fn get_field(&self, key: &str) -> Option<&Self> {
@@ -237,16 +341,8 @@ pub mod runtime {
             mut confirmed,
             mut partials,
         } = req;
-        if !matrix_limit(workers) || capacity == 0 || !lowercase_hex(source.as_bytes(), 40) {
-            return Err("invalid report source or planning limits".into());
-        }
-        validate_base(&base, "report")?;
-        let version = format!("lean-modules-{source}-report");
-        let finished = base["source"] == source
-            && base["targets"]
-                .as_object()
-                .is_some_and(|prior| prior.keys().eq(targets.keys()));
-        let resumed = !checkpoint.is_null() && !finished;
+        let (version, finished, resumed) =
+            begin(workers, capacity, &source, &base, &targets, &checkpoint)?;
         let mut inputs = Vec::new();
         for (name, row) in &targets {
             if !row["report_inputs"].is_array() || !row["key"].is_string() {
@@ -633,6 +729,66 @@ pub mod runtime {
             partials.get_mut("A").unwrap()["bytes"] = json!(0);
             assert!(choose(&shard, &replacement, &confirmed, &partials, "A").is_none());
             assert!(choose(&shard, &row, &confirmed, &partials, "absent").is_none());
+        }
+        fn report_base(source: &str, targets: Value) -> Value {
+            json!({"schema":"lean-module-shards-v1","version":format!("lean-modules-{source}-report"),
+    "kind":"report","source":source,"targets":targets,"shards":{}})
+        }
+        #[test]
+        fn limits_and_source_precede_base_validation_and_accept_the_full_worker_range() {
+            let source = "a".repeat(40);
+            let rows = Rows::new();
+            let mut invalid = report_base(&source, json!({}));
+            invalid["shards"] = Value::Null;
+            for (workers, cap, s) in [
+                (0, 1, source.clone()),
+                (257, 1, source.clone()),
+                (1, 0, source.clone()),
+                (1, 1, "A".repeat(40)),
+                (1, 1, "a".repeat(39)),
+            ] {
+                assert_eq!(
+                    begin(workers, cap, &s, &invalid, &rows, &Value::Null)
+                        .unwrap_err()
+                        .to_string(),
+                    "invalid report source or planning limits"
+                );
+            }
+            for n in [1, 256] {
+                assert_eq!(
+                    begin(n, u64::MAX, &source, &invalid, &rows, &Value::Null)
+                        .unwrap_err()
+                        .to_string(),
+                    "invalid publication base"
+                );
+                assert_eq!(
+                    begin(n, 1, &source, &Value::Null, &rows, &Value::Null).unwrap(),
+                    (format!("lean-modules-{source}-report"), false, false)
+                );
+            }
+        }
+        #[test]
+        fn finished_requires_same_source_and_exact_target_names_and_overrides_checkpoint() {
+            let source = "a".repeat(40);
+            let rows = Rows::from([("A".to_owned(), json!(1)), ("Z".to_owned(), json!(2))]);
+            let checkpoint = json!({});
+            let tag = format!("lean-modules-{source}-report");
+            let base = report_base(&source, json!({"A":0,"Z":0}));
+            assert_eq!(
+                begin(2, 1, &source, &base, &rows, &checkpoint).unwrap(),
+                (tag.clone(), true, false)
+            );
+            for other in [
+                report_base(&source, json!({"A":0})),
+                report_base(&source, json!({"A":0,"Y":2})),
+                report_base(&source, json!({"A":0,"Z":0,"a":1})),
+                report_base(&"b".repeat(40), json!({"A":0,"Z":0})),
+            ] {
+                assert_eq!(
+                    begin(2, 1, &source, &other, &rows, &checkpoint).unwrap(),
+                    (tag.clone(), false, true)
+                );
+            }
         }
     }
 }
