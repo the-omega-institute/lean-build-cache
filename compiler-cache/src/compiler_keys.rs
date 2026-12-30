@@ -2145,6 +2145,17 @@ pub mod runtime {
     type ReportPairs<'a>=Seq<(&'a String,&'a String)>;
     type InputPairs<'a,V>=Seq<(&'a String,&'a V)>;
     trait ScopeData:KeyData{
+        spec fn by_name(rows:&RowMap<Self>)->Map<Name,Self>;
+        spec fn put(&self,key:Name,value:Self)->Self;
+        spec fn null_value()->Self;
+        spec fn array_value()->Self;
+        fn edit_row<'a>(rows:&'a mut RowMap<Self>,name:&String)->(r:Option<&'a mut Self>) ensures match r{Some(row)=>Self::by_name(old(rows)).contains_key(name@) && *row==Self::by_name(old(rows))[name@] &&
+                    Self::by_name(final(rows))==Self::by_name(old(rows)).insert(name@,*final(row)),None=>!Self::by_name(old(rows)).contains_key(name@) && *final(rows)==*old(rows)};
+        fn place_row(rows:&mut RowMap<Self>,name:&String,row:Self)->(r:()) ensures Self::by_name(final(rows))==Self::by_name(old(rows)).insert(name@,row);
+        fn extend_support(support:&mut Roots,names:Vec<String>)->(r:()) ensures final(support).deep_view()==old(support).deep_view().union(names.deep_view().to_set());
+        fn edit_json<'a>(&'a mut self,key:&str)->(r:&'a mut Self) ensures *r==*old(self).at(key@) && *final(self)==old(self).put(key@,*final(r));
+        fn take_json(&mut self,key:&str)->(r:Self) ensures r==*old(self).at(key@) && *final(self)==old(self).put(key@,Self::null_value());
+        fn empty_array()->(r:Self) ensures r==Self::array_value();
         fn path_inputs<'a>(inputs:&'a ScopeInputs,reported:&Reported,name:&String)->(r:Option<&'a Roots>) requires reported.deep_view().contains_key(name@), ensures match r{None=>!inputs.deep_view().contains_key(reported.deep_view()[name@]),Some(xs)=>inputs.deep_view().contains_key(reported.deep_view()[name@]) && xs.deep_view()==inputs.deep_view()[reported.deep_view()[name@]]};
         fn extend_scope(scope:&mut Roots,extra:&Roots)->(r:()) ensures final(scope).deep_view()==old(scope).deep_view().union(extra.deep_view());
         fn extend_wanted(wanted:&mut Roots,extra:Roots)->(r:()) ensures final(wanted).deep_view()==old(wanted).deep_view().union(extra.deep_view());
@@ -2203,6 +2214,12 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     trait ScopeData: KeyData {
+        fn edit_row<'a>(rows: &'a mut RowMap<Self>, name: &String) -> Option<&'a mut Self>;
+        fn place_row(rows: &mut RowMap<Self>, name: &String, row: Self) -> ();
+        fn extend_support(support: &mut Roots, names: Vec<String>) -> ();
+        fn edit_json<'a>(&'a mut self, key: &str) -> &'a mut Self;
+        fn take_json(&mut self, key: &str) -> Self;
+        fn empty_array() -> Self;
         fn path_inputs<'a>(
             inputs: &'a ScopeInputs,
             reported: &Reported,
@@ -2236,6 +2253,30 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     impl ScopeData for Value {
+        // verus-boundary db40067dc90d97e4348ebfa9bd7d9842d64c9fd3982fb7ed215c5c29f9a41855 Borrow the native compiler row for the given name with its in-place update.
+        fn edit_row<'a>(rows: &'a mut RowMap<Self>, name: &String) -> Option<&'a mut Self> {
+            rows.get_mut(name)
+        }
+        // verus-boundary 8ce87ebca2134289b15a0f89a3c2659d9b7a827355df5818b50fec57fbc6499d Insert the supplied report row in the native ordered map.
+        fn place_row(rows: &mut RowMap<Self>, name: &String, row: Self) -> () {
+            rows.insert(name.clone(), row);
+        }
+        // verus-boundary 41f070b226f9dc4685138f80d58343850f510142cff79ea69fc55fc8753ead18 Extend the native ordered set with the decoded vector of support names.
+        fn extend_support(support: &mut Roots, names: Vec<String>) -> () {
+            support.extend(names);
+        }
+        // verus-boundary 6f7af54bf0152036330027ea4beea8ff5cc5fb96faba74482a3ab11382ab8e3a Borrow the native serde_json index for mutation.
+        fn edit_json<'a>(&'a mut self, key: &str) -> &'a mut Self {
+            &mut self[key]
+        }
+        // verus-boundary e6bbbe9ee96428d40edf9e56e85c52263e8eeda04a60a6e75dbce1acdb238478 Move the supplied JSON field out and leave serde_json null.
+        fn take_json(&mut self, key: &str) -> Self {
+            self[key].take()
+        }
+        // verus-boundary 90b8ebba204d05e2a5f3888d9a326d456c8e68b6226f26661ab0ae0c7ddf9f9f Encode the empty array using the original JSON representation.
+        fn empty_array() -> Self {
+            json!([])
+        }
         // verus-boundary 1f4db82d987eca7e8297e8703137450faea83e0bbedd7e53d559c5de3898063b Look up the input set for the registered report path in the two original native maps.
         fn path_inputs<'a>(
             inputs: &'a ScopeInputs,
@@ -2958,6 +2999,87 @@ pub mod runtime {
         check_claims(&mut mid.selected, utilities, graph, restore)?;
         Ok(mid)
     }
+    struct Merged<V> {
+        rows: RowMap<V>,
+        projected: V,
+        support: Roots,
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type MergeState<V>=(Map<Name,V>,V,Set<Name>);
+    spec fn merge_state<V:ScopeData>(r:Merged<V>)->MergeState<V>{
+        (V::by_name(&r.rows),r.projected,r.support.deep_view())
+    }
+    spec fn without_report<V:ScopeData>(row:V)->V{
+        row.put("key"@,V::null_value()).put("compiler_input"@,*row.at("key"@)).put("report_inputs"@,V::array_value())
+    }
+    spec fn merge_rows<V:ScopeData>(items:ReportPairs,selected:Map<Name,Name>,state:MergeState<V>)->KeyResult<V,MergeState<V>>
+        decreases items.len()
+    {
+        let (rows,projected,support)=state;
+        if items.len()==0{Ok(state)}else{
+            let name=items[0].0@;
+            if selected.contains_key(name){
+                let targets=projected.at("targets"@);
+                let report=*targets.at(name);
+                match report.at("report_inputs"@).decoded_names(){
+                    Err(e)=>Err(e),
+                    Ok(ns)=>merge_rows(items.drop_first(),selected,(rows.insert(name,report),
+                        projected.put("targets"@,targets.put(name,V::null_value())),support.union(ns.deep_view().to_set()))),
+                }
+            }else if !rows.contains_key(name){
+                Err(V::Graph::message("missing report row"@))
+            }else{
+                merge_rows(items.drop_first(),selected,(rows.insert(name,without_report(rows[name])),projected,support))
+            }
+        }
+    }
+    spec fn merged<V:ScopeData>(rows:&RowMap<V>,projected:V,reported:&Reported,selected:&Reported,out:KeyResult<V,Merged<V>>)->bool{
+        merge_rows(V::report_pairs(reported),selected.deep_view(),(V::by_name(rows),projected,Set::empty()))==
+            match out{Err(e)=>Err(e),Ok(result)=>Ok(merge_state(result))}
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures merged(&rows,projected,reported,selected,out)))]
+    fn merge_reports<V: ScopeData>(
+        rows: RowMap<V>,
+        projected: V,
+        reported: &Reported,
+        selected: &Reported,
+    ) -> KeyResult<V, Merged<V>> {
+        let mut current = rows;
+        let mut projection = projected;
+        let mut support = Roots::new();
+        let mut it = V::reports(reported);
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_sets_equal!(support.deep_view(),Set::<Name>::empty());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant merge_rows(V::reports_left(&it),selected.deep_view(),(V::by_name(&current),projection,support.deep_view()))==
+                merge_rows(V::report_pairs(reported),selected.deep_view(),(V::by_name(&rows),projected,Set::empty())),
+            decreases V::reports_left(&it).len(),
+        ))]
+        loop {
+            let Some((name, _)) = V::next_report(&mut it) else {
+                return Ok(Merged {
+                    rows: current,
+                    projected: projection,
+                    support,
+                });
+            };
+            if V::has_report(selected, name) {
+                let report = projection.edit_json("targets").take_json(name);
+                let names = report.field("report_inputs").names()?;
+                V::extend_support(&mut support, names);
+                V::place_row(&mut current, name, report);
+            } else {
+                let Some(row) = V::edit_row(&mut current, name) else {
+                    return Err(V::Graph::error("missing report row"));
+                };
+                let compiler_input = row.take_json("key");
+                *row.edit_json("compiler_input") = compiler_input;
+                *row.edit_json("report_inputs") = V::empty_array();
+            }
+        }
+    }
     #[cfg(not(verus_keep_ghost))]
     fn resolve_scope(mut req: Scope<Value>, checkout: bool) -> Result<Value> {
         let reported = req.reported.unwrap_or_default();
@@ -3012,23 +3134,14 @@ pub mod runtime {
             req.utility_error,
             req.restore_only,
         )?;
-        let mut rows = req.targets;
-        let mut projected =
+        let rows = req.targets;
+        let projected =
             project_reports(json!({"targets":rows,"selected":selected,"utilities":utilities}))?;
-        let mut support = BTreeSet::new();
-        for name in reported.keys() {
-            if selected.contains_key(name) {
-                let report = projected["targets"][name].take();
-                support.extend(serde_json::from_value::<Vec<String>>(
-                    report["report_inputs"].clone(),
-                )?);
-                rows.insert(name.clone(), report);
-            } else {
-                let row = rows.get_mut(name).ok_or("missing report row")?;
-                row["compiler_input"] = row["key"].take();
-                row["report_inputs"] = json!([]);
-            }
-        }
+        let Merged {
+            rows,
+            mut projected,
+            support,
+        } = merge_reports(rows, projected, &reported, &selected)?;
         let supporting = import_closure(&graph, &support);
         output["supporting"] = json!(supporting.difference(&wanted).collect::<Vec<_>>());
         output["targets"] = json!(rows);
@@ -5350,5 +5463,53 @@ pub mod runtime {
         let all = scope_input(input).unwrap();
         assert_eq!(all["selected"].as_object().unwrap().len(), 4);
         assert!(all["subset"].is_null());
+    }
+    #[cfg(test)]
+    #[test]
+    fn report_rows_preserve_first_decode_failure_and_missing_row_order() {
+        let reported =
+            Reported::from([("A".into(), "A.lean".into()), ("B".into(), "B.lean".into())]);
+        let mut selected = Reported::from([("A".into(), "A.lean".into())]);
+        let data = json!({"targets":{"A":{"report_inputs":17},"B":{"report_inputs":false}}});
+        let error = |chosen: &Reported| {
+            merge_reports(RowMap::new(), data.clone(), &reported, chosen)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            error(&selected),
+            serde_json::from_value::<Vec<String>>(json!(17))
+                .unwrap_err()
+                .to_string()
+        );
+        selected.remove("A");
+        selected.insert("B".into(), "B.lean".into());
+        assert_eq!(error(&selected), "missing report row");
+    }
+    #[cfg(test)]
+    #[test]
+    fn report_rows_move_selected_values_collect_support_and_clear_only_reported_keys() {
+        let reported =
+            Reported::from([("A".into(), "A.lean".into()), ("B".into(), "B.lean".into())]);
+        let selected = Reported::from([("B".into(), "B.lean".into())]);
+        let original = RowMap::from([
+            ("A".into(), json!({"key":"a","extra":1})),
+            ("B".into(), json!({"key":"b"})),
+            ("C".into(), json!({"key":"c"})),
+        ]);
+        let data = json!({"targets":{"B":{"compiler_input":"b","key":"report","report_inputs":["B","C","C"]}},"empty_projections":{"B":{"key":"empty"}}});
+        let merged = merge_reports(original, data.clone(), &reported, &selected).unwrap();
+        assert_eq!(
+            merged.rows["A"],
+            json!({"key":null,"extra":1,"compiler_input":"a","report_inputs":[]})
+        );
+        assert_eq!(merged.rows["B"], data["targets"]["B"]);
+        assert_eq!(merged.rows["C"], json!({"key":"c"}));
+        assert_eq!(
+            merged.projected,
+            json!({"targets":{"B":null},"empty_projections":data["empty_projections"]})
+        );
+        assert_eq!(merged.support, Roots::from(["B".into(), "C".into()]));
     }
 }
