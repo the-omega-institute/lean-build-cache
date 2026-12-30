@@ -10502,6 +10502,669 @@ fn output_receipts<E, I: ReceiptSink<E>>(io: &mut I, input: Result<Vec<u8>, E>) 
     }
 }
 
+// Both kinds pass through this reader. It does not perform a compiler
+// checkout check or reinterpret the caller's source_only flag.
+struct PartialPlan<'a> {
+    report: bool,
+    tag: &'a str,
+    source: &'a str,
+    mathlib: &'a str,
+}
+
+type ExpectedParts<'a, V> = std::collections::BTreeMap<String, (&'a String, V)>;
+type PartialFlags<'a> = std::collections::BTreeSet<&'a String>;
+type PartialRows<'a, V> = std::collections::BTreeMap<&'a String, V>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Expected<'a,V> = Map<PathText,(&'a String,V)>;
+type Found<'a,V> = Map<&'a String,V>;
+
+trait PartialRow:UnitPart+OverlayOutput {
+    spec fn targets<'a>(map:&ExpectedParts<'a,Self>)->Expected<'a,Self>;
+    spec fn renamed(&self,key:PathText,asset:PathText)->Self;
+    spec fn received(&self,tag:PathText,size:&Self,digest:PathText)->Self;
+    spec fn collision(name:PathText)->Self::Fault;
+    spec fn sorted<'a>(rows:Found<'a,Self>)->Seq<&'a String>;
+    spec fn json_rows(rows:Found<Self>)->RestoreResult<Self,Self>;
+
+    fn no_parts<'a>()->(m:ExpectedParts<'a,Self>) ensures Self::targets(&m)==Map::empty();
+    fn target<'a,'b>(m:&'b ExpectedParts<'a,Self>,asset:&str)->(r:Option<&'b (&'a String,Self)>)
+        ensures match r{
+            None=>!Self::targets(m).contains_key(asset@),
+            Some(t)=>Self::targets(m).contains_key(asset@) && *t==Self::targets(m)[asset@],
+        };
+    fn expect_part<'a>(m:&mut ExpectedParts<'a,Self>,asset:String,name:&'a String,row:Self)
+        ensures Self::targets(final(m))==Self::targets(old(m)).insert(asset@,(name,row));
+    fn legacy_part(&self,key:&str,asset:&str)->(row:Self) ensures row==self.renamed(key@,asset@);
+    fn receipt(&self,tag:&str,size:&Self,digest:&str)->(row:Self)
+        ensures row==self.received(tag@,size,digest@),
+            row.at("version"@).as_name() matches Some(s) && s@==tag@,
+            row.at("sha256"@).as_name() matches Some(s) && s@==digest@;
+    fn first_part<'a,'b>(rows:&'b mut PartialRows<'a,Self>,name:&'a String,candidate:Self)->(row:&'b Self)
+        ensures if old(rows)@.contains_key(name){final(rows)@==old(rows)@ && *row==old(rows)@[name]}
+            else{final(rows)@==old(rows)@.insert(name,candidate) && *row==candidate};
+    fn first_owner<'a,'b>(rows:&'b mut PartialRows<'a,Self>,name:&'a String,candidate:&Self)->(row:&'b Self)
+        ensures if old(rows)@.contains_key(name){final(rows)@==old(rows)@ && *row==old(rows)@[name]}
+            else{final(rows)@==old(rows)@.insert(name,*candidate) && *row==*candidate};
+    fn owns_part<'a>(rows:&PartialRows<'a,Self>,name:&'a String)->(b:bool) ensures b==rows@.contains_key(name);
+    fn flag<'a>(flags:&mut PartialFlags<'a>,name:&'a String) ensures final(flags)@==old(flags)@.insert(name);
+    fn flagged<'a>(flags:&PartialFlags<'a>,name:&'a String)->(b:bool) ensures b==flags@.contains(name);
+    fn part_names<'a>(rows:&PartialRows<'a,Self>)->(names:Vec<&'a String>)
+        ensures names@==Self::sorted(rows@), names@.to_set()==rows@.dom(),
+            forall|i:int,j:int| 0<=i<j<names.len() ==>
+                (#[trigger] names@[i])@!=(#[trigger] names@[j])@ &&
+                crate::compiler_keys::runtime::before(names@[i]@,names@[j]@);
+    fn conflict(name:&str)->(e:Self::Fault) ensures e==Self::collision(name@);
+    fn remove_owner<'a>(rows:&mut PartialRows<'a,Self>,name:&'a String)->(r:Option<Self>)
+        ensures final(rows)@==old(rows)@.remove(name),
+            r==if old(rows)@.contains_key(name){Some(old(rows)@[name])}else{None};
+    fn replace_part<'a>(rows:&mut PartialRows<'a,Self>,name:&'a String,row:Self)
+        ensures final(rows)@==old(rows)@.insert(name,row);
+    fn finish_parts(rows:PartialRows<Self>)->(r:RestoreResult<Self,Self>) ensures r==Self::json_rows(rows@);
+}
+
+spec fn partial_tag(tag:&str,source:&str,report:bool)->bool{
+    let t=tag.spec_bytes();
+    let s=source.spec_bytes();
+    let p="lean-modules-".spec_bytes();
+    let tail=if report {"-report".spec_bytes()}else{"".spec_bytes()};
+    &&& s.len()==40
+    &&& forall|i:int| 0<=i<40 ==> 48<=(#[trigger] s[i])<=57 || 97<=s[i]<=102
+    &&& p.len()<=t.len()
+    &&& t.subrange(0,p.len() as int)==p
+    &&& {
+        let rest=t.subrange(p.len() as int,t.len() as int);
+        &&& rest.len()==s.len()+tail.len()
+        &&& rest.subrange(0,s.len() as int)==s
+        &&& rest.subrange(s.len() as int,rest.len() as int)==tail
+    }
+}
+
+spec fn partial_plan<V:ReleaseRow>(plan:&V)->RestoreResult<V,PartialPlan>{
+    match plan.at("kind"@).as_name(){
+        None=>Err(V::diagnostic("invalid kind"@)),
+        Some(kind)=>if kind@!="compiler"@ && kind@!="report"@{Err(V::diagnostic("invalid publication kind"@))}
+        else{match plan.at("version"@).as_name(){
+            None=>Err(V::diagnostic("invalid version"@)),
+            Some(tag)=>match plan.at("source"@).as_name(){
+                None=>Err(V::diagnostic("invalid source"@)),
+                Some(source)=>{
+                    let report=kind@=="report"@;
+                    if (plan.at("schema"@).as_name() matches Some(s) && s@=="lean-module-shards-v1"@)
+                        && partial_tag(tag,source,report){
+                        match plan.at("mathlib"@).as_name(){
+                            None=>Err(V::diagnostic("invalid mathlib"@)),
+                            Some(mathlib)=>Ok(PartialPlan{report,tag,source,mathlib}),
+                        }
+                    }else{Err(V::diagnostic("invalid publication plan"@))}
+                }
+            }
+        }}
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PartialRow: UnitPart + OverlayOutput {
+    fn no_parts<'a>() -> ExpectedParts<'a, Self>;
+    fn target<'a, 'b>(m: &'b ExpectedParts<'a, Self>, asset: &str) -> Option<&'b (&'a String, Self)>;
+    fn expect_part<'a>(m: &mut ExpectedParts<'a, Self>, asset: String, name: &'a String, row: Self);
+    fn legacy_part(&self, key: &str, asset: &str) -> Self;
+    fn receipt(&self, tag: &str, size: &Self, digest: &str) -> Self;
+    fn first_part<'a, 'b>(rows: &'b mut PartialRows<'a, Self>, name: &'a String, candidate: Self) -> &'b Self;
+    fn first_owner<'a, 'b>(rows: &'b mut PartialRows<'a, Self>, name: &'a String, candidate: &Self) -> &'b Self;
+    fn owns_part<'a>(rows: &PartialRows<'a, Self>, name: &'a String) -> bool;
+    fn flag<'a>(flags: &mut PartialFlags<'a>, name: &'a String);
+    fn flagged<'a>(flags: &PartialFlags<'a>, name: &'a String) -> bool;
+    fn part_names<'a>(rows: &PartialRows<'a, Self>) -> Vec<&'a String>;
+    fn conflict(name: &str) -> Self::Fault;
+    fn remove_owner<'a>(rows: &mut PartialRows<'a, Self>, name: &'a String) -> Option<Self>;
+    fn replace_part<'a>(rows: &mut PartialRows<'a, Self>, name: &'a String, row: Self);
+    fn finish_parts(rows: PartialRows<Self>) -> RestoreResult<Self, Self>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==partial_plan(plan)))]
+fn read_partial_plan<V: ReleaseRow>(plan: &V) -> RestoreResult<V, PartialPlan<'_>> {
+    let Some(kind) = plan.text_field("kind") else { return Err(V::problem("invalid kind")) };
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_strlit("compiler"); reveal_strlit("report"); }
+    let report = if kind == "compiler" { false } else if kind == "report" { true }
+        else { return Err(V::problem("invalid publication kind")) };
+    let Some(tag) = plan.text_field("version") else { return Err(V::problem("invalid version")) };
+    let Some(source) = plan.text_field("source") else { return Err(V::problem("invalid source")) };
+    if !matches!(plan.text_field("schema"), Some(s) if s == "lean-module-shards-v1")
+        || !crate::publication_policy::addressed_tag(tag.as_bytes(), source.as_bytes(), report)
+    {
+        return Err(V::problem("invalid publication plan"));
+    }
+    let Some(mathlib) = plan.text_field("mathlib") else { return Err(V::problem("invalid mathlib")) };
+    Ok(PartialPlan { report, tag, source, mathlib })
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn expected_parts<'a,V:PartialRow>(
+    p:PartialPlan,prior:Expected<'a,V>,left:ManifestRows<'a,V>,
+)->RestoreResult<V,Expected<'a,V>> decreases left.len() {
+    if left.len()==0 {Ok(prior)} else {
+        let (key,row)=left[0];
+        match row.at("fingerprint"@).as_name(){
+            None=>Err(V::diagnostic("invalid fingerprint"@)),
+            Some(fp)=>if !archive_hex(fp){Err(V::diagnostic("invalid planned fingerprint"@))}
+                else{match row.at("asset"@).as_name(){
+                    None=>Err(V::diagnostic("invalid asset"@)),
+                    Some(file)=>{
+                        let current=prior.insert(file@,(key,*row));
+                        let k=p.mathlib@+"-"@+key@;
+                        let older=k+".tar.gz"@;
+                        let next=if !p.report && row.item("assembly"@) is None && !current.contains_key(older){
+                            current.insert(older,(key,row.renamed(k,older)))
+                        }else{current};
+                        expected_parts(p,next,left.drop_first())
+                    },
+                }}
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    expected_parts(*p,Map::empty(),V::unread(&initial))==match out {
+        Err(e)=>Err(e),Ok(m)=>Ok(V::targets(&m)),
+    },
+))]
+fn expected_shards<'a, V: PartialRow + Selection<'a>>(
+    p: &PartialPlan, initial: V::Cursor,
+) -> RestoreResult<V, ExpectedParts<'a, V>> {
+    let mut expected = V::no_parts();
+    let mut it = initial;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant expected_parts(*p,Map::empty(),V::unread(&initial))
+            ==expected_parts(*p,V::targets(&expected),V::unread(&it)),
+        decreases V::unread(&it).len(),
+    ))]
+    loop {
+        let Some((key, row)) = V::next_selected(&mut it) else { return Ok(expected) };
+        let Some(fp) = row.text_field("fingerprint") else { return Err(V::problem("invalid fingerprint")) };
+        if !lowercase_hex(fp.as_bytes(), 64) {
+            return Err(V::problem("invalid planned fingerprint"));
+        }
+        let Some(file) = row.text_field("asset") else { return Err(V::problem("invalid asset")) };
+        V::expect_part(&mut expected, file.to_string(), key, row.copy_row());
+        if !p.report && !row.has_field("assembly") {
+            let mut base = p.mathlib.to_string();
+            base.push_str("-");
+            base.push_str(key.as_str());
+            let mut legacy = base.clone();
+            legacy.push_str(".tar.gz");
+            if V::target(&expected, legacy.as_str()).is_none() {
+                let other = row.legacy_part(base.as_str(), legacy.as_str());
+                V::expect_part(&mut expected, legacy, key, other);
+            }
+        }
+    }
+}
+
+struct Partials<'a, V> {
+    receipts: PartialRows<'a, V>,
+    owned: PartialRows<'a, V>,
+    different: PartialFlags<'a>,
+    disputed: PartialFlags<'a>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PartialRead<V:PartialRow>:UnitReleases<V>{
+    spec fn listed(self,plan:&V,report:bool)->(Self,RestoreResult<V,Vec<String>>);
+    spec fn checked(self,asset:&V,fp:PathText)->(Self,RestoreResult<V,bool>);
+    spec fn reference(self,owner:PathText)->(Self,RestoreResult<V,V>);
+    fn tags(&mut self,plan:&V,report:bool)->(r:RestoreResult<V,Vec<String>>)
+        ensures (*final(self),r)==old(self).listed(plan,report);
+    fn header(&mut self,asset:&V,fp:&str)->(r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==old(self).checked(asset,fp@);
+    fn tag_ref(&mut self,owner:&str)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).reference(owner@);
+}
+
+struct Observed<'a,V>{
+    receipts:Found<'a,V>,
+    owned:Found<'a,V>,
+    different:Set<&'a String>,
+    disputed:Set<&'a String>,
+}
+impl<'a,V> Partials<'a,V> {
+    spec fn view(&self)->Observed<'a,V>{
+        Observed{receipts:self.receipts@,owned:self.owned@,different:self.different@,disputed:self.disputed@}
+    }
+}
+spec fn first_seen<'a,V:PartialRow>(
+    prior:Found<'a,V>,changed:Set<&'a String>,name:&'a String,row:V,sha:PathText,
+)->(Found<'a,V>,Set<&'a String>){
+    if prior.contains_key(name) {
+        (prior,if prior[name].at("sha256"@).as_name() matches Some(s) && s@==sha {changed}
+            else{changed.insert(name)})
+    }else{(prior.insert(name,row),changed)}
+}
+
+spec fn belongs(p:PartialPlan,owner:PathText)->bool {
+    let prefix=vstd::utf8::encode_utf8(p.tag@+"-part-"@);
+    p.report && (owner==p.tag@ || prefix.is_prefix_of(vstd::utf8::encode_utf8(owner)))
+}
+
+spec fn remember_part<'a,V:PartialRow>(
+    prior:Observed<'a,V>,p:PartialPlan,owner:PathText,name:&'a String,row:&V,asset:&V,sha:&str,
+)->Observed<'a,V>{
+    let candidate=row.received(owner,asset.at("size"@),sha@);
+    let (owned,disputed)=if belongs(p,owner){
+        first_seen(prior.owned,prior.disputed,name,candidate,sha@)
+    }else{(prior.owned,prior.disputed)};
+    let (receipts,different)=first_seen(prior.receipts,prior.different,name,candidate,sha@);
+    Observed{receipts,owned,different,disputed}
+}
+
+spec fn admitted_digest<V:PartialRow>(asset:&V)->Option<&str>{
+    match asset.at("digest"@).as_name(){
+        None=>None,
+        Some(raw)=>{
+            let sha=bare_sha::<V>(raw);
+            if (asset.at("state"@).as_name() matches Some(s) && s@=="uploaded"@)
+                && asset.number("size"@)>0 && archive_hex(sha) {Some(sha)}else{None}
+        }
+    }
+}
+type ObservedResult<'a,V,I>=(I,RestoreResult<V,Observed<'a,V>>);
+spec fn observe_result<'a,V:PartialRow>(r:RestoreResult<V,Partials<'a,V>>)->RestoreResult<V,Observed<'a,V>>{
+    match r{Err(e)=>Err(e),Ok(state)=>Ok(state@)}
+}
+
+spec fn observed_part<'a,V:PartialRow,I:PartialRead<V>>(
+    io:I,prior:Observed<'a,V>,p:PartialPlan,expected:Expected<'a,V>,owner:PathText,file:PathText,asset:&V,
+)->ObservedResult<'a,V,I>{
+    if !expected.contains_key(file){(io,Ok(prior))}
+    else{match admitted_digest(asset){
+        None=>(io,Ok(prior)),
+        Some(sha)=>{
+            let (name,row)=expected[file];
+            match row.at("fingerprint"@).as_name(){
+                None=>(io,Err(V::diagnostic("invalid fingerprint"@))),
+                Some(fp)=>match io.checked(asset,fp@){
+                    (a,Err(e))=>(a,Err(e)),(a,Ok(false))=>(a,Ok(prior)),
+                    (a,Ok(true))=>(a,Ok(remember_part(prior,p,owner,name,&row,asset,sha))),
+                },
+            }
+        }
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PartialRead<V: PartialRow>: UnitReleases<V> {
+    fn tags(&mut self, plan: &V, report: bool) -> RestoreResult<V, Vec<String>>;
+    fn header(&mut self, asset: &V, fp: &str) -> RestoreResult<V, bool>;
+    fn tag_ref(&mut self, owner: &str) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==admitted_digest(asset)))]
+fn partial_digest<V: PartialRow>(asset: &V) -> Option<&str> {
+    let raw = asset.text_field("digest")?;
+    let digest = part_digest::<V>(raw);
+    if receipt_metadata(
+        matches!(asset.text_field("state"), Some(s) if s == "uploaded"),
+        asset.number_field("size"),
+        digest.as_bytes(),
+    ) {
+        Some(digest)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(
+    requires candidate.at("sha256"@).as_name() matches Some(s) && s@==sha@,
+    ensures (final(rows)@,final(changed)@)==first_seen(old(rows)@,old(changed)@,name,candidate,sha@),
+))]
+fn record_part<'a, V: PartialRow>(
+    rows: &mut PartialRows<'a, V>, changed: &mut PartialFlags<'a>, name: &'a String, candidate: V, sha: &str,
+) {
+    let first = V::first_part(rows, name, candidate);
+    if !matches!(first.text_field("sha256"), Some(s) if s == sha) {
+        V::flag(changed, name);
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires prefix@==p.tag@+"-part-"@,
+    ensures (*final(io),observe_result(out))==observed_part(
+        *old(io),prior@,*p,V::targets(expected),owner@,file@,asset),
+))]
+fn observe_partial<'a, V: PartialRow, I: PartialRead<V>>(
+    io: &mut I, prior: Partials<'a, V>, p: &PartialPlan, expected: &ExpectedParts<'a, V>,
+    owner: &str, prefix: &str, file: &str, asset: &V,
+) -> RestoreResult<V, Partials<'a, V>> {
+    let mut prior = prior;
+    let Some((name, row)) = V::target(expected, file) else { return Ok(prior) };
+    let Some(sha) = partial_digest(asset) else { return Ok(prior) };
+    let Some(fp) = row.text_field("fingerprint") else { return Err(V::problem("invalid fingerprint")) };
+    if !io.header(asset, fp)? {
+        return Ok(prior);
+    }
+    let candidate = row.receipt(owner, asset.get_field("size"), sha);
+    let bytes = owner.as_bytes();
+    let start = prefix.as_bytes();
+    if p.report && (owner == p.tag
+        || (bytes.len() >= start.len() && equal_bytes(&bytes[..start.len()], start)))
+    {
+        let owned = V::first_owner(&mut prior.owned, name, &candidate);
+        if !matches!(owned.text_field("sha256"), Some(s) if s == sha) {
+            V::flag(&mut prior.disputed, name);
+        }
+    }
+    record_part(&mut prior.receipts, &mut prior.different, name, candidate, sha);
+    Ok(prior)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn observed_assets<'a,V:PartialRow,I:PartialRead<V>>(
+    io:I,prior:Observed<'a,V>,p:PartialPlan,expected:Expected<'a,V>,owner:PathText,left:UnitItems<V>,
+)->ObservedResult<'a,V,I> decreases left.len(){
+    if left.len()==0{(io,Ok(prior))}
+    else{match observed_part(io,prior,p,expected,owner,left[0].0@,left[0].1){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(next))=>observed_assets(a,next,p,expected,owner,left.drop_first()),
+    }}
+}
+spec fn observed_release<'a,V:PartialRow,I:PartialRead<V>>(
+    io:I,prior:Observed<'a,V>,p:PartialPlan,expected:Expected<'a,V>,owner:PathText,
+)->ObservedResult<'a,V,I>{
+    match io.released(owner){
+        (a,Err(e))=>(a,Err(e)),(a,Ok(None))=>(a,Ok(prior)),
+        (a,Ok(Some(release)))=>match part_index(&release,owner,"unexpected module release"@){
+            Err(e)=>(a,Err(e)),Ok(items)=>observed_assets(a,prior,p,expected,owner,items),
+        },
+    }
+}
+spec fn observed_tags_in_order<'a,V:PartialRow,I:PartialRead<V>>(
+    io:I,prior:Observed<'a,V>,p:PartialPlan,expected:Expected<'a,V>,left:Seq<String>,
+)->ObservedResult<'a,V,I> decreases left.len(){
+    if left.len()==0{(io,Ok(prior))}
+    else{match observed_release(io,prior,p,expected,left[0]@){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(next))=>observed_tags_in_order(a,next,p,expected,left.drop_first()),
+    }}
+}
+spec fn no_receipts<'a,V>()->Observed<'a,V>{
+    Observed{receipts:Map::empty(),owned:Map::empty(),different:Set::empty(),disputed:Set::empty()}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires prefix@==p.tag@+"-part-"@,
+    ensures (*final(io),observe_result(out))==observed_release(*old(io),prior@,*p,V::targets(expected),owner@),
+))]
+fn read_partial_release<'a, V: PartialRow, I: PartialRead<V>>(
+    io: &mut I, prior: Partials<'a, V>, p: &PartialPlan, expected: &ExpectedParts<'a, V>,
+    owner: &str, prefix: &str,
+) -> RestoreResult<V, Partials<'a, V>> {
+    let Some(release) = io.lookup(owner)? else { return Ok(prior) };
+    let index = part_assets(&release, owner, "unexpected module release")?;
+    let mut it = V::first_asset(&index);
+    let mut state = prior;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant prefix@==p.tag@+"-part-"@,
+            observed_release(*old(io),prior@,*p,V::targets(expected),owner@)
+                ==observed_assets(*io,state@,*p,V::targets(expected),owner@,V::pending_assets(&it)),
+        decreases V::pending_assets(&it).len(),
+    ))]
+    loop {
+        let Some((name, asset)) = V::take_asset(&mut it) else { return Ok(state) };
+        state = observe_partial(io, state, p, expected, owner, prefix, name, asset)?;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),observe_result(out))==observed_tags_in_order(*old(io),no_receipts(),*p,V::targets(expected),tags@),
+))]
+fn collect_partials<'a, V: PartialRow, I: PartialRead<V>>(
+    io: &mut I, p: &PartialPlan, expected: &ExpectedParts<'a, V>, tags: &[String],
+) -> RestoreResult<V, Partials<'a, V>> {
+    let mut state = Partials {
+        receipts: PartialRows::new(),
+        owned: PartialRows::new(),
+        different: PartialFlags::new(),
+        disputed: PartialFlags::new(),
+    };
+    let mut prefix = p.tag.to_string();
+    prefix.push_str("-part-");
+    let mut rest = tags;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant prefix@==p.tag@+"-part-"@,
+            observed_tags_in_order(*old(io),no_receipts(),*p,V::targets(expected),tags@)
+                ==observed_tags_in_order(*io,state@,*p,V::targets(expected),rest@),
+        decreases rest.len(),
+    ))]
+    while !rest.is_empty() {
+        state = read_partial_release(io, state, p, expected, rest[0].as_str(), prefix.as_str())?;
+        rest = &rest[1..];
+    }
+    Ok(state)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn owner_verified<V:PartialRow,I:PartialRead<V>>(
+    io:I,owner:PathText,source:&str,
+)->(I,RestoreResult<V,()>){
+    match io.reference(owner){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(value))=>{
+            let object=value.at("object"@);
+            (a,match object.at("sha"@).as_name(){
+                None=>Err(V::diagnostic("invalid sha"@)),
+                Some(sha)=>if (object.at("type"@).as_name() matches Some(k) && k@=="commit"@)
+                    && source.spec_bytes().len()==40 && sha.spec_bytes()==source.spec_bytes(){
+                    Ok(())
+                }else{Err(V::diagnostic("module tag differs from its claimed source"@))}
+            })
+        }
+    }
+}
+
+type ChosenParts<'a,V> = (Observed<'a,V>,Set<PathText>);
+type ChosenResult<'a,V,I> = (I,RestoreResult<V,ChosenParts<'a,V>>);
+spec fn select_partial<'a,V:PartialRow,I:PartialRead<V>>(
+    io:I,p:PartialPlan,rows:Observed<'a,V>,checked:Set<PathText>,name:&'a String,
+)->ChosenResult<'a,V,I>{
+    if rows.disputed.contains(name) || (rows.different.contains(name) &&
+        (!p.report || !rows.owned.contains_key(name))){
+        (io,Err(V::collision(name@)))
+    }else if !rows.different.contains(name){(io,Ok((rows,checked)))}
+    else{
+        let row=rows.owned[name];
+        match row.at("version"@).as_name(){
+            None=>(io,Err(V::diagnostic("invalid version"@))),
+            Some(tag)=>{
+                let verify=if checked.contains(tag@){(io,Ok(()))}else{owner_verified(io,tag@,p.source)};
+                match verify{
+                    (a,Err(e))=>(a,Err(e)),
+                    (a,Ok(()))=>(a,Ok((Observed{receipts:rows.receipts.insert(name,row),
+                        owned:rows.owned.remove(name),..rows},checked.insert(tag@)))),
+                }
+            }
+        }
+    }
+}
+spec fn choose_partials<'a,V:PartialRow,I:PartialRead<V>>(
+    io:I,p:PartialPlan,rows:Observed<'a,V>,checked:Set<PathText>,names:Seq<&'a String>,
+)->(I,RestoreResult<V,V>) decreases names.len(){
+    if names.len()==0{(io,V::json_rows(rows.receipts))}
+    else{match select_partial(io,p,rows,checked,names[0]){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok((next,seen)))=>choose_partials(a,p,next,seen,names.drop_first()),
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==owner_verified(*old(io),owner@,source),
+))]
+fn check_partial_owner<V: PartialRow, I: PartialRead<V>>(
+    io: &mut I, owner: &str, source: &str,
+) -> RestoreResult<V, ()> {
+    let value = io.tag_ref(owner)?;
+    let object = value.get_field("object");
+    let commit = matches!(object.text_field("type"), Some(k) if k == "commit");
+    let Some(sha) = object.text_field("sha") else { return Err(V::problem("invalid sha")) };
+    if !receipt_source(commit, sha.as_bytes(), source.as_bytes()) {
+        return Err(V::problem("module tag differs from its claimed source"));
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    select_partial(*old(io),*p,old(rows)@,old(checked).deep_view(),name)
+        ==(*final(io),match out{Err(e)=>Err(e),Ok(())=>Ok((final(rows)@,final(checked).deep_view()))}),
+))]
+fn choose_partial<'a, V: PartialRow, I: PartialRead<V>>(
+    io: &mut I, p: &PartialPlan, rows: &mut Partials<'a, V>, checked: &mut MemberNames, name: &'a String,
+) -> RestoreResult<V, ()> {
+    match resolve_receipt(
+        p.report,
+        V::flagged(&rows.different, name),
+        V::owns_part(&rows.owned, name),
+        V::flagged(&rows.disputed, name),
+    ) {
+        Resolution::Keep => (),
+        Resolution::Reject => return Err(V::conflict(name.as_str())),
+        Resolution::CheckOwner => {
+            let Some(candidate) = V::remove_owner(&mut rows.owned, name) else {
+                return Err(V::problem("missing owned receipt"));
+            };
+            let Some(owner) = candidate.text_field("version") else {
+                return Err(V::problem("invalid version"));
+            };
+            if V::remember(checked, owner.to_string()) {
+                check_partial_owner(io, owner, p.source)?;
+            }
+            V::replace_part(&mut rows.receipts, name, candidate);
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==choose_partials(*old(io),*p,initial@,Set::empty(),V::sorted(initial.receipts@)),
+))]
+fn resolve_partials<'a, V: PartialRow, I: PartialRead<V>>(
+    io: &mut I, p: &PartialPlan, initial: Partials<'a, V>,
+) -> RestoreResult<V, V> {
+    let mut rows = initial;
+    let mut checked = MemberNames::new();
+    let names = V::part_names(&rows.receipts);
+    let mut rest = names.as_slice();
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(checked.deep_view()==Set::<PathText>::empty()); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant choose_partials(*old(io),*p,initial@,Set::empty(),V::sorted(initial.receipts@))
+            ==choose_partials(*io,*p,rows@,checked.deep_view(),rest@),
+        decreases rest.len(),
+    ))]
+    while !rest.is_empty() {
+        choose_partial(io, p, &mut rows, &mut checked, rest[0])?;
+        rest = &rest[1..];
+    }
+    V::finish_parts(rows.receipts)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn partial_result<'a,V:PartialRow+Selection<'a>,I:PartialRead<V>>(
+    io:I,plan:&'a V,
+)->(I,RestoreResult<V,V>){
+    match partial_plan(plan){
+        Err(e)=>(io,Err(e)),
+        Ok(p)=>match plan.at("shards"@).selected_rows(){
+            None=>(io,Err(V::diagnostic("missing planned shards"@))),
+            Some(rows)=>match expected_parts(p,Map::empty(),rows){
+                Err(e)=>(io,Err(e)),
+                Ok(expected)=>match io.listed(plan,p.report){
+                    (a,Err(e))=>(a,Err(e)),
+                    (a,Ok(tags))=>match observed_tags_in_order(a,no_receipts(),p,expected,tags@){
+                        (b,Err(e))=>(b,Err(e)),
+                        (b,Ok(state))=>choose_partials(b,p,state,Set::empty(),V::sorted(state.receipts)),
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==partial_result(*old(io),plan),
+))]
+fn recover_partials<'a, V: PartialRow + Selection<'a>, I: PartialRead<V>>(
+    io: &mut I, plan: &'a V,
+) -> RestoreResult<V, V> {
+    let p = read_partial_plan(plan)?;
+    let Some(rows) = plan.get_field("shards").selected_entries() else {
+        return Err(V::problem("missing planned shards"));
+    };
+    let expected = expected_shards::<V>(&p, rows)?;
+    let tags = io.tags(plan, p.report)?;
+    let found = collect_partials(io, &p, &expected, &tags)?;
+    resolve_partials(io, &p, found)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PartialCommand<V:ManifestValue>:UnitPlanIo<V>+ReceiptSource<V> {
+    type Arg;
+    spec fn native(arg:&Self::Arg)->&Self::Path;
+    spec fn recovered(self,plan:&V)->(Self,RestoreResult<V,V>);
+    fn path(arg:&Self::Arg)->(p:&Self::Path) ensures p==Self::native(arg);
+    fn recover(&mut self,plan:&V)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).recovered(plan);
+}
+
+spec fn recovered_output<V:ManifestValue,I:PartialCommand<V>>(io:I,args:Seq<I::Arg>)
+    ->(I,RestoreResult<V,Vec<u8>>){
+    if args.len()!=1{(io,Err(V::diagnostic("usage: recover-module-receipts PLAN"@)))}
+    else{match io.raw(I::native(&args[0])){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(data))=>match a.decoded(data@){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(plan))=>match b.recovered(&plan){
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(rows))=>c.serialized(&rows),
+            }
+        }
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PartialCommand<V: ManifestValue>: UnitPlanIo<V> + ReceiptSource<V> {
+    type Arg;
+    fn path(arg: &Self::Arg) -> &Self::Path;
+    fn recover(&mut self, plan: &V) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==recovered_output(*old(io),args@),
+))]
+fn recovered_bytes<V: ManifestValue, I: PartialCommand<V>>(
+    io: &mut I, args: &[I::Arg],
+) -> RestoreResult<V, Vec<u8>> {
+    if args.len() != 1 {
+        return Err(V::problem("usage: recover-module-receipts PLAN"));
+    }
+    let bytes = io.read(I::path(&args[0]))?;
+    let plan = io.decode(&bytes)?;
+    let rows = io.recover(&plan)?;
+    io.encode(&rows)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -12794,12 +13457,21 @@ pub mod runtime {
         Ok(())
     }
 
+    impl PartialCommand<Value> for UnitReceipts {
+        type Arg = OsString;
+        // verus-boundary 9b73f6c0b016d3fae26d4655049179943e454105385ff81d32b718ed4c702556 Borrow the original native argument as OsStr without UTF-8 conversion.
+        fn path(arg: &OsString) -> &std::ffi::OsStr {
+            arg.as_os_str()
+        }
+        // verus-boundary 2f0f9652bee038e0436e4d08effdd9f2e3f887fdbcc9c31b7ff3f7c2b9c0a837 Pass the decoded plan unchanged to recover_rows.
+        fn recover(&mut self, plan: &Value) -> Result<Value> {
+            recover_rows(plan)
+        }
+    }
+
+    // verus-boundary 94536eac65c3090027858a75aa31d1b04a6d7c6b71a175523a2e58ea85636553 Supply the original argv and native JSON and file readers to recovered_bytes.
     fn recover_bytes(args: &[OsString]) -> Result<Vec<u8>> {
-        let [path] = args else {
-            return Err("usage: recover-module-receipts PLAN".into());
-        };
-        let plan: Value = serde_json::from_slice(&fs::read(path)?)?;
-        Ok(serde_json::to_vec(&recover_rows(&plan)?)?)
+        recovered_bytes(&mut UnitReceipts, args)
     }
 
     #[derive(Default)]
@@ -12989,119 +13661,490 @@ pub mod runtime {
         Catalogs::default().confirm(rows, report)
     }
 
-    pub(crate) fn recover_rows(plan: &Value) -> Result<Value> {
-        let report = match field(plan, "kind")? {
-            "compiler" => false,
-            "report" => true,
-            _ => return Err("invalid publication kind".into()),
-        };
-        let tag = field(&plan, "version")?;
-        let source = field(&plan, "source")?;
-        if plan["schema"] != "lean-module-shards-v1"
-            || !addressed_tag(tag.as_bytes(), source.as_bytes(), report)
-        {
-            return Err("invalid publication plan".into());
+    impl PartialRow for Value {
+        // verus-boundary c979ec1f51028f0ae0d61a4b3befab786484637f532a748655d744913369db81 Create the empty native expected asset map.
+        fn no_parts<'a>() -> ExpectedParts<'a, Value> {
+            BTreeMap::new()
         }
-        let mut expected = BTreeMap::new();
-        let mathlib = field(&plan, "mathlib")?;
-        for (name, row) in plan["shards"].as_object().ok_or("missing planned shards")? {
-            let fp = field(row, "fingerprint")?;
-            if !lowercase_hex(fp.as_bytes(), 64) {
-                return Err("invalid planned fingerprint".into());
-            }
-            expected.insert(field(row, "asset")?.to_owned(), (name, row.clone()));
-            if !report && row.get("assembly").is_none() {
-                let key = format!("{mathlib}-{name}");
-                let legacy = format!("{key}.tar.gz");
-                let mut alternative = row.clone();
-                alternative["asset"] = json!(legacy);
-                alternative["key"] = json!(key);
-                expected.entry(legacy).or_insert((name, alternative));
-            }
+        // verus-boundary 62520419425d518afbfc8cf15d1fdb3613c637511545166c7cf9e1c2e9556878 Borrow a planned shard and its descriptor by exact asset name.
+        fn target<'a, 'b>(
+            m: &'b ExpectedParts<'a, Value>,
+            asset: &str,
+        ) -> Option<&'b (&'a String, Value)> {
+            m.get(asset)
         }
-        let mut receipts: BTreeMap<&str, Value> = BTreeMap::new();
-        let mut owned: BTreeMap<&str, Value> = BTreeMap::new();
-        let mut different = BTreeSet::new();
-        let mut disputed = BTreeSet::new();
-        let prefix = format!("{tag}-part-");
-        for owner in candidate_tags(&plan, report)? {
-            let Some(release) = optional(&format!("releases/tags/{owner}"))? else {
-                continue;
-            };
-            if release["tag_name"] != owner || release["draft"] != false {
-                return Err("unexpected module release".into());
-            }
-            for (asset_name, asset) in assets(&release)? {
-                let Some((name, row)) = expected.get(asset_name) else {
-                    continue;
-                };
-                let name = name.as_str();
-                let raw = asset["digest"].as_str().unwrap_or_default();
-                let digest = raw.strip_prefix("sha256:").unwrap_or(raw);
-                if !receipt_metadata(
-                    asset["state"] == "uploaded",
-                    asset["size"].as_u64().unwrap_or(0),
-                    digest.as_bytes(),
-                ) || !checkpoint_header(asset, field(row, "fingerprint")?)?
-                {
-                    continue;
-                }
-                let mut candidate = row.clone();
-                candidate["version"] = json!(owner);
-                candidate["bytes"] = asset["size"].clone();
-                candidate["sha256"] = json!(digest);
-                if report
-                    && (owner == tag || owner.starts_with(&prefix))
-                    && owned.entry(name).or_insert_with(|| candidate.clone())["sha256"] != digest
-                {
-                    disputed.insert(name);
-                }
-                if receipts.entry(name).or_insert(candidate)["sha256"] != digest {
-                    different.insert(name);
-                }
-            }
+        // verus-boundary 9f50f8191c97f53e995f7b5aed8751e01940b50bb89f621978631f908a2ffcdf Insert the supplied native descriptor at the exact asset key.
+        fn expect_part<'a>(
+            m: &mut ExpectedParts<'a, Value>,
+            asset: String,
+            name: &'a String,
+            row: Value,
+        ) {
+            m.insert(asset, (name, row));
         }
-        let mut checked_tags = BTreeSet::new();
-        for (name, row) in &mut receipts {
-            match resolve_receipt(
-                report,
-                different.contains(name),
-                owned.contains_key(name),
-                disputed.contains(name),
-            ) {
-                Resolution::Keep => (),
-                Resolution::Reject => {
-                    return Err(format!("conflicting partials for module shard: {name}").into());
-                }
-                Resolution::CheckOwner => {
-                    let candidate = owned.remove(name).ok_or("missing owned receipt")?;
-                    let owner = field(&candidate, "version")?;
-                    if checked_tags.insert(owner.to_owned()) {
-                        let object = &get(&format!("git/ref/tags/{owner}"))?["object"];
-                        if !receipt_source(
-                            object["type"] == "commit",
-                            field(object, "sha")?.as_bytes(),
-                            source.as_bytes(),
-                        ) {
-                            return Err("module tag differs from its claimed source".into());
-                        }
-                    }
-                    *row = candidate;
-                }
-            }
+        // verus-boundary b75bea6dab79f48362612080f48dc644d496b0bb5a0ecff0be8fc62db220a644 Copy the JSON descriptor and assign the supplied legacy asset and key.
+        fn legacy_part(&self, key: &str, asset: &str) -> Value {
+            let mut legacy = self.clone();
+            legacy["asset"] = json!(asset);
+            legacy["key"] = json!(key);
+            legacy
         }
-        Ok(serde_json::to_value(receipts)?)
+        // verus-boundary 828522b657b2e4b4af800e4602c77026da8bae38cb54d6e7924d40340eff5c11 Clone the native row and assign the supplied version, bytes and digest in original field order.
+        fn receipt(&self, tag: &str, size: &Value, digest: &str) -> Value {
+            let mut row = self.clone();
+            row["version"] = json!(tag);
+            row["bytes"] = size.clone();
+            row["sha256"] = json!(digest);
+            row
+        }
+        // verus-boundary 81a57ed5a4586bba4aeead9d33af06d73d148eeae54adcd375f29183b86112bf Use BTreeMap::entry.or_insert and expose the borrowed first candidate.
+        fn first_part<'a, 'b>(
+            rows: &'b mut PartialRows<'a, Value>,
+            name: &'a String,
+            candidate: Value,
+        ) -> &'b Value {
+            rows.entry(name).or_insert(candidate)
+        }
+        // verus-boundary 4ad428030fce2117e16c53264abcd278ab2b883c995a1215a738946cec407341 Use BTreeMap::entry.or_insert_with to clone only the first owned descriptor.
+        fn first_owner<'a, 'b>(
+            rows: &'b mut PartialRows<'a, Value>,
+            name: &'a String,
+            candidate: &Value,
+        ) -> &'b Value {
+            rows.entry(name).or_insert_with(|| candidate.clone())
+        }
+        // verus-boundary f3276cfc66756654de75ae1d48ad8bf3ec25690c5dce4c735032ebcd9d55d4d9 Check the native owner map for this shard.
+        fn owns_part<'a>(rows: &PartialRows<'a, Value>, name: &'a String) -> bool {
+            rows.contains_key(name)
+        }
+        // verus-boundary e3c8f77d82ab43e13a78aca4b096b84bf728c7bb4c749c3a44ac1d646c6061b8 Insert one borrowed shard key into the native conflict set.
+        fn flag<'a>(flags: &mut PartialFlags<'a>, name: &'a String) {
+            flags.insert(name);
+        }
+        // verus-boundary 7fbc2dd65e8df71be8fe6d3e0ca1e788470160aff7115a3099f910073a0054a0 Read membership in the native conflict set.
+        fn flagged<'a>(flags: &PartialFlags<'a>, name: &'a String) -> bool {
+            flags.contains(name)
+        }
+        // verus-boundary 8a659f0a7aa2291fc9aa6487342667f1899403b7b5939c7ba156f4e4285bab8d Borrow keys in native BTreeMap order before replacing any disputed values.
+        fn part_names<'a>(rows: &PartialRows<'a, Value>) -> Vec<&'a String> {
+            rows.keys().copied().collect()
+        }
+        // verus-boundary 341c31baa628983bf52ff262c389c071c9e645a3f665573b1813b5edb1a2c29e Format the original diagnostic with the conflicting shard name.
+        fn conflict(name: &str) -> Box<dyn Error> {
+            format!("conflicting partials for module shard: {name}").into()
+        }
+        // verus-boundary ff901c483f66526cbaa1f0878dca41b5a657c560938235c354a8c1030427069d Remove the native owner entry at the selected name.
+        fn remove_owner<'a>(rows: &mut PartialRows<'a, Value>, name: &'a String) -> Option<Value> {
+            rows.remove(name)
+        }
+        // verus-boundary 73aed347ffffe288a09ebf4100f182c94825effccaf755e273779f76776a264d Replace the selected native row with the approved owned descriptor.
+        fn replace_part<'a>(rows: &mut PartialRows<'a, Value>, name: &'a String, row: Value) {
+            rows.insert(name, row);
+        }
+        // verus-boundary b168ec9c734a6a63412a27991cbafbb1c5bc01e9e3ec4b41ef693eb8f9e57674 Serialize the resulting ordered map with serde_json::to_value, preserving any encoder error.
+        fn finish_parts(rows: PartialRows<Value>) -> Result<Value> {
+            Ok(serde_json::to_value(rows)?)
+        }
     }
 
-    pub fn recover(args: &[OsString]) -> ExitCode {
-        use std::io::Write;
-        match recover_bytes(args).and_then(|data| Ok(std::io::stdout().lock().write_all(&data)?)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
+    impl PartialRead<Value> for UnitReceipts {
+        // verus-boundary bae3c13a07f37d07df82b83a0257bbe7a0083a390173747e015232bc27e946d4 Forward the unchanged plan and report flag to candidate_tags.
+        fn tags(&mut self, plan: &Value, report: bool) -> Result<Vec<String>> {
+            candidate_tags(plan, report)
         }
+        // verus-boundary 16dcb961ba5310ced4981af483224677d1fb497e4f3309c50415e325c7cb6848 Read the selected physical checkpoint through checkpoint_header.
+        fn header(&mut self, asset: &Value, fp: &str) -> Result<bool> {
+            checkpoint_header(asset, fp)
+        }
+        // verus-boundary 1ee04d66458e3a61edb35387c7ceb83f08557538e44018ddbbc90e9e2f719d74 Query the native GitHub ref endpoint for the supplied owner tag.
+        fn tag_ref(&mut self, owner: &str) -> Result<Value> {
+            get(&format!("git/ref/tags/{owner}"))
+        }
+    }
+
+    // verus-boundary 171ebff67f7f60c8e3ba3b5199f7a44b064c5858405f19f25c459285a26220a8 Supply the original plan to recover_partials with the native Release readers.
+    pub(crate) fn recover_rows(plan: &Value) -> Result<Value> {
+        recover_partials(&mut UnitReceipts, plan)
+    }
+
+    // verus-boundary d78acec62b89055a046995c39cf74225f38e78a16fca50982b7c401e05166bc2 Forward the original result to output_receipts and map its return to ExitCode.
+    pub fn recover(args: &[OsString]) -> ExitCode {
+        ExitCode::from(output_receipts(&mut ArchiveStreams, recover_bytes(args)))
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct PartialProbe {
+        pages: Vec<(String, Result<Option<Value>>)>,
+        lookups: Vec<String>,
+        headers: Vec<String>,
+        refs: Vec<String>,
+        reference: Option<Result<Value>>,
+        fail: Option<&'static str>,
+        queries: Vec<(Value, bool)>,
+    }
+
+    #[cfg(test)]
+    impl PartialProbe {
+        fn plan(report: bool) -> Value {
+            let source = "a".repeat(40);
+            let tag = format!(
+                "lean-modules-{source}{}",
+                if report { "-report" } else { "" }
+            );
+            let row =
+                |asset: &str| json!({"fingerprint":"c".repeat(64),"asset":asset,"key":"exact"});
+            json!({"kind":if report {"report"} else {"compiler"},"schema":"lean-module-shards-v1",
+                "source":source,"mathlib":"m","version":tag,"source_only":true,
+                "shards":{"A":row("z"),"B":row("a")}})
+        }
+        fn asset(name: &str, sha: &str) -> Value {
+            json!({"name":name,"state":"uploaded","digest":format!("sha256:{}",sha.repeat(64)),"size":75})
+        }
+        fn page(&mut self, tag: &str, assets: Value) {
+            self.pages.push((
+                tag.into(),
+                Ok(Some(json!({"tag_name":tag,"draft":false,"assets":assets}))),
+            ));
+        }
+        fn pair(&mut self, tag: &str, sha: &str) {
+            self.page(tag, json!([Self::asset("z", sha), Self::asset("a", sha)]));
+        }
+    }
+
+    #[cfg(test)]
+    impl UnitReleases<Value> for PartialProbe {
+        fn lookup(&mut self, tag: &str) -> Result<Option<Value>> {
+            self.lookups.push(tag.into());
+            let (next, result) = self.pages.remove(0);
+            assert_eq!(tag, next);
+            result
+        }
+    }
+
+    #[cfg(test)]
+    impl PartialRead<Value> for PartialProbe {
+        fn tags(&mut self, plan: &Value, report: bool) -> Result<Vec<String>> {
+            self.queries.push((plan.clone(), report));
+            if self.fail == Some("tags") {
+                return Err("tags".into());
+            }
+            Ok(self.pages.iter().map(|(t, _)| t.clone()).collect())
+        }
+        fn header(&mut self, asset: &Value, fp: &str) -> Result<bool> {
+            assert_eq!(fp, "c".repeat(64));
+            let name = field(asset, "name")?;
+            self.headers.push(name.into());
+            if self.fail == Some(name) {
+                return Err("header".into());
+            }
+            Ok(asset["match"] != false)
+        }
+        fn tag_ref(&mut self, owner: &str) -> Result<Value> {
+            self.refs.push(owner.into());
+            self.reference
+                .take()
+                .unwrap_or_else(|| Ok(json!({"object":{"type":"commit","sha":"a".repeat(40)}})))
+        }
+    }
+
+    #[test]
+    fn worker_archive_partials_plan_and_legacy() -> Result<()> {
+        let mut p = PartialProbe::plan(false);
+        let mut io = PartialProbe::default();
+        for (plan, msg) in [
+            (json!({}), "invalid kind"),
+            (json!({"kind":"other"}), "invalid publication kind"),
+            (json!({"kind":"compiler"}), "invalid version"),
+            (json!({"kind":"compiler","version":"v"}), "invalid source"),
+            (
+                json!({"kind":"compiler","version":"v","source":"a"}),
+                "invalid publication plan",
+            ),
+        ] {
+            assert_eq!(
+                recover_partials(&mut io, &plan).unwrap_err().to_string(),
+                msg
+            );
+        }
+        for (k, v, msg) in [
+            ("schema", json!("v1"), "invalid publication plan"),
+            (
+                "version",
+                json!(format!("{}-part-2", field(&p, "version")?)),
+                "invalid publication plan",
+            ),
+            ("source", json!("b".repeat(40)), "invalid publication plan"),
+            ("mathlib", Value::Null, "invalid mathlib"),
+            ("shards", json!([]), "missing planned shards"),
+            ("shards", json!({"A":{}}), "invalid fingerprint"),
+            (
+                "shards",
+                json!({"A":{"fingerprint":"A".repeat(64)}}),
+                "invalid planned fingerprint",
+            ),
+            (
+                "shards",
+                json!({"A":{"fingerprint":"a".repeat(64)}}),
+                "invalid asset",
+            ),
+        ] {
+            let mut invalid = p.clone();
+            invalid[k] = v;
+            assert_eq!(
+                recover_partials(&mut io, &invalid).unwrap_err().to_string(),
+                msg
+            );
+        }
+        assert!(io.queries.is_empty());
+        let legacy = "m-A.tar.gz";
+        let mut lookup = |plan: &Value, name: &str| {
+            io.page("first", json!([PartialProbe::asset(name, "a")]));
+            recover_partials(&mut io, plan)
+        };
+        let first = lookup(&p, legacy)?;
+        assert_eq!(first["A"]["key"], "m-A");
+        assert_eq!(first["A"]["asset"], legacy);
+        assert_eq!(lookup(&PartialProbe::plan(true), legacy)?, json!({}));
+        p["shards"]["A"]["assembly"] = Value::Null;
+        assert_eq!(lookup(&p, legacy)?, json!({}));
+        assert_eq!(lookup(&p, "z")?["A"]["key"], "exact");
+        p = PartialProbe::plan(false);
+        p["shards"]["A"]["asset"] = json!("m-B.tar.gz");
+        p["shards"]["B"]["asset"] = json!(legacy);
+        assert_eq!(lookup(&p, legacy)?["B"]["key"], "exact");
+        assert_eq!(lookup(&p, "m-B.tar.gz")?["A"]["key"], "exact");
+        p["shards"]["A"]["asset"] = json!(legacy);
+        let last = lookup(&p, legacy)?;
+        assert!(last.get("A").is_none());
+        assert_eq!(last["B"]["key"], "exact");
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_partials_order_and_metadata() -> Result<()> {
+        let plan = PartialProbe::plan(false);
+        let mut io = PartialProbe::default();
+        io.pages.push(("absent".into(), Ok(None)));
+        let mut a = PartialProbe::asset("a", "b");
+        let mut z = PartialProbe::asset("z", "d");
+        z["digest"] = json!("b".repeat(64));
+        a["size"] = json!(u64::MAX);
+        io.page("old", json!([z,a,{"name":"unrelated"}]));
+        io.pair("new", "b");
+        let rows = recover_partials(&mut io, &plan)?;
+        assert_eq!(io.queries, [(plan.clone(), false)]);
+        assert_eq!(io.lookups, ["absent", "old", "new"]);
+        assert_eq!(io.headers, ["a", "z", "a", "z"]);
+        assert!(io.refs.is_empty());
+        assert_eq!(rows["A"]["version"], "old");
+        assert_eq!(rows["B"]["bytes"], u64::MAX);
+        assert_eq!(rows["B"]["sha256"], "b".repeat(64));
+        for (key, value) in [
+            ("state", json!("new")),
+            ("size", json!(0)),
+            ("size", json!("75")),
+            ("digest", Value::Null),
+            ("digest", json!("A".repeat(64))),
+            ("digest", json!("a".repeat(63))),
+            ("digest", json!(format!("sha256:sha256:{}", "a".repeat(64)))),
+            ("match", json!(false)),
+        ] {
+            let mut row = PartialProbe::asset("z", "a");
+            row[key] = value;
+            let mut io = PartialProbe::default();
+            io.page("one", json!([row]));
+            assert_eq!(recover_partials(&mut io, &plan)?, json!({}));
+            assert_eq!(io.headers.len(), usize::from(key == "match"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_partials_first_error() {
+        let plan = PartialProbe::plan(false);
+        let read = |io: &mut PartialProbe| recover_partials(io, &plan).unwrap_err().to_string();
+        let mut io = PartialProbe {
+            fail: Some("tags"),
+            ..Default::default()
+        };
+        assert_eq!(read(&mut io), "tags");
+        assert!(io.lookups.is_empty());
+        for (release, msg) in [
+            (
+                json!({"tag_name":"wrong","draft":false}),
+                "unexpected module release",
+            ),
+            (
+                json!({"tag_name":"one","draft":true}),
+                "unexpected module release",
+            ),
+            (
+                json!({"tag_name":"one","draft":false}),
+                "missing release assets",
+            ),
+            (
+                json!({"tag_name":"one","draft":false,"assets":[PartialProbe::asset("a","a"),{"name":"a"}]}),
+                "duplicate release asset",
+            ),
+        ] {
+            let mut io = PartialProbe::default();
+            io.pages.push(("one".into(), Ok(Some(release))));
+            assert_eq!(read(&mut io), msg);
+            assert!(io.headers.is_empty());
+        }
+        let mut io = PartialProbe {
+            fail: Some("a"),
+            ..Default::default()
+        };
+        io.pair("old", "a");
+        io.pair("other", "b");
+        assert_eq!(read(&mut io), "header");
+        assert_eq!(io.headers, ["a"]);
+        assert_eq!(io.lookups, ["old"]);
+        for late in [false, true] {
+            let mut io = PartialProbe::default();
+            io.pair("old", "a");
+            io.pair("other", "b");
+            if late {
+                io.pages.push(("late".into(), Err("late lookup".into())));
+            }
+            assert_eq!(
+                read(&mut io),
+                if late {
+                    "late lookup"
+                } else {
+                    "conflicting partials for module shard: A"
+                }
+            );
+            assert!(io.refs.is_empty());
+        }
+    }
+
+    #[test]
+    fn worker_archive_partials_owner_and_conflicts() -> Result<()> {
+        let plan = PartialProbe::plan(true);
+        let root = field(&plan, "version")?;
+        let part = format!("{root}-part-2");
+        let mut io = PartialProbe::default();
+        io.pair("foreign", "a");
+        io.pair(&part, "b");
+        io.pair(root, "b");
+        let rows = recover_partials(&mut io, &plan)?;
+        assert_eq!(io.queries, [(plan.clone(), true)]);
+        assert_eq!(io.refs, [part.as_str()]);
+        assert_eq!(rows["A"]["version"], part);
+        assert_eq!(rows["B"]["version"], part);
+        let mut io = PartialProbe::default();
+        io.pair("foreign", "a");
+        io.pair(root, "a");
+        assert_eq!(recover_partials(&mut io, &plan)?["A"]["version"], "foreign");
+        assert!(io.refs.is_empty());
+        for second in [&part, &format!("{root}-other")] {
+            let mut io = PartialProbe::default();
+            io.pair(if second == &part { root } else { "foreign" }, "a");
+            io.pair(second, "b");
+            assert_eq!(
+                recover_partials(&mut io, &plan).unwrap_err().to_string(),
+                "conflicting partials for module shard: A"
+            );
+            assert!(io.refs.is_empty());
+        }
+        let mut io = PartialProbe::default();
+        io.pair("foreign", "a");
+        io.page(&part, json!([PartialProbe::asset("z", "b")]));
+        io.page(root, json!([PartialProbe::asset("a", "b")]));
+        recover_partials(&mut io, &plan)?;
+        assert_eq!(io.refs, [part.as_str(), root]);
+        for (response, msg) in [
+            (Err("ref failed".into()), "ref failed"),
+            (Ok(json!({"object":{"type":"tag"}})), "invalid sha"),
+            (
+                Ok(json!({"object":{"type":"tag","sha":"a".repeat(40)}})),
+                "module tag differs from its claimed source",
+            ),
+            (
+                Ok(json!({"object":{"type":"commit","sha":"b".repeat(40)}})),
+                "module tag differs from its claimed source",
+            ),
+        ] {
+            let mut io = PartialProbe {
+                reference: Some(response),
+                ..Default::default()
+            };
+            io.pair("foreign", "a");
+            io.pair(root, "b");
+            assert_eq!(
+                recover_partials(&mut io, &plan).unwrap_err().to_string(),
+                msg
+            );
+            assert_eq!(io.refs, [root]);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    impl PartialCommand<Value> for ArchiveProbe {
+        type Arg = OsString;
+        fn path(arg: &OsString) -> &std::ffi::OsStr {
+            arg.as_os_str()
+        }
+        fn recover(&mut self, plan: &Value) -> Result<Value> {
+            self.hit("rows")?;
+            Ok(plan.clone())
+        }
+    }
+
+    #[test]
+    fn worker_archive_partials_command_bytes_and_errors() -> Result<()> {
+        let dir = Scratch::named(&env::temp_dir(), "recover-rows")?;
+        let file = dir.0.join("plan").into_os_string();
+        let args = std::slice::from_ref(&file);
+        for invalid in [vec![], vec![file.clone(), file.clone()]] {
+            let mut io = ArchiveProbe::default();
+            assert_eq!(
+                recovered_bytes(&mut io, &invalid).unwrap_err().to_string(),
+                "usage: recover-module-receipts PLAN"
+            );
+            assert!(io.calls.is_empty());
+        }
+        let mut io = ArchiveProbe::default();
+        let missing = fs::read(&file).unwrap_err().to_string();
+        assert_eq!(
+            recovered_bytes(&mut io, args).unwrap_err().to_string(),
+            missing
+        );
+        assert_eq!(io.calls, ["read"]);
+        fs::write(&file, b"{")?;
+        let mut io = ArchiveProbe::default();
+        assert_eq!(
+            recovered_bytes(&mut io, args).unwrap_err().to_string(),
+            serde_json::from_slice::<Value>(b"{")
+                .unwrap_err()
+                .to_string()
+        );
+        assert_eq!(io.calls, ["read", "decode"]);
+        fs::write(&file, b" { \"kind\": \"report\" }\n")?;
+        let calls = ["read", "decode", "rows", "encode"];
+        for (i, &step) in calls.iter().enumerate() {
+            let mut io = ArchiveProbe {
+                fail: Some(step),
+                ..Default::default()
+            };
+            assert_eq!(
+                recovered_bytes(&mut io, args).unwrap_err().to_string(),
+                step
+            );
+            assert_eq!(io.calls, calls[..=i]);
+        }
+        let mut io = ArchiveProbe::default();
+        assert_eq!(recovered_bytes(&mut io, args)?, br#"{"kind":"report"}"#);
+        assert_eq!(io.calls, calls);
+        assert_eq!(
+            recover_bytes(args).unwrap_err().to_string(),
+            "invalid version"
+        );
+        Ok(())
     }
 
     pub(crate) fn load_splits(plan: &Value) -> Result<BTreeMap<String, Value>> {
