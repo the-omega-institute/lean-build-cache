@@ -416,6 +416,12 @@ fn start<S: Setup>(s: &mut S, missed: Option<String>) -> Checked<S, Start<S::Dir
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Document:Sized{
+    spec fn recovery_value(plan:Self,schedule:Self)->Self;
+    spec fn capture_value(plan:Self,recovered:Self,modules:Self)->Self;
+    fn recovery_input(plan:&Self,schedule:&Self)->(v:Self)
+        ensures v==Self::recovery_value(*plan,*schedule);
+    fn capture_input(plan:&Self,recovered:&Self,modules:&Self)->(v:Self)
+        ensures v==Self::capture_value(*plan,*recovered,*modules);
     spec fn taken(self,name:Text)->Self;
     spec fn boolean_true(self)->bool;
     fn extract(&mut self,name:&str)->(v:Self)
@@ -466,6 +472,8 @@ spec fn inputs<S:Inputs<V>,V:Document>(s:S)->(S,Checked<S,(V,S::Interface,V)>){
 }
 #[cfg(not(verus_keep_ghost))]
 trait Document: Sized {
+    fn recovery_input(plan: &Self, schedule: &Self) -> Self;
+    fn capture_input(plan: &Self, recovered: &Self, modules: &Self) -> Self;
     fn extract(&mut self, name: &str) -> Self;
     fn is_true(&self) -> bool;
     fn layout_input(
@@ -752,6 +760,40 @@ fn schedule<S: Schedule<V>, V: Document>(
     Ok((plan, schedule))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Workers<V:Document>:Schedule<V>{
+    spec fn recovery(self,input:V)->(Self,Checked<Self,V>);
+    spec fn snapshot(self,input:V)->(Self,Checked<Self,V>);
+    fn recover(&mut self,input:V)->(r:Checked<Self,V>) ensures (*final(self),r)==old(self).recovery(input);
+    fn capture(&mut self,input:V)->(r:Checked<Self,V>) ensures (*final(self),r)==old(self).snapshot(input);
+}
+spec fn captured<S:Workers<V>,V:Document>(s:S,plan:V,schedule:V,modules:V)->(S,Checked<S,V>){
+    let (s,r)=s.recovery(V::recovery_value(plan,schedule));
+    match r{
+        Err(e)=>(s,Err(e)),
+        Ok(recovered)=>s.snapshot(V::capture_value(plan,recovered,modules)),
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Workers<V: Document>: Schedule<V> {
+    fn recover(&mut self, input: V) -> Checked<Self, V>;
+    fn capture(&mut self, input: V) -> Checked<Self, V>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==captured(*old(s),*plan,*schedule,*modules)
+))]
+fn capture<S: Workers<V>, V: Document>(
+    s: &mut S,
+    plan: &V,
+    schedule: &V,
+    modules: &V,
+) -> Checked<S, V> {
+    let recovered = s.recover(V::recovery_input(plan, schedule))?;
+    s.capture(V::capture_input(plan, &recovered, modules))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -802,6 +844,14 @@ pub(crate) mod runtime {
     }
 
     impl Document for Value {
+        // verus-boundary f534b9b5d17e5edac29fad63282ed4acd3afea1b38dc2316e2d21fd9dffadd2b Encode the original two-field JSON recovery request.
+        fn recovery_input(plan: &Self, schedule: &Self) -> Self {
+            json!({"plan":plan,"schedule":schedule})
+        }
+        // verus-boundary bdfef75e6cd8ac15c6f8d2a9ba1903e025d34d681f115a38711b803883986c72 Serialize the supplied worker snapshot inputs with the original JSON field names.
+        fn capture_input(plan: &Self, recovered: &Self, modules: &Self) -> Self {
+            json!({"plan":plan,"schedule":recovered,"modules":modules})
+        }
         // verus-boundary 1742ec0ca8e39a5cf97015f90e3e9029a9aacbd6f17c0b867732ecddd014a840 Move the indexed JSON value out and leave a null in its slot.
         fn extract(&mut self, name: &str) -> Self {
             self[name].take()
@@ -904,6 +954,17 @@ pub(crate) mod runtime {
         }
     }
 
+    impl Workers<Value> for Native {
+        // verus-boundary b1afa377892bceaebfaca8f066eeddf79fc21332e830612cefa5cd0ea5433835 Forward the scheduler input to the existing compiler recovery implementation.
+        fn recover(&mut self, input: Value) -> Result<Value> {
+            crate::compiler_recovery::runtime::recover(input)
+        }
+        // verus-boundary 59ffb54ef8e006438c9c4590f1798cf9f6578be54ad7abd7f965e41f3dae4cc4 Invoke the native worker capture operation on its assembled document.
+        fn capture(&mut self, input: Value) -> Result<Value> {
+            crate::compiler_workers::runtime::capture(input)
+        }
+    }
+
     fn checkout(missed: Option<String>) -> Result<Value> {
         let Prepared {
             info,
@@ -918,11 +979,7 @@ pub(crate) mod runtime {
             ..
         } = info;
         let (plan, schedule) = schedule(&mut Native, &mut request, &modules, workers)?;
-        let recovered =
-            crate::compiler_recovery::runtime::recover(json!({"plan":plan,"schedule":schedule}))?;
-        let snapshot = crate::compiler_workers::runtime::capture(
-            json!({"plan":plan,"schedule":recovered,"modules":modules}),
-        )?;
+        let snapshot = capture(&mut Native, &plan, &schedule, &modules)?;
         if !current(
             source.as_bytes(),
             plan["source"]
@@ -1097,6 +1154,7 @@ pub(crate) mod runtime {
         struct Host {
             calls: Vec<&'static str>,
             fail: Option<&'static str>,
+            snapshot: Value,
             selection: Value,
             request: Value,
             layout_input: Option<Value>,
@@ -1112,6 +1170,7 @@ pub(crate) mod runtime {
                 Self {
                     calls: vec![],
                     fail: None,
+                    snapshot: json!({"environment":"env","captured":[7]}),
                     selection: json!({"plan":{"source":"pinned","shards":{"fresh":{}}},"removed":["stale"]}),
                     request: json!({"plan":{"source":"unfiltered"},"base":{"old":1}}),
                     layout_input: None,
@@ -1552,6 +1611,49 @@ pub(crate) mod runtime {
                 );
                 assert_eq!(h.calls, ["select", "schedule"][..n]);
                 assert_eq!(request["plan"], Value::Null);
+            }
+        }
+        impl Workers<Value> for Host {
+            fn recover(&mut self, input: Value) -> Result<Value> {
+                assert_eq!(
+                    input,
+                    json!({"plan":self.selection["plan"],"schedule":{"units":{"new":1}}})
+                );
+                self.step("recover")?;
+                Ok(json!({"units":{"restored":2}}))
+            }
+            fn capture(&mut self, input: Value) -> Result<Value> {
+                assert_eq!(
+                    input,
+                    json!({"plan":self.selection["plan"],"schedule":{"units":{"restored":2}},"modules":self.keys["modules"]})
+                );
+                self.step("capture")?;
+                Ok(self.snapshot.clone())
+            }
+        }
+        #[test]
+        fn checkout_captures_the_recovered_schedule_with_the_same_selected_plan_and_modules() {
+            let mut h = Host::new();
+            let plan = h.selection["plan"].clone();
+            let modules = h.keys["modules"].clone();
+            let result = capture(&mut h, &plan, &json!({"units":{"new":1}}), &modules).unwrap();
+            assert_eq!(result, h.snapshot);
+            assert_eq!(h.calls, ["recover", "capture"]);
+        }
+        #[test]
+        fn checkout_stops_at_recovery_or_capture_without_a_fallback_snapshot() {
+            for (failure, n) in [("recover", 1), ("capture", 2)] {
+                let mut h = Host::new();
+                h.fail = Some(failure);
+                let plan = h.selection["plan"].clone();
+                let modules = h.keys["modules"].clone();
+                assert_eq!(
+                    capture(&mut h, &plan, &json!({"units":{"new":1}}), &modules)
+                        .unwrap_err()
+                        .to_string(),
+                    failure
+                );
+                assert_eq!(h.calls, ["recover", "capture"][..n]);
             }
         }
     }
