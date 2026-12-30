@@ -4004,6 +4004,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/sparse_manifest.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/module_shard.rs"
         },
         {
@@ -4751,6 +4755,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/sparse_manifest.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/publication_policy.rs"
         },
         {
@@ -4803,6 +4811,10 @@
       "surface": "product",
       "cost": "unmeasured",
       "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:compiler-cache/src/publication_policy.rs"
+        },
         {
           "kind": "runtime-input",
           "to": "file:compiler-cache/src/bin/trureturing-compiler-publication.rs"
