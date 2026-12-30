@@ -605,12 +605,131 @@ fn select<S: Selection>(p: PlanInputs) -> Entries {
     }
 }
 
+type Names<'a> = std::collections::BTreeSet<&'a str>;
+type Groups = Fields<(String, Group)>;
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+struct Index {
+    state: String,
+    binding: Binding,
+    owner: Owner,
+    layout: Groups,
+    entries: Entries,
+    fingerprints: Entries,
+    sources: Entries,
+    required: Fields<Vec<String>>,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Seed:Selection{
+    spec fn names(m:&Names)->Set<Text>;
+    fn empty_names<'a>()->(r:Names<'a>) ensures Self::names(&r)==Set::<Text>::empty();
+    fn add<'a>(m:&mut Names<'a>,s:&'a str)->(new:bool)
+        ensures Self::names(final(m))==Self::names(old(m)).insert(s@), new== !Self::names(old(m)).contains(s@);
+}
+spec fn extend_names(xs:Seq<String>,done:Set<Text>)->Option<Set<Text>>
+    decreases xs.len()
+{
+    if xs.len()==0{Some(done)}else if xs[0]@.len()==0 || done.contains(xs[0]@){None}
+    else{extend_names(xs.drop_first(),done.insert(xs[0]@))}
+}
+spec fn extend_group(g:Seq<Vec<String>>,done:Set<Text>)->Option<Set<Text>>
+    decreases g.len()
+{
+    if g.len()==0{Some(done)}else if !(1<=g[0].len()<=4){None}
+    else{match extend_names(g[0]@,done){
+        None=>None,Some(t)=>extend_group(g.drop_first(),t)
+    }}
+}
+spec fn inventory<S:Seed>(xs:Seq<(String,(String,Group))>,done:Set<Text>)->Option<Set<Text>>
+    decreases xs.len()
+{
+    if xs.len()==0{Some(done)}else{
+        let (k,(c,g))=xs[0];
+        if k@!=S::hash(c@)|| !(1<=g.len()<=8){None}
+        else{match extend_group(g@,done){
+            None=>None,Some(t)=>inventory::<S>(xs.drop_first(),t)
+        }}
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Seed: Selection {
+    fn empty_names<'a>() -> Names<'a>;
+    fn add<'a>(m: &mut Names<'a>, s: &'a str) -> bool;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    (if ok{Some(S::names(final(done)))}else{None})==extend_names(xs@,S::names(old(done))),
+))]
+fn add_modules<'a, S: Seed>(xs: &'a [String], done: &mut Names<'a>) -> bool {
+    let mut j = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(xs@.skip(0),xs@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant j<=xs.len(),extend_names(xs@.skip(j as int),S::names(done))==extend_names(xs@,S::names(old(done))),
+        decreases xs.len()-j,
+    ))]
+    while j < xs.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(xs@.skip(j as int).drop_first(),xs@.skip(j+1));}
+        let s = xs[j].as_str();
+        if s.is_empty() || !S::add(done, s) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    (if ok{Some(S::names(final(done)))}else{None})==extend_group(g@,S::names(old(done))),
+))]
+fn add_shards<'a, S: Seed>(g: &'a Group, done: &mut Names<'a>) -> bool {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(g@.skip(0),g@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=g.len(),extend_group(g@.skip(i as int),S::names(done))==extend_group(g@,S::names(old(done))),
+        decreases g.len()-i,
+    ))]
+    while i < g.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(g@.skip(i as int).drop_first(),g@.skip(i+1));}
+        if !seed_shard(g[i].len()) || !add_modules::<S>(&g[i], done) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (match r{None=>None,Some(m)=>Some(S::names(&m))})==inventory::<S>(S::ordered(layout),Set::empty()),
+))]
+fn module_inventory<S: Seed>(layout: &Groups) -> Option<Names<'_>> {
+    let mut done = S::empty_names();
+    let mut it = S::rows(layout);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant inventory::<S>(S::pending(&it),S::names(&done))==inventory::<S>(S::ordered(layout),Set::empty()),
+        decreases S::pending(&it).len(),
+    ))]
+    loop {
+        let Some((k, (canonical, g))) = S::next(&mut it) else {
+            return Some(done);
+        };
+        if !seed_group(k.as_str() == S::sha(canonical.as_str()).as_str(), g.len()) {
+            return None;
+        }
+        if !add_shards::<S>(g, &mut done) {
+            return None;
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
-        Addresses, Binding, Entries, Fields, Group, Owner, PlanInputs, Rows, SNAP, Scope,
-        Selection, Wire, complete_seed, identity_wire_reader, installation, plan_wire_reader,
-        seed_group, seed_shard, valid_owner, valid_path, wire_reader,
+        Addresses, Binding, Entries, Fields, Group, Index, Names, Owner, PlanInputs, Rows, SNAP,
+        Scope, Seed, Selection, Wire, complete_seed, identity_wire_reader, installation,
+        plan_wire_reader, valid_owner, valid_path, wire_reader,
     };
     use crate::digest;
     use crate::observer_io::{receive, send};
@@ -622,19 +741,6 @@ pub(super) mod runtime {
     use std::io::{BufRead, BufReader, Write};
     use std::path::Path;
     use std::process::{Command, ExitCode, Stdio};
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Index {
-        state: String,
-        binding: Binding,
-        owner: Owner,
-        layout: Fields<(String, Vec<Vec<String>>)>,
-        entries: Fields<String>,
-        fingerprints: Fields<String>,
-        sources: Fields<String>,
-        required: Fields<Vec<String>>,
-    }
 
     // verus-boundary 27bc38631c4a12002f65f898f93e123a4fab7278fd2a9bfb074cc5de70cc45db Compute SHA-256 of the supplied canonical UTF-8 bytes with sha2 and lowercase hex formatting.
     fn sha(text: &str) -> String {
@@ -856,26 +962,21 @@ pub(super) mod runtime {
         Ok(ExitCode::SUCCESS)
     }
 
-    impl Index {
-        fn module_inventory(&self) -> Option<BTreeSet<&str>> {
-            let mut modules = BTreeSet::new();
-            for (name, (canonical, group)) in &self.layout {
-                if !seed_group(name == &sha(canonical), group.len()) {
-                    return None;
-                }
-                for shard in group {
-                    if !seed_shard(shard.len())
-                        || !shard
-                            .iter()
-                            .all(|name| !name.is_empty() && modules.insert(name.as_str()))
-                    {
-                        return None;
-                    }
-                }
-            }
-            Some(modules)
+    impl Seed for Native {
+        // verus-boundary 854452c15cbf7189e43a0e330e54aa1d63bfe12bfb9dd2aada04184310954a40 Construct the native empty set of borrowed names.
+        fn empty_names<'a>() -> Names<'a> {
+            Names::new()
         }
-
+        // verus-boundary 279497693da7af4be58a994702cc5bede3c4a4b1b1b4aca2186a0ff01ccfbdd7 Observe whether native BTreeSet insertion allocated a new entry.
+        fn add<'a>(m: &mut Names<'a>, s: &'a str) -> bool {
+            m.insert(s)
+        }
+    }
+    impl Index {
+        // verus-boundary b0a73646ae1bd712ed32d2900f952e96307c7aa7a87e1963710a01908f1a2c03 Bind the ordered map and borrowed name set to the verified inventory.
+        fn module_inventory(&self) -> Option<BTreeSet<&str>> {
+            super::module_inventory::<Native>(&self.layout)
+        }
         fn snapshot_key(&self) -> Result<String, Box<dyn Error>> {
             let modules = self
                 .module_inventory()
@@ -1042,6 +1143,80 @@ pub(super) mod runtime {
             v["layout"]["report"] = json!([[], ["Z"]]);
             let input: PlanInputs = serde_json::from_value(v).unwrap();
             assert_eq!(json!(input.select()), json!({"extras":"3","report":"4"}));
+        }
+        fn seed_value() -> Value {
+            let groups: Vec<(Vec<Vec<String>>, bool)> =
+                crate::fixture_json(super::super::seed_fixtures(), "SEED_LAYOUT_CASES = ");
+            let canonical = r#"[["D5.A","Reg.\u03a9"]]"#;
+            let group = sha(canonical);
+            json!({"state":"complete","owner":owner(),"binding":{"canonical":"{}","fields":{},"has_runtime":false},
+                "layout":{(group.clone()):[canonical,groups[0].0]},"entries":{(group.clone()):"b".repeat(64)},
+                "required":{(group.clone()):["lib/lean/A.olean"]},"sources":{"D5.A":"c".repeat(64),"Reg.Ω":"c".repeat(64)},
+                "fingerprints":{(group):"d".repeat(64)}})
+        }
+        fn seed(v: Value) -> Index {
+            serde_json::from_value(v).unwrap()
+        }
+        fn layout(groups: Value) -> Value {
+            let canonical = groups.to_string();
+            json!({(sha(&canonical)):[canonical,groups]})
+        }
+        #[test]
+        fn seed_inventory_checks_group_and_shard_limits_and_ordered_members() {
+            let index = seed(seed_value());
+            assert_eq!(
+                index
+                    .module_inventory()
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                ["D5.A", "Reg.Ω"]
+            );
+            let mut input = seed_value();
+            let groups: Vec<Vec<String>> = (0..8)
+                .map(|i| (0..4).map(|j| format!("M{i}_{j}")).collect())
+                .collect();
+            input["layout"] = layout(json!(groups));
+            assert_eq!(seed(input.clone()).module_inventory().unwrap().len(), 32);
+            for invalid in [
+                json!([]),
+                json!([[]]),
+                json!([[""]]),
+                json!([["1", "2", "3", "4", "5"]]),
+                json!([
+                    ["1"],
+                    ["2"],
+                    ["3"],
+                    ["4"],
+                    ["5"],
+                    ["6"],
+                    ["7"],
+                    ["8"],
+                    ["9"]
+                ]),
+                json!([["A"], ["A"]]),
+            ] {
+                input["layout"] = layout(invalid);
+                assert!(seed(input.clone()).module_inventory().is_none());
+            }
+        }
+        #[test]
+        fn seed_layout_conflicts_precede_owner_and_binding_errors() {
+            let mut input = seed_value();
+            input["owner"]["attempt"] = json!("0");
+            input["binding"]["has_runtime"] = json!(true);
+            let mut duplicate = layout(json!([["A"]]));
+            duplicate
+                .as_object_mut()
+                .unwrap()
+                .extend(layout(json!([["B", "A"]])).as_object().unwrap().clone());
+            for invalid in [duplicate, json!({"wrong":["[]",[["A"]]]})] {
+                input["layout"] = invalid;
+                assert_eq!(
+                    seed(input.clone()).snapshot_key().unwrap_err().to_string(),
+                    "invalid Actions shard layout or module"
+                );
+            }
         }
         #[test]
         fn owner_uses_the_original_dev_or_nonempty_integration_reference_and_exact_commit() {
