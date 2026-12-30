@@ -16,6 +16,121 @@ fn verified_module(valid_trace: bool, claimed: usize, verified: usize) -> bool {
     valid_trace && claimed > 0 && claimed == verified
 }
 
+const FAILED_READER: &str = "Lake hash reader failed";
+const INCOMPLETE: &str = "incomplete Lake readings";
+const NO_INPUT: &str = "missing Lean reader input";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Reader:Sized{
+    type Error;
+    type File;
+    type Command;
+    type Input;
+    type Child;
+    spec fn prepared(self,files:Seq<&Self::File>,traces:Seq<&Self::File>)->(Self,Result<(Self::Command,Vec<u8>),Self::Error>);
+    spec fn started(self,command:Self::Command)->(Self,Result<(Self::Child,Option<Self::Input>),Self::Error>);
+    spec fn supplied(self,input:Self::Input,request:Seq<u8>)->(Self,Result<(),Self::Error>);
+    spec fn finished(self,child:Self::Child)->(Self,Result<(bool,Vec<u8>),Self::Error>);
+    spec fn decoded(data:Vec<u8>)->Result<Vec<String>,Self::Error>;
+    spec fn diagnostic(message:Seq<char>)->Self::Error;
+    fn prepare(&mut self,files:&[&Self::File],traces:&[&Self::File])->(r:Result<(Self::Command,Vec<u8>),Self::Error>)
+        ensures (*final(self),r)==old(self).prepared(files@,traces@);
+    fn start(&mut self,command:Self::Command)->(r:Result<(Self::Child,Option<Self::Input>),Self::Error>)
+        ensures (*final(self),r)==old(self).started(command);
+    fn send(&mut self,input:Self::Input,request:&[u8])->(r:Result<(),Self::Error>) ensures (*final(self),r)==old(self).supplied(input,request@);
+    fn wait(&mut self,child:Self::Child)->(r:Result<(bool,Vec<u8>),Self::Error>) ensures (*final(self),r)==old(self).finished(child);
+    fn lines(data:Vec<u8>)->(r:Result<Vec<String>,Self::Error>) ensures r==Self::decoded(data);
+    fn problem(reason:&'static str)->(e:Self::Error) ensures e==Self::diagnostic(reason@);
+}
+spec fn expected_lines<R:Reader>(data:Vec<u8>,count:nat)->Result<Vec<String>,R::Error>{
+    match R::decoded(data){
+        Err(e)=>Err(e),
+        Ok(items)=>if items@.len()==count{Ok(items)}else{Err(R::diagnostic(INCOMPLETE@))}
+    }
+}
+spec fn requested<R:Reader>(io:R,files:Seq<&R::File>,traces:Seq<&R::File>)->(R,Result<Vec<String>,R::Error>){
+    let (prepared,r)=io.prepared(files,traces);
+    match r{
+        Err(e)=>(prepared,Err(e)),
+        Ok((command,request))=>{
+            let (running,r)=prepared.started(command);
+            match r{
+                Err(e)=>(running,Err(e)),
+                Ok((child,input))=>{
+                    match input{
+                        None=>(running.finished(child).0,Err(R::diagnostic(NO_INPUT@))),
+                        Some(stdin)=>{
+                            let (sent,write)=running.supplied(stdin,request@);
+                            let (ended,response)=sent.finished(child);
+                            (ended,match response{
+                                Err(e)=>Err(e),
+                                Ok((success,data))=>match write{
+                                    Err(e)=>Err(e),
+                                    Ok(())=>if !success{Err(R::diagnostic(FAILED_READER@))}
+                                        else{expected_lines::<R>(data,files.len()+traces.len())}
+                                }
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Reader: Sized {
+    type Error;
+    type File;
+    type Command;
+    type Input;
+    type Child;
+    fn prepare(
+        &mut self,
+        files: &[&Self::File],
+        traces: &[&Self::File],
+    ) -> Result<(Self::Command, Vec<u8>), Self::Error>;
+    fn start(
+        &mut self,
+        command: Self::Command,
+    ) -> Result<(Self::Child, Option<Self::Input>), Self::Error>;
+    fn send(&mut self, input: Self::Input, request: &[u8]) -> Result<(), Self::Error>;
+    fn wait(&mut self, child: Self::Child) -> Result<(bool, Vec<u8>), Self::Error>;
+    fn lines(data: Vec<u8>) -> Result<Vec<String>, Self::Error>;
+    fn problem(reason: &'static str) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==requested(*old(io),files@,traces@),
+    out is Ok ==> (out->Ok_0)@.len()==files.len()+traces.len(),
+))]
+fn readings<R: Reader>(
+    io: &mut R,
+    files: &[&R::File],
+    traces: &[&R::File],
+) -> Result<Vec<String>, R::Error> {
+    let (command, request) = io.prepare(files, traces)?;
+    let (child, input) = io.start(command)?;
+    let Some(input) = input else {
+        // Reap a started child even if the requested pipe is unavailable.
+        let _ = io.wait(child);
+        return Err(R::problem(NO_INPUT));
+    };
+    let written = io.send(input, &request);
+    let (success, data) = io.wait(child)?;
+    written?;
+    if !success {
+        return Err(R::problem(FAILED_READER));
+    }
+    let lines = R::lines(data)?;
+    if files.len().checked_add(traces.len()) != Some(lines.len()) {
+        return Err(R::problem(INCOMPLETE));
+    }
+    Ok(lines)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -244,38 +359,89 @@ pub mod runtime {
         Ok(files)
     }
 
-    pub(crate) fn readings(
-        dir: &Path,
-        files: &[&PathBuf],
-        traces: &[&PathBuf],
-    ) -> Result<Vec<String>> {
-        let reader = dir.join("ModuleArtifactHashes.lean");
-        fs::write(&reader, include_bytes!("../ModuleArtifactHashes.lean"))?;
-        let request = serde_json::to_vec(&json!({"files":files,"localTraces":traces,"traces":[]}))?;
-        let mut child = Command::new("lean")
-            .arg("--run")
-            .arg(reader)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let write = child
-            .stdin
-            .take()
-            .ok_or("missing Lean reader input")?
-            .write_all(&request);
-        let output = child.wait_with_output()?;
-        write?;
-        if !output.status.success() {
-            return Err("Lake hash reader failed".into());
+    trait Launch {
+        type Input;
+        type Child;
+        fn install(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()>;
+        fn spawn(&mut self, cmd: Command) -> io::Result<(Self::Child, Option<Self::Input>)>;
+        fn write(&mut self, input: Self::Input, data: &[u8]) -> io::Result<()>;
+        fn wait_for(&mut self, child: Self::Child) -> io::Result<(bool, Vec<u8>)>;
+    }
+    struct Lean;
+    impl Launch for Lean {
+        type Input = std::process::ChildStdin;
+        type Child = std::process::Child;
+        // verus-boundary 226c901c634cc650455e9d763fc31eb4b7dc4a77ef5ce840a6727d01267b2b98 Write the embedded Lake reader to the supplied scratch path via std filesystem I/O.
+        fn install(&mut self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+            fs::write(path, bytes)
         }
-        let result: Vec<_> = String::from_utf8(output.stdout)?
-            .lines()
-            .map(str::to_owned)
-            .collect();
-        if result.len() != files.len() + traces.len() {
-            return Err("incomplete Lake readings".into());
+        // verus-boundary 03e1f408c5268cc1a493d55c908b9cb112f4c99e65ef4fb0433da84e6e7b5395 Start the supplied OS command and take its piped stdin from the child.
+        fn spawn(&mut self, mut cmd: Command) -> io::Result<(Self::Child, Option<Self::Input>)> {
+            let mut child = cmd.spawn()?;
+            let stdin = child.stdin.take();
+            Ok((child, stdin))
         }
-        Ok(result)
+        // verus-boundary 85313bff7d9bbdd69cd7c042e17752b987c74e3e8a8d49c312236aa094b79690 Write all request bytes to the owned stdin handle before it closes.
+        fn write(&mut self, mut input: Self::Input, data: &[u8]) -> io::Result<()> {
+            input.write_all(data)
+        }
+        // verus-boundary 77bb19a8cce809e7ba9ac028e7dded5d5bd68f0227716243374849175677f10f Collect the native process status and stdout with Child::wait_with_output.
+        fn wait_for(&mut self, child: Self::Child) -> io::Result<(bool, Vec<u8>)> {
+            let output = child.wait_with_output()?;
+            Ok((output.status.success(), output.stdout))
+        }
+    }
+    struct Session<'a, L> {
+        dir: &'a Path,
+        launch: L,
+    }
+    impl<L: Launch> Reader for Session<'_, L> {
+        type Error = Box<dyn Error>;
+        type File = PathBuf;
+        type Command = Command;
+        type Input = L::Input;
+        type Child = L::Child;
+        // verus-boundary a8198bfb70711eb35f72436f1726ae848f71aa214eecf6ba480b19b82780ff7e Install the embedded reader, serialize the original files and localTraces request, and bind lean --run with piped I/O.
+        fn prepare(&mut self, files: &[&PathBuf], traces: &[&PathBuf]) -> Result<(Command, Vec<u8>)> {
+            let reader = self.dir.join("ModuleArtifactHashes.lean");
+            self.launch
+                .install(&reader, include_bytes!("../ModuleArtifactHashes.lean"))?;
+            let request = serde_json::to_vec(&json!({"files":files,"localTraces":traces,"traces":[]}))?;
+            let mut command = Command::new("lean");
+            command
+                .arg("--run")
+                .arg(reader)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            Ok((command, request))
+        }
+        // verus-boundary 0f6c9c11f35698e7f2ac7463793742deb44a124cd364589ca77b6ace76598b7c Delegate the command to the supplied process launcher.
+        fn start(&mut self, command: Command) -> Result<(L::Child, Option<L::Input>)> {
+            Ok(self.launch.spawn(command)?)
+        }
+        // verus-boundary f9dd1f346bb810192e37918c043831578fc6813d7c6df5e34739a8c483ff2e3b Forward the request bytes to the launcher's owned input handle.
+        fn send(&mut self, input: L::Input, request: &[u8]) -> Result<()> {
+            Ok(self.launch.write(input, request)?)
+        }
+        // verus-boundary b424b4583255459457b829513cae12532c083644a219b7617ec603f17f330ecf Forward the started child handle to the supplied status and stdout reader.
+        fn wait(&mut self, child: L::Child) -> Result<(bool, Vec<u8>)> {
+            Ok(self.launch.wait_for(child)?)
+        }
+        // verus-boundary 24225e1fa79e4c1395a3d544a3a8afbd12027981a7bf4fa6eeec4657cdc9b4e7 Use the original UTF-8 decoder and str::lines splitting rules for Lake stdout.
+        fn lines(data: Vec<u8>) -> Result<Vec<String>> {
+            Ok(String::from_utf8(data)?
+                .lines()
+                .map(str::to_owned)
+                .collect())
+        }
+        // verus-boundary 5989a3fe92b540c59bbb53fc1df0cff3a36485da97efad47fd19823e8f4a4269 Convert the selected static diagnostic to the native CLI error type.
+        fn problem(reason: &'static str) -> Box<dyn Error> {
+            reason.into()
+        }
+    }
+    // verus-boundary 2e2aa2e9d6ffe7d595199ee8996d3f59dfed63298f780224bf32bdbd810556bd Pass the scratch path and ordered inputs to the verified reader with native process support.
+    pub(crate) fn readings(dir: &Path, files: &[&PathBuf], traces: &[&PathBuf]) -> Result<Vec<String>> {
+        super::readings(&mut Session { dir, launch: Lean }, files, traces)
     }
 
     pub(crate) fn inspect(request: Value) -> Result<Value> {
@@ -353,5 +519,125 @@ pub mod runtime {
                 ExitCode::FAILURE
             }
         }
+    }
+
+    #[cfg(test)]
+    struct Script {
+        fault: &'static str,
+        events: Vec<&'static str>,
+        stdout: Vec<u8>,
+    }
+
+    #[cfg(test)]
+    impl Launch for Script {
+        type Input = u8;
+        type Child = u8;
+        fn install(&mut self, path: &Path, data: &[u8]) -> io::Result<()> {
+            assert_eq!(path, Path::new("tmp dir/ModuleArtifactHashes.lean"));
+            assert_eq!(data, include_bytes!("../ModuleArtifactHashes.lean"));
+            self.events.push("install");
+            if self.fault == "install" {
+                return Err(io::Error::other("install failed"));
+            }
+            Ok(())
+        }
+        fn spawn(&mut self, cmd: Command) -> io::Result<(u8, Option<u8>)> {
+            assert_eq!(cmd.get_program(), "lean");
+            assert_eq!(
+                cmd.get_args().collect::<Vec<_>>(),
+                ["--run", "tmp dir/ModuleArtifactHashes.lean"]
+            );
+            self.events.push("start");
+            if self.fault == "start" {
+                return Err(io::Error::other("spawn failed"));
+            }
+            Ok((
+                17,
+                if self.fault == "missing" {
+                    None
+                } else {
+                    Some(23)
+                },
+            ))
+        }
+        fn write(&mut self, input: u8, data: &[u8]) -> io::Result<()> {
+            assert_eq!(input, 23);
+            self.events.push("write");
+            assert_eq!(
+                data,
+                r#"{"files":["z.olean","中/a.olean"],"localTraces":["a.trace"],"traces":[]}"#
+                    .as_bytes()
+            );
+            if matches!(self.fault, "write" | "both") {
+                return Err(io::Error::other("write failed"));
+            }
+            Ok(())
+        }
+        fn wait_for(&mut self, child: u8) -> io::Result<(bool, Vec<u8>)> {
+            assert_eq!(child, 17);
+            self.events.push("wait");
+            if matches!(self.fault, "missing" | "wait" | "both") {
+                return Err(io::Error::other("wait failed"));
+            }
+            Ok((
+                !matches!(self.fault, "status" | "write"),
+                std::mem::take(&mut self.stdout),
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    fn invoke(fault: &'static str, stdout: &[u8]) -> (Result<Vec<String>>, Vec<&'static str>) {
+        let mut io = Session {
+            dir: Path::new("tmp dir"),
+            launch: Script {
+                fault,
+                events: Vec::new(),
+                stdout: stdout.to_vec(),
+            },
+        };
+        let r = super::readings(
+            &mut io,
+            &[&PathBuf::from("z.olean"), &PathBuf::from("中/a.olean")],
+            &[&PathBuf::from("a.trace")],
+        );
+        (r, io.launch.events)
+    }
+
+    #[test]
+    fn lake_reader_joins_before_reporting_write_or_status_errors() {
+        for (fault, expected, events) in [
+            ("install", "install failed", "install"),
+            ("start", "spawn failed", "install start"),
+            ("missing", "missing Lean reader input", "install start wait"),
+            ("wait", "wait failed", "install start write wait"),
+            ("both", "wait failed", "install start write wait"),
+            ("write", "write failed", "install start write wait"),
+            (
+                "status",
+                "Lake hash reader failed",
+                "install start write wait",
+            ),
+        ] {
+            let (r, log) = invoke(fault, &[255]);
+            assert_eq!(r.unwrap_err().to_string(), expected);
+            assert_eq!(log.join(" "), events);
+        }
+    }
+
+    #[test]
+    fn lake_reader_preserves_file_order_and_requires_one_line_per_input() {
+        let (r, log) = invoke("ok", b"z\r\na\ninvalid\n");
+        assert_eq!(log, ["install", "start", "write", "wait"]);
+        assert_eq!(r.unwrap(), ["z", "a", "invalid"]);
+        assert_eq!(invoke("ok", b"z\na\nvalid").0.unwrap(), ["z", "a", "valid"]);
+        for data in [b"".as_slice(), b"z\na\n", b"z\na\nvalid\nextra\n"] {
+            assert_eq!(
+                invoke("ok", data).0.unwrap_err().to_string(),
+                "incomplete Lake readings"
+            );
+        }
+        let error = invoke("ok", &[255]).0.unwrap_err();
+        assert!(error.downcast_ref::<std::string::FromUtf8Error>().is_some());
     }
 }
