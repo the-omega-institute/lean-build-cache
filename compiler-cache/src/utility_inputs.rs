@@ -49,12 +49,12 @@ spec fn after(s:Text,p:Text)->Option<Text>{
     if p.len()<=s.len() && s.take(p.len() as int)==p{Some(s.skip(p.len() as int))}else{None}
 }
 trait Syntax:Sized{
-    spec fn pieces(text:Text,sep:Text)->Seq<Text>;
-    spec fn rest(it:&Chunks<'_>)->Seq<Text>;
+    spec fn pieces<'a>(text:Text,sep:Text)->Seq<&'a str>;
+    spec fn rest<'a>(it:&Chunks<'a>)->Seq<&'a str>;
     fn split<'a>(text:&'a str,sep:&'static str)->(it:Chunks<'a>) ensures Self::rest(&it)==Self::pieces(text@,sep@);
     fn next<'a>(it:&mut Chunks<'a>)->(r:Option<&'a str>) ensures match r{
         None=>Self::rest(old(it)).len()==0,
-        Some(t)=>Self::rest(old(it)).len()>0 && t@==Self::rest(old(it))[0] && Self::rest(final(it))==Self::rest(old(it)).drop_first(),
+        Some(t)=>Self::rest(old(it)).len()>0 && t==Self::rest(old(it))[0] && Self::rest(final(it))==Self::rest(old(it)).drop_first(),
     };
     spec fn stripped<'a>(text:&'a str,p:Text)->Option<&'a str>;
     fn strip<'a>(text:&'a str,p:&str)->(r:Option<&'a str>) ensures view(r)==after(text@,p@),r==Self::stripped(text,p@);
@@ -64,10 +64,10 @@ trait Syntax:Sized{
     spec fn trimmed(t:Text)->Text;
     fn trim(s:&str)->(r:&str) ensures r@==Self::trimmed(s@);
 }
-spec fn field(lines:Seq<Text>,p:Text)->Option<Text>{
-    if lines.len()==0{None}else{after(lines[0],p)}
+spec fn field(lines:Seq<&str>,p:Text)->Option<Text>{
+    if lines.len()==0{None}else{after(lines[0]@,p)}
 }
-spec fn declaration<S:Syntax>(lines:Seq<Text>)->Option<Text>{
+spec fn declaration<S:Syntax>(lines:Seq<&str>)->Option<Text>{
     let gid=field(lines,"/- GID: "@);
     let lines=if lines.len()>0{lines.drop_first()}else{lines};
     let g=field(lines,"   generality: "@);
@@ -426,6 +426,48 @@ fn base_reference<S: Grammar>(basis: &str, target: &str) -> Option<(bool, Option
     Some((refutes, Some(module::<S>(&parse_gid::<S>(raw)?))))
 }
 
+use std::collections::BTreeSet;
+type Names = BTreeSet<String>;
+#[cfg(verus_keep_ghost)]
+verus! {
+trait References:Grammar{
+    fn insert(set:&mut Names,v:String)
+        ensures final(set).deep_view()==old(set).deep_view().insert(v@);
+}
+spec fn collected<S:Grammar>(rows:Seq<&str>,seen:Set<Text>)->Option<Set<Text>>
+    decreases rows.len()
+{
+    if rows.len()==0{Some(seen)}
+    else{match identifier::<S>(rows[0]){
+        None=>None,
+        Some(g)=>collected::<S>(rows.drop_first(),seen.insert(dotted(g.stem@))),
+    }}
+}
+spec fn set_view(r:Option<Names>)->Option<Set<Text>>{
+    match r{None=>None,Some(set)=>Some(set.deep_view())}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait References: Grammar {
+    fn insert(set: &mut Names, v: String);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures set_view(r)==collected::<S>(S::pieces(raw@,","@),initial.deep_view())))]
+fn premises<S: References>(raw: &str, initial: Names) -> Option<Names> {
+    let mut items = S::split(raw, ",");
+    let mut seen = initial;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant collected::<S>(S::pieces(raw@,","@),initial.deep_view())==collected::<S>(S::rest(&items),seen.deep_view()),
+        decreases S::rest(&items).len(),
+    ))]
+    loop {
+        let Some(item) = S::next(&mut items) else {
+            return Some(seen);
+        };
+        let gid = parse_gid::<S>(item)?;
+        S::insert(&mut seen, module::<S>(&gid));
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -500,6 +542,12 @@ pub mod runtime {
             s.replace(at, by)
         }
     }
+    impl References for Native {
+        // verus-boundary aa356694c9724052db00b3c08965aa5cfeb90b92f7392cc41b0ecc84073587ba Insert the supplied module into the native ordered set by string contents.
+        fn insert(set: &mut Names, v: String) {
+            set.insert(v);
+        }
+    }
     #[derive(Default)]
     struct Utility<'a> {
         references: BTreeSet<String>,
@@ -537,11 +585,7 @@ pub mod runtime {
             }
             previous = rank;
             if name == "premises" {
-                for item in raw.split(',') {
-                    utility
-                        .references
-                        .insert(module::<Native>(&parse_gid::<Native>(item)?));
-                }
+                utility.references = premises::<Native>(raw, utility.references)?;
             } else {
                 let gid = parse_gid::<Native>(raw)?;
                 utility.references.insert(module::<Native>(&gid));
@@ -796,6 +840,33 @@ pub mod runtime {
                 ] {
                     assert_eq!(base_reference::<Native>(basis, &target), None, "{target}");
                 }
+            }
+        }
+        #[test]
+        fn premises_merge_existing_modules_and_deduplicate_different_selectors() {
+            let raw = "D5/S1/Area/A.x,D5/S1/Area/A.y,D5/X_Frontier/Z.z";
+            let prior = Names::from(["FromBasis".into()]);
+            assert_eq!(
+                premises::<Native>(raw, prior).unwrap(),
+                Names::from([
+                    "FromBasis".into(),
+                    "D5.S1.Area.A".into(),
+                    "D5.X_Frontier.Z".into()
+                ])
+            );
+        }
+        #[test]
+        fn a_bad_or_empty_premise_discards_the_whole_list_without_trimming() {
+            let a = "D5/S1/Area/A.x";
+            for raw in [
+                String::new(),
+                format!(",{a}"),
+                format!("{a},"),
+                format!("{a}, {a}"),
+                format!("{a},bad,{a}"),
+                format!("{a},,{a}"),
+            ] {
+                assert!(premises::<Native>(&raw, Names::new()).is_none(), "{raw:?}");
             }
         }
     }
