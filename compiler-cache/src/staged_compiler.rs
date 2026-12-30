@@ -78,6 +78,50 @@ fn receipt_matches(group: bool, assembly: bool, report: bool, key: bool) -> bool
     group && assembly && (!report || key)
 }
 
+// JSON indexing treats an absent field as null. Only the planned assembly
+// uses presence as a separate condition, so keep both observations.
+#[cfg(verus_keep_ghost)]
+verus! {
+pub(crate) trait ShardFields: Sized {
+    spec fn at(&self, name: Seq<char>) -> &Self;
+    spec fn equal_json(&self, other: &Self) -> bool;
+    spec fn item(&self, name: Seq<char>) -> Option<&Self>;
+    spec fn as_name(&self) -> Option<&str>;
+
+    fn same_field(&self, other: &Self, name: &str) -> (same: bool)
+        ensures same == self.at(name@).equal_json(other.at(name@));
+    fn has_field(&self, name: &str) -> (present: bool)
+        ensures present == self.item(name@).is_some();
+    fn string_field(&self, name: &str) -> (text: bool)
+        ensures text == self.at(name@).as_name().is_some();
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) trait ShardFields: Sized {
+    fn same_field(&self, other: &Self, name: &str) -> bool;
+    fn has_field(&self, name: &str) -> bool;
+    fn string_field(&self, name: &str) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (row.at("members"@).equal_json(shard.at("members"@))
+        && row.at("fingerprint"@).equal_json(shard.at("fingerprint"@))
+        && (shard.item("assembly"@).is_none() || row.at("assembly"@).equal_json(shard.at("assembly"@)))
+        && (!report || (shard.at("key"@).as_name().is_some() && row.at("key"@).equal_json(shard.at("key"@))))),
+))]
+pub(crate) fn matches_plan<V: ShardFields>(row: &V, shard: &V, report: bool) -> bool {
+    receipt_matches(
+        group_matches(
+            row.same_field(shard, "members"),
+            row.same_field(shard, "fingerprint"),
+        ),
+        !shard.has_field("assembly") || row.same_field(shard, "assembly"),
+        report,
+        shard.string_field("key") && row.same_field(shard, "key"),
+    )
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures accepted == (schema && addressed && (compiler || (report && !historical)))))]
 fn reusable_layout(compiler: bool, report: bool, historical: bool, addressed: bool, schema: bool) -> bool {
     schema && addressed && (compiler || (report && !historical))
@@ -159,6 +203,7 @@ where
 
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
+    pub(crate) use super::matches_plan;
     use super::*;
     use crate::module_promotion::runtime::Scratch;
     use crate::publication_policy::addressed_tag;
@@ -496,16 +541,64 @@ pub mod runtime {
         }
     }
 
-    pub(crate) fn matches_plan(row: &Value, shard: &Value, report: bool) -> bool {
-        receipt_matches(
-            group_matches(
-                row["members"] == shard["members"],
-                row["fingerprint"] == shard["fingerprint"],
-            ),
-            shard.get("assembly").is_none() || row["assembly"] == shard["assembly"],
-            report,
-            shard["key"].is_string() && row["key"] == shard["key"],
-        )
+    impl ShardFields for Value {
+        // verus-boundary 6c86ffb8044d2ce5ba9f0a94ad953cff107d873efa4a900ae13ff117cb484124 Compare two indexed serde_json values, including the implicit null for absent fields.
+        fn same_field(&self, other: &Self, name: &str) -> bool {
+            self[name] == other[name]
+        }
+
+        // verus-boundary 979cb6be279b0b9c6a9a8522954c9c53e6645cfb925791e6bbd4d2b9bfe377e5 Observe serde_json field presence, including explicitly stored null.
+        fn has_field(&self, name: &str) -> bool {
+            self.get(name).is_some()
+        }
+
+        // verus-boundary 5d1ead0ecf1c553141b4e5d8c434453b0df1dde5e544a7254af9b7217bdc6f64 Observe the string type of an indexed serde_json field.
+        fn string_field(&self, name: &str) -> bool {
+            self[name].is_string()
+        }
+    }
+
+    #[test]
+    fn shard_receipt_distinguishes_omitted_assembly_from_null() {
+        let mut shard = json!({"members":["A","B"],"fingerprint":"p"});
+        let mut row = shard.clone();
+        row["assembly"] = json!("unit");
+        assert!(matches_plan(&row, &shard, false));
+        shard["assembly"] = Value::Null;
+        assert!(!matches_plan(&row, &shard, false));
+        row.as_object_mut().unwrap().remove("assembly");
+        assert!(matches_plan(&row, &shard, false));
+        shard["assembly"] = json!("unit");
+        assert!(!matches_plan(&row, &shard, false));
+        row["assembly"] = json!("unit");
+        assert!(matches_plan(&row, &shard, false));
+        row["members"] = json!(["B","A"]);
+        assert!(!matches_plan(&row, &shard, false));
+        row["members"] = shard["members"].clone();
+        row["fingerprint"] = json!("other");
+        assert!(!matches_plan(&row, &shard, false));
+    }
+
+    #[test]
+    fn only_report_receipts_require_a_matching_string_key() {
+        let mut shard = json!({"members":["A"],"fingerprint":"p","assembly":"unit"});
+        let mut row = shard.clone();
+        assert!(matches_plan(&row, &shard, false));
+        assert!(!matches_plan(&row, &shard, true));
+        for (planned, issued, accept) in [
+            (json!(9), json!(9), false),
+            (json!("9"), json!(9), false),
+            (json!("new"), json!("old"), false),
+            (json!(""), json!(""), true),
+            (json!("same"), json!("same"), true),
+        ] {
+            shard["key"] = planned;
+            row["key"] = issued;
+            assert!(matches_plan(&row, &shard, false));
+            assert_eq!(matches_plan(&row, &shard, true), accept);
+        }
+        row["assembly"] = Value::Null;
+        assert!(!matches_plan(&row, &shard, true));
     }
 
     pub(crate) fn assemble(plan: &Value, partials: &Value) -> Result<Vec<u8>> {
@@ -524,7 +617,7 @@ pub mod runtime {
             let row = [inherited, partials]
                 .into_iter()
                 .filter_map(|source| source.get(name))
-                .find(|row| matches_plan(row, shard, report));
+                .find(|&row| matches_plan(row, shard, report));
             if let Some(row) = row {
                 rows.insert(name.clone(), row.clone());
             } else {
