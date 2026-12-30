@@ -141,12 +141,10 @@ trait Receipt:Field{
     spec fn field(&self,k:Text)->Self;
     spec fn hash(bytes:Seq<u8>)->Text;
     spec fn decoded(bytes:Seq<u8>)->Option<Self>;
-    spec fn contents(&self)->Option<Inventory>;
     spec fn sorted(keys:Seq<&str>)->Seq<&str>;
     fn at(&self,k:&str)->(v:&Self) ensures *v==self.field(k@);
     fn sha(bytes:&[u8])->(s:String) ensures s@==Self::hash(bytes@);
     fn parse(bytes:&[u8])->(r:Option<Self>) ensures r==Self::decoded(bytes@);
-    fn inventory(&self)->(r:Option<Inventory>) ensures r==self.contents();
     fn sort(xs:&mut Vec<&str>) ensures final(xs)@==Self::sorted(old(xs)@);
     fn same(a:&[&str],b:&[&str])->(r:bool) ensures r==(a@==b@);
 }
@@ -180,16 +178,16 @@ spec fn authenticated<V:Receipt,L:Lookup<V>>(index:V,meta:V,l:L,repo:Text,branch
         }
     }
 }
-spec fn index_result<V:Receipt,L:Lookup<V>>(m:V,b:Seq<u8>,l:L,repo:Text,branch:Text)->Result<Option<V>,V::Error>{
+spec fn index_result<V:for<'a> Catalog<'a>,L:Lookup<V>>(m:V,b:Seq<u8>,l:L,repo:Text,branch:Text)->Result<Option<V>,V::Error>{
     if b.len()>134217728 || !(address(&m.field("digest"@)) matches Some(d) && d.spec_bytes()==vstd::utf8::encode_utf8(V::hash(b))){
         Ok(None)
     }else{match V::decoded(b){
         None=>Ok(None),
-        Some(index)=>match index.contents(){
+        Some(index)=>match listed(&index){
             None=>Ok(None),
-            Some(Inventory::Conflict)=>Err(V::reason(CONFLICT@)),
-            Some(Inventory::Keys(keys))=>match list(&m.field("advertised"@)){
-                Some(xs) if V::sorted(xs).len()>0 && V::sorted(xs)==keys@=>authenticated(index,m,l,repo,branch),
+            Some(Err(()))=>Err(V::reason(CONFLICT@)),
+            Some(Ok(keys))=>match list(&m.field("advertised"@)){
+                Some(xs) if V::sorted(xs).len()>0 && V::sorted(xs)==keys=>authenticated(index,m,l,repo,branch),
                 _=>Ok(None),
             },
         }
@@ -201,7 +199,6 @@ trait Receipt: Field {
     fn at(&self, k: &str) -> &Self;
     fn sha(bytes: &[u8]) -> String;
     fn parse(bytes: &[u8]) -> Option<Self>;
-    fn inventory(&self) -> Option<Inventory<'_>>;
     fn sort(xs: &mut Vec<&str>);
     fn same(a: &[&str], b: &[&str]) -> bool;
 }
@@ -254,7 +251,7 @@ fn authenticate<V: Receipt, L: Lookup<V>>(
     Ok(Some(index))
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==index_result(*meta,bytes@,lookup,repo@,branch@)))]
-fn read_index<V: Receipt, L: Lookup<V>>(
+fn read_index<V: for<'a> Catalog<'a>, L: Lookup<V>>(
     meta: &V,
     bytes: &[u8],
     lookup: L,
@@ -273,7 +270,7 @@ fn read_index<V: Receipt, L: Lookup<V>>(
     let Some(index) = V::parse(bytes) else {
         return Ok(None);
     };
-    let keys = match index.inventory() {
+    let keys = match inventory(&index) {
         None => return Ok(None),
         Some(Inventory::Conflict) => return Err(V::error(CONFLICT)),
         Some(Inventory::Keys(keys)) => keys,
@@ -389,7 +386,7 @@ trait Paths:Table{
     spec fn ancestors(s:Text)->Seq<Text>;
     spec fn before(it:&Prefixes)->Seq<Text>;
     spec fn owners(o:&Owners)->Set<Text>;
-    spec fn paths(o:&Owners)->Seq<Text>;
+    spec fn path_order(owners:Set<Text>)->Seq<Text>;
     spec fn remaining(it:&OwnedPaths)->Seq<Text>;
     fn components(s:&str)->(it:Components) ensures Self::rest(&it)==Self::split(s@);
     fn part<'a>(it:&mut Components<'a>)->(r:Option<&'a str>) ensures
@@ -402,7 +399,7 @@ trait Paths:Table{
     fn claim<'a>(o:&mut Owners<'a>,s:&'a str)->(fresh:bool)
         ensures fresh== !Self::owners(old(o)).contains(s@),Self::owners(final(o))==Self::owners(old(o)).insert(s@);
     fn contains(o:&Owners,s:&str)->(r:bool) ensures r==Self::owners(o).contains(s@);
-    fn iter<'a,'b>(o:&'a Owners<'b>)->(it:OwnedPaths<'a,'b>) ensures Self::remaining(&it)==Self::paths(o);
+    fn iter<'a,'b>(o:&'a Owners<'b>)->(it:OwnedPaths<'a,'b>) ensures Self::remaining(&it)==Self::path_order(Self::owners(o));
     fn next<'a,'b>(it:&mut OwnedPaths<'a,'b>)->(r:Option<&'b str>) ensures
         match r{None=>Self::remaining(old(it)).len()==0,
             Some(p)=>Self::remaining(old(it)).len()>0 && Self::remaining(old(it))[0]==p@ && Self::remaining(final(it))==Self::remaining(old(it)).drop_first()};
@@ -489,11 +486,11 @@ fn no_parent<V: Paths>(s: &str, o: &Owners) -> bool {
         }
     }
 }
-#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==independent::<V>(V::paths(o),V::owners(o))))]
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==independent::<V>(V::path_order(V::owners(o)),V::owners(o))))]
 fn separate_paths<V: Paths>(o: &Owners) -> bool {
     let mut it = V::iter(o);
     #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant independent::<V>(V::remaining(&it),V::owners(o))==independent::<V>(V::paths(o),V::owners(o)),
+        invariant independent::<V>(V::remaining(&it),V::owners(o))==independent::<V>(V::path_order(V::owners(o)),V::owners(o)),
         decreases V::remaining(&it).len(),
     ))]
     loop {
@@ -517,9 +514,10 @@ verus! {
 type Spans=Seq<(u64,u64)>;
 trait Layout:Paths{
     spec fn ordered(f:Spans)->Spans;
-    spec fn frames(m:&Ranges)->Seq<Spans>;
+    spec fn ranges(m:&Ranges)->Volumes;
+    spec fn volume_order(m:Volumes)->Seq<Spans>;
     spec fn pending(it:&Groups)->Seq<Spans>;
-    fn groups<'a,'b>(m:&'a mut Ranges<'b>)->(it:Groups<'a,'b>) ensures Self::pending(&it)==Self::frames(old(m));
+    fn groups<'a,'b>(m:&'a mut Ranges<'b>)->(it:Groups<'a,'b>) ensures Self::pending(&it)==Self::volume_order(Self::ranges(old(m)));
     fn group<'a,'b>(it:&mut Groups<'a,'b>)->(r:Option<&'a mut Frames>) ensures match r{
         None=>Self::pending(old(it)).len()==0,
         Some(v)=>Self::pending(old(it)).len()>0 && v@==Self::pending(old(it))[0]
@@ -560,11 +558,11 @@ fn disjoint_frames(frames: &[(u64, u64)]) -> bool {
     }
     true
 }
-#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==ranges_ok::<V>(V::frames(old(m)))))]
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==ranges_ok::<V>(V::volume_order(V::ranges(old(m))))))]
 fn verify_ranges<V: Layout>(m: &mut Ranges) -> bool {
     let mut it = V::groups(m);
     #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant ranges_ok::<V>(V::pending(&it))==ranges_ok::<V>(V::frames(old(m))),
+        invariant ranges_ok::<V>(V::pending(&it))==ranges_ok::<V>(V::volume_order(V::ranges(old(m)))),
         decreases V::pending(&it).len(),
     ))]
     loop {
@@ -603,6 +601,210 @@ fn local<V: Layout>(rows: &V::Object, deps: &[&str]) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+type Content<'a> = (&'a str, u64, Vec<&'a str>);
+type Contents<'a> = std::collections::BTreeMap<&'a str, Content<'a>>;
+type Graph = std::collections::BTreeMap<String, Vec<String>>;
+struct Collected<'a> {
+    owners: Owners<'a>,
+    ranges: Ranges<'a>,
+    contents: Contents<'a>,
+    graph: Graph,
+    keys: Vec<&'a str>,
+}
+const SCHEMA: &str = "lean-cache-generation-v1";
+#[cfg(verus_keep_ghost)]
+verus! {
+type Pairs<'a,V>=Seq<(&'a String,&'a V)>;
+type Descriptions<'a>=Map<Text,(Seq<u8>,u64,Seq<&'a str>)>;
+type Volumes=Map<Text,Spans>;
+type Edges=Map<Text,Seq<Text>>;
+struct Data<'a>{
+    owners:Set<Text>,ranges:Volumes,contents:Descriptions<'a>,graph:Edges,keys:Seq<&'a str>,
+}
+trait Catalog<'a>:Layout+'a{
+    type Iter;
+    spec fn schema(&self)->Option<Self>;
+    spec fn entries(m:&Self::Object)->Pairs<'a,Self>;
+    spec fn left(it:&Self::Iter)->Pairs<'a,Self>;
+    spec fn size(m:&Self::Object)->nat;
+    spec fn labels(c:&Contents<'a>)->Descriptions<'a>;
+    spec fn edges(g:&Graph)->Edges;
+    spec fn sorted_graph(g:Edges)->bool;
+    fn schema_field(&self)->(v:Option<&Self>) ensures (match v{None=>None,Some(s)=>Some(*s)})==self.schema();
+    fn rows(m:&'a Self::Object)->(it:Self::Iter) ensures Self::left(&it)==Self::entries(m);
+    fn row(it:&mut Self::Iter)->(r:Option<(&'a String,&'a Self)>) ensures match r{
+        None=>Self::left(old(it)).len()==0,
+        Some(v)=>Self::left(old(it)).len()>0 && v==Self::left(old(it))[0] && Self::left(final(it))==Self::left(old(it)).drop_first(),
+    };
+    fn start()->(r:Collected<'a>) ensures Self::owners(&r.owners)==Set::empty(),Self::ranges(&r.ranges)==Map::empty(),Self::labels(&r.contents)==Map::empty(),Self::edges(&r.graph)==Map::empty(),r.keys@==Seq::empty();
+    fn prior<'b>(m:&'b Contents<'a>,k:&str)->(p:Option<&'b Content<'a>>) ensures match p{
+        None=> !Self::labels(m).contains_key(k@),
+        Some(c)=>Self::labels(m).contains_key(k@) && Self::labels(m)[k@]==(c.0.spec_bytes(),c.1,c.2@),
+    };
+    fn save(m:&mut Contents<'a>,k:&'a str,sha:&'a str,n:u64,p:&Vec<&'a str>)
+        ensures Self::labels(final(m))==Self::labels(old(m)).insert(k@,(sha.spec_bytes(),n,p@));
+    fn add(m:&mut Ranges<'a>,k:&'a str,a:u64,b:u64)
+        ensures Self::ranges(final(m))==appended(Self::ranges(old(m)),k@,(a,b));
+    fn link(g:&mut Graph,name:&String,deps:Vec<String>)
+        ensures Self::edges(final(g))==Self::edges(old(g)).insert(name@,deps.deep_view());
+    fn count(m:&Ranges)->(n:usize) ensures n==Self::ranges(m).dom().len();
+    fn length(m:&Self::Object)->(n:usize) ensures n==Self::size(m);
+    fn order_graph(g:&Graph)->(success:bool) ensures success==Self::sorted_graph(Self::edges(g));
+}
+spec fn view<'a,V:Catalog<'a>>(c:&Collected<'a>)->Data<'a>{
+    Data{owners:V::owners(&c.owners),ranges:V::ranges(&c.ranges),contents:V::labels(&c.contents),graph:V::edges(&c.graph),keys:c.keys@}
+}
+spec fn initial<'a>()->Data<'a>{
+    Data{owners:Set::empty(),ranges:Map::empty(),contents:Map::empty(),graph:Map::empty(),keys:Seq::empty()}
+}
+spec fn appended(m:Volumes,key:Text,pair:(u64,u64))->Volumes{
+    m.insert(key,if m.contains_key(key){m[key].push(pair)}else{seq![pair]})
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Catalog<'a>: Layout + 'a {
+    type Iter;
+    fn schema_field(&self) -> Option<&Self>;
+    fn rows(m: &'a Self::Object) -> Self::Iter;
+    fn row(it: &mut Self::Iter) -> Option<(&'a String, &'a Self)>;
+    fn start() -> Collected<'a>;
+    fn prior<'b>(m: &'b Contents<'a>, k: &str) -> Option<&'b Content<'a>>;
+    fn save(m: &mut Contents<'a>, k: &'a str, sha: &'a str, n: u64, p: &Vec<&'a str>);
+    fn add(m: &mut Ranges<'a>, k: &'a str, a: u64, b: u64);
+    fn link(g: &mut Graph, name: &String, deps: Vec<String>);
+    fn count(m: &Ranges) -> usize;
+    fn length(m: &Self::Object) -> usize;
+    fn order_graph(g: &Graph) -> bool;
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+type Outcome<'a>=Option<Result<Seq<&'a str>,()>>;
+spec fn result<'a>(i:Option<Inventory<'a>>)->Outcome<'a>{
+    match i{None=>None,Some(Inventory::Conflict)=>Some(Err(())),Some(Inventory::Keys(keys))=>Some(Ok(keys@))}
+}
+spec fn finish<'a,V:Catalog<'a>>(volumes:&V::Object,d:Data<'a>)->Outcome<'a>{
+    if !independent::<V>(V::path_order(d.owners),d.owners) || d.ranges.dom().len()!=V::size(volumes)
+        || !ranges_ok::<V>(V::volume_order(d.ranges)) || !V::sorted_graph(d.graph){None}
+    else{Some(Ok(V::sorted(d.keys)))}
+}
+spec fn inventory_rows<'a,V:Catalog<'a>>(rows:&V::Object,volumes:&V::Object,xs:Pairs<'a,V>,d:Data<'a>)->Outcome<'a>
+    decreases xs.len()
+{
+    if xs.len()==0{finish::<V>(volumes,d)}else{
+        let (name,row)=xs[0];
+        if !available(row,name@,volumes){None}else{
+            let key=address(&row.field("key"@)).unwrap();
+            let volume=address(&row.field("volume"@)).unwrap();
+            let sha=address(&row.field("sha256"@)).unwrap();
+            let size=row.field("bytes"@).number().unwrap();
+            let offset=row.field("offset"@).number().unwrap();
+            let deps=list(&row.field("deps"@)).unwrap();
+            let paths=V::sorted(list(&row.field("paths"@)).unwrap());
+            let content=(sha.spec_bytes(),size,paths);
+            if d.contents.contains_key(key@) && d.contents[key@]!=content{Some(Err(()))}
+            else{match claimable::<V>(d.owners,paths){
+                None=>None,
+                Some(owners)=>inventory_rows::<V>(rows,volumes,xs.drop_first(),Data{
+                    owners,
+                    ranges:appended(d.ranges,volume@,(offset,(offset+size) as u64)),
+                    contents:d.contents.insert(key@,content),
+                    graph:d.graph.insert(name@,retained::<V>(rows,deps,Seq::empty())),
+                    keys:d.keys.push(key),
+                }),
+            }}
+        }
+    }
+}
+spec fn listed<'a,V:Catalog<'a>>(v:&'a V)->Outcome<'a>{
+    if !(v.field("source"@).text() matches Some(s) && hexadecimal(s,40))
+        || (v.schema() matches Some(t) && !matches_text(t,SCHEMA@)){None}
+    else{match (v.field("targets"@).object(),v.field("volumes"@).object()){
+        (Some(rows),Some(volumes))=>inventory_rows::<V>(rows,volumes,V::entries(rows),initial()),
+        _=>None,
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures result(out)==finish::<V>(volumes,view::<V>(&input))))]
+fn complete<'a, V: Catalog<'a>>(
+    input: Collected<'a>,
+    volumes: &V::Object,
+) -> Option<Inventory<'a>> {
+    let Collected {
+        owners,
+        mut ranges,
+        graph,
+        mut keys,
+        ..
+    } = input;
+    if !separate_paths::<V>(&owners) {
+        return None;
+    }
+    if V::count(&ranges) != V::length(volumes) {
+        return None;
+    }
+    if !verify_ranges::<V>(&mut ranges) {
+        return None;
+    }
+    if !V::order_graph(&graph) {
+        return None;
+    }
+    V::sort(&mut keys);
+    Some(Inventory::Keys(keys))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures result(out)==inventory_rows::<V>(rows,volumes,V::entries(rows),initial())))]
+fn collect<'a, V: Catalog<'a>>(rows: &'a V::Object, volumes: &V::Object) -> Option<Inventory<'a>> {
+    let mut c = V::start();
+    let mut it = V::rows(rows);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant inventory_rows::<V>(rows,volumes,V::left(&it),view::<V>(&c))==inventory_rows::<V>(rows,volumes,V::entries(rows),initial()),
+        decreases V::left(&it).len(),
+    ))]
+    loop {
+        let Some((name, row)) = V::row(&mut it) else {
+            return complete::<V>(c, volumes);
+        };
+        let Artifact {
+            key,
+            volume,
+            sha,
+            start,
+            size,
+            end,
+            deps,
+            paths,
+        } = artifact(name.as_str(), row, volumes)?;
+        if let Some(prior) = V::prior(&c.contents, key) {
+            if !equal_bytes(prior.0.as_bytes(), sha.as_bytes())
+                || prior.1 != size
+                || !V::same(&prior.2, &paths)
+            {
+                return Some(Inventory::Conflict);
+            }
+        }
+        V::save(&mut c.contents, key, sha, size, &paths);
+        if !claim_all::<V>(&mut c.owners, &paths) {
+            return None;
+        }
+        V::add(&mut c.ranges, volume, start, end);
+        c.keys.push(key);
+        V::link(&mut c.graph, name, local::<V>(rows, &deps));
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures result(out)==listed(index)))]
+fn inventory<'a, V: Catalog<'a>>(index: &'a V) -> Option<Inventory<'a>> {
+    if !lowercase_hex(index.at("source").string()?.as_bytes(), 40) {
+        return None;
+    }
+    if let Some(schema) = index.schema_field() {
+        if !equal(schema, SCHEMA) {
+            return None;
+        }
+    }
+    let rows = index.at("targets").table()?;
+    let volumes = index.at("volumes").table()?;
+    collect::<V>(rows, volumes)
 }
 
 const LIMIT: u64 = 128 * 1024 * 1024;
@@ -713,12 +915,7 @@ pub(crate) mod runtime {
     use serde_json::{Map, Value, json};
     use sha2::{Digest, Sha256};
     use std::{
-        collections::{BTreeMap, BTreeSet},
-        error::Error,
-        ffi::OsStr,
-        fmt, fs,
-        io::Read,
-        process::ExitCode,
+        collections::BTreeSet, error::Error, ffi::OsStr, fmt, fs, io::Read, process::ExitCode,
     };
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -898,56 +1095,58 @@ pub(crate) mod runtime {
             m.contains_key(s)
         }
     }
-    fn inventory(index: &Value) -> Option<Inventory<'_>> {
-        if !lowercase_hex(index["source"].as_str()?.as_bytes(), 40)
-            || index
-                .get("schema")
-                .is_some_and(|s| s != "lean-cache-generation-v1")
-        {
-            return None;
+    impl<'a> Catalog<'a> for Value {
+        type Iter = serde_json::map::Iter<'a>;
+        // verus-boundary 8b635ea45fd9d9b94fcc2f1f7768325b0d67a257487787ff69e36d8e63674037 Read the optional schema property with serde_json Value::get.
+        fn schema_field(&self) -> Option<&Self> {
+            self.get("schema")
         }
-        let rows = index["targets"].table()?;
-        let volumes = index["volumes"].table()?;
-        let mut ranges = BTreeMap::<&str, Vec<(u64, u64)>>::new();
-        let mut owners = BTreeSet::new();
-        let mut contents = BTreeMap::new();
-        let mut graph = BTreeMap::new();
-        let mut keys = Vec::new();
-        for (name, row) in rows {
-            let Artifact {
-                key,
-                volume,
-                sha,
-                start: offset,
-                size: length,
-                end,
-                deps,
-                paths,
-            } = artifact(name, row, volumes)?;
-            let content = (sha, length, paths.clone());
-            if contents.get(key).is_some_and(|prior| prior != &content) {
-                return Some(Inventory::Conflict);
+        // verus-boundary 298f338d537f05513597edbddc53eeaadfaa604351d40dd69516539b439faf6d Borrow the serde_json map iterator in the original input order.
+        fn rows(m: &'a Map<String, Value>) -> Self::Iter {
+            m.iter()
+        }
+        // verus-boundary faed85473c652f06ab34e2a876731d9bafe487ee237adff02225d8c9bb3fd40b Advance the native row iterator by one target or observe exhaustion.
+        fn row(it: &mut Self::Iter) -> Option<(&'a String, &'a Self)> {
+            it.next()
+        }
+        // verus-boundary 8486ac2d550f1bed361eec29f620f756fcfbaf9c4600cd40ac2fccec1c369914 Construct the original empty maps, path set and output key vector.
+        fn start() -> Collected<'a> {
+            Collected {
+                ranges: Ranges::new(),
+                owners: Owners::new(),
+                contents: Contents::new(),
+                graph: Graph::new(),
+                keys: Vec::new(),
             }
-            contents.insert(key, content);
-            if !claim_all::<Value>(&mut owners, &paths) {
-                return None;
-            }
-            ranges.entry(volume).or_default().push((offset, end));
-            keys.push(key);
-            graph.insert(name.clone(), local::<Value>(rows, &deps));
         }
-        if !separate_paths::<Value>(&owners) {
-            return None;
+        // verus-boundary e7293cdb69a9a14bbe4d9ebca7bd3968fd651671e3f29819af087385b734794a Borrow the previously stored native content tuple by input key.
+        fn prior<'b>(m: &'b Contents<'a>, k: &str) -> Option<&'b Content<'a>> {
+            m.get(k)
         }
-        if ranges.len() != volumes.len() {
-            return None;
+        // verus-boundary 4f6cf2f8f253aafa7abff2bdab80ca90511701e05c952238f937377296b150b7 Insert the supplied digest, length and cloned path list into the native map.
+        fn save(m: &mut Contents<'a>, k: &'a str, sha: &'a str, n: u64, p: &Vec<&'a str>) {
+            m.insert(k, (sha, n, p.clone()));
         }
-        if !verify_ranges::<Value>(&mut ranges) {
-            return None;
+        // verus-boundary 50c256315ba04b0018a7d841b1b4226b306ad98a84d2d7694a4ac405fbc59edd Append the supplied range in its native per-volume vector.
+        fn add(m: &mut Ranges<'a>, k: &'a str, a: u64, b: u64) {
+            m.entry(k).or_default().push((a, b))
         }
-        crate::compiler_keys::runtime::dependency_order(&graph).ok()?;
-        keys.sort_unstable();
-        Some(Inventory::Keys(keys))
+        // verus-boundary 24e7f71b867641bd57b695a8c96f09dd939071526f3d0f573f9d5adbed83f6ec Insert the supplied target and local dependency vector into the native graph.
+        fn link(g: &mut Graph, name: &String, deps: Vec<String>) {
+            g.insert(name.clone(), deps);
+        }
+        // verus-boundary 6beb2f71be994a29b88b2bbc2c23ced43331a31fa1cfa11622aa31fef84d553f Observe the native volume map length.
+        fn count(m: &Ranges) -> usize {
+            m.len()
+        }
+        // verus-boundary 686259f6b671b9bf517efee8f7b5cf993bd631b2a5bdb5d15cc0f60e1d1925d9 Observe the original JSON object length.
+        fn length(m: &Map<String, Value>) -> usize {
+            m.len()
+        }
+        // verus-boundary 3815852e079f0536d712db691dca961e3de074164d2ed69066da810c2b121576 Forward the local target graph to compiler_keys::dependency_order and expose its Result status.
+        fn order_graph(g: &Graph) -> bool {
+            crate::compiler_keys::runtime::dependency_order(g).is_ok()
+        }
     }
     impl Receipt for Value {
         // verus-boundary 756de0146ed854cd3b43c8cf4f3f4da2f5a129c0114bcd3df3f8bb110f7d7afb Borrow the named serde JSON field using original indexing.
@@ -961,10 +1160,6 @@ pub(crate) mod runtime {
         // verus-boundary 0681aed9442c7b032287ec0fc4bc57503264100aa18ff73731767842088ea8fb Deserialize the unique-key payload and discard serde errors as in the original reader.
         fn parse(bytes: &[u8]) -> Option<Self> {
             serde_json::from_slice::<Unique>(bytes).ok().map(|u| u.0)
-        }
-        // verus-boundary a2513c1dff95b636c680930a566025c28379336898e5517edce232fa90233acd Forward unchanged to the local inventory function, checked separately.
-        fn inventory(&self) -> Option<Inventory<'_>> {
-            inventory(self)
         }
         // verus-boundary c381d7830935994608f4cac6d20c7bc1a953faca6657cfc1aec749664739ae0c Use the original lexicographic slice sort on borrowed string contents.
         fn sort(xs: &mut Vec<&str>) {
@@ -1397,6 +1592,38 @@ pub(crate) mod runtime {
             let mut cyclic = index;
             cyclic["targets"]["B"]["deps"] = json!(["External", "B"]);
             assert!(inventory(&cyclic).is_none());
+        }
+        #[test]
+        fn inventory_rejects_missing_maps_unused_volumes_and_malformed_sources() {
+            let mut index = checkpoint();
+            for (key, value) in [
+                ("source", json!("A".repeat(40))),
+                ("schema", json!("lean-cache-generation-v2")),
+                ("targets", json!([])),
+                ("volumes", Value::Null),
+            ] {
+                let mut wrong = index.clone();
+                wrong[key] = value;
+                assert!(inventory(&wrong).is_none());
+            }
+            index["targets"] = json!({});
+            assert!(inventory(&index).is_none());
+            index["volumes"] = json!({});
+            assert!(matches!(inventory(&index),Some(Inventory::Keys(k)) if k.is_empty()));
+        }
+        #[test]
+        fn inventory_keeps_the_first_invalid_row_or_content_conflict_and_sorted_keys() {
+            let mut index = checkpoint();
+            index["targets"]["A"]["key"] = json!("3".repeat(64));
+            let Some(Inventory::Keys(k)) = inventory(&index) else {
+                panic!("valid index")
+            };
+            assert_eq!(k, ["2".repeat(64), "3".repeat(64)]);
+            index["targets"]["B"]["key"] = json!("3".repeat(64));
+            index["targets"]["Z"] = Value::Null;
+            assert!(matches!(inventory(&index), Some(Inventory::Conflict)));
+            index["targets"]["0"] = Value::Null;
+            assert!(inventory(&index).is_none());
         }
         #[test]
         fn unique_rejects_decoded_duplicate_names_before_reading_the_second_value() {
