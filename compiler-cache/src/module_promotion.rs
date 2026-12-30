@@ -4687,6 +4687,445 @@ fn complete_outputs<V: ReleaseRow + MemberFile, P: OutputPaths, T: TraceIndex>(
     true
 }
 
+// Checked worker modules precede coherence and request checks. The manifest
+// and seeds stay borrowed until the original JSON receipt is serialized.
+struct ArchiveQuery<'a, V, T> {
+    candidates: bool,
+    verify: bool,
+    seeds: &'a MemberNames,
+    traces: &'a T,
+    manifest: &'a Materialized<V>,
+    owners: &'a V,
+    fallbacks: &'a V,
+    owner: &'a str,
+    host: &'a str,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type ChosenFiles = Map<String,Set<PathText>>;
+type Picked = (ChosenFiles,Set<String>);
+
+trait ArchiveRow<'a>:Selection<'a>+RestoreFields {
+    type Inventory: ArchivePaths;
+    type Files: OutputPaths;
+    type Decisions;
+    spec fn picks(d:&Self::Decisions) -> Picked;
+    spec fn receipt_json(digest:PathText,p:Picked) -> Self;
+    fn inventory_has(set:&Self::Inventory,path:&str) -> (ok:bool)
+        ensures ok==set.names().contains(path@);
+    fn ordered_plugin(set:Self::Inventory) -> (files:Vec<String>)
+        ensures files.deep_view().to_set()==set.names();
+    fn paths() -> (p:Self::Files) ensures p.outputs()==Set::empty();
+    fn keep(p:&mut Self::Files,path:&'a str)
+        ensures final(p).outputs()==old(p).outputs().insert(path@);
+    fn find_entry(manifest:&'a Materialized<Self>,name:&String) -> (entry:Option<&'a Self>)
+        ensures match entry {
+            None=>!manifest@.contains_key(*name),
+            Some(v)=>manifest@.contains_key(*name) && *v==manifest@[*name],
+        };
+    fn named_error(prefix:&'static str,name:&str) -> (e:Self::Fault)
+        ensures e==Self::diagnostic(prefix@+name@);
+    fn no_decisions() -> (d:Self::Decisions) ensures Self::picks(&d)==(Map::empty(),Set::empty());
+    fn chosen(d:&Self::Decisions,name:&String) -> (found:bool)
+        ensures found==Self::picks(d).0.contains_key(*name);
+    fn skipped(d:&Self::Decisions,name:&String) -> (found:bool)
+        ensures found==Self::picks(d).1.contains(*name);
+    fn accept(d:&mut Self::Decisions,name:&'a String,files:Self::Files)
+        ensures Self::picks(final(d))==(Self::picks(old(d)).0.insert(*name,files.outputs()),Self::picks(old(d)).1);
+    fn skip(d:&mut Self::Decisions,name:&'a String)
+        ensures Self::picks(final(d))==(Self::picks(old(d)).0,Self::picks(old(d)).1.insert(*name));
+    fn serialize_selection(d:Self::Decisions,digest:&str) -> (v:Self)
+        ensures v==Self::receipt_json(digest@,Self::picks(&d)),
+            v.at("selected"@).selected_rows() is Some,
+            v.at("selected"@).selected_rows().unwrap().map_values(
+                |pair:(&String,&Self)| *pair.0).to_set()==Self::picks(&d).0.dom();
+}
+
+spec fn flag<V:ReleaseRow>(entry:&V,key:PathText) -> Option<Option<bool>> {
+    if entry.item(key) is None { None }
+    else { Some(match entry.at(key).shape() { JsonShape::Bool(b)=>Some(b), _=>None }) }
+}
+
+spec fn archive_row<V:MemberFile+ReleaseRow>(entry:&V) -> MemberFiles<V> {
+    MemberFiles {
+        plugin:flag(entry,"plugin_input"@), report:flag(entry,"report"@),
+        facts:entry.item("report_facts"@) is Some, primary:entry.at("build"@).text(),
+        extras:if entry.item("extra_builds"@) is None {None} else {Some(entry.at("extra_builds"@).list())},
+        paths:entry.at("paths"@).list(),
+    }
+}
+
+spec fn report_file(path:&str) -> bool {
+    let prefix="lean-inspector/modules/".spec_bytes();
+    path.spec_bytes().len()>=prefix.len() && path.spec_bytes().take(prefix.len() as int)==prefix
+}
+spec fn bitcode_file(path:&str) -> bool {
+    let bytes=path.spec_bytes();
+    bytes.len()>=3 && bytes.skip(bytes.len()-3)==".bc".spec_bytes()
+}
+spec fn member_paths<V:MemberFile+ReleaseRow>(
+    allowed:Set<PathText>,items:Seq<V>,paths:Set<PathText>,bitcode:bool,
+) -> RestoreResult<V,(Set<PathText>,bool)> decreases items.len() {
+    if items.len()==0 {Ok((paths,bitcode))}
+    else { match items[0].text() {
+        None=>Err(V::diagnostic("invalid archive path"@)),
+        Some(p)=>if !allowed.contains(p@) {
+            Err(V::diagnostic("compiler plugin belongs to another platform"@))
+        } else if report_file(p) { member_paths(allowed,items.drop_first(),paths,bitcode) }
+        else { member_paths(allowed,items.drop_first(),paths.insert(p@),bitcode || bitcode_file(p)) },
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ArchiveRow<'a>: Selection<'a> + RestoreFields {
+    type Inventory: ArchivePaths;
+    type Files: OutputPaths;
+    type Decisions;
+    fn inventory_has(set: &Self::Inventory, path: &str) -> bool;
+    fn ordered_plugin(set: Self::Inventory) -> Vec<String>;
+    fn paths() -> Self::Files;
+    fn keep(files: &mut Self::Files, path: &'a str);
+    fn find_entry(manifest: &'a Materialized<Self>, name: &String) -> Option<&'a Self>;
+    fn named_error(prefix: &'static str, name: &str) -> Self::Fault;
+    fn no_decisions() -> Self::Decisions;
+    fn chosen(d: &Self::Decisions, name: &String) -> bool;
+    fn skipped(d: &Self::Decisions, name: &String) -> bool;
+    fn accept(d: &mut Self::Decisions, name: &'a String, files: Self::Files);
+    fn skip(d: &mut Self::Decisions, name: &'a String);
+    fn serialize_selection(d: Self::Decisions, digest: &str) -> Self;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==flag(entry,key@)))]
+fn optional_flag<V: ReleaseRow>(entry: &V, key: &str) -> Option<Option<bool>> {
+    if !entry.has_field(key) {
+        return None;
+    }
+    Some(match entry.get_field(key).json_shape() {
+        JsonShape::Bool(b) => Some(b),
+        _ => None,
+    })
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(row=>ensures row==archive_row(entry)))]
+fn member_fields<V: MemberFile + ReleaseRow>(entry: &V) -> MemberFiles<'_, V> {
+    MemberFiles {
+        plugin: optional_flag(entry, "plugin_input"),
+        report: optional_flag(entry, "report"),
+        facts: entry.has_field("report_facts"),
+        primary: entry.get_field("build").as_text(),
+        extras: if entry.has_field("extra_builds") {
+            Some(entry.get_field("extra_builds").array())
+        } else {
+            None
+        },
+        paths: entry.get_field("paths").array(),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==report_file(path)))]
+fn report_member(path: &str) -> bool {
+    let prefix = "lean-inspector/modules/".as_bytes();
+    let bytes = path.as_bytes();
+    bytes.len() >= prefix.len() && equal_bytes(&bytes[..prefix.len()], prefix)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==bitcode_file(path)))]
+fn bitcode_member(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3 && equal_bytes(&bytes[bytes.len() - 3..], ".bc".as_bytes())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    member_paths(allowed.names(),items@,Set::empty(),false)==match out {
+        Err(e)=>Err(e),Ok((paths,bc))=>Ok((paths.outputs(),bc)),
+    },
+))]
+fn filter_paths<'a, V: ArchiveRow<'a>>(
+    allowed: &V::Inventory, items: &'a [V],
+) -> RestoreResult<V, (V::Files, bool)> {
+    let mut paths = V::paths();
+    let mut bitcode = false;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(items@.skip(0)==items@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=items.len(),
+            member_paths(allowed.names(),items@,Set::empty(),false)
+                ==member_paths(allowed.names(),items@.skip(i as int),paths.outputs(),bitcode),
+        decreases items.len()-i,
+    ))]
+    while i < items.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=items@.skip(i as int);
+            assert(left[0]==items@[i as int]);
+            assert(left.drop_first()==items@.skip(i as int+1));
+        }
+        let Some(path) = items[i].as_text() else {
+            return Err(V::problem("invalid archive path"));
+        };
+        if !V::inventory_has(allowed, path) {
+            return Err(V::problem("compiler plugin belongs to another platform"));
+        }
+        if !report_member(path) {
+            V::keep(&mut paths, path);
+            bitcode = bitcode || bitcode_member(path);
+        }
+        i += 1;
+    }
+    Ok((paths, bitcode))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok==(required.deep_view().to_set().subset_of(paths.outputs())),
+))]
+fn covers_plugin<P: OutputPaths>(paths: &P, required: Vec<String>) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=required.len(),
+            forall|j:int| 0<=j<i ==> paths.outputs().contains(#[trigger] required.deep_view()[j]),
+        decreases required.len()-i,
+    ))]
+    while i < required.len() {
+        if !paths.has_output(required[i].as_str()) {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(required.deep_view().to_set().contains(required.deep_view()[i as int])); }
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|p:PathText| required.deep_view().to_set().contains(p) implies
+            paths.outputs().contains(p) by {
+            let j=choose|j:int| 0<=j<required.len() && required.deep_view()[j]==p;
+        }
+    }
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn plain_variants<V:ReleaseRow>(entry:&V) -> bool {
+    let extra=entry.at("extra_builds"@);
+    entry.item("extra_builds"@) is None || (extra.list() is Some && extra.list().unwrap().len()==0)
+}
+spec fn layout_ok<V:ReleaseRow>(entry:&V,module:&V,plugin:bool) -> bool {
+    let extra=if entry.item("extra_builds"@) is None {
+        let planned=module.at("extra_builds"@).list();
+        planned is Some && planned.unwrap().len()==0
+    } else {module.at("extra_builds"@).equal_json(entry.at("extra_builds"@))};
+    &&& entry.at("build"@).equal_json(module.at("build"@))
+    &&& module.at("plugin_input"@).shape()==JsonShape::Bool(plugin)
+    &&& extra || (module.at("conditional_backends"@).shape()==JsonShape::Bool(true) && plain_variants(entry))
+}
+
+spec fn usable_payload<V:MemberFile+ReleaseRow,T:TraceIndex>(
+    q:&ArchiveQuery<V,T>,name:PathText,entry:&V,coherent:bool,seed:bool,plugin:bool,
+    files:Set<PathText>,bc:bool,
+) -> RestoreResult<V,bool> {
+    if seed && (bc || plugin || !plain_variants(entry)) {Ok(false)}
+    else if coherent && q.candidates && plugin && entry.at("build"@).text() is None {
+        Err(V::diagnostic("invalid build"@))
+    } else if coherent && q.candidates && plugin &&
+        !plugin_files(Set::empty(),name,entry.at("build"@).text().unwrap()@,false,q.host@).subset_of(files) {
+        Ok(false)
+    } else if !q.verify || member_outputs(name,entry,files,q.traces.data()) {Ok(true)}
+    else if coherent && (q.candidates || seed) {Ok(false)}
+    else {Err(V::diagnostic("invalid compiler outputs for "@+name))}
+}
+spec fn chosen_payload<V:MemberFile+ReleaseRow,T:TraceIndex>(
+    q:&ArchiveQuery<V,T>,name:PathText,entry:&V,module:&V,coherent:bool,seed:bool,
+) -> RestoreResult<V,Option<Set<PathText>>> {
+    let plugin=entry.at("plugin_input"@).shape()==JsonShape::Bool(true);
+    if !layout_ok(entry,module,plugin) {
+        if coherent && (q.candidates || seed) {Ok(None)}
+        else {Err(V::diagnostic("compiler layout differs for "@+name))}
+    } else {match expected_files(name,&archive_row(entry),true,false,q.host@) {
+        Err(e)=>Err(V::diagnostic(e@)),
+        Ok(local)=>match entry.at("paths"@).list() {
+            None=>Err(V::diagnostic("missing archive paths"@)),
+            Some(items)=>match member_paths(local,items@,Set::empty(),false) {
+                Err(e)=>Err(e),
+                Ok((paths,bc))=>match usable_payload(q,name,entry,coherent,seed,plugin,paths,bc) {
+                    Err(e)=>Err(e), Ok(yes)=>if yes {Ok(Some(paths))} else {Ok(None)},
+                },
+            }
+        }
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    chosen_payload(q,name@,entry,module,coherent,seed)==match out {
+        Err(e)=>Err(e),Ok(None)=>Ok(None),Ok(Some(files))=>Ok(Some(files.outputs())),
+    },
+))]
+fn select_payload<'a, V: ArchiveRow<'a>, T: TraceIndex>(
+    q: &ArchiveQuery<'a, V, T>, name: &str, entry: &'a V, module: &V, coherent: bool, seed: bool,
+) -> RestoreResult<V, Option<V::Files>> {
+    let candidate = q.candidates || seed;
+    let plugin = matches!(entry.get_field("plugin_input").json_shape(), JsonShape::Bool(true));
+    let (extra, plain) = if entry.has_field("extra_builds") {
+        (module.same_field(entry, "extra_builds"), empty_array(entry.get_field("extra_builds")))
+    } else {
+        (empty_array(module.get_field("extra_builds")), true)
+    };
+    match restore_choice(
+        entry.same_field(module, "build"),
+        matches!(module.get_field("plugin_input").json_shape(), JsonShape::Bool(b) if b == plugin),
+        extra,
+        matches!(module.get_field("conditional_backends").json_shape(), JsonShape::Bool(true)),
+        plain, coherent, candidate,
+    ) {
+        RestoreChoice::Use => (),
+        RestoreChoice::Skip => return Ok(None),
+        RestoreChoice::Reject => return Err(V::named_error("compiler layout differs for ", name)),
+    }
+    let local = match declared_inventory::<V::Inventory, V>(name, &member_fields(entry), true, false, q.host) {
+        Ok(files) => files,
+        Err(e) => return Err(V::problem(e)),
+    };
+    let Some(items) = entry.get_field("paths").array() else {
+        return Err(V::problem("missing archive paths"));
+    };
+    let (paths, bitcode) = filter_paths::<V>(&local, items)?;
+    if !seed_payload(seed, bitcode, plugin, !plain) {
+        return Ok(None);
+    }
+    if coherent && q.candidates && plugin {
+        let required = plugin_inventory::<V::Inventory>(name, entry.build_path()?, false, q.host);
+        if !covers_plugin(&paths, V::ordered_plugin(required)) {
+            return Ok(None);
+        }
+    }
+    if q.verify {
+        match output_choice(complete_outputs(name, entry, &paths, q.traces), coherent, candidate) {
+            RestoreChoice::Use => (),
+            RestoreChoice::Skip => return Ok(None),
+            RestoreChoice::Reject => return Err(V::named_error("invalid compiler outputs for ", name)),
+        }
+    }
+    Ok(Some(paths))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn selected_request<'a,V:ArchiveRow<'a>,T:TraceIndex>(
+    q:&ArchiveQuery<'a,V,T>,modules:&V,coherent:bool,left:Seq<String>,p:Picked,digest:PathText,
+) -> RestoreResult<V,V> decreases left.len() {
+    if left.len()==0 { Ok(V::receipt_json(digest,p)) }
+    else {
+        let name=left[0];
+        let primary=match q.owners.at(name@).as_name(){None=>false,Some(s)=>s@==q.owner@};
+        let alternate=match q.fallbacks.at(name@).as_name(){None=>false,Some(s)=>s@==q.owner@};
+        if p.0.contains_key(name) || p.1.contains(name) {
+            Err(V::diagnostic("repeated restore member"@))
+        } else if !primary && !(q.candidates && alternate) {
+            Err(V::diagnostic("compiler archive does not own requested member"@))
+        } else if modules.item(name@) is None {
+            Err(V::diagnostic("missing compiler worker module"@))
+        } else if !q.manifest@.contains_key(name) {
+            Err(V::diagnostic("requested member missing from archive"@))
+        } else {
+            let seed=q.seeds.deep_view().contains(name@);
+            match chosen_payload(q,name@,&q.manifest@[name],modules.at(name@),coherent,seed) {
+                Err(e)=>Err(e),
+                Ok(files)=>{
+                    let next=match files {
+                        Some(paths)=>(p.0.insert(name,paths),p.1),
+                        None=>(p.0,p.1.insert(name)),
+                    };
+                    selected_request(q,modules,coherent,left.drop_first(),next,digest)
+                }
+            }
+        }
+    }
+}
+spec fn archive_decision<'a,V:ArchiveRow<'a>,T:TraceIndex>(
+    q:&ArchiveQuery<'a,V,T>,checked:RestoreResult<V,V>,dag:&V,members:Seq<String>,digest:PathText,
+) -> RestoreResult<V,V> {
+    match checked {
+        Err(e)=>Err(e),
+        Ok(modules)=>match flag(dag,"coherent"@).unwrap_or(Some(false)) {
+            None=>Err(V::diagnostic("invalid compiler coherence flag"@)),
+            Some(coherent)=>selected_request(q,&modules,coherent,members,(Map::empty(),Set::empty()),digest),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==archive_decision(q,checked,dag,members@,digest@),
+    match out { Ok(v)=>has_entries(&v,q.manifest), Err(_)=>true },
+))]
+fn choose_archive<'a, V: ArchiveRow<'a>, T: TraceIndex>(
+    q: &ArchiveQuery<'a, V, T>, checked: RestoreResult<V, V>, dag: &V, members: &'a [String],
+    digest: &str,
+) -> RestoreResult<V, V> {
+    let modules = checked?;
+    let Some(coherent) = optional_flag(dag, "coherent").unwrap_or(Some(false)) else {
+        return Err(V::problem("invalid compiler coherence flag"));
+    };
+    let mut decisions = V::no_decisions();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(members@.skip(0)==members@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(), V::picks(&decisions).0.dom().subset_of(q.manifest@.dom()),
+            archive_decision(q,checked,dag,members@,digest@)
+                ==selected_request(q,&modules,coherent,members@.skip(i as int),V::picks(&decisions),digest@),
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=members@.skip(i as int);
+            assert(left[0]==members@[i as int]);
+            assert(left.drop_first()==members@.skip(i as int+1));
+        }
+        let name = &members[i];
+        let key = name.as_str();
+        let seed = V::present(q.seeds, key);
+        if V::chosen(&decisions, name) || V::skipped(&decisions, name) {
+            return Err(V::problem("repeated restore member"));
+        }
+        if !requested_owner(
+            matches!(q.owners.text_field(key), Some(s) if s == q.owner), q.candidates,
+            matches!(q.fallbacks.text_field(key), Some(s) if s == q.owner),
+        ) {
+            return Err(V::problem("compiler archive does not own requested member"));
+        }
+        if !modules.has_field(key) {
+            return Err(V::problem("missing compiler worker module"));
+        }
+        let module = modules.get_field(key);
+        let Some(entry) = V::find_entry(q.manifest, name) else {
+            return Err(V::problem("requested member missing from archive"));
+        };
+        match select_payload(q, key, entry, module, coherent, seed)? {
+            Some(paths) => V::accept(&mut decisions, name, paths),
+            None => V::skip(&mut decisions, name),
+        }
+        i += 1;
+    }
+    let result = V::serialize_selection(decisions, digest);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let rows=result.at("selected"@).selected_rows().unwrap();
+        let names=rows.map_values(|pair:(&String,&V)| *pair.0);
+        assert(names.len()==rows.len());
+        assert forall|j:int| 0<=j<rows.len() implies
+            q.manifest@.contains_key(*(#[trigger] rows[j]).0) by {
+            assert(names[j]==*rows[j].0);
+            assert(names.to_set().contains(names[j]));
+        }
+    }
+    Ok(result)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -8281,26 +8720,16 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary 2efadf0cbea77fb609f19aa036500f7d8361b125703e6128f76f20cf3d1bda8b Project the original JSON fields and platform DLL extension for declared_inventory.
+    // verus-boundary e117c4c1a9b94e9e921df24e289f39861d36aa89a0806ea46161a8e7e528127d Supply the native DLL extension and box errors from the checked member fields and inventory.
     fn declared_paths(
         name: &str,
         member: &Value,
         combined: bool,
         portable: bool,
     ) -> Result<BTreeSet<String>> {
-        let row = MemberFiles {
-            plugin: member.get("plugin_input").map(Value::as_bool),
-            report: member.get("report").map(Value::as_bool),
-            facts: member.get("report_facts").is_some(),
-            primary: member["build"].as_str(),
-            extras: member
-                .get("extra_builds")
-                .map(|v| v.as_array().map(Vec::as_slice)),
-            paths: member["paths"].as_array().map(Vec::as_slice),
-        };
         Ok(declared_inventory(
             name,
-            &row,
+            &member_fields(member),
             combined,
             portable,
             env::consts::DLL_EXTENSION,
@@ -8638,6 +9067,62 @@ pub mod runtime {
         assert!(complete_outputs("A.β", &plain, &paths, &traces));
     }
 
+    impl<'a> ArchiveRow<'a> for Value {
+        type Inventory = BTreeSet<String>;
+        type Files = BTreeSet<&'a str>;
+        type Decisions = (BTreeMap<&'a String, Self::Files>, BTreeSet<&'a String>);
+
+        // verus-boundary 9114ae9ceae8eff3a1246e1fca36c52a8bb3bf9b19cf18aa82316407899f0e56 Query the native platform inventory by its borrowed path.
+        fn inventory_has(set: &Self::Inventory, path: &str) -> bool {
+            set.contains(path)
+        }
+        // verus-boundary 82d98988d5456e3089c6af320d6ac14bf76de9b25b2f6eec3846e39ece6c2a70 Consume the native plugin BTreeSet in its iteration order.
+        fn ordered_plugin(set: Self::Inventory) -> Vec<String> {
+            set.into_iter().collect()
+        }
+        // verus-boundary a55b4220a067eafbf39c7273df8b3d43ae5a5325751de186531b98b0ed706009 Create the native empty set for borrowed member files.
+        fn paths() -> Self::Files {
+            BTreeSet::new()
+        }
+        // verus-boundary d755dfc922c7967cbc656add2d50b9098110deb9015e6f59e5d014dfa27f348e Insert the borrowed UTF-8 path into the ordered set.
+        fn keep(files: &mut Self::Files, path: &'a str) {
+            files.insert(path);
+        }
+        // verus-boundary cb5b6338325c67946e2a2f777d54ca1a574086d316a9039f3a51d48d6440f97e Look up the exact borrowed member in the native manifest map.
+        fn find_entry(manifest: &'a Materialized<Self>, name: &String) -> Option<&'a Self> {
+            manifest.get(name)
+        }
+        // verus-boundary a78765cea2583536cbcad355ef0ffaada80c33c4c552c35565e89580e91fac5e Box the formatted member-specific diagnostic with the supplied prefix.
+        fn named_error(prefix: &'static str, name: &str) -> Self::Fault {
+            format!("{prefix}{name}").into()
+        }
+        // verus-boundary 61b6e4e084feeccf49ab30367748536c558ddcb1f707745644fe8bc7de8231f2 Create the original empty selected map and skipped set.
+        fn no_decisions() -> Self::Decisions {
+            (BTreeMap::new(), BTreeSet::new())
+        }
+        // verus-boundary 0d00e3e5ace12a8ea591a0f68a292a2d6b97ac28020f12f139b4927eb3b89f88 Query the selected map for this borrowed member name.
+        fn chosen(d: &Self::Decisions, name: &String) -> bool {
+            d.0.contains_key(name)
+        }
+        // verus-boundary 5c8f9cb1dac4bb9efed8f6595d1d5445c129b44cae11753c4c841e58ca87fb3a Query the skipped set for this borrowed member name.
+        fn skipped(d: &Self::Decisions, name: &String) -> bool {
+            d.1.contains(name)
+        }
+        // verus-boundary b2162233cae67a3c529a5e2e4a3bfbc8c1e6434cede66996b56f6289898499c1 Insert one checked path set into the ordered selection map.
+        fn accept(d: &mut Self::Decisions, name: &'a String, files: Self::Files) {
+            d.0.insert(name, files);
+        }
+        // verus-boundary 99d1fbb45b32b54da0b80325e2f12f7300bcb9b7a90e49ffa11e93bf64daf4cd Insert one borrowed member name into the ordered skipped set.
+        fn skip(d: &mut Self::Decisions, name: &'a String) {
+            d.1.insert(name);
+        }
+        // verus-boundary 4b85278c5962d4c87e15c4ca6f8af10365a523fd6deae4d3148bf9986c28458a Encode the digest, ordered selections and skipped names with serde_json.
+        fn serialize_selection((selected, skipped): Self::Decisions, digest: &str) -> Self {
+            json!({"sha256":digest,"selected":selected,"skipped":skipped})
+        }
+    }
+
+    // verus-boundary 3ea46fa8e78f375ec6cfc8575d13c8e4bd20d44f0d8fd9ff9a5ddb61a83fbdb1 Read the checked worker snapshot and pass its Result and borrowed request to choose_archive.
     fn selected_files(
         request: &RestoreRequest,
         traces: &BTreeMap<Vec<u8>, TraceOutputs>,
@@ -8646,104 +9131,245 @@ pub mod runtime {
         manifest: &BTreeMap<String, Value>,
         digest: &str,
     ) -> Result<Value> {
-        let modules = crate::compiler_workers::runtime::checked_modules(&resolved.dag)?;
-        let coherent = resolved
-            .dag
-            .get("coherent")
-            .map_or(Some(false), Value::as_bool)
-            .ok_or("invalid compiler coherence flag")?;
-        let mut selected = BTreeMap::new();
-        let mut skipped = BTreeSet::new();
-        for name in &request.members {
-            let seed = request.lake_seeds.contains(name);
-            let candidate = request.candidates || seed;
-            if selected.contains_key(name) || skipped.contains(name) {
-                return Err("repeated restore member".into());
+        let modules = crate::compiler_workers::runtime::checked_modules(&resolved.dag);
+        choose_archive(
+            &ArchiveQuery {
+                candidates: request.candidates,
+                verify: request.verify_outputs,
+                seeds: &request.lake_seeds,
+                traces,
+                manifest,
+                owners: &resolved.owners,
+                fallbacks: &resolved.fallbacks,
+                owner,
+                host: env::consts::DLL_EXTENSION,
+            },
+            modules,
+            &resolved.dag,
+            &request.members,
+            digest,
+        )
+    }
+
+    #[cfg(test)]
+    struct ArchiveCase {
+        names: Vec<String>,
+        candidates: bool,
+        seeds: BTreeSet<String>,
+        verify: bool,
+        dag: Value,
+        owners: Value,
+        fallbacks: Value,
+        modules: Value,
+        manifest: BTreeMap<String, Value>,
+        traces: BTreeMap<Vec<u8>, TraceOutputs>,
+    }
+    #[cfg(test)]
+    impl ArchiveCase {
+        fn new() -> Self {
+            let module = json!({"build":".","extra_builds":[],"plugin_input":false});
+            Self {
+                names: vec!["B".into(), "A".into()],
+                candidates: false,
+                seeds: BTreeSet::new(),
+                verify: false,
+                dag: json!({"coherent":true}),
+                owners: json!({"A":"z","B":"z"}),
+                fallbacks: json!({"A":"other"}),
+                modules: json!({"A":module,"B":module}),
+                manifest: BTreeMap::from([
+                    (
+                        "A".into(),
+                        json!({"build":".","paths":["lib/lean/A.olean","ir/A.c","ir/A.c"]}),
+                    ),
+                    ("B".into(), json!({"build":".","paths":["ir/B.c"]})),
+                ]),
+                traces: BTreeMap::new(),
             }
-            if !requested_owner(
-                resolved.owners[name] == owner,
-                request.candidates,
-                resolved.fallbacks[name] == owner,
-            ) {
-                return Err("compiler archive does not own requested member".into());
-            }
-            let module = modules.get(name).ok_or("missing compiler worker module")?;
-            let entry = manifest
-                .get(name)
-                .ok_or("requested member missing from archive")?;
-            let empty = json!([]);
-            let extra = entry.get("extra_builds").unwrap_or(&empty);
-            let plugin = entry
-                .get("plugin_input")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            match restore_choice(
-                entry["build"] == module["build"],
-                module["plugin_input"] == plugin,
-                module["extra_builds"] == *extra,
-                module["conditional_backends"] == true,
-                *extra == empty,
-                coherent,
-                candidate,
-            ) {
-                RestoreChoice::Use => (),
-                RestoreChoice::Skip => {
-                    skipped.insert(name);
-                    continue;
-                }
-                RestoreChoice::Reject => {
-                    return Err(format!("compiler layout differs for {name}").into());
-                }
-            }
-            let local = declared_paths(name, entry, true, false)?;
-            let mut paths = BTreeSet::new();
-            for item in entry["paths"].as_array().ok_or("missing archive paths")? {
-                let path = item.as_str().ok_or("invalid archive path")?;
-                if !local.contains(path) {
-                    return Err("compiler plugin belongs to another platform".into());
-                }
-                if !path.starts_with("lean-inspector/modules/") {
-                    paths.insert(path);
-                }
-            }
-            if !seed_payload(
-                seed,
-                paths.iter().any(|p| p.ends_with(".bc")),
-                plugin,
-                *extra != empty,
-            ) {
-                skipped.insert(name);
-                continue;
-            }
-            if coherent
-                && request.candidates
-                && plugin
-                && !plugin_paths(name, field(entry, "build")?, false)
-                    .iter()
-                    .all(|p| paths.contains(p.as_str()))
-            {
-                skipped.insert(name);
-                continue;
-            }
-            if request.verify_outputs {
-                match output_choice(
-                    complete_outputs(name, entry, &paths, traces),
-                    coherent,
-                    candidate,
-                ) {
-                    RestoreChoice::Use => (),
-                    RestoreChoice::Skip => {
-                        skipped.insert(name);
-                        continue;
-                    }
-                    RestoreChoice::Reject => {
-                        return Err(format!("invalid compiler outputs for {name}").into());
-                    }
-                }
-            }
-            selected.insert(name, paths);
         }
-        Ok(json!({"sha256":digest,"selected":selected,"skipped":skipped}))
+        fn run(&self) -> Result<Value> {
+            self.checked(Ok(self.modules.clone()))
+        }
+        fn checked(&self, modules: Result<Value>) -> Result<Value> {
+            choose_archive(
+                &ArchiveQuery {
+                    candidates: self.candidates,
+                    verify: self.verify,
+                    seeds: &self.seeds,
+                    traces: &self.traces,
+                    manifest: &self.manifest,
+                    owners: &self.owners,
+                    fallbacks: &self.fallbacks,
+                    owner: "z",
+                    host: env::consts::DLL_EXTENSION,
+                },
+                modules,
+                &self.dag,
+                &self.names,
+                "digest",
+            )
+        }
+        fn fails(&self, reason: &str) {
+            assert_eq!(self.run().unwrap_err().to_string(), reason);
+        }
+    }
+
+    #[test]
+    fn worker_archive_selected_first_error() -> Result<()> {
+        let mut q = ArchiveCase::new();
+        assert_eq!(
+            q.run()?,
+            json!({"sha256":"digest","selected":{"A":["ir/A.c","lib/lean/A.olean"],"B":["ir/B.c"]},"skipped":[]})
+        );
+        q.dag = json!({"coherent":null});
+        q.owners = Value::Null;
+        q.manifest.clear();
+        q.modules = json!({});
+        assert_eq!(
+            q.checked(Err("snapshot".into())).unwrap_err().to_string(),
+            "snapshot"
+        );
+        q.fails("invalid compiler coherence flag");
+        q.dag = json!({});
+        q.fails("compiler archive does not own requested member");
+        q.owners = json!({"B":"z"});
+        q.fails("missing compiler worker module");
+        q.modules = json!({"B":null});
+        q.fails("requested member missing from archive");
+        q.manifest.insert("B".into(), json!({"build":"other"}));
+        q.candidates = true;
+        q.fails("compiler layout differs for B");
+        q.dag = json!({"coherent":true});
+        q.names = vec!["B".into(), "B".into(), "A".into()];
+        q.fails("repeated restore member");
+        q = ArchiveCase::new();
+        q.names = vec!["A".into(), "A".into()];
+        q.fails("repeated restore member");
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_selected_layout_and_seeds() -> Result<()> {
+        let mut q = ArchiveCase::new();
+        q.names = vec!["A".into()];
+        q.owners["A"] = json!("foreign");
+        q.fallbacks["A"] = json!("z");
+        q.seeds.insert("A".into());
+        q.fails("compiler archive does not own requested member");
+        q.candidates = true;
+        let used = q.run()?;
+        assert_eq!(used["selected"]["A"], json!(["ir/A.c", "lib/lean/A.olean"]));
+        let skipped = json!({"sha256":"digest","selected":{},"skipped":["A"]});
+        q.candidates = false;
+        q.owners["A"] = json!("z");
+        q.modules["A"]["extra_builds"] = json!(["native"]);
+        assert_eq!(q.run()?, skipped);
+        q.modules["A"]["conditional_backends"] = json!(true);
+        assert_eq!(q.run()?, used);
+        q.manifest.get_mut("A").unwrap()["extra_builds"] = json!(null);
+        assert_eq!(q.run()?, skipped);
+        q.manifest.get_mut("A").unwrap()["extra_builds"] = json!(["native"]);
+        assert_eq!(q.run()?, skipped);
+        q.seeds.clear();
+        assert_eq!(q.run()?, used);
+        q.manifest.get_mut("A").unwrap()["extra_builds"] = json!([]);
+        q.manifest.get_mut("A").unwrap()["plugin_input"] = json!(1);
+        q.fails("invalid compiler archive flag");
+        q.modules["A"]["plugin_input"] = Value::Null;
+        q.fails("compiler layout differs for A");
+        q = ArchiveCase::new();
+        q.seeds.insert("A".into());
+        q.manifest.get_mut("A").unwrap()["paths"] = json!(["ir/A.bc.hash"]);
+        assert_eq!(q.run()?["skipped"], json!([]));
+        q.manifest.get_mut("A").unwrap()["paths"] = json!(["ir/A.bc"]);
+        assert_eq!(q.run()?["skipped"], json!(["A"]));
+        q.manifest.get_mut("A").unwrap()["paths"] = json!(["ir/A.bc", "forbidden"]);
+        q.fails("compiler plugin belongs to another platform");
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_selected_plugins_and_reports() -> Result<()> {
+        let mut q = ArchiveCase::new();
+        q.names = vec!["A".into()];
+        q.candidates = true;
+        for (paths, error) in [
+            (Value::Null, "missing archive paths"),
+            (json!([false, "bad"]), "invalid archive path"),
+            (
+                json!(["bad", false]),
+                "compiler plugin belongs to another platform",
+            ),
+        ] {
+            q.manifest.get_mut("A").unwrap()["paths"] = paths;
+            q.fails(error);
+        }
+        q.manifest.insert("A".into(),json!({"build":".","report":true,"paths":[
+        "lean-inspector/modules/A.zip","lean-inspector/modules/A.zip.hash","lean-inspector/modules/A.zip.trace","ir/A.c"
+    ]}));
+        assert_eq!(q.run()?["selected"], json!({"A":["ir/A.c"]}));
+        q.manifest.get_mut("A").unwrap()["paths"] = json!(["bad"]);
+        q.fails("incomplete combined report inventory");
+        q.modules["A"]["plugin_input"] = json!(true);
+        q.manifest.insert(
+            "A".into(),
+            json!({"build":".","plugin_input":true,"paths":["ir/A.c"]}),
+        );
+        assert_eq!(q.run()?["skipped"], json!(["A"]));
+        q.dag = json!({});
+        assert_eq!(q.run()?["selected"], json!({"A":["ir/A.c"]}));
+        q.dag = json!({"coherent":true});
+        q.candidates = false;
+        assert_eq!(q.run()?["selected"], json!({"A":["ir/A.c"]}));
+        q.candidates = true;
+        let files = json!([
+            "ir/A.c.o.export",
+            "ir/A.c.o.export.hash",
+            "ir/A.c.o.export.trace"
+        ]);
+        q.manifest.get_mut("A").unwrap()["paths"] = files.clone();
+        assert_eq!(q.run()?["selected"]["A"], files);
+        q.seeds.insert("A".into());
+        assert_eq!(q.run()?["skipped"], json!(["A"]));
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_selected_trace_policy() -> Result<()> {
+        let mut q = ArchiveCase::new();
+        q.verify = true;
+        q.fails("invalid compiler outputs for B");
+        q.candidates = true;
+        assert_eq!(q.run()?["skipped"], json!(["A", "B"]));
+        q.manifest.get_mut("A").unwrap()["paths"] = json!([
+            "lib/lean/A.trace",
+            "lib/lean/A.olean",
+            "lib/lean/A.olean.hash",
+            "lib/lean/A.ilean",
+            "lib/lean/A.ilean.hash",
+            "ir/A.c",
+            "ir/A.c.hash"
+        ]);
+        assert_eq!(q.run()?["skipped"], json!(["A", "B"]));
+        q.traces.insert(
+            b"lib/lean/A.trace".to_vec(),
+            TraceOutputs {
+                multi: false,
+                ir: false,
+                signature: false,
+                bitcode: false,
+            },
+        );
+        let result = q.run()?;
+        assert_eq!(result["skipped"], json!(["B"]));
+        assert_eq!(result["selected"]["A"].as_array().unwrap().len(), 7);
+        q.dag = json!({"coherent":false});
+        q.fails("invalid compiler outputs for B");
+        q.dag = json!({"coherent":true});
+        q.candidates = false;
+        q.seeds.insert("B".into());
+        assert_eq!(q.run()?, result);
+        Ok(())
     }
 
     #[derive(Default)]
