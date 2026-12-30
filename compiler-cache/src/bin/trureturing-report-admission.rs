@@ -6,9 +6,9 @@ mod report_policy;
 #[path = "../report_glob.rs"]
 mod report_glob;
 
+use report_policy::{bind_archive, bind_fields, missing_report_release};
 #[cfg(not(verus_keep_ghost))]
-use report_policy::{bind_archive, bind_archive_members, selected};
-use report_policy::{bind_fields, missing_report_release};
+use report_policy::{bind_archive_members, selected};
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, de::DeserializeOwned};
 #[cfg(not(verus_keep_ghost))]
@@ -551,26 +551,148 @@ fn read<T: DeserializeOwned>(root: &Path, path: impl AsRef<Path>) -> Result<T> {
     )?))?)
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn sha256(file: &mut File) -> io::Result<(u64, String)> {
-    let mut sha = Sha256::new();
-    let length = io::copy(file, &mut sha)?;
-    Ok((length, format!("{:x}", sha.finalize())))
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Record: Sized {
+    type Error;
+    spec fn encoded(self) -> Result<Seq<u8>, Self::Error>;
+    spec fn digest(data:Seq<u8>) -> String;
+
+    fn encode(&self) -> (r:Result<Vec<u8>,Self::Error>)
+        ensures (match r { Ok(bytes) => Ok(bytes@), Err(e) => Err(e) }) == self.encoded();
+    fn hash(data:&[u8]) -> (out:String) ensures out == Self::digest(data@);
+}
+
+trait Payload: Sized {
+    type Error;
+    type Hash;
+    spec fn metadata(self) -> (Self,Result<u64,Self::Error>);
+    spec fn copied(self) -> (Self,Result<(u64,Self::Hash),Self::Error>);
+    spec fn finalized(state:Self::Hash) -> String;
+    spec fn rejection(reason:Seq<char>) -> Self::Error;
+
+    fn length(&mut self) -> (r:Result<u64,Self::Error>)
+        ensures (*final(self),r) == old(self).metadata();
+    fn copy_hash(&mut self) -> (r:Result<(u64,Self::Hash),Self::Error>)
+        ensures (*final(self),r) == old(self).copied();
+    fn finish(state:Self::Hash) -> (r:String) ensures r == Self::finalized(state);
+    fn reject(reason:&'static str) -> (r:Self::Error) ensures r == Self::rejection(reason@);
+}
+
+spec fn measured<F:Payload>(file:F) -> (F,Result<(u64,String),F::Error>) {
+    let (after,raw) = file.copied();
+    (after, match raw {
+        Err(e) => Err(e),
+        Ok((n,state)) => Ok((n,F::finalized(state))),
+    })
+}
+
+spec fn authenticated<F:Payload>(file:F, expected:u64, sha:Seq<u8>) -> (F,Result<(),F::Error>) {
+    let (next,metadata) = file.metadata();
+    match metadata {
+        Err(e) => (next,Err(e)),
+        Ok(size) if size != expected =>
+            (next,Err(F::rejection("report asset length differs from the publication"@))),
+        Ok(_) => {
+            let (last,bytes) = measured(next);
+            (last,match bytes {
+                Err(e) => Err(e),
+                Ok((n,digest)) =>
+                    if expected > 0 && n == expected && sha.len() == 64 && sha == vstd::utf8::encode_utf8(digest@) {
+                        Ok(())
+                    } else { Err(F::rejection("report asset length or digest differs from the publication"@)) },
+            })
+        }
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn key(value: Value) -> Result<String> {
-    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?)))
+trait Record {
+    type Error;
+    fn encode(&self) -> std::result::Result<Vec<u8>, Self::Error>;
+    fn hash(data: &[u8]) -> String;
+}
+#[cfg(not(verus_keep_ghost))]
+impl Record for Value {
+    type Error = Box<dyn Error>;
+    // verus-boundary 8fbcbacbee89177db3e86b694de695332eb7f04d028ff098e3ce726fae354ae1 Serialize the supplied JSON value to compact bytes, preserving the original serde error.
+    fn encode(&self) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(self)?)
+    }
+    // verus-boundary 46d53f6d982813959efa9f1eae748194dbd595d9959dcff9656b5ee7c9af2915 Use sha2 and lower-hex formatting on the exact serialized bytes.
+    fn hash(data: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(data))
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn authenticate(file: &mut File, bytes: u64, sha: &str) -> Result<()> {
-    if file.metadata()?.len() != bytes {
-        return Err("report asset length differs from the publication".into());
+trait Payload {
+    type Error;
+    type Hash;
+    fn length(&mut self) -> std::result::Result<u64, Self::Error>;
+    fn copy_hash(&mut self) -> std::result::Result<(u64, Self::Hash), Self::Error>;
+    fn finish(state: Self::Hash) -> String;
+    fn reject(reason: &'static str) -> Self::Error;
+}
+#[cfg(not(verus_keep_ghost))]
+impl Payload for File {
+    type Error = Box<dyn Error>;
+    type Hash = Sha256;
+    // verus-boundary a13b46e7667eb209e373403d0e4a815b37bc48ec34325e99d55d9db9a5e99356 Read file metadata length without changing the cursor and propagate the operating system error.
+    fn length(&mut self) -> Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+    // verus-boundary 658ff3c012fa20f5bbb824a8f59002325837bf56ab274fef9bff9513dfc34126 Use std io::copy from the current file position into sha2, preserving length, state and errors.
+    fn copy_hash(&mut self) -> Result<(u64, Sha256)> {
+        let mut sha = Sha256::new();
+        let length = io::copy(self, &mut sha)?;
+        Ok((length, sha))
+    }
+    // verus-boundary 18c1a82b3a7b34db46b11d2951107f9458ce19698bc7b29616017c4b9169d575 Finalize the sha2 state and render its lowercase hexadecimal digest.
+    fn finish(state: Sha256) -> String {
+        format!("{:x}", state.finalize())
+    }
+    // verus-boundary c0652af4da7e3804bf4c05d2cfc2141494f7872b6695ea597f8d00c6931f8558 Box the supplied publication error without altering it.
+    fn reject(reason: &'static str) -> Self::Error {
+        reason.into()
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    (*final(file),r) == measured(*old(file)),
+))]
+fn sha256<F: Payload>(file: &mut F) -> std::result::Result<(u64, String), F::Error> {
+    let (length, state) = file.copy_hash()?;
+    Ok((length, F::finish(state)))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    r == match value.encoded() { Ok(data) => Ok(V::digest(data)), Err(e) => Err(e) },
+))]
+fn key<V: Record>(value: V) -> std::result::Result<String, V::Error> {
+    let bytes = value.encode()?;
+    Ok(V::hash(&bytes))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+    (*final(file),r) == authenticated(*old(file),bytes,sha.spec_bytes()),
+))]
+fn authenticate<F: Payload>(
+    file: &mut F,
+    bytes: u64,
+    sha: &str,
+) -> std::result::Result<(), F::Error> {
+    if file.length()? != bytes {
+        return Err(F::reject(
+            "report asset length differs from the publication",
+        ));
     }
     let (length, digest) = sha256(file)?;
-    if !bind_archive(bytes, sha.as_bytes(), length, digest.as_bytes()) {
-        return Err("report asset length or digest differs from the publication".into());
+    if !bind_archive(bytes, sha.as_bytes(), length, digest.as_str().as_bytes()) {
+        return Err(F::reject(
+            "report asset length or digest differs from the publication",
+        ));
     }
     Ok(())
 }
@@ -1255,7 +1377,7 @@ fn main() -> ExitCode {
 #[path = "../../tests/report_admission/mod.rs"]
 mod tests;
 
-#[cfg(all(test, not(verus_keep_ghost)))]
+#[cfg(test)]
 mod admission_tests {
     use super::*;
 
@@ -1569,5 +1691,91 @@ mod admission_tests {
         );
         q.exit_code = 0;
         assert_eq!(companion_release::<Native>(&q).unwrap().tag_name, "v");
+    }
+
+    #[test]
+    fn report_key_uses_compact_utf8_and_preserves_encoding_failure() {
+        assert_eq!(
+            key(json!(["Leaf", null, "α"])).unwrap(),
+            "b771e067e936d1fb511f0a763ca2d135b277313a5768e9bfa84f2ea05c38f12b"
+        );
+        struct Broken;
+        impl Record for Broken {
+            type Error = &'static str;
+            fn encode(&self) -> std::result::Result<Vec<u8>, Self::Error> {
+                Err("encode")
+            }
+            fn hash(_: &[u8]) -> String {
+                panic!("hash after encoding failed")
+            }
+        }
+        assert_eq!(key(Broken), Err("encode"));
+    }
+
+    struct Observed {
+        metadata: std::result::Result<u64, &'static str>,
+        copied: std::result::Result<(u64, String), &'static str>,
+        calls: Vec<&'static str>,
+    }
+    impl Payload for Observed {
+        type Error = &'static str;
+        type Hash = String;
+        fn length(&mut self) -> std::result::Result<u64, Self::Error> {
+            self.calls.push("metadata");
+            self.metadata
+        }
+        fn copy_hash(&mut self) -> std::result::Result<(u64, String), Self::Error> {
+            self.calls.push("copy");
+            self.copied.clone()
+        }
+        fn finish(state: String) -> String {
+            state
+        }
+        fn reject(reason: &'static str) -> Self::Error {
+            reason
+        }
+    }
+
+    #[test]
+    fn authentication_returns_the_first_stat_length_or_read_error() {
+        for (metadata, expected, calls) in [
+            (Err("stat"), "stat", vec!["metadata"]),
+            (
+                Ok(4),
+                "report asset length differs from the publication",
+                vec!["metadata"],
+            ),
+            (Ok(5), "copy", vec!["metadata", "copy"]),
+        ] {
+            let mut file = Observed {
+                metadata,
+                copied: Err("copy"),
+                calls: vec![],
+            };
+            assert_eq!(authenticate(&mut file, 5, &"a".repeat(64)), Err(expected));
+            assert_eq!(file.calls, calls);
+        }
+    }
+
+    #[test]
+    fn authentication_rechecks_measured_length_and_digest_after_stat() {
+        let correct = "b".repeat(64);
+        let invalid = Err("report asset length or digest differs from the publication");
+        for (bytes, n, expected, observed, want) in [
+            (4, 4, correct.clone(), correct.clone(), Ok(())),
+            (4, 3, correct.clone(), correct.clone(), invalid),
+            (4, 5, correct.clone(), correct.clone(), invalid),
+            (0, 0, correct.clone(), correct.clone(), invalid),
+            (4, 4, correct.clone(), "c".repeat(64), invalid),
+            (4, 4, "a".repeat(63), "a".repeat(63), invalid),
+        ] {
+            let mut file = Observed {
+                metadata: Ok(bytes),
+                copied: Ok((n, observed)),
+                calls: vec![],
+            };
+            assert_eq!(authenticate(&mut file, bytes, &expected), want);
+            assert_eq!(file.calls, ["metadata", "copy"]);
+        }
     }
 }
