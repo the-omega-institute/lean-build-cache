@@ -1377,7 +1377,7 @@ fn paired_target<F: TargetFields>(
     Ok(())
 }
 
-type Row<'a, F> = (&'a String, &'a Target<F>);
+type Row<'a, F> = (&'a str, &'a Target<F>);
 type Pair<'a> = [&'a str; 2];
 
 #[cfg(verus_keep_ghost)]
@@ -1430,7 +1430,7 @@ fn member_keys<'a, F: TargetFields>(
         let k = target.text("key")?;
         #[cfg(verus_keep_ghost)]
         let prefix: Ghost<KeyPairs> = verus_exec_expr!(Ghost(pairs_view(out@)));
-        out.push([name.as_str(), k]);
+        out.push([name, k]);
         #[cfg(verus_keep_ghost)]
         proof! {vstd::assert_seqs_equal!(pairs_view(out@),prefix@.push((name@,k@)));}
     }
@@ -1449,7 +1449,7 @@ fn ordered_names<F>(rows: &[Row<F>], names: &[String]) -> bool {
         decreases rows.len()-i,
     ))]
     while i < rows.len() {
-        if rows[i].0.as_str() != names[i].as_str() {
+        if rows[i].0 != names[i].as_str() {
             return false;
         }
         i += 1;
@@ -1545,6 +1545,120 @@ fn paired_member<F: TargetFields>(
     Ok(())
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Targets<'a, F:'a>:Sized {
+    type Iter;
+    spec fn at(&'a self,name:Seq<char>) -> Option<&'a Target<F>>;
+    spec fn rows(&'a self) -> Seq<Row<'a,F>>;
+    spec fn remaining(iter:Self::Iter) -> Seq<Row<'a,F>>;
+    fn target(&'a self,name:&str) -> (t:Option<&'a Target<F>>)
+        ensures t == self.at(name@);
+    fn iter_rows(&'a self) -> (iter:Self::Iter)
+        ensures Self::remaining(iter) == self.rows();
+    fn next_row(iter:&mut Self::Iter) -> (r:Option<Row<'a,F>>)
+        ensures ({
+            let all = Self::remaining(*old(iter));
+            if all.len()==0 {r.is_none() && Self::remaining(*final(iter)).len()==0}
+            else { r==Some(all[0]) && Self::remaining(*final(iter))==all.drop_first() }
+        });
+}
+spec fn in_shard<'a,F>(rows:Seq<Row<'a,F>>,key:Seq<char>,out:Seq<Row<'a,F>>) -> Seq<Row<'a,F>>
+    decreases rows.len(),
+{
+    if rows.len()==0 { out }
+    else {
+        let row=rows[0];
+        in_shard(rows.drop_first(),key,if row.1.shard@==key {out.push(row)} else {out})
+    }
+}
+
+spec fn validated_members<'a,F:TargetFields+'a,T:Targets<'a,F>>(rows:Seq<Row<'a,F>>,compiler:&'a T,shard:CompilerShard,physical:&str) -> Result<(),&'static str>
+    decreases rows.len(),
+{
+    if rows.len()==0 {Ok(())}
+    else {
+        let (name,target)=rows[0];
+        match member_pair(name,*target,compiler.at(name@),shard,physical) {
+            Err(e)=>Err(e),
+            Ok(())=>validated_members(rows.drop_first(),compiler,shard,physical),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Targets<'a, F: 'a> {
+    type Iter;
+    fn target(&'a self, name: &str) -> Option<&'a Target<F>>;
+    fn iter_rows(&'a self) -> Self::Iter;
+    fn next_row(iter: &mut Self::Iter) -> Option<Row<'a, F>>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<'a, F: 'a> Targets<'a, F> for BTreeMap<String, Target<F>> {
+    type Iter = std::collections::btree_map::Iter<'a, String, Target<F>>;
+    // verus-boundary ebe8d47163987c743f2111c9158683c58e71cc5043b60e68d5503fce1c659736 Borrow the target for the supplied exact name from the native BTreeMap.
+    fn target(&'a self, name: &str) -> Option<&'a Target<F>> {
+        self.get(name)
+    }
+    // verus-boundary d05a44d3eac70bcf6ffd8d1375d0ee6a86e06d16daba2e17f2ffc8dd3966d05d Start the native map iterator in ascending key order without materializing a second table.
+    fn iter_rows(&'a self) -> Self::Iter {
+        self.iter()
+    }
+    // verus-boundary 745e5f5bf5de067ba58a62aed175fa672f2f3961c041e71b5b4ade09424eb1c8 Advance the native iterator once and borrow the original name as str and its target.
+    fn next_row(iter: &mut Self::Iter) -> Option<Row<'a, F>> {
+        iter.next().map(|(name, target)| (name.as_str(), target))
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==in_shard(targets.rows(),physical@,Seq::empty())))]
+fn shard_members<'a, F: 'a, T: Targets<'a, F>>(targets: &'a T, physical: &str) -> Vec<Row<'a, F>> {
+    let mut iter = targets.iter_rows();
+    let mut out = Vec::new();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant in_shard(T::remaining(iter),physical@,out@)==in_shard(targets.rows(),physical@,Seq::empty()),
+        decreases T::remaining(iter).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Seq<Row<'a, F>>> = verus_exec_expr!(Ghost(T::remaining(iter)));
+        let Some(row) = T::next_row(&mut iter) else {
+            return out;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(before@[0]==row);}
+        if row.1.shard.as_str() == physical {
+            out.push(row);
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==validated_members(members@,compiler,*shard,physical)))]
+fn validate_members<'a, F: TargetFields + 'a, T: Targets<'a, F>>(
+    members: &[Row<'a, F>],
+    compiler: &'a T,
+    shard: &CompilerShard,
+    physical: &str,
+) -> std::result::Result<(), &'static str> {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(members@.skip(0)==members@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(),validated_members(members@,compiler,*shard,physical)==
+            validated_members(members@.skip(i as int),compiler,*shard,physical),
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(members@.skip(i as int).drop_first()==members@.skip(i+1)); }
+        let (name, target) = members[i];
+        paired_member(name, target, compiler.target(name), shard, physical)?;
+        i += 1;
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn paired_shard(
     request: &JsonRequest,
@@ -1576,11 +1690,7 @@ fn paired_shard(
             .ok_or("missing paired compiler shard")?,
     )?;
     let shard = Shard::deserialize(report.shards.get(physical).ok_or("missing report shard")?)?;
-    let members: Vec<_> = report
-        .targets
-        .iter()
-        .filter(|(_, target)| &target.shard == physical)
-        .collect();
+    let members = shard_members(&report.targets, physical);
     let member_keys = member_keys(&members)?;
     let fingerprint = key(json!([
         [compiler.schema, "report"],
@@ -1590,15 +1700,7 @@ fn paired_shard(
     if !report_shard(&members, &shard, &fingerprint, &compiler_shard.key) {
         return Err("report shard differs from compiler membership or fingerprint".into());
     }
-    for (name, target) in members {
-        paired_member(
-            name,
-            target,
-            compiler.targets.get(name),
-            &compiler_shard,
-            physical,
-        )?;
-    }
+    validate_members(&members, &compiler.targets, &compiler_shard, physical)?;
     Ok(shard)
 }
 
@@ -3160,7 +3262,11 @@ mod admission_tests {
             serde_json::from_value(json!({"shard":"s","key":"k1"})).unwrap();
         let second: Target<JsonFields> =
             serde_json::from_value(json!({"shard":"s","key":"k2"})).unwrap();
-        let rows = [(&z, &second), (&a, &first), (&z, &second)];
+        let rows = [
+            (z.as_str(), &second),
+            (a.as_str(), &first),
+            (z.as_str(), &second),
+        ];
         let actual = member_keys(&rows).unwrap();
         assert_eq!(actual, [["Z", "k2"], ["AAA", "k1"], ["Z", "k2"]]);
         assert!(std::ptr::eq(actual[1][0], a.as_str()));
@@ -3181,7 +3287,7 @@ mod admission_tests {
             shard: "s".into(),
             fields: (),
         };
-        let rows = [(&a, &t), (&b, &t)];
+        let rows = [(a.as_str(), &t), (b.as_str(), &t)];
         assert!(ordered_names(&rows, &[a.clone(), b.clone()]));
         for wrong in [
             vec![],
@@ -3201,7 +3307,7 @@ mod admission_tests {
             shard: "s".into(),
             fields: (),
         };
-        let rows = [(&name, &target)];
+        let rows = [(name.as_str(), &target)];
         let raw = json!({"version":"owner","members":["A"],"artifact_kind":"report",
             "fingerprint":"fp","key":"tool-report","asset":"tool-report"});
         let check = |value| {
@@ -3302,5 +3408,83 @@ mod admission_tests {
         );
         r.fields.insert("compiler_input".into(), json!("new"));
         assert_eq!(paired_member("A", &r, Some(&c), &shard, "other"), Ok(()));
+    }
+
+    #[test]
+    fn physical_members_retain_borrowed_map_order_and_ignore_other_shards() {
+        let table: BTreeMap<String, Target<JsonFields>> = serde_json::from_value(json!({
+            "z":{"shard":"p","key":"last"},"a":{"shard":"P","key":false},
+            "A":{"shard":"p","key":"first"},"B":{"shard":"p.1"}
+        }))
+        .unwrap();
+        let members = shard_members(&table, "p");
+        assert_eq!(
+            member_keys(&members).unwrap(),
+            [["A", "first"], ["z", "last"]]
+        );
+        let (name, row) = table.get_key_value("A").unwrap();
+        assert!(std::ptr::eq(members[0].0, name.as_str()));
+        assert!(std::ptr::eq(members[0].1, row));
+        assert!(shard_members(&table, "missing").is_empty());
+    }
+
+    #[test]
+    fn physical_members_fail_at_the_first_mismatched_compiler_row() {
+        let r: Target<JsonFields> =
+            serde_json::from_value(json!({"shard":"p","key":"a".repeat(64),"compiler_input":"id"}))
+                .unwrap();
+        let mut compiler: BTreeMap<String, Target<JsonFields>> = serde_json::from_value(json!({
+            "A":{"shard":"p","compiler_input":null}, "C":{"shard":"q","key":"id"}
+        }))
+        .unwrap();
+        let shard = CompilerShard {
+            key: "z".into(),
+            members: vec!["C".into(), "B".into(), "A".into()],
+        };
+        let rows = [("A", &r), ("B", &r), ("C", &r)];
+        assert_eq!(
+            validate_members(&rows, &compiler, &shard, "p"),
+            Err("invalid compiler input")
+        );
+        compiler
+            .get_mut("A")
+            .unwrap()
+            .fields
+            .insert("compiler_input".into(), json!("id"));
+        assert_eq!(
+            validate_members(&rows, &compiler, &shard, "p"),
+            Err("missing paired compiler member")
+        );
+        compiler.insert(
+            "B".into(),
+            serde_json::from_value(json!({"shard":"p","key":"id"})).unwrap(),
+        );
+        assert_eq!(
+            validate_members(&rows, &compiler, &shard, "p"),
+            Err("report shard member differs from the paired compiler")
+        );
+        compiler.get_mut("C").unwrap().shard = "p".into();
+        assert_eq!(validate_members(&rows, &compiler, &shard, "p"), Ok(()));
+    }
+
+    #[test]
+    fn physical_members_accept_compiler_supersets_and_only_check_borrowed_rows() {
+        let table: BTreeMap<String, Target<JsonFields>> = serde_json::from_value(json!({
+            "M":{"shard":"p","key":"2".repeat(64),"compiler_input":"id"},"extra":{"shard":"other"}
+        }))
+        .unwrap();
+        let compiler: BTreeMap<String, Target<JsonFields>> = serde_json::from_value(json!({
+            "M":{"shard":"p","key":"id"}, "extra":{"shard":"p","compiler_input":null}
+        }))
+        .unwrap();
+        let shard = CompilerShard {
+            key: "tool".into(),
+            members: vec!["extra".into(), "M".into()],
+        };
+        assert_eq!(
+            validate_members(&shard_members(&table, "p"), &compiler, &shard, "p"),
+            Ok(())
+        );
+        assert_eq!(validate_members(&[], &compiler, &shard, "p"), Ok(()));
     }
 }
