@@ -354,6 +354,9 @@
             "source_graph::runtime::tests::inspector_sources_check_archive_and_manifest",
             "source_graph::runtime::tests::collection_preserves_selection_and_ownership",
             "compiler_keys::runtime::root_package_requires_the_declared_lake_name",
+            "compiler_keys::runtime::import_closure_keeps_only_reachable_known_roots_and_handles_cycles",
+            "compiler_keys::runtime::dependency_order_pops_smallest_ready_node_and_counts_repeated_edges",
+            "compiler_keys::runtime::dependency_order_checks_all_missing_edges_before_cycles",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
             "--exact"
