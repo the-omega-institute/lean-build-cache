@@ -400,6 +400,83 @@ fn download<T, E, R: Reader<T, E>>(
     Ok(())
 }
 
+type Archives<V> = std::collections::BTreeMap<String, V>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Checkpoint:Listing{
+    spec fn map(archives:&Archives<Self>)->Map<Seq<char>,Self>;
+    spec fn row(&self)->Self;
+    fn empty(archives:&Archives<Self>)->(out:bool)
+        ensures out==(Self::map(archives).dom()==Set::<Seq<char>>::empty());
+    fn record(&self,archives:&mut Archives<Self>,id:&str)
+        ensures Self::map(final(archives))==if Self::map(old(archives)).dom().contains(id@){
+            Self::map(old(archives))
+        } else {Self::map(old(archives)).insert(id@,self.row())};
+}
+
+spec fn accumulated<V:Checkpoint>(rows:Seq<V>,m:Map<Seq<char>,V>)->(Map<Seq<char>,V>,bool)
+    decreases rows.len()
+{
+    if rows.len()==0 {(m,true)}
+    else if rows[0].identifier() is None {(m,false)}
+    else{
+        let id=rows[0].identifier().unwrap()@;
+        accumulated(rows.drop_first(),if m.dom().contains(id){m}else{m.insert(id,rows[0].row())})
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Checkpoint: Listing {
+    fn empty(archives: &Archives<Self>) -> bool;
+    fn record(&self, archives: &mut Archives<Self>, id: &str);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    ({
+        let expected=accumulated(units@,V::map(old(archives)));
+        V::map(final(archives))==expected.0 &&
+        match out{
+            Err(e)=>!expected.1 && e@=="invalid compiler unit"@,
+            Ok(load)=>expected.1 && load==(expected.0.dom()!=Set::<Seq<char>>::empty()),
+        }
+    }),
+))]
+fn record_units<V: Checkpoint>(
+    units: &[V],
+    archives: &mut Archives<V>,
+) -> Result<bool, &'static str> {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(units@.skip(0)==units@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=units.len(),accumulated(units@.skip(i as int),V::map(archives))==accumulated(units@,V::map(old(archives))),
+        decreases units.len()-i,
+    ))]
+    while i < units.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(units@.skip(i as int)[0]==units@[i as int]);
+            assert(units@.skip(i as int).drop_first()==units@.skip(i+1));
+        }
+        let row = &units[i];
+        let Some(id) = row.fields().0 else {
+            return Err("invalid compiler unit");
+        };
+        row.record(archives, id);
+        i += 1;
+    }
+    Ok(!V::empty(archives))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires load.requires(()),
+    ensures match out {None=>!present,Some(v)=>present && load.ensures((),v)},
+))]
+fn catalog_if_needed<T, F: FnOnce() -> T>(present: bool, load: F) -> Option<T> {
+    if present { Some(load()) } else { None }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -528,6 +605,19 @@ pub(crate) mod runtime {
         }
     }
 
+    impl Checkpoint for Value {
+        // verus-boundary bdd7bf1788f77b001715fec8e54dc6d003e81ed88b899218680eaec9651b0db4 Observe standard BTreeMap emptiness.
+        fn empty(archives: &Archives<Value>) -> bool {
+            archives.is_empty()
+        }
+        // verus-boundary 1f3b383f9840a5a14eeabf1e2956036a587697c70cfcfa9ef09c4cc3875fbde2 Use std entry insertion for the first archive only, projecting the original JSON digest and byte count into the actions-cache row.
+        fn record(&self, archives: &mut Archives<Value>, id: &str) {
+            archives.entry(id.to_owned()).or_insert_with(
+                || json!({"version":"actions-cache","sha256":self["sha256"],"bytes":self["bytes"]}),
+            );
+        }
+    }
+
     struct ActionCatalogs;
     impl Reader<Value, Box<dyn std::error::Error>> for ActionCatalogs {
         // verus-boundary b491114a70abfbf61fb2318f26d43c1ebc53cb8fda675893b3d5437a9a835cc9 Fetch the specified immutable cache object and pass a present byte slice to decode, preserving the transport and decoder errors.
@@ -539,20 +629,19 @@ pub(crate) mod runtime {
     }
 
     impl Sources {
+        // verus-boundary 5b19e67008c1b423ffc031fc706157ff7711927fa7f0f0b997cb20b42d58b265 Use compiler_inventory and inventory at the original command boundary. Pass the JSON arrays to record_units and catalog_order, wrap catalog listing in catalog_if_needed and pass valid entries to download.
         fn actions(&mut self) -> Result<()> {
             let units = compiler_inventory("unit")?;
             inventory(&units)?;
-            for row in units.as_array().ok_or("missing compiler units")? {
-                let id = row["id"].as_str().ok_or("invalid compiler unit")?;
-                self.archives.entry(id.to_owned()).or_insert_with(|| {
-                    json!({
-                    "version":"actions-cache","sha256":row["sha256"],"bytes":row["bytes"]})
-                });
-            }
-            if self.archives.is_empty() {
+            let present = record_units(
+                units.as_array().ok_or("missing compiler units")?,
+                &mut self.archives,
+            )?;
+            let Some(catalogs) = catalog_if_needed(present, || compiler_inventory("catalog"))
+            else {
                 return Ok(());
-            }
-            let catalogs = compiler_inventory("catalog")?;
+            };
+            let catalogs = catalogs?;
             let ordered = catalog_order(catalogs.as_array().ok_or("missing compiler catalogs")?)?;
             download(&mut ActionCatalogs, &ordered, &mut self.catalogs)
         }
@@ -747,6 +836,39 @@ pub(crate) mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn action_catalog_requires_units_and_retains_first_metadata() {
+            let mut archives = Archives::<Value>::new();
+            let present = record_units(&[], &mut archives).unwrap();
+            assert_eq!(
+                catalog_if_needed(present, || -> bool { panic!("unnecessary listing") }),
+                None
+            );
+            let id = "a".repeat(64);
+            let old = "b".repeat(64);
+            let rows = [
+                json!({"id":id,"sha256":old,"bytes":9}),
+                json!({"id":id,"sha256":"c".repeat(64),"bytes":11}),
+            ];
+            inventory(&json!(rows)).unwrap();
+            let present = record_units(&rows, &mut archives).unwrap();
+            assert_eq!(
+                catalog_if_needed(present, || Err::<(), _>("transport")),
+                Some(Err("transport"))
+            );
+            assert_eq!(
+                archives[&id],
+                json!({"version":"actions-cache","sha256":old,"bytes":9})
+            );
+            assert!(record_units(&[], &mut archives).unwrap());
+            let bad = [json!({}), json!({"id":"unused"})];
+            assert_eq!(
+                record_units(&bad, &mut archives),
+                Err("invalid compiler unit")
+            );
+            assert_eq!(archives.len(), 1);
+        }
+
         #[test]
         fn every_catalog_is_checked_before_reversing_first_occurrences() {
             let a = "a".repeat(64);
