@@ -891,9 +891,196 @@ fn sequence<R: Protocol, I: Environment, H: Channel<R>>(
     stage::<R, H>(h, &request, &selected, allowed, restoring)
 }
 
+const FAILED: &str = "checkpoint observer failed";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Process<R: Protocol>: Environment {
+    type Word;
+    type Path;
+    type Child;
+    type Wire: Channel<R>;
+    type Reader;
+    spec fn word(w: &Self::Word) -> Option<Text>;
+    spec fn executable(self) -> (Self, Result<Self::Path, R::Error>);
+    spec fn launched(self, cmd: Text, flags: Seq<Text>, binary: Self::Path, args: Seq<Self::Word>)
+        -> (Self, Result<(Self::Child, Self::Wire), R::Error>);
+    spec fn write_closed(self, wire: Self::Wire) -> (Self, Self::Reader);
+    spec fn read_closed(self, reader: Self::Reader) -> Self;
+    spec fn waited(self, child: Self::Child) -> (Self, Result<bool, R::Error>);
+    spec fn decimal(n: usize) -> Text;
+    spec fn location(self, key: Text) -> (Self, Option<Self::Path>);
+    spec fn empty(path: &Self::Path) -> bool;
+    spec fn appended(self, path: Self::Path, text: Text) -> (Self, Result<(), R::Error>);
+    spec fn printed(self, text: Text) -> Self;
+    spec fn diagnosed(self, e: R::Error) -> Self;
+
+    fn equals(w: &Self::Word, key: &str) -> (b: bool) ensures b == (Self::word(w) == Some(key@));
+    fn binary(&mut self) -> (r: Result<Self::Path, R::Error>)
+        ensures (*final(self), r) == old(self).executable();
+    fn spawn(&mut self, cmd: &str, flags: &[&str], binary: Self::Path, args: &[Self::Word])
+        -> (r: Result<(Self::Child, Self::Wire), R::Error>)
+        ensures (*final(self), r) == old(self).launched(cmd@, flags.deep_view(), binary, args@);
+    fn close_writer(&mut self, h: Self::Wire) -> (r: Self::Reader)
+        ensures (*final(self), r) == old(self).write_closed(h);
+    fn close_reader(&mut self, r: Self::Reader) ensures *final(self) == old(self).read_closed(r);
+    fn wait(&mut self, c: Self::Child) -> (s: Result<bool, R::Error>)
+        ensures (*final(self), s) == old(self).waited(c);
+    fn number(n: usize) -> (s: String) ensures s@ == Self::decimal(n);
+    fn output(&mut self, key: &str) -> (v: Option<Self::Path>)
+        ensures (*final(self), v) == old(self).location(key@);
+    fn is_empty(path: &Self::Path) -> (b: bool) ensures b == Self::empty(path);
+    fn append(&mut self, path: Self::Path, text: &str) -> (r: Result<(), R::Error>)
+        ensures (*final(self), r) == old(self).appended(path, text@);
+    fn print(&mut self, text: &str) ensures *final(self) == old(self).printed(text@);
+    fn diagnose(&mut self, e: R::Error) ensures *final(self) == old(self).diagnosed(e);
+}
+
+spec fn receipt<R: Protocol, P: Process<R>>(io: P, count: usize) -> (P, Result<(), R::Error>) {
+    let line = "available="@ + P::decimal(count) + "\n"@;
+    let (a, path) = io.location("GITHUB_OUTPUT"@);
+    let (b, result) = match path {
+        Some(p) if !P::empty(&p) => a.appended(p, line),
+        _ => (a, Ok(())),
+    };
+    match result {
+        Err(e) => (b, Err(e)),
+        Ok(()) => (b.printed(line), Ok(())),
+    }
+}
+
+spec fn completed<R: Protocol, P: Process<R>>(io: P, wire: P::Wire, child: P::Child,
+    result: Result<usize, R::Error>) -> (P, Result<(), R::Error>)
+{
+    let (a, reader) = io.write_closed(wire);
+    let (b, status) = a.read_closed(reader).waited(child);
+    match status {
+        Err(e) => (b, Err(e)),
+        Ok(ok) => match result {
+            Err(e) => (b, Err(e)),
+            Ok(n) => if ok { receipt::<R, P>(b, n) } else { (b, Err(R::message(FAILED@))) },
+        }
+    }
+}
+
+spec fn operation<R: Protocol, P: Process<R>>(io: P, branch: Text, script: Text, args: Seq<P::Word>)
+    -> (P, Result<(), R::Error>)
+{
+    let restore = args.len() > 0 && P::word(&args[0]) == Some("checkpoint-restore"@);
+    let (a, binary) = io.executable();
+    match binary {
+        Err(e) => (a, Err(e)),
+        Ok(path) => {
+            let (b, spawned) = a.launched("python3"@, seq!["-I"@, "-B"@, "-c"@, script], path, args);
+            match spawned {
+                Err(e) => (b, Err(e)),
+                Ok((child, wire)) => {
+                    let (c, stream, r) = dialogue::<R, P, P::Wire>(b, wire, branch, restore);
+                    completed::<R, P>(c, stream, child, r)
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Process<R: Protocol>: Environment {
+    type Word;
+    type Path;
+    type Child;
+    type Wire: Channel<R>;
+    type Reader;
+    fn equals(w: &Self::Word, key: &str) -> bool;
+    fn binary(&mut self) -> Result<Self::Path, R::Error>;
+    fn spawn(&mut self, cmd: &str, flags: &[&str], binary: Self::Path, args: &[Self::Word])
+        -> Result<(Self::Child, Self::Wire), R::Error>;
+    fn close_writer(&mut self, h: Self::Wire) -> Self::Reader;
+    fn close_reader(&mut self, r: Self::Reader);
+    fn wait(&mut self, c: Self::Child) -> Result<bool, R::Error>;
+    fn number(n: usize) -> String;
+    fn output(&mut self, key: &str) -> Option<Self::Path>;
+    fn is_empty(path: &Self::Path) -> bool;
+    fn append(&mut self, path: Self::Path, text: &str) -> Result<(), R::Error>;
+    fn print(&mut self, text: &str);
+    fn diagnose(&mut self, e: R::Error);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io), out) == receipt::<R, P>(*old(io), count),
+))]
+fn emit<R: Protocol, P: Process<R>>(io: &mut P, count: usize) -> Result<(), R::Error> {
+    let mut text = String::new();
+    text.push_str("available=");
+    text.push_str(&P::number(count));
+    text.push_str("\n");
+    if let Some(path) = io.output("GITHUB_OUTPUT") {
+        if !P::is_empty(&path) {
+            io.append(path, &text)?;
+        }
+    }
+    io.print(&text);
+    Ok(())
+}
+
+// Closing the command stream lets the observer unwind its locks and private
+// stage. A failed wait precedes the exchange error, which precedes a bad status.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io), out) == completed::<R, P>(*old(io), h, child, result),
+))]
+fn complete<R: Protocol, P: Process<R>>(
+    io: &mut P, h: P::Wire, child: P::Child, result: Result<usize, R::Error>,
+) -> Result<(), R::Error> {
+    let reader = io.close_writer(h);
+    io.close_reader(reader);
+    let success = io.wait(child)?;
+    let count = result?;
+    if !success {
+        return Err(R::error(FAILED));
+    }
+    emit::<R, P>(io, count)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io), out) == operation::<R, P>(*old(io), branch@, script@, args@),
+))]
+fn execute<R: Protocol, P: Process<R>>(
+    io: &mut P, branch: &str, script: &str, args: &[P::Word],
+) -> Result<(), R::Error> {
+    let restoring = !args.is_empty() && P::equals(&args[0], "checkpoint-restore");
+    let binary = io.binary()?;
+    let flags = ["-I", "-B", "-c", script];
+    let argv: &[&str] = &flags;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::assert_seqs_equal!(argv.deep_view(), seq!["-I"@, "-B"@, "-c"@, script@]);
+    }
+    let (child, mut h) = io.spawn("python3", argv, binary, args)?;
+    let result = sequence::<R, P, _>(io, &mut h, branch, restoring);
+    complete::<R, P>(io, h, child, result)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
+    (*final(io), code) == match operation::<R, P>(*old(io), branch@, script@, args@) {
+        (end, Ok(())) => (end, 0u8),
+        (end, Err(e)) => (end.diagnosed(e), 1u8),
+    },
+))]
+fn command<R: Protocol, P: Process<R>>(
+    io: &mut P, branch: &str, script: &str, args: &[P::Word],
+) -> u8 {
+    match execute::<R, P>(io, branch, script, args) {
+        Ok(()) => 0,
+        Err(error) => {
+            io.diagnose(error);
+            1
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{Channel, Entries, Environment, History, Material, Protocol, Records, Rows, observer, sequence};
+    use super::{Channel, Entries, Environment, History, Material, Process, Protocol, Records, Rows, command, observer};
     use crate::observer_io::{receive, send};
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
@@ -1032,55 +1219,83 @@ pub mod runtime {
         }
     }
 
-    pub fn run(args: &[OsString]) -> ExitCode {
-        let result = (|| -> Result<usize> {
-            let restoring = args.first().is_some_and(|arg| arg == "checkpoint-restore");
-            let binary = std::env::current_exe()?;
-            let mut child = Command::new("python3")
-                .args(["-I", "-B", "-c", observer()])
+    impl Process<Native> for Native {
+        type Word = OsString;
+        type Path = std::path::PathBuf;
+        type Child = std::process::Child;
+        type Wire = Streams<BufReader<std::process::ChildStdout>, std::process::ChildStdin>;
+        type Reader = BufReader<std::process::ChildStdout>;
+
+        // verus-boundary 28ec789abccb26be52117f770f6e8e6468487a704c05137edbef89e1fd0cd5ce Compare native OS arguments to an exact UTF-8 spelling.
+        fn equals(w: &OsString, key: &str) -> bool {
+            w == key
+        }
+        // verus-boundary 5f8919b01de252dfc205077277c8c43e1e7ee172135de000b18f5e0b251e6637 Obtain the current executable path from the host.
+        fn binary(&mut self) -> Result<Self::Path> {
+            Ok(std::env::current_exe()?)
+        }
+        // verus-boundary 77eccd79da9c7a3f61898de85fdeb52eedee542872614e8dd7df088ca1d50b47 Launch the supplied observer with piped input and output and borrow the two guaranteed pipes.
+        fn spawn(&mut self, cmd: &str, flags: &[&str], binary: Self::Path, args: &[OsString])
+            -> Result<(Self::Child, Self::Wire)> {
+            let mut child = Command::new(cmd)
+                .args(flags)
                 .arg(binary)
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()?;
-            let mut reader = BufReader::new(child.stdout.take().unwrap());
-            let mut writer = child.stdin.take().unwrap();
-            let result = sequence::<Native, _, _>(
-                &mut Native, &mut Streams(&mut reader, &mut writer), crate::publication_policy::BRANCH, restoring,
-            );
-            // Closing the command stream tells the observer to unwind its locks
-            // and private extraction stage following any rejected observation.
-            drop(writer);
-            drop(reader);
-            let status = child.wait()?;
-            let count = result?;
-            if !status.success() {
-                return Err("checkpoint observer failed".into());
-            }
-            let output = format!("available={count}\n");
-            if let Some(path) = std::env::var_os("GITHUB_OUTPUT").filter(|path| !path.is_empty()) {
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)?
-                    .write_all(output.as_bytes())?;
-            }
-            print!("{output}");
-            Ok(count)
-        })();
-        match result {
-            Ok(_) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
+            let reader = BufReader::new(child.stdout.take().unwrap());
+            let writer = child.stdin.take().unwrap();
+            Ok((child, Streams(reader, writer)))
         }
+        // verus-boundary 01cb898f59b6bc532eb5bfab466c0b63bb325d6d6db3b9adc05b5873b4f14b19 Drop the native child input pipe and retain the output reader.
+        fn close_writer(&mut self, h: Self::Wire) -> Self::Reader {
+            drop(h.1);
+            h.0
+        }
+        // verus-boundary 90afd076187fe6645d28fed3c187c2a7e23ded635d9f5c482e9fb131a90c7f47 Drop the native buffered output reader.
+        fn close_reader(&mut self, r: Self::Reader) {
+            drop(r);
+        }
+        // verus-boundary c58e56f193e200f71adc023f0b770a663bb3de1ec37a1ad36e7d3a3820104b52 Wait for the observer and query the native success flag.
+        fn wait(&mut self, mut child: Self::Child) -> Result<bool> {
+            Ok(child.wait()?.success())
+        }
+        // verus-boundary 8e4ead7743df44b0c5c68a66b345100ebb3dd3118096f7d1011a3c31991980df Use Rust decimal formatting for the distinct digest count.
+        fn number(n: usize) -> String {
+            n.to_string()
+        }
+        // verus-boundary f4984e2c7f4f8a9bd691770fd25bf413737119858348166e79a5859c4803f11a Read the optional native output path without Unicode conversion.
+        fn output(&mut self, key: &str) -> Option<Self::Path> {
+            std::env::var_os(key).map(Into::into)
+        }
+        // verus-boundary f10cb5562b9783f8dc5523b490b6fa61e7f32322d460094ceeb7b15aff59f0bc Test native path emptiness without performing filesystem access.
+        fn is_empty(path: &Self::Path) -> bool {
+            path.as_os_str().is_empty()
+        }
+        // verus-boundary f4c78464fbcbdc5f22d8a16dfa5a29e2013ef7e0d61cbeb5aa0c0d4cb63181d1 Create or append the supplied bytes to the native output file and propagate I/O errors.
+        fn append(&mut self, path: Self::Path, text: &str) -> Result<()> {
+            Ok(OpenOptions::new().create(true).append(true).open(path)?.write_all(text.as_bytes())?)
+        }
+        // verus-boundary 7ee849cab3695f9f3a3d4ecc86e0c8d36a6cfbb5447ef927e6bd99e5da494a6c Forward the verified output line to standard output.
+        fn print(&mut self, text: &str) {
+            print!("{text}");
+        }
+        // verus-boundary 7ee89bccbc7862b9894d41e8684052cefe361153f9ea206d73009272bc487b87 Write the original error to standard error.
+        fn diagnose(&mut self, error: Box<dyn std::error::Error>) {
+            eprintln!("{error}");
+        }
+    }
+
+    // verus-boundary 6982571b828a706ee385fa308f81e6e0428c06d129dd93500124546a09ffe73f Forward the installed branch, embedded observer bytes and native arguments and convert the verified status to ExitCode.
+    pub fn run(args: &[OsString]) -> ExitCode {
+        ExitCode::from(command::<Native, _>(&mut Native, crate::publication_policy::BRANCH, observer(), args))
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
-        use super::super::{authorize_run, branch_suffix, check_history, checked_material, decimal, earlier, entries, hex, manual, matches};
+        use super::super::{authorize_run, branch_suffix, check_history, checked_material, decimal, earlier, entries, hex, manual, matches, sequence};
 
         #[test]
         fn reference_uses_one_nonempty_ascii_segment_between_fixed_parts() {
@@ -1496,6 +1711,148 @@ pub mod runtime {
             let mut h = StopAt(0, 6, vec![req, json!({"verified":{}})]);
             assert!(sequence::<Native, _, _>(&mut push_inputs(true, true), &mut h, "custom", true).is_err());
             assert_eq!(h.0, 3);
+        }
+
+        struct Driver {
+            input: Inputs<'static>,
+            fault: &'static str,
+            path: Option<OsString>,
+            restore: bool,
+            calls: Vec<String>,
+            sent: Vec<u8>,
+        }
+
+        impl Environment for Driver {
+            fn variable(&mut self, key: &str) -> Option<String> {
+                self.input.variable(key)
+            }
+        }
+
+        impl Process<Native> for Driver {
+            type Word = OsString;
+            type Path = OsString;
+            type Child = u32;
+            type Wire = Streams<std::io::Cursor<Vec<u8>>, Vec<u8>>;
+            type Reader = std::io::Cursor<Vec<u8>>;
+
+            fn equals(w: &OsString, key: &str) -> bool {
+                w == key
+            }
+            fn binary(&mut self) -> Result<OsString> {
+                self.calls.push("exe".into());
+                if self.fault == "exe" { return Err("exe failed".into()); }
+                Ok("/my dir/publisher".into())
+            }
+            fn spawn(&mut self, cmd: &str, flags: &[&str], binary: OsString, args: &[OsString])
+                -> Result<(u32, Self::Wire)> {
+                self.calls.push("spawn".into());
+                assert_eq!(cmd, "python3");
+                assert_eq!(flags, ["-I", "-B", "-c", include_str!("checkpoint.py")]);
+                assert_eq!(binary, "/my dir/publisher");
+                assert_eq!(args, self.args());
+                if self.fault == "spawn" { return Err("spawn failed".into()); }
+                let req = request("17", "1");
+                let staged = json!({"verified":req["previous"]["entries"], "record":{
+                    "owner":req["owner"],"binding":req["binding"],"state":"resume",
+                    "entries":req["previous"]["entries"]}});
+                let input = wire(&req, &staged, &json!({"committed":!self.fault.contains("protocol")}));
+                Ok((9, Streams(std::io::Cursor::new(input), Vec::new())))
+            }
+            fn close_writer(&mut self, h: Self::Wire) -> Self::Reader {
+                self.calls.push("close writer".into());
+                self.sent = h.1;
+                h.0
+            }
+            fn close_reader(&mut self, r: Self::Reader) {
+                self.calls.push("close reader".into());
+                assert_eq!(r.position() as usize, r.get_ref().len());
+            }
+            fn wait(&mut self, child: u32) -> Result<bool> {
+                self.calls.push("wait".into());
+                assert_eq!(child, 9);
+                if self.fault.contains("wait") { return Err("wait failed".into()); }
+                Ok(!self.fault.contains("status"))
+            }
+            fn number(n: usize) -> String {
+                n.to_string()
+            }
+            fn output(&mut self, key: &str) -> Option<OsString> {
+                assert_eq!(key, "GITHUB_OUTPUT");
+                self.calls.push("output path".into());
+                self.path.clone()
+            }
+            fn is_empty(path: &OsString) -> bool {
+                path.is_empty()
+            }
+            fn append(&mut self, path: OsString, text: &str) -> Result<()> {
+                assert_eq!(Some(path), self.path);
+                self.calls.push(format!("append {text}"));
+                if self.fault == "append" { return Err("write failed".into()); }
+                Ok(())
+            }
+            fn print(&mut self, text: &str) {
+                self.calls.push(format!("stdout {text}"));
+            }
+            fn diagnose(&mut self, e: Box<dyn std::error::Error>) {
+                self.calls.push(format!("stderr {e}"));
+            }
+        }
+
+        impl Driver {
+            fn args(&self) -> Vec<OsString> {
+                let op = if self.restore { "checkpoint-restore" } else { "checkpoint-pack" };
+                [op, "--state", "resume", "--artifact-directory", "A B"].iter().map(OsString::from).collect()
+            }
+
+            fn run(restore: bool, fault: &'static str, path: Option<OsString>, code: u8) -> Self {
+                let mut io = Self {
+                    input: push_inputs(true, true), fault, path, restore, calls: vec![], sent: vec![],
+                };
+                let args = io.args();
+                assert_eq!(command::<Native, _>(&mut io, "custom", observer(), &args), code);
+                io
+            }
+        }
+
+        #[test]
+        fn command_passes_embedded_observer_and_arguments_and_stops_before_failed_spawn() {
+            for restore in [true, false] {
+                let failed = Driver::run(restore, "exe", None, 1);
+                assert_eq!(failed.calls, ["exe", "stderr exe failed"]);
+                let failed = Driver::run(restore, "spawn", None, 1);
+                assert_eq!(failed.calls, ["exe", "spawn", "stderr spawn failed"]);
+                let success = Driver::run(restore, "", None, 0);
+                let rows: Vec<_> = success.sent.split(|b| *b == b'\n').collect();
+                let first: Value = serde_json::from_slice(rows[0]).unwrap();
+                assert_eq!(first["entries"].as_object().unwrap().len(), usize::from(restore));
+                assert_eq!(rows[1], br#"{"command":"commit"}"#);
+                assert_eq!(success.input.0.len(), 0);
+            }
+        }
+
+        #[test]
+        fn command_wait_errors_precede_exchange_errors_then_nonzero_status() {
+            for (fault, expected) in [
+                ("wait protocol", "stderr wait failed"),
+                ("status protocol", "stderr checkpoint commit failed"),
+                ("status", "stderr checkpoint observer failed"),
+                ("protocol", "stderr checkpoint commit failed"),
+            ] {
+                let io = Driver::run(true, fault, Some("out".into()), 1);
+                assert_eq!(io.calls, ["exe", "spawn", "close writer", "close reader", "wait", expected]);
+            }
+        }
+
+        #[test]
+        fn command_appends_before_printing_and_ignores_only_absent_or_empty_paths() {
+            for path in [None, Some("".into())] {
+                let io = Driver::run(false, "", path, 0);
+                assert_eq!(&io.calls[5..], ["output path", "stdout available=1\n"]);
+            }
+            let io = Driver::run(false, "", Some("out file".into()), 0);
+            assert_eq!(&io.calls[5..], ["output path", "append available=1\n", "stdout available=1\n"]);
+            let io = Driver::run(false, "append", Some("out file".into()), 1);
+            assert_eq!(&io.calls[5..], ["output path", "append available=1\n", "stderr write failed"]);
         }
     }
 }
