@@ -4454,6 +4454,239 @@ fn install_files<V: for<'a> Selection<'a>, I: InstallIo<V>>(
     Ok(result)
 }
 
+// A malformed description makes this trace unavailable. Deciding whether
+// an unavailable output can be skipped belongs to the selecting caller.
+struct TraceOutputs {
+    multi: bool,
+    ir: bool,
+    signature: bool,
+    bitcode: bool,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn described<V:MemberFile>(field:&V) -> bool {
+    match field.text() { Some(s)=>s@.len()>0, None=>false }
+}
+spec fn descriptions<V:MemberFile>(items:Seq<V>) -> bool decreases items.len() {
+    items.len()==0 || (described(&items[0]) && descriptions(items.drop_first()))
+}
+spec fn trace_description<V:ReleaseRow+MemberFile>(trace:&V) -> Option<TraceOutputs> {
+    let out=trace.at("outputs"@);
+    let multi=out.at("m"@).shape()==JsonShape::Bool(true);
+    match out.at("o"@).list() {
+        None=>None,
+        Some(libs)=>if libs.len()==(if multi {3usize} else {1usize})
+            && descriptions(libs@) && described(out.at("i"@)) && described(out.at("c"@)) {
+            Some(TraceOutputs {
+                multi, ir:out.item("r"@) is Some, signature:out.item("rs"@) is Some,
+                bitcode:out.item("b"@) is Some,
+            })
+        } else {None}
+    }
+}
+trait OutputPaths {
+    spec fn outputs(&self) -> Set<PathText>;
+    fn has_output(&self,path:&str) -> (found:bool) ensures found==self.outputs().contains(path@);
+}
+trait TraceIndex {
+    spec fn data(&self) -> Map<Seq<u8>,TraceOutputs>;
+    fn trace_at(&self,bytes:&[u8]) -> (r:Option<&TraceOutputs>)
+        ensures match r {
+            None=>!self.data().contains_key(bytes@),
+            Some(t)=>self.data().contains_key(bytes@) && *t==self.data()[bytes@],
+        };
+}
+
+spec fn output_pair(paths:Set<PathText>,file:PathText,required:bool) -> bool {
+    &&& required ==> paths.contains(file)
+    &&& paths.contains(file) ==> paths.contains(file+".hash"@)
+}
+spec fn all_outputs(t:&TraceOutputs,lib:PathText,ir:PathText,paths:Set<PathText>) -> bool {
+    &&& output_pair(paths,lib+".olean"@,true)
+    &&& output_pair(paths,lib+".ilean"@,true)
+    &&& output_pair(paths,ir+".c"@,true)
+    &&& output_pair(paths,lib+".olean.server"@,t.multi)
+    &&& output_pair(paths,lib+".olean.private"@,t.multi)
+    &&& output_pair(paths,lib+".ir"@,t.ir)
+    &&& output_pair(paths,lib+".ir.sig"@,t.signature)
+    &&& output_pair(paths,ir+".bc"@,t.bitcode)
+}
+spec fn root_outputs<V:MemberFile>(
+    stem:PathText,root:&V,paths:Set<PathText>,traces:Map<Seq<u8>,TraceOutputs>,
+) -> bool {
+    match root.text() {
+        None=>false,
+        Some(dir)=>{
+            let prefix=path_prefix(dir@);
+            let lib=prefix+"lib/lean/"@+stem;
+            let name=lib+".trace"@;
+            let key=vstd::utf8::encode_utf8(name);
+            paths.contains(name) && traces.contains_key(key)
+                && all_outputs(&traces[key],lib,prefix+"ir/"@+stem,paths)
+        }
+    }
+}
+spec fn variant_outputs<V:MemberFile>(
+    stem:PathText,extra:Seq<V>,paths:Set<PathText>,traces:Map<Seq<u8>,TraceOutputs>,
+) -> bool decreases extra.len() {
+    extra.len()==0 || (root_outputs(stem,&extra[0],paths,traces)
+        && variant_outputs(stem,extra.drop_first(),paths,traces))
+}
+spec fn member_outputs<V:MemberFile+ReleaseRow>(
+    name:PathText,entry:&V,paths:Set<PathText>,traces:Map<Seq<u8>,TraceOutputs>,
+) -> bool {
+    let stem=path_stem(name);
+    root_outputs(stem,entry.at("build"@),paths,traces) &&
+        match entry.at("extra_builds"@).list() {
+            None=>true,Some(extra)=>variant_outputs(stem,extra@,paths,traces),
+        }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait OutputPaths {
+    fn has_output(&self, path: &str) -> bool;
+}
+#[cfg(not(verus_keep_ghost))]
+trait TraceIndex {
+    fn trace_at(&self, bytes: &[u8]) -> Option<&TraceOutputs>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==described(field)))]
+fn nonempty_description<V: MemberFile>(field: &V) -> bool {
+    match field.as_text() {
+        Some(value) => !value.is_empty(),
+        None => false,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==descriptions(items@)))]
+fn library_descriptions<V: MemberFile>(items: &[V]) -> bool {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(items@.skip(0)==items@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=items.len(), descriptions(items@)==descriptions(items@.skip(i as int)),
+        decreases items.len()-i,
+    ))]
+    while i < items.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=items@.skip(i as int);
+            assert(left[0]==items@[i as int]);
+            assert(left.drop_first()==items@.skip(i as int+1));
+        }
+        if !nonempty_description(&items[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok==output_pair(paths.outputs(),base@+suffix@,required),
+))]
+fn output_present<P: OutputPaths>(paths: &P, base: &str, suffix: &str, required: bool) -> bool {
+    let path = with_suffix(base, suffix);
+    compiler_output(
+        required,
+        paths.has_output(&path),
+        paths.has_output(&with_suffix(&path, ".hash")),
+    )
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==match decoded {None=>None,Some(t)=>trace_description(&t)}))]
+fn describe_trace<V: MemberFile + ReleaseRow>(decoded: Option<V>) -> Option<TraceOutputs> {
+    let trace = decoded?;
+    let outputs = trace.get_field("outputs");
+    let multi = matches!(outputs.get_field("m").json_shape(), JsonShape::Bool(true));
+    let libraries = outputs.get_field("o").array()?;
+    let values = library_descriptions(libraries)
+        && nonempty_description(outputs.get_field("i"))
+        && nonempty_description(outputs.get_field("c"));
+    if !trace_libraries(multi, libraries.len(), values) {
+        return None;
+    }
+    Some(TraceOutputs {
+        multi,
+        ir: outputs.has_field("r"),
+        signature: outputs.has_field("rs"),
+        bitcode: outputs.has_field("b"),
+    })
+}
+
+impl TraceOutputs {
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+        ok==all_outputs(self,lib@,ir@,paths.outputs()),
+    ))]
+    fn complete<P: OutputPaths>(&self, lib: &str, ir: &str, paths: &P) -> bool {
+        output_present(paths, lib, ".olean", true)
+            && output_present(paths, lib, ".ilean", true)
+            && output_present(paths, ir, ".c", true)
+            && output_present(paths, lib, ".olean.server", self.multi)
+            && output_present(paths, lib, ".olean.private", self.multi)
+            && output_present(paths, lib, ".ir", self.ir)
+            && output_present(paths, lib, ".ir.sig", self.signature)
+            && output_present(paths, ir, ".bc", self.bitcode)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok==root_outputs(stem@,build,paths.outputs(),traces.data()),
+))]
+fn complete_build<V: MemberFile, P: OutputPaths, T: TraceIndex>(
+    stem: &str, build: &V, paths: &P, traces: &T,
+) -> bool {
+    let Some(root) = build.as_text() else { return false };
+    let prefix = build_prefix(root);
+    let mut lib = with_suffix(&prefix, "lib/lean/");
+    lib.push_str(stem);
+    let trace = with_suffix(&lib, ".trace");
+    if !paths.has_output(&trace) {
+        return false;
+    }
+    let Some(outputs) = traces.trace_at(trace.as_str().as_bytes()) else { return false };
+    let mut ir = with_suffix(&prefix, "ir/");
+    ir.push_str(stem);
+    outputs.complete(&lib, &ir, paths)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok==member_outputs(name@,entry,paths.outputs(),traces.data()),
+))]
+fn complete_outputs<V: ReleaseRow + MemberFile, P: OutputPaths, T: TraceIndex>(
+    name: &str, entry: &V, paths: &P, traces: &T,
+) -> bool {
+    let stem = module_stem(name);
+    if !complete_build(&stem, entry.get_field("build"), paths, traces) {
+        return false;
+    }
+    let Some(extra) = entry.get_field("extra_builds").array() else { return true };
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(extra@.skip(0)==extra@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=extra.len(), member_outputs(name@,entry,paths.outputs(),traces.data())
+            ==variant_outputs(stem@,extra@.skip(i as int),paths.outputs(),traces.data()),
+        decreases extra.len()-i,
+    ))]
+    while i < extra.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let left=extra@.skip(i as int);
+            assert(left[0]==extra@[i as int]);
+            assert(left.drop_first()==extra@.skip(i as int+1));
+        }
+        if !complete_build(&stem, &extra[i], paths, traces) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -8221,79 +8454,188 @@ pub mod runtime {
         verify_outputs: bool,
     }
 
-    struct TraceOutputs {
-        multi: bool,
-        ir: bool,
-        signature: bool,
-        bitcode: bool,
-    }
-
     impl TraceOutputs {
+        // verus-boundary fc549076f9632a2f3968c0bda570a9e5b5a7f5c8bc0c09e71c6f6886ea92f1d2 Buffer and decode the native serde_json trace and pass it to the verified description check.
         fn read(reader: impl std::io::Read) -> Option<Self> {
-            let trace: Value = serde_json::from_reader(std::io::BufReader::new(reader)).ok()?;
-            let outputs = trace.get("outputs")?.as_object()?;
-            let multi = outputs.get("m") == Some(&Value::Bool(true));
-            let libraries = outputs.get("o")?.as_array()?;
-            let nonempty = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
-            let values = libraries.iter().all(nonempty)
-                && nonempty(outputs.get("i")?)
-                && nonempty(outputs.get("c")?);
-            trace_libraries(multi, libraries.len(), values).then(|| Self {
-                multi,
-                ir: outputs.contains_key("r"),
-                signature: outputs.contains_key("rs"),
-                bitcode: outputs.contains_key("b"),
-            })
+            describe_trace(serde_json::from_reader::<_, Value>(std::io::BufReader::new(reader)).ok())
         }
-
-        fn complete(&self, lib: &str, ir: &str, paths: &BTreeSet<&str>) -> bool {
-            [
-                (lib, "olean", true),
-                (lib, "ilean", true),
-                (ir, "c", true),
-                (lib, "olean.server", self.multi),
-                (lib, "olean.private", self.multi),
-                (lib, "ir", self.ir),
-                (lib, "ir.sig", self.signature),
-                (ir, "bc", self.bitcode),
-            ]
-            .into_iter()
-            .all(|(stem, suffix, required)| {
-                let path = format!("{stem}.{suffix}");
-                compiler_output(
-                    required,
-                    paths.contains(path.as_str()),
-                    paths.contains(format!("{path}.hash").as_str()),
-                )
-            })
+    }
+    impl OutputPaths for BTreeSet<&str> {
+        // verus-boundary b1c4c7b5094a1ab610b6322166feef4fd4eefb7fdecfaab14a6034a9dc7a222f Query native BTreeSet for the exact borrowed output path.
+        fn has_output(&self, path: &str) -> bool {
+            self.contains(path)
+        }
+    }
+    impl TraceIndex for BTreeMap<Vec<u8>, TraceOutputs> {
+        // verus-boundary e3c20742e873afebc86a55ab11e0e39fae47054f8d7ad1a05cc88c50bfe7be56 Borrow the decoded trace by its exact UTF-8 byte key.
+        fn trace_at(&self, bytes: &[u8]) -> Option<&TraceOutputs> {
+            self.get(bytes)
         }
     }
 
-    fn complete_outputs(
-        name: &str,
-        entry: &Value,
-        paths: &BTreeSet<&str>,
-        traces: &BTreeMap<Vec<u8>, TraceOutputs>,
-    ) -> bool {
-        let stem = name.replace('.', "/");
-        std::iter::once(&entry["build"])
-            .chain(entry["extra_builds"].as_array().into_iter().flatten())
-            .all(|build| {
-                let Some(root) = build.as_str() else {
-                    return false;
-                };
-                let prefix = if root == "." {
-                    String::new()
-                } else {
-                    format!("{root}/")
-                };
-                let lib = format!("{prefix}lib/lean/{stem}");
-                let trace = format!("{lib}.trace");
-                paths.contains(trace.as_str())
-                    && traces
-                        .get(trace.as_bytes())
-                        .is_some_and(|t| t.complete(&lib, &format!("{prefix}ir/{stem}"), paths))
-            })
+    #[test]
+    fn worker_archive_trace_descriptions() {
+        let read = |v: Value| TraceOutputs::read(serde_json::to_vec(&v).unwrap().as_slice());
+        assert!(TraceOutputs::read(b"{".as_slice()).is_none());
+        assert!(
+            TraceOutputs::read(br#"{"outputs":{"o":["o"],"i":"i","c":"c"}}x"#.as_slice()).is_none()
+        );
+        struct FailedRead;
+        impl std::io::Read for FailedRead {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("unreadable trace"))
+            }
+        }
+        assert!(TraceOutputs::read(FailedRead).is_none());
+        for row in [
+            Value::Null,
+            json!({}),
+            json!({"outputs":[]}),
+            json!({"outputs":{"o":1}}),
+        ] {
+            assert!(read(row).is_none());
+        }
+        let one = json!({"o":["a"],"i":"i","c":"c"});
+        for key in ["o", "i", "c"] {
+            let mut missing = one.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(read(json!({"outputs":missing})).is_none());
+            for bad in [Value::Null, json!(""), json!(1), json!([]), json!(false)] {
+                let mut invalid = one.clone();
+                invalid[key] = bad;
+                assert!(read(json!({"outputs":invalid})).is_none());
+            }
+        }
+        for m in [json!(true), json!(false), json!("true"), Value::Null] {
+            for n in 0..=4 {
+                let row = json!({"outputs":{"m":m,"o":vec![" ";n],"i":"i","c":"c"}});
+                let r = read(row);
+                assert_eq!(r.is_some(), n == if m == true { 3 } else { 1 });
+                if let Some(t) = r {
+                    assert_eq!(t.multi, m == true);
+                    assert!(!t.ir && !t.signature && !t.bitcode);
+                }
+            }
+        }
+        for bad in [json!(""), json!(7), Value::Null] {
+            for i in 0..3 {
+                let mut libs = json!(["a", "b", "c"]);
+                libs[i] = bad.clone();
+                assert!(read(json!({"outputs":{"m":true,"o":libs,"i":"i","c":"c"}})).is_none());
+            }
+        }
+        let flags =
+            read(json!({"outputs":{"o":["o"],"i":" ","c":"c","r":false,"rs":null,"b":0}})).unwrap();
+        assert!(!flags.multi && flags.ir && flags.signature && flags.bitcode);
+    }
+
+    #[test]
+    fn worker_archive_trace_output_pairs() {
+        let outputs = [
+            "L.olean",
+            "L.ilean",
+            "I.c",
+            "L.olean.server",
+            "L.olean.private",
+            "L.ir",
+            "L.ir.sig",
+            "I.bc",
+        ];
+        let hashes = outputs.map(|p| format!("{p}.hash"));
+        for mask in 0..16 {
+            let row = TraceOutputs {
+                multi: mask & 1 != 0,
+                ir: mask & 2 != 0,
+                signature: mask & 4 != 0,
+                bitcode: mask & 8 != 0,
+            };
+            let required = [
+                true,
+                true,
+                true,
+                row.multi,
+                row.multi,
+                row.ir,
+                row.signature,
+                row.bitcode,
+            ];
+            let mut paths: BTreeSet<&str> = outputs
+                .into_iter()
+                .chain(hashes.iter().map(String::as_str))
+                .collect();
+            assert!(row.complete("L", "I", &paths));
+            for (i, file) in outputs.iter().copied().enumerate() {
+                let hash = hashes[i].as_str();
+                assert!(paths.remove(hash));
+                assert!(
+                    !row.complete("L", "I", &paths),
+                    "{mask} {file} without hash"
+                );
+                assert!(paths.remove(file));
+                assert_eq!(
+                    row.complete("L", "I", &paths),
+                    !required[i],
+                    "{mask} missing {file}"
+                );
+                paths.insert(hash);
+                assert_eq!(
+                    row.complete("L", "I", &paths),
+                    !required[i],
+                    "{mask} only {hash}"
+                );
+                paths.insert(file);
+            }
+        }
+    }
+
+    #[test]
+    fn worker_archive_trace_build_variants() {
+        let main = "lib/lean/A/β.trace";
+        let extra = "native/lib/lean/A/β.trace";
+        let plain = json!({"build":"."});
+        let variants = json!({"build":".","extra_builds":["native"]});
+        let mut paths = BTreeSet::from([
+            main,
+            "lib/lean/A/β.olean",
+            "lib/lean/A/β.olean.hash",
+            "lib/lean/A/β.ilean",
+            "lib/lean/A/β.ilean.hash",
+            "ir/A/β.c",
+            "ir/A/β.c.hash",
+        ]);
+        let native = paths
+            .iter()
+            .map(|p| format!("native/{p}"))
+            .collect::<Vec<_>>();
+        let trace = || {
+            TraceOutputs::read(br#"{"outputs":{"o":["a"],"i":"i","c":"c"}}"#.as_slice()).unwrap()
+        };
+        let mut traces = BTreeMap::from([(main.as_bytes().to_vec(), trace())]);
+        assert!(complete_outputs("A.β", &plain, &paths, &traces));
+        assert!(!complete_outputs("A.β", &json!({}), &paths, &traces));
+        assert!(!complete_outputs("A.β", &variants, &paths, &traces));
+        assert!(complete_outputs(
+            "A.β",
+            &json!({"build":".","extra_builds":false}),
+            &paths,
+            &traces
+        ));
+        assert!(!complete_outputs(
+            "A.β",
+            &json!({"build":".","extra_builds":[false]}),
+            &paths,
+            &traces
+        ));
+        paths.extend(native.iter().map(String::as_str));
+        assert!(!complete_outputs("A.β", &variants, &paths, &traces));
+        traces.insert(extra.as_bytes().to_vec(), trace());
+        assert!(complete_outputs("A.β", &variants, &paths, &traces));
+        paths.remove(extra);
+        assert!(!complete_outputs("A.β", &variants, &paths, &traces));
+        paths.insert(extra);
+        paths.remove("native/ir/A/β.c.hash");
+        assert!(!complete_outputs("A.β", &variants, &paths, &traces));
+        assert!(complete_outputs("A.β", &plain, &paths, &traces));
     }
 
     fn selected_files(
@@ -10651,7 +10993,7 @@ pub mod runtime {
             if !complete_outputs(
                 name,
                 &entry,
-                &files.iter().map(String::as_str).collect(),
+                &files.iter().map(String::as_str).collect::<BTreeSet<_>>(),
                 &traces,
             ) {
                 return Err(format!("incomplete compiler outputs for {name}").into());
