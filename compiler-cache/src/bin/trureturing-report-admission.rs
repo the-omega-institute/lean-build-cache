@@ -1674,15 +1674,12 @@ use report_glob::matches_glob;
 verus! {
 trait Matching: LookupCodec {
     spec fn invalid(pattern: Seq<char>) -> Self::Error;
-    spec fn glob_result(pattern:Seq<char>,source:Seq<char>) -> Option<bool>;
     fn matches(pattern:&str,source:&str) -> (r:Result<bool,Self::Error>)
-        ensures r == match Self::glob_result(pattern@,source@) {
-            Some(b) => Ok(b), None => Err(Self::invalid(pattern@)),
-        };
+        ensures r == matched::<Self>(pattern@, source@);
 }
 
 spec fn matched<C:Matching>(p:Seq<char>,source:Seq<char>) -> Result<bool,C::Error> {
-    match C::glob_result(p,source) {
+    match crate::report_glob::recognized(vstd::utf8::encode_utf8(p), vstd::utf8::encode_utf8(source)) {
         Some(b) => Ok(b),
         None => Err(C::invalid(p)),
     }
