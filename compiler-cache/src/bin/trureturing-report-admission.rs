@@ -6,9 +6,9 @@ mod report_policy;
 #[path = "../report_glob.rs"]
 mod report_glob;
 
-use report_policy::bind_fields;
 #[cfg(not(verus_keep_ghost))]
-use report_policy::{bind_archive, bind_archive_members, missing_report_release, selected};
+use report_policy::{bind_archive, bind_archive_members, selected};
+use report_policy::{bind_fields, missing_report_release};
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, de::DeserializeOwned};
 #[cfg(not(verus_keep_ghost))]
@@ -50,6 +50,7 @@ struct Unsupported(&'static str);
 
 #[cfg(not(verus_keep_ghost))]
 impl fmt::Display for Unsupported {
+    // verus-boundary 8da7526c83d446feb94cc38ce521e2a08e0c6d78092ea3acafa33dc19ef2c2b8 Forward the existing Unsupported text unchanged to the Rust formatter.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.0)
     }
@@ -218,8 +219,7 @@ struct Release {
     assets: Vec<Asset>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct ReleaseLookup {
     exit_code: i32,
     http_status: Option<u16>,
@@ -227,12 +227,11 @@ struct ReleaseLookup {
     diagnostic: String,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct GitHubError {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct GitHubError<V> {
     message: String,
-    #[serde(default)]
-    status: Value,
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
+    status: V,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -708,49 +707,174 @@ fn validate_compiler<P, T, S, L>(
     Ok(())
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn companion_release(lookup: &ReleaseLookup) -> Result<Release> {
-    let body = lookup.body.as_deref().unwrap_or_default();
-    if lookup.exit_code == 0 && lookup.http_status == Some(200) {
-        return Ok(serde_json::from_str(body)?);
+#[cfg(verus_keep_ghost)]
+verus! {
+trait LookupCodec: Sized {
+    type Release;
+    type Value;
+    type Error;
+    spec fn release(body:Seq<char>) -> Result<Self::Release, Self::Error>;
+    spec fn github(body:Seq<char>) -> Option<GitHubError<Self::Value>>;
+    spec fn raw(value:Self::Value) -> (Option<u64>,Option<Seq<char>>);
+    spec fn parsed(text:Seq<char>) -> Option<u16>;
+    spec fn decimal(status:u16) -> Seq<char>;
+    spec fn absent(reason:Seq<char>) -> Self::Error;
+    spec fn failure(exit:i32, status:Seq<char>, diagnostic:Seq<char>) -> Self::Error;
+
+    fn read_release(body:&str) -> (out:Result<Self::Release, Self::Error>)
+        ensures out == Self::release(body@);
+    fn read_error(body:&str) -> (out:Option<GitHubError<Self::Value>>)
+        ensures out == Self::github(body@);
+    fn status(value:&Self::Value) -> (out:(Option<u64>,Option<&str>))
+        ensures (out.0, match out.1 { Some(t) => Some(t@), None => None }) == Self::raw(*value);
+    fn parse(text:&str) -> (out:Option<u16>) ensures out == Self::parsed(text@);
+    fn display(status:u16) -> (out:String) ensures out@ == Self::decimal(status);
+    fn unsupported(reason:&'static str) -> (out:Self::Error)
+        ensures out == Self::absent(reason@);
+    fn failed(exit:i32, status:&str, diagnostic:&str) -> (out:Self::Error)
+        ensures out == Self::failure(exit, status@, diagnostic@);
+}
+
+spec fn response_code<C: LookupCodec>(value:C::Value) -> Option<u16> {
+    let (number,text) = C::raw(value);
+    if number.is_some() && number.unwrap() <= u16::MAX {
+        Some(number.unwrap() as u16)
+    } else if text.is_some() {
+        let parsed = C::parsed(text.unwrap());
+        if parsed.is_some() && C::decimal(parsed.unwrap()) == text.unwrap() { parsed } else { None }
+    } else { None }
+}
+
+spec fn companion<C: LookupCodec>(q:ReleaseLookup) -> Result<C::Release, C::Error> {
+    let body = match q.body { Some(b) => b@, None => ""@ };
+    if q.exit_code == 0 && q.http_status == Some(200u16) {
+        C::release(body)
+    } else {
+        let error = C::github(body);
+        if q.exit_code == 1 && q.http_status == Some(404u16) && error.is_some()
+            && response_code::<C>(error.unwrap().status) == Some(404u16)
+            && vstd::utf8::encode_utf8(error.unwrap().message@) == "Not Found".spec_bytes()
+        {
+            Err(C::absent("companion report release is missing"@))
+        } else {
+            let reason = if q.diagnostic@ != ""@ { q.diagnostic@ }
+                else if error.is_some() { error.unwrap().message@ }
+                else { "missing or invalid GitHub response"@ };
+            let status = match q.http_status { Some(n) => C::decimal(n), None => "unavailable"@ };
+            Err(C::failure(q.exit_code,status,reason))
+        }
     }
-    let error = serde_json::from_str::<GitHubError>(body).ok();
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait LookupCodec {
+    type Release;
+    type Value;
+    type Error;
+    fn read_release(body: &str) -> std::result::Result<Self::Release, Self::Error>;
+    fn read_error(body: &str) -> Option<GitHubError<Self::Value>>;
+    fn status(value: &Self::Value) -> (Option<u64>, Option<&str>);
+    fn parse(text: &str) -> Option<u16>;
+    fn display(status: u16) -> String;
+    fn unsupported(reason: &'static str) -> Self::Error;
+    fn failed(exit: i32, status: &str, diagnostic: &str) -> Self::Error;
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct Native;
+
+#[cfg(not(verus_keep_ghost))]
+impl LookupCodec for Native {
+    type Release = Release;
+    type Value = Value;
+    type Error = Box<dyn Error>;
+    // verus-boundary 972988a0616e1db5a95a184f79f2b792cb9eaeff8cc0157c722e660f03de2b11 Decode a Release with serde_json and box its exact JSON error.
+    fn read_release(body: &str) -> Result<Release> {
+        Ok(serde_json::from_str(body)?)
+    }
+    // verus-boundary 0ed970deb6bf554675619a3af310770b6a5ee4d5d614016c3e43b11462a604f1 Decode the original GitHub error with serde_json, preserving its optional status field.
+    fn read_error(body: &str) -> Option<GitHubError<Value>> {
+        serde_json::from_str(body).ok()
+    }
+    // verus-boundary 739ed6a1123a19539dc120bb14d646b582c776118b0e3ffb8a023d8c0bec1b32 Project the optional JSON unsigned integer and borrowed string views without coercion.
+    fn status(value: &Value) -> (Option<u64>, Option<&str>) {
+        (value.as_u64(), value.as_str())
+    }
+    // verus-boundary a42cd264200357c5f3ccf7736db49d02ce71ff65a019558072d04c78bde4d70a Expose the standard u16 decimal parser result as an option.
+    fn parse(text: &str) -> Option<u16> {
+        text.parse().ok()
+    }
+    // verus-boundary eee9d9b3df08245efae73d1dd6538e18ffb9b3e8ce547b0fbea0e3dda7d05849 Render the supplied u16 with the standard decimal formatter.
+    fn display(status: u16) -> String {
+        status.to_string()
+    }
+    // verus-boundary 475c11db9c9695a263c1e7989daaa397cc09cd5b05c4d2e0d311e51c911b483c Convert the given static reason to the existing boxed Unsupported type.
+    fn unsupported(reason: &'static str) -> Self::Error {
+        Unsupported(reason).into()
+    }
+    // verus-boundary 75dd516e43d26e5f4468c722af57cc44e7d1b0eb2f55995b8fa2a2e5a903595d Format the exact native command status and diagnostic as the original lookup error.
+    fn failed(exit: i32, status: &str, diagnostic: &str) -> Self::Error {
+        format!(
+            "companion report release lookup failed (gh exit {exit}, HTTP {status}): {diagnostic}"
+        )
+        .into()
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures code == response_code::<C>(*value)))]
+fn github_status<C: LookupCodec>(value: &C::Value) -> Option<u16> {
+    let (number, text) = C::status(value);
+    if let Some(n) = number {
+        if n <= u16::MAX as u64 {
+            return Some(n as u16);
+        }
+    }
+    if let Some(text) = text {
+        if let Some(n) = C::parse(text) {
+            if text == C::display(n).as_str() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r => ensures r == companion::<C>(*lookup)))]
+fn companion_release<C: LookupCodec>(
+    lookup: &ReleaseLookup,
+) -> std::result::Result<C::Release, C::Error> {
+    let body = match &lookup.body {
+        Some(value) => value.as_str(),
+        None => "",
+    };
+    if lookup.exit_code == 0 && matches!(lookup.http_status, Some(200)) {
+        return C::read_release(body);
+    }
+    let error = C::read_error(body);
     if let Some(error) = &error {
-        let github_status = error
-            .status
-            .as_u64()
-            .and_then(|status| u16::try_from(status).ok())
-            .or_else(|| {
-                let text = error.status.as_str()?;
-                let status: u16 = text.parse().ok()?;
-                (text == status.to_string()).then_some(status)
-            });
         if missing_report_release(
             lookup.exit_code,
             lookup.http_status,
-            github_status,
-            error.message.as_bytes(),
+            github_status::<C>(&error.status),
+            error.message.as_str().as_bytes(),
         ) {
-            return Err(Unsupported("companion report release is missing").into());
+            return Err(C::unsupported("companion report release is missing"));
         }
     }
-    let diagnostic = if lookup.diagnostic.is_empty() {
-        error
-            .as_ref()
-            .map_or("missing or invalid GitHub response", |error| {
-                error.message.as_str()
-            })
+    let diagnostic = if lookup.diagnostic.as_str() == "" {
+        match &error {
+            Some(error) => error.message.as_str(),
+            None => "missing or invalid GitHub response",
+        }
     } else {
-        &lookup.diagnostic
+        lookup.diagnostic.as_str()
     };
-    let status = lookup
-        .http_status
-        .map_or("unavailable".to_owned(), |status| status.to_string());
-    Err(format!(
-        "companion report release lookup failed (gh exit {}, HTTP {status}): {diagnostic}",
-        lookup.exit_code
-    )
-    .into())
+    let status = match lookup.http_status {
+        Some(status) => C::display(status),
+        None => "unavailable".to_string(),
+    };
+    Err(C::failed(lookup.exit_code, status.as_str(), diagnostic))
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -981,7 +1105,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: JsonRequest = receive(input)?;
     validate_compiler(&request)?;
     let version = format!("{}-report", request.compiler.version);
-    let release = companion_release(&request.release_lookup)?;
+    let release = companion_release::<Native>(&request.release_lookup)?;
     send(output, json!({"tag": version}))?;
     let reference = receive(input)?;
     let assets = release_assets(&release, &reference, &version, &request.compiler.source)?;
@@ -1344,5 +1468,106 @@ mod admission_tests {
                 "lean-inspector/modules/Root.Leaf.zip.trace"
             ]
         );
+    }
+
+    #[test]
+    fn github_status_requires_u16_or_canonical_decimal_text() {
+        for code in [0, 1, 200, 404, u16::MAX] {
+            assert_eq!(github_status::<Native>(&json!(code)), Some(code));
+            assert_eq!(
+                github_status::<Native>(&json!(code.to_string())),
+                Some(code)
+            );
+        }
+        for value in [
+            json!(null),
+            json!(false),
+            json!(-1),
+            json!(404.0),
+            json!(65536),
+            json!("65536"),
+            json!("0404"),
+            json!("+404"),
+            json!(" 404"),
+            json!("404\n"),
+        ] {
+            assert_eq!(github_status::<Native>(&value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn companion_fallback_requires_four_independent_observations() {
+        for code in [0, 1, 2] {
+            for http in [None, Some(200), Some(404), Some(429)] {
+                for status in [
+                    json!(404),
+                    json!("404"),
+                    json!("0404"),
+                    json!("+404"),
+                    json!(429),
+                    json!(null),
+                ] {
+                    for message in ["Not Found", "not found", "Not Found "] {
+                        let body = json!({"message":message,"status":status}).to_string();
+                        let lookup = ReleaseLookup {
+                            exit_code: code,
+                            http_status: http,
+                            body: Some(body),
+                            diagnostic: "gh".into(),
+                        };
+                        let e = companion_release::<Native>(&lookup).err().unwrap();
+                        let fallback = code == 1
+                            && http == Some(404)
+                            && (status == 404 || status == "404")
+                            && message == "Not Found";
+                        assert_eq!(
+                            e.is::<Unsupported>(),
+                            fallback,
+                            "{code} {http:?} {status} {message:?}"
+                        );
+                        if fallback {
+                            assert_eq!(e.to_string(), "companion report release is missing");
+                        } else if code == 0 && http == Some(200) {
+                            assert!(e.is::<serde_json::Error>());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn companion_prefers_transport_diagnostics_and_requires_success_to_decode_release() {
+        let mut q = ReleaseLookup {
+            exit_code: 1,
+            http_status: None,
+            body: None,
+            diagnostic: String::new(),
+        };
+        let failure = |q: &ReleaseLookup| companion_release::<Native>(q).err().unwrap().to_string();
+        assert_eq!(
+            failure(&q),
+            "companion report release lookup failed (gh exit 1, HTTP unavailable): missing or invalid GitHub response"
+        );
+        q.http_status = Some(429);
+        q.body = Some(json!({"message":"slow down"}).to_string());
+        assert_eq!(
+            failure(&q),
+            "companion report release lookup failed (gh exit 1, HTTP 429): slow down"
+        );
+        q.diagnostic = "network\n".into();
+        assert_eq!(
+            failure(&q),
+            "companion report release lookup failed (gh exit 1, HTTP 429): network\n"
+        );
+        q.body =
+            Some(json!({"tag_name":"v","draft":false,"prerelease":false,"assets":[]}).to_string());
+        q.http_status = Some(200);
+        assert_eq!(
+            failure(&q),
+            "companion report release lookup failed (gh exit 1, HTTP 200): network\n"
+        );
+        q.exit_code = 0;
+        assert_eq!(companion_release::<Native>(&q).unwrap().tag_name, "v");
     }
 }
