@@ -521,30 +521,179 @@ fn module_name(value: &str) -> bool {
     bytes.len() > 0
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn regular(root: &Path, relative: &Path) -> Result<File> {
-    let mut path = root.to_path_buf();
-    let mut parts = relative.components().peekable();
-    while let Some(Component::Normal(part)) = parts.next() {
-        path.push(part);
-        let kind = fs::symlink_metadata(&path)?.file_type();
-        if parts.peek().is_some() {
-            if !kind.is_dir() {
-                return Err("report path traverses a non-directory or link".into());
+enum PathStep<P> {
+    Normal(P),
+    Parent,
+    Current,
+    Root,
+    Prefix,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Walk: Sized {
+    type Part;
+    type File;
+    type Error;
+    spec fn remaining(self) -> nat;
+    spec fn advanced(self) -> (Self,Option<PathStep<Self::Part>>);
+    spec fn inspected(self, part:Self::Part) -> (Self,Result<(bool,bool),Self::Error>);
+    spec fn peeked(self) -> (Self,bool);
+    spec fn opened(self) -> Result<Self::File,Self::Error>;
+    spec fn error(reason:Seq<char>) -> Self::Error;
+    fn next(&mut self) -> (p:Option<PathStep<Self::Part>>)
+        ensures (*final(self),p) == old(self).advanced(),
+                p.is_some() ==> final(self).remaining() < old(self).remaining();
+    fn inspect(&mut self, part:Self::Part) -> (r:Result<(bool,bool),Self::Error>)
+        ensures (*final(self),r) == old(self).inspected(part),
+            final(self).remaining() == old(self).remaining();
+    fn peek(&mut self) -> (more:bool)
+        ensures (*final(self),more) == old(self).peeked(), final(self).remaining() == old(self).remaining();
+    fn open(self) -> (r:Result<Self::File,Self::Error>) ensures r == self.opened();
+    fn invalid(reason:&'static str) -> (e:Self::Error) ensures e == Self::error(reason@);
+}
+
+trait Document<F,E>: Sized {
+    spec fn decoded(file:F) -> Result<Self,E>;
+    fn from_file(file:F) -> (r:Result<Self,E>) ensures r == Self::decoded(file);
+}
+
+spec fn checked_path<W:Walk>(w:W) -> Result<W::File,W::Error>
+    decreases w.remaining(),
+{
+    let bad = Err(W::error("report path does not identify a regular file"@));
+    let (next,step) = w.advanced();
+    match step {
+        Some(PathStep::Normal(part)) => {
+            let (path,kind) = next.inspected(part);
+            match kind {
+                Err(e) => Err(e),
+                Ok((dir,file)) => {
+                    let (path, more) = path.peeked();
+                    if !more {
+                        if file { path.opened() } else { bad }
+                    } else if !dir {
+                        Err(W::error("report path traverses a non-directory or link"@))
+                    } else if path.remaining() < w.remaining() { checked_path(path) }
+                    else { bad }
+                }
             }
-        } else if kind.is_file() {
-            return Ok(File::open(path)?);
         }
+        _ => bad,
     }
-    Err("report path does not identify a regular file".into())
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn read<T: DeserializeOwned>(root: &Path, path: impl AsRef<Path>) -> Result<T> {
-    Ok(serde_json::from_reader(BufReader::new(regular(
-        root,
-        path.as_ref(),
-    )?))?)
+trait Walk: Sized {
+    type Part;
+    type File;
+    type Error;
+    fn next(&mut self) -> Option<PathStep<Self::Part>>;
+    fn inspect(&mut self, part: Self::Part) -> std::result::Result<(bool, bool), Self::Error>;
+    fn peek(&mut self) -> bool;
+    fn open(self) -> std::result::Result<Self::File, Self::Error>;
+    fn invalid(reason: &'static str) -> Self::Error;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Document<F, E>: Sized {
+    fn from_file(file: F) -> std::result::Result<Self, E>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct Relative<'a> {
+    path: PathBuf,
+    parts: std::iter::Peekable<std::path::Components<'a>>,
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 49cede57f5ef4cb46242d4d63c411e6abd58c718c11f1127916682d4ab25d4bc Start a native path buffer at the supplied root with a finite peekable std component iterator.
+fn location<'a>(root: &Path, relative: &'a Path) -> Relative<'a> {
+    Relative {
+        path: root.to_path_buf(),
+        parts: relative.components().peekable(),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<'a> Walk for Relative<'a> {
+    type Part = &'a std::ffi::OsStr;
+    type File = File;
+    type Error = Box<dyn Error>;
+    // verus-boundary e7c7a34258c0fb01ce504bbf0b62abe879ae52f00ccbfdea8b4d578a4cee66aa Project one native std component preserving all five variants and the borrowed normal name.
+    fn next(&mut self) -> Option<PathStep<Self::Part>> {
+        self.parts.next().map(|part| match part {
+            Component::Normal(p) => PathStep::Normal(p),
+            Component::CurDir => PathStep::Current,
+            Component::ParentDir => PathStep::Parent,
+            Component::RootDir => PathStep::Root,
+            Component::Prefix(_) => PathStep::Prefix,
+        })
+    }
+    // verus-boundary 778468b8a6d2f60bb36cb54e5414264cf7c98e11e9f56a89beb604dbbb0f985f Append the supplied component and return symlink_metadata directory and regular-file flags or the original I/O error.
+    fn inspect(&mut self, part: Self::Part) -> Result<(bool, bool)> {
+        self.path.push(part);
+        let kind = fs::symlink_metadata(&self.path)?.file_type();
+        Ok((kind.is_dir(), kind.is_file()))
+    }
+    // verus-boundary 5d654800474082d636dabff794f8c7ec30c9eba57c8e7cb60db2e4e489504044 Observe the next std component without removing it from the logical remainder.
+    fn peek(&mut self) -> bool {
+        self.parts.peek().is_some()
+    }
+    // verus-boundary 7f411bad648682a5b31d250e49da31c95d455f7d35eb249cef499b91173ece61 Open the accumulated path with File::open and retain any I/O error.
+    fn open(self) -> Result<File> {
+        Ok(File::open(self.path)?)
+    }
+    // verus-boundary a9ea721287cd664cfee68ba884f9ceb6740230e9a31c7c6b0947dd230a29e3e4 Box the supplied static path diagnostic unchanged.
+    fn invalid(reason: &'static str) -> Self::Error {
+        reason.into()
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<T: DeserializeOwned> Document<File, Box<dyn Error>> for T {
+    // verus-boundary a86ee29254a41385d2068f9605568f17b99cce5659c9e32be86a142afca2f149 Decode the selected file with the existing buffered serde_json reader.
+    fn from_file(file: File) -> Result<Self> {
+        Ok(serde_json::from_reader(BufReader::new(file))?)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r => ensures r == checked_path(start)))]
+fn regular<W: Walk>(start: W) -> std::result::Result<W::File, W::Error> {
+    let invalid = "report path does not identify a regular file";
+    let mut path = start;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant checked_path(path) == checked_path(start), invalid@ == "report path does not identify a regular file"@,
+        decreases path.remaining(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(checked_path,2); }
+        let Some(PathStep::Normal(part)) = path.next() else {
+            return Err(W::invalid(invalid));
+        };
+        let (dir, file) = path.inspect(part)?;
+        if path.peek() {
+            if !dir {
+                return Err(W::invalid("report path traverses a non-directory or link"));
+            }
+        } else if file {
+            return path.open();
+        } else {
+            return Err(W::invalid(invalid));
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r => ensures
+    r == match checked_path(path) {
+        Err(e) => Err(e),
+        Ok(file) => T::decoded(file),
+    },
+))]
+fn read<W: Walk, T: Document<W::File, W::Error>>(path: W) -> std::result::Result<T, W::Error> {
+    T::from_file(regular(path)?)
 }
 
 #[cfg(verus_keep_ghost)]
@@ -1244,7 +1393,8 @@ fn paths(module: &str) -> [String; 3] {
 
 #[cfg(not(verus_keep_ghost))]
 fn archive_paths(work: &Path, module: &str, shard: &Shard, count: u64) -> Result<[String; 3]> {
-    let manifest: BTreeMap<String, ManifestRow> = read(work, "report/shard-members.json")?;
+    let manifest: BTreeMap<String, ManifestRow> =
+        read(location(work, Path::new("report/shard-members.json")))?;
     if !bind_archive_members(shard.members.len(), manifest.len(), count) {
         return Err("report archive members differ from the index".into());
     }
@@ -1259,7 +1409,7 @@ fn archive_paths(work: &Path, module: &str, shard: &Shard, count: u64) -> Result
             return Err("report archive paths differ from module ownership".into());
         }
         for path in expected {
-            regular(work, &Path::new("report").join(path))?;
+            regular(location(work, &Path::new("report").join(path)))?;
         }
     }
     Ok(manifest
@@ -1274,7 +1424,7 @@ use report_glob::matches_glob;
 
 #[cfg(not(verus_keep_ghost))]
 fn select_module(root: &Path, source: &str) -> Result<()> {
-    let selection: ReportSelection = read(root, "lean-report-inputs.json")?;
+    let selection: ReportSelection = read(location(root, Path::new("lean-report-inputs.json")))?;
     let includes = selection
         .report_modules
         .include
@@ -1328,7 +1478,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
 
     // The next observation is sent after the index download has completed.
     receive::<()>(input)?;
-    let mut index_file = regular(&request.work, Path::new("report-index.json"))?;
+    let mut index_file = regular(location(&request.work, Path::new("report-index.json")))?;
     authenticate(&mut index_file, index.size, index_sha)?;
     io::Seek::rewind(&mut index_file)?;
     let report: JsonIndex = serde_json::from_reader(BufReader::new(index_file))?;
@@ -1366,7 +1516,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     // Chrono verifies this descriptor when unpacking. Measure the staged archive
     // here as well so native admission checks the digest against actual bytes.
     authenticate(
-        &mut regular(&request.work, Path::new("report.tar.gz"))?,
+        &mut regular(location(&request.work, Path::new("report.tar.gz")))?,
         bytes,
         sha,
     )?;
@@ -1376,8 +1526,8 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     }
     select_module(&request.root, &request.source)?;
     let [zip, hash, trace] = paths(&request.module).map(|path| Path::new("report").join(path));
-    let zip_sha = sha256(&mut regular(&request.work, &zip)?)?.1;
-    let trace_sha = sha256(&mut regular(&request.work, &trace)?)?.1;
+    let zip_sha = sha256(&mut regular(location(&request.work, &zip))?)?.1;
+    let trace_sha = sha256(&mut regular(location(&request.work, &trace))?)?.1;
     send(output, json!({"artifact": zip, "trace": trace}))?;
 
     let (inspected_sha, [lake_hash]) = match receive(input)? {
@@ -1390,12 +1540,16 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
         }
     };
     let document_path = Path::new("inspection/raw-lean-report.json");
-    let mut document_file = regular(&request.work, document_path)?;
+    let mut document_file = regular(location(&request.work, document_path))?;
     let document_sha = sha256(&mut document_file)?.1;
     io::Seek::rewind(&mut document_file)?;
     let document: ReportDocument = serde_json::from_reader(BufReader::new(document_file))?;
     let [row] = document.modules;
-    let source_sha = sha256(&mut regular(&request.root, Path::new(&request.source))?)?.1;
+    let source_sha = sha256(&mut regular(location(
+        &request.root,
+        Path::new(&request.source),
+    ))?)?
+    .1;
     if !bound(
         &[
             FORMAT,
@@ -1416,9 +1570,9 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
             "report does not identify the inspected document, current module and source".into(),
         );
     }
-    let lake_trace: Value = read(&request.work, &trace)?;
+    let lake_trace: Value = read(location(&request.work, &trace))?;
     let mut sidecar = String::new();
-    std::io::Read::read_to_string(&mut regular(&request.work, &hash)?, &mut sidecar)?;
+    std::io::Read::read_to_string(&mut regular(location(&request.work, &hash))?, &mut sidecar)?;
     if !hex(&lake_hash, 16)
         || !bound(
             &[
@@ -1432,8 +1586,8 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
                     .as_str()
                     .ok_or("missing report Lake output")?,
                 &sidecar,
-                &sha256(&mut regular(&request.work, &zip)?)?.1,
-                &sha256(&mut regular(&request.work, &trace)?)?.1,
+                &sha256(&mut regular(location(&request.work, &zip))?)?.1,
+                &sha256(&mut regular(location(&request.work, &trace))?)?.1,
             ],
         )
     {
@@ -1921,5 +2075,157 @@ mod admission_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn path_walk_preserves_components_symlink_rejection_and_native_errors() {
+        let root = std::env::temp_dir().join(format!("admission-walk-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("d/data"), b"[7]").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("d", root.join("link")).unwrap();
+            std::os::unix::fs::symlink("d/data", root.join("leaf")).unwrap();
+        }
+        let fail = |p: &str| regular(location(&root, Path::new(p))).unwrap_err();
+        let invalid = "report path does not identify a regular file";
+        let traverses = "report path traverses a non-directory or link";
+        let parsed: Vec<u8> = read(location(&root, Path::new("d//./data"))).unwrap();
+        assert_eq!(parsed, [7]);
+        for path in [
+            "",
+            ".",
+            "./d/data",
+            "d",
+            "d/../d/data",
+            "/d/data",
+            "../data",
+        ] {
+            assert_eq!(fail(path).to_string(), invalid, "{path}");
+        }
+        assert_eq!(fail("d/data/x").to_string(), traverses);
+        assert_eq!(fail("d/data/..").to_string(), traverses);
+        assert_eq!(
+            fail("missing/..")
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(fail("link/data").to_string(), traverses);
+            assert_eq!(fail("leaf").to_string(), invalid);
+            fs::remove_file(root.join("link")).unwrap();
+            fs::remove_file(root.join("leaf")).unwrap();
+        }
+        fs::remove_file(root.join("d/data")).unwrap();
+        fs::remove_dir(root.join("d")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    struct ScriptedPath<'a> {
+        steps: std::collections::VecDeque<PathStep<&'static str>>,
+        calls: &'a mut Vec<&'static str>,
+        open: std::result::Result<&'static str, &'static str>,
+    }
+
+    impl Walk for ScriptedPath<'_> {
+        type Part = &'static str;
+        type Error = &'static str;
+        type File = &'static str;
+        fn next(&mut self) -> Option<PathStep<Self::Part>> {
+            self.calls.push("next");
+            self.steps.pop_front()
+        }
+        fn inspect(&mut self, part: Self::Part) -> std::result::Result<(bool, bool), Self::Error> {
+            self.calls.push(part);
+            match part {
+                "dir" => Ok((true, false)),
+                "leaf" => Ok((false, true)),
+                "broken" => Err("stat"),
+                _ => panic!(),
+            }
+        }
+        fn peek(&mut self) -> bool {
+            self.calls.push("peek");
+            !self.steps.is_empty()
+        }
+        fn open(self) -> std::result::Result<Self::File, Self::Error> {
+            self.calls.push("open");
+            self.open
+        }
+        fn invalid(reason: &'static str) -> Self::Error {
+            reason
+        }
+    }
+
+    #[test]
+    fn path_walk_inspects_before_peeking_and_stops_before_opening_a_non_file() {
+        use PathStep::*;
+        for (steps, error, expected) in [
+            (
+                vec![Prefix, Normal("broken")],
+                "report path does not identify a regular file",
+                vec!["next"],
+            ),
+            (
+                vec![Normal("broken"), Parent],
+                "stat",
+                vec!["next", "broken"],
+            ),
+            (
+                vec![Normal("leaf"), Normal("broken")],
+                "report path traverses a non-directory or link",
+                vec!["next", "leaf", "peek"],
+            ),
+            (
+                vec![Normal("dir")],
+                "report path does not identify a regular file",
+                vec!["next", "dir", "peek"],
+            ),
+        ] {
+            let mut calls = vec![];
+            let path = ScriptedPath {
+                steps: steps.into(),
+                calls: &mut calls,
+                open: Err("open"),
+            };
+            assert_eq!(regular(path), Err(error));
+            assert_eq!(calls, expected);
+        }
+    }
+
+    #[test]
+    fn document_read_decodes_only_after_open_and_retains_each_error() {
+        #[derive(Debug, PartialEq)]
+        struct Row;
+        impl Document<&'static str, &'static str> for Row {
+            fn from_file(file: &'static str) -> std::result::Result<Self, &'static str> {
+                match file {
+                    "bad" => Err("decode"),
+                    "good" => Ok(Row),
+                    _ => panic!(),
+                }
+            }
+        }
+        for (open, want) in [
+            (Err("open"), Err("open")),
+            (Ok("bad"), Err("decode")),
+            (Ok("good"), Ok(Row)),
+        ] {
+            let mut calls = vec![];
+            let path = ScriptedPath {
+                steps: [PathStep::Normal("dir"), PathStep::Normal("leaf")].into(),
+                calls: &mut calls,
+                open,
+            };
+            assert_eq!(read::<_, Row>(path), want);
+            assert_eq!(
+                calls,
+                ["next", "dir", "peek", "next", "leaf", "peek", "open"]
+            );
+        }
     }
 }
