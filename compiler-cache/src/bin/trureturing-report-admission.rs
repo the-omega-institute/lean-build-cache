@@ -2315,6 +2315,110 @@ fn shard_upload<'a, U: 'a, M: AssetTable<'a, U>, S>(
     Err("report shard uses a separate publication owner")
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait UploadFields:Sized {
+    type Error;
+    type Digest:DigestText;
+    spec fn upload(self)->Result<Upload<Self::Digest>,Self::Error>;
+    fn deserialize_upload(&self)->(r:Result<Upload<Self::Digest>,Self::Error>)
+        ensures r==self.upload();
+}
+
+trait ArchiveFields:Catalog {
+    spec fn number(value:&Self::Value)->Option<u64>;
+    fn as_u64(value:&Self::Value)->(n:Option<u64>) ensures n==Self::number(value);
+}
+
+spec fn archive_length<F:ArchiveFields>(fields:&F) -> Option<u64>{
+    match fields.lookup("bytes"@) {None=>None,Some(v)=>F::number(v)}
+}
+
+spec fn archive_digest<F:ArchiveFields>(fields:&F) -> Option<&str>{
+    match fields.lookup("sha256"@) {None=>None,Some(v)=>F::string(v)}
+}
+
+spec fn descriptor<F:ArchiveFields,U:UploadFields<Error=F::Error>>(fields:&F,raw:U)->Result<(u64,u64,&str),F::Error>{
+    match archive_length(fields) {
+        None=>Err(F::message("invalid report shard length"@)),
+        Some(bytes)=>match archive_digest(fields){
+            None=>Err(F::message("invalid report shard digest"@)),
+            Some(sha)=>match raw.upload() {
+                Err(e)=>Err(e),
+                Ok(asset)=> if !upload_valid(asset,bytes) {
+                    Err(F::message("invalid report release asset metadata"@))
+                } else if !lowercase(sha.spec_bytes(),64) || bytes!=asset.size
+                    || sha.spec_bytes()!=asset.digest.bytes().skip("sha256:".spec_bytes().len() as int) {
+                    Err(F::message("report shard length or digest differs from release asset metadata"@))
+                } else { Ok((asset.id,bytes,sha)) }
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait UploadFields: Sized {
+    type Error;
+    type Digest: DigestText;
+    fn deserialize_upload(&self) -> std::result::Result<Upload<Self::Digest>, Self::Error>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl UploadFields for UploadMap {
+    type Error = Box<dyn Error>;
+    type Digest = String;
+    // verus-boundary ef53dccf8b779ca5ef3e8a4da57816546f012ce071c989272dfdca085373cf82 Use the original serde upload schema and pass through decoding failures for the supplied object.
+    fn deserialize_upload(&self) -> Result<Upload<String>> {
+        Ok(Upload::<String>::deserialize(Value::Object(self.clone()))?)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ArchiveFields: Catalog {
+    fn as_u64(value: &Self::Value) -> Option<u64>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl ArchiveFields for JsonFields {
+    // verus-boundary 28f8360b2dce21a8ad54049c85631c5f6675efe48a3d433294fd3210680f5944 Delegate the numeric JSON projection to Value::as_u64, retaining its exact integer semantics.
+    fn as_u64(value: &Value) -> Option<u64> {
+        value.as_u64()
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==descriptor(fields,*raw)))]
+fn archive_descriptor<'a, F: ArchiveFields, U: UploadFields<Error = F::Error>>(
+    fields: &'a F,
+    raw: &U,
+) -> std::result::Result<(u64, u64, &'a str), F::Error> {
+    let bytes = match fields.get("bytes") {
+        None => None,
+        Some(v) => F::as_u64(v),
+    };
+    let Some(bytes) = bytes else {
+        return Err(F::error("invalid report shard length"));
+    };
+    let sha = match fields.get("sha256") {
+        None => None,
+        Some(v) => F::as_str(v),
+    };
+    let Some(sha) = sha else {
+        return Err(F::error("invalid report shard digest"));
+    };
+    let asset = raw.deserialize_upload()?;
+    let asset_sha = match asset.sha256(bytes) {
+        Ok(s) => s,
+        Err(e) => return Err(F::error(e)),
+    };
+    if !hex(sha, 64) || !bind_archive(bytes, sha.as_bytes(), asset.size, asset_sha.as_bytes()) {
+        return Err(F::error(
+            "report shard length or digest differs from release asset metadata",
+        ));
+    }
+    Ok((asset.id, bytes, sha))
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: JsonRequest = receive(input)?;
@@ -2326,7 +2430,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let assets: Assets<'_> =
         release_assets(&release, &reference, &version, &request.compiler.source)?;
     let index = index_upload(&assets).map_err(Unsupported)?;
-    let index = Upload::<String>::deserialize(Value::Object(index.clone()))?;
+    let index = index.deserialize_upload()?;
     let index_sha = index.sha256(MAX_METADATA)?;
     send(output, json!({"index_asset": index.id}))?;
 
@@ -2338,24 +2442,10 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let report: JsonIndex = serde_json::from_reader(BufReader::new(index_file))?;
     let shard = paired_shard(&request, &report, &version)?;
     let asset = shard_upload(&assets, &shard, &version).map_err(Unsupported)?;
-    let bytes = shard
-        .archive
-        .get("bytes")
-        .and_then(Value::as_u64)
-        .ok_or("invalid report shard length")?;
-    let sha = shard
-        .archive
-        .get("sha256")
-        .and_then(Value::as_str)
-        .ok_or("invalid report shard digest")?;
-    let asset = Upload::<String>::deserialize(Value::Object(asset.clone()))?;
-    let asset_sha = asset.sha256(bytes)?;
-    if !hex(sha, 64) || !bind_archive(bytes, sha.as_bytes(), asset.size, asset_sha.as_bytes()) {
-        return Err("report shard length or digest differs from release asset metadata".into());
-    }
+    let (asset_id, bytes, sha) = archive_descriptor(&shard.archive, asset)?;
     send(
         output,
-        json!({"archive_asset": asset.id, "unpack": {
+        json!({"archive_asset": asset_id, "unpack": {
             "sha256": sha, "bytes": bytes, "manifest_path": MANIFEST,
             "manifest_max_bytes": MAX_METADATA,
         }}),
@@ -3834,5 +3924,79 @@ mod admission_tests {
         ));
         shard.asset = "Tool-report".into();
         assert_eq!(shard_upload(&table, &shard, "another-owner"), absent);
+    }
+
+    #[test]
+    fn archive_checks_numeric_bytes_then_digest_type_then_release_decoder() {
+        let raw = UploadMap::new();
+        let check = |value| {
+            let fields: JsonFields = serde_json::from_value(value).unwrap();
+            archive_descriptor(&fields, &raw).unwrap_err().to_string()
+        };
+        for value in [Value::Null, json!(-1), json!(1.0), json!("17"), json!(true)] {
+            assert_eq!(
+                check(json!({"bytes":value,"sha256":false})),
+                "invalid report shard length"
+            );
+        }
+        assert_eq!(check(json!({"bytes":0})), "invalid report shard digest");
+        assert_eq!(
+            check(json!({"bytes":1,"sha256":null})),
+            "invalid report shard digest"
+        );
+        assert_eq!(
+            check(json!({"bytes":1,"sha256":""})),
+            raw.deserialize_upload().err().unwrap().to_string()
+        );
+    }
+
+    #[test]
+    fn archive_rejects_oversize_as_metadata_and_undersize_as_difference() {
+        let sha = "a".repeat(64);
+        let fields: JsonFields = serde_json::from_value(json!({"bytes":17,"sha256":sha})).unwrap();
+        for (n, msg) in [
+            (18, "invalid report release asset metadata"),
+            (0, "invalid report release asset metadata"),
+            (
+                16,
+                "report shard length or digest differs from release asset metadata",
+            ),
+        ] {
+            let raw: UploadMap = serde_json::from_value(
+                json!({"id":7,"size":n,"state":"uploaded","digest":format!("sha256:{sha}")}),
+            )
+            .unwrap();
+            assert_eq!(
+                archive_descriptor(&fields, &raw).unwrap_err().to_string(),
+                msg
+            );
+        }
+    }
+
+    #[test]
+    fn archive_requires_the_same_lowercase_digest_and_borrows_the_index_text() {
+        let sha = "a".repeat(64);
+        let raw: UploadMap = serde_json::from_value(
+            json!({"id":7,"size":u64::MAX,"state":"uploaded","digest":format!("sha256:{sha}")}),
+        )
+        .unwrap();
+        for other in [
+            "b".repeat(64),
+            "a".repeat(63),
+            "A".repeat(64),
+            format!("sha256:{sha}"),
+        ] {
+            let fields: JsonFields =
+                serde_json::from_value(json!({"bytes":u64::MAX,"sha256":other})).unwrap();
+            assert_eq!(
+                archive_descriptor(&fields, &raw).unwrap_err().to_string(),
+                "report shard length or digest differs from release asset metadata"
+            );
+        }
+        let fields: JsonFields =
+            serde_json::from_value(json!({"bytes":u64::MAX,"sha256":sha})).unwrap();
+        let (id, n, text) = archive_descriptor(&fields, &raw).unwrap();
+        assert_eq!((id, n, text), (7, u64::MAX, sha.as_str()));
+        assert!(std::ptr::eq(text, fields["sha256"].as_str().unwrap()));
     }
 }
