@@ -33,14 +33,15 @@ fn usable_origin(expected: &[u8], actual: &[u8], complete: bool, members: usize)
     complete && members > 0 && equal_bytes(expected, actual)
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(chosen => ensures
-    physical.is_some() ==> chosen == physical,
-    physical.is_none() ==> chosen == cached
+#[cfg_attr(verus_keep_ghost,verus_spec(chosen =>
+    requires cached.requires(()),
+    ensures physical.is_some() ==> chosen == physical,
+        physical.is_none() ==> cached.ensures((),chosen),
 ))]
-fn prefer_physical<T>(physical: Option<T>, cached: Option<T>) -> Option<T> {
+fn prefer_physical<T>(physical: Option<T>, cached: impl FnOnce() -> Option<T>) -> Option<T> {
     match physical {
         Some(output) => Some(output),
-        None => cached,
+        None => cached(),
     }
 }
 
@@ -1353,6 +1354,718 @@ where
     receipt_rows(claims, table, record)
 }
 
+// Both physical lookups stop at the first complete alternative in the
+// native BTreeMap order. No later row (including malformed input) is read.
+#[cfg(verus_keep_ghost)]
+verus! {
+    #[verifier::prophetic]
+    spec fn first_output<K,T,F:Fn(K)->Option<T>>(
+        rows:Seq<K>, check:F, out:Option<T>,
+    ) -> bool decreases rows.len() {
+        if rows.len()==0 {out is None}
+        else {
+            (out is Some && check.ensures((rows[0],),out))
+            || (check.ensures((rows[0],),None) && first_output(rows.drop_first(),check,out))
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|k:I::Item| #[trigger] check.requires((k,)),
+    ensures first_output(rows.remaining(),check,out),
+))]
+fn first_candidate<I: ReceiptStream, T, F: Fn(I::Item) -> Option<T>>(
+    rows: I,
+    check: F,
+) -> Option<T> {
+    let mut it = rows;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant forall|k:I::Item| #[trigger] check.requires((k,)),
+            forall|v:Option<T>| #[trigger] first_output(it.remaining(),check,v)
+                ==> first_output(rows.remaining(),check,v),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Seq<I::Item>> = verus_exec_expr!(Ghost(it.remaining()));
+        let Some(item) = it.take_row() else {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(first_output(before@,check,None));}
+            return None;
+        };
+        let found = check(item);
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(check.ensures((before@[0],),found));}
+        if found.is_some() {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(first_output(before@,check,found));}
+            return found;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|v:Option<T>| #[trigger] first_output(it.remaining(),check,v)
+                implies first_output(rows.remaining(),check,v) by {
+                assert(first_output(before@,check,v));
+            }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures out == if expected@ == actual@ && complete && members>0 {Some(digest)} else {None},
+))]
+fn physical_digest<'a>(
+    expected: &[u8],
+    actual: &[u8],
+    complete: bool,
+    members: usize,
+    digest: &'a String,
+) -> Option<&'a String> {
+    if usable_origin(expected, actual, complete, members) {
+        Some(digest)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires insert.requires(()),
+    ensures !known ==> out == Err("invalid compiler dependency"),
+        known ==> exists|r:(T,bool)| #[trigger] insert.ensures((),r) &&
+            out == if r.1 {Ok(r.0)} else {Err("invalid compiler dependency")},
+))]
+fn dependency<T>(known: bool, insert: impl FnOnce() -> (T, bool)) -> Result<T, &'static str> {
+    if !known {
+        return Err("invalid compiler dependency");
+    }
+    let (seen, new) = insert();
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(insert.ensures((),(seen,new)));}
+    if !new {
+        return Err("invalid compiler dependency");
+    }
+    Ok(seen)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    trait SelectionQueue: ReceiptStream {
+        fn append_key(&mut self,key:Self::Item)
+            ensures final(self).remaining()==old(self).remaining().push(key);
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait SelectionQueue: ReceiptStream {
+    fn append_key(&mut self, key: Self::Item);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(
+    ensures final(queue).remaining() == if degree==0 {
+        old(queue).remaining().push(key)
+    } else {old(queue).remaining()},
+))]
+fn enqueue_ready<Q: SelectionQueue>(queue: &mut Q, degree: usize, key: Q::Item) {
+    if degree == 0 {
+        queue.append_key(key);
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures if *old(count)==0 {out==Err("unknown dependent") &&
+        *final(count)==0 && final(queue).remaining()==old(queue).remaining()}
+    else {out==Ok(()) && *final(count)+1==*old(count) &&
+        final(queue).remaining()==if *old(count)==1 {
+            old(queue).remaining().push(child)
+        } else {old(queue).remaining()}},
+))]
+fn release_child<Q: SelectionQueue>(
+    count: &mut usize,
+    queue: &mut Q,
+    child: Q::Item,
+) -> Result<(), &'static str> {
+    *count = count.checked_sub(1).ok_or("unknown dependent")?;
+    enqueue_ready(queue, *count, child);
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires resolve.requires((state,)),
+    ensures if known && !duplicate && matched==needed {resolve.ensures((state,),out)}
+        else {out==Ok(state)},
+))]
+fn select_ready<T, E>(
+    state: T,
+    known: bool,
+    duplicate: bool,
+    matched: usize,
+    needed: usize,
+    resolve: impl FnOnce(T) -> Result<T, E>,
+) -> Result<T, E> {
+    if ready(known, duplicate, matched, needed) {
+        resolve(state)
+    } else {
+        Ok(state)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires v3.requires(()),
+    ensures if context {v3.ensures((),out)}
+        else {out matches Ok(s) && s@==key@},
+))]
+fn selected_id<E>(
+    context: bool,
+    key: &str,
+    v3: impl FnOnce() -> Result<String, E>,
+) -> Result<String, E> {
+    if context { v3() } else { Ok(key.to_owned()) }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|v:V| #[trigger] insert.requires((state,v)),
+    ensures match item { None=>out==state,Some(v)=>insert.ensures((state,v),out) },
+))]
+fn include_found<T, V>(state: T, item: Option<V>, insert: impl FnOnce(T, V) -> T) -> T {
+    match item {
+        Some(v) => insert(state, v),
+        None => state,
+    }
+}
+
+// Replay the FIFO, including misses: a visited unit can release children
+// even if it had no available output. Only an exhausted queue after exactly
+// one visit per planned unit completes selection.
+#[cfg(verus_keep_ghost)]
+verus! {
+    #[verifier::prophetic]
+    spec fn selection_steps<Q:ReceiptStream,T,E,F:Fn(T,Q,Q::Item)->Result<(T,Q),E>,C:FnOnce()->E>(
+        pending:Seq<Q::Item>, state:T, left:nat, step:F, cycle:C, result:Result<T,E>,
+    )->bool decreases left {
+        if pending.len()==0 || left==0 {
+            if pending.len()==0 && left==0 {result==Ok(state)}
+            else {result matches Err(e) && cycle.ensures((),e)}
+        } else {
+            exists|q:Q,r:Result<(T,Q),E>| q.remaining()==pending.drop_first()
+                && #[trigger] step.ensures((state,q,pending[0]),r)
+                && match r {
+                    Err(e)=>result==Err(e),
+                    Ok((next,queue))=>selection_steps(queue.remaining(),next,(left-1) as nat,step,cycle,result),
+                }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires cycle.requires(()),
+        forall|s:T,q:Q,k:Q::Item| #[trigger] step.requires((s,q,k)),
+    ensures selection_steps(initial.remaining(),start,count as nat,step,cycle,out),
+))]
+fn selection_order<Q: ReceiptStream, T, E, F, C>(
+    initial: Q,
+    start: T,
+    count: usize,
+    step: F,
+    cycle: C,
+) -> Result<T, E>
+where
+    F: Fn(T, Q, Q::Item) -> Result<(T, Q), E>,
+    C: FnOnce() -> E,
+{
+    let mut queue = initial;
+    let mut state = start;
+    let mut visited = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant visited<=count, cycle.requires(()),
+            forall|s:T,q:Q,k:Q::Item| #[trigger] step.requires((s,q,k)),
+            forall|r:Result<T,E>| #[trigger] selection_steps(queue.remaining(),state,
+                (count-visited) as nat,step,cycle,r)
+                ==> selection_steps(initial.remaining(),start,count as nat,step,cycle,r),
+        decreases count-visited,
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Seq<Q::Item>> = verus_exec_expr!(Ghost(queue.remaining()));
+        let key = queue.take_row();
+        if key.is_none() || visited == count {
+            let result = if key.is_none() && visited == count {
+                Ok(state)
+            } else {
+                Err(cycle())
+            };
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(selection_steps(before@,state,(count-visited) as nat,step,cycle,result));}
+            return result;
+        }
+        let result = step(state, queue, key.unwrap());
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(step.ensures((state,queue,before@[0]),result));
+            match &result {
+                Err(e)=>{assert(selection_steps(before@,state,(count-visited) as nat,step,cycle,Err(*e)));},
+                Ok((next,q))=>{
+                    assert forall|r:Result<T,E>| #[trigger] selection_steps(q.remaining(),*next,
+                        (count-visited-1) as nat,step,cycle,r)
+                        implies selection_steps(initial.remaining(),start,count as nat,step,cycle,r) by {
+                        assert(selection_steps(before@,state,(count-visited) as nat,step,cycle,r));
+                    }
+                }
+            }
+        }
+        let (next, rest) = result?;
+        state = next;
+        queue = rest;
+        visited += 1;
+    }
+}
+
+// Only partial assembly can skip a group. Missing owners are always
+// resolved through seeds, including during a partial pass.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires seed.requires(()),
+        forall|k:&K| #[trigger] selected.requires((k,)),
+        forall|k:&K| #[trigger] missing.requires((k,)),
+    ensures match owner {
+        None=>exists|r:Result<D,E>| #[trigger] seed.ensures((),r) &&
+            match r {Ok(d)=>out==Ok(Some(d)), Err(e)=>out==Err(e)},
+        Some(key)=>exists|r:Option<D>| #[trigger] selected.ensures((key,),r) &&
+            match r {
+                Some(d)=>out==Ok(Some(d)),
+                None=>if partial {out==Ok(None)} else {out matches Err(e) && missing.ensures((key,),e)},
+            },
+    },
+))]
+fn assembly_digest<K, D, E>(
+    owner: Option<&K>,
+    partial: bool,
+    selected: impl FnOnce(&K) -> Option<D>,
+    seed: impl FnOnce() -> Result<D, E>,
+    missing: impl FnOnce(&K) -> E,
+) -> Result<Option<D>, E> {
+    let Some(key) = owner else {
+        let r = seed();
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(seed.ensures((),r));}
+        return Ok(Some(r?));
+    };
+    let found = selected(key);
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(selected.ensures((key,),found));}
+    match found {
+        Some(d) => Ok(Some(d)),
+        None if partial => Ok(None),
+        None => Err(missing(key)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures out == if duplicate {Err(message)} else {Ok(())},
+))]
+fn unique_member(duplicate: bool, message: &'static str) -> Result<(), &'static str> {
+    if duplicate { Err(message) } else { Ok(()) }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    #[verifier::prophetic]
+    spec fn group_steps<'a,T,E,F:Fn(T,&'a str)->Result<Option<T>,E>>(
+        names:Seq<&'a str>,state:T,step:F,out:Result<Option<T>,E>
+    )->bool decreases names.len(){
+        if names.len()==0 {out==Ok(Some(state))}
+        else {
+            exists|r:Result<Option<T>,E>| #[trigger] step.ensures((state,names[0]),r) &&
+                match r {
+                    Ok(Some(next))=>group_steps(names.drop_first(),next,step,out),
+                    _=>out==r,
+                }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires forall|state:T,name:&str| #[trigger] step.requires((state,name)),
+    ensures group_steps(names@,initial,step,out),
+))]
+fn group_inputs<'a, T, E, F>(names: &[&'a str], initial: T, step: F) -> Result<Option<T>, E>
+where
+    F: Fn(T, &'a str) -> Result<Option<T>, E>,
+{
+    let mut i = 0;
+    let mut state = initial;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(names@.skip(0)==names@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=names.len(),
+            forall|s:T,name:&str| #[trigger] step.requires((s,name)),
+            forall|r:Result<Option<T>,E>| #[trigger] group_steps(names@.skip(i as int),state,step,r)
+                ==> group_steps(names@,initial,step,r),
+        decreases names.len()-i,
+    ))]
+    while i < names.len() {
+        let r = step(state, names[i]);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(names@.skip(i as int)[0]==names@[i as int]);
+            assert(names@.skip(i as int).drop_first()==names@.skip(i+1));
+            assert(step.ensures((state,names@[i as int]),r));
+            match &r {
+                Ok(Some(next))=>{
+                    assert forall|v:Result<Option<T>,E>| #[trigger] group_steps(names@.skip(i+1),*next,step,v)
+                        implies group_steps(names@,initial,step,v) by {
+                        assert(group_steps(names@.skip(i as int),state,step,v));
+                    }
+                },
+                _=>{assert(group_steps(names@.skip(i as int),state,step,r));}
+            }
+        }
+        let Some(next) = r? else {
+            return Ok(None);
+        };
+        state = next;
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(group_steps(names@.skip(i as int),state,step,Ok(Some(state))));}
+    Ok(Some(state))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires inputs.requires(()), forall|s:T| #[trigger] bind.requires((s,)),
+    ensures match inherited {
+        Some(row)=>out==Ok(Some(row)),
+        None=>exists|r:Result<Option<T>,E>| #[trigger] inputs.ensures((),r) &&
+            match r {
+                Err(e)=>out==Err(e),
+                Ok(None)=>out==Ok(None),
+                Ok(Some(s))=>match out {
+                    Ok(Some(row))=>bind.ensures((s,),Ok(row)),
+                    Err(e)=>bind.ensures((s,),Err(e)),
+                    _=>false,
+                },
+            },
+    },
+))]
+fn assembly_group<V, T, E>(
+    inherited: Option<V>,
+    inputs: impl FnOnce() -> Result<Option<T>, E>,
+    bind: impl FnOnce(T) -> Result<V, E>,
+) -> Result<Option<V>, E> {
+    if let Some(row) = inherited {
+        return Ok(Some(row));
+    }
+    let r = inputs();
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(inputs.ensures((),r));}
+    let Some(s) = r? else {
+        return Ok(None);
+    };
+    Ok(Some(bind(s)?))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|d:D| #[trigger] insert.requires((inputs,d)),
+        duplicate.requires(()),
+    ensures match digest {
+        None=>out==Ok(None),
+        Some(d)=>exists|r:(T,bool)| #[trigger] insert.ensures((inputs,d),r) &&
+            if r.1 {out matches Err(e) && duplicate.ensures((),e)} else {out==Ok(Some(r.0))},
+    },
+))]
+fn assembly_input<T, D, E>(
+    inputs: T,
+    digest: Option<D>,
+    insert: impl FnOnce(T, D) -> (T, bool),
+    duplicate: impl FnOnce() -> E,
+) -> Result<Option<T>, E> {
+    let Some(d) = digest else {
+        return Ok(None);
+    };
+    let (rows, exists) = insert(inputs, d);
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(insert.ensures((inputs,d),(rows,exists)));}
+    if exists {
+        return Err(duplicate());
+    }
+    Ok(Some(rows))
+}
+
+// Do not interpret a physical size until both selected address fields match.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|v:&T| #[trigger] id.requires((v,)),
+        forall|v:&T| #[trigger] digest.requires((v,)), size.requires(()),
+    ensures match selected {
+        None=>out==Ok(None),
+        Some(v)=> (id.ensures((v,),false) && out==Ok(None)) ||
+            (id.ensures((v,),true) && (
+                (digest.ensures((v,),false) && out==Ok(None)) ||
+                (digest.ensures((v,),true) && match out {
+                    Ok(Some(n))=>size.ensures((),Some(n)),
+                    Err(e)=>e=="invalid origin size" && size.ensures((),None),
+                    _=>false,
+                }))),
+    },
+))]
+fn matching_size<T>(
+    selected: Option<&T>,
+    id: impl FnOnce(&T) -> bool,
+    digest: impl FnOnce(&T) -> bool,
+    size: impl FnOnce() -> Option<u64>,
+) -> Result<Option<u64>, &'static str> {
+    let Some(v) = selected else {
+        return Ok(None);
+    };
+    if !id(v) || !digest(v) {
+        return Ok(None);
+    }
+    Ok(Some(size().ok_or("invalid origin size")?))
+}
+
+// Candidates have already been stably sorted by asset and version within
+// a single size. Only contributing rows may enter this size's prefix.
+#[cfg(verus_keep_ghost)]
+verus! {
+    #[verifier::prophetic]
+    spec fn cover_steps<'a,'b,V,E,F:Fn(&'a V)->Result<Vec<&'a str>,E>>(
+        parts:Seq<&'a V>, missing:Set<&'b str>, kept:Seq<&'a V>, names:F,
+        result:Result<Option<Vec<&'a V>>,E>,
+    )->bool decreases parts.len() {
+        if parts.len()==0 {
+            if missing.len()==0 {result matches Ok(Some(rows)) && rows@==kept}
+            else {result==Ok(None)}
+        } else {
+            exists|r:Result<Vec<&str>,E>| #[trigger] names.ensures((parts[0],),r) &&
+                match r {
+                    Err(e)=>result==Err(e),
+                    Ok(xs)=>{
+                        let after=remove_prefix(missing,xs@,xs@.len());
+                        let next=if after.len()<missing.len() {kept.push(parts[0])} else {kept};
+                        if after.len()==0 {result matches Ok(Some(rows)) && rows@==next}
+                        else {cover_steps(parts.drop_first(),after,next,names,result)}
+                    },
+                }
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|p:&V| #[trigger] names.requires((p,)),
+    ensures cover_steps(parts@,initial@,Seq::empty(),names,out),
+))]
+fn cover_one_size<'a, V: ReceiptFields, E, F: Fn(&'a V) -> Result<Vec<&'a str>, E>>(
+    parts: &[&'a V],
+    initial: Members<'_>,
+    names: F,
+) -> Result<Option<Vec<&'a V>>, E> {
+    let mut missing = initial;
+    let mut kept = Vec::new();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(parts@.skip(0)==parts@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=parts.len(),forall|p:&V| #[trigger] names.requires((p,)),
+            forall|out:Result<Option<Vec<&V>>,E>|
+                #[trigger] cover_steps(parts@.skip(i as int),missing@,kept@,names,out)
+                    ==> cover_steps(parts@,initial@,Seq::empty(),names,out),
+        decreases parts.len()-i,
+    ))]
+    while i < parts.len() {
+        let part = parts[i];
+        let prior = V::member_count(&missing);
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<(Set<&str>, Seq<&V>)> = verus_exec_expr!(Ghost((missing@,kept@)));
+        let r = names(part);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(parts@.skip(i as int)[0]==part);
+            assert(parts@.skip(i as int).drop_first()==parts@.skip(i+1));
+            assert(names.ensures((part,),r));
+            if let Err(e)=&r {
+                assert(cover_steps(parts@.skip(i as int),before@.0,before@.1,names,Err(*e)));
+            }
+        }
+        let members = r?;
+        remove_members::<V>(&mut missing, &members);
+        let left = V::member_count(&missing);
+        if contributes(prior, left) {
+            kept.push(part);
+        }
+        if left == 0 {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(cover_steps(parts@.skip(i as int),before@.0,before@.1,names,Ok(Some(kept))));}
+            return Ok(Some(kept));
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|out:Result<Option<Vec<&V>>,E>|
+                #[trigger] cover_steps(parts@.skip(i+1),missing@,kept@,names,out)
+                implies cover_steps(parts@,initial@,Seq::empty(),names,out) by {
+                    assert(cover_steps(parts@.skip(i as int),before@.0,before@.1,names,out));
+                }
+        }
+        i += 1;
+    }
+    let result = if V::member_count(&missing) == 0 {
+        Ok(Some(kept))
+    } else {
+        Ok(None)
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(cover_steps(parts@.skip(i as int),missing@,kept@,names,result));}
+    result
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires cache.requires((row,)),forall|v:T| #[trigger] physical.requires((row,v)),
+    ensures match hit {
+        Some(Ok(v))=>out matches Ok(r) && physical.ensures((row,v),r),
+        Some(Err(e))=>out==Err(e),
+        None=>cache.ensures((row,),out),
+    },
+))]
+fn completed_row<T, V, E>(
+    row: V,
+    hit: Option<Result<T, E>>,
+    physical: impl FnOnce(V, T) -> V,
+    cache: impl FnOnce(V) -> Result<V, E>,
+) -> Result<V, E> {
+    match hit {
+        Some(r) => Ok(physical(row, r?)),
+        None => cache(row),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    ensures out==match cover {
+        Ok(None)=>None,Ok(Some(rows))=>Some(Ok((size,rows))),Err(e)=>Some(Err(e)),
+    },
+))]
+fn cover_candidate<T, E>(size: u64, cover: Result<Option<T>, E>) -> Option<Result<(u64, T), E>> {
+    match cover {
+        Ok(None) => None,
+        Ok(Some(rows)) => Some(Ok((size, rows))),
+        Err(e) => Some(Err(e)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|v:T| #[trigger] read.requires((v,)),
+    ensures match alternatives {None=>out is None, Some(v)=>read.ensures((v,),out)},
+))]
+fn search_alternatives<T, V>(
+    alternatives: Option<T>,
+    read: impl FnOnce(T) -> Option<V>,
+) -> Option<V> {
+    match alternatives {
+        Some(v) => read(v),
+        None => None,
+    }
+}
+
+// Preserve the command's first failure. In particular the assignment is
+// read only after receipt validation, and checkout is checked before stdout.
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires read.requires(()),
+        forall|v:&V| #[trigger] batch.requires((v,)),
+        forall|v:&V| #[trigger] partial.requires((v,)),
+    ensures exists|r:Result<V,E>| #[trigger] read.ensures((),r) &&
+        match r {
+            Err(e)=>out==Err(e),
+            Ok(v)=>if assigned {batch.ensures((&v,),out)} else {partial.ensures((&v,),out)},
+        },
+))]
+fn check_results<V, E>(
+    assigned: bool,
+    read: impl FnOnce() -> Result<V, E>,
+    batch: impl FnOnce(&V) -> Result<(), E>,
+    partial: impl FnOnce(&V) -> Result<(), E>,
+) -> Result<(), E> {
+    let r = read();
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(read.ensures((),r));}
+    let request = r?;
+    if assigned {
+        batch(&request)
+    } else {
+        partial(&request)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires forall|p:&V| #[trigger] validate.requires((p,)),
+        forall|p:&V,path:A,rows:V| #[trigger] restore.requires((p,path,rows)),
+    ensures exists|r:Result<V,E>| #[trigger] validate.ensures((plan,),r) &&
+        match r {
+            Err(e)=>out==Err(e),
+            Ok(rows)=>match assignment {
+                None=>out==Ok(rows),
+                Some(a)=>restore.ensures((plan,a,rows),out),
+            },
+        },
+))]
+fn receipt_request<V, E, A>(
+    plan: &V,
+    assignment: Option<A>,
+    validate: impl FnOnce(&V) -> Result<V, E>,
+    restore: impl FnOnce(&V, A, V) -> Result<V, E>,
+) -> Result<V, E> {
+    let r = validate(plan);
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(validate.ensures((plan,),r));}
+    let rows = r?;
+    match assignment {
+        Some(path) => restore(plan, path, rows),
+        None => Ok(rows),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out =>
+    requires load.requires(()),
+        forall|p:&V| #[trigger] request.requires((p,)),
+        forall|s:&String| #[trigger] checkout.requires((s,)),
+        forall|rows:&V| #[trigger] write.requires((rows,)),
+    ensures exists|r:Result<(String,V),E>| #[trigger] load.ensures((),r) &&
+        match r {
+            Err(e)=>out==Err(e),
+            Ok((source,plan))=>exists|v:Result<V,E>| #[trigger] request.ensures((&plan,),v) &&
+                match v {
+                    Err(e)=>out==Err(e),
+                    Ok(rows)=>(checkout.ensures((&source,),Ok(())) && write.ensures((&rows,),out))
+                        || (out is Err && checkout.ensures((&source,),out)),
+                },
+        },
+))]
+fn check_then_write<V, E>(
+    load: impl FnOnce() -> Result<(String, V), E>,
+    request: impl FnOnce(&V) -> Result<V, E>,
+    checkout: impl FnOnce(&String) -> Result<(), E>,
+    write: impl FnOnce(&V) -> Result<(), E>,
+) -> Result<(), E> {
+    let r = load();
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(load.ensures((),r));}
+    let (source, plan) = r?;
+    let v = request(&plan);
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(request.ensures((&plan,),v));}
+    let rows = v?;
+    checkout(&source)?;
+    write(&rows)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code =>
+    requires forall|e:E| #[trigger] report.requires((e,)),
+    ensures match result {Ok(())=>code==success,Err(e)=>code==failure && report.ensures((e,),())},
+))]
+fn receipt_exit<T, E>(result: Result<(), E>, success: T, failure: T, report: impl FnOnce(E)) -> T {
+    match result {
+        Ok(()) => success,
+        Err(e) => {
+            report(e);
+            failure
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -1374,6 +2087,37 @@ pub(crate) mod runtime {
         // verus-boundary dfe58735f3c9e4794e5fe39991f34d163363dacff969fff84a51802becb56adb Insert one JSON string under the given key in the native serde owner map.
         fn point(&mut self, name: &str, address: &str) {
             self.insert(name.to_owned(), json!(address));
+        }
+    }
+
+    impl<T> SelectionQueue for VecDeque<T> {
+        // verus-boundary e2b47f6aed8f2d0a1d9cc791ae61a6429046a140ab7a1a46ddf7e0090975bd4f Append a borrowed unit key to the back of the native FIFO for enqueue_ready.
+        fn append_key(&mut self, key: T) {
+            self.push_back(key);
+        }
+    }
+
+    impl<T> ReceiptStream for VecDeque<T> {
+        type Item = T;
+        // verus-boundary 315b7f43bbca1218640676333b6c9dc91f4b779640fde8534558d5d5e4e3701c Pop one head from the same native FIFO for selection_order.
+        fn take_row(&mut self) -> Option<Self::Item> {
+            self.pop_front()
+        }
+    }
+
+    impl<'a, K, V> ReceiptStream for std::collections::btree_map::IterMut<'a, K, V> {
+        type Item = (&'a K, &'a mut V);
+        // verus-boundary a76ba2d85a92bc15eb4e69242c79c6fcd35c44a6aab88e8c6f2fde32aa063508 Expose the next native ordered size entry for stable sorting of that candidate list.
+        fn take_row(&mut self) -> Option<Self::Item> {
+            self.next()
+        }
+    }
+
+    impl<'a, K, V> ReceiptStream for std::collections::btree_map::Iter<'a, K, V> {
+        type Item = (&'a K, &'a V);
+        // verus-boundary a76ba2d85a92bc15eb4e69242c79c6fcd35c44a6aab88e8c6f2fde32aa063508 Borrow the next selected address or physical output in native map order.
+        fn take_row(&mut self) -> Option<Self::Item> {
+            self.next()
         }
     }
 
@@ -1493,78 +2237,118 @@ pub(crate) mod runtime {
                 .or_default()
                 .extend(members);
         }
+        // verus-boundary 4f44b05843e68740a40185f5140894bc1c8da628cb3e18d08d61f13bbb0f6b94 Supply the unit and ID lookups and ordered member sets to first_candidate, contains_all and physical_digest.
         fn select<'a>(&'a self, key: &str, id: &str, members: &[&str]) -> Option<&'a String> {
-            let (actual, outputs) = self.0.get(key)?.get_key_value(id)?;
-            outputs.iter().find_map(|((digest, _), present)| {
-                usable_origin(
-                    id.as_bytes(),
-                    actual.as_bytes(),
-                    contains_all(members, |m| present.contains(m)),
-                    members.len(),
-                )
-                .then_some(digest)
+            let candidates = self.0.get(key).and_then(|by_id| by_id.get_key_value(id));
+            search_alternatives(candidates, |(actual, outputs)| {
+                first_candidate(outputs.iter(), |((digest, _), present)| {
+                    physical_digest(
+                        id.as_bytes(),
+                        actual.as_bytes(),
+                        contains_all(members, |m| present.contains(m)),
+                        members.len(),
+                        digest,
+                    )
+                })
             })
         }
     }
+    type Queue<'a> = VecDeque<&'a str>;
+    type Counts<'a> = BTreeMap<&'a str, usize>;
+    type Reverse<'a> = BTreeMap<&'a str, Vec<&'a str>>;
+
+    // verus-boundary fd8a23876688b6b101bbc9a1d6bf3260841df407e93f5b093c830fb8f57c2f5c Supply serde dependencies and native set and reverse-map operations to receipt_rows, collect_inputs, dependency and enqueue_ready.
+    fn index_dependencies(units: &Rows) -> Result<(Counts<'_>, Reverse<'_>, Queue<'_>)> {
+        receipt_rows(
+            units.iter(),
+            (Counts::new(), Reverse::new(), Queue::new()),
+            |(mut remaining, reverse, mut queue), (key, unit)| {
+                let deps = strings(&unit["deps"])?;
+                let (_, reverse) = collect_inputs(
+                    &deps,
+                    (BTreeSet::new(), reverse),
+                    |(mut unique, mut reverse), dep| -> Result<_> {
+                        let unique = dependency(units.contains_key(dep), || {
+                            let new = unique.insert(dep);
+                            (unique, new)
+                        })?;
+                        reverse.entry(dep).or_default().push(key.as_str());
+                        Ok((unique, reverse))
+                    },
+                )?;
+                enqueue_ready(&mut queue, deps.len(), key.as_str());
+                remaining.insert(key.as_str(), deps.len());
+                Ok((remaining, reverse, queue))
+            },
+        )
+    }
+
+    // verus-boundary 22007c2c18f08ed9f6e6c6cb109b647f3af99409a4ec6571a3a887a98284cbeb Sort borrowed dependencies, encode parent triples, fingerprint the v3 wire and supply native map access to select_ready, selected_id, prefer_physical and include_found.
+    fn select_unit(
+        units: &Rows,
+        key: &str,
+        selected: Selected,
+        cache: &Inventory,
+        physical: &Physical,
+    ) -> Result<Selected> {
+        let unit = &units[key];
+        let mut deps = strings(&unit["deps"])?;
+        deps.sort_unstable();
+        let parents = collect_inputs(&deps, Vec::new(), |parents, d| -> Result<_> {
+            Ok(include_found(
+                parents,
+                selected.get(d),
+                |mut rows, (id, digest)| {
+                    rows.push(json!([d, id, digest]));
+                    rows
+                },
+            ))
+        })?;
+        let duplicate = selected.contains_key(key);
+        select_ready(
+            selected,
+            units.contains_key(key),
+            duplicate,
+            parents.len(),
+            deps.len(),
+            |selected| {
+                let id = selected_id(unit.get("context").is_some(), key, || {
+                    fingerprint(&json!(["lean-compiler-checkpoint-v3", key, parents]))
+                })?;
+                let members = strings(&unit["members"])?;
+                let sha = prefer_physical(physical.select(key, &id, &members), || cache.get(&id));
+                Ok(include_found(selected, sha, |mut rows, sha| {
+                    rows.insert(key.to_owned(), (id, sha.clone()));
+                    rows
+                }))
+            },
+        )
+    }
+
+    // verus-boundary 3c192f6687f018786d50350ca8c618ef07915a57362b4f0f928eeb5fb692cf79 Lend serde units, ordered successor slices and mutable native degree slots to selection_order, collect_inputs and release_child.
     pub fn select(plan: &Value, cache: &Inventory, physical: &Physical) -> Result<Selected> {
         let units = units(plan)?;
-        let mut remaining = BTreeMap::new();
-        let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        let mut queue = VecDeque::new();
-        for (key, unit) in units {
-            let deps = strings(&unit["deps"])?;
-            let mut unique = BTreeSet::new();
-            for dep in &deps {
-                if !units.contains_key(*dep) || !unique.insert(*dep) {
-                    return Err("invalid compiler dependency".into());
-                }
-                reverse.entry(*dep).or_default().push(key);
-            }
-            if deps.is_empty() {
-                queue.push_back(key.as_str());
-            }
-            remaining.insert(key.as_str(), deps.len());
-        }
-        let mut selected = Selected::new();
-        let mut visited = 0;
-        while let Some(key) = queue.pop_front() {
-            visited += 1;
-            let unit = &units[key];
-            let mut deps = strings(&unit["deps"])?;
-            deps.sort_unstable();
-            let parents: Vec<_> = deps
-                .iter()
-                .filter_map(|d| selected.get(*d).map(|(id, digest)| json!([d, id, digest])))
-                .collect();
-            if ready(
-                units.contains_key(key),
-                selected.contains_key(key),
-                parents.len(),
-                deps.len(),
-            ) {
-                let id = if unit.get("context").is_some() {
-                    fingerprint(&json!(["lean-compiler-checkpoint-v3", key, parents]))?
-                } else {
-                    key.to_owned()
-                };
-                let members = strings(&unit["members"])?;
-                if let Some(sha) =
-                    prefer_physical(physical.select(key, &id, &members), cache.get(&id))
-                {
-                    selected.insert(key.to_owned(), (id, sha.clone()));
-                }
-            }
-            for child in reverse.get(key).into_iter().flatten() {
-                let count = remaining.get_mut(child).ok_or("unknown dependent")?;
-                *count -= 1;
-                if *count == 0 {
-                    queue.push_back(child);
-                }
-            }
-        }
-        if visited != units.len() {
-            return Err("compiler dependency cycle".into());
-        }
+        let (remaining, reverse, queue) = index_dependencies(units)?;
+        let (selected, _) = selection_order(
+            queue,
+            (Selected::new(), remaining),
+            units.len(),
+            |(selected, remaining), queue, key| -> Result<_> {
+                let selected = select_unit(units, key, selected, cache, physical)?;
+                let children = reverse.get(key).map(Vec::as_slice).unwrap_or_default();
+                let (remaining, queue) = collect_inputs(
+                    children,
+                    (remaining, queue),
+                    |(mut remaining, mut queue), child| -> Result<_> {
+                        let count = remaining.get_mut(child).ok_or("unknown dependent")?;
+                        release_child(count, &mut queue, child)?;
+                        Ok((remaining, queue))
+                    },
+                )?;
+                Ok(((selected, remaining), queue))
+            },
+            || "compiler dependency cycle".into(),
+        )?;
         Ok(selected)
     }
 
@@ -1584,46 +2368,70 @@ pub(crate) mod runtime {
         row["assembly"] = json!(assembly);
         Ok(())
     }
+    // verus-boundary 35dd48324b0c14acf9957e510ade31adc91e4ec10dd6394c8b66fc3dfa52fc90 Forward the original serde plan and selected map to assembly_rows in full mode without changing its result.
     pub fn assembled(plan: &Value, selected: &Selected) -> Result<Value> {
         assembly_rows(plan, selected, false)
     }
+    // verus-boundary cb8ceaf02f8706cddcfcf75f0b9e596c43a6b7821c97a30f64e7988cc1185387 Supply serde inherited rows, owner and digest map access, seed decoding and fingerprint binding to assembly_group, group_inputs, assembly_digest and assembly_input.
     pub(crate) fn assembly_rows(plan: &Value, selected: &Selected, partial: bool) -> Result<Value> {
-        let mut owners = BTreeMap::new();
-        for (key, unit) in units(plan)? {
-            for name in strings(&unit["members"])? {
-                if owners.insert(name, key).is_some() {
-                    return Err("duplicate compiler unit member".into());
-                }
-            }
-        }
-        let mut rows = Map::new();
-        'group: for (group, shard) in plan["shards"]
+        let owners = receipt_rows(
+            units(plan)?.iter(),
+            BTreeMap::new(),
+            |owners, (key, unit)| -> Result<_> {
+                collect_inputs(&strings(&unit["members"])?, owners, |mut owners, name| {
+                    unique_member(
+                        owners.insert(name, key).is_some(),
+                        "duplicate compiler unit member",
+                    )?;
+                    Ok(owners)
+                })
+            },
+        )?;
+        let shards = plan["shards"]
             .as_object()
-            .ok_or("missing compiler shards")?
-        {
-            if let Some(row) = plan["inherited"].get(group) {
-                rows.insert(group.clone(), row.clone());
-                continue;
-            }
-            let mut inputs = BTreeMap::new();
-            for name in strings(&shard["members"])? {
-                let digest = match owners.get(name) {
-                    Some(key) if partial && !selected.contains_key(*key) => continue 'group,
-                    Some(key) => selected
-                        .get(*key)
-                        .ok_or_else(|| format!("missing selected compiler unit {key}"))?
-                        .1
-                        .as_str(),
-                    None => seed(plan, name)?,
-                };
-                if inputs.insert(name, digest).is_some() {
-                    return Err("duplicate assembly member".into());
-                }
-            }
-            let mut row = shard.clone();
-            bind(&mut row, &inputs)?;
-            rows.insert(group.clone(), row);
-        }
+            .ok_or("missing compiler shards")?;
+        let rows = receipt_rows(
+            shards.iter(),
+            Rows::new(),
+            |rows, (group, shard)| -> Result<_> {
+                let row = assembly_group(
+                    plan["inherited"].get(group).cloned(),
+                    || -> Result<_> {
+                        group_inputs(
+                            &strings(&shard["members"])?,
+                            BTreeMap::new(),
+                            |inputs, name| {
+                                let digest = assembly_digest(
+                                    owners.get(name).copied(),
+                                    partial,
+                                    |key| selected.get(key).map(|(_, sha)| sha.as_str()),
+                                    || seed(plan, name),
+                                    |key| format!("missing selected compiler unit {key}").into(),
+                                )?;
+                                assembly_input(
+                                    inputs,
+                                    digest,
+                                    |mut inputs, value| {
+                                        let duplicate = inputs.insert(name, value).is_some();
+                                        (inputs, duplicate)
+                                    },
+                                    || "duplicate assembly member".into(),
+                                )
+                            },
+                        )
+                    },
+                    |inputs| {
+                        let mut row = shard.clone();
+                        bind(&mut row, &inputs)?;
+                        Ok(row)
+                    },
+                )?;
+                Ok(include_found(rows, row, |mut rows, value| {
+                    rows.insert(group.clone(), value);
+                    rows
+                }))
+            },
+        )?;
         Ok(Value::Object(rows))
     }
 
@@ -1943,21 +2751,18 @@ pub(crate) mod runtime {
         )
     }
 
+    // verus-boundary 7fbc14ee33c295c068e48372d144577e0f0759ab5ff32e47ea9b7afa27234a70 Read a request file and supply serde validators, native exit codes and stderr to check_results and receipt_exit.
     pub fn results_command(path: &std::ffi::OsStr, assigned: bool) -> std::process::ExitCode {
-        let run = || -> Result<()> {
-            let request: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-            if assigned {
-                return assigned_results(&request);
-            }
-            checked_results(&request).map(|_| ())
-        };
-        match run() {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{e}");
-                std::process::ExitCode::FAILURE
-            }
-        }
+        use std::process::ExitCode;
+        let result = check_results(
+            assigned,
+            || Ok(serde_json::from_slice(&std::fs::read(path)?)?),
+            assigned_results,
+            |request| checked_results(request).map(|_| ()),
+        );
+        receipt_exit(result, ExitCode::SUCCESS, ExitCode::FAILURE, |e| {
+            eprintln!("{e}")
+        })
     }
 
     // verus-boundary a8a9eced9231c5f5178239865c17d0f99a557df1a2f0ace2089093846bbd2da7 Project serde unit and part fields and materialize JSON rows and cache IDs for completed_receipts, receipt_source, worker_receipt and bind_parents.
@@ -2133,6 +2938,7 @@ pub(crate) mod runtime {
         Ok(json!({"steps":steps,"rows":rows,"owners":owners,"fallbacks":fallbacks}))
     }
 
+    // verus-boundary 636d6f968582c93909d041689c3d5a7f536d14171c717a298e2d32b263b39a59 Supply original plan, receipt and assignment file reads, checkout verification, JSON output and diagnostics to check_then_write, receipt_request and receipt_exit.
     pub fn check_command(
         path: &std::ffi::OsStr,
         receipts: &std::ffi::OsStr,
@@ -2140,102 +2946,116 @@ pub(crate) mod runtime {
     ) -> std::process::ExitCode {
         use crate::module_promotion::runtime::{checked_compiler_plan, verify_checkout};
         use std::process::ExitCode;
-        let run = || -> Result<()> {
-            let (source, plan) = checked_compiler_plan(path)?;
-            let rows = checked(&plan, &serde_json::from_slice(&std::fs::read(receipts)?)?)?;
-            let rows = match assignment {
-                Some(path) => {
-                    restore_inputs(&plan, &serde_json::from_slice(&std::fs::read(path)?)?, rows)?
-                }
-                None => rows,
-            };
-            verify_checkout(&source)?;
-            serde_json::to_writer(std::io::stdout().lock(), &rows)?;
-            Ok(())
-        };
-        match run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        }
+        let result = check_then_write(
+            || checked_compiler_plan(path),
+            |plan| {
+                receipt_request(
+                    plan,
+                    assignment,
+                    |plan| checked(plan, &serde_json::from_slice(&std::fs::read(receipts)?)?),
+                    |plan, path, rows| {
+                        restore_inputs(plan, &serde_json::from_slice(&std::fs::read(path)?)?, rows)
+                    },
+                )
+            },
+            |source| verify_checkout(source),
+            |rows| Ok(serde_json::to_writer(std::io::stdout().lock(), rows)?),
+        );
+        receipt_exit(result, ExitCode::SUCCESS, ExitCode::FAILURE, |e| {
+            eprintln!("{e}")
+        })
     }
 
     // Recover the complete, ordered ownership list for the selected address.
     // Two compressed alternatives cannot jointly cover one logical unit.
+    // verus-boundary 2f3e54f8d2786f99c69d5b0b7e57d2035e64ba2c41f6b16d157583320861b0fb Provide native first-entry and size maps, serde address projections and JSON row writes to receipt_rows, matching_size, first_candidate and completed_row.
     pub(crate) fn complete_rows(
         plan: &Value,
         selected: &Selected,
         cache: &Value,
         parts: &[Value],
     ) -> Result<Value> {
-        let mut sizes = BTreeMap::new();
-        for entry in cache.as_array().ok_or("missing unit inventory")? {
-            sizes.entry(field(entry, "id")?).or_insert(&entry["bytes"]);
-        }
-        let mut owners = BTreeMap::<&str, BTreeMap<u64, Vec<&Value>>>::new();
-        for row in parts {
-            for (key, address) in row["origins"]
-                .as_object()
-                .ok_or("missing physical origins")?
-            {
-                let Some((id, sha)) = selected.get(key) else {
-                    continue;
-                };
-                if address[0] == *id && address[1] == *sha {
-                    let size = address[2].as_u64().ok_or("invalid origin size")?;
-                    owners
-                        .entry(key)
-                        .or_default()
-                        .entry(size)
-                        .or_default()
-                        .push(row);
-                }
-            }
-        }
-        let mut receipts = Rows::new();
-        for (key, (id, sha)) in selected {
-            let mut row = unit_row(key, &units(plan)?[key])?;
-            row["version"] = json!("actions-cache");
-            row["cache_id"] = json!(id);
-            row["sha256"] = json!(sha);
-            if let Some(alternatives) = owners.get_mut(key.as_str()) {
-                for (size, candidates) in alternatives {
-                    let mut remaining: BTreeSet<_> =
-                        strings(&row["members"])?.into_iter().collect();
-                    // verus-boundary 8d7c86c626ecc5c99965b0f54f6622daef983ce50ba9712f4352492ecf79bb43 Borrow asset and version string keys from serde for deterministic physical candidate sorting.
-                    fn order<'a>(r: &&'a Value) -> (Option<&'a str>, Option<&'a str>) {
-                        (r["asset"].as_str(), r["version"].as_str())
-                    }
-                    candidates.sort_by_key(order);
-                    let mut cover = Vec::new();
-                    for &part in candidates.iter() {
-                        let prior = remaining.len();
-                        for member in strings(&part["members"])? {
-                            remaining.remove(member);
-                        }
-                        if contributes(prior, remaining.len()) {
-                            cover.push(part)
-                        }
-                        if remaining.is_empty() {
-                            break;
-                        }
-                    }
-                    if remaining.is_empty() {
+        let entries = cache.as_array().ok_or("missing unit inventory")?;
+        let sizes = receipt_rows(
+            entries.iter(),
+            BTreeMap::new(),
+            |mut sizes, entry| -> Result<_> {
+                sizes.entry(field(entry, "id")?).or_insert(&entry["bytes"]);
+                Ok(sizes)
+            },
+        )?;
+        let mut owners = receipt_rows(
+            parts.iter(),
+            BTreeMap::<&str, BTreeMap<u64, Vec<&Value>>>::new(),
+            |owners, row| -> Result<_> {
+                let origins = row["origins"]
+                    .as_object()
+                    .ok_or("missing physical origins")?;
+                receipt_rows(origins.iter(), owners, |owners, (key, address)| {
+                    let size = matching_size(
+                        selected.get(key),
+                        |(id, _)| address[0] == *id,
+                        |(_, sha)| address[1] == *sha,
+                        || address[2].as_u64(),
+                    )?;
+                    Ok(include_found(owners, size, |mut owners, size| {
+                        owners
+                            .entry(key.as_str())
+                            .or_default()
+                            .entry(size)
+                            .or_default()
+                            .push(row);
+                        owners
+                    }))
+                })
+            },
+        )?;
+        let (receipts, _) = receipt_rows(
+            selected.iter(),
+            (Rows::new(), &mut owners),
+            |(mut receipts, owners), (key, (id, sha))| -> Result<_> {
+                let mut row = unit_row(key, &units(plan)?[key])?;
+                row["version"] = json!("actions-cache");
+                row["cache_id"] = json!(id);
+                row["sha256"] = json!(sha);
+                let hit = search_alternatives(owners.get_mut(key.as_str()), |alternatives| {
+                    first_candidate(alternatives.iter_mut(), |(size, candidates)| {
+                        cover_candidate(*size, candidate_cover(&row, candidates))
+                    })
+                });
+                let row = completed_row(
+                    row,
+                    hit,
+                    |mut row, (size, cover)| {
                         row["physical"] = json!(cover);
                         row["bytes"] = json!(size);
-                        break;
-                    }
-                }
-            }
-            if row.get("physical").is_none() {
-                row["bytes"] =
-                    (*sizes.get(id.as_str()).ok_or("missing selected unit size")?).clone();
-            }
-            receipts.insert(key.to_owned(), row);
-        }
+                        row
+                    },
+                    |mut row| {
+                        row["bytes"] =
+                            (*sizes.get(id.as_str()).ok_or("missing selected unit size")?).clone();
+                        Ok(row)
+                    },
+                )?;
+                receipts.insert(key.to_owned(), row);
+                Ok((receipts, owners))
+            },
+        )?;
         Ok(Value::Object(receipts))
+    }
+
+    // verus-boundary fdbd22d2bcc084e54d6e61b8b372cebd90f7f31aafee2b3d44d9e18f0b1ad0ab Decode the current unit's native member set and stably sort the borrowed slice by asset then version for cover_one_size.
+    fn candidate_cover<'a>(
+        row: &Value,
+        candidates: &mut [&'a Value],
+    ) -> Result<Option<Vec<&'a Value>>> {
+        let remaining = strings(&row["members"])?.into_iter().collect();
+        // verus-boundary 8d7c86c626ecc5c99965b0f54f6622daef983ce50ba9712f4352492ecf79bb43 Borrow asset and version string keys from serde for deterministic physical candidate sorting.
+        fn order<'a>(r: &&'a Value) -> (Option<&'a str>, Option<&'a str>) {
+            (r["asset"].as_str(), r["version"].as_str())
+        }
+        candidates.sort_by_key(order);
+        cover_one_size(candidates, remaining, |part| strings(&part["members"]))
     }
 
     #[test]
@@ -2757,6 +3577,402 @@ pub(crate) mod runtime {
         }
         for lanes in [json!([]), json!([2, 2]), json!([-1])] {
             assert!(shards(lanes.clone(), json!({"lanes":lanes})).is_err());
+        }
+    }
+
+    #[test]
+    fn selection_checks_all_edges_before_fifo_members_and_cycles() {
+        let error = |units: Value| {
+            let plan = json!({"compiler_dag":{"units":units}});
+            select(&plan, &Inventory::new(), &Physical::default())
+                .unwrap_err()
+                .to_string()
+        };
+        for deps in [json!(["missing"]), json!(["a", "a"])] {
+            assert_eq!(
+                error(json!({"a":{"deps":[]},"b":{"deps":deps},"z":{}})),
+                "invalid compiler dependency"
+            );
+        }
+        // Parse an entire dependency array before inspecting its first edge.
+        assert_eq!(
+            error(json!({"a":{"deps":["missing",0]}})),
+            "invalid compiler member"
+        );
+        assert_eq!(
+            error(json!({"a":{"deps":["b"]},"b":{"deps":["a"]}})),
+            "compiler dependency cycle"
+        );
+        assert_eq!(
+            error(json!({"a":{"deps":["a"]},"b":{"deps":[]}})),
+            "missing compiler members"
+        );
+        assert_eq!(
+            error(json!({"a":{"deps":[],"members":["A"]},"b":{"deps":["a"]},
+            "c":{"deps":[],"members":[0]}})),
+            "invalid compiler member"
+        );
+        let units = json!({"x":{"deps":[],"members":["X"]},"y":{"deps":["x"]}});
+        assert!(
+            select(
+                &json!({"compiler_dag":{"units":units}}),
+                &Inventory::new(),
+                &Physical::default()
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn selection_hashes_sorted_selected_parents_and_prefers_first_full_output() {
+        use sha2::{Digest, Sha256};
+        let plan = json!({"compiler_dag":{"units":{
+            "z":{"deps":[],"members":["Z"]},"a":{"deps":[],"members":["A"]},
+            "b":{"deps":["z","a"],"members":["B","C"],"context":null}
+        }}});
+        let wire = json!([
+            "lean-compiler-checkpoint-v3",
+            "b",
+            [["a", "a", "a0"], ["z", "z", "z0"]]
+        ]);
+        let id = format!("{:x}", Sha256::digest(serde_json::to_vec(&wire).unwrap()));
+        let mut cache = Inventory::from([
+            ("a".into(), "a0".into()),
+            ("z".into(), "z0".into()),
+            (id.clone(), "cached".into()),
+        ]);
+        let mut p = Physical::default();
+        for (sha, size, names) in [
+            ("last", 3, vec!["B", "C"]),
+            ("bad", 2, vec!["B"]),
+            ("bad", 3, vec!["C"]),
+            ("first", 5, vec!["B", "C"]),
+        ] {
+            p.record("b", &id, sha, size, names.into_iter().map(str::to_owned));
+        }
+        assert!(p.select("b", &id, &[]).is_none());
+        assert!(p.select("b", "other", &["B"]).is_none());
+        assert_eq!(
+            select(&plan, &cache, &p).unwrap()["b"],
+            (id.clone(), "first".to_owned())
+        );
+        assert_eq!(
+            select(&plan, &cache, &Physical::default()).unwrap()["b"].1,
+            "cached"
+        );
+        cache.remove("a");
+        assert!(!select(&plan, &cache, &p).unwrap().contains_key("b"));
+    }
+
+    #[test]
+    fn assembly_retains_inherited_rows_and_skips_only_unready_partial_groups() {
+        let mut plan = json!({"compiler_dag":{"units":{"u":{"members":["A"]}},
+            "seeds":{"owners":{"B":"seed"},"rows":{"seed":{"sha256":"d".repeat(64)}}}},
+            "inherited":{"H":{"asset":"old"}},"shards":{"H":{},"G":{"key":"k","fingerprint":"fp","members":["A","Bad"]}}});
+        let empty = Selected::new();
+        assert_eq!(
+            assembly_rows(&plan, &empty, true).unwrap(),
+            plan["inherited"]
+        );
+        assert_eq!(
+            assembled(&plan, &empty).unwrap_err().to_string(),
+            "missing selected compiler unit u"
+        );
+        let selected = Selected::from([("u".into(), ("id".into(), "sha".into()))]);
+        assert_eq!(
+            assembly_rows(&plan, &selected, true)
+                .unwrap_err()
+                .to_string(),
+            "invalid compiler Bad"
+        );
+        plan["shards"]["G"]["members"] = json!(["A", "A"]);
+        assert_eq!(
+            assembled(&plan, &selected).unwrap_err().to_string(),
+            "duplicate assembly member"
+        );
+        plan["shards"]["G"]["members"] = json!(["B", "A"]);
+        let mut expected = plan["shards"]["G"].clone();
+        let digest = "d".repeat(64);
+        bind(
+            &mut expected,
+            &BTreeMap::from([("A", "sha"), ("B", digest.as_str())]),
+        )
+        .unwrap();
+        assert_eq!(
+            assembled(&plan, &selected).unwrap(),
+            json!({"G":expected,"H":{"asset":"old"}})
+        );
+        plan["compiler_dag"]["units"]["v"] = json!({"members":["A"]});
+        plan["shards"] = Value::Null;
+        assert_eq!(
+            assembled(&plan, &empty).unwrap_err().to_string(),
+            "duplicate compiler unit member"
+        );
+    }
+
+    #[test]
+    fn completion_separates_sizes_orders_the_cover_and_keeps_first_inventory_size() {
+        let plan = json!({"compiler_dag":{"units":{"k":{"members":["B","A"]}}}});
+        let selected = Selected::from([("k".into(), ("id".into(), "sha".into()))]);
+        let cache = json!([{"id":"id","bytes":9},{"id":"id","bytes":11}]);
+        let make = |size: u64, asset: &str, version: &str, members: Value| {
+            json!({
+            "origins":{"k":["id","sha",size]},"asset":asset,"version":version,"members":members})
+        };
+        let a = make(5, "a", "v1", json!(["A"]));
+        let b = make(5, "a", "v2", json!(["B"]));
+        let duplicate = make(5, "a", "v1", json!(["A", "irrelevant"]));
+        let extra = make(5, "z", "v2", Value::Null);
+        let small = make(1, "s", "v1", json!(["A"]));
+        let other = make(2, "t", "v1", json!(["B"]));
+        let rows = |parts: &[Value]| complete_rows(&plan, &selected, &cache, parts).unwrap();
+        let fallback = rows(&[small.clone(), other]);
+        assert_eq!(fallback["k"]["bytes"], 9);
+        assert!(fallback["k"].get("physical").is_none());
+        let full = rows(&[
+            extra,
+            small,
+            b.clone(),
+            a.clone(),
+            duplicate,
+            make(6, "q", "v3", Value::Null),
+        ]);
+        assert_eq!(full["k"]["bytes"], 5);
+        assert_eq!(full["k"]["physical"], json!([a, b]));
+        // A malformed *earlier* candidate fails immediately, even when a
+        // later size is complete and a cached output could also be used.
+        assert_eq!(
+            complete_rows(
+                &plan,
+                &selected,
+                &cache,
+                &[a, b, make(1, "x", "v", Value::Null)]
+            )
+            .unwrap_err()
+            .to_string(),
+            "missing compiler members"
+        );
+        let invalid = json!({"origins":{"k":["id","sha",null]}});
+        assert_eq!(
+            complete_rows(&plan, &selected, &cache, &[invalid])
+                .unwrap_err()
+                .to_string(),
+            "invalid origin size"
+        );
+        let ignored = json!({"origins":{"other":null,"k":["id","wrong",null]}});
+        assert_eq!(rows(&[ignored]), fallback);
+        assert_eq!(
+            complete_rows(&plan, &selected, &json!([]), &[])
+                .unwrap_err()
+                .to_string(),
+            "missing selected unit size"
+        );
+        assert_eq!(
+            complete_rows(&plan, &selected, &json!([{}]), &[json!({})])
+                .unwrap_err()
+                .to_string(),
+            "invalid compiler id"
+        );
+    }
+
+    #[test]
+    fn physical_hit_skips_cache_lookup_and_misses_query_once() {
+        assert_eq!(
+            prefer_physical(Some("physical"), || panic!("unexpected cache read")),
+            Some("physical")
+        );
+        let called = std::cell::Cell::new(0);
+        assert_eq!(
+            prefer_physical(None, || {
+                called.set(called.get() + 1);
+                Some("cache")
+            }),
+            Some("cache")
+        );
+        assert_eq!(called.get(), 1);
+    }
+
+    #[test]
+    fn result_commands_distinguish_partial_from_assigned_and_keep_decode_failure() {
+        let request = json!({"units":{},"receipts":{}});
+        let run = |assigned| {
+            check_results(
+                assigned,
+                || Ok(request.clone()),
+                assigned_results,
+                |v| checked_results(v).map(|_| ()),
+            )
+        };
+        run(false).unwrap();
+        assert_eq!(run(true).unwrap_err().to_string(), "invalid assignment");
+        let err = check_results(
+            true,
+            || Err::<(), _>("decode"),
+            |_| panic!("assigned"),
+            |_| panic!("partial"),
+        );
+        assert_eq!(receipt_exit(err, 0, 1, |msg| assert_eq!(msg, "decode")), 1);
+        assert_eq!(
+            receipt_exit(Ok::<(), &str>(()), 0, 1, |_| panic!("unexpected error")),
+            0
+        );
+    }
+
+    #[test]
+    fn checkout_precedes_output_and_failed_checks_never_write() {
+        use std::cell::RefCell;
+        for failed in ["load", "validate", "restore", "checkout", "write", "none"] {
+            let calls = RefCell::new(Vec::new());
+            let step = |name| {
+                calls.borrow_mut().push(name);
+                if name == failed { Err(name) } else { Ok(()) }
+            };
+            let out = check_then_write(
+                || {
+                    step("load")?;
+                    Ok(("src".into(), 1))
+                },
+                |plan| {
+                    receipt_request(
+                        plan,
+                        Some("order"),
+                        |p| {
+                            assert_eq!(*p, 1);
+                            step("validate")?;
+                            Ok(2)
+                        },
+                        |p, path, rows| {
+                            assert_eq!((*p, path, rows), (1, "order", 2));
+                            step("restore")?;
+                            Ok(3)
+                        },
+                    )
+                },
+                |source| {
+                    assert_eq!(source, "src");
+                    step("checkout")
+                },
+                |rows| {
+                    assert_eq!(*rows, 3);
+                    step("write")
+                },
+            );
+            let order = ["load", "validate", "restore", "checkout", "write"];
+            let count = order
+                .iter()
+                .position(|name| *name == failed)
+                .map_or(order.len(), |i| i + 1);
+            assert_eq!(calls.take(), order[..count]);
+            assert_eq!(
+                out,
+                if failed == "none" {
+                    Ok(())
+                } else {
+                    Err(failed)
+                }
+            );
+        }
+        let plain = receipt_request(
+            &1,
+            None::<()>,
+            |_| Ok::<_, &str>(2),
+            |_, _, _| panic!("assignment"),
+        );
+        assert_eq!(plain, Ok(2));
+    }
+
+    #[test]
+    fn dependency_queue_appends_only_on_last_edge_and_stops_on_first_error() {
+        let mut queue = VecDeque::from(["initial"]);
+        let mut count = 2;
+        release_child(&mut count, &mut queue, "last").unwrap();
+        assert_eq!(queue, ["initial"]);
+        release_child(&mut count, &mut queue, "last").unwrap();
+        assert_eq!(queue, ["initial", "last"]);
+        assert_eq!(count, 0);
+        let result = selection_order(
+            queue,
+            Vec::new(),
+            2,
+            |mut visited, queue, key| {
+                visited.push(key);
+                Ok((visited, queue))
+            },
+            || "cycle",
+        );
+        assert_eq!(result, Ok(vec!["initial", "last"]));
+        let result = selection_order(
+            VecDeque::from(["first", "later"]),
+            (),
+            2,
+            |_, _, key| {
+                assert_eq!(key, "first");
+                Err("first failure")
+            },
+            || "cycle",
+        );
+        assert_eq!(result, Err("first failure"));
+        assert_eq!(
+            dependency(false, || -> ((), bool) { panic!("unknown inserted") }),
+            Err("invalid compiler dependency")
+        );
+    }
+
+    #[test]
+    fn three_unit_selection_matches_transitive_prerequisites() {
+        // Independently compute reachability, without using the FIFO or its
+        // degree counts. Include self-edges and disconnected cycles.
+        let keys = ["a", "b", "c"];
+        for graph in 0u16..512 {
+            let mut reach = [[false; 3]; 3];
+            let mut units = Rows::new();
+            for (i, &key) in keys.iter().enumerate() {
+                let mut deps = Vec::new();
+                for (j, &dep) in keys.iter().enumerate() {
+                    reach[i][j] = graph & (1 << (i * 3 + j)) != 0;
+                    if reach[i][j] {
+                        deps.push(dep);
+                    }
+                }
+                units.insert(key.into(), json!({"deps":deps,"members":[key]}));
+            }
+            for k in 0..3 {
+                for i in 0..3 {
+                    for j in 0..3 {
+                        reach[i][j] |= reach[i][k] && reach[k][j];
+                    }
+                }
+            }
+            let plan = json!({"compiler_dag":{"units":units}});
+            let physical = Physical::default();
+            if (0..3).any(|i| reach[i][i]) {
+                assert_eq!(
+                    select(&plan, &Inventory::new(), &physical)
+                        .unwrap_err()
+                        .to_string(),
+                    "compiler dependency cycle",
+                    "graph {graph}"
+                );
+                continue;
+            }
+            for mask in 0u8..8 {
+                let mut cache = Inventory::new();
+                let mut expected = Selected::new();
+                for (i, &key) in keys.iter().enumerate() {
+                    if mask & (1 << i) != 0 {
+                        cache.insert(key.into(), format!("sha-{key}"));
+                        if (0..3).all(|j| !reach[i][j] || mask & (1 << j) != 0) {
+                            expected.insert(key.into(), (key.into(), format!("sha-{key}")));
+                        }
+                    }
+                }
+                assert_eq!(
+                    select(&plan, &cache, &physical).unwrap(),
+                    expected,
+                    "graph {graph} cache {mask}"
+                );
+            }
         }
     }
 
