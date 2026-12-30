@@ -761,11 +761,120 @@ fn emit<S: Output>(s: &mut S, source: Option<&str>, fields: &str) -> Result<(), 
     commit(s, file, output, line.as_str(), fields)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Compare:Sized {
+type Error;
+type Row;
+fn path(from:&str,to:&str)->(r:String) ensures r@=="compare/"@+from@+"..."@+to@+"?per_page=1"@;
+fn api(&mut self,path:&str)->(r:Result<Self::Row,Self::Error>) ensures (*final(self),r)==old(self).response(path@);
+fn base(row:&Self::Row)->(r:Option<&str>) ensures r==Self::merge(row);
+fn status(row:&Self::Row)->(r:Option<&str>) ensures r==Self::relation(row);
+fn failure(reason:&'static str)->(r:Self::Error) ensures r==Self::error(reason@);
+spec fn response(self,path:Seq<char>)->(Self,Result<Self::Row,Self::Error>);
+spec fn merge(row:&Self::Row)->Option<&str>;
+spec fn relation(row:&Self::Row)->Option<&str>;
+spec fn error(reason:Seq<char>)->Self::Error;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Compare: Sized {
+    type Error;
+    type Row;
+    fn path(from: &str, to: &str) -> String;
+    fn api(&mut self, path: &str) -> Result<Self::Row, Self::Error>;
+    fn base(row: &Self::Row) -> Option<&str>;
+    fn status(row: &Self::Row) -> Option<&str>;
+    fn failure(reason: &'static str) -> Self::Error;
+}
+
+const INVALID_COMMIT: &str = "invalid pinned commit";
+const NO_BASE: &str = "missing merge base";
+const NO_STATUS: &str = "missing compiler history status";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn valid_source(b:Seq<u8>)->bool{
+    b.len()==40 && forall|i:int|0<=i<40 ==> (48<=#[trigger] b[i]<=57 || 97<=b[i]<=102)
+}
+spec fn endpoint(from:&str,to:&str)->Seq<char>{
+    "compare/"@+from@+"..."@+to@+"?per_page=1"@
+}
+spec fn order(source:&str,selected:&str,marker:&str,status:Seq<u8>)->Decision{
+    if source.spec_bytes()==marker.spec_bytes(){Decision::Published}
+    else if marker.spec_bytes().len()>0 && status!="ahead".spec_bytes() && status!="behind".spec_bytes(){Decision::Reject}
+    else if source.spec_bytes()!=selected.spec_bytes(){Decision::Superseded}
+    else if marker.spec_bytes().len()>0 && status=="behind".spec_bytes(){Decision::Older}
+    else{Decision::Publish}
+}
+spec fn compared<S:Compare>(s:S,source:&str,tip:&str,selected:&str,marker:&str)->(S,Result<Decision,S::Error>){
+    if !valid_source(source.spec_bytes()){(s,Err(S::error(INVALID_COMMIT@)))}else{
+        let (s,base)=if source.spec_bytes()==tip.spec_bytes(){(s,Ok(tip.spec_bytes()))}else{
+            let (s,r)=s.response(endpoint(source,tip));
+            (s,match r{Err(e)=>Err(e),Ok(v)=>match S::merge(&v){
+                None=>Err(S::error(NO_BASE@)),Some(id)=>Ok(id.spec_bytes())
+            }})
+        };
+        match base{Err(e)=>(s,Err(e)),Ok(id)=>if id!=source.spec_bytes(){(s,Ok(Decision::Reject))}
+        else if marker.spec_bytes().len()==0 || source.spec_bytes()==marker.spec_bytes(){
+            (s,Ok(order(source,selected,marker,"".spec_bytes())))
+        }else{
+            let (s,r)=s.response(endpoint(marker,source));
+            (s,match r{Err(e)=>Err(e),Ok(v)=>match S::relation(&v){
+                None=>Err(S::error(NO_STATUS@)),Some(status)=>Ok(order(source,selected,marker,status.spec_bytes()))
+            }})
+        }}
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(s),r)==compared(*old(s),source,tip,selected,marker),
+))]
+fn compare<S: Compare>(
+    s: &mut S,
+    source: &str,
+    tip: &str,
+    selected: &str,
+    marker: &str,
+) -> Result<Decision, S::Error> {
+    if !commit_id(source.as_bytes()) {
+        return Err(S::failure(INVALID_COMMIT));
+    }
+    let comparison;
+    let base = if !equal_bytes(source.as_bytes(), tip.as_bytes()) {
+        comparison = s.api(S::path(source, tip).as_str())?;
+        let Some(sha) = S::base(&comparison) else {
+            return Err(S::failure(NO_BASE));
+        };
+        sha
+    } else {
+        tip
+    };
+    let history;
+    let status = if equal_bytes(source.as_bytes(), base.as_bytes())
+        && !marker.as_bytes().is_empty()
+        && !equal_bytes(source.as_bytes(), marker.as_bytes())
+    {
+        history = s.api(S::path(marker, source).as_str())?;
+        let Some(status) = S::status(&history) else {
+            return Err(S::failure(NO_STATUS));
+        };
+        status
+    } else {
+        ""
+    };
+    Ok(decide(
+        source.as_bytes(),
+        base.as_bytes(),
+        selected.as_bytes(),
+        marker.as_bytes(),
+        status.as_bytes(),
+    ))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{Decision, Pin, Start, bind, decide, protected_tip, workflow_environment};
     use crate::module_promotion::runtime::Scratch;
-    use crate::publication_policy::commit_id;
     use serde_json::Value;
 
     use std::{
@@ -1013,6 +1122,31 @@ pub(crate) mod runtime {
         )?)
     }
 
+    impl<R: Reads> super::Compare for Reader<'_, R> {
+        type Error = Box<dyn std::error::Error>;
+        type Row = Value;
+        // verus-boundary 4003ca39e466811401b3181c37eed95e233038f090570c1081e6de69894686bf Format the original one-page comparison endpoint.
+        fn path(from: &str, to: &str) -> String {
+            format!("compare/{from}...{to}?per_page=1")
+        }
+        // verus-boundary 4246144d8758b7beb0af94b042bd9a51c8cd1da715218681e9a87fe7cd95ec1a Request a comparison using the supplied endpoint.
+        fn api(&mut self, path: &str) -> Result<Self::Row, Self::Error> {
+            self.0.api(path)
+        }
+        // verus-boundary 8dc21aa4697b1aa6309e9ded0dd118f77df7e9826298cf79cd21647539874309 Project the optional merge-base SHA without coercion.
+        fn base(row: &Self::Row) -> Option<&str> {
+            row["merge_base_commit"]["sha"].as_str()
+        }
+        // verus-boundary 68dfd06dd281a1c3e5279b6fd6c5af45bea5b4a9bd3f948ae3bbe42504ab0967 Project the optional history status.
+        fn status(row: &Self::Row) -> Option<&str> {
+            row["status"].as_str()
+        }
+        // verus-boundary 7a48ff344ad050be3e5e229c277e50d51adf200610a8f359ff568d4b969cc173 Box the supplied history error.
+        fn failure(reason: &'static str) -> Self::Error {
+            reason.into()
+        }
+    }
+
     fn pin(reads: &impl Reads, run: &Run<'_>) -> PinResult<()> {
         let name = format!("generation-pin-{}", run.id);
         let (plan, tip) = plan(reads, run, &name)?;
@@ -1035,33 +1169,8 @@ pub(crate) mod runtime {
         };
         let Pin { source, upload } =
             bind(&plan, &selected, prior.as_deref()).ok_or("inconsistent compiler pin")?;
-        if !commit_id(source.as_bytes()) {
-            return Err("invalid pinned commit".into());
-        }
-        let mut base = tip;
-        if source != base {
-            let compare = reads.api(&format!("compare/{source}...{base}?per_page=1"))?;
-            base = compare["merge_base_commit"]["sha"]
-                .as_str()
-                .ok_or("missing merge base")?
-                .to_owned();
-        }
         let marker = marker.as_deref().unwrap_or("");
-        let mut status = String::new();
-        if source == base && !marker.is_empty() && source != marker {
-            let compare = reads.api(&format!("compare/{marker}...{source}?per_page=1"))?;
-            status = compare["status"]
-                .as_str()
-                .ok_or("missing compiler history status")?
-                .to_owned();
-        }
-        let extra = match decide(
-            source.as_bytes(),
-            base.as_bytes(),
-            selected.as_bytes(),
-            marker.as_bytes(),
-            status.as_bytes(),
-        ) {
+        let extra = match super::compare(&mut Reader(reads), source, &tip, &selected, marker)? {
             Decision::Publish => "",
             Decision::Published => "already_published=true\n",
             Decision::Older => "superseded=true\n",
@@ -1927,6 +2036,77 @@ pub(crate) mod runtime {
             };
             assert_eq!(super::super::emit(&mut io, None, "fields"), Err("append"));
             assert_eq!(io.calls, ["open", "append"]);
+        }
+
+        struct HistoryLog(Vec<(String, Value)>);
+        impl super::super::Compare for HistoryLog {
+            type Row = Value;
+            type Error = &'static str;
+            fn path(from: &str, to: &str) -> String {
+                format!("{from}/{to}")
+            }
+            fn api(&mut self, path: &str) -> Result<Value, Self::Error> {
+                let (p, v) = self.0.remove(0);
+                assert_eq!(path, p);
+                if v.is_null() {
+                    Err("api failure")
+                } else {
+                    Ok(v)
+                }
+            }
+            fn base(row: &Value) -> Option<&str> {
+                row["base"].as_str()
+            }
+            fn status(row: &Value) -> Option<&str> {
+                row["status"].as_str()
+            }
+            fn failure(s: &'static str) -> Self::Error {
+                s
+            }
+        }
+        #[test]
+        fn pin_comparison_rejects_non_ancestor_before_history_and_preserves_faults() {
+            use super::super::compare;
+            let mut reads = HistoryLog(vec![]);
+            assert_eq!(
+                compare(&mut reads, "invalid", TIP, OLD, TIP).err(),
+                Some("invalid pinned commit")
+            );
+            for (reply, msg) in [
+                (Value::Null, "api failure"),
+                (json!({}), "missing merge base"),
+            ] {
+                reads.0.push((format!("{OLD}/{TIP}"), reply));
+                assert_eq!(compare(&mut reads, OLD, TIP, OLD, TIP).err(), Some(msg));
+            }
+            reads.0.push((format!("{OLD}/{TIP}"), json!({"base":TIP})));
+            assert!(matches!(
+                compare(&mut reads, OLD, TIP, OLD, TIP),
+                Ok(Decision::Reject)
+            ));
+            assert!(reads.0.is_empty());
+        }
+        #[test]
+        fn pin_comparison_uses_marker_to_source_after_confirming_merge_base() {
+            use super::super::compare;
+            let mut log = HistoryLog(vec![]);
+            assert!(matches!(
+                compare(&mut log, TIP, TIP, OLD, TIP),
+                Ok(Decision::Published)
+            ));
+            for reply in [json!({}), json!({"status":"behind"})] {
+                log.0.extend([
+                    (format!("{OLD}/{TIP}"), json!({"base":OLD})),
+                    (format!("{TIP}/{OLD}"), reply.clone()),
+                ]);
+                let result = compare(&mut log, OLD, TIP, OLD, TIP);
+                if reply.get("status").is_some() {
+                    assert!(matches!(result, Ok(Decision::Older)));
+                } else {
+                    assert_eq!(result.err(), Some("missing compiler history status"));
+                }
+                assert!(log.0.is_empty());
+            }
         }
     }
 }
