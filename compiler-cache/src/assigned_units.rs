@@ -152,6 +152,197 @@ fn build_roots<L: Lake>(io: &mut L, roots: &[String]) -> Result<(), L::Error> {
     io.build(batch.as_slice())
 }
 
+use crate::staged_compiler::{ReleaseRow, ShardFields};
+
+const REBUILD: &str = "unexpected rebuild during coherent restore";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn wanted<V:ShardFields>(owners:&V,fallbacks:&V,names:Seq<String>,optional:bool,alternate:bool)->Seq<String>
+    decreases names.len()
+{
+    if names.len()==0{Seq::empty()}else{
+        let earlier=wanted(owners,fallbacks,names.drop_last(),optional,alternate);
+        let map=if alternate{fallbacks}else{owners};
+        if !optional || map.item(names.last()@) is Some {earlier.push(names.last())}else{earlier}
+    }
+}
+
+trait Restore<V:ReleaseRow>:Sized{
+    spec fn applied(self,names:Seq<String>,installed:Seq<String>,optional:bool,alternate:bool)
+        ->(Self,Result<Option<V>,V::Fault>);
+    spec fn decoded(data:V)->Result<Vec<String>,V::Fault>;
+    fn apply(&mut self,members:Vec<String>,installed:&[String],candidates:bool,fallbacks:bool)
+        ->(out:Result<Option<V>,V::Fault>)
+        requires members.len()>0,
+        ensures (*final(self),out)==old(self).applied(members@,installed@,candidates,fallbacks);
+    fn installed(data:V)->(out:Result<Vec<String>,V::Fault>) ensures out==Self::decoded(data);
+}
+
+spec fn restored<V:ReleaseRow,R:Restore<V>>(io:R,owners:&V,backups:&V,installed:Seq<String>,
+    members:Seq<String>,optional:bool,alternate:bool)->(R,Seq<String>,Result<bool,V::Fault>){
+    let targets=wanted(owners,backups,members,optional,alternate);
+    if targets.len()==0{(io,installed,Ok(true))}
+    else{
+        let (next,result)=io.applied(targets,installed,optional,alternate);
+        match result{
+            Err(e)=>(next,installed,Err(e)),
+            Ok(None)=>(next,installed,Ok(false)),
+            Ok(Some(data))=>{
+                let pending=data.at("rebuild"@).list();
+                if pending is Some && pending.unwrap().len()==0{
+                    match R::decoded(data){
+                        Ok(all)=>(next,all@,Ok(true)),
+                        Err(e)=>(next,installed,Err(e)),
+                    }
+                }else{(next,installed,Err(V::diagnostic(REBUILD@)))}
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Restore<V: ReleaseRow>: Sized {
+    fn apply(
+        &mut self,
+        members: Vec<String>,
+        installed: &[String],
+        candidates: bool,
+        fallbacks: bool,
+    ) -> Result<Option<V>, V::Fault>;
+    fn installed(data: V) -> Result<Vec<String>, V::Fault>;
+}
+
+// Candidate requests filter by key presence, including present JSON null.
+// A required restore always forwards the complete ordered list.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out@==wanted(owners,backups,members@,candidates,fallbacks),
+))]
+fn wanted_members<V: ShardFields>(
+    owners: &V,
+    backups: &V,
+    members: &[String],
+    candidates: bool,
+    fallbacks: bool,
+) -> Vec<String> {
+    let map = if fallbacks { backups } else { owners };
+    let mut out = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(),
+            map==if fallbacks{backups}else{owners},
+            out@==wanted(owners,backups,members@.take(i as int),candidates,fallbacks),
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        let name = &members[i];
+        if !candidates || map.has_field(name.as_str()) {
+            out.push(name.clone())
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let prefix=members@.take(i+1);
+            assert(prefix.last()==members@[i as int]);
+            vstd::assert_seqs_equal!(prefix.drop_last(),members@.take(i as int));
+            assert(out@==wanted(owners,backups,prefix,candidates,fallbacks));
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(members@.take(i as int),members@);}
+    out
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),final(installed)@,out)==restored(*old(io),owners,backups,old(installed)@,members@,candidates,fallbacks),
+    out!=Ok(true) ==> final(installed)@==old(installed)@,
+))]
+fn restore_members<V: ReleaseRow, R: Restore<V>>(
+    io: &mut R,
+    owners: &V,
+    backups: &V,
+    installed: &mut Vec<String>,
+    members: &[String],
+    candidates: bool,
+    fallbacks: bool,
+) -> Result<bool, V::Fault> {
+    let wanted = wanted_members(owners, backups, members, candidates, fallbacks);
+    if wanted.is_empty() {
+        return Ok(true);
+    }
+    let Some(data) = io.apply(wanted, installed, candidates, fallbacks)? else {
+        return Ok(false);
+    };
+    let Some(pending) = data.get_field("rebuild").array() else {
+        return Err(V::problem(REBUILD));
+    };
+    if !pending.is_empty() {
+        return Err(V::problem(REBUILD));
+    }
+    *installed = R::installed(data)?;
+    Ok(true)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Selection:Sized{
+    type Row;
+    type Rest;
+    spec fn rows(&self)->Map<Seq<char>,Self::Row>;
+    spec fn owners(&self)->Map<Seq<char>,Self::Row>;
+    spec fn rest(&self)->Self::Rest;
+    spec fn as_owner(key:Seq<char>)->Self::Row;
+    fn put(&mut self,key:&str,row:&Self::Row)
+        ensures final(self).rows()==old(self).rows().insert(key@,*row),
+                final(self).owners()==old(self).owners(),final(self).rest()==old(self).rest();
+    fn assign(&mut self,name:&str,key:&str)
+        ensures final(self).owners()==old(self).owners().insert(name@,Self::as_owner(key@)),
+                final(self).rows()==old(self).rows(),final(self).rest()==old(self).rest();
+}
+spec fn selected<V>(owners:Map<Seq<char>,V>,members:Seq<String>,value:V)->Map<Seq<char>,V>
+    decreases members.len()
+{
+    if members.len()==0{owners}
+    else{selected(owners,members.drop_last(),value).insert(members.last()@,value)}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Selection: Sized {
+    type Row;
+    fn put(&mut self, key: &str, row: &Self::Row);
+    fn assign(&mut self, name: &str, key: &str);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ensures
+    final(plan).rows()==old(plan).rows().insert(key@,*row),
+    final(plan).rest()==old(plan).rest(),
+    final(plan).owners()==selected(old(plan).owners(),members@,P::as_owner(key@)),
+))]
+fn select_row<P: Selection>(plan: &mut P, key: &str, row: &P::Row, members: &[String]) {
+    plan.put(key, row);
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(),
+            plan.rows()==old(plan).rows().insert(key@,*row),plan.rest()==old(plan).rest(),
+            plan.owners()==selected(old(plan).owners(),members@.take(i as int),P::as_owner(key@)),
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        plan.assign(members[i].as_str(), key);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let prefix=members@.take(i+1);
+            assert(prefix.last()==members@[i as int]);
+            vstd::assert_seqs_equal!(prefix.drop_last(),members@.take(i as int));
+            assert(plan.owners()==selected(old(plan).owners(),prefix,P::as_owner(key@)));
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(members@.take(i as int),members@);}
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -470,13 +661,73 @@ pub mod runtime {
         Ok(Some(row))
     }
 
-    fn select_row(plan: &mut ArchivePlan, key: &str, row: &Value, members: &[String]) {
-        plan.rows[key] = row.clone();
-        for name in members {
-            plan.owners[name] = json!(key);
+    impl Selection for ArchivePlan {
+        type Row = Value;
+        // verus-boundary 2ffd239e5a1897ec3d38025e9e8dd1e999fe6423496f03e8fbab703d7fd7bfce Replace one JSON row by key in the archive object, retaining the other native fields.
+        fn put(&mut self, key: &str, row: &Value) {
+            self.rows[key] = row.clone();
+        }
+        // verus-boundary ab3036aa241569bc4c12da0bdda66000684655206dfd42d4a61ae86326b4b946 Write the selected owner string into the native JSON object for this member.
+        fn assign(&mut self, name: &str, key: &str) {
+            self.owners[name] = json!(key);
         }
     }
+    #[test]
+    fn selecting_a_unit_replaces_only_its_row_and_listed_owners() {
+        let mut plan = archive();
+        plan.rows = json!({"unit":{"was":true},"other":{"keep":1}});
+        let backup = plan.fallbacks.clone();
+        let next = json!({"version":"actions-cache","sha256":"abc"});
+        select_row(
+            &mut plan,
+            "unit",
+            &next,
+            &["A", "D", "A"].map(str::to_owned),
+        );
+        assert_eq!(plan.rows, json!({"unit":next,"other":{"keep":1}}));
+        assert_eq!(plan.owners, json!({"B":null,"D":"unit","A":"unit"}));
+        assert_eq!(plan.fallbacks, backup);
+        let owners = plan.owners.clone();
+        select_row(&mut plan, "empty", &Value::Null, &[]);
+        assert_eq!(plan.owners, owners);
+        assert!(plan.rows.get("empty").is_some());
+        assert_eq!(plan.source, "source");
+        assert_eq!(plan.dag, json!({}));
+    }
 
+    struct Installer<'a, F> {
+        plan: &'a ArchivePlan,
+        modules: &'a Value,
+        restore: F,
+    }
+    impl<F: FnMut(&ArchivePlan, &Value, MemberRequest) -> Result<Option<Value>>> Restore<Value>
+        for Installer<'_, F>
+    {
+        // verus-boundary 13e7c76434cdc70147520f5e929695a2075b6a11185911f44008dae879e6aa98 Pass the selected names, current installation and flags to the archive restore callback using the original plan and module table.
+        fn apply(
+            &mut self,
+            members: Vec<String>,
+            installed: &[String],
+            candidates: bool,
+            fallbacks: bool,
+        ) -> Result<Option<Value>> {
+            (self.restore)(
+                self.plan,
+                self.modules,
+                MemberRequest {
+                    members,
+                    installed: installed.to_vec(),
+                    candidates,
+                    fallbacks,
+                },
+            )
+        }
+        // verus-boundary 848776fc143c51400b9e51746ccdb74322e90925436afd7cfc8e74948ddb29c0 Decode the installed string array through serde_json only after the empty rebuild check.
+        fn installed(mut data: Value) -> Result<Vec<String>> {
+            Ok(serde_json::from_value(data["installed"].take())?)
+        }
+    }
+    // verus-boundary f7848f8c5212b289ba41b7181e6ad7fc357897c9c21d4203b1c43fe4622b0eb8 Bind the selected archive maps, module data and apply_restore to the verified restore_members path.
     pub(crate) fn install(
         plan: &ArchivePlan,
         modules: &Value,
@@ -485,32 +736,149 @@ pub mod runtime {
         candidates: bool,
         fallbacks: bool,
     ) -> Result<bool> {
-        let mut wanted = members.to_vec();
-        if candidates {
-            let map = if fallbacks {
-                &plan.fallbacks
-            } else {
-                &plan.owners
-            };
-            wanted.retain(|name| map.get(name).is_some());
-        }
-        if wanted.is_empty() {
-            return Ok(true);
-        }
-        let req = MemberRequest {
-            members: wanted,
-            installed: installed.clone(),
+        restore_members(
+            &mut Installer {
+                plan,
+                modules,
+                restore: apply_restore,
+            },
+            &plan.owners,
+            &plan.fallbacks,
+            installed,
+            members,
             candidates,
             fallbacks,
-        };
-        let Some(mut data) = apply_restore(plan, modules, req)? else {
-            return Ok(false);
-        };
-        if data["rebuild"] != json!([]) {
-            return Err("unexpected rebuild during coherent restore".into());
+        )
+    }
+
+    #[cfg(test)]
+    fn archive() -> ArchivePlan {
+        ArchivePlan {
+            source: "source".into(),
+            dag: json!({}),
+            owners: json!({"B":null,"D":"old"}),
+            fallbacks: json!({"A":"fallback","D":false}),
+            rows: json!({}),
         }
-        *installed = serde_json::from_value(data["installed"].take())?;
-        Ok(true)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn restore_preserves_order_and_selects_the_requested_map() -> Result<()> {
+        let plan = archive();
+        let modules = json!({"input":true});
+        for (candidates, fallbacks, expected) in [
+            (false, false, vec!["B", "A", "B", "C", "D"]),
+            (true, false, vec!["B", "B", "D"]),
+            (true, true, vec!["A", "D"]),
+        ] {
+            let mut calls = 0;
+            let mut io = Installer {
+                plan: &plan,
+                modules: &modules,
+                restore: |p: &ArchivePlan, m: &Value, req: MemberRequest| -> Result<Option<Value>> {
+                    calls += 1;
+                    assert!(std::ptr::eq(p, &plan) && std::ptr::eq(m, &modules));
+                    assert_eq!(req.members, expected);
+                    assert_eq!(req.installed, ["old"]);
+                    assert_eq!((req.candidates, req.fallbacks), (candidates, fallbacks));
+                    Ok(Some(json!({"rebuild":[],"installed":["B","old","A"]})))
+                },
+            };
+            let mut installed = vec!["old".to_owned()];
+            let members = ["B", "A", "B", "C", "D"].map(str::to_owned);
+            assert!(restore_members(
+                &mut io,
+                &plan.owners,
+                &plan.fallbacks,
+                &mut installed,
+                &members,
+                candidates,
+                fallbacks
+            )?);
+            assert_eq!(calls, 1);
+            assert_eq!(installed, ["B", "old", "A"]);
+        }
+        for (keys, optional) in [(vec![], false), (vec!["C".into()], true)] {
+            let mut installed = vec!["old".into()];
+            let mut io = Installer {
+                plan: &plan,
+                modules: &modules,
+                restore: |_: &ArchivePlan, _: &Value, _: MemberRequest| -> Result<Option<Value>> {
+                    panic!("empty restore")
+                },
+            };
+            assert!(restore_members(
+                &mut io,
+                &plan.owners,
+                &plan.fallbacks,
+                &mut installed,
+                &keys,
+                optional,
+                true
+            )?);
+            assert_eq!(installed, ["old"]);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn restore_rejects_rebuilds_without_changing_the_installed_set() {
+        let mut plan = archive();
+        // Forward duplicate names to the real archive admission check. It must
+        // reject them before looking up a path or touching the file system.
+        plan.rows = json!({"old": {}});
+        let modules = json!({"D": {}, "prior": {}});
+        let mut installed = vec!["prior".into()];
+        let duplicate = ["D".to_owned(), "D".to_owned()];
+        let err = install(&plan, &modules, &mut installed, &duplicate, true, false).unwrap_err();
+        assert_eq!(err.to_string(), "invalid requested compiler member");
+        assert_eq!(installed, ["prior"]);
+        for (response, expected) in [
+            (
+                Err("checkpoint read failed".into()),
+                "checkpoint read failed",
+            ),
+            (Ok(None), "miss"),
+            (Ok(Some(json!({"installed":["bad"]}))), REBUILD),
+            (Ok(Some(json!({"rebuild":null,"installed":null}))), REBUILD),
+            (
+                Ok(Some(json!({"rebuild":["A"],"installed":["bad"]}))),
+                REBUILD,
+            ),
+            (
+                Ok(Some(json!({"rebuild":[],"installed":[1]}))),
+                "invalid type: integer",
+            ),
+        ] {
+            let mut result: Option<Result<Option<Value>>> = Some(response);
+            let mut io = Installer {
+                plan: &plan,
+                modules: &Value::Null,
+                restore: |_: &ArchivePlan, _: &Value, _: MemberRequest| {
+                    result.take().expect("one read")
+                },
+            };
+            let mut installed = vec!["old".into()];
+            let out = restore_members(
+                &mut io,
+                &plan.owners,
+                &plan.fallbacks,
+                &mut installed,
+                &["A".into()],
+                false,
+                false,
+            );
+            if expected == "miss" {
+                assert!(!out.unwrap());
+            } else {
+                let err = out.unwrap_err().to_string();
+                assert!(err.starts_with(expected), "{err}");
+            }
+            assert_eq!(installed, ["old"]);
+            assert!(result.is_none());
+        }
     }
 
     fn execute(args: &[OsString]) -> Result<ExitCode> {
