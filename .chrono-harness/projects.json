@@ -357,6 +357,10 @@
             "compiler_keys::runtime::import_closure_keeps_only_reachable_known_roots_and_handles_cycles",
             "compiler_keys::runtime::dependency_order_pops_smallest_ready_node_and_counts_repeated_edges",
             "compiler_keys::runtime::dependency_order_checks_all_missing_edges_before_cycles",
+            "compiler_keys::runtime::package_pin_uses_full_lock_for_custom_or_any_unknown_import",
+            "compiler_keys::runtime::keyed_targets_keep_eight_fields_original_import_order_and_single_package_load",
+            "compiler_keys::runtime::keyed_targets_stop_on_first_environment_graph_or_native_input_error",
+            "compiler_keys::runtime::keyed_targets_preserve_package_projection_header_and_file_error_order",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
             "--exact"
