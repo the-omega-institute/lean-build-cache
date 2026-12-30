@@ -359,8 +359,114 @@ fn package<S: Build + for<'a> Rows<'a>>(s: &mut S, args: &[S::Arg]) -> Result<()
     package_reader(s, &dir, &out, &args[1], HISTORICAL, OLD_LIST, OLD_PATCH)
 }
 
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+struct Pin {
+    source_sha: String,
+    sha256: String,
+}
+const PIN: &str = "Meta/tools-release.json";
+const STAMP: &str = "tools/.release-sha256";
+const STALE: &str = "installed tools stamp differs from its issuer pin";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Installed:Seed {
+type Io;
+fn read_pin(&mut self,p:&Self::Path)->(r:Result<Vec<u8>,Self::Io>) ensures (*final(self),r)==old(self).observed(*p);
+fn missing(e:&Self::Io)->(r:bool) ensures r==Self::absent(*e);
+fn boxed(e:Self::Io)->(r:Self::Fault) ensures r==Self::converted(e);
+fn decode_pin(b:&[u8])->(r:Result<Pin,Self::Fault>) ensures r==Self::decoded(b@);
+fn different(seen:&str,issuer:&str)->(r:Self::Fault) ensures r==Self::conflict(seen@,issuer@);
+fn trim(s:&str)->(r:&str) ensures r@==Self::trimmed(s@);
+spec fn observed(self,p:Self::Path)->(Self,Result<Vec<u8>,Self::Io>);
+spec fn absent(e:Self::Io)->bool;
+spec fn converted(e:Self::Io)->Self::Fault;
+spec fn decoded(b:Seq<u8>)->Result<Pin,Self::Fault>;
+spec fn conflict(seen:Text,issuer:Text)->Self::Fault;
+spec fn trimmed(s:Text)->Text;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Installed: Seed {
+    type Io;
+    fn read_pin(&mut self, p: &Self::Path) -> Result<Vec<u8>, Self::Io>;
+    fn missing(e: &Self::Io) -> bool;
+    fn boxed(e: Self::Io) -> Self::Fault;
+    fn decode_pin(b: &[u8]) -> Result<Pin, Self::Fault>;
+    fn different(seen: &str, issuer: &str) -> Self::Fault;
+    fn trim(s: &str) -> &str;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn pin_result<S:Installed>(s:S,root:S::Path,issuer:Text)->(S,Result<Option<Pin>,S::Fault>){
+    let (s,r)=s.observed(S::joined(root,PIN@));
+    match r{
+        Err(e)=>if S::absent(e){(s,Ok(None))}else{(s,Err(S::converted(e)))},
+        Ok(b)=>match S::decoded(b@){
+            Err(e)=>(s,Err(e)),Ok(p)=>if p.source_sha@!=issuer{(s,Err(S::conflict(p.source_sha@,issuer)))}else{
+                let (s,r)=s.read_text(S::joined(root,STAMP@));
+                match r{Err(e)=>(s,Err(e)),Ok(stamp)=>if S::trimmed(stamp@)!=p.sha256@{(s,Err(S::message(STALE@)))}else{(s,Ok(Some(p)))}}
+            }
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(s),r)==pin_result(*old(s),*root,issuer@)))]
+fn source_pin<S: Installed>(
+    s: &mut S,
+    root: &S::Path,
+    issuer: &str,
+) -> Result<Option<Pin>, S::Fault> {
+    let b = match s.read_pin(&S::join(root, PIN)) {
+        Err(e) => {
+            if S::missing(&e) {
+                return Ok(None);
+            }
+            return Err(S::boxed(e));
+        }
+        Ok(bytes) => bytes,
+    };
+    let pin = S::decode_pin(&b)?;
+    if !S::equal(pin.source_sha.as_str(), issuer) {
+        return Err(S::different(pin.source_sha.as_str(), issuer));
+    }
+    let stamp = s.text(&S::join(root, STAMP))?;
+    if !S::equal(S::trim(stamp.as_str()), pin.sha256.as_str()) {
+        return Err(S::reason(STALE));
+    }
+    Ok(Some(pin))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
+    impl<T: Disk> Installed for T {
+        type Io = io::Error;
+        // verus-boundary 8c7adfc22a318de9c040da9d37bdedb4f35816eda98e6054ba8f89d384c6e151 Read native bytes while keeping the original io::Error.
+        fn read_pin(&mut self, p: &Self::Path) -> Result<Vec<u8>, Self::Io> {
+            self.load(p)
+        }
+        // verus-boundary 97652d1d427fa9815ca9ee02b2504fec94e9d34968754a40532d15ed982b74a3 Observe exactly io::ErrorKind::NotFound.
+        fn missing(e: &Self::Io) -> bool {
+            e.kind() == io::ErrorKind::NotFound
+        }
+        // verus-boundary b0115ac1778be433578c6f96c692d6d22d821ec98936e7a12397161335c94084 Preserve the original file error in a boxed error.
+        fn boxed(e: Self::Io) -> Self::Fault {
+            e.into()
+        }
+        // verus-boundary e711e8394e7d0b2439d1a6a869612a653e40f2c5dd90829ce8ce53a73ff2cea8 Decode the original source_sha and sha256 with serde_json.
+        fn decode_pin(b: &[u8]) -> Result<Pin, Self::Fault> {
+            Ok(serde_json::from_slice(b)?)
+        }
+        // verus-boundary 9cac42c6cd21e5b6b23430aeccc8991607fa2bdd787fe315fdf49625f0a72945 Interpolate both issuer IDs in their original order.
+        fn different(seen: &str, issuer: &str) -> Self::Fault {
+            format!("installed tools issuer {seen} differs from requested {issuer}").into()
+        }
+        // verus-boundary a06d2a096edc4451a11e7cf63a16b5d8a1c69db72a389134a779581268e973b2 Borrow the stamp after standard Rust whitespace trimming.
+        fn trim(s: &str) -> &str {
+            s.trim()
+        }
+    }
+
     use super::*;
     type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
     trait Disk {
@@ -528,7 +634,6 @@ pub mod runtime {
         }
     }
 
-    use serde::Deserialize;
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     use std::env;
@@ -544,34 +649,6 @@ pub mod runtime {
         "tools/lean-inspector-reg",
         "tools/lean-inspector-interface",
     ];
-
-    #[derive(Deserialize)]
-    struct Pin {
-        source_sha: String,
-        sha256: String,
-    }
-
-    fn source_pin(root: &Path, issuer: &str) -> Result<Option<Pin>, Box<dyn std::error::Error>> {
-        match fs::read(root.join("Meta/tools-release.json")) {
-            Ok(bytes) => {
-                let pin: Pin = serde_json::from_slice(&bytes)?;
-                if pin.source_sha != issuer {
-                    return Err(format!(
-                        "installed tools issuer {} differs from requested {issuer}",
-                        pin.source_sha
-                    )
-                    .into());
-                }
-                let stamp = fs::read_to_string(root.join("tools/.release-sha256"))?;
-                if stamp.trim() != pin.sha256 {
-                    return Err("installed tools stamp differs from its issuer pin".into());
-                }
-                Ok(Some(pin))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
 
     fn inputs(
         root: &Path,
@@ -716,7 +793,8 @@ pub mod runtime {
         let repository = Path::new(root).canonicalize()?;
         // An explicit issuer identifies the selected tools checkout. The default
         // uses this release's reader even when measuring a different historical tree.
-        let installed = requested_issuer.is_some() && source_pin(&repository, issuer)?.is_some();
+        let installed =
+            requested_issuer.is_some() && source_pin(&mut Native, &repository, issuer)?.is_some();
         let source = select_issuer(issuer == CURRENT, issuer == HISTORICAL, installed);
         let entry = Path::new("tools/scripts/worktree/lean_module_cache.py");
         let (entry, projected_inputs) = match source {
@@ -944,6 +1022,72 @@ pub mod runtime {
             assert_eq!(
                 m.actions.last().unwrap(),
                 &format!("patch /work/out/{CURRENT}")
+            );
+        }
+        #[test]
+        fn explicit_pin_only_treats_not_found_as_absent() {
+            let path = PathBuf::from("root/Meta/tools-release.json");
+            let mut m = Mock::default();
+            let root = PathBuf::from("root");
+            assert!(source_pin(&mut m, &root, CURRENT).unwrap().is_none());
+            m.stop = Some(2);
+            assert_eq!(
+                source_pin(&mut m, &root, CURRENT)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "injected"
+            );
+            m.files.insert(path, b"{".to_vec());
+            assert!(
+                source_pin(&mut m, &root, CURRENT)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("EOF")
+            );
+            assert_eq!(m.actions, vec!["read root/Meta/tools-release.json"; 3]);
+        }
+        #[test]
+        fn issuer_mismatch_stops_before_stamp_and_matching_stamp_is_trimmed() {
+            let mut m = Mock::default();
+            let root = PathBuf::from("root");
+            m.files.insert(
+                root.join("Meta/tools-release.json"),
+                serde_json::to_vec(&serde_json::json!({"source_sha":CURRENT,"sha256":"x"}))
+                    .unwrap(),
+            );
+            assert_eq!(
+                source_pin(&mut m, &root, HISTORICAL)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                format!("installed tools issuer {CURRENT} differs from requested {HISTORICAL}")
+            );
+            assert_eq!(m.actions.len(), 1);
+            let stamp = root.join("tools/.release-sha256");
+            m.manifests.insert(stamp.clone(), "x\n".into());
+            m.stop = Some(3);
+            assert_eq!(
+                source_pin(&mut m, &root, CURRENT)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "injected"
+            );
+            m.manifests.insert(stamp.clone(), "x-extra".into());
+            assert_eq!(
+                source_pin(&mut m, &root, CURRENT)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "installed tools stamp differs from its issuer pin"
+            );
+            m.manifests.insert(stamp, " \nx\t".into());
+            let p = source_pin(&mut m, &root, CURRENT).unwrap().unwrap();
+            assert_eq!(
+                (p.source_sha, p.sha256),
+                (CURRENT.to_owned(), "x".to_owned())
             );
         }
     }
