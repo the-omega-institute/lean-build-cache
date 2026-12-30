@@ -6,7 +6,7 @@ fn observer_script() -> &'static str {
 }
 
 #[cfg(verus_keep_ghost)]
-use vstd::prelude::*;
+use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
 #[cfg_attr(verus_keep_ghost, verus_spec(accepted => ensures
     accepted == (expected_path && schema_v1 && target_matches),
@@ -306,6 +306,142 @@ fn select<I: Input, O: Output<I::Error>>(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn final_reply<I:Input,O:Output<I::Error>>(xs:Lines<I::Error>,sink:O::State,cmd:Seq<char>)->Exchange<I::Error,O::State>{
+    let (sent,r)=response::<I::Error,O>(sink,cmd);
+    match r{
+        Err(e)=>(xs,sent,Err(e)),
+        Ok(())=>(tail(xs),sent,match incoming::<I>(xs){
+            Err(e)=>Err(e),
+            Ok(Observation::Result{code,receipt})=>Ok((code,receipt)),
+            _=>Err(I::message("expected the verification operation receipt"@)),
+        }),
+    }
+}
+spec fn sparse_reply<I:Input,O:Output<I::Error>>(xs:Lines<I::Error>,sink:O::State)->Exchange<I::Error,O::State>{
+    let (sent,r)=response::<I::Error,O>(sink,"sparse"@);
+    let rest=tail(xs);
+    match r{
+        Err(e)=>(xs,sent,Err(e)),
+        Ok(())=>match incoming::<I>(xs){
+            Err(e)=>(rest,sent,Err(e)),
+            Ok(Observation::Result{code:2,receipt})=>(rest,sent,Ok((2u8,receipt))),
+            Ok(Observation::Sparse{installed})=>final_reply::<I,O>(rest,sent,if installed{"finish"@}else{"full"@}),
+            _=>(rest,sent,Err(I::message("expected the result of sparse installation"@))),
+        },
+    }
+}
+spec fn inspect_install<I:Input,O:Output<I::Error>>(xs:Lines<I::Error>,sink:O::State)->Exchange<I::Error,O::State>{
+    let (sent,r)=response::<I::Error,O>(sink,"inspect"@);
+    let rest=tail(xs);
+    match r{
+        Err(e)=>(xs,sent,Err(e)),
+        Ok(())=>match incoming::<I>(xs){
+            Err(e)=>(rest,sent,Err(e)),
+            Ok(Observation::Result{code:2,receipt})=>(rest,sent,Ok((2u8,receipt))),
+            Ok(Observation::InstallInputs{schema,verified,expected,actual,native,sparse})=>{
+                let physical=schema@=="lean-release-seed-v6"@;
+                let indexed=physical || schema@=="lean-release-seed-v5"@;
+                if !verified || (indexed && octets(expected)!=octets(actual)){
+                    final_reply::<I,O>(rest,sent,"miss"@)
+                }else if physical && native && sparse {
+                    sparse_reply::<I,O>(rest,sent)
+                }else{
+                    final_reply::<I,O>(rest,sent,"full"@)
+                }
+            },
+            _=>(rest,sent,Err(I::message("expected protected publisher and Lake inputs"@))),
+        },
+    }
+}
+spec fn install_dialog<I:Input,O:Output<I::Error>>(xs:Lines<I::Error>,sink:O::State,producer:&str,digest:&str)->Exchange<I::Error,O::State>{
+    let rest=tail(xs);
+    match incoming::<I>(xs){
+        Err(e)=>(rest,sink,Err(e)),
+        Ok(Observation::Result{code,receipt})=>(rest,sink,Ok((code,receipt))),
+        Ok(Observation::Manifest{producer:actual,digest:downloaded})=>{
+            if producer.spec_bytes()==octets(actual) && digest.spec_bytes()==octets(downloaded){
+                inspect_install::<I,O>(rest,sink)
+            }else{
+                final_reply::<I,O>(rest,sink,"reject"@)
+            }
+        },
+        _=>(rest,sink,Err(I::message("expected a selected verification manifest"@))),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (final(input).remaining(),final(output).state(),out)==
+        install_dialog::<I,O>(old(input).remaining(),old(output).state(),producer,digest),
+))]
+fn installation<I: Input, O: Output<I::Error>>(
+    input: &mut I,
+    output: &mut O,
+    producer: &str,
+    digest: &str,
+) -> Result<(u8, String), I::Error> {
+    use crate::publication_policy::{selected_verification_base, sparse_verification_install};
+    let manifest = read(input)?;
+    match manifest {
+        Observation::Result { code, receipt } => return Ok((code, receipt)),
+        Observation::Manifest {
+            producer: actual,
+            digest: downloaded,
+        } => {
+            let matches = selected_verification_base(
+                producer.as_bytes(),
+                actual.as_str().as_bytes(),
+                digest.as_bytes(),
+                downloaded.as_str().as_bytes(),
+            );
+            respond(output, if matches { "inspect" } else { "reject" })?;
+            if !matches {
+                return result(input);
+            }
+        }
+        _ => return Err(I::error("expected a selected verification manifest")),
+    }
+    let (physical, native, sparse) = match read(input)? {
+        Observation::Result { code: 2, receipt } => return Ok((2, receipt)),
+        Observation::InstallInputs {
+            schema,
+            verified,
+            expected,
+            actual,
+            native,
+            sparse,
+        } => {
+            let physical = schema.as_str() == "lean-release-seed-v6";
+            let indexed = physical || schema.as_str() == "lean-release-seed-v5";
+            if !accept_verification_base(
+                verified,
+                indexed,
+                expected.as_str().as_bytes(),
+                actual.as_str().as_bytes(),
+            ) {
+                respond(output, "miss")?;
+                return result(input);
+            }
+            (physical, native, sparse)
+        }
+        _ => return Err(I::error("expected protected publisher and Lake inputs")),
+    };
+    if sparse_verification_install(physical, native, sparse) {
+        respond(output, "sparse")?;
+        match read(input)? {
+            Observation::Sparse { installed } => {
+                respond(output, if installed { "finish" } else { "full" })?;
+            }
+            Observation::Result { code: 2, receipt } => return Ok((2, receipt)),
+            _ => return Err(I::error("expected the result of sparse installation")),
+        }
+    } else {
+        respond(output, "full")?;
+    }
+    result(input)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{
     check_marker, install, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
@@ -313,7 +449,7 @@ pub use runtime::{
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use super::{accept_verification_base, select};
+    use super::{installation, select};
 
     use serde_json::json;
     use std::error::Error;
@@ -325,7 +461,9 @@ mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-    use super::{Input, Observation, Output, read, respond, result};
+    use super::{Input, Observation, Output};
+    #[cfg(test)]
+    use super::{respond, result};
     impl<I: BufRead> Input for I {
         type Error = Box<dyn Error>;
         // verus-boundary 1bc6a257f94b6d766ac17cc6dfd00d3adf49749a30cbdf56ac6dc73fdf1499e5 Convert a static message to the native boxed error.
@@ -350,73 +488,6 @@ mod runtime {
         fn sync(&mut self) -> Result<()> {
             Ok(self.flush()?)
         }
-    }
-
-    fn installation(
-        input: &mut impl BufRead,
-        output: &mut impl Write,
-        producer: &str,
-        digest: &str,
-    ) -> Result<(u8, String)> {
-        use crate::publication_policy::{selected_verification_base, sparse_verification_install};
-        let manifest = read(input)?;
-        match manifest {
-            Observation::Result { code, receipt } => return Ok((code, receipt)),
-            Observation::Manifest {
-                producer: actual,
-                digest: downloaded,
-            } => {
-                let matches = selected_verification_base(
-                    producer.as_bytes(),
-                    actual.as_bytes(),
-                    digest.as_bytes(),
-                    downloaded.as_bytes(),
-                );
-                respond(output, if matches { "inspect" } else { "reject" })?;
-                if !matches {
-                    return result(input);
-                }
-            }
-            _ => return Err("expected a selected verification manifest".into()),
-        }
-        let (physical, native, sparse) = match read(input)? {
-            Observation::Result { code: 2, receipt } => return Ok((2, receipt)),
-            Observation::InstallInputs {
-                schema,
-                verified,
-                expected,
-                actual,
-                native,
-                sparse,
-            } => {
-                let physical = schema == "lean-release-seed-v6";
-                let indexed = physical || schema == "lean-release-seed-v5";
-                if !accept_verification_base(
-                    verified,
-                    indexed,
-                    expected.as_bytes(),
-                    actual.as_bytes(),
-                ) {
-                    respond(output, "miss")?;
-                    return result(input);
-                }
-                (physical, native, sparse)
-            }
-            _ => return Err("expected protected publisher and Lake inputs".into()),
-        };
-        if sparse_verification_install(physical, native, sparse) {
-            respond(output, "sparse")?;
-            match read(input)? {
-                Observation::Sparse { installed } => {
-                    respond(output, if installed { "finish" } else { "full" })?;
-                }
-                Observation::Result { code: 2, receipt } => return Ok((2, receipt)),
-                _ => return Err("expected the result of sparse installation".into()),
-            }
-        } else {
-            respond(output, "full")?;
-        }
-        result(input)
     }
 
     fn observe(
@@ -854,6 +925,70 @@ mod runtime {
             Ok((code, result, String::from_utf8(commands)?))
         }
 
+        #[test]
+        fn installation_limits_early_receipts_to_the_original_stages() {
+            let first = json!({"kind":"manifest","producer":"base","digest":"manifest"});
+            let inputs = json!({"kind":"install_inputs","schema":"lean-release-seed-v6",
+                "native":true,"sparse":true,"verified":true,"expected":"s","actual":"s"});
+            let installed = json!({"kind":"sparse","installed":true});
+            for (events, expected, err) in [
+                (vec![], "", None),
+                (
+                    vec![first.clone()],
+                    "inspect\n",
+                    Some("expected protected publisher and Lake inputs"),
+                ),
+                (
+                    vec![first.clone(), inputs.clone()],
+                    "inspect\nsparse\n",
+                    Some("expected the result of sparse installation"),
+                ),
+                (
+                    vec![first, inputs, installed],
+                    "inspect\nsparse\nfinish\n",
+                    None,
+                ),
+            ] {
+                for code in [0u8, 2, 9] {
+                    let mut bytes = Vec::new();
+                    for e in events
+                        .iter()
+                        .chain([&json!({"kind":"result","code":code,"receipt":"receipt"})])
+                    {
+                        serde_json::to_writer(&mut bytes, e).unwrap();
+                        bytes.push(b'\n');
+                    }
+                    bytes.extend_from_slice(b"not read\n");
+                    let mut input = bytes.as_slice();
+                    let mut output = Vec::new();
+                    let r = super::installation(&mut input, &mut output, "base", "manifest");
+                    if let Some(reason) = err.filter(|_| code != 2) {
+                        assert_eq!(r.unwrap_err().to_string(), reason);
+                    } else {
+                        assert_eq!(r.unwrap(), (code, "receipt".into()));
+                    }
+                    assert_eq!(input, b"not read\n");
+                    assert_eq!(output, expected.as_bytes());
+                }
+            }
+        }
+        #[test]
+        fn rejected_manifest_stops_on_flush_failure_before_result() {
+            let mut input=&b"{\"kind\":\"manifest\",\"producer\":\"other\",\"digest\":\"manifest\"}\n{\"kind\":\"result\",\"code\":0,\"receipt\":\"unread\"}"[..];
+            let mut replies = Replies {
+                fail_flush: true,
+                ..Replies::default()
+            };
+            assert_eq!(
+                super::installation(&mut input, &mut replies, "base", "manifest")
+                    .unwrap_err()
+                    .to_string(),
+                "flush failed"
+            );
+            assert_eq!(replies.flushes, 1);
+            assert_eq!(replies.bytes, b"reject\n");
+            assert_eq!(super::result(&mut input).unwrap(), (0, "unread".to_owned()));
+        }
         #[test]
         fn install_requires_selected_identity_and_routes_only_compatible_snapshots() {
             let manifest = json!({"kind":"manifest","producer":"base","digest":"manifest"});
