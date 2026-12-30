@@ -231,6 +231,134 @@ fn library_owns<V: Selector>(lib: &V, name: &str) -> Checked<V, bool> {
     matches_any(array_rows(lib, "globs")?, name, true)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Project:Selector{
+    spec fn object(&self)->bool;
+    fn is_object_value(&self)->(r:bool) ensures r==self.object();
+    spec fn excluding(self,k:Text)->Self;
+    fn remove_field(&mut self,k:&str) ensures *final(self)==old(self).excluding(k@);
+}
+spec fn projected_libs<V:Project>(xs:Seq<V>,name:Seq<u8>,kept:Seq<V>)->Checked<V,Seq<V>>
+    decreases xs.len()
+{
+    if xs.len()==0{Ok(kept)}else{
+        let lib=xs[0];
+        match owns(&lib,name){
+            Err(e)=>Err(e),
+            Ok(false)=>projected_libs(xs.drop_first(),name,kept),
+            Ok(true)=>if !lib.object(){Err(V::failure("invalid lean_lib"@))}
+            else{projected_libs(xs.drop_first(),name,kept.push(lib.excluding("roots"@).excluding("globs"@)))},
+        }
+    }
+}
+spec fn accepts_exe<V:Project>(e:&V,n:Text)->bool{
+    let root=match e.member("root"@){None=>e.field("name"@),Some(r)=>r};
+    root.text() matches Some(s) && s@==n
+}
+spec fn projected_exes<V:Project>(xs:Seq<V>,name:Text,kept:Seq<V>)->Seq<V>
+    decreases xs.len()
+{
+    if xs.len()==0{kept}else{
+        projected_exes(xs.drop_first(),name,if accepts_exe(&xs[0],name){kept.push(xs[0])}else{kept})
+    }
+}
+spec fn projection<V:Project>(data:&V,n:&str)->Checked<V,(Seq<V>,Seq<V>)>{
+    match elements(data,"lean_lib"@){
+        Err(e)=>Err(e),
+        Ok(libs)=>match projected_libs(libs,n.spec_bytes(),Seq::empty()){
+            Err(e)=>Err(e),
+            Ok(kept)=>match elements(data,"lean_exe"@){
+                Err(e)=>Err(e),
+                Ok(exes)=>Ok((kept,projected_exes(exes,n@,Seq::empty()))),
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Project: Selector {
+    fn is_object_value(&self) -> bool;
+    fn remove_field(&mut self, k: &str);
+}
+#[cfg(not(verus_keep_ghost))]
+impl Project for Value {
+    // verus-boundary 21ebe8cea870b6c199d819a3beb7c0af8c10fe1890eed7580fa6671847375b87 Inspect the JSON kind without coercion.
+    fn is_object_value(&self) -> bool {
+        self.is_object()
+    }
+    // verus-boundary ece9460a3e520a5cde317ecf4c5f64da884a1540101b5c86433d3e6fcc8ebc3e Remove one named JSON member using the native map operation.
+    fn remove_field(&mut self, k: &str) {
+        let _ = self.as_object_mut().and_then(|fields| fields.remove(k));
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    projected_libs(xs@,name.spec_bytes(),Seq::empty())==match out{Err(e)=>Err(e),Ok(v)=>Ok(v@)},
+))]
+fn libraries<V: Project>(xs: &[V], name: &str) -> Checked<V, Vec<V>> {
+    let mut kept = Vec::new();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(xs@.skip(0)==xs@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=xs.len(),kept.len()<=i,projected_libs(xs@,name.spec_bytes(),Seq::empty())==projected_libs(xs@.skip(i as int),name.spec_bytes(),kept@),
+        decreases xs.len()-i,
+    ))]
+    while i < xs.len() {
+        let lib = &xs[i];
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(xs@.skip(i as int).drop_first()==xs@.skip(i+1));}
+        if library_owns(lib, name)? {
+            if !lib.is_object_value() {
+                return Err(V::error("invalid lean_lib"));
+            }
+            let mut projected = lib.copy();
+            projected.remove_field("roots");
+            projected.remove_field("globs");
+            kept.push(projected);
+        }
+        i += 1;
+    }
+    Ok(kept)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==projected_exes(xs@,name@,Seq::empty())))]
+fn executables<V: Project>(xs: &[V], name: &str) -> Vec<V> {
+    let mut kept = Vec::new();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(xs@.skip(0)==xs@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=xs.len(),kept.len()<=i,projected_exes(xs@,name@,Seq::empty())==projected_exes(xs@.skip(i as int),name@,kept@),
+        decreases xs.len()-i,
+    ))]
+    while i < xs.len() {
+        let e = &xs[i];
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(xs@.skip(i as int).drop_first()==xs@.skip(i+1));}
+        let declared = e.entry("root");
+        let fallback = e.at("name");
+        let root = match declared {
+            Some(r) => r,
+            None => fallback,
+        };
+        if let Some(label) = root.string() {
+            if label == name {
+                kept.push(e.copy());
+            }
+        }
+        i += 1;
+    }
+    kept
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    projection(data,name)==match out{Err(e)=>Err(e),Ok((ls,es))=>Ok((ls@,es@))},
+))]
+fn targets<V: Project>(data: &V, name: &str) -> Checked<V, (Vec<V>, Vec<V>)> {
+    let ls = libraries(array_rows(data, "lean_lib")?, name)?;
+    let es = executables(array_rows(data, "lean_exe")?, name);
+    Ok((ls, es))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn project(config: &Value, name: &str) -> Result<(Value, bool)> {
     let config = config
@@ -250,21 +378,8 @@ pub(crate) fn project(config: &Value, name: &str) -> Result<(Value, bool)> {
         .filter(|(k, _)| !fields.contains(&k.as_str()))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
-    let mut libraries = Vec::new();
     let project = Value::Object(config.clone());
-    for library in rows(&project, "lean_lib")? {
-        if library_owns(library, name)? {
-            let mut projected = library.as_object().ok_or("invalid lean_lib")?.clone();
-            projected.remove("roots");
-            projected.remove("globs");
-            libraries.push(Value::Object(projected));
-        }
-    }
-    let executables: Vec<_> = rows(&project, "lean_exe")?
-        .iter()
-        .filter(|e| e.get("root").unwrap_or(&e["name"]).as_str() == Some(name))
-        .cloned()
-        .collect();
+    let (libraries, executables) = targets(&project, name)?;
     let ordinary = [
         "name",
         "version",
@@ -372,5 +487,39 @@ mod tests {
             assert_eq!(library_owns(&lib, "A").unwrap_err().to_string(), error);
         }
         assert!(library_owns(&json!({"roots":[],"globs":["A",null]}), "A").unwrap());
+    }
+    #[test]
+    fn projection_respects_explicit_executable_roots_and_order() {
+        let a = json!({"name":"A","version":"1"});
+        let b = json!({"name":"B","root":"A"});
+        let cfg =
+            json!({"lean_exe":[a,{"name":"A","root":"B"},b,{"name":"A","root":null},false,a]});
+        let (libs, exes) = targets(&cfg, "A").unwrap();
+        assert!(libs.is_empty());
+        assert_eq!(exes, vec![a.clone(), b, a]);
+    }
+    #[test]
+    fn projection_removes_only_library_selectors_and_reports_library_errors_first() {
+        let cfg = json!({"lean_lib":[{"name":"B","globs":["A.*"],"roots":[],"version":"x"},{"name":"skip"},{"roots":["A"],"name":"C","other":8}]});
+        let (libs, exes) = targets(&cfg, "A").unwrap();
+        assert_eq!(
+            libs,
+            vec![
+                json!({"name":"B","version":"x"}),
+                json!({"name":"C","other":8})
+            ]
+        );
+        assert!(exes.is_empty());
+        let broken = json!({"lean_lib":[{"name":"A"},{"roots":null}],"lean_exe":42});
+        assert_eq!(
+            targets(&broken, "A").unwrap_err().to_string(),
+            "invalid Lake roots"
+        );
+        assert_eq!(
+            targets(&json!({"lean_exe":{}}), "A")
+                .unwrap_err()
+                .to_string(),
+            "expected Lake configuration array"
+        );
     }
 }
