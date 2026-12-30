@@ -821,6 +821,241 @@ fn selected<'a, I: Index<'a>>(req: &'a I) -> Result<I::Table, &'static str> {
     }
 }
 
+const DIFFERENT: &str = "compiler archive digest differs";
+const INVALID: &str = "invalid archived compiler artifact";
+const TRUNCATED: &str = "truncated compiler artifact";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+// The finite input stream includes any data after the gzip member. The copy
+// and digest update receive the very same slice on each iteration.
+trait Transfer:Sized{
+    type Error;
+    type Saved;
+    type Files;
+    spec fn remaining(&self)->nat;
+    spec fn observed(self)->(Self,Result<Seq<u8>,Self::Error>);
+    spec fn updated(self,bytes:Seq<u8>)->(Self,Result<(),Self::Error>);
+    spec fn closed(self)->(Self::Saved,String);
+    spec fn contents(saved:Self::Saved)->Result<Self::Files,Self::Error>;
+    spec fn diagnostic(reason:Seq<char>)->Self::Error;
+    fn read_chunk(&mut self,buf:&mut [u8;65536])->(n:Result<usize,Self::Error>)
+        ensures old(self).observed()==(*final(self),match n{
+            Ok(size)=>Ok(final(buf)@.take(size as int)),Err(e)=>Err(e)}),
+            n is Ok ==> (n->Ok_0)<=65536,
+            n is Ok && (n->Ok_0)>0 ==> final(self).remaining()<old(self).remaining();
+    fn update(&mut self,bytes:&[u8])->(r:Result<(),Self::Error>)
+        ensures (*final(self),r)==old(self).updated(bytes@),
+            final(self).remaining()==old(self).remaining();
+    fn close(self)->(r:(Self::Saved,String)) ensures r==self.closed();
+    fn unpack(saved:Self::Saved)->(r:Result<Self::Files,Self::Error>) ensures r==Self::contents(saved);
+    fn problem(reason:&'static str)->(e:Self::Error) ensures e==Self::diagnostic(reason@);
+}
+
+spec fn materialized<T:Transfer>(io:T,expected:Seq<u8>)->Result<T::Files,T::Error>
+    decreases io.remaining()
+{
+    let (read,n)=io.observed();
+    match n{
+        Err(e)=>Err(e),
+        Ok(bytes) if bytes.len()==0=>{
+            let (saved,digest)=read.closed();
+            if vstd::utf8::encode_utf8(digest@)==expected {T::contents(saved)}
+            else {Err(T::diagnostic(DIFFERENT@))}
+        }
+        Ok(bytes)=>{
+            let (next,write)=read.updated(bytes);
+            match write{
+                Err(e)=>Err(e),
+                Ok(())=>if next.remaining()<io.remaining(){materialized(next,expected)}
+                    else{Err(T::diagnostic(DIFFERENT@))},
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Transfer: Sized {
+    type Error;
+    type Saved;
+    type Files;
+    fn read_chunk(&mut self, buf: &mut [u8; 65536]) -> Result<usize, Self::Error>;
+    fn update(&mut self, bytes: &[u8]) -> Result<(), Self::Error>;
+    fn close(self) -> (Self::Saved, String);
+    fn unpack(saved: Self::Saved) -> Result<Self::Files, Self::Error>;
+    fn problem(reason: &'static str) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==materialized(start,expected.spec_bytes())))]
+fn extract<T: Transfer>(start: T, expected: &str) -> Result<T::Files, T::Error> {
+    let mut io = start;
+    let mut buf = [0u8; 65536];
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant materialized(io,expected.spec_bytes())==materialized(start,expected.spec_bytes()),
+        decreases io.remaining(),
+    ))]
+    loop {
+        let n = io.read_chunk(&mut buf)?;
+        if n == 0 {
+            let (saved, digest) = io.close();
+            if !equal_bytes(digest.as_str().as_bytes(), expected.as_bytes()) {
+                return Err(T::problem(DIFFERENT));
+            }
+            return T::unpack(saved);
+        }
+        io.update(&buf[..n])?;
+    }
+}
+
+type Key = (String, String);
+type TarResult<A, T> = Result<T, <A as Members>::Error>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Members:Sized{
+    type Error;
+    type Iter;
+    type Item;
+    type Path;
+    type Output;
+    type Files;
+
+    spec fn pending(it:&Self::Iter)->Seq<TarResult<Self,Self::Item>>;
+    spec fn identified(&self,item:&Self::Item)->Option<&Key>;
+    spec fn regular(item:&Self::Item)->bool;
+    spec fn count(item:&Self::Item)->u64;
+    spec fn stored(files:&Self::Files)->Map<Key,Self::Path>;
+    spec fn opened(&self,ordinal:nat)->TarResult<Self,(Self::Path,Self::Output)>;
+    spec fn copied(item:Self::Item,file:Self::Output,limit:u64)->TarResult<Self,u64>;
+    spec fn failure(reason:Seq<char>)->Self::Error;
+
+    fn next(it:&mut Self::Iter)->(x:Option<TarResult<Self,Self::Item>>)
+        ensures (x is None)==(Self::pending(old(it)).len()==0),
+                x is Some ==> x.unwrap()==Self::pending(old(it))[0] &&
+                    Self::pending(final(it))==Self::pending(old(it)).drop_first();
+    fn lookup<'a>(&'a self,item:&Self::Item)->(k:Option<&'a Key>) ensures k==self.identified(item);
+    fn is_file(item:&Self::Item)->(b:bool) ensures b==Self::regular(item);
+    fn declared(item:&Self::Item)->(n:u64) ensures n==Self::count(item);
+    fn files()->(f:Self::Files) ensures Self::stored(&f)==Map::empty();
+    fn seen(files:&Self::Files,key:&Key)->(b:bool) ensures b==Self::stored(files).contains_key(*key);
+    fn open(&self,files:&Self::Files)->(v:TarResult<Self,(Self::Path,Self::Output)>)
+        ensures v==self.opened(Self::stored(files).dom().len());
+    fn copy(item:Self::Item,file:Self::Output,limit:u64)->(r:TarResult<Self,u64>)
+        ensures r==Self::copied(item,file,limit);
+    fn insert(files:&mut Self::Files,key:&Key,path:Self::Path)
+        ensures Self::stored(final(files))==Self::stored(old(files)).insert(*key,path);
+    fn problem(reason:&'static str)->(e:Self::Error) ensures e==Self::failure(reason@);
+}
+spec fn limited(suffix:Seq<u8>,size:u64)->u64{
+    if suffix.len()>=5 && suffix.skip(suffix.len()-5)==".hash".spec_bytes() && size>17{17}else{size}
+}
+
+spec fn stored_item<A:Members>(archive:&A,item:A::Item,files:Map<Key,A::Path>)->TarResult<A,Map<Key,A::Path>>{
+    match archive.identified(&item){
+        None=>Ok(files),
+        Some(key)=>{
+            if !A::regular(&item) || files.contains_key(*key) {
+                Err(A::failure(INVALID@))
+            } else { match archive.opened(files.dom().len()){
+                Err(e)=>Err(e),
+                Ok((path,file))=>{
+                    let size=limited(vstd::utf8::encode_utf8(key.1@),A::count(&item));
+                    match A::copied(item,file,size){
+                        Err(e)=>Err(e),
+                        Ok(n)=>if n==size {Ok(files.insert(*key,path))} else {Err(A::failure(TRUNCATED@))},
+                    }
+                }
+            }}
+        }
+    }
+}
+spec fn collected<A:Members>(archive:&A,pending:Seq<TarResult<A,A::Item>>,files:Map<Key,A::Path>)->TarResult<A,Map<Key,A::Path>>
+    decreases pending.len()
+{
+    if pending.len()==0{Ok(files)}
+    else {match pending[0]{
+        Err(e)=>Err(e),
+        Ok(item)=>match stored_item(archive,item,files){
+            Err(e)=>Err(e),
+            Ok(next)=>collected(archive,pending.drop_first(),next),
+        }
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Members: Sized {
+    type Error;
+    type Iter;
+    type Item;
+    type Path;
+    type Output;
+    type Files;
+    fn next(it: &mut Self::Iter) -> Option<TarResult<Self, Self::Item>>;
+    fn lookup<'a>(&'a self, item: &Self::Item) -> Option<&'a Key>;
+    fn is_file(item: &Self::Item) -> bool;
+    fn declared(item: &Self::Item) -> u64;
+    fn files() -> Self::Files;
+    fn seen(files: &Self::Files, key: &Key) -> bool;
+    fn open(&self, files: &Self::Files) -> TarResult<Self, (Self::Path, Self::Output)>;
+    fn copy(item: Self::Item, file: Self::Output, limit: u64) -> TarResult<Self, u64>;
+    fn insert(files: &mut Self::Files, key: &Key, path: Self::Path);
+    fn problem(reason: &'static str) -> Self::Error;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(n=>ensures n==limited(suffix@,size)))]
+fn to_copy(suffix: &[u8], size: u64) -> u64 {
+    if suffix.len() >= 5
+        && equal_bytes(&suffix[suffix.len() - 5..], ".hash".as_bytes())
+        && size > 17
+    {
+        17
+    } else {
+        size
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(result=>ensures
+    stored_item(archive,item,A::stored(old(files)))==match result{
+        Ok(())=>Ok(A::stored(final(files))), Err(e)=>Err(e)
+    },
+    result is Err ==> A::stored(final(files))==A::stored(old(files)),
+))]
+fn store_item<A: Members>(archive: &A, item: A::Item, files: &mut A::Files) -> TarResult<A, ()> {
+    let Some(key) = archive.lookup(&item) else {
+        return Ok(());
+    };
+    if !selected_entry(A::is_file(&item), A::seen(files, key)) {
+        return Err(A::problem(INVALID));
+    }
+    let (path, file) = archive.open(files)?;
+    let size = to_copy(key.1.as_str().as_bytes(), A::declared(&item));
+    if A::copy(item, file, size)? != size {
+        return Err(A::problem(TRUNCATED));
+    }
+    A::insert(files, key, path);
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(result=>ensures
+    collected(archive,A::pending(&pending),Map::empty())==
+        match result {Ok(files)=>Ok(A::stored(&files)),Err(e)=>Err(e)},
+))]
+fn unpack_entries<A: Members>(archive: &A, pending: A::Iter) -> TarResult<A, A::Files> {
+    let mut it = pending;
+    let mut files = A::files();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant collected(archive,A::pending(&it),A::stored(&files))==collected(archive,A::pending(&pending),Map::empty()),
+        decreases A::pending(&it).len(),
+    ))]
+    loop {
+        let Some(entry) = A::next(&mut it) else {
+            return Ok(files);
+        };
+        store_item(archive, entry?, &mut files)?;
+    }
+}
+
 const FAILED_READER: &str = "Lake hash reader failed";
 const INCOMPLETE: &str = "incomplete Lake readings";
 const NO_INPUT: &str = "missing Lean reader input";
@@ -1017,6 +1252,7 @@ pub mod runtime {
 
     struct Scratch(PathBuf);
     impl Drop for Scratch {
+        // verus-boundary d95ef87b26a3a2c072150e1a4f9996f7c3335e62fce947c0982d0e6598c2d654 Remove the private scratch directory on drop with the existing best-effort filesystem operation.
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
@@ -1084,50 +1320,131 @@ pub mod runtime {
         }
     }
 
-    fn extract(req: &Request, dir: &Path) -> Result<Files> {
-        let wanted = selected(req)?;
-        let mut files = Files::new();
-        // Verify the same bytes that will be parsed, including any trailing data.
-        let compressed = dir.join("archive");
-        let mut copy = File::create_new(&compressed)?;
-        let mut input = File::open(&req.archive)?;
-        let mut sha = Sha256::new();
-        let mut buf = [0; 65536];
-        loop {
-            let n = input.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            sha.update(&buf[..n]);
-            copy.write_all(&buf[..n])?;
+    type Decoder = flate2::read::GzDecoder<File>;
+    type Wanted = BTreeMap<Vec<u8>, Key>;
+    struct Walker<'a> {
+        dir: &'a Path,
+        wanted: &'a Wanted,
+    }
+
+    impl<'a> Members for Walker<'a> {
+        type Error = Box<dyn Error>;
+        type Iter = tar::Entries<'a, Decoder>;
+        type Item = tar::Entry<'a, Decoder>;
+        type Path = PathBuf;
+        type Output = File;
+        type Files = Files;
+
+        // verus-boundary 83c6c1c25eb63f8d5ce4cb9a3c8f9f5d927515cdd10d38d90e7763a39c58ce70 Advance tar::Entries once and forward its native end, entry or I/O error.
+        fn next(it: &mut Self::Iter) -> Option<Result<Self::Item>> {
+            it.next().map(|x| x.map_err(Into::into))
         }
-        drop(copy);
-        if format!("{:x}", sha.finalize()) != req.sha256 {
-            return Err("compiler archive digest differs".into());
+        // verus-boundary 6ebbc735b2c99bbfa0112019a241f5c78b23a8fa59081995067aad09173a164a Borrow the indexed key from the BTreeMap using tar's path bytes without extracting the archived path.
+        fn lookup<'b>(&'b self, item: &Self::Item) -> Option<&'b Key> {
+            self.wanted.get(item.path_bytes().as_ref())
         }
-        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(File::open(compressed)?));
-        for entry in tar.entries()? {
-            let mut e = entry?;
-            let Some(key) = wanted.get(e.path_bytes().as_ref()) else {
-                continue;
-            };
-            if !selected_entry(e.header().entry_type().is_file(), files.contains_key(key)) {
-                return Err("invalid archived compiler artifact".into());
-            }
-            let path = dir.join(files.len().to_string());
-            let mut f = File::create_new(&path)?;
-            let size = if key.1.ends_with(".hash") {
-                e.size().min(17)
-            } else {
-                e.size()
-            };
-            if io::copy(&mut e.by_ref().take(size), &mut f)? != size {
-                return Err("truncated compiler artifact".into());
-            }
+        // verus-boundary da94adaecb2601e1627b714c43c48aa39123222e5dcfe863bd6d5d268743920c Use the tar crate's native regular-file classification.
+        fn is_file(item: &Self::Item) -> bool {
+            item.header().entry_type().is_file()
+        }
+        // verus-boundary 4a6b86c43ce7d2c9fae90b804958f86608af7cb7e920a77ba9c702206019161d Read the payload size declared by this tar entry.
+        fn declared(item: &Self::Item) -> u64 {
+            item.size()
+        }
+        // verus-boundary 5929f4eea010bd7eb9e57a8b3c6df407f6ecfbd957ec9958b683730e86a5c4eb Create an empty native map of extracted files.
+        fn files() -> Files {
+            Files::new()
+        }
+        // verus-boundary ded4e230b9c0c93b829e3aa06170e3bfd4e14139db3a2e95763b625fab5ae733 Read native BTreeMap membership for this module and suffix.
+        fn seen(files: &Files, key: &Key) -> bool {
+            files.contains_key(key)
+        }
+        // verus-boundary 904801438f05c0ac35d22bb9b545882ccad42022f894e5946f1544cdd7862abe Create a new numbered file in the private directory using the current map length.
+        fn open(&self, files: &Files) -> Result<(PathBuf, File)> {
+            let path = self.dir.join(files.len().to_string());
+            let file = File::create_new(&path)?;
+            Ok((path, file))
+        }
+        // verus-boundary dfbeadba51b924087f21b4c682a3aca7b5cc3950e040aee1dda263a74a4beb3a Run io::copy on the bounded entry reader and forward the actual count or I/O error.
+        fn copy(mut item: Self::Item, mut file: File, limit: u64) -> Result<u64> {
+            Ok(io::copy(&mut item.by_ref().take(limit), &mut file)?)
+        }
+        // verus-boundary e9edd052452f3be0bf460f0738418580b37129c41b69ae7c96742df104e6f98e Record the supplied key and new path in the native map.
+        fn insert(files: &mut Files, key: &Key, path: PathBuf) {
             files.insert(key.clone(), path);
         }
-        io::copy(&mut tar.into_inner(), &mut io::sink())?;
-        Ok(files)
+        // verus-boundary 5989a3fe92b540c59bbb53fc1df0cff3a36485da97efad47fd19823e8f4a4269 Convert the supplied static diagnostic to the CLI error type.
+        fn problem(reason: &'static str) -> Box<dyn Error> {
+            reason.into()
+        }
+    }
+    struct Saved<'a> {
+        dir: &'a Path,
+        wanted: Wanted,
+        compressed: PathBuf,
+    }
+    struct ArchiveCopy<'a> {
+        input: File,
+        copy: File,
+        sha: Sha256,
+        saved: Saved<'a>,
+    }
+    impl<'a> Transfer for ArchiveCopy<'a> {
+        type Error = Box<dyn Error>;
+        type Saved = Saved<'a>;
+        type Files = Files;
+        // verus-boundary 09de72b3950f5387a4b7b5b984801761a6e312568c6d98456c95911addb9090a Read a bounded chunk from the assumed finite archive file using std::io::Read.
+        fn read_chunk(&mut self, buf: &mut [u8; 65536]) -> Result<usize> {
+            Ok(self.input.read(buf)?)
+        }
+        // verus-boundary 4163cb083b342f3f2e9e31efbdae00a18ac40002c1c2675b27140f8ff1107cd7 Pass the supplied slice to Sha256 and write_all on the private copy.
+        fn update(&mut self, bytes: &[u8]) -> Result<()> {
+            self.sha.update(bytes);
+            Ok(self.copy.write_all(bytes)?)
+        }
+        // verus-boundary 2ccf7a41b9dd1301a18635887e9a9130dc7a3e48bcd41ee5a5984a106d6debd9 Close the writable copy and format the native SHA-256 digest as lowercase hex.
+        fn close(self) -> (Saved<'a>, String) {
+            drop(self.copy);
+            (self.saved, format!("{:x}", self.sha.finalize()))
+        }
+        // verus-boundary d485d03e417fe8a56b559a1640e75c847e0f2ef53553a5e007fc3f74ed3cc781 Open the saved copy with gzip and tar, pass the entries to the verified traversal, and drain the decoder to propagate gzip errors.
+        fn unpack(saved: Saved<'a>) -> Result<Files> {
+            let mut tar = tar::Archive::new(Decoder::new(File::open(saved.compressed)?));
+            let files = unpack_entries(
+                &Walker {
+                    dir: saved.dir,
+                    wanted: &saved.wanted,
+                },
+                tar.entries()?,
+            )?;
+            io::copy(&mut tar.into_inner(), &mut io::sink())?;
+            Ok(files)
+        }
+        // verus-boundary 5989a3fe92b540c59bbb53fc1df0cff3a36485da97efad47fd19823e8f4a4269 Convert the supplied static diagnostic to the CLI error type.
+        fn problem(reason: &'static str) -> Box<dyn Error> {
+            reason.into()
+        }
+    }
+
+    // verus-boundary 2d3874406fac80652a0b2f32bec8f30a60139ec073bd7d761372b8c7d102db27 Forward the verified selection and two native file handles to the verified archive copy with the requested digest.
+    fn extract(req: &Request, dir: &Path) -> Result<Files> {
+        let wanted = selected(req)?;
+        let compressed = dir.join("archive");
+        let copy = File::create_new(&compressed)?;
+        let input = File::open(&req.archive)?;
+        super::extract(
+            ArchiveCopy {
+                input,
+                copy,
+                sha: Sha256::new(),
+                saved: Saved {
+                    dir,
+                    wanted,
+                    compressed,
+                },
+            },
+            &req.sha256,
+        )
     }
 
     trait Launch {
@@ -1738,5 +2055,153 @@ pub mod runtime {
             serde_json::from_value(json!({"build":".."})).unwrap(),
         );
         assert_eq!(selected(&req), Err(AMBIGUOUS));
+    }
+
+    #[cfg(test)]
+    fn working_dir() -> Result<Scratch> {
+        let path = env::temp_dir().join(format!(
+            "compiler-archive-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Scratch(path))
+    }
+    #[cfg(test)]
+    fn packed(rows: &[(&str, tar::EntryType, &[u8])]) -> Result<Vec<u8>> {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut tar = tar::Builder::new(encoder);
+        for &(path, kind, data) in rows {
+            let mut h = tar::Header::new_gnu();
+            h.set_mode(0o644);
+            h.set_entry_type(kind);
+            h.set_mtime(0);
+            h.set_size(data.len() as u64);
+            if kind.is_symlink() {
+                h.set_link_name("../outside")?;
+            }
+            tar.append_data(&mut h, path, data)?;
+        }
+        Ok(tar.into_inner()?.finish()?)
+    }
+    #[cfg(test)]
+    fn write_request(dir: &Path, bytes: &[u8]) -> Result<Request> {
+        let mut r = request("A", "pkg");
+        r.archive = dir.join("input");
+        fs::write(&r.archive, bytes)?;
+        r.sha256 = format!("{:x}", Sha256::digest(bytes));
+        Ok(r)
+    }
+
+    #[test]
+    fn extraction_checks_the_whole_copy_before_parsing_and_cleans_up() -> Result<()> {
+        let scratch = working_dir()?;
+        let dir = scratch.0.clone();
+        let mut bytes = packed(&[("pkg/lib/lean/A.olean", tar::EntryType::Regular, b"data")])?;
+        let r = write_request(&dir, &bytes)?;
+        // Bytes after the gzip member, extending beyond the first input buffer.
+        bytes.resize(65536 + 31, 0xa5);
+        fs::write(&r.archive, &bytes)?;
+        assert_eq!(
+            extract(&r, &dir).unwrap_err().to_string(),
+            "compiler archive digest differs"
+        );
+        assert_eq!(fs::read(dir.join("archive"))?, bytes);
+        assert!(!dir.join("0").exists());
+        drop(scratch);
+        assert!(!dir.exists());
+
+        let scratch = working_dir()?;
+        let r = write_request(&scratch.0, &bytes)?;
+        let files = extract(&r, &scratch.0)?;
+        assert_eq!(files.len(), 1);
+        assert_eq!(fs::read(&files[&("A".into(), "olean".into())])?, b"data");
+        Ok(())
+    }
+    #[test]
+    fn extraction_uses_numbered_outputs_and_retains_the_seventeenth_hash_byte() -> Result<()> {
+        use tar::EntryType::{Regular, Symlink};
+        let scratch = working_dir()?;
+        let dir = &scratch.0;
+        let bytes = packed(&[
+            ("pkg/lib/lean/B.olean", Symlink, b""),
+            (
+                "pkg/lib/lean/A.olean.hash",
+                Regular,
+                b"0123456789abcdef\nmore",
+            ),
+            (
+                "pkg/lib/lean/A.olean",
+                Regular,
+                b"a product longer than its hash",
+            ),
+            ("pkg/lib/lean/A.ir.hash", Regular, b"short"),
+            ("pkg/lib/lean/A.ir", Regular, b""),
+        ])?;
+        let r = write_request(dir, &bytes)?;
+        let files = extract(&r, dir)?;
+        assert_eq!(files.len(), 4);
+        let expected: &[(&str, &[u8])] = &[
+            ("olean.hash", b"0123456789abcdef\n"),
+            ("olean", b"a product longer than its hash"),
+            ("ir.hash", b"short"),
+            ("ir", b""),
+        ];
+        for (i, &(suffix, contents)) in expected.iter().enumerate() {
+            let path = &files[&("A".into(), suffix.into())];
+            assert_eq!(path, &dir.join(i.to_string()));
+            assert_eq!(fs::read(path)?, contents);
+        }
+        assert!(!dir.join("pkg").exists());
+        Ok(())
+    }
+    #[test]
+    fn extraction_stops_on_a_selected_link_or_duplicate_without_overwriting() -> Result<()> {
+        use tar::EntryType::{Regular, Symlink};
+        let artifact = "pkg/lib/lean/A.olean";
+        for duplicate in [false, true] {
+            let scratch = working_dir()?;
+            let dir = &scratch.0;
+            let mut items: Vec<(&str, tar::EntryType, &[u8])> = Vec::new();
+            if duplicate {
+                items.push((artifact, Regular, b"first"));
+                items.push((artifact, Regular, b"replacement"));
+            } else {
+                items.push((artifact, Symlink, b""));
+            }
+            items.push(("pkg/lib/lean/A.ir", Regular, b"later"));
+            let r = write_request(dir, &packed(&items)?)?;
+            assert_eq!(
+                extract(&r, dir).unwrap_err().to_string(),
+                "invalid archived compiler artifact"
+            );
+            if duplicate {
+                assert_eq!(fs::read(dir.join("0"))?, b"first");
+            } else {
+                assert!(!dir.join("0").exists());
+            }
+            assert!(!dir.join("1").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn extraction_propagates_copy_create_and_decoder_errors() -> Result<()> {
+        let bytes = packed(&[("pkg/lib/lean/A.trace", tar::EntryType::Regular, b"trace")])?;
+        for collision in ["archive", "0"] {
+            let scratch = working_dir()?;
+            let r = write_request(&scratch.0, &bytes)?;
+            let path = scratch.0.join(collision);
+            fs::write(&path, b"original")?;
+            let e = extract(&r, &scratch.0).unwrap_err();
+            assert_eq!(
+                e.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(fs::read(&path)?, b"original");
+        }
+        let scratch = working_dir()?;
+        let r = write_request(&scratch.0, &bytes[..bytes.len() - 4])?;
+        assert!(extract(&r, &scratch.0).is_err());
+        Ok(())
     }
 }
