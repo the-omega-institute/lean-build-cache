@@ -74,6 +74,8 @@ fn part<S: Alphabet>(c: char) -> bool {
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Lex:Alphabet{
+    spec fn trimmed(s:Text)->Text;
+    fn trim(s:&str)->(r:&str) ensures r@==Self::trimmed(s@),r@.len()<=s@.len();
     fn strip<'a>(s:&'a str,p:&str)->(r:Option<&'a str>)
         requires p@.len()>0,
         ensures tail_view(r)==strip(s@,p@), r.is_some() ==> r.unwrap()@.len()<s@.len();
@@ -108,6 +110,7 @@ spec fn expanded<S:Lex>(s:Text,out:Text)->Text decreases s.len(){
 }
 #[cfg(not(verus_keep_ghost))]
 trait Lex: Alphabet {
+    fn trim(s: &str) -> &str;
     fn strip<'a>(s: &'a str, p: &str) -> Option<&'a str>;
     fn head(s: &str) -> Option<(char, &str)>;
     fn cut(s: &str, c: char) -> Option<(&str, &str)>;
@@ -220,6 +223,55 @@ fn block<S: Lex>(input: &str) -> Option<&str> {
     Some(s)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn skipped<S:Lex>(input:Text)->Option<Option<Text>> decreases input.len(){
+    let t=S::trimmed(input);
+    if strip(t,"--"@).is_some(){
+        match S::split(t,'\n'){
+            None=>Some(Some(Seq::empty())),
+            Some((_,rest))=>if rest.len()<input.len(){skipped::<S>(rest)}else{None},
+        }
+    }else if let Some(rest)=strip(t,"/-"@){
+        match comment(rest,1){
+            Some(Some(after))=>if after.len()<input.len(){skipped::<S>(after)}else{None},
+            other=>other,
+        }
+    }else{Some(Some(t))}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires skipped::<S>(input@).is_some(),
+    ensures skipped::<S>(input@)==Some(tail_view(out)),
+        out.is_some() ==> out.unwrap()@.len()<=input@.len(),
+))]
+fn skip<S: Lex>(input: &str) -> Option<&str> {
+    let mut s = input;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant s@.len()<=input@.len(),
+            skipped::<S>(input@).is_some(), skipped::<S>(s@)==skipped::<S>(input@),
+        decreases s@.len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_strlit("/-"); reveal_strlit("--"); reveal_strlit(""); }
+        let t = S::trim(s);
+        if S::strip(t, "--").is_some() {
+            let Some((_, rest)) = S::cut(t, '\n') else {
+                return Some("");
+            };
+            s = rest;
+        } else if let Some(rest) = S::strip(t, "/-") {
+            let Some(after) = block::<S>(rest) else {
+                return None;
+            };
+            s = after;
+        } else {
+            return Some(t);
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::*;
@@ -235,6 +287,10 @@ mod runtime {
         }
     }
     impl Lex for Native {
+        // verus-boundary 004bb79ded97545c67f0e261467696ed1cf6dff711a2cf71c90793a2ab635fe0 Delegate leading Unicode whitespace removal to str::trim_start.
+        fn trim(s: &str) -> &str {
+            s.trim_start()
+        }
         // verus-boundary 151da586083368aa1626a0a8eca9cdc9e0c71ac4de6886175747610faa99b86a Borrow the native suffix after the exact nonempty delimiter.
         fn strip<'a>(s: &'a str, p: &str) -> Option<&'a str> {
             s.strip_prefix(p)
@@ -251,21 +307,11 @@ mod runtime {
     }
     // Stop after the first non-header command. Later quotations are not imports.
     fn token<'a>(src: &mut &'a str) -> Result<&'a str> {
-        loop {
-            *src = src.trim_start();
-            if src.starts_with("--") {
-                *src = src.split_once('\n').map_or("", |(_, rest)| rest);
-            } else if let Some(rest) = src.strip_prefix("/-") {
-                let Some(after) = block::<Native>(rest) else {
-                    *src = "";
-                    return Err("unterminated comment".into());
-                };
-                *src = after;
-            } else {
-                break;
-            }
-        }
-        let input = *src;
+        let Some(input) = skip::<Native>(src) else {
+            *src = "";
+            return Err("unterminated comment".into());
+        };
+        *src = input;
         let Some(first) = input.chars().next() else {
             return Ok("");
         };
@@ -399,6 +445,25 @@ mod runtime {
                 "unterminated comment"
             );
             assert!(src.is_empty());
+        }
+        #[test]
+        fn skip_consumes_line_comments_through_lf_and_trims_again_after_each_block() {
+            assert_eq!(
+                skip::<Native>("\u{2003}-- α\rimport Hidden\n/-/-/-/-/"),
+                None
+            );
+            assert_eq!(
+                skip::<Native>("\u{2003}-- α\rimport Hidden\n/- /-x-/ -/ \t--/-\n  import Z "),
+                Some("import Z ")
+            );
+            assert_eq!(skip::<Native>("-- no LF \rimport X"), Some(""));
+        }
+        #[test]
+        fn skip_leaves_the_first_non_comment_in_place_and_preserves_first_failure() {
+            for text in ["-x", "/x", "-/", "import X /-"] {
+                assert_eq!(skip::<Native>(text), Some(text));
+            }
+            assert_eq!(skip::<Native>("-- x\n/- ) \" «"), None);
         }
     }
 }
