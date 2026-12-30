@@ -8827,6 +8827,147 @@ fn fetch_status<V, E, T, C: ArchiveConsole<V, E>>(
     }
 }
 
+// A missing DAG or a DAG object without units means no receipts. Malformed
+// values, including explicit null, still go through the existing unit reader.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReceiptSource<V:ManifestValue>:Sized {
+    type Selected;
+    spec fn empty_rows()->V;
+    spec fn listed(self,plan:&V)->(Self,RestoreResult<V,V>);
+    spec fn chosen(self,plan:V,entries:&V,parts:Seq<V>)->(Self,V,Seq<V>,RestoreResult<V,Self::Selected>);
+    spec fn completed(self,plan:&V,selected:&Self::Selected,entries:&V,parts:Seq<V>)
+        ->(Self,RestoreResult<V,V>);
+    spec fn previous(self,plan:&V,entries:&V)->(Self,RestoreResult<V,V>);
+    spec fn verified(self,source:PathText)->(Self,RestoreResult<V,()>);
+    spec fn serialized(self,rows:&V)->(Self,RestoreResult<V,Vec<u8>>);
+
+    fn empty()->(v:V) ensures v==Self::empty_rows();
+    fn entries(&mut self,plan:&V)->(r:RestoreResult<V,V>) ensures (*final(self),r)==old(self).listed(plan);
+    fn select(&mut self,plan:&mut V,entries:&V,parts:&mut Vec<V>)->(r:RestoreResult<V,Self::Selected>)
+        ensures (*final(self),*final(plan),final(parts)@,r)==old(self).chosen(*old(plan),entries,old(parts)@);
+    fn complete(&mut self,plan:&V,selected:&Self::Selected,entries:&V,parts:&[V])->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).completed(plan,selected,entries,parts@);
+    fn historical(&mut self,plan:&V,entries:&V)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).previous(plan,entries);
+    fn checkout(&mut self,source:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).verified(source@);
+    fn encode(&mut self,rows:&V)->(r:RestoreResult<V,Vec<u8>>)
+        ensures (*final(self),r)==old(self).serialized(rows);
+}
+
+spec fn receipt_rows<V:ManifestValue,I:ReceiptSource<V>>(io:I,plan:V)->(I,RestoreResult<V,V>){
+    let dag=plan.at("compiler_dag"@);
+    if plan.item("compiler_dag"@) is None || (dag.object() && dag.item("units"@) is None) {
+        (io,Ok(I::empty_rows()))
+    }else{
+        match io.listed(&plan) {
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(entries))=>if dag.at("coherent"@).shape()==JsonShape::Bool(true) {
+                match a.chosen(plan,&entries,Seq::empty()) {
+                    (b,_,_,Err(e))=>(b,Err(e)),
+                    (b,updated,parts,Ok(selected))=>b.completed(&updated,&selected,&entries,parts),
+                }
+            }else{a.previous(&plan,&entries)}
+        }
+    }
+}
+
+spec fn receipt_result<V:ManifestValue,I:ReceiptSource<V>>(io:I,input:RestoreResult<V,(String,V)>)
+    ->(I,RestoreResult<V,Vec<u8>>){
+    match input {
+        Err(e)=>(io,Err(e)),
+        Ok((source,plan))=>match receipt_rows(io,plan) {
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(rows))=>match a.verified(source@) {
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(()))=>b.serialized(&rows),
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReceiptSource<V: ManifestValue> {
+    type Selected;
+    fn empty() -> V;
+    fn entries(&mut self, plan: &V) -> RestoreResult<V, V>;
+    fn select(&mut self, plan: &mut V, entries: &V, parts: &mut Vec<V>) -> RestoreResult<V, Self::Selected>;
+    fn complete(&mut self, plan: &V, selected: &Self::Selected, entries: &V, parts: &[V]) -> RestoreResult<V, V>;
+    fn historical(&mut self, plan: &V, entries: &V) -> RestoreResult<V, V>;
+    fn checkout(&mut self, source: &str) -> RestoreResult<V, ()>;
+    fn encode(&mut self, rows: &V) -> RestoreResult<V, Vec<u8>>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==receipt_result(*old(io),input),
+))]
+fn read_unit_receipts<V: ManifestValue, I: ReceiptSource<V>>(
+    io: &mut I, input: RestoreResult<V, (String, V)>,
+) -> RestoreResult<V, Vec<u8>> {
+    let (source, mut plan) = input?;
+    let result = if !plan.has_field("compiler_dag")
+        || (plan.get_field("compiler_dag").is_map() && !plan.get_field("compiler_dag").has_field("units"))
+    {
+        I::empty()
+    } else {
+        let entries = io.entries(&plan)?;
+        if matches!(plan.get_field("compiler_dag").get_field("coherent").json_shape(), JsonShape::Bool(true)) {
+            let mut parts = Vec::new();
+            let selected = io.select(&mut plan, &entries, &mut parts)?;
+            io.complete(&plan, &selected, &entries, &parts)?
+        } else {
+            io.historical(&plan, &entries)?
+        }
+    };
+    io.checkout(&source)?;
+    io.encode(&result)
+}
+
+// A successful write_all says nothing about eventual delivery. A failed
+// write can already have transferred a prefix of the supplied bytes.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReceiptSink<E>:Sized {
+    spec fn written(self,data:Seq<u8>)->(Self,Result<(),E>);
+    spec fn reported(self,e:E)->Self;
+    fn write(&mut self,data:&[u8])->(r:Result<(),E>)
+        ensures (*final(self),r)==old(self).written(data@);
+    fn error(&mut self,e:E)
+        ensures *final(self)==old(self).reported(e);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReceiptSink<E> {
+    fn write(&mut self, data: &[u8]) -> Result<(), E>;
+    fn error(&mut self, e: E);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+    (*final(io),code)==match input {
+        Err(e)=>(old(io).reported(e),1u8),
+        Ok(bytes)=>match old(io).written(bytes@) {
+            (a,Ok(()))=>(a,0u8),
+            (a,Err(e))=>(a.reported(e),1u8),
+        }
+    },
+))]
+fn output_receipts<E, I: ReceiptSink<E>>(io: &mut I, input: Result<Vec<u8>, E>) -> u8 {
+    let result = match input {
+        Ok(bytes) => io.write(&bytes),
+        Err(e) => Err(e),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            io.error(e);
+            1
+        }
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -19204,37 +19345,244 @@ pub mod runtime {
         Ok((source, plan))
     }
 
-    fn receipt_bytes(path: &std::ffi::OsStr) -> Result<Vec<u8>> {
-        let (source, mut plan) = checked_compiler_plan(path)?;
-        let result = if plan.get("compiler_dag").is_none()
-            || (plan["compiler_dag"].is_object() && plan["compiler_dag"].get("units").is_none())
-        {
+    struct UnitReceipts;
+
+    impl ReceiptSource<Value> for UnitReceipts {
+        type Selected = crate::compiler_receipts::runtime::Selected;
+        // verus-boundary cc18f6585a7b8167b360cee2479c05b0d8976e85a505c88f519e0e12f3a09079 Construct the original empty JSON object for plans without compiler units.
+        fn empty() -> Value {
             json!({})
-        } else {
-            let entries = unit_entries(&plan)?;
-            if plan["compiler_dag"]["coherent"] == true {
-                let mut parts = Vec::new();
-                let selected = coherent_units(&mut plan, &entries, &mut parts)?;
-                crate::compiler_receipts::runtime::complete_rows(
-                    &plan, &selected, &entries, &parts,
-                )?
-            } else {
-                historical_units(&plan, &entries)?
-            }
-        };
-        verify_checkout(&source)?;
-        Ok(serde_json::to_vec(&result)?)
+        }
+        // verus-boundary 2b66df12e19500297176aa119213f21eefa9b5863725f8e01ebafe0f2acc0f14 Use unit_entries with the unchanged plan and preserve its first diagnostic.
+        fn entries(&mut self, plan: &Value) -> Result<Value> {
+            unit_entries(plan)
+        }
+        // verus-boundary 7b7295a22c09938926ce70da0bfc26ee4863bb459fc82cfb8f580eed6ceee4a6 Pass the mutable plan and parts to coherent_units with the original inventory.
+        fn select(
+            &mut self,
+            plan: &mut Value,
+            entries: &Value,
+            parts: &mut Vec<Value>,
+        ) -> Result<Self::Selected> {
+            coherent_units(plan, entries, parts)
+        }
+        // verus-boundary 1f8a79470cad0931fc239a2622a99c0fad4e34bf49bf4b500c4b6a934ba9a43f Supply the selected rows, updated plan, original inventory and ordered parts to complete_rows.
+        fn complete(
+            &mut self,
+            plan: &Value,
+            selected: &Self::Selected,
+            entries: &Value,
+            parts: &[Value],
+        ) -> Result<Value> {
+            crate::compiler_receipts::runtime::complete_rows(plan, selected, entries, parts)
+        }
+        // verus-boundary 27b182346a3359f12ba8a108504579173b7006d1d1026b2a8e52a09f820c4910 Invoke historical_units with the original plan and inventory.
+        fn historical(&mut self, plan: &Value, entries: &Value) -> Result<Value> {
+            historical_units(plan, entries)
+        }
+        // verus-boundary 042c54f78bcd13a07d1a1761f604964e8cb2010d8348f9a31ac9b4b6726599b8 Recheck the source commit through verify_checkout before serialization.
+        fn checkout(&mut self, source: &str) -> Result<()> {
+            verify_checkout(source)
+        }
+        // verus-boundary 6b7ce995101a78ebb8947f0954f2b37da90a2c316576c3e7722dbc9d7f9bae6c Serialize the supplied JSON object to compact bytes with serde_json.
+        fn encode(&mut self, rows: &Value) -> Result<Vec<u8>> {
+            Ok(serde_json::to_vec(rows)?)
+        }
     }
 
+    impl ReceiptSink<Box<dyn Error>> for ArchiveStreams {
+        // verus-boundary 67122b327ca81faca2f41ea6abefb61f5151d00f3cd7571b002e2bb0838ec8be Write the exact bytes to locked stdout without an added newline, returning the native write_all result.
+        fn write(&mut self, data: &[u8]) -> Result<()> {
+            use std::io::Write;
+            Ok(std::io::stdout().lock().write_all(data)?)
+        }
+        // verus-boundary f3aee46e8052a8916e8db80926678afb4bb8bc2df70d2b48f7846c2147de116c Forward the original error to the native stderr line printer.
+        fn error(&mut self, e: Box<dyn Error>) {
+            self.stderr(e);
+        }
+    }
+
+    // verus-boundary d8d19b22cd59b94b7f8ae3185d1b6bcf2479f068cdde4b2b4b349482b3c021ea Pass the checked_compiler_plan result and existing unit readers to read_unit_receipts.
+    fn receipt_bytes(path: &std::ffi::OsStr) -> Result<Vec<u8>> {
+        read_unit_receipts(&mut UnitReceipts, checked_compiler_plan(path))
+    }
+
+    // verus-boundary 8657dd00334345308eb9abb74a05d931b92a56e9eae9d90994fd371e38cb6916 Bind the receipt result and native streams to output_receipts and convert the returned status to ExitCode.
     pub fn receipt_command(path: &std::ffi::OsStr) -> ExitCode {
-        use std::io::Write;
-        match receipt_bytes(path).and_then(|data| Ok(std::io::stdout().lock().write_all(&data)?)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
+        ExitCode::from(output_receipts(&mut ArchiveStreams, receipt_bytes(path)))
+    }
+
+    #[cfg(test)]
+    impl ReceiptSource<Value> for ArchiveProbe {
+        type Selected = &'static str;
+        fn empty() -> Value {
+            UnitReceipts::empty()
+        }
+        fn entries(&mut self, plan: &Value) -> Result<Value> {
+            self.hit("entries")?;
+            let rows = plan["compiler_dag"]["units"]
+                .as_object()
+                .ok_or("missing compiler units")?;
+            assert!(rows.is_empty());
+            Ok(json!(["inventory"]))
+        }
+        fn select(
+            &mut self,
+            plan: &mut Value,
+            entries: &Value,
+            parts: &mut Vec<Value>,
+        ) -> Result<Self::Selected> {
+            self.hit("select")?;
+            assert_eq!(entries, &json!(["inventory"]));
+            assert!(parts.is_empty());
+            plan["source_only"] = json!(true);
+            parts.extend([json!("first"), json!("second")]);
+            Ok("selected")
+        }
+        fn complete(
+            &mut self,
+            plan: &Value,
+            selected: &Self::Selected,
+            entries: &Value,
+            parts: &[Value],
+        ) -> Result<Value> {
+            self.hit("complete")?;
+            assert_eq!(plan["source_only"], true);
+            assert_eq!(*selected, "selected");
+            assert_eq!(entries, &json!(["inventory"]));
+            assert_eq!(parts, &[json!("first"), json!("second")]);
+            Ok(json!({"complete":true}))
+        }
+        fn historical(&mut self, plan: &Value, entries: &Value) -> Result<Value> {
+            self.hit("historical")?;
+            assert!(plan.get("source_only").is_none());
+            assert_eq!(entries, &json!(["inventory"]));
+            Ok(json!({"history":true}))
+        }
+        fn checkout(&mut self, source: &str) -> Result<()> {
+            self.hit("checkout")?;
+            assert_eq!(source, "source");
+            Ok(())
+        }
+        fn encode(&mut self, rows: &Value) -> Result<Vec<u8>> {
+            self.hit("encode")?;
+            UnitReceipts.encode(rows)
+        }
+    }
+
+    #[test]
+    fn worker_archive_receipts_dag_and_coherence() -> Result<()> {
+        let read =
+            |io: &mut ArchiveProbe, plan| read_unit_receipts(io, Ok(("source".into(), plan)));
+        for plan in [json!({}), json!({"compiler_dag":{"coherent":true}})] {
+            let mut io = ArchiveProbe::default();
+            assert_eq!(read(&mut io, plan)?, b"{}");
+            assert_eq!(io.calls, ["checkout", "encode"]);
+        }
+        for dag in [
+            Value::Null,
+            json!([]),
+            json!(false),
+            json!({"units":null}),
+            json!({"units":[],"coherent":true}),
+        ] {
+            let mut io = ArchiveProbe::default();
+            assert_eq!(
+                read(&mut io, json!({"compiler_dag":dag}))
+                    .unwrap_err()
+                    .to_string(),
+                "missing compiler units"
+            );
+            assert_eq!(io.calls, ["entries"]);
+        }
+        for flag in [
+            Value::Null,
+            json!(false),
+            json!("true"),
+            json!(1),
+            json!([true]),
+        ] {
+            let mut io = ArchiveProbe::default();
+            let plan = json!({"compiler_dag":{"units":{},"coherent":flag}});
+            assert_eq!(read(&mut io, plan)?, br#"{"history":true}"#);
+            assert_eq!(io.calls, ["entries", "historical", "checkout", "encode"]);
+        }
+        let mut io = ArchiveProbe::default();
+        let plan = json!({"compiler_dag":{"units":{},"coherent":true}});
+        assert_eq!(read(&mut io, plan)?, br#"{"complete":true}"#);
+        assert_eq!(
+            io.calls,
+            ["entries", "select", "complete", "checkout", "encode"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_receipts_first_error() {
+        let mut io = ArchiveProbe::default();
+        assert_eq!(
+            read_unit_receipts(&mut io, Err("plan".into()))
+                .unwrap_err()
+                .to_string(),
+            "plan"
+        );
+        assert!(io.calls.is_empty());
+        for (plan, steps) in [
+            (json!({}), &["checkout", "encode"][..]),
+            (
+                json!({"compiler_dag":{"units":{}}}),
+                &["entries", "historical", "checkout", "encode"][..],
+            ),
+            (
+                json!({"compiler_dag":{"units":{},"coherent":true}}),
+                &["entries", "select", "complete", "checkout", "encode"][..],
+            ),
+        ] {
+            for (i, &step) in steps.iter().enumerate() {
+                io.calls.clear();
+                io.fail = Some(step);
+                let result = read_unit_receipts(&mut io, Ok(("source".into(), plan.clone())));
+                assert_eq!(result.unwrap_err().to_string(), step);
+                assert_eq!(io.calls, steps[..=i]);
             }
         }
+    }
+
+    #[test]
+    fn worker_archive_receipts_raw_write_and_error() {
+        #[derive(Default)]
+        struct Sink {
+            writes: Vec<Vec<u8>>,
+            errors: Vec<String>,
+            prefix: Vec<u8>,
+            fail: bool,
+        }
+        impl ReceiptSink<Box<dyn Error>> for Sink {
+            fn write(&mut self, data: &[u8]) -> Result<()> {
+                self.writes.push(data.to_vec());
+                if self.fail {
+                    self.prefix.extend_from_slice(&data[..2]);
+                    return Err("write error".into());
+                }
+                Ok(())
+            }
+            fn error(&mut self, e: Box<dyn Error>) {
+                self.errors.push(format!("{e}\n"));
+            }
+        }
+        let mut io = Sink::default();
+        let data = br#"{"receipts":[]}"#.to_vec();
+        assert_eq!(output_receipts(&mut io, Err("decode error".into())), 1);
+        assert_eq!(io.errors, ["decode error\n"]);
+        assert!(io.writes.is_empty());
+        assert_eq!(output_receipts(&mut io, Ok(data.clone())), 0);
+        assert_eq!(io.writes, [data.clone()]);
+        assert_eq!(io.errors, ["decode error\n"]);
+        io.fail = true;
+        assert_eq!(output_receipts(&mut io, Ok(data.clone())), 1);
+        assert_eq!(io.prefix, data[..2]);
+        assert_eq!(io.writes, [data.clone(), data]);
+        assert_eq!(io.errors, ["decode error\n", "write error\n"]);
     }
 
     fn coherent_layout(plan: &mut Value) -> Result<()> {
