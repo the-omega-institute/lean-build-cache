@@ -11580,6 +11580,83 @@ fn expand_splits<V: Expansion + for<'a> ArchiveRow<'a>, I: SplitSource<V>>(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait LayoutSource<V:Expansion>:ReceiptSource<V>{
+    spec fn assembled(self,plan:&V,selected:&Self::Selected)->(Self,RestoreResult<V,V>);
+    spec fn loaded(self,plan:&V)->(Self,RestoreResult<V,Materialized<V>>);
+    spec fn expanded(self,plan:V,splits:Materialized<V>)->(Self,V,RestoreResult<V,()>);
+    fn assemble_shards(&mut self,plan:&V,selected:&Self::Selected)->(out:RestoreResult<V,V>)
+        ensures (*final(self),out)==old(self).assembled(plan,selected);
+    fn load_layout(&mut self,plan:&V)->(out:RestoreResult<V,Materialized<V>>)
+        ensures (*final(self),out)==old(self).loaded(plan);
+    fn expand_layout(&mut self,plan:&mut V,splits:Materialized<V>)->(out:RestoreResult<V,()>)
+        ensures (*final(self),*final(plan),out)==old(self).expanded(*old(plan),splits);
+}
+
+spec fn full_layout<V:Expansion,I:LayoutSource<V>>(
+    io:I,plan:V,original:V,selected:&I::Selected,
+)->(I,V,RestoreResult<V,()>){
+    let shards=plan.at("shards"@);
+    if shards.object() && (shards.shape() matches JsonShape::Collection(n) && n>0){
+        match io.loaded(&plan){
+            (a,Err(e))=>(a,plan,Err(e)),
+            (a,Ok(splits))=>if splits@.dom().is_empty(){(a,plan,Ok(()))}
+            else{match a.expanded(plan.set_json("shards"@,original),splits){
+                (b,p,Err(e))=>(b,p,Err(e)),
+                (b,p,Ok(()))=>match b.assembled(&p,selected){
+                    (c,Err(e))=>(c,p,Err(e)),
+                    (c,Ok(children))=>(c,p.set_json("shards"@,children),Ok(())),
+                }
+            }}
+        }
+    }else{(io,plan,Ok(()))}
+}
+
+spec fn selected_layout<V:Expansion,I:LayoutSource<V>>(io:I,plan:V)->(I,V,RestoreResult<V,()>){
+    match io.listed(&plan){
+        (a,Err(e))=>(a,plan,Err(e)),
+        (a,Ok(entries))=>match a.chosen(plan,&entries,Seq::empty()){
+            (b,p,_,Err(e))=>(b,p,Err(e)),
+            (b,p,_,Ok(selected))=>match b.assembled(&p,&selected){
+                (c,Err(e))=>(c,p,Err(e)),
+                (c,Ok(prepared))=>full_layout(c,p.set_json("shards"@,prepared),*p.at("shards"@),&selected),
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait LayoutSource<V: Expansion>: ReceiptSource<V> {
+    fn assemble_shards(&mut self, plan: &V, selected: &Self::Selected) -> RestoreResult<V, V>;
+    fn load_layout(&mut self, plan: &V) -> RestoreResult<V, Materialized<V>>;
+    fn expand_layout(&mut self, plan: &mut V, splits: Materialized<V>) -> RestoreResult<V, ()>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),*final(plan),out)==selected_layout(*old(io),*old(plan)),
+))]
+fn read_coherent_layout<V: Expansion, I: LayoutSource<V>>(io: &mut I, plan: &mut V) -> RestoreResult<V, ()> {
+    let entries = io.entries(plan)?;
+    let selected = io.select(plan, &entries, &mut Vec::new())?;
+
+    // Split records are addressed by the pre-split assembly. Child shards
+    // need fresh identities over their own selected members.
+    let mut original = io.assemble_shards(plan, &selected)?;
+    std::mem::swap(plan.edit("shards"), &mut original);
+    let prepared = plan.get_field("shards");
+    if prepared.is_map() && matches!(prepared.json_shape(), JsonShape::Collection(n) if n > 0) {
+        let splits = io.load_layout(plan)?;
+        if !splits.is_empty() {
+            *plan.edit("shards") = original;
+            io.expand_layout(plan, splits)?;
+            *plan.edit("shards") = io.assemble_shards(plan, &selected)?;
+        }
+    }
+    Ok(())
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -25066,27 +25143,128 @@ pub mod runtime {
         assert_eq!(io.errors, ["decode error\n", "write error\n"]);
     }
 
-    fn coherent_layout(plan: &mut Value) -> Result<()> {
-        use crate::compiler_receipts::runtime::assembled;
-        let entries = unit_entries(plan)?;
-        let selected = coherent_units(plan, &entries, &mut Vec::new())?;
+    impl LayoutSource<Value> for UnitReceipts {
+        // verus-boundary 8d4a58b9b37c403b3acaf855f98dcd3475cdb4a43837d0ffc0fcd4a8c00f6cfc Pass the current plan and the original selection to compiler_receipts::assembled unchanged.
+        fn assemble_shards(&mut self, plan: &Value, selected: &Self::Selected) -> Result<Value> {
+            crate::compiler_receipts::runtime::assembled(plan, selected)
+        }
+        // verus-boundary 32aae84ce95cf3d3a5d85936701a5cb6b315188c7c32bc37a463d075031bb7cf Pass the supplied plan to the existing Release layout reader without altering its result.
+        fn load_layout(&mut self, plan: &Value) -> Result<Materialized<Value>> {
+            load_splits(plan)
+        }
+        // verus-boundary 4b2a62b4c713213fd7bcf30d0d6740dade7c9aac98b8454107a83755c8e2c269 Forward the owned split table and the mutable plan to expand, retaining partial writes on error.
+        fn expand_layout(&mut self, plan: &mut Value, splits: Materialized<Value>) -> Result<()> {
+            expand(plan, splits)
+        }
+    }
 
-        // Split records are addressed by the pre-split assembly. Child shards
-        // need fresh identities over their own selected members.
-        let prepared = assembled(plan, &selected)?;
-        let original = plan["shards"].take();
-        plan["shards"] = prepared;
-        if plan["shards"]
-            .as_object()
-            .is_some_and(|rows| !rows.is_empty())
-        {
-            let splits = load_splits(plan)?;
-            if !splits.is_empty() {
-                plan["shards"] = original;
-                expand(plan, splits)?;
-                plan["shards"] = assembled(plan, &selected)?;
+    // verus-boundary b8d99e2303ec0b8680269f21aa55341c4d0c3e629af0e038bbce5bbfcac85372 Connect read_coherent_layout to the native receipt, assembly and split operations.
+    fn coherent_layout(plan: &mut Value) -> Result<()> {
+        read_coherent_layout(&mut UnitReceipts, plan)
+    }
+
+    #[cfg(test)]
+    impl LayoutSource<Value> for ArchiveProbe {
+        fn assemble_shards(&mut self, plan: &Value, selected: &Self::Selected) -> Result<Value> {
+            assert_eq!(*selected, "selected");
+            assert_eq!(plan["source_only"], true);
+            if self.calls.contains(&"expand") {
+                assert_eq!(plan["shards"], json!({"child":"expanded"}));
+                self.hit("reassemble")?;
+                Ok(json!({"child":"assembled"}))
+            } else {
+                assert_eq!(plan["shards"], json!({"P":"original"}));
+                self.hit("assemble")?;
+                Ok(self
+                    .result
+                    .take()
+                    .unwrap_or_else(|| json!({"P":"prepared"})))
             }
         }
+        fn load_layout(&mut self, plan: &Value) -> Result<Materialized<Value>> {
+            self.hit("load")?;
+            assert_eq!(plan["shards"], json!({"P":"prepared"}));
+            if plan["empty"] == true {
+                return Ok(BTreeMap::new());
+            }
+            Ok(BTreeMap::from([("P".into(), json!({"child":["A"]}))]))
+        }
+        fn expand_layout(&mut self, plan: &mut Value, splits: Materialized<Value>) -> Result<()> {
+            assert_eq!(plan["shards"], json!({"P":"original"}));
+            assert_eq!(
+                splits,
+                BTreeMap::from([("P".into(), json!({"child":["A"]}))])
+            );
+            plan["shards"] = json!({"child":"expanded"});
+            self.hit("expand")
+        }
+    }
+
+    #[test]
+    fn worker_archive_layout_empty_and_unsplit() -> Result<()> {
+        for prepared in [
+            json!({}),
+            Value::Null,
+            json!(["nonempty"]),
+            json!("nonempty"),
+        ] {
+            let mut plan = json!({"compiler_dag":{"units":{}},"shards":{"P":"original"}});
+            let mut io = ArchiveProbe {
+                result: Some(prepared.clone()),
+                ..Default::default()
+            };
+            read_coherent_layout(&mut io, &mut plan)?;
+            assert_eq!(io.calls, ["entries", "select", "assemble"]);
+            assert_eq!(plan["shards"], prepared);
+            assert_eq!(plan["source_only"], true);
+        }
+        let mut plan = json!({"compiler_dag":{"units":{}},"shards":{"P":"original"},"empty":true});
+        let mut io = ArchiveProbe::default();
+        read_coherent_layout(&mut io, &mut plan)?;
+        assert_eq!(io.calls, ["entries", "select", "assemble", "load"]);
+        assert_eq!(plan["shards"], json!({"P":"prepared"}));
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_layout_reassembly_and_first_error() -> Result<()> {
+        let steps = [
+            "entries",
+            "select",
+            "assemble",
+            "load",
+            "expand",
+            "reassemble",
+        ];
+        for (i, &step) in steps.iter().enumerate() {
+            let mut plan = json!({"compiler_dag":{"units":{}},"shards":{"P":"original"}});
+            let mut io = ArchiveProbe {
+                fail: Some(step),
+                ..Default::default()
+            };
+            assert_eq!(
+                read_coherent_layout(&mut io, &mut plan)
+                    .unwrap_err()
+                    .to_string(),
+                step
+            );
+            assert_eq!(io.calls, steps[..=i]);
+            assert_eq!(plan.get("source_only").is_some(), i >= 2);
+            let expected = match step {
+                "load" => json!({"P":"prepared"}),
+                "expand" | "reassemble" => json!({"child":"expanded"}),
+                _ => json!({"P":"original"}),
+            };
+            assert_eq!(plan["shards"], expected);
+        }
+        let mut io = ArchiveProbe::default();
+        let mut plan = json!({"compiler_dag":{"units":{}},"shards":{"P":"original"}});
+        read_coherent_layout(&mut io, &mut plan)?;
+        assert_eq!(io.calls, steps);
+        assert_eq!(
+            plan,
+            json!({"compiler_dag":{"units":{}},"source_only":true,"shards":{"child":"assembled"}})
+        );
         Ok(())
     }
 
