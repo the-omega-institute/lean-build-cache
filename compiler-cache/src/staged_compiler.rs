@@ -331,6 +331,7 @@ pub(crate) trait IndexFields:ShardFields {
     fn number_field(&self,name:&str)->(n:u64) ensures n==self.number(name@);
     fn text_field<'a>(&'a self,name:&str)->(s:Option<&'a str>) ensures s==self.at(name@).as_name();
     fn checksum(&self)->(s:Option<&str>) ensures s==self.address();
+    fn same_size(&self,row:&Self)->(ok:bool) ensures ok==self.at("size"@).equal_json(row.at("bytes"@));
     fn copy_row(&self)->(v:Self) ensures v==*self;
 }
 
@@ -357,6 +358,7 @@ pub(crate) trait IndexFields: ShardFields {
     fn number_field(&self, name: &str) -> u64;
     fn text_field<'a>(&'a self, name: &str) -> Option<&'a str>;
     fn checksum(&self) -> Option<&str>;
+    fn same_size(&self, row:&Self) -> bool;
     fn copy_row(&self) -> Self;
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==equals(row,field@,expected@)))]
@@ -419,6 +421,8 @@ pub(crate) trait IndexRead:Sized {
     spec fn output(&self)->bool;
     spec fn publish(&self,key:Seq<char>,sha:Seq<char>)->IndexResult<Self,()>;
     spec fn message(reason:Seq<char>)->Self::Error;
+    spec fn conflict_error(name:Seq<char>)->Self::Error;
+    fn conflict(name:&str)->(e:Self::Error) ensures e==Self::conflict_error(name@);
     spec fn incomplete_error(name:Seq<char>)->Self::Error;
 
     fn files<'a>(&'a mut self,tag:&str)->(out:IndexResult<Self,&'a Self::Files>)
@@ -451,6 +455,7 @@ pub(crate) trait IndexRead: Sized {
     fn enabled(&self) -> bool;
     fn write(&self, key: &str, sha: &str) -> IndexResult<Self, ()>;
     fn error(reason: &'static str) -> Self::Error;
+    fn conflict(name: &str) -> Self::Error;
     fn incomplete(name: &str) -> Self::Error;
 }
 
@@ -575,6 +580,206 @@ pub(crate) fn staged_index<O: IndexRead>(
     recheck_index(observer, tag, source, name, &selected)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ShardRows<'a>:IndexFields+'a {
+    type Iter;
+    spec fn remaining(it:&Self::Iter)->Seq<&'a Self>;
+    fn next(it:&mut Self::Iter)->(out:Option<&'a Self>)
+        ensures match out {
+            None=>Self::remaining(old(it)).len()==0,
+            Some(row)=>Self::remaining(old(it)).len()>0 && row==Self::remaining(old(it))[0] &&
+                Self::remaining(final(it))==Self::remaining(old(it)).drop_first(),
+        };
+}
+
+spec fn same_digest<V:IndexFields>(file:&V,row:&V)->bool {
+    match (file.at("digest"@).as_name(),row.at("sha256"@).as_name()){
+        (Some(d),Some(s))=>d.spec_bytes().len()>=7 &&
+            d.spec_bytes().take(7)=="sha256:".spec_bytes() && d.spec_bytes().skip(7)==s.spec_bytes(),
+        _=>false,
+    }
+}
+
+spec fn confirmed<V:IndexFields>(file:Option<&V>,row:&V)->bool {
+    match file {
+        None=>false,
+        Some(v)=>published(v) && v.at("size"@).equal_json(row.at("bytes"@)) && same_digest(v,row),
+    }
+}
+type Address<'a>=(&'a str,&'a str);
+
+spec fn location<O:IndexRead>(row:&O::Row)->IndexResult<O,Address> {
+    match row.at("version"@).as_name(){
+        None=>Err(O::message("missing or invalid version"@)),
+        Some(owner)=>if !generation(owner.spec_bytes()) || !valid_part(owner.spec_bytes().skip(53)) {
+            Err(O::message("invalid module cache release tag"@))
+        } else {match row.at("asset"@).as_name(){
+            None=>Err(O::message("missing or invalid asset"@)),
+            Some(name)=>Ok((owner,name)),
+        }}
+    }
+}
+
+spec fn scanned<'a,O:IndexRead>(io:&O,rows:Seq<&'a O::Row>,missing:Seq<Address<'a>>)
+    ->(O,IndexResult<O,Seq<Address<'a>>>)
+    decreases rows.len()
+{
+    if rows.len()==0 {(*io,Ok(missing))}
+    else {match location::<O>(rows[0]){
+        Err(e)=>(*io,Err(e)),
+        Ok((owner,name))=>{
+            let (after,result)=io.lookup(owner@);
+            match result {
+                Err(e)=>(after,Err(e)),
+                Ok(files)=>scanned(&after,rows.drop_first(),
+                    if confirmed(O::item(&files,name@),rows[0]) {missing} else {missing.push((owner,name))}),
+            }
+        }
+    }}
+}
+
+spec fn absent<O:IndexRead>(io:&O,items:Seq<Address>)->(O,IndexResult<O,()>)
+    decreases items.len()
+{
+    if items.len()==0 {(*io,Ok(()))}
+    else {
+        let (tag,name)=items[0];
+        let (after,result)=io.lookup(tag@);
+        match result {
+            Err(e)=>(after,Err(e)),
+            Ok(files)=>if O::item(&files,name@) is Some {(after,Err(O::conflict_error(name@)))}
+                else {absent(&after,items.drop_first())},
+        }
+    }
+}
+
+spec fn shard_result<O:IndexRead>(io:&O,rows:Seq<&O::Row>)->(O,IndexResult<O,bool>){
+    let (after,first)=scanned(io,rows,Seq::empty());
+    match first {
+        Err(e)=>(after,Err(e)),
+        Ok(items)=>{
+            let (last,result)=absent(&after,items);
+            (last,match result {Err(e)=>Err(e),Ok(())=>Ok(items.len()==0)})
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ShardRows<'a>: IndexFields + 'a {
+    type Iter;
+    fn next(it: &mut Self::Iter) -> Option<&'a Self>;
+}
+
+// The shard protocol requires the prefix even though index assets allow a bare digest.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==same_digest(file,row)))]
+fn shard_digest<V: IndexFields>(file: &V, row: &V) -> bool {
+    let Some(d) = file.text_field("digest") else {
+        return false;
+    };
+    let Some(sha) = row.text_field("sha256") else {
+        return false;
+    };
+    let bytes = d.as_bytes();
+    bytes.len() >= 7
+        && equal_bytes(&bytes[..7], "sha256:".as_bytes())
+        && equal_bytes(&bytes[7..], sha.as_bytes())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==confirmed(file,row)))]
+fn shard_confirmed<V: IndexFields>(file: Option<&V>, row: &V) -> bool {
+    let Some(v) = file else {
+        return false;
+    };
+    confirmation(true, uploaded(file), v.same_size(row), shard_digest(v, row)) == 1
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==location::<O>(row)))]
+fn shard_location<O: IndexRead>(row: &O::Row) -> IndexResult<O, (&str, &str)> {
+    let Some(owner) = row.text_field("version") else {
+        return Err(O::error("missing or invalid version"));
+    };
+    if !shard_tag(owner) {
+        return Err(O::error("invalid module cache release tag"));
+    }
+    let Some(name) = row.text_field("asset") else {
+        return Err(O::error("missing or invalid asset"));
+    };
+    Ok((owner, name))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    scanned(old(io),O::Row::remaining(&rows),Seq::empty())==
+    (*final(io),match out {Err(e)=>Err(e),Ok(items)=>Ok(items@)}),
+))]
+fn scan_shards<'a, O: IndexRead>(
+    io: &mut O,
+    rows: <O::Row as ShardRows<'a>>::Iter,
+) -> IndexResult<O, Vec<(&'a str, &'a str)>>
+where
+    O::Row: ShardRows<'a>,
+{
+    let mut iter = rows;
+    let mut missing = Vec::new();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant scanned(io,O::Row::remaining(&iter),missing@)==scanned(old(io),O::Row::remaining(&rows),Seq::empty()),
+        decreases O::Row::remaining(&iter).len(),
+    ))]
+    loop {
+        let Some(row) = O::Row::next(&mut iter) else {
+            return Ok(missing);
+        };
+        let (owner, name) = shard_location::<O>(row)?;
+        let files = io.files(owner)?;
+        if !shard_confirmed(O::get(files, name), row) {
+            missing.push((owner, name));
+        }
+    }
+}
+
+// A name seen again after a miss or mismatch is a conflict. Even a now
+// matching entry must not turn a mixed snapshot into a completed publication.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==absent(old(io),items@),
+))]
+fn check_absence<O: IndexRead>(io: &mut O, items: &[(&str, &str)]) -> IndexResult<O, ()> {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(items@.skip(0)==items@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=items.len(),absent(io,items@.skip(i as int))==absent(old(io),items@),
+        decreases items.len()-i,
+    ))]
+    while i < items.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(items@.skip(i as int)[0]==items@[i as int]);
+            assert(items@.skip(i as int).drop_first()==items@.skip(i+1));
+        }
+        let (owner, name) = items[i];
+        if O::get(io.files(owner)?, name).is_some() {
+            return Err(O::conflict(name));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==shard_result(old(io),O::Row::remaining(&rows)),
+))]
+fn confirm_shards<'a, O: IndexRead>(
+    io: &mut O,
+    rows: <O::Row as ShardRows<'a>>::Iter,
+) -> IndexResult<O, bool>
+where
+    O::Row: ShardRows<'a>,
+{
+    let missing = scan_shards(io, rows)?;
+    check_absence(io, &missing)?;
+    Ok(missing.is_empty())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     pub(crate) use super::matches_plan;
@@ -594,6 +799,156 @@ pub mod runtime {
     use std::process::{Command, ExitCode};
 
     pub(crate) use super::staged_index;
+
+    #[cfg(test)]
+    mod shard_tests {
+        use super::*;
+
+        #[derive(Default)]
+        struct CatalogProbe {
+            snapshots: Vec<Value>,
+            seen: Vec<String>,
+        }
+        impl IndexRead for CatalogProbe {
+            type Row = Value;
+            type Error = Box<dyn Error>;
+            type Files = Value;
+            fn files<'a>(&'a mut self, tag: &str) -> Result<&'a Value> {
+                let n = self.seen.len();
+                self.seen.push(tag.to_owned());
+                let snapshot = &self.snapshots[n];
+                if snapshot.is_null() {
+                    return Err("catalog deadline".into());
+                }
+                Ok(snapshot)
+            }
+            fn get<'a>(files: &'a Value, name: &str) -> Option<&'a Value> {
+                files.get(name)
+            }
+            fn read(&self, _: &str, _: &Value, _: &str) -> Result<Value> {
+                panic!("shards require only metadata")
+            }
+            fn enabled(&self) -> bool {
+                false
+            }
+            fn write(&self, _: &str, _: &str) -> Result<()> {
+                panic!("unexpected output")
+            }
+            fn error(reason: &'static str) -> Self::Error {
+                reason.into()
+            }
+            fn conflict(name: &str) -> Self::Error {
+                Observer::conflict(name)
+            }
+            fn incomplete(_: &str) -> Self::Error {
+                panic!("unexpected digest request")
+            }
+        }
+
+        #[test]
+        fn recheck_only_unconfirmed_names_after_the_full_scan() {
+            let a = format!("lean-modules-{}", "a".repeat(40));
+            let b = format!("{a}-part-2");
+            let c = format!("{a}-part-3");
+            let hash = "b".repeat(64);
+            let asset = json!({"state":"uploaded","size":7,"digest":format!("sha256:{hash}")});
+            let shards = json!({
+                "a":{"version":a,"asset":"one","bytes":7,"sha256":hash},
+                "b":{"version":b,"asset":"two","bytes":7,"sha256":hash},
+                "c":{"version":c,"asset":"three","bytes":7,"sha256":hash}
+            });
+            let conflict = "compiler shard conflicts with the staged index: one";
+            let abc = vec![&a, &b, &c];
+            for (case, calls, expected) in [
+                ("empty", vec![], "complete"),
+                ("all", abc.clone(), "complete"),
+                ("invalid-version", vec![&a], "missing or invalid version"),
+                ("bad-part", vec![&a], "invalid module cache release tag"),
+                ("invalid-name", vec![&a], "missing or invalid asset"),
+                ("initial-timeout", vec![&a, &b], "catalog deadline"),
+                ("evicted", vec![&a, &b, &c, &a, &c], "incomplete"),
+                ("missing", vec![&a, &b, &c, &a], "incomplete"),
+                ("second-timeout", vec![&a, &b, &c, &a], "catalog deadline"),
+                ("now-matches", vec![&a, &b, &c, &a], conflict),
+                ("size", vec![&a, &b, &c, &a], conflict),
+                ("state", vec![&a, &b, &c, &a], conflict),
+                ("missing-sha", vec![&a, &b, &c, &a], conflict),
+                ("bare-digest", vec![&a, &b, &c, &a], conflict),
+                ("different-sha", vec![&a, &b, &c, &a], conflict),
+                (
+                    "second-conflict",
+                    vec![&a, &b, &c, &a, &c],
+                    "compiler shard conflicts with the staged index: three",
+                ),
+            ] {
+                let mut plan = shards.clone();
+                let mut files = vec![
+                    json!({"one":asset}),
+                    json!({"two":asset}),
+                    json!({"three":asset}),
+                    json!({"one":asset}),
+                    json!({"three":asset}),
+                ];
+                match case {
+                    "empty" => plan = json!({}),
+                    "all" => {}
+                    "invalid-version" => plan["b"]["version"] = json!(2),
+                    "bad-part" => {
+                        plan["b"]["version"] = json!(format!("{a}-part-1"));
+                        plan["b"]["asset"] = Value::Null;
+                    }
+                    "invalid-name" => plan["b"]["asset"] = Value::Null,
+                    "initial-timeout" => {
+                        files[0] = json!({});
+                        files[1] = Value::Null;
+                    }
+                    "missing" => {
+                        files[0] = json!({});
+                        files[3] = json!({"else":asset});
+                    }
+                    "evicted" | "second-conflict" => {
+                        files[0]["one"]["size"] = json!(8);
+                        files[2] = json!({});
+                        files[3] = json!({});
+                        if case == "evicted" {
+                            files[4] = json!({});
+                        }
+                    }
+                    "second-timeout" => {
+                        files[0] = json!({});
+                        files[3] = Value::Null;
+                    }
+                    "now-matches" => {
+                        files[0] = json!({});
+                        files[2] = json!({});
+                    }
+                    "size" => files[0]["one"]["size"] = json!("7"),
+                    "state" => files[0]["one"]["state"] = json!("starter"),
+                    "missing-sha" => plan["a"]["sha256"] = Value::Null,
+                    "bare-digest" => files[0]["one"]["digest"] = json!(hash),
+                    "different-sha" => {
+                        files[0]["one"]["digest"] = json!(format!("sha256:{}", "c".repeat(64)))
+                    }
+                    _ => unreachable!(),
+                }
+                let mut io = CatalogProbe {
+                    snapshots: files,
+                    ..Default::default()
+                };
+                let result = confirm_shards(&mut io, plan.as_object().unwrap().values());
+                assert_eq!(
+                    io.seen,
+                    calls.into_iter().cloned().collect::<Vec<_>>(),
+                    "{case}"
+                );
+                match expected {
+                    "complete" => assert!(result.unwrap(), "{case}"),
+                    "incomplete" => assert!(!result.unwrap(), "{case}"),
+                    error => assert_eq!(result.unwrap_err().to_string(), error, "{case}"),
+                }
+            }
+        }
+    }
 
     #[test]
     fn selected_index_must_survive_reobservation_before_digest_output() {
@@ -645,6 +1000,9 @@ pub mod runtime {
             }
             fn error(reason: &'static str) -> Self::Error {
                 reason.into()
+            }
+            fn conflict(name: &str) -> Self::Error {
+                panic!("unexpected shard conflict: {name}")
             }
             fn incomplete(name: &str) -> Self::Error {
                 format!("incomplete Release asset: {name}").into()
@@ -1024,7 +1382,7 @@ pub mod runtime {
             return Ok(false);
         };
         check_plan(plan, &index)?;
-        confirm_shards(observer, index["shards"].as_object().unwrap())
+        confirm_shards(observer, index["shards"].as_object().unwrap().values())
     }
 
     impl IndexFields for Value {
@@ -1039,6 +1397,10 @@ pub mod runtime {
         // verus-boundary b76ce3212f5d8f8ac3154ad35c74dee49348f1b4916b548e3474af439f839ead Forward the JSON field to digest with the proved digest_bytes validator.
         fn checksum(&self) -> Option<&str> {
             digest(self)
+        }
+        // verus-boundary 4013d7837ebb26cefff9a9a544a0ccd4355638723ee036919e95d805976a99c3 Compare the raw serde_json size and bytes fields, preserving JSON null and numeric semantics.
+        fn same_size(&self, row: &Self) -> bool {
+            self["size"] == row["bytes"]
         }
         // verus-boundary 3a5528c68f14e3f428935d6e9d3896137ec976dd60c3303315ac45e18c4525b9 Clone the observed JSON row across catalog refresh.
         fn copy_row(&self) -> Self {
@@ -1073,6 +1435,10 @@ pub mod runtime {
         // verus-boundary b0942502bdfbb2d1f1b497af92740258e7000838605e49aefa5421b22e2fc266 Convert the supplied static error to a boxed diagnostic.
         fn error(reason: &'static str) -> Self::Error {
             reason.into()
+        }
+        // verus-boundary 723abad82e926590cef7f39ca1bd462404f1343a1f90f8a926a8576d14725d17 Format the existing conflict diagnostic with the supplied asset name.
+        fn conflict(name: &str) -> Self::Error {
+            format!("compiler shard conflicts with the staged index: {name}").into()
         }
         // verus-boundary f8ab11ec8837fc71d47214c82392aa7c9d54ad5a4f34d79c7de76a4be55c3636 Format the original missing-digest diagnostic with the selected asset name.
         fn incomplete(name: &str) -> Self::Error {
@@ -1389,38 +1755,12 @@ pub mod runtime {
         }
     }
 
-    fn confirm_shards(observer: &mut Observer, shards: &Map<String, Value>) -> Result<bool> {
-        let mut unconfirmed = Vec::new();
-        for row in shards.values() {
-            let owner = field(row, "version")?;
-            if !shard_tag(owner) {
-                return Err("invalid module cache release tag".into());
-            }
-            let name = field(row, "asset")?;
-            let catalog = observer.catalog(owner)?;
-            let asset = catalog.get(name);
-            let status = confirmation(
-                asset.is_some(),
-                uploaded(asset),
-                asset.is_some_and(|asset| asset["size"] == row["bytes"]),
-                asset.is_some_and(|asset| {
-                    row["sha256"]
-                        .as_str()
-                        .is_some_and(|sha| asset["digest"] == format!("sha256:{sha}"))
-                }),
-            );
-            if status != 1 {
-                unconfirmed.push((owner, name));
-            }
+    impl<'a> ShardRows<'a> for Value {
+        type Iter = serde_json::map::Values<'a>;
+        // verus-boundary 39e3804ac7a300b52e65b43600fea384bfd0f95521d2644d993c380320becf36 Take one borrowed entry from the native serde_json values iterator in map order.
+        fn next(it: &mut Self::Iter) -> Option<&'a Self> {
+            it.next()
         }
-        for (owner, name) in &unconfirmed {
-            if observer.catalog(owner)?.contains_key(*name) {
-                return Err(
-                    format!("compiler shard conflicts with the staged index: {name}").into(),
-                );
-            }
-        }
-        Ok(unconfirmed.is_empty())
     }
 
     pub fn run(args: &[OsString]) -> ExitCode {
