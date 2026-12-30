@@ -141,6 +141,9 @@ pub(crate) mod runtime {
     trait PendingValue: Sized {
         type Fault;
         type Rows;
+        spec fn resumed(pending:Self,original:Self)->Self;
+        fn is_true(&self)->(r:bool) ensures r==self.equal_json(&Self::flag(true));
+        fn resume_json(pending:Self,original:Self)->(r:Self) ensures r==Self::resumed(pending,original);
 
         fn edit<'a>(&'a mut self,key:&str)->(r:&'a mut Self) ensures *r==*old(self).at(key@),*final(self)==old(self).set_json(key@,*final(r));
         fn into_value(rows:Self::Rows)->(r:Self) ensures r==Self::from_table(Self::table(&rows));
@@ -327,6 +330,8 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn is_true(&self) -> bool;
+        fn resume_json(pending: Self, original: Self) -> Self;
         fn edit<'a>(&'a mut self, key: &str) -> &'a mut Self;
         fn into_value(rows: Self::Rows) -> Self;
         fn extend_rows(&mut self, items: Self::Rows) -> Option<()>;
@@ -403,6 +408,14 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary 62f77848c95d4a44bf2fd70f88fe1ead0dc1478f11b71800f4912d245b344981 Observe the original serde_json equality to Boolean true, without coercing a string or number.
+        fn is_true(&self) -> bool {
+            *self == true
+        }
+        // verus-boundary ad7a8bb06cd42e12e5d69e16fd8b6f375d1a779d26b6433239b37f9a6f00e12e Encode the original pending and resume_plan fields with serde_json, preserving each supplied value.
+        fn resume_json(pending: Self, original: Self) -> Self {
+            json!({"pending":pending,"resume_plan":original})
+        }
         // verus-boundary f5eff50dfc90eb51da3b8ff8fe323a7f647cd42be16475b1f2df7407751ba75d Use serde_json mutable string indexing on the original object and insert null for an absent key.
         fn edit<'a>(&'a mut self, key: &str) -> &'a mut Self {
             &mut self[key]
@@ -801,6 +814,11 @@ pub(crate) mod runtime {
     verus! {
     type Selected=BTreeMap<String,(String,String)>;
     enum Observation<V:PendingValue> {
+        Plan(Seq<u8>,Checked<V,(String,V)>),
+        Inventory(V,Checked<V,V>),
+        Select(V,V,Seq<V>,V,Seq<V>,Checked<V,Selected>),
+        Receipts(V,Selected,V,Seq<V>,Checked<V,V>),
+        Verify(Name,Checked<V,()>),
         Assembly(V,Selected,bool,Checked<V,V>),
         Load(V,Checked<V,BTreeMap<String,V>>),
         Expand(V,BTreeMap<String,V>,V,Checked<V,()>),
@@ -1055,14 +1073,21 @@ pub(crate) mod runtime {
         read_missing(plan, ready, io)
     }
 
-    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
-        (out matches Err(e) && split_phase(old(plan),selected,old(io).log(),final(io).log(),final(plan),Err(e)))
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn recovery<V:for<'a> Entries<'a>>(before:&V,selected:Option<&Selected>,
+        prefix:Seq<Observation<V>>,events:Seq<Observation<V>>,end:&V,out:Checked<V,(BTreeMap<String,V>,V::Rows)>)->bool {
+        (out matches Err(e) && split_phase(before,selected,prefix,events,end,Err(e)))
         || exists|log:Seq<Observation<V>>, expanded:V, splits:BTreeMap<String,V>|
-            #[trigger] split_phase(old(plan),selected,old(io).log(),log,&expanded,Ok(splits)) &&
+            #[trigger] split_phase(before,selected,prefix,log,&expanded,Ok(splits)) &&
             match out {
-                Err(e)=>receipt_phase(&expanded,selected,log,final(io).log(),final(plan),Err(e)),
-                Ok((loaded,done))=>loaded==splits && receipt_phase(&expanded,selected,log,final(io).log(),final(plan),Ok(V::table(&done))),
-            },
+                Err(e)=>receipt_phase(&expanded,selected,log,events,end,Err(e)),
+                Ok((loaded,done))=>loaded==splits && receipt_phase(&expanded,selected,log,events,end,Ok(V::table(&done))),
+            }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        recovery(old(plan),selected,old(io).log(),final(io).log(),final(plan),out),
     ))]
     fn recover<V: for<'a> Entries<'a>, R: Recovery<V>>(
         plan: &mut V,
@@ -2620,44 +2645,249 @@ pub(crate) mod runtime {
         Ok((pending, original))
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Checkout<V:PendingValue>:Recovery<V> {
+        type Arg;
+        spec fn raw(arg:&Self::Arg)->Seq<u8>;
+        fn same_arg(arg:&Self::Arg,text:&str)->(r:bool)
+            ensures r==(Self::raw(arg)==vstd::utf8::encode_utf8(text@));
+        fn checked(&mut self,path:&Self::Arg)->(r:Checked<V,(String,V)>)
+            ensures final(self).log()==old(self).log().push(Observation::Plan(Self::raw(path),r));
+        fn inventory(&mut self,plan:&V)->(r:Checked<V,V>)
+            ensures final(self).log()==old(self).log().push(Observation::Inventory(*plan,r));
+        fn select(&mut self,plan:&mut V,entries:&V,parts:&mut Vec<V>)->(r:Checked<V,Selected>)
+            ensures final(self).log()==old(self).log().push(Observation::Select(*old(plan),*entries,old(parts)@,*final(plan),final(parts)@,r));
+        fn receipts(&mut self,plan:&V,selected:&Selected,entries:&V,parts:&[V])->(r:Checked<V,V>)
+            ensures final(self).log()==old(self).log().push(Observation::Receipts(*plan,*selected,*entries,parts@,r));
+        fn verify(&mut self,source:&str)->(r:Checked<V,()>)
+            ensures final(self).log()==old(self).log().push(Observation::Verify(source@,r));
+    }
+
+    spec fn selection<V:PendingValue>(plan:&V,resume:bool,coherent:bool,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        end:&V,out:Checked<V,(Option<Selected>,Option<V>)>)->bool {
+        let i=prefix.len() as int;
+        &&& prefix.is_prefix_of(log)
+        &&& if !coherent {log==prefix && *end==*plan && out==Ok((None,None))}
+        else {i<log.len() && match log[i] {
+            Observation::Inventory(query,r)=>query==*plan && match r {
+                Err(e)=>log.len()==i+1 && *end==*plan && out==Err(e),
+                Ok(entries)=>i+1<log.len() && match log[i+1] {
+                    Observation::Select(before,input,initial,after,parts,r)=>
+                        before==*plan && input==entries && initial.len()==0 && after==*end && match r {
+                            Err(e)=>log.len()==i+2 && out==Err(e),
+                            Ok(selected)=>if !resume {log.len()==i+2 && out==Ok((Some(selected),None))}
+                            else {log.len()==i+3 && match log[i+2] {
+                                Observation::Receipts(p,s,inventory,physical,r)=> p==after && s==selected &&
+                                    inventory==entries && physical==parts && out==match r {
+                                        Err(e)=>Err(e),Ok(receipts)=>Ok((Some(selected),Some(receipts))),
+                                    },
+                                _=>false,
+                            }}
+                        },
+                    _=>false,
+                },
+            },
+            _=>false,
+        }}
+    }
+    }
+
     #[cfg(not(verus_keep_ghost))]
-    fn execute(args: &[OsString]) -> Result<Value> {
-        let (path, resume) = match args {
-            [path] => (path, false),
-            [path, option] if option == "--resume" => (path, true),
-            _ => return Err("usage: compiler-pending-shards PLAN [--resume]".into()),
-        };
-        let (source, original) = checked_compiler_plan(path)?;
-        let mut plan = original.clone();
-        let coherent = plan["compiler_dag"]["coherent"] == true;
+    trait Checkout<V: PendingValue>: Recovery<V> {
+        type Arg;
+        fn same_arg(arg: &Self::Arg, text: &str) -> bool;
+        fn checked(&mut self, path: &Self::Arg) -> Checked<V, (String, V)>;
+        fn inventory(&mut self, plan: &V) -> Checked<V, V>;
+        fn select(&mut self, plan: &mut V, entries: &V, parts: &mut Vec<V>)
+        -> Checked<V, Selected>;
+        fn receipts(
+            &mut self,
+            plan: &V,
+            selected: &Selected,
+            entries: &V,
+            parts: &[V],
+        ) -> Checked<V, V>;
+        fn verify(&mut self, source: &str) -> Checked<V, ()>;
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Checkout<Value> for Published {
+        type Arg = OsString;
+        // verus-boundary ce96d96ec671d8e5a922b5dfb0fce4a5e30afaed569390ac0a0e1be22bb52d0e Compare the OS argument to the supplied text without lossy decoding.
+        fn same_arg(arg: &OsString, text: &str) -> bool {
+            arg == text
+        }
+        // verus-boundary 09f7dfeef55b4fdeccbd49261fef1940013785e44e656c84b2a58ccd721cedcc Pass the supplied native path to checked_compiler_plan and expose the original result.
+        fn checked(&mut self, path: &OsString) -> Result<(String, Value)> {
+            checked_compiler_plan(path)
+        }
+        // verus-boundary 20c2c6ebc10b9457c171492991a0481c7e73f87a3f1455ef4b537fcb37b2f5ad Observe unit_entries for the selected plan, including the original inventory error.
+        fn inventory(&mut self, plan: &Value) -> Result<Value> {
+            unit_entries(plan)
+        }
+        // verus-boundary f4900cdd08e8b041cae15ddadfa3410e4251af8f4f071ecb211bcb4e9d638614 Forward the original plan and inventory to coherent_units and observe the mutated plan, parts and result.
+        fn select(
+            &mut self,
+            plan: &mut Value,
+            entries: &Value,
+            parts: &mut Vec<Value>,
+        ) -> Result<Selected> {
+            coherent_units(plan, entries, parts)
+        }
+        // verus-boundary 999600205fe49e946ff5cf5b0bfba4aafa7c38e63e4d7883fe108d88f5c48064 Expose the complete_rows result for the supplied plan, selection, inventory and physical origins.
+        fn receipts(
+            &mut self,
+            plan: &Value,
+            selected: &Selected,
+            entries: &Value,
+            parts: &[Value],
+        ) -> Result<Value> {
+            complete_rows(plan, selected, entries, parts)
+        }
+        // verus-boundary 67fe4eb51382fd96281ad0379b03f576f0834d0e87d08137739c4231135106f9 Call verify_checkout for the supplied source, passing through its success or error.
+        fn verify(&mut self, source: &str) -> Result<()> {
+            verify_checkout(source)
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        selection(old(plan),resume,coherent,old(io).log(),final(io).log(),final(plan),out),
+    ))]
+    fn select_receipts<V: PendingValue, C: Checkout<V>>(
+        plan: &mut V,
+        resume: bool,
+        coherent: bool,
+        io: &mut C,
+    ) -> Checked<V, (Option<Selected>, Option<V>)> {
         let mut receipts = None;
         let selected = if coherent {
-            let entries = unit_entries(&plan)?;
+            let entries = io.inventory(plan)?;
             let mut parts = Vec::new();
-            let selected = coherent_units(&mut plan, &entries, &mut parts)?;
+            let selected = io.select(plan, &entries, &mut parts)?;
             if resume {
-                receipts = Some(complete_rows(&plan, &selected, &entries, &parts)?);
+                receipts = Some(io.receipts(plan, &selected, &entries, &parts)?);
             }
             Some(selected)
         } else {
             None
         };
-        let (splits, complete) = recover(&mut plan, selected.as_ref(), &mut Published)?;
-        let (pending, original) = pending_plan(
-            &plan, original, resume, coherent, &splits, &complete, receipts,
-        )?;
-        verify_checkout(&source)?;
+        Ok((selected, receipts))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn verified_output<V:for<'a> Entries<'a>>(source:&String,plan:&V,original:&V,resume:bool,coherent:bool,
+        splits:&BTreeMap<String,V>,complete:&V::Rows,receipts:Option<V>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        out:Checked<V,V>)->bool {
+        (out matches Err(e) && log==prefix && output_plan(plan,original,resume,coherent,splits,complete,receipts,Err(e))) ||
+        exists|pending:V,saved:V| {
+            &&& #[trigger] output_plan(plan,original,resume,coherent,splits,complete,receipts,Ok((pending,saved)))
+            &&& log.len()==prefix.len()+1
+            &&& match log.last() {
+                Observation::Verify(s,r)=>s==source@ && log==prefix.push(Observation::Verify(s,r))
+                    && out==match r {Err(e)=>Err(e), Ok(())=>Ok(if resume {V::resumed(pending,saved)} else {pending})},
+                _=>false,
+            }
+        }
+    }
+
+    spec fn as_selected(selected:&Option<Selected>)->Option<&Selected> {
+        match *selected {Some(sel)=>Some(&sel),None=>None}
+    }
+    spec fn recovered_output<V:for<'a> Entries<'a>>(source:&String,plan:&V,original:&V,resume:bool,coherent:bool,
+        selected:Option<Selected>,receipts:Option<V>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,out:Checked<V,V>)->bool {
+        let borrowed=as_selected(&selected);
+        (out matches Err(e) && exists|end:V| #[trigger] recovery(plan,borrowed,prefix,log,&end,Err(e))) ||
+        exists|end:V,splits:BTreeMap<String,V>,complete:V::Rows,seen:Seq<Observation<V>>|
+            #[trigger] recovery(plan,borrowed,prefix,seen,&end,Ok((splits,complete))) &&
+            verified_output(source,&end,original,resume,coherent,&splits,&complete,receipts,seen,log,out)
+    }
+
+    spec fn selected_output<V:for<'a> Entries<'a>>(source:&String,original:&V,resume:bool,prefix:Seq<Observation<V>>,
+        log:Seq<Observation<V>>,out:Checked<V,V>)->bool {
+        let coherent=original.at("compiler_dag"@).at("coherent"@).equal_json(&V::flag(true));
+        (out matches Err(e) && exists|end:V| #[trigger] selection(original,resume,coherent,prefix,log,&end,Err(e))) ||
+        exists|plan:V,selected:Option<Selected>,receipts:Option<V>,seen:Seq<Observation<V>>|
+            #[trigger] selection(original,resume,coherent,prefix,seen,&plan,Ok((selected,receipts))) &&
+            recovered_output(source,&plan,original,resume,coherent,selected,receipts,seen,log,out)
+    }
+
+    spec fn executed<V:for<'a> Entries<'a>,C:Checkout<V>>(args:Seq<C::Arg>,prefix:Seq<Observation<V>>,
+        log:Seq<Observation<V>>,out:Checked<V,V>)->bool {
+        let resume=args.len()==2 && C::raw(&args[1])==vstd::utf8::encode_utf8("--resume"@);
+        if args.len()!=1 && !resume {
+            log==prefix && out==Err(V::message("usage: compiler-pending-shards PLAN [--resume]"@))
+        } else {
+            let path=C::raw(&args[0]);
+            (out matches Err(e) && log==prefix.push(Observation::Plan(path,Err(e)))) ||
+            exists|source:String,p:V| selected_output(&source,&p,resume,
+                #[trigger] prefix.push(Observation::Plan(path,Ok((source,p)))),log,out)
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        verified_output(source,plan,&original,resume,coherent,splits,complete,receipts,old(io).log(),final(io).log(),out),
+    ))]
+    fn checked_output<V: for<'a> Entries<'a>, C: Checkout<V>>(
+        source: &String,
+        plan: &V,
+        original: V,
+        resume: bool,
+        coherent: bool,
+        splits: &BTreeMap<String, V>,
+        complete: &V::Rows,
+        receipts: Option<V>,
+        io: &mut C,
+    ) -> Checked<V, V> {
+        let (pending, saved) =
+            pending_plan(plan, original, resume, coherent, splits, complete, receipts)?;
+        io.verify(source.as_str())?;
         if resume {
-            Ok(json!({"pending":pending,"resume_plan":original}))
+            Ok(V::resume_json(pending, saved))
         } else {
             Ok(pending)
         }
     }
 
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        selected_output(&source,&original,resume,old(io).log(),final(io).log(),out),
+    ))]
+    fn selected_plan<V: for<'a> Entries<'a>, C: Checkout<V>>(
+        source: String,
+        original: V,
+        resume: bool,
+        io: &mut C,
+    ) -> Checked<V, V> {
+        let mut plan = original.copy_json();
+        let coherent = plan.field("compiler_dag").field("coherent").is_true();
+        let (selected, receipts) = select_receipts(&mut plan, resume, coherent, io)?;
+        let (splits, complete) = recover(&mut plan, selected.as_ref(), io)?;
+        checked_output(
+            &source, &plan, original, resume, coherent, &splits, &complete, receipts, io,
+        )
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        executed::<V,C>(args@,old(io).log(),final(io).log(),out),
+    ))]
+    fn execute<V: for<'a> Entries<'a>, C: Checkout<V>>(
+        args: &[C::Arg],
+        io: &mut C,
+    ) -> Checked<V, V> {
+        let resume = args.len() == 2 && C::same_arg(&args[1], "--resume");
+        if args.len() != 1 && !resume {
+            return Err(V::error("usage: compiler-pending-shards PLAN [--resume]"));
+        }
+        let (source, original) = io.checked(&args[0])?;
+        selected_plan(source, original, resume, io)
+    }
+
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary 3421706f2e764fc0f0c0949ad1794d007e244e8ada5752bda16766a755ab7a4f Pass native OS arguments to execute and convert the verified write_result status into std::process::ExitCode.
+    // verus-boundary 469b4e8fd7c2cbf2f930ea0af248735bcbd5cef015e02139447173afaec55692 Bind native OS arguments and the original checkout callbacks to execute and convert the verified write_result status into std::process::ExitCode.
     pub fn run(args: &[OsString]) -> ExitCode {
-        ExitCode::from(write_result(execute(args), &mut ()))
+        ExitCode::from(write_result(execute(args, &mut Published), &mut ()))
     }
 
     #[cfg(verus_keep_ghost)]
@@ -3723,6 +3953,11 @@ pub(crate) mod runtime {
         }
 
         enum Step {
+            Plan(Result<Value>),
+            Inventory(Result<Value>),
+            Select(Result<Selected>),
+            Receipts(Result<Value>),
+            Verify(Result<()>),
             Assemble(Value, Result<Value>),
             Load(Value, Result<Splits>),
             Expand(Value, Splits, Value, Result<()>),
@@ -3772,6 +4007,182 @@ pub(crate) mod runtime {
                 result
             }
         }
+        impl Checkout<Value> for Script {
+            type Arg = OsString;
+            fn same_arg(arg: &OsString, text: &str) -> bool {
+                Published::same_arg(arg, text)
+            }
+            fn checked(&mut self, path: &OsString) -> Result<(String, Value)> {
+                assert_eq!(path, "plan");
+                let Some(Step::Plan(r)) = self.0.pop_front() else {
+                    panic!("unexpected plan")
+                };
+                Ok(("source".into(), r?))
+            }
+            fn inventory(&mut self, plan: &Value) -> Result<Value> {
+                assert_eq!(plan["compiler_dag"]["coherent"], true);
+                assert!(plan.get("source_only").is_none());
+                let Some(Step::Inventory(r)) = self.0.pop_front() else {
+                    panic!("unexpected inventory")
+                };
+                r
+            }
+            fn select(
+                &mut self,
+                plan: &mut Value,
+                entries: &Value,
+                parts: &mut Vec<Value>,
+            ) -> Result<Selected> {
+                let Some(Step::Select(r)) = self.0.pop_front() else {
+                    panic!("unexpected selection")
+                };
+                assert_eq!(entries, &json!(["inventory"]));
+                assert!(parts.is_empty());
+                plan["source_only"] = json!(true);
+                parts.push(json!("physical"));
+                r
+            }
+            fn receipts(
+                &mut self,
+                plan: &Value,
+                selected: &Selected,
+                entries: &Value,
+                parts: &[Value],
+            ) -> Result<Value> {
+                let Step::Receipts(r) = self.step(plan) else {
+                    panic!("unexpected receipts")
+                };
+                assert_eq!(selected, &selection());
+                assert_eq!(entries, &json!(["inventory"]));
+                assert_eq!(parts, &[json!("physical")]);
+                r
+            }
+            fn verify(&mut self, source: &str) -> Result<()> {
+                assert_eq!(source, "source");
+                let Some(Step::Verify(r)) = self.0.pop_front() else {
+                    panic!("unexpected verification")
+                };
+                r
+            }
+        }
+
+        #[test]
+        fn execute_checks_arguments_before_checkout_and_stops_on_the_first_selection_error() {
+            use Step::*;
+            let run = |args: &[&str], steps: Vec<Step>, expected: &str| {
+                let mut io = Script(steps.into());
+                let args: Vec<_> = args.iter().map(OsString::from).collect();
+                let error = execute(&args, &mut io).unwrap_err();
+                assert_eq!(error.to_string(), expected);
+                assert!(io.0.is_empty());
+            };
+            let usage = "usage: compiler-pending-shards PLAN [--resume]";
+            for args in [
+                &[][..],
+                &["plan", "--Resume"],
+                &["plan", "--resume", "ignored"],
+            ] {
+                run(args, vec![], usage);
+            }
+            let args = &["plan", "--resume"];
+            run(args, vec![Plan(Err("bad plan".into()))], "bad plan");
+            let checked = || Plan(Ok(json!({"compiler_dag":{"coherent":true}})));
+            run(
+                args,
+                vec![checked(), Inventory(Err("bad inventory".into()))],
+                "bad inventory",
+            );
+            let inventory = || Inventory(Ok(json!(["inventory"])));
+            run(
+                args,
+                vec![checked(), inventory(), Select(Err("bad selection".into()))],
+                "bad selection",
+            );
+            run(
+                args,
+                vec![
+                    checked(),
+                    inventory(),
+                    Select(Ok(selection())),
+                    Receipts(Err("bad receipts".into())),
+                ],
+                "bad receipts",
+            );
+        }
+
+        #[test]
+        fn execute_rechecks_source_before_returning_pending_or_the_unchanged_coherent_plan() {
+            use Step::*;
+            for resume in [false, true] {
+                for coherent in [json!(true), json!(false), json!("true")] {
+                    let selected = coherent == true;
+                    let p = json!({"compiler_dag":{"coherent":coherent},"shards":{},"lanes":[],"inherited":{}});
+                    let mut args = vec![OsString::from("plan")];
+                    if resume {
+                        args.push(OsString::from("--resume"));
+                    }
+                    let mut pending = json!({"lanes":[],"units":[],"lane_units":{}});
+                    let receipts = json!({"unit":{"sha256":"receipt"}});
+                    if resume && selected {
+                        pending["receipts"] = receipts.clone();
+                    }
+                    let expected = if resume {
+                        json!({"pending":pending,"resume_plan":p})
+                    } else {
+                        pending
+                    };
+                    for changed in [false, true] {
+                        let mut steps = vec![Plan(Ok(p.clone()))];
+                        if selected {
+                            steps.push(Inventory(Ok(json!(["inventory"]))));
+                            steps.push(Select(Ok(selection())));
+                            if resume {
+                                steps.push(Receipts(Ok(receipts.clone())));
+                            }
+                            steps.push(Assemble(json!({}), Ok(json!({}))));
+                        }
+                        steps.push(Expand(json!({}), Splits::new(), json!({}), Ok(())));
+                        if selected {
+                            steps.push(Assemble(json!({}), Ok(json!({}))));
+                        }
+                        steps.push(Verify(if changed {
+                            Err("source changed".into())
+                        } else {
+                            Ok(())
+                        }));
+                        let mut io = Script(steps.into());
+                        let actual = execute(&args, &mut io);
+                        assert!(io.0.is_empty());
+                        if changed {
+                            assert_eq!(actual.unwrap_err().to_string(), "source changed");
+                        } else {
+                            assert_eq!(actual.unwrap(), expected);
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn execute_does_not_recheck_checkout_after_failed_recovery_or_schedule() {
+            use Step::*;
+            for (expansion, reason) in [
+                (Err("bad expansion".into()), "bad expansion"),
+                (Ok(()), "missing lanes"),
+            ] {
+                let mut io = Script(
+                    [
+                        Plan(Ok(json!({"shards":{},"inherited":{}}))),
+                        Expand(json!({}), Splits::new(), json!({}), expansion),
+                    ]
+                    .into(),
+                );
+                let err = execute(&[OsString::from("plan")], &mut io).unwrap_err();
+                assert!(io.0.is_empty());
+                assert_eq!(err.to_string(), reason);
+            }
+        }
+
         fn selection() -> Selected {
             Selected::from([("unit".into(), ("cache".into(), "receipt".into()))])
         }
