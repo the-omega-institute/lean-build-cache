@@ -14637,6 +14637,56 @@ fn restore_publication<V: PublicationRow + for<'a> Selection<'a>, I: Publication
     result
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait LayoutCommand<V:PublicationRow+for<'a> Selection<'a>>:PublicationReader<V>{
+    fn layout_inputs(&mut self,request:V)->(r:RestoreResult<V,V>)
+        ensures publication_recovery(*old(self),request,("candidate-index.json","index.json"),(*final(self),r));
+}
+
+spec fn layout_reply<V:PublicationRow+for<'a> Selection<'a>,I:LayoutCommand<V>>(
+    io:I,path:&I::Path,out:(I,RestoreResult<V,V>),
+)->bool{
+    match io.raw(path){
+        (a,Err(e))=>out==(a,Err(e)),
+        (a,Ok(bytes))=>match <I as UnitPlanIo<V>>::decoded(a,bytes@){
+            (b,Err(e))=>out==(b,Err(e)),
+            (b,Ok(request))=>publication_recovery(b,request,("candidate-index.json","index.json"),out),
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait LayoutCommand<V: PublicationRow + for<'a> Selection<'a>>: PublicationReader<V> {
+    fn layout_inputs(&mut self, request: V) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    layout_reply(*old(io),path,(*final(io),out)),
+))]
+fn read_layout_request<V: PublicationRow + for<'a> Selection<'a>, I: LayoutCommand<V>>(
+    io: &mut I, path: &I::Path,
+) -> RestoreResult<V, V> {
+    let bytes = io.read(path)?;
+    let request = io.decode(&bytes)?;
+    io.layout_inputs(request)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+    exists|reply:RestoreResult<V,V>| {
+        &&& #[trigger] layout_reply(*old(io),path,(*final(io),reply))
+        &&& final(streams).lines()==old(streams).lines().push(reply)
+        &&& code==if reply.is_ok() {0u8}else{1u8}
+    },
+))]
+fn layout_status<
+    V: PublicationRow + for<'a> Selection<'a>, I: LayoutCommand<V>, C: ArchiveConsole<V, V::Fault>,
+>(io: &mut I, streams: &mut C, path: &I::Path) -> u8 {
+    let reply = read_layout_request(io, path);
+    archive_line(streams, reply)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -17796,19 +17846,85 @@ pub mod runtime {
         Ok(())
     }
 
+    impl LayoutCommand<Value> for UnitReceipts {
+        // verus-boundary b0d438478775475426d56bf430a38e185bca284f934e37580520090415275ee1 Pass the decoded request unchanged to publication_inputs with its original asset names.
+        fn layout_inputs(&mut self, request: Value) -> Result<Value> {
+            publication_inputs(request)
+        }
+    }
+
+    struct LayoutStreams;
+
+    impl ArchiveConsole<Value, Box<dyn Error>> for LayoutStreams {
+        // verus-boundary 93b070b3522a5f184e293d97d356dcce3b792beb8bdfc78454cebdbbdf30b120 Send the recovered value to the original JSON line printer.
+        fn stdout(&mut self, value: Value) {
+            ArchiveStreams.stdout(value);
+        }
+        // verus-boundary 1e95241ecc6873797dc42de9165e29c553eaa2a2a06b188e8ffc155d26002cb3 Print the publication layout prefix and original error on stderr with one newline.
+        fn stderr(&mut self, error: Box<dyn Error>) {
+            eprintln!("publication layout: {error}");
+        }
+    }
+
+    // verus-boundary 24ce998f49fc1ce7cfd3adb1e1232d1414c10ec8d276b04a01c85768758b082f Bind the OS path and native streams to layout_status and convert its verified status to ExitCode.
     pub fn recover_layout(request: &std::ffi::OsStr) -> ExitCode {
-        match fs::read(request)
-            .map_err(Into::into)
-            .and_then(|data| publication_inputs(serde_json::from_slice(&data)?))
-        {
-            Ok(value) => {
-                println!("{value}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("publication layout: {e}");
-                ExitCode::FAILURE
-            }
+        ExitCode::from(layout_status(&mut UnitReceipts, &mut LayoutStreams, request))
+    }
+
+    #[cfg(test)]
+    impl LayoutCommand<Value> for StageProbe {
+        fn layout_inputs(&mut self, request: Value) -> Result<Value> {
+            assert_eq!(request, self.plan);
+            self.trace.hit("inputs")?;
+            restore_publication(self, request, (CANDIDATE, FINAL))
+        }
+    }
+
+    #[test]
+    fn worker_archive_recover_layout_read_and_first_error() {
+        let mut io = StageProbe::new(false);
+        for (i, step) in ["read", "plan", "inputs"].into_iter().enumerate() {
+            io.trace.calls.clear();
+            io.trace.fail = Some(step);
+            let mut streams = ArchiveLines::default();
+            assert_eq!(layout_status(&mut io, &mut streams, std::ffi::OsStr::new("plan")), 1);
+            assert_eq!(streams.0, [Err(step.to_owned())]);
+            assert_eq!(io.trace.calls, &["read", "plan", "inputs"][..=i]);
+        }
+        io.trace.fail = None;
+        io.trace.calls.clear();
+        let err = read_layout_request(&mut io, std::ffi::OsStr::new("plan")).unwrap_err();
+        assert_eq!(err.to_string(), "invalid publication inputs");
+        assert_eq!(io.trace.calls, ["read", "plan", "inputs"]);
+    }
+
+    #[test]
+    fn worker_archive_recover_layout_publication_and_output() {
+        for report in [false, true] {
+            let mut io = StageProbe::new(report);
+            io.plan["targets"] = json!({});
+            io.plan["mathlib"] = json!("lib");
+            io.plan["mathlib_version"] = json!("M");
+            io.plan["capacity"] = json!(7);
+            let mut streams = ArchiveLines::default();
+            let path = std::ffi::OsStr::new("plan");
+            assert_eq!(layout_status(&mut io, &mut streams, path), 0);
+            assert_eq!(
+                streams.0,
+                [Ok(
+                    json!({"base":null,"layout":null,"finished":false,"historical_index":false,"capacity":7,"legacy":null})
+                )]
+            );
+            assert_eq!(
+                io.trace.calls,
+                ["read", "plan", "inputs", "lookup", "output"]
+            );
+            io.trace.calls.clear();
+            io.trace.fail = Some("lookup");
+            assert_eq!(layout_status(&mut io, &mut streams, path), 1);
+            assert_eq!(streams.0.len(), 2);
+            assert_eq!(streams.0[1], Err("lookup".into()));
+            assert_eq!(io.trace.calls, ["read", "plan", "inputs", "lookup"]);
         }
     }
 
