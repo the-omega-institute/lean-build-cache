@@ -517,6 +517,119 @@ pub mod runtime {
         record
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Destination: Sized {
+        type V:Record;
+        type Path;
+        spec fn formatted(namespace:Seq<char>,source:Self::V,directory:Self::Path)->Seq<char>;
+        spec fn setting(self,key:Seq<char>)->(Self,Option<Self::Path>);
+        spec fn empty(file:Self::Path)->bool;
+        spec fn appended(self,file:Self::Path,lines:Seq<char>)->(Self,Result<(),<Self::V as Record>::Error>);
+        spec fn printed(self,lines:Seq<char>,prefix:Seq<char>,receipt:Self::V)->Self;
+        fn lines(namespace:&str,source:&Self::V,directory:&Self::Path)->(r:String)
+            ensures r@==Self::formatted(namespace@,*source,*directory);
+        fn location(&mut self,key:&str)->(r:Option<Self::Path>)
+            ensures (*final(self),r)==old(self).setting(key@);
+        fn is_empty(file:&Self::Path)->(b:bool) ensures b==Self::empty(*file);
+        fn append(&mut self,file:&Self::Path,lines:&str)->(r:Result<(),<Self::V as Record>::Error>)
+            ensures (*final(self),r)==old(self).appended(*file,lines@);
+        fn print(&mut self,lines:&str,prefix:&str,receipt:&Self::V)
+            ensures *final(self)==old(self).printed(lines@,prefix@,*receipt);
+    }
+    spec fn reported<D:Destination>(out:D,context:D::V,directory:D::Path,sharded:bool,material:D::V)
+        ->(D,Result<(),<D::V as Record>::Error>){
+        let name=if sharded {"lean-pr-preparation-shards-v1"@} else {"lean-pr-preparation"@};
+        let lines=D::formatted(name,context.field("source"@),directory);
+        let (next,path)=out.setting("GITHUB_OUTPUT"@);
+        let result=match path {
+            Some(file)=>if D::empty(file){(next,Ok(()))}else{next.appended(file,lines)},
+            None=>(next,Ok(())),
+        };
+        match result {
+            (written,Err(e))=>(written,Err(e)),
+            (written,Ok(()))=>(written.printed(lines,"LEAN_PR_CACHE"@,completion(material,context)),Ok(()))
+        }
+    }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait Destination {
+        type V: Record;
+        type Path;
+        fn lines(namespace: &str, source: &Self::V, directory: &Self::Path) -> String;
+        fn location(&mut self, key: &str) -> Option<Self::Path>;
+        fn is_empty(file: &Self::Path) -> bool;
+        fn append(
+            &mut self,
+            file: &Self::Path,
+            lines: &str,
+        ) -> Result<(), <Self::V as Record>::Error>;
+        fn print(&mut self, lines: &str, prefix: &str, receipt: &Self::V);
+    }
+    #[cfg(not(verus_keep_ghost))]
+    struct Native;
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Destination for Native {
+        type V = Value;
+        type Path = OsString;
+        // verus-boundary 76c21e43731040298f068a5d17f45743c08ae21096cf0f9aa9656a000f16a3f3 Format both original artifact lines using the admitted string PR and head fields and native path display.
+        fn lines(namespace: &str, source: &Value, directory: &OsString) -> String {
+            let name = format!(
+                "{namespace}-{}-{}",
+                source["pr"].as_str().unwrap(),
+                source["head"].as_str().unwrap()
+            );
+            format!(
+                "artifact_name={name}\nartifact_path={}\n",
+                Path::new(directory).display()
+            )
+        }
+        // verus-boundary 133bd5ccd0bba7dd0ed31407b7d662fe01b7aae56b519177a2c6efc55f4bb083 Read the named environment variable as a native path without UTF-8 conversion.
+        fn location(&mut self, key: &str) -> Option<OsString> {
+            env::var_os(key)
+        }
+        // verus-boundary 592d5e7c426ebd2f68cc75e2b1dce39343473602a06eb2fef7f7e9ffc8ef0e03 Query the native path string length without trimming it.
+        fn is_empty(file: &OsString) -> bool {
+            file.is_empty()
+        }
+        // verus-boundary 6d004c022fdca870d8e1d83a0d009451648ffddf99390ece9bca3b31330ec989 Use the original create-and-append file flags and write all line bytes, preserving open and write errors.
+        fn append(&mut self, file: &OsString, lines: &str) -> Outcome<()> {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)?
+                .write_all(lines.as_bytes())?;
+            Ok(())
+        }
+        // verus-boundary 79134931ce2b66c5ce681985c0bf8055e00da50fa42c6f9896b1fbf0a7240c43 Use the original stdout macros with the supplied lines, prefix and JSON, including native printing failures.
+        fn print(&mut self, lines: &str, prefix: &str, receipt: &Value) {
+            print!("{lines}");
+            println!("{prefix} {receipt}");
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(out),r)==reported(*old(out),*context,*directory,sharded,material),
+    ))]
+    fn report<D: Destination>(
+        out: &mut D,
+        context: &D::V,
+        directory: &D::Path,
+        sharded: bool,
+        material: D::V,
+    ) -> Result<(), <D::V as Record>::Error> {
+        let lines = D::lines(namespace(sharded), context.get_field("source"), directory);
+        if let Some(file) = out.location("GITHUB_OUTPUT") {
+            if !D::is_empty(&file) {
+                out.append(&file, lines.as_str())?;
+            }
+        }
+        let record = completed(material, context);
+        out.print(lines.as_str(), "LEAN_PR_CACHE", &record);
+        Ok(())
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub fn run(args: &[OsString]) -> Outcome<()> {
         let Arguments {
@@ -556,28 +669,7 @@ pub mod runtime {
             previous.is_some(),
         );
         let material = conclude(&mut child, pipes, exchange)?;
-        let source = &context["source"];
-        let namespace = namespace(anchor.is_some());
-        let name = format!(
-            "{namespace}-{}-{}",
-            source["pr"].as_str().unwrap(),
-            source["head"].as_str().unwrap()
-        );
-        let lines = format!(
-            "artifact_name={name}\nartifact_path={}\n",
-            Path::new(directory).display()
-        );
-        if let Some(file) = env::var_os("GITHUB_OUTPUT").filter(|v| !v.is_empty()) {
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(file)?
-                .write_all(lines.as_bytes())?;
-        }
-        let receipt = completed(material, &context);
-        print!("{lines}");
-        println!("LEAN_PR_CACHE {receipt}");
-        Ok(())
+        report(&mut Native, &context, directory, anchor.is_some(), material)
     }
 
     #[cfg(test)]
@@ -931,6 +1023,91 @@ pub mod runtime {
             assert_eq!(
                 completed(json!({}), &json!({})),
                 json!({"source":null,"runtime":null,"status":"packed"})
+            );
+        }
+        #[derive(Default)]
+        struct Transcript {
+            path: Option<OsString>,
+            fail: bool,
+            events: Vec<String>,
+        }
+        impl Destination for Transcript {
+            type V = Value;
+            type Path = OsString;
+            fn lines(namespace: &str, source: &Value, directory: &OsString) -> String {
+                Native::lines(namespace, source, directory)
+            }
+            fn location(&mut self, key: &str) -> Option<OsString> {
+                self.events.push(key.to_owned());
+                self.path.clone()
+            }
+            fn is_empty(file: &OsString) -> bool {
+                Native::is_empty(file)
+            }
+            fn append(&mut self, path: &OsString, lines: &str) -> Outcome<()> {
+                self.events.push(format!("append {path:?} {lines}"));
+                if self.fail {
+                    Err("partial append".into())
+                } else {
+                    Ok(())
+                }
+            }
+            fn print(&mut self, lines: &str, prefix: &str, receipt: &Value) {
+                self.events.push(format!("{lines}{prefix} {receipt}\n"));
+            }
+        }
+        fn sample() -> Value {
+            json!({"source":{"pr":"12","head":"xyz"},"runtime":{"attempt":"07"}})
+        }
+        #[test]
+        fn report_appends_two_lines_before_the_receipt_and_only_to_a_nonempty_path() {
+            for (path, shards, ns) in [
+                (None, false, "lean-pr-preparation"),
+                (Some(""), true, "lean-pr-preparation-shards-v1"),
+                (Some("file"), false, "lean-pr-preparation"),
+                (Some(" "), true, "lean-pr-preparation-shards-v1"),
+            ] {
+                let mut out = Transcript {
+                    path: path.map(OsString::from),
+                    ..Transcript::default()
+                };
+                report(
+                    &mut out,
+                    &sample(),
+                    &"dir x".into(),
+                    shards,
+                    json!({"bytes":12}),
+                )
+                .unwrap();
+                let lines = format!("artifact_name={ns}-12-xyz\nartifact_path=dir x\n");
+                let mut expected = vec![String::from("GITHUB_OUTPUT")];
+                if let Some(name) = path.filter(|p| !p.is_empty()) {
+                    expected.push(format!("append {name:?} {lines}"));
+                }
+                let receipt = json!({"bytes":12,"source":{"pr":"12","head":"xyz"},"runtime":{"attempt":"07"},"status":"packed"});
+                expected.push(format!("{lines}LEAN_PR_CACHE {receipt}\n"));
+                assert_eq!(out.events, expected);
+            }
+        }
+        #[test]
+        fn report_preserves_append_error_and_prints_nothing_on_failure() {
+            let mut out = Transcript {
+                path: Some("file".into()),
+                fail: true,
+                ..Transcript::default()
+            };
+            assert_eq!(
+                report(&mut out, &sample(), &"d".into(), true, json!({}))
+                    .unwrap_err()
+                    .to_string(),
+                "partial append"
+            );
+            assert_eq!(
+                out.events,
+                [
+                    "GITHUB_OUTPUT",
+                    "append \"file\" artifact_name=lean-pr-preparation-shards-v1-12-xyz\nartifact_path=d\n"
+                ]
             );
         }
     }
