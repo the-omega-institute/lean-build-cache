@@ -3,13 +3,15 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+const REPORT_PROGRAM: &str = concat!(
+    "import sys\nif sys.path[:1] == ['']:\n    del sys.path[0]\n",
+    include_str!("python_json_wire.py"),
+    "\nwrite_report_wire(sys.argv[1])\n"
+);
+
+#[cfg_attr(verus_keep_ghost,verus_spec(program=>ensures program==REPORT_PROGRAM))]
 fn report_wire_reader() -> &'static str {
-    concat!(
-        "import sys\nif sys.path[:1] == ['']:\n    del sys.path[0]\n",
-        include_str!("python_json_wire.py"),
-        "\nwrite_report_wire(sys.argv[1])\n"
-    )
+    REPORT_PROGRAM
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(canonical => ensures
@@ -2011,6 +2013,200 @@ fn write_index<E, W: FnOnce(Vec<u8>) -> Result<(), E>>(
     write(result?)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Wire:Sized {
+    type Fault;
+    spec fn compact(&self)->Result<String,Self::Fault>;
+    spec fn utf16(c:char)->Seq<u16>;
+    spec fn escape(w:u16)->Result<Seq<char>,Self::Fault>;
+    fn serialize(&self)->(out:Result<String,Self::Fault>) ensures out==self.compact();
+    fn reserve(text:&String)->(s:String) ensures s@==Seq::<char>::empty();
+    fn units(c:char)->(pair:([u16;2],usize)) ensures pair.1<=2, pair.0@.take(pair.1 as int)==Self::utf16(c);
+    fn write_word(dest:&mut String,w:u16)->(out:Result<(),Self::Fault>)
+        ensures match Self::escape(w){
+            Err(e)=>out==Err(e),
+            Ok(chars)=>out==Ok(()) && final(dest)@==old(dest)@+chars,
+        };
+}
+trait Chars<'a>:Wire{
+    type Iter;
+    spec fn left(it:&Self::Iter)->Seq<char>;
+    fn chars(s:&'a str)->(it:Self::Iter) ensures Self::left(&it)==s@;
+    fn pull(it:&mut Self::Iter)->(out:Option<char>)
+        ensures match out {
+            None=>Self::left(old(it)).len()==0,
+            Some(c)=>Self::left(old(it)).len()>0 && c==Self::left(old(it))[0] &&
+                Self::left(final(it))==Self::left(old(it)).drop_first()
+        };
+}
+
+spec fn escaped_units<V:Wire>(words:Seq<u16>,s:Seq<char>)->Result<Seq<char>,V::Fault>
+    decreases words.len()
+{
+    if words.len()==0{Ok(s)}
+    else{match V::escape(words[0]){
+        Err(e)=>Err(e),
+        Ok(piece)=>escaped_units::<V>(words.drop_first(),s+piece),
+    }}
+}
+
+spec fn escaped_scalars<V:Wire>(chars:Seq<char>,s:Seq<char>)->Result<Seq<char>,V::Fault>
+    decreases chars.len()
+{
+    if chars.len()==0{Ok(s)}
+    else if (chars[0] as u32)<127{escaped_scalars::<V>(chars.drop_first(),s.push(chars[0]))}
+    else{match escaped_units::<V>(V::utf16(chars[0]),s){
+        Err(e)=>Err(e),
+        Ok(after)=>escaped_scalars::<V>(chars.drop_first(),after)
+    }}
+}
+
+spec fn encoded_json<V:Wire>(value:&V)->Result<Seq<char>,V::Fault>{
+    match value.compact(){
+        Err(e)=>Err(e),
+        Ok(s)=>escaped_scalars::<V>(s@,Seq::empty()),
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Wire: Sized {
+    type Fault;
+    fn serialize(&self) -> Result<String, Self::Fault>;
+    fn reserve(text: &String) -> String;
+    fn units(c: char) -> ([u16; 2], usize);
+    fn write_word(dest: &mut String, w: u16) -> Result<(), Self::Fault>;
+}
+#[cfg(not(verus_keep_ghost))]
+trait Chars<'a>: Wire {
+    type Iter;
+    fn chars(s: &'a str) -> Self::Iter;
+    fn pull(it: &mut Self::Iter) -> Option<char>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    escaped_units::<V>(V::utf16(c),old(dest)@)==match out{Err(e)=>Err(e),Ok(())=>Ok(final(dest)@)},
+))]
+fn escape_character<V: Wire>(dest: &mut String, c: char) -> Result<(), V::Fault> {
+    let (words, n) = V::units(c);
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(V::utf16(c).skip(0)==V::utf16(c));}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=n<=2,words@.take(n as int)==V::utf16(c),
+            escaped_units::<V>(V::utf16(c).skip(i as int),dest@)==escaped_units::<V>(V::utf16(c),old(dest)@),
+        decreases n-i,
+    ))]
+    while i < n {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(V::utf16(c).skip(i as int)[0]==words@[i as int]);
+            assert(V::utf16(c).skip(i as int).drop_first()==V::utf16(c).skip(i+1));
+        }
+        V::write_word(dest, words[i])?;
+        i += 1;
+    }
+    Ok(())
+}
+
+// Iterate the original compact string directly. Each scalar from U+007F upward contributes
+// one or two escaped UTF-16 units, including DEL at the 0x7f boundary.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    encoded_json(value)==match out{Err(e)=>Err(e),Ok(text)=>Ok(text@)},
+))]
+fn encode_wire<V: for<'a> Chars<'a>>(value: &V) -> Result<String, V::Fault> {
+    let serialized = value.serialize()?;
+    let mut encoded = V::reserve(&serialized);
+    let mut it = V::chars(serialized.as_str());
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant escaped_scalars::<V>(V::left(&it),encoded@)==encoded_json(value),
+        decreases V::left(&it).len(),
+    ))]
+    loop {
+        let Some(c) = V::pull(&mut it) else {
+            return Ok(encoded);
+        };
+        if needs_ascii_escape(c as u32) {
+            escape_character::<V>(&mut encoded, c)?;
+        } else {
+            encoded.push(c);
+        }
+    }
+}
+
+const REPORT_USAGE: &str = "usage: trureturing-compiler-publication report-index-digest INDEX";
+const CODEC_FLAGS: [&str; 3] = ["-S", "-B", "-c"];
+struct CodecOutput<T> {
+    success: bool,
+    stdout: Vec<u8>,
+    status: T,
+    stderr: Vec<u8>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReportCodec:Sized{
+    type Path;
+    type Status;
+    type Fault;
+    spec fn call(&self,exe:Seq<char>,flags:Seq<&str>,program:Seq<char>,path:&Self::Path,remove:Seq<char>)->Result<CodecOutput<Self::Status>,Self::Fault>;
+    spec fn usage_error(reason:Seq<char>)->Self::Fault;
+    spec fn failed(status:&Self::Status,stderr:Seq<u8>)->Self::Fault;
+    spec fn written(&self,canonical:Seq<u8>)->Result<(),Self::Fault>;
+    fn invoke(&self,exe:&str,flags:&[&str],program:&str,path:&Self::Path,remove:&str)->(out:Result<CodecOutput<Self::Status>,Self::Fault>)
+        ensures out==self.call(exe@,flags@,program@,path,remove@);
+    fn usage(reason:&'static str)->(e:Self::Fault) ensures e==Self::usage_error(reason@);
+    fn failure(status:&Self::Status,stderr:&[u8])->(e:Self::Fault) ensures e==Self::failed(status,stderr@);
+    fn write_sha(&self,canonical:&[u8])->(out:Result<(),Self::Fault>) ensures out==self.written(canonical@);
+}
+spec fn report_result<C:ReportCodec>(codec:&C,args:Seq<C::Path>)->Result<(),C::Fault>{
+    if args.len()!=1{Err(C::usage_error(REPORT_USAGE@))}
+    else{match codec.call("python3"@,CODEC_FLAGS@,REPORT_PROGRAM@,&args[0],"PYTHONPATH"@){
+        Err(e)=>Err(e),
+        Ok(r)=>if !r.success || r.stdout@.len()==0{Err(C::failed(&r.status,r.stderr@))}
+        else{codec.written(r.stdout@)},
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReportCodec: Sized {
+    type Path;
+    type Status;
+    type Fault;
+    fn invoke(
+        &self,
+        exe: &str,
+        flags: &[&str],
+        program: &str,
+        path: &Self::Path,
+        remove: &str,
+    ) -> Result<CodecOutput<Self::Status>, Self::Fault>;
+    fn usage(reason: &'static str) -> Self::Fault;
+    fn failure(status: &Self::Status, stderr: &[u8]) -> Self::Fault;
+    fn write_sha(&self, canonical: &[u8]) -> Result<(), Self::Fault>;
+}
+
+// Report-only compatibility keeps the existing external codec. The compiler
+// publication path uses the Rust encoder above.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==report_result(codec,args@)))]
+fn write_report_index_digest<C: ReportCodec>(codec: &C, args: &[C::Path]) -> Result<(), C::Fault> {
+    if args.len() != 1 {
+        return Err(C::usage(REPORT_USAGE));
+    }
+    let reply = codec.invoke(
+        "python3",
+        &CODEC_FLAGS,
+        report_wire_reader(),
+        &args[0],
+        "PYTHONPATH",
+    )?;
+    let Some(canonical) = report_wire_bytes(reply.success, &reply.stdout) else {
+        return Err(C::failure(&reply.status, &reply.stderr));
+    };
+    codec.write_sha(canonical)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     pub(crate) use super::{matches_plan, truthy};
@@ -2030,6 +2226,108 @@ pub mod runtime {
     use std::process::{Command, ExitCode};
 
     pub(crate) use super::staged_index;
+
+    #[test]
+    fn wire_json_preserves_utf16_escape_order_and_hash_input() {
+        let value =
+            json!({"z":{"𐀀":2,"b":"é😀","\u{e000}":1,"a":"\n\t\0\u{7f}"},"a":[true,null,u64::MAX]});
+        let expected = r#"{"a":[true,null,18446744073709551615],"z":{"a":"\n\t\u0000\u007f","b":"\u00e9\ud83d\ude00","\ue000":1,"\ud800\udc00":2}}"#;
+        assert_eq!(wire_json(&value).unwrap(), expected);
+        assert_eq!(
+            fingerprint(&value).unwrap(),
+            format!("{:x}", Sha256::digest(expected))
+        );
+        let edges = json!("~\u{7f}\u{80}\u{ffff}\u{10000}\u{10ffff}");
+        assert_eq!(
+            wire_json(&edges).unwrap(),
+            r#""~\u007f\u0080\uffff\ud800\udc00\udbff\udfff""#
+        );
+    }
+
+    #[test]
+    fn report_command_never_hashes_empty_or_failed_codec_output() {
+        use std::cell::RefCell;
+        struct Mock {
+            case: &'static str,
+            calls: RefCell<Vec<&'static str>>,
+        }
+        impl ReportCodec for Mock {
+            type Path = &'static str;
+            type Status = i32;
+            type Fault = String;
+            fn invoke(
+                &self,
+                exe: &str,
+                flags: &[&str],
+                program: &str,
+                path: &&'static str,
+                remove: &str,
+            ) -> std::result::Result<CodecOutput<i32>, String> {
+                assert_eq!(exe, "python3");
+                assert_eq!(flags, ["-S", "-B", "-c"]);
+                assert_eq!(program, REPORT_PROGRAM);
+                assert_eq!(*path, "input path");
+                assert_eq!(remove, "PYTHONPATH");
+                self.calls.borrow_mut().push("codec");
+                if self.case == "transport" {
+                    return Err("spawn failed".into());
+                }
+                Ok(CodecOutput {
+                    success: self.case != "failed",
+                    status: if self.case == "failed" { 9 } else { 0 },
+                    stdout: if self.case == "empty" {
+                        vec![]
+                    } else {
+                        b"[1]\n".to_vec()
+                    },
+                    stderr: b"diagnostic\n".to_vec(),
+                })
+            }
+            fn usage(reason: &'static str) -> String {
+                reason.into()
+            }
+            fn failure(status: &i32, stderr: &[u8]) -> String {
+                assert_eq!(stderr, b"diagnostic\n");
+                format!("codec {status}")
+            }
+            fn write_sha(&self, canonical: &[u8]) -> std::result::Result<(), String> {
+                assert_eq!(canonical, b"[1]\n");
+                self.calls.borrow_mut().push("write");
+                if self.case == "write" {
+                    Err("broken pipe".into())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let usage = "usage: trureturing-compiler-publication report-index-digest INDEX";
+        for (case, calls, error) in [
+            ("short", "", usage),
+            ("extra", "", usage),
+            ("transport", "codec", "spawn failed"),
+            ("empty", "codec", "codec 0"),
+            ("failed", "codec", "codec 9"),
+            ("write", "codec write", "broken pipe"),
+            ("ok", "codec write", ""),
+        ] {
+            let mock = Mock {
+                case,
+                calls: RefCell::new(vec![]),
+            };
+            let args: &[&str] = match case {
+                "short" => &[],
+                "extra" => &["one", "two"],
+                _ => &["input path"],
+            };
+            let result = write_report_index_digest(&mock, args);
+            assert_eq!(mock.calls.into_inner().join(" "), calls, "{case}");
+            if error.is_empty() {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err(), error, "{case}");
+            }
+        }
+    }
 
     #[test]
     fn assembled_index_prefers_matching_inheritance_and_keeps_original_fields() {
@@ -3707,61 +4005,107 @@ pub mod runtime {
         validate_index(plan, index)
     }
 
-    // Python's compact JSON encodes non-ASCII scalars as UTF-16 escape sequences.
-    pub(crate) fn wire_json(value: &Value) -> Result<String> {
-        let serialized = serde_json::to_string(value)?;
-        let mut encoded = String::with_capacity(serialized.len());
-        for character in serialized.chars() {
-            if needs_ascii_escape(character as u32) {
-                use std::fmt::Write;
-                for word in character.encode_utf16(&mut [0; 2]) {
-                    write!(encoded, "\\u{word:04x}")?;
-                }
-            } else {
-                encoded.push(character);
-            }
+    impl Wire for Value {
+        type Fault = Box<dyn Error>;
+        // verus-boundary 9f20288dd8f6cf70f904ffcbd50c4e93091ced7355b5883db0c56cf63f1de406 Use serde_json's compact string representation before ASCII escaping.
+        fn serialize(&self) -> Result<String> {
+            Ok(serde_json::to_string(self)?)
         }
-        Ok(encoded)
+        // verus-boundary b8e42f8f2982c784693b026508b32b2a3dd947ef26f93604f14c8301c08251ed Allocate an empty native string with capacity equal to the compact input byte length.
+        fn reserve(text: &String) -> String {
+            String::with_capacity(text.len())
+        }
+        // verus-boundary 01faef1458b63637ca4a28f25391ae024fa0f74876217e0e5dab8d36f73d6759 Encode one Rust scalar into the standard one- or two-word UTF-16 representation.
+        fn units(c: char) -> ([u16; 2], usize) {
+            let mut buf = [0; 2];
+            let n = c.encode_utf16(&mut buf).len();
+            (buf, n)
+        }
+        // verus-boundary 2f8979575c958133312a9f78fb138a09b275fc8a684121f1887d2f96528f8dfa Format one escaped UTF-16 word using the native four-digit lowercase formatter.
+        fn write_word(dest: &mut String, w: u16) -> Result<()> {
+            use std::fmt::Write;
+            write!(dest, "\\u{w:04x}")?;
+            Ok(())
+        }
+    }
+    impl<'a> Chars<'a> for Value {
+        type Iter = std::str::Chars<'a>;
+        // verus-boundary 9b1ed9d3e1235ab64dde636da624617c2d23b91467e679b731044629f7746ff9 Borrow a native scalar iterator for the compact string.
+        fn chars(s: &'a str) -> Self::Iter {
+            s.chars()
+        }
+        // verus-boundary 82ed4cc0d604fe516b685f1c65a75a2093f0ba07900429866c8fd1458c7588c2 Consume exactly one scalar from the standard string iterator.
+        fn pull(it: &mut Self::Iter) -> Option<char> {
+            it.next()
+        }
     }
 
+    // verus-boundary 9991b85ad662b9c9d740b14fe69ed506cac440cb259b50be7b07f75730fe655d Forward each native JSON value to encode_wire.
+    pub(crate) fn wire_json(value: &Value) -> Result<String> {
+        encode_wire(value)
+    }
+
+    // verus-boundary 53a1c13edbf43f399624ec5da5952a76d490863f83c3d7ed6e49688cdeb5c811 Compute the lowercase SHA-256 library digest of the original wire_json result, propagating codec errors.
     pub(crate) fn fingerprint(value: &Value) -> Result<String> {
         Ok(format!("{:x}", Sha256::digest(wire_json(value)?)))
     }
 
-    fn write_report_index_digest(args: &[OsString]) -> Result<()> {
-        let [path] = args else {
-            return Err("usage: trureturing-compiler-publication report-index-digest INDEX".into());
-        };
-        // Use the standard library codec with the caller's text and integer settings.
-        let decoded = Command::new("python3")
-            .args(["-S", "-B", "-c", report_wire_reader()])
-            .arg(path)
-            .env_remove("PYTHONPATH")
-            .output()?;
-        let canonical =
-            report_wire_bytes(decoded.status.success(), &decoded.stdout).ok_or_else(|| {
-                format!(
-                    "JSON codec returned no usable bytes ({}): {}",
-                    decoded.status,
-                    String::from_utf8_lossy(&decoded.stderr).trim_end()
-                )
-            })?;
-        writeln!(
-            io::stdout().lock(),
-            "sha256={:x}",
-            Sha256::digest(canonical)
-        )?;
-        Ok(())
-    }
-
-    pub fn report_index_digest(args: &[OsString]) -> ExitCode {
-        match write_report_index_digest(args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("report index digest: {error}");
-                ExitCode::FAILURE
-            }
+    struct StandardCodec;
+    impl ReportCodec for StandardCodec {
+        type Path = OsString;
+        type Status = std::process::ExitStatus;
+        type Fault = Box<dyn Error>;
+        // verus-boundary 2a8e997fbcff0a1f8f50f6873e93d4d6e51ef80fcc2a8aa15d61a4cc2219851f Use the supplied OS command, arguments and environment removal and expose its original status and streams.
+        fn invoke(
+            &self,
+            exe: &str,
+            flags: &[&str],
+            program: &str,
+            path: &OsString,
+            remove: &str,
+        ) -> Result<CodecOutput<Self::Status>> {
+            let reply = Command::new(exe)
+                .args(flags)
+                .arg(program)
+                .arg(path)
+                .env_remove(remove)
+                .output()?;
+            Ok(CodecOutput {
+                success: reply.status.success(),
+                stdout: reply.stdout,
+                status: reply.status,
+                stderr: reply.stderr,
+            })
         }
+        // verus-boundary 93ab6afbcd6c0aeff09c2ed605dde619b1d5d9a29e2fbf29abce997173b82b2b Convert the supplied usage string to the boxed command error.
+        fn usage(reason: &'static str) -> Self::Fault {
+            reason.into()
+        }
+        // verus-boundary eb35978b567e635aaae5b832e852965dd249871787b901416d4a2d5b7f79e067 Format the process status and lossy, right-trimmed stderr using the original diagnostic.
+        fn failure(status: &Self::Status, stderr: &[u8]) -> Self::Fault {
+            format!(
+                "JSON codec returned no usable bytes ({}): {}",
+                status,
+                String::from_utf8_lossy(stderr).trim_end()
+            )
+            .into()
+        }
+        // verus-boundary 34eb74a9b56a7e1832f63ef2faba2f1bfea27d176bbfca0a9db6f11d061340de Write the standard SHA-256 library digest and newline to locked stdout, propagating write failure.
+        fn write_sha(&self, canonical: &[u8]) -> Result<()> {
+            writeln!(
+                io::stdout().lock(),
+                "sha256={:x}",
+                Sha256::digest(canonical)
+            )?;
+            Ok(())
+        }
+    }
+    // verus-boundary c2042d9ed37d32c95301d4518f83b1786bf054569476d2bbcfc9be7dcfe0f993 Bind write_report_index_digest to the original report codec and convert finish's status and prefixed standard error to the CLI.
+    pub fn report_index_digest(args: &[OsString]) -> ExitCode {
+        ExitCode::from(finish(
+            write_report_index_digest(&StandardCodec, args),
+            |error| eprintln!("report index digest: {error}"),
+        ))
     }
 
     impl<'a> ShardRows<'a> for Value {
