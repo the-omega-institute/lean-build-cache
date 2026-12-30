@@ -188,17 +188,16 @@ impl<F: TargetFields> Target<F> {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct Shard {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct Shard<S> {
     artifact_kind: String,
     key: String,
     asset: String,
     version: String,
     members: Vec<String>,
     fingerprint: String,
-    #[serde(flatten)]
-    archive: BTreeMap<String, Value>,
+    #[cfg_attr(not(verus_keep_ghost), serde(flatten))]
+    archive: S,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1379,8 +1378,106 @@ fn paired_target<F: TargetFields>(
     Ok(())
 }
 
+type Row<'a, F> = (&'a String, &'a Target<F>);
+type Pair<'a> = [&'a str; 2];
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type KeyPairs = Seq<(Seq<char>,Seq<char>)>;
+spec fn pairs_view(rows:Seq<Pair>) -> KeyPairs {
+    rows.map(|i:int, row:Pair| (row@[0]@,row@[1]@))
+}
+spec fn keys_for<F:TargetFields>(members:Seq<Row<F>>,out:KeyPairs) -> Result<KeyPairs,&'static str>
+    decreases members.len(),
+{
+    if members.len()==0 { Ok(out) }
+    else {
+        let (name, target) = members[0];
+        match required_text(&target.fields,"key"@) {
+            Err(e) => Err(e),
+            Ok(k) => keys_for(members.drop_first(),out.push((name@,k@))),
+        }
+    }
+}
+spec fn listed<F>(rows:Seq<Row<F>>, names:Seq<String>) -> bool {
+    rows.len() == names.len() && forall|i:int| 0 <= i < rows.len() ==>
+        (#[trigger] rows[i]).0@ == names[i]@
+}
+spec fn same_shard<F,S>(rows:Seq<Row<F>>,shard:Shard<S>,fp:Seq<char>,key:Seq<char>) -> bool {
+    listed(rows,shard.members@) && shard.fingerprint@ == fp && shard.artifact_kind@ == "report"@
+        && shard.key@ == key + "-report"@ && shard.asset@ == key + "-report"@
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (match r { Ok(v)=>Ok(pairs_view(v@)), Err(e)=>Err(e) }) == keys_for(members@,Seq::empty()),
+))]
+fn member_keys<'a, F: TargetFields>(
+    members: &[Row<'a, F>],
+) -> std::result::Result<Vec<Pair<'a>>, &'static str> {
+    let mut out = Vec::with_capacity(members.len());
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(members@.skip(0) == members@); vstd::assert_seqs_equal!(pairs_view(out@), Seq::empty()); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant out.len() <= members.len(), keys_for(members@,Seq::empty()) ==
+            keys_for(members@.skip(out.len() as int),pairs_view(out@)),
+        decreases members.len() - out.len(),
+    ))]
+    while out.len() < members.len() {
+        let i = out.len();
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(members@.skip(i as int).drop_first()==members@.skip(i+1)); }
+        let (name, target) = members[i];
+        let k = target.text("key")?;
+        #[cfg(verus_keep_ghost)]
+        let prefix: Ghost<KeyPairs> = verus_exec_expr!(Ghost(pairs_view(out@)));
+        out.push([name.as_str(), k]);
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(pairs_view(out@),prefix@.push((name@,k@)));}
+    }
+    Ok(out)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok == listed(rows@,names@)))]
+fn ordered_names<F>(rows: &[Row<F>], names: &[String]) -> bool {
+    if rows.len() != names.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i <= rows.len(), rows.len()==names.len(),
+            forall|j:int|0<=j<i ==> (#[trigger] rows@[j]).0@ == names@[j]@,
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        if rows[i].0.as_str() != names[i].as_str() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok == same_shard(rows@,*shard,fp@,key@)
+))]
+fn report_shard<F, S>(rows: &[Row<F>], shard: &Shard<S>, fp: &str, key: &str) -> bool {
+    let mut expected = String::new();
+    expected.push_str(key);
+    expected.push_str("-report");
+    ordered_names(rows, &shard.members)
+        && shard.fingerprint.as_str() == fp
+        && shard.artifact_kind.as_str() == "report"
+        && shard.key.as_str() == expected.as_str()
+        && shard.asset.as_str() == expected.as_str()
+}
+
 #[cfg(not(verus_keep_ghost))]
-fn paired_shard(request: &JsonRequest, report: &JsonIndex, version: &str) -> Result<Shard> {
+fn paired_shard(
+    request: &JsonRequest,
+    report: &JsonIndex,
+    version: &str,
+) -> Result<Shard<JsonFields>> {
     let compiler = &request.compiler;
     let module = &request.module;
     if !paired_publication(compiler, report, version) {
@@ -1411,29 +1508,13 @@ fn paired_shard(request: &JsonRequest, report: &JsonIndex, version: &str) -> Res
         .iter()
         .filter(|(_, target)| &target.shard == physical)
         .collect();
-    let member_keys: Vec<_> = members
-        .iter()
-        .map(|(name, target)| Ok([name.as_str(), target.text("key")?]))
-        .collect::<Result<_>>()?;
+    let member_keys = member_keys(&members)?;
     let fingerprint = key(json!([
         [compiler.schema, "report"],
         compiler.mathlib,
         member_keys
     ]))?;
-    let names: Vec<_> = members.iter().map(|(name, _)| name.as_str()).collect();
-    let indexed_names: Vec<_> = shard.members.iter().map(String::as_str).collect();
-    let expected_key = format!("{}-report", compiler_shard.key);
-    if !bound(&names, &indexed_names)
-        || !bound(
-            &[&fingerprint, "report", &expected_key, &expected_key],
-            &[
-                &shard.fingerprint,
-                &shard.artifact_kind,
-                &shard.key,
-                &shard.asset,
-            ],
-        )
-    {
+    if !report_shard(&members, &shard, &fingerprint, &compiler_shard.key) {
         return Err("report shard differs from compiler membership or fingerprint".into());
     }
     for (name, target) in members {
@@ -3003,5 +3084,75 @@ mod admission_tests {
         assert_eq!(paired_target(&c, &r, "new"), different);
         c.fields.insert("compiler_input".into(), json!("other"));
         assert_eq!(paired_target(&c, &r, "old"), different);
+    }
+
+    #[test]
+    fn member_keys_borrow_each_name_and_key_including_repetitions() {
+        let a = "AAA".to_owned();
+        let z = "Z".to_owned();
+        let first: Target<JsonFields> =
+            serde_json::from_value(json!({"shard":"s","key":"k1"})).unwrap();
+        let second: Target<JsonFields> =
+            serde_json::from_value(json!({"shard":"s","key":"k2"})).unwrap();
+        let rows = [(&z, &second), (&a, &first), (&z, &second)];
+        let actual = member_keys(&rows).unwrap();
+        assert_eq!(actual, [["Z", "k2"], ["AAA", "k1"], ["Z", "k2"]]);
+        assert!(std::ptr::eq(actual[1][0], a.as_str()));
+        assert!(std::ptr::eq(actual[0][1], second.text("key").unwrap()));
+        let bad: Target<JsonFields> =
+            serde_json::from_value(json!({"shard":"s","key":null})).unwrap();
+        assert_eq!(
+            member_keys(&[(&z, &second), (&a, &bad)]),
+            Err("missing or invalid report target field")
+        );
+    }
+
+    #[test]
+    fn indexed_members_require_identical_order_and_length() {
+        let a = "A".to_owned();
+        let b = "B".to_owned();
+        let t = Target {
+            shard: "s".into(),
+            fields: (),
+        };
+        let rows = [(&a, &t), (&b, &t)];
+        assert!(ordered_names(&rows, &[a.clone(), b.clone()]));
+        for wrong in [
+            vec![],
+            vec![a.clone()],
+            vec![a.clone(), a.clone()],
+            vec![b.clone(), a.clone()],
+            vec![a.clone(), b.clone(), b.clone()],
+        ] {
+            assert!(!ordered_names(&rows, &wrong));
+        }
+    }
+
+    #[test]
+    fn shard_requires_report_kind_fingerprint_and_both_suffixed_keys() {
+        let name = "A".to_owned();
+        let target = Target {
+            shard: "s".into(),
+            fields: (),
+        };
+        let rows = [(&name, &target)];
+        let raw = json!({"version":"owner","members":["A"],"artifact_kind":"report",
+            "fingerprint":"fp","key":"tool-report","asset":"tool-report"});
+        let check = |value| {
+            let shard: Shard<JsonFields> = serde_json::from_value(value).unwrap();
+            report_shard(&rows, &shard, "fp", "tool")
+        };
+        assert!(check(raw.clone()));
+        for (name, value) in [
+            ("members", json!(["B"])),
+            ("fingerprint", json!("other")),
+            ("artifact_kind", json!("compiler")),
+            ("key", json!("tool")),
+            ("asset", json!("tool-reports")),
+        ] {
+            let mut wrong = raw.clone();
+            wrong[name] = value;
+            assert!(!check(wrong), "{name}");
+        }
     }
 }
