@@ -1657,6 +1657,360 @@ fn validate_index<'a, V: GroupFields + PlanEntries<'a>>(
     Ok(())
 }
 
+const COLUMNS: [&str; 8] = [
+    "schema",
+    "source",
+    "version",
+    "mathlib",
+    "targets",
+    "kind",
+    "compiler_version",
+    "combined_report_version",
+];
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Compose:GroupFields{
+    spec fn from_map(rows:Map<Seq<char>,Self>)->Self;
+    spec fn inserted(&self,key:Seq<char>,v:&Self)->Self;
+    spec fn flag()->Self;
+    spec fn missing_shards(count:nat,first:Seq<char>)->Self::Fault;
+    spec fn encoded(&self)->DirectoryResult<Self,Vec<u8>>;
+    fn lookup<'a>(&'a self,key:&str)->(v:Option<&'a Self>) ensures v==self.item(key@);
+    fn index(rows:Self::Assets)->(v:Self) ensures v==Self::from_map(Self::table(&rows));
+    fn set(&mut self,key:&str,v:&Self) ensures *final(self)==old(self).inserted(key@,v);
+    fn one_flag()->(v:Self) ensures v==Self::flag();
+    fn unavailable(count:usize,first:&str)->(e:Self::Fault) ensures e==Self::missing_shards(count as nat,first@);
+    fn encode(&self)->(out:DirectoryResult<Self,Vec<u8>>) ensures out==self.encoded();
+}
+
+spec fn aligned<V:Compose>(row:&V,shard:&V,report:bool)->bool{
+    row.at("members"@).equal_json(shard.at("members"@))
+    && row.at("fingerprint"@).equal_json(shard.at("fingerprint"@))
+    && (shard.item("assembly"@).is_none() || row.at("assembly"@).equal_json(shard.at("assembly"@)))
+    && (!report || (shard.at("key"@).as_name().is_some() && row.at("key"@).equal_json(shard.at("key"@))))
+}
+spec fn pick<'a,V:Compose>(inherited:&'a V,partials:&'a V,name:&str,shard:&V,report:bool)->Option<&'a V>{
+    match inherited.item(name@){
+        Some(row) if aligned(row,shard,report)=>Some(row),
+        _=>match partials.item(name@) {
+            Some(row) if aligned(row,shard,report)=>Some(row),
+            _=>None,
+        }
+    }
+}
+
+spec fn gathered<'a,V:Compose>(entries:Entries<'a,V>,prior:&V,parts:&V,report:bool,
+        rows:Map<Seq<char>,V>,missing:Seq<&'a str>)->DirectoryResult<V,Map<Seq<char>,V>>
+    decreases entries.len()
+{
+    if entries.len()==0{
+        if missing.len()==0 {Ok(rows)}
+        else{Err(V::missing_shards(missing.len(),missing[0]@))}
+    }else{
+        let (name,shard)=entries[0];
+        match pick(prior,parts,name,shard,report){
+            Some(row)=>gathered(entries.drop_first(),prior,parts,report,rows.insert(name@,*row),missing),
+            None=>gathered(entries.drop_first(),prior,parts,report,rows,missing.push(name)),
+        }
+    }
+}
+
+spec fn chosen_rows<'a,V:Compose+PlanEntries<'a>>(plan:&'a V,partials:&V)->DirectoryResult<V,Map<Seq<char>,V>>{
+    let planned=plan.at("shards"@);
+    let prior=plan.at("inherited"@);
+    if nonempty(plan.at("historical_index"@).shape()){Err(V::diagnostic("historical compiler index unavailable"@))}
+    else if !planned.object(){Err(V::diagnostic("invalid planned shards"@))}
+    else if !prior.object(){Err(V::diagnostic("invalid inherited receipts"@))}
+    else if !partials.object(){Err(V::diagnostic("invalid partial receipts"@))}
+    else{gathered(planned.ordered(),prior,partials,equals(plan,"kind"@,"report"@),Map::empty(),Seq::empty())}
+}
+
+spec fn optional<V:Compose>(index:V,src:&V,name:&str,key:&str)->V{
+    match src.item(name@){None=>index,Some(value)=>index.inserted(key@,value)}
+}
+spec fn copied<V:Compose>(plan:&V,fields:Seq<&str>,index:V)->V
+    decreases fields.len()
+{
+    if fields.len()==0{index}
+    else{copied(plan,fields.drop_first(),optional(index,plan,fields[0],fields[0]))}
+}
+spec fn built<V:Compose>(plan:&V,rows:Map<Seq<char>,V>)->V{
+    let index=copied(plan,COLUMNS@,V::from_map(rows));
+    let dag=plan.at("compiler_dag"@);
+    let index=if equals(plan,"kind"@,"report"@){index}else{optional(index,dag,"environment","compiler_environment")};
+    if nonempty(dag.at("coherent"@).shape()){index.inserted("compiler_imports_verified"@,&V::flag())}else{index}
+}
+
+spec fn assembly<V:Compose+for<'a> PlanEntries<'a>>(plan:&V,partials:&V)->DirectoryResult<V,Vec<u8>>{
+    match chosen_rows(plan,partials){
+        Err(e)=>Err(e),
+        Ok(rows)=>{
+            let index=built(plan,rows);
+            match validated_plan(plan,&index){Err(e)=>Err(e),Ok(())=>index.encoded()}
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Compose: GroupFields {
+    fn lookup<'a>(&'a self, key: &str) -> Option<&'a Self>;
+    fn index(rows: Self::Assets) -> Self;
+    fn set(&mut self, key: &str, v: &Self);
+    fn one_flag() -> Self;
+    fn unavailable(count: usize, first: &str) -> Self::Fault;
+    fn encode(&self) -> DirectoryResult<Self, Vec<u8>>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==pick(prior,partials,name,shard,report)))]
+fn choose_receipt<'a, V: Compose>(
+    prior: &'a V,
+    partials: &'a V,
+    name: &str,
+    shard: &V,
+    report: bool,
+) -> Option<&'a V> {
+    if let Some(row) = prior.lookup(name) {
+        if matches_plan(row, shard, report) {
+            return Some(row);
+        }
+    }
+    if let Some(row) = partials.lookup(name) {
+        if matches_plan(row, shard, report) {
+            return Some(row);
+        }
+    }
+    None
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    chosen_rows(plan,partials)==match out{Err(e)=>Err(e),Ok(files)=>Ok(V::table(&files))},
+))]
+fn assemble_rows<'a, V: Compose + PlanEntries<'a>>(
+    plan: &'a V,
+    partials: &V,
+) -> DirectoryResult<V, V::Assets> {
+    if truthy(plan.get_field("historical_index")) {
+        return Err(V::problem("historical compiler index unavailable"));
+    }
+    let report = text_matches(plan, "kind", "report");
+    let planned = plan.get_field("shards");
+    if !planned.is_object() {
+        return Err(V::problem("invalid planned shards"));
+    }
+    let prior = plan.get_field("inherited");
+    if !prior.is_object() {
+        return Err(V::problem("invalid inherited receipts"));
+    }
+    if !partials.is_object() {
+        return Err(V::problem("invalid partial receipts"));
+    }
+    let mut rows = V::new_assets();
+    let mut missing = Vec::new();
+    let mut cursor = planned.entries();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant gathered(V::unread(&cursor),prior,partials,report,V::table(&rows),missing@)==chosen_rows(plan,partials),
+        decreases V::unread(&cursor).len(),
+    ))]
+    loop {
+        let Some((name, shard)) = V::advance(&mut cursor) else {
+            if !missing.is_empty() {
+                return Err(V::unavailable(missing.len(), missing[0]));
+            }
+            return Ok(rows);
+        };
+        match choose_receipt(prior, partials, name, shard, report) {
+            Some(row) => V::register(&mut rows, name, row),
+            None => missing.push(name),
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ensures *final(index)==optional(*old(index),src,key,dest)))]
+fn copy_field<V: Compose>(index: &mut V, src: &V, key: &str, dest: &str) {
+    if let Some(value) = src.lookup(key) {
+        index.set(dest, value);
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==built(plan,V::table(&rows))))]
+fn compose_index<V: Compose>(plan: &V, rows: V::Assets) -> V {
+    let mut index = V::index(rows);
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(COLUMNS@.skip(0)==COLUMNS@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=COLUMNS.len(),
+            copied(plan,COLUMNS@.skip(i as int),index)==copied(plan,COLUMNS@,V::from_map(V::table(&rows))),
+        decreases COLUMNS.len()-i,
+    ))]
+    while i < COLUMNS.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(COLUMNS@.skip(i as int)[0]==COLUMNS@[i as int]);
+            assert(COLUMNS@.skip(i as int).drop_first()==COLUMNS@.skip(i+1));
+        }
+        let key = COLUMNS[i];
+        copy_field(&mut index, plan, key, key);
+        i += 1;
+    }
+    let dag = plan.get_field("compiler_dag");
+    if !text_matches(plan, "kind", "report") {
+        copy_field(&mut index, dag, "environment", "compiler_environment");
+    }
+    if truthy(dag.get_field("coherent")) {
+        index.set("compiler_imports_verified", &V::one_flag());
+    }
+    index
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==assembly(plan,partials)))]
+fn assemble_index<V: Compose + for<'a> PlanEntries<'a>>(
+    plan: &V,
+    partials: &V,
+) -> DirectoryResult<V, Vec<u8>> {
+    let rows = assemble_rows(plan, partials)?;
+    let index = compose_index(plan, rows);
+    validate_index(plan, &index)?;
+    index.encode()
+}
+
+const REUSE_USAGE: &str = "usage: reuse-module-index PLAN INDEX";
+const ASSEMBLE_USAGE: &str = "usage: assemble-module-index PLAN PARTIALS";
+const BAD_PLAN: &str = "invalid staged publication plan identity";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait IndexFile:Sized{
+    spec fn raw(&self)->Result<Vec<u8>,Self::Fault>;
+    type Fault;
+    fn read(&self)->(out:Result<Vec<u8>,Self::Fault>) ensures out==self.raw();
+}
+
+trait ModuleValue:Compose {
+    spec fn decoded(bytes:Seq<u8>)->DirectoryResult<Self,Self>;
+    fn parse(bytes:&[u8])->(out:DirectoryResult<Self,Self>) ensures out==Self::decoded(bytes@);
+}
+
+spec fn is_address(version:Seq<u8>,source:Seq<u8>,report:bool)->bool{
+    let prefix="lean-modules-".spec_bytes();
+    let suffix=if report{"-report".spec_bytes()}else{"".spec_bytes()};
+    let rest=version.subrange(prefix.len() as int,version.len() as int);
+    hex_of_length(source,40) && prefix.len()<=version.len() &&
+        version.subrange(0,prefix.len() as int)==prefix &&
+        rest.len()==source.len()+suffix.len() &&
+        rest.subrange(0,source.len() as int)==source &&
+        rest.subrange(source.len() as int,rest.len() as int)==suffix
+}
+
+spec fn may_reuse<V:Compose>(plan:&V)->DirectoryResult<V,()>{
+    let report=equals(plan,"kind"@,"report"@);
+    match required_field(plan,"version"@){
+        Err(e)=>Err(e),
+        Ok(version)=>match required_field(plan,"source"@){
+            Err(e)=>Err(e),
+            Ok(source)=>if is_address(version.spec_bytes(),source.spec_bytes(),report) &&
+                equals(plan,"schema"@,SCHEMA@) && (equals(plan,"kind"@,"compiler"@) ||
+                    (report && !nonempty(plan.at("historical_index"@).shape()))){
+                Ok(())
+            }else{Err(V::diagnostic(BAD_PLAN@))},
+        }
+    }
+}
+
+spec fn module_data<V:ModuleValue+for<'a> PlanEntries<'a>>(plan:&V,bytes:Vec<u8>,reuse:bool)->DirectoryResult<V,Vec<u8>>{
+    match V::decoded(bytes@){
+        Err(e)=>Err(e),
+        Ok(data)=>if reuse{match validated_plan(plan,&data){Err(e)=>Err(e),Ok(())=>Ok(bytes)}}
+            else{assembly(plan,&data)},
+    }
+}
+
+spec fn module_bytes<V:ModuleValue+for<'a> PlanEntries<'a>,P:IndexFile<Fault=V::Fault>>(args:Seq<P>,reuse:bool)->DirectoryResult<V,Vec<u8>>{
+    if args.len()!=2{Err(V::diagnostic(if reuse{REUSE_USAGE@}else{ASSEMBLE_USAGE@}))}
+    else{match args[0].raw(){
+        Err(e)=>Err(e),
+        Ok(input)=>match V::decoded(input@){
+            Err(e)=>Err(e),
+            Ok(plan)=>match may_reuse(&plan){
+                Err(e)=>Err(e),
+                Ok(())=>match args[1].raw(){
+                    Err(e)=>Err(e),
+                    Ok(bytes)=>module_data(&plan,bytes,reuse),
+                }
+            }
+        }
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait IndexFile: Sized {
+    type Fault;
+    fn read(&self) -> Result<Vec<u8>, Self::Fault>;
+}
+#[cfg(not(verus_keep_ghost))]
+trait ModuleValue: Compose {
+    fn parse(bytes: &[u8]) -> DirectoryResult<Self, Self>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==may_reuse(plan)))]
+fn check_layout<V: Compose>(plan: &V) -> DirectoryResult<V, ()> {
+    let report = text_matches(plan, "kind", "report");
+    let addressed = addressed_tag(
+        field(plan, "version")?.as_bytes(),
+        field(plan, "source")?.as_bytes(),
+        report,
+    );
+    if !reusable_layout(
+        text_matches(plan, "kind", "compiler"),
+        report,
+        truthy(plan.get_field("historical_index")),
+        addressed,
+        text_matches(plan, "schema", SCHEMA),
+    ) {
+        return Err(V::problem(BAD_PLAN));
+    }
+    Ok(())
+}
+
+// Reuse verifies the parsed index but returns the exact original bytes.
+// Only the assembly path invokes the wire encoder.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==module_bytes::<V,P>(args@,reuse)))]
+fn module_request<V: ModuleValue + for<'a> PlanEntries<'a>, P: IndexFile<Fault = V::Fault>>(
+    args: &[P],
+    reuse: bool,
+) -> DirectoryResult<V, Vec<u8>> {
+    if args.len() != 2 {
+        return Err(V::problem(if reuse { REUSE_USAGE } else { ASSEMBLE_USAGE }));
+    }
+    let plan = V::parse(&args[0].read()?)?;
+    check_layout(&plan)?;
+    let bytes = args[1].read()?;
+    let data = V::parse(&bytes)?;
+    if reuse {
+        validate_index(&plan, &data)?;
+        Ok(bytes)
+    } else {
+        assemble_index(&plan, &data)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires forall|bytes:Vec<u8>| #[trigger] write.requires((bytes,)),
+    ensures match result{
+        Err(e)=>out==Err(e),
+        Ok(bytes)=>write.ensures((bytes,),out),
+    },
+))]
+fn write_index<E, W: FnOnce(Vec<u8>) -> Result<(), E>>(
+    result: Result<Vec<u8>, E>,
+    write: W,
+) -> Result<(), E> {
+    write(result?)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     pub(crate) use super::{matches_plan, truthy};
@@ -1676,6 +2030,197 @@ pub mod runtime {
     use std::process::{Command, ExitCode};
 
     pub(crate) use super::staged_index;
+
+    #[test]
+    fn assembled_index_prefers_matching_inheritance_and_keeps_original_fields() {
+        let fp = format!(
+            "{:x}",
+            Sha256::digest(br#"[["lean-module-shards-v1","compiler"],"m",[["A","key"]]]"#)
+        );
+        let shard = json!({"members":["A"],"fingerprint":fp,"assembly":"id"});
+        let mut inherited = shard.clone();
+        inherited["asset"] = json!("old");
+        let mut fresh = shard.clone();
+        fresh["asset"] = json!("new");
+        let version = format!("lean-modules-{}", "a".repeat(40));
+        let mut plan = json!({"source":"a".repeat(40),"version":version,"schema":SCHEMA,"mathlib":"m","kind":"compiler",
+            "compiler_version":"cv","combined_report_version":null,"targets":{"A":{"shard":"s","key":"key"}},
+            "compiler_dag":{"coherent":true,"environment":"env"},"extra":"skip","shards":{"s":shard},"inherited":{"s":inherited}});
+        let partials = json!({"s":fresh,"unplanned":{"asset":"excluded"}});
+        let expected = json!({"source":"a".repeat(40),"version":version,"schema":SCHEMA,"mathlib":"m","kind":"compiler",
+            "targets":{"A":{"shard":"s","key":"key"}},"compiler_version":"cv","combined_report_version":null,
+            "shards":{"s":inherited},"compiler_environment":"env","compiler_imports_verified":1});
+        assert_eq!(
+            assemble(&plan, &partials).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        plan["inherited"]["s"]["assembly"] = json!("changed");
+        let actual: Value = serde_json::from_slice(&assemble(&plan, &partials).unwrap()).unwrap();
+        assert_eq!(actual["shards"]["s"], fresh);
+        let mut wrong = partials.clone();
+        wrong["s"]["fingerprint"] = json!("changed");
+        plan["shards"]["t"] = json!({"members":["T"]});
+        assert_eq!(
+            assemble(&plan, &wrong).unwrap_err().to_string(),
+            "2 planned shards unavailable, including s"
+        );
+        plan["historical_index"] = json!(true);
+        plan["shards"] = Value::Null;
+        assert_eq!(
+            assemble(&plan, &Value::Null).unwrap_err().to_string(),
+            "historical compiler index unavailable"
+        );
+        plan["historical_index"] = Value::Null;
+        assert_eq!(
+            assemble(&plan, &Value::Null).unwrap_err().to_string(),
+            "invalid planned shards"
+        );
+        plan["shards"] = json!({});
+        plan["inherited"] = Value::Null;
+        assert_eq!(
+            assemble(&plan, &Value::Null).unwrap_err().to_string(),
+            "invalid inherited receipts"
+        );
+        plan["inherited"] = json!({});
+        assert_eq!(
+            assemble(&plan, &Value::Null).unwrap_err().to_string(),
+            "invalid partial receipts"
+        );
+        assert_eq!(
+            assemble(&plan, &json!({})).unwrap_err().to_string(),
+            "staged module shards differ from indexed targets"
+        );
+        plan["targets"] = json!({});
+        plan["kind"] = json!("report");
+        let report: Value = serde_json::from_slice(&assemble(&plan, &json!({})).unwrap()).unwrap();
+        assert!(report.get("compiler_environment").is_none());
+        assert_eq!(report["compiler_imports_verified"], 1);
+    }
+
+    #[test]
+    fn reuse_validates_before_writing_and_preserves_original_index_bytes() {
+        use std::cell::Cell;
+        struct Input(Vec<u8>, Cell<usize>);
+        impl IndexFile for Input {
+            type Fault = Box<dyn Error>;
+            fn read(&self) -> Result<Vec<u8>> {
+                self.1.set(self.1.get() + 1);
+                if self.0.is_empty() {
+                    Err("read failed".into())
+                } else {
+                    Ok(self.0.clone())
+                }
+            }
+        }
+        let source = "a".repeat(40);
+        let tag = format!("lean-modules-{source}");
+        let plan = json!({"schema":SCHEMA,"source":source,"version":tag,"kind":"compiler","mathlib":"m","targets":{},"shards":{},"inherited":{}});
+        let mut index = plan.clone();
+        index.as_object_mut().unwrap().remove("inherited");
+        let bytes = format!("  {}\n", serde_json::to_string_pretty(&index).unwrap()).into_bytes();
+        for (case, reuse, reads, error) in [
+            ("usage", true, 0, "usage: reuse-module-index PLAN INDEX"),
+            (
+                "usage",
+                false,
+                0,
+                "usage: assemble-module-index PLAN PARTIALS",
+            ),
+            ("missing", true, 0, "read failed"),
+            ("version", true, 0, "missing or invalid version"),
+            ("source", true, 0, "missing or invalid source"),
+            (
+                "wrong-tag",
+                true,
+                0,
+                "invalid staged publication plan identity",
+            ),
+            (
+                "wrong-kind",
+                false,
+                0,
+                "invalid staged publication plan identity",
+            ),
+            (
+                "schema",
+                false,
+                0,
+                "invalid staged publication plan identity",
+            ),
+            (
+                "report",
+                false,
+                0,
+                "invalid staged publication plan identity",
+            ),
+            (
+                "report-legacy",
+                true,
+                0,
+                "invalid staged publication plan identity",
+            ),
+            ("incomplete", true, 1, "read failed"),
+            ("malformed", true, 1, "expected value at line 1 column 1"),
+            (
+                "mismatch",
+                true,
+                1,
+                "staged module index differs from publication plan",
+            ),
+            ("short-write", true, 1, "disk full"),
+            ("reuse", true, 1, ""),
+            ("assemble", false, 1, ""),
+        ] {
+            let mut p = plan.clone();
+            let mut payload = if reuse { bytes.clone() } else { b"{}".to_vec() };
+            match case {
+                "version" => p["version"] = Value::Null,
+                "source" => p["source"] = Value::Null,
+                "wrong-tag" => p["source"] = json!("b".repeat(40)),
+                "wrong-kind" => p["kind"] = json!("unknown"),
+                "schema" => p["schema"] = json!("other"),
+                "report" => p["kind"] = json!("report"),
+                "report-legacy" => {
+                    p["kind"] = json!("report");
+                    p["version"] = json!(format!("{tag}-report"));
+                    p["historical_index"] = json!(true);
+                }
+                "incomplete" => payload.clear(),
+                "malformed" => payload = b"x".to_vec(),
+                "mismatch" => p["mathlib"] = json!("changed"),
+                _ => {}
+            }
+            let data = if case == "missing" {
+                vec![]
+            } else {
+                serde_json::to_vec(&p).unwrap()
+            };
+            let args = [Input(data, Cell::new(0)), Input(payload, Cell::new(0))];
+            let mut written = None;
+            let mut diagnostic = None;
+            let result =
+                module_request::<Value, _>(if case == "usage" { &args[..1] } else { &args }, reuse);
+            let code = finish(
+                write_index(result, |data| {
+                    written = Some(data);
+                    if case == "short-write" {
+                        return Err("disk full".into());
+                    }
+                    Ok(())
+                }),
+                |e| diagnostic = Some(e.to_string()),
+            );
+            assert_eq!(code, u8::from(!error.is_empty()), "{case}");
+            assert_eq!(diagnostic.as_deref().unwrap_or(""), error, "{case}");
+            assert_eq!(args[0].1.get(), usize::from(case != "usage"), "{case}");
+            assert_eq!(args[1].1.get(), reads, "{case}");
+            match case {
+                "short-write" | "reuse" => assert_eq!(written.as_deref().unwrap(), &bytes),
+                "assemble" => assert_eq!(written.unwrap(), serde_json::to_vec(&index).unwrap()),
+                _ => assert!(written.is_none(), "{case}"),
+            }
+        }
+    }
 
     #[test]
     fn group_validation_keeps_historical_addresses_and_checks_imports_last() {
@@ -3071,108 +3616,57 @@ pub mod runtime {
         assert!(!matches_plan(&row, &shard, true));
     }
 
-    pub(crate) fn assemble(plan: &Value, partials: &Value) -> Result<Vec<u8>> {
-        if truthy(&plan["historical_index"]) {
-            return Err("historical compiler index unavailable".into());
+    impl Compose for Value {
+        // verus-boundary 40705a8e856a606d18f8dd1466cff064040b9e9afd64752d2373f04e65824bfa Borrow an optional JSON entry, retaining explicit null values.
+        fn lookup<'a>(&'a self, key: &str) -> Option<&'a Self> {
+            self.get(key)
         }
-        let report = plan["kind"] == "report";
-        let planned = plan["shards"].as_object().ok_or("invalid planned shards")?;
-        let inherited = plan["inherited"]
-            .as_object()
-            .ok_or("invalid inherited receipts")?;
-        let partials = partials.as_object().ok_or("invalid partial receipts")?;
-        let mut rows = Map::new();
-        let mut missing = Vec::new();
-        for (name, shard) in planned {
-            let row = [inherited, partials]
-                .into_iter()
-                .filter_map(|source| source.get(name))
-                .find(|&row| matches_plan(row, shard, report));
-            if let Some(row) = row {
-                rows.insert(name.clone(), row.clone());
-            } else {
-                missing.push(name);
-            }
+        // verus-boundary 8784b40d927b6871afe5109254317108cb9e364d7202ed9efa02f469aee4fe4b Wrap the observed asset map in the original shards JSON object.
+        fn index(rows: Self::Assets) -> Self {
+            json!({"shards":rows})
         }
-        if let Some(first) = missing.first() {
-            return Err(format!(
-                "{} planned shards unavailable, including {first}",
-                missing.len()
-            )
-            .into());
+        // verus-boundary 3e9ceab6ba308d20976d1e09131637059c6acf812156c71a3e923539b481ca87 Copy the supplied native JSON value into the named object field.
+        fn set(&mut self, key: &str, v: &Self) {
+            self[key] = v.clone();
         }
-        let mut index = json!({"shards":rows});
-        for key in [
-            "schema",
-            "source",
-            "version",
-            "mathlib",
-            "targets",
-            "kind",
-            "compiler_version",
-            "combined_report_version",
-        ] {
-            if let Some(value) = plan.get(key) {
-                index[key] = value.clone();
-            }
+        // verus-boundary 50476bb266dbf7ee559916200be98d5c71a924c37b1d0292c70d08882aa08aec Construct the numeric JSON marker 1.
+        fn one_flag() -> Self {
+            json!(1)
         }
-        let dag = &plan["compiler_dag"];
-        if !report {
-            if let Some(environment) = dag.get("environment") {
-                index["compiler_environment"] = environment.clone();
-            }
+        // verus-boundary 1582141a470e4bc7306c48db75b77cc2825cdacfa1cbbe819012db40a72e3030 Format the number of missing shards and the first name in the original diagnostic.
+        fn unavailable(count: usize, first: &str) -> Self::Fault {
+            format!("{count} planned shards unavailable, including {first}").into()
         }
-        if truthy(&dag["coherent"]) {
-            index["compiler_imports_verified"] = json!(1);
+        // verus-boundary 4537f8bffd8c7a8c95f20035042b2f4123f3e66e8fce0e98e605f7de2cbdb3a9 Request the existing wire encoding and expose the serialized UTF-8 bytes.
+        fn encode(&self) -> Result<Vec<u8>> {
+            Ok(wire_json(self)?.into_bytes())
         }
-        check_plan(plan, &index)?;
-        Ok(wire_json(&index)?.into_bytes())
     }
 
+    // verus-boundary 8f5813faa500c06a66978059c3b227aed374e8c038e1b76e3450c64c52d18575 Forward both native JSON arguments to assemble_index.
+    pub(crate) fn assemble(plan: &Value, partials: &Value) -> Result<Vec<u8>> {
+        assemble_index(plan, partials)
+    }
+
+    impl IndexFile for OsString {
+        type Fault = Box<dyn Error>;
+        // verus-boundary 5f092c091ed4f745838e67e1212ab125eea3731037247c32ddddeb78b67ae086 Read bytes from the exact supplied OS path and box file errors.
+        fn read(&self) -> Result<Vec<u8>> {
+            Ok(std::fs::read(self)?)
+        }
+    }
+    impl ModuleValue for Value {
+        // verus-boundary 966108a308926a04c25884a04fab25ee1a82e35b5ce2d099a204219e27162b90 Use the original serde_json decoder for index assembly and reuse inputs.
+        fn parse(bytes: &[u8]) -> Result<Self> {
+            Ok(serde_json::from_slice(bytes)?)
+        }
+    }
+    // verus-boundary 5de568730926561ff5114b0ac897e939f0effc8008a3fd39d819e3dd051f4277 Supply native paths to module_request, lock stdout for write_index and convert finish's exit code and diagnostic.
     pub fn module_index(args: &[OsString], reuse: bool) -> ExitCode {
-        fn execute(args: &[OsString], reuse: bool) -> Result<()> {
-            let [plan, path] = args else {
-                return Err(if reuse {
-                    "usage: reuse-module-index PLAN INDEX"
-                } else {
-                    "usage: assemble-module-index PLAN PARTIALS"
-                }
-                .into());
-            };
-            let plan: Value = serde_json::from_slice(&std::fs::read(plan)?)?;
-            let report = plan["kind"] == "report";
-            let addressed = addressed_tag(
-                field(&plan, "version")?.as_bytes(),
-                field(&plan, "source")?.as_bytes(),
-                report,
-            );
-            if !reusable_layout(
-                plan["kind"] == "compiler",
-                report,
-                truthy(&plan["historical_index"]),
-                addressed,
-                plan["schema"] == SCHEMA,
-            ) {
-                return Err("invalid staged publication plan identity".into());
-            }
-            let bytes = std::fs::read(path)?;
-            let data: Value = serde_json::from_slice(&bytes)?;
-            let bytes = if reuse {
-                check_plan(&plan, &data)?;
-                bytes
-            } else {
-                assemble(&plan, &data)?
-            };
-            io::stdout().lock().write_all(&bytes)?;
-            Ok(())
-        }
-        match execute(args, reuse) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        }
+        let result = write_index(module_request::<Value, _>(args, reuse), |bytes| {
+            Ok(io::stdout().lock().write_all(&bytes)?)
+        });
+        ExitCode::from(finish(result, |error| eprintln!("{error}")))
     }
 
     impl GroupFields for Value {
