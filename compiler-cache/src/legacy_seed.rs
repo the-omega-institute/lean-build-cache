@@ -1108,19 +1108,255 @@ fn checkout_plan<P, D: Driver<P>>(
     Ok(0)
 }
 
+type Verified = Fields<Option<String>>;
+const WRONG_KEYS: &str = "physical shard observations differ from the restore plan";
+const NO_MODE: &str = "missing installation mode";
+struct Decision<'a> {
+    commit: bool,
+    complete: bool,
+    count: usize,
+    missing: Names<'a>,
+    requested: usize,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Stage:Codec{
+    spec fn physical(v:&Verified,k:Text)->Option<Text>;
+    fn actual<'a>(v:&'a Verified,k:&str)->(r:Option<&'a str>) ensures
+        (match r{None=>None,Some(s)=>Some(s@)})==Self::physical(v,k@);
+    fn count(v:&Names)->(n:usize) ensures n==Self::names(v).len();
+    fn requested(m:&Entries)->(n:usize) ensures n==Self::members(m).dom().len();
+}
+type Split=(Set<Text>,Set<Text>);
+type DecisionView=(bool,bool,nat,Set<Text>,nat);
+spec fn classified<S:Stage>(rows:Seq<(String,String)>,verified:&Verified,a:Set<Text>,m:Set<Text>)->Split
+    decreases rows.len()
+{
+    if rows.len()==0{(a,m)}else{
+        let (k,d)=rows[0];
+        if S::physical(verified,k@)==Some(d@){
+            classified::<S>(rows.drop_first(),verified,a.insert(d@),m)
+        }else{classified::<S>(rows.drop_first(),verified,a,m.insert(d@))}
+    }
+}
+spec fn outcome<S:Stage>(v:Decision)->DecisionView{
+    (v.commit,v.complete,v.count as nat,S::names(&v.missing),v.requested as nat)
+}
+spec fn decision<S:Stage>(m:&Entries,v:&Verified,required:bool,complete:bool,scoped:bool)->Option<DecisionView>{
+    if S::keys(v)!=S::keys(m){None}else{
+        let (a,missing)=classified::<S>(S::ordered(m),v,Set::empty(),Set::empty());
+        let n=S::members(m).dom().len();
+        let commit=n>0 && (!required || missing.len()==0);
+        Some((commit,n>0 && complete && !scoped && missing.len()==0,if commit{a.len()}else{0nat},missing,n))
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Stage: Codec {
+    fn actual<'a>(v: &'a Verified, k: &str) -> Option<&'a str>;
+    fn count(v: &Names) -> usize;
+    fn requested(m: &Entries) -> usize;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (S::names(&r.0),S::names(&r.1))==classified::<S>(S::ordered(m),v,Set::empty(),Set::empty()),
+))]
+fn classify<'a, S: Stage>(m: &'a Entries, v: &Verified) -> (Names<'a>, Names<'a>) {
+    let mut a = S::empty_names();
+    let mut missing = S::empty_names();
+    let mut it = S::rows(m);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant classified::<S>(S::pending(&it),v,S::names(&a),S::names(&missing))==classified::<S>(S::ordered(m),v,Set::empty(),Set::empty()),
+        decreases S::pending(&it).len(),
+    ))]
+    loop {
+        let Some((key, digest)) = S::next(&mut it) else {
+            return (a, missing);
+        };
+        let d = digest.as_str();
+        let same = match S::actual(v, key.as_str()) {
+            Some(actual) => actual == d,
+            None => false,
+        };
+        if same {
+            S::add(&mut a, d);
+        } else {
+            S::add(&mut missing, d);
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (match r{None=>None,Some(d)=>Some(outcome::<S>(d))})==decision::<S>(m,v,required,complete,scoped),
+))]
+fn decide<'a, S: Stage>(
+    m: &'a Entries,
+    v: &Verified,
+    required: bool,
+    complete: bool,
+    scoped: bool,
+) -> Option<Decision<'a>> {
+    if !S::equal_keys(v, m) {
+        return None;
+    }
+    let (available, missing) = classify::<S>(m, v);
+    let requested = S::requested(m);
+    let (commit, complete) = installation(
+        requested != 0,
+        required,
+        S::count(&missing) != 0,
+        complete,
+        scoped,
+    );
+    let count = if commit { S::count(&available) } else { 0 };
+    Some(Decision {
+        commit,
+        complete,
+        count,
+        missing,
+        requested,
+    })
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Protocol:Stage+Sized{
+    type Value;
+    spec fn plan(v:Self::Value)->Result<PlanInputs,Self::Fault>;
+    spec fn required(v:Self::Value)->Option<bool>;
+    spec fn entries(m:Members)->Self::Value;
+    spec fn verified(v:Self::Value)->Result<Verified,Self::Fault>;
+    spec fn summary(d:DecisionView)->Self::Value;
+    spec fn command(commit:bool,result:Self::Value)->Self::Value;
+    spec fn receipt(d:DecisionView,timing:Self::Value)->Self::Value;
+    fn parse(v:&Self::Value)->(r:Result<PlanInputs,Self::Fault>) ensures r==Self::plan(*v);
+    fn mode(v:&Self::Value)->(r:Option<bool>) ensures r==Self::required(*v);
+    fn encode(m:&Entries)->(r:Self::Value) ensures r==Self::entries(Self::members(m));
+    fn physical_entries(v:&Self::Value)->(r:Result<Verified,Self::Fault>) ensures r==Self::verified(*v);
+    fn result(d:&Decision)->(r:Self::Value) ensures r==Self::summary(outcome::<Self>(*d));
+    fn instruction(c:bool,v:&Self::Value)->(r:Self::Value) ensures r==Self::command(c,*v);
+    fn timing(d:&Decision,t:&Self::Value)->(r:Self::Value) ensures r==Self::receipt(outcome::<Self>(*d),*t);
+}
+trait Channel<C:Protocol>:Sized{
+    spec fn read(self)->(Self,Result<C::Value,C::Fault>);
+    spec fn write(self,v:C::Value)->(Self,Result<(),C::Fault>);
+    fn receive(&mut self)->(r:Result<C::Value,C::Fault>) ensures (*final(self),r)==old(self).read();
+    fn send(&mut self,v:&C::Value)->(r:Result<(),C::Fault>) ensures (*final(self),r)==old(self).write(*v);
+}
+spec fn acknowledge<C:Protocol,H:Channel<C>>(h:H,d:DecisionView)->(H,Result<(C::Value,C::Value),C::Fault>){
+    let result=C::summary(d);
+    let (after,sent)=h.write(C::command(d.0,result));
+    match sent{
+        Err(e)=>(after,Err(e)),
+        Ok(())=>{
+            let (end,r)=after.read();
+            match r{Err(e)=>(end,Err(e)),Ok(t)=>(end,Ok((result,C::receipt(d,t))))}
+        }
+    }
+}
+spec fn exchange<C:Protocol,H:Channel<C>>(h:H,m:&Entries,required:bool,complete:bool,scoped:bool)->(H,Result<(C::Value,C::Value),C::Fault>){
+    let (after,sent)=h.write(C::entries(C::members(m)));
+    match sent{
+        Err(e)=>(after,Err(e)),
+        Ok(())=>{
+            let (stage,r)=after.read();
+            match r{
+                Err(e)=>(stage,Err(e)),
+                Ok(v)=>match C::verified(v){
+                    Err(e)=>(stage,Err(e)),
+                    Ok(verified)=>match decision::<C>(m,&verified,required,complete,scoped){
+                        None=>(stage,Err(C::error(WRONG_KEYS@))),
+                        Some(d)=>acknowledge::<C,H>(stage,d),
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn authorization<C:Protocol,H:Channel<C>>(h:H,complete:bool,out:(H,Result<(C::Value,C::Value),C::Fault>))->bool{
+    let (after,r)=h.read();
+    match r{
+        Err(e)=>out==(after,Err(e)),
+        Ok(req)=>match C::plan(req){
+            Err(e)=>out==(after,Err(e)),
+            Ok(p)=>match C::required(req){
+                None=>out==(after,Err(C::error(NO_MODE@))),
+                Some(mode)=>exists |m:Entries| #[trigger] C::members(&m)==plan_view::<C>(&p) && out==exchange::<C,H>(after,&m,mode,complete,p.scope.is_some()),
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Protocol: Stage {
+    type Value;
+    fn parse(v: &Self::Value) -> Result<PlanInputs, Self::Fault>;
+    fn mode(v: &Self::Value) -> Option<bool>;
+    fn encode(m: &Entries) -> Self::Value;
+    fn physical_entries(v: &Self::Value) -> Result<Verified, Self::Fault>;
+    fn result(d: &Decision) -> Self::Value;
+    fn instruction(c: bool, v: &Self::Value) -> Self::Value;
+    fn timing(d: &Decision, t: &Self::Value) -> Self::Value;
+}
+#[cfg(not(verus_keep_ghost))]
+trait Channel<C: Protocol>: Sized {
+    fn receive(&mut self) -> Result<C::Value, C::Fault>;
+    fn send(&mut self, v: &C::Value) -> Result<(), C::Fault>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(h),r)==acknowledge::<C,H>(*old(h),outcome::<C>(*d))))]
+fn confirm<C: Protocol, H: Channel<C>>(
+    h: &mut H,
+    d: &Decision,
+) -> Result<(C::Value, C::Value), C::Fault> {
+    let result = C::result(d);
+    h.send(&C::instruction(d.commit, &result))?;
+    let timing = h.receive()?;
+    Ok((result, C::timing(d, &timing)))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(h),r)==exchange::<C,H>(*old(h),m,required,complete,scoped),
+))]
+fn stage<C: Protocol, H: Channel<C>>(
+    h: &mut H,
+    m: &Entries,
+    required: bool,
+    complete: bool,
+    scoped: bool,
+) -> Result<(C::Value, C::Value), C::Fault> {
+    h.send(&C::encode(m))?;
+    let staged = h.receive()?;
+    let v = C::physical_entries(&staged)?;
+    let Some(d) = decide::<C>(m, &v, required, complete, scoped) else {
+        return Err(C::failure(WRONG_KEYS));
+    };
+    confirm::<C, H>(h, &d)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures authorization::<C,H>(*old(h),complete,(*final(h),r))))]
+fn authorize_install<C: Protocol, H: Channel<C>>(
+    h: &mut H,
+    complete: bool,
+) -> Result<(C::Value, C::Value), C::Fault> {
+    let request = h.receive()?;
+    let observed = C::parse(&request)?;
+    let scoped = observed.scope.is_some();
+    let selected = select::<C>(observed);
+    let Some(required) = C::mode(&request) else {
+        return Err(C::failure(NO_MODE));
+    };
+    stage::<C, H>(h, &selected, required, complete, scoped)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
-        Addresses, Codec, Driver, Entries, Fields, Group, Index, Names, Observation, Owner,
-        PlanInputs, Reply, Rows, SNAP, Scope, Seed, Selection, Snapshot, Wire,
-        identity_wire_reader, installation, plan_wire_reader, wire_reader,
+        Addresses, Channel, Codec, Decision, Driver, Entries, Fields, Group, Index, Names,
+        Observation, Owner, PlanInputs, Protocol, Reply, Rows, SNAP, Scope, Seed, Selection,
+        Snapshot, Stage, Verified, Wire, identity_wire_reader, plan_wire_reader, wire_reader,
     };
 
     use crate::observer_io::{receive, send};
     use serde::Serialize;
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
-    use std::collections::BTreeSet;
+
     use std::error::Error;
     use std::io::{BufRead, BufReader, Write};
     use std::path::Path;
@@ -1297,8 +1533,8 @@ pub(super) mod runtime {
             m.insert(k, v);
         }
     }
+    #[cfg(test)]
     impl PlanInputs {
-        // verus-boundary 0ab1756ce6e1f6035ab2c2bbc435b5d14c2ce074ab439a866c4ac30282932146 Bind the original native containers to the verified selection.
         fn select(self) -> Fields<String> {
             super::select::<Native>(self)
         }
@@ -1319,48 +1555,71 @@ pub(super) mod runtime {
         )?))
     }
 
+    impl Stage for Native {
+        // verus-boundary a22d64da0a0c4ce2366ba3c395dfcbc63584c48742fa1622719371c619d884ce Borrow the verified optional string by key via the native map.
+        fn actual<'a>(v: &'a Verified, k: &str) -> Option<&'a str> {
+            v.get(k).and_then(Option::as_deref)
+        }
+        // verus-boundary 5c74939abd0909ce05464c47709a51a0a2990c607e017548599f9a16e6570e33 Read the native number of distinct digests.
+        fn count(v: &Names) -> usize {
+            v.len()
+        }
+        // verus-boundary 4e9994c1edf55939bb379e728b30875ae0c0b8754de5a5eea357c8a332c3a458 Read the native number of selected logical entries.
+        fn requested(m: &Entries) -> usize {
+            m.len()
+        }
+    }
+    impl Protocol for Native {
+        type Value = Value;
+        // verus-boundary 8185ceaf67fdf5b0ea0ef78ce8a023cf830c75346539b787ef2feed519ef5ade Deserialize the plan property with the original serde_json conversion.
+        fn parse(v: &Value) -> Result<PlanInputs, Box<dyn Error>> {
+            Ok(serde_json::from_value(v["plan"].clone())?)
+        }
+        // verus-boundary bb07277ad77aded6338da9badaf783f1c0f48416b8ae43bd95dc959d071a7b79 Read the optional boolean installation mode from JSON.
+        fn mode(v: &Value) -> Option<bool> {
+            v["require_complete"].as_bool()
+        }
+        // verus-boundary 866c70fdd57ce92721a0aa9a61b755c02507412244ea1c6da971b258d28dc14d Serialize the selected map as the original entries object.
+        fn encode(m: &Entries) -> Value {
+            json!({"entries":m})
+        }
+        // verus-boundary ccc8bbe0ab44ecda434df4b109049d375f48ce66f4a7c82b5a7365cd0148a710 Deserialize the verified property as ordered optional digest strings.
+        fn physical_entries(v: &Value) -> Result<Verified, Box<dyn Error>> {
+            Ok(serde_json::from_value(v["verified"].clone())?)
+        }
+        // verus-boundary 0508ee9b3b2a89c15082db0ca9c89f75b5fc185fe233bd9c7e2b0044c4a01c33 Serialize the supplied counters and missing digests to the original summary object.
+        fn result(d: &Decision) -> Value {
+            json!({"available":d.count,"missing":d.missing,"requested":d.requested,"complete":d.complete})
+        }
+        // verus-boundary 0064432c17d98d13ac016d50b66cd00def1814514bec6d437a46e9feb12b8080 Serialize the supplied installation flag and summary to JSON.
+        fn instruction(c: bool, v: &Value) -> Value {
+            json!({"install":c,"result":v})
+        }
+        // verus-boundary f42398b16aff311a7d6c631cf8656393203facc92ab186fd9140328bc5f8ba55 Format the original receipt from the supplied counts and observed timing fields.
+        fn timing(d: &Decision, t: &Value) -> Value {
+            json!({"layer":"shards","status":"restore","complete":d.complete,"restored":d.count,
+                "missing":d.missing.len(),"requested":d.requested,
+                "extract_seconds":t["extract_seconds"],"install_seconds":t["install_seconds"]})
+        }
+    }
+    struct Streams<R, W>(R, W);
+    impl<R: BufRead, W: Write> Channel<Native> for Streams<R, W> {
+        // verus-boundary 1958f614f857ac2ac40313691fd7da00d2a20ff15518bc457bc2f106f99eb2c7 Forward one observation read to observer_io, including its log handling and first error.
+        fn receive(&mut self) -> Result<Value, Box<dyn Error>> {
+            receive(&mut self.0)
+        }
+        // verus-boundary 09564818dbed05719cb0139c3a17b4dd23127f02abd9a2fe103e825a319a6308 Forward one observation write and flush to observer_io.
+        fn send(&mut self, v: &Value) -> Result<(), Box<dyn Error>> {
+            send(&mut self.1, v)
+        }
+    }
+    // verus-boundary 1ddb6d1e064f5427e5098653b520fd93788aad21996c6fb498de72fef8a2d456 Bind native streams and serde values to the verified authorization exchange.
     fn authorize_install(
         reader: &mut impl BufRead,
         writer: &mut impl Write,
         complete: bool,
     ) -> Result<(Value, Value), Box<dyn Error>> {
-        let request = receive(reader)?;
-        let observed: PlanInputs = serde_json::from_value(request["plan"].clone())?;
-        let scoped = observed.scope.is_some();
-        let selected = observed.select();
-        let required = request["require_complete"]
-            .as_bool()
-            .ok_or("missing installation mode")?;
-        send(writer, &json!({"entries": selected}))?;
-        let staged = receive(reader)?;
-        let verified: Fields<Option<String>> = serde_json::from_value(staged["verified"].clone())?;
-        if !verified.keys().eq(selected.keys()) {
-            return Err("physical shard observations differ from the restore plan".into());
-        }
-        let mut available = BTreeSet::new();
-        let mut missing = BTreeSet::new();
-        for (key, digest) in &selected {
-            if verified[key].as_ref() == Some(digest) {
-                available.insert(digest);
-            } else {
-                missing.insert(digest);
-            }
-        }
-        let (commit, complete) = installation(
-            !selected.is_empty(),
-            required,
-            !missing.is_empty(),
-            complete,
-            scoped,
-        );
-        let count = if commit { available.len() } else { 0 };
-        let result = json!({"available":count, "missing":missing, "requested":selected.len(), "complete":complete});
-        send(writer, &json!({"install":commit, "result":result}))?;
-        let timing = receive(reader)?;
-        let receipt = json!({"layer":"shards", "status":"restore", "complete":complete,
-                             "restored":count, "missing":missing.len(), "requested":selected.len(),
-                             "extract_seconds":timing["extract_seconds"], "install_seconds":timing["install_seconds"]});
-        Ok((result, receipt))
+        super::authorize_install::<Native, _>(&mut Streams(reader, writer), complete)
     }
 
     pub(crate) fn checkout_install(
@@ -1906,6 +2165,158 @@ pub(super) mod runtime {
                 observed(&mut d).unwrap_err().to_string(),
                 "missing runtime binding field"
             );
+        }
+        fn authorize(
+            lines: &[Value],
+            complete: bool,
+        ) -> (Result<(Value, Value), String>, Vec<Value>) {
+            let mut buf = vec![];
+            for v in lines {
+                buf.extend_from_slice(format!("{v}\n").as_bytes())
+            }
+            let mut out = vec![];
+            let result = authorize_install(&mut buf.as_slice(), &mut out, complete)
+                .map_err(|e| e.to_string());
+            let sent = serde_json::Deserializer::from_slice(&out)
+                .into_iter::<Value>()
+                .map(Result::unwrap)
+                .collect();
+            (result, sent)
+        }
+        fn message(scope: Value, required: bool) -> Value {
+            json!({"plan":{"entries":{"a":"A","b":"B","c":"A","d":"B","report":"R"},
+                "layout":{"a":[["X"]],"b":[["X"]],"c":[["X"]],"d":[["X"]]},"scope":scope},"require_complete":required})
+        }
+        #[test]
+        fn authorization_checks_the_plan_before_mode_and_stops_at_first_failed_exchange() {
+            let (r, sent) = authorize(&[], true);
+            assert_eq!(r.unwrap_err(), "cache observation stream closed");
+            assert!(sent.is_empty());
+            let (r, sent) = authorize(&[json!({})], false);
+            assert!(r.unwrap_err().contains("PlanInputs"));
+            assert!(sent.is_empty());
+            let (r, sent) = authorize(&[json!({"plan":plan(Value::Null)})], true);
+            assert_eq!(r.unwrap_err(), "missing installation mode");
+            assert!(sent.is_empty());
+            let (r, sent) = authorize(&[message(Value::Null, true)], true);
+            assert_eq!(r.unwrap_err(), "cache observation stream closed");
+            assert_eq!(sent, [json!({"entries":{"a":"A","b":"B","c":"A","d":"B"}})]);
+            for v in [
+                json!({}),
+                json!({"a":"A","b":"B","c":"A","z":"B"}),
+                json!({"a":"A","b":"B","c":"A","d":"B","z":null}),
+            ] {
+                let (r, sent) =
+                    authorize(&[message(Value::Null, true), json!({"verified":v})], true);
+                assert_eq!(
+                    r.unwrap_err(),
+                    "physical shard observations differ from the restore plan"
+                );
+                assert_eq!(sent.len(), 1);
+            }
+            let (r, sent) = authorize(&[message(json!([]), true), json!({"verified":{}})], true);
+            assert_eq!(r.unwrap_err(), "cache observation stream closed");
+            assert_eq!(
+                sent,
+                [
+                    json!({"entries":{}}),
+                    json!({"install":false,"result":{"available":0,"complete":false,"missing":[],"requested":0}})
+                ]
+            );
+        }
+        #[test]
+        fn authorization_distinguishes_logical_requests_from_unique_and_missing_digests() {
+            for required in [true, false] {
+                let (r, sent) = authorize(
+                    &[
+                        message(Value::Null, required),
+                        json!({"verified":{"a":"A","c":"A","b":null,"d":"bad"}}),
+                        json!({"extract_seconds":1.25,"install_seconds":2}),
+                    ],
+                    true,
+                );
+                let (summary, receipt) = r.unwrap();
+                let count = if required { 0 } else { 1 };
+                assert_eq!(
+                    summary,
+                    json!({"available":count,"missing":["B"],"complete":false,"requested":4})
+                );
+                assert_eq!(
+                    sent,
+                    [
+                        json!({"entries":{"a":"A","b":"B","c":"A","d":"B"}}),
+                        json!({"install":!required,"result":summary})
+                    ]
+                );
+                assert_eq!(
+                    receipt,
+                    json!({"layer":"shards","status":"restore","complete":false,
+                    "restored":count,"missing":1,"requested":4,"extract_seconds":1.25,"install_seconds":2})
+                );
+            }
+        }
+        #[test]
+        fn authorization_only_marks_a_full_nonempty_unscoped_restore_complete() {
+            for (scope, complete, expected) in [
+                (Value::Null, true, true),
+                (json!(["X"]), true, false),
+                (Value::Null, false, false),
+            ] {
+                let (r, sent) = authorize(
+                    &[
+                        message(scope, true),
+                        json!({"verified":{"a":"A","b":"B","c":"A","d":"B"}}),
+                        json!({}),
+                    ],
+                    complete,
+                );
+                let (summary, receipt) = r.unwrap();
+                assert_eq!(
+                    summary,
+                    json!({"available":2,"missing":[],"complete":expected,"requested":4})
+                );
+                assert_eq!(sent[1], json!({"install":true,"result":summary}));
+                assert_eq!(receipt["complete"], expected);
+                assert_eq!(receipt["extract_seconds"], Value::Null);
+            }
+        }
+        #[test]
+        fn authorization_propagates_writer_failure_before_reading_the_next_response() {
+            struct Broken {
+                limit: usize,
+                written: Vec<u8>,
+            }
+            impl Write for Broken {
+                fn write(&mut self, p: &[u8]) -> std::io::Result<usize> {
+                    if self.limit == 0 {
+                        return Err(std::io::Error::other("write refused"));
+                    }
+                    self.written.extend_from_slice(p);
+                    Ok(p.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> {
+                    self.limit -= 1;
+                    Ok(())
+                }
+            }
+            for limit in [0, 1] {
+                let request = message(json!([]), false);
+                let line = format!("{request}\n{{\"verified\":{{}}}}\nignore\n");
+                let mut input = line.as_bytes();
+                let mut writer = Broken {
+                    limit,
+                    written: vec![],
+                };
+                let result = authorize_install(&mut input, &mut writer, true);
+                assert_eq!(result.unwrap_err().to_string(), "write refused");
+                if limit == 0 {
+                    assert!(writer.written.is_empty());
+                    assert_eq!(input, b"{\"verified\":{}}\nignore\n");
+                } else {
+                    assert_eq!(writer.written, b"{\"entries\":{}}\n");
+                    assert_eq!(input, b"ignore\n");
+                }
+            }
         }
         #[test]
         fn owner_uses_the_original_dev_or_nonempty_integration_reference_and_exact_commit() {
