@@ -141,6 +141,10 @@ pub(crate) mod runtime {
     trait PendingValue: Sized {
         type Fault;
         type Rows;
+        spec fn boolean(&self)->Option<bool>;
+        fn as_mode(&self)->(r:Option<bool>) ensures r==self.boolean();
+        fn requested_set(xs:&Vec<usize>)->(r:BTreeSet<usize>) ensures r@==xs@.to_set();
+        fn last_lane(keys:&BTreeSet<usize>)->(r:Option<usize>) ensures match r{None=>keys@.len()==0,Some(n)=>keys@.contains(n) && forall|k:usize| #[trigger] keys@.contains(k)==> k<=n};
         spec fn worker_json(saved:usize)->Self;
         spec fn layout_json(lane:usize,assigned:Seq<Name>,pending:Seq<Name>,shards:Self,complete:Map<Name,Self>,splits:&BTreeMap<String,Self>)->Self;
         fn worker_result(saved:usize)->(r:Self) ensures r==Self::worker_json(saved);
@@ -348,6 +352,9 @@ pub(crate) mod runtime {
         type Fault;
         type Rows;
         fn error(s: &'static str) -> Self::Fault;
+        fn as_mode(&self) -> Option<bool>;
+        fn requested_set(xs: &Vec<usize>) -> BTreeSet<usize>;
+        fn last_lane(keys: &BTreeSet<usize>) -> Option<usize>;
         fn worker_result(saved: usize) -> Self;
         fn layout_result(
             lane: usize,
@@ -443,6 +450,18 @@ pub(crate) mod runtime {
     impl PendingValue for Value {
         type Fault = Box<dyn std::error::Error>;
         type Rows = Rows;
+        // verus-boundary 179b782fc99da7c21d3e1dce68592c31936c9cd77d09c7232977c243a936da06 Read serde_json's native boolean variant without coercion.
+        fn as_mode(&self) -> Option<bool> {
+            self.as_bool()
+        }
+        // verus-boundary 694f3d94a7550eaee4433aeb81813418d7341bc1284664fbb1a51102fe431fd3 Collect the supplied usize values into the original ordered std BTreeSet.
+        fn requested_set(xs: &Vec<usize>) -> BTreeSet<usize> {
+            xs.iter().copied().collect()
+        }
+        // verus-boundary cab5c297cb9021a52cc7442db074fe0384c9a1af1e49614f701ca3be2147ec5b Observe the largest element of the ordered BTreeSet, if any.
+        fn last_lane(keys: &BTreeSet<usize>) -> Option<usize> {
+            keys.last().copied()
+        }
         // verus-boundary 9d3c0d8a25efa19ec64618d8cd251dff7eff520af4dc2656e602e92ec1e86925 Encode the worker response with zero compiled modules and the supplied physical shard count.
         fn worker_result(saved: usize) -> Self {
             json!({"compiled_modules":0,"saved_shards":saved})
@@ -898,6 +917,10 @@ pub(crate) mod runtime {
     enum Observation<V:PendingValue> {
         Plan(Seq<u8>,Checked<V,(String,V)>),
         Checked(V,Seq<u8>,Checked<V,V>),
+        Assignment(Seq<u8>,Checked<V,Vec<usize>>),
+        Metadata(Name,Checked<V,(bool,bool)>),
+        Manifest(Name,Checked<V,V>),
+        Stamp(Name,Checked<V,String>),
         Inventory(V,Checked<V,V>),
         Select(V,V,Seq<V>,V,Seq<V>,Checked<V,Selected>),
         Receipts(V,Selected,V,Seq<V>,Checked<V,V>),
@@ -4554,55 +4577,306 @@ pub(crate) mod runtime {
         ))
     }
 
+    type BatchInput = (String, Vec<usize>, bool);
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Assignments<V:PendingValue>:Checkout<V>{
+        fn assignment(&mut self,path:&Self::Arg)->(r:Checked<V,Vec<usize>>)
+            ensures final(self).log()==old(self).log().push(Observation::Assignment(Self::raw(path),r));
+    }
+    spec fn requested_mode<V:PendingValue>(plan:&V,requested:Seq<usize>,count:nat)->Checked<V,bool>{
+        if requested.len()==0 || requested.to_set().len()!=requested.len()
+            || !(forall|n:usize| #[trigger] requested.to_set().contains(n) ==> n<count) {
+            Err(V::message("invalid assigned compiler batch"@))
+        } else {
+            match plan.at("compiler_dag"@).item("coherent"@) {
+                None=>Ok(false),
+                Some(v)=>match v.boolean(){
+                    None=>Err(V::message("invalid compiler assembly mode"@)),
+                    Some(b)=>Ok(b),
+                }
+            }
+        }
+    }
+
+    spec fn batch_read<V:PendingValue,C:Assignments<V>>(args:Seq<C::Arg>,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,
+        out:Checked<V,BatchInput>)->bool{
+        let i=prefix.len() as int;
+        &&& prefix.is_prefix_of(log)
+        &&& if args.len()!=4 {
+            log==prefix && out==Err(V::message("usage: run-compiler-shard-batch PLAN ASSIGNMENT RECEIPTS RESULT"@))
+        } else {
+            i<log.len() && match log[i] {
+                Observation::Plan(file,r)=>file==C::raw(&args[0]) && match r {
+                    Err(e)=>log.len()==i+1 && out==Err(e),
+                    Ok((source,p))=>match p.at("lanes"@).as_list(){
+                        None=>log.len()==i+1 && out==Err(V::message("missing compiler lanes"@)),
+                        Some(lanes)=>log.len()==i+2 && match log[i+1] {
+                            Observation::Assignment(a,r)=>a==C::raw(&args[1]) && match r {
+                                Err(e)=>out==Err(e),
+                                Ok(xs)=>out==match requested_mode(&p,xs@,lanes@.len()) {
+                                    Err(e)=>Err(e),
+                                    Ok(b)=>Ok((source,xs,b)),
+                                }
+                            },
+                            _=>false,
+                        }
+                    }
+                },
+                _=>false,
+            }
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Assignments<V: PendingValue>: Checkout<V> {
+        fn assignment(&mut self, path: &Self::Arg) -> Checked<V, Vec<usize>>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Assignments<Value> for Published {
+        // verus-boundary 012108e950a68c771eceace52bdac1b24af53616ccee69c6bb29f4ce7c9c88c1 Read and deserialize the assigned lane indices as the original ordered Vec<usize>, preserving native I/O and decoding errors.
+        fn assignment(&mut self, path: &OsString) -> Result<Vec<usize>> {
+            Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out==requested_mode(plan,requested@,count as nat),
+        out.is_ok() ==> requested.len()>0,
+    ))]
+    fn batch_mode<V: PendingValue>(
+        plan: &V,
+        requested: &Vec<usize>,
+        count: usize,
+    ) -> Checked<V, bool> {
+        let unique = V::requested_set(requested);
+        let last = match V::last_lane(&unique) {
+            None => 0,
+            Some(n) => n,
+        };
+        if !assigned_batch(requested.len(), unique.len(), last, count) {
+            return Err(V::error("invalid assigned compiler batch"));
+        }
+        match plan.field("compiler_dag").lookup("coherent") {
+            None => Ok(false),
+            Some(v) => match v.as_mode() {
+                Some(b) => Ok(b),
+                None => Err(V::error("invalid compiler assembly mode")),
+            },
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        batch_read::<V,C>(args@,old(io).log(),final(io).log(),out),
+        out matches Ok((_,xs,_)) ==> args.len()==4 && xs@.len()>0,
+    ))]
+    fn batch_input<V: PendingValue, C: Assignments<V>>(
+        args: &[C::Arg],
+        io: &mut C,
+    ) -> Checked<V, BatchInput> {
+        if args.len() != 4 {
+            return Err(V::error(
+                "usage: run-compiler-shard-batch PLAN ASSIGNMENT RECEIPTS RESULT",
+            ));
+        }
+        let (source, plan) = io.checked(&args[0])?;
+        let Some(lanes) = plan.field("lanes").list() else {
+            return Err(V::error("missing compiler lanes"));
+        };
+        let requested = io.assignment(&args[1])?;
+        let coherent = batch_mode(&plan, &requested, lanes.len())?;
+        Ok((source, requested, coherent))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Historical<V:PendingValue>:Recovery<V> {
+        fn kind(&mut self,path:&str)->(r:Checked<V,(bool,bool)>)
+            ensures final(self).log()==old(self).log().push(Observation::Metadata(path@,r));
+        fn manifest(&mut self,path:&str)->(r:Checked<V,V>)
+            ensures final(self).log()==old(self).log().push(Observation::Manifest(path@,r));
+        fn stamp(&mut self,path:&str)->(r:Checked<V,String>)
+            ensures final(self).log()==old(self).log().push(Observation::Stamp(path@,r));
+    }
+    spec fn files_checked<V:PendingValue>(paths:Seq<Name>,directories:bool,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,out:Checked<V,()>)->bool
+        decreases paths.len()
+    {
+        let i=prefix.len() as int;
+        if paths.len()==0 {log==prefix && out==Ok(())}
+        else {
+            prefix.is_prefix_of(log) && i<log.len() && match log[i]{
+                Observation::Metadata(p,r)=>p==paths[0] && match r{
+                    Err(e)=>log.len()==i+1 && out==Err(e),
+                    Ok((dir,file))=>if directories && !dir {
+                        log.len()==i+1 && out==Err(V::message("invalid historical compiler directory"@))
+                    } else if !directories && !file {
+                        log.len()==i+1 && out==Err(V::message("invalid historical compiler input"@))
+                    } else {
+                        files_checked(paths.drop_first(),directories,prefix.push(log[i]),log,out)
+                    }
+                },
+                _=>false,
+            }
+        }
+    }
+    spec fn digest_checked<V:PendingValue>(prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,out:Checked<V,()>)->bool {
+        let i=prefix.len() as int;
+        prefix.is_prefix_of(log) && i<log.len() && match log[i] {
+            Observation::Manifest(p,r)=>p=="Meta/tools-release.json"@ && match r{
+                Err(e)=>log.len()==i+1 && out==Err(e),
+                Ok(manifest)=>match manifest.at("sha256"@).as_name(){
+                    None=>log.len()==i+1 && out==Err(V::message("expected compiler name"@)),
+                    Some(digest)=>log.len()==i+2 && match log[i+1] {
+                        Observation::Stamp(s,r)=>s=="tools/.release-sha256"@ && out==match r {
+                            Err(e)=>Err(e),
+                            Ok(value)=>if valid_id(digest@) && value@==digest@ {Ok(())}
+                                else {Err(V::message("unmatched historical compiler worker"@))},
+                        },
+                        _=>false,
+                    }
+                }
+            },
+            _=>false,
+        }
+    }
+    spec fn historical_files<V:PendingValue>(script:Name,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,out:Checked<V,()>)->bool {
+        let files=seq!["Meta/tools-release.json"@,"tools/.release-sha256"@,script];
+        (out.is_err() && files_checked(files,false,prefix,log,out))
+        || exists|seen:Seq<Observation<V>>| #[trigger] files_checked(files,false,prefix,seen,Ok(())) && digest_checked(seen,log,out)
+    }
+    spec fn history<V:PendingValue>(coherent:bool,script:Name,prefix:Seq<Observation<V>>,log:Seq<Observation<V>>,out:Checked<V,()>)->bool{
+        let dirs=seq!["Meta"@,"tools"@,"tools/scripts"@,"tools/scripts/worktree"@];
+        if coherent {log==prefix && out==Ok(())}
+        else {(out.is_err() && files_checked(dirs,true,prefix,log,out))
+            || exists|seen:Seq<Observation<V>>| #[trigger] files_checked(dirs,true,prefix,seen,Ok(())) && historical_files(script,seen,log,out)}
+    }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait Historical<V: PendingValue>: Recovery<V> {
+        fn kind(&mut self, path: &str) -> Checked<V, (bool, bool)>;
+        fn manifest(&mut self, path: &str) -> Checked<V, V>;
+        fn stamp(&mut self, path: &str) -> Checked<V, String>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Historical<Value> for Published {
+        // verus-boundary 0e394a30c65396decdde4a4a213b6a9d41421849c41c6a602d0fa56f9049a666 Read std symlink_metadata once and expose both directory and regular-file observations without following links.
+        fn kind(&mut self, path: &str) -> Result<(bool, bool)> {
+            let meta = std::fs::symlink_metadata(path)?;
+            Ok((meta.is_dir(), meta.is_file()))
+        }
+        // verus-boundary 12ce6f7c8fcaef1a63ada84b68093060118a0648c5dbb7c03f1d3678f26f6a2d Read the release manifest file and decode it as a serde_json value.
+        fn manifest(&mut self, path: &str) -> Result<Value> {
+            Ok(serde_json::from_slice(&std::fs::read(path)?)?)
+        }
+        // verus-boundary 0211cf991280b7109f893c3b8ef2d2879836777b463ee9662610b8324fdbefab Read the installed stamp as UTF-8 and return the trimmed string without testing its contents.
+        fn stamp(&mut self, path: &str) -> Result<String> {
+            Ok(std::fs::read_to_string(path)?.trim().to_owned())
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        files_checked(labels(paths@),directories,old(io).log(),final(io).log(),out),
+    ))]
+    fn check_paths<V: PendingValue, C: Historical<V>>(
+        paths: &[&str],
+        directories: bool,
+        io: &mut C,
+    ) -> Checked<V, ()> {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(labels(paths@).skip(0)==labels(paths@));}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=paths.len(),forall|log:Seq<Observation<V>>,r:Checked<V,()>|
+                #[trigger] files_checked(labels(paths@).skip(i as int),directories,io.log(),log,r)
+                ==>files_checked(labels(paths@),directories,old(io).log(),log,r),
+            decreases paths.len()-i,
+        ))]
+        while i < paths.len() {
+            #[cfg(verus_keep_ghost)]
+            let pre: Ghost<Seq<Observation<V>>> = verus_exec_expr!(Ghost(io.log()));
+            let state = io.kind(paths[i]);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(labels(paths@).skip(i as int)[0]==paths@[i as int]@);
+                assert(labels(paths@).skip(i as int).drop_first()==labels(paths@).skip(i+1));
+                assert forall|log:Seq<Observation<V>>,r:Checked<V,()>|
+                    #[trigger] files_checked(labels(paths@).skip(i+1),directories,io.log(),log,r)
+                    && (state matches Ok((d,f)) && (if directories {d} else {f}))
+                    implies files_checked(labels(paths@),directories,old(io).log(),log,r) by {
+                    assert(io.log().is_prefix_of(log));
+                    assert(pre@.is_prefix_of(log));
+                    assert(log[pre@.len() as int]==io.log().last());
+                    assert(files_checked(labels(paths@).skip(i as int),directories,pre@,log,r));
+                }
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let suffix=labels(paths@).skip(i as int);
+                match &state {
+                    Err(e)=>assert(files_checked(suffix,directories,pre@,io.log(),Err(*e))),
+                    Ok((d,f))=>{
+                        let (dir,file)=(*d,*f);
+                        if directories && !dir {assert(files_checked(suffix,directories,pre@,io.log(),Err(V::message("invalid historical compiler directory"@))));}
+                        if !directories && !file {assert(files_checked(suffix,directories,pre@,io.log(),Err(V::message("invalid historical compiler input"@))));}
+                    }
+                }
+            }
+            let (dir, file) = state?;
+            if directories && !dir {
+                return Err(V::error("invalid historical compiler directory"));
+            }
+            if !directories && !file {
+                return Err(V::error("invalid historical compiler input"));
+            }
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(files_checked(labels(paths@).skip(i as int),directories,io.log(),io.log(),Ok(()))); }
+        Ok(())
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        history(coherent,script@,old(io).log(),final(io).log(),out),
+    ))]
+    fn check_history<V: PendingValue, C: Historical<V>>(
+        coherent: bool,
+        script: &str,
+        io: &mut C,
+    ) -> Checked<V, ()> {
+        if !coherent {
+            let pin = "Meta/tools-release.json";
+            let stamp = "tools/.release-sha256";
+            let dirs = ["Meta", "tools", "tools/scripts", "tools/scripts/worktree"];
+            let files = [pin, stamp, script];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_seqs_equal!(labels(dirs@),seq!["Meta"@,"tools"@,"tools/scripts"@,"tools/scripts/worktree"@]);
+                vstd::assert_seqs_equal!(labels(files@),seq!["Meta/tools-release.json"@,"tools/.release-sha256"@,script@]);
+            }
+            check_paths(&dirs, true, io)?;
+            check_paths(&files, false, io)?;
+            let manifest = io.manifest(pin)?;
+            let digest = text(manifest.field("sha256"))?;
+            let valid = crate::publication_policy::lowercase_hex(digest.as_bytes(), 64);
+            let installed = io.stamp(stamp)?;
+            if !historical_worker(coherent, valid, installed.as_str() == digest) {
+                return Err(V::error("unmatched historical compiler worker"));
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(not(verus_keep_ghost))]
     fn batch(args: &[OsString]) -> Result<Value> {
         #[cfg(not(verus_keep_ghost))]
         use crate::module_promotion::runtime::Scratch;
         use std::{fs, path::Path, process::Command};
-        let [path, assignment, receipts, result] = args else {
-            return Err("usage: run-compiler-shard-batch PLAN ASSIGNMENT RECEIPTS RESULT".into());
-        };
-        let (source, plan) = checked_compiler_plan(path)?;
-        let lanes = plan["lanes"].as_array().ok_or("missing compiler lanes")?;
-        let requested: Vec<usize> = serde_json::from_slice(&fs::read(assignment)?)?;
-        let unique: BTreeSet<_> = requested.iter().copied().collect();
-        if !assigned_batch(
-            requested.len(),
-            unique.len(),
-            unique.last().copied().unwrap_or(0),
-            lanes.len(),
-        ) {
-            return Err("invalid assigned compiler batch".into());
-        }
-        let coherent = match plan["compiler_dag"].get("coherent") {
-            Some(Value::Bool(value)) => *value,
-            None => false,
-            _ => return Err("invalid compiler assembly mode".into()),
-        };
+        let (source, requested, coherent) = batch_input(args, &mut Published)?;
+        let (path, receipts, result) = (&args[0], &args[2], &args[3]);
         let script = "tools/scripts/worktree/lean_module_cache.py";
-        if !coherent {
-            let pin = "Meta/tools-release.json";
-            let stamp = "tools/.release-sha256";
-            for folder in ["Meta", "tools", "tools/scripts", "tools/scripts/worktree"] {
-                if !fs::symlink_metadata(folder)?.is_dir() {
-                    return Err("invalid historical compiler directory".into());
-                }
-            }
-            for file in [pin, stamp, script] {
-                if !fs::symlink_metadata(file)?.is_file() {
-                    return Err("invalid historical compiler input".into());
-                }
-            }
-            let manifest: Value = serde_json::from_slice(&fs::read(pin)?)?;
-            let digest = text(&manifest["sha256"])?;
-            let valid = digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-            if !historical_worker(coherent, valid, fs::read_to_string(stamp)?.trim() == digest) {
-                return Err("unmatched historical compiler worker".into());
-            }
-        }
+        check_history(coherent, script, &mut Published)?;
         let result = std::path::absolute(result)?;
         if result.try_exists()? {
             return Err("compiler batch receipt already exists".into());
@@ -5351,6 +5625,10 @@ pub(crate) mod runtime {
         }
 
         enum Step {
+            Kind(&'static str, Result<(bool, bool)>),
+            Manifest(Result<Value>),
+            Stamp(Result<String>),
+            Assignment(Value),
             Checked(Result<Value>),
             Plan(Result<Value>),
             Inventory(Result<Value>),
@@ -5726,6 +6004,200 @@ pub(crate) mod runtime {
                 .unwrap_err()
                 .to_string(),
                 "denied"
+            );
+        }
+
+        impl Assignments<Value> for Script {
+            fn assignment(&mut self, path: &OsString) -> Result<Vec<usize>> {
+                assert_eq!(path, "assignment");
+                let Some(Step::Assignment(raw)) = self.0.pop_front() else {
+                    panic!("unexpected assignment read")
+                };
+                Ok(serde_json::from_value(raw)?)
+            }
+        }
+        fn batch_args() -> [OsString; 4] {
+            ["plan", "assignment", "receipts", "result"].map(OsString::from)
+        }
+        #[test]
+        fn batch_input_requires_plan_and_lanes_before_assignment() {
+            use Step::*;
+            let run = |args: &[OsString], steps: Vec<Step>| {
+                let mut io = Script(steps.into());
+                let out = batch_input(args, &mut io);
+                assert!(io.0.is_empty());
+                out
+            };
+            assert_eq!(
+                run(&batch_args()[..3], vec![]).unwrap_err().to_string(),
+                "usage: run-compiler-shard-batch PLAN ASSIGNMENT RECEIPTS RESULT"
+            );
+            assert_eq!(
+                run(&batch_args(), vec![Plan(Err("bad plan".into()))])
+                    .unwrap_err()
+                    .to_string(),
+                "bad plan"
+            );
+            assert_eq!(
+                run(&batch_args(), vec![Plan(Ok(json!({"lanes":null})))])
+                    .unwrap_err()
+                    .to_string(),
+                "missing compiler lanes"
+            );
+            for raw in [json!([-1]), json!(["0"])] {
+                assert!(
+                    run(
+                        &batch_args(),
+                        vec![Plan(Ok(json!({"lanes":[["a"]]}))), Assignment(raw)]
+                    )
+                    .unwrap_err()
+                    .is::<serde_json::Error>()
+                );
+            }
+        }
+
+        #[test]
+        fn batch_input_rejects_empty_duplicate_and_out_of_range_before_bad_mode() {
+            use Step::*;
+            let run = |mode: Value, raw: Value| {
+                let p = json!({"compiler_dag":mode,"lanes":[["a"],["b"]]});
+                let mut io = Script([Plan(Ok(p)), Assignment(raw)].into());
+                let out = batch_input(&batch_args(), &mut io);
+                assert!(io.0.is_empty());
+                out
+            };
+            let bad = json!({"coherent":"false"});
+            for raw in [json!([]), json!([0, 0]), json!([0, 2]), json!([2, 0])] {
+                assert_eq!(
+                    run(bad.clone(), raw).unwrap_err().to_string(),
+                    "invalid assigned compiler batch"
+                );
+            }
+            for mode in [bad, json!({"coherent":null})] {
+                assert_eq!(
+                    run(mode, json!([0])).unwrap_err().to_string(),
+                    "invalid compiler assembly mode"
+                );
+            }
+            for (mode, b) in [
+                (json!({}), false),
+                (json!({"coherent":false}), false),
+                (json!({"coherent":true}), true),
+            ] {
+                assert_eq!(
+                    run(mode, json!([1, 0])).unwrap(),
+                    ("source".into(), vec![1, 0], b)
+                );
+            }
+        }
+
+        impl Historical<Value> for Script {
+            fn kind(&mut self, path: &str) -> Result<(bool, bool)> {
+                let Some(Step::Kind(expected, out)) = self.0.pop_front() else {
+                    panic!("unexpected metadata read {path}")
+                };
+                assert_eq!(path, expected);
+                out
+            }
+            fn manifest(&mut self, path: &str) -> Result<Value> {
+                assert_eq!(path, "Meta/tools-release.json");
+                let Some(Step::Manifest(out)) = self.0.pop_front() else {
+                    panic!("unexpected manifest")
+                };
+                out
+            }
+            fn stamp(&mut self, path: &str) -> Result<String> {
+                assert_eq!(path, "tools/.release-sha256");
+                let Some(Step::Stamp(out)) = self.0.pop_front() else {
+                    panic!("unexpected stamp")
+                };
+                Ok(out?.trim().to_owned())
+            }
+        }
+        const HISTORICAL: &str = "tools/scripts/worktree/lean_module_cache.py";
+        fn history_metadata() -> Vec<Step> {
+            use Step::*;
+            vec![
+                Kind("Meta", Ok((true, false))),
+                Kind("tools", Ok((true, false))),
+                Kind("tools/scripts", Ok((true, false))),
+                Kind("tools/scripts/worktree", Ok((true, false))),
+                Kind("Meta/tools-release.json", Ok((false, true))),
+                Kind("tools/.release-sha256", Ok((false, true))),
+                Kind(HISTORICAL, Ok((false, true))),
+            ]
+        }
+        fn history_check(coherent: bool, steps: Vec<Step>) -> Result<()> {
+            let mut io = Script(steps.into());
+            let r = check_history(coherent, HISTORICAL, &mut io);
+            assert!(io.0.is_empty());
+            r
+        }
+        #[test]
+        fn history_checks_metadata_in_order_without_following_links_or_reading_past_an_error() {
+            use Step::*;
+            history_check(true, vec![]).unwrap();
+            for (i, path, error) in [
+                (0, "Meta", "invalid historical compiler directory"),
+                (
+                    3,
+                    "tools/scripts/worktree",
+                    "invalid historical compiler directory",
+                ),
+                (
+                    4,
+                    "Meta/tools-release.json",
+                    "invalid historical compiler input",
+                ),
+                (6, HISTORICAL, "invalid historical compiler input"),
+            ] {
+                let mut steps = history_metadata();
+                steps.truncate(i);
+                steps.push(Kind(path, Ok((false, false))));
+                assert_eq!(history_check(false, steps).unwrap_err().to_string(), error);
+            }
+            let mut steps = history_metadata();
+            steps.truncate(1);
+            steps.push(Kind("tools", Err("metadata".into())));
+            assert_eq!(
+                history_check(false, steps).unwrap_err().to_string(),
+                "metadata"
+            );
+            let mut steps = history_metadata();
+            steps.push(Manifest(Ok(json!({"sha256":false}))));
+            assert_eq!(
+                history_check(false, steps).unwrap_err().to_string(),
+                "expected compiler name"
+            );
+        }
+        fn historical_steps(pin: &str, stamp: Result<String>) -> Vec<Step> {
+            let mut steps = history_metadata();
+            steps.push(Step::Manifest(Ok(json!({"sha256":pin}))));
+            steps.push(Step::Stamp(stamp));
+            steps
+        }
+        #[test]
+        fn history_requires_exact_lowercase_digest_and_observes_stamp_errors_first() {
+            let d = "d".repeat(64);
+            history_check(false, historical_steps(&d, Ok(format!("{d}\n")))).unwrap();
+            for (pin, stamp) in [
+                (d, "e".repeat(64)),
+                ("D".repeat(64), "D".repeat(64)),
+                ("d".repeat(63), "d".repeat(63)),
+                ("d".repeat(65), "d".repeat(65)),
+            ] {
+                assert_eq!(
+                    history_check(false, historical_steps(&pin, Ok(stamp)))
+                        .unwrap_err()
+                        .to_string(),
+                    "unmatched historical compiler worker"
+                );
+            }
+            assert_eq!(
+                history_check(false, historical_steps("invalid", Err("stamp read".into())))
+                    .unwrap_err()
+                    .to_string(),
+                "stamp read"
             );
         }
 
