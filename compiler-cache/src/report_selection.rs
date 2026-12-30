@@ -727,6 +727,109 @@ impl Paths {
     }
 }
 
+const MANIFEST: &str = "lean-report-inputs.json";
+const LOADER: &str = "tools/scripts/report/lean-report-selection.py";
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+#[cfg_attr(
+    not(verus_keep_ghost),
+    serde(deny_unknown_fields, rename_all = "kebab-case")
+)]
+struct Scopes {
+    lean_report: Paths,
+    scribe_content: Paths,
+}
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+struct Execution {
+    toolchain: String,
+    tools: Vec<String>,
+    platform: Vec<String>,
+    environment: Vec<String>,
+}
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(deny_unknown_fields))]
+struct Manifest {
+    schema_version: u64,
+    report_modules: Paths,
+    inspector_sources: Paths,
+    config_inputs: Paths,
+    producer_scopes: Scopes,
+    #[cfg_attr(
+        not(verus_keep_ghost),
+        serde(default, deserialize_with = "runtime::present")
+    )]
+    dependency_sources: Option<Paths>,
+    #[cfg_attr(
+        not(verus_keep_ghost),
+        serde(default, deserialize_with = "runtime::present")
+    )]
+    report_execution: Option<Execution>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Declaration:Inventory{
+    spec fn failure(msg:Name)->Self::Error;
+    fn error(msg:&'static str)->(e:Self::Error) ensures e==Self::failure(msg@);
+    spec fn rooted(self)->(Self,Read<Self,Self::Handle>);
+    fn root(&mut self)->(r:Read<Self,Self::Handle>) ensures (*final(self),r)==old(self).rooted();
+    spec fn declaration(self,d:Self::Handle,path:Name)->(Self,Read<Self,Self::Handle>);
+    fn open_file(&mut self,d:&Self::Handle,path:&str)->(r:Read<Self,Self::Handle>)
+        ensures (*final(self),r)==old(self).declaration(*d,path@);
+    spec fn metadata(self,h:Self::Handle)->(Self,Read<Self,bool>);
+    fn is_file_handle(&mut self,h:&Self::Handle)->(r:Read<Self,bool>) ensures (*final(self),r)==old(self).metadata(*h);
+    spec fn parsed(self,h:Self::Handle)->(Self,Read<Self,Manifest>);
+    fn decode(&mut self,h:Self::Handle)->(r:Read<Self,Manifest>) ensures (*final(self),r)==old(self).parsed(h);
+}
+spec fn loaded<S:Declaration>(s:S,root:S::Handle)->(S,Read<S,Option<Manifest>>){
+    let (s,r)=inspected::<S>(s,root,MANIFEST@);
+    match r{
+        Err(e)=>(s,Err(e)),
+        Ok(None)=>(s,Ok(None)),
+        Ok(Some(kind))=>if !S::is_file(kind){(s,Err(S::failure("unsafe report declaration"@)))}
+        else{
+            let (s,r)=s.declaration(root,MANIFEST@);
+            match r{
+                Err(e)=>(s,Err(e)),
+                Ok(h)=>{
+                    let (s,r)=s.metadata(h);
+                    match r{
+                        Err(e)=>(s,Err(e)),
+                        Ok(false)=>(s,Err(S::failure("invalid declaration file"@))),
+                        Ok(true)=>{
+                            let (s,r)=s.parsed(h);
+                            (s,match r{Err(e)=>Err(e),Ok(m)=>Ok(Some(m))})
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Declaration: Inventory {
+    fn error(msg: &'static str) -> Self::Error;
+    fn root(&mut self) -> Read<Self, Self::Handle>;
+    fn open_file(&mut self, d: &Self::Handle, path: &str) -> Read<Self, Self::Handle>;
+    fn is_file_handle(&mut self, h: &Self::Handle) -> Read<Self, bool>;
+    fn decode(&mut self, h: Self::Handle) -> Read<Self, Manifest>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(s),out)==loaded::<S>(*old(s),*root)))]
+fn load<S: Declaration>(s: &mut S, root: &S::Handle) -> Read<S, Option<Manifest>> {
+    let Some(kind) = inspect(s, root, MANIFEST)? else {
+        return Ok(None);
+    };
+    if !S::regular(&kind) {
+        return Err(S::error("unsafe report declaration"));
+    }
+    let file = s.open_file(root, MANIFEST)?;
+    if !s.is_file_handle(&file)? {
+        return Err(S::error("invalid declaration file"));
+    }
+    Ok(Some(s.decode(file)?))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -738,55 +841,21 @@ pub mod runtime {
     use serde::{Deserialize, Deserializer};
     use std::{collections::BTreeMap, error::Error, fs::File, process::ExitCode};
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-    const MANIFEST: &str = "lean-report-inputs.json";
-    const LOADER: &str = "tools/scripts/report/lean-report-selection.py";
     const DIRECTORY: OFlags = OFlags::RDONLY
         .union(OFlags::DIRECTORY)
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
 
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields, rename_all = "kebab-case")]
-    struct Scopes {
-        lean_report: Paths,
-        scribe_content: Paths,
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Execution {
-        toolchain: String,
-        tools: Vec<String>,
-        platform: Vec<String>,
-        environment: Vec<String>,
-    }
     // Optional fields may be omitted, but explicit null is not a declaration.
-    // verus-boundary db59af1eae7eb6610ee5562b14e7b80be94ef528723b82a087694c8cf81c55b7 Decode the declared field directly as T through serde before wrapping in Some, retaining the original null and type errors.
-    fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    // verus-boundary 57685431b1405cf5bdc4693e614f5c11f834a6710ad07a67d72068e53ea6e768 Decode the declared field directly as T through serde before wrapping in Some, retaining the original null and type errors.
+    pub(super) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
         d: D,
     ) -> std::result::Result<Option<T>, D::Error> {
         T::deserialize(d).map(Some)
     }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Manifest {
-        schema_version: u64,
-        report_modules: Paths,
-        inspector_sources: Paths,
-        config_inputs: Paths,
-        producer_scopes: Scopes,
-        #[serde(default, deserialize_with = "present")]
-        dependency_sources: Option<Paths>,
-        #[serde(default, deserialize_with = "present")]
-        report_execution: Option<Execution>,
-    }
-
     // verus-boundary f1c89bbac0d7def722dc79bbdae5da49ba491f963a5030d1dae610809b6cfe6f Preserve the public root-relative lookup used by the workspace inventory and report expansion.
     pub(crate) fn directory(root: &File, prefix: &str) -> Result<Option<File>> {
         resolve(&mut Native, root, prefix)
-    }
-    // verus-boundary 81fb896e9b73f369637615b4b7ce9793db2d98ccc7731b9b0e0fcdd02083dae9 Forward the unchanged native handle and name to the no-follow lookup.
-    fn file_type(dir: &File, name: &str) -> Result<Option<FileType>> {
-        inspect(&mut Native, dir, name)
     }
     impl Directory for Native {
         type Handle = File;
@@ -877,6 +946,33 @@ pub mod runtime {
             p.rsplit_once('/')
         }
     }
+    impl Declaration for Native {
+        // verus-boundary 9bda894caad0949409d67ff16ddfe2f3692bca032e31145b9290d2f5b1b9abbf Convert the original static diagnostic to the native boxed error.
+        fn error(msg: &'static str) -> Self::Error {
+            msg.into()
+        }
+        // verus-boundary 121c600f064399aa286b27550666fb7643815d9613165bb2a6fc5d524a330bf6 Retain the existing current working directory open.
+        fn root(&mut self) -> Result<File> {
+            Ok(File::open(".")?)
+        }
+        // verus-boundary fc573e937e043712757f6d113815239f06a59741ec141ad0ab8b9daf7b69d09d Open the declaration relative to the root with the original no-follow nonblocking flags.
+        fn open_file(&mut self, d: &File, path: &str) -> Result<File> {
+            Ok(File::from(fs::openat(
+                d,
+                path,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?))
+        }
+        // verus-boundary 49e75c22db227715120d21839e7df20f9f85c020f443a5227bc4d8c087f4acfe Query the actual opened file descriptor independently of the earlier no-follow stat.
+        fn is_file_handle(&mut self, h: &File) -> Result<bool> {
+            Ok(h.metadata()?.is_file())
+        }
+        // verus-boundary fa286bfc87ec04b0c04229df3284da2bf4d1db97ff1e8e813d39214c1fbf90ad Decode the owned buffered file using the original strict serde schema and diagnostic.
+        fn decode(&mut self, h: File) -> Result<Manifest> {
+            Ok(serde_json::from_reader(std::io::BufReader::new(h))?)
+        }
+    }
     impl Inventory for Native {
         // verus-boundary 3386133e1b25723fa4538e20369266b5670c541fb8e81f4158df7b7c6b479249 Format the missing authored pattern in the original registration diagnostic.
         fn unregistered(pattern: &str) -> Self::Error {
@@ -900,22 +996,10 @@ pub mod runtime {
         Ok(())
     }
     fn registered(require_execution: bool) -> Result<Option<BTreeMap<String, String>>> {
-        let root = File::open(".")?;
-        match file_type(&root, MANIFEST)? {
-            None => return Ok(None),
-            Some(FileType::RegularFile) => {}
-            _ => return Err("unsafe report declaration".into()),
-        }
-        let file = File::from(fs::openat(
-            &root,
-            MANIFEST,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?);
-        if !file.metadata()?.is_file() {
-            return Err("invalid declaration file".into());
-        }
-        let data: Manifest = serde_json::from_reader(std::io::BufReader::new(file))?;
+        let root = Native.root()?;
+        let Some(data) = load(&mut Native, &root)? else {
+            return Ok(None);
+        };
         let report = &data.producer_scopes.lean_report;
         if data.schema_version != 1 || !report.required(MANIFEST) || !report.required(LOADER) {
             return Err("invalid report declaration or producer registrations".into());
@@ -1102,6 +1186,8 @@ pub mod runtime {
         }
         #[derive(Default)]
         struct Disk {
+            fail: Option<&'static str>,
+            data: Option<serde_json::Value>,
             rows: std::collections::VecDeque<std::result::Result<Listing, Errno>>,
             kinds: BTreeMap<(usize, String), std::result::Result<FileType, Errno>>,
             calls: Vec<String>,
@@ -1521,6 +1607,113 @@ pub mod runtime {
                 Some(&Errno::ACCESS)
             );
             assert_eq!(s.calls.last().unwrap(), "stat 1 X");
+        }
+        impl Declaration for Disk {
+            fn error(msg: &'static str) -> Self::Error {
+                Native::error(msg)
+            }
+            fn root(&mut self) -> Result<usize> {
+                self.calls.push("root".into());
+                if self.fail == Some("root") {
+                    Err("root failed".into())
+                } else {
+                    Ok(0)
+                }
+            }
+            fn open_file(&mut self, d: &usize, path: &str) -> Result<usize> {
+                assert_eq!((*d, path), (0, "lean-report-inputs.json"));
+                self.calls.push("declaration".into());
+                if self.fail == Some("open") {
+                    Err(Errno::NOENT.into())
+                } else {
+                    Ok(42)
+                }
+            }
+            fn is_file_handle(&mut self, h: &usize) -> Result<bool> {
+                assert_eq!(*h, 42);
+                self.calls.push("metadata".into());
+                if self.fail == Some("metadata") {
+                    Err("metadata failed".into())
+                } else {
+                    Ok(self.fail != Some("changed"))
+                }
+            }
+            fn decode(&mut self, h: usize) -> Result<Manifest> {
+                assert_eq!(h, 42);
+                self.calls.push("decode".into());
+                Ok(serde_json::from_value(self.data.take().unwrap())?)
+            }
+        }
+        fn manifest() -> serde_json::Value {
+            let p = json!({"include":[],"exclude":[]});
+            let report = json!({"include":[{"pattern":MANIFEST,"optional":false},{"pattern":LOADER,"optional":false}],"exclude":[]});
+            json!({"schema_version":1,"report_modules":p,"inspector_sources":p,"config_inputs":p,
+                "producer_scopes":{"lean-report":report,"scribe-content":p}})
+        }
+        #[test]
+        fn declaration_stat_absence_and_unsafe_type_never_open_the_file() {
+            for k in [
+                Err(Errno::NOENT),
+                Ok(FileType::Symlink),
+                Ok(FileType::Directory),
+                Err(Errno::ACCESS),
+            ] {
+                let mut s = Disk {
+                    kind: Some(k),
+                    ..Default::default()
+                };
+                let r = load(&mut s, &0);
+                match k {
+                    Err(Errno::NOENT) => assert!(r.unwrap().is_none()),
+                    Err(e) => assert_eq!(r.err().unwrap().downcast_ref::<Errno>(), Some(&e)),
+                    _ => assert_eq!(r.err().unwrap().to_string(), "unsafe report declaration"),
+                }
+                assert_eq!(s.calls, ["stat 0 lean-report-inputs.json"]);
+            }
+        }
+        #[test]
+        fn declaration_rechecks_the_open_descriptor_before_decoding_and_keeps_first_error() {
+            for (fail, n) in [
+                ("open", 2),
+                ("metadata", 3),
+                ("changed", 3),
+                ("json", 4),
+                ("ok", 4),
+            ] {
+                let data = if fail == "json" {
+                    json!(null)
+                } else {
+                    manifest()
+                };
+                let mut s = Disk {
+                    kind: Some(Ok(FileType::RegularFile)),
+                    fail: Some(fail),
+                    data: Some(data),
+                    ..Default::default()
+                };
+                let r = load(&mut s, &0);
+                match fail {
+                    "open" => assert_eq!(
+                        r.err().unwrap().downcast_ref::<Errno>(),
+                        Some(&Errno::NOENT)
+                    ),
+                    "metadata" => assert_eq!(r.err().unwrap().to_string(), "metadata failed"),
+                    "changed" => {
+                        assert_eq!(r.err().unwrap().to_string(), "invalid declaration file")
+                    }
+                    "json" => assert!(r.err().unwrap().is::<serde_json::Error>()),
+                    _ => assert_eq!(r.unwrap().unwrap().schema_version, 1),
+                }
+                assert_eq!(
+                    s.calls,
+                    [
+                        "stat 0 lean-report-inputs.json",
+                        "declaration",
+                        "metadata",
+                        "decode"
+                    ][..n]
+                );
+            }
         }
     }
 }
