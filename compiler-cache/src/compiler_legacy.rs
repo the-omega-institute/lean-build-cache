@@ -215,6 +215,281 @@ fn closure<V: Record>(
     Ok(done)
 }
 
+type RefRows<'a, V> = std::collections::btree_map::Iter<'a, String, V>;
+const NO_PATHS: &str = "missing legacy artifact paths";
+const CONFLICT: &str = "conflicting legacy payloads";
+const NO_VOLUME: &str = "missing legacy volume";
+const BAD_SIZE: &str = "invalid or conflicting volume size";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Pairs<V>=Seq<(String,V)>;
+trait Receipt:Record{
+    type Rows;
+    type Snapshots;
+    spec fn ordered(rows:Map<Text,Self>)->Pairs<Self>;
+    spec fn borrowed(it:&RefRows<Self>)->Pairs<Self>;
+    spec fn owned(it:&Self::Rows)->Pairs<Self>;
+    spec fn left(it:&Self::Snapshots)->Seq<Snapshot<Self>>;
+    spec fn deps(&self)->Result<Seq<Text>,Self::Fault>;
+    spec fn array(&self)->Option<Seq<Self>>;
+    fn graph()->(g:Self::Graph) ensures g.imports()==Map::empty();
+    fn decode(&self)->(r:Result<Vec<String>,Self::Fault>) ensures self.item("deps"@).deps()==match r{
+        Err(e)=>Err(e),Ok(xs)=>Ok(xs.deep_view()),
+    };
+    fn link(g:&mut Self::Graph,k:&String,d:Vec<String>) ensures final(g).imports()==old(g).imports().insert(k@,d.deep_view());
+    fn entries(m:&Table<Self>)->(it:RefRows<'_,Self>) ensures Self::borrowed(&it)==Self::ordered(Self::fields(m));
+    fn entry<'a>(it:&mut RefRows<'a,Self>)->(r:Option<(&'a String,&'a Self)>) ensures match r{
+        None=>Self::borrowed(old(it)).len()==0,
+        Some((k,v))=>Self::borrowed(old(it)).len()>0 && Self::borrowed(old(it))[0]==(*k,*v)
+            && Self::borrowed(final(it))==Self::borrowed(old(it)).drop_first(),
+    };
+    fn consume(m:Table<Self>)->(it:Self::Rows) ensures Self::owned(&it)==Self::ordered(Self::fields(&m)),
+        forall|i:int|0<=i<Self::owned(&it).len() ==> lookup(Self::fields(&m),(#[trigger] Self::owned(&it)[i]).0@)==Some(Self::owned(&it)[i].1);
+    fn next_row(it:&mut Self::Rows)->(r:Option<(String,Self)>) ensures match r{
+        None=>Self::owned(old(it)).len()==0,
+        Some(p)=>Self::owned(old(it)).len()>0 && Self::owned(old(it))[0]==p && Self::owned(final(it))==Self::owned(old(it)).drop_first(),
+    };
+    fn snapshots(xs:Vec<Snapshot<Self>>)->(it:Self::Snapshots) ensures Self::left(&it)==xs@;
+    fn next_snapshot(it:&mut Self::Snapshots)->(r:Option<Snapshot<Self>>) ensures match r{
+        None=>Self::left(old(it)).len()==0,
+        Some(p)=>Self::left(old(it)).len()>0 && Self::left(old(it))[0]==p && Self::left(final(it))==Self::left(old(it)).drop_first(),
+    };
+    fn get<'a>(m:&'a Table<Self>,k:&String)->(r:Option<&'a Self>) ensures lookup(Self::fields(m),k@)==match r{None=>None,Some(v)=>Some(*v)};
+    fn store(m:&mut Table<Self>,k:String,v:Self) ensures Self::fields(final(m))==Self::fields(old(m)).insert(k@,v);
+    fn same(&self,other:&Self,k:&str)->(b:bool) ensures b==(self.item(k@)==other.item(k@));
+    fn list(&self,k:&str)->(r:Option<&[Self]>) ensures self.item(k@).array()==match r{None=>None,Some(a)=>Some(a@)};
+    fn is_text(&self)->(r:bool) ensures r==self.text().is_some();
+}
+spec fn links<V:Receipt>(xs:Pairs<V>,g:Edges)->Result<Edges,V::Fault> decreases xs.len(){
+    if xs.len()==0{Ok(g)}else{
+        let (k,t)=xs[0];
+        match hash(&t,"key"@){
+            Err(e)=>Err(e),Ok(_)=>match t.item("deps"@).deps(){
+                Err(e)=>Err(e),Ok(ds)=>links(xs.drop_first(),g.insert(k@,ds)),
+            }
+        }
+    }
+}
+spec fn paths<V:Receipt>(v:V)->bool{
+    match v.item("paths"@).array(){
+        None=>false,Some(a)=>a.len()>0 && forall|i:int|0<=i<a.len() ==> (#[trigger] a[i].text()).is_some(),
+    }
+}
+spec fn same_payload<V:Receipt>(row:V,prior:Option<V>)->Result<(),V::Fault>{
+    match hash(&row,"sha256"@){
+        Err(e)=>Err(e),
+        Ok(sha)=>if !paths(row){Err(V::failure(NO_PATHS@))}else{match prior{
+            None=>Ok(()),Some(p)=>match hash(&p,"sha256"@){
+                Err(e)=>Err(e),
+                Ok(s)=>if sha.spec_bytes()==s.spec_bytes() && row.item("paths"@)==p.item("paths"@){Ok(())}else{Err(V::failure(CONFLICT@))},
+            }
+        }}
+    }
+}
+spec fn wanted<V:Receipt>(row:V,t:Option<V>)->Result<bool,V::Fault>{
+    match t{
+        None=>Ok(false),
+        Some(target)=>match hash(&row,"key"@){
+            Err(e)=>Err(e),Ok(key)=>match hash(&target,"key"@){
+                Err(e)=>Err(e),Ok(expected)=>Ok(key.spec_bytes()==expected.spec_bytes() && row.item("deps"@)==target.item("deps"@)),
+            }
+        }
+    }
+}
+spec fn record<V:Receipt>(k:Text,row:V,t:Map<Text,V>,volumes:Sizes,s:State<V>)->Result<State<V>,V::Fault>{
+    match wanted(row,lookup(t,k)){
+        Err(e)=>Err(e),Ok(false)=>Ok(s),
+        Ok(true)=>match same_payload(row,lookup(s.0,k)){
+            Err(e)=>Err(e),Ok(())=>match hash(&row,"volume"@){
+                Err(e)=>Err(e),Ok(v)=>match lookup(volumes,v@){
+                    None=>Err(V::failure(NO_VOLUME@)),
+                    Some(n)=>if n==0 || n>1610612736 || (s.1.contains_key(v@) && s.1[v@]!=n){
+                        Err(V::failure(BAD_SIZE@))
+                    }else{Ok(include(s,k,row,v@,n))},
+                }
+            }
+        }
+    }
+}
+spec fn merge<V:Receipt>(xs:Pairs<V>,t:Map<Text,V>,volumes:Sizes,s:State<V>)->Result<State<V>,V::Fault>
+    decreases xs.len()
+{
+    if xs.len()==0{Ok(s)}else{match record(xs[0].0@,xs[0].1,t,volumes,s){
+        Err(e)=>Err(e),Ok(next)=>merge(xs.drop_first(),t,volumes,next),
+    }}
+}
+spec fn gathered<V:Receipt>(xs:Seq<Snapshot<V>>,t:Map<Text,V>,s:State<V>)->Result<State<V>,V::Fault>
+    decreases xs.len()
+{
+    if xs.len()==0{Ok(s)}else{
+        let (rows,volumes)=view(&xs[0]);
+        match merge(V::ordered(rows),t,volumes,s){
+            Err(e)=>Err(e),Ok(next)=>gathered(xs.drop_first(),t,next),
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Receipt: Record {
+    type Rows;
+    type Snapshots;
+    fn graph() -> Self::Graph;
+    fn decode(&self) -> Result<Vec<String>, Self::Fault>;
+    fn link(g: &mut Self::Graph, k: &String, d: Vec<String>);
+    fn entries(m: &Table<Self>) -> RefRows<'_, Self>;
+    fn entry<'a>(it: &mut RefRows<'a, Self>) -> Option<(&'a String, &'a Self)>;
+    fn consume(m: Table<Self>) -> Self::Rows;
+    fn next_row(it: &mut Self::Rows) -> Option<(String, Self)>;
+    fn snapshots(xs: Vec<Snapshot<Self>>) -> Self::Snapshots;
+    fn next_snapshot(it: &mut Self::Snapshots) -> Option<Snapshot<Self>>;
+    fn get<'a>(m: &'a Table<Self>, k: &String) -> Option<&'a Self>;
+    fn store(m: &mut Table<Self>, k: String, v: Self);
+    fn same(&self, other: &Self, k: &str) -> bool;
+    fn list(&self, k: &str) -> Option<&[Self]>;
+    fn is_text(&self) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    links(V::ordered(V::fields(targets)),Map::empty())==match out{Err(e)=>Err(e),Ok(g)=>Ok(g.imports())},
+))]
+fn target_graph<V: Receipt>(targets: &Table<V>) -> Result<V::Graph, V::Fault> {
+    let mut g = V::graph();
+    let mut it = V::entries(targets);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant links(V::borrowed(&it),g.imports())==links(V::ordered(V::fields(targets)),Map::empty()),
+        decreases V::borrowed(&it).len(),
+    ))]
+    loop {
+        let Some((name, row)) = V::entry(&mut it) else {
+            return Ok(g);
+        };
+        digest(row, "key")?;
+        let deps = row.decode()?;
+        V::link(&mut g, name, deps);
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==paths(*row)))]
+fn valid_paths<V: Receipt>(row: &V) -> bool {
+    let Some(paths) = row.list("paths") else {
+        return false;
+    };
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=paths.len(),row.item("paths"@).array()==Some(paths@),forall|j:int|0<=j<i ==> (#[trigger] paths@[j].text()).is_some(),
+        decreases paths.len()-i,
+    ))]
+    while i < paths.len() {
+        if !paths[i].is_text() {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(!paths@[i as int].text().is_some());}
+            return false;
+        }
+        i += 1;
+    }
+    !paths.is_empty()
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==same_payload(*row,lookup(V::fields(rows),name@))))]
+fn payload<V: Receipt>(name: &String, row: &V, rows: &Table<V>) -> Result<(), V::Fault> {
+    let sha = digest(row, "sha256")?;
+    if !valid_paths(row) {
+        return Err(V::error(NO_PATHS));
+    }
+    if let Some(prior) = V::get(rows, name) {
+        if !consistent(
+            sha.as_bytes(),
+            digest(prior, "sha256")?.as_bytes(),
+            row.same(prior, "paths"),
+        ) {
+            return Err(V::error(CONFLICT));
+        }
+    }
+    Ok(())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    record(name@,row,V::fields(targets),V::fields(volumes),view(old(s)))==match out{Err(e)=>Err(e),Ok(())=>Ok(view(final(s)))},
+))]
+fn receive<V: Receipt>(
+    name: String,
+    row: V,
+    targets: &Table<V>,
+    volumes: &Volumes,
+    s: &mut Snapshot<V>,
+) -> Result<(), V::Fault> {
+    let Some(expected) = V::get(targets, &name) else {
+        return Ok(());
+    };
+    if !matches(
+        digest(&row, "key")?.as_bytes(),
+        digest(expected, "key")?.as_bytes(),
+        row.same(expected, "deps"),
+    ) {
+        return Ok(());
+    }
+    payload(&name, &row, &s.targets)?;
+    let volume = digest(&row, "volume")?;
+    let Some(size) = V::size(volumes, volume) else {
+        return Err(V::error(NO_VOLUME));
+    };
+    if size == 0 || size > 1536 * 1024 * 1024 {
+        return Err(V::error(BAD_SIZE));
+    }
+    if let Some(old_size) = V::put(&mut s.volumes, volume, size) {
+        if old_size != size {
+            return Err(V::error(BAD_SIZE));
+        }
+    }
+    V::store(&mut s.targets, name, row);
+    Ok(())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    merge(V::ordered(V::fields(&snapshot.targets)),V::fields(targets),V::fields(&snapshot.volumes),view(old(s)))
+      ==match out{Err(e)=>Err(e),Ok(())=>Ok(view(final(s)))},
+))]
+fn absorb<V: Receipt>(
+    snapshot: Snapshot<V>,
+    targets: &Table<V>,
+    s: &mut Snapshot<V>,
+) -> Result<(), V::Fault> {
+    let mut it = V::consume(snapshot.targets);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant merge(V::owned(&it),V::fields(targets),V::fields(&snapshot.volumes),view(s))==
+            merge(V::ordered(V::fields(&snapshot.targets)),V::fields(targets),V::fields(&snapshot.volumes),view(old(s))),
+        decreases V::owned(&it).len(),
+    ))]
+    loop {
+        let Some((name, row)) = V::next_row(&mut it) else {
+            return Ok(());
+        };
+        receive(name, row, targets, &snapshot.volumes, s)?;
+    }
+}
+
+// Contradictions must be rejected even when a later query would evict the volume.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    output(out)==gathered(snapshots@,V::fields(targets),blank()),
+))]
+fn gather<V: Receipt>(
+    targets: &Table<V>,
+    snapshots: Vec<Snapshot<V>>,
+) -> Result<Snapshot<V>, V::Fault> {
+    let mut it = V::snapshots(snapshots);
+    let mut s = Snapshot {
+        targets: V::empty(),
+        volumes: V::empty(),
+    };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant gathered(V::left(&it),V::fields(targets),view(&s))==gathered(snapshots@,V::fields(targets),blank()),
+        decreases V::left(&it).len(),
+    ))]
+    loop {
+        let Some(snapshot) = V::next_snapshot(&mut it) else {
+            return Ok(s);
+        };
+        absorb(snapshot, targets, &mut s)?;
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -225,6 +500,66 @@ pub(crate) mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     type Rows = BTreeMap<String, Value>;
+    impl Receipt for Value {
+        type Rows = std::collections::btree_map::IntoIter<String, Self>;
+        type Snapshots = std::vec::IntoIter<Snapshot<Self>>;
+        // verus-boundary 520cd8f9dfb5de4998a1662d930a8d28a5e36ff0ec3dbd3f6b046855aac3d70f Create an empty native dependency map.
+        fn graph() -> Self::Graph {
+            Table::new()
+        }
+        // verus-boundary de0d57baf46b736963ea6838bd9d68e1dffc62c6de8228e2d8f2e6b7a692be16 Use serde_json to deserialize the original deps value as Vec<String> and box its error.
+        fn decode(&self) -> Result<Vec<String>> {
+            Ok(serde_json::from_value(self["deps"].clone())?)
+        }
+        // verus-boundary 1a5bccdce5a7c2bc24d7b3c08fbba5b43cbcefdf0457278ba18aeb3adca497f8 Insert the original dependency vector keyed by the native string clone.
+        fn link(g: &mut Self::Graph, k: &String, d: Vec<String>) {
+            g.insert(k.clone(), d);
+        }
+        // verus-boundary 73f273bbeaa4daeaea6540b90ed01eba98fc1b1a9cc291d45e5769157f46432c Borrow BTreeMap entries in native key order.
+        fn entries(m: &Table<Self>) -> RefRows<'_, Self> {
+            m.iter()
+        }
+        // verus-boundary 21d3e5459f2c2e91d8a5db2ac64050d4ebba48120e5c5b37b4203aec4d2474fb Advance the borrowed native map iterator by at most one entry.
+        fn entry<'a>(it: &mut RefRows<'a, Self>) -> Option<(&'a String, &'a Self)> {
+            it.next()
+        }
+        // verus-boundary 2bae80d184c9d1b659f78d09ab0295822f3e0a7298888b701a517f27a5b6ee6c Consume a BTreeMap in native key order without cloning its values.
+        fn consume(m: Table<Self>) -> Self::Rows {
+            m.into_iter()
+        }
+        // verus-boundary 45fc6b3f0603f1495b0eda385f6848c0e9cd961c91bf8ce38896642e57fee0cd Advance the owned map iterator by at most one row.
+        fn next_row(it: &mut Self::Rows) -> Option<(String, Self)> {
+            it.next()
+        }
+        // verus-boundary ae81d69dc0736d2c2adac1992948db6fd2f7df0cca47d141c88e82fd09cdc921 Consume the snapshot vector in its original order.
+        fn snapshots(xs: Vec<Snapshot<Self>>) -> Self::Snapshots {
+            xs.into_iter()
+        }
+        // verus-boundary 395b913c4ccb953ebdd71912468077cf868eca36c35cc6bee41d9d0efd1c00c7 Advance the native vector iterator by at most one snapshot.
+        fn next_snapshot(it: &mut Self::Snapshots) -> Option<Snapshot<Self>> {
+            it.next()
+        }
+        // verus-boundary cd49aab9e512280ddcc7d1138a060ded24dc6fded4b2e6d800b5f538297b78d4 Observe a BTreeMap row by its string key.
+        fn get<'a>(m: &'a Table<Self>, k: &String) -> Option<&'a Self> {
+            m.get(k)
+        }
+        // verus-boundary e51e44bacaeff0918fbb3aed868c845d4bfa60de356a7646fa2199a8b8108a91 Replace the native map value at the supplied owned key.
+        fn store(m: &mut Table<Self>, k: String, v: Self) {
+            m.insert(k, v);
+        }
+        // verus-boundary 3f8343899109fd00b244093c4d8a1a40e203a28e5f8d00d1bcfe24f134bc22cf Observe equality of two serde_json fields including array order.
+        fn same(&self, other: &Self, k: &str) -> bool {
+            self[k] == other[k]
+        }
+        // verus-boundary 2b5227c0fd91d2b27485d73382203fa2490760fe1229c1ba926c79406117b994 Borrow an array slice at the supplied serde_json field.
+        fn list(&self, k: &str) -> Option<&[Self]> {
+            self[k].as_array().map(Vec::as_slice)
+        }
+        // verus-boundary 73f045d1b8acc0d3aec56004b0947af317e9823eef5f924109ecb2d9c1ff1c2e Observe the serde_json string variant.
+        fn is_text(&self) -> bool {
+            self.is_string()
+        }
+    }
     impl Record for Value {
         type Fault = Box<dyn std::error::Error>;
         type Graph = Table<Vec<String>>;
@@ -289,58 +624,12 @@ pub(crate) mod runtime {
         if !commit_id(source.as_bytes()) {
             return Err("invalid legacy source".into());
         }
-        let mut graph = BTreeMap::new();
-        for (name, row) in &targets {
-            digest(row, "key")?;
-            let deps: Vec<String> = serde_json::from_value(row["deps"].clone())?;
-            graph.insert(name.clone(), deps);
-        }
+        let graph = target_graph(&targets)?;
         let order = dependency_order(&graph)?;
-        let mut rows = Rows::new();
-        let mut sizes = Volumes::new();
-        for snapshot in snapshots {
-            for (name, row) in snapshot.targets {
-                let Some(expected) = targets.get(&name) else {
-                    continue;
-                };
-                if !matches(
-                    digest(&row, "key")?.as_bytes(),
-                    digest(expected, "key")?.as_bytes(),
-                    row["deps"] == expected["deps"],
-                ) {
-                    continue;
-                }
-                let sha = digest(&row, "sha256")?;
-                if !row["paths"]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_string))
-                {
-                    return Err("missing legacy artifact paths".into());
-                }
-                if let Some(previous) = rows.get(&name) {
-                    if !consistent(
-                        sha.as_bytes(),
-                        digest(previous, "sha256")?.as_bytes(),
-                        row["paths"] == previous["paths"],
-                    ) {
-                        return Err("conflicting legacy payloads".into());
-                    }
-                }
-                let volume = digest(&row, "volume")?;
-                let size = *snapshot
-                    .volumes
-                    .get(volume)
-                    .ok_or("missing legacy volume")?;
-                if !(1..=1536 * 1024 * 1024).contains(&size)
-                    || sizes
-                        .insert(volume.to_owned(), size)
-                        .is_some_and(|old| old != size)
-                {
-                    return Err("invalid or conflicting volume size".into());
-                }
-                rows.insert(name, row);
-            }
-        }
+        let Snapshot {
+            targets: rows,
+            volumes: sizes,
+        } = gather(&targets, snapshots)?;
         let first = closure(&order, &graph, rows, &sizes)?;
         let mut confirmed = confirm(&first.volumes)?;
         confirmed.retain(|v, size| first.volumes.get(v) == Some(size));
@@ -468,6 +757,79 @@ pub(crate) mod runtime {
                 let r = select(request(v), |_| panic!("unexpected volume query"));
                 assert_eq!(r.unwrap_err().to_string(), msg);
             }
+        }
+
+        #[test]
+        fn source_graph_and_cycles_stop_before_receipt_parsing() {
+            let mut v = sample();
+            v["snapshots"][0]["targets"]["A"]["key"] = Value::Null;
+            v["targets"]["B"]["deps"] = json!(["X"]);
+            v["targets"]["A"]["deps"] = json!(["A"]);
+            let fail = |v| {
+                select(request(v), |_| panic!("confirmed bad graph"))
+                    .unwrap_err()
+                    .to_string()
+            };
+            assert_eq!(fail(v.clone()), "missing dependency: X");
+            v["targets"]["B"]["deps"] = json!([]);
+            assert_eq!(fail(v.clone()), "cycle in compiler dependencies");
+            v["targets"]["B"]["deps"] = json!(false);
+            assert!(fail(v.clone()).contains("expected a sequence"));
+            v["targets"]["A"]["key"] = Value::Null;
+            assert_eq!(fail(v.clone()), "invalid legacy key");
+            v["source"] = json!("A".repeat(40));
+            assert_eq!(fail(v), "invalid legacy source");
+        }
+        #[test]
+        fn matching_conflicts_precede_missing_volumes_and_remote_observation() {
+            let mut v = sample();
+            v["snapshots"][0]["targets"]["A"]["paths"] = json!(["first", "second"]);
+            let mut next = v["snapshots"][0].clone();
+            next["targets"]["A"]["volume"] = Value::Null;
+            v["snapshots"].as_array_mut().unwrap().push(next);
+            let fail = |v| {
+                select(request(v), |_| panic!("confirmed conflicting payloads"))
+                    .unwrap_err()
+                    .to_string()
+            };
+            for paths in [json!([]), Value::Null, json!(["p", 1])] {
+                v["snapshots"][1]["targets"]["A"]["paths"] = paths;
+                assert_eq!(fail(v.clone()), "missing legacy artifact paths");
+            }
+            v["snapshots"][1]["targets"]["A"]["paths"] = json!(["second", "first"]);
+            assert_eq!(fail(v.clone()), "conflicting legacy payloads");
+            v["snapshots"][1]["targets"]["A"]["paths"] = json!(["first", "second"]);
+            v["snapshots"][1]["targets"]["A"]["sha256"] = json!("e".repeat(64));
+            assert_eq!(fail(v.clone()), "conflicting legacy payloads");
+            v["snapshots"][1]["targets"]["A"]["deps"] = json!(["B"]);
+            v["snapshots"][1]["targets"]["B"]["key"] = json!("a".repeat(64));
+            v["snapshots"][1]["targets"]["B"]["sha256"] = Value::Null;
+            v["snapshots"][1]["targets"]["unknown"] = Value::Null;
+            assert_eq!(
+                local(v.clone()).unwrap()["targets"],
+                v["snapshots"][0]["targets"]
+            );
+        }
+        #[test]
+        fn volume_extent_includes_limit_and_rejects_inconsistent_duplicates() {
+            let mut v = sample();
+            let key = "c".repeat(64);
+            v["snapshots"][0]["volumes"][&key] = json!(1610612736u64);
+            v["confirmed"][&key] = json!(1610612736u64);
+            assert_eq!(local(v.clone()).unwrap()["volumes"], v["confirmed"]);
+            let mut next = v["snapshots"][0].clone();
+            next["targets"]["A"]["offset"] = json!(1);
+            v["snapshots"].as_array_mut().unwrap().push(next);
+            assert_eq!(local(v.clone()).unwrap()["targets"]["A"]["offset"], 1);
+            for size in [0u64, 1, 1610612737] {
+                v["snapshots"][1]["volumes"][&key] = json!(size);
+                assert_eq!(
+                    local(v.clone()).unwrap_err().to_string(),
+                    "invalid or conflicting volume size"
+                );
+            }
+            v["snapshots"][1]["volumes"] = json!({});
+            assert_eq!(local(v).unwrap_err().to_string(), "missing legacy volume");
         }
     }
 }
