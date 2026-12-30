@@ -483,7 +483,7 @@ pub mod runtime {
 
     #[cfg(verus_keep_ghost)]
     verus! {
-    spec fn result_for(g:Edges,out:ScheduleResult<Vec<Names>>)->bool {
+    pub(crate) closed spec fn result_for(g:Edges,out:ScheduleResult<Vec<Names>>)->bool {
         if !valid(g,g.dom()) {out == Err::<Vec<Names>,&str>("unknown compiler dependency")}
         else {
             match out {
@@ -508,8 +508,12 @@ pub mod runtime {
     }
     }
 
-    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures result_for(graph.deep_view(),out)))]
-    fn fronts<T: ScheduleOps>(graph: &Graph) -> ScheduleResult<Vec<Names>> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+        result_for(graph.deep_view(),out),
+        out matches Ok(levels) ==> forall|i:int| 0<=i<levels.len() ==>
+            (#[trigger] levels@[i]).deep_view().subset_of(graph.deep_view().dom()),
+    ))]
+    pub(crate) fn fronts<T: ScheduleOps>(graph: &Graph) -> ScheduleResult<Vec<Names>> {
         let (mut counts, children, mut ready) = index::<T>(graph)?;
         let mut levels: Vec<Names> = Vec::new();
         let mut visited: usize = 0;
@@ -601,7 +605,14 @@ pub mod runtime {
             return Err("cyclic compiler schedule");
         }
         #[cfg(verus_keep_ghost)]
-        proof! {vstd::set_lib::lemma_subset_equality(done(levels.deep_view()),graph.deep_view().dom());}
+        proof! {
+            vstd::set_lib::lemma_subset_equality(done(levels.deep_view()),graph.deep_view().dom());
+            assert forall|i:int| 0<=i<levels.len() implies
+                (#[trigger] levels@[i]).deep_view().subset_of(graph.deep_view().dom()) by {
+                prefix(graph.deep_view(),levels.deep_view(),i);
+                assert(levels.deep_view()[i]==levels@[i].deep_view());
+            }
+        }
         Ok(levels)
     }
 
