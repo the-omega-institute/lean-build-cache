@@ -1,5 +1,6 @@
 //! Select the first compatible verification Release in GitHub's publication order.
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary a0000e95cc9608ce5a7d61a8869d97466af1f58ec79da3255f1e1790803a40fc Embed the original observer input using the Rust include_str! macro.
 fn observer_script() -> &'static str {
     include_str!("../sparse_observer.py")
 }
@@ -41,6 +42,138 @@ fn prepare_route(
     }
 }
 
+#[cfg_attr(not(verus_keep_ghost), derive(serde::Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(tag = "kind", rename_all = "snake_case"))]
+enum Observation {
+    Source {
+        scope: String,
+        commit: String,
+    },
+    Candidate {
+        schema: String,
+        scope: String,
+        producer: String,
+    },
+    Observed {
+        verified: bool,
+        expected: String,
+        actual: String,
+    },
+    Manifest {
+        producer: String,
+        digest: String,
+    },
+    InstallInputs {
+        schema: String,
+        verified: bool,
+        expected: String,
+        actual: String,
+        native: bool,
+        sparse: bool,
+    },
+    Sparse {
+        installed: bool,
+    },
+    End,
+    Result {
+        code: u8,
+        receipt: String,
+    },
+}
+
+const STOPPED: &str = "verification observer stopped before completing its request";
+#[cfg(verus_keep_ghost)]
+verus! {
+// Reading a non-empty sequence models one finite observer exchange. Blocking
+// and the lifetime of the external process are outside the protocol proof.
+type Lines<E>=Seq<Result<String,E>>;
+trait Input {
+    type Error;
+    spec fn remaining(&self)->Lines<Self::Error>;
+    spec fn message(s:Seq<char>)->Self::Error;
+    spec fn decoded(s:Seq<char>)->Result<Observation,Self::Error>;
+    fn error(message:&'static str)->(e:Self::Error) ensures e==Self::message(message@);
+    fn line(&mut self,buf:&mut String)->(r:Result<usize,Self::Error>)
+        requires old(buf)@.len()==0,
+        ensures final(self).remaining()==tail(old(self).remaining()),
+            if old(self).remaining().len()==0{r==Ok(0usize)}
+            else{match old(self).remaining()[0]{
+                Err(e)=>r==Err(e),
+                Ok(s)=>r matches Ok(n) && n>0 && *final(buf)==s,
+            }};
+    fn parse(s:&str)->(r:Result<Observation,Self::Error>) ensures r==Self::decoded(s@);
+}
+spec fn tail<E>(xs:Lines<E>)->Lines<E>{
+    if xs.len()==0{xs}else{xs.drop_first()}
+}
+spec fn incoming<I:Input>(xs:Lines<I::Error>)->Result<Observation,I::Error>{
+    if xs.len()==0 {Err(I::message(STOPPED@))}
+    else{match xs[0]{Err(e)=>Err(e),Ok(s)=>I::decoded(s@)}}
+}
+trait Output<E> {
+    type State;
+    spec fn state(&self)->Self::State;
+    spec fn written(s:Self::State,command:Seq<char>)->(Self::State,Result<(),E>);
+    spec fn flushed(s:Self::State)->(Self::State,Result<(),E>);
+    fn send(&mut self,command:&str)->(r:Result<(),E>)
+        ensures (final(self).state(),r)==Self::written(old(self).state(),command@);
+    fn sync(&mut self)->(r:Result<(),E>)
+        ensures (final(self).state(),r)==Self::flushed(old(self).state());
+}
+spec fn response<E,O:Output<E>>(s:O::State,command:Seq<char>)->(O::State,Result<(),E>){
+    let (after,r)=O::written(s,command);
+    match r{Err(e)=>(after,Err(e)),Ok(())=>O::flushed(after)}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Input {
+    type Error;
+    fn error(message: &'static str) -> Self::Error;
+    fn line(&mut self, buf: &mut String) -> Result<usize, Self::Error>;
+    fn parse(s: &str) -> Result<Observation, Self::Error>;
+}
+#[cfg(not(verus_keep_ghost))]
+trait Output<E> {
+    fn send(&mut self, command: &str) -> Result<(), E>;
+    fn sync(&mut self) -> Result<(), E>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==incoming::<I>(old(input).remaining()),
+    final(input).remaining()==tail(old(input).remaining()),
+    out.is_ok() ==> final(input).remaining().len()<old(input).remaining().len(),
+))]
+fn read<I: Input>(input: &mut I) -> Result<Observation, I::Error> {
+    let mut line = String::new();
+    if input.line(&mut line)? == 0 {
+        return Err(I::error(STOPPED));
+    }
+    I::parse(line.as_str())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (final(output).state(),out)==response::<E,O>(old(output).state(),command@),
+))]
+fn respond<E, O: Output<E>>(output: &mut O, command: &str) -> Result<(), E> {
+    output.send(command)?;
+    output.sync()?;
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    final(input).remaining()==tail(old(input).remaining()),
+    out==match incoming::<I>(old(input).remaining()){
+        Err(e)=>Err(e),
+        Ok(Observation::Result{code,receipt})=>Ok((code,receipt)),
+        _=>Err(I::message("expected the verification operation receipt"@)),
+    },
+))]
+fn result<I: Input>(input: &mut I) -> Result<(u8, String), I::Error> {
+    match read(input)? {
+        Observation::Result { code, receipt } => Ok((code, receipt)),
+        _ => Err(I::error("expected the verification operation receipt")),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{
     check_marker, install, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
@@ -51,7 +184,7 @@ mod runtime {
     use crate::publication_policy::{
         accept_verification_base, inspect_compatible_base, inspect_sparse_base,
     };
-    use serde::Deserialize;
+
     use serde_json::json;
     use std::error::Error;
     use std::ffi::OsString;
@@ -62,57 +195,31 @@ mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-    #[derive(Deserialize)]
-    #[serde(tag = "kind", rename_all = "snake_case")]
-    enum Observation {
-        Source {
-            scope: String,
-            commit: String,
-        },
-        Candidate {
-            schema: String,
-            scope: String,
-            producer: String,
-        },
-        Observed {
-            verified: bool,
-            expected: String,
-            actual: String,
-        },
-        Manifest {
-            producer: String,
-            digest: String,
-        },
-        InstallInputs {
-            schema: String,
-            verified: bool,
-            expected: String,
-            actual: String,
-            native: bool,
-            sparse: bool,
-        },
-        Sparse {
-            installed: bool,
-        },
-        End,
-        Result {
-            code: u8,
-            receipt: String,
-        },
-    }
-
-    fn read(input: &mut impl BufRead) -> Result<Observation> {
-        let mut line = String::new();
-        if input.read_line(&mut line)? == 0 {
-            return Err("verification observer stopped before completing its request".into());
+    use super::{Input, Observation, Output, read, respond, result};
+    impl<I: BufRead> Input for I {
+        type Error = Box<dyn Error>;
+        // verus-boundary 1bc6a257f94b6d766ac17cc6dfd00d3adf49749a30cbdf56ac6dc73fdf1499e5 Convert a static message to the native boxed error.
+        fn error(message: &'static str) -> Self::Error {
+            message.into()
         }
-        Ok(serde_json::from_str(&line)?)
+        // verus-boundary 37c936a7db0fb68e4363654ad773dd1df700e4ae38119fbcf71f3a33f481d006 Observe BufRead::read_line and propagate its native IO error.
+        fn line(&mut self, buf: &mut String) -> Result<usize> {
+            Ok(self.read_line(buf)?)
+        }
+        // verus-boundary ff9429a2da3c98d3d43bd4b011ac9854c86dd33229c9c414075d4ca1967e86ce Observe serde_json's tagged observation decoding and original error.
+        fn parse(s: &str) -> Result<Observation> {
+            Ok(serde_json::from_str(s)?)
+        }
     }
-
-    fn respond(output: &mut impl Write, command: &str) -> Result<()> {
-        writeln!(output, "{command}")?;
-        output.flush()?;
-        Ok(())
+    impl<O: Write> Output<Box<dyn Error>> for O {
+        // verus-boundary b5db888de45adc4c4bc5f112d21214cb9053c7af8fc8fb502ed5c996a712f795 Write the command and LF using the standard writer and return its IO result.
+        fn send(&mut self, command: &str) -> Result<()> {
+            Ok(writeln!(self, "{command}")?)
+        }
+        // verus-boundary 5c97eb711a72d397849e83b06f334e022a621bffe173a91b3410629523fb6894 Observe the writer's flush result.
+        fn sync(&mut self) -> Result<()> {
+            Ok(self.flush()?)
+        }
     }
 
     fn select(
@@ -249,13 +356,6 @@ mod runtime {
             respond(output, "full")?;
         }
         result(input)
-    }
-
-    fn result(input: &mut impl BufRead) -> Result<(u8, String)> {
-        match read(input)? {
-            Observation::Result { code, receipt } => Ok((code, receipt)),
-            _ => Err("expected the verification operation receipt".into()),
-        }
     }
 
     fn observe(
@@ -569,6 +669,93 @@ mod runtime {
         use super::{Result, select};
         use serde_json::{Value, json};
 
+        #[test]
+        fn observer_read_propagates_io_json_and_eof_before_receipt() {
+            let mut empty = &b""[..];
+            assert_eq!(
+                super::result(&mut empty).unwrap_err().to_string(),
+                crate::sparse_base::STOPPED
+            );
+            let mut invalid = &b"\xff\n"[..];
+            let err = super::result(&mut invalid).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+            let mut malformed = &b"{!\n{\"kind\":\"result\",\"code\":2,\"receipt\":\"later\"}"[..];
+            assert!(
+                super::result(&mut malformed)
+                    .unwrap_err()
+                    .is::<serde_json::Error>()
+            );
+            assert_eq!(
+                super::result(&mut malformed).unwrap(),
+                (2, "later".to_string())
+            );
+            let mut other = &b"{\"kind\":\"end\"}\n"[..];
+            assert_eq!(
+                super::result(&mut other).unwrap_err().to_string(),
+                "expected the verification operation receipt"
+            );
+        }
+        #[derive(Default)]
+        struct Replies {
+            bytes: Vec<u8>,
+            flushes: usize,
+            fail_write: bool,
+            fail_flush: bool,
+        }
+        impl std::io::Write for Replies {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self.fail_write {
+                    return Err(std::io::Error::other("write failed"));
+                }
+                self.bytes.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                if self.fail_flush {
+                    return Err(std::io::Error::other("flush failed"));
+                }
+                Ok(())
+            }
+        }
+        #[test]
+        fn observer_flushes_each_command_and_stops_before_reading_after_failure() {
+            let next = b"{\"kind\":\"result\",\"code\":0,\"receipt\":\"done\"}\n";
+            for fail_write in [true, false] {
+                let mut stream=b"{\"kind\":\"source\",\"scope\":\"a\",\"commit\":\"head\"}\n{\"kind\":\"end\"}\n".to_vec();
+                stream.extend_from_slice(next);
+                let mut input = stream.as_slice();
+                let mut replies = Replies {
+                    fail_write,
+                    fail_flush: true,
+                    ..Replies::default()
+                };
+                let err = select(&mut input, &mut replies, false, false).unwrap_err();
+                assert_eq!(input, next);
+                assert_eq!(
+                    err.to_string(),
+                    if fail_write {
+                        "write failed"
+                    } else {
+                        "flush failed"
+                    }
+                );
+                assert_eq!(replies.flushes, usize::from(!fail_write));
+                assert_eq!(
+                    replies.bytes.as_slice(),
+                    if fail_write { &b""[..] } else { &b"miss\n"[..] }
+                );
+            }
+            let mut replies = Replies::default();
+            for cmd in ["inspect", "next", "miss"] {
+                super::respond(&mut replies, cmd).unwrap();
+            }
+            assert_eq!(replies.flushes, 3);
+            assert_eq!(replies.bytes, b"inspect\nnext\nmiss\n");
+        }
         #[test]
         fn marker_must_match_the_workspace_schema_and_checkout() {
             for (configured, schema, target, code) in [
