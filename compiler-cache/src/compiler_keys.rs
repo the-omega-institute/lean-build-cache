@@ -2145,6 +2145,19 @@ pub mod runtime {
     type ReportPairs<'a>=Seq<(&'a String,&'a String)>;
     type InputPairs<'a,V>=Seq<(&'a String,&'a V)>;
     trait ScopeData:KeyData{
+        spec fn header(subset:Option<Vec<&String>>,roots:Set<Name>,wanted:Set<Name>,selected:Map<Name,Name>)->Self;
+        spec fn reported_json(rows:Map<Name,Name>)->Self;
+        spec fn encoded_rows(rows:Map<Name,Self>)->Self;
+        spec fn projection(rows:Map<Name,Self>,selected:Map<Name,Name>,utilities:Map<Name,Self>)->Self;
+        spec fn sorted_json(names:Set<Name>)->Self;
+        spec fn scope_value(roots:Option<Roots>)->Self;
+        fn header_json(subset:&Option<Vec<&String>>,roots:&Roots,wanted:&Roots,selected:&Reported)->(r:Self) ensures r==Self::header(*subset,roots.deep_view(),wanted.deep_view(),selected.deep_view());
+        fn reports_json(reported:&Reported)->(r:Self) ensures r==Self::reported_json(reported.deep_view());
+        fn rows_json(rows:&RowMap<Self>)->(r:Self) ensures r==Self::encoded_rows(Self::by_name(rows));
+        fn projection_json(rows:&RowMap<Self>,selected:&Reported,utilities:&RowMap<Self>)->(r:Self) ensures r==Self::projection(Self::by_name(rows),selected.deep_view(),Self::by_name(utilities));
+        fn support_json(supporting:&Roots,wanted:&Roots)->(r:Self) ensures r==Self::sorted_json(supporting.deep_view().difference(wanted.deep_view()));
+        fn wanted_json(wanted:&Roots)->(r:Self) ensures r==Self::sorted_json(wanted.deep_view());
+        fn scope_json(roots:&Option<Roots>)->(r:Self) ensures r==Self::scope_value(*roots);
         spec fn by_name(rows:&RowMap<Self>)->Map<Name,Self>;
         spec fn put(&self,key:Name,value:Self)->Self;
         spec fn null_value()->Self;
@@ -2214,6 +2227,22 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     trait ScopeData: KeyData {
+        fn header_json(
+            subset: &Option<Vec<&String>>,
+            roots: &Roots,
+            wanted: &Roots,
+            selected: &Reported,
+        ) -> Self;
+        fn reports_json(reported: &Reported) -> Self;
+        fn rows_json(rows: &RowMap<Self>) -> Self;
+        fn projection_json(
+            rows: &RowMap<Self>,
+            selected: &Reported,
+            utilities: &RowMap<Self>,
+        ) -> Self;
+        fn support_json(supporting: &Roots, wanted: &Roots) -> Self;
+        fn wanted_json(wanted: &Roots) -> Self;
+        fn scope_json(roots: &Option<Roots>) -> Self;
         fn edit_row<'a>(rows: &'a mut RowMap<Self>, name: &String) -> Option<&'a mut Self>;
         fn place_row(rows: &mut RowMap<Self>, name: &String, row: Self) -> ();
         fn extend_support(support: &mut Roots, names: Vec<String>) -> ();
@@ -2253,6 +2282,43 @@ pub mod runtime {
     }
     #[cfg(not(verus_keep_ghost))]
     impl ScopeData for Value {
+        // verus-boundary 81f468d3500b9ffe4c3f5b221dddd78136a44b811ddeff74e652e65e847eaf67 Encode the original four initial scope fields before the workspace read.
+        fn header_json(
+            subset: &Option<Vec<&String>>,
+            roots: &Roots,
+            wanted: &Roots,
+            selected: &Reported,
+        ) -> Self {
+            json!({"subset":subset,"roots":roots,"wanted":wanted,"selected":selected})
+        }
+        // verus-boundary 9fca194e6301980f957e836a7136ff2a5ab004fa24395282f9b8c152698a5768 Serialize the supplied native ordered report path map.
+        fn reports_json(reported: &Reported) -> Self {
+            json!(reported)
+        }
+        // verus-boundary 1be20456fb17bc28ef992b42616bde14f95fd8d348088aa9f5329fadb13029da Serialize the supplied native ordered JSON row map.
+        fn rows_json(rows: &RowMap<Self>) -> Self {
+            json!(rows)
+        }
+        // verus-boundary 8128e6149dfb8e7b386fbc8a330cd730f28a45af5e35ea74547c82a058e38a9c Encode the three original project_reports request fields.
+        fn projection_json(
+            rows: &RowMap<Self>,
+            selected: &Reported,
+            utilities: &RowMap<Self>,
+        ) -> Self {
+            json!({"targets":rows,"selected":selected,"utilities":utilities})
+        }
+        // verus-boundary 6dadc8aeaa542ac49cdbdd2dee1b8f1cc39ba30438279934633f45173b829578 Serialize native ordered set difference as the original sorted JSON array.
+        fn support_json(supporting: &Roots, wanted: &Roots) -> Self {
+            json!(supporting.difference(wanted).collect::<Vec<_>>())
+        }
+        // verus-boundary 2342574a2b71fe6ff23d758861a58105998d6bf23d4e31516066001c127e89ac Serialize the supplied native ordered set.
+        fn wanted_json(wanted: &Roots) -> Self {
+            json!(wanted)
+        }
+        // verus-boundary 927b3a5475cfc2ba1f08ae1289d8763ed1fde6a9d14654a9c17d44d782317603 Serialize the supplied optional ordered set without changing absence.
+        fn scope_json(roots: &Option<Roots>) -> Self {
+            json!(roots)
+        }
         // verus-boundary db40067dc90d97e4348ebfa9bd7d9842d64c9fd3982fb7ed215c5c29f9a41855 Borrow the native compiler row for the given name with its in-place update.
         fn edit_row<'a>(rows: &'a mut RowMap<Self>, name: &String) -> Option<&'a mut Self> {
             rows.get_mut(name)
@@ -3080,21 +3146,237 @@ pub mod runtime {
             }
         }
     }
-    #[cfg(not(verus_keep_ghost))]
-    fn resolve_scope(mut req: Scope<Value>, checkout: bool) -> Result<Value> {
-        let reported = req.reported.unwrap_or_default();
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn scope_fields<V:ScopeData>(base:V,selection:&Selection,rows:Map<Name,V>,projected:V,supporting:Set<Name>)->V{
+        base.put("supporting"@,V::sorted_json(supporting.difference(selection.wanted.deep_view())))
+            .put("targets"@,V::encoded_rows(rows))
+            .put("scope_roots"@,V::scope_value(selection.scope_roots))
+            .put("wanted"@,V::sorted_json(selection.wanted.deep_view()))
+            .put("selected"@,V::reported_json(selection.selected.deep_view()))
+            .put("empty_projections"@,*projected.at("empty_projections"@))
+    }
+    spec fn projection_result<V:ScopeData>(base:V,graph:&V::Graph,rows:&RowMap<V>,reported:&Reported,selection:&Selection,
+                                utilities:&RowMap<V>,prior:ReportLog<V>,end:ReportLog<V>,out:KeyResult<V,V>)->bool{
+        let req=V::projection(V::by_name(rows),selection.selected.deep_view(),V::by_name(utilities));
+        (out.is_err() && end==prior.push(ReportStep::Project(req,out))) ||
+        (exists|value:V| end==#[trigger] prior.push(ReportStep::Project(req,Ok(value))) &&
+            projection_rows(base,graph.imports(),selection,
+                merge_rows(V::report_pairs(reported),selection.selected.deep_view(),(V::by_name(rows),value,Set::empty())),out))
+    }
+    spec fn support_closure(g:Imports,start:Set<Name>)->Set<Name>{
+        choose|xs:Set<Name>| #[trigger] covers(g,start,xs) && minimal(g,start,xs)
+    }
+    proof fn closed_projection<V:ScopeData>(base:V,g:Imports,s:&Selection,m:MergeState<V>,needed:Set<Name>)
+        requires covers(g,m.2.intersect(g.dom()),needed),minimal(g,m.2.intersect(g.dom()),needed),
+        ensures projection_rows(base,g,s,Ok(m),Ok(scope_fields(base,s,m.0,m.1,needed))),
+    {
+        let start=m.2.intersect(g.dom());
+        assert(exists|xs:Set<Name>| #[trigger] covers(g,start,xs) && minimal(g,start,xs));
+        let closure=support_closure(g,start);
+        assert(covers(g,start,closure) && minimal(g,start,closure));
+        vstd::assert_sets_equal!(closure,needed);
+    }
+    spec fn projection_rows<V:ScopeData>(base:V,g:Imports,selection:&Selection,rows:KeyResult<V,MergeState<V>>,out:KeyResult<V,V>)->bool{
+        match rows{
+            Err(e)=>out==Err(e),
+            Ok(m)=>{
+                let start=m.2.intersect(g.dom());
+                let needed=support_closure(g,start);
+                covers(g,start,needed) && minimal(g,start,needed) &&
+                   out==Ok(scope_fields(base,selection,m.0,m.1,needed))
+            },
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires all_known(graph.imports()),
+        ensures projection_result(output,graph,&rows,reported,selection,utilities,old(io).steps(),final(io).steps(),out),
+    ))]
+    fn project_scope<V: ScopeData, P: ReportReader<V>>(
+        output: V,
+        graph: &V::Graph,
+        rows: RowMap<V>,
+        reported: &Reported,
+        selection: &Selection,
+        utilities: &RowMap<V>,
+        io: &mut P,
+    ) -> KeyResult<V, V> {
+        let projected = io.project(V::projection_json(&rows, &selection.selected, utilities))?;
+        #[cfg(verus_keep_ghost)]
+        let orig: Ghost<(V, RowMap<V>, V)> = verus_exec_expr!(Ghost((output, rows, projected)));
+        let Merged {
+            rows,
+            mut projected,
+            support,
+        } = merge_reports(rows, projected, reported, &selection.selected)?;
+        #[cfg(verus_keep_ghost)]
+        let merged_view: Ghost<MergeState<V>> =
+            verus_exec_expr!(Ghost((V::by_name(&rows), projected, support.deep_view())));
+        #[cfg(verus_keep_ghost)]
+        proof! {
+          assert(merge_rows(V::report_pairs(reported),selection.selected.deep_view(),(V::by_name(&orig@.1),orig@.2,Set::empty()))==Ok(merged_view@));
+          let req=V::projection(V::by_name(&orig@.1),selection.selected.deep_view(),V::by_name(utilities));
+          assert(io.steps()==old(io).steps().push(ReportStep::Project(req,Ok(orig@.2))));
+        }
+        let supporting = import_closure(graph, &support);
+        #[cfg(verus_keep_ghost)]
+        let expected: Ghost<V> = verus_exec_expr!(Ghost(scope_fields(
+            output,
+            selection,
+            V::by_name(&rows),
+            projected,
+            supporting.deep_view()
+        )));
+        let mut output = output;
+        *output.edit_json("supporting") = V::support_json(&supporting, &selection.wanted);
+        *output.edit_json("targets") = V::rows_json(&rows);
+        *output.edit_json("scope_roots") = V::scope_json(&selection.scope_roots);
+        *output.edit_json("wanted") = V::wanted_json(&selection.wanted);
+        *output.edit_json("selected") = V::reports_json(&selection.selected);
+        *output.edit_json("empty_projections") = projected.take_json("empty_projections");
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(output==expected@);
+            let start=merged_view@.2.intersect(graph.imports().dom());
+            assert(covers(graph.imports(),start,supporting.deep_view()));
+            assert(minimal(graph.imports(),start,supporting.deep_view()));
+            assert(output==scope_fields(orig@.0,selection,merged_view@.0,merged_view@.1,supporting.deep_view()));
+            closed_projection(orig@.0,graph.imports(),selection,merged_view@,supporting.deep_view());
+            assert(projection_result(orig@.0,graph,&orig@.1,reported,selection,utilities,old(io).steps(),io.steps(),Ok(output)));
+        }
+        Ok(output)
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn after_inputs<V:ScopeData>(base:V,graph:&V::Graph,rows:&RowMap<V>,reported:&Reported,roots:&Roots,initial:Selection,
+            inputs:UtilityInputs<V>,checkout:bool,restore:bool,prior:ReportLog<V>,end:ReportLog<V>,out:KeyResult<V,V>)->bool{
+        if initial.selected@.len()!=0 && inputs.utilities.is_none() && !inputs.failed{
+            end==prior && out==Ok(base)
+        }else{
+            exists|utilities:RowMap<V>,result:KeyResult<V,Selection>|
+                #[trigger] selection_result::<V>(graph,reported,roots,&inputs.scopes,initial,&utilities,inputs.failed,restore,result)
+                && (match inputs.utilities{Some(rows)=>utilities==rows,None=>utilities@==Map::empty()})
+                && match result{
+                    Err(e)=>end==prior && out==Err(e),
+                    Ok(s)=>{
+                        let header=if checkout{base.put("reported"@,V::reported_json(reported.deep_view())).put("utilities"@,V::encoded_rows(V::by_name(&utilities)))}else{base};
+                        projection_result(header,graph,rows,reported,&s,&utilities,prior,end,out)
+                    },
+                }
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires all_known(graph.imports()),roots.deep_view().subset_of(reported.deep_view().dom()),
+        ensures after_inputs(base,graph,&rows,reported,roots,initial,inputs,checkout,restore,old(io).steps(),final(io).steps(),out),
+    ))]
+    fn finish_scope<V: ScopeData, P: ReportReader<V>>(
+        base: V,
+        graph: &V::Graph,
+        rows: RowMap<V>,
+        reported: &Reported,
+        roots: &Roots,
+        initial: Selection,
+        inputs: UtilityInputs<V>,
+        checkout: bool,
+        restore: bool,
+        io: &mut P,
+    ) -> KeyResult<V, V> {
+        // Resolve the parser scope before any claim or utility references expand it.
+        if V::report_count(&initial.selected) != 0 && inputs.utilities.is_none() && !inputs.failed {
+            return Ok(base);
+        }
+        let utilities = match inputs.utilities {
+            Some(xs) => xs,
+            None => RowMap::new(),
+        };
+        let mut output = base;
+        if checkout {
+            *output.edit_json("reported") = V::reports_json(reported);
+            *output.edit_json("utilities") = V::rows_json(&utilities);
+        }
+        let selection = check_selection(
+            graph,
+            reported,
+            roots,
+            &inputs.scopes,
+            initial,
+            &utilities,
+            inputs.failed,
+            restore,
+        )?;
+        project_scope(output, graph, rows, reported, &selection, &utilities, io)
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn parser_subset<V:ScopeData>(selected:&Reported,requested:bool,subset:Option<Vec<&String>>)->bool{
+        match subset{
+            Some(xs)=>requested && 0<subset_chars(V::report_pairs(selected),0)<64000 &&
+                xs@==V::report_pairs(selected).map_values(|p:(&String,&String)|p.0),
+            None=>!requested || subset_chars(V::report_pairs(selected),0)==0 || subset_chars(V::report_pairs(selected),0)>=64000,
+        }
+    }
+    spec fn initial_result<V:ScopeData>(req:Scope<V>,reported:&Reported,graph:&V::Graph,wanted:Roots,checkout:bool,
+                reads:UtilityLog<V>,read_end:UtilityLog<V>,prior:ReportLog<V>,end:ReportLog<V>,out:KeyResult<V,V>)->bool{
+        let initial=UtilityInputs{scopes:req.scope_inputs,utilities:req.utilities,failed:req.utility_error};
+        exists|selected:Reported,roots:Roots,subset:Option<Vec<&String>>,inputs:KeyResult<V,UtilityInputs<V>>|{
+            let header=#[trigger] V::header(subset,roots.deep_view(),wanted.deep_view(),selected.deep_view());
+            &&& selected.deep_view()==chosen_rows(V::report_pairs(reported),wanted.deep_view(),Map::empty())
+            &&& roots.deep_view()==match req.requested{None=>Set::empty(),Some(names)=>names.deep_view().intersect(selected.deep_view().dom())}
+            &&& parser_subset::<V>(&selected,req.requested.is_some(),subset)
+            &&& #[trigger] workspace_result(checkout,selected@.len() as usize,subset,initial,req.restore_only,reads,read_end,inputs)
+            &&& match inputs{
+                Err(e)=>prior==end && out==Err(e),
+                Ok(data)=>after_inputs(header,graph,&req.targets,reported,&roots,Selection{wanted,selected,scope_roots:req.scope_roots},
+                    data,checkout,req.restore_only,prior,end,out),
+            }
+        }
+    }
+    spec fn resolved<V:ScopeData>(req:Scope<V>,checkout:bool,reads:UtilityLog<V>,read_end:UtilityLog<V>,prior:ReportLog<V>,end:ReportLog<V>,out:KeyResult<V,V>)->bool{
+        match report_graph_rows(V::input_pairs(&req.targets),Map::empty()){
+            Err(e)=>prior==end && reads==read_end && out==Err(e),
+            Ok(g)=>exists|graph:V::Graph,reported:Reported,result:KeyResult<V,Roots>|
+                graph.imports()==g && (match req.reported{None=>reported.deep_view()==Map::empty() && reported@==Map::empty(),Some(m)=>reported==m})
+                && #[trigger] reached::<V>(&graph,&reported,&req.requested,result) &&
+                match result{
+                    Err(e)=>prior==end && reads==read_end && out==Err(e),
+                    Ok(wanted)=>initial_result(req,&reported,&graph,wanted,checkout,reads,read_end,prior,end,out),
+                },
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        resolved(req,checkout,old(workspace).log(),final(workspace).log(),old(io).steps(),final(io).steps(),out),
+    ))]
+    fn resolve_scope<V: ScopeData, W: Workspace<V>, P: ReportReader<V>>(
+        req: Scope<V>,
+        checkout: bool,
+        workspace: &mut W,
+        io: &mut P,
+    ) -> KeyResult<V, V> {
+        let reported = match req.reported {
+            Some(m) => m,
+            None => V::empty_reports(),
+        };
         let graph = report_graph(&req.targets)?;
-        let wanted = wanted_reports::<Value>(&graph, &reported, &req.requested)?;
-        let selected = select_reports::<Value>(&reported, &wanted);
+        let wanted = wanted_reports::<V>(&graph, &reported, &req.requested)?;
+        let selected = select_reports::<V>(&reported, &wanted);
         let roots = match &req.requested {
-            Some(names) => selected_roots::<Value>(names, &selected),
+            Some(names) => selected_roots::<V>(names, &selected),
             None => Roots::new(),
         };
-        let subset = report_subset::<Value>(&selected, req.requested.is_some());
-        let mut output = json!({"subset":subset,"roots":roots,"wanted":wanted,"selected":selected});
-        let inputs = workspace_inputs(
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            if req.requested.is_none(){vstd::assert_sets_equal!(roots.deep_view(),Set::<Name>::empty());}
+            assert(roots.deep_view()==match req.requested{None=>Set::empty(),Some(names)=>names.deep_view().intersect(selected.deep_view().dom())});
+        }
+        let subset = report_subset::<V>(&selected, req.requested.is_some());
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(parser_subset::<V>(&selected,req.requested.is_some(),subset));}
+        let output = V::header_json(&subset, &roots, &wanted, &selected);
+        let read = workspace_inputs(
             checkout,
-            selected.len(),
+            V::report_count(&selected),
             subset,
             UtilityInputs {
                 scopes: req.scope_inputs,
@@ -3102,54 +3384,31 @@ pub mod runtime {
                 failed: req.utility_error,
             },
             req.restore_only,
-            &mut Native,
-        )?;
-        req.scope_inputs = inputs.scopes;
-        req.utilities = inputs.utilities;
-        req.utility_error = inputs.failed;
-        // Resolve the parser scope before any claim or utility references expand it.
-        if !selected.is_empty() && req.utilities.is_none() && !req.utility_error {
-            return Ok(output);
+            workspace,
+        );
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let init=UtilityInputs{scopes:req.scope_inputs,utilities:req.utilities,failed:req.utility_error};
+            assert(workspace_result(checkout,selected@.len() as usize,subset,init,req.restore_only,old(workspace).log(),workspace.log(),read));
+            assert(output==V::header(subset,roots.deep_view(),wanted.deep_view(),selected.deep_view()));
         }
-        let utilities = req.utilities.unwrap_or_default();
-        if checkout {
-            output["reported"] = json!(reported);
-            output["utilities"] = json!(utilities);
-        }
-        let Selection {
-            wanted,
-            selected,
-            scope_roots,
-        } = check_selection(
+        let inputs = read?;
+        finish_scope(
+            output,
             &graph,
+            req.targets,
             &reported,
             &roots,
-            &req.scope_inputs,
             Selection {
                 wanted,
                 selected,
                 scope_roots: req.scope_roots,
             },
-            &utilities,
-            req.utility_error,
+            inputs,
+            checkout,
             req.restore_only,
-        )?;
-        let rows = req.targets;
-        let projected =
-            project_reports(json!({"targets":rows,"selected":selected,"utilities":utilities}))?;
-        let Merged {
-            rows,
-            mut projected,
-            support,
-        } = merge_reports(rows, projected, &reported, &selected)?;
-        let supporting = import_closure(&graph, &support);
-        output["supporting"] = json!(supporting.difference(&wanted).collect::<Vec<_>>());
-        output["targets"] = json!(rows);
-        output["scope_roots"] = json!(scope_roots);
-        output["wanted"] = json!(wanted);
-        output["selected"] = json!(selected);
-        output["empty_projections"] = projected["empty_projections"].take();
-        Ok(output)
+            io,
+        )
     }
 
     type Reported = BTreeMap<String, String>;
@@ -3251,9 +3510,9 @@ pub mod runtime {
         fn modules(&mut self) -> Result<Option<Reported>> {
             crate::report_selection::runtime::modules()
         }
-        // verus-boundary 2cb4620f2e41e74136b5bc956abc032f672b219bb7b0ca504455de7f666d4b7b Forward the supplied scope and checkout flag to resolve_scope, a separate proof obligation.
+        // verus-boundary cd67b48d3996817f9a55fe6888ecdc0cdd2c7552352bb64030ffbcaa571139cf Forward the original request and checkout flag to resolve_scope with native workspace and projection readers.
         fn resolve(&mut self, req: Scope<Value>, checkout: bool) -> Result<Value> {
-            resolve_scope(req, checkout)
+            resolve_scope(req, checkout, self, &mut Native)
         }
         // verus-boundary c4b020e551224b50276dca71a9bbb6ea809eb6500ff2eb22c49f006e650175d3 Forward the decoded projection unchanged to project_reports, a separate proof obligation.
         fn project(&mut self, req: Value) -> Result<Value> {
@@ -5191,7 +5450,12 @@ pub mod runtime {
     }
     #[cfg(test)]
     fn scope_input(input: Value) -> Result<Value> {
-        resolve_scope(serde_json::from_value(input)?, false)
+        resolve_scope(
+            serde_json::from_value::<Scope<Value>>(input)?,
+            false,
+            &mut Native,
+            &mut Native,
+        )
     }
     #[cfg(test)]
     #[test]
@@ -5511,5 +5775,98 @@ pub mod runtime {
             json!({"targets":{"B":null},"empty_projections":data["empty_projections"]})
         );
         assert_eq!(merged.support, Roots::from(["B".into(), "C".into()]));
+    }
+    #[cfg(test)]
+    #[test]
+    fn resolve_scope_keeps_initial_header_and_stops_before_projection_on_first_error() {
+        let mut input = report_scope_fixture();
+        input["utilities"] = Value::Null;
+        let mut io = ReportMock::default();
+        let mut workspace = workspace_fixture(Err("workspace first".into()));
+        let req = || serde_json::from_value::<Scope<Value>>(input.clone()).unwrap();
+        let initial = resolve_scope(req(), false, &mut workspace, &mut io).unwrap();
+        assert_eq!(
+            initial,
+            json!({"subset":["A","B"],"roots":["A"],"wanted":["A","B"],"selected":{"A":"A.lean","B":"B.lean"}})
+        );
+        assert!(io.project.is_none() && workspace.calls.is_empty());
+        let error = resolve_scope(req(), true, &mut workspace, &mut io).unwrap_err();
+        assert_eq!(error.to_string(), "workspace first");
+        assert_eq!(workspace.calls, [["--targets", "A B"]]);
+        assert!(io.project.is_none() && workspace.warnings.is_empty());
+        input["targets"]["B"]["deps"] = json!(["A"]);
+        let error = resolve_scope(
+            serde_json::from_value::<Scope<Value>>(input).unwrap(),
+            true,
+            &mut workspace,
+            &mut io,
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "cycle in compiler dependencies");
+        assert_eq!(workspace.calls.len(), 1);
+        assert!(io.project.is_none());
+    }
+    #[cfg(test)]
+    #[test]
+    fn resolve_scope_projects_expanded_targets_and_returns_only_transitive_extra_support() {
+        let mut input = report_scope_fixture();
+        input["targets"]["D"]["deps"] = json!(["B", "E"]);
+        input["utilities"] = Value::Null;
+        let req = || serde_json::from_value::<Scope<Value>>(input.clone()).unwrap();
+        let workspace = || {
+            workspace_fixture(Ok(
+                json!({"scope_inputs":{"A.lean":["C"]},"utilities":{"A.lean":{"claimModule":"D"}}}),
+            ))
+        };
+        let mut io = ReportMock {
+            answer: Some(Err("projection error".into())),
+            ..Default::default()
+        };
+        let error = resolve_scope(req(), true, &mut workspace(), &mut io).unwrap_err();
+        assert_eq!(error.to_string(), "projection error");
+        assert_eq!(
+            io.project,
+            Some(
+                json!({"targets":input["targets"],"selected":{"A":"A.lean","B":"B.lean","C":"C.lean"},
+            "utilities":{"A.lean":{"claimModule":"D"}}})
+            )
+        );
+        let output = resolve_scope(req(), true, &mut workspace(), &mut Native).unwrap();
+        assert_eq!(output["subset"], json!(["A", "B"]));
+        assert_eq!(output["roots"], json!(["A"]));
+        assert_eq!(output["reported"], input["reported"]);
+        assert_eq!(output["utilities"], json!({"A.lean":{"claimModule":"D"}}));
+        assert_eq!(output["supporting"], json!(["D", "E"]));
+        assert_eq!(output["wanted"], json!(["A", "B", "C"]));
+        assert_eq!(output["selected"], io.project.as_ref().unwrap()["selected"]);
+        assert_eq!(output["empty_projections"], json!({}));
+        assert_eq!(output["targets"]["A"]["compiler_input"], "a");
+        assert_eq!(output["targets"]["A"]["report_inputs"], json!(["A", "D"]));
+    }
+    #[cfg(test)]
+    #[test]
+    fn resolve_scope_restores_without_utility_inputs_and_preserves_original_targets_without_registration()
+     {
+        let mut input = report_scope_fixture();
+        input["restore_only"] = json!(true);
+        input["utilities"] = Value::Null;
+        let mut workspace = workspace_fixture(Err("unavailable".into()));
+        let req = serde_json::from_value::<Scope<Value>>(input.clone()).unwrap();
+        let out = resolve_scope(req, true, &mut workspace, &mut Native).unwrap();
+        assert_eq!(
+            workspace.warnings,
+            ["Report inputs unavailable; restoring matching compiler artifacts: unavailable"]
+        );
+        assert_eq!(out["utilities"], json!({}));
+        assert_eq!(out["selected"], json!({}));
+        assert_eq!(out["wanted"], json!(["A", "B"]));
+        assert_eq!(
+            out["targets"]["A"],
+            json!({"deps":["B"],"key":null,"compiler_input":"a","report_inputs":[]})
+        );
+        input["reported"] = Value::Null;
+        let out = scope_input(input.clone()).unwrap();
+        assert_eq!(out["targets"], input["targets"]);
+        assert!(out.get("reported").is_none() && out.get("utilities").is_none());
     }
 }
