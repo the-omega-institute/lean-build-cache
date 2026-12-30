@@ -3335,17 +3335,148 @@ where
     request_archive(io, output, req, assets, version, &report)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn queried<I:Download+Input<TagReference,Error=I::Fault>,O:Output<Record=I::Message,Error=I::Fault>>(
+    input:I,output:O,req:Query<I>,version:Seq<char>,release:Release<I::Raw>,end:(I,O,Check<I,()>))->bool
+    where CatalogIndex<I>:Document<I::File,I::Fault>
+{
+    match received::<TagReference,I>(input){
+        (next,Err(e))=>end==(next,output,Err(e)),
+        (next,Ok(reference))=>{
+            let rows=release.assets@;
+            if !release_identified(release,reference,version,req.compiler.source@){
+                end==(next,output,Err(I::Fields::message("release does not identify the published source"@)))
+            } else if !distinct_names(rows,rows.len() as int){
+                end==(next,output,Err(I::Fields::message("duplicate release asset"@)))
+            } else {
+                exists|table:Map<Seq<char>,Asset<I::Raw>>| #[trigger] indexed_assets(rows,rows.len() as int,table)
+                    && end==index_exchange(next,output,req,table,version)
+            }
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    queried(*old(io),*old(output),*req,version@,*release,(*final(io),*final(output),r))
+))]
+fn follow_reference<
+    'a,
+    I: Download + Input<TagReference, Error = I::Fault>,
+    O: Output<Record = I::Message, Error = I::Fault>,
+    M: AssetTable<'a, I::Raw>,
+>(
+    io: &mut I,
+    output: &mut O,
+    req: &Query<I>,
+    version: &str,
+    release: &'a Release<I::Raw>,
+) -> Check<I, ()>
+where
+    I::Raw: 'a,
+    CatalogIndex<I>: Document<I::File, I::Fault>,
+{
+    let reference: TagReference = receive(io)?;
+    let assets: M = match release_assets(release, &reference, version, req.compiler.source.as_str())
+    {
+        Err(e) => return Err(I::Fields::error(e)),
+        Ok(table) => table,
+    };
+    let result = request_index(io, output, req, &assets, version);
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(indexed_assets(release.assets@,release.assets.len() as int,assets.entries()));}
+    result
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Response<O:Output<Record=Self::Message,Error=Self::Fault>>:Download+Input<TagReference,Error=Self::Fault>
+    where CatalogIndex<Self>:Document<Self::File,Self::Fault>
+{
+    spec fn tag_record(version:Seq<char>)->Self::Message;
+    fn tag(version:&str)->(r:Self::Message) ensures r==Self::tag_record(version@);
+    fn forward(&mut self,output:&mut O,req:&Query<Self>,version:&str,release:&Release<Self::Raw>)->(r:Check<Self,()>)
+        ensures queried(*old(self),*old(output),*req,version@,*release,(*final(self),*final(output),r));
+}
+
+spec fn admitted<I:Response<O>+Input<Query<I>,Error=I::Fault>,O:Output<Record=I::Message,Error=I::Fault>>(
+    io:I,out:O,end:(I,O,Check<I,()>))->bool
+where CatalogIndex<I>:Document<I::File,I::Fault>,I::Codec:LookupCodec<Release=Release<I::Raw>>{
+    match received::<Query<I>,I>(io) {
+        (next,Err(e))=>end==(next,out,Err(e)),
+        (next,Ok(req))=>if !prerequisite(req){
+            end==(next,out,Err(I::Fields::message("invalid prerequisite compiler identity or source path"@)))
+        }else{
+            let version=req.compiler.version@+"-report"@;
+            match companion::<I::Codec>(req.release_lookup) {
+                Err(e)=>end==(next,out,Err(e)),
+                Ok(release)=>match sent(out,I::tag_record(version)){
+                    (after,Err(e))=>end==(next,after,Err(e)),
+                    (after,Ok(()))=>queried(next,after,req,version,release,end),
+                }
+            }
+        },
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
-    let request: JsonRequest = receive(input)?;
-    validate_compiler(&request)?;
+trait Response<O: Output<Record = Self::Message, Error = Self::Fault>>:
+    Download + Input<TagReference, Error = Self::Fault>
+where
+    CatalogIndex<Self>: Document<Self::File, Self::Fault>,
+{
+    fn tag(version: &str) -> Self::Message;
+    fn forward(
+        &mut self,
+        output: &mut O,
+        req: &Query<Self>,
+        version: &str,
+        release: &Release<Self::Raw>,
+    ) -> Check<Self, ()>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<I: BufRead, O: Write> Response<O> for I {
+    // verus-boundary c21522b8dd07d324b5a5071e830086fc7f6ef5433804f46ae4dc4cf3f1df62f7 Encode the report version supplied by the verified admission protocol as the original tag field.
+    fn tag(version: &str) -> Value {
+        json!({"tag":version})
+    }
+    // verus-boundary f6bd0a19aaaa3985f6146ef9394c90546cd388f9efea084a09edeaa1aaa2f841 Instantiate the verified reference and download exchange with the borrowed native asset table, preserving every argument.
+    fn forward(
+        &mut self,
+        output: &mut O,
+        req: &JsonRequest,
+        version: &str,
+        release: &Release<UploadMap>,
+    ) -> Result<()> {
+        follow_reference::<_, _, Assets<'_>>(self, output, req, version, release)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    admitted(*old(input),*old(output),(*final(input),*final(output),r))
+))]
+fn run<
+    I: Response<O> + Input<Query<I>, Error = I::Fault>,
+    O: Output<Record = I::Message, Error = I::Fault>,
+>(
+    input: &mut I,
+    output: &mut O,
+) -> Check<I, ()>
+where
+    CatalogIndex<I>: Document<I::File, I::Fault>,
+    I::Codec: LookupCodec<Release = Release<I::Raw>>,
+{
+    let request: Query<I> = receive(input)?;
+    if let Err(e) = validate_compiler(&request) {
+        return Err(I::Fields::error(e));
+    }
     let version = companion_version(request.compiler.version.as_str());
-    let release = companion_release::<Native>(&request.release_lookup)?;
-    send(output, json!({"tag": version}))?;
-    let reference = receive(input)?;
-    let assets: Assets<'_> =
-        release_assets(&release, &reference, &version, &request.compiler.source)?;
-    request_index(input, output, &request, &assets, &version)
+    let release = companion_release::<I::Codec>(&request.release_lookup)?;
+    send(output, I::tag(version.as_str()))?;
+    input.forward(output, &request, version.as_str(), &release)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -5519,5 +5650,92 @@ mod admission_tests {
         assert!(run("null").to_string().contains("struct Index"));
         fs::remove_file(&path).unwrap();
         fs::remove_dir(base).unwrap();
+    }
+
+    fn initial_records(assets: Value) -> (Value, Value, String) {
+        let source = "a".repeat(40);
+        let compiler = format!("lean-modules-{source}");
+        let version = format!("{compiler}-report");
+        let release = json!({"tag_name":version,"draft":false,"prerelease":false,"assets":assets});
+        let request = json!({
+            "root":"root","work":"work","module":"A","source":"A.lean","current":"c".repeat(64),
+            "compiler":{"kind":"compiler","schema":SCHEMA,"targets":{},"mathlib":"b".repeat(40),
+                "source":source,"version":compiler},
+            "release_lookup":{"body":release.to_string(),"exit_code":0,"http_status":200,"diagnostic":""}
+        });
+        let reference =
+            json!({"ref":format!("refs/tags/{version}"),"object":{"type":"commit","sha":source}});
+        (request, reference, version)
+    }
+
+    #[test]
+    fn protocol_checks_request_and_lookup_before_announcing_any_tag() {
+        let (mut req, _, _) = initial_records(json!([]));
+        req["release_lookup"]["body"] = json!("invalid");
+        for (path, invalid) in [("X.lean", true), ("A.lean", false)] {
+            req["source"] = json!(path);
+            let line = format!("{req}\n");
+            let mut input = std::io::Cursor::new(format!("{line}unread\n"));
+            let mut output = vec![];
+            let e = run(&mut input, &mut output).unwrap_err();
+            if invalid {
+                assert_eq!(
+                    e.to_string(),
+                    "invalid prerequisite compiler identity or source path"
+                );
+            } else {
+                assert!(e.is::<serde_json::Error>());
+            }
+            assert!(output.is_empty());
+            assert_eq!(input.position(), line.len() as u64);
+        }
+    }
+
+    #[test]
+    fn protocol_writes_the_exact_report_tag_before_reference_validation_and_duplicates() {
+        let (request, mut reference, version) = initial_records(json!([{"name":"x"},{"name":"x"}]));
+        let line = format!("{request}\n");
+        let mut input = std::io::Cursor::new(format!("{line}{reference}\n"));
+        let mut short = &mut [0u8; 5][..];
+        assert_eq!(
+            run(&mut input, &mut short)
+                .unwrap_err()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert_eq!(input.position(), line.len() as u64);
+        for (kind, expected) in [
+            ("tag", "release does not identify the published source"),
+            ("commit", "duplicate release asset"),
+        ] {
+            reference["object"]["type"] = json!(kind);
+            let both = format!("{line}{reference}\n");
+            let mut input = std::io::Cursor::new(format!("{both}unread\n"));
+            let mut output = vec![];
+            let e = run(&mut input, &mut output).unwrap_err();
+            assert!(!e.is::<Unsupported>());
+            assert_eq!(e.to_string(), expected);
+            assert_eq!(input.position(), both.len() as u64);
+            assert_eq!(output, format!("{}\n", json!({"tag":version})).as_bytes());
+        }
+    }
+
+    #[test]
+    fn protocol_only_announces_a_verified_index_after_receiving_the_matching_reference() {
+        let (req, reference, version) =
+            initial_records(json!([{"name":"index.json","label":"verified-report-index",
+            "id":8,"size":7,"state":"uploaded","digest":format!("sha256:{}","d".repeat(64))}]));
+        let records = format!("{req}\n{reference}\nfalse\n");
+        let mut input = std::io::Cursor::new(format!("{records}unread\n"));
+        let mut output = vec![];
+        let e = run(&mut input, &mut output).unwrap_err();
+        assert!(e.is::<serde_json::Error>());
+        assert_eq!(input.position(), records.len() as u64);
+        assert_eq!(
+            output,
+            format!("{}\n{}\n", json!({"tag":version}), json!({"index_asset":8})).as_bytes()
+        );
     }
 }
