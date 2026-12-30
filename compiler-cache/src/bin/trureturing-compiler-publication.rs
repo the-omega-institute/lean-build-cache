@@ -176,13 +176,11 @@ mod staged_compiler_fixtures;
 #[path = "../../tests/package_replays.rs"]
 mod package_replays;
 
-#[cfg(not(verus_keep_ghost))]
 use publication_policy as policy;
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 #[cfg(not(verus_keep_ghost))]
 use serde_json::{Value, json};
-#[cfg(not(verus_keep_ghost))]
 use std::collections::BTreeMap;
 #[cfg(not(verus_keep_ghost))]
 use std::error::Error;
@@ -197,9 +195,7 @@ use std::path::Path;
 #[cfg(not(verus_keep_ghost))]
 use std::process::{Command, ExitCode, Stdio};
 
-#[cfg(not(verus_keep_ghost))]
 use publication_policy::PLAN_ASSET;
-#[cfg(not(verus_keep_ghost))]
 const INDEX_ASSET: &str = "index.json";
 #[cfg(not(verus_keep_ghost))]
 const INPUT_PATHS: &[&str] = &[
@@ -214,7 +210,7 @@ const INPUT_PATHS: &[&str] = &[
 ];
 
 #[cfg(verus_keep_ghost)]
-use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
+use vstd::{prelude::*, std_specs::iter::IteratorSpec, string::StringSliceAdditionalSpecFns};
 
 enum PublicationFailure<E> {
     Unsupported(String),
@@ -287,8 +283,7 @@ fn finish_publication<T, E, O: FnOnce(T), U: FnOnce(String), R: FnOnce(E)>(
 }
 
 type Environment = (String, Vec<String>, String);
-#[cfg(not(verus_keep_ghost))]
-type Assets = BTreeMap<String, Value>;
+type Assets<V> = BTreeMap<String, V>;
 
 #[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct Platform {
@@ -908,7 +903,7 @@ trait CheckoutReader: Sized {
     fn message(text: &'static str) -> (e: Self::Error) ensures e == Self::diagnostic(text@);
 }
 
-spec fn fallback<E>(out: CheckoutResult<Checkout, E>, reason: &str) -> bool {
+spec fn fallback<T, E>(out: std::result::Result<T, PublicationFailure<E>>, reason: &str) -> bool {
     out matches Err(PublicationFailure::Unsupported(s)) && s@ == reason@
 }
 
@@ -1204,94 +1199,242 @@ fn recheck_checkout(
     )
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[cfg_attr(
+    not(verus_keep_ghost),
+    derive(Deserialize),
+    serde(rename_all = "lowercase")
+)]
 enum Kind {
     Compiler,
     Report,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct ReleaseRequest {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct ReleaseRequest<V> {
     version: String,
     source: String,
     kind: Kind,
-    release: GitHubRelease,
+    release: GitHubRelease<V>,
     reference: GitHubRef,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct GitHubRelease {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct GitHubRelease<V> {
     tag_name: String,
     draft: bool,
     prerelease: bool,
-    assets: Vec<Value>,
+    assets: Vec<V>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct GitHubRef {
-    #[serde(rename = "ref")]
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "ref"))]
     name: String,
     object: GitHubObject,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct GitHubObject {
-    #[serde(rename = "type")]
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "type"))]
     kind: String,
     sha: String,
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn release(request: ReleaseRequest) -> Result<Assets> {
-    let report = matches!(request.kind, Kind::Report);
-    let version = request.version.as_bytes();
-    let source = request.source.as_bytes();
+use staged_compiler::ReleaseRow;
+
+const BAD_RELEASE: &str = "release does not identify the published source";
+const DUPLICATE_ASSET: &str = "duplicate release asset";
+const ROLLING_READER: &str = "promotion requires the rolling publication reader";
+const NO_PLAN: &str = "publication does not supply a compiler DAG";
+type ReleaseResult<V, T> = std::result::Result<T, PublicationFailure<<V as ReleaseRow>::Fault>>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Directory<V> = Map<Seq<char>, V>;
+
+trait PublishedAsset: ReleaseRow {
+    spec fn directory(files: &Assets<Self>) -> Directory<Self>;
+    fn empty() -> (files: Assets<Self>) ensures Self::directory(&files) == Map::empty();
+    fn put(files: &mut Assets<Self>, name: String, row: Self) -> (replaced: bool)
+        ensures replaced == Self::directory(old(files)).contains_key(name@),
+            Self::directory(final(files)) == Self::directory(old(files)).insert(name@, row);
+    fn lookup<'a>(files: &'a Assets<Self>, name: &str) -> (v: Option<&'a Self>)
+        ensures (v is Some) == Self::directory(files).contains_key(name@),
+            v is Some ==> *v.unwrap() == Self::directory(files)[name@];
+    fn message(text: String) -> (e: Self::Fault) ensures e == Self::diagnostic(text@);
+}
+
+proof fn full_reference(path: Seq<u8>, tag: Seq<u8>)
+    ensures ({
+        let prefix = "refs/tags/".spec_bytes();
+        let cut = prefix.len() as int;
+        (path == prefix + tag) == (path.len() == prefix.len() + tag.len()
+            && path.subrange(0, cut) == prefix && path.subrange(cut, path.len() as int) == tag)
+    })
+{
+    let prefix = "refs/tags/".spec_bytes();
+    let cut = prefix.len() as int;
+    let end = path.len() as int;
+    if path == prefix + tag {
+        assert(path.subrange(0, cut) =~= prefix);
+        assert(path.subrange(cut, end) =~= tag);
+    } else if path.len() == prefix.len() + tag.len() {
+        assert(path =~= path.subrange(0, cut) + path.subrange(cut, end));
+    }
+}
+
+spec fn identified<V>(request: &ReleaseRequest<V>) -> bool {
+    let version = vstd::utf8::encode_utf8(request.version@);
+    let source = vstd::utf8::encode_utf8(request.source@);
     let release = request.release;
     let reference = request.reference;
+    &&& policy::tag_matches(version, source, request.kind is Report)
+    &&& vstd::utf8::encode_utf8(release.tag_name@) == version
+    &&& !release.draft && !release.prerelease
+    &&& vstd::utf8::encode_utf8(reference.name@) == "refs/tags/".spec_bytes() + version
+    &&& vstd::utf8::encode_utf8(reference.object.kind@) == "commit".spec_bytes()
+    &&& vstd::utf8::encode_utf8(reference.object.sha@) == source
+}
+
+// Stop on the first malformed name or repeated key, before consulting the index.
+spec fn listed<V: PublishedAsset>(rows: Seq<V>, files: Directory<V>) -> ReleaseResult<V, Directory<V>>
+    decreases rows.len()
+{
+    if rows.len() == 0 { Ok(files) }
+    else { match rows[0].at("name"@).as_name() {
+        None => Err(PublicationFailure::Refused(V::diagnostic("missing or invalid "@ + "name"@))),
+        Some(name) => if files.contains_key(name@) {
+            Err(PublicationFailure::Refused(V::diagnostic(DUPLICATE_ASSET@)))
+        } else {
+            listed(rows.drop_first(), files.insert(name@, rows[0]))
+        },
+    }}
+}
+
+spec fn release_result<V: PublishedAsset>(q: &ReleaseRequest<V>, out: ReleaseResult<V, Assets<V>>) -> bool {
+    if !identified(q) {
+        out == Err(PublicationFailure::Refused(V::diagnostic(BAD_RELEASE@)))
+    } else { match listed(q.release.assets@, Map::empty()) {
+        Err(e) => out == Err(e),
+        Ok(files) => if !files.contains_key(INDEX_ASSET@) { fallback(out, ROLLING_READER) }
+        else {
+            let index = files[INDEX_ASSET@];
+            let report = q.kind is Report;
+            let expected = if report { "verified-report-index" } else { "verified-compiler-index" };
+            match index.at("name"@).as_name() {
+                None => out == Err(PublicationFailure::Refused(V::diagnostic("missing or invalid "@ + "name"@))),
+                Some(name) => if name.spec_bytes() != INDEX_ASSET.spec_bytes()
+                    || !(index.at("label"@).as_name() matches Some(label) && label.spec_bytes() == expected.spec_bytes()) {
+                    fallback(out, ROLLING_READER)
+                } else if !report && !files.contains_key(PLAN_ASSET@) {
+                    fallback(out, NO_PLAN)
+                } else { out matches Ok(table) && V::directory(&table) == files },
+            }
+        },
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PublishedAsset: ReleaseRow {
+    fn empty() -> Assets<Self>;
+    fn put(files: &mut Assets<Self>, name: String, row: Self) -> bool;
+    fn lookup<'a>(files: &'a Assets<Self>, name: &str) -> Option<&'a Self>;
+    fn message(text: String) -> Self::Fault;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl PublishedAsset for Value {
+    // verus-boundary 774b6f4dcfe60c3a11b129ff1c5222022a219cd57e63bbcfb0dd819a609572ff Create an empty native map keyed by the asset name.
+    fn empty() -> Assets<Self> {
+        BTreeMap::new()
+    }
+    // verus-boundary d12aea0eb10a8c89eac972e99ceff795f6045bfd1479fa50ab68681353e8657d Observe whether native map insertion replaced a row with the same key.
+    fn put(files: &mut Assets<Self>, name: String, row: Self) -> bool {
+        files.insert(name, row).is_some()
+    }
+    // verus-boundary 9c39c48e1337d32df227409a08ada306d2fbe2bc92f8d83d386ca30938a7d8ed Borrow the original JSON row by its exact native map key.
+    fn lookup<'a>(files: &'a Assets<Self>, name: &str) -> Option<&'a Self> {
+        files.get(name)
+    }
+    // verus-boundary 56e1b1d5ac0f7db1aa054973ab933925e23aae1c2c4e5643c09e759458bae474 Box the supplied diagnostic using the native String error conversion.
+    fn message(text: String) -> Self::Fault {
+        text.into()
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    listed(rows@, Map::empty()) == match out { Err(e) => Err(e), Ok(files) => Ok(V::directory(&files)) },
+))]
+fn release_directory<V: PublishedAsset>(rows: Vec<V>) -> ReleaseResult<V, Assets<V>> {
+    let mut assets = V::empty();
+    let mut it = rows.into_iter();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant listed(it.remaining(), V::directory(&assets)) == listed(rows@, Map::empty()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some(asset) = it.next() else {
+            return Ok(assets);
+        };
+        let name = string(&asset, "name")?.to_string();
+        if V::put(&mut assets, name, asset) {
+            return Err(refused(V::problem(DUPLICATE_ASSET)));
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures release_result(&request, out)))]
+fn release<V: PublishedAsset>(request: ReleaseRequest<V>) -> ReleaseResult<V, Assets<V>> {
+    let report = matches!(request.kind, Kind::Report);
+    let version = request.version.as_str().as_bytes();
+    let source = request.source.as_str().as_bytes();
+    let release = request.release;
+    let reference = request.reference;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        full_reference(vstd::utf8::encode_utf8(reference.name@), version@);
+        reveal_strlit("");
+        reveal_strlit("verified-report-index");
+        reveal_strlit("verified-compiler-index");
+        vstd::string::is_ascii_spec_bytes("");
+        vstd::string::is_ascii_spec_bytes("verified-report-index");
+        vstd::string::is_ascii_spec_bytes("verified-compiler-index");
+    }
     if !policy::addressed_tag(version, source, report)
         || !policy::release_matches(
             version,
             source,
             &policy::Release {
-                tag: release.tag_name.as_bytes(),
+                tag: release.tag_name.as_str().as_bytes(),
                 draft: release.draft,
                 prerelease: release.prerelease,
-                reference: reference.name.as_bytes(),
-                object_type: reference.object.kind.as_bytes(),
-                object_sha: reference.object.sha.as_bytes(),
+                reference: reference.name.as_str().as_bytes(),
+                object_type: reference.object.kind.as_str().as_bytes(),
+                object_sha: reference.object.sha.as_str().as_bytes(),
             },
         )
     {
-        return Err("release does not identify the published source".into());
+        return Err(refused(V::problem(BAD_RELEASE)));
     }
-    let mut assets = Assets::new();
-    for asset in release.assets {
-        let name = string(&asset, "name")?.to_owned();
-        if assets.insert(name, asset).is_some() {
-            return Err("duplicate release asset".into());
-        }
-    }
-    let Some(index) = assets.get(INDEX_ASSET) else {
-        return unsupported("promotion requires the rolling publication reader");
+    let assets = release_directory(release.assets)?;
+    let Some(index) = V::lookup(&assets, INDEX_ASSET) else {
+        return unsupported(ROLLING_READER);
     };
-    let label = index["label"].as_str().unwrap_or_default();
+    let label = match index.text_field("label") {
+        Some(s) => s,
+        None => "",
+    };
     if !policy::verified_index(string(index, "name")?.as_bytes(), label.as_bytes(), report) {
-        return unsupported("promotion requires the rolling publication reader");
+        return unsupported(ROLLING_READER);
     }
-    if !report && !assets.contains_key(PLAN_ASSET) {
-        return unsupported("publication does not supply a compiler DAG");
+    if !report && V::lookup(&assets, PLAN_ASSET).is_none() {
+        return unsupported(NO_PLAN);
     }
     Ok(assets)
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize, Serialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize, Serialize))]
 struct Header {
     schema: String,
     kind: String,
@@ -1300,15 +1443,21 @@ struct Header {
     mathlib: String,
 }
 
-#[cfg(not(verus_keep_ghost))]
 impl Header {
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        out.schema@ == vstd::utf8::encode_utf8(self.schema@),
+        out.kind@ == vstd::utf8::encode_utf8(self.kind@),
+        out.source@ == vstd::utf8::encode_utf8(self.source@),
+        out.version@ == vstd::utf8::encode_utf8(self.version@),
+        out.mathlib@ == vstd::utf8::encode_utf8(self.mathlib@),
+    ))]
     fn facts(&self) -> policy::Header<'_> {
         policy::Header {
-            schema: self.schema.as_bytes(),
-            kind: self.kind.as_bytes(),
-            source: self.source.as_bytes(),
-            version: self.version.as_bytes(),
-            mathlib: self.mathlib.as_bytes(),
+            schema: self.schema.as_str().as_bytes(),
+            kind: self.kind.as_str().as_bytes(),
+            source: self.source.as_str().as_bytes(),
+            version: self.version.as_str().as_bytes(),
+            mathlib: self.mathlib.as_str().as_bytes(),
         }
     }
 }
@@ -1344,7 +1493,7 @@ struct CompilerRequest {
     module: String,
     version: String,
     checkout: Checkout,
-    assets: Assets,
+    assets: Assets<Value>,
 }
 
 // The producer's seven-slot compiler DAG module row.
@@ -1454,11 +1603,22 @@ fn compiler(request: CompilerRequest, index: Index, plan: Plan) -> Result<Value>
     }))
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn string<'a>(row: &'a Value, field: &str) -> Result<&'a str> {
-    row[field]
-        .as_str()
-        .ok_or_else(|| format!("missing or invalid {field}").into())
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    match row.at(field@).as_name() {
+        Some(s) => out == Ok(s),
+        None => out == Err(PublicationFailure::Refused(V::diagnostic("missing or invalid "@ + field@))),
+    },
+))]
+fn string<'a, V: PublishedAsset>(row: &'a V, field: &str) -> ReleaseResult<V, &'a str> {
+    match row.text_field(field) {
+        Some(s) => Ok(s),
+        None => {
+            let mut error = String::new();
+            error.push_str("missing or invalid ");
+            error.push_str(field);
+            Err(refused(V::message(error)))
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1491,7 +1651,9 @@ fn run(args: &[OsString]) -> Result<Value> {
             recheck(Path::new(root), module, Path::new(admission), request()?)?;
             Ok(Value::Null)
         }
-        [command] if command == "release" => Ok(serde_json::to_value(release(request()?)?)?),
+        [command] if command == "release" => {
+            Ok(serde_json::to_value(release::<Value>(request()?)?)?)
+        }
         [command, index, plan] if command == "compiler" => {
             compiler(request()?, read(Path::new(index))?, read(Path::new(plan))?)
         }
@@ -2018,6 +2180,110 @@ mod tests {
 
     const REV: &str = "0123456789abcdef0123456789abcdef01234567";
     const TAG: &[u8] = b"lean-modules-0123456789abcdef0123456789abcdef01234567";
+
+    fn published(kind: &str, assets: Value) -> ReleaseRequest<Value> {
+        let suffix = if kind == "report" { "-report" } else { "" };
+        let version = format!("lean-modules-{REV}{suffix}");
+        serde_json::from_value(json!({
+            "kind":kind, "source":REV, "version":version,
+            "release":{"tag_name":version, "draft":false, "prerelease":false, "assets":assets},
+            "reference":{"ref":format!("refs/tags/{version}"), "object":{"type":"commit", "sha":REV}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn release_rejects_mismatched_identity_before_asset_errors() {
+        for change in 0..7 {
+            let mut request = published("compiler", json!([{}]));
+            match change {
+                0 => request.kind = Kind::Report,
+                1 => request.release.tag_name.push('x'),
+                2 => request.release.draft = true,
+                3 => request.release.prerelease = true,
+                4 => request.reference.name = request.version.clone(),
+                5 => request.reference.object.kind = "tag".into(),
+                _ => request.reference.object.sha.push('0'),
+            }
+            assert!(matches!(release(request), Err(Failure::Refused(e))
+                if e.to_string() == "release does not identify the published source"));
+        }
+    }
+
+    #[test]
+    fn release_stops_at_the_first_invalid_or_duplicate_asset_name() {
+        for (rows, reason) in [
+            (
+                json!([{"name":"β"},{"name":"β"},{}]),
+                "duplicate release asset",
+            ),
+            (
+                json!([{"name":1},{"name":"x"},{"name":"x"}]),
+                "missing or invalid name",
+            ),
+            (json!([{}]), "missing or invalid name"),
+        ] {
+            assert!(
+                matches!(release(published("compiler", rows)), Err(Failure::Refused(e))
+                if e.to_string() == reason)
+            );
+        }
+    }
+
+    #[test]
+    fn release_requires_the_matching_index_and_only_compilers_need_a_plan() {
+        let index = json!({"name":"index.json", "label":"verified-compiler-index"});
+        let report = json!({"name":"index.json", "label":"verified-report-index"});
+        for (kind, rows) in [
+            ("compiler", json!([])),
+            ("report", json!([index])),
+            ("compiler", json!([report])),
+            ("compiler", json!([{"name":"index.json", "label":false}])),
+        ] {
+            assert!(
+                matches!(release(published(kind, rows)), Err(Failure::Unsupported(s))
+                if s == "promotion requires the rolling publication reader")
+            );
+        }
+        assert!(
+            matches!(release(published("compiler", json!([index]))), Err(Failure::Unsupported(s))
+            if s == "publication does not supply a compiler DAG")
+        );
+        let plan = json!({"name":"compiler-plan-v2.json"});
+        let other = json!({"name":"分片", "id":19});
+        let rows = release(published("compiler", json!([index, plan, other])))
+            .ok()
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows["分片"], other);
+        assert_eq!(rows["index.json"], index);
+        assert_eq!(rows["compiler-plan-v2.json"], plan);
+        let rows = release(published("report", json!([report]))).ok().unwrap();
+        assert_eq!(rows["index.json"], report);
+    }
+
+    #[test]
+    fn compiler_fields_preserve_header_bytes_and_missing_field_diagnostics() {
+        let header = Header {
+            schema: "lean-module-shards-v1".into(),
+            kind: "compiler".into(),
+            source: REV.into(),
+            version: "版本".into(),
+            mathlib: "rev/linux-arm64".into(),
+        };
+        let facts = header.facts();
+        assert_eq!(facts.schema, b"lean-module-shards-v1");
+        assert_eq!(facts.kind, b"compiler");
+        assert_eq!(facts.source, REV.as_bytes());
+        assert_eq!(facts.version, "版本".as_bytes());
+        assert_eq!(facts.mathlib, b"rev/linux-arm64");
+        let row = json!({"shard":false, "key":" α "});
+        assert_eq!(string(&row, "key").ok(), Some(" α "));
+        for field in ["shard", "sha256"] {
+            assert!(matches!(string(&row, field), Err(Failure::Refused(e))
+                if e.to_string() == format!("missing or invalid {field}")));
+        }
+    }
 
     fn snapshot() -> Checkout {
         Checkout {
