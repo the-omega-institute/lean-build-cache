@@ -280,10 +280,353 @@ fn decode_wire<V: Wire>(bytes: &[u8]) -> Result<V, V::Error> {
     V::parse_text(text.as_str())
 }
 
+use crate::publication_policy::{commit_id, lowercase_hex};
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+const MANIFEST: &str = "manifest.json";
+const ATTRIBUTION: &str = "snapshot partition or source attribution mismatch";
+const INVENTORY: &str = "snapshot asset set is incomplete";
+const PARTS: &str = "invalid archive parts inventory";
+const SCOPE: &str = "test volume scope requires a named protected integration publication";
+const DIGEST: &str = "transferred asset digest mismatch";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Name=Seq<char>;
+spec fn digit(b:u8)->bool{48<=b<=57}
+spec fn ascii_alnum(b:u8)->bool{digit(b) || 65<=b<=90 || 97<=b<=122}
+spec fn allowed(b:u8)->bool{ascii_alnum(b) || b==46 || b==95 || b==45}
+spec fn valid_chars(s:Seq<u8>,slash:bool)->bool{
+    forall|i:int|0<=i<s.len() ==> allowed(#[trigger] s[i]) || slash && s[i]==47
+}
+spec fn decimal(s:Seq<u8>)->bool{
+    s.len()>0 && s[0]!=48 && forall|i:int|0<=i<s.len() ==> digit(#[trigger] s[i])
+}
+spec fn stamped(s:Seq<u8>)->bool{
+    s.len()==22 && forall|i:int|0<=i<s.len() ==> {
+        let b=#[trigger] s[i];
+        if i==8{b==84}else if i==21{b==90}else{digit(b)}
+    }
+}
+spec fn hex(s:Seq<u8>,width:nat)->bool{
+    s.len()==width && forall|i:int|0<=i<s.len() ==> digit(#[trigger] s[i]) || 97<=s[i]<=102
+}
+trait Document:Wire {
+    spec fn rendered(tag:Name,partition:Name,format:Name,execution:Name)->String;
+    spec fn suffix(branch:Name,test:Name)->Result<String,Self::Error>;
+    fn render(tag:&str,partition:&str,format:&str,execution:&str)->(s:String) ensures s==Self::rendered(tag@,partition@,format@,execution@);
+    fn test_suffix(branch:&str,test:&str)->(r:Result<String,Self::Error>) ensures r==Self::suffix(branch@,test@);
+    type Month;
+    spec fn at(&self,k:Name)->Self;
+    spec fn string(&self)->Option<&str>;
+    spec fn parts<'a>(id:&'a str,kind:Name)->Option<(&'a str,&'a str)>;
+    spec fn year_of(stamp:&str)->Result<i32,Self::Error>;
+    spec fn month_of(stamp:&str)->Result<Self::Month,Self::Error>;
+    spec fn calendar(stamp:&str,year:i32,month:Self::Month)->Result<(),Self::Error>;
+    spec fn clock(stamp:&str)->Result<(),Self::Error>;
+    fn field(&self,k:&str)->(v:&Self) ensures *v==self.at(k@);
+    fn as_text(&self)->(s:Option<&str>) ensures s==self.string();
+    fn split<'a>(id:&'a str,kind:&str)->(pair:Option<(&'a str,&'a str)>) ensures pair==Self::parts(id,kind@);
+    fn year(stamp:&str)->(r:Result<i32,Self::Error>) requires stamped(stamp.spec_bytes()), ensures r==Self::year_of(stamp);
+    fn month(stamp:&str)->(r:Result<Self::Month,Self::Error>) requires stamped(stamp.spec_bytes()), ensures r==Self::month_of(stamp);
+    fn date(stamp:&str,y:i32,m:Self::Month)->(r:Result<(),Self::Error>) requires stamped(stamp.spec_bytes()), ensures r==Self::calendar(stamp,y,m);
+    fn time(stamp:&str)->(r:Result<(),Self::Error>) requires stamped(stamp.spec_bytes()), ensures r==Self::clock(stamp);
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Document: Wire {
+    fn render(tag: &str, partition: &str, format: &str, execution: &str) -> String;
+    fn test_suffix(branch: &str, test: &str) -> Result<String, Self::Error>;
+    type Month;
+    fn field(&self, k: &str) -> &Self;
+    fn as_text(&self) -> Option<&str>;
+    fn split<'a>(id: &'a str, kind: &str) -> Option<(&'a str, &'a str)>;
+    fn year(stamp: &str) -> Result<i32, Self::Error>;
+    fn month(stamp: &str) -> Result<Self::Month, Self::Error>;
+    fn date(stamp: &str, y: i32, m: Self::Month) -> Result<(), Self::Error>;
+    fn time(stamp: &str) -> Result<(), Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==decimal(value.spec_bytes())))]
+fn positive(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() == 0 || bytes[0] == b'0' {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant bytes@==value.spec_bytes(),bytes.len()>0,bytes[0]!=48,i<=bytes.len(),forall|j:int|0<=j<i ==> digit(#[trigger] bytes@[j]),
+        decreases bytes.len()-i,
+    ))]
+    while i < bytes.len() {
+        if bytes[i] < b'0' || bytes[i] > b'9' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==stamped(bytes@)))]
+fn stamp_shape(bytes: &[u8]) -> bool {
+    if bytes.len() != 22 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant bytes.len()==22,i<=bytes.len(),forall|j:int|0<=j<i ==> {
+            let b=#[trigger] bytes@[j];
+            if j==8{b==84}else if j==21{b==90}else{digit(b)}
+        },
+        decreases bytes.len()-i,
+    ))]
+    while i < bytes.len() {
+        let b = bytes[i];
+        let valid = match i {
+            8 => b == b'T',
+            21 => b == b'Z',
+            _ => b'0' <= b && b <= b'9',
+        };
+        if !valid {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==prefix@.is_prefix_of(bytes@)))]
+fn starts(bytes: &[u8], prefix: &[u8]) -> bool {
+    prefix.len() <= bytes.len() && equal_bytes(&bytes[0..prefix.len()], prefix)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn is_text<V:Document>(v:&V,text:&str)->bool{
+    match v.string(){Some(s)=>s@==text@,None=>false}
+}
+spec fn ci_id(id:&str)->bool{"ci-".spec_bytes().is_prefix_of(id.spec_bytes())}
+spec fn publication<V:Document>(id:&str)->bool{
+    if ci_id(id){match V::parts(id,"ci-"@){
+        Some((run,attempt))=>decimal(run.spec_bytes()) && decimal(attempt.spec_bytes()),None=>false,
+    }}else{match V::parts(id,"local-"@){
+        Some((sha,stamp))=>hex(sha.spec_bytes(),12) && stamped(stamp.spec_bytes()),None=>false,
+    }}
+}
+spec fn identity<V:Document>(v:&V,id:&str,commit:&str)->Result<(),V::Error>{
+    let invalid=Err(V::message(ATTRIBUTION@));
+    if ci_id(id){match V::parts(id,"ci-"@){
+        Some((run,attempt))=>if is_text(&v.at("workflow_run_id"@),run) && is_text(&v.at("workflow_run_attempt"@),attempt){Ok(())}else{invalid},
+        None=>invalid,
+    }}else{match V::parts(id,"local-"@){
+        None=>invalid,
+        Some((sha,stamp))=>if !sha.spec_bytes().is_prefix_of(commit.spec_bytes()){invalid}else{
+            match V::year_of(stamp){
+                Err(e)=>Err(e),Ok(year)=>match V::month_of(stamp){
+                    Err(e)=>Err(e),Ok(month)=>if year==0{Err(V::message("invalid local publication year"@))}
+                    else{match V::calendar(stamp,year,month){
+                        Err(e)=>Err(e),Ok(())=>V::clock(stamp),
+                    }},
+                },
+            }
+        },
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==publication::<V>(id)))]
+fn valid_id<V: Document>(id: &str) -> bool {
+    if starts(id.as_bytes(), "ci-".as_bytes()) {
+        let Some((run, attempt)) = V::split(id, "ci-") else {
+            return false;
+        };
+        return positive(run) && positive(attempt);
+    }
+    let Some((sha, stamp)) = V::split(id, "local-") else {
+        return false;
+    };
+    lowercase_hex(sha.as_bytes(), 12) && stamp_shape(stamp.as_bytes())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==is_text(v,text)))]
+fn text_is<V: Document>(v: &V, text: &str) -> bool {
+    match v.as_text() {
+        Some(s) => s == text,
+        None => false,
+    }
+}
+// Tag enumeration checks only the shape. The manifest also binds the actual date.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires publication::<V>(id),
+    ensures out==identity(manifest,id,commit),
+))]
+fn check_identity<V: Document>(manifest: &V, id: &str, commit: &str) -> Result<(), V::Error> {
+    if starts(id.as_bytes(), "ci-".as_bytes()) {
+        let Some((run, attempt)) = V::split(id, "ci-") else {
+            return Err(V::error(ATTRIBUTION));
+        };
+        if !text_is(manifest.field("workflow_run_id"), run)
+            || !text_is(manifest.field("workflow_run_attempt"), attempt)
+        {
+            return Err(V::error(ATTRIBUTION));
+        }
+    } else {
+        let Some((sha, stamp)) = V::split(id, "local-") else {
+            return Err(V::error(ATTRIBUTION));
+        };
+        if !starts(commit.as_bytes(), sha.as_bytes()) {
+            return Err(V::error(ATTRIBUTION));
+        }
+        let year = V::year(stamp)?;
+        let month = V::month(stamp)?;
+        if year == 0 {
+            return Err(V::error("invalid local publication year"));
+        }
+        V::date(stamp, year, month)?;
+        V::time(stamp)?;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==ascii_alnum(b)))]
+fn alnum(b: u8) -> bool {
+    b'0' <= b && b <= b'9' || b'A' <= b && b <= b'Z' || b'a' <= b && b <= b'z'
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==allowed(b)))]
+fn name_byte(b: u8) -> bool {
+    alnum(b) || matches!(b, b'.' | b'_' | b'-')
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==valid_chars(s@,slash)))]
+fn name_chars(s: &[u8], slash: bool) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=s.len(),forall|j:int|0<=j<i ==> allowed(#[trigger] s@[j]) || slash && s@[j]==47,
+        decreases s.len()-i,
+    ))]
+    while i < s.len() {
+        let b = s[i];
+        if !(name_byte(b) || slash && b == b'/') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const INTEGRATION: &str = "refs/heads/integration-";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn integration(b:Seq<u8>)->bool{
+    let p=INTEGRATION.spec_bytes();
+    p.is_prefix_of(b) && b.len()>p.len() && valid_chars(b.skip(p.len() as int),true)
+}
+spec fn test_name(b:Seq<u8>)->bool{
+    0<b.len()<=80 && ascii_alnum(b[0]) && valid_chars(b,false)
+}
+spec fn stem(verify:bool,layout:u8)->Option<&'static str>{
+    match (verify,layout){
+        (false,4)=>Some("lean-cache-v2-"),(false,5)=>Some("lean-cache-v3-"),(false,6)=>Some("lean-cache-v4-"),
+        (true,4)=>Some("lean-cache-verify-v1-"),(true,5)=>Some("lean-cache-verify-v2-"),(true,6)=>Some("lean-cache-verify-v3-"),
+        _=>None,
+    }
+}
+spec fn prefix_result<V:Document>(partition:&str,key:&V,verify:bool,layout:u8)->Result<String,V::Error>{
+    match stem(verify,layout){
+        None=>Err(V::message("unsupported snapshot layout"@)),
+        Some(tag)=>match key.at("report_format"@).string(){
+            None=>Err(V::message("missing report format"@)),
+            Some(format)=>match key.at("execution_sha256"@).string(){
+                None=>Err(V::message("missing execution digest"@)),
+                Some(execution)=>Ok(V::rendered(tag@,partition@,format@,execution@)),
+            }
+        }
+    }
+}
+spec fn namespace_result<V:Document>(partition:&str,key:&V,verify:bool,id:&str,test:Option<&str>,source:Option<&str>)
+    ->Result<Name,V::Error>
+{
+    match prefix_result(partition,key,verify,6){
+        Err(e)=>Err(e),
+        Ok(addr)=>{
+            let base=addr@+if ci_id(id){"ci-"@}else{"local-"@};
+            match test {
+                None=>Ok(base),
+                Some(t)=>match source{
+                    None=>Err(V::message(SCOPE@)),
+                    Some(branch)=>if verify && ci_id(id) && test_name(t.spec_bytes()) && integration(branch.spec_bytes()){
+                        match V::suffix(branch@,t@){
+                            Err(e)=>Err(e),Ok(end)=>Ok(base+end@),
+                        }
+                    }else{Err(V::message(SCOPE@))},
+                }
+            }
+        },
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==integration(branch.spec_bytes())))]
+fn integration_ref(branch: &str) -> bool {
+    let bytes = branch.as_bytes();
+    let p = INTEGRATION.as_bytes();
+    starts(bytes, p) && bytes.len() > p.len() && name_chars(&bytes[p.len()..bytes.len()], true)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==prefix_result(partition,key,verification,layout)))]
+fn manifest_prefix<V: Document>(
+    partition: &str,
+    key: &V,
+    verification: bool,
+    layout: u8,
+) -> Result<String, V::Error> {
+    let stem = match (verification, layout) {
+        (false, 4) => "lean-cache-v2-",
+        (false, 5) => "lean-cache-v3-",
+        (false, 6) => "lean-cache-v4-",
+        (true, 4) => "lean-cache-verify-v1-",
+        (true, 5) => "lean-cache-verify-v2-",
+        (true, 6) => "lean-cache-verify-v3-",
+        _ => return Err(V::error("unsupported snapshot layout")),
+    };
+    let Some(format) = key.field("report_format").as_text() else {
+        return Err(V::error("missing report format"));
+    };
+    let Some(execution) = key.field("execution_sha256").as_text() else {
+        return Err(V::error("missing execution digest"));
+    };
+    Ok(V::render(stem, partition, format, execution))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    namespace_result(partition,key,verification,identity,test_id,source_ref)==match out{Ok(s)=>Ok(s@),Err(e)=>Err(e)},
+))]
+fn manifest_namespace<V: Document>(
+    partition: &str,
+    key: &V,
+    verification: bool,
+    identity: &str,
+    test_id: Option<&str>,
+    source_ref: Option<&str>,
+) -> Result<String, V::Error> {
+    let mut address = manifest_prefix(partition, key, verification, 6)?;
+    // The selector asks for the CI namespace using the sentinel "ci-publisher".
+    let ci = starts(identity.as_bytes(), "ci-".as_bytes());
+    address.push_str(if ci { "ci-" } else { "local-" });
+    if let Some(test) = test_id {
+        let Some(branch) = source_ref else {
+            return Err(V::error(SCOPE));
+        };
+        let b = test.as_bytes();
+        let valid_name = b.len() <= 80 && b.len() > 0 && alnum(b[0]) && name_chars(b, false);
+        if !named_scope(verification, ci, valid_name, integration_ref(branch)) {
+            return Err(V::error(SCOPE));
+        }
+        let suffix = V::test_suffix(branch, test)?;
+        address.push_str(suffix.as_str());
+    }
+    Ok(address)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
-    use crate::publication_policy::{commit_id, lowercase_hex};
+
     use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
     use serde_json::{Map, Value};
     use sha2::{Digest, Sha256};
@@ -292,44 +635,17 @@ pub(crate) mod runtime {
     use time::{Date, Month, Time};
 
     pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-    const MANIFEST: &str = "manifest.json";
-    const ATTRIBUTION: &str = "snapshot partition or source attribution mismatch";
-    const INVENTORY: &str = "snapshot asset set is incomplete";
-    const PARTS: &str = "invalid archive parts inventory";
-    const SCOPE: &str = "test volume scope requires a named protected integration publication";
-    const DIGEST: &str = "transferred asset digest mismatch";
-
+    // verus-boundary dfb0a6bd025ad2de31928e99d9c747a3170fa0ec6a2239ada5471999e51a5ad4 Bind the public JSON arguments directly to the verified prefix function.
     pub(crate) fn prefix(
         partition: &str,
         key: &Value,
         verification: bool,
         layout: u8,
     ) -> Result<String> {
-        let stem = match (verification, layout) {
-            (false, 4) => "lean-cache-v2-",
-            (false, 5) => "lean-cache-v3-",
-            (false, 6) => "lean-cache-v4-",
-            (true, 4) => "lean-cache-verify-v1-",
-            (true, 5) => "lean-cache-verify-v2-",
-            (true, 6) => "lean-cache-verify-v3-",
-            _ => return Err("unsupported snapshot layout".into()),
-        };
-        let format = key["report_format"]
-            .as_str()
-            .ok_or("missing report format")?;
-        let execution = key["execution_sha256"]
-            .as_str()
-            .ok_or("missing execution digest")?;
-        let partition = partition.replace('/', "-");
-        Ok(format!(
-            "{stem}{partition}-report-{format}-env-{execution:.12}-"
-        ))
+        manifest_prefix(partition, key, verification, layout)
     }
 
-    fn name_byte(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')
-    }
-
+    // verus-boundary 41755a29f02ef5caad3759a28633022296c1a759621b92f82ec966ab84e483fb Pass all original parameters to the verified namespace computation.
     pub(crate) fn namespace(
         partition: &str,
         key: &Value,
@@ -338,83 +654,59 @@ pub(crate) mod runtime {
         test_id: Option<&str>,
         source_ref: Option<&str>,
     ) -> Result<String> {
-        let mut address = prefix(partition, key, verification, 6)?;
-        // The selector asks for the CI namespace using the sentinel "ci-publisher".
-        let ci = identity.starts_with("ci-");
-        address.push_str(if ci { "ci-" } else { "local-" });
-        if let Some(test) = test_id {
-            let branch = source_ref.ok_or(SCOPE)?;
-            let valid_name = test.len() <= 80
-                && test
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                && test.bytes().all(name_byte);
-            let integration = branch
-                .strip_prefix("refs/heads/integration-")
-                .is_some_and(|tail| {
-                    !tail.is_empty() && tail.bytes().all(|b| name_byte(b) || b == b'/')
-                });
-            if !named_scope(verification, ci, valid_name, integration) {
-                return Err(SCOPE.into());
-            }
+        manifest_namespace(partition, key, verification, identity, test_id, source_ref)
+    }
+
+    impl Document for Value {
+        // verus-boundary 841110e4dd50a04184decf015d17f25d0afbe599e0ab062c7080a7ef5d0aff39 Apply the original partition replacement and twelve-character precision with Rust string formatting.
+        fn render(stem: &str, partition: &str, format: &str, execution: &str) -> String {
+            let partition = partition.replace('/', "-");
+            format!("{stem}{partition}-report-{format}-env-{execution:.12}-")
+        }
+        // verus-boundary ff3927bbf55529520a2edefd918b64095526d1ab40aae248524c2a55cae1d005 Encode the original branch and test pair with serde_json and format its SHA-256 using the test prefix.
+        fn test_suffix(branch: &str, test: &str) -> Result<String> {
             let digest = Sha256::digest(serde_json::to_vec(&[branch, test])?);
-            address.push_str(&format!("test-{digest:x}"));
+            Ok(format!("test-{digest:x}"))
         }
-        Ok(address)
-    }
-
-    fn positive(value: &str) -> bool {
-        !value.is_empty() && !value.starts_with('0') && value.bytes().all(|b| b.is_ascii_digit())
-    }
-
-    pub(crate) fn valid_publication_id(id: &str) -> bool {
-        if let Some(ci) = id.strip_prefix("ci-") {
-            return ci
-                .split_once('-')
-                .is_some_and(|(run, attempt)| positive(run) && positive(attempt));
+        type Month = Month;
+        // verus-boundary 1eb4a82b3c8fca03cd8b28b17b8cb52083fd5f7d170c238b0970e0cf7dea041a Observe serde_json indexing, including the null returned on a missing key.
+        fn field(&self, k: &str) -> &Self {
+            &self[k]
         }
-        let Some((sha, stamp)) = id.strip_prefix("local-").and_then(|s| s.split_once('-')) else {
-            return false;
-        };
-        lowercase_hex(sha.as_bytes(), 12)
-            && stamp.len() == 22
-            && stamp.bytes().enumerate().all(|(i, b)| match i {
-                8 => b == b'T',
-                21 => b == b'Z',
-                _ => b.is_ascii_digit(),
-            })
-    }
-
-    // Tag enumeration checks only the shape. The manifest also binds the actual date.
-    fn check_identity(manifest: &Value, id: &str, commit: &str) -> Result<()> {
-        if let Some(ci) = id.strip_prefix("ci-") {
-            let (run, attempt) = ci.split_once('-').ok_or(ATTRIBUTION)?;
-            if manifest["workflow_run_id"] != run || manifest["workflow_run_attempt"] != attempt {
-                return Err(ATTRIBUTION.into());
-            }
-        } else {
-            let (sha, stamp) = id
-                .strip_prefix("local-")
-                .and_then(|s| s.split_once('-'))
-                .ok_or(ATTRIBUTION)?;
-            if !commit.starts_with(sha) {
-                return Err(ATTRIBUTION.into());
-            }
-            // valid_publication_id has checked the ASCII widths, including six fractional digits.
-            let year: i32 = stamp[..4].parse()?;
-            let month = Month::try_from(stamp[4..6].parse::<u8>()?)?;
-            if year == 0 {
-                return Err("invalid local publication year".into());
-            }
+        // verus-boundary 97f314e11fe25e62dc14a04a0ee6bdbfd2fcfc75fc00cd08f448989ac7b1642a Borrow the native JSON string view if present.
+        fn as_text(&self) -> Option<&str> {
+            self.as_str()
+        }
+        // verus-boundary 227abab2cf9998cdb93fbcd921d7a23632d0571e71b99fb93c48f922fd6da512 Observe the standard strip_prefix and first dash split without changing either substring.
+        fn split<'a>(id: &'a str, kind: &str) -> Option<(&'a str, &'a str)> {
+            id.strip_prefix(kind)?.split_once('-')
+        }
+        // verus-boundary 555c85c2cb1860b8f88a3a0dbb750f1a4a8d95cf10500112fb28a4add5c57aef Parse the four ASCII year digits as i32 after verified timestamp shape.
+        fn year(stamp: &str) -> Result<i32> {
+            Ok(stamp[..4].parse()?)
+        }
+        // verus-boundary f4be1a54ab21b97654aeed5b7116b70d249369d91b2cc441646ac8644e83fdaf Convert the two ASCII month digits through the original time Month validator.
+        fn month(stamp: &str) -> Result<Month> {
+            Ok(Month::try_from(stamp[4..6].parse::<u8>()?)?)
+        }
+        // verus-boundary 8b5959375fc44f27c8a8dd0400b9d6eb4f14b7bfbf6075db069331f909887dc8 Validate the original calendar day with time after the verified year and month checks.
+        fn date(stamp: &str, year: i32, month: Month) -> Result<()> {
             Date::from_calendar_date(year, month, stamp[6..8].parse()?)?;
+            Ok(())
+        }
+        // verus-boundary 6619d8cf44d765b81b0e1e6a93723734043be0ae13761d9679c9c8a3749b6bf0 Validate the three two-digit clock fields with the original time constructor.
+        fn time(stamp: &str) -> Result<()> {
             Time::from_hms(
                 stamp[9..11].parse()?,
                 stamp[11..13].parse()?,
                 stamp[13..15].parse()?,
             )?;
+            Ok(())
         }
-        Ok(())
+    }
+    // verus-boundary be88a8fcb868e614cf9852fd129fd77747272596db7244d4c25e5c6e46c60a90 Bind the native string operations for the verified publication shape check.
+    pub(crate) fn valid_publication_id(id: &str) -> bool {
+        valid_id::<Value>(id)
     }
 
     // Require unique decoded names at every depth, including unconsumed extensions.
@@ -1243,5 +1535,112 @@ mod tests {
                 .to_string()
                 .contains("trailing characters")
         );
+    }
+
+    #[test]
+    fn publication_validates_shape_before_calendar_and_preserves_first_error() {
+        for id in [
+            "ci-1-1",
+            "ci-999999999999999999999999-11",
+            "local-0123456789af-20000229T000000999999Z",
+        ] {
+            assert!(valid_publication_id(id), "{id}");
+        }
+        for id in [
+            "ci--1",
+            "ci-1-",
+            "ci-1-2-",
+            "ci-0-1",
+            "ci-1-02",
+            "ci-1-+1",
+            "ci-2-١",
+            "CI-1-1",
+            "local-0123456789AF-20240101T000000000000Z",
+            "local-0123456789af-20240101t000000000000Z",
+            "local-0123456789af-20240101T00000000000Z",
+            "local-0123456789af-20240101T000000000000z",
+        ] {
+            assert!(!valid_publication_id(id), "{id}");
+        }
+        let (_, mut manifest) = fixture(4);
+        let reject = |m: &mut Value, id: &str| {
+            m["publication_id"] = json!(id);
+            let tag = prefix(PARTITION, &key(), true, 4).unwrap() + id;
+            check(&tag, m).unwrap_err().to_string()
+        };
+        assert_eq!(
+            reject(&mut manifest, "local-aaaaaaaaaaaa-00000000T999999123456Z"),
+            super::ATTRIBUTION
+        );
+        assert_eq!(
+            reject(&mut manifest, "local-dddddddddddd-00000000T999999123456Z"),
+            time::Month::try_from(0u8).unwrap_err().to_string()
+        );
+        assert_eq!(
+            reject(&mut manifest, "local-dddddddddddd-00000100T999999123456Z"),
+            "invalid local publication year"
+        );
+        assert_eq!(
+            reject(&mut manifest, "local-dddddddddddd-20230229T999999123456Z"),
+            time::Date::from_calendar_date(2023, time::Month::February, 29)
+                .unwrap_err()
+                .to_string()
+        );
+        assert_eq!(
+            reject(&mut manifest, "local-dddddddddddd-20240229T240000123456Z"),
+            time::Time::from_hms(24, 0, 0).unwrap_err().to_string()
+        );
+    }
+
+    #[test]
+    fn scope_keeps_original_prefix_order_and_ascii_name_limits() {
+        let blank = json!({});
+        let missing = json!({"report_format":"raw"});
+        assert_eq!(
+            prefix("a", &blank, true, 3).unwrap_err().to_string(),
+            "unsupported snapshot layout"
+        );
+        assert_eq!(
+            prefix("a", &blank, true, 4).unwrap_err().to_string(),
+            "missing report format"
+        );
+        assert_eq!(
+            namespace("a", &missing, false, "local", Some("!"), None)
+                .unwrap_err()
+                .to_string(),
+            "missing execution digest"
+        );
+        let k = json!({"report_format":"raw","execution_sha256":"αβγδεζηθικλμν"});
+        assert_eq!(
+            prefix("a/b/c", &k, false, 6).unwrap(),
+            "lean-cache-v4-a-b-c-report-raw-env-αβγδεζηθικλμ-"
+        );
+        let named = |id: &str, branch: &str| {
+            namespace(
+                PARTITION,
+                &key(),
+                true,
+                "ci-publisher",
+                Some(id),
+                Some(branch),
+            )
+        };
+        let b = "refs/heads/integration-";
+        assert!(named(&"a".repeat(80), &format!("{b}group/a_.-")).is_ok());
+        assert!(named(&"a".repeat(81), REF).is_err());
+        for name in ["", ".start", "_start", "-start", "a/b", "ø", "a "] {
+            assert_eq!(named(name, REF).unwrap_err().to_string(), super::SCOPE);
+        }
+        for branch in [
+            b,
+            "refs/heads/integration-a+",
+            "refs/heads/integration-a\n",
+            "refs/heads/other",
+        ] {
+            assert_eq!(
+                named("9good", branch).unwrap_err().to_string(),
+                super::SCOPE
+            );
+        }
     }
 }
