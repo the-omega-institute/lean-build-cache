@@ -37,11 +37,71 @@ fn job_plan(same_source: bool, lanes: usize, shards: usize) -> bool {
     same_source && lanes <= 20 && lanes <= shards
 }
 
+use crate::publication_policy::lowercase_hex;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Text=Seq<char>;
+trait ReportValue:Sized {
+    spec fn at(&self,key:Text)->&Self;
+    spec fn item(&self,key:Text)->Option<&Self>;
+    spec fn same_json(&self,other:&Self)->bool;
+    spec fn as_name(&self)->Option<&str>;
+    spec fn as_number(&self)->Option<u64>;
+    // The caller supplies staged_compiler's plan comparison for its own revision.
+    spec fn fits(&self,shard:&Self,report:bool)->bool{
+        self.at("members"@).same_json(shard.at("members"@))
+        && self.at("fingerprint"@).same_json(shard.at("fingerprint"@))
+        && (shard.item("assembly"@).is_none() || self.at("assembly"@).same_json(shard.at("assembly"@)))
+        && (!report || (shard.at("key"@).as_name().is_some() && self.at("key"@).same_json(shard.at("key"@))))
+    }
+    fn matches(&self,shard:&Self,report:bool)->(ok:bool) ensures ok==self.fits(shard,report);
+    fn field(&self,key:&str)->(v:&Self) ensures v==self.at(key@);
+    fn text(&self)->(v:Option<&str>) ensures v==self.as_name();
+    fn number(&self)->(v:Option<u64>) ensures v==self.as_number();
+}
+spec fn hex(bytes:Seq<u8>,width:nat)->bool{
+    bytes.len()==width && forall|i:int|0<=i<width ==> (48<=#[trigger] bytes[i]<=57 || 97<=bytes[i]<=102)
+}
+spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bool{
+    row.fits(shard,true) && (confirmed || partial)
+    && row.at("version"@).as_name().is_some()
+    && (match row.at("bytes"@).as_number(){Some(n)=>n>0,None=>false})
+    && (match row.at("sha256"@).as_name(){Some(s)=>hex(s.spec_bytes(),64),None=>false})
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ReportValue: Sized {
+    fn matches(&self, shard: &Self, report: bool) -> bool;
+    fn field(&self, key: &str) -> &Self;
+    fn text(&self) -> Option<&str>;
+    fn number(&self) -> Option<u64>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==accepted(row,shard,confirmed,partial)))]
+fn eligible<V: ReportValue>(row: &V, shard: &V, confirmed: bool, partial: bool) -> bool {
+    if !reusable(row.matches(shard, true), confirmed, partial)
+        || row.field("version").text().is_none()
+    {
+        return false;
+    }
+    let Some(n) = row.field("bytes").number() else {
+        return false;
+    };
+    if n == 0 {
+        return false;
+    }
+    let Some(digest) = row.field("sha256").text() else {
+        return false;
+    };
+    lowercase_hex(digest.as_bytes(), 64)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
     use crate::module_promotion::runtime::{validate_base, validate_layout};
-    use crate::publication_policy::lowercase_hex;
     use crate::shard_plan::runtime::bind_report;
     use crate::staged_compiler::runtime::{fingerprint, matches_plan};
     use serde::Deserialize;
@@ -69,13 +129,23 @@ pub mod runtime {
         partials: Rows,
     }
 
-    fn eligible(row: &Value, shard: &Value, confirmed: bool, partial: bool) -> bool {
-        reusable(matches_plan(row, shard, true), confirmed, partial)
-            && row["version"].is_string()
-            && row["bytes"].as_u64().is_some_and(|n| n > 0)
-            && row["sha256"]
-                .as_str()
-                .is_some_and(|s| lowercase_hex(s.as_bytes(), 64))
+    impl ReportValue for Value {
+        // verus-boundary efdad667ccdb5d378a813072a51c2f543c9526eac6edba74eabeb1d90b858fb2 Forward the requested mode and both JSON values to staged_compiler's plan comparison.
+        fn matches(&self, shard: &Self, report: bool) -> bool {
+            matches_plan(self, shard, report)
+        }
+        // verus-boundary ddeaaca825af0808c9423c5babaddca24d10a6b0f82bee1f2122e709cbee9dcb Index the native JSON value, retaining serde_json's null sentinel for absent fields.
+        fn field(&self, key: &str) -> &Self {
+            &self[key]
+        }
+        // verus-boundary 1f5b57213b2f67e600a05d87a866be48001338d1fa65887283ab8ac22de3f865 Borrow the native JSON string without coercing other variants.
+        fn text(&self) -> Option<&str> {
+            self.as_str()
+        }
+        // verus-boundary b8cbc06b3991f584466556d63d98ee588a2607fe04c254d77584c3ecea7dbd50 Read only an unsigned integer through serde_json.
+        fn number(&self) -> Option<u64> {
+            self.as_u64()
+        }
     }
 
     fn compose(req: Request, live: bool) -> Result<Value> {
@@ -183,11 +253,11 @@ pub mod runtime {
             .unwrap_or(&previous[name]);
             let selected = confirmed
                 .get(name)
-                .filter(|row| eligible(row, shard, *row == old, false))
+                .filter(|row| eligible(*row, shard, *row == old, false))
                 .or_else(|| {
                     partials
                         .get(name)
-                        .filter(|row| eligible(row, shard, false, true))
+                        .filter(|row| eligible(*row, shard, false, true))
                 });
             if let Some(row) = selected {
                 inherited.insert(name.clone(), row.clone());
@@ -404,6 +474,77 @@ pub mod runtime {
                 eprintln!("report publication: {e}");
                 ExitCode::FAILURE
             }
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        fn receipt() -> (Value, Value) {
+            let shard = json!({"members":["A","B"],"fingerprint":"F","key":"report-key"});
+            let mut row = shard.clone();
+            row["version"] = json!("");
+            row["bytes"] = json!(1);
+            row["sha256"] = json!("b1".repeat(32));
+            (row, shard)
+        }
+        #[test]
+        fn eligibility_requires_report_identity_and_either_source_of_evidence() {
+            let (mut row, mut shard) = receipt();
+            for (confirmed, partial) in [(false, false), (true, false), (false, true), (true, true)]
+            {
+                assert_eq!(
+                    eligible(&row, &shard, confirmed, partial),
+                    confirmed || partial
+                );
+            }
+            row["assembly"] = json!("old");
+            assert!(eligible(&row, &shard, true, false));
+            shard["assembly"] = json!("new");
+            assert!(!eligible(&row, &shard, true, true));
+            shard["assembly"] = json!("old");
+            for (key, bad) in [
+                ("members", json!(["B", "A"])),
+                ("fingerprint", json!("G")),
+                ("key", json!("other")),
+            ] {
+                let mut changed = row.clone();
+                changed[key] = bad;
+                assert!(!eligible(&changed, &shard, false, true), "{key}");
+            }
+            shard["key"] = Value::Null;
+            row["key"] = Value::Null;
+            assert!(!eligible(&row, &shard, true, true));
+        }
+        #[test]
+        fn eligibility_checks_version_type_positive_integer_bytes_and_lowercase_digest() {
+            let (row, shard) = receipt();
+            for (field, values) in [
+                ("version", vec![Value::Null, json!(0)]),
+                (
+                    "bytes",
+                    vec![Value::Null, json!(0), json!(-1), json!(1.0), json!("1")],
+                ),
+                (
+                    "sha256",
+                    vec![
+                        Value::Null,
+                        json!(1),
+                        json!("a".repeat(63)),
+                        json!("b".repeat(65)),
+                        json!("A".repeat(64)),
+                        json!("g".repeat(64)),
+                    ],
+                ),
+            ] {
+                for value in values {
+                    let mut bad = row.clone();
+                    bad[field] = value;
+                    assert!(!eligible(&bad, &shard, true, false), "{bad}");
+                }
+            }
+            let mut largest = row;
+            largest["bytes"] = json!(u64::MAX);
+            assert!(eligible(&largest, &shard, false, true));
         }
     }
 }
