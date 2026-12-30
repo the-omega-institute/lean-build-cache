@@ -289,6 +289,68 @@ fn zone_allowed(parts: &[&str]) -> bool {
     true
 }
 
+struct Gid<'a> {
+    value: &'a str,
+    stem: &'a str,
+    selector: &'a str,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Grammar:Alphabet{
+    spec fn divided(s:&str,at:char)->Option<(&str,&str)>;
+    fn first(s:&str,at:char)->(r:Option<(&str,&str)>) ensures r==Self::divided(s,at);
+    spec fn path<'a>(s:Text)->Seq<&'a str>;
+    fn parts(s:&str)->(r:Vec<&str>) ensures r@==Self::path(s@);
+    fn replace(s:&str,at:char,by:&str)->(r:String)
+        requires by@.len()==1,
+        ensures r@==Seq::new(s@.len(),|i:int|if s@[i]==at{by@[0]}else{s@[i]});
+}
+spec fn identifier<S:Grammar>(v:&str)->Option<Gid<'_>>{
+    match S::divided(v,'.'){
+        None=>None,
+        Some((stem,selector))=>match after(stem@,"D5/"@){
+            None=>None,
+            Some(t)=>{
+                let parts=S::path(t);
+                if parts.len()>0 && zone_ok(parts) && capitalized(parts.last().spec_bytes()) && permitted::<S>(selector@,true){
+                    Some(Gid{value:v,stem,selector})
+                }else{None}
+            }
+        }
+    }
+}
+spec fn dotted(stem:Text)->Text{Seq::new(stem.len(),|i:int|if stem[i]=='/'{'.'}else{stem[i]})}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Grammar: Alphabet {
+    fn first(s: &str, at: char) -> Option<(&str, &str)>;
+    fn parts(s: &str) -> Vec<&str>;
+    fn replace(s: &str, at: char, by: &str) -> String;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==identifier::<S>(value)))]
+fn parse_gid<S: Grammar>(value: &str) -> Option<Gid<'_>> {
+    let (stem, selector) = S::first(value, '.')?;
+    let parts = S::parts(S::strip(stem, "D5/")?);
+    if !zone_allowed(parts.as_slice())
+        || !camel(parts[parts.len() - 1])
+        || !valid_selector::<S>(selector)
+    {
+        return None;
+    }
+    Some(Gid {
+        value,
+        stem,
+        selector,
+    })
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r@==dotted(gid.stem@)))]
+fn module<S: Grammar>(gid: &Gid<'_>) -> String {
+    #[cfg(verus_keep_ghost)]
+    proof! {reveal_strlit(".");}
+    S::replace(gid.stem, '/', ".")
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -350,31 +412,20 @@ pub mod runtime {
             it.next()
         }
     }
-    struct Gid<'a> {
-        value: &'a str,
-        stem: &'a str,
-        selector: &'a str,
-    }
-    impl<'a> Gid<'a> {
-        fn parse(value: &'a str) -> Option<Self> {
-            let (stem, selector) = value.split_once('.')?;
-            let parts: Vec<_> = stem.strip_prefix("D5/")?.split('/').collect();
-            let module = parts.last()?;
-            if !zone_allowed(&parts) || !camel(module) || !valid_selector::<Native>(selector) {
-                return None;
-            }
-            Some(Self {
-                value,
-                stem,
-                selector,
-            })
+    impl Grammar for Native {
+        // verus-boundary 20b299bfc96c227af5f79a9e48d961604c262126534bb2ccb5d62e95ac651698 Borrow both components of the first native split on the supplied delimiter.
+        fn first(s: &str, at: char) -> Option<(&str, &str)> {
+            s.split_once(at)
         }
-
-        fn module(&self) -> String {
-            self.stem.replace('/', ".")
+        // verus-boundary 530b7e2927e0dbae3e2168dd73d224e148d48641336fc4ce872683d2fd70cdf0 Collect borrowed path components, including empty components, in native split order.
+        fn parts(s: &str) -> Vec<&str> {
+            s.split('/').collect()
+        }
+        // verus-boundary 22bb0d2ab956b472328976c23d246e1a443c9938e6df5fe3255ebf6261a58f36 Use str::replace for every occurrence of the supplied character.
+        fn replace(s: &str, at: char, by: &str) -> String {
+            s.replace(at, by)
         }
     }
-
     #[derive(Default)]
     struct Utility<'a> {
         references: BTreeSet<String>,
@@ -398,11 +449,15 @@ pub mod runtime {
         };
         match basis {
             "consumer" => {
-                utility.references.insert(Gid::parse(target)?.module());
+                utility
+                    .references
+                    .insert(module::<Native>(&parse_gid::<Native>(target)?));
             }
             "refutes" | "terminal" => match target.split_once(':')? {
                 ("gid", gid) => {
-                    utility.references.insert(Gid::parse(gid)?.module());
+                    utility
+                        .references
+                        .insert(module::<Native>(&parse_gid::<Native>(gid)?));
                 }
                 ("atom", raw) if lowercase_hex(raw.as_bytes(), 64) => {}
                 ("task", raw)
@@ -429,11 +484,13 @@ pub mod runtime {
             previous = rank;
             if name == "premises" {
                 for item in raw.split(',') {
-                    utility.references.insert(Gid::parse(item)?.module());
+                    utility
+                        .references
+                        .insert(module::<Native>(&parse_gid::<Native>(item)?));
                 }
             } else {
-                let gid = Gid::parse(raw)?;
-                utility.references.insert(gid.module());
+                let gid = parse_gid::<Native>(raw)?;
+                utility.references.insert(module::<Native>(&gid));
                 match name {
                     "claim" => utility.claim = Some(gid),
                     "result" => utility.result = Some(gid),
@@ -452,7 +509,7 @@ pub mod runtime {
             return u.references;
         }
         if obligation(u.refutes, u.claim.is_some(), u.result.is_some()) {
-            return u.claim.iter().map(Gid::module).collect();
+            return u.claim.iter().map(module::<Native>).collect();
         }
         BTreeSet::new()
     }
@@ -479,9 +536,9 @@ pub mod runtime {
                 .ok_or_else(|| format!("missing claim source: {source}"))?;
             let digest = format!("sha256:{:x}", Sha256::digest(bytes.as_bytes()));
             utilities.insert(path,json!({"modulePath":path,"claimGid":claim.value,
-                "claimModule":claim.module(),"claimSelector":claim.selector,
+                "claimModule":module::<Native>(&claim),"claimSelector":claim.selector,
                 "claimSourcePath":source,"claimSourceSha256":digest,
-                "resultGid":result.value,"resultModule":result.module(),"resultSelector":result.selector}));
+                "resultGid":result.value,"resultModule":module::<Native>(&result),"resultSelector":result.selector}));
         }
         Ok(json!({"scope_inputs":scopes,"utilities":utilities}))
     }
@@ -591,6 +648,42 @@ pub mod runtime {
             }
             assert!(!zone_allowed(&[]));
             assert!(!zone_allowed(&["X_FrontierX", "Mod"]));
+        }
+        #[test]
+        fn gid_borrows_both_components_and_dots_only_the_module_stem() {
+            for (raw, leaf, name) in [
+                ("D5/S0/One/Two/Three._x1", "_x1", "D5.S0.One.Two.Three"),
+                ("D5/X_Frontier/Alpha.α", "α", "D5.X_Frontier.Alpha"),
+                ("D5/S4/A/A.x", "x", "D5.S4.A.A"),
+            ] {
+                let g = parse_gid::<Native>(raw).unwrap();
+                let (stem, selector) = raw.split_once('.').unwrap();
+                assert!(
+                    std::ptr::eq(g.value, raw)
+                        && std::ptr::eq(g.stem, stem)
+                        && std::ptr::eq(g.selector, selector)
+                );
+                assert_eq!(g.selector, leaf);
+                assert_eq!(module::<Native>(&g), name);
+            }
+        }
+        #[test]
+        fn gid_rejects_missing_components_extra_dots_and_invalid_modules() {
+            for raw in [
+                "D5/S0/A/B",
+                "D5/S0/A/B.",
+                "D5/S0/A/B.c.d",
+                "D5/S0//B.c",
+                "D5/S1/A/.c",
+                "D5/S1/A/b.c",
+                "D5/S1/A/B.2c",
+                "d5/S2/A/B.c",
+                "D5/S4/B.c",
+                "D5/X_Frontier/A/B.c",
+                "D5/X_Assumptions/.α",
+            ] {
+                assert!(parse_gid::<Native>(raw).is_none(), "{raw}");
+            }
         }
     }
 }
