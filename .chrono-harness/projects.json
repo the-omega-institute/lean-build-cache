@@ -384,6 +384,9 @@
             "compiler_keys::runtime::source_keys_emits_only_the_original_result_or_first_error",
             "compiler_keys::runtime::restore_selection_keeps_reported_keys_or_silently_retries_the_original_roots",
             "compiler_keys::runtime::restore_selection_warns_before_lookup_and_returns_the_first_fallback_error",
+            "compiler_keys::runtime::checkout_reports_rejects_extra_fields_before_consulting_modules",
+            "compiler_keys::runtime::checkout_reports_forwards_only_checkout_inputs_and_registered_modules",
+            "compiler_keys::runtime::report_commands_keep_scope_projection_first_error_and_exact_streams",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
             "--exact"
