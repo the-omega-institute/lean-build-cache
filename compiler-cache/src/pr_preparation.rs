@@ -162,6 +162,7 @@ pub mod runtime {
         head: &'a str,
         merge: &'a str,
         base: &'a str,
+        reference: &'a str,
         branch: &'a str,
         suffix: &'a str,
     }
@@ -221,7 +222,7 @@ pub mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary 0e154271fc52b6d117052ea3b4def27c9a3b6b7140f10ec7370f074d37c31fcf Project the serde object length, presence bits and borrowed field strings, split repository at the first slash and strip literal branch prefixes for validate.
+    // verus-boundary 24b194442af6ef5819a4293e2c65ba99d53db4cc1e4aba5c12159dace157ac66 Project the serde object length, presence, borrowed fields and full reference. Split repository at the first slash and strip literal branch prefixes for validate.
     fn identity(source: &Value) -> Identity<'_> {
         let fields = SOURCE_FIELDS.map(|name| source.get(name));
         let present = fields.map(|field| field.is_some());
@@ -240,19 +241,87 @@ pub mod runtime {
             head,
             merge,
             base,
+            reference,
             branch,
             suffix: branch.strip_prefix("integration-").unwrap_or(""),
         }
     }
 
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Reference:Sized{
+        type Error;
+        spec fn refused(message:&str)->Self::Error;
+        spec fn observed(self,program:&str,operation:&str,target:&str)->(Self,Result<bool,Self::Error>);
+        fn refuse(message:&'static str)->(e:Self::Error) ensures e==Self::refused(message);
+        fn check(&mut self,program:&str,operation:&str,target:&str)->(r:Result<bool,Self::Error>)
+            ensures (*final(self),r)==old(self).observed(program,operation,target);
+    }
+    spec fn admitted<G:Reference>(io:G,src:&Identity,protected:&str)->(G,Result<(),G::Error>){
+        match admissible(src,protected){
+            Err(reason)=>(io,Err(G::refused(reason))),
+            Ok(())=>{
+                let (next,check)=io.observed("git","check-ref-format",src.reference);
+                (next,match check{
+                    Err(e)=>Err(e),
+                    Ok(true)=>Ok(()),
+                    Ok(false)=>Err(G::refused("invalid target ref")),
+                })
+            }
+        }
+    }
+    }
     #[cfg(not(verus_keep_ghost))]
+    trait Reference: Sized {
+        type Error;
+        fn refuse(message: &'static str) -> Self::Error;
+        fn check(
+            &mut self,
+            program: &str,
+            operation: &str,
+            target: &str,
+        ) -> Result<bool, Self::Error>;
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==admitted(*old(io),src,protected),))]
+    fn admit<G: Reference>(io: &mut G, src: &Identity, protected: &str) -> Result<(), G::Error> {
+        if let Err(reason) = validate(src, protected) {
+            return Err(G::refuse(reason));
+        }
+        if !io.check("git", "check-ref-format", src.reference)? {
+            return Err(G::refuse("invalid target ref"));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    struct Native;
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Reference for Native {
+        type Error = Box<dyn Error>;
+        // verus-boundary e143f783f657532069148c62853504483905a43aa81dbba6ae7d1441beeb24a7 Convert the diagnostic selected by admit to the existing boxed error.
+        fn refuse(message: &'static str) -> Self::Error {
+            message.into()
+        }
+        // verus-boundary a1e52453f0159d9cad88d4684341109e1870da4d5eaeffb2257b0bb52da3e875 Run the supplied git arguments and observe launch failure or exit success without changing the ref.
+        fn check(&mut self, program: &str, operation: &str, target: &str) -> Outcome<bool> {
+            Ok(Command::new(program)
+                .args([operation, target])
+                .output()?
+                .status
+                .success())
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary ce1b7b705b373bea3cfe8ef71e1f203aa854169c3bd6155ab8d85ca9e1f243cc Forward the projected serde identity and build-bound branch to admit with native git I/O.
     pub(crate) fn check_source(source: &Value) -> Outcome<()> {
-        validate(&identity(source), crate::publication_policy::BRANCH)?;
-        let reference = source["target_ref"].as_str().unwrap_or("");
-        let check = Command::new("git")
-            .args(["check-ref-format", reference])
-            .output()?;
-        Ok(require(check.status.success(), "invalid target ref")?)
+        admit(
+            &mut Native,
+            &identity(source),
+            crate::publication_policy::BRANCH,
+        )
     }
 
     #[cfg(verus_keep_ghost)]
@@ -646,6 +715,60 @@ pub mod runtime {
             }
             v["pr"] = json!(1);
             assert_eq!(validate(&identity(&v), "main"), Err("invalid pr"));
+        }
+        struct RefCheck {
+            log: Vec<[String; 3]>,
+            reply: Result<bool, &'static str>,
+        }
+        impl Reference for RefCheck {
+            type Error = &'static str;
+            fn refuse(message: &'static str) -> Self::Error {
+                message
+            }
+            fn check(
+                &mut self,
+                program: &str,
+                operation: &str,
+                target: &str,
+            ) -> Result<bool, Self::Error> {
+                self.log
+                    .push([program.into(), operation.into(), target.into()]);
+                self.reply
+            }
+        }
+        #[test]
+        fn invalid_source_and_out_of_scope_targets_never_start_git() {
+            let mut io = RefCheck {
+                log: vec![],
+                reply: Err("launch"),
+            };
+            let mut v = source();
+            v["target_ref"] = json!("refs/heads/release");
+            assert_eq!(
+                admit(&mut io, &identity(&v), "dev"),
+                Err("target outside protected dev/integration scope")
+            );
+            v["merge"] = json!("0".repeat(40));
+            assert_eq!(admit(&mut io, &identity(&v), "dev"), Err("invalid merge"));
+            assert!(io.log.is_empty());
+        }
+        #[test]
+        fn git_checks_the_original_ref_once_and_distinguishes_rejection_from_launch_failure() {
+            for (target, reply, expected) in [
+                ("refs/heads/integration-x/y", Ok(true), Ok(())),
+                (
+                    "refs/heads/integration-..",
+                    Ok(false),
+                    Err("invalid target ref"),
+                ),
+                ("refs/heads/main", Err("launch"), Err("launch")),
+            ] {
+                let mut v = source();
+                v["target_ref"] = json!(target);
+                let mut io = RefCheck { log: vec![], reply };
+                assert_eq!(admit(&mut io, &identity(&v), "main"), expected);
+                assert_eq!(io.log, [["git", "check-ref-format", target]]);
+            }
         }
     }
 }
