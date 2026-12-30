@@ -1630,11 +1630,151 @@ fn mark_changed<V: History>(
     }
 }
 
+use crate::compiler_imports::runtime::{Archive, classify_graph};
+#[cfg(verus_keep_ghost)]
+use crate::compiler_imports::runtime::classified;
+
+type Pairs<'a> = std::collections::btree_map::Iter<'a, String, String>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ImportRows: History+Archive {
+    spec fn owner_pairs(owners:&Owners)->Seq<(&String,&String)>;
+    fn pairs(owners:&Owners)->(it:Pairs<'_>) ensures it.remaining()==Self::owner_pairs(owners);
+    fn forget(owners:&mut Owners,name:&String)
+        ensures final(owners).deep_view()==old(owners).deep_view().remove(name@);
+}
+
+type Observations<V>=(Map<Name,V>,Ownership);
+spec fn observed<V:ImportRows>(pairs:Seq<(&String,&String)>,rows:&Documents<V>,inspected:&Documents<V>,
+    data:Map<Name,V>,unusable:Ownership)->InputResult<V,Observations<V>>
+    decreases pairs.len()
+{
+    if pairs.len()==0 {Ok((data,unusable))}
+    else {
+        let (name,key)=pairs[0];
+        match V::read(inspected,key@){
+            None=>observed(pairs.drop_first(),rows,inspected,data,unusable),
+            Some(table)=>{
+                let record=table.at(name@);
+                let next=data.insert(name@,*record);
+                if record.shape()!=JsonShape::Null {observed(pairs.drop_first(),rows,inspected,next,unusable)}
+                else {
+                    match V::read(rows,key@){
+                        None=>Err(V::diagnostic("missing sha256"@)),
+                        Some(row)=>match row.at("sha256"@).as_name(){
+                            None=>Err(V::diagnostic("missing sha256"@)),
+                            Some(sha)=>observed(pairs.drop_first(),rows,inspected,next,unusable.insert(name@,sha@)),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn exclude(pairs:Seq<(&String,&String)>,owners:Ownership)->Ownership
+    decreases pairs.len()
+{
+    if pairs.len()==0 {owners} else {exclude(pairs.drop_first(),owners.remove(pairs[0].0@))}
+}
+
+spec fn changed_records<V:ImportRows>(evidence:&V)->InputResult<V,Set<Name>>{
+    match evidence.at("mismatch"@).imports(){
+        Err(e)=>Err(e),
+        Ok(changed)=>match evidence.at("unknown"@).imports(){
+            Err(e)=>Err(e),
+            Ok(unknown)=>Ok(changed.deep_view().union(unknown.deep_view())),
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait ImportRows: History + Archive {
+    fn pairs(owners: &Owners) -> Pairs<'_>;
+    fn forget(owners: &mut Owners, name: &String);
+}
+
+// Each name has a single owner. For a known-unusable record remember its
+// digest so a different prior archive can still seed this module.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    observed(V::owner_pairs(owners),rows,inspected,Map::empty(),Map::empty())==
+    match out{Err(e)=>Err(e),Ok((data,bad))=>Ok((V::documents(&data),bad.deep_view()))},
+))]
+fn collect_evidence<V: ImportRows>(
+    owners: &Owners,
+    rows: &Documents<V>,
+    inspected: &Documents<V>,
+) -> InputResult<V, (Documents<V>, Owners)> {
+    let mut records = V::blank();
+    let mut unusable = Owners::new();
+    let mut it = V::pairs(owners);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(unusable);
+        vstd::assert_maps_equal!(unusable.deep_view(),Map::<Name,Name>::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant observed(it.remaining(),rows,inspected,V::documents(&records),unusable.deep_view())==
+            observed(V::owner_pairs(owners),rows,inspected,Map::empty(),Map::empty()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some((name, key)) = it.next() else { return Ok((records, unusable)) };
+        let Some(table) = V::row(inspected, key) else { continue };
+        let record = table.get_field(name.as_str());
+        if matches!(record.json_shape(), JsonShape::Null) {
+            let Some(row) = V::row(rows, key) else { return Err(V::problem("missing sha256")) };
+            let Some(sha) = row.text_field("sha256") else { return Err(V::problem("missing sha256")) };
+            let mut digest = String::new();
+            digest.push_str(sha);
+            V::Ops::save_identity(&mut unusable, name, digest);
+        }
+        V::put(&mut records, name, record.copy_row());
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(
+    ensures final(owners).deep_view()==exclude(V::owner_pairs(unusable),old(owners).deep_view()),
+))]
+fn remove_unusable<V: ImportRows>(owners: &mut Owners, unusable: &Owners) {
+    let mut it = V::pairs(unusable);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant exclude(it.remaining(),owners.deep_view())==
+            exclude(V::owner_pairs(unusable),old(owners).deep_view()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some((name, _)) = it.next() else { return };
+        V::forget(owners, name);
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    changed_records(&classified(graph,&records))==
+        match out{Ok(cold)=>Ok(cold.deep_view()),Err(e)=>Err(e)},
+))]
+fn cold_records<V: ImportRows>(graph: &Graph, records: Documents<V>) -> InputResult<V, Names> {
+    let evidence = classify_graph(graph, records);
+    let mut changed = evidence.get_field("mismatch").decode_names()?;
+    let unknown = evidence.get_field("unknown").decode_names()?;
+    V::Ops::extend(&mut changed, unknown);
+    Ok(changed)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==(unusable.deep_view().contains_key(name@) && unusable.deep_view()[name@]==sha@),
+))]
+fn unusable_archive<V: History>(unusable: &Owners, name: &String, sha: &str) -> bool {
+    match V::owner(unusable, name) {
+        Some(digest) => digest.as_str() == sha,
+        None => false,
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
     use crate::compiler_archive::runtime::inspect;
-    use crate::compiler_imports::runtime::classify_graph;
     use crate::module_promotion::runtime::{Catalogs, validate_base};
     use serde::Deserialize;
     use serde_json::{Value, json};
@@ -1738,6 +1878,18 @@ pub mod runtime {
         }
     }
 
+    impl ImportRows for Value {
+        // verus-boundary 629745c76e9383e7759de913d8871e2f9fab143606b34a1937678f3194fd44aa Borrow the native sorted ownership map iterator without cloning the archive names.
+        fn pairs(owners: &Owners) -> Pairs<'_> {
+            owners.iter()
+        }
+
+        // verus-boundary 6b39beb4af03c02ad89d17c46d952b34fe52181498aa33a46bfd1047c53f527a Remove one named key from the native map of owners.
+        fn forget(owners: &mut Owners, name: &String) {
+            owners.remove(name);
+        }
+    }
+
     struct Scratch(PathBuf);
     impl Drop for Scratch {
         // verus-boundary d95ef87b26a3a2c072150e1a4f9996f7c3335e62fce947c0982d0e6598c2d654 Ask the OS to delete the private selection directory on scope exit, including the error path. Drop cannot return cleanup errors.
@@ -1823,29 +1975,16 @@ pub mod runtime {
         };
         let (mut rows, mut owners) = inherited_rows(&targets, &inherited)?;
         let historical = restore_history(&base, &prior, &targets, &mut rows, &mut owners)?;
-        let mut unusable = BTreeSet::new();
-        let mut cold = Names::new();
-        if imports_verified(&base) {
+        let (mut cold, unusable) = if imports_verified(&base) {
+            let mut cold = Names::new();
             mark_changed(&targets, &owners, &historical, &mut cold);
+            (cold, Owners::new())
         } else {
             let inspected = inspect_rows(&rows, &modules, &mut catalogs)?;
-            let mut records = Rows::new();
-            for (name, key) in &owners {
-                let Some(by_name) = inspected.get(key) else {
-                    continue;
-                };
-                let record = &by_name[name];
-                if record.is_null() {
-                    unusable.insert((name.clone(), field(&rows[key], "sha256")?.to_owned()));
-                }
-                records.insert(name.clone(), record.clone());
-            }
-            owners.retain(|n, _| records.get(n).is_none_or(|v| !v.is_null()));
-            let evidence = classify_graph(&graph, records);
-            for k in ["mismatch", "unknown"] {
-                cold.extend(serde_json::from_value::<Names>(evidence[k].clone())?);
-            }
-        }
+            let (records, unusable) = collect_evidence(&owners, &rows, &inspected)?;
+            remove_unusable::<Value>(&mut owners, &unusable);
+            (cold_records(&graph, records)?, unusable)
+        };
         invalidate::<Graph>(&graph, &mut cold)?;
         if !base.is_null() && base["mathlib"] == plan["mathlib"] {
             for name in &cold {
@@ -1855,7 +1994,7 @@ pub mod runtime {
                 let Some(row) = previous(&base, &prior, name) else { continue };
                 let m = &modules[name];
                 if fallback(
-                    unusable.contains(&(name.clone(), field(row, "sha256")?.to_owned())),
+                    unusable_archive::<Value>(&unusable, name, field(row, "sha256")?),
                     m["extra_builds"].as_array().is_some_and(|a| !a.is_empty()),
                     m["shared_builds"].as_array().is_some_and(|a| !a.is_empty()),
                     m["plugin_input"] == true,
@@ -2541,6 +2680,61 @@ pub mod runtime {
                 .unwrap_err()
                 .to_string(),
             "missing asset"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_evidence_excludes_only_null_members_and_the_same_unusable_digest() -> Result<()> {
+        let mut owners: Owners =
+            serde_json::from_value(json!({"A":"one","B":"one","C":"two","D":"other"}))?;
+        let rows: Rows =
+            serde_json::from_value(json!({"one":{"sha256":"old"},"two":{"sha256":"prior"}}))?;
+        let inspected: Rows = serde_json::from_value(json!({"one":{"A":null,"B":false},"two":{}}))?;
+        let (data, bad) = collect_evidence(&owners, &rows, &inspected)?;
+        assert_eq!(json!(data), json!({"A":null,"B":false,"C":null}));
+        assert_eq!(json!(bad), json!({"A":"old","C":"prior"}));
+        remove_unusable::<Value>(&mut owners, &bad);
+        assert_eq!(json!(owners), json!({"B":"one","D":"other"}));
+        assert!(unusable_archive::<Value>(&bad, &"A".to_owned(), "old"));
+        assert!(!unusable_archive::<Value>(&bad, &"A".to_owned(), "prior"));
+        assert!(!unusable_archive::<Value>(&bad, &"B".to_owned(), "old"));
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_evidence_requires_digest_only_for_a_rejected_record() -> Result<()> {
+        let owners: Owners = serde_json::from_value(json!({"A":"r"}))?;
+        let rows: Rows = serde_json::from_value(json!({"r":{"sha256":7}}))?;
+        let inspected: Rows = serde_json::from_value(json!({"r":{"A":null}}))?;
+        assert_eq!(
+            collect_evidence(&owners, &rows, &inspected)
+                .unwrap_err()
+                .to_string(),
+            "missing sha256"
+        );
+        let cached: Rows = serde_json::from_value(json!({"r":{"A":true}}))?;
+        assert!(collect_evidence(&owners, &rows, &cached)?.1.is_empty());
+        assert!(collect_evidence(&owners, &rows, &Rows::new())?.0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn compiler_evidence_rebuilds_mismatched_unknown_and_native_records() -> Result<()> {
+        let graph: Graph = serde_json::from_value(json!({"A":[],"B":["A"],"C":[],"D":[],"E":[]}))?;
+        let records: Rows = serde_json::from_value(json!({
+            "A":{"parts":["0000000000000001"],"imports":[],"native":false},
+            "B":{"parts":["0000000000000001"],"imports":[["A","legacy","0000000000000000","0000000000000000"]],"native":false},
+            "C":null,
+            "D":{"parts":["0000000000000001"],"imports":[],"native":true}
+        }))?;
+        assert_eq!(
+            classify_graph(&graph, records.clone()),
+            json!({"mismatch":["B"],"unknown":["C","D","E"]})
+        );
+        assert_eq!(
+            cold_records(&graph, records)?,
+            Names::from(["B", "C", "D", "E"].map(String::from))
         );
         Ok(())
     }
