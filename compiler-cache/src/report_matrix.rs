@@ -1257,6 +1257,39 @@ fn observed<V: ReportValue, C: CheckoutIo<V>>(c: &mut C, input: Checkout<V::Rows
     )
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Console<V:ReportValue,T>:Sized {
+    spec fn stdout(self,value:T)->Self;
+    spec fn stderr(self,prefix:Text,e:V::Fault)->Self;
+    fn print(&mut self,value:&T) ensures *final(self)==old(self).stdout(*value);
+    fn diagnostic(&mut self,prefix:&str,e:&V::Fault) ensures *final(self)==old(self).stderr(prefix@,*e);
+}
+spec fn displayed<V:ReportValue,T,C:Console<V,T>>(c:C,result:Check<V,T>,prefix:Text)->(C,u8){
+    match result{Ok(value)=>(c.stdout(value),0),Err(e)=>(c.stderr(prefix,e),1)}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Console<V: ReportValue, T> {
+    fn print(&mut self, value: &T);
+    fn diagnostic(&mut self, prefix: &str, e: &V::Fault);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures
+    (*final(c),code)==displayed::<V,T,C>(*old(c),result,prefix@)
+))]
+fn output<V: ReportValue, T, C: Console<V, T>>(c: &mut C, result: Check<V, T>, prefix: &str) -> u8 {
+    match result {
+        Ok(value) => {
+            c.print(&value);
+            0
+        }
+        Err(e) => {
+            c.diagnostic(prefix, &e);
+            1
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1664,18 +1697,25 @@ pub mod runtime {
         }))
     }
 
-    fn output(result: Result<Value>) -> ExitCode {
-        match result {
-            Ok(result) => {
-                println!("{result}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("report publication: {e}");
-                ExitCode::FAILURE
-            }
+    impl<T: std::fmt::Display> Console<Value, T> for Native {
+        // verus-boundary 5e26363dddcdb1ffecf894faed6676bcc841032c1750808d41b3eb8c857c346e Print the supplied native Display value on stdout with the original newline.
+        fn print(&mut self, value: &T) {
+            println!("{value}");
+        }
+        // verus-boundary e34e00b0d2476f08752e34c1c99b70f94c56bc862c5ebdeed953a5c0cdb3e530 Print the supplied diagnostic prefix and unchanged native error on stderr.
+        fn diagnostic(&mut self, prefix: &str, e: &Box<dyn Error>) {
+            eprintln!("{prefix}: {e}");
         }
     }
+    // verus-boundary 9cad5978038fc2ff3670c9346d8eb04225664a435bd08f67007155bffcd103b2 Forward the native result with the CLI label and convert the verified status to ExitCode.
+    fn output(result: Result<Value>) -> ExitCode {
+        ExitCode::from(super::output::<Value, _, _>(
+            &mut Native,
+            result,
+            "report publication",
+        ))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -2657,6 +2697,37 @@ pub mod runtime {
                     .to_string(),
                 "module publication layout differs from checkout"
             );
+        }
+        impl<T: std::fmt::Display> Console<Value, T> for Workspace {
+            fn print(&mut self, value: &T) {
+                self.events.push(format!("out {value}\n"));
+            }
+            fn diagnostic(&mut self, prefix: &str, e: &Box<dyn Error>) {
+                self.events.push(format!("err {prefix}: {e}\n"));
+            }
+        }
+        #[test]
+        fn output_preserves_json_display_with_one_newline_on_success() {
+            let mut w = Workspace::new();
+            let reply = json!({"key":"a\nb"});
+            assert_eq!(
+                super::super::output::<Value, _, _>(&mut w, Ok(reply), "report publication"),
+                0
+            );
+            assert_eq!(w.events, ["out {\"key\":\"a\\nb\"}\n"]);
+        }
+        #[test]
+        fn output_preserves_the_diagnostic_and_failure_exit_without_stdout() {
+            let mut w = Workspace::new();
+            assert_eq!(
+                super::super::output::<Value, Value, _>(
+                    &mut w,
+                    Err("first\nline".into()),
+                    "report publication"
+                ),
+                1
+            );
+            assert_eq!(w.events, ["err report publication: first\nline\n"]);
         }
     }
 }
