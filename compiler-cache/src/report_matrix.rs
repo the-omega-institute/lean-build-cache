@@ -45,6 +45,8 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    fn shard_count(fields:&Self::Fields)->(r:usize) ensures r==Self::object_keys(fields).len();
+    fn source_matches(&self,source:&str)->(r:bool) ensures r==match self.as_name(){Some(s)=>s@==source@,None=>false};
     spec fn parsed_checkout(data:Seq<u8>)->Check<Self,Checkout<Self::Rows>>;
     fn decode_checkout(data:&Vec<u8>)->(r:Check<Self,Checkout<Self::Rows>>) ensures r==Self::parsed_checkout(data@);
     spec fn parsed_request(data:Seq<u8>)->Check<Self,Request<Self,Self::Rows>>;
@@ -185,6 +187,8 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn shard_count(fields: &Self::Fields) -> usize;
+    fn source_matches(&self, source: &str) -> bool;
     fn decode_checkout(data: &Vec<u8>) -> Check<Self, Checkout<Self::Rows>>;
     fn decode_request(data: &Vec<u8>) -> Check<Self, Request<Self, Self::Rows>>;
     fn encode_publication(
@@ -1545,6 +1549,43 @@ fn checkout_input<V: ReportValue, C: Runner<V>>(
     Ok((source, dir, input))
 }
 
+const NO_LANES: &str = "missing report lanes";
+const NO_JOB_SHARDS: &str = "missing report shards";
+const WRONG_JOB: &str = "report plan differs from checkout or worker limit";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn counts<V:ReportValue>(plan:&V,source:Text)->Check<V,(usize,usize)>{
+    match plan.at("lanes"@).array(){
+        None=>Err(V::error(NO_LANES@)),
+        Some(rows)=>match plan.at("shards"@).object(){
+            None=>Err(V::error(NO_JOB_SHARDS@)),
+            Some(map)=>{
+                let n=V::object_keys(map).len();
+                let current=match plan.at("source"@).as_name(){Some(s)=>s@==source,None=>false};
+                if current && rows.len()<=20 && rows.len()<=n{
+                    Ok((rows.len() as usize,n as usize))
+                }else{Err(V::error(WRONG_JOB@))}
+            }
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==counts(plan,source@)))]
+fn dimensions<V: ReportValue>(plan: &V, source: &str) -> Check<V, (usize, usize)> {
+    let Some(work) = plan.field("lanes").list() else {
+        return Err(V::failure(NO_LANES));
+    };
+    let Some(map) = plan.field("shards").fields() else {
+        return Err(V::failure(NO_JOB_SHARDS));
+    };
+    let lanes = work.len();
+    let shards = V::shard_count(map);
+    if !job_plan(plan.field("source").source_matches(source), lanes, shards) {
+        return Err(V::failure(WRONG_JOB));
+    }
+    Ok((lanes, shards))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1558,6 +1599,14 @@ pub mod runtime {
     type Request = super::Request<Value, Rows>;
 
     impl ReportValue for Value {
+        // verus-boundary 7c0935bcb5f3e3f0ecdd9a905ce7fa92d94df74229f40ecd91bf915a413c6162 Return the number of entries in the native JSON object.
+        fn shard_count(fields: &Self::Fields) -> usize {
+            fields.len()
+        }
+        // verus-boundary e5ecbc4eff2ec4755cc378d6b74a6d3201fc56b9fd559315e7be3ac5df19c0c2 Compare the native JSON value directly with the source string, without coercion.
+        fn source_matches(&self, source: &str) -> bool {
+            self == source
+        }
         // verus-boundary 572624fa6f72ae8fe2e8ac220f293d870d3ff45ab7c0db692cd4c80296c51dc0 Deserialize the checkout request from the original bytes, retaining serde field restrictions.
         fn decode_checkout(data: &Vec<u8>) -> Result<Checkout> {
             Ok(serde_json::from_slice(data)?)
@@ -1903,17 +1952,7 @@ pub mod runtime {
         let (source, dir, input) = checkout_input::<Value, _>(&mut Native)?;
         let result = observed::<Value, _>(&mut Native, input)?;
         let plan = &result["plan"];
-        let lanes = plan["lanes"]
-            .as_array()
-            .ok_or("missing report lanes")?
-            .len();
-        let shards = plan["shards"]
-            .as_object()
-            .ok_or("missing report shards")?
-            .len();
-        if !job_plan(plan["source"] == source, lanes, shards) {
-            return Err("report plan differs from checkout or worker limit".into());
-        }
+        let (lanes, shards) = dimensions(plan, &source)?;
         let bytes = crate::staged_compiler::runtime::wire_json(plan)?;
         let partial = dir.join(format!("module-plan.{}.partial", std::process::id()));
         let mut file = fs::OpenOptions::new()
@@ -3277,6 +3316,43 @@ pub mod runtime {
                 (req.base_version, req.capacity, req.workers),
                 (None, 1024, 20)
             );
+        }
+        #[test]
+        fn dimensions_check_lane_shape_then_shard_shape_before_source() {
+            let mut p = json!({"source":"x","lanes":false,"shards":[]});
+            assert_eq!(
+                dimensions(&p, "s").unwrap_err().to_string(),
+                "missing report lanes"
+            );
+            p["lanes"] = json!([]);
+            assert_eq!(
+                dimensions(&p, "s").unwrap_err().to_string(),
+                "missing report shards"
+            );
+            p["shards"] = json!({});
+            for source in [json!("x"), json!("S"), Value::Null] {
+                p["source"] = source;
+                assert_eq!(
+                    dimensions(&p, "s").unwrap_err().to_string(),
+                    "report plan differs from checkout or worker limit"
+                );
+            }
+            p["source"] = json!("s");
+            assert_eq!(dimensions(&p, "s").unwrap(), (0, 0));
+        }
+        #[test]
+        fn dimensions_accept_twenty_lanes_but_reject_extra_or_unbacked_lanes() {
+            let mut p = json!({"source":"s","lanes":vec![0;20],"shards":{}});
+            for i in 0..19 {
+                p["shards"][i.to_string()] = json!(null)
+            }
+            assert!(dimensions(&p, "s").is_err());
+            p["shards"]["more"] = json!(1);
+            assert_eq!(dimensions(&p, "s").unwrap(), (20, 20));
+            p["shards"]["extra"] = json!(1);
+            assert_eq!(dimensions(&p, "s").unwrap(), (20, 21));
+            p["lanes"] = json!(vec![0; 21]);
+            assert!(dimensions(&p, "s").is_err());
         }
     }
 }
