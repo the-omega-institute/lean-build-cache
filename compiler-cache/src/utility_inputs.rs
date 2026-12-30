@@ -879,6 +879,64 @@ fn read<S: Snapshot>(files: Files) -> Checked<S, S::Value> {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Console<F,S:Snapshot>:Sized{
+    spec fn loaded(self,file:F)->(Self,Checked<S,Seq<u8>>);
+    fn load(&mut self,file:F)->(r:Checked<S,Vec<u8>>)
+        ensures old(self).loaded(file)==(*final(self),match r{Err(e)=>Err(e),Ok(data)=>Ok(data@)});
+    spec fn decoded(self,data:Seq<u8>)->(Self,Checked<S,Sources>);
+    fn decode(&mut self,data:&[u8])->(r:Checked<S,Files>)
+        ensures old(self).decoded(data@)==(*final(self),match r{Err(e)=>Err(e),Ok(files)=>Ok(files.deep_view())});
+    spec fn printed(self,v:S::Value)->Self;
+    fn stdout(&mut self,v:S::Value) ensures *final(self)==old(self).printed(v);
+    spec fn diagnostic(self,prefix:Text,e:S::Fault)->Self;
+    fn stderr(&mut self,prefix:&str,e:S::Fault) ensures *final(self)==old(self).diagnostic(prefix@,e);
+}
+spec fn request<F,S:Snapshot,C:Console<F,S>>(c:C,file:F)->(C,Checked<S,S::Value>){
+    let (c,r)=c.loaded(file);
+    match r{
+        Err(e)=>(c,Err(e)),
+        Ok(bytes)=>{
+            let (c,r)=c.decoded(bytes);
+            (c,match r{Err(e)=>Err(e),Ok(files)=>snapshot::<S>(files)})
+        }
+    }
+}
+spec fn dispatched<F,S:Snapshot,C:Console<F,S>>(c:C,file:F)->(C,u8){
+    let (c,r)=request::<F,S,C>(c,file);
+    match r{
+        Ok(v)=>(c.printed(v),0u8),
+        Err(e)=>(c.diagnostic("utility inputs: "@,e),1u8),
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Console<F, S: Snapshot>: Sized {
+    fn load(&mut self, file: F) -> Checked<S, Vec<u8>>;
+    fn decode(&mut self, data: &[u8]) -> Checked<S, Files>;
+    fn stdout(&mut self, v: S::Value);
+    fn stderr(&mut self, prefix: &str, e: S::Fault);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(c),r)==request::<F,S,C>(*old(c),file)))]
+fn inputs<F, S: Snapshot, C: Console<F, S>>(c: &mut C, file: F) -> Checked<S, S::Value> {
+    let data = c.load(file)?;
+    read::<S>(c.decode(data.as_slice())?)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures (*final(c),code)==dispatched::<F,S,C>(*old(c),file)))]
+fn run<F, S: Snapshot, C: Console<F, S>>(c: &mut C, file: F) -> u8 {
+    match inputs::<F, S, C>(c, file) {
+        Ok(v) => {
+            c.stdout(v);
+            0
+        }
+        Err(e) => {
+            c.stderr("utility inputs: ", e);
+            1
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1048,20 +1106,27 @@ pub mod runtime {
     pub(crate) fn read(files: BTreeMap<String, String>) -> Result<Value> {
         super::read::<Native>(files)
     }
-    pub fn run(file: &OsStr) -> ExitCode {
-        match fs::read(file)
-            .map_err(Into::into)
-            .and_then(|data| read(serde_json::from_slice(&data)?))
-        {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("utility inputs: {e}");
-                ExitCode::FAILURE
-            }
+    impl Console<&OsStr, Native> for Native {
+        // verus-boundary 067447e3b0a7f41a1c70fb839ab8ace51c50014de69044116c787321da9bed67 Pass the original OS string directly to std::fs::read, preserving the first file error.
+        fn load(&mut self, file: &OsStr) -> Result<Vec<u8>> {
+            Ok(fs::read(file)?)
         }
+        // verus-boundary 6c234533b8079c3b18dd8ce45c5fbd612442012c8884dd3310a06550ca2fc55f Deserialize the supplied bytes into the original string map through serde_json.
+        fn decode(&mut self, data: &[u8]) -> Result<Files> {
+            Ok(serde_json::from_slice(data)?)
+        }
+        // verus-boundary 2fa45ab9dbf79d5db644ea31e97b8bb64407d06737974f16b17b1f9e415f7b43 Display the supplied compact JSON value with the original standard-output newline.
+        fn stdout(&mut self, v: Value) {
+            println!("{v}");
+        }
+        // verus-boundary eef22b2227c2606424453d9e2a9f3e9a55a2a78b0de125ea7d9ac1b412740b3e Print the supplied prefix and original diagnostic with one standard-error newline.
+        fn stderr(&mut self, prefix: &str, e: Box<dyn Error>) {
+            eprintln!("{prefix}{e}");
+        }
+    }
+    // verus-boundary 59c7f0bbd07f6c5e8566193b10d9262505b155c86467cd5fdc8e0df9b7165108 Forward the original OS path to the verified request handler and convert its numeric process status.
+    pub fn run(file: &OsStr) -> ExitCode {
+        ExitCode::from(super::run::<_, Native, _>(&mut Native, file))
     }
     #[cfg(test)]
     mod tests {
@@ -1557,6 +1622,73 @@ pub mod runtime {
                 read(Files::new()).unwrap(),
                 json!({"utilities":{},"scope_inputs":{}})
             );
+        }
+        struct Mock {
+            data: Option<Vec<u8>>,
+            calls: Vec<String>,
+        }
+        impl Console<&OsStr, Native> for Mock {
+            fn load(&mut self, file: &OsStr) -> Result<Vec<u8>> {
+                assert_eq!(file, OsStr::new("snapshot request"));
+                self.calls.push("load".into());
+                self.data.take().ok_or_else(|| "read failed".into())
+            }
+            fn decode(&mut self, data: &[u8]) -> Result<Files> {
+                self.calls.push("decode".into());
+                Native.decode(data)
+            }
+            fn stdout(&mut self, v: Value) {
+                self.calls.push(format!("stdout {v}\n"));
+            }
+            fn stderr(&mut self, prefix: &str, e: Box<dyn Error>) {
+                self.calls.push(format!("stderr {prefix}{e}\n"));
+            }
+        }
+        #[test]
+        fn run_loads_one_snapshot_and_prints_the_exact_compact_result_line() {
+            let data = br#"{"D5/A.lean":"bad header"}"#.to_vec();
+            let mut mock = Mock {
+                data: Some(data),
+                calls: vec![],
+            };
+            assert_eq!(
+                super::super::run::<_, Native, _>(&mut mock, OsStr::new("snapshot request")),
+                0
+            );
+            assert_eq!(
+                mock.calls,
+                [
+                    "load",
+                    "decode",
+                    "stdout {\"scope_inputs\":{},\"utilities\":{}}\n"
+                ]
+            );
+        }
+        #[test]
+        fn run_stops_at_file_decode_or_claim_failure_and_reports_the_original_error() {
+            let request = json!({"D5/Root.lean":refutation("Absent")})
+                .to_string()
+                .into_bytes();
+            for (data, msg) in [
+                (None, "read failed"),
+                (Some(vec![]), "EOF while parsing a value at line 1 column 0"),
+                (Some(request), "missing claim source: D5/S0/A/Absent.lean"),
+            ] {
+                let mut expected = vec!["load".to_string()];
+                if data.is_some() {
+                    expected.push("decode".to_string());
+                }
+                expected.push(format!("stderr utility inputs: {msg}\n"));
+                let mut mock = Mock {
+                    data,
+                    calls: vec![],
+                };
+                assert_eq!(
+                    super::super::run::<_, Native, _>(&mut mock, OsStr::new("snapshot request")),
+                    1
+                );
+                assert_eq!(mock.calls, expected);
+            }
         }
     }
 }
