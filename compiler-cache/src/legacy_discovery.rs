@@ -1045,6 +1045,72 @@ where
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Selection:History{
+    type Request;
+    spec fn array(req:Self::Item,key:Name,rows:Seq<Self::Item>)->Self::Item;
+    spec fn cleared(req:Self::Item,key:Name)->Self::Item;
+    spec fn decoded(req:Self::Item)->Result<Self::Request,Self::Fault>;
+    spec fn selected(self,req:Self::Request)->(Self,Result<Self::Item,Self::Fault>);
+    fn set_array(req:&mut Self::Item,key:&str,rows:Vec<Self::Item>)
+        ensures *final(req)==Self::array(*old(req),key@,rows@);
+    fn clear(req:&mut Self::Item,key:&str)
+        ensures *final(req)==Self::cleared(*old(req),key@);
+    fn decode(req:Self::Item)->(r:Result<Self::Request,Self::Fault>) ensures r==Self::decoded(req);
+    fn select(&mut self,req:Self::Request)->(out:Result<Self::Item,Self::Fault>)
+        ensures (*final(self),out)==old(self).selected(req);
+}
+spec fn discovery<S:Selection,D:Download<S>,Q:Query<S::Item>>(s:S,d:D,q:Q,repo:&str,req:S::Item)
+    ->Option<(S,D,Q,Result<S::Item,S::Fault>)> where S::Item:Pages+for<'a> Targets<'a>
+{
+    match requested(req){
+        Err(e)=>Some((s,d,q,Err(e))),
+        Ok((prefix,want))=>match traversal(s,d,q,repo,prefix,want,None,Set::empty(),Seq::empty(),usize::MAX+1){
+            None=>None,
+            Some((remote,reader,query,snapshots))=>match snapshots{
+                Err(e)=>Some((remote,reader,query,Err(e))),
+                Ok(rows)=>match S::decoded(S::cleared(S::array(req,"snapshots"@,rows),"confirmed"@)){
+                    Err(e)=>Some((remote,reader,query,Err(e))),
+                    Ok(input)=>{
+                        let (after,result)=remote.selected(input);
+                        Some((after,reader,query,result))
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Selection: History {
+    type Request;
+    fn set_array(req: &mut Self::Item, key: &str, rows: Vec<Self::Item>);
+    fn clear(req: &mut Self::Item, key: &str);
+    fn decode(req: Self::Item) -> Result<Self::Request, Self::Fault>;
+    fn select(&mut self, req: Self::Request) -> Result<Self::Item, Self::Fault>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    Some((*final(s),*final(d),*final(q),out))==discovery(*old(s),*old(d),*old(q),repo,input),
+))]
+fn discover<S: Selection, D: Download<S>, Q: Query<S::Item>>(
+    s: &mut S,
+    d: &mut D,
+    q: &mut Q,
+    repo: &str,
+    input: S::Item,
+) -> Result<S::Item, S::Fault>
+where
+    S::Item: Pages + for<'a> Targets<'a>,
+{
+    let mut req = input;
+    let (prefix, wanted) = request(&req)?;
+    let snapshots = scan(s, d, q, repo, prefix.as_str(), &wanted)?;
+    S::set_array(&mut req, "snapshots", snapshots);
+    S::clear(&mut req, "confirmed");
+    s.select(S::decode(req)?)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -1307,26 +1373,39 @@ pub(crate) mod runtime {
             keys.is_empty()
         }
     }
-    pub(crate) fn discover(mut req: Value) -> Result<Value> {
-        let (prefix, wanted) = request(&req)?;
+    impl<F: FnMut(&str) -> Result<Option<Value>>> Selection for Remote<F> {
+        type Request = crate::compiler_legacy::runtime::Request;
+        // verus-boundary 7dacc757ce2b520fc05a06fc60e1bae3eee6a0464cab4d2e03911e1ff24525a9 Install a native JSON array at the supplied key.
+        fn set_array(req: &mut Value, key: &str, rows: Vec<Value>) {
+            req[key] = Value::Array(rows);
+        }
+        // verus-boundary 509c81bfa888de55add4e9ffe8de118aee74ba9f9a362d5c3c75281adeee7b94 Install an empty native JSON object at the supplied key.
+        fn clear(req: &mut Value, key: &str) {
+            req[key] = json!({});
+        }
+        // verus-boundary d93fcef7d20f36e890ac7cf2e446df62460e5f5089a194ee349e6370dd44bd15 Deserialize the supplied JSON into the compiler_legacy request type.
+        fn decode(req: Value) -> Result<Self::Request> {
+            Ok(serde_json::from_value(req)?)
+        }
+        // verus-boundary 159f0146c424d8ee289fe94036aa43d174c836359f0a10d28962d100619ebe22 Forward the request to compiler_legacy::select with the verified volume callback.
+        fn select(&mut self, req: Self::Request) -> Result<Value> {
+            crate::compiler_legacy::runtime::select(req, |sizes| confirm(self, sizes))
+        }
+    }
+    // verus-boundary 9e573885cab9893954c39cb8a1250423db5a7108c849ec5d741f33196f51c05e Bind the original empty caches, repository and native API readers to the verified discovery routine.
+    pub(crate) fn discover(req: Value) -> Result<Value> {
         let mut remote = Remote {
             buckets: BTreeMap::new(),
             runs: BTreeMap::new(),
             get: optional,
         };
-        let snapshots = scan(
+        super::discover(
             &mut remote,
             &mut download,
             &mut graphql_request,
             crate::publication_policy::REPO,
-            &prefix,
-            &wanted,
-        )?;
-        req["snapshots"] = Value::Array(snapshots);
-        req["confirmed"] = json!({});
-        crate::compiler_legacy::runtime::select(serde_json::from_value(req)?, |sizes| {
-            confirm(&mut remote, sizes)
-        })
+            req,
+        )
     }
     pub fn run(path: &OsStr) -> ExitCode {
         let exec = || -> Result<Value> { discover(serde_json::from_slice(&fs::read(path)?)?) };
@@ -1953,6 +2032,142 @@ pub(crate) mod runtime {
                 .is_empty()
             );
             assert_eq!(count, 104);
+        }
+        use super::super::discover as run_discovery;
+        #[test]
+        fn discovery_overwrites_untrusted_snapshots_and_never_queries_empty_targets() {
+            let mut s = remote(|_| panic!("unexpected optional request"));
+            let mut d =
+                |_: &str, _: &str, _: &str| -> Result<Reply> { panic!("unexpected asset request") };
+            let mut q = |_: &[&str]| -> Result<Reply> { panic!("unexpected GraphQL request") };
+            let source = "a".repeat(40);
+            let mut input = json!({"source":source,"domain":"c".repeat(64),"targets":{},"modules":{},"snapshots":false,"confirmed":"untrusted"});
+            assert_eq!(
+                run_discovery(&mut s, &mut d, &mut q, "a/b", input.clone()).unwrap(),
+                json!({"source":source,"targets":{},"volumes":{}})
+            );
+            input["source"] = json!("bad");
+            assert_eq!(
+                run_discovery(&mut s, &mut d, &mut q, "a/b", input.clone())
+                    .unwrap_err()
+                    .to_string(),
+                "invalid legacy source"
+            );
+            input["modules"] = Value::Null;
+            assert!(
+                run_discovery(&mut s, &mut d, &mut q, "a/b", input)
+                    .unwrap_err()
+                    .downcast_ref::<serde_json::Error>()
+                    .is_some()
+            );
+        }
+        #[test]
+        fn discovery_replays_two_pages_cached_producer_and_reserved_volume_in_order() {
+            let (meta, index) = checkpoint();
+            let domain = "c".repeat(64);
+            let prefix = format!("lean-checkpoint-v1-{domain}-");
+            let digest = meta["digest"].as_str().unwrap();
+            let source = &meta["source"];
+            let key = &meta["advertised"][0];
+            let req = json!({"source":source,"domain":domain,"modules":{"A":{"extra_builds":[],"plugin_input":false}},"targets":{"A":{"key":key,"deps":[]}}});
+            let volume = "5".repeat(64);
+            let mut unrelated = meta.clone();
+            unrelated["advertised"] = json!(["0".repeat(64)]);
+            let matching = tag(&meta, &prefix);
+            for (hits, size) in [
+                (false, None),
+                (true, None),
+                (true, Some(8)),
+                (true, Some(7)),
+            ] {
+                let mut pages = 0;
+                let mut reads = Vec::new();
+                let mut downloads = 0;
+                let mut q = |args: &[&str]| {
+                    pages += 1;
+                    match pages {
+                        1 => {
+                            assert_eq!(
+                                args.last().copied(),
+                                Some(format!("prefix={prefix}").as_str())
+                            );
+                            Ok(reply(&refs_page(
+                                json!([{}, tag(&unrelated, &prefix)]),
+                                true,
+                            )))
+                        }
+                        2 => {
+                            assert_eq!(args.last().copied(), Some("cursor=more"));
+                            Ok(reply(&refs_page(
+                                if hits {
+                                    json!([matching, matching])
+                                } else {
+                                    json!([])
+                                },
+                                false,
+                            )))
+                        }
+                        _ => panic!("extra page"),
+                    }
+                };
+                let mut s = remote(|path| {
+                    reads.push(path.to_owned());
+                    let body=match path{
+                        "releases/tags/lean-cache-objects-v1"=>release(ROOT,vec![index_asset(digest,index.to_string().len() as u64),
+                            json!({"name":volume,"state":"starter","size":0})]),
+                        "actions/runs/7/attempts/2"=>producer(),
+                        "releases/tags/lean-cache-objects-v1-5"=>release("lean-cache-objects-v1-5",size.into_iter().map(|n|
+                            json!({"name":volume,"state":"uploaded","size":n,"id":6,"digest":format!("sha256:{volume}")})).collect()),
+                        _=>panic!("unexpected optional request {path}"),
+                    };
+                    Ok(Some(body))
+                });
+                let mut d = |path: &str, flag: &str, header: &str| {
+                    assert_eq!(
+                        (path, flag, header),
+                        (
+                            "releases/assets/42",
+                            "-H",
+                            "Accept: application/octet-stream"
+                        )
+                    );
+                    downloads += 1;
+                    Ok(reply(&index))
+                };
+                let result = run_discovery(
+                    &mut s,
+                    &mut d,
+                    &mut q,
+                    crate::publication_policy::REPO,
+                    req.clone(),
+                );
+                match size {
+                    None => assert_eq!(
+                        result.unwrap(),
+                        json!({"source":source,"targets":{},"volumes":{}})
+                    ),
+                    Some(8) => assert_eq!(
+                        result.unwrap(),
+                        json!({"source":source,"targets":index["targets"],"volumes":index["volumes"]})
+                    ),
+                    _ => assert_eq!(result.unwrap_err().to_string(), "changed generation volume"),
+                }
+                assert_eq!(pages, 2);
+                if hits {
+                    assert_eq!(
+                        reads,
+                        [
+                            "releases/tags/lean-cache-objects-v1",
+                            "actions/runs/7/attempts/2",
+                            "releases/tags/lean-cache-objects-v1-5"
+                        ]
+                    );
+                    assert_eq!(downloads, 2);
+                } else {
+                    assert!(reads.is_empty());
+                    assert_eq!(downloads, 0);
+                }
+            }
         }
         #[test]
         fn bucket_preserves_release_and_asset_first_errors() {
