@@ -74,6 +74,9 @@ fn part<S: Alphabet>(c: char) -> bool {
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Lex:Alphabet{
+    fn strip<'a>(s:&'a str,p:&str)->(r:Option<&'a str>)
+        requires p@.len()>0,
+        ensures tail_view(r)==strip(s@,p@), r.is_some() ==> r.unwrap()@.len()<s@.len();
     fn head(s:&str)->(r:Option<(char,&str)>) ensures match r{
         None=>s@.len()==0,
         Some((c,t))=>s@.len()>0 && c==s@[0] && t@==s@.drop_first(),
@@ -105,6 +108,7 @@ spec fn expanded<S:Lex>(s:Text,out:Text)->Text decreases s.len(){
 }
 #[cfg(not(verus_keep_ghost))]
 trait Lex: Alphabet {
+    fn strip<'a>(s: &'a str, p: &str) -> Option<&'a str>;
     fn head(s: &str) -> Option<(char, &str)>;
     fn cut(s: &str, c: char) -> Option<(&str, &str)>;
 }
@@ -161,6 +165,61 @@ fn unquote<S: Lex>(input: &str) -> String {
     result
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn strip(s:Text, p:Text)->Option<Text>{
+    if p.len()<=s.len() && s.take(p.len() as int)==p {Some(s.skip(p.len() as int))} else {None}
+}
+spec fn tail_view(t:Option<&str>)->Option<Text>{
+    match t { None=>None, Some(v)=>Some(v@) }
+}
+// The outer None is reserved for an unrepresentable depth. A missing
+// terminator is an ordinary lexical failure, including at the initial depth.
+spec fn comment(s:Text,depth:int)->Option<Option<Text>> decreases s.len(){
+    if depth==0 { Some(Some(s)) }
+    else if let Some(t)=strip(s,"/-"@) {
+        if depth<i32::MAX && t.len()<s.len() {comment(t,depth+1)} else {None}
+    } else if let Some(t)=strip(s,"-/"@) {
+        if t.len()<s.len() {comment(t,depth-1)} else {None}
+    } else if s.len()==0 {Some(None)}
+    else {comment(s.drop_first(),depth)}
+}
+}
+
+// Called just after the opening delimiter. Only the depth actually reached
+// before closing or reaching EOF must fit i32. Keep native overflow behavior.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires comment(input@,1).is_some(),
+    ensures comment(input@,1)==Some(tail_view(out)),
+        out.is_some() ==> out.unwrap()@.len()<=input@.len(),
+))]
+fn block<S: Lex>(input: &str) -> Option<&str> {
+    let mut s = input;
+    let mut depth: i32 = 1;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant 0<=depth, s@.len()<=input@.len(),
+            comment(input@,1).is_some(), comment(s@,depth as int)==comment(input@,1),
+        decreases s@.len(),
+    ))]
+    while depth != 0 {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_strlit("/-"); reveal_strlit("-/"); }
+        if let Some(tail) = S::strip(s, "/-") {
+            depth += 1;
+            s = tail;
+        } else if let Some(tail) = S::strip(s, "-/") {
+            depth -= 1;
+            s = tail;
+        } else {
+            let Some((_, tail)) = S::head(s) else {
+                return None;
+            };
+            s = tail;
+        }
+    }
+    Some(s)
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::*;
@@ -176,6 +235,10 @@ mod runtime {
         }
     }
     impl Lex for Native {
+        // verus-boundary 151da586083368aa1626a0a8eca9cdc9e0c71ac4de6886175747610faa99b86a Borrow the native suffix after the exact nonempty delimiter.
+        fn strip<'a>(s: &'a str, p: &str) -> Option<&'a str> {
+            s.strip_prefix(p)
+        }
         // verus-boundary 6dfb0dc7577d12e9e97237be0c9660a81504039d3ca0837fd7e0fecf724e23e2 Borrow the next native Unicode scalar and the exact UTF-8 suffix from the same iterator.
         fn head(s: &str) -> Option<(char, &str)> {
             let mut it = s.chars();
@@ -193,21 +256,11 @@ mod runtime {
             if src.starts_with("--") {
                 *src = src.split_once('\n').map_or("", |(_, rest)| rest);
             } else if let Some(rest) = src.strip_prefix("/-") {
-                let mut depth = 1;
-                *src = rest;
-                while depth != 0 {
-                    if let Some(tail) = src.strip_prefix("/-") {
-                        depth += 1;
-                        *src = tail;
-                    } else if let Some(tail) = src.strip_prefix("-/") {
-                        depth -= 1;
-                        *src = tail;
-                    } else {
-                        *src = src
-                            .get(src.chars().next().ok_or("unterminated comment")?.len_utf8()..)
-                            .unwrap();
-                    }
-                }
+                let Some(after) = block::<Native>(rest) else {
+                    *src = "";
+                    return Err("unterminated comment".into());
+                };
+                *src = after;
             } else {
                 break;
             }
@@ -325,6 +378,27 @@ mod runtime {
             assert_eq!(unquote::<Native>("pre«A»x«B.abc"), "preAx«B.abc");
             assert_eq!(unquote::<Native>("«a«b»c»«D»"), "«a«b»c»D");
             assert_eq!(unquote::<Native>("plain"), "plain");
+        }
+        #[test]
+        fn block_tracks_nested_comments_and_stops_at_the_outer_close() {
+            assert_eq!(
+                block::<Native>("α/- b /- c -/ d -/ e -/import A/-"),
+                Some("import A/-")
+            );
+            assert_eq!(block::<Native>("-/-/"), Some("-/"));
+            assert_eq!(block::<Native>("-- text\n\"-/\""), Some("\""));
+        }
+        #[test]
+        fn block_requires_every_closing_pair_and_advances_over_unicode() {
+            for input in ["", "𐐀-", "/-β-/", "x/-/-/-/"] {
+                assert_eq!(block::<Native>(input), None, "{input}");
+            }
+            let mut src = "/- /-𐐀-/";
+            assert_eq!(
+                token(&mut src).unwrap_err().to_string(),
+                "unterminated comment"
+            );
+            assert!(src.is_empty());
         }
     }
 }
