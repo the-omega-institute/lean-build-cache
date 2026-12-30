@@ -11657,6 +11657,193 @@ fn read_coherent_layout<V: Expansion, I: LayoutSource<V>>(io: &mut I, plan: &mut
     Ok(())
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn needs_receipt<V:PackedValue>(inherited:&V,name:PathText,shard:&V,report:bool)->bool{
+    match inherited.item(name){
+        None=>true,
+        Some(row)=>!({
+            &&& row.at("members"@).equal_json(shard.at("members"@))
+            &&& row.at("fingerprint"@).equal_json(shard.at("fingerprint"@))
+            &&& shard.item("assembly"@).is_none() || row.at("assembly"@).equal_json(shard.at("assembly"@))
+            &&& !report || (shard.at("key"@).as_name().is_some() && row.at("key"@).equal_json(shard.at("key"@)))
+        }),
+    }
+}
+
+trait IndexRows:Expansion+PackedValue {
+    spec fn filtered(&self,inherited:&Self,report:bool)->Self;
+    spec fn left_count(&self)->nat;
+    fn retain_shards<F:Fn(&Self,&str,&Self,bool)->bool>(
+        &mut self,inherited:&Self,report:bool,keep:F,
+    )->(out:Option<usize>)
+        requires
+            forall|name:&str,shard:&Self| #[trigger] keep.requires((inherited,name,shard,report)),
+            forall|name:&str,shard:&Self,ok:bool| #[trigger] keep.ensures((inherited,name,shard,report),ok)
+                ==> ok==needs_receipt(inherited,name@,shard,report),
+        ensures match out {
+            None=>!old(self).object() && *final(self)==*old(self),
+            Some(n)=>old(self).object() && *final(self)==old(self).filtered(inherited,report)
+                && n==final(self).left_count()
+                && (n==0)==(forall|key:PathText| (#[trigger] final(self).item(key)) is None)
+                && forall|key:PathText| (#[trigger] final(self).item(key))==match old(self).item(key){
+                    Some(v) if needs_receipt(inherited,key,v,report)=>Some(v),_=>None,
+                },
+        };
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait IndexRows: Expansion + PackedValue {
+    fn retain_shards<F: Fn(&Self, &str, &Self, bool) -> bool>(
+        &mut self, inherited: &Self, report: bool, keep: F,
+    ) -> Option<usize>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(keep=>ensures keep==needs_receipt(inherited,name@,shard,report)))]
+fn retain_index_shard<V: PackedValue>(inherited: &V, name: &str, shard: &V, report: bool) -> bool {
+    match inherited.pack_module(name) {
+        Some(row) => !crate::staged_compiler::matches_plan(row, shard, report),
+        None => true,
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait IndexSource<V:IndexRows>:LayoutSource<V> {
+    spec fn coherent(self,plan:V)->(Self,V,RestoreResult<V,()>);
+    spec fn recovered(self,lookup:&V)->(Self,RestoreResult<V,V>);
+    spec fn encoded_index(self,plan:&V,rows:&V)->(Self,RestoreResult<V,Vec<u8>>);
+    fn prepare_coherent(&mut self,plan:&mut V)->(r:RestoreResult<V,()>)
+        ensures (*final(self),*final(plan),r)==old(self).coherent(*old(plan));
+    fn recover_index(&mut self,lookup:&V)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).recovered(lookup);
+    fn finish_index(&mut self,plan:&V,rows:&V)->(r:RestoreResult<V,Vec<u8>>)
+        ensures (*final(self),r)==old(self).encoded_index(plan,rows);
+}
+
+spec fn uncovered<V:ReleaseRow>(inherited:&V,rows:ManifestRows<V>)->bool decreases rows.len(){
+    rows.len()>0 && (inherited.item(rows[0].0@).is_none() || uncovered(inherited,rows.drop_first()))
+}
+
+spec fn index_layout<V:IndexRows+for<'a> Selection<'a>,I:IndexSource<V>>(io:I,plan:V,report:bool)
+    ->(I,V,RestoreResult<V,()>){
+    let inherited=plan.at("inherited"@);
+    if plan.at("historical_index"@).shape()==JsonShape::Bool(true){
+        (io,plan,Err(V::diagnostic("historical compiler index unavailable"@)))
+    }else if !inherited.object(){
+        (io,plan,Err(V::diagnostic("missing inherited receipts"@)))
+    }else if plan.at("compiler_dag"@).at("coherent"@).shape()==JsonShape::Bool(true){
+        if report{(io,plan,Err(V::diagnostic("unexpected compiler dependencies in report plan"@)))}
+        else{io.coherent(plan)}
+    }else if report{(io,plan,Ok(()))}
+    else{match plan.at("shards"@).selected_rows(){
+        None=>(io,plan,Err(V::diagnostic("invalid planned shards"@))),
+        Some(rows)=>if uncovered(inherited,rows){
+            match io.loaded(&plan){
+                (a,Err(e))=>(a,plan,Err(e)),
+                (a,Ok(splits))=>a.expanded(plan,splits),
+            }
+        }else{(io,plan,Ok(()))},
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait IndexSource<V: IndexRows>: LayoutSource<V> {
+    fn prepare_coherent(&mut self, plan: &mut V) -> RestoreResult<V, ()>;
+    fn recover_index(&mut self, lookup: &V) -> RestoreResult<V, V>;
+    fn finish_index(&mut self, plan: &V, rows: &V) -> RestoreResult<V, Vec<u8>>;
+}
+
+// Presence alone decides whether to query splits. The later recovery lookup
+// also compares the inherited row with the final shard.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==match shards.selected_rows(){
+        None=>Err(V::diagnostic("invalid planned shards"@)),
+        Some(rows)=>Ok(uncovered(inherited,rows)),
+    },
+))]
+fn missing_inheritance<'a, V: Selection<'a>>(shards: &'a V, inherited: &V) -> RestoreResult<V, bool> {
+    let Some(mut rows) = shards.selected_entries() else { return Err(V::problem("invalid planned shards")) };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant shards.selected_rows() is Some,
+            uncovered(inherited,shards.selected_rows().unwrap())==uncovered(inherited,V::unread(&rows)),
+        decreases V::unread(&rows).len(),
+    ))]
+    loop {
+        let Some((name, _)) = V::next_selected(&mut rows) else { return Ok(false) };
+        if !inherited.has_field(name.as_str()) {
+            return Ok(true);
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),*final(plan),out)==index_layout(*old(io),*old(plan),report),
+))]
+fn prepare_index<V: IndexRows + for<'a> Selection<'a>, I: IndexSource<V>>(
+    io: &mut I, plan: &mut V, report: bool,
+) -> RestoreResult<V, ()> {
+    if matches!(plan.get_field("historical_index").json_shape(), JsonShape::Bool(true)) {
+        return Err(V::problem("historical compiler index unavailable"));
+    }
+    let inherited = plan.get_field("inherited");
+    if !inherited.is_map() {
+        return Err(V::problem("missing inherited receipts"));
+    }
+    if matches!(plan.get_field("compiler_dag").get_field("coherent").json_shape(), JsonShape::Bool(true)) {
+        if report {
+            return Err(V::problem("unexpected compiler dependencies in report plan"));
+        }
+        io.prepare_coherent(plan)?;
+    } else if !report && missing_inheritance(plan.get_field("shards"), inherited)? {
+        let splits = io.load_layout(plan)?;
+        io.expand_layout(plan, splits)?;
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn resolved_rows<V:IndexRows,I:IndexSource<V>>(io:I,plan:&V,report:bool)
+    ->(I,RestoreResult<V,Vec<u8>>){
+    let shards=plan.at("shards"@);
+    if !shards.object(){(io,Err(V::diagnostic("invalid planned shards"@)))}
+    else{
+        let filtered=shards.filtered(plan.at("inherited"@),report);
+        if filtered.left_count()==0{io.encoded_index(plan,&I::empty_rows())}
+        else{match io.recovered(&plan.set_json("shards"@,filtered)){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(rows))=>a.encoded_index(plan,&rows),
+        }}
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==match index_layout(*old(io),input,report){
+        (a,_,Err(e))=>(a,Err(e)),
+        (a,p,Ok(()))=>resolved_rows(a,&p,report),
+    },
+))]
+fn read_index<V: IndexRows + for<'a> Selection<'a>, I: IndexSource<V>>(
+    io: &mut I, input: V, report: bool,
+) -> RestoreResult<V, Vec<u8>> {
+    let mut plan = input;
+    prepare_index(io, &mut plan, report)?;
+    let mut lookup = plan.copy_row();
+    let Some(count) = lookup.edit("shards").retain_shards(
+        plan.get_field("inherited"), report, retain_index_shard::<V>,
+    ) else { return Err(V::problem("invalid planned shards")) };
+    let rows = if count == 0 {
+        I::empty()
+    } else {
+        io.recover_index(&lookup)?
+    };
+    io.finish_index(&plan, &rows)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -25268,44 +25455,288 @@ pub mod runtime {
         Ok(())
     }
 
-    fn resolve_index(mut plan: Value, report: bool) -> Result<Vec<u8>> {
-        use crate::staged_compiler::runtime::{assemble, matches_plan};
-        if plan["historical_index"] == true {
-            return Err("historical compiler index unavailable".into());
+    impl IndexRows for Value {
+        // verus-boundary b565afd6bde991c1f854701b67e097eacd903d11c633e1da4c9259c5d85f7dba Run the verified callback once per serde_json map entry, retaining exactly its true results and returning the native remaining length.
+        fn retain_shards<F: Fn(&Self, &str, &Self, bool) -> bool>(
+            &mut self, inherited: &Self, report: bool, keep: F,
+        ) -> Option<usize> {
+            self.as_object_mut().map(|shards| {
+                shards.retain(|name, shard| keep(inherited, name, shard, report));
+                shards.len()
+            })
         }
-        let inherited = plan["inherited"]
-            .as_object()
-            .ok_or("missing inherited receipts")?;
-        if plan["compiler_dag"]["coherent"] == true {
-            if report {
-                return Err("unexpected compiler dependencies in report plan".into());
+    }
+
+    impl IndexSource<Value> for UnitReceipts {
+        // verus-boundary ebab58970d117895a827a29afe7cd88d6f41884d7c9b239c62e00584044b0337 Forward the mutable plan and any changes on error through coherent_layout.
+        fn prepare_coherent(&mut self, plan: &mut Value) -> Result<()> {
+            coherent_layout(plan)
+        }
+        // verus-boundary 4da254045ebb7c61aa12113fc0724978afd71e9efe097e94686eebe4aed901f4 Use the supplied filtered lookup as the complete input to recover_rows.
+        fn recover_index(&mut self, lookup: &Value) -> Result<Value> {
+            recover_rows(lookup)
+        }
+        // verus-boundary 3a43c402de7b6c31d8912fa9784ba1ced56dfedd56b6144d84cf16df5b17cf9d Forward both the full plan and recovered rows to the existing staged compiler assembler.
+        fn finish_index(&mut self, plan: &Value, rows: &Value) -> Result<Vec<u8>> {
+            crate::staged_compiler::runtime::assemble(plan, rows)
+        }
+    }
+
+    // verus-boundary a0c7bf6b8a84c64f1edf8ce2ddff82cc5371232b1934dc0206120c12bab92c17 Connect read_index to native layout, recovery and assembly operations with the original plan and report flag.
+    fn resolve_index(plan: Value, report: bool) -> Result<Vec<u8>> {
+        read_index(&mut UnitReceipts, plan, report)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct IndexProbe {
+        trace: ArchiveProbe,
+        loaded: Option<Value>,
+        lookup: Option<Value>,
+        assembled: Option<(Value, Value)>,
+    }
+
+    #[cfg(test)]
+    impl ReceiptSource<Value> for IndexProbe {
+        type Selected = ();
+        fn empty() -> Value {
+            UnitReceipts::empty()
+        }
+        fn entries(&mut self, _: &Value) -> Result<Value> {
+            unreachable!()
+        }
+        fn select(&mut self, _: &mut Value, _: &Value, _: &mut Vec<Value>) -> Result<()> {
+            unreachable!()
+        }
+        fn complete(&mut self, _: &Value, _: &(), _: &Value, _: &[Value]) -> Result<Value> {
+            unreachable!()
+        }
+        fn historical(&mut self, _: &Value, _: &Value) -> Result<Value> {
+            unreachable!()
+        }
+        fn checkout(&mut self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn encode(&mut self, _: &Value) -> Result<Vec<u8>> {
+            unreachable!()
+        }
+    }
+
+    #[cfg(test)]
+    impl LayoutSource<Value> for IndexProbe {
+        fn assemble_shards(&mut self, _: &Value, _: &()) -> Result<Value> {
+            unreachable!()
+        }
+        fn load_layout(&mut self, plan: &Value) -> Result<Materialized<Value>> {
+            self.trace.hit("load")?;
+            self.loaded = Some(plan.clone());
+            if plan["empty"] == true {
+                return Ok(BTreeMap::new());
             }
-            coherent_layout(&mut plan)?;
-        } else if !report
-            && plan["shards"]
-                .as_object()
-                .ok_or("invalid planned shards")?
-                .keys()
-                .any(|k| !inherited.contains_key(k))
-        {
-            let splits = load_splits(&plan)?;
-            expand(&mut plan, splits)?;
+            Ok(BTreeMap::from([("P".into(), json!({"child":["X"]}))]))
         }
-        let mut lookup = plan.clone();
-        lookup["shards"]
-            .as_object_mut()
-            .ok_or("invalid planned shards")?
-            .retain(|name, shard| {
-                !plan["inherited"]
-                    .get(name)
-                    .is_some_and(|row| matches_plan(row, shard, report))
-            });
-        let rows = if lookup["shards"].as_object().unwrap().is_empty() {
-            json!({})
-        } else {
-            recover_rows(&lookup)?
-        };
-        assemble(&plan, &rows)
+        fn expand_layout(&mut self, plan: &mut Value, splits: Materialized<Value>) -> Result<()> {
+            self.trace.hit("expand")?;
+            assert_eq!(self.loaded.as_ref(), Some(&*plan));
+            if plan["empty"] == true {
+                assert!(splits.is_empty());
+            } else {
+                assert_eq!(
+                    splits,
+                    BTreeMap::from([("P".into(), json!({"child":["X"]}))])
+                );
+                plan["shards"].as_object_mut().unwrap().remove("P").unwrap();
+                plan["shards"]["child"] = json!({"members":["X"]});
+            }
+            plan["expanded"] = json!(true);
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    impl IndexSource<Value> for IndexProbe {
+        fn prepare_coherent(&mut self, plan: &mut Value) -> Result<()> {
+            self.trace.hit("coherent")?;
+            plan["inherited"] = json!({});
+            plan["shards"] = plan["ready"].clone();
+            Ok(())
+        }
+        fn recover_index(&mut self, lookup: &Value) -> Result<Value> {
+            self.trace.hit("recover")?;
+            self.lookup = Some(lookup.clone());
+            Ok(json!({"found":true}))
+        }
+        fn finish_index(&mut self, plan: &Value, rows: &Value) -> Result<Vec<u8>> {
+            self.trace.hit("finish")?;
+            self.assembled = Some((plan.clone(), rows.clone()));
+            Ok(vec![0, 255, 10, 127])
+        }
+    }
+
+    #[test]
+    fn worker_archive_index_admission_and_coherence() -> Result<()> {
+        for (plan, report, error) in [
+            (
+                json!({"historical_index":true,"compiler_dag":{"coherent":true}}),
+                true,
+                "historical compiler index unavailable",
+            ),
+            (
+                json!({"compiler_dag":{"coherent":true},"inherited":null}),
+                true,
+                "missing inherited receipts",
+            ),
+            (
+                json!({"compiler_dag":{"coherent":true},"inherited":{}}),
+                true,
+                "unexpected compiler dependencies in report plan",
+            ),
+            (json!({"inherited":{}}), false, "invalid planned shards"),
+            (
+                json!({"inherited":{},"shards":false}),
+                true,
+                "invalid planned shards",
+            ),
+        ] {
+            let mut io = IndexProbe::default();
+            assert_eq!(
+                read_index(&mut io, plan.clone(), report)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert!(io.trace.calls.is_empty());
+            assert_eq!(resolve_index(plan, report).unwrap_err().to_string(), error);
+        }
+        let mut io = IndexProbe::default();
+        let mut p = json!({"inherited":{"A":{}},"compiler_dag":{"coherent":true},"ready":{"A":{}}});
+        assert_eq!(read_index(&mut io, p.clone(), false)?, [0, 255, 10, 127]);
+        assert_eq!(io.trace.calls, ["coherent", "recover", "finish"]);
+        p["inherited"] = json!({});
+        p["shards"] = json!({"A":{}});
+        assert_eq!(io.lookup, Some(p.clone()));
+        assert_eq!(io.assembled, Some((p.clone(), json!({"found":true}))));
+        for (step, error) in [
+            (Some("coherent"), "coherent"),
+            (None, "invalid planned shards"),
+        ] {
+            let mut io = IndexProbe::default();
+            io.trace.fail = step;
+            p["ready"] = Value::Null;
+            assert_eq!(
+                read_index(&mut io, p.clone(), false)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(io.trace.calls, ["coherent"]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_index_inherited_presence_and_filter() -> Result<()> {
+        let mut io = IndexProbe::default();
+        let plan = json!({"historical_index":"true","compiler_dag":{"coherent":1},
+        "inherited":{"A":{"members":["A"]},"B":{"fingerprint":"old"},"C":null,"D":{"assembly":"past"}},
+        "shards":{"A":{"members":["A"]},"B":{"fingerprint":"new"},"C":{"members":["C"]},"D":{}}});
+        let mut wanted = plan.clone();
+        wanted["shards"] = json!({"B":{"fingerprint":"new"},"C":{"members":["C"]}});
+        read_index(&mut io, plan.clone(), false)?;
+        assert_eq!(io.trace.calls, ["recover", "finish"]);
+        assert_eq!(io.lookup, Some(wanted));
+        assert_eq!(io.assembled, Some((plan, json!({"found":true}))));
+        for (report, row, shard, needs) in [
+            (false, json!({"key":"k"}), json!({"key":"other"}), false),
+            (true, json!({"key":"k"}), json!({"key":"other"}), true),
+            (true, json!({"key":false}), json!({"key":false}), true),
+            (
+                true,
+                json!({"key":"k"}),
+                json!({"key":"k","assembly":null}),
+                false,
+            ),
+            (
+                false,
+                json!({"assembly":"past"}),
+                json!({"assembly":null}),
+                true,
+            ),
+            (
+                false,
+                json!({"members":["Y"]}),
+                json!({"members":["X"]}),
+                true,
+            ),
+            (false, Value::Null, json!({}), false),
+        ] {
+            let mut io = IndexProbe::default();
+            let plan = json!({"inherited":{"A":row},"shards":{"A":shard}});
+            read_index(&mut io, plan.clone(), report)?;
+            assert_eq!(io.lookup, needs.then(|| plan.clone()));
+            let rows = if needs {
+                json!({"found":true})
+            } else {
+                json!({})
+            };
+            assert_eq!(io.assembled, Some((plan, rows)));
+            assert_eq!(
+                io.trace.calls,
+                if needs {
+                    vec!["recover", "finish"]
+                } else {
+                    vec!["finish"]
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_index_split_scope_and_full_plan() -> Result<()> {
+        for (report, empty) in [(true, false), (false, false), (false, true)] {
+            let mut io = IndexProbe::default();
+            let mut plan = json!({"inherited":{"A":{"key":"same"}},"shards":{"A":{"key":"same"},"P":{}},"empty":empty});
+            assert_eq!(
+                read_index(&mut io, plan.clone(), report)?,
+                [0, 255, 10, 127]
+            );
+            if report {
+                assert_eq!(io.trace.calls, ["recover", "finish"]);
+            } else {
+                assert_eq!(io.trace.calls, ["load", "expand", "recover", "finish"]);
+                assert_eq!(io.loaded, Some(plan.clone()));
+                plan["expanded"] = json!(true);
+                if !empty {
+                    plan["shards"] = json!({"A":{"key":"same"},"child":{"members":["X"]}});
+                }
+            }
+            let mut filtered = plan.clone();
+            filtered["shards"].as_object_mut().unwrap().remove("A");
+            assert_eq!(io.lookup, Some(filtered));
+            assert_eq!(io.assembled, Some((plan, json!({"found":true}))));
+        }
+        let mut io = IndexProbe::default();
+        let plan = json!({"inherited":{},"shards":{}});
+        read_index(&mut io, plan.clone(), false)?;
+        assert_eq!(io.trace.calls, ["finish"]);
+        assert_eq!(io.assembled, Some((plan, json!({}))));
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_index_first_error_stops() {
+        let steps = ["load", "expand", "recover", "finish"];
+        for (i, &step) in steps.iter().enumerate() {
+            let mut io = IndexProbe::default();
+            io.trace.fail = Some(step);
+            let plan = json!({"inherited":{},"shards":{"P":{}}});
+            assert_eq!(
+                read_index(&mut io, plan, false).unwrap_err().to_string(),
+                step
+            );
+            assert_eq!(io.trace.calls, steps[..=i]);
+        }
     }
 
     // verus-boundary f9abfc39ef95b6a5c33478ede6b2248489f7d23b3ccda8bff6e6a1698520267e Read Git input status and HEAD and translate the clean_checkout result into the original CLI error.
