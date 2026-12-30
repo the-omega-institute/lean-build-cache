@@ -1140,6 +1140,9 @@ fn companion_release<C: LookupCodec>(
 verus! {
 trait AssetTable<'a, U:'a>: Sized {
     spec fn entries(self) -> Map<Seq<char>, Asset<U>>;
+    fn find_asset(&self,name:&str)->(row:Option<&'a Asset<U>>)
+        ensures row.is_some()==self.entries().contains_key(name@),
+            row.is_some() ==> *row.unwrap()==self.entries()[name@];
     fn empty() -> (out:Self) ensures out.entries() == Map::empty();
     fn put(&mut self, name:&'a str, asset:&'a Asset<U>) -> (prior:Option<&'a Asset<U>>)
         ensures prior.is_some() == old(self).entries().contains_key(name@),
@@ -1166,6 +1169,7 @@ spec fn indexed_assets<U>(rows:Seq<Asset<U>>, count:int, table:Map<Seq<char>,Ass
 
 #[cfg(not(verus_keep_ghost))]
 trait AssetTable<'a, U: 'a>: Sized {
+    fn find_asset(&self, name: &str) -> Option<&'a Asset<U>>;
     fn empty() -> Self;
     fn put(&mut self, name: &'a str, asset: &'a Asset<U>) -> Option<&'a Asset<U>>;
 }
@@ -1175,6 +1179,10 @@ type Assets<'a> = BTreeMap<&'a str, &'a Asset<UploadMap>>;
 
 #[cfg(not(verus_keep_ghost))]
 impl<'a> AssetTable<'a, UploadMap> for Assets<'a> {
+    // verus-boundary 3c1e779c5fbf37854ed1f50c5ffecd6589fb1126679d1b77b7923b7d11455e13 Borrow the native map value at the supplied asset name without changing its lifetime.
+    fn find_asset(&self, name: &str) -> Option<&'a Asset<UploadMap>> {
+        self.get(name).copied()
+    }
     // verus-boundary 66da03fb23a1fa10c96130d480c5ffcb0eb7a0526d85872cf722696dd6bcb529 Create an empty native BTreeMap for the release asset references.
     fn empty() -> Self {
         BTreeMap::new()
@@ -2254,23 +2262,71 @@ fn send<O: Output>(output: &mut O, record: O::Record) -> std::result::Result<(),
     output.flush_record()
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(v=>ensures v@==compiler@+"-report"@))]
+fn companion_version(compiler: &str) -> String {
+    let mut version = String::new();
+    version.push_str(compiler);
+    version.push_str("-report");
+    version
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn index_candidate<U>(table:Map<Seq<char>,Asset<U>>) -> Result<U,&'static str>{
+    let name="index.json"@;
+    if table.contains_key(name) && table[name].label.is_some() && table[name].label.unwrap()@=="verified-report-index"@ {
+        Ok(table[name].upload)
+    } else {
+        Err("promotion requires the rolling publication reader")
+    }
+}
+
+spec fn shard_candidate<U,S>(table:Map<Seq<char>,Asset<U>>,shard:Shard<S>,version:Seq<char>)->Result<U,&'static str>{
+    if table.contains_key(shard.asset@) && shard.version@==version {Ok(table[shard.asset@].upload)}
+    else {Err("report shard uses a separate publication owner")}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (match r {Ok(u)=>Ok(*u), Err(e)=>Err(e)})==index_candidate(assets.entries())))]
+fn index_upload<'a, U: 'a, M: AssetTable<'a, U>>(
+    assets: &M,
+) -> std::result::Result<&'a U, &'static str> {
+    if let Some(asset) = assets.find_asset("index.json") {
+        if let Some(label) = &asset.label {
+            if label.as_str() == "verified-report-index" {
+                return Ok(&asset.upload);
+            }
+        }
+    }
+    Err("promotion requires the rolling publication reader")
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (match r {Ok(u)=>Ok(*u), Err(e)=>Err(e)})==shard_candidate(assets.entries(),*shard,version@)))]
+fn shard_upload<'a, U: 'a, M: AssetTable<'a, U>, S>(
+    assets: &M,
+    shard: &Shard<S>,
+    version: &str,
+) -> std::result::Result<&'a U, &'static str> {
+    if let Some(asset) = assets.find_asset(shard.asset.as_str()) {
+        if shard.version.as_str() == version {
+            return Ok(&asset.upload);
+        }
+    }
+    Err("report shard uses a separate publication owner")
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: JsonRequest = receive(input)?;
     validate_compiler(&request)?;
-    let version = format!("{}-report", request.compiler.version);
+    let version = companion_version(request.compiler.version.as_str());
     let release = companion_release::<Native>(&request.release_lookup)?;
     send(output, json!({"tag": version}))?;
     let reference = receive(input)?;
     let assets: Assets<'_> =
         release_assets(&release, &reference, &version, &request.compiler.source)?;
-    let index = assets
-        .get("index.json")
-        .filter(|asset| asset.label.as_deref() == Some("verified-report-index"))
-        .ok_or(Unsupported(
-            "promotion requires the rolling publication reader",
-        ))?;
-    let index = Upload::<String>::deserialize(Value::Object(index.upload.clone()))?;
+    let index = index_upload(&assets).map_err(Unsupported)?;
+    let index = Upload::<String>::deserialize(Value::Object(index.clone()))?;
     let index_sha = index.sha256(MAX_METADATA)?;
     send(output, json!({"index_asset": index.id}))?;
 
@@ -2281,12 +2337,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     io::Seek::rewind(&mut index_file)?;
     let report: JsonIndex = serde_json::from_reader(BufReader::new(index_file))?;
     let shard = paired_shard(&request, &report, &version)?;
-    let asset = assets
-        .get(shard.asset.as_str())
-        .filter(|_| shard.version == version)
-        .ok_or(Unsupported(
-            "report shard uses a separate publication owner",
-        ))?;
+    let asset = shard_upload(&assets, &shard, &version).map_err(Unsupported)?;
     let bytes = shard
         .archive
         .get("bytes")
@@ -2297,7 +2348,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
         .get("sha256")
         .and_then(Value::as_str)
         .ok_or("invalid report shard digest")?;
-    let asset = Upload::<String>::deserialize(Value::Object(asset.upload.clone()))?;
+    let asset = Upload::<String>::deserialize(Value::Object(asset.clone()))?;
     let asset_sha = asset.sha256(bytes)?;
     if !hex(sha, 64) || !bind_archive(bytes, sha.as_bytes(), asset.size, asset_sha.as_bytes()) {
         return Err("report shard length or digest differs from release asset metadata".into());
@@ -3735,5 +3786,53 @@ mod admission_tests {
         let expected = key(json!([[SCHEMA, "report"], "b".repeat(40), pairs])).unwrap();
         report.shards.get_mut("p").unwrap()["fingerprint"] = json!(expected);
         assert_eq!(failure(&report), "missing paired compiler member");
+    }
+
+    #[test]
+    fn report_version_appends_one_suffix_to_the_original_compiler_version() {
+        assert_eq!(companion_version(""), "-report");
+        assert_eq!(companion_version("v-report"), "v-report-report");
+        assert_eq!(companion_version("a/α "), "a/α -report");
+    }
+
+    #[test]
+    fn index_requires_the_exact_verified_label_before_decoding_metadata() {
+        for (name, label) in [
+            ("Index.json", json!("verified-report-index")),
+            ("index.json", Value::Null),
+            ("index.json", json!("verified-Report-index")),
+            ("index.json", json!("verified-report-index ")),
+        ] {
+            let row: Asset<UploadMap> =
+                serde_json::from_value(json!({"name":name,"label":label,"id":false})).unwrap();
+            let table: Assets<'_> = BTreeMap::from([(row.name.as_str(), &row)]);
+            assert_eq!(
+                index_upload(&table),
+                Err("promotion requires the rolling publication reader")
+            );
+        }
+        let row: Asset<UploadMap> = serde_json::from_value(
+            json!({"name":"index.json","label":"verified-report-index","id":false}),
+        )
+        .unwrap();
+        let table: Assets<'_> = BTreeMap::from([(row.name.as_str(), &row)]);
+        assert!(std::ptr::eq(index_upload(&table).unwrap(), &row.upload));
+    }
+
+    #[test]
+    fn archive_uses_asset_name_and_owner_only_without_requiring_the_index_label() {
+        let (req, report) = paired_indices();
+        let mut shard = paired_shard(&req, &report, "v-report").unwrap();
+        let item: Asset<UploadMap> =
+            serde_json::from_value(json!({"name":"tool-report","id":null})).unwrap();
+        let table: Assets<'_> = BTreeMap::from([(item.name.as_str(), &item)]);
+        let absent = Err("report shard uses a separate publication owner");
+        assert_eq!(shard_upload(&table, &shard, "v-report"), absent);
+        assert!(std::ptr::eq(
+            shard_upload(&table, &shard, "another-owner").unwrap(),
+            &item.upload
+        ));
+        shard.asset = "Tool-report".into();
+        assert_eq!(shard_upload(&table, &shard, "another-owner"), absent);
     }
 }
