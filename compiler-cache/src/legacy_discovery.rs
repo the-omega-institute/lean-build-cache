@@ -761,6 +761,159 @@ fn page<V: Graph, Q: Query<V>>(
     Ok(body.refs())
 }
 
+const BAD_DOMAIN: &str = "invalid checkpoint domain";
+const NO_TARGETS: &str = "missing compiler targets";
+const BAD_KEY: &str = "invalid target key";
+const NO_NODES: &str = "missing ref list";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Targets<'a>:Graph+'a{
+    type Iter;
+    spec fn object(&self)->Option<Seq<Self>>;
+    spec fn left(it:&Self::Iter)->Seq<Self>;
+    fn values(&'a self)->(r:Option<Self::Iter>) ensures match r{
+        None=>self.object()==None,Some(it)=>self.object()==Some(Self::left(&it)),
+    };
+    fn next(it:&mut Self::Iter)->(r:Option<&'a Self>) ensures match r{
+        None=>Self::left(old(it)).len()==0,
+        Some(x)=>Self::left(old(it)).len()>0 && Self::left(old(it))[0]==*x && Self::left(final(it))==Self::left(old(it)).drop_first(),
+    };
+    fn empty_keys()->(r:Wanted<'a>) ensures Self::members(&r)==Set::empty();
+    fn insert_key(w:&mut Wanted<'a>,key:&'a str) ensures Self::members(final(w))==Self::members(old(w)).insert(key@);
+    fn prefix(domain:&str)->(s:String) ensures s@==tag_prefix(domain@);
+}
+spec fn tag_prefix(d:Name)->Name{"lean-checkpoint-v1-"@+d+"-"@}
+spec fn request_keys<V:Graph>(rows:Seq<V>,want:Set<Name>)->Result<Set<Name>,V::Error>
+    decreases rows.len()
+{
+    if rows.len()==0{Ok(want)}
+    else{match rows[0].field("key"@).string(){
+        Some(k) if hex(k.spec_bytes(),64)=>request_keys(rows.drop_first(),want.insert(k@)),
+        _=>Err(V::reason(BAD_KEY@))
+    }}
+}
+spec fn requested<'a,V:Targets<'a>>(req:V)->Result<(Name,Set<Name>),V::Error>{
+    match req.field("domain"@).string(){
+        Some(domain) if hex(domain.spec_bytes(),64)=>match req.field("targets"@).object(){
+            None=>Err(V::reason(NO_TARGETS@)),
+            Some(rows)=>match request_keys(rows,Set::empty()){
+                Err(e)=>Err(e),Ok(want)=>Ok((tag_prefix(domain@),want)),
+            }
+        },
+        _=>Err(V::reason(BAD_DOMAIN@)),
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Targets<'a>: Graph + 'a {
+    type Iter;
+    fn values(&'a self) -> Option<Self::Iter>;
+    fn next(it: &mut Self::Iter) -> Option<&'a Self>;
+    fn empty_keys() -> Wanted<'a>;
+    fn insert_key(w: &mut Wanted<'a>, key: &'a str);
+    fn prefix(domain: &str) -> String;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (match out{Ok(w)=>Ok(V::members(&w)),Err(e)=>Err(e)})==request_keys(V::left(&input),Set::empty()),
+))]
+fn target_keys<'a, V: Targets<'a>>(input: V::Iter) -> Result<Wanted<'a>, V::Error> {
+    let mut it = input;
+    let mut wanted = V::empty_keys();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant request_keys(V::left(&it),V::members(&wanted))==request_keys(V::left(&input),Set::empty()),
+        decreases V::left(&it).len(),
+    ))]
+    loop {
+        let Some(row) = V::next(&mut it) else {
+            return Ok(wanted);
+        };
+        let Some(key) = row.at("key").text() else {
+            return Err(V::error(BAD_KEY));
+        };
+        if !lowercase_hex(key.as_bytes(), 64) {
+            return Err(V::error(BAD_KEY));
+        }
+        V::insert_key(&mut wanted, key);
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (match out{Ok((p,w))=>Ok((p@,V::members(&w))),Err(e)=>Err(e)})==requested(*req),
+))]
+fn request<'a, V: Targets<'a>>(req: &'a V) -> Result<(String, Wanted<'a>), V::Error> {
+    let Some(domain) = req.at("domain").text() else {
+        return Err(V::error(BAD_DOMAIN));
+    };
+    if !lowercase_hex(domain.as_bytes(), 64) {
+        return Err(V::error(BAD_DOMAIN));
+    }
+    let prefix = V::prefix(domain);
+    let Some(rows) = req.at("targets").values() else {
+        return Err(V::error(NO_TARGETS));
+    };
+    Ok((prefix, target_keys::<V>(rows)?))
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn collected<S:History,D:Download<S>>(s:S,d:D,p:Name,w:Set<Name>,rows:Seq<S::Item>,found:Seq<S::Item>)
+    ->(S,D,Result<Seq<S::Item>,S::Fault>) where S::Item:Graph
+    decreases rows.len()
+{
+    if rows.len()==0{(s,d,Ok(found))}
+    else{match described(rows[0],p,w){
+        None=>collected(s,d,p,w,rows.drop_first(),found),
+        Some(meta)=>{
+            let (after,reader,r)=receipt_result(s,d,meta);
+            match r{
+                Err(e)=>(after,reader,Err(e)),
+                Ok(v)=>collected(after,reader,p,w,rows.drop_first(),match v{Some(index)=>found.push(index),None=>found}),
+            }
+        }
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(s),*final(d),match out{Ok(v)=>Ok(v@),Err(e)=>Err(e)})==match refs.field("nodes"@).array(){
+        None=>(*old(s),*old(d),Err(S::Item::reason(NO_NODES@))),
+        Some(rows)=>collected(*old(s),*old(d),prefix@,S::Item::members(wanted),rows,snapshots@),
+    },
+))]
+fn collect_nodes<S: History, D: Download<S>>(
+    s: &mut S,
+    d: &mut D,
+    prefix: &str,
+    wanted: &Wanted,
+    refs: &S::Item,
+    snapshots: Vec<S::Item>,
+) -> Result<Vec<S::Item>, S::Fault>
+where
+    S::Item: Graph,
+{
+    let Some(rows) = refs.at("nodes").rows() else {
+        return Err(S::Item::error(NO_NODES));
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(rows@.skip(0),rows@);}
+    let mut found = snapshots;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(),refs.field("nodes"@).array()==Some(rows@),
+            collected(*s,*d,prefix@,S::Item::members(wanted),rows@.skip(i as int),found@)
+            ==collected(*old(s),*old(d),prefix@,S::Item::members(wanted),rows@,snapshots@),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(rows@.skip(i as int)[0]==rows@[i as int]);vstd::assert_seqs_equal!(rows@.skip(i as int).drop_first(),rows@.skip(i+1));}
+        if let Some(meta) = descriptor(&rows[i], prefix, wanted) {
+            if let Some(index) = receipt(s, d, &meta)? {
+                found.push(index);
+            }
+        }
+        i += 1;
+    }
+    Ok(found)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -992,29 +1145,37 @@ pub(crate) mod runtime {
             stderr: out.stderr,
         })
     }
+    impl<'a> Targets<'a> for Value {
+        type Iter = serde_json::map::Values<'a>;
+        // verus-boundary 5d7d09e8e7487cd8d82d331f23868085a426845a821ba8cac3963b8a49488fa2 Borrow the original serde_json object values iterator when the input is an object.
+        fn values(&'a self) -> Option<Self::Iter> {
+            self.as_object().map(serde_json::Map::values)
+        }
+        // verus-boundary c0f108286b8d4ecd4927d76b958cd134209ca1466f5411634583c1dcdc97b72b Observe one item from the native serde_json values iterator or its exhaustion.
+        fn next(it: &mut Self::Iter) -> Option<&'a Self> {
+            it.next()
+        }
+        // verus-boundary 29bb878f8b39b94ebfa8bcd5442a5e4ea6dbf325d5feb88cf85fcbd427ff9a20 Construct the empty native set of borrowed keys.
+        fn empty_keys() -> Wanted<'a> {
+            Wanted::new()
+        }
+        // verus-boundary 79f5c335e0dc2ab1be1ba10f8fe2d228b0bf9cdc82d9b048aee1e636a498ea2b Insert the borrowed key into the native set using content equality.
+        fn insert_key(w: &mut Wanted<'a>, key: &'a str) {
+            w.insert(key);
+        }
+        // verus-boundary c2b7bad5747182fc9c8bbb1bada48cc58d7b1e1e95d84d649104230690bced82 Format the original checkpoint tag prefix from the supplied domain.
+        fn prefix(domain: &str) -> String {
+            format!("lean-checkpoint-v1-{domain}-")
+        }
+    }
     pub(crate) fn discover(mut req: Value) -> Result<Value> {
-        let domain = req["domain"]
-            .as_str()
-            .filter(|s| lowercase_hex(s.as_bytes(), 64))
-            .ok_or("invalid checkpoint domain")?;
-        let prefix = format!("lean-checkpoint-v1-{domain}-");
+        let (prefix, wanted) = request(&req)?;
         let mut remote = Remote {
             buckets: BTreeMap::new(),
             runs: BTreeMap::new(),
             get: optional,
         };
         let mut snapshots = Vec::new();
-        let wanted = req["targets"]
-            .as_object()
-            .ok_or("missing compiler targets")?
-            .values()
-            .map(|row| {
-                row["key"]
-                    .as_str()
-                    .filter(|k| lowercase_hex(k.as_bytes(), 64))
-                    .ok_or("invalid target key")
-            })
-            .collect::<std::result::Result<BTreeSet<_>, _>>()?;
         if !wanted.is_empty() {
             let mut cursor = None::<String>;
             let mut seen = BTreeSet::new();
@@ -1025,13 +1186,14 @@ pub(crate) mod runtime {
                     &prefix,
                     cursor.as_deref(),
                 )?;
-                for row in refs["nodes"].as_array().ok_or("missing ref list")? {
-                    if let Some(meta) = descriptor(row, &prefix, &wanted) {
-                        if let Some(index) = receipt(&mut remote, &mut download, &meta)? {
-                            snapshots.push(index)
-                        }
-                    }
-                }
+                snapshots = collect_nodes(
+                    &mut remote,
+                    &mut download,
+                    &prefix,
+                    &wanted,
+                    &refs,
+                    snapshots,
+                )?;
                 let info = &refs["pageInfo"];
                 if !info["hasNextPage"].as_bool().ok_or("missing pagination")? {
                     break;
@@ -1495,6 +1657,96 @@ pub(crate) mod runtime {
                     );
                 }
             }
+        }
+        #[test]
+        fn request_checks_domain_before_targets_and_deduplicates_valid_keys() {
+            let domain = "c".repeat(64);
+            let key = "d".repeat(64);
+            for (req, reason) in [
+                (json!({}), "invalid checkpoint domain"),
+                (
+                    json!({"domain":"C".repeat(64),"targets":[]}),
+                    "invalid checkpoint domain",
+                ),
+                (json!({"domain":domain}), "missing compiler targets"),
+                (
+                    json!({"domain":domain,"targets":[]}),
+                    "missing compiler targets",
+                ),
+                (
+                    json!({"domain":domain,"targets":{"B":{"key":key},"C":{"key":"E".repeat(64)}}}),
+                    "invalid target key",
+                ),
+                (
+                    json!({"domain":domain,"targets":{"A":{}}}),
+                    "invalid target key",
+                ),
+            ] {
+                assert_eq!(request(&req).unwrap_err().to_string(), reason);
+            }
+            assert!(
+                request(&json!({"domain":domain,"targets":{}}))
+                    .unwrap()
+                    .1
+                    .is_empty()
+            );
+            let req = json!({"domain":domain,"targets":{"A":{"key":key},"B":{"key":key}}});
+            let (prefix, wanted) = request(&req).unwrap();
+            assert_eq!(prefix, format!("lean-checkpoint-v1-{domain}-"));
+            assert_eq!(wanted, Wanted::from([key.as_str()]));
+        }
+        fn tag(meta: &Value, prefix: &str) -> Value {
+            json!({"name":format!("{prefix}{}",meta["digest"].as_str().unwrap()),
+                "target":{"message":meta["advertised"].to_string(),"target":{"oid":meta["source"]}}})
+        }
+        #[test]
+        fn nodes_preserve_prior_snapshots_and_stop_after_the_first_receipt_error() {
+            let (meta, index) = checkpoint();
+            let payload = index.to_string();
+            let digest = meta["digest"].as_str().unwrap();
+            let key = meta["advertised"][0].as_str().unwrap();
+            let wanted = Wanted::from([key]);
+            let valid = tag(&meta, "p-");
+            let mut s = remote(|path| match path {
+                "releases/tags/lean-cache-objects-v1" => Ok(Some(release(
+                    ROOT,
+                    vec![index_asset(digest, payload.len() as u64)],
+                ))),
+                "actions/runs/7/attempts/2" => Ok(Some(producer())),
+                _ => panic!("unexpected request {path}"),
+            });
+            let mut calls = 0;
+            let mut d = |_: &str, _: &str, _: &str| {
+                calls += 1;
+                match calls {
+                    1 => Ok(Reply {
+                        success: false,
+                        stdout: vec![],
+                        stderr: b"(HTTP 404)".to_vec(),
+                    }),
+                    2 | 3 => Ok(reply(&index)),
+                    4 => Err("receipt failed".into()),
+                    _ => panic!("unexpected download"),
+                }
+            };
+            let read = |s: &mut _, d: &mut _, refs: Value| {
+                collect_nodes(s, d, "p-", &wanted, &refs, vec![json!("prior")])
+            };
+            assert_eq!(
+                read(&mut s, &mut d, json!({})).unwrap_err().to_string(),
+                "missing ref list"
+            );
+            assert_eq!(
+                read(&mut s, &mut d, json!({"nodes":[null,valid,valid,valid]})).unwrap(),
+                vec![json!("prior"), index.clone(), index.clone()]
+            );
+            assert_eq!(
+                read(&mut s, &mut d, json!({"nodes":[valid,valid]}))
+                    .unwrap_err()
+                    .to_string(),
+                "receipt failed"
+            );
+            assert_eq!(calls, 4);
         }
         #[test]
         fn bucket_preserves_release_and_asset_first_errors() {
