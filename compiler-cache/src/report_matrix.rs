@@ -45,6 +45,8 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn parsed_checkout(data:Seq<u8>)->Check<Self,Checkout<Self::Rows>>;
+    fn decode_checkout(data:&Vec<u8>)->(r:Check<Self,Checkout<Self::Rows>>) ensures r==Self::parsed_checkout(data@);
     spec fn parsed_request(data:Seq<u8>)->Check<Self,Request<Self,Self::Rows>>;
     fn decode_request(data:&Vec<u8>)->(r:Check<Self,Request<Self,Self::Rows>>) ensures r==Self::parsed_request(data@);
     spec fn empty_rows()->Self::Rows;
@@ -183,6 +185,7 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn decode_checkout(data: &Vec<u8>) -> Check<Self, Checkout<Self::Rows>>;
     fn decode_request(data: &Vec<u8>) -> Check<Self, Request<Self, Self::Rows>>;
     fn encode_publication(
         source: &str,
@@ -1332,6 +1335,40 @@ fn run<V: ReportValue, P, C: PlanFile<V, P> + Observations<V> + Console<V, V>>(
     output::<V, _, _>(c, result, "report publication")
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn file_observation<V:ReportValue,P,C:PlanFile<V,P>+CheckoutIo<V>>(c:C,path:P)->(C,Check<V,V>){
+    let (c,data)=c.loaded(path);
+    match data {
+        Err(e)=>(c,Err(e)),
+        Ok(bytes)=>match V::parsed_checkout(bytes@){
+            Err(e)=>(c,Err(e)),
+            Ok(request)=>observed_result::<V,C>(c,request),
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(c),r)==file_observation::<V,P,C>(*old(c),path)))]
+fn read_checkout<V: ReportValue, P, C: PlanFile<V, P> + CheckoutIo<V>>(
+    c: &mut C,
+    path: P,
+) -> Check<V, V> {
+    let data = c.load(path)?;
+    let request = V::decode_checkout(&data)?;
+    observed::<V, _>(c, request)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>ensures ({
+    let (next,result)=file_observation::<V,P,C>(*old(c),path);
+    (*final(c),code)==displayed::<V,V,C>(next,result,"report publication"@)
+})))]
+fn observe<V: ReportValue, P, C: PlanFile<V, P> + CheckoutIo<V> + Console<V, V>>(
+    c: &mut C,
+    path: P,
+) -> u8 {
+    let result = read_checkout::<V, _, _>(c, path);
+    output::<V, _, _>(c, result, "report publication")
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1345,6 +1382,10 @@ pub mod runtime {
     type Request = super::Request<Value, Rows>;
 
     impl ReportValue for Value {
+        // verus-boundary 572624fa6f72ae8fe2e8ac220f293d870d3ff45ab7c0db692cd4c80296c51dc0 Deserialize the checkout request from the original bytes, retaining serde field restrictions.
+        fn decode_checkout(data: &Vec<u8>) -> Result<Checkout> {
+            Ok(serde_json::from_slice(data)?)
+        }
         // verus-boundary 2d8b5e234b4ec67d12334553c5909cbd492f00e33ec35fc6bacaec8dc1c55561 Deserialize the explicit report request directly from the original file bytes with serde.
         fn decode_request(data: &Vec<u8>) -> Result<Request> {
             Ok(serde_json::from_slice(data)?)
@@ -1629,12 +1670,9 @@ pub mod runtime {
         }
     }
 
+    // verus-boundary b3d407dc340ca675303b6eb630c5bbae8cc2072efcb6a8a3dc8b4b08cf716f63 Pass the original checkout file path through and convert the verified status to ExitCode.
     pub fn observe(path: &OsStr) -> ExitCode {
-        output(
-            fs::read(path)
-                .map_err(Into::into)
-                .and_then(|data| observed::<Value, _>(&mut Native, serde_json::from_slice(&data)?)),
-        )
+        ExitCode::from(super::observe::<Value, _, _>(&mut Native, path))
     }
 
     pub fn publish(path: &OsStr) -> ExitCode {
@@ -2814,6 +2852,53 @@ pub mod runtime {
                 assert_eq!(super::super::run::<Value, _, _>(&mut w, "p"), 1);
                 assert_eq!(w.events.len(), 2);
                 assert_eq!(w.events[0], "read p");
+                assert!(
+                    w.events[1].starts_with(&format!("err report publication: {reason}")),
+                    "{:?}",
+                    w.events
+                );
+            }
+        }
+        fn checkout_file() -> Vec<u8> {
+            br#"{"mathlib":"m","mathlib_version":"v1","targets":{},"capacity":1024,"workers":2}"#
+                .to_vec()
+        }
+        #[test]
+        fn observe_reads_checkout_and_displays_both_the_plan_and_layout() {
+            let mut w = Workspace::new();
+            w.file = Some(checkout_file());
+            let expected = explicit(&w.input).unwrap();
+            assert_eq!(super::super::observe::<Value, _, _>(&mut w, "checkout"), 0);
+            assert_eq!(
+                &w.events[..8],
+                [
+                    "read checkout",
+                    "git rev-parse --verify HEAD",
+                    "project",
+                    "compiler",
+                    "report",
+                    "restore",
+                    "confirm",
+                    "recover"
+                ]
+            );
+            assert_eq!(w.events[8], format!("out {expected}\n"));
+        }
+        #[test]
+        fn observe_stops_before_head_on_read_or_checkout_shape_failure() {
+            let mut w = Workspace::new();
+            let mut wrong = checkout_file();
+            wrong.pop();
+            wrong.extend_from_slice(br#","source":null}"#);
+            for (bytes, reason) in [
+                (None, "read failed"),
+                (Some(wrong), "unknown field `source`"),
+            ] {
+                w.file = bytes;
+                w.events.clear();
+                assert_eq!(super::super::observe::<Value, _, _>(&mut w, "in"), 1);
+                assert_eq!(w.events.len(), 2);
+                assert_eq!(w.events[0], "read in");
                 assert!(
                     w.events[1].starts_with(&format!("err report publication: {reason}")),
                     "{:?}",
