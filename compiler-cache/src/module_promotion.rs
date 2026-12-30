@@ -8613,6 +8613,57 @@ fn store_unit<V: OverlayPaths, F, I: UnitStore<V, F>>(
     write_unit(io, source, plan, &root, &temp, &manifest, row, key, &dest, hook)
 }
 
+// A member restore may have no receipt. JSON null is still a receipt.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ArchiveConsole<V,E> {
+    spec fn lines(&self) -> Seq<Result<V,E>>;
+    fn stdout(&mut self, value:V)
+        ensures final(self).lines()==old(self).lines().push(Ok(value));
+    fn stderr(&mut self, error:E)
+        ensures final(self).lines()==old(self).lines().push(Err(error));
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ArchiveConsole<V, E> {
+    fn stdout(&mut self, value: V);
+    fn stderr(&mut self, error: E);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code => ensures
+    code==if result.is_ok() { 0u8 } else { 1u8 },
+    final(io).lines()==old(io).lines().push(result),
+))]
+fn archive_line<V, E, C: ArchiveConsole<V, E>>(io: &mut C, result: Result<V, E>) -> u8 {
+    match result {
+        Ok(value) => {
+            io.stdout(value);
+            0
+        }
+        Err(error) => {
+            io.stderr(error);
+            1
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code => ensures
+    match result {
+        Ok(Some(v)) => code==0 && final(io).lines()==old(io).lines().push(Ok(v)),
+        Ok(None) => code==4 && final(io).lines()==old(io).lines(),
+        Err(e) => code==1 && final(io).lines()==old(io).lines().push(Err(e)),
+    },
+))]
+fn restore_line<V, E, C: ArchiveConsole<V, E>>(io: &mut C, result: Result<Option<V>, E>) -> u8 {
+    let line = match result {
+        Ok(Some(value)) => Ok(value),
+        Ok(None) => return 4,
+        Err(error) => Err(error),
+    };
+    archive_line(io, line)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -18465,48 +18516,77 @@ pub mod runtime {
         }
     }
 
+    struct ArchiveStreams;
+
+    impl ArchiveConsole<Value, Box<dyn Error>> for ArchiveStreams {
+        // verus-boundary 224b966c2f6c7702608cfba4c59b9445c36bde6a9d020c68b71466ca3ce7d431 Print the supplied JSON value to native stdout with the original newline.
+        fn stdout(&mut self, value: Value) {
+            println!("{value}");
+        }
+        // verus-boundary 9021a98bbbcf03bf3fc06e6ad04e8fffdd162f06c25566d43c03d1e24f62189f Print the unmodified error to native stderr with the original newline.
+        fn stderr(&mut self, error: Box<dyn Error>) {
+            eprintln!("{error}");
+        }
+    }
+
+    // verus-boundary 5d88164cab0c51726a62d83fa3e1c423fafa782f98bed75cb29391dce2f9b845 Pass the native arguments and publication flag to pack_unit and convert the verified archive_line status to ExitCode.
     pub fn pack_unit_command(args: &[OsString], publish: bool) -> ExitCode {
-        match pack_unit(args, publish) {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        }
+        ExitCode::from(archive_line(&mut ArchiveStreams, pack_unit(args, publish)))
     }
 
+    // verus-boundary 7b749b650ba9de50b453029cc6e78e3db05d80128e2089a224a937d233fb0d1b Pass the native arguments to restore_members and convert the verified restore_line status to ExitCode.
     pub fn restore_command(args: &[OsString]) -> ExitCode {
-        match restore_members(args) {
-            Ok(Some(v)) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Ok(None) => ExitCode::from(4),
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        }
+        ExitCode::from(restore_line(&mut ArchiveStreams, restore_members(args)))
     }
 
+    // verus-boundary d8b73323a144d3fceeea7db8bbebc70be2ff687377e9513cdeea849a8fbffe14 Forward the files, optional request and destination to inventory_archive and convert the verified archive_line status to ExitCode.
     pub fn inventory_command(
         args: &[OsString],
         request: Option<&OsString>,
         destination: Option<(&OsString, bool)>,
     ) -> ExitCode {
-        match inventory_archive(args, request, destination) {
-            Ok(v) => {
-                println!("{v}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
+        ExitCode::from(archive_line(
+            &mut ArchiveStreams,
+            inventory_archive(args, request, destination),
+        ))
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct ArchiveLines(Vec<std::result::Result<Value, String>>);
+
+    #[cfg(test)]
+    impl ArchiveConsole<Value, Box<dyn Error>> for ArchiveLines {
+        fn stdout(&mut self, value: Value) {
+            self.0.push(Ok(value));
         }
+        fn stderr(&mut self, error: Box<dyn Error>) {
+            self.0.push(Err(error.to_string()));
+        }
+    }
+
+    #[test]
+    fn worker_archive_command_value_and_error() {
+        let mut io = ArchiveLines::default();
+        let row = json!({"members":["A"],"bytes":17});
+        assert_eq!(archive_line(&mut io, Ok(row.clone())), 0);
+        assert_eq!(io.0, [Ok(row.clone())]);
+        let err = "compiler archive shrank";
+        assert_eq!(archive_line(&mut io, Err(err.into())), 1);
+        assert_eq!(io.0, [Ok(row), Err(err.into())]);
+    }
+
+    #[test]
+    fn worker_archive_command_restore_missing_and_null() {
+        let mut io = ArchiveLines::default();
+        assert_eq!(restore_line(&mut io, Ok(None)), 4);
+        assert!(io.0.is_empty());
+        assert_eq!(restore_line(&mut io, Ok(Some(Value::Null))), 0);
+        assert_eq!(io.0, [Ok(Value::Null)]);
+        let message = "missing unit members";
+        assert_eq!(restore_line(&mut io, Err(message.into())), 1);
+        assert_eq!(restore_line(&mut io, Ok(None)), 4);
+        assert_eq!(io.0, [Ok(Value::Null), Err(message.into())]);
     }
 
     fn download(args: &[OsString]) -> Result<ExitCode> {
