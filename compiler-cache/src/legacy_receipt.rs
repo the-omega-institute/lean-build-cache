@@ -506,6 +506,105 @@ fn separate_paths<V: Paths>(o: &Owners) -> bool {
     }
 }
 
+type Frames = Vec<(u64, u64)>;
+type Ranges<'a> = std::collections::BTreeMap<&'a str, Frames>;
+#[cfg(verus_keep_ghost)]
+verus! {struct Groups<'a,'b>(Ghost<(&'a (),&'b ())>);}
+#[cfg(not(verus_keep_ghost))]
+type Groups<'a, 'b> = std::collections::btree_map::ValuesMut<'a, &'b str, Frames>;
+#[cfg(verus_keep_ghost)]
+verus! {
+type Spans=Seq<(u64,u64)>;
+trait Layout:Paths{
+    spec fn ordered(f:Spans)->Spans;
+    spec fn frames(m:&Ranges)->Seq<Spans>;
+    spec fn pending(it:&Groups)->Seq<Spans>;
+    fn groups<'a,'b>(m:&'a mut Ranges<'b>)->(it:Groups<'a,'b>) ensures Self::pending(&it)==Self::frames(old(m));
+    fn group<'a,'b>(it:&mut Groups<'a,'b>)->(r:Option<&'a mut Frames>) ensures match r{
+        None=>Self::pending(old(it)).len()==0,
+        Some(v)=>Self::pending(old(it)).len()>0 && v@==Self::pending(old(it))[0]
+            && Self::pending(final(it))==Self::pending(old(it)).drop_first(),
+    };
+    fn order(f:&mut Frames) ensures final(f)@==Self::ordered(old(f)@);
+    fn owned(s:&str)->(r:String) ensures r@==s@;
+    fn includes(m:&Self::Object,s:&str)->(ok:bool) ensures ok==Self::member(m,s@).is_some();
+}
+spec fn separated(xs:Spans)->bool{forall |j:int|1<=j<xs.len()==>xs[j-1].1<=(#[trigger] xs[j]).0}
+spec fn ranges_ok<V:Layout>(xs:Seq<Spans>)->bool decreases xs.len(){
+    xs.len()==0 || (separated(V::ordered(xs[0])) && ranges_ok::<V>(xs.drop_first()))
+}
+spec fn retained<V:Layout>(m:&V::Object,ds:Seq<&str>,out:Seq<Text>)->Seq<Text> decreases ds.len(){
+    if ds.len()==0{out}else{retained::<V>(m,ds.drop_first(),if V::member(m,ds[0]@).is_some(){out.push(ds[0]@)}else{out})}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Layout: Paths {
+    fn groups<'a, 'b>(m: &'a mut Ranges<'b>) -> Groups<'a, 'b>;
+    fn group<'a, 'b>(it: &mut Groups<'a, 'b>) -> Option<&'a mut Frames>;
+    fn order(f: &mut Frames);
+    fn owned(s: &str) -> String;
+    fn includes(m: &Self::Object, s: &str) -> bool;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==separated(frames@)))]
+fn disjoint_frames(frames: &[(u64, u64)]) -> bool {
+    let mut i = 1usize;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant 1<=i,forall |j:int|1<=j<i==>frames@[j-1].1<=(#[trigger] frames@[j]).0,
+        decreases frames.len()-i,
+    ))]
+    while i < frames.len() {
+        if !disjoint(frames[i - 1].1, frames[i].0) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==ranges_ok::<V>(V::frames(old(m)))))]
+fn verify_ranges<V: Layout>(m: &mut Ranges) -> bool {
+    let mut it = V::groups(m);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant ranges_ok::<V>(V::pending(&it))==ranges_ok::<V>(V::frames(old(m))),
+        decreases V::pending(&it).len(),
+    ))]
+    loop {
+        let Some(f) = V::group(&mut it) else {
+            return true;
+        };
+        V::order(f);
+        if !disjoint_frames(f) {
+            return false;
+        }
+    }
+}
+// External dependencies can be supplied by another receipt.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out.deep_view()==retained::<V>(rows,deps@,Seq::empty()),
+))]
+fn local<V: Layout>(rows: &V::Object, deps: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(deps@.skip(0),deps@);vstd::assert_seqs_equal!(out.deep_view(),Seq::<Text>::empty());}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=deps.len(),retained::<V>(rows,deps@.skip(i as int),out.deep_view())==retained::<V>(rows,deps@,Seq::empty()),
+        decreases deps.len()-i,
+    ))]
+    while i < deps.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(deps@.skip(i as int).drop_first(),deps@.skip(i+1));}
+        if V::includes(rows, deps[i]) {
+            #[cfg(verus_keep_ghost)]
+            let prior: Ghost<Seq<Text>> = verus_exec_expr!(Ghost(out.deep_view()));
+            out.push(V::owned(deps[i]));
+            #[cfg(verus_keep_ghost)]
+            proof! {vstd::assert_seqs_equal!(out.deep_view(),prior@.push(deps@[i as int]@));}
+        }
+        i += 1;
+    }
+    out
+}
+
 const LIMIT: u64 = 128 * 1024 * 1024;
 const CHECKPOINT: &str = "generation checkpoint: ";
 #[cfg(verus_keep_ghost)]
@@ -777,6 +876,28 @@ pub(crate) mod runtime {
             it.next().copied()
         }
     }
+    impl Layout for Value {
+        // verus-boundary f7f10af54b6e5a342f6462115be4054fde6d5f9e7ae5b2721072bdaccc33655f Borrow range lists in the native volume map order.
+        fn groups<'a, 'b>(m: &'a mut Ranges<'b>) -> Groups<'a, 'b> {
+            m.values_mut()
+        }
+        // verus-boundary 81b89fc9fa7aa241c9d7fc9f41a01ba649f8eaf0ef088e9b48bb1ddc5b101c9a Advance the mutable values iterator by one volume.
+        fn group<'a, 'b>(it: &mut Groups<'a, 'b>) -> Option<&'a mut Frames> {
+            it.next()
+        }
+        // verus-boundary 43fad99fcc989cc56f852377e09fb9c5e19c0c962f15efe8d71f2a33e8963293 Apply the original native pair sort by start then end offset.
+        fn order(f: &mut Frames) {
+            f.sort_unstable()
+        }
+        // verus-boundary 30ec288ff65f8aef885b73aaed15aaeb073f71a52ecaa87291770c06afbf833e Copy the borrowed dependency name into a native string.
+        fn owned(s: &str) -> String {
+            s.to_owned()
+        }
+        // verus-boundary 2773d2dc2e374cee7bf884d881aa8526fe50b75b236a15e104dad0995b9ac2f1 Read membership of a supplied dependency in the native target map.
+        fn includes(m: &Map<String, Value>, s: &str) -> bool {
+            m.contains_key(s)
+        }
+    }
     fn inventory(index: &Value) -> Option<Inventory<'_>> {
         if !lowercase_hex(index["source"].as_str()?.as_bytes(), 40)
             || index
@@ -813,14 +934,7 @@ pub(crate) mod runtime {
             }
             ranges.entry(volume).or_default().push((offset, end));
             keys.push(key);
-            // External dependencies can be supplied by another receipt.
-            graph.insert(
-                name.clone(),
-                deps.into_iter()
-                    .filter(|d| rows.contains_key(*d))
-                    .map(str::to_owned)
-                    .collect(),
-            );
+            graph.insert(name.clone(), local::<Value>(rows, &deps));
         }
         if !separate_paths::<Value>(&owners) {
             return None;
@@ -828,11 +942,8 @@ pub(crate) mod runtime {
         if ranges.len() != volumes.len() {
             return None;
         }
-        for frames in ranges.values_mut() {
-            frames.sort_unstable();
-            if frames.windows(2).any(|w| !disjoint(w[0].1, w[1].0)) {
-                return None;
-            }
+        if !verify_ranges::<Value>(&mut ranges) {
+            return None;
         }
         crate::compiler_keys::runtime::dependency_order(&graph).ok()?;
         keys.sort_unstable();
@@ -1259,6 +1370,33 @@ pub(crate) mod runtime {
             assert!(inventory(&wrong).is_none());
             wrong["schema"] = json!("lean-cache-generation-v1");
             assert!(matches!(inventory(&wrong), Some(Inventory::Keys(_))));
+        }
+        #[test]
+        fn inventory_compares_offsets_after_sort_and_checks_every_volume() {
+            let mut index = checkpoint();
+            index["targets"]["B"]["offset"] = json!(0);
+            index["targets"]["A"]["offset"] = json!(4);
+            assert!(matches!(inventory(&index), Some(Inventory::Keys(_))));
+            index["targets"]["A"]["offset"] = json!(3);
+            assert!(inventory(&index).is_none());
+            let second = "6".repeat(64);
+            index["volumes"][&second] = json!(8);
+            index["targets"]["A"]["volume"] = json!(second);
+            assert!(matches!(inventory(&index), Some(Inventory::Keys(_))));
+            index["targets"]["C"] = index["targets"]["A"].clone();
+            index["targets"]["C"]["key"] = json!("3".repeat(64));
+            index["targets"]["C"]["paths"] = json!(["C"]);
+            assert!(inventory(&index).is_none());
+        }
+        #[test]
+        fn local_dependencies_keep_input_order_and_drop_only_external_names() {
+            let index = checkpoint();
+            let rows = index["targets"].as_object().unwrap();
+            assert_eq!(local::<Value>(rows, &["B", "External", "A"]), ["B", "A"]);
+            assert!(local::<Value>(rows, &["External"]).is_empty());
+            let mut cyclic = index;
+            cyclic["targets"]["B"]["deps"] = json!(["External", "B"]);
+            assert!(inventory(&cyclic).is_none());
         }
         #[test]
         fn unique_rejects_decoded_duplicate_names_before_reading_the_second_value() {
