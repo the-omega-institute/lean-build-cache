@@ -125,6 +125,169 @@ fn strings<V: Field>(v: &V) -> Option<Vec<&str>> {
     Some(values)
 }
 
+const CONFLICT: &str = "conflicting artifacts for one input key";
+const MISSING_SOURCE: &str = "missing source";
+const NO_ADVERTISED: &str = "missing advertised source";
+const UNTRUSTED: &str = "untrusted checkpoint producer";
+const PUBLISHER: &str = ".github/workflows/cache-release-publish.yml";
+enum Inventory<'a> {
+    Keys(Vec<&'a str>),
+    Conflict,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+type Text=Seq<char>;
+trait Receipt:Field{
+    spec fn field(&self,k:Text)->Self;
+    spec fn hash(bytes:Seq<u8>)->Text;
+    spec fn decoded(bytes:Seq<u8>)->Option<Self>;
+    spec fn contents(&self)->Option<Inventory>;
+    spec fn sorted(keys:Seq<&str>)->Seq<&str>;
+    fn at(&self,k:&str)->(v:&Self) ensures *v==self.field(k@);
+    fn sha(bytes:&[u8])->(s:String) ensures s@==Self::hash(bytes@);
+    fn parse(bytes:&[u8])->(r:Option<Self>) ensures r==Self::decoded(bytes@);
+    fn inventory(&self)->(r:Option<Inventory>) ensures r==self.contents();
+    fn sort(xs:&mut Vec<&str>) ensures final(xs)@==Self::sorted(old(xs)@);
+    fn same(a:&[&str],b:&[&str])->(r:bool) ensures r==(a@==b@);
+}
+trait Lookup<V:Receipt>:Sized{
+    spec fn response(self,run:Text,attempt:Text)->Result<V,V::Error>;
+    fn lookup(self,r:&str,a:&str)->(v:Result<V,V::Error>) ensures v==self.response(r@,a@);
+}
+spec fn matches_text<V:Receipt>(v:V,s:Text)->bool{match v.text(){Some(t)=>t.spec_bytes()==vstd::utf8::encode_utf8(s),None=>false}}
+spec fn authority<V:Receipt>(run:V,repo:Text,branch:Text,source:&str,advertised:&str)->bool{
+    matches_text(run.field("repository"@).field("full_name"@),repo) && matches_text(run.field("head_branch"@),branch)
+    && matches_text(run.field("path"@),PUBLISHER@)
+    && (matches_text(run.field("event"@),"workflow_dispatch"@) || matches_text(run.field("event"@),"schedule"@))
+    && source.spec_bytes()==advertised.spec_bytes()
+}
+spec fn authenticated<V:Receipt,L:Lookup<V>>(index:V,meta:V,l:L,repo:Text,branch:Text)->Result<Option<V>,V::Error>{
+    let producer=index.field("producer"@);
+    match identifier(&producer.field("run"@)){
+        Err(e)=>Err(e),
+        Ok(r)=>match identifier(&producer.field("attempt"@)){
+            Err(e)=>Err(e),
+            Ok(a)=>match l.response(r@,a@){
+                Err(e)=>Err(e),
+                Ok(run)=>match index.field("source"@).text(){
+                    None=>Err(V::reason(MISSING_SOURCE@)),
+                    Some(s)=>match meta.field("source"@).text(){
+                        None=>Err(V::reason(NO_ADVERTISED@)),
+                        Some(t)=>if authority(run,repo,branch,s,t){Ok(Some(index))}else{Err(V::reason(UNTRUSTED@))}
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn index_result<V:Receipt,L:Lookup<V>>(m:V,b:Seq<u8>,l:L,repo:Text,branch:Text)->Result<Option<V>,V::Error>{
+    if b.len()>134217728 || !(address(&m.field("digest"@)) matches Some(d) && d.spec_bytes()==vstd::utf8::encode_utf8(V::hash(b))){
+        Ok(None)
+    }else{match V::decoded(b){
+        None=>Ok(None),
+        Some(index)=>match index.contents(){
+            None=>Ok(None),
+            Some(Inventory::Conflict)=>Err(V::reason(CONFLICT@)),
+            Some(Inventory::Keys(keys))=>match list(&m.field("advertised"@)){
+                Some(xs) if V::sorted(xs).len()>0 && V::sorted(xs)==keys@=>authenticated(index,m,l,repo,branch),
+                _=>Ok(None),
+            },
+        }
+    }}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Receipt: Field {
+    fn at(&self, k: &str) -> &Self;
+    fn sha(bytes: &[u8]) -> String;
+    fn parse(bytes: &[u8]) -> Option<Self>;
+    fn inventory(&self) -> Option<Inventory<'_>>;
+    fn sort(xs: &mut Vec<&str>);
+    fn same(a: &[&str], b: &[&str]) -> bool;
+}
+#[cfg(not(verus_keep_ghost))]
+trait Lookup<V: Receipt>: Sized {
+    fn lookup(self, r: &str, a: &str) -> Result<V, V::Error>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==matches_text(*v,s@)))]
+fn equal<V: Receipt>(v: &V, s: &str) -> bool {
+    match v.string() {
+        Some(t) => equal_bytes(t.as_bytes(), s.as_bytes()),
+        None => false,
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==authenticated(index,*meta,lookup,repo@,branch@)))]
+fn authenticate<V: Receipt, L: Lookup<V>>(
+    index: V,
+    meta: &V,
+    lookup: L,
+    repo: &str,
+    branch: &str,
+) -> Result<Option<V>, V::Error> {
+    let producer = index.at("producer");
+    let run = lookup.lookup(
+        valid_id(producer.at("run"))?,
+        valid_id(producer.at("attempt"))?,
+    )?;
+    let repository = equal(run.at("repository").at("full_name"), repo);
+    let head = equal(run.at("head_branch"), branch);
+    let publisher = equal(run.at("path"), PUBLISHER);
+    let manual = equal(run.at("event"), "workflow_dispatch");
+    let scheduled = equal(run.at("event"), "schedule");
+    let Some(source) = index.at("source").string() else {
+        return Err(V::error(MISSING_SOURCE));
+    };
+    let Some(advertised) = meta.at("source").string() else {
+        return Err(V::error(NO_ADVERTISED));
+    };
+    if !trusted(
+        repository,
+        head,
+        publisher,
+        manual,
+        scheduled,
+        source.as_bytes(),
+        advertised.as_bytes(),
+    ) {
+        return Err(V::error(UNTRUSTED));
+    }
+    Ok(Some(index))
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==index_result(*meta,bytes@,lookup,repo@,branch@)))]
+fn read_index<V: Receipt, L: Lookup<V>>(
+    meta: &V,
+    bytes: &[u8],
+    lookup: L,
+    repo: &str,
+    branch: &str,
+) -> Result<Option<V>, V::Error> {
+    if bytes.len() as u64 > LIMIT {
+        return Ok(None);
+    }
+    let wanted = digest(meta.at("digest"));
+    let actual = V::sha(bytes);
+    let Some(d) = wanted else { return Ok(None) };
+    if !equal_bytes(d.as_bytes(), actual.as_str().as_bytes()) {
+        return Ok(None);
+    }
+    let Some(index) = V::parse(bytes) else {
+        return Ok(None);
+    };
+    let keys = match index.inventory() {
+        None => return Ok(None),
+        Some(Inventory::Conflict) => return Err(V::error(CONFLICT)),
+        Some(Inventory::Keys(keys)) => keys,
+    };
+    let Some(mut advertised) = strings(meta.at("advertised")) else {
+        return Ok(None);
+    };
+    V::sort(&mut advertised);
+    if advertised.is_empty() || !V::same(&advertised, &keys) {
+        return Ok(None);
+    }
+    authenticate(index, meta, lookup, repo, branch)
+}
+
 const LIMIT: u64 = 128 * 1024 * 1024;
 const CHECKPOINT: &str = "generation checkpoint: ";
 #[cfg(verus_keep_ghost)]
@@ -343,10 +506,6 @@ pub(crate) mod runtime {
             s.into()
         }
     }
-    enum Inventory<'a> {
-        Keys(Vec<&'a str>),
-        Conflict,
-    }
     fn inventory(index: &Value) -> Option<Inventory<'_>> {
         if !lowercase_hex(index["source"].as_str()?.as_bytes(), 40)
             || index
@@ -420,50 +579,51 @@ pub(crate) mod runtime {
         keys.sort_unstable();
         Some(Inventory::Keys(keys))
     }
+    impl Receipt for Value {
+        // verus-boundary 756de0146ed854cd3b43c8cf4f3f4da2f5a129c0114bcd3df3f8bb110f7d7afb Borrow the named serde JSON field using original indexing.
+        fn at(&self, k: &str) -> &Self {
+            &self[k]
+        }
+        // verus-boundary dfcee7a8eb5b99ff20d639c4839465432aa7ad4dc29bc40454302386face6e3b Compute the original lowercase SHA-256 digest with sha2.
+        fn sha(bytes: &[u8]) -> String {
+            format!("{:x}", Sha256::digest(bytes))
+        }
+        // verus-boundary 0681aed9442c7b032287ec0fc4bc57503264100aa18ff73731767842088ea8fb Deserialize the unique-key payload and discard serde errors as in the original reader.
+        fn parse(bytes: &[u8]) -> Option<Self> {
+            serde_json::from_slice::<Unique>(bytes).ok().map(|u| u.0)
+        }
+        // verus-boundary a2513c1dff95b636c680930a566025c28379336898e5517edce232fa90233acd Forward unchanged to the local inventory function, checked separately.
+        fn inventory(&self) -> Option<Inventory<'_>> {
+            inventory(self)
+        }
+        // verus-boundary c381d7830935994608f4cac6d20c7bc1a953faca6657cfc1aec749664739ae0c Use the original lexicographic slice sort on borrowed string contents.
+        fn sort(xs: &mut Vec<&str>) {
+            xs.sort_unstable()
+        }
+        // verus-boundary d7bd9427f41a3ff050b5cbc4fec8e0a131661a8933a21091340b8e80d03b5d55 Observe native slice equality including order and duplicates.
+        fn same(a: &[&str], b: &[&str]) -> bool {
+            a == b
+        }
+    }
+    impl<L: FnOnce(&str, &str) -> Result<Value>> Lookup<Value> for L {
+        // verus-boundary 00e48ddf4b571e59c32da09a49468827c3d922497d98c5ee75e2cd71b0294631 Invoke the caller-supplied run and attempt lookup once with both original identifiers.
+        fn lookup(self, r: &str, a: &str) -> Result<Value> {
+            self(r, a)
+        }
+    }
+    // verus-boundary 3cfe461a272938dc01a627c97379b409f3134d2b79a2b6c06dcf3ad57990c401 Bind the native reader and compile-time repository and branch to the verified index checks.
     pub(crate) fn read_index(
         meta: &Value,
         bytes: &[u8],
         lookup: impl FnOnce(&str, &str) -> Result<Value>,
     ) -> Result<Option<Value>> {
-        if bytes.len() as u64 > LIMIT
-            || digest(&meta["digest"]) != Some(format!("{:x}", Sha256::digest(bytes)).as_str())
-        {
-            return Ok(None);
-        }
-        let Ok(Unique(index)) = serde_json::from_slice(bytes) else {
-            return Ok(None);
-        };
-        let keys = match inventory(&index) {
-            None => return Ok(None),
-            Some(Inventory::Conflict) => {
-                return Err("conflicting artifacts for one input key".into());
-            }
-            Some(Inventory::Keys(keys)) => keys,
-        };
-        let Some(mut advertised) = strings(&meta["advertised"]) else {
-            return Ok(None);
-        };
-        advertised.sort_unstable();
-        if advertised.is_empty() || advertised != keys {
-            return Ok(None);
-        }
-        let producer = &index["producer"];
-        let run = lookup(valid_id(&producer["run"])?, valid_id(&producer["attempt"])?)?;
-        if !trusted(
-            run["repository"]["full_name"] == crate::publication_policy::REPO,
-            run["head_branch"] == crate::publication_policy::BRANCH,
-            run["path"] == ".github/workflows/cache-release-publish.yml",
-            run["event"] == "workflow_dispatch",
-            run["event"] == "schedule",
-            index["source"].as_str().ok_or("missing source")?.as_bytes(),
-            meta["source"]
-                .as_str()
-                .ok_or("missing advertised source")?
-                .as_bytes(),
-        ) {
-            return Err("untrusted checkpoint producer".into());
-        }
-        Ok(Some(index))
+        super::read_index(
+            meta,
+            bytes,
+            lookup,
+            crate::publication_policy::REPO,
+            crate::publication_policy::BRANCH,
+        )
     }
     struct Native;
     impl Input<&OsStr> for Native {
@@ -651,6 +811,124 @@ pub(crate) mod runtime {
                     "stdout null\n"
                 ]
             );
+        }
+        fn checkpoint() -> Value {
+            let volume = "5".repeat(64);
+            json!({"producer":{"run":"1","attempt":"2"},"source":"b".repeat(40),"volumes":{(volume.clone()):8},
+                "targets":{"A":{"key":"1".repeat(64),"deps":["Unavailable"],"paths":["A"],"volume":volume,"sha256":"a".repeat(64),"bytes":4,"offset":0},
+                "B":{"key":"2".repeat(64),"deps":["A"],"paths":["B"],"volume":volume,"sha256":"b".repeat(64),"bytes":4,"offset":4}}})
+        }
+        fn advertised(bytes: &[u8]) -> Value {
+            json!({"source":"b".repeat(40),"digest":format!("{:x}",Sha256::digest(bytes)),
+                "advertised":["2".repeat(64),"1".repeat(64)],
+                "run":{"repository":{"full_name":crate::publication_policy::REPO},"event":"schedule",
+                "head_branch":crate::publication_policy::BRANCH,"path":".github/workflows/cache-release-publish.yml"}})
+        }
+        #[test]
+        fn receipt_stops_before_lookup_for_bad_bytes_keys_or_producer() {
+            let index = checkpoint();
+            let bytes = index.to_string().into_bytes();
+            let reject = |_: &str, _: &str| -> Result<Value> { panic!("publisher queried") };
+            let duplicate = index
+                .to_string()
+                .replace(r#""offset":0"#, r#""offset":0,"offset":0"#);
+            let duplicate = duplicate.as_bytes();
+            assert!(
+                read_index(&advertised(duplicate), duplicate, reject)
+                    .unwrap()
+                    .is_none()
+            );
+            let mut meta = advertised(&bytes);
+            meta["digest"] = json!("0".repeat(64));
+            assert!(read_index(&meta, &bytes, reject).unwrap().is_none());
+            for a in [
+                json!([]),
+                json!(["1".repeat(64)]),
+                json!(["1".repeat(64), "1".repeat(64)]),
+                json!([null]),
+            ] {
+                let mut meta = advertised(&bytes);
+                meta["advertised"] = a;
+                assert!(read_index(&meta, &bytes, reject).unwrap().is_none());
+            }
+            for bad in [
+                json!({"run":"0","attempt":"2"}),
+                json!({"run":"1","attempt":2}),
+            ] {
+                let mut input = index.clone();
+                input["producer"] = bad;
+                let payload = input.to_string();
+                let bytes = payload.as_bytes();
+                assert_eq!(
+                    read_index(&advertised(bytes), bytes, reject)
+                        .unwrap_err()
+                        .to_string(),
+                    "invalid checkpoint producer"
+                );
+            }
+            let mut conflict = index;
+            conflict["targets"]["B"]["key"] = json!("1".repeat(64));
+            let bytes = conflict.to_string().into_bytes();
+            let mut meta = advertised(&bytes);
+            meta["advertised"] = Value::Null;
+            assert_eq!(
+                read_index(&meta, &bytes, reject).unwrap_err().to_string(),
+                "conflicting artifacts for one input key"
+            );
+        }
+        #[test]
+        fn receipt_binds_publisher_event_branch_and_source_after_ordered_lookup() {
+            let index = checkpoint();
+            let bytes = index.to_string().into_bytes();
+            let meta = advertised(&bytes);
+            for event in ["schedule", "workflow_dispatch"] {
+                let mut run = meta["run"].clone();
+                run["event"] = json!(event);
+                let mut calls = vec![];
+                assert_eq!(
+                    read_index(&meta, &bytes, |r, a| {
+                        calls.push((r.to_owned(), a.to_owned()));
+                        Ok(run)
+                    })
+                    .unwrap(),
+                    Some(index.clone())
+                );
+                assert_eq!(calls, [("1".to_owned(), "2".to_owned())]);
+            }
+            for field in ["event", "head_branch", "path", "repository"] {
+                let mut run = meta["run"].clone();
+                run[field] = Value::Null;
+                assert_eq!(
+                    read_index(&meta, &bytes, |_, _| Ok(run))
+                        .unwrap_err()
+                        .to_string(),
+                    "untrusted checkpoint producer"
+                );
+            }
+            let mut wrong = meta.clone();
+            wrong["source"] = json!("e".repeat(40));
+            assert_eq!(
+                read_index(&wrong, &bytes, |_, _| Ok(meta["run"].clone()))
+                    .unwrap_err()
+                    .to_string(),
+                "untrusted checkpoint producer"
+            );
+            wrong["source"] = Value::Null;
+            assert_eq!(
+                read_index(&wrong, &bytes, |_, _| Err("lookup failed".into()))
+                    .unwrap_err()
+                    .to_string(),
+                "lookup failed"
+            );
+            assert_eq!(
+                read_index(&wrong, &bytes, |_, _| Ok(Value::Null))
+                    .unwrap_err()
+                    .to_string(),
+                "missing advertised source"
+            );
+            let (code, events) = invoke_files(Ok(meta.to_string().into_bytes()), Ok(bytes));
+            assert_eq!(code, 0);
+            assert_eq!(events.last(), Some(&format!("stdout {index}\n")));
         }
         #[test]
         fn unique_rejects_decoded_duplicate_names_before_reading_the_second_value() {
