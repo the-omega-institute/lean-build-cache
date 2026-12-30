@@ -55,7 +55,7 @@ impl fmt::Display for Unsupported {
 #[cfg(not(verus_keep_ghost))]
 impl Error for Unsupported {}
 
-#[cfg(not(verus_keep_ghost))]
+#[cfg(all(test, not(verus_keep_ghost)))]
 type JsonIndex = Index<BTreeMap<String, Target<JsonFields>>, JsonFields>;
 
 #[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
