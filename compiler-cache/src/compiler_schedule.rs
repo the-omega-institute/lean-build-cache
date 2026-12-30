@@ -100,7 +100,7 @@ pub mod runtime {
         rows.len()==0 || (!rows_of(rows.drop_first()).contains_key(rows[0].0@) && distinct_rows(rows.drop_first()))
     }
 
-    pub(crate) closed spec fn names_of(items:Seq<&String>)->Set<Name>
+    pub(crate) open spec fn names_of(items:Seq<&String>)->Set<Name>
         decreases items.len()
     {
         if items.len()==0 {Set::empty()} else {names_of(items.drop_first()).insert(items[0]@)}
