@@ -205,6 +205,393 @@ fn empty<V: Trace>(v: &V) -> bool {
     true
 }
 
+const IMPORTS: &str = " transitive imports (";
+const PUBLIC: &str = ":importArts";
+const META: &str = ":importArts (meta)";
+const ALL: &str = ":importAllArts";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Import: Trace {
+    spec fn stripped<'a>(s:&'a str,suffix:Seq<u8>)->Option<&'a str>;
+    spec fn divided<'a>(s:&'a str,delimiter:Seq<u8>)->Option<(&'a str,&'a str)>;
+    spec fn entry(name:&str,mode:&str,trans:&str,arts:&str)->Self;
+    fn strip<'a>(s:&'a str,suffix:&str)->(out:Option<&'a str>)
+        ensures out==Self::stripped(s,suffix.spec_bytes()),
+            (out is Some)==(s.spec_bytes().len()>=suffix.spec_bytes().len() &&
+                s.spec_bytes().skip(s.spec_bytes().len()-suffix.spec_bytes().len())==suffix.spec_bytes()),
+            out is Some ==> s.spec_bytes()==out.unwrap().spec_bytes()+suffix.spec_bytes();
+    fn split_last<'a>(s:&'a str,delimiter:&str)->(out:Option<(&'a str,&'a str)>)
+        ensures out==Self::divided(s,delimiter.spec_bytes()),
+            out is Some ==> s.spec_bytes()==out.unwrap().0.spec_bytes()+delimiter.spec_bytes()+out.unwrap().1.spec_bytes(),
+            forall|i:int| 0 <= i && i+delimiter.spec_bytes().len()<=s.spec_bytes().len() &&
+                (#[trigger] s.spec_bytes().subrange(i,i+delimiter.spec_bytes().len()))==delimiter.spec_bytes()
+                ==> out is Some && i<=out.unwrap().0.spec_bytes().len();
+    fn edge(name:&str,mode:&str,trans:&str,arts:&str)->(v:Self)
+        ensures v==Self::entry(name,mode,trans,arts);
+}
+
+spec fn label_for(mode:Seq<u8>,modern:bool)->Option<&'static str>{
+    if modern && mode=="public".spec_bytes() {Some(PUBLIC)}
+    else if modern && mode=="meta".spec_bytes(){Some(META)}
+    else if (modern && mode=="all".spec_bytes()) || (!modern && mode=="legacy".spec_bytes()){Some(ALL)}
+    else {None}
+}
+
+spec fn named(name:Seq<u8>)->bool{
+    name.len()!=0 && forall|i:int| 0<=i<name.len() ==> (#[trigger] name[i]) != 10
+}
+spec fn labelled(key:Seq<u8>,name:Seq<u8>,label:Seq<u8>)->bool{
+    &&& key.len()>=name.len()
+    &&& key.take(name.len() as int)==name
+    &&& key.skip(name.len() as int)==label
+}
+spec fn import_row<V:Import>(left:&V,right:&V,modern:bool)->Option<V>{
+    let a=fields(left);
+    let b=fields(right);
+    if a is None || b is None {None}
+    else {
+        let (title,from)=a.unwrap();
+        let (key,to)=b.unwrap();
+        match V::stripped(title,")".spec_bytes()){
+            None=>None,
+            Some(full)=>match V::divided(full,IMPORTS.spec_bytes()){
+                None=>None,
+                Some((name,mode))=> {
+                    let label=label_for(mode.spec_bytes(),modern);
+                    let trans=from.string();
+                    let arts=to.string();
+                    if label is Some && trans is Some && arts is Some
+                        && named(name.spec_bytes()) && labelled(key.spec_bytes(),name.spec_bytes(),label.unwrap().spec_bytes())
+                        && lake_hash(trans.unwrap().spec_bytes()) && lake_hash(arts.unwrap().spec_bytes())
+                    {Some(V::entry(name,mode,trans.unwrap(),arts.unwrap()))}else{None}
+                }
+            }
+        }
+    }
+}
+spec fn import_rows<V:Import>(rows:Seq<V>,modern:bool,acc:Seq<V>)->Option<Seq<V>>
+    decreases rows.len()
+{
+    if rows.len()==0 {Some(acc)}
+    else if rows.len()<2 {None}
+    else {match import_row(&rows[0],&rows[1],modern) {
+        None=>None,
+        Some(row)=>import_rows(rows.skip(2),modern,acc.push(row)),
+    }}
+}
+spec fn trace_imports<V:Import>(v:&V,modern:bool)->Option<Seq<V>>{
+    if nil(v){Some(Seq::empty())}
+    else {match trace_rows(v){
+        Some(rows) if rows.len()>0 && rows.len()%2==0 => import_rows(rows@,modern,Seq::empty()),
+        _=>None,
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Import: Trace {
+    fn strip<'a>(s: &'a str, suffix: &str) -> Option<&'a str>;
+    fn split_last<'a>(s: &'a str, delimiter: &str) -> Option<(&'a str, &'a str)>;
+    fn edge(name: &str, mode: &str, trans: &str, arts: &str) -> Self;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out==label_for(mode.spec_bytes(),modern)))]
+fn label(mode: &str, modern: bool) -> Option<&'static str> {
+    let bytes = mode.as_bytes();
+    if modern && equal_bytes(bytes, "public".as_bytes()) {
+        Some(PUBLIC)
+    } else if modern && equal_bytes(bytes, "meta".as_bytes()) {
+        Some(META)
+    } else if (modern && equal_bytes(bytes, "all".as_bytes()))
+        || (!modern && equal_bytes(bytes, "legacy".as_bytes()))
+    {
+        Some(ALL)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok==named(name@)))]
+fn valid_import(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=name.len(),forall|j:int| 0<=j<i ==> (#[trigger] name@[j]) != 10,
+        decreases name.len()-i,
+    ))]
+    while i < name.len() {
+        if name[i] == b'\n' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok==labelled(key@,name@,label@)))]
+fn has_label(key: &[u8], name: &[u8], label: &[u8]) -> bool {
+    key.len() >= name.len()
+        && equal_bytes(&key[..name.len()], name)
+        && equal_bytes(&key[name.len()..], label)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out==import_row(left,right,modern)))]
+fn import_edge<V: Import>(left: &V, right: &V, modern: bool) -> Option<V> {
+    let (title, from) = pair(left)?;
+    let (key, to) = pair(right)?;
+    let (name, mode) = V::split_last(V::strip(title, ")")?, IMPORTS)?;
+    let label = label(mode, modern)?;
+    let trans = from.text()?;
+    let arts = to.text()?;
+    if !valid_import(name.as_bytes())
+        || !has_label(key.as_bytes(), name.as_bytes(), label.as_bytes())
+        || !hash(trans)
+        || !hash(arts)
+    {
+        return None;
+    }
+    Some(V::edge(name, mode, trans, arts))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    trace_imports(v,modern)==match out {Some(values)=>Some(values@),None=>None},
+))]
+fn edges<V: Import>(v: &V, modern: bool) -> Option<Vec<V>> {
+    if is_nil(v) {
+        return Some(Vec::new());
+    }
+    let rows = pairs(v)?;
+    if rows.is_empty() || rows.len() % 2 != 0 {
+        return None;
+    }
+    let mut values = Vec::new();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(rows@.skip(0)==rows@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(), i%2==0,rows.len()%2==0,
+            trace_imports(v,modern)==import_rows(rows@.skip(i as int),modern,values@),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(i+1<rows.len());
+            let todo=rows@.skip(i as int);
+            assert(todo[0]==rows@[i as int]);
+            assert(todo[1]==rows@[i+1]);
+            assert(todo.skip(2)==rows@.skip(i+2));
+        }
+        values.push(import_edge(&rows[i], &rows[i + 1], modern)?);
+        i += 2;
+    }
+    Some(values)
+}
+
+const PARTS: [&str; 5] = ["olean", "olean.server", "olean.private", "ir.sig", "ir"];
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Document:Import {
+    spec fn at(&self,key:Seq<char>)->&Self;
+    spec fn bit(&self)->Option<bool>;
+    spec fn evidence(parts:Seq<&str>,imports:Seq<Self>,native:bool)->Self;
+    fn field<'a>(&'a self,key:&str)->(v:&'a Self) ensures v==self.at(key@);
+    fn flag(&self)->(v:Option<bool>) ensures v==self.bit();
+    fn row(parts:Vec<&str>,imports:Vec<Self>,native:bool)->(v:Self)
+        ensures v==Self::evidence(parts@,imports@,native);
+}
+
+spec fn output_hash<'a,V:Import>(v:&'a V,suffix:&str)->Option<&'a str>{
+    match v.string(){
+        None=>None,
+        Some(value)=>match V::stripped(value,suffix.spec_bytes()){
+            None=>None,
+            Some(head)=>match V::stripped(head,".".spec_bytes()){
+                Some(item) if lake_hash(item.spec_bytes())=>Some(item),
+                _=>None,
+            },
+        },
+    }
+}
+
+spec fn expected_parts<'a,V:Document>(out:&'a V,idx:int,parts:Seq<&'a str>,modern:bool,oleans:Seq<V>)->Option<Seq<&'a str>>
+    decreases 5-idx
+{
+    if idx<0 || idx>=5 || (!modern && idx>=1){Some(parts)}
+    else {
+        let v=if idx<oleans.len(){&oleans[idx]}
+            else if idx==3{out.at("rs"@)}
+            else{out.at("r"@)};
+        match output_hash(v,PARTS@[idx]){
+            None=>None,
+            Some(h)=>expected_parts(out,idx+1,parts.push(h),modern,oleans),
+        }
+    }
+}
+spec fn file_hashes<V:Document>(out:&V,modern:bool)->Option<Seq<&str>>{
+    match out.at("o"@).children(){
+        Some(oleans) if oleans.len()==(if modern{3usize}else{1usize})
+            =>expected_parts(out,0,Seq::empty(),modern,oleans@),
+        _=>None,
+    }
+}
+
+spec fn requires_native<V:Trace>(rows:Seq<V>)->Option<bool>
+    decreases rows.len()
+{
+    if rows.len()==0{Some(false)}
+    else{match fields(&rows[0]){
+        None=>None,
+        Some((key,value))=>if key.spec_bytes()!="imports".spec_bytes() && !no_content(value){
+            Some(true)
+        }else{requires_native(rows.drop_first())},
+    }}
+}
+spec fn native_inputs<V:Trace>(inputs:&V,deps:&V,plugin:bool,conditional:bool,extra:usize)->Option<bool>{
+    if plugin || conditional || extra>0 {Some(true)}
+    else{ match lookup(inputs,"libs".spec_bytes()){
+        Some(libs) if no_content(libs)=>match trace_rows(deps) {
+            None=>None,Some(rows)=>requires_native(rows@),
+        },
+        _=>Some(true),
+    }}
+}
+
+spec fn imports_record<V:Document>(inputs:&V,parts:Seq<&str>,modern:bool,plugin:bool,conditional:bool,extra:usize)->Option<V>{
+    match lookup(inputs,"deps".spec_bytes()){
+        None=>None,
+        Some(deps)=>match lookup(deps,"imports".spec_bytes()){
+            None=>None,
+            Some(list)=>match trace_imports(list,modern){
+                None=>None,
+                Some(imports)=>match native_inputs(inputs,deps,plugin,conditional,extra){
+                    None=>None,
+                    Some(native)=>Some(V::evidence(parts,imports,native)),
+                }
+            }
+        }
+    }
+}
+spec fn archived<V:Document>(doc:&V,plugin:bool,conditional:bool,extra:usize)->Option<V>{
+    let version=doc.at("schemaVersion"@).string();
+    let out=doc.at("outputs"@);
+    if doc.at("synthetic"@).bit()!=Some(false) || version is None || version.unwrap().spec_bytes()!="2025-09-10".spec_bytes(){None}
+    else{match out.at("m"@).bit(){
+        None=>None,
+        Some(modern)=>match file_hashes(out,modern){
+            None=>None,
+            Some(parts)=>imports_record(doc.at("inputs"@),parts,modern,plugin,conditional,extra),
+        }
+    }}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Document: Import {
+    fn field<'a>(&'a self, key: &str) -> &'a Self;
+    fn flag(&self) -> Option<bool>;
+    fn row(parts: Vec<&str>, imports: Vec<Self>, native: bool) -> Self;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(result=>ensures result==output_hash(v,suffix)))]
+fn part<'a, V: Import>(v: &'a V, suffix: &str) -> Option<&'a str> {
+    let item = V::strip(V::strip(v.text()?, suffix)?, ".")?;
+    if hash(item) { Some(item) } else { None }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(result=>ensures
+    file_hashes(out,modern)==match result{None=>None,Some(parts)=>Some(parts@)},
+))]
+fn output_parts<V: Document>(out: &V, modern: bool) -> Option<Vec<&str>> {
+    let oleans = out.field("o").array()?;
+    if oleans.len() != if modern { 3 } else { 1 } {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut i = 0;
+    let n = if modern { 5usize } else { 1usize };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=n, n==(if modern{5usize}else{1usize}), oleans.len()==(if modern{3usize}else{1usize}),
+            file_hashes(out,modern)==expected_parts(out,i as int,parts@,modern,oleans@),
+        decreases n-i,
+    ))]
+    while i < n {
+        let v = if i < oleans.len() {
+            &oleans[i]
+        } else if i == 3 {
+            out.field("rs")
+        } else {
+            out.field("r")
+        };
+        parts.push(part(v, PARTS[i])?);
+        i += 1;
+    }
+    Some(parts)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==native_inputs(inputs,deps,plugin,conditional,extra)))]
+fn native<V: Trace>(
+    inputs: &V,
+    deps: &V,
+    plugin: bool,
+    conditional: bool,
+    extra: usize,
+) -> Option<bool> {
+    if plugin || conditional || extra > 0 {
+        return Some(true);
+    }
+    let Some(libs) = section(inputs, "libs") else {
+        return Some(true);
+    };
+    if !empty(libs) {
+        return Some(true);
+    }
+    let rows = pairs(deps)?;
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(rows@.skip(0)==rows@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(), requires_native(rows@.skip(i as int))==native_inputs(inputs,deps,plugin,conditional,extra),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(rows@.skip(i as int)[0]==rows@[i as int]);
+            assert(rows@.skip(i as int).drop_first()==rows@.skip(i+1));
+        }
+        let (key, value) = pair(&rows[i])?;
+        if !equal_bytes(key.as_bytes(), "imports".as_bytes()) && !empty(value) {
+            return Some(true);
+        }
+        i += 1;
+    }
+    Some(false)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(result=>ensures result==archived(doc,plugin,conditional,extra)))]
+fn record<V: Document>(doc: &V, plugin: bool, conditional: bool, extra: usize) -> Option<V> {
+    if doc.field("synthetic").flag() != Some(false)
+        || !equal_bytes(
+            doc.field("schemaVersion").text()?.as_bytes(),
+            "2025-09-10".as_bytes(),
+        )
+    {
+        return None;
+    }
+    let out = doc.field("outputs");
+    let modern = out.field("m").flag()?;
+    let parts = output_parts(out, modern)?;
+    let inputs = doc.field("inputs");
+    let deps = section(inputs, "deps")?;
+    let imports = edges(section(deps, "imports")?, modern)?;
+    let native = native(inputs, deps, plugin, conditional, extra)?;
+    Some(V::row(parts, imports, native))
+}
+
 const FAILED_READER: &str = "Lake hash reader failed";
 const INCOMPLETE: &str = "incomplete Lake readings";
 const NO_INPUT: &str = "missing Lean reader input";
@@ -338,7 +725,6 @@ pub mod runtime {
         process::{Command, ExitCode, Stdio},
     };
 
-    const PARTS: [&str; 5] = ["olean", "olean.server", "olean.private", "ir.sig", "ir"];
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
     #[derive(Deserialize)]
@@ -370,75 +756,34 @@ pub mod runtime {
             self.as_str()
         }
     }
-    fn edges(v: &Value, modern: bool) -> Option<Vec<Value>> {
-        if v == NIL {
-            return Some(Vec::new());
+    impl Import for Value {
+        // verus-boundary 0ea6ce94e3cff12f06535ef6bfa92adf956d36e067f3bdea3b63c53b061f15c8 Use Rust str::strip_suffix to borrow the prefix at a suffix boundary.
+        fn strip<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+            s.strip_suffix(suffix)
         }
-        let rows = pairs(v)?;
-        if rows.is_empty() || rows.len() % 2 != 0 {
-            return None;
+        // verus-boundary 6198ab9cc57163bd67f3998f7ee0f48899cb60402d894d76e6d6c35aebea2140 Use Rust str::rsplit_once on the supplied delimiter without normalizing the name.
+        fn split_last<'a>(s: &'a str, delimiter: &str) -> Option<(&'a str, &'a str)> {
+            s.rsplit_once(delimiter)
         }
-        let mut edges = Vec::new();
-        for pair in rows.chunks_exact(2) {
-            let (name, mode) = pair[0][0]
-                .as_str()?
-                .strip_suffix(')')?
-                .rsplit_once(" transitive imports (")?;
-            let label = match mode {
-                "public" if modern => ":importArts",
-                "meta" if modern => ":importArts (meta)",
-                "all" if modern => ":importAllArts",
-                "legacy" if !modern => ":importAllArts",
-                _ => return None,
-            };
-            let trans = pair[0][1].as_str()?;
-            let arts = pair[1][1].as_str()?;
-            if name.is_empty()
-                || name.contains('\n')
-                || pair[1][0] != format!("{name}{label}")
-                || !hash(trans)
-                || !hash(arts)
-            {
-                return None;
-            }
-            edges.push(json!([name, mode, trans, arts]));
+        // verus-boundary 79c55967330011c2377fe42ee4f3445fdaa7956ac1875c13876d5202c0ae7a11 Serialize the four verified fields using the existing serde_json tuple order.
+        fn edge(name: &str, mode: &str, trans: &str, arts: &str) -> Self {
+            json!([name, mode, trans, arts])
         }
-        Some(edges)
     }
 
-    fn record(doc: &Value, module: &Module) -> Option<Value> {
-        if doc["synthetic"] != false || doc["schemaVersion"] != "2025-09-10" {
-            return None;
+    impl Document for Value {
+        // verus-boundary 3fda317d82ca64cc3f51543a1659a0a958101109a76228b56d96f22318253150 Observe the serde_json field with its native null fallback for absent keys.
+        fn field<'a>(&'a self, key: &str) -> &'a Self {
+            &self[key]
         }
-        let out = &doc["outputs"];
-        let modern = out["m"].as_bool()?;
-        let oleans = out["o"].as_array()?;
-        if oleans.len() != if modern { 3 } else { 1 } {
-            return None;
+        // verus-boundary 74d2aedb16e63d9d4e8d43ada2b0735508dc335e3f90f3259299258864bbfe25 Read a JSON boolean without converting numbers or strings.
+        fn flag(&self) -> Option<bool> {
+            self.as_bool()
         }
-        let mut parts = Vec::new();
-        for (suffix, v) in PARTS
-            .iter()
-            .zip(oleans.iter().chain([&out["rs"], &out["r"]]))
-            .take(if modern { 5 } else { 1 })
-        {
-            let item = v.as_str()?.strip_suffix(suffix)?.strip_suffix('.')?;
-            if !hash(item) {
-                return None;
-            }
-            parts.push(item);
+        // verus-boundary 353f91aeffbcbb6b943533d07b7b1721c719803d0983a95f9597f0df5dd4da2a Serialize the verified parts, ordered imports and native flag using the existing field names.
+        fn row(parts: Vec<&str>, imports: Vec<Self>, native: bool) -> Self {
+            json!({"parts":parts,"imports":imports,"native":native})
         }
-        let inputs = &doc["inputs"];
-        let deps = section(inputs, "deps")?;
-        let imports = edges(section(deps, "imports")?, modern)?;
-        let native = module.plugin_input
-            || module.conditional_backends
-            || !module.extra_builds.is_empty()
-            || !section(inputs, "libs").is_some_and(empty)
-            || pairs(deps)?
-                .iter()
-                .any(|r| r[0] != "imports" && !empty(&r[1]));
-        Some(json!({"parts":parts,"imports":imports,"native":native}))
     }
 
     struct Scratch(PathBuf);
@@ -638,10 +983,15 @@ pub mod runtime {
             result.insert(name, Value::Null);
             let file = |s: &str| files.get(&(name.clone(), s.to_owned()));
             let Some(path) = file("trace") else { continue };
-            let Ok(doc) = serde_json::from_slice(&fs::read(path)?) else {
+            let Ok(doc) = serde_json::from_slice::<Value>(&fs::read(path)?) else {
                 continue;
             };
-            let Some(row) = record(&doc, module) else {
+            let Some(row) = record(
+                &doc,
+                module.plugin_input,
+                module.conditional_backends,
+                module.extra_builds.len(),
+            ) else {
                 continue;
             };
             let mut parts = Vec::new();
@@ -870,6 +1220,201 @@ pub mod runtime {
             json!([["x", NIL], ["y", false]]),
         ] {
             assert!(!empty(&json!([["a", tree], ["b", [["deeper", child]]]])));
+        }
+    }
+
+    #[test]
+    fn trace_import_modes_keep_pair_order_and_reject_mixed_formats() {
+        let h = "0123456789abcdef";
+        let legacy = json!([
+            ["B transitive imports (legacy)", NIL],
+            ["B:importAllArts", h]
+        ]);
+        assert_eq!(
+            edges(&legacy, false),
+            Some(vec![json!(["B", "legacy", NIL, h])])
+        );
+        assert_eq!(edges(&legacy, true), None);
+        let modern = json!([
+            ["Ω.B transitive imports (public)", h],
+            ["Ω.B:importArts", NIL],
+            ["Q transitive imports (meta)", NIL],
+            ["Q:importArts (meta)", h],
+            ["Ω.B transitive imports (all)", h],
+            ["Ω.B:importAllArts", h]
+        ]);
+        assert_eq!(
+            edges(&modern, true),
+            Some(vec![
+                json!(["Ω.B", "public", h, NIL]),
+                json!(["Q", "meta", NIL, h]),
+                json!(["Ω.B", "all", h, h])
+            ])
+        );
+        assert_eq!(edges(&modern, false), None);
+        for modern in [true, false] {
+            assert_eq!(edges(&json!(NIL), modern), Some(Vec::new()));
+            assert!(edges(&json!([]), modern).is_none());
+            assert!(edges(&json!([["a", NIL]]), modern).is_none());
+        }
+        let mut rows = modern;
+        rows[5][0] = json!("Ω.B:importArts");
+        assert_eq!(edges(&rows, true), None);
+    }
+
+    #[test]
+    fn trace_import_names_and_artifacts_must_match_exactly() {
+        let h = "0123456789abcdef";
+        let two = |title: &str, label: &str, trans: Value, arts: Value| {
+            edges(&json!([[title, trans], [label, arts]]), true)
+        };
+        let title = "B transitive imports (public)";
+        let label = "B:importArts";
+        for (t, l) in [
+            ("B transitive imports (private)", label),
+            ("B transitive imports (public", label),
+            ("B transitive imports (public))", label),
+            ("B transitive imports (PUBLIC)", label),
+            ("B transitive imports(public)", label),
+            (" transitive imports (public)", ":importArts"),
+            ("A\nB transitive imports (public)", "A\nB:importArts"),
+            (title, "C:importArts"),
+            (title, "B:importArts (meta)"),
+            (title, "B:importArts "),
+            ("B transitive imports (meta)", label),
+        ] {
+            assert!(two(t, l, json!(NIL), json!(h)).is_none(), "{t:?}, {l:?}");
+        }
+        for bad in [
+            json!(null),
+            json!(0),
+            json!(""),
+            json!("0123456789abcdeF"),
+            json!("0123456789abcde"),
+        ] {
+            assert_eq!(two(title, label, bad.clone(), json!(h)), None);
+            assert_eq!(two(title, label, json!(h), bad), None);
+        }
+        let name = "Q transitive imports (part)";
+        assert_eq!(
+            two(
+                &format!("{name} transitive imports (public)"),
+                &format!("{name}:importArts"),
+                json!(NIL),
+                json!(h)
+            ),
+            Some(vec![json!([name, "public", NIL, h])])
+        );
+    }
+
+    #[cfg(test)]
+    fn trace_doc(modern: bool) -> Value {
+        let outputs = if modern {
+            json!({
+                "m":true,"o":["0000000000000001.olean","0000000000000002.olean.server","0000000000000003.olean.private"],
+                "rs":"0000000000000004.ir.sig","r":"0000000000000005.ir"
+            })
+        } else {
+            json!({"m":false,"o":["0000000000000001.olean"]})
+        };
+        json!({"synthetic":false,"schemaVersion":"2025-09-10","outputs":outputs,
+            "inputs":[["deps",[["imports",NIL]]],["libs",[["nested",NIL]]]]})
+    }
+
+    #[test]
+    fn trace_record_requires_original_part_count_suffixes_and_order() {
+        let modern = trace_doc(true);
+        let read = |doc: &Value| record(doc, false, false, 0);
+        assert_eq!(
+            read(&modern),
+            Some(json!({"parts":["0000000000000001","0000000000000002",
+            "0000000000000003","0000000000000004","0000000000000005"],"imports":[],"native":false}))
+        );
+        let mut legacy = trace_doc(false);
+        legacy["inputs"][0][1][0][1] = json!([
+            ["B transitive imports (legacy)", NIL],
+            ["B:importAllArts", "000000000000000a"]
+        ]);
+        legacy["outputs"]["rs"] = json!("ignored");
+        legacy["outputs"]["r"] = json!(1);
+        assert_eq!(
+            read(&legacy),
+            Some(
+                json!({"parts":["0000000000000001"],"imports":[["B","legacy",NIL,"000000000000000a"]],"native":false})
+            )
+        );
+        for (pointer, value) in [
+            ("/synthetic", json!(true)),
+            ("/synthetic", json!(0)),
+            ("/schemaVersion", json!("2025-09-11")),
+            ("/outputs/m", json!(false)),
+            ("/outputs/m", json!("true")),
+            ("/outputs/o", json!(["0000000000000001.olean"])),
+            ("/outputs/o/0", json!("0000000000000001olean")),
+            ("/outputs/o/0", json!("000000000000000A.olean")),
+            ("/outputs/o/1", json!("0000000000000002.olean.private")),
+            ("/outputs/o/2", json!("0000000000000003.olean.server")),
+            ("/outputs/rs", json!("0000000000000004.ir")),
+            ("/outputs/r", json!(null)),
+            ("/inputs", json!([["deps", []]])),
+            ("/inputs/0/1/0/1", json!([])),
+            ("/inputs/0/1", json!([["imports", NIL], ["imports", NIL]])),
+        ] {
+            let mut bad = modern.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            assert_eq!(read(&bad), None, "{pointer}: {bad}");
+        }
+        legacy["outputs"]["o"] = modern["outputs"]["o"].clone();
+        assert_eq!(read(&legacy), None);
+        assert_eq!(read(&Value::Null), None);
+    }
+
+    #[test]
+    fn trace_record_distinguishes_native_dependencies_from_empty_inputs() {
+        let doc = trace_doc(false);
+        for (plugin, conditional, extra, expected) in [
+            (false, false, 0, false),
+            (true, false, 0, true),
+            (false, true, 0, true),
+            (false, false, 1, true),
+        ] {
+            assert_eq!(
+                record(&doc, plugin, conditional, extra).unwrap()["native"],
+                expected
+            );
+        }
+        for (inputs, expected) in [
+            (json!([["deps", [["imports", NIL]]]]), true),
+            (
+                json!([["libs", NIL], ["deps", [["imports", NIL]]], ["libs", NIL]]),
+                true,
+            ),
+            (
+                json!([
+                    ["libs", NIL],
+                    ["deps", [["other", [["nested", NIL]]], ["imports", NIL]]]
+                ]),
+                false,
+            ),
+            (
+                json!([
+                    ["libs", NIL],
+                    ["deps", [["imports", NIL], ["other", "0123456789abcdef"]]]
+                ]),
+                true,
+            ),
+            (
+                json!([["libs", [["native", null]]], ["deps", [["imports", NIL]]]]),
+                true,
+            ),
+        ] {
+            let mut d = doc.clone();
+            d["inputs"] = inputs;
+            assert_eq!(
+                record(&d, false, false, 0).unwrap()["native"],
+                expected,
+                "{d}"
+            );
         }
     }
 }
