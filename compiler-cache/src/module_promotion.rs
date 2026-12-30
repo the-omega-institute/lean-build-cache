@@ -1187,6 +1187,325 @@ fn read_worker_archive<I: ArchiveIo>(row: &ArchiveFields<'_>, io: &mut I) -> Wor
     Ok(Some((transport, payload)))
 }
 
+// A shard can use a different physical release than the index. Compiler
+// and report roots have different lengths. The part suffix is shared with
+// the staged reader and is deliberately not parsed as a machine integer.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn physical_tag(tag: Seq<u8>, report: bool) -> bool {
+    let end = if report { 60int } else { 53int };
+    tag.len() >= end && tag.take(13) == "lean-modules-".spec_bytes()
+        && (forall|j:int| 13 <= j < 53 ==>
+            48 <= (#[trigger] tag[j]) <= 57 || 97 <= tag[j] <= 102)
+        && (!report || tag.subrange(53,60) == "-report".spec_bytes())
+        && crate::staged_compiler::valid_part(tag.skip(end))
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == physical_tag(tag.spec_bytes(), report)))]
+fn shard_owner(tag: &str, report: bool) -> bool {
+    let bytes = tag.as_bytes();
+    let end = if report { 60 } else { 53 };
+    if bytes.len() < end {
+        return false;
+    }
+    let root = &bytes[..end];
+    let source = &bytes[13..53];
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal_strlit("lean-modules-");
+        reveal_strlit("-report");
+        reveal_strlit("");
+        vstd::string::is_ascii_spec_bytes("lean-modules-");
+        vstd::string::is_ascii_spec_bytes("-report");
+        vstd::string::is_ascii_spec_bytes("");
+        let rest = root@.skip(13);
+        assert(root@.take(13) == bytes@.take(13));
+        assert(rest.take(40) == source@);
+        assert(rest.skip(40) == bytes@.subrange(53,end as int));
+        assert((forall|j:int| 13 <= j < 53 ==>
+            48 <= (#[trigger] bytes@[j]) <= 57 || 97 <= bytes@[j] <= 102) ==
+            (forall|i:int| 0 <= i < 40 ==>
+            48 <= (#[trigger] source@[i]) <= 57 || 97 <= source@[i] <= 102)) by {
+            assert forall|i:int| 0 <= i < 40 implies
+                #[trigger] source@[i] == bytes@[13+i] by {}
+            assert forall|j:int| 13 <= j < 53 implies
+                #[trigger] bytes@[j] == source@[j-13] by {}
+        }
+        if !report {
+            vstd::assert_seqs_equal!(rest.skip(40), "".spec_bytes());
+        }
+    }
+    crate::publication_policy::addressed_tag(root, source, report)
+        && crate::staged_compiler::canonical_part(&bytes[end..])
+}
+
+struct PhysicalAsset<'a> {
+    state: Option<&'a str>,
+    size: Option<u64>,
+    digest: Option<&'a str>,
+    id: u64,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn digest_field_matches(field: Option<&str>, digest: &str) -> bool {
+    field is Some && field.unwrap().spec_bytes() == "sha256:".spec_bytes() + digest.spec_bytes()
+}
+
+spec fn physical_metadata(row: &ArchiveFields, asset: Option<PhysicalAsset>) -> Result<u64, &'static str> {
+    match asset {
+        None => Err("missing compiler asset"),
+        Some(a) => if row.size == 0 { Err("invalid compiler size") }
+        else if a.state is None || a.state.unwrap()@ != "uploaded"@ || a.size != Some(row.size) {
+            Err("versioned compiler metadata differs from index")
+        } else {
+            match row.digest {
+                None => Err("invalid sha256"),
+                Some(digest) => if !digest_field_matches(a.digest, digest) {
+                    Err("versioned compiler metadata differs from index")
+                } else { Ok(a.id) },
+            }
+        },
+    }
+}
+}
+
+// Preserve the original exact, prefixed comparison. The caller owns digest
+// format validation: this reader must not accept a bare GitHub digest.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == digest_field_matches(field, digest)))]
+fn shard_digest(field: Option<&str>, digest: &str) -> bool {
+    let Some(raw) = field else { return false };
+    let bytes = raw.as_bytes();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal_strlit("sha256:");
+        vstd::string::is_ascii_spec_bytes("sha256:");
+        if bytes@ == "sha256:".spec_bytes() + digest.spec_bytes() {
+            assert(bytes@.take(7) == "sha256:".spec_bytes());
+            assert(bytes@.skip(7) == digest.spec_bytes());
+        }
+        if bytes.len() >= 7 {
+            assert(bytes@ == bytes@.take(7) + bytes@.skip(7));
+        }
+    }
+    bytes.len() >= 7 && equal_bytes(&bytes[..7], "sha256:".as_bytes())
+        && equal_bytes(&bytes[7..], digest.as_bytes())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == physical_metadata(row, asset)))]
+fn shard_metadata(row: &ArchiveFields<'_>, asset: Option<PhysicalAsset<'_>>) -> Result<u64, &'static str> {
+    let asset = asset.ok_or("missing compiler asset")?;
+    if row.size == 0 {
+        return Err("invalid compiler size");
+    }
+    if asset.state != Some("uploaded")
+        || asset.size != Some(row.size)
+        || !shard_digest(asset.digest, row.digest.ok_or("invalid sha256")?)
+    {
+        return Err("versioned compiler metadata differs from index");
+    }
+    Ok(asset.id)
+}
+
+// A confirmed 404 is cached as None. Failed requests, non-regular releases
+// and rejected asset lists must never populate the map.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait OwnerCatalog {
+    type Entries;
+    spec fn saved(&self) -> Map<Seq<char>, Option<Self::Entries>>;
+    fn known(&self, owner: &str) -> (found: bool)
+        ensures found == self.saved().contains_key(owner@);
+    fn save(&mut self, owner: &str, records: Option<Self::Entries>)
+        ensures final(self).saved() == old(self).saved().insert(owner@, records);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait OwnerCatalog {
+    type Entries;
+    fn known(&self, owner: &str) -> bool;
+    fn save(&mut self, owner: &str, records: Option<Self::Entries>);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        read.requires((owner,)), invalid.requires(()),
+        forall |r: &R| #[trigger] valid.requires((r, owner)),
+        forall |r: &R| #[trigger] entries.requires((r,)),
+    ensures
+        old(catalog).saved().contains_key(owner@) ==>
+            out is Ok && final(catalog).saved() == old(catalog).saved(),
+        out is Ok ==> final(catalog).saved().contains_key(owner@),
+        out is Ok && !old(catalog).saved().contains_key(owner@) ==> (
+            (read.ensures((owner,), Ok(None)) &&
+                final(catalog).saved() == old(catalog).saved().insert(owner@, None))
+            || exists |r: R, items: C::Entries| read.ensures((owner,), Ok(Some(r)))
+                && valid.ensures((&r, owner), true)
+                && #[trigger] entries.ensures((&r,), Ok(items))
+                && final(catalog).saved() == old(catalog).saved().insert(owner@, Some(items))
+        ),
+        out matches Err(e) ==> final(catalog).saved() == old(catalog).saved() &&
+            !old(catalog).saved().contains_key(owner@) && (
+                read.ensures((owner,), Err(e))
+                || exists |r: R| #[trigger] read.ensures((owner,), Ok(Some(r))) && (
+                    valid.ensures((&r, owner), false) && invalid.ensures((), e)
+                    || valid.ensures((&r, owner), true) && entries.ensures((&r,), Err(e))))
+))]
+fn cache_owner<C, R, E, G, V, I, F>(
+    catalog: &mut C,
+    owner: &str,
+    read: G,
+    valid: V,
+    entries: I,
+    invalid: F,
+) -> Result<(), E>
+where
+    C: OwnerCatalog,
+    G: FnOnce(&str) -> Result<Option<R>, E>,
+    V: FnOnce(&R, &str) -> bool,
+    I: FnOnce(&R) -> Result<C::Entries, E>,
+    F: FnOnce() -> E,
+{
+    if !catalog.known(owner) {
+        let records = if let Some(release) = read(owner)? {
+            if !valid(&release, owner) {
+                return Err(invalid());
+            }
+            Some(entries(&release)?)
+        } else {
+            None
+        };
+        catalog.save(owner, records);
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ShardTransfer: Sized {
+    type Entries;
+    type File;
+    type Error;
+    spec fn failure(message: &str) -> Self::Error;
+    spec fn directory(self, owner: &str) -> (Self, Result<Option<&Self::Entries>, Self::Error>);
+    spec fn record<'a>(catalog: &'a Self::Entries, name: &str) -> Option<PhysicalAsset<'a>>;
+    spec fn created(self) -> (Self, Result<Self::File, Self::Error>);
+    spec fn downloaded(self, id: u64, file: Self::File) -> (Self, Result<(), Self::Error>);
+    spec fn measured(self) -> (Self, Result<u64, Self::Error>);
+
+    fn error(message: &'static str) -> (e: Self::Error)
+        ensures e == Self::failure(message);
+    fn lookup<'a>(&'a mut self, owner: &str) -> (r: Result<Option<&'a Self::Entries>, Self::Error>)
+        ensures (*final(self), r) == old(self).directory(owner);
+    fn asset<'a>(catalog: &'a Self::Entries, name: &str) -> (a: Option<PhysicalAsset<'a>>)
+        ensures a == Self::record(catalog, name);
+    fn create(&mut self) -> (r: Result<Self::File, Self::Error>)
+        ensures (*final(self), r) == old(self).created();
+    fn download(&mut self, id: u64, file: Self::File) -> (r: Result<(), Self::Error>)
+        ensures (*final(self), r) == old(self).downloaded(id, file);
+    fn length(&mut self) -> (r: Result<u64, Self::Error>)
+        ensures (*final(self), r) == old(self).measured();
+}
+
+spec fn download_result<I: ShardTransfer>(io: I, id: u64, size: u64) -> (I, Result<(), I::Error>) {
+    let (created, file) = io.created();
+    match file {
+        Err(e) => (created, Err(e)),
+        Ok(handle) => if id == 0 { (created, Err(I::failure("invalid GitHub id"))) }
+        else {
+            let (sent, outcome) = created.downloaded(id, handle);
+            match outcome {
+                Err(e) => (sent, Err(e)),
+                Ok(()) => {
+                    let (after, result) = sent.measured();
+                    (after, match result {
+                        Err(e) => Err(e),
+                        Ok(len) => if len == size { Ok(()) }
+                            else { Err(I::failure("compiler asset length differs")) },
+                    })
+                },
+            }
+        },
+    }
+}
+
+spec fn expected_shard<I: ShardTransfer>(
+    io: I, row: &ArchiveFields, report: bool,
+) -> (I, Result<(), I::Error>) {
+    match row.version {
+        None => (io, Err(I::failure("invalid version"))),
+        Some(owner) => if !physical_tag(owner.spec_bytes(), report) {
+            (io, Err(I::failure("invalid publication owner")))
+        } else {
+            let (after, lookup) = io.directory(owner);
+            match lookup {
+                Err(e) => (after, Err(e)),
+                Ok(None) => (after, Err(I::failure("missing compiler release"))),
+                Ok(Some(catalog)) => match row.asset {
+                    None => (after, Err(I::failure("invalid asset"))),
+                    Some(name) => match physical_metadata(row, I::record(catalog, name)) {
+                        Err(e) => (after, Err(I::failure(e))),
+                        Ok(id) => download_result(after, id, row.size),
+                    }
+                }
+            }
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ShardTransfer: Sized {
+    type Entries;
+    type File;
+    type Error;
+    fn error(message: &'static str) -> Self::Error;
+    fn lookup(&mut self, owner: &str) -> Result<Option<&Self::Entries>, Self::Error>;
+    fn asset<'a>(catalog: &'a Self::Entries, name: &str) -> Option<PhysicalAsset<'a>>;
+    fn create(&mut self) -> Result<Self::File, Self::Error>;
+    fn download(&mut self, id: u64, file: Self::File) -> Result<(), Self::Error>;
+    fn length(&mut self) -> Result<u64, Self::Error>;
+}
+
+// In the original reader create_new precedes identifier(asset). An existing
+// destination wins over an invalid id and is never truncated.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io), out) == expected_shard(*old(io), row, report)
+))]
+fn fetch_physical<I: ShardTransfer>(
+    io: &mut I,
+    row: &ArchiveFields<'_>,
+    report: bool,
+) -> Result<(), I::Error> {
+    let Some(owner) = row.version else {
+        return Err(I::error("invalid version"));
+    };
+    if !shard_owner(owner, report) {
+        return Err(I::error("invalid publication owner"));
+    }
+    let Some(catalog) = io.lookup(owner)? else {
+        return Err(I::error("missing compiler release"));
+    };
+    let Some(name) = row.asset else {
+        return Err(I::error("invalid asset"));
+    };
+    let id = match shard_metadata(row, I::asset(catalog, name)) {
+        Ok(id) => id,
+        Err(message) => return Err(I::error(message)),
+    };
+    let file = io.create()?;
+    let Some(id) = github_id(id) else {
+        return Err(I::error("invalid GitHub id"));
+    };
+    io.download(id, file)?;
+    if io.length()? != row.size {
+        return Err(I::error("compiler asset length differs"));
+    }
+    Ok(())
+}
+
 // A duplicate name is an error even when the two GitHub rows are identical.
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -1908,23 +2227,6 @@ pub mod runtime {
             release["draft"].as_bool(),
             release["prerelease"].as_bool(),
         )
-    }
-
-    fn shard_owner(tag: &str, report: bool) -> bool {
-        let root = if let Some((root, n)) = tag.split_once("-part-") {
-            if n.is_empty()
-                || !n.bytes().all(|b| b.is_ascii_digit())
-                || n.starts_with('0')
-                || n == "1"
-            {
-                return false;
-            }
-            root
-        } else {
-            tag
-        };
-        root.get(13..53)
-            .is_some_and(|source| addressed_tag(root.as_bytes(), source.as_bytes(), report))
     }
 
     fn check_shards(
@@ -3497,27 +3799,108 @@ pub mod runtime {
     #[derive(Default)]
     pub(crate) struct Catalogs(BTreeMap<String, Option<BTreeMap<String, Value>>>);
 
+    impl OwnerCatalog for Catalogs {
+        type Entries = BTreeMap<String, Value>;
+
+        // verus-boundary 2b071f4309f114fcbf7d843ab85f1821536cc31432b70388ea248b151b669c83 Query the native owner map for the presence of a cached entry, including a recorded 404.
+        fn known(&self, owner: &str) -> bool {
+            self.0.contains_key(owner)
+        }
+
+        // verus-boundary 0203c42c0cad5b7bab48e458f4bb26264aad44b869ed868752ab41610d503731 Insert the assets or confirmed absence selected by cache_owner under the exact physical tag.
+        fn save(&mut self, owner: &str, records: Option<Self::Entries>) {
+            self.0.insert(owner.to_owned(), records);
+        }
+    }
+
+    struct ReleaseTransfer<'a, R, G> {
+        catalogs: &'a mut Catalogs,
+        destination: &'a std::path::Path,
+        read: R,
+        get: G,
+    }
+
+    impl<R, G> ShardTransfer for ReleaseTransfer<'_, R, G>
+    where
+        R: Fn(&str) -> Result<Option<Value>>,
+        G: Fn(&str, [&str; 2], fs::File) -> Result<Output>,
+    {
+        type Entries = BTreeMap<String, Value>;
+        type File = fs::File;
+        type Error = Box<dyn Error>;
+
+        // verus-boundary 1bc6a257f94b6d766ac17cc6dfd00d3adf49749a30cbdf56ac6dc73fdf1499e5 Box the original diagnostic chosen by fetch_physical.
+        fn error(message: &'static str) -> Self::Error {
+            message.into()
+        }
+
+        // verus-boundary 830ca4a2d14c14d3b814189f6f3bb88f7e9d201301033e9b7bf4d20d857de6e1 Borrow the owner map through the original optional Release transport supplied to lookup_with.
+        fn lookup(&mut self, owner: &str) -> Result<Option<&Self::Entries>> {
+            self.catalogs.lookup_with(owner, &self.read)
+        }
+
+        // verus-boundary 5e28756280be7e2b9d6393b39a2590322cd67c470cd1abd050fab4d5d3857940 Expose the named BTreeMap entry and its borrowed serde fields for shard_metadata and github_id.
+        fn asset<'a>(catalog: &'a Self::Entries, name: &str) -> Option<PhysicalAsset<'a>> {
+            let asset = catalog.get(name)?;
+            Some(PhysicalAsset {
+                state: asset["state"].as_str(),
+                size: asset["size"].as_u64(),
+                digest: asset["digest"].as_str(),
+                id: asset["id"].as_u64().unwrap_or(0),
+            })
+        }
+
+        // verus-boundary 006f1a82f0245fc8c1d1b8e0775c267b67684fdeafa8b98667ca503b2cf24a3f Open the destination with create_new and preserve the operating system error.
+        fn create(&mut self) -> Result<fs::File> {
+            Ok(fs::File::create_new(self.destination)?)
+        }
+
+        // verus-boundary de9e78a41b70fa72078e62ca10560e7a08c493fd9d2767af5c9720a189f6b93c Route the asset ID to the native binary API request and preserve the checked process status and stderr.
+        fn download(&mut self, id: u64, file: fs::File) -> Result<()> {
+            let out = (self.get)(
+                &format!("releases/assets/{id}"),
+                ["-H", "Accept: application/octet-stream"],
+                file,
+            )?;
+            checked(out)?;
+            Ok(())
+        }
+
+        // verus-boundary e910de8d41e7412187e580456c1635b80f2e7fde8c9ceb1d1b93e0a52eb262e6 Return the on-disk length of the selected destination after the child has exited.
+        fn length(&mut self) -> Result<u64> {
+            Ok(fs::metadata(self.destination)?.len())
+        }
+    }
+
     impl Catalogs {
+        // verus-boundary d40c10b2fad7c83cc5bc5eb114419bb0dac82bc6359f2e0f473e9327b50650c1 Supply the native optional GitHub request to the cached owner reader.
         fn lookup(&mut self, owner: &str) -> Result<Option<&BTreeMap<String, Value>>> {
-            if !self.0.contains_key(owner) {
-                let catalog = if let Some(release) = optional(&format!("releases/tags/{owner}"))? {
-                    if !regular(&release, owner) {
-                        return Err("invalid receipt owner release".into());
-                    }
-                    Some(
-                        assets(&release)?
-                            .into_iter()
-                            .map(|(k, v)| (k.to_owned(), v.clone()))
-                            .collect(),
-                    )
-                } else {
-                    None
-                };
-                self.0.insert(owner.to_owned(), catalog);
-            }
+            self.lookup_with(owner, optional)
+        }
+
+        // verus-boundary e7cbc4c4d25de951decea366a55cd55332418680abc4ed0b01f5f8d34646f560 Wire the tag endpoint, regular_release projection, checked JSON asset map and native borrow to cache_owner.
+        fn lookup_with(
+            &mut self,
+            owner: &str,
+            read: impl FnOnce(&str) -> Result<Option<Value>>,
+        ) -> Result<Option<&BTreeMap<String, Value>>> {
+            cache_owner(
+                self,
+                owner,
+                |tag| read(&format!("releases/tags/{tag}")),
+                regular,
+                |release| {
+                    Ok(assets(release)?
+                        .into_iter()
+                        .map(|(k, v)| (k.to_owned(), v.clone()))
+                        .collect())
+                },
+                || "invalid receipt owner release".into(),
+            )?;
             Ok(self.0[owner].as_ref())
         }
 
+        // verus-boundary 67f878e8a08758cf9efded78022b2a3fed4b5c7c54af8bb149ea4391cd7c6262 Forward the original JSON receipt and destination to the compiler variant of the shard reader.
         pub(crate) fn fetch_compiler(
             &mut self,
             row: &Value,
@@ -3526,40 +3909,34 @@ pub mod runtime {
             self.fetch_shard(row, destination, false)
         }
 
+        // verus-boundary 506aa0452fa52237b982868aa6fe835be01a4cde7721f500438267971b573ebc Bind the original optional GitHub request and the file-backed binary command to fetch_with.
         fn fetch_shard(
             &mut self,
             row: &Value,
             destination: &std::path::Path,
             report: bool,
         ) -> Result<()> {
-            let owner = field(row, "version")?;
-            if !shard_owner(owner, report) {
-                return Err("invalid publication owner".into());
-            }
-            let catalog = self.lookup(owner)?.ok_or("missing compiler release")?;
-            let asset = catalog
-                .get(field(row, "asset")?)
-                .ok_or("missing compiler asset")?;
-            let size = row["bytes"]
-                .as_u64()
-                .filter(|s| *s > 0)
-                .ok_or("invalid compiler size")?;
-            if asset["state"] != "uploaded"
-                || asset["size"] != size
-                || asset["digest"] != format!("sha256:{}", field(row, "sha256")?)
-            {
-                return Err("versioned compiler metadata differs from index".into());
-            }
-            let file = fs::File::create_new(destination)?;
-            let out = api(&format!("releases/assets/{}", identifier(asset)?))
-                .args(["-H", "Accept: application/octet-stream"])
-                .stdout(file)
-                .output()?;
-            checked(out)?;
-            if fs::metadata(destination)?.len() != size {
-                return Err("compiler asset length differs".into());
-            }
-            Ok(())
+            self.fetch_with(row, destination, report, optional, |path, args, file| {
+                Ok(api(path).args(args).stdout(file).output()?)
+            })
+        }
+
+        // verus-boundary 488e6fc0b73cc19b51f6780083bace28a41397136bfdcc411eeb6d0cb0d2a9e9 Supply the native owner map, serde projection, path and process callbacks to fetch_physical.
+        fn fetch_with(
+            &mut self,
+            row: &Value,
+            destination: &std::path::Path,
+            report: bool,
+            read: impl Fn(&str) -> Result<Option<Value>>,
+            get: impl Fn(&str, [&str; 2], fs::File) -> Result<Output>,
+        ) -> Result<()> {
+            let mut io = ReleaseTransfer {
+                catalogs: self,
+                destination,
+                read,
+                get,
+            };
+            fetch_physical(&mut io, &archive_fields(row), report)
         }
 
         pub(crate) fn confirm(
@@ -4532,6 +4909,294 @@ pub mod runtime {
             },
             |receipt, payload| Catalogs::default().fetch_compiler(receipt, payload),
         )
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_physical_owner_and_inventory() -> Result<()> {
+        let root = format!("lean-modules-{}", "a".repeat(40));
+        let mut catalogs = Catalogs::default();
+        for report in [false, true] {
+            let base = if report {
+                format!("{root}-report")
+            } else {
+                root.clone()
+            };
+            for suffix in ["", "-part-2", "-part-10", "-part-18446744073709551616"] {
+                let tag = format!("{base}{suffix}");
+                assert!(shard_owner(&tag, report));
+                assert!(!shard_owner(&tag, !report));
+            }
+            for suffix in [
+                "-part-",
+                "-part-0",
+                "-part-1",
+                "-part-02",
+                "-part-２",
+                "-part-2-part-3",
+                "-part-+3",
+                "-part-2a",
+            ] {
+                assert!(!shard_owner(&format!("{base}{suffix}"), report));
+            }
+        }
+        let scratch = Scratch::named(&env::temp_dir(), "owner-inventory")?;
+        for (tag, report) in [
+            (format!("{root}-report"), false),
+            (root.clone(), true),
+            (format!("lean-modules-{}", "A".repeat(40)), false),
+            (format!("lean-modules-{}é", "a".repeat(39)), false),
+        ] {
+            let error = catalogs
+                .fetch_with(
+                    &json!({"version":tag}),
+                    &scratch.0.join("unused"),
+                    report,
+                    |_| panic!("invalid owner reached GET"),
+                    |_, _, _| panic!(),
+                )
+                .unwrap_err();
+            assert_eq!(error.to_string(), "invalid publication owner");
+        }
+        let tag = format!("{root}-part-2");
+        let get = |reply| {
+            let tag = &tag;
+            move |path: &str| {
+                assert_eq!(path, format!("releases/tags/{tag}"));
+                reply
+            }
+        };
+        assert_eq!(
+            catalogs
+                .lookup_with(&tag, get(Err("denied".into())))
+                .unwrap_err()
+                .to_string(),
+            "denied"
+        );
+        let release =
+            json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[{"name":"X"}]});
+        for (field, value, reason) in [
+            ("tag_name", json!(root), "invalid receipt owner release"),
+            ("draft", json!(true), "invalid receipt owner release"),
+            ("prerelease", Value::Null, "invalid receipt owner release"),
+            ("assets", Value::Null, "missing release assets"),
+            ("assets", json!([{}]), "invalid name"),
+            (
+                "assets",
+                json!([{"name":"X"},{"name":"X"}]),
+                "duplicate release asset",
+            ),
+        ] {
+            let mut bad = release.clone();
+            bad[field] = value;
+            assert_eq!(
+                catalogs
+                    .lookup_with(&tag, get(Ok(Some(bad))))
+                    .unwrap_err()
+                    .to_string(),
+                reason
+            );
+            assert!(!catalogs.0.contains_key(&tag));
+        }
+        let files = catalogs.lookup_with(&tag, get(Ok(Some(release))))?.unwrap();
+        assert_eq!(files["X"]["name"], "X");
+        assert!(
+            catalogs
+                .lookup_with(&root, |path| {
+                    assert_eq!(path, format!("releases/tags/{root}"));
+                    Ok(None)
+                })?
+                .is_none()
+        );
+        assert!(
+            catalogs
+                .lookup_with(&root, |_| panic!("repeat 404"))?
+                .is_none()
+        );
+        assert!(
+            catalogs
+                .lookup_with(&tag, |_| panic!("re-read valid catalog"))?
+                .unwrap()
+                .contains_key("X")
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_physical_metadata_order() -> Result<()> {
+        let scratch = Scratch::named(&env::temp_dir(), "physical-order")?;
+        let file = scratch.0.join("release");
+        let tag = format!("lean-modules-{}-part-2", "a".repeat(40));
+        let row = json!({"version":tag,"asset":"X","sha256":"abc","bytes":4});
+        let asset = json!({"state":"uploaded","name":"X","size":4,"id":0,"digest":"sha256:abc"});
+        let fetch = |row: &Value, item: &Value| {
+            Catalogs::default().fetch_with(
+                row,
+                &file,
+                false,
+                |path| {
+                    assert_eq!(path, format!("releases/tags/{tag}"));
+                    Ok(Some(
+                        json!({"tag_name":tag,"draft":false,"prerelease":false,"assets":[item]}),
+                    ))
+                },
+                |_, _, _| panic!("metadata error reached download"),
+            )
+        };
+        let missing = Catalogs::default()
+            .fetch_with(
+                &json!({"version":tag}),
+                &file,
+                false,
+                |_| Ok(None),
+                |_, _, _| panic!(),
+            )
+            .unwrap_err();
+        assert_eq!(missing.to_string(), "missing compiler release");
+        for (fields, metadata, message) in [
+            (json!({"version":null}), json!({}), "invalid version"),
+            (json!({"asset":null,"bytes":0}), json!({}), "invalid asset"),
+            (
+                json!({"asset":"other","bytes":0}),
+                json!({}),
+                "missing compiler asset",
+            ),
+            (
+                json!({"bytes":0}),
+                json!({"state":"starter"}),
+                "invalid compiler size",
+            ),
+            (json!({"bytes":-1}), json!({}), "invalid compiler size"),
+            (
+                json!({"sha256":null}),
+                json!({"state":"starter"}),
+                "versioned compiler metadata differs from index",
+            ),
+            (
+                json!({"sha256":null}),
+                json!({"size":3}),
+                "versioned compiler metadata differs from index",
+            ),
+            (json!({"sha256":null}), json!({}), "invalid sha256"),
+            (
+                json!({}),
+                json!({"digest":"abc"}),
+                "versioned compiler metadata differs from index",
+            ),
+            (
+                json!({}),
+                json!({"digest":"sha256:ABC"}),
+                "versioned compiler metadata differs from index",
+            ),
+        ] {
+            let mut input = row.clone();
+            let mut actual = asset.clone();
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
+            actual
+                .as_object_mut()
+                .unwrap()
+                .extend(metadata.as_object().unwrap().clone());
+            assert_eq!(fetch(&input, &actual).unwrap_err().to_string(), message);
+            assert!(!file.try_exists()?);
+        }
+        assert_eq!(
+            fetch(&row, &asset).unwrap_err().to_string(),
+            "invalid GitHub id"
+        );
+        assert_eq!(fs::metadata(&file)?.len(), 0);
+        fs::write(&file, b"old")?;
+        let conflict = fetch(&row, &asset).unwrap_err();
+        assert_eq!(
+            conflict.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&file)?, b"old");
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_physical_download_and_digest() -> Result<()> {
+        use std::{cell::RefCell, io::Write, os::unix::process::ExitStatusExt};
+        let tag = format!("lean-modules-{}-part-2", "a".repeat(40));
+        let digest = sha(b"good");
+        let row = json!({"version":tag,"asset":"X","bytes":4,"sha256":digest,"key":"cache-key"});
+        let catalogs = RefCell::new(Catalogs::default());
+        let events = RefCell::new(Vec::new());
+        for (status, data, expected) in [
+            (1, "go", "publication transport exit status: 1: denied"),
+            (0, "go", "compiler asset length differs"),
+            (0, "evil", "invalid compiler release payload"),
+            (0, "good", "github-release"),
+        ] {
+            let scratch = Scratch::named(&env::temp_dir(), "physical-readback")?;
+            let result = worker_archive_with(
+                &row,
+                &scratch,
+                || true,
+                |_, _, _, _| panic!(),
+                |key, hash, file| {
+                    events.borrow_mut().push("module-get");
+                    assert_eq!((key, hash), ("cache-key", digest.as_str()));
+                    fs::write(file, b"good").unwrap();
+                    false
+                },
+                |receipt, file| {
+                    assert_eq!(file, scratch.0.join("release"));
+                    catalogs.borrow_mut().fetch_with(
+                        receipt,
+                        file,
+                        false,
+                        |path| {
+                            events.borrow_mut().push("tag");
+                            assert_eq!(path, format!("releases/tags/{tag}"));
+                            Ok(Some(
+                                json!({"tag_name":tag,"draft":false,"prerelease":false,
+                                "assets":[{"name":"Y","id":1},{"name":"X","id":7,"size":4,
+                                "state":"uploaded","digest":format!("sha256:{digest}")}]}),
+                            ))
+                        },
+                        |path, args, mut out| {
+                            events.borrow_mut().push("asset");
+                            assert_eq!(path, "releases/assets/7");
+                            assert_eq!(args, ["-H", "Accept: application/octet-stream"]);
+                            out.write_all(data.as_bytes())?;
+                            Ok(Output {
+                                status: ExitStatus::from_raw(status << 8),
+                                stdout: vec![],
+                                stderr: b"denied".to_vec(),
+                            })
+                        },
+                    )
+                },
+            );
+            assert_eq!(fs::read(scratch.0.join("archive"))?, b"good");
+            assert_eq!(fs::read(scratch.0.join("release"))?, data.as_bytes());
+            if expected == "github-release" {
+                assert_eq!(result?, Some((expected, scratch.0.join("release"))));
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), expected);
+            }
+        }
+        assert_eq!(
+            *events.borrow(),
+            [
+                "module-get",
+                "tag",
+                "asset",
+                "module-get",
+                "asset",
+                "module-get",
+                "asset",
+                "module-get",
+                "asset"
+            ]
+        );
+        Ok(())
     }
 
     #[cfg(test)]
