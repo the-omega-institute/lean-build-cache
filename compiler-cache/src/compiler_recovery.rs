@@ -662,6 +662,243 @@ pub(crate) fn units<'a, V: CatalogIter<'a>>(
     }
 }
 
+type Cold<'a> = std::collections::BTreeMap<String, &'a str>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Targets = Map<Seq<char>,Seq<char>>;
+
+trait Inputs:Catalog {
+    spec fn object(&self)->bool;
+    fn is_map(&self)->(out:bool) ensures out==self.object();
+    fn none(cold:&Cold)->(yes:bool) ensures yes==(Self::keys(cold).dom()==Set::<Seq<char>>::empty());
+    spec fn list(&self)->Option<&[Self]>;
+    spec fn keys(cold:&Cold)->Targets;
+    fn array(&self)->(xs:Option<&[Self]>) ensures xs==self.list();
+    fn start_cold<'a>()->(cold:Cold<'a>) ensures Self::keys(&cold)==Targets::empty();
+    fn add<'a>(cold:&mut Cold<'a>,name:&str,key:&'a str)->(duplicate:bool)
+        ensures duplicate==Self::keys(old(cold)).contains_key(name@),
+            Self::keys(final(cold))==Self::keys(old(cold)).insert(name@,key@);
+}
+spec fn requested<V:Inputs>(plan:&V, members:Seq<V>,cold:Targets)->(Targets,Decoded<V,()>)
+    decreases members.len()
+{
+    if members.len()==0 {(cold,Ok(()))}
+    else {
+        match members[0].text() {
+            None=>(cold,Err(V::message("invalid compiler member"@))),
+            Some(name)=>match plan.field("targets"@).field(name@).field("key"@).text() {
+                None=>(cold,Err(V::message("missing compiler input"@))),
+                Some(key)=>{
+                    let next=cold.insert(name@,key@);
+                    if cold.contains_key(name@) {(next,Err(V::message("duplicate compiler member"@)))}
+                    else {requested(plan,members.drop_first(),next)}
+                }
+            }
+        }
+    }
+}
+spec fn requested_units<V:Inputs>(plan:&V,units:Entries<V>,cold:Targets)->Decoded<V,Targets>
+    decreases units.len()
+{
+    if units.len()==0 {Ok(cold)}
+    else {
+        match units[0].1.field("members"@).list(){
+            None=>Err(V::message("invalid compiler members"@)),
+            Some(members)=>match requested(plan,members@,cold){
+                (_,Err(e))=>Err(e),
+                (next,Ok(()))=>requested_units(plan,units.drop_first(),next)
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Inputs: Catalog {
+    fn is_map(&self) -> bool;
+    fn none(cold: &Cold) -> bool;
+    fn array(&self) -> Option<&[Self]>;
+    fn start_cold<'a>() -> Cold<'a>;
+    fn add<'a>(cold: &mut Cold<'a>, name: &str, key: &'a str) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (V::keys(final(cold)),out)==requested(plan,members@,V::keys(old(cold))),
+))]
+fn add_inputs<'a, V: Inputs>(plan: &'a V, members: &[V], cold: &mut Cold<'a>) -> Decoded<V, ()> {
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(members@.skip(0)==members@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(),
+          requested(plan,members@.skip(i as int),V::keys(cold))==requested(plan,members@,V::keys(old(cold))),
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(members@.skip(i as int)[0]==members@[i as int]);
+            assert(members@.skip(i as int).drop_first()==members@.skip(i+1));
+        }
+        let Some(name) = members[i].string() else {
+            return Err(V::error("invalid compiler member"));
+        };
+        let Some(key) = plan
+            .get_field("targets")
+            .get_field(name)
+            .get_field("key")
+            .string()
+        else {
+            return Err(V::error("missing compiler input"));
+        };
+        if V::add(cold, name, key) {
+            return Err(V::error("duplicate compiler member"));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (match out{Err(e)=>Err(e),Ok(cold)=>Ok(V::keys(&cold))})==
+    match schedule.field("units"@).entries(){
+        None=>Err(V::message("invalid compiler schedule"@)),
+        Some(items)=>requested_units(plan,items,Targets::empty())
+    },
+))]
+fn cold_inputs<'a, 's, V: Inputs + CatalogIter<'s>>(
+    plan: &'a V,
+    schedule: &'s V,
+) -> Decoded<V, Cold<'a>> {
+    let mut cold = V::start_cold();
+    let Some(mut units) = schedule.get_field("units").iter_rows() else {
+        return Err(V::error("invalid compiler schedule"));
+    };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant schedule.field("units"@).entries() is Some,
+          requested_units(plan,V::remaining(&units),V::keys(&cold))==
+          requested_units(plan,schedule.field("units"@).entries().unwrap(),Targets::empty()),
+        decreases V::remaining(&units).len(),
+    ))]
+    loop {
+        let Some((_, unit)) = V::next(&mut units) else {
+            return Ok(cold);
+        };
+        let Some(members) = unit.get_field("members").array() else {
+            return Err(V::error("invalid compiler members"));
+        };
+        add_inputs(plan, members, &mut cold)?;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn current_inputs<'a,'s,V:Inputs+CatalogIter<'s>>(plan:&'a V,schedule:&'s V)->Decoded<V,Option<(&'a str,Targets)>> {
+    match plan.field("mathlib"@).text() {
+        None=>Err(V::message("missing mathlib"@)),
+        Some(env)=>match schedule.field("units"@).entries() {
+            None=>Err(V::message("invalid compiler schedule"@)),
+            Some(items)=>match requested_units(plan,items,Targets::empty()){
+                Err(e)=>Err(e),
+                Ok(keys)=>if keys.dom()==Set::<Seq<char>>::empty() { Ok(None) }
+                else if !schedule.field("seeds"@).field("owners"@).object() ||
+                        !schedule.field("seeds"@).field("rows"@).object(){
+                    Err(V::message("missing seed maps"@))
+                } else { Ok(Some((env,keys))) }
+            }
+        }
+    }
+}
+}
+
+// Even a valid empty schedule must not fetch a catalog. Validate both
+// seed maps before admitting the first external read for a nonempty one.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires load.requires(()),
+    ensures match current_inputs(plan,schedule) {
+        Err(e)=>out==Err::<Option<(&str,Cold,S)>,V::Fault>(e),
+        Ok(None)=>out==Ok::<Option<(&str,Cold,S)>,V::Fault>(None),
+        Ok(Some((env,keys)))=>match out {
+            Err(e)=>load.ensures((),Err::<S,V::Fault>(e)),
+            Ok(None)=>false,
+            Ok(Some((mathlib,cold,sources)))=>mathlib==env && V::keys(&cold)==keys &&
+                load.ensures((),Ok::<S,V::Fault>(sources))
+        }
+    },
+))]
+fn load_inputs<'a, 's, V: Inputs + CatalogIter<'s>, S, F: FnOnce() -> Decoded<V, S>>(
+    plan: &'a V,
+    schedule: &'s V,
+    load: F,
+) -> Decoded<V, Option<(&'a str, Cold<'a>, S)>> {
+    let Some(mathlib) = plan.get_field("mathlib").string() else {
+        return Err(V::error("missing mathlib"));
+    };
+    let cold = cold_inputs(plan, schedule)?;
+    if V::none(&cold) {
+        return Ok(None);
+    }
+    let seeds = schedule.get_field("seeds");
+    if !seeds.get_field("owners").is_map() || !seeds.get_field("rows").is_map() {
+        return Err(V::error("missing seed maps"));
+    }
+    Ok(Some((mathlib, cold, load()?)))
+}
+
+// Read the two inventories in order. A failed Actions read leaves the
+// Release reader unused. It cannot be interpreted as an empty cache.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires
+    actions.requires(()),forall|state:S| releases.requires((state,)),
+    ensures (out is Err && actions.ensures((),Err::<S,E>(out->Err_0))) ||
+        exists|state:S| #![auto] actions.ensures((),Ok::<S,E>(state)) && releases.ensures((state,),out),
+))]
+fn read_sources<S, E, A: FnOnce() -> Result<S, E>, R: FnOnce(S) -> Result<S, E>>(
+    actions: A,
+    releases: R,
+) -> Result<S, E> {
+    let state = actions()?;
+    releases(state)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires
+    forall|sources:S| apply.requires((schedule,sources)),
+    ensures match read {
+        Err(e)=>out==Err::<V,E>(e),
+        Ok(None)=>out==Ok::<V,E>(schedule),
+        Ok(Some(sources))=>apply.ensures((schedule,sources),out),
+    },
+))]
+fn resume<V, S, E, F: FnOnce(V, S) -> Result<V, E>>(
+    schedule: V,
+    read: Result<Option<S>, E>,
+    apply: F,
+) -> Result<V, E> {
+    match read? {
+        None => Ok(schedule),
+        Some(sources) => apply(schedule, sources),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(code=>requires
+    result is Ok ==> success.requires((result->Ok_0,)),
+    result is Err ==> failure.requires((result->Err_0,)),
+    ensures match result {
+        Ok(v)=>code==0 && success.ensures((v,),()),
+        Err(e)=>code==1 && failure.ensures((e,),()),
+    },
+))]
+fn emit<T, E, F: FnOnce(T), G: FnOnce(E)>(result: Result<T, E>, success: F, failure: G) -> u8 {
+    match result {
+        Ok(v) => {
+            success(v);
+            0
+        }
+        Err(e) => {
+            failure(e);
+            1
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -919,39 +1156,61 @@ pub(crate) mod runtime {
         }
     }
 
-    pub(crate) fn recover(mut request: Value) -> Result<Value> {
-        let mut schedule = request["schedule"].take();
+    impl Inputs for Value {
+        // verus-boundary 3100da0050f8d22cbeb2d5b8ae6c31b4b95d8847e0c528ef6aaec2bbcf31c4ff Borrow the serde_json member array as an ordered slice.
+        fn array(&self) -> Option<&[Self]> {
+            self.as_array().map(Vec::as_slice)
+        }
+        // verus-boundary 9caa1b50fbdf1eee50bb8b754312e13dc31a84306eff4651d673e71d18a5afaf Allocate the empty standard ordered map of requested inputs.
+        fn start_cold<'a>() -> Cold<'a> {
+            BTreeMap::new()
+        }
+        // verus-boundary a26cda667a558e86373b3a73d2cba93a06bfc7c90d6957b6554ee60146de8a0b Insert a name and borrowed key into the standard map and report replacement.
+        fn add<'a>(cold: &mut Cold<'a>, name: &str, key: &'a str) -> bool {
+            cold.insert(name.to_owned(), key).is_some()
+        }
+        // verus-boundary 8d105992168a0fe485b068a480c3610654b3f7ed2b6f827d1fb8606b7e241432 Read the serde_json object discriminant.
+        fn is_map(&self) -> bool {
+            self.is_object()
+        }
+        // verus-boundary 66defa9f29bfad40661116482dd17917537734aa5f68ac25d9bf71e7fe83c243 Observe the standard map emptiness predicate.
+        fn none(cold: &Cold) -> bool {
+            cold.is_empty()
+        }
+    }
+
+    // verus-boundary 52080e6fc40bc3718712c96e4cdb3ae0d35267218577cd1fb046a6c82c4958db Supply the real Actions and Release readers to read_sources and preserve their original transport and decoding errors.
+    pub(crate) fn recover(request: Value) -> Result<Value> {
+        recover_from(request, |plan| {
+            read_sources(
+                || {
+                    let mut sources = Sources::default();
+                    sources.actions()?;
+                    Ok(sources)
+                },
+                |mut sources| {
+                    compiler_assets(plan, |v, n, a| sources.release(v, n, a))?;
+                    Ok(sources)
+                },
+            )
+        })
+    }
+    // verus-boundary 59c7ddc2d5993d8cf8d876c760ad16dc02a7eb62a1861d9d51d235a8f07a5508 Take the schedule JSON value and borrow plan, then wire the loader to load_inputs and pass its result and the schedule to resume with apply_sources.
+    fn recover_from(
+        mut request: Value,
+        load: impl FnOnce(&Value) -> Result<Sources>,
+    ) -> Result<Value> {
+        let schedule = request["schedule"].take();
         let plan = &request["plan"];
-        let mathlib = plan["mathlib"].as_str().ok_or("missing mathlib")?;
-        let mut cold = BTreeMap::new();
-        for unit in schedule["units"]
-            .as_object()
-            .ok_or("invalid compiler schedule")?
-            .values()
-        {
-            for member in unit["members"]
-                .as_array()
-                .ok_or("invalid compiler members")?
-            {
-                let name = member.as_str().ok_or("invalid compiler member")?;
-                let wanted = plan["targets"][name]["key"]
-                    .as_str()
-                    .ok_or("missing compiler input")?;
-                if cold.insert(name.to_owned(), wanted).is_some() {
-                    return Err("duplicate compiler member".into());
-                }
-            }
-        }
-        if cold.is_empty() {
-            return Ok(schedule);
-        }
+        let read = load_inputs(plan, &schedule, || load(plan));
+        resume(schedule, read, apply_sources)
+    }
+
+    fn apply_sources(
+        mut schedule: Value,
+        (mathlib, cold, mut sources): (&str, Cold<'_>, Sources),
+    ) -> Result<Value> {
         let seeds = &mut schedule["seeds"];
-        if !seeds["owners"].is_object() || !seeds["rows"].is_object() {
-            return Err("missing seed maps".into());
-        }
-        let mut sources = Sources::default();
-        sources.actions()?;
-        compiler_assets(plan, |v, n, a| sources.release(v, n, a))?;
         sources.catalogs.sort_by_key(|c| c["format"] != V3);
         let cache = sources
             .archives
@@ -1027,22 +1286,110 @@ pub(crate) mod runtime {
         Ok(schedule)
     }
 
+    // verus-boundary 57c5352c32f6b6fe1b69113b2d3325963147de06d201036b6fabc789e11abffe Read and decode the request from disk, forward to recover, and supply the original stdout and stderr formatting to emit with the standard ExitCode conversion.
     pub fn run(path: &OsStr) -> ExitCode {
         let request = || -> Result<Value> { recover(serde_json::from_slice(&fs::read(path)?)?) };
-        match request() {
-            Ok(value) => {
-                println!("{value}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("compiler recovery: {e}");
-                ExitCode::FAILURE
-            }
-        }
+        ExitCode::from(emit(
+            request(),
+            |value| println!("{value}"),
+            |e| eprintln!("compiler recovery: {e}"),
+        ))
     }
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn actions_then_release_stop_at_the_first_failure() {
+            let mut seen = Vec::new();
+            let read = read_sources(
+                || {
+                    seen.push("cache");
+                    Err::<u64, _>("first")
+                },
+                |_| panic!("unexpected release"),
+            );
+            assert_eq!(read, Err("first"));
+            assert_eq!(seen, ["cache"]);
+            for fail in [false, true] {
+                let out = read_sources(
+                    || Ok(vec![1]),
+                    |mut prior| {
+                        assert_eq!(prior, [1]);
+                        prior.push(2);
+                        if fail { Err("second") } else { Ok(prior) }
+                    },
+                );
+                assert_eq!(out, if fail { Err("second") } else { Ok(vec![1, 2]) });
+            }
+        }
+        #[test]
+        fn recovery_exit_only_writes_the_selected_stream() {
+            for result in [Ok("schedule"), Err("missing compiler input")] {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let code = emit(result, |v| out.push(v), |e| err.push(e));
+                assert_eq!(code, u8::from(result.is_err()));
+                assert_eq!(out, result.ok().into_iter().collect::<Vec<_>>());
+                assert_eq!(err, result.err().into_iter().collect::<Vec<_>>());
+            }
+        }
+        #[test]
+        fn cold_schedule_checks_the_first_member_error_before_any_read() {
+            let plan = json!({"mathlib":"m","targets":{"A":{"key":"a"},"B":{"key":"b"}}});
+            let no_read = |_: &Value| -> Result<Sources> { panic!("unnecessary recovery read") };
+            let bad = |p: &Value, s: &Value| {
+                recover_from(json!({"plan":p,"schedule":s}), no_read)
+                    .unwrap_err()
+                    .to_string()
+            };
+            assert_eq!(bad(&json!({}), &json!({})), "missing mathlib");
+            assert_eq!(
+                bad(&plan, &json!({"units":[]})),
+                "invalid compiler schedule"
+            );
+            for (row, error) in [
+                (json!({}), "invalid compiler members"),
+                (json!({"members":[true,"A"]}), "invalid compiler member"),
+                (json!({"members":["unknown","A"]}), "missing compiler input"),
+                (
+                    json!({"members":["A","unknown"]}),
+                    "duplicate compiler member",
+                ),
+                (json!({"members":["B","B"]}), "duplicate compiler member"),
+                (json!({"members":["B"]}), "missing seed maps"),
+            ] {
+                let schedule =
+                    json!({"units":{"a":{"members":["A"]},"b":row},"seeds":{"owners":{}}});
+                assert_eq!(bad(&plan, &schedule), error);
+            }
+            let empty = json!({"units":{"empty":{"members":[]}},"receipt":["kept"]});
+            assert_eq!(
+                recover_from(json!({"plan":plan,"schedule":empty}), no_read).unwrap(),
+                empty
+            );
+            let s = json!({"units":{"a":{"members":["A"]}},"seeds":{"rows":{}}});
+            assert_eq!(bad(&plan, &s), "missing seed maps");
+        }
+
+        #[test]
+        fn cold_schedule_preserves_target_keys_and_load_failure() {
+            let plan = json!({"mathlib":"pinned","targets":{"A":{"key":"x"},"B":{"key":"y"},"W":{"key":"warm"}}});
+            let schedule = json!({"units":{"0":{"members":["B"]},"2":{"members":["A"]}},"seeds":{"owners":{"A":"old"},"rows":{}}});
+            let (env, cold, value) = load_inputs(&plan, &schedule, || Ok(23)).unwrap().unwrap();
+            assert_eq!(env, "pinned");
+            assert_eq!(cold, BTreeMap::from([("A".into(), "x"), ("B".into(), "y")]));
+            assert_eq!(value, 23);
+            let mut calls = 0;
+            let error = recover_from(json!({"plan":plan,"schedule":schedule}), |given| {
+                calls += 1;
+                assert_eq!(given, &plan);
+                Err("catalog deadline".into())
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), "catalog deadline");
+            assert_eq!(calls, 1);
+        }
+
         #[test]
         fn catalog_addresses_separate_v1_v2_and_coherent_units() {
             use sha2::{Digest, Sha256};
