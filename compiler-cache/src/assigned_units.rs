@@ -1238,8 +1238,11 @@ fn special_step<V: Assignment>(dag: &V, rows: &V, modules: &V, step: &V) -> Resu
 // Only a complete, valid assignment can choose the workspace worker. A
 // special module must not hide a subsequent invalid input or select exit
 // code 5 after any write.
-#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    out==match inputs.at("steps"@).list(){
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn worker_steps<'a,V:Assignment>(plan:&V,inputs:&'a V,rows:&V,modules:&V)
+    ->Result<Option<&'a [V]>,V::Fault>{
+    match inputs.at("steps"@).list(){
         None=>Err(V::diagnostic(MISSING_STEPS@)),
         Some(steps)=>if steps.len()==0{Err(V::diagnostic(NO_STEPS@))}
         else{match special_steps(plan.at("compiler_dag"@),rows,modules,steps@){
@@ -1248,6 +1251,11 @@ fn special_step<V: Assignment>(dag: &V, rows: &V, modules: &V, step: &V) -> Resu
                 && plan.at("legacy"@).shape()==JsonShape::Null && !special {Ok(Some(steps))}else{Ok(None)},
         }},
     }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==worker_steps(plan,inputs,rows,modules)
 ))]
 fn preflight<'a, V: Assignment>(
     plan: &V,
@@ -1893,6 +1901,252 @@ where
     share()?;
     check()?;
     pin()
+}
+
+const ASSIGNMENT_USAGE: &str = "usage: run-compiler-units PLAN ASSIGNMENT RECEIPTS OUTPUT";
+const OUTPUT_EXISTS: &str = "assignment output already exists";
+const NO_PARENT: &str = "missing output parent";
+
+struct WorkOrder<V> {
+    source: String,
+    plan: V,
+    inputs: V,
+    modules: V,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait AssignmentIO<V:Assignment>:Sized {
+    type Arg;
+    type Path;
+    type Scratch;
+    spec fn plan_at(self,file:&Self::Arg)->(Self,Result<(String,V),V::Fault>);
+    spec fn json_at(self,file:&Self::Arg)->(Self,Result<V,V::Fault>);
+    spec fn accepted(self,plan:&V,received:&V)->(Self,Result<V,V::Fault>);
+    spec fn restored_inputs(self,plan:&V,order:&V,rows:V)->(Self,Result<V,V::Fault>);
+    spec fn checked_dag(self,dag:&V)->(Self,Result<V,V::Fault>);
+    spec fn authorized(self)->(Self,Result<(),V::Fault>);
+    spec fn absolute_path(self,arg:&Self::Arg)->(Self,Result<Self::Path,V::Fault>);
+    spec fn present(self,path:&Self::Path)->(Self,Result<bool,V::Fault>);
+    spec fn parent_dir(path:&Self::Path)->Option<Self::Path>;
+    spec fn allocated(self,parent:&Self::Path,name:Seq<char>)->(Self,Result<Self::Scratch,V::Fault>);
+    spec fn environment(self,key:Seq<char>)->(Self,Option<String>);
+    spec fn completed(self,job:&WorkOrder<V>,rows:V,steps:Seq<V>,root:&Self::Scratch,lookup:bool)->(Self,Result<V,V::Fault>);
+    spec fn under(root:&Self::Scratch,name:Seq<char>)->Self::Path;
+
+    fn load(&mut self,file:&Self::Arg)->(r:Result<(String,V),V::Fault>) ensures (*final(self),r)==old(self).plan_at(file);
+    fn read_json(&mut self,file:&Self::Arg)->(r:Result<V,V::Fault>) ensures (*final(self),r)==old(self).json_at(file);
+    fn validate(&mut self,plan:&V,received:&V)->(r:Result<V,V::Fault>) ensures (*final(self),r)==old(self).accepted(plan,received);
+    fn inputs(&mut self,plan:&V,order:&V,rows:V)->(r:Result<V,V::Fault>) ensures (*final(self),r)==old(self).restored_inputs(plan,order,rows);
+    fn modules(&mut self,dag:&V)->(r:Result<V,V::Fault>) ensures (*final(self),r)==old(self).checked_dag(dag);
+    fn authorize(&mut self)->(r:Result<(),V::Fault>) ensures (*final(self),r)==old(self).authorized();
+    fn absolute(&mut self,arg:&Self::Arg)->(r:Result<Self::Path,V::Fault>) ensures (*final(self),r)==old(self).absolute_path(arg);
+    fn exists(&mut self,path:&Self::Path)->(r:Result<bool,V::Fault>) ensures (*final(self),r)==old(self).present(path);
+    fn parent(path:&Self::Path)->(out:Option<Self::Path>) ensures out==Self::parent_dir(path);
+    fn scratch(&mut self,parent:&Self::Path,name:&str)->(r:Result<Self::Scratch,V::Fault>)
+        ensures (*final(self),r)==old(self).allocated(parent,name@);
+    fn env(&mut self,key:&str)->(out:Option<String>) ensures (*final(self),out)==old(self).environment(key@);
+    fn perform(&mut self,job:&WorkOrder<V>,rows:V,steps:&[V],root:&Self::Scratch,lookup:bool)->(r:Result<V,V::Fault>)
+        ensures (*final(self),r)==old(self).completed(job,rows,steps@,root,lookup);
+    fn output(root:&Self::Scratch,name:&str)->(out:Self::Path) ensures out==Self::under(root,name@);
+}
+
+spec fn loaded_order<V:Assignment,I:AssignmentIO<V>>(io:I,path:&I::Arg,order:&I::Arg,received:&I::Arg)
+    ->(I,Result<(WorkOrder<V>,V),V::Fault>){
+    let (a,p)=io.plan_at(path);
+    if p is Err{(a,Err(p->Err_0))}else{
+        let (source,plan)=p->Ok_0;
+        let (b,o)=a.json_at(order);
+        if o is Err{(b,Err(o->Err_0))}else{
+            let (c,raw)=b.json_at(received);
+            if raw is Err{(c,Err(raw->Err_0))}else{
+                let (d,valid)=c.accepted(&plan,&(raw->Ok_0));
+                if valid is Err{(d,Err(valid->Err_0))}else{
+                    let rows=valid->Ok_0;
+                    let (e,inputs)=d.restored_inputs(&plan,&(o->Ok_0),rows);
+                    if inputs is Err{(e,Err(inputs->Err_0))}else{
+                        let (f,modules)=e.checked_dag(plan.at("compiler_dag"@));
+                        match modules{
+                            Err(err)=>(f,Err(err)),
+                            Ok(m)=>(f,Ok((WorkOrder{source,plan,inputs:inputs->Ok_0,modules:m},rows)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait AssignmentIO<V: Assignment>: Sized {
+    type Arg;
+    type Path;
+    type Scratch;
+    fn load(&mut self, file: &Self::Arg) -> Result<(String, V), V::Fault>;
+    fn read_json(&mut self, file: &Self::Arg) -> Result<V, V::Fault>;
+    fn validate(&mut self, plan: &V, received: &V) -> Result<V, V::Fault>;
+    fn inputs(&mut self, plan: &V, order: &V, rows: V) -> Result<V, V::Fault>;
+    fn modules(&mut self, dag: &V) -> Result<V, V::Fault>;
+    fn authorize(&mut self) -> Result<(), V::Fault>;
+    fn absolute(&mut self, arg: &Self::Arg) -> Result<Self::Path, V::Fault>;
+    fn exists(&mut self, path: &Self::Path) -> Result<bool, V::Fault>;
+    fn parent(path: &Self::Path) -> Option<Self::Path>;
+    fn scratch(&mut self, parent: &Self::Path, name: &str) -> Result<Self::Scratch, V::Fault>;
+    fn env(&mut self, key: &str) -> Option<String>;
+    fn perform(
+        &mut self,
+        job: &WorkOrder<V>,
+        rows: V,
+        steps: &[V],
+        root: &Self::Scratch,
+        lookup: bool,
+    ) -> Result<V, V::Fault>;
+    fn output(root: &Self::Scratch, name: &str) -> Self::Path;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==loaded_order::<V,I>(*old(io),path,order,received),
+))]
+fn load_order<V: Assignment, I: AssignmentIO<V>>(
+    io: &mut I,
+    path: &I::Arg,
+    order: &I::Arg,
+    received: &I::Arg,
+) -> Result<(WorkOrder<V>, V), V::Fault> {
+    let (source, plan) = io.load(path)?;
+    let order = io.read_json(order)?;
+    let raw = io.read_json(received)?;
+    let rows = io.validate(&plan, &raw)?;
+    let inputs = io.inputs(&plan, &order, rows.copy_row())?;
+    let modules = io.modules(plan.get_field("compiler_dag"))?;
+    Ok((
+        WorkOrder {
+            source,
+            plan,
+            inputs,
+            modules,
+        },
+        rows,
+    ))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn authorized_output<V:Assignment,I:AssignmentIO<V>>(io:I,destination:&I::Arg)
+    ->(I,Result<(I::Path,I::Scratch),V::Fault>){
+    let (a,auth)=io.authorized();
+    if auth is Err{(a,Err(auth->Err_0))}else{
+        let (b,d)=a.absolute_path(destination);
+        if d is Err{(b,Err(d->Err_0))}else{
+            let dest=d->Ok_0;
+            let (c,exists)=b.present(&dest);
+            match exists{
+                Err(e)=>(c,Err(e)),
+                Ok(true)=>(c,Err(V::diagnostic(OUTPUT_EXISTS@))),
+                Ok(false)=>match I::parent_dir(&dest){
+                    None=>(c,Err(V::diagnostic(NO_PARENT@))),
+                    Some(dir)=>{
+                        let (next,result)=c.allocated(&dir,"lean-compiler-units"@);
+                        match result{
+                            Err(e)=>(next,Err(e)),
+                            Ok(root)=>(next,Ok((dest,root)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==authorized_output::<V,I>(*old(io),destination),
+))]
+fn open_output<V: Assignment, I: AssignmentIO<V>>(
+    io: &mut I,
+    destination: &I::Arg,
+) -> Result<(I::Path, I::Scratch), V::Fault> {
+    io.authorize()?;
+    let dest = io.absolute(destination)?;
+    if io.exists(&dest)? {
+        return Err(V::problem(OUTPUT_EXISTS));
+    }
+    let Some(parent) = I::parent(&dest) else {
+        return Err(V::problem(NO_PARENT));
+    };
+    let scratch = io.scratch(&parent, "lean-compiler-units")?;
+    Ok((dest, scratch))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn lookup_setting(setting:Option<String>)->bool{
+    match setting{None=>false,Some(s)=>vstd::utf8::encode_utf8(s@)=="1".spec_bytes()}
+}
+
+spec fn executed<V:Assignment,I:AssignmentIO<V>,O:AssignmentOutput<Rows=V,Error=V::Fault,Path=I::Path>>
+    (io:I,writer:O,args:Seq<I::Arg>)->(I,O,Result<u8,V::Fault>){
+    if args.len()!=4{(io,writer,Err(V::diagnostic(ASSIGNMENT_USAGE@)))}else{
+        let (loaded,r)=loaded_order::<V,I>(io,&args[0],&args[1],&args[2]);
+        if r is Err{(loaded,writer,Err(r->Err_0))}else{
+            let (job,rows)=r->Ok_0;
+            match worker_steps(&job.plan,&job.inputs,&rows,&job.modules){
+                Err(e)=>(loaded,writer,Err(e)),
+                Ok(None)=>(loaded,writer,Ok(5)),
+                Ok(Some(steps))=>{
+                    let (opened,result)=authorized_output::<V,I>(loaded,&args[3]);
+                    if result is Err{(opened,writer,Err(result->Err_0))}else{
+                        let (dest,root)=result->Ok_0;
+                        let (configured,setting)=opened.environment("LEAN_COMPILER_UNIT_LOOKUP"@);
+                        let (ran,result)=configured.completed(&job,rows,steps@,&root,lookup_setting(setting));
+                        match result{
+                            Err(e)=>(ran,writer,Err(e)),
+                            Ok(completed)=>{
+                                let file=I::under(&root,"result.json"@);
+                                let (written,linked)=published(writer,&completed,job.source@,&file,&dest);
+                                match linked{
+                                    Err(e)=>(ran,written,Err(e)),
+                                    Ok(())=>(ran,written,Ok(0))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+// Exit 5 hands the whole assignment back to the other worker. No worker
+// authorization, scratch allocation, cache write or output can precede it.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),*final(writer),out)==executed::<V,I,O>(*old(io),*old(writer),args@),
+    out==Ok(5) ==> *final(writer)==*old(writer) && args.len()==4 &&
+        *final(io)==loaded_order::<V,I>(*old(io),&args@[0],&args@[1],&args@[2]).0,
+))]
+fn execute<V, I, O>(io: &mut I, writer: &mut O, args: &[I::Arg]) -> Result<u8, V::Fault>
+where
+    V: Assignment,
+    I: AssignmentIO<V>,
+    O: AssignmentOutput<Rows = V, Error = V::Fault, Path = I::Path>,
+{
+    if args.len() != 4 {
+        return Err(V::problem(ASSIGNMENT_USAGE));
+    }
+    let (job, rows) = load_order(io, &args[0], &args[1], &args[2])?;
+    let Some(steps) = preflight(&job.plan, &job.inputs, &rows, &job.modules)? else {
+        return Ok(5);
+    };
+    let (dest, scratch) = open_output(io, &args[3])?;
+    let lookup = match io.env("LEAN_COMPILER_UNIT_LOOKUP") {
+        None => false,
+        Some(value) => crate::publication_policy::equal_bytes(value.as_str().as_bytes(), "1".as_bytes()),
+    };
+    let completed = io.perform(&job, rows, steps, &scratch, lookup)?;
+    let file = I::output(&scratch, "result.json");
+    publish_assignment(writer, &completed, &job.source, &file, &dest)?;
+    Ok(0)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -3544,64 +3798,379 @@ pub mod runtime {
         }
     }
 
-    fn execute(args: &[OsString]) -> Result<ExitCode> {
-        let [path, order, received, destination] = args else {
-            return Err("usage: run-compiler-units PLAN ASSIGNMENT RECEIPTS OUTPUT".into());
-        };
-        let (source, plan) = checked_compiler_plan(path)?;
-        let order = serde_json::from_slice(&fs::read(order)?)?;
-        let rows = receipts(&plan, &serde_json::from_slice(&fs::read(received)?)?)?;
-        let inputs = restore_inputs(&plan, &order, rows.clone())?;
-        let dag = &plan["compiler_dag"];
-        let modules = crate::compiler_workers::runtime::checked_modules(dag)?;
-        let Some(steps) = preflight(&plan, &inputs, &rows, &modules)? else {
-            return Ok(ExitCode::from(5));
-        };
-        crate::module_publication::runtime::check_compiler_worker()?;
-        let dest = std::path::absolute(destination)?;
-        if dest.try_exists()? {
-            return Err("assignment output already exists".into());
+    struct NativeAssignment;
+
+    impl AssignmentIO<Value> for NativeAssignment {
+        type Arg = OsString;
+        type Path = PathBuf;
+        type Scratch = Scratch;
+
+        // verus-boundary dec3ed57298503c8ac4a7de2d58d2686107afc4b2d4fff2aaa64156c7fbbe50c Delegate the native plan path to the existing source and plan validator.
+        fn load(&mut self, file: &OsString) -> Result<(String, Value)> {
+            checked_compiler_plan(file)
         }
-        let scratch = Scratch::named(
-            dest.parent().ok_or("missing output parent")?,
-            "lean-compiler-units",
-        )?;
-        let lookup_io = CacheLookup {
-            root: &scratch.0,
-            sdk: crate::module_promotion::checkpoint_sdk::runtime::lookup,
-            run: Command::status,
-            read: |path: &std::path::Path| fs::read(path),
-            warn: |message: String| eprintln!("{message}"),
-        };
-        let lookup = env::var("LEAN_COMPILER_UNIT_LOOKUP").as_deref() == Ok("1");
-        let selected = ArchivePlan {
-            source: source.clone(),
-            dag: dag.clone(),
-            owners: inputs["owners"].clone(),
-            fallbacks: inputs["fallbacks"].clone(),
-            rows: inputs["rows"].clone(),
-        };
-        let mut work = Workspace {
-            plan: &plan,
-            rows,
-            completed: json!({}),
-            modules: &modules,
-            selected,
-            installed: Vec::new(),
-            pinned: BTreeMap::new(),
-            lookup,
-            bound: option_env!("LEAN_CACHE_REPOSITORY").is_some(),
-            io: lookup_io,
-        };
-        run_steps(&mut work, dag, steps)?;
-        let output = scratch.0.join("result.json");
+
+        // verus-boundary d2d31fa0a83c440b32c437be7347deed8274efa106515f7db77abfa06438ac86 Read bytes at the OS path and decode them with the original serde_json reader.
+        fn read_json(&mut self, file: &OsString) -> Result<Value> {
+            Ok(serde_json::from_slice(&fs::read(file)?)?)
+        }
+        // verus-boundary d410ab05c7fb838766056132f3fc3ded4ccf63eb4c58ad49f96e4a61f3591d1d Forward the plan and received JSON to compiler_receipts::checked.
+        fn validate(&mut self, plan: &Value, received: &Value) -> Result<Value> {
+            receipts(plan, received)
+        }
+        // verus-boundary 76cfa8f26fe61252db914b2a7005aa12de258538eb4a0d4606da4088daf2e252 Pass the checked rows, assignment and plan to compiler_receipts::restore_inputs.
+        fn inputs(&mut self, plan: &Value, order: &Value, rows: Value) -> Result<Value> {
+            restore_inputs(plan, order, rows)
+        }
+        // verus-boundary 0f1312bde026ad53bb2ee756f2be58e9900c7cb8f28614f8ae7c10d056a97f8d Use compiler_workers::checked_modules on the selected compiler DAG.
+        fn modules(&mut self, dag: &Value) -> Result<Value> {
+            crate::compiler_workers::runtime::checked_modules(dag)
+        }
+        // verus-boundary b97544a1cafab8f344d76113bdb79d33bc7108523e18cf4d7c320413f2628e17 Read and check the existing worker authorization environment through module_publication.
+        fn authorize(&mut self) -> Result<()> {
+            crate::module_publication::runtime::check_compiler_worker()
+        }
+        // verus-boundary d1611163d1cd2a881d9970fbf8f2c8e13ff4e5fd25dfd5ccf86c38d33896fe97 Resolve the destination argument with the native absolute path operation.
+        fn absolute(&mut self, arg: &OsString) -> Result<PathBuf> {
+            Ok(std::path::absolute(arg)?)
+        }
+        // verus-boundary 412509aadcce0553b598daf94c70841e4fabaaefab3ec927015176c89bc97190 Observe the native path with try_exists, retaining I/O errors.
+        fn exists(&mut self, path: &PathBuf) -> Result<bool> {
+            Ok(path.try_exists()?)
+        }
+        // verus-boundary 080b05f29c81e4742ba405046f469c48778dcbe92a160524deabb3589849118a Copy the parent returned by the native path API, preserving its absence.
+        fn parent(path: &PathBuf) -> Option<PathBuf> {
+            path.parent().map(std::path::Path::to_path_buf)
+        }
+        // verus-boundary 54d025f24905fb6260c465aa0cd66e22c308e888b748ee291362e36efda19d54 Delegate the directory and prefix to the existing scratch allocator.
+        fn scratch(&mut self, dir: &PathBuf, name: &str) -> Result<Scratch> {
+            Scratch::named(dir, name)
+        }
+        // verus-boundary 564723badb37e6f64d4a0d5b7e1aedb408ffbccac4817cc85620050ea5f21b2f Read the native environment variable as UTF-8, leaving absent or invalid values unset.
+        fn env(&mut self, key: &str) -> Option<String> {
+            env::var(key).ok()
+        }
+        // verus-boundary 7c141f939dc636ed0510571f615c86b7f0d04738f73151dc90d24f86ca4436c7 Bind native workspace state and SDK or process I/O to run_steps and return its completed JSON rows.
+        fn perform(
+            &mut self,
+            job: &WorkOrder<Value>,
+            rows: Value,
+            steps: &[Value],
+            scratch: &Scratch,
+            lookup: bool,
+        ) -> Result<Value> {
+            let WorkOrder {
+                source,
+                plan,
+                inputs,
+                modules,
+            } = job;
+            let dag = &plan["compiler_dag"];
+            let lookup_io = CacheLookup {
+                root: &scratch.0,
+                sdk: crate::module_promotion::checkpoint_sdk::runtime::lookup,
+                run: Command::status,
+                read: |path: &std::path::Path| fs::read(path),
+                warn: |message: String| eprintln!("{message}"),
+            };
+            let selected = ArchivePlan {
+                source: source.clone(),
+                dag: dag.clone(),
+                owners: inputs["owners"].clone(),
+                fallbacks: inputs["fallbacks"].clone(),
+                rows: inputs["rows"].clone(),
+            };
+            let mut work = Workspace {
+                plan,
+                rows,
+                completed: json!({}),
+                modules,
+                selected,
+                installed: Vec::new(),
+                pinned: BTreeMap::new(),
+                lookup,
+                bound: option_env!("LEAN_CACHE_REPOSITORY").is_some(),
+                io: lookup_io,
+            };
+            run_steps(&mut work, dag, steps)?;
+
+            Ok(work.completed)
+        }
+        // verus-boundary 609216d3704667ad3d2d00002e25c14aa8629f03b0cc9e545e2d5d7438c44dcd Join the result filename to the native scratch path.
+        fn output(root: &Scratch, name: &str) -> PathBuf {
+            root.0.join(name)
+        }
+    }
+
+    // verus-boundary f468ed588b3b32f5aad6a22a8078818585a763d4b840a3d4616784b2d900b519 Supply native path, file and checkout operations to the verified command and convert its byte to ExitCode.
+    fn execute(args: &[OsString]) -> Result<ExitCode> {
         let mut io = Output {
             write: |path: &PathBuf, data: &[u8]| fs::write(path, data),
             check: verify_checkout,
             link: |file: &PathBuf, dest: &PathBuf| fs::hard_link(file, dest),
         };
-        publish_assignment(&mut io, &work.completed, &source, &output, &dest)?;
-        Ok(ExitCode::SUCCESS)
+        super::execute(&mut NativeAssignment, &mut io, args).map(ExitCode::from)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct Invocation {
+        events: Vec<&'static str>,
+        stop: &'static str,
+        setting: Option<&'static str>,
+        expect_lookup: bool,
+    }
+
+    #[cfg(test)]
+    impl Invocation {
+        fn record(&mut self, event: &'static str) -> Result<()> {
+            self.events.push(event);
+            if self.stop == event {
+                return Err(event.into());
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    impl AssignmentIO<Value> for Invocation {
+        type Arg = &'static str;
+        type Path = PathBuf;
+        type Scratch = PathBuf;
+
+        fn load(&mut self, file: &&'static str) -> Result<(String, Value)> {
+            assert_eq!(*file, "plan");
+            self.record("load")?;
+            Ok((
+                "commit".into(),
+                json!({"legacy":if self.stop=="legacy"{json!(false)}else{Value::Null},"compiler_dag":{"coherent":self.stop!="incoherent"}}),
+            ))
+        }
+
+        fn read_json(&mut self, file: &&'static str) -> Result<Value> {
+            self.record(file)?;
+            Ok(json!([file]))
+        }
+        fn validate(&mut self, plan: &Value, received: &Value) -> Result<Value> {
+            assert!(plan["compiler_dag"].is_object());
+            assert_eq!(received, &json!(["receipts"]));
+            self.record("validate")?;
+            Ok(json!({"old":{"done":1}}))
+        }
+        fn inputs(&mut self, plan: &Value, order: &Value, rows: Value) -> Result<Value> {
+            assert!(plan["compiler_dag"].is_object());
+            assert_eq!(order, &json!(["order"]));
+            assert_eq!(rows, json!({"old":{"done":1}}));
+            self.record("inputs")?;
+            Ok(match self.stop {
+                "empty" => json!({"steps":[]}),
+                "missing" => json!({}),
+                _ => json!({"steps":[{"unit":"old"}]}),
+            })
+        }
+        fn modules(&mut self, dag: &Value) -> Result<Value> {
+            assert_eq!(dag, &json!({"coherent":self.stop!="incoherent"}));
+            self.record("modules")?;
+            Ok(json!({"module":1}))
+        }
+        fn authorize(&mut self) -> Result<()> {
+            self.record("authorize")
+        }
+        fn absolute(&mut self, arg: &&'static str) -> Result<PathBuf> {
+            assert_eq!(*arg, "output");
+            self.record("absolute")?;
+            Ok(if self.stop == "no parent" {
+                "/"
+            } else {
+                "/dir/output"
+            }
+            .into())
+        }
+        fn exists(&mut self, path: &PathBuf) -> Result<bool> {
+            assert_eq!(
+                path,
+                &PathBuf::from(if self.stop == "no parent" {
+                    "/"
+                } else {
+                    "/dir/output"
+                })
+            );
+            self.record("exists")?;
+            Ok(self.stop == "exists already")
+        }
+        fn parent(path: &PathBuf) -> Option<PathBuf> {
+            NativeAssignment::parent(path)
+        }
+        fn scratch(&mut self, dir: &PathBuf, name: &str) -> Result<PathBuf> {
+            assert_eq!(dir, &PathBuf::from("/dir"));
+            assert_eq!(name, "lean-compiler-units");
+            self.record("scratch")?;
+            Ok(dir.join(name))
+        }
+        fn env(&mut self, key: &str) -> Option<String> {
+            assert_eq!(key, "LEAN_COMPILER_UNIT_LOOKUP");
+            self.events.push("env");
+            self.setting.map(str::to_owned)
+        }
+        fn perform(
+            &mut self,
+            job: &WorkOrder<Value>,
+            rows: Value,
+            steps: &[Value],
+            scratch: &PathBuf,
+            lookup: bool,
+        ) -> Result<Value> {
+            assert_eq!(job.source, "commit");
+            assert_eq!(job.modules, json!({"module":1}));
+            assert_eq!(steps, [json!({"unit":"old"})]);
+            assert_eq!(scratch, &PathBuf::from("/dir/lean-compiler-units"));
+            assert_eq!(lookup, self.expect_lookup);
+            self.record("perform")?;
+            let mut io = Probe {
+                receipts: rows,
+                completed: json!({}),
+                ..Default::default()
+            };
+            run_steps(&mut io, &job.plan["compiler_dag"], steps)?;
+            assert_eq!(io.events, ["done:old"]);
+            Ok(io.completed)
+        }
+        fn output(root: &PathBuf, name: &str) -> PathBuf {
+            assert_eq!(name, "result.json");
+            root.join(name)
+        }
+    }
+
+    #[cfg(test)]
+    fn simulate_assignment(
+        io: &mut Invocation,
+        args: &[&'static str],
+    ) -> (Result<u8>, Vec<&'static str>) {
+        let stop = io.stop;
+        let events = std::cell::RefCell::new(Vec::new());
+        let temp = PathBuf::from("/dir/lean-compiler-units/result.json");
+        let mut writer = Output {
+            write: |path: &PathBuf, data: &[u8]| {
+                assert_eq!(path, &temp);
+                assert_eq!(data, br#"{"old":{"done":1}}"#);
+                events.borrow_mut().push("write");
+                Ok(())
+            },
+            check: |source: &str| {
+                assert_eq!(source, "commit");
+                events.borrow_mut().push("check");
+                if stop == "checkout" {
+                    return Err("checkout".into());
+                }
+                Ok(())
+            },
+            link: |path: &PathBuf, dest: &PathBuf| {
+                assert_eq!(path, &temp);
+                assert_eq!(dest, &PathBuf::from("/dir/output"));
+                events.borrow_mut().push("link");
+                Ok(())
+            },
+        };
+        let result = super::execute(io, &mut writer, args);
+        (result, events.into_inner())
+    }
+
+    #[test]
+    fn assignment_command_checks_all_inputs_before_handoff_or_authorization() {
+        let args = ["plan", "order", "receipts", "output", "extra"];
+        for count in [0, 1, 2, 3, 5] {
+            let mut io = Invocation::default();
+            let (r, logged) = simulate_assignment(&mut io, &args[..count]);
+            assert_eq!(
+                r.unwrap_err().to_string(),
+                "usage: run-compiler-units PLAN ASSIGNMENT RECEIPTS OUTPUT"
+            );
+            assert!(io.events.is_empty() && logged.is_empty());
+        }
+        let reads = ["load", "order", "receipts", "validate", "inputs", "modules"];
+        for (pos, stop) in reads.iter().enumerate() {
+            let mut io = Invocation {
+                stop,
+                ..Default::default()
+            };
+            let (r, logged) = simulate_assignment(&mut io, &args[..4]);
+            assert_eq!(r.unwrap_err().to_string(), *stop);
+            assert_eq!(io.events, reads[..=pos]);
+            assert!(logged.is_empty());
+        }
+        for stop in ["legacy", "incoherent", "missing", "empty"] {
+            let mut io = Invocation {
+                stop,
+                ..Default::default()
+            };
+            let (r, logged) = simulate_assignment(&mut io, &args[..4]);
+            match stop {
+                "missing" => assert_eq!(r.unwrap_err().to_string(), "missing compiler assignment"),
+                "empty" => assert_eq!(r.unwrap_err().to_string(), "empty compiler assignment"),
+                _ => assert_eq!(r.unwrap(), 5),
+            }
+            assert_eq!(io.events, reads);
+            assert!(logged.is_empty());
+        }
+    }
+
+    #[test]
+    fn assignment_rejects_occupied_output_before_any_work_and_never_links_on_failure() {
+        let args = ["plan", "order", "receipts", "output"];
+        let events = [
+            "load",
+            "order",
+            "receipts",
+            "validate",
+            "inputs",
+            "modules",
+            "authorize",
+            "absolute",
+            "exists",
+            "scratch",
+            "env",
+            "perform",
+        ];
+        for (stop, count, expected) in [
+            ("authorize", 7, "authorize"),
+            ("absolute", 8, "absolute"),
+            ("exists", 9, "exists"),
+            ("exists already", 9, "assignment output already exists"),
+            ("no parent", 9, "missing output parent"),
+            ("scratch", 10, "scratch"),
+            ("perform", 12, "perform"),
+            ("checkout", 12, "checkout"),
+        ] {
+            let mut io = Invocation {
+                stop,
+                ..Default::default()
+            };
+            let (r, logged) = simulate_assignment(&mut io, &args);
+            assert_eq!(r.unwrap_err().to_string(), expected);
+            assert_eq!(io.events, events[..count]);
+            if stop == "checkout" {
+                assert_eq!(logged, ["write", "check"]);
+            } else {
+                assert!(logged.is_empty());
+            }
+        }
+        for (setting, expect_lookup) in [
+            (Some("1"), true),
+            (Some("01"), false),
+            (Some("1 "), false),
+            (Some(""), false),
+            (None, false),
+        ] {
+            let mut io = Invocation {
+                setting,
+                expect_lookup,
+                ..Default::default()
+            };
+            let (r, logged) = simulate_assignment(&mut io, &args);
+            assert_eq!(r.unwrap(), 0);
+            assert_eq!(io.events, events);
+            assert_eq!(logged, ["write", "check", "link"]);
+        }
     }
 
     // verus-boundary e89d7b2f91e403bedbfed4d9a50c092004205a43266bc4d70534e5d8ae497c1f Bind the native command to finish_assignment and print its original failure diagnostic to stderr.
