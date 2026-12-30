@@ -108,6 +108,177 @@ mod tests {
     }
 }
 
+const INTERRUPTED: &str = "GitHub connection interrupted";
+const NOT_FOUND: &str = "HTTP 404";
+
+// These were the only two diagnostic constructors. Keep the transport's status
+// instead of parsing it back out of the printed line for every GET retry.
+enum HttpFailure {
+    Interrupted,
+    Response(u16, String),
+}
+enum Failure<E> {
+    Http(HttpFailure),
+    Other(E),
+}
+
+type Neighbor = (Option<char>, Option<char>);
+type StatusField = Option<(Option<String>, Option<i64>)>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Diagnostics:Sized {
+    spec fn status_field(text:Seq<char>)->StatusField;
+    spec fn matches(text:Seq<char>,needle:Seq<char>)->Seq<Neighbor>;
+    spec fn alnum(c:char)->bool;
+    spec fn printed(status:u16,text:Seq<char>)->Seq<char>;
+    spec fn as_text(&self)->Seq<char>;
+    fn field(body:&str)->(o:StatusField) ensures o==Self::status_field(body@);
+    fn neighbors(body:&str,needle:&str)->(v:Vec<Neighbor>) ensures v@==Self::matches(body@,needle@);
+    fn alphanumeric(c:char)->(b:bool) ensures b==Self::alnum(c);
+    fn diagnostic(status:u16,body:&str)->(s:String) ensures s@==Self::printed(status,body@);
+    fn describe(&self)->(s:String) ensures s@==self.as_text();
+}
+spec fn word_char<E:Diagnostics>(c:Option<char>)->bool{
+    match c{None=>false,Some(ch)=>ch=='_' || E::alnum(ch)}
+}
+spec fn standalone<E:Diagnostics>(edges:Seq<Neighbor>,i:int)->bool {
+    !word_char::<E>(edges[i].0) && !word_char::<E>(edges[i].1)
+}
+spec fn absent<E:Diagnostics>(h:&HttpFailure)->bool{
+    match h{
+        HttpFailure::Interrupted=>false,
+        HttpFailure::Response(code,body)=>match E::status_field(body@){
+            Some((text,n))=>n==Some(404i64) || (text is Some && text->0@=="404"@),
+            None=>{
+                let edges=E::matches(body@,NOT_FOUND@);
+                *code==404 || exists|i:int|0<=i<edges.len() && #[trigger] standalone::<E>(edges,i)
+            },
+        },
+    }
+}
+spec fn missing_error<E:Diagnostics>(e:&Failure<E>)->bool{
+    match e{Failure::Http(h)=>absent::<E>(h),_=>false}
+}
+spec fn diagnostic_text<E:Diagnostics>(e:&Failure<E>)->Seq<char>{
+    match e{
+        Failure::Other(x)=>x.as_text(),
+        Failure::Http(HttpFailure::Interrupted)=>INTERRUPTED@,
+        Failure::Http(HttpFailure::Response(n,text))=>E::printed(*n,text@),
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Diagnostics: Sized {
+    fn field(body: &str) -> StatusField;
+    fn neighbors(body: &str, needle: &str) -> Vec<Neighbor>;
+    fn alphanumeric(c: char) -> bool;
+    fn diagnostic(status: u16, body: &str) -> String;
+    fn describe(&self) -> String;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(b=>ensures b==word_char::<E>(c)))]
+fn word<E: Diagnostics>(c: Option<char>) -> bool {
+    match c {
+        None => false,
+        Some(ch) => ch == '_' || E::alphanumeric(ch),
+    }
+}
+
+impl HttpFailure {
+    #[cfg_attr(verus_keep_ghost,verus_spec(n=>ensures n==match self{Self::Interrupted=>0u16,Self::Response(status,_)=>*status}))]
+    fn status(&self) -> u16 {
+        match self {
+            Self::Interrupted => 0,
+            Self::Response(n, _) => *n,
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(b=>ensures b==absent::<E>(self)))]
+    fn missing<E: Diagnostics>(&self) -> bool {
+        let Self::Response(n, body) = self else {
+            return false;
+        };
+        if let Some((text, code)) = E::field(body.as_str()) {
+            if let Some(s) = text {
+                if s.as_str() == "404" {
+                    return true;
+                }
+            }
+            return matches!(code, Some(404));
+        }
+        // The formatted diagnostic starts with "HTTP {status}: ". Neither
+        // a match nor a word can span the colon and space before the body.
+        if *n == 404 {
+            return true;
+        }
+        let edges = E::neighbors(body.as_str(), NOT_FOUND);
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=edges.len(),edges@==E::matches(body@,NOT_FOUND@),
+                E::status_field(body@) is None,*n!=404,
+                *self==HttpFailure::Response(*n,*body),
+                forall|k:int|0<=k<i ==> !(#[trigger] standalone::<E>(edges@,k)),
+            decreases edges.len()-i,
+        ))]
+        while i < edges.len() {
+            let (left, right) = edges[i];
+            if !word::<E>(left) && !word::<E>(right) {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    assert(standalone::<E>(edges@,i as int));
+                    assert(exists|k:int|0<=k<edges.len() && #[trigger] standalone::<E>(edges@,k));
+                }
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+impl<E: Diagnostics> Failure<E> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(a=>ensures
+        (a is Create)==(stage is Lookup && missing_error(self)),
+        (a is Reread)==(stage is Create && self is Http),
+        (a is KeepCreateError)==(stage is Reread && missing_error(self)),
+        (a is ReturnError)==!(if stage is Create {self is Http}else{missing_error(self)}),
+    ))]
+    fn action(&self, stage: Stage) -> FailureAction {
+        match self {
+            Self::Http(error) => {
+                let missing = !matches!(stage, Stage::Create) && error.missing::<E>();
+                after_failure(stage, true, missing)
+            }
+            Self::Other(_) => after_failure(stage, false, false),
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(s=>ensures s@==diagnostic_text(self)))]
+    fn diagnostic(&self) -> String {
+        match self {
+            Self::Other(error) => error.describe(),
+            Self::Http(HttpFailure::Interrupted) => INTERRUPTED.to_string(),
+            Self::Http(HttpFailure::Response(code, body)) => E::diagnostic(*code, body.as_str()),
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    match result{
+        Ok(v)=>out==Ok(v),
+        Err(e)=>if missing_error(&e){out==Ok(null)}else{out is Err && out->Err_0@==diagnostic_text(&e)},
+    },
+))]
+fn lookup_result<V, E: Diagnostics>(result: Result<V, Failure<E>>, null: V) -> Result<V, String> {
+    match result {
+        Ok(v) => Ok(v),
+        Err(e) if matches!(e.action(Stage::Lookup), FailureAction::Create) => Ok(null),
+        Err(e) => Err(e.diagnostic()),
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -122,62 +293,37 @@ pub mod runtime {
 
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-    struct HttpFailure {
-        diagnostic: String,
-        message: Option<String>,
-    }
-
-    impl HttpFailure {
-        fn status(&self) -> u16 {
-            self.diagnostic
-                .strip_prefix("HTTP ")
-                .and_then(|rest| rest.split_once(':'))
-                .and_then(|(code, _)| code.parse().ok())
-                .unwrap_or(0)
+    type Fault = Box<dyn Error>;
+    impl Diagnostics for Fault {
+        // verus-boundary 5c8c84be87ab4c3f78fd5283f3bbc2da9e0c36beb0c05e98db4689617a870380 Expose the optional serde_json status field through its native string and signed integer views, including present nulls.
+        fn field(body: &str) -> StatusField {
+            let value: Value = serde_json::from_str(body).ok()?;
+            let field = value.get("status")?;
+            Some((field.as_str().map(str::to_owned), field.as_i64()))
         }
-
-        fn missing(&self) -> bool {
-            let body: Option<Value> = self
-                .message
-                .as_deref()
-                .and_then(|body| serde_json::from_str(body).ok());
-            match body.as_ref().and_then(|body| body.get("status")) {
-                Some(status) => status.as_str() == Some("404") || status.as_i64() == Some(404),
-                None => self
-                    .diagnostic
-                    .match_indices("HTTP 404")
-                    .any(|(start, matched)| {
-                        let end = start + matched.len();
-                        let word = |c: char| c.is_alphanumeric() || c == '_';
-                        !self.diagnostic[..start].ends_with(word)
-                            && !self.diagnostic[end..].starts_with(word)
-                    }),
-            }
+        // verus-boundary cc6b54cdce095663713ed4dcb842c948694028992c9a64e7a0119e521e238a2b Read Unicode neighbors at Rust match_indices UTF-8 byte boundaries.
+        fn neighbors(body: &str, needle: &str) -> Vec<Neighbor> {
+            body.match_indices(needle)
+                .map(|(start, matched)| {
+                    let end = start + matched.len();
+                    (
+                        body[..start].chars().next_back(),
+                        body[end..].chars().next(),
+                    )
+                })
+                .collect()
         }
-    }
-
-    enum Failure {
-        Http(HttpFailure),
-        Other(Box<dyn Error>),
-    }
-
-    impl Failure {
-        fn action(&self, stage: Stage) -> FailureAction {
-            match self {
-                Self::Http(error) => {
-                    // Creation failures always cause a reread, irrespective of their body.
-                    let missing = !matches!(stage, Stage::Create) && error.missing();
-                    after_failure(stage, true, missing)
-                }
-                Self::Other(_) => after_failure(stage, false, false),
-            }
+        // verus-boundary a408b3f6585c815b448cac2194f9f0ccfa64430322ee159af8bd9dee09a826cd Use the Rust standard Unicode alphanumeric classification for one character.
+        fn alphanumeric(c: char) -> bool {
+            c.is_alphanumeric()
         }
-
-        fn diagnostic(&self) -> String {
-            match self {
-                Self::Http(error) => error.diagnostic.clone(),
-                Self::Other(error) => error.to_string(),
-            }
+        // verus-boundary b7c1640fc9668cb87a991a6f20e5c9c878dfccc5b3429b4e3217ff505fa18eea Format the original numeric HTTP status and decoded message.
+        fn diagnostic(status: u16, body: &str) -> String {
+            format!("HTTP {status}: {body}")
+        }
+        // verus-boundary 34ffe647965c8a03ed1ad00fd7104200ab8f7bd7fb371c1a924850a323bd002a Render the external boxed error using Display.
+        fn describe(&self) -> String {
+            self.to_string()
         }
     }
 
@@ -236,18 +382,17 @@ pub mod runtime {
             })
         }
 
+        // verus-boundary 3818ab53e6510eb332d8b46fef652c4a17e662b9c4eab6198d349da3dfa06650 Lend the exact native Instant used for the catalog operations.
         pub(crate) fn deadline(&self) -> Instant {
             self.deadline
         }
 
+        // verus-boundary 3a58702ffe2a8c7c5c7793664775a308188122e17e35a07d9d9a6b881dbbbcc7 Format the tag path for get and adapt the verified lookup_result to serde_json null and a boxed error.
         pub(crate) fn lookup(&self, tag: &str) -> Result<Value> {
-            match self.get(&format!("releases/tags/{tag}")) {
-                Ok(value) => Ok(value),
-                Err(Failure::Http(error)) if error.missing() => Ok(Value::Null),
-                Err(error) => Err(error.diagnostic().into()),
-            }
+            lookup_result(self.get(&format!("releases/tags/{tag}")), Value::Null).map_err(Into::into)
         }
 
+        // verus-boundary 7474de24fee234d31fc8d7d2573ce03b57d38b39e40f6fff22f12dff411e8500 Pass the exact catalog context, time limit, tag and asset to the staged download.
         pub(crate) fn download(&self, tag: &str, asset: &Value) -> Result<Vec<u8>> {
             crate::staged_asset::runtime::download(
                 self.root,
@@ -259,7 +404,7 @@ pub mod runtime {
             )
         }
 
-        fn remaining(&self) -> std::result::Result<Duration, Failure> {
+        fn remaining(&self) -> std::result::Result<Duration, Failure<Fault>> {
             self.deadline
                 .checked_duration_since(Instant::now())
                 .filter(|v| !v.is_zero())
@@ -270,7 +415,7 @@ pub mod runtime {
             &self,
             path: &str,
             payload: Option<&str>,
-        ) -> std::result::Result<Value, Failure> {
+        ) -> std::result::Result<Value, Failure<Fault>> {
             let method = if payload.is_some() { "POST" } else { "GET" };
             for attempt in 0..8 {
                 let timeout = self.remaining()?.min(Duration::from_secs(120));
@@ -282,12 +427,7 @@ pub mod runtime {
                     payload,
                     timeout,
                 )
-                .map_err(|_| {
-                    Failure::Http(HttpFailure {
-                        diagnostic: "GitHub connection interrupted".into(),
-                        message: None,
-                    })
-                })?;
+                .map_err(|_| Failure::Http(HttpFailure::Interrupted))?;
                 let status = response.status;
                 if (200..300).contains(&status) {
                     return serde_json::from_slice(&response.body)
@@ -304,10 +444,7 @@ pub mod runtime {
                 )
                 .map_err(Failure::Other)?;
                 let Some(seconds) = delay.filter(|_| attempt < 7) else {
-                    return Err(Failure::Http(HttpFailure {
-                        diagnostic: format!("HTTP {status}: {message}"),
-                        message: Some(message),
-                    }));
+                    return Err(Failure::Http(HttpFailure::Response(status, message)));
                 };
                 let wait = Duration::from_secs(seconds);
                 if wait >= self.remaining()? {
@@ -321,7 +458,7 @@ pub mod runtime {
             unreachable!()
         }
 
-        fn get(&self, path: &str) -> std::result::Result<Value, Failure> {
+        fn get(&self, path: &str) -> std::result::Result<Value, Failure<Fault>> {
             for attempt in 0..4 {
                 let error = match self.request(path, None) {
                     Err(Failure::Http(error)) => error,
@@ -459,6 +596,104 @@ pub mod runtime {
             Err(error) => {
                 eprintln!("{error}");
                 ExitCode::FAILURE
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn missing_release_requires_the_json_status_or_an_entire_http_word() {
+            for (n, body, absent) in [
+                (404, "{}", true),
+                (404, "not json", true),
+                (404, r#"{"status":null}"#, false),
+                (404, r#"{"status":"403","message":"HTTP 404"}"#, false),
+                (404, r#"{"status":404.0}"#, false),
+                (403, r#"{"status":"404"}"#, true),
+                (403, r#"{"status":404}"#, true),
+                (403, r#"{"status":"0404"}"#, false),
+                (403, r#"{"status":["404"]}"#, false),
+                (
+                    403,
+                    "HTTP 4040/HTTP 404_/aHTTP 404/HTTP 404甲/éHTTP 404/_HTTP 404",
+                    false,
+                ),
+                (403, "HTTP 4040 HTTP 404: HTTP 4040", true),
+                (422, "HTTP 404HTTP 404", false),
+                (502, "connection interrupted", false),
+                (500, "(HTTP 404)", true),
+            ] {
+                let error: Failure<Fault> = Failure::Http(HttpFailure::Response(n, body.to_owned()));
+                assert_eq!(error.diagnostic(), format!("HTTP {n}: {body}"));
+                assert_eq!(
+                    matches!(error.action(Stage::Lookup), FailureAction::Create),
+                    absent,
+                    "{n} {body}"
+                );
+                assert!(matches!(error.action(Stage::Create), FailureAction::Reread));
+                assert_eq!(
+                    matches!(error.action(Stage::Reread), FailureAction::KeepCreateError),
+                    absent
+                );
+                let Failure::Http(http) = error else {
+                    unreachable!()
+                };
+                assert_eq!(http.status(), n);
+                assert_eq!(http.missing::<Fault>(), absent);
+            }
+        }
+
+        #[test]
+        fn transport_failures_reread_only_after_attempted_creation() {
+            let interrupted: Failure<Fault> = Failure::Http(HttpFailure::Interrupted);
+            assert_eq!(interrupted.diagnostic(), "GitHub connection interrupted");
+            assert!(matches!(
+                interrupted.action(Stage::Create),
+                FailureAction::Reread
+            ));
+            for stage in [Stage::Lookup, Stage::Reread] {
+                assert!(matches!(
+                    interrupted.action(stage),
+                    FailureAction::ReturnError
+                ));
+            }
+            let Failure::Http(http) = interrupted else {
+                unreachable!()
+            };
+            assert_eq!(http.status(), 0);
+            assert!(!http.missing::<Fault>());
+            let other: Failure<Fault> = Failure::Other("HTTP 404".into());
+            assert_eq!(other.diagnostic(), "HTTP 404");
+            for stage in [Stage::Lookup, Stage::Create, Stage::Reread] {
+                assert!(matches!(other.action(stage), FailureAction::ReturnError));
+            }
+        }
+
+        #[test]
+        fn staged_lookup_maps_only_a_missing_http_failure_to_null() {
+            let read = |r| lookup_result::<Value, Fault>(r, Value::Null);
+            assert_eq!(
+                read(Ok(json!({"assets":[]}))).unwrap(),
+                json!({"assets":[]})
+            );
+            assert_eq!(
+                read(Err(Failure::Http(HttpFailure::Response(
+                    403,
+                    r#"{"status":404}"#.into()
+                ))))
+                .unwrap(),
+                Value::Null
+            );
+            for err in [
+                Failure::Http(HttpFailure::Interrupted),
+                Failure::Http(HttpFailure::Response(404, r#"{"status":"403"}"#.into())),
+                Failure::Other(Fault::from("HTTP 404")),
+            ] {
+                let msg = err.diagnostic();
+                assert_eq!(read(Err(err)).unwrap_err(), msg);
             }
         }
     }
