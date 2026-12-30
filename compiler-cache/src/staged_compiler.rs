@@ -1092,9 +1092,185 @@ where
     Ok(Some(read()?))
 }
 
+pub(crate) enum JsonShape {
+    Null,
+    Bool(bool),
+    Number { zero: bool },
+    Collection(usize),
+}
+
+type Stored<V> = std::collections::BTreeMap<String, <V as ReleaseRow>::Assets>;
+type DirectoryResult<V, T> = Result<T, <V as ReleaseRow>::Fault>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+pub(crate) trait ReleaseRow:IndexFields {
+    type Assets;
+    type Fault;
+    spec fn shape(&self)->JsonShape;
+    spec fn list(&self)->Option<&[Self]>;
+    spec fn table(files:&Self::Assets)->Map<Seq<char>,Self>;
+    spec fn saved(stable:&Stored<Self>)->Map<Seq<char>,Self::Assets>;
+    spec fn invalid_tag(tag:Seq<char>)->Self::Fault;
+    spec fn diagnostic(reason:Seq<char>)->Self::Fault;
+    fn json_shape(&self)->(out:JsonShape) ensures out==self.shape();
+    fn get_field<'a>(&'a self,key:&str)->(v:&'a Self) ensures v==self.at(key@);
+    fn array(&self)->(v:Option<&[Self]>) ensures v==self.list();
+    fn new_assets()->(files:Self::Assets) ensures Self::table(&files)==Map::<Seq<char>,Self>::empty();
+    fn register(files:&mut Self::Assets,name:&str,row:&Self)
+        ensures Self::table(final(files))==Self::table(old(files)).insert(name@,*row);
+    fn find<'a>(stable:&'a Stored<Self>,tag:&str)->(out:Option<&'a Self::Assets>)
+        ensures (out is Some)==Self::saved(stable).contains_key(tag@),
+            out is Some ==> *out.unwrap()==Self::saved(stable)[tag@];
+    fn save<'a>(stable:&'a mut Stored<Self>,tag:&str,files:Self::Assets)->(out:&'a Self::Assets)
+        requires !Self::saved(old(stable)).contains_key(tag@),
+        ensures Self::saved(final(stable))==Self::saved(old(stable)).insert(tag@,files),*out==files;
+    fn unexpected(tag:&str)->(e:Self::Fault) ensures e==Self::invalid_tag(tag@);
+    fn problem(reason:&'static str)->(e:Self::Fault) ensures e==Self::diagnostic(reason@);
+}
+
+pub(crate) closed spec fn nonempty(value:JsonShape)->bool{
+    match value{
+        JsonShape::Null=>false,
+        JsonShape::Bool(b)=>b,
+        JsonShape::Number{zero}=>!zero,
+        JsonShape::Collection(n)=>n>0,
+    }
+}
+
+spec fn fill_assets<V:ReleaseRow>(rows:Seq<V>,files:Map<Seq<char>,V>)->DirectoryResult<V,Map<Seq<char>,V>>
+    decreases rows.len()
+{
+    if rows.len()==0{Ok(files)}
+    else {match rows[0].at("name"@).as_name(){
+        None=>Err(V::diagnostic("missing or invalid name"@)),
+        Some(name)=>fill_assets(rows.drop_first(),files.insert(name@,rows[0])),
+    }}
+}
+
+spec fn listed_assets<V:ReleaseRow>(release:&V,tag:&str)->DirectoryResult<V,Map<Seq<char>,V>>{
+    if release.shape()==JsonShape::Null{Ok(Map::<Seq<char>,V>::empty())}
+    else if !equals(release,"tag_name"@,tag@) || release.at("draft"@).shape()!=JsonShape::Bool(false){
+        Err(V::invalid_tag(tag@))
+    } else { match release.at("assets"@).list(){
+        None=>Err(V::diagnostic("invalid module Release assets"@)),
+        Some(rows)=>fill_assets(rows@,Map::empty()),
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+pub(crate) trait ReleaseRow: IndexFields {
+    type Assets;
+    type Fault;
+    fn json_shape(&self) -> JsonShape;
+    fn get_field<'a>(&'a self, key: &str) -> &'a Self;
+    fn array(&self) -> Option<&[Self]>;
+    fn new_assets() -> Self::Assets;
+    fn register(files: &mut Self::Assets, name: &str, row: &Self);
+    fn find<'a>(stable: &'a Stored<Self>, tag: &str) -> Option<&'a Self::Assets>;
+    fn save<'a>(stable: &'a mut Stored<Self>, tag: &str, files: Self::Assets) -> &'a Self::Assets;
+    fn unexpected(tag: &str) -> Self::Fault;
+    fn problem(reason: &'static str) -> Self::Fault;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(yes=>ensures yes==nonempty(value.shape())))]
+pub(crate) fn truthy<V: ReleaseRow>(value: &V) -> bool {
+    match value.json_shape() {
+        JsonShape::Null => false,
+        JsonShape::Bool(b) => b,
+        JsonShape::Number { zero } => !zero,
+        JsonShape::Collection(n) => n != 0,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    listed_assets(release,tag)==match out{Err(e)=>Err(e),Ok(files)=>Ok(V::table(&files))},
+))]
+fn release_assets<V: ReleaseRow>(release: &V, tag: &str) -> DirectoryResult<V, V::Assets> {
+    let mut files = V::new_assets();
+    if matches!(release.json_shape(), JsonShape::Null) {
+        return Ok(files);
+    }
+    if !text_matches(release, "tag_name", tag)
+        || !matches!(
+            release.get_field("draft").json_shape(),
+            JsonShape::Bool(false)
+        )
+    {
+        return Err(V::unexpected(tag));
+    }
+    let Some(rows) = release.get_field("assets").array() else {
+        return Err(V::problem("invalid module Release assets"));
+    };
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(rows@.skip(0)==rows@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(),fill_assets(rows@.skip(i as int),V::table(&files))==listed_assets(release,tag),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(rows@.skip(i as int)[0]==rows@[i as int]);
+            assert(rows@.skip(i as int).drop_first()==rows@.skip(i+1));
+        }
+        let asset = &rows[i];
+        let Some(name) = asset.text_field("name") else {
+            return Err(V::problem("missing or invalid name"));
+        };
+        V::register(&mut files, name, asset);
+        i += 1;
+    }
+    Ok(files)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires fetch.requires((tag,)),
+    ensures ({
+        let before=V::saved(old(stable));
+        let after=V::saved(final(stable));
+        if before.contains_key(tag@) {
+            before==after && *final(transient)==*old(transient) && out is Ok && *(out->Ok_0)==before[tag@]
+        } else {
+            exists|r:DirectoryResult<V,V>| #[trigger] fetch.ensures((tag,),r) &&
+            match r {
+                Err(e)=>before==after && *final(transient)==*old(transient) && out==Err(e),
+                Ok(release)=>match listed_assets(&release,tag) {
+                    Err(e)=>before==after && *final(transient)==*old(transient) && out==Err(e),
+                    Ok(files)=> out is Ok && V::table((out->Ok_0))==files &&
+                      if nonempty(release.at("prerelease"@).shape()){
+                        after==before && *final(transient)==*(out->Ok_0)
+                      } else {
+                        after==before.insert(tag@,*(out->Ok_0)) && *final(transient)==*old(transient)
+                      }
+                }
+            }
+        }
+    }),
+))]
+fn observe<'a, V: ReleaseRow, F: FnOnce(&str) -> DirectoryResult<V, V>>(
+    stable: &'a mut Stored<V>,
+    transient: &'a mut V::Assets,
+    tag: &str,
+    fetch: F,
+) -> DirectoryResult<V, &'a V::Assets> {
+    if V::find(stable, tag).is_some() {
+        return Ok(V::find(stable, tag).unwrap());
+    }
+    let release = fetch(tag)?;
+    let files = release_assets(&release, tag)?;
+    if truthy(release.get_field("prerelease")) {
+        *transient = files;
+        return Ok(transient);
+    }
+    Ok(V::save(stable, tag, files))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    pub(crate) use super::matches_plan;
+    pub(crate) use super::{matches_plan, truthy};
     use super::*;
     use crate::module_promotion::runtime::Scratch;
     use crate::release_catalog::runtime::Catalog;
@@ -1111,6 +1287,110 @@ pub mod runtime {
     use std::process::{Command, ExitCode};
 
     pub(crate) use super::staged_index;
+
+    #[test]
+    fn staged_observer_retains_only_stable_catalogs_and_stops_before_mutating_on_error() {
+        let mut saved = Stored::<Value>::new();
+        let mut transient = Map::new();
+        let release = |tag: &str, pre: Value, id: u64| {
+            json!({"tag_name":tag,"draft":false,"prerelease":pre,
+            "assets":[{"name":"same","id":0},{"name":"same","id":id}]})
+        };
+        for (tag, flag, id) in [
+            ("preview", json!(true), 1),
+            ("preview", json!(1), 2),
+            ("preview", json!("false"), 3),
+            ("preview", json!([false]), 4),
+            ("preview", json!({"x":0}), 5),
+        ] {
+            let files = observe::<Value, _>(&mut saved, &mut transient, tag, |requested| {
+                assert_eq!(requested, tag);
+                Ok(release(tag, flag, id))
+            })
+            .unwrap();
+            assert_eq!(files.len(), 1);
+            assert_eq!(files["same"]["id"], id);
+            assert_eq!(transient["same"]["id"], id);
+            assert!(saved.is_empty());
+        }
+        let before = transient.clone();
+        for (tag, flag) in [
+            ("sealed", json!(false)),
+            ("empty", Value::Null),
+            ("zero", json!(0)),
+            ("str", json!("")),
+            ("array", json!([])),
+            ("map", json!({})),
+        ] {
+            let first = observe::<Value, _>(&mut saved, &mut transient, tag, |_| {
+                Ok(release(tag, flag, 9))
+            })
+            .unwrap();
+            assert_eq!(first["same"]["id"], 9);
+            let again = observe::<Value, _>(&mut saved, &mut transient, tag, |_| {
+                panic!("unexpected repeat lookup")
+            })
+            .unwrap();
+            assert_eq!(again["same"]["id"], 9);
+            assert_eq!(transient, before);
+        }
+        assert!(
+            observe::<Value, _>(&mut saved, &mut transient, "missing", |_| Ok(Value::Null))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            observe::<Value, _>(&mut saved, &mut transient, "missing", |_| panic!(
+                "repeat missing release"
+            ))
+            .unwrap()
+            .is_empty()
+        );
+        let prior = saved.clone();
+        for (fault, diagnostic) in [
+            (None, "release timeout"),
+            (
+                Some(json!({"tag_name":"other","draft":false})),
+                "unexpected module Release: bad",
+            ),
+            (
+                Some(json!({"tag_name":"bad","draft":0})),
+                "unexpected module Release: bad",
+            ),
+            (
+                Some(json!({"tag_name":"bad","draft":true})),
+                "unexpected module Release: bad",
+            ),
+            (
+                Some(json!({"tag_name":"bad"})),
+                "unexpected module Release: bad",
+            ),
+            (
+                Some(json!({"tag_name":"bad","draft":false})),
+                "invalid module Release assets",
+            ),
+            (
+                Some(
+                    json!({"tag_name":"bad","draft":false,"prerelease":true,"assets":[{"name":"present"},{"name":1}]}),
+                ),
+                "missing or invalid name",
+            ),
+        ] {
+            let result = observe::<Value, _>(&mut saved, &mut transient, "bad", |_| {
+                fault.ok_or_else(|| "release timeout".into())
+            });
+            assert_eq!(result.unwrap_err().to_string(), diagnostic);
+            assert_eq!(saved, prior);
+            assert_eq!(transient, before);
+        }
+        let sealed = observe::<Value, _>(&mut saved, &mut transient, "preview", |tag| {
+            Ok(release(tag, json!(false), 11))
+        })
+        .unwrap();
+        assert_eq!(sealed["same"]["id"], 11);
+        assert_eq!(transient, before);
+        assert_eq!(saved["preview"]["same"]["id"], 11);
+    }
 
     #[test]
     fn optional_module_get_preserves_miss_status_and_file_errors() {
@@ -1899,6 +2179,7 @@ pub mod runtime {
     }
 
     impl<'a> Observer<'a> {
+        // verus-boundary 578ccf8504449ddd48cb06eaaf83ab1f42b2db5a8e4dabd2b1c399fa4f591d91 Initialize the native catalog transport for the supplied root, with empty stable and transient maps.
         pub(crate) fn start(root: &'a Path) -> Result<Self> {
             Ok(Self {
                 root,
@@ -1908,28 +2189,14 @@ pub mod runtime {
             })
         }
 
+        // verus-boundary cac7130516a36c438edbced17ba64058d7fc35535dac7c6b99726dbb27cc673a Lend the two original catalog stores and the GitHub lookup operation to observe.
         pub(crate) fn catalog(&mut self, tag: &str) -> Result<&Map<String, Value>> {
-            if self.catalogs.contains_key(tag) {
-                return Ok(&self.catalogs[tag]);
-            }
-            let release = self.github.lookup(tag)?;
-            let mut assets = Map::new();
-            if !release.is_null() {
-                if release["tag_name"] != tag || release["draft"] != false {
-                    return Err(format!("unexpected module Release: {tag}").into());
-                }
-                for asset in release["assets"]
-                    .as_array()
-                    .ok_or("invalid module Release assets")?
-                {
-                    assets.insert(field(asset, "name")?.into(), asset.clone());
-                }
-            }
-            if truthy(&release["prerelease"]) {
-                self.transient_catalog = assets;
-                return Ok(&self.transient_catalog);
-            }
-            Ok(self.catalogs.entry(tag.into()).or_insert(assets))
+            observe::<Value, _>(
+                &mut self.catalogs,
+                &mut self.transient_catalog,
+                tag,
+                |name| self.github.lookup(name),
+            )
         }
 
         // verus-boundary 3a83c43b3cae7e16733eda1b51d94b1d2bbceaf4cf978583e5dbd28bca0d2849 Pass the observed Release metadata to read_asset and print a cache transport warning to standard error.
@@ -2028,6 +2295,7 @@ pub mod runtime {
         std::str::from_utf8(digest_bytes(raw.as_bytes())?).ok()
     }
 
+    // verus-boundary b6be57887b52445577902d7294324a80e51bf13aef6e2e0980275b8a4eb53fbb Open the OS GITHUB_OUTPUT file in append mode and write the supplied name and value followed by a newline.
     fn write_output(name: &str, value: &str) -> Result<()> {
         let output = env::var_os("GITHUB_OUTPUT").ok_or("missing GITHUB_OUTPUT")?;
         let mut file = OpenOptions::new().create(true).append(true).open(output)?;
@@ -2096,14 +2364,53 @@ pub mod runtime {
         }
     }
 
-    pub(crate) fn truthy(value: &Value) -> bool {
-        match value {
-            Value::Null | Value::Bool(false) => false,
-            Value::Number(number) => number.as_f64() != Some(0.0),
-            Value::String(text) => !text.is_empty(),
-            Value::Array(items) => !items.is_empty(),
-            Value::Object(fields) => !fields.is_empty(),
-            Value::Bool(true) => true,
+    impl ReleaseRow for Value {
+        type Assets = Map<String, Value>;
+        type Fault = Box<dyn Error>;
+        // verus-boundary adb5aec4e512c35a079aa44aabea9705acda08aadad65041b6afd6c42ec2e89b Expose the native serde_json variant, number zero comparison or collection length without coercing JSON types.
+        fn json_shape(&self) -> JsonShape {
+            match self {
+                Value::Null => JsonShape::Null,
+                Value::Bool(b) => JsonShape::Bool(*b),
+                Value::Number(n) => JsonShape::Number {
+                    zero: n.as_f64() == Some(0.0),
+                },
+                Value::String(s) => JsonShape::Collection(s.len()),
+                Value::Array(rows) => JsonShape::Collection(rows.len()),
+                Value::Object(fields) => JsonShape::Collection(fields.len()),
+            }
+        }
+        // verus-boundary 2c34234b8a8474c6f6397c93db9ce635a301386eba86f9b6c81d0073f81172d2 Borrow the indexed JSON value, including serde_json's null for an absent key.
+        fn get_field<'a>(&'a self, key: &str) -> &'a Self {
+            &self[key]
+        }
+        // verus-boundary a0ccc71150708d3c595cbd9f0334c08154f75fee671814006916fc254a0680b5 Borrow a native JSON array as an optional slice.
+        fn array(&self) -> Option<&[Self]> {
+            self.as_array().map(Vec::as_slice)
+        }
+        // verus-boundary c9b19a18f59c7c206630e73dd56350e9c5e447d33dc7bc1878c24f0fedcbfe76 Create an empty serde_json asset map.
+        fn new_assets() -> Self::Assets {
+            Map::new()
+        }
+        // verus-boundary 19934e69418f9c30b0fb8400e8063ce2937516502b4661e3a6169af067384c25 Insert the named asset clone into the native map, replacing a previous entry with the same name.
+        fn register(files: &mut Self::Assets, name: &str, row: &Self) {
+            files.insert(name.into(), row.clone());
+        }
+        // verus-boundary 4084509c833e4da9a8da5b10bd9c2adc03b3df795aecab8684184707c3546b84 Borrow an existing tag entry in the stable BTreeMap by string content.
+        fn find<'a>(stable: &'a Stored<Self>, tag: &str) -> Option<&'a Self::Assets> {
+            stable.get(tag)
+        }
+        // verus-boundary 1b77585207dbc7e40a29d87d468995e99ba9fc35c22bf0de9060b612a53c1805 Use the native BTreeMap entry API to store and borrow the given previously absent release.
+        fn save<'a>(stable: &'a mut Stored<Self>, tag: &str, files: Self::Assets) -> &'a Self::Assets {
+            stable.entry(tag.into()).or_insert(files)
+        }
+        // verus-boundary 4b09e86c617084a0e71ed7f8e961b1c6d481eb473053f6d6020ea3432001bce9 Format the original unexpected Release diagnostic for a rejected tag.
+        fn unexpected(tag: &str) -> Self::Fault {
+            format!("unexpected module Release: {tag}").into()
+        }
+        // verus-boundary 80d231d5a41bf18f04e4610702fb4b512826a75ace10f0c1323098285d041d3c Convert a supplied static diagnostic to the native boxed error.
+        fn problem(reason: &'static str) -> Self::Fault {
+            reason.into()
         }
     }
 
