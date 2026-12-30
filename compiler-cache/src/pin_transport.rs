@@ -620,16 +620,252 @@ fn gh<S: Retry>(
     Err(S::problem(EXHAUSTED))
 }
 
+use crate::publication_policy::commit_id;
+const INVALID_REV: &str = "invalid protected dev revision";
+const NO_BASE: &str = "missing merge base";
+const BAD_AHEAD: &str = "invalid comparison depth";
+const BAD_RANGE: &str = "invalid protected dev comparison";
+const MISSING_TIP: &str = "missing tip or marker in protected dev first-parent history";
+const BAD_PARENT: &str = "invalid protected dev first parent";
+const FIRST_PARENTS: &str = "compiler-pin-first-parents";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Ancestry:Quota {
+type Metadata;
+type Scratch;
+type Fetch;
+fn comparison(&mut self,tip:&str,stop:&str)->(r:Result<Self::Metadata,Self::Error>) ensures (*final(self),r)==old(self).compare(tip@,stop@);
+fn base(v:&Self::Metadata)->(r:Option<&str>) ensures r==Self::merge_base(v);
+fn ahead(v:&Self::Metadata)->(r:Option<u64>) ensures r==Self::distance(*v);
+fn scratch(&mut self,name:&str)->(r:Result<Self::Scratch,Self::Error>) ensures (*final(self),r)==old(self).created(name@);
+fn init(&mut self,dir:&Self::Scratch,args:&[&str],timeout:u64)->(r:Result<Vec<u8>,Self::Error>) ensures (*final(self),r)==old(self).initialized(*dir,args.deep_view(),timeout);
+fn fetch(dir:&Self::Scratch,args:&[&str])->(r:Self::Fetch) ensures r==Self::command_for(*dir,args.deep_view());
+fn limit(c:&mut Self::Fetch,n:u64) ensures *final(c)==Self::bounded(*old(c),n);
+fn obtain(&mut self,c:Self::Fetch,tip:&str,timeout:u64)->(r:Result<Vec<u8>,Self::Error>) ensures (*final(self),r)==old(self).fetched(c,tip@,timeout);
+fn list(&mut self,dir:&Self::Scratch,args:&[&str],timeout:u64)->(r:Result<Vec<u8>,Self::Error>) ensures (*final(self),r)==old(self).listed(*dir,args.deep_view(),timeout);
+fn lines(bytes:&[u8])->(r:Result<Vec<&[u8]>,Self::Error>) ensures Self::decoded_lines(bytes@)==match r{Ok(xs)=>Ok(xs@),Err(e)=>Err(e)};
+fn owned(row:&[u8])->(r:Result<String,Self::Error>) ensures r==Self::decoded_row(row@);
+fn invalid(msg:&'static str)->(r:Self::Error) ensures r==Self::reason(msg@);
+spec fn compare(self,tip:Text,stop:Text)->(Self,Result<Self::Metadata,Self::Error>);
+spec fn merge_base(v:&Self::Metadata)->Option<&str>;
+spec fn distance(v:Self::Metadata)->Option<u64>;
+spec fn created(self,name:Text)->(Self,Result<Self::Scratch,Self::Error>);
+spec fn initialized(self,dir:Self::Scratch,args:Seq<Text>,t:u64)->(Self,Result<Vec<u8>,Self::Error>);
+spec fn command_for(dir:Self::Scratch,args:Seq<Text>)->Self::Fetch;
+spec fn bounded(c:Self::Fetch,n:u64)->Self::Fetch;
+spec fn fetched(self,c:Self::Fetch,tip:Text,t:u64)->(Self,Result<Vec<u8>,Self::Error>);
+spec fn listed(self,dir:Self::Scratch,args:Seq<Text>,t:u64)->(Self,Result<Vec<u8>,Self::Error>);
+spec fn decoded_lines<'a>(b:Seq<u8>)->Result<Seq<&'a [u8]>,Self::Error>;
+spec fn decoded_row(b:Seq<u8>)->Result<String,Self::Error>;
+spec fn reason(msg:Text)->Self::Error;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Ancestry: Quota {
+    type Metadata;
+    type Scratch;
+    type Fetch;
+    fn comparison(&mut self, tip: &str, stop: &str) -> Result<Self::Metadata, Self::Error>;
+    fn base(v: &Self::Metadata) -> Option<&str>;
+    fn ahead(v: &Self::Metadata) -> Option<u64>;
+    fn scratch(&mut self, name: &str) -> Result<Self::Scratch, Self::Error>;
+    fn init(
+        &mut self,
+        dir: &Self::Scratch,
+        args: &[&str],
+        timeout: u64,
+    ) -> Result<Vec<u8>, Self::Error>;
+    fn fetch(dir: &Self::Scratch, args: &[&str]) -> Self::Fetch;
+    fn limit(c: &mut Self::Fetch, n: u64);
+    fn obtain(&mut self, c: Self::Fetch, tip: &str, timeout: u64) -> Result<Vec<u8>, Self::Error>;
+    fn list(
+        &mut self,
+        dir: &Self::Scratch,
+        args: &[&str],
+        timeout: u64,
+    ) -> Result<Vec<u8>, Self::Error>;
+    fn lines(bytes: &[u8]) -> Result<Vec<&[u8]>, Self::Error>;
+    fn owned(row: &[u8]) -> Result<String, Self::Error>;
+    fn invalid(msg: &'static str) -> Self::Error;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Walk<S>=(S,Result<Seq<String>,<S as Quota>::Error>);
+spec fn valid(b:Seq<u8>)->bool{
+    b.len()==40 && forall|i:int|0<=i<40 ==> (48<=#[trigger] b[i]<=57 || 97<=b[i]<=102)
+}
+spec fn span<S:Ancestry>(s:S,tip:&str,stop:&str)->(S,Result<u64,S::Error>){
+    let (s,r)=s.compare(tip@,stop@);
+    match r{Err(e)=>(s,Err(e)),Ok(v)=>match S::merge_base(&v){
+        None=>(s,Err(S::reason(NO_BASE@))),Some(base)=>match S::distance(v){
+            None=>(s,Err(S::reason(BAD_AHEAD@))),Some(n)=>if base.spec_bytes()==stop.spec_bytes() && 0<n<u64::MAX{
+                (s,Ok((n+1) as u64))
+            }else{(s,Err(S::reason(BAD_RANGE@)))}
+        }
+    }}
+}
+spec fn revisions<S:Ancestry>(rows:Seq<&[u8]>,seen:Seq<String>)->Result<Seq<String>,S::Error>
+    decreases rows.len()
+{
+    if rows.len()==0{Ok(seen)}else if !valid(rows[0]@){Err(S::reason(BAD_PARENT@))}else{
+        match S::decoded_row(rows[0]@){
+            Err(e)=>Err(e),Ok(id)=>revisions::<S>(rows.drop_first(),seen.push(id)),
+        }
+    }
+}
+spec fn first(rows:Seq<&[u8]>,marker:Option<&str>,j:int)->bool{
+    match marker{None=>j==rows.len(),Some(stop)=>0<=j<rows.len() && rows[j]@==stop.spec_bytes()
+        && forall|i:int|0<=i<j ==> (#[trigger] rows[i])@!=stop.spec_bytes()}
+}
+spec fn ordered<S:Ancestry>(b:Seq<u8>,tip:&str,marker:Option<&str>,r:Result<Seq<String>,S::Error>)->bool{
+    match S::decoded_lines(b){
+        Err(e)=>r==Err(e),
+        Ok(rows)=>if rows.len()==0 || rows[0]@!=tip.spec_bytes() || (marker matches Some(stop)
+            && !(exists|i:int|0<=i<rows.len() && (#[trigger] rows[i])@==stop.spec_bytes())){
+            r==Err(S::reason(MISSING_TIP@))
+        }else{exists|j:int| #[trigger] first(rows,marker,j) && r==revisions::<S>(rows.take(j),Seq::empty())}
+    }
+}
+spec fn init_flags()->Seq<Text>{seq!["init"@,"--bare"@,"--quiet"@]}
+spec fn fetch_flags()->Seq<Text>{seq!["fetch"@,"--quiet"@,"--no-tags"@,"--filter=tree:0"@]}
+spec fn parent_flags(tip:Text)->Seq<Text>{seq!["rev-list"@,"--first-parent"@,tip]}
+spec fn observed<S:Ancestry>(s:S,tip:&str,depth:Option<u64>)->(S,Result<Vec<u8>,S::Error>){
+    let (s,r)=s.created(FIRST_PARENTS@);
+    match r{Err(e)=>(s,Err(e)),Ok(dir)=>{
+        let (s,r)=s.initialized(dir,init_flags(),30);
+        match r{Err(e)=>(s,Err(e)),Ok(_)=>{
+            let c=S::command_for(dir,fetch_flags());
+            let c=match depth{None=>c,Some(n)=>S::bounded(c,n)};
+            let (s,r)=s.fetched(c,tip@,300);
+            match r{Err(e)=>(s,Err(e)),Ok(_)=>s.listed(dir,parent_flags(tip@),60)}
+        }}
+    }}
+}
+spec fn walk<S:Ancestry>(s:S,tip:&str,marker:Option<&str>,out:Walk<S>)->bool{
+    if !valid(tip.spec_bytes()) || (marker matches Some(id) && !valid(id.spec_bytes())){out==(s,Err(S::reason(INVALID_REV@)))}
+    else if marker matches Some(id) && id.spec_bytes()==tip.spec_bytes(){out==(s,Ok(Seq::empty()))}
+    else{
+        let (s,r)=match marker{
+            None=>(s,Ok(None)),Some(stop)=>{let (s,r)=span(s,tip,stop);(s,match r{Err(e)=>Err(e),Ok(n)=>Ok(Some(n))})}
+        };
+        match r{Err(e)=>out==(s,Err(e)),Ok(depth)=>{
+            let (s,r)=observed(s,tip,depth);
+            match r{Err(e)=>out==(s,Err(e)),Ok(b)=>out.0==s && ordered::<S>(b@,tip,marker,out.1)}
+        }}
+    }
+}
+spec fn ids<E>(r:Result<Vec<String>,E>)->Result<Seq<String>,E>{match r{Err(e)=>Err(e),Ok(xs)=>Ok(xs@)}}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(s),r)==span(*old(s),tip,stop)))]
+fn comparison_depth<S: Ancestry>(s: &mut S, tip: &str, stop: &str) -> Result<u64, S::Error> {
+    let v = s.comparison(tip, stop)?;
+    let Some(base) = S::base(&v) else {
+        return Err(S::invalid(NO_BASE));
+    };
+    let Some(ahead) = S::ahead(&v) else {
+        return Err(S::invalid(BAD_AHEAD));
+    };
+    let Some(n) = fetch_depth(base.as_bytes(), stop.as_bytes(), ahead) else {
+        return Err(S::invalid(BAD_RANGE));
+    };
+    Ok(n)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures ids(r)==revisions::<S>(rows@,Seq::empty())))]
+fn checked_rows<S: Ancestry>(rows: &[&[u8]]) -> Result<Vec<String>, S::Error> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(rows@.skip(0),rows@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(),revisions::<S>(rows@.skip(i as int),out@)==revisions::<S>(rows@,Seq::empty()),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(rows@.skip(i as int)[0]==rows@[i as int]);
+            vstd::assert_seqs_equal!(rows@.skip(i as int).drop_first(),rows@.skip(i+1));
+        }
+        if !commit_id(rows[i]) {
+            return Err(S::invalid(BAD_PARENT));
+        }
+        out.push(S::owned(rows[i])?);
+        i += 1;
+    }
+    Ok(out)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures ordered::<S>(bytes@,tip,marker,ids(r))))]
+fn first_parents<S: Ancestry>(
+    bytes: &[u8],
+    tip: &str,
+    marker: Option<&str>,
+) -> Result<Vec<String>, S::Error> {
+    let rows = S::lines(bytes)?;
+    let stop = match marker {
+        None => None,
+        Some(id) => Some(id.as_bytes()),
+    };
+    let Some(range) = history_prefix(&rows, tip.as_bytes(), stop) else {
+        return Err(S::invalid(MISSING_TIP));
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(first(rows@,marker,range.len() as int));
+        assert(range@==rows@.take(range.len() as int));
+    }
+    checked_rows::<S>(range)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    walk(*old(s),tip,marker,(*final(s),ids(r))),
+))]
+fn history<S: Ancestry>(
+    s: &mut S,
+    tip: &str,
+    marker: Option<&str>,
+) -> Result<Vec<String>, S::Error> {
+    if !commit_id(tip.as_bytes()) {
+        return Err(S::invalid(INVALID_REV));
+    }
+    if let Some(id) = marker {
+        if !commit_id(id.as_bytes()) {
+            return Err(S::invalid(INVALID_REV));
+        }
+    }
+    let depth = match history_plan(tip, marker) {
+        History::Empty => return Ok(Vec::new()),
+        History::Full => None,
+        History::Compare(stop) => Some(comparison_depth(s, tip, stop)?),
+    };
+    let dir = s.scratch(FIRST_PARENTS)?;
+    let init: &[&str] = &["init", "--bare", "--quiet"];
+    let args: &[&str] = &["fetch", "--quiet", "--no-tags", "--filter=tree:0"];
+    let list: &[&str] = &["rev-list", "--first-parent", tip];
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::assert_seqs_equal!(init.deep_view(),init_flags());
+        vstd::assert_seqs_equal!(args.deep_view(),fetch_flags());
+        vstd::assert_seqs_equal!(list.deep_view(),parent_flags(tip@));
+    }
+    s.init(&dir, init, 30)?;
+    let mut fetch = S::fetch(&dir, args);
+    if let Some(n) = depth {
+        S::limit(&mut fetch, n);
+    }
+    s.obtain(fetch, tip, 300)?;
+    let bytes = s.list(&dir, list, 60)?;
+    first_parents::<S>(&bytes, tip, marker)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{History, Wire, fetch_depth, has_next, history_plan, history_prefix};
+    use super::{Wire, has_next};
     use crate::{
         catalog_rate::runtime::retry_delay,
         catalog_transport::runtime::{Response, parse},
         compiler_pin::runtime::{PinResult, Reads},
         module_promotion::runtime::Scratch,
         operation_budget::output_until,
-        publication_policy::commit_id,
     };
     use serde_json::Value;
     use std::{
@@ -753,6 +989,91 @@ pub(crate) mod runtime {
                 msg.trim()
             )
             .into()
+        }
+    }
+
+    impl super::Ancestry for Session<'_> {
+        type Metadata = Value;
+        type Scratch = Scratch;
+        type Fetch = Command;
+        // verus-boundary f289f7621b6dc266afefc61de2678c3f01e6d0a39bbd6b6a47b2442c4e5a979e Read one GitHub comparison with the original formatted range.
+        fn comparison(&mut self, tip: &str, stop: &str) -> Result<Self::Metadata, Self::Error> {
+            self.client
+                .api(&format!("compare/{stop}...{tip}?per_page=1"))
+        }
+        // verus-boundary 1db63ec2135c09c2db750f3f31703f5078daa69f58ceaa71d5515c6329cda088 Borrow the original serde_json merge-base SHA field.
+        fn base(v: &Self::Metadata) -> Option<&str> {
+            v["merge_base_commit"]["sha"].as_str()
+        }
+        // verus-boundary 706b44d2b7cce8cad97b32b102ca170891fe836fb59f28b136589e170509ccb2 Read the original serde_json ahead count.
+        fn ahead(v: &Self::Metadata) -> Option<u64> {
+            v["ahead_by"].as_u64()
+        }
+        // verus-boundary e842a2558e4ccca656ad0da8b2015b6dfef80a2bf3f8619317466d9a45d03380 Create the original temporary directory with Scratch::named.
+        fn scratch(&mut self, name: &str) -> Result<Self::Scratch, Self::Error> {
+            Scratch::named(&self.client.temp, name)
+        }
+        // verus-boundary 8b3602d95f37c53b5914486224d5f2bdd857bcbad761006d7b0aeff2687e363e Run the supplied initialization arguments against the temporary directory through the native Git adapter.
+        fn init(
+            &mut self,
+            dir: &Self::Scratch,
+            args: &[&str],
+            timeout: u64,
+        ) -> Result<Vec<u8>, Self::Error> {
+            self.client
+                .git(Command::new("git").args(args).arg(&dir.0), timeout)
+        }
+        // verus-boundary 1d5ba05f7f21273f7a9bc38d2a471cf0c208788dff31e1a3c8e5b4368d2803dd Build the native Git command in the temporary directory.
+        fn fetch(dir: &Self::Scratch, args: &[&str]) -> Self::Fetch {
+            let mut c = Command::new("git");
+            c.arg("-C").arg(&dir.0).args(args);
+            c
+        }
+        // verus-boundary bb3b5a4ec98d51bff231b941cc2ab0a737dc0292d8e9677e04a1b9495bbed0d4 Append the supplied depth in Git decimal argument format.
+        fn limit(c: &mut Self::Fetch, n: u64) {
+            c.arg(format!("--depth={n}"));
+        }
+        // verus-boundary 1d06b9362ea62ddff5a35f1c2f00175fcd11d4c6ea6fb4b73475564e55f9f37f Append the original remote URL and tip and execute the supplied fetch with the bound timeout.
+        fn obtain(
+            &mut self,
+            c: Self::Fetch,
+            tip: &str,
+            timeout: u64,
+        ) -> Result<Vec<u8>, Self::Error> {
+            let mut c = c;
+            c.arg(format!(
+                "{}/{}.git",
+                self.client.server_url, self.client.repository
+            ))
+            .arg(tip);
+            self.client.git(&mut c, timeout)
+        }
+        // verus-boundary 462f31d92e072f23b3401bdbac7110d8f952aad77801efa02406cc1207f5862a Run the original Git list command and return raw stdout.
+        fn list(
+            &mut self,
+            dir: &Self::Scratch,
+            args: &[&str],
+            timeout: u64,
+        ) -> Result<Vec<u8>, Self::Error> {
+            self.client.git(
+                Command::new("git").arg("-C").arg(&dir.0).args(args),
+                timeout,
+            )
+        }
+        // verus-boundary 19320555bcacc9572e4e364c250548894eaaa71b6f87dd38db04357802965304 Decode the whole Git response as UTF-8 before splitting Rust lines.
+        fn lines(bytes: &[u8]) -> Result<Vec<&[u8]>, Self::Error> {
+            Ok(std::str::from_utf8(bytes)?
+                .lines()
+                .map(str::as_bytes)
+                .collect())
+        }
+        // verus-boundary a71236770561c0b8f73ab6e75f767bcddeaea208476f72cd5fdb821113864c94 Decode a single borrowed history row as an owned UTF-8 string.
+        fn owned(row: &[u8]) -> Result<String, Self::Error> {
+            Ok(std::str::from_utf8(row)?.to_owned())
+        }
+        // verus-boundary 43179bd7c102358e2f2adcc3254ae7e39c79a3fc1e57a5072077550e172ecf1d Preserve the supplied protected history error.
+        fn invalid(msg: &'static str) -> Self::Error {
+            msg.into()
         }
     }
 
@@ -981,71 +1302,9 @@ pub(crate) mod runtime {
             Ok(())
         }
 
+        // verus-boundary fbbfd510a970399e5dccfe9ca1e67de24c76a29afec073005368aecf8cfd09ab Bind the current GitHub client and pass the original first-parent range into the verified reader.
         fn history(&self, tip: &str, marker: Option<&str>) -> PinResult<Vec<String>> {
-            if !commit_id(tip.as_bytes()) || marker.is_some_and(|s| !commit_id(s.as_bytes())) {
-                return Err("invalid protected dev revision".into());
-            }
-            let depth = match history_plan(tip, marker) {
-                History::Empty => return Ok(Vec::new()),
-                History::Full => None,
-                History::Compare(stop) => {
-                    let comparison = self.api(&format!("compare/{stop}...{tip}?per_page=1"))?;
-                    let base = comparison["merge_base_commit"]["sha"]
-                        .as_str()
-                        .ok_or("missing merge base")?;
-                    let ahead = comparison["ahead_by"]
-                        .as_u64()
-                        .ok_or("invalid comparison depth")?;
-                    Some(
-                        fetch_depth(base.as_bytes(), stop.as_bytes(), ahead)
-                            .ok_or("invalid protected dev comparison")?,
-                    )
-                }
-            };
-            let history = Scratch::named(&self.temp, "compiler-pin-first-parents")?;
-            self.git(
-                Command::new("git")
-                    .args(["init", "--bare", "--quiet"])
-                    .arg(&history.0),
-                30,
-            )?;
-            let mut fetch = Command::new("git");
-            fetch.arg("-C").arg(&history.0).args([
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--filter=tree:0",
-            ]);
-            if let Some(n) = depth {
-                fetch.arg(format!("--depth={n}"));
-            }
-            fetch
-                .arg(format!("{}/{}.git", self.server_url, self.repository))
-                .arg(tip);
-            self.git(&mut fetch, 300)?;
-            let bytes = self.git(
-                Command::new("git").arg("-C").arg(&history.0).args([
-                    "rev-list",
-                    "--first-parent",
-                    tip,
-                ]),
-                60,
-            )?;
-            let rows: Vec<_> = std::str::from_utf8(&bytes)?
-                .lines()
-                .map(str::as_bytes)
-                .collect();
-            let range = history_prefix(&rows, tip.as_bytes(), marker.map(str::as_bytes))
-                .ok_or("missing tip or marker in protected dev first-parent history")?;
-            range
-                .iter()
-                .map(|row| {
-                    if !commit_id(row) {
-                        return Err("invalid protected dev first parent".into());
-                    }
-                    Ok(std::str::from_utf8(row)?.to_owned())
-                })
-                .collect()
+            super::history(&mut Session { client: self }, tip, marker)
         }
     }
 
@@ -1583,6 +1842,63 @@ pub(crate) mod runtime {
                 "runner interrupted"
             );
             assert_eq!(*calls.lock().unwrap(), 2);
+        }
+        #[test]
+        fn history_refuses_bad_ids_before_any_read_and_reports_comparison_fields_in_order() {
+            let client = mock(Path::new("."), |_, _, _| panic!("unexpected observation"));
+            for (tip, marker) in [("bad", Some("bad")), (TIP, Some("bad")), ("bad", None)] {
+                assert_eq!(
+                    client.history(tip, marker).unwrap_err().to_string(),
+                    "invalid protected dev revision"
+                );
+            }
+            for (body, msg) in [
+                (json!({}), "missing merge base"),
+                (
+                    json!({"merge_base_commit":{"sha":TIP}}),
+                    "invalid comparison depth",
+                ),
+                (
+                    json!({"merge_base_commit":{"sha":TIP},"ahead_by":2}),
+                    "invalid protected dev comparison",
+                ),
+            ] {
+                let client = mock(Path::new("."), move |program, _, timeout| {
+                    assert_eq!((program, timeout), ("gh", 120));
+                    Ok(output(0, format!("HTTP/2 200\n\n{body}"), ""))
+                });
+                assert_eq!(
+                    client.history(TIP, Some(STOP)).unwrap_err().to_string(),
+                    msg
+                );
+            }
+        }
+        #[test]
+        fn first_parent_validation_excludes_the_marker_and_later_rows() -> PinResult<()> {
+            let dir = Scratch::named(&std::env::temp_dir(), "pin-exclude")?;
+            let client = mock(&dir.0, |program, args, timeout| {
+                Ok(match (program, args.as_slice(), timeout) {
+                    ("gh", _, 120) => output(
+                        0,
+                        format!(
+                            "HTTP/2 200\n\n{}",
+                            json!({"merge_base_commit":{"sha":STOP},"ahead_by":1})
+                        ),
+                        "",
+                    ),
+                    ("git", ["init", ..], 30) => output(0, "", ""),
+                    ("git", ["-C", _, "fetch", ..], 300) => {
+                        assert!(args.contains(&"--depth=2"));
+                        output(0, "", "")
+                    }
+                    ("git", ["-C", _, "rev-list", "--first-parent", TIP], 60) => {
+                        output(0, format!("{TIP}\r\n{STOP}\nbad\n"), "")
+                    }
+                    _ => panic!("unexpected request {args:?}"),
+                })
+            });
+            assert_eq!(client.history(TIP, Some(STOP))?, [TIP]);
+            Ok(())
         }
     }
 }
