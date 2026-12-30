@@ -1771,6 +1771,174 @@ fn unusable_archive<V: History>(unusable: &Owners, name: &String, sha: &str) -> 
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn has_builds<V:History>(field:&V)->bool{
+    match field.list(){Some(a)=>a.len()>0,None=>false}
+}
+
+spec fn candidate<V:History>(unusable:Ownership,name:Name,row:&V,modules:&Documents<V>)
+    ->InputResult<V,Option<Name>>
+{
+    match V::read(modules,name){
+        None=>Err(V::diagnostic("missing compiler module"@)),
+        Some(m)=>match row.at("sha256"@).as_name(){
+            None=>Err(V::diagnostic("missing sha256"@)),
+            Some(sha)=>if (unusable.contains_key(name) && unusable[name]==sha@)
+                || has_builds(m.at("extra_builds"@)) || has_builds(m.at("shared_builds"@))
+                || m.at("plugin_input"@).shape()==JsonShape::Bool(true) { Ok(None) }
+                else {match location(row){Err(e)=>Err(e),Ok(key)=>Ok(Some(key))}},
+        }
+    }
+}
+
+spec fn fallbacks<V:History>(base:&V,prior:&Documents<V>,modules:&Documents<V>,unusable:Ownership,
+    names:Seq<&String>,rows:Map<Name,V>,owners:Ownership)->InputResult<V,(Map<Name,V>,Ownership)>
+    decreases names.len()
+{
+    if names.len()==0 {Ok((rows,owners))}
+    else {
+        let name=names[0]@;
+        match previous_row(base,prior,name){
+            Some(row) if !owners.contains_key(name)=>match candidate(unusable,name,row,modules){
+                Err(e)=>Err(e),
+                Ok(Some(key))=>fallbacks(base,prior,modules,unusable,names.drop_first(),
+                    rows.insert(key,*row),owners.insert(name,key)),
+                Ok(None)=>fallbacks(base,prior,modules,unusable,names.drop_first(),rows,owners),
+            },
+            _=>fallbacks(base,prior,modules,unusable,names.drop_first(),rows,owners),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(b=>ensures b==has_builds(field)))]
+fn builds<V: History>(field: &V) -> bool {
+    match field.array() {
+        Some(items) => !items.is_empty(),
+        None => false,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    candidate(unusable.deep_view(),name@,row,modules)==match out {
+        Err(e)=>Err(e),Ok(Some(key))=>Ok(Some(key@)),Ok(None)=>Ok(None),
+    },
+))]
+fn fallback_key<V: History>(
+    unusable: &Owners,
+    name: &String,
+    row: &V,
+    modules: &Documents<V>,
+) -> InputResult<V, Option<String>> {
+    let Some(m) = V::row(modules, name) else { return Err(V::problem("missing compiler module")) };
+    let Some(sha) = row.text_field("sha256") else { return Err(V::problem("missing sha256")) };
+    if fallback(
+        unusable_archive::<V>(unusable, name, sha),
+        builds(m.get_field("extra_builds")),
+        builds(m.get_field("shared_builds")),
+        matches!(m.get_field("plugin_input").json_shape(), JsonShape::Bool(true)),
+    ) {
+        Ok(Some(archive_key(row)?))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (if base.shape()==JsonShape::Null || !base.at("mathlib"@).equal_json(plan.at("mathlib"@)) {
+        Ok((V::documents(old(rows)),old(owners).deep_view()))
+    } else {
+        fallbacks(base,prior,modules,unusable.deep_view(),V::Ops::ordered(cold),
+            V::documents(old(rows)),old(owners).deep_view())
+    })==match out{Err(e)=>Err(e),Ok(())=>Ok((V::documents(final(rows)),final(owners).deep_view()))},
+))]
+fn seed_cold<V: History>(
+    plan: &V,
+    base: &V,
+    prior: &Documents<V>,
+    modules: &Documents<V>,
+    unusable: &Owners,
+    cold: &Names,
+    rows: &mut Documents<V>,
+    owners: &mut Owners,
+) -> InputResult<V, ()> {
+    if matches!(base.json_shape(), JsonShape::Null)
+        || !base.get_field("mathlib").same(plan.get_field("mathlib"))
+    {
+        return Ok(());
+    }
+    let mut it = V::Ops::keys(cold);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            base.shape()!=JsonShape::Null,
+            base.at("mathlib"@).equal_json(plan.at("mathlib"@)),
+            fallbacks(base,prior,modules,unusable.deep_view(),it.remaining(),V::documents(rows),owners.deep_view())==
+            fallbacks(base,prior,modules,unusable.deep_view(),V::Ops::ordered(cold),
+                V::documents(old(rows)),old(owners).deep_view()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some(name) = it.next() else { return Ok(()) };
+        if V::owner(owners, name).is_some() {
+            continue;
+        }
+        let Some(row) = previous(base, prior, name) else { continue };
+        let Some(key) = fallback_key(unusable, name, row, modules)? else { continue };
+        V::Ops::save_identity(owners, name, key.clone());
+        V::put(rows, &key, row.copy_row());
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn retained<V:ImportRows>(shards:Seq<(String,V)>,cold:Set<Name>,owners:Ownership,
+    kept:Map<Name,V>)->InputResult<V,Map<Name,V>>
+    decreases shards.len()
+{
+    if shards.len()==0 {Ok(kept)}
+    else {
+        let (name,row)=shards[0];
+        match location(&row){
+            Err(e)=>Err(e),
+            Ok(key)=>match row.at("members"@).member_list(){
+                Err(e)=>Err(e),
+                Ok(names)=>{
+                    let next=if reusable(key,names@,cold,owners){kept.insert(name@,row)}else{kept};
+                    retained(shards.drop_first(),cold,owners,next)
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    retained(V::raw(&inherited),cold.deep_view(),owners.deep_view(),Map::empty())==
+        match out{Err(e)=>Err(e),Ok(kept)=>Ok(V::documents(&kept))},
+))]
+fn retain_shards<V: ImportRows>(
+    inherited: Documents<V>,
+    cold: &Names,
+    owners: &Owners,
+) -> InputResult<V, Documents<V>> {
+    let mut kept = V::blank();
+    let mut it = <V as Archive>::entries(inherited);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant retained(V::remaining(&it),cold.deep_view(),owners.deep_view(),V::documents(&kept))==
+            retained(V::raw(&inherited),cold.deep_view(),owners.deep_view(),Map::empty()),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((group, row)) = V::next(&mut it) else { return Ok(kept) };
+        let key = archive_key(&row)?;
+        let members = row.get_field("members").member_names()?;
+        if keep_shard::<V>(&key, &members, cold, owners) {
+            V::put(&mut kept, &group, row);
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -1966,7 +2134,7 @@ pub mod runtime {
         validate_base(&base, "compiler")?;
         let targets: Rows = serde_json::from_value(plan["targets"].clone())?;
         let (graph, basis, foundation) = dependencies(&targets, &modules)?;
-        let mut inherited: Rows = serde_json::from_value(plan["inherited"].clone())?;
+        let inherited: Rows = serde_json::from_value(plan["inherited"].clone())?;
         let mut catalogs = Catalogs::default();
         let prior = if base.is_null() {
             Rows::new()
@@ -1986,32 +2154,8 @@ pub mod runtime {
             (cold_records(&graph, records)?, unusable)
         };
         invalidate::<Graph>(&graph, &mut cold)?;
-        if !base.is_null() && base["mathlib"] == plan["mathlib"] {
-            for name in &cold {
-                if owners.contains_key(name) {
-                    continue;
-                }
-                let Some(row) = previous(&base, &prior, name) else { continue };
-                let m = &modules[name];
-                if fallback(
-                    unusable_archive::<Value>(&unusable, name, field(row, "sha256")?),
-                    m["extra_builds"].as_array().is_some_and(|a| !a.is_empty()),
-                    m["shared_builds"].as_array().is_some_and(|a| !a.is_empty()),
-                    m["plugin_input"] == true,
-                ) {
-                    let key = address(row)?;
-                    owners.insert(name.clone(), key.clone());
-                    rows.insert(key, row.clone());
-                }
-            }
-        }
-        for (name, row) in std::mem::take(&mut inherited) {
-            let key = address(&row)?;
-            let members: Vec<String> = serde_json::from_value(row["members"].clone())?;
-            if keep_shard::<Value>(&key, &members, &cold, &owners) {
-                inherited.insert(name, row);
-            }
-        }
+        seed_cold(&plan, &base, &prior, &modules, &unusable, &cold, &mut rows, &mut owners)?;
+        let inherited = retain_shards(inherited, &cold, &owners)?;
         plan["inherited"] = json!(inherited);
         Ok(
             json!({"plan":plan,"seeds":{"owners":owners,"rows":rows},"cold":cold,
@@ -2736,6 +2880,135 @@ pub mod runtime {
             cold_records(&graph, records)?,
             Names::from(["B", "C", "D", "E"].map(String::from))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_preserves_existing_owners_and_reuses_only_a_different_digest() -> Result<()> {
+        let plan = json!({"mathlib":{"rev":"m"}});
+        let base = json!({"mathlib":{"rev":"m"},"targets":{"A":{"shard":"absent_sha"},"B":{"shard":"other"},"C":{"shard":"same"}}});
+        let prior: Rows = serde_json::from_value(
+            json!({"absent_sha":{},"other":{"sha256":"new","asset":"tar","version":"v"},"same":{"sha256":"bad"}}),
+        )?;
+        let modules: Rows = serde_json::from_value(json!({"B":{},"C":{}}))?;
+        let bad: Owners = serde_json::from_value(json!({"B":"bad","C":"bad"}))?;
+        let names = Names::from(["A", "B", "C", "D"].map(String::from));
+        let mut owners: Owners = serde_json::from_value(json!({"A":"inherited"}))?;
+        let mut rows = Rows::from([("inherited".to_string(), json!("old"))]);
+        seed_cold(
+            &plan,
+            &base,
+            &prior,
+            &modules,
+            &bad,
+            &names,
+            &mut rows,
+            &mut owners,
+        )?;
+        assert_eq!(json!(owners), json!({"A":"inherited","B":"v/tar"}));
+        assert_eq!(
+            json!(rows),
+            json!({"inherited":"old","v/tar":prior["other"]})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_rejects_backend_and_plugin_inputs_before_checking_address() -> Result<()> {
+        let name = "A".to_string();
+        for m in [
+            json!({"extra_builds":[null]}),
+            json!({"shared_builds":["A"]}),
+            json!({"plugin_input":true}),
+        ] {
+            let modules = Rows::from([(name.clone(), m)]);
+            assert_eq!(
+                fallback_key(&Owners::new(), &name, &json!({"sha256":"ok"}), &modules)?,
+                None
+            );
+            assert_eq!(
+                fallback_key(&Owners::new(), &name, &json!({}), &modules)
+                    .unwrap_err()
+                    .to_string(),
+                "missing sha256"
+            );
+        }
+        let modules = Rows::from([(
+            name.clone(),
+            json!({"extra_builds":[],"shared_builds":true,"plugin_input":1}),
+        )]);
+        let prior = json!({"sha256":"ok","version":"v","asset":"x"});
+        assert_eq!(
+            fallback_key(&Owners::new(), &name, &prior, &modules)?.as_deref(),
+            Some("v/x")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_compares_mathlib_and_reports_the_first_eligible_error() -> Result<()> {
+        let base = json!({"targets":{"A":{"shard":"a"},"B":{"shard":"b"}}});
+        let prior: Rows = serde_json::from_value(json!({"a":{"sha256":"ok","version":"v"},"b":{}}))?;
+        let modules: Rows = serde_json::from_value(json!({"A":{},"B":{}}))?;
+        let names = Names::from(["B", "A"].map(String::from));
+        let mut owners = Owners::new();
+        let mut rows = Rows::new();
+        let mut run = |plan: &Value, b: &Value| {
+            seed_cold(
+                plan,
+                b,
+                &prior,
+                &modules,
+                &Owners::new(),
+                &names,
+                &mut rows,
+                &mut owners,
+            )
+        };
+        run(&json!({"mathlib":"new"}), &base)?;
+        run(&json!({}), &Value::Null)?;
+        assert_eq!(
+            run(&json!({"mathlib":null}), &base)
+                .unwrap_err()
+                .to_string(),
+            "missing asset"
+        );
+        assert!(owners.is_empty() && rows.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn retained_shards_keep_whole_rows_and_remove_partial_or_reassigned_groups() -> Result<()> {
+        let shards: Rows = serde_json::from_value(json!({
+            "cold":{"version":"v","asset":"one","members":["A","B"]},
+            "mixed":{"version":"v","asset":"two","members":["C","D"]},
+            "kept":{"version":"v","asset":"three","members":["E","F"],"metadata":{"n":9}},
+            "missing":{"version":"v","asset":"four","members":["G"]}
+        }))?;
+        let owners: Owners = serde_json::from_value(
+            json!({"A":"v/one","B":"v/one","C":"v/two","D":"new/two","E":"v/three","F":"v/three"}),
+        )?;
+        let expected = Rows::from([("kept".to_owned(), shards["kept"].clone())]);
+        let cold = Names::from(["B".to_owned()]);
+        assert_eq!(retain_shards(shards, &cold, &owners)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_shards_check_address_then_members_even_without_owners() -> Result<()> {
+        let mut shards: Rows =
+            serde_json::from_value(json!({"b":{},"a":{"version":"v","members":false}}))?;
+        let check = |rows: Rows| {
+            retain_shards(rows, &Names::new(), &Owners::new())
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(check(shards.clone()), "missing asset");
+        shards.get_mut("a").unwrap()["asset"] = json!("x");
+        let message = serde_json::from_value::<Vec<String>>(json!(false))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(check(shards), message);
         Ok(())
     }
 }
