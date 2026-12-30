@@ -223,34 +223,150 @@ fn earlier(previous: &str, current: &str) -> bool {
     shorter_or_less(previous.as_bytes(), &bytes[i..bytes.len()])
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+type Text = Seq<char>;
+trait Environment: Sized {
+    spec fn input(&self, key: Text) -> (Self, Option<String>);
+    fn variable(&mut self, key: &str) -> (v: Option<String>)
+        ensures (*final(self), v) == old(self).input(key@);
+}
+
+spec fn read<I: Environment>(io: I, key: Text) -> (I, Text) {
+    let (next, value) = io.input(key);
+    (next, match value { Some(v) => v@, None => Seq::empty() })
+}
+
+spec fn manual_view<I: Environment>(io: I, branch: Text) -> (I, bool) {
+    let (a, reference) = read(io, "STRATALINT_CACHE_SOURCE_REF"@);
+    let (b, source) = read(a, "STRATALINT_CACHE_SOURCE_COMMIT"@);
+    let (c, event) = read(b, "GITHUB_EVENT_NAME"@);
+    if event != "workflow_dispatch"@ { (c, false) }
+    else {
+        let (d, valid) = read(c, "STRATALINT_CACHE_SOURCE_VALIDATED"@);
+        if valid != "true"@ || !(reference == "refs/heads/"@ + branch ||
+            ref_pattern(vstd::utf8::encode_utf8(reference), "refs/heads/integration-".spec_bytes(),
+                "".spec_bytes())) { (d, false) }
+        else {
+            let (e, current) = read(d, "GITHUB_REF"@);
+            let bytes = vstd::utf8::encode_utf8(source);
+            let valid_sha = bytes.len() == 40 && (forall|i:int| 0 <= i < 40 ==>
+                (48 <= #[trigger] bytes[i] <= 57 || 97 <= bytes[i] <= 102))
+                && source != "0000000000000000000000000000000000000000"@;
+            if reference != current || !valid_sha { (e, false) }
+            else {
+                let (f, checkout) = read(e, "STRATALINT_CACHE_CHECKED_OUT_SHA"@);
+                (f, checkout == source)
+            }
+        }
+    }
+}
+
+spec fn admission<I: Environment>(io: I, branch: Text) -> (I, Text, Text, bool, bool) {
+    let (a, reference) = read(io, "GITHUB_REF"@);
+    let (b, scenario) = read(a, "STRATALINT_SHARD_VERIFICATION"@);
+    let (c, manual) = manual_view(b, branch);
+    let (d, dispatch) = if manual {
+        let (x, workflow) = read(c, "GITHUB_WORKFLOW_REF"@);
+        let (y, repo) = read(x, "GITHUB_REPOSITORY"@);
+        (y, workflow == repo + "/.github/workflows/ci-publication-verify.yml@"@ + reference)
+    } else { (c, false) };
+    let (e, protected) = read(d, "GITHUB_REF_PROTECTED"@);
+    let (f, writes) = read(e, "STRATALINT_CACHE_WRITES"@);
+    let (g, event) = read(f, "GITHUB_EVENT_NAME"@);
+    let integration = ref_pattern(vstd::utf8::encode_utf8(reference),
+        "refs/heads/integration-ci-".spec_bytes(), "-tests".spec_bytes());
+    (g, reference, scenario, manual, protected == "true"@ && integration
+        && (scenario == "release-none"@ || scenario == "release-partial"@)
+        && writes == "true"@ && (event == "push"@ || dispatch))
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Environment {
+    fn variable(&mut self, key: &str) -> Option<String>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(value => ensures
+    (*final(io), value@) == read(*old(io), key@),
+))]
+fn env<I: Environment>(io: &mut I, key: &str) -> String {
+    match io.variable(key) {
+        Some(value) => value,
+        None => String::new(),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    (*final(io), ok) == manual_view(*old(io), branch@),
+))]
+fn manual<I: Environment>(io: &mut I, branch: &str) -> bool {
+    let reference = env(io, "STRATALINT_CACHE_SOURCE_REF");
+    let source = env(io, "STRATALINT_CACHE_SOURCE_COMMIT");
+    if env(io, "GITHUB_EVENT_NAME").as_str() != "workflow_dispatch"
+        || env(io, "STRATALINT_CACHE_SOURCE_VALIDATED").as_str() != "true"
+    {
+        return false;
+    }
+    let mut installed = String::new();
+    installed.push_str("refs/heads/");
+    installed.push_str(branch);
+    (reference.as_str() == installed.as_str() || branch_suffix(&reference, "refs/heads/integration-", ""))
+        && reference.as_str() == env(io, "GITHUB_REF").as_str()
+        && hex(&source, 40)
+        && source.as_str() != "0000000000000000000000000000000000000000"
+        && source.as_str() == env(io, "STRATALINT_CACHE_CHECKED_OUT_SHA").as_str()
+}
+
+// The event and reference can change between observations. Keep the initial
+// reference for the workflow and owner checks, and re-read the event for push.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io), out.0@, out.1@, out.2, out.3) == admission(*old(io), branch@),
+))]
+fn authorize_run<I: Environment>(io: &mut I, branch: &str) -> (String, String, bool, bool) {
+    let reference = env(io, "GITHUB_REF");
+    let scenario = env(io, "STRATALINT_SHARD_VERIFICATION");
+    let manual = manual(io, branch);
+    let dispatch = if manual {
+        let observed = env(io, "GITHUB_WORKFLOW_REF");
+        let mut expected = env(io, "GITHUB_REPOSITORY");
+        expected.push_str("/.github/workflows/ci-publication-verify.yml@");
+        expected.push_str(&reference);
+        observed.as_str() == expected.as_str()
+    } else {
+        false
+    };
+    let allowed = authorize(
+        env(io, "GITHUB_REF_PROTECTED").as_str() == "true",
+        branch_suffix(&reference, "refs/heads/integration-ci-", "-tests"),
+        scenario.as_str() == "release-none" || scenario.as_str() == "release-partial",
+        env(io, "STRATALINT_CACHE_WRITES").as_str() == "true",
+        env(io, "GITHUB_EVENT_NAME").as_str() == "push",
+        dispatch,
+    );
+    (reference, scenario, manual, allowed)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{authorize, branch_suffix, commit, decimal, earlier, hex, observer, predecessor};
+    use super::{Environment, authorize_run, commit, decimal, earlier, env, hex, observer, predecessor};
     use crate::observer_io::{receive, send};
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::OsString;
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, ExitCode, Stdio};
-    use std::{env, fs::OpenOptions};
+    use std::fs::OpenOptions;
 
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    fn env(name: &str) -> String {
-        env::var(name).unwrap_or_default()
-    }
+    struct Native;
 
-    fn manual() -> bool {
-        let reference = env("STRATALINT_CACHE_SOURCE_REF");
-        let source = env("STRATALINT_CACHE_SOURCE_COMMIT");
-        env("GITHUB_EVENT_NAME") == "workflow_dispatch"
-            && env("STRATALINT_CACHE_SOURCE_VALIDATED") == "true"
-            && (reference == format!("refs/heads/{}", crate::publication_policy::BRANCH)
-                || branch_suffix(&reference, "refs/heads/integration-", ""))
-            && reference == env("GITHUB_REF")
-            && hex(&source, 40)
-            && source != "0".repeat(40)
-            && source == env("STRATALINT_CACHE_CHECKED_OUT_SHA")
+    impl Environment for Native {
+        // verus-boundary d543a4e0a0f540ef534d095bd7749c05d2df6666f63dd89b687ab7700397880e Read a Unicode process variable through std::env and map absent or non-Unicode data to None.
+        fn variable(&mut self, key: &str) -> Option<String> {
+            std::env::var(key).ok()
+        }
     }
 
     fn entries(record: &Value, restoring: bool) -> Result<BTreeMap<String, String>> {
@@ -274,24 +390,9 @@ pub mod runtime {
         writer: &mut impl Write,
         restoring: bool,
     ) -> Result<usize> {
-        let reference = env("GITHUB_REF");
-        let scenario = env("STRATALINT_SHARD_VERIFICATION");
-        let manual = manual();
-        let dispatch = manual
-            && env("GITHUB_WORKFLOW_REF")
-                == format!(
-                    "{}/.github/workflows/ci-publication-verify.yml@{}",
-                    env("GITHUB_REPOSITORY"),
-                    reference
-                );
-        let allowed = authorize(
-            env("GITHUB_REF_PROTECTED") == "true",
-            branch_suffix(&reference, "refs/heads/integration-ci-", "-tests"),
-            matches!(scenario.as_str(), "release-none" | "release-partial"),
-            env("STRATALINT_CACHE_WRITES") == "true",
-            env("GITHUB_EVENT_NAME") == "push",
-            dispatch,
-        );
+        let mut io = Native;
+        let (reference, scenario, manual, allowed) =
+            authorize_run(&mut io, crate::publication_policy::BRANCH);
         if !allowed {
             return Err(
                 "checkpoint artifacts require a protected cold Release verification run".into(),
@@ -300,8 +401,8 @@ pub mod runtime {
         let request = receive(reader)?;
         let identity = &request["binding"];
         let owner = &request["owner"];
-        let run = env("GITHUB_RUN_ID");
-        let attempt = env("GITHUB_RUN_ATTEMPT");
+        let run = env(&mut io, "GITHUB_RUN_ID");
+        let attempt = env(&mut io, "GITHUB_RUN_ATTEMPT");
         if identity["verification"] != json!({"scenario": scenario, "run": run})
             || owner["run"] != run
             || owner["attempt"] != attempt
@@ -383,7 +484,7 @@ pub mod runtime {
     pub fn run(args: &[OsString]) -> ExitCode {
         let result = (|| -> Result<usize> {
             let restoring = args.first().is_some_and(|arg| arg == "checkpoint-restore");
-            let binary = env::current_exe()?;
+            let binary = std::env::current_exe()?;
             let mut child = Command::new("python3")
                 .args(["-I", "-B", "-c", observer()])
                 .arg(binary)
@@ -404,7 +505,7 @@ pub mod runtime {
                 return Err("checkpoint observer failed".into());
             }
             let output = format!("available={count}\n");
-            if let Some(path) = env::var_os("GITHUB_OUTPUT").filter(|path| !path.is_empty()) {
+            if let Some(path) = std::env::var_os("GITHUB_OUTPUT").filter(|path| !path.is_empty()) {
                 OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -426,6 +527,7 @@ pub mod runtime {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use super::super::{branch_suffix, manual};
 
         #[test]
         fn reference_uses_one_nonempty_ascii_segment_between_fixed_parts() {
@@ -468,6 +570,110 @@ pub mod runtime {
                     let expected = (previous.len(), previous) < (trimmed.len(), trimmed);
                     assert_eq!(earlier(previous, current), expected, "{previous} vs {current}");
                 }
+            }
+        }
+
+        struct Inputs<'a>(std::vec::IntoIter<(&'static str, &'a str)>);
+
+        impl Environment for Inputs<'_> {
+            fn variable(&mut self, key: &str) -> Option<String> {
+                let (name, v) = self.0.next().expect("unexpected read");
+                assert_eq!(key, name);
+                (!v.is_empty()).then(|| v.to_owned())
+            }
+        }
+
+        const REF: &str = "refs/heads/integration-ci-a.b/C_9-tests";
+        const SHA: &str = "a123456789b123456789c123456789d123456789";
+        const DISPATCH: &str = "workflow_dispatch";
+
+        #[test]
+        fn manual_source_binds_current_ref_before_reading_the_nonzero_checkout() {
+            for (reference, source, current, checked, expected) in [
+                ("refs/heads/custom", SHA, "refs/heads/custom", Some(SHA), true),
+                ("refs/heads/dev", SHA, "", None, false),
+                ("refs/heads/integration-", SHA, "", None, false),
+                ("refs/heads/integration-β", SHA, "", None, false),
+                (REF, SHA, "refs/heads/custom", None, false),
+                (REF, "", REF, None, false),
+                (REF, "0000000000000000000000000000000000000000", REF, None, false),
+                (REF, "A123456789b123456789c123456789d123456789", REF, None, false),
+                (REF, SHA, REF, Some("other"), false),
+                (REF, SHA, REF, Some(SHA), true),
+            ] {
+                let mut reads = vec![
+                    ("STRATALINT_CACHE_SOURCE_REF", reference),
+                    ("STRATALINT_CACHE_SOURCE_COMMIT", source),
+                    ("GITHUB_EVENT_NAME", DISPATCH),
+                    ("STRATALINT_CACHE_SOURCE_VALIDATED", "true"),
+                ];
+                if !current.is_empty() {
+                    reads.push(("GITHUB_REF", current));
+                }
+                if let Some(value) = checked {
+                    reads.push(("STRATALINT_CACHE_CHECKED_OUT_SHA", value));
+                }
+                let mut inputs = Inputs(reads.into_iter());
+                assert_eq!(manual(&mut inputs, "custom"), expected, "{reference} {source}");
+                assert_eq!(inputs.0.len(), 0);
+            }
+        }
+
+        #[test]
+        fn protected_push_checks_scenario_and_ref_and_uses_the_second_event() {
+            for (reference, scenario, protected, writes, event, allowed) in [
+                (REF, "release-none", "true", "true", "push", true),
+                (REF, "release-partial", "true", "true", "push", true),
+                (REF, "release-full", "true", "true", "push", false),
+                ("refs/heads/integration-ci--tests", "release-none", "true", "true", "push", false),
+                ("refs/heads/integration-ci-a-test", "release-none", "true", "true", "push", false),
+                (REF, "release-none", "", "true", "push", false),
+                (REF, "release-none", "true", "1", "push", false),
+                (REF, "release-none", "true", "true", DISPATCH, false),
+            ] {
+                let mut io = Inputs(vec![
+                    ("GITHUB_REF", reference),
+                    ("STRATALINT_SHARD_VERIFICATION", scenario),
+                    ("STRATALINT_CACHE_SOURCE_REF", ""),
+                    ("STRATALINT_CACHE_SOURCE_COMMIT", ""),
+                    ("GITHUB_EVENT_NAME", "schedule"),
+                    ("GITHUB_REF_PROTECTED", protected),
+                    ("STRATALINT_CACHE_WRITES", writes),
+                    ("GITHUB_EVENT_NAME", event),
+                ].into_iter());
+                assert_eq!(authorize_run(&mut io, "custom"), (reference.into(), scenario.into(), false, allowed));
+                assert_eq!(io.0.len(), 0);
+            }
+        }
+
+        #[test]
+        fn dispatch_checks_workflow_against_the_first_ref_after_source_validation() {
+            let workflow = format!("a/b/.github/workflows/ci-publication-verify.yml@{REF}");
+            for (valid, repo, expected) in [("true", "a/b", true), ("true", "a/c", false), ("no", "", false)] {
+                let mut reads = vec![
+                    ("GITHUB_REF", REF),
+                    ("STRATALINT_SHARD_VERIFICATION", "release-none"),
+                    ("STRATALINT_CACHE_SOURCE_REF", "refs/heads/custom"),
+                    ("STRATALINT_CACHE_SOURCE_COMMIT", SHA),
+                    ("GITHUB_EVENT_NAME", DISPATCH),
+                    ("STRATALINT_CACHE_SOURCE_VALIDATED", valid),
+                ];
+                if valid == "true" {
+                    reads.extend([
+                        ("GITHUB_REF", "refs/heads/custom"),
+                        ("STRATALINT_CACHE_CHECKED_OUT_SHA", SHA),
+                        ("GITHUB_WORKFLOW_REF", workflow.as_str()),
+                        ("GITHUB_REPOSITORY", repo),
+                    ]);
+                }
+                reads.extend([
+                    ("GITHUB_REF_PROTECTED", "true"),
+                    ("STRATALINT_CACHE_WRITES", "true"),
+                    ("GITHUB_EVENT_NAME", DISPATCH),
+                ]);
+                let mut io = Inputs(reads.into_iter());
+                assert_eq!(authorize_run(&mut io, "custom"), (REF.into(), "release-none".into(), valid == "true", expected));
+                assert_eq!(io.0.len(), 0);
             }
         }
     }
