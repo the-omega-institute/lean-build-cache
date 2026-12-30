@@ -2252,60 +2252,340 @@ impl PublicationCli<Value> for PublicationFiles {
     }
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn probe_producer(args: &[OsString]) -> io::Result<ExitCode> {
-    let [directory] = args else {
-        eprintln!("judge-lean-producer: BUNDLE_DIRECTORY is required");
-        return Ok(ExitCode::from(2));
-    };
-    if directory.is_empty() {
-        eprintln!("judge-lean-producer: BUNDLE_DIRECTORY is required");
-        return Ok(ExitCode::from(2));
-    }
-    let directory = Path::new(directory);
-    if !directory.is_dir() {
-        eprintln!("JUDGE_LEAN_PRODUCER fallback reason=bundle-absent");
-        return Ok(ExitCode::SUCCESS);
-    }
-    let directory = directory.canonicalize()?;
-    let dll = directory.join("StrataLint.Lean.dll");
-    let complete = dll.is_file()
-        && directory.join("StrataLint.Lean.deps.json").is_file()
-        && directory
-            .join("StrataLint.Lean.runtimeconfig.json")
-            .is_file();
-    if !complete {
-        eprintln!("JUDGE_LEAN_PRODUCER fallback reason=bundle-incomplete");
-        return Ok(ExitCode::SUCCESS);
-    }
+const PRODUCER_USAGE: &str = "judge-lean-producer: BUNDLE_DIRECTORY is required";
+const PRODUCER_ABSENT: &str = "JUDGE_LEAN_PRODUCER fallback reason=bundle-absent";
+const PRODUCER_INCOMPLETE: &str = "JUDGE_LEAN_PRODUCER fallback reason=bundle-incomplete";
+const PRODUCER_UNUSABLE: &str = "JUDGE_LEAN_PRODUCER fallback reason=bundle-not-runnable";
+const PRODUCER_REUSED: &str = "JUDGE_LEAN_PRODUCER reused";
 
-    // Preserve the ordering of the process's stdout and stderr, as in the shell probe.
-    let (mut output, writer) = io::pipe()?;
-    let child = Command::new("dotnet")
-        .arg(&dll)
-        .stdout(writer.try_clone()?)
-        .stderr(writer)
-        .spawn();
-    let mut message = Vec::new();
-    let mut status = None;
-    if let Ok(mut child) = child {
-        let read = output.read_to_end(&mut message);
-        let exit = child.wait()?;
-        read?;
-        status = exit.code();
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ProducerProbe: Sized {
+    type Arg;
+    type Path;
+    type Error;
+    type Reader;
+    type Writer;
+    type Child;
+    type Sink;
+
+    spec fn blank(arg: Self::Arg) -> bool;
+    spec fn directory(self, arg: Self::Arg) -> (Self, bool);
+    spec fn resolved(self, arg: Self::Arg) -> (Self, Result<Self::Path, Self::Error>);
+    spec fn joined(path: Self::Path, name: Seq<char>) -> Self::Path;
+    spec fn file(self, path: Self::Path) -> (Self, bool);
+    spec fn encoded(path: Self::Path) -> Seq<u8>;
+    fn empty(arg: &Self::Arg) -> (b: bool) ensures b == Self::blank(*arg);
+    fn is_dir(&mut self, arg: &Self::Arg) -> (b: bool)
+        ensures (*final(self), b) == old(self).directory(*arg);
+    fn canonicalize(&mut self, arg: &Self::Arg) -> (r: Result<Self::Path, Self::Error>)
+        ensures (*final(self), r) == old(self).resolved(*arg);
+    fn join(path: &Self::Path, name: &str) -> (v: Self::Path) ensures v == Self::joined(*path, name@);
+    fn is_file(&mut self, path: &Self::Path) -> (b: bool)
+        ensures (*final(self), b) == old(self).file(*path);
+    fn bytes(path: &Self::Path) -> (s: &[u8]) ensures s@ == Self::encoded(*path);
+
+    spec fn opened(self) -> (Self, Result<(Self::Reader, Self::Writer), Self::Error>);
+    spec fn cloned(self, writer: Self::Writer) -> (Self, Result<Self::Writer, Self::Error>);
+    spec fn launched(self, program: Seq<char>, dll: Self::Path, stdout: Self::Writer, stderr: Self::Writer)
+        -> (Self, Result<Self::Child, Self::Error>);
+    spec fn drained(self, reader: Self::Reader) -> (Self, Result<Vec<u8>, Self::Error>);
+    spec fn waited(self, child: Self::Child) -> (Self, Result<Option<i32>, Self::Error>);
+    fn pipe(&mut self) -> (r: Result<(Self::Reader, Self::Writer), Self::Error>)
+        ensures (*final(self), r) == old(self).opened();
+    fn duplicate(&mut self, writer: &Self::Writer) -> (r: Result<Self::Writer, Self::Error>)
+        ensures (*final(self), r) == old(self).cloned(*writer);
+    fn spawn(&mut self, program: &str, dll: &Self::Path, stdout: Self::Writer, stderr: Self::Writer)
+        -> (r: Result<Self::Child, Self::Error>)
+        ensures (*final(self), r) == old(self).launched(program@, *dll, stdout, stderr);
+    fn read(&mut self, reader: &mut Self::Reader) -> (r: Result<Vec<u8>, Self::Error>)
+        ensures (*final(self), r) == old(self).drained(*old(reader));
+    fn wait(&mut self, child: Self::Child) -> (r: Result<Option<i32>, Self::Error>)
+        ensures (*final(self), r) == old(self).waited(child);
+
+    spec fn logged(self, text: Seq<char>) -> Self;
+    spec fn locked(self) -> (Self, Self::Sink);
+    spec fn written(self, sink: Self::Sink, data: Seq<u8>) -> (Self, Self::Sink, Result<(), Self::Error>);
+    fn log(&mut self, text: &str) ensures *final(self) == old(self).logged(text@);
+    fn stdout(&mut self) -> (s: Self::Sink) ensures (*final(self), s) == old(self).locked();
+    fn write(&mut self, sink: &mut Self::Sink, data: &[u8]) -> (r: Result<(), Self::Error>)
+        ensures (*final(self), *final(sink), r) == old(self).written(*old(sink), data@);
+}
+
+spec fn strip_lf(bytes: Seq<u8>) -> Seq<u8>
+    decreases bytes.len()
+{
+    if bytes.len() > 0 && bytes.last() == 10u8 { strip_lf(bytes.drop_last()) } else { bytes }
+}
+
+spec fn execution<P: ProducerProbe>(io: P, dll: P::Path) -> (P, Result<bool, P::Error>) {
+    let (a, pipe) = io.opened();
+    match pipe {
+        Err(e) => (a, Err(e)),
+        Ok((reader, writer)) => match a.cloned(writer) {
+            (b, Err(e)) => (b, Err(e)),
+            (b, Ok(copy)) => match b.launched("dotnet"@, dll, copy, writer) {
+                (c, Err(_)) => (c, Ok(false)),
+                (c, Ok(child)) => {
+                    let (d, read) = c.drained(reader);
+                    let (end, waited) = d.waited(child);
+                    (end, match waited {
+                        Err(e) => Err(e),
+                        Ok(status) => match read {
+                            Err(e) => Err(e),
+                            Ok(msg) => Ok(status == Some(2i32) && strip_lf(msg@) ==
+                                "LEAN_PRODUCER_FAILED expected lean-utility-input, ensure-cache, with-cache-reader or with-cache-writer".spec_bytes()),
+                        },
+                    })
+                },
+            },
+        },
     }
-    while message.last() == Some(&b'\n') {
+}
+
+spec fn probe_reply<P: ProducerProbe>(io: P, dll: P::Path) -> (P, Result<u8, P::Error>) {
+    match execution(io, dll) {
+        (end, Err(e)) => (end, Err(e)),
+        (end, Ok(false)) => (end.logged(PRODUCER_UNUSABLE@), Ok(0u8)),
+        (end, Ok(true)) => {
+            let (a, sink) = end.logged(PRODUCER_REUSED@).locked();
+            match a.written(sink, P::encoded(dll)) {
+                (b, _, Err(e)) => (b, Err(e)),
+                (b, next, Ok(())) => {
+                    let (c, _, line) = b.written(next, "\n".spec_bytes());
+                    (c, match line { Err(e) => Err(e), Ok(()) => Ok(0u8) })
+                },
+            }
+        },
+    }
+}
+
+spec fn checked_bundle<P: ProducerProbe>(io: P, directory: P::Path) -> (P, Result<u8, P::Error>) {
+    let dll = P::joined(directory, "StrataLint.Lean.dll"@);
+    let (a, binary) = io.file(dll);
+    if !binary { (a.logged(PRODUCER_INCOMPLETE@), Ok(0u8)) } else {
+        let (b, deps) = a.file(P::joined(directory, "StrataLint.Lean.deps.json"@));
+        if !deps { (b.logged(PRODUCER_INCOMPLETE@), Ok(0u8)) } else {
+            let (c, config) = b.file(P::joined(directory, "StrataLint.Lean.runtimeconfig.json"@));
+            if !config { (c.logged(PRODUCER_INCOMPLETE@), Ok(0u8)) } else { probe_reply(c, dll) }
+        }
+    }
+}
+
+spec fn producer_result<P: ProducerProbe>(io: P, args: Seq<P::Arg>) -> (P, Result<u8, P::Error>) {
+    if args.len() != 1 || P::blank(args[0]) { (io.logged(PRODUCER_USAGE@), Ok(2u8)) }
+    else {
+        let (a, found) = io.directory(args[0]);
+        if !found { (a.logged(PRODUCER_ABSENT@), Ok(0u8)) }
+        else { match a.resolved(args[0]) {
+            (b, Err(e)) => (b, Err(e)),
+            (b, Ok(dir)) => checked_bundle(b, dir),
+        }}
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == strip_lf(message@)))]
+fn producer_message(mut message: Vec<u8>) -> Vec<u8> {
+    #[cfg(verus_keep_ghost)]
+    let original: Ghost<Seq<u8>> = verus_exec_expr!(Ghost(message@));
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant strip_lf(message@) == strip_lf(original@),
+        decreases message.len(),
+    ))]
+    while !message.is_empty() && message[message.len() - 1] == b'\n' {
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(strip_lf(message@) == strip_lf(message@.drop_last())); }
         message.pop();
     }
-    if policy::runnable_producer(complete, status.unwrap_or(-1), &message) {
-        eprintln!("JUDGE_LEAN_PRODUCER reused");
-        let mut out = io::stdout().lock();
-        out.write_all(dll.as_os_str().as_encoded_bytes())?;
-        out.write_all(b"\n")?;
+    message
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io), out) == execution(*old(io), *dll),
+))]
+fn try_producer<P: ProducerProbe>(
+    io: &mut P,
+    dll: &P::Path,
+) -> std::result::Result<bool, P::Error> {
+    // Clone one writer so stdout and stderr keep their original interleaving.
+    let (mut reader, writer) = io.pipe()?;
+    let stdout = io.duplicate(&writer)?;
+    let Ok(child) = io.spawn("dotnet", dll, stdout, writer) else {
+        return Ok(false);
+    };
+    let read = io.read(&mut reader);
+    let status = io.wait(child)?;
+    let message = producer_message(read?);
+    Ok(policy::runnable_producer(true, status.unwrap_or(-1), &message))
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io), out) == probe_reply(*old(io), *dll),
+))]
+fn report_producer<P: ProducerProbe>(
+    io: &mut P,
+    dll: &P::Path,
+) -> std::result::Result<u8, P::Error> {
+    if try_producer(io, dll)? {
+        io.log(PRODUCER_REUSED);
+        let mut out = io.stdout();
+        io.write(&mut out, P::bytes(dll))?;
+        io.write(&mut out, "\n".as_bytes())?;
     } else {
-        eprintln!("JUDGE_LEAN_PRODUCER fallback reason=bundle-not-runnable");
+        io.log(PRODUCER_UNUSABLE);
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(0)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    (*final(io), out) == producer_result(*old(io), args@),
+))]
+fn probe_producer<P: ProducerProbe>(
+    io: &mut P,
+    args: &[P::Arg],
+) -> std::result::Result<u8, P::Error> {
+    if args.len() != 1 || P::empty(&args[0]) {
+        io.log(PRODUCER_USAGE);
+        return Ok(2);
+    }
+    if !io.is_dir(&args[0]) {
+        io.log(PRODUCER_ABSENT);
+        return Ok(0);
+    }
+    let directory = io.canonicalize(&args[0])?;
+    let dll = P::join(&directory, "StrataLint.Lean.dll");
+    if !io.is_file(&dll)
+        || !io.is_file(&P::join(&directory, "StrataLint.Lean.deps.json"))
+        || !io.is_file(&P::join(&directory, "StrataLint.Lean.runtimeconfig.json"))
+    {
+        io.log(PRODUCER_INCOMPLETE);
+        return Ok(0);
+    }
+    report_producer(io, &dll)
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ProducerProbe {
+    type Arg;
+    type Path;
+    type Error;
+    type Reader;
+    type Writer;
+    type Child;
+    type Sink;
+
+    fn empty(arg: &Self::Arg) -> bool;
+    fn is_dir(&mut self, arg: &Self::Arg) -> bool;
+    fn canonicalize(&mut self, arg: &Self::Arg) -> std::result::Result<Self::Path, Self::Error>;
+    fn join(path: &Self::Path, name: &str) -> Self::Path;
+    fn is_file(&mut self, path: &Self::Path) -> bool;
+    fn bytes(path: &Self::Path) -> &[u8];
+    fn pipe(&mut self) -> std::result::Result<(Self::Reader, Self::Writer), Self::Error>;
+    fn duplicate(&mut self, writer: &Self::Writer) -> std::result::Result<Self::Writer, Self::Error>;
+    fn spawn(
+        &mut self,
+        program: &str,
+        dll: &Self::Path,
+        stdout: Self::Writer,
+        stderr: Self::Writer,
+    ) -> std::result::Result<Self::Child, Self::Error>;
+    fn read(&mut self, reader: &mut Self::Reader) -> std::result::Result<Vec<u8>, Self::Error>;
+    fn wait(&mut self, child: Self::Child) -> std::result::Result<Option<i32>, Self::Error>;
+    fn log(&mut self, text: &str);
+    fn stdout(&mut self) -> Self::Sink;
+    fn write(&mut self, sink: &mut Self::Sink, data: &[u8]) -> std::result::Result<(), Self::Error>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct NativeProbe;
+
+#[cfg(not(verus_keep_ghost))]
+impl ProducerProbe for NativeProbe {
+    type Arg = OsString;
+    type Path = std::path::PathBuf;
+    type Error = io::Error;
+    type Reader = io::PipeReader;
+    type Writer = io::PipeWriter;
+    type Child = std::process::Child;
+    type Sink = io::StdoutLock<'static>;
+
+    // verus-boundary da03e9facb5ae7eff54ae5552336a5022f0140bfc581cab1bb8c3a993e602542 Use the native OsString emptiness observation.
+    fn empty(arg: &OsString) -> bool {
+        arg.is_empty()
+    }
+
+    // verus-boundary cebd6627bc9589e519a7c596e691f8d2dafbbc4452c0f42497dfef1e157d5284 Observe the given OS path with Path::is_dir, including its false result on metadata errors.
+    fn is_dir(&mut self, arg: &OsString) -> bool {
+        Path::new(arg).is_dir()
+    }
+
+    // verus-boundary c3c8128ed26556fcd63e7ae0ccd24182e33c92d23c8985bdd515e41f306b6b68 Return the canonical bundle path or the original filesystem error.
+    fn canonicalize(&mut self, arg: &OsString) -> io::Result<Self::Path> {
+        Path::new(arg).canonicalize()
+    }
+
+    // verus-boundary 10a0cad1c1fc9332e2dc00e18db769113ec2e0074472ceffeb455888010832f9 Join the supplied filename to a native path using PathBuf::join.
+    fn join(path: &Self::Path, name: &str) -> Self::Path {
+        path.join(name)
+    }
+
+    // verus-boundary dd9ed7fa89f38928ed9a78e97a047af4ef9a2f37d7ad5beca272caad904bd9e7 Observe Path::is_file for the given bundle entry.
+    fn is_file(&mut self, path: &Self::Path) -> bool {
+        path.is_file()
+    }
+
+    // verus-boundary 213a552873fd06fc1123bd72ae5c97b178de07da2c617c5a65a7e323246e89d8 Borrow the native encoded path bytes without a Unicode conversion.
+    fn bytes(path: &Self::Path) -> &[u8] {
+        path.as_os_str().as_encoded_bytes()
+    }
+
+    // verus-boundary 21f94da33f33a9c22290344665c7144cb3273ede45bf63ff8b8d519423984f45 Request a single connected pair of native pipe handles.
+    fn pipe(&mut self) -> io::Result<(Self::Reader, Self::Writer)> {
+        io::pipe()
+    }
+
+    // verus-boundary 6d297e24461739979b9d604a2cc6f1177a17eb7e714c401fddef1609c69c5e78 Duplicate the write end of the same OS pipe, preserving the OS error.
+    fn duplicate(&mut self, writer: &Self::Writer) -> io::Result<Self::Writer> {
+        writer.try_clone()
+    }
+
+    // verus-boundary 51850d769ecf85ce95d1dcced0c130d0df726cb86a6d9b8ec569852990996659 Pass the supplied DLL as the sole argument and transfer both supplied descriptors to Command::spawn.
+    fn spawn(
+        &mut self,
+        program: &str,
+        dll: &Self::Path,
+        stdout: Self::Writer,
+        stderr: Self::Writer,
+    ) -> io::Result<Self::Child> {
+        Command::new(program).arg(dll).stdout(stdout).stderr(stderr).spawn()
+    }
+
+    // verus-boundary 976cc1cb28019a8b8e2795b862518fbce13547af6dc225ffabbba60f50dada9b Read the combined pipe into a fresh native byte buffer through EOF, retaining read errors.
+    fn read(&mut self, reader: &mut Self::Reader) -> io::Result<Vec<u8>> {
+        let mut data = Vec::new();
+        reader.read_to_end(&mut data).map(|_| data)
+    }
+
+    // verus-boundary a693524544bd74c01684cb714996fff2564c9ec3c2c858e70cf18b12d6f022a1 Wait for the owned child and observe its optional exit code or the original wait error.
+    fn wait(&mut self, mut child: Self::Child) -> io::Result<Option<i32>> {
+        child.wait().map(|exit| exit.code())
+    }
+
+    // verus-boundary 53fee500c267c412788eb5aebe8a963f7f1b9f27c9bdce07c0592d6291483f2f Write one supplied diagnostic line to stderr.
+    fn log(&mut self, text: &str) {
+        eprintln!("{text}");
+    }
+
+    // verus-boundary 1d15df763263c9ff57f90feb273c63309011298e246be7c12d620a2175ba9521 Lock standard output for both writes of a successful reply.
+    fn stdout(&mut self) -> Self::Sink {
+        io::stdout().lock()
+    }
+
+    // verus-boundary b68d9308fdffd686854b425bbce2c3eab050dc80a70facf4f824e140cf6bea52 Write the supplied bytes on the existing stdout lock, preserving write_all errors.
+    fn write(&mut self, sink: &mut Self::Sink, data: &[u8]) -> io::Result<()> {
+        sink.write_all(data)
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -2749,10 +3029,12 @@ fn main() -> ExitCode {
         return checkpoint::runtime::run(&args);
     }
     if args.first().is_some_and(|arg| arg == "probe-producer") {
-        return probe_producer(&args[1..]).unwrap_or_else(|error| {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        });
+        return probe_producer(&mut NativeProbe, &args[1..])
+            .map(ExitCode::from)
+            .unwrap_or_else(|error| {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            });
     }
     ExitCode::from(finish_publication(
         run(&mut PublicationFiles, &args),
@@ -3008,6 +3290,235 @@ mod tests {
 
     fn refused_with(result: Result<Value>, expected: &str) {
         assert!(matches!(result, Err(Failure::Refused(e)) if e.to_string() == expected));
+    }
+
+    const EXPECTED_PROBE: &[u8] =
+        b"LEAN_PRODUCER_FAILED expected lean-utility-input, ensure-cache, with-cache-reader or with-cache-writer";
+
+    struct ProbeScript {
+        status: Option<i32>,
+        message: Vec<u8>,
+        missing: &'static str,
+        errors: Vec<&'static str>,
+        calls: Vec<String>,
+        output: Vec<u8>,
+    }
+
+    impl ProbeScript {
+        fn ready() -> Self {
+            Self {
+                status: Some(2),
+                message: EXPECTED_PROBE.to_vec(),
+                missing: "",
+                errors: vec![],
+                calls: vec![],
+                output: vec![],
+            }
+        }
+
+        fn directory() -> std::path::PathBuf {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(b"/physical/probe \xff".to_vec()).into()
+        }
+
+        fn step(&mut self, name: &'static str) -> io::Result<()> {
+            self.calls.push(name.into());
+            if self.errors.contains(&name) {
+                return Err(io::Error::other(name));
+            }
+            Ok(())
+        }
+
+        fn probe(&mut self) -> io::Result<u8> {
+            probe_producer(self, &["relative bundle".into()])
+        }
+    }
+
+    impl ProducerProbe for ProbeScript {
+        type Arg = OsString;
+        type Path = std::path::PathBuf;
+        type Error = io::Error;
+        type Reader = u8;
+        type Writer = u8;
+        type Child = u8;
+        type Sink = u8;
+
+        fn empty(arg: &OsString) -> bool {
+            NativeProbe::empty(arg)
+        }
+
+        fn is_dir(&mut self, arg: &OsString) -> bool {
+            assert_eq!(arg, "relative bundle");
+            self.calls.push("directory".into());
+            self.missing != "directory"
+        }
+
+        fn canonicalize(&mut self, arg: &OsString) -> io::Result<Self::Path> {
+            assert_eq!(arg, "relative bundle");
+            self.step("resolve")?;
+            Ok(Self::directory())
+        }
+
+        fn join(path: &Self::Path, name: &str) -> Self::Path {
+            NativeProbe::join(path, name)
+        }
+
+        fn is_file(&mut self, path: &Self::Path) -> bool {
+            assert_eq!(path.parent(), Some(Self::directory().as_path()));
+            let name = path.file_name().unwrap().to_str().unwrap();
+            self.calls.push(name.into());
+            self.missing != name
+        }
+
+        fn bytes(path: &Self::Path) -> &[u8] {
+            NativeProbe::bytes(path)
+        }
+
+        fn pipe(&mut self) -> io::Result<(u8, u8)> {
+            self.step("pipe")?;
+            Ok((1, 2))
+        }
+
+        fn duplicate(&mut self, writer: &u8) -> io::Result<u8> {
+            assert_eq!(*writer, 2);
+            self.step("clone")?;
+            Ok(3)
+        }
+
+        fn spawn(&mut self, program: &str, dll: &Self::Path, out: u8, err: u8) -> io::Result<u8> {
+            assert_eq!(program, "dotnet");
+            assert_eq!(dll, &Self::directory().join("StrataLint.Lean.dll"));
+            assert_eq!((out, err), (3, 2));
+            self.step("spawn")?;
+            Ok(4)
+        }
+
+        fn read(&mut self, reader: &mut u8) -> io::Result<Vec<u8>> {
+            assert_eq!(*reader, 1);
+            self.step("read")?;
+            Ok(self.message.clone())
+        }
+
+        fn wait(&mut self, child: u8) -> io::Result<Option<i32>> {
+            assert_eq!(child, 4);
+            self.step("wait")?;
+            Ok(self.status)
+        }
+
+        fn log(&mut self, text: &str) {
+            self.calls.push(text.into());
+        }
+
+        fn stdout(&mut self) -> u8 {
+            self.calls.push("lock".into());
+            0
+        }
+
+        fn write(&mut self, sink: &mut u8, data: &[u8]) -> io::Result<()> {
+            *sink += 1;
+            self.step(if *sink == 1 { "path" } else { "newline" })?;
+            self.output.extend_from_slice(data);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn producer_probe_checks_arguments_then_canonical_files_in_order() {
+        for args in [vec![], vec!["".into()], vec!["a".into(), "b".into()]] {
+            let mut io = ProbeScript::ready();
+            assert_eq!(probe_producer(&mut io, &args).unwrap(), 2);
+            assert_eq!(io.calls, ["judge-lean-producer: BUNDLE_DIRECTORY is required"]);
+        }
+        let checks = [
+            "directory", "resolve", "StrataLint.Lean.dll", "StrataLint.Lean.deps.json",
+            "StrataLint.Lean.runtimeconfig.json",
+        ];
+        for i in [0, 2, 3, 4] {
+            let mut io = ProbeScript::ready();
+            io.missing = checks[i];
+            assert_eq!(io.probe().unwrap(), 0);
+            let mut expected = checks[..=i].to_vec();
+            expected.push(if i == 0 {
+                "JUDGE_LEAN_PRODUCER fallback reason=bundle-absent"
+            } else {
+                "JUDGE_LEAN_PRODUCER fallback reason=bundle-incomplete"
+            });
+            assert_eq!(io.calls, expected);
+            assert!(io.output.is_empty());
+        }
+    }
+
+    #[test]
+    fn producer_probe_requires_exact_status_and_message_and_only_strips_lf() {
+        for (status, extra) in [
+            (Some(0), ""), (None, ""), (Some(2), "\r\n"), (Some(2), " \n"), (Some(2), "\nextra"),
+        ] {
+            let mut io = ProbeScript::ready();
+            io.status = status;
+            io.message.extend_from_slice(extra.as_bytes());
+            assert_eq!(io.probe().unwrap(), 0);
+            assert_eq!(io.calls[5..], [
+                "pipe", "clone", "spawn", "read", "wait",
+                "JUDGE_LEAN_PRODUCER fallback reason=bundle-not-runnable",
+            ]);
+            assert!(io.output.is_empty());
+        }
+        let mut io = ProbeScript::ready();
+        io.message.extend_from_slice(b"\n\n\n");
+        assert_eq!(io.probe().unwrap(), 0);
+        assert_eq!(io.calls[10], "JUDGE_LEAN_PRODUCER reused");
+        let mut io = ProbeScript::ready();
+        io.errors.push("spawn");
+        assert_eq!(io.probe().unwrap(), 0);
+        assert_eq!(io.calls[5..], [
+            "pipe", "clone", "spawn", "JUDGE_LEAN_PRODUCER fallback reason=bundle-not-runnable",
+        ]);
+        assert!(io.output.is_empty());
+    }
+
+    #[test]
+    fn producer_probe_waits_after_read_failure_and_prefers_wait_errors() {
+        for failure in ["resolve", "pipe", "clone"] {
+            let mut io = ProbeScript::ready();
+            io.errors.push(failure);
+            assert_eq!(io.probe().unwrap_err().to_string(), failure);
+            assert_eq!(io.calls.last().unwrap(), failure);
+        }
+        for (errors, first) in [
+            (vec!["read"], "read"), (vec!["wait"], "wait"), (vec!["read", "wait"], "wait"),
+        ] {
+            let mut io = ProbeScript::ready();
+            io.errors = errors;
+            assert_eq!(io.probe().unwrap_err().to_string(), first);
+            assert_eq!(io.calls[5..], ["pipe", "clone", "spawn", "read", "wait"]);
+            assert!(io.output.is_empty());
+        }
+    }
+
+    #[test]
+    fn producer_probe_writes_the_raw_canonical_path_and_stops_on_output_error() {
+        let path = b"/physical/probe \xff/StrataLint.Lean.dll";
+        for failure in ["path", "newline", ""] {
+            let mut io = ProbeScript::ready();
+            io.errors.push(failure);
+            let result = io.probe();
+            let mut expected = vec!["JUDGE_LEAN_PRODUCER reused", "lock", "path"];
+            if failure != "path" {
+                expected.push("newline");
+            }
+            assert_eq!(io.calls[10..], expected);
+            if failure.is_empty() {
+                assert_eq!(result.unwrap(), 0);
+                assert_eq!(io.output, [path.as_slice(), b"\n"].concat());
+            } else {
+                assert_eq!(result.unwrap_err().to_string(), failure);
+                if failure == "path" {
+                    assert!(io.output.is_empty());
+                } else {
+                    assert_eq!(io.output, path);
+                }
+            }
+        }
     }
 
     #[derive(Default)]
