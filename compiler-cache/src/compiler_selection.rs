@@ -1021,7 +1021,25 @@ fn prepare<'a, V: ArchiveRows>(
         match source(row, modules)? {
             Source::Skip => continue,
             Source::Cached(table) => V::put(&mut records, key, table.copy_row()),
-            Source::Inspect(sha, names) => V::append(&mut pending, sha, (key, row, names)),
+            Source::Inspect(sha, names) => {
+                #[cfg(verus_keep_ghost)]
+                let before: Ghost<Queue<V>> = verus_exec_expr!(Ghost(V::groups(&pending)));
+                V::append(&mut pending, sha, (key, row, names));
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let items=if before@.contains_key(sha@){before@[sha@]}else{Seq::empty()};
+                    assert(V::groups(&pending)[sha@]==items.push((*key,*row,names.deep_view())));
+                    assert(V::groups(&pending)[sha@].len()>0);
+                    assert forall|k: Name| #[trigger] V::groups(&pending).contains_key(k) implies
+                        V::groups(&pending)[k].len()>0 by {
+                        if k!=sha@ {
+                            assert(before@.contains_key(k));
+                            assert(before@[k].len()>0);
+                            assert(V::groups(&pending)[k]==before@[k]);
+                        }
+                    }
+                }
+            }
         }
     }
 }
