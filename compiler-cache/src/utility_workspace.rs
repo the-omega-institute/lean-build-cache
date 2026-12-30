@@ -477,6 +477,84 @@ fn module_index<S: Modules>(files: &Sources) -> ResultOf<S, Index<'_>> {
     }
 }
 
+type Roots<'a> = BTreeSet<&'a str>;
+#[cfg(not(verus_keep_ghost))]
+type Targets<'a, 'b> = std::collections::btree_set::Iter<'b, &'a str>;
+#[cfg(verus_keep_ghost)]
+verus! {
+struct Targets<'a,'b>{rows:Ghost<Seq<&'b &'a str>>}
+spec fn canonical(n:Text)->Text{
+    Seq::new(n.len(),|i:int| if n[i]=='.'{'/'}else{n[i]})+".lean"@
+}
+trait Target:Modules{
+    spec fn todo(it:&Targets<'_,'_>)->Seq<Text>;
+    fn targets<'a,'b>(roots:&'b Roots<'a>)->(it:Targets<'a,'b>)
+        ensures Self::todo(&it)==Self::ordered(roots.deep_view()),Self::todo(&it).to_set()==roots.deep_view(),Self::todo(&it).no_duplicates();
+    fn next_target<'a,'b>(it:&mut Targets<'a,'b>)->(out:Option<&'a str>) ensures match out{
+        None=>Self::todo(old(it)).len()==0,
+        Some(n)=>Self::todo(old(it)).len()>0 && n@==Self::todo(old(it))[0] && Self::todo(final(it))==Self::todo(old(it)).drop_first(),
+    };
+    fn find<'a>(paths:&Index<'a>,n:&str)->(r:Option<&'a String>) ensures match r{
+        Some(p)=>paths.deep_view().contains_key(n@) && paths.deep_view()[n@]==p@,
+        None=>!paths.deep_view().contains_key(n@),
+    };
+    spec fn absent(name:Text)->Self::Fault;
+    fn missing_target(name:&str)->(e:Self::Fault) ensures e==Self::absent(name@);
+    fn path(name:&str)->(r:String) ensures r@==canonical(name@);
+}
+spec fn queued<S:Target>(map:Table,todo:Seq<Text>,prior:Seq<Text>)->ResultOf<S,Seq<Text>>
+    decreases todo.len()
+{
+    if todo.len()==0{Ok(prior)}
+    else{
+        let key=todo[0];
+        if !map.contains_key(key){Err(S::absent(key))}
+        else if map[key]!=canonical(key){Err(S::failure("invalid target"@))}
+        else{queued::<S>(map,todo.drop_first(),prior.push(key))}
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Target: Modules {
+    fn targets<'a, 'b>(roots: &'b Roots<'a>) -> Targets<'a, 'b>;
+    fn next_target<'a, 'b>(it: &mut Targets<'a, 'b>) -> Option<&'a str>;
+    fn find<'a>(paths: &Index<'a>, n: &str) -> Option<&'a String>;
+    fn missing_target(name: &str) -> Self::Fault;
+    fn path(name: &str) -> String;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    queued::<S>(paths.deep_view(),S::ordered(roots.deep_view()),Seq::empty())==match out{Err(e)=>Err(e),Ok(names)=>Ok(names.deep_view())},
+    out matches Ok(names) ==> names.deep_view().to_set().subset_of(paths.deep_view().dom()),
+))]
+fn queue<S: Target>(paths: &Index<'_>, roots: &Roots<'_>) -> ResultOf<S, Vec<String>> {
+    let mut pending = Vec::new();
+    let mut it = S::targets(roots);
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(pending.deep_view()==Seq::<Text>::empty());}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            queued::<S>(paths.deep_view(),S::ordered(roots.deep_view()),Seq::empty())==queued::<S>(paths.deep_view(),S::todo(&it),pending.deep_view()),
+            pending.deep_view().to_set().subset_of(paths.deep_view().dom()),
+        decreases S::todo(&it).len(),
+    ))]
+    loop {
+        let Some(name) = S::next_target(&mut it) else {
+            return Ok(pending);
+        };
+        let Some(path) = S::find(paths, name) else {
+            return Err(S::missing_target(name));
+        };
+        if path.as_str() != S::path(name).as_str() {
+            return Err(S::error("invalid target"));
+        }
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<Seq<Text>> = verus_exec_expr!(Ghost(pending.deep_view()));
+        pending.push(name.to_owned());
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(pending.deep_view(),prior@.push(name@));prior@.lemma_push_to_set_commute(name@);}
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -612,6 +690,28 @@ pub mod runtime {
             paths.insert(key, p).is_some()
         }
     }
+    impl Target for Native {
+        // verus-boundary dde583143aa399b8a8ce9e13572f20d4ab0edca4b1ae18798ff9a08b044efb16 Iterate distinct borrowed targets in the original sorted set order.
+        fn targets<'a, 'b>(roots: &'b Roots<'a>) -> Targets<'a, 'b> {
+            roots.iter()
+        }
+        // verus-boundary 7b5924eb4f7901fd36f5e97a52864cd23d0a7d4e689083b07a21555678196297 Copy the next borrowed target without allocation.
+        fn next_target<'a, 'b>(it: &mut Targets<'a, 'b>) -> Option<&'a str> {
+            it.next().copied()
+        }
+        // verus-boundary 78bd19c49d4244ad43c2ee3d0cede16502278acb6e99c47ff29252b5cac73700 Use the native module map to recover the original path key.
+        fn find<'a>(paths: &Index<'a>, n: &str) -> Option<&'a String> {
+            paths.get(n).copied()
+        }
+        // verus-boundary 62a13e7e8d6a12022010ceaa00b621fe29f19fe6b02b1f33e0b2dad5b902a23d Format the original missing-target diagnostic.
+        fn missing_target(name: &str) -> Self::Fault {
+            format!("missing target {name}").into()
+        }
+        // verus-boundary 02c019c090e29f9bc215ea25e3ee31c1173bb15e9e2e2420f2c3ec4ba13d99ee Replace dots by slashes and append the case-sensitive extension.
+        fn path(name: &str) -> String {
+            format!("{}.lean", name.replace('.', "/"))
+        }
+    }
     pub(crate) fn workspace(args: &[OsString]) -> Result<Value> {
         let targets = match args {
             [] => return read(capture(&mut Native, false)?),
@@ -624,16 +724,7 @@ pub mod runtime {
         }
         let mut files = capture(&mut Native, true)?;
         let paths = module_index::<Native>(&files)?;
-        let mut pending = Vec::new();
-        for &name in &roots {
-            let path = paths
-                .get(name)
-                .ok_or_else(|| format!("missing target {name}"))?;
-            if **path != format!("{}.lean", name.replace('.', "/")) {
-                return Err("invalid target".into());
-            }
-            pending.push(name.to_owned());
-        }
+        let mut pending = queue::<Native>(&paths, &roots)?;
         let mut seen = BTreeSet::new();
         while let Some(name) = pending.pop() {
             if !seen.insert(name.clone()) {
@@ -1090,6 +1181,45 @@ pub mod runtime {
                     error
                 );
             }
+        }
+        impl Target for Mock {
+            fn targets<'a, 'b>(roots: &'b Roots<'a>) -> Targets<'a, 'b> {
+                Native::targets(roots)
+            }
+            fn next_target<'a, 'b>(it: &mut Targets<'a, 'b>) -> Option<&'a str> {
+                Native::next_target(it)
+            }
+            fn find<'a>(paths: &Index<'a>, n: &str) -> Option<&'a String> {
+                Native::find(paths, n)
+            }
+            fn missing_target(name: &str) -> Self::Fault {
+                Native::missing_target(name)
+            }
+            fn path(name: &str) -> String {
+                Native::path(name)
+            }
+        }
+        #[test]
+        fn queue_checks_round_trip_spelling_before_later_missing_targets() {
+            let files = table(&["D5/A.B.lean"]);
+            let paths = module_index::<Mock>(&files).unwrap();
+            let roots = Roots::from(["Z", "D5.A.B"]);
+            assert_eq!(
+                queue::<Mock>(&paths, &roots).unwrap_err().to_string(),
+                "invalid target"
+            );
+            let roots = Roots::from(["D5.A.B", "A"]);
+            assert_eq!(
+                queue::<Mock>(&paths, &roots).unwrap_err().to_string(),
+                "missing target A"
+            );
+        }
+        #[test]
+        fn queue_deduplicates_requested_roots_and_preserves_the_sorted_stack() {
+            let files = table(&["D5/A.lean", "Reg/Mod.lean"]);
+            let paths = module_index::<Mock>(&files).unwrap();
+            let roots = Roots::from(["Reg.Mod", "D5.A", "Reg.Mod"]);
+            assert_eq!(queue::<Mock>(&paths, &roots).unwrap(), ["D5.A", "Reg.Mod"]);
         }
     }
 }
