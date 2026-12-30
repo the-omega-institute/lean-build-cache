@@ -1149,12 +1149,156 @@ impl<T: Slot> Listing<T> {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Scan:Sized {
+type Error;
+type Row:Slot<Error=Self::Error>;
+fn marker(&mut self,report:bool)->(r:Result<Option<String>,Self::Error>) ensures (*final(self),r)==old(self).boundary(report);
+fn tags(&mut self)->(r:Result<Tags<Self::Row>,Self::Error>) ensures (*final(self),r)==old(self).refs();
+fn history(&mut self,tip:&str,marker:Option<&str>)->(r:Result<Vec<String>,Self::Error>) ensures (*final(self),r)==old(self).first_parents(tip@,label(marker));
+fn skip(rows:Vec<String>,n:usize)->(r:Vec<String>) ensures r@==if n>=rows.len(){Seq::empty()}else{rows@.skip(n as int)};
+fn retain(rows:&mut Vec<String>,tags:&Tags<Self::Row>) ensures final(rows)@==old(rows)@.filter(|s:String|Self::Row::entries(tags).contains_key(s@));
+spec fn boundary(self,report:bool)->(Self,Result<Option<String>,Self::Error>);
+spec fn refs(self)->(Self,Result<Tags<Self::Row>,Self::Error>);
+spec fn first_parents(self,tip:Seq<char>,marker:Option<Seq<char>>)->(Self,Result<Vec<String>,Self::Error>);
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Scan: Sized {
+    type Error;
+    type Row: Slot<Error = Self::Error>;
+    fn marker(&mut self, report: bool) -> Result<Option<String>, Self::Error>;
+    fn tags(&mut self) -> Result<Tags<Self::Row>, Self::Error>;
+    fn history(&mut self, tip: &str, marker: Option<&str>) -> Result<Vec<String>, Self::Error>;
+    fn skip(rows: Vec<String>, n: usize) -> Vec<String>;
+    fn retain(rows: &mut Vec<String>, tags: &Tags<Self::Row>);
+}
+
+const BAD_TIP: &str = "invalid protected dev tip";
+struct Opening<T> {
+    marker: Option<String>,
+    current: Listing<T>,
+    recent: Vec<String>,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+type HistoryResult<S>=Result<Seq<String>,<S as Scan>::Error>;
+type Initial<S>=Result<(Option<String>,Tags<<S as Scan>::Row>,Seq<String>),<S as Scan>::Error>;
+spec fn label(m:Option<&str>)->Option<Seq<char>>{match m{None=>None,Some(id)=>Some(id@)}}
+spec fn history_result<E>(r:Result<Vec<String>,E>)->Result<Seq<String>,E>{
+    match r{Err(e)=>Err(e),Ok(rows)=>Ok(rows@)}
+}
+spec fn first_scan<S:Scan>(s:S,tip:&str)->(S,Initial<S>){
+    if !full_id(tip.spec_bytes()){(s,Err(S::Row::problem(BAD_TIP@)))}
+    else{
+        let (s,m)=s.boundary(false);
+        match m{Err(e)=>(s,Err(e)),Ok(marker)=>{
+            let (s,t)=s.refs();
+            match t{Err(e)=>(s,Err(e)),Ok(tags)=>{
+                if S::Row::entries(&tags).dom().len()==0{(s,Ok((marker,tags,Seq::empty())))}
+                else{
+                    let (s,h)=s.first_parents(tip@,mark(marker));
+                    (s,match h{Err(e)=>Err(e),
+                        Ok(rows)=>Ok((marker,tags,match marker{Some(id)=>rows@.push(id),None=>rows@}))})
+                }
+            }}
+        }}
+    }
+}
+spec fn before_marker<S:Scan>(s:S,marker:Option<&str>,left:usize)->(S,HistoryResult<S>){
+    match marker{
+        Some(id) if left>0=>{
+            let (s,h)=s.first_parents(id@,None);
+            (s,match h{Err(e)=>Err(e),Ok(v)=>Ok(if v.len()<=1{Seq::empty()}else{v@.skip(1)})})
+        },
+        _=>(s,Ok(Seq::empty()))
+    }
+}
+spec fn refreshed<S:Scan>(s:S,current:Listing<S::Row>,tip:Seq<char>,published:Option<Seq<char>>)
+    ->(S,Listing<S::Row>,HistoryResult<S>){
+    let (s,t)=s.refs();
+    match t{Err(e)=>(s,current,Err(e)),Ok(tags)=>{
+        let m=S::Row::entries(&tags);
+        if m.dom().len()==0{(s,current,Ok(Seq::empty()))}else{
+            let (s,h)=s.first_parents(tip,published);
+            match h{Err(e)=>(s,current,Err(e)),Ok(v)=>(
+                s,Listing{tags,remaining:m.dom().len() as usize},
+                Ok(v@.filter(|id:String|m.contains_key(id@)))
+            )}
+        }
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    label(r)==mark(*m),
+))]
+fn borrowed(m: &Option<String>) -> Option<&str> {
+    match m {
+        None => None,
+        Some(id) => Some(id.as_str()),
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    first_scan(*old(s),tip)==(*final(s),match r{Err(e)=>Err(e),Ok(x)=>Ok((x.marker,x.current.tags,x.recent@))}),
+    r matches Ok(x) ==> counted(x.current) && x.current.remaining==S::Row::entries(&x.current.tags).dom().len(),
+))]
+fn opening<S: Scan>(s: &mut S, tip: &str) -> Result<Opening<S::Row>, S::Error> {
+    if !crate::publication_policy::commit_id(tip.as_bytes()) {
+        return Err(S::Row::failure(BAD_TIP));
+    }
+    let marker = s.marker(false)?;
+    let current = listing(s.tags()?);
+    let mut recent = Vec::new();
+    if current.remaining != 0 {
+        recent = s.history(tip, borrowed(&marker))?;
+        if let Some(id) = &marker {
+            recent.push(id.clone());
+        }
+    }
+    Ok(Opening {
+        marker,
+        current,
+        recent,
+    })
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    before_marker(*old(s),marker,left)==(*final(s),history_result(r)),
+))]
+fn older<S: Scan>(s: &mut S, marker: Option<&str>, left: usize) -> Result<Vec<String>, S::Error> {
+    if let Some(boundary) = marker {
+        if left != 0 {
+            return Ok(S::skip(s.history(boundary, None)?, 1));
+        }
+    }
+    Ok(Vec::new())
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires counted(*old(current)),
+    ensures counted(*final(current)),
+        refreshed(*old(s),*old(current),tip@,mark(*published))==(*final(s),*final(current),history_result(r)),
+))]
+fn refresh<S: Scan>(
+    s: &mut S,
+    current: &mut Listing<S::Row>,
+    tip: &str,
+    published: &Option<String>,
+) -> Result<Vec<String>, S::Error> {
+    let tags = s.tags()?;
+    if S::Row::count(&tags) == 0 {
+        return Ok(Vec::new());
+    }
+    let mut rows = s.history(tip, borrowed(published))?;
+    S::retain(&mut rows, &tags);
+    *current = listing(tags);
+    Ok(rows)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
     use crate::compiler_pin::runtime::{PinResult, Reads};
     use crate::module_promotion::runtime::field;
-    use crate::publication_policy::commit_id;
     use crate::sparse_manifest::runtime::decode;
     use crate::{INDEX_ASSET, PLAN_ASSET};
     use serde_json::{Value, json};
@@ -1396,21 +1540,43 @@ pub(crate) mod runtime {
         }
     }
 
+    struct Reader<'a, R>(&'a R);
+    impl<R: Reads> super::Scan for Reader<'_, R> {
+        type Error = Box<dyn std::error::Error>;
+        type Row = Value;
+        // verus-boundary 30993d4501e19627ca686aba61fef99e70ac7c7dd245c438cbff532bcb2e569f Forward the supplied mode to the original marker reader.
+        fn marker(&mut self, report: bool) -> Result<Option<String>, Self::Error> {
+            marker_source(self.0, report)
+        }
+        // verus-boundary d3c0a6604050a4e5ef9a4e1e7860d71db48e7f6de0e4c7db6e828cd9be79803f Forward to the original paginated tag reader.
+        fn tags(&mut self) -> Result<super::Tags<Self::Row>, Self::Error> {
+            publication_refs(self.0)
+        }
+        // verus-boundary 784dd3055d5e951cfbedccd4226d5284ac1e0458ce1cd6b208256aa52849116d Read the original first-parent history at the supplied bounds.
+        fn history(&mut self, tip: &str, marker: Option<&str>) -> Result<Vec<String>, Self::Error> {
+            self.0.history(tip, marker)
+        }
+        // verus-boundary bf76f32365f396d015a471d086b0c1c0f6ce384796e474d7891828e3a1045619 Consume the native iterator after skipping the specified prefix.
+        fn skip(rows: Vec<String>, n: usize) -> Vec<String> {
+            rows.into_iter().skip(n).collect()
+        }
+        // verus-boundary c195f462f6819f5e1665e2b5227bc15765cf65d11d63113d7c3309f3e865292c Use native in-place retention for exact map key membership, preserving history order.
+        fn retain(rows: &mut Vec<String>, tags: &super::Tags<Self::Row>) {
+            rows.retain(|s| tags.contains_key(s));
+        }
+    }
+
     pub(crate) fn select(
         reads: &impl Reads,
         tip: &str,
         preferred: Option<&str>,
     ) -> PinResult<(Option<String>, String)> {
-        if !commit_id(tip.as_bytes()) {
-            return Err("invalid protected dev tip".into());
-        }
-        let marker = marker_source(reads, false)?;
-        let refs = std::cell::RefCell::new(listing(publication_refs(reads)?));
-        let mut recent = Vec::new();
-        if refs.borrow().remaining != 0 {
-            recent = reads.history(tip, marker.as_deref())?;
-            recent.extend(marker.iter().cloned());
-        }
+        let Opening {
+            marker,
+            current,
+            recent,
+        } = opening(&mut Reader(reads), tip)?;
+        let refs = std::cell::RefCell::new(current);
         // A consumed tag remains distinct from an untagged commit, even on
         // failure. Only a fresh listing permits another read of that tag.
         choose(
@@ -1418,22 +1584,13 @@ pub(crate) mod runtime {
             preferred,
             &recent,
             || {
-                if let Some(boundary) = marker.as_deref().filter(|_| refs.borrow().remaining != 0) {
-                    Ok(reads.history(boundary, None)?.into_iter().skip(1).collect())
-                } else {
-                    Ok(Vec::new())
-                }
+                older(
+                    &mut Reader(reads),
+                    marker.as_deref(),
+                    refs.borrow().remaining,
+                )
             },
-            |published| {
-                let tags = publication_refs(reads)?;
-                if tags.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let mut rows = reads.history(tip, published.as_deref())?;
-                rows.retain(|source| tags.contains_key(source));
-                refs.replace(listing(tags));
-                Ok(rows)
-            },
+            |published| refresh(&mut Reader(reads), &mut *refs.borrow_mut(), tip, published),
             |Query { source, publishing }| {
                 let Some(object) = refs.borrow_mut().claim(source)? else {
                     return Ok(None);
@@ -2227,6 +2384,64 @@ pub(crate) mod runtime {
                 run(calls, None).unwrap_err().to_string(),
                 "compiler tag already read in this listing"
             );
+        }
+
+        #[test]
+        fn older_history_drops_boundary_only_when_an_unread_tag_remains() {
+            let calls = vec![
+                marker(OLD),
+                Tags(vec![json!([tag(OLD), tag(BASE)])]),
+                History(TIP, Some(OLD), vec![TIP]),
+                Release(OLD, None),
+                History(OLD, None, vec![OLD, BASE]),
+                Release(BASE, None),
+                Tags(vec![]),
+            ];
+            assert_eq!(run(calls, None).unwrap(), (None, TIP.to_owned()));
+            let calls = vec![
+                marker(OLD),
+                Tags(vec![json!([tag(OLD)])]),
+                History(TIP, Some(OLD), vec![TIP]),
+                Release(OLD, None),
+                Tags(vec![]),
+            ];
+            assert_eq!(run(calls, None).unwrap(), (None, TIP.to_owned()));
+            let mock = Mock(RefCell::new([History(OLD, None, vec![])].into()));
+            assert!(older(&mut Reader(&mock), Some(OLD), 1).unwrap().is_empty());
+            assert!(mock.0.borrow().is_empty());
+        }
+
+        #[test]
+        fn refresh_preserves_first_parent_order_and_replaces_only_after_success() {
+            let mock = Mock(RefCell::new(
+                [
+                    Tags(vec![json!([])]),
+                    Tags(vec![Value::Null]),
+                    Tags(vec![json!([tag(OLD), tag(NEW)])]),
+                    History(TIP, Some(BASE), vec![TIP, NEW, OLD, NEW]),
+                ]
+                .into(),
+            ));
+            let mut current = listing(BTreeMap::from([(TIP.to_owned(), Some(Value::Null))]));
+            let mut source = Reader(&mock);
+            assert!(
+                refresh(&mut source, &mut current, TIP, &None)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(current.remaining, 1);
+            assert_eq!(
+                refresh(&mut source, &mut current, TIP, &None)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid publication refs"
+            );
+            assert!(current.tags.contains_key(TIP));
+            let rows = refresh(&mut source, &mut current, TIP, &Some(BASE.to_owned())).unwrap();
+            assert_eq!(rows, [NEW, OLD, NEW]);
+            assert_eq!(current.remaining, 2);
+            assert!(!current.tags.contains_key(TIP));
+            assert!(mock.0.borrow().is_empty());
         }
     }
 }
