@@ -2544,8 +2544,9 @@ pub(crate) mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 3421706f2e764fc0f0c0949ad1794d007e244e8ada5752bda16766a755ab7a4f Pass native OS arguments to execute and convert the verified write_result status into std::process::ExitCode.
     pub fn run(args: &[OsString]) -> ExitCode {
-        write_result(execute(args))
+        ExitCode::from(write_result(execute(args), &mut ()))
     }
 
     #[cfg(verus_keep_ghost)]
@@ -2884,6 +2885,7 @@ pub(crate) mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 424109b2c08393e48f0a96b3d9753857b0858367637987241138ea7ef77e388f Read the native file and decode serde_json for check_schedule with the original checked_results callback, converting the verified finish status to ExitCode.
     pub fn schedule_command(path: &OsString) -> ExitCode {
         let check = || {
             check_schedule(
@@ -2891,13 +2893,7 @@ pub(crate) mod runtime {
                 checked_results,
             )
         };
-        match check() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        }
+        ExitCode::from(finish::<Value, _, _>(check(), &mut ()))
     }
 
     #[cfg(verus_keep_ghost)]
@@ -3182,19 +3178,22 @@ pub(crate) mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
+    // verus-boundary dea107f482a5a0cf0cc2aff05bd7ec4577492820214a5be7b86d257c41e17c0b Read and decode the native JSON input for receipt_scopes, converting the verified write_result status to ExitCode.
     pub fn scope_command(path: &OsString) -> ExitCode {
         let select = || receipt_scopes::<Value>(&serde_json::from_slice(&std::fs::read(path)?)?);
-        write_result(select())
+        ExitCode::from(write_result(select(), &mut ()))
     }
 
     #[cfg(not(verus_keep_ghost))]
+    // verus-boundary e6f9c74ac44bf2e9fcd5dde6bc7abc92cbdba4f780d6da648195b972248c9a18 Pass the original OS arguments to lane_layout in layout-only mode and convert the verified write_result status to ExitCode.
     pub fn lane_command(args: &[OsString]) -> ExitCode {
-        write_result(lane_layout(args, false))
+        ExitCode::from(write_result(lane_layout(args, false), &mut ()))
     }
 
     #[cfg(not(verus_keep_ghost))]
+    // verus-boundary ef72af7102c196bcbfbfc16db49682768545800fabbbd8188185930610d71663 Pass the original OS arguments to lane_layout in worker mode and convert the verified write_result status to ExitCode.
     pub fn worker_command(args: &[OsString]) -> ExitCode {
-        write_result(lane_layout(args, true))
+        ExitCode::from(write_result(lane_layout(args, true), &mut ()))
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -3290,27 +3289,194 @@ pub(crate) mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
+    // verus-boundary e1febee627806b8960b5969f94f3fdc52bfe1b461db4240cec5bd96e8a03db73 Pass native OS arguments to batch and convert the verified write_result status to ExitCode.
     pub fn batch_command(args: &[OsString]) -> ExitCode {
-        write_result(batch(args))
+        ExitCode::from(write_result(batch(args), &mut ()))
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    enum Output<V,E> {
+        Lock,
+        Encode(V,Result<Vec<u8>,E>),
+        Write(Seq<u8>,Result<(),E>),
+        Error(E),
+    }
+    trait Console<V,E> {
+        type Guard;
+        spec fn events(&self)->Seq<Output<V,E>>;
+        fn lock(&mut self)->(g:Self::Guard)
+            ensures final(self).events()==old(self).events().push(Output::Lock);
+        fn encode(&mut self,value:&V)->(r:Result<Vec<u8>,E>)
+            ensures final(self).events()==old(self).events().push(Output::Encode(*value,r));
+        fn write(&mut self,guard:Self::Guard,bytes:&[u8])->(r:Result<(),E>)
+            ensures final(self).events()==old(self).events().push(Output::Write(bytes@,r));
+        fn stderr(&mut self,error:E)
+            ensures final(self).events()==old(self).events().push(Output::Error(error));
+    }
+
+    spec fn written<V,E>(log:Seq<Output<V,E>>,start:int,result:Result<V,E>,code:u8)->bool {
+        let n=log.len()-start;
+        match result {
+            Err(e)=>n==1 && code==1 && log[start]==Output::<V,E>::Error(e),
+            Ok(value)=>n>=3 && log[start]==Output::<V,E>::Lock && match log[start+1] {
+                Output::Encode(input,r)=>input==value && match r {
+                    Err(e)=>n==3 && code==1 && log[start+2]==Output::<V,E>::Error(e),
+                    Ok(bytes)=>match log[start+2] {
+                        Output::Write(sent,result)=>sent==bytes@ && match result {
+                            Ok(())=>n==3 && code==0,
+                            Err(e)=>n==4 && code==1 && log[start+3]==Output::<V,E>::Error(e),
+                        },
+                        _=>false,
+                    }
+                },
+                _=>false,
+            },
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Console<V, E> {
+        type Guard;
+        fn lock(&mut self) -> Self::Guard;
+        fn encode(&mut self, value: &V) -> std::result::Result<Vec<u8>, E>;
+        fn write(&mut self, guard: Self::Guard, bytes: &[u8]) -> std::result::Result<(), E>;
+        fn stderr(&mut self, error: E);
     }
 
     #[cfg(not(verus_keep_ghost))]
-    fn write_result(result: Result<Value>) -> ExitCode {
-        match result.and_then(|data| {
-            Ok(std::io::stdout()
-                .lock()
-                .write_all(&serde_json::to_vec(&data)?)?)
-        }) {
-            Ok(()) => ExitCode::SUCCESS,
+    impl Console<Value, Box<dyn std::error::Error>> for () {
+        type Guard = std::io::StdoutLock<'static>;
+        // verus-boundary 80bff5f7eff4f482cb7f5362fd7417580bd27e380a758c8666bf93fe6703437c Acquire the native stdout guard before encoding the pending JSON.
+        fn lock(&mut self) -> Self::Guard {
+            std::io::stdout().lock()
+        }
+        // verus-boundary ac7c224f4f61a2f0f2f89f71da4f6a87bc6c239950a2cc80df16733ac3234a53 Return the bytes or error from serde_json::to_vec, without a trailing newline.
+        fn encode(&mut self, value: &Value) -> Result<Vec<u8>> {
+            Ok(serde_json::to_vec(value)?)
+        }
+        // verus-boundary 02270f4b137c80b71ba25db38e5a8a3c177268bfe9067056aa9d5e609fa8de3a Pass the supplied slice to the native locked stdout write_all and propagate the original I/O error.
+        fn write(&mut self, mut guard: Self::Guard, bytes: &[u8]) -> Result<()> {
+            Ok(guard.write_all(bytes)?)
+        }
+        // verus-boundary 04288f71a3373309cc178bda9b98e9000b418e6fe24d6487c7aceb2ca2c98679 Print the unmodified diagnostic to the native stderr stream with its newline.
+        fn stderr(&mut self, error: Box<dyn std::error::Error>) {
+            eprintln!("{error}");
+        }
+    }
+
+    // The schedule check produces no bytes on success. Every command uses the
+    // same error stream and reports even serialization and write failures.
+    #[cfg_attr(verus_keep_ghost,verus_spec(code => ensures
+        code==if result.is_ok(){0u8}else{1u8},
+        final(io).events()==match result {Ok(())=>old(io).events(),Err(e)=>old(io).events().push(Output::Error(e))},
+    ))]
+    fn finish<V, E, C: Console<V, E>>(result: std::result::Result<(), E>, io: &mut C) -> u8 {
+        match result {
+            Ok(()) => 0,
             Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
+                io.stderr(e);
+                1
             }
         }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(code => ensures
+        old(io).events().is_prefix_of(final(io).events()),
+        written(final(io).events(),old(io).events().len() as int,result,code),
+    ))]
+    fn write_result<V, E, C: Console<V, E>>(result: std::result::Result<V, E>, io: &mut C) -> u8 {
+        let status = match result {
+            Err(e) => Err(e),
+            Ok(data) => {
+                let guard = io.lock();
+                match io.encode(&data) {
+                    Ok(bytes) => io.write(guard, &bytes),
+                    Err(e) => Err(e),
+                }
+            }
+        };
+        finish::<V, E, C>(status, io)
     }
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[derive(Default)]
+        struct Streams {
+            encode_error: bool,
+            write_error: bool,
+            events: Vec<&'static str>,
+            bytes: Vec<u8>,
+        }
+        impl Console<Value, &'static str> for Streams {
+            type Guard = ();
+            fn lock(&mut self) {
+                self.events.push("lock");
+            }
+            fn encode(&mut self, value: &Value) -> std::result::Result<Vec<u8>, &'static str> {
+                self.events.push("encode");
+                if self.encode_error {
+                    Err("encode failed")
+                } else {
+                    Ok(serde_json::to_vec(value).unwrap())
+                }
+            }
+            fn write(&mut self, (): (), bytes: &[u8]) -> std::result::Result<(), &'static str> {
+                self.events.push("write");
+                self.bytes.extend_from_slice(bytes);
+                if self.write_error {
+                    Err("write failed")
+                } else {
+                    Ok(())
+                }
+            }
+            fn stderr(&mut self, error: &'static str) {
+                self.events.push(error);
+            }
+        }
+
+        #[test]
+        fn pending_stdout_has_no_line_feed_and_reports_the_first_failure() {
+            let input = json!({"pending":{"lanes":[2]},"resume_plan":{}});
+            let expected = br#"{"pending":{"lanes":[2]},"resume_plan":{}}"#;
+            let mut io = Streams::default();
+            assert_eq!(write_result(Ok(input.clone()), &mut io), 0);
+            assert_eq!(io.events, ["lock", "encode", "write"]);
+            assert_eq!(io.bytes, expected);
+
+            let mut io = Streams::default();
+            assert_eq!(write_result::<Value, _, _>(Err("plan failed"), &mut io), 1);
+            assert_eq!(io.events, ["plan failed"]);
+            assert!(io.bytes.is_empty());
+
+            let mut io = Streams {
+                encode_error: true,
+                write_error: true,
+                ..Streams::default()
+            };
+            assert_eq!(write_result(Ok(input.clone()), &mut io), 1);
+            assert_eq!(io.events, ["lock", "encode", "encode failed"]);
+            assert!(io.bytes.is_empty());
+
+            let mut io = Streams {
+                write_error: true,
+                ..Streams::default()
+            };
+            assert_eq!(write_result(Ok(input), &mut io), 1);
+            assert_eq!(io.events, ["lock", "encode", "write", "write failed"]);
+            assert_eq!(io.bytes, expected);
+        }
+
+        #[test]
+        fn schedule_success_is_silent_and_failure_reports_only_the_original_error() {
+            let mut io = Streams::default();
+            assert_eq!(finish::<Value, _, _>(Ok(()), &mut io), 0);
+            assert!(io.events.is_empty());
+            assert_eq!(finish::<Value, _, _>(Err("duplicate unit"), &mut io), 1);
+            assert_eq!(io.events, ["duplicate unit"]);
+            assert!(io.bytes.is_empty());
+        }
 
         enum Step {
             Assemble(Value, Result<Value>),
