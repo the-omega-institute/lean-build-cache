@@ -498,32 +498,112 @@ fn classify<V: Scope>(base: &V, ls: &[V], es: &[V]) -> Checked<V, bool> {
     inspect(es, libraries)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Settings:Scope{
+    spec fn empty()->Self;
+    fn object_value()->(v:Self) ensures v==Self::empty();
+    spec fn with(self,k:Text,value:Self)->Self;
+    fn put(&mut self,k:&str,value:Self) ensures *final(self)==old(self).with(k@,value);
+    spec fn array_value(xs:Seq<Self>)->Self;
+    fn list(xs:Vec<Self>)->(v:Self) ensures v==Self::array_value(xs@);
+}
+spec fn excluded(k:Text)->bool{
+    k=="require"@ || k=="lean_lib"@ || k=="lean_exe"@ || k=="defaultTargets"@ ||
+    k=="testDriver"@ || k=="lintDriver"@ || k=="keywords"@
+}
+spec fn retained<V:Settings>(v:&V,ks:Seq<Text>,base:V)->V
+    decreases ks.len()
+{
+    if ks.len()==0{base}else{
+        let k=ks[0];
+        retained(v,ks.drop_first(),if excluded(k){base}else{base.with(k,*v.field(k))})
+    }
+}
+spec fn baseline<V:Settings>(v:&V)->Checked<V,V>{
+    match v.keys(){
+        None=>Err(V::failure("invalid Lake project configuration"@)),
+        Some(ks)=>Ok(retained(v,ks,V::empty())),
+    }
+}
+spec fn projected<V:Settings>(v:&V,n:&str)->Checked<V,(V,bool)>{
+    match baseline(v){
+        Err(e)=>Err(e),
+        Ok(base)=>match projection(v,n){
+            Err(e)=>Err(e),
+            Ok((ls,es))=>match classification(&base,ls,es){
+                Err(e)=>Err(e),
+                Ok(custom)=>Ok((base.with("lean_lib"@,V::array_value(ls)).with("lean_exe"@,V::array_value(es)),custom)),
+            },
+        }
+    }
+}
+}
 #[cfg(not(verus_keep_ghost))]
+trait Settings: Scope {
+    fn object_value() -> Self;
+    fn put(&mut self, k: &str, value: Self);
+    fn list(xs: Vec<Self>) -> Self;
+}
+#[cfg(not(verus_keep_ghost))]
+impl Settings for Value {
+    // verus-boundary b5a5e54e86fddae2e72f90fcfcb2ec38eb63d185fb77dcd833dae398e9a7a9bf Construct an empty native JSON object for the projected settings.
+    fn object_value() -> Self {
+        Value::Object(Map::new())
+    }
+    // verus-boundary 0d01f1df0d97b8393079d5b45e32590c9bf56d3bda2093a279c01b193526559c Store one supplied value under the supplied JSON member name.
+    fn put(&mut self, k: &str, value: Self) {
+        self[k] = value;
+    }
+    // verus-boundary 9004f109e20853907bb1242bd4835a53531527edb964d3f3d4bcf7d902361a55 Wrap a native ordered vector as a JSON array without reordering its elements.
+    fn list(xs: Vec<Self>) -> Self {
+        Value::Array(xs)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==excluded(k@)))]
+fn omit(k: &str) -> bool {
+    k == "require"
+        || k == "lean_lib"
+        || k == "lean_exe"
+        || k == "defaultTargets"
+        || k == "testDriver"
+        || k == "lintDriver"
+        || k == "keywords"
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==baseline(config)))]
+fn base_settings<V: Settings>(config: &V) -> Checked<V, V> {
+    let Some(mut keys) = config.fields() else {
+        return Err(V::error("invalid Lake project configuration"));
+    };
+    let mut base = V::object_value();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant baseline(config)==Ok(retained(config,V::remaining(&keys),base)),
+        decreases V::remaining(&keys).len(),
+    ))]
+    loop {
+        let Some(k) = V::next(&mut keys) else {
+            return Ok(base);
+        };
+        if !omit(k.as_str()) {
+            base.put(k.as_str(), config.at(k.as_str()).copy());
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==projected(config,name)))]
+fn project_settings<V: Settings>(config: &V, name: &str) -> Checked<V, (V, bool)> {
+    let mut settings = base_settings(config)?;
+    let (libraries, executables) = targets(config, name)?;
+    let custom = classify(&settings, &libraries, &executables)?;
+    settings.put("lean_lib", V::list(libraries));
+    settings.put("lean_exe", V::list(executables));
+    Ok((settings, custom))
+}
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 87dcb142a1b56aae3f779a8ebd50150c55e7de5e46eb5ca34fa1ca0b77399243 Bind the original JSON interface to the verified shared projection.
 pub(crate) fn project(config: &Value, name: &str) -> Result<(Value, bool)> {
-    let config = config
-        .as_object()
-        .ok_or("invalid Lake project configuration")?;
-    let fields = [
-        "require",
-        "lean_lib",
-        "lean_exe",
-        "defaultTargets",
-        "testDriver",
-        "lintDriver",
-        "keywords",
-    ];
-    let mut settings: Map<_, _> = config
-        .iter()
-        .filter(|(k, _)| !fields.contains(&k.as_str()))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    let project = Value::Object(config.clone());
-    let (libraries, executables) = targets(&project, name)?;
-    let base = Value::Object(settings.clone());
-    let custom = classify(&base, &libraries, &executables)?;
-    settings.insert("lean_lib".into(), Value::Array(libraries));
-    settings.insert("lean_exe".into(), Value::Array(executables));
-    Ok((Value::Object(settings), custom))
+    project_settings(config, name)
 }
 
 #[cfg(test)]
@@ -681,5 +761,46 @@ mod tests {
         );
         assert!(classify(&plain, &[base], &[plain.clone()]).unwrap());
         assert!(classify(&plain, &[], &[json!({"weakLeanArgs":["-j2"]})]).unwrap());
+    }
+    #[test]
+    fn project_combines_scopes_without_build_only_fields() {
+        let original = json!({
+            "name":"proj","version":"v","require":[{"name":"dependency"}],"defaultTargets":["A"],
+            "keywords":["one"],"testDriver":"tests","lintDriver":"lint","weakLeanArgs":["-j1"],
+            "lean_lib":[{"name":"X","roots":["A"],"globs":[]},{"name":"ignored","weakLeanArgs":null}],
+            "lean_exe":[{"name":"exe","root":"A"},{"name":"ignored","weakLeanArgs":null}]
+        });
+        let before = original.clone();
+        let expected = json!({"name":"proj","version":"v","weakLeanArgs":["-j1"],
+        "lean_lib":[{"name":"X"}],"lean_exe":[{"name":"exe","root":"A"}]});
+        assert_eq!(project(&original, "A").unwrap(), (expected, false));
+        assert_eq!(original, before);
+        assert_eq!(
+            project(&json!({"extra":true}), "A").unwrap(),
+            (json!({"extra":true,"lean_lib":[],"lean_exe":[]}), true)
+        );
+        let custom = json!({"lean_exe":[{"name":"A","weakLeanArgs":["-j2"]}]});
+        assert!(project(&custom, "A").unwrap().1);
+        assert!(!project(&custom, "B").unwrap().1);
+    }
+    #[test]
+    fn project_preserves_selection_before_scope_validation_and_first_error() {
+        for (config, error) in [
+            (Value::Null, "invalid Lake project configuration"),
+            (
+                json!({"weakLeanArgs":null,"lean_lib":[{"roots":42}],"lean_exe":42}),
+                "invalid Lake roots",
+            ),
+            (
+                json!({"custom":true,"lean_lib":[{"name":"A","weakLeanArgs":42}]}),
+                "expected Lake configuration array",
+            ),
+            (
+                json!({"name":"A","weakLeanArgs":false,"lean_lib":[{"name":"A","globs":42}]}),
+                "expected Lake configuration array",
+            ),
+        ] {
+            assert_eq!(project(&config, "A").unwrap_err().to_string(), error);
+        }
     }
 }
