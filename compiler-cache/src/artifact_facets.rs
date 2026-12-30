@@ -1,30 +1,114 @@
 //! Local producer and exact reader of Lake's native artifact mappings.
+use std::collections::HashMap;
+
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::{multiset::Multiset, std_specs::hash::hash_map_inv};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Step {
     Build,
+    CheckStage,
     Stage,
+    WriteReceipt,
     CheckTargets,
     Unstage,
     Replay,
     Compare,
 }
 
+// Both tables are decoded from ordered maps, with one entry per path.
+type DigestTable = Vec<(String, String)>;
+
+struct Mapping {
+    head: Option<String>,
+    rows: Vec<String>,
+}
+
+enum Observation {
+    Command(Option<i32>),
+    StageRows(Mapping),
+    Written,
+    Receipt {
+        requested: Vec<String>,
+        recorded: Vec<String>,
+        expected: DigestTable,
+        observed: DigestTable,
+        staged: Mapping,
+    },
+    Replay {
+        expected: Mapping,
+        observed: Mapping,
+    },
+    Error(String),
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
+
+broadcast use {
+    vstd::laws_eq::group_laws_eq,
+    vstd::map::group_map_lemmas,
+    vstd::multiset::group_multiset_axioms,
+    vstd::seq_lib::group_to_multiset_ensures,
+    vstd::std_specs::hash::group_hash_axioms,
+};
 
 spec fn name_byte(c: u8) -> bool {
     65 <= c <= 90 || 97 <= c <= 122 || 48 <= c <= 57 ||
         c == 95 || c == 45 || c == 39 || c == 46
 }
 
-trait Process {
-    spec fn history(&self) -> Seq<(Step, u8)>;
+spec fn ready(mapping: &Mapping) -> bool {
+    mapping.head is Some && mapping.rows@.len() > 0
+}
 
-    fn step(&mut self, step: Step) -> (code: u8)
-        ensures final(self).history() == old(self).history().push((step, code));
+spec fn outputs_match(expected: &Mapping, observed: &Mapping) -> bool {
+    ready(expected) && ready(observed)
+        && expected.head.deep_view() == observed.head.deep_view()
+        && expected.rows.deep_view().to_multiset() == observed.rows.deep_view().to_multiset()
+}
+
+spec fn incremented_rows(map: Map<Seq<char>, usize>, input: Seq<Seq<char>>) -> bool {
+    forall|row: Seq<char>| tally(map, row) == #[trigger] input.to_multiset().count(row)
+}
+
+spec fn tally(map: Map<Seq<char>, usize>, row: Seq<char>) -> nat {
+    if map.contains_key(row) { map[row] as nat } else { 0 }
+}
+
+spec fn command_exit(step: Step, raw: Option<i32>) -> u8 {
+    if raw == Some(0i32) { 0 } else if step is Replay && raw == Some(3i32) { 3 } else { 1 }
+}
+
+spec fn observation_exit(step: Step, observed: &Observation) -> u8 {
+    match (step, observed) {
+        (Step::Build | Step::Stage | Step::Unstage | Step::Replay, Observation::Command(raw))
+            => command_exit(step, *raw),
+        (Step::CheckStage, Observation::StageRows(mapping)) => if ready(mapping) { 0 } else { 1 },
+        (Step::WriteReceipt, Observation::Written) => 0,
+        (Step::CheckTargets, Observation::Receipt { requested, recorded, expected, observed, staged })
+            => if requested.deep_view() == recorded.deep_view()
+                && expected.deep_view() == observed.deep_view() && ready(staged) { 0 } else { 1 },
+        (Step::Compare, Observation::Replay { expected, observed })
+            => if outputs_match(expected, observed) { 0 } else { 3 },
+        _ => 1,
+    }
+}
+
+trait Process {
+    spec fn readings(&self) -> Seq<(Step, Observation)>;
+
+    fn observe(&mut self, step: Step) -> (observed: Observation)
+        ensures final(self).readings() == old(self).readings().push((step, observed));
+
+    fn report(&mut self, message: &str)
+        ensures final(self).readings() == old(self).readings();
+}
+
+spec fn history<P: Process>(p: &P) -> Seq<(Step, u8)> {
+    p.readings().map_values(|item: (Step, Observation)| (item.0, observation_exit(item.0, &item.1)))
 }
 
 spec fn continue_with(history: Seq<(Step, u8)>, code: u8, step: Step, out: u8)
@@ -33,8 +117,16 @@ spec fn continue_with(history: Seq<(Step, u8)>, code: u8, step: Step, out: u8)
     if code == 0 { history.push((step, out)) } else { history }
 }
 
-spec fn staged_steps(history: Seq<(Step, u8)>, build: u8, code: u8) -> Seq<(Step, u8)> {
-    continue_with(history.push((Step::Build, build)), build, Step::Stage, code)
+spec fn staged_steps(history: Seq<(Step, u8)>, build: u8, checked: u8, staged: u8, code: u8)
+    -> Seq<(Step, u8)>
+{
+    let history = history.push((Step::Build, build));
+    if build != 0 { history } else {
+        let history = history.push((Step::CheckStage, checked));
+        if checked != 0 { history } else {
+            continue_with(history.push((Step::Stage, staged)), staged, Step::WriteReceipt, code)
+        }
+    }
 }
 
 spec fn restored_steps(history: Seq<(Step, u8)>, checked: u8, imported: u8, replay: u8, code: u8)
@@ -53,7 +145,8 @@ spec fn restored_steps(history: Seq<(Step, u8)>, checked: u8, imported: u8, repl
 
 #[cfg(not(verus_keep_ghost))]
 trait Process {
-    fn step(&mut self, step: Step) -> u8;
+    fn observe(&mut self, step: Step) -> Observation;
+    fn report(&mut self, message: &str);
 }
 
 /// Names are interpreted by Lake as package, target, or module names.
@@ -100,50 +193,299 @@ fn native_facet(module: bool, facet: &str) -> bool {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == ready(mapping)))]
+fn has_mappings(mapping: &Mapping) -> bool {
+    mapping.head.is_some() && !mapping.rows.is_empty()
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
-    ensures final(p).history() == continue_with(old(p).history(), code, next, out),
-        code != 0 ==> out == code,
+    requires hash_map_inv(map),
+    ensures out as nat == tally(map.deep_view(), row@),
 ))]
-fn after<P: Process>(p: &mut P, code: u8, next: Step) -> u8 {
-    if code == 0 { p.step(next) } else { code }
+fn row_count(map: &HashMap<String, usize>, row: &String) -> usize {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(vstd::laws_eq::obeys_deep_eq);
+        assert(vstd::laws_eq::obeys_deep_eq::<String>());
+    }
+    match map.get(row) {
+        Some(count) => *count,
+        None => 0,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(map => ensures
+    hash_map_inv(&map), incremented_rows(map.deep_view(), rows.deep_view()),
+))]
+fn count_rows(rows: &[String]) -> HashMap<String, usize> {
+    let mut map = HashMap::new();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(vstd::std_specs::hash::hash_map_deep_view_impl);
+        assert(map.deep_view() == Map::<Seq<char>, usize>::empty());
+        let prefix = rows.deep_view().take(0);
+        assert(prefix == Seq::<Seq<char>>::empty());
+        assert(prefix.to_multiset() == Multiset::empty());
+        assert(incremented_rows(map.deep_view(), prefix));
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= rows.len(), hash_map_inv(&map),
+            incremented_rows(map.deep_view(), rows.deep_view().take(i as int)),
+        decreases rows.len() - i,
+    ))]
+    while i < rows.len() {
+        let row = &rows[i];
+        let count = row_count(&map, row);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            reveal(vstd::laws_eq::obeys_deep_eq);
+            assert(vstd::laws_eq::obeys_deep_eq::<String>());
+            assert(rows.deep_view().take(i as int).to_multiset().len() == i);
+            assert(count as nat == rows.deep_view().take(i as int).to_multiset().count(row@));
+            vstd::multiset::axiom_count_le_len(rows.deep_view().take(i as int).to_multiset(), row@);
+            assert(count <= i);
+            assert(rows.deep_view().take(i as int).push(row@) == rows.deep_view().take(i + 1));
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! { let ghost before = map.deep_view(); }
+        map.insert(row.clone(), count + 1);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let prefix = rows.deep_view().take(i as int);
+            let next = rows.deep_view().take(i + 1);
+            assert(map.deep_view() == before.insert(row@, (count + 1) as usize));
+            assert(next.to_multiset() == prefix.to_multiset().insert(row@));
+            assert forall|value: Seq<char>| tally(map.deep_view(), value)
+                == #[trigger] next.to_multiset().count(value) by {
+                    if value == row@ {
+                        assert(tally(before, value) == count);
+                    } else {
+                        assert(tally(map.deep_view(), value) == tally(before, value));
+                    }
+                };
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(rows.deep_view().take(i as int) == rows.deep_view());
+    }
+    map
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok =>
+    requires hash_map_inv(expected), hash_map_inv(observed),
+    ensures ok == (forall|i:int| 0 <= i < rows.len() ==>
+        tally(expected.deep_view(), (#[trigger] rows@[i])@) == tally(observed.deep_view(), rows@[i]@)),
+))]
+fn counts_match_for(
+    rows: &[String],
+    expected: &HashMap<String, usize>,
+    observed: &HashMap<String, usize>,
+) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= rows.len(), hash_map_inv(expected), hash_map_inv(observed),
+            forall|j:int| 0 <= j < i ==>
+                tally(expected.deep_view(), (#[trigger] rows@[j])@) == tally(observed.deep_view(), rows@[j]@),
+        decreases rows.len() - i,
+    ))]
+    while i < rows.len() {
+        if row_count(expected, &rows[i]) != row_count(observed, &rows[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (expected.deep_view().to_multiset() == observed.deep_view().to_multiset()),
+))]
+fn same_rows(expected: &[String], observed: &[String]) -> bool {
+    let expected_counts = count_rows(expected);
+    let observed_counts = count_rows(observed);
+    let ok = counts_match_for(expected, &expected_counts, &observed_counts)
+        && counts_match_for(observed, &expected_counts, &observed_counts);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let left = expected.deep_view();
+        let right = observed.deep_view();
+        if ok {
+            vstd::assert_multisets_equal!(left.to_multiset(), right.to_multiset(), row => {
+                if left.contains(row) {
+                    let i = choose |i: int| 0 <= i < left.len() && left[i] == row;
+                    assert(expected@[i]@ == row);
+                } else if right.contains(row) {
+                    let i = choose |i: int| 0 <= i < right.len() && right[i] == row;
+                    assert(observed@[i]@ == row);
+                }
+            });
+            assert(left.to_multiset() == right.to_multiset());
+        } else if left.to_multiset() == right.to_multiset() {
+            assert forall|row: Seq<char>| tally(expected_counts.deep_view(), row)
+                == #[trigger] tally(observed_counts.deep_view(), row) by {
+                    assert(left.to_multiset().count(row) == right.to_multiset().count(row));
+                };
+            assert(ok);
+        }
+    }
+    ok
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == outputs_match(expected, observed)))]
+fn same_outputs(expected: &Mapping, observed: &Mapping) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal(vstd::laws_eq::obeys_deep_eq);
+    }
+    has_mappings(expected)
+        && has_mappings(observed)
+        && expected.head == observed.head
+        && same_rows(&expected.rows, &observed.rows)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok ==
+    (requested.deep_view() == recorded.deep_view() && expected.deep_view() == observed.deep_view()),
+))]
+fn check_receipt(
+    requested: &Vec<String>,
+    recorded: &Vec<String>,
+    expected: &DigestTable,
+    observed: &DigestTable,
+) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        broadcast use vstd::std_specs::vec::lemma_vec_obeys_deep_eq;
+        assert(vstd::laws_eq::obeys_deep_eq::<String>()) by {
+            reveal(vstd::laws_eq::obeys_deep_eq);
+        }
+        assert(vstd::laws_eq::obeys_deep_eq::<(String, String)>());
+        assert(vstd::laws_eq::obeys_deep_eq::<Vec<String>>());
+        assert(vstd::laws_eq::obeys_deep_eq::<DigestTable>());
+        reveal(vstd::laws_eq::obeys_deep_eq);
+    }
+    requested == recorded && expected == observed
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures code == observation_exit(step, observed)))]
+fn decide(step: Step, observed: &Observation) -> u8 {
+    match (step, observed) {
+        (Step::Build | Step::Stage | Step::Unstage | Step::Replay, Observation::Command(raw)) => {
+            exit_code(step, *raw)
+        }
+        (Step::CheckStage, Observation::StageRows(mapping)) if has_mappings(mapping) => 0,
+        (Step::WriteReceipt, Observation::Written) => 0,
+        (
+            Step::CheckTargets,
+            Observation::Receipt {
+                requested,
+                recorded,
+                expected,
+                observed,
+                staged,
+            },
+        ) => {
+            if check_receipt(requested, recorded, expected, observed) && has_mappings(staged) {
+                0
+            } else {
+                1
+            }
+        }
+        (Step::Compare, Observation::Replay { expected, observed }) => {
+            if same_outputs(expected, observed) {
+                0
+            } else {
+                3
+            }
+        }
+        _ => 1,
+    }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
-    exists |build: u8| final(p).history() == #[trigger] staged_steps(old(p).history(), build, code) &&
-        (build != 0 ==> code == build),
+    history(final(p)) == history(old(p)).push((step, code)),
+    final(p).readings().len() == old(p).readings().len() + 1,
+    final(p).readings().last().0 == step,
+    code == observation_exit(step, &final(p).readings().last().1),
 ))]
-fn stage<P: Process>(p: &mut P) -> u8 {
-    let build = p.step(Step::Build);
-    let code = after(p, build, Step::Stage);
+fn execute_step<P: Process>(p: &mut P, step: Step) -> u8 {
+    let observed = p.observe(step);
+    let code = decide(step, &observed);
+    if code != 0 {
+        match &observed {
+            Observation::Error(error) => p.report(error),
+            Observation::StageRows(_) => p.report("Lake emitted no artifact mappings"),
+            Observation::Receipt { .. } => {
+                p.report("staging mappings, targets or payload differ from the receipt")
+            }
+            Observation::Replay { .. } => {
+                p.report("replay outputs differ from the staged mappings")
+            }
+            Observation::Command(_) | Observation::Written => (),
+        }
+    }
     #[cfg(verus_keep_ghost)]
     proof! {
-        assert(p.history() == staged_steps(old(p).history(), build, code));
+        vstd::assert_seqs_equal!(history(p), history(old(p)).push((step, code)));
+    }
+    code
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures history(final(p)) == continue_with(history(old(p)), code, next, out),
+        code != 0 ==> out == code,
+))]
+fn after<P: Process>(p: &mut P, code: u8, next: Step) -> u8 {
+    if code == 0 {
+        execute_step(p, next)
+    } else {
+        code
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
+    exists |build: u8, checked: u8, staged: u8|
+        history(final(p)) == #[trigger] staged_steps(history(old(p)), build, checked, staged, code) &&
+        (build != 0 ==> code == build) &&
+        (build == 0 && checked != 0 ==> code == checked) &&
+        (build == 0 && checked == 0 && staged != 0 ==> code == staged),
+))]
+fn stage<P: Process>(p: &mut P) -> u8 {
+    let build = execute_step(p, Step::Build);
+    let checked = after(p, build, Step::CheckStage);
+    let staged = after(p, checked, Step::Stage);
+    let code = after(p, staged, Step::WriteReceipt);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(history(p) == staged_steps(history(old(p)), build, checked, staged, code));
     }
     code
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
     exists |checked: u8, imported: u8, replay: u8|
-        final(p).history() == #[trigger] restored_steps(old(p).history(), checked, imported, replay, code) &&
+        history(final(p)) == #[trigger] restored_steps(history(old(p)), checked, imported, replay, code) &&
         (checked != 0 ==> code == checked) &&
         (checked == 0 && imported != 0 ==> code == imported) &&
         (checked == 0 && imported == 0 && replay != 0 ==> code == replay),
 ))]
 fn restore<P: Process>(p: &mut P) -> u8 {
-    let checked = p.step(Step::CheckTargets);
+    let checked = execute_step(p, Step::CheckTargets);
     let imported = after(p, checked, Step::Unstage);
     let replay = after(p, imported, Step::Replay);
     let code = after(p, replay, Step::Compare);
     #[cfg(verus_keep_ghost)]
     proof! {
-        assert(p.history() == restored_steps(old(p).history(), checked, imported, replay, code));
+        assert(history(p) == restored_steps(history(old(p)), checked, imported, replay, code));
     }
     code
 }
 
 // Only the replay is eligible for Lake's missing or stale exit.
 #[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
-    code == if raw == Some(0i32) { 0u8 } else if step is Replay && raw == Some(3i32) { 3u8 } else { 1u8 },
+    code == command_exit(step, raw),
 ))]
 fn exit_code(step: Step, raw: Option<i32>) -> u8 {
     match raw {
@@ -155,7 +497,7 @@ fn exit_code(step: Step, raw: Option<i32>) -> u8 {
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
-    use super::{Process, Step, exit_code, native_facet, plain_name, restore, stage};
+    use super::*;
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
     use std::{
@@ -185,60 +527,47 @@ mod runtime {
     }
 
     impl Process for Workspace<'_> {
-        // verus-boundary def5ee85239963b743f9565df7c43e75607aee4a8a38cf0439b3c03c92d07d0d Execute the selected Lake operation or compare the actual mappings emitted by Lake. Forward the command diagnostics.
-        fn step(&mut self, step: Step) -> u8 {
-            let result = match step {
-                Step::Compare => {
-                    return match same_outputs(
-                        &self.scratch.join(MAPPING),
-                        &self.staged.join(MAPPING),
-                    ) {
-                        Ok(true) => 0,
-                        Ok(false) => {
-                            eprintln!(
-                                "artifact facets: replay outputs differ from the staged mappings"
-                            );
-                            3
-                        }
-                        Err(error) => {
-                            eprintln!("artifact facets: {error}");
-                            1
-                        }
-                    };
-                }
-                Step::Build | Step::Replay => {
-                    lake_build(self, matches!(step, Step::Replay)).status()
-                }
-                Step::Stage => stage_outputs(self),
-                Step::CheckTargets => {
-                    return match check_receipt(self) {
-                        Ok(true) => 0,
-                        Ok(false) => {
-                            eprintln!(
-                                "artifact facets: staging targets or payload differ from the receipt"
-                            );
-                            1
-                        }
-                        Err(error) => {
-                            eprintln!("artifact facets: {error}");
-                            1
-                        }
-                    };
-                }
-                Step::Unstage => lake(self)
-                    .args(["cache", "unstage", "--wfail"])
-                    .arg(&self.staged)
-                    .arg(self.package)
-                    .status(),
-            };
-            match result {
-                Ok(status) => exit_code(step, status.code()),
-                Err(error) => {
-                    eprintln!("artifact facets: {error}");
-                    1
-                }
-            }
+        // verus-boundary 648fd2bae0274961c2d9ed621bd4c05f212f8fc25917b4b1a3b30a445d43d461 Read raw files or run one external Lake command and return its observation.
+        fn observe(&mut self, step: Step) -> Observation {
+            read_step(self, step).unwrap_or_else(|error| Observation::Error(error.to_string()))
         }
+
+        // verus-boundary c18aaacd0300353f9d6f98a5d5d6276c89e534b1c857c8987b0c9447748755d9 Forward a diagnostic to standard error.
+        fn report(&mut self, message: &str) {
+            eprintln!("artifact facets: {message}");
+        }
+    }
+
+    // verus-boundary c1127ab2ae68cb3a34fef57678dab39b60ea157ccbe363e25d29fe33a1b4695e Select the external file or process operation and transcribe its result without accepting or rejecting the facet.
+    fn read_step(workspace: &Workspace<'_>, step: Step) -> io::Result<Observation> {
+        Ok(match step {
+            Step::Build | Step::Replay => Observation::Command(
+                lake_build(workspace, matches!(step, Step::Replay))
+                    .status()?
+                    .code(),
+            ),
+            Step::CheckStage => {
+                Observation::StageRows(read_mapping(&workspace.scratch.join(MAPPING))?)
+            }
+            Step::Stage => Observation::Command(stage_outputs(workspace)?.code()),
+            Step::WriteReceipt => {
+                write_receipt(workspace)?;
+                Observation::Written
+            }
+            Step::CheckTargets => read_receipt(workspace)?,
+            Step::Unstage => Observation::Command(
+                lake(workspace)
+                    .args(["cache", "unstage", "--wfail"])
+                    .arg(&workspace.staged)
+                    .arg(workspace.package)
+                    .status()?
+                    .code(),
+            ),
+            Step::Compare => Observation::Replay {
+                expected: read_mapping(&workspace.staged.join(MAPPING))?,
+                observed: read_mapping(&workspace.scratch.join(MAPPING))?,
+            },
+        })
     }
 
     // verus-boundary 098311d516fdd132552266cf80aedc975e3cbebfb27265f38714ba2a3ca85e1a Configure the real Lake child with the caller's private cache and closed stdin.
@@ -266,29 +595,28 @@ mod runtime {
         command
     }
 
-    // verus-boundary 95227beb722fce8e5325d5c06e794c9a0de6f420391db4dd0a44d29c80953059 Read the local map emitted by Lake, reserve a staging directory, and delegate copying the named native outputs to Lake.
+    // verus-boundary 0f950644e3ba0bae0bd8be2ac897bde7aad0d41520e8a9ced704c94e0a6fab25 Reserve a staging directory and delegate copying the named native outputs to Lake.
     fn stage_outputs(workspace: &Workspace<'_>) -> io::Result<std::process::ExitStatus> {
         let mapping = workspace.scratch.join(MAPPING);
-        if fs::read_to_string(&mapping)?.lines().nth(1).is_none() {
-            return Err(io::Error::other("Lake emitted no artifact mappings"));
-        }
         fs::create_dir(&workspace.staged)?;
-        let status = lake(workspace)
+        lake(workspace)
             .args(["cache", "stage", "--wfail"])
             .arg(mapping)
             .arg(&workspace.staged)
-            .status()?;
-        if status.success() {
-            let receipt = Receipt {
-                targets: workspace.targets.clone(),
-                sha256: digests(&workspace.staged)?,
-            };
-            serde_json::to_writer(
-                fs::File::create_new(workspace.staged.join(RECEIPT))?,
-                &receipt,
-            )?;
-        }
-        Ok(status)
+            .status()
+    }
+
+    // verus-boundary 2298566ac596a760952467592de1acdb517042c85b094af8a67ad252696b1b85 Hash staged files and encode the receipt at the caller's fresh staging path.
+    fn write_receipt(workspace: &Workspace<'_>) -> io::Result<()> {
+        let receipt = Receipt {
+            targets: workspace.targets.clone(),
+            sha256: digests(&workspace.staged)?,
+        };
+        serde_json::to_writer(
+            fs::File::create_new(workspace.staged.join(RECEIPT))?,
+            &receipt,
+        )?;
+        Ok(())
     }
 
     // verus-boundary 337052d5bd126c3674bd420c35233da015ef8042d4c3252339cf34d9d915e8d4 Read the isolated Lake staging directory and hash the exact bytes of each regular staged file.
@@ -313,28 +641,28 @@ mod runtime {
         Ok(digests)
     }
 
-    // verus-boundary 939a8d9e90b4351a9bf9cef05627819ea4eeb2c66c692a98c2bb325d1367d507 Decode the staging receipt and read the actual payload digest observations for the requested Lake targets.
-    fn check_receipt(workspace: &Workspace<'_>) -> io::Result<bool> {
+    // verus-boundary f65c78315b0ccef0d18d95659d2b47d4e12122955a9356b520c92fd378134a0e Decode and enumerate both file digest tables in path order, and read the staged mapping lines.
+    fn read_receipt(workspace: &Workspace<'_>) -> io::Result<Observation> {
         let observed = digests(&workspace.staged)?;
         let file = fs::File::open(workspace.staged.join(RECEIPT))?;
         let receipt: Receipt = serde_json::from_reader(file)?;
-        Ok(receipt.targets == workspace.targets && receipt.sha256 == observed)
+        Ok(Observation::Receipt {
+            requested: workspace.targets.clone(),
+            recorded: receipt.targets,
+            expected: receipt.sha256.into_iter().collect(),
+            observed: observed.into_iter().collect(),
+            staged: read_mapping(&workspace.staged.join(MAPPING))?,
+        })
     }
 
-    // verus-boundary 4999f8259abadf88a8214e62806910d9f771b809253567644eead638633db3fe Read and compare Lake JSONL records with their order ignored, retaining the first line as the schema.
-    fn same_outputs(replay: &Path, staged: &Path) -> io::Result<bool> {
-        let observed = fs::read_to_string(replay)?;
-        let expected = fs::read_to_string(staged)?;
-        let mut observed = observed.lines();
-        let mut expected = expected.lines();
-        if observed.next() != expected.next() {
-            return Ok(false);
-        }
-        let mut observed: Vec<_> = observed.collect();
-        let mut expected: Vec<_> = expected.collect();
-        observed.sort_unstable();
-        expected.sort_unstable();
-        Ok(!observed.is_empty() && observed == expected)
+    // verus-boundary 6f7d04fd34ef775bd28f8c131724023327d254c90b5a9b85452251bd9eb4e706 Read UTF-8 mapping and decode the first line and every data line without sorting or dropping duplicates.
+    fn read_mapping(path: &Path) -> io::Result<Mapping> {
+        let text = fs::read_to_string(path)?;
+        let mut lines = text.lines();
+        Ok(Mapping {
+            head: lines.next().map(str::to_owned),
+            rows: lines.map(str::to_owned).collect(),
+        })
     }
 
     // verus-boundary 59dba5336aac5bcf0d21413c8f9068ae16785ef91d83503b7887988342ebdc4f Decode a UTF-8 Lake target into the module marker, name and explicit facet. Apply the verified allowlist and render Lake's package-qualified syntax.
@@ -401,13 +729,38 @@ mod runtime {
         use super::*;
         use std::collections::VecDeque;
 
-        struct Fake(VecDeque<(Step, u8)>);
+        struct Fake(VecDeque<(Step, Observation)>);
 
         impl Process for Fake {
-            fn step(&mut self, actual: Step) -> u8 {
-                let (expected, code) = self.0.pop_front().expect("extra step");
+            fn observe(&mut self, actual: Step) -> Observation {
+                let (expected, observed) = self.0.pop_front().expect("extra step");
                 assert_eq!(actual, expected);
-                code
+                observed
+            }
+
+            fn report(&mut self, _message: &str) {}
+        }
+
+        fn mapping(head: &str, rows: &[&str]) -> Mapping {
+            Mapping {
+                head: Some(head.into()),
+                rows: rows.iter().map(|row| (*row).into()).collect(),
+            }
+        }
+
+        fn receipt(recorded: &[&str], observed_hash: &str, rows: &[&str]) -> Observation {
+            Observation::Receipt {
+                requested: vec!["@pkg/Lib:shared".into(), "@pkg/exe:exe".into()],
+                recorded: recorded.iter().map(|target| (*target).into()).collect(),
+                expected: vec![
+                    ("lib.so".into(), "first".into()),
+                    ("outputs.jsonl".into(), "digest".into()),
+                ],
+                observed: vec![
+                    ("lib.so".into(), observed_hash.into()),
+                    ("outputs.jsonl".into(), "digest".into()),
+                ],
+                staged: mapping("schema", rows),
             }
         }
 
@@ -477,50 +830,111 @@ mod runtime {
 
         #[test]
         fn facet_steps_stop_at_first_failure() {
-            let cases: &[(&[(Step, u8)], u8)] = &[
-                (&[(Step::CheckTargets, 1)], 1),
-                (&[(Step::CheckTargets, 0), (Step::Unstage, 1)], 1),
+            let matching = || receipt(&["@pkg/Lib:shared", "@pkg/exe:exe"], "first", &["row"]);
+            let cases = [
                 (
-                    &[
-                        (Step::CheckTargets, 0),
-                        (Step::Unstage, 0),
-                        (Step::Replay, 3),
-                    ],
-                    3,
+                    vec![(Step::CheckTargets, Observation::Error("unreadable".into()))],
+                    1,
                 ),
                 (
-                    &[
-                        (Step::CheckTargets, 0),
-                        (Step::Unstage, 0),
-                        (Step::Replay, 0),
-                        (Step::Compare, 3),
+                    vec![
+                        (Step::CheckTargets, matching()),
+                        (Step::Unstage, Observation::Command(Some(3))),
                     ],
-                    3,
+                    1,
                 ),
                 (
-                    &[
-                        (Step::CheckTargets, 0),
-                        (Step::Unstage, 0),
-                        (Step::Replay, 0),
-                        (Step::Compare, 0),
+                    vec![
+                        (Step::CheckTargets, matching()),
+                        (Step::Unstage, Observation::Command(Some(0))),
+                        (Step::Replay, Observation::Command(Some(3))),
                     ],
-                    0,
+                    3,
                 ),
             ];
-            for &(sequence, expected) in cases {
-                let mut fake = Fake(sequence.iter().copied().collect());
+            for (sequence, expected) in cases {
+                let mut fake = Fake(sequence.into());
                 assert_eq!(restore(&mut fake), expected);
                 assert!(fake.0.is_empty());
             }
-            let mut fake = Fake([(Step::Build, 1)].into());
+            let mut fake = Fake([(Step::Build, Observation::Command(Some(1)))].into());
             assert_eq!(stage(&mut fake), 1);
             assert!(fake.0.is_empty());
-            let mut fake = Fake([(Step::Build, 0), (Step::Stage, 0)].into());
+            let mut fake = Fake(
+                [
+                    (Step::Build, Observation::Command(Some(0))),
+                    (
+                        Step::CheckStage,
+                        Observation::StageRows(mapping("schema", &[])),
+                    ),
+                ]
+                .into(),
+            );
+            assert_eq!(stage(&mut fake), 1);
+            assert!(fake.0.is_empty());
+            let mut fake = Fake(
+                [
+                    (Step::Build, Observation::Command(Some(0))),
+                    (
+                        Step::CheckStage,
+                        Observation::StageRows(mapping("schema", &["row"])),
+                    ),
+                    (Step::Stage, Observation::Command(Some(0))),
+                    (Step::WriteReceipt, Observation::Written),
+                ]
+                .into(),
+            );
             assert_eq!(stage(&mut fake), 0);
             assert!(fake.0.is_empty());
-            assert_eq!(exit_code(Step::Replay, Some(3)), 3);
-            assert_eq!(exit_code(Step::Unstage, Some(3)), 1);
             assert_eq!(exit_code(Step::Replay, None), 1);
+        }
+
+        #[test]
+        fn receipt_mismatches_stop_before_unstage() {
+            let targets = ["@pkg/Lib:shared", "@pkg/exe:exe"];
+            for invalid in [
+                receipt(&[targets[1], targets[0]], "first", &["row"]),
+                receipt(&targets, "changed", &["row"]),
+                receipt(&targets, "first", &[]),
+            ] {
+                let mut fake = Fake([(Step::CheckTargets, invalid)].into());
+                assert_eq!(restore(&mut fake), 1);
+                assert!(fake.0.is_empty());
+            }
+        }
+
+        #[test]
+        fn replay_compares_headers_and_row_multiplicities() {
+            for (expected, observed, code) in [
+                (
+                    mapping("schema", &["a", "a", "b"]),
+                    mapping("schema", &["b", "a", "a"]),
+                    0,
+                ),
+                (
+                    mapping("schema", &["a", "a", "b"]),
+                    mapping("schema", &["b", "a", "b"]),
+                    3,
+                ),
+                (mapping("schema", &["a"]), mapping("other", &["a"]), 3),
+                (mapping("schema", &[]), mapping("schema", &[]), 3),
+                (mapping("schema", &["a"]), mapping("schema", &[]), 3),
+            ] {
+                let mut fake = Fake(
+                    [
+                        (
+                            Step::CheckTargets,
+                            receipt(&["@pkg/Lib:shared", "@pkg/exe:exe"], "first", &["row"]),
+                        ),
+                        (Step::Unstage, Observation::Command(Some(0))),
+                        (Step::Replay, Observation::Command(Some(0))),
+                        (Step::Compare, Observation::Replay { expected, observed }),
+                    ]
+                    .into(),
+                );
+                assert_eq!(restore(&mut fake), code);
+                assert!(fake.0.is_empty());
+            }
         }
     }
 }
