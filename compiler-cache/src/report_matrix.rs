@@ -45,6 +45,11 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn layout(&self,request:&Self,version:Text)->Check<Self,()>;
+    spec fn setting(&self,key:Text,v:Self)->Self;
+    fn validate_layout(&self,request:&Self,version:&str)->(r:Check<Self,()>) ensures r==self.layout(request,version@);
+    fn set_field(&mut self,key:&str,v:Self) ensures *final(self)==old(self).setting(key@,v);
+    fn copy_json(&self)->(r:Self) ensures r==*self;
     spec fn table(rows:&Self::Rows)->Table<Self>;
     spec fn remaining(it:&Targets<'_>)->Pairs<Self>;
     spec fn array(&self)->Option<Seq<Self>>;
@@ -110,6 +115,9 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn validate_layout(&self, request: &Self, version: &str) -> Check<Self, ()>;
+    fn set_field(&mut self, key: &str, v: Self);
+    fn copy_json(&self) -> Self;
     fn list(&self) -> Option<&[Self]>;
     fn key_pair(key: &str, v: &Self) -> Self;
     fn iter(rows: &Self::Rows) -> Targets<'_>;
@@ -309,6 +317,52 @@ fn report_keys<V: ReportValue>(targets: &V::Rows) -> Check<V, Vec<V>> {
     }
 }
 
+const MISSING_BASE: &str = "original report base not restored";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn restored<V:ReportValue>(resume:bool,request:V,checkpoint:&V,base:&V,version:Text)->Check<V,V>{
+    if !resume{Ok(request)}
+    else{match checkpoint.layout(&request,version){
+        Err(e)=>Err(e),
+        Ok(())=>{
+            let valid=match checkpoint.item("base_version"@){
+                Some(v)=>v.same_json(base.at("version"@)),
+                None=>false,
+            };
+            if valid{Ok(request.setting("capacity"@,*checkpoint.at("capacity"@))
+                .setting("groups"@,*checkpoint.at("groups"@)))}
+            else{Err(V::error(MISSING_BASE@))}
+        }
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r==restored(resume,request,checkpoint,base,version@)
+))]
+fn restore<V: ReportValue>(
+    resume: bool,
+    request: V,
+    checkpoint: &V,
+    base: &V,
+    version: &str,
+) -> Check<V, V> {
+    if !resume {
+        return Ok(request);
+    }
+    checkpoint.validate_layout(&request, version)?;
+    let valid = match checkpoint.get_field("base_version") {
+        Some(v) => v.same(base.field("version")),
+        None => false,
+    };
+    if !valid {
+        return Err(V::failure(MISSING_BASE));
+    }
+    let mut out = request;
+    out.set_field("capacity", checkpoint.field("capacity").copy_json());
+    out.set_field("groups", checkpoint.field("groups").copy_json());
+    Ok(out)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -341,6 +395,18 @@ pub mod runtime {
     }
 
     impl ReportValue for Value {
+        // verus-boundary 08e2514ac5e7d6e91dc5a7679c871c0e229c001fecdcb2ce2fee7d7291c2660d Forward the checkpoint, original request and release tag to the publication layout validator.
+        fn validate_layout(&self, request: &Self, version: &str) -> Result<()> {
+            validate_layout(self, request, version)
+        }
+        // verus-boundary a22d9dc38a04b1e1ac88dfb4995ef141fd0da9efa3f8e51fff02c678ef1e94ff Write one field of the native JSON object built by the report planner.
+        fn set_field(&mut self, key: &str, v: Self) {
+            self[key] = v;
+        }
+        // verus-boundary a9e29afb1f886813f62c86d380361c4a3425332ba2ba39c9463077c0dbfa8cd1 Preserve the complete serde_json value when a request or receipt is copied.
+        fn copy_json(&self) -> Self {
+            self.clone()
+        }
         // verus-boundary ce70ca97b46eb639dbd33a22b57f42b9da99b1e64733597348be4c035dbb5d62 Borrow the serde_json array in its existing order.
         fn list(&self) -> Option<&[Self]> {
             self.as_array().map(Vec::as_slice)
@@ -436,16 +502,9 @@ pub mod runtime {
         } else {
             base["shards"].clone()
         };
-        let mut request = json!({"source":source,"kind":"report","mathlib":mathlib,"mathlib_version":mathlib_version,
+        let request = json!({"source":source,"kind":"report","mathlib":mathlib,"mathlib_version":mathlib_version,
             "compiler_index":compiler_index,"capacity":capacity,"workers":workers,"targets":targets,"previous":previous});
-        if resumed {
-            validate_layout(&checkpoint, &request, &version)?;
-            if checkpoint.get("base_version") != Some(&base["version"]) {
-                return Err("original report base not restored".into());
-            }
-            request["capacity"] = checkpoint["capacity"].clone();
-            request["groups"] = checkpoint["groups"].clone();
-        }
+        let mut request = restore(resumed, request, &checkpoint, &base, &version)?;
         let mut allocation = bind_report(request.clone())?;
         if live {
             use crate::module_promotion::runtime::{confirmed_rows, recover_rows};
@@ -901,6 +960,63 @@ pub mod runtime {
                     "report keys are required for every target"
                 );
             }
+        }
+        fn saved_layout() -> (Value, Value) {
+            let request = json!({"kind":"report","targets":{"One":{"key":"k"}},"mathlib":"m","mathlib_version":"v1","capacity":8,"workers":5});
+            let digest = fingerprint(&json!([
+                ["lean-module-shards-v1", "report"],
+                "m",
+                [["One", "k"]]
+            ]))
+            .unwrap();
+            let checkpoint = json!({"version":"tag","kind":"report","mathlib_version":"v1","capacity":3,"groups":{"A":["One"]},"partials":{},"base_version":null,"fingerprint":digest});
+            (request, checkpoint)
+        }
+        #[test]
+        fn resume_requires_an_explicit_original_base_and_restores_only_groups_and_capacity() {
+            let (request, mut checkpoint) = saved_layout();
+            let mut expected = request.clone();
+            expected["groups"] = json!({"A":["One"]});
+            expected["capacity"] = json!(3);
+            assert_eq!(
+                restore(true, request.clone(), &checkpoint, &Value::Null, "tag").unwrap(),
+                expected
+            );
+            let base = json!({"version":"v0"});
+            assert_eq!(
+                restore(true, request.clone(), &checkpoint, &base, "tag")
+                    .unwrap_err()
+                    .to_string(),
+                "original report base not restored"
+            );
+            checkpoint["base_version"] = json!("v0");
+            assert_eq!(
+                restore(true, request.clone(), &checkpoint, &base, "tag").unwrap(),
+                expected
+            );
+            checkpoint.as_object_mut().unwrap().remove("base_version");
+            assert_eq!(
+                restore(true, request, &checkpoint, &Value::Null, "tag")
+                    .unwrap_err()
+                    .to_string(),
+                "original report base not restored"
+            );
+        }
+        #[test]
+        fn layout_error_precedes_wrong_base_and_nonresume_ignores_both() {
+            let (request, mut checkpoint) = saved_layout();
+            checkpoint["base_version"] = json!("other");
+            checkpoint["fingerprint"] = json!("invalid");
+            assert_eq!(
+                restore(true, request.clone(), &checkpoint, &Value::Null, "tag")
+                    .unwrap_err()
+                    .to_string(),
+                "module publication layout differs from checkout"
+            );
+            assert_eq!(
+                restore(false, request.clone(), &checkpoint, &Value::Null, "tag").unwrap(),
+                request
+            );
         }
     }
 }
