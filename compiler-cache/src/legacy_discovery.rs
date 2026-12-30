@@ -635,6 +635,132 @@ fn descriptor<V: Descriptor>(row: &V, prefix: &str, wanted: &Wanted) -> Option<V
     Some(V::build(digest, source, keys))
 }
 
+const QUERY: &str = r#"query($owner:String!, $name:String!, $prefix:String!, $cursor:String){repository(owner:$owner, name:$name){refs(refPrefix:"refs/tags/",query:$prefix,first:100,after:$cursor){nodes{name target{... on Tag{message target{oid}}}} pageInfo{endCursor hasNextPage}}}}"#;
+const BAD_REPOSITORY: &str = "invalid publisher repository";
+const LIST_FAILED: &str = "failed to list generation checkpoint tags";
+const QUERY_FAILED: &str = "generation checkpoint query failed";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Graph:Descriptor{
+    spec fn parts(repo:&str)->Option<(&str,&str)>;
+    spec fn body(bytes:Seq<u8>)->Result<Self,Self::Error>;
+    spec fn null(&self)->bool;
+    spec fn property(&self,key:Name)->Option<Self>;
+    fn split(repo:&str)->(r:Option<(&str,&str)>) ensures r==Self::parts(repo);
+    fn param(k:&str,v:&str)->(r:String) ensures r@==k@+"="@+v@;
+    fn decode(bytes:&[u8])->(r:Result<Self,Self::Error>) ensures r==Self::body(bytes@);
+    fn get(&self,key:&str)->(r:Option<&Self>) ensures match r{
+        None=>self.property(key@)==None,Some(x)=>self.property(key@)==Some(*x)
+    };
+    fn is_null(&self)->(b:bool) ensures b==self.null();
+    fn rows(&self)->(r:Option<&[Self]>) ensures match r{
+        None=>self.array()==None,Some(xs)=>self.array()==Some(xs@)
+    };
+    fn refs(self)->(v:Self) ensures v==self.field("data"@).field("repository"@).field("refs"@);
+}
+spec fn argv(args:Seq<&str>)->Seq<Name>{args.map(|i:int,s:&str|s@)}
+trait Query<V:Graph>:Sized{
+    spec fn sent(self,args:Seq<Name>)->(Self,Result<Reply,V::Error>);
+    fn execute(&mut self,args:&[&str])->(r:Result<Reply,V::Error>)
+        ensures (*final(self),r)==old(self).sent(argv(args@));
+}
+spec fn graphql(owner:Name,name:Name,prefix:Name,cursor:Option<&str>)->Seq<Name>{
+    let args=seq!["api"@,"graphql"@,"-f"@,("query"@+"="@)+QUERY@,"-f"@,("owner"@+"="@)+owner,
+        "-f"@,("name"@+"="@)+name,"-f"@,("prefix"@+"="@)+prefix];
+    match cursor{None=>args,Some(c)=>args.push("-f"@).push(("cursor"@+"="@)+c@)}
+}
+spec fn listed_page<V:Graph>(r:Result<Reply,V::Error>)->Result<V,V::Error>{
+    match r{
+        Err(e)=>Err(e),
+        Ok(out)=>if !out.success{Err(V::reason(LIST_FAILED@))}
+        else{match V::body(out.stdout@){
+            Err(e)=>Err(e),
+            Ok(body)=>{
+                let fail=match body.property("errors"@){
+                    None=>false,
+                    Some(errors)=> !errors.null() && match errors.array(){None=>true,Some(xs)=>xs.len()!=0},
+                };
+                if fail{Err(V::reason(QUERY_FAILED@))}
+                else{Ok(body.field("data"@).field("repository"@).field("refs"@))}
+            },
+        }}
+    }
+}
+spec fn queried<V:Graph,Q:Query<V>>(q:Q,repo:&str,p:Name,cursor:Option<&str>)->(Q,Result<V,V::Error>){
+    match V::parts(repo){
+        None=>(q,Err(V::reason(BAD_REPOSITORY@))),
+        Some((owner,name))=>{
+            let (next,r)=q.sent(graphql(owner@,name@,p,cursor));
+            (next,listed_page::<V>(r))
+        },
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Graph: Descriptor {
+    fn split(repo: &str) -> Option<(&str, &str)>;
+    fn param(k: &str, v: &str) -> String;
+    fn decode(bytes: &[u8]) -> Result<Self, Self::Error>;
+    fn get(&self, key: &str) -> Option<&Self>;
+    fn is_null(&self) -> bool;
+    fn rows(&self) -> Option<&[Self]>;
+    fn refs(self) -> Self;
+}
+#[cfg(not(verus_keep_ghost))]
+trait Query<V: Graph>: Sized {
+    fn execute(&mut self, args: &[&str]) -> Result<Reply, V::Error>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(q),out)==queried::<V,Q>(*old(q),repo,prefix@,cursor),
+))]
+fn page<V: Graph, Q: Query<V>>(
+    q: &mut Q,
+    repo: &str,
+    prefix: &str,
+    cursor: Option<&str>,
+) -> Result<V, V::Error> {
+    let Some((owner, name)) = V::split(repo) else {
+        return Err(V::error(BAD_REPOSITORY));
+    };
+    let query = V::param("query", QUERY);
+    let owner_arg = V::param("owner", owner);
+    let name_arg = V::param("name", name);
+    let prefix_arg = V::param("prefix", prefix);
+    let mut args = Vec::new();
+    args.push("api");
+    args.push("graphql");
+    args.push("-f");
+    args.push(query.as_str());
+    args.push("-f");
+    args.push(owner_arg.as_str());
+    args.push("-f");
+    args.push(name_arg.as_str());
+    args.push("-f");
+    args.push(prefix_arg.as_str());
+    let after;
+    if let Some(c) = cursor {
+        after = V::param("cursor", c);
+        args.push("-f");
+        args.push(after.as_str());
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(argv(args@),graphql(owner@,name@,prefix@,cursor));}
+    let out = q.execute(&args)?;
+    if !out.success {
+        return Err(V::error(LIST_FAILED));
+    }
+    let body = V::decode(&out.stdout)?;
+    if let Some(errors) = body.get("errors") {
+        if !errors.is_null() {
+            match errors.rows() {
+                Some(xs) if xs.is_empty() => {}
+                _ => return Err(V::error(QUERY_FAILED)),
+            }
+        }
+    }
+    Ok(body.refs())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -821,39 +947,50 @@ pub(crate) mod runtime {
             json!({"digest":digest,"source":source,"advertised":keys})
         }
     }
-    fn page(prefix: &str, cursor: Option<&str>) -> Result<Value> {
-        const QUERY: &str = r#"query($owner:String!, $name:String!, $prefix:String!, $cursor:String){repository(owner:$owner, name:$name){refs(refPrefix:"refs/tags/",query:$prefix,first:100,after:$cursor){nodes{name target{... on Tag{message target{oid}}}} pageInfo{endCursor hasNextPage}}}}"#;
-        let (owner, name) = crate::publication_policy::REPO
-            .split_once('/')
-            .ok_or("invalid publisher repository")?;
-        let mut cmd = gh();
-        cmd.args([
-            "api",
-            "graphql",
-            "-f",
-            &format!("query={QUERY}"),
-            "-f",
-            &format!("owner={owner}"),
-            "-f",
-            &format!("name={name}"),
-            "-f",
-            &format!("prefix={prefix}"),
-        ]);
-        if let Some(c) = cursor {
-            cmd.args(["-f", &format!("cursor={c}")]);
+    impl Graph for Value {
+        // verus-boundary 0e431c078cf1a5cc9e78e18989d68329baa7f02c925c96c86337f71978e3a791 Observe the first slash split of the configured repository.
+        fn split(repo: &str) -> Option<(&str, &str)> {
+            repo.split_once('/')
         }
-        let out = cmd.output()?;
-        if !out.status.success() {
-            return Err("failed to list generation checkpoint tags".into());
+        // verus-boundary a89cbe78b536bf333dcd9b383d7bb32ae2bb0338f7e161ff96b7913ab24a8c23 Format one supplied GraphQL parameter as a native key=value pair.
+        fn param(k: &str, v: &str) -> String {
+            format!("{k}={v}")
         }
-        let mut body: Value = serde_json::from_slice(&out.stdout)?;
-        if body
-            .get("errors")
-            .is_some_and(|e| !e.is_null() && e.as_array().is_none_or(|a| !a.is_empty()))
-        {
-            return Err("generation checkpoint query failed".into());
+        // verus-boundary 4e8920ee15c8aedfe581f0bf0185c95b1c4ecdb0c584f66bc3ada15a2d846ba8 Decode the original response bytes with serde_json and preserve its error.
+        fn decode(bytes: &[u8]) -> Result<Self> {
+            Ok(serde_json::from_slice(bytes)?)
         }
-        Ok(body["data"]["repository"]["refs"].take())
+        // verus-boundary 4c87be494d654abbf1819f3f60fa52178bcddbf84f802e2c971c655c19a39975 Borrow a JSON property with Value::get.
+        fn get(&self, key: &str) -> Option<&Self> {
+            Value::get(self, key)
+        }
+        // verus-boundary 94de28499a99f4c049bea1d7d025341d2f9f5be5abdcb9e5cd8f1a6ed7e536b6 Observe the JSON null variant.
+        fn is_null(&self) -> bool {
+            Value::is_null(self)
+        }
+        // verus-boundary 8b9989854d8a714b35811872a933c9078198b4629c07208e38aef329e4b28873 Borrow the JSON array as a slice when present.
+        fn rows(&self) -> Option<&[Self]> {
+            self.as_array().map(Vec::as_slice)
+        }
+        // verus-boundary 85962e05360512c99ce88585d67cd6510478a68218df4439bb2362ecebf83675 Move out data.repository.refs using the original serde JSON indexing.
+        fn refs(mut self) -> Self {
+            self["data"]["repository"]["refs"].take()
+        }
+    }
+    impl<F: FnMut(&[&str]) -> Result<Reply>> Query<Value> for F {
+        // verus-boundary befff23ff8c9e6537aba466fd7c973c1ebed1f2522f677f35ff4bffd5aad5fe8 Forward the unmodified argument slice to the supplied query operation.
+        fn execute(&mut self, args: &[&str]) -> Result<Reply> {
+            self(args)
+        }
+    }
+    // verus-boundary 63fb446bc64b0c58bf4b6253c073796933aca5916ab4483fd178eb9ef48155cb Run the bound gh command with the supplied arguments and preserve its status and streams.
+    fn graphql_request(args: &[&str]) -> Result<Reply> {
+        let out = gh().args(args).output()?;
+        Ok(Reply {
+            success: out.status.success(),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
     }
     pub(crate) fn discover(mut req: Value) -> Result<Value> {
         let domain = req["domain"]
@@ -882,7 +1019,12 @@ pub(crate) mod runtime {
             let mut cursor = None::<String>;
             let mut seen = BTreeSet::new();
             loop {
-                let refs = page(&prefix, cursor.as_deref())?;
+                let refs: Value = page(
+                    &mut graphql_request,
+                    crate::publication_policy::REPO,
+                    &prefix,
+                    cursor.as_deref(),
+                )?;
                 for row in refs["nodes"].as_array().ok_or("missing ref list")? {
                     if let Some(meta) = descriptor(row, &prefix, &wanted) {
                         if let Some(index) = receipt(&mut remote, &mut download, &meta)? {
@@ -1258,6 +1400,101 @@ pub(crate) mod runtime {
                 descriptor(&row(keys.clone()), "tag-", &want).unwrap()["advertised"],
                 keys
             );
+        }
+        fn refs_page(nodes: Value, next: bool) -> Value {
+            json!({"data":{"repository":{"refs":{"nodes":nodes,"pageInfo":{"hasNextPage":next,"endCursor":"more"}}}}})
+        }
+        fn reply(body: &Value) -> Reply {
+            Reply {
+                success: true,
+                stdout: body.to_string().into_bytes(),
+                stderr: vec![],
+            }
+        }
+        #[test]
+        fn page_sends_the_bound_repository_prefix_and_only_the_given_cursor() {
+            let repo = crate::publication_policy::REPO;
+            let (owner, name) = repo.split_once('/').unwrap();
+            let body = refs_page(json!([{"name":"tag"}]), false);
+            for cursor in [None, Some("next=1"), Some("")] {
+                let mut expected = vec![
+                    "api".to_string(),
+                    "graphql".to_string(),
+                    "-f".into(),
+                    format!("query={QUERY}"),
+                    "-f".into(),
+                    format!("owner={owner}"),
+                    "-f".into(),
+                    format!("name={name}"),
+                    "-f".into(),
+                    "prefix=tag-".into(),
+                ];
+                if let Some(c) = cursor {
+                    expected.extend(["-f".to_owned(), format!("cursor={c}")]);
+                }
+                let mut calls = 0;
+                let mut q = |args: &[&str]| {
+                    calls += 1;
+                    assert_eq!(args, expected);
+                    Ok(reply(&body))
+                };
+                assert_eq!(
+                    page::<Value, _>(&mut q, repo, "tag-", cursor).unwrap(),
+                    body["data"]["repository"]["refs"]
+                );
+                assert_eq!(calls, 1);
+            }
+        }
+        #[test]
+        fn page_preserves_repository_command_json_and_graphql_error_order() {
+            let mut q = |_: &[&str]| -> Result<Reply> { Err("command stopped".into()) };
+            assert_eq!(
+                page::<Value, _>(&mut q, "bad", "", None)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid publisher repository"
+            );
+            assert_eq!(
+                page::<Value, _>(&mut q, "a/b", "", None)
+                    .unwrap_err()
+                    .to_string(),
+                "command stopped"
+            );
+            for success in [false, true] {
+                let mut q = |_: &[&str]| {
+                    Ok(Reply {
+                        success,
+                        stdout: b"{".to_vec(),
+                        stderr: vec![],
+                    })
+                };
+                let err = page::<Value, _>(&mut q, "a/b", "", None).unwrap_err();
+                if success {
+                    assert!(err.downcast_ref::<serde_json::Error>().is_some());
+                } else {
+                    assert_eq!(err.to_string(), "failed to list generation checkpoint tags");
+                }
+            }
+            for (errors, ok) in [
+                (Value::Null, true),
+                (json!([]), true),
+                (json!([null]), false),
+                (json!(""), false),
+                (json!({}), false),
+            ] {
+                let mut body = refs_page(json!([]), true);
+                body["errors"] = errors;
+                let mut q = |_: &[&str]| Ok(reply(&body));
+                let result = page::<Value, _>(&mut q, "a/b", "", None);
+                if ok {
+                    assert_eq!(result.unwrap(), body["data"]["repository"]["refs"]);
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "generation checkpoint query failed"
+                    );
+                }
+            }
         }
         #[test]
         fn bucket_preserves_release_and_asset_first_errors() {
