@@ -1024,6 +1024,82 @@ pub mod runtime {
             value
         }
     }
+    const NOT_MERGE: &str = "checkout is not source merge M";
+    const NOT_PARENTS: &str = "source M parents are not B,H";
+    const FOREIGN: &str = "foreign source repository";
+    type Words<'a> = (Option<&'a str>, Option<&'a str>, Option<&'a str>);
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Checkout:Environment{
+        type Root;
+        spec fn observed_git(self,root:&Self::Root,args:Seq<&str>)->(Self,Result<String,Self::Error>);
+        spec fn words(value:&str)->Words<'_>;
+        fn observe(&mut self,root:&Self::Root,args:&[&str])->(r:Result<String,Self::Error>)
+            ensures (*final(self),r)==old(self).observed_git(root,args@);
+        fn parents(value:&str)->(r:Words<'_>) ensures r==Self::words(value);
+    }
+
+    spec fn local<C:Checkout>(io:C,root:&C::Root,src:&Identity,repo:&str)->(C,Result<(),C::Error>){
+        match io.observed_git(root,seq!["rev-parse","HEAD"]){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(merge))=>if merge@!=src.merge@{(a,Err(C::denied(NOT_MERGE)))}
+            else{match a.observed_git(root,seq!["show","-s","--format=%P","HEAD"]){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(line))=>{
+                    let (base,head,more)=C::words(C::borrowed(&line));
+                    if !matches_text(base,src.base)||!matches_text(head,src.head)||more.is_some(){(b,Err(C::denied(NOT_PARENTS)))}
+                    else{match compared(b,"GITHUB_REPOSITORY",repo@,FOREIGN){
+                        (c,Err(e))=>(c,Err(e)),
+                        (c,Ok(_))=>(c,Ok(())),
+                    }}
+                }
+            }}
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Checkout: Environment {
+        type Root: ?Sized;
+        fn observe(&mut self, root: &Self::Root, args: &[&str]) -> Result<String, Self::Error>;
+        fn parents(value: &str) -> Words<'_>;
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==local(*old(io),root,src,repo),))]
+    fn checkout<C: Checkout>(
+        io: &mut C,
+        root: &C::Root,
+        src: &Identity,
+        repo: &str,
+    ) -> Result<(), C::Error> {
+        let merge = io.observe(root, &["rev-parse", "HEAD"])?;
+        if merge.as_str() != src.merge {
+            return Err(C::reject(NOT_MERGE));
+        }
+        let line = io.observe(root, &["show", "-s", "--format=%P", "HEAD"])?;
+        let (base, head, more) = C::parents(C::borrow(&line));
+        if !named(base, src.base) || !named(head, src.head) || more.is_some() {
+            return Err(C::reject(NOT_PARENTS));
+        }
+        expect_var(io, "GITHUB_REPOSITORY", repo, FOREIGN)?;
+        Ok(())
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl Checkout for Native {
+        type Root = Path;
+        // verus-boundary ababc3db67abeb900d88e480d6990e590e591744851bb96b7ae399205ff73efa Forward the checkout root and arguments to the existing git adapter with no extra environment, preserving Refused and Unsupported errors.
+        fn observe(&mut self, root: &Path, args: &[&str]) -> Outcome<String> {
+            git(root, args, &[]).map_err(|error| match error {
+                crate::Failure::Refused(reason) => reason,
+                crate::Failure::Unsupported(reason) => reason.into(),
+            })
+        }
+        // verus-boundary 14e7c9c626f74500fd6ac43a592ad9d747558642a29cb1cec3e0884de8441cef Borrow the first three native whitespace-delimited words. Their values and exact two-parent count are checked in checkout.
+        fn parents(value: &str) -> Words<'_> {
+            let mut tokens = value.split_whitespace();
+            (tokens.next(), tokens.next(), tokens.next())
+        }
+    }
     #[cfg(not(verus_keep_ghost))]
     pub fn context(root: &Path, mode: &OsStr) -> Outcome<Value> {
         let packing = mode == "pack";
@@ -1035,27 +1111,7 @@ pub mod runtime {
         let reference = field("target_ref");
         let repo = field("repository");
         let (sha, workflow_ref) = dispatch(&mut Native, &identity(&source), repo)?;
-        let observe_git = |args: &[&str]| {
-            git(root, args, &[]).map_err(|error| match error {
-                crate::Failure::Refused(reason) => reason,
-                crate::Failure::Unsupported(reason) => reason.into(),
-            })
-        };
-        require(
-            observe_git(&["rev-parse", "HEAD"])? == field("merge"),
-            "checkout is not source merge M",
-        )?;
-        let parents = observe_git(&["show", "-s", "--format=%P", "HEAD"])?;
-        require(
-            parents
-                .split_whitespace()
-                .eq([field("base"), field("head")]),
-            "source M parents are not B,H",
-        )?;
-        require(
-            env::var("GITHUB_REPOSITORY")? == repo,
-            "foreign source repository",
-        )?;
+        checkout(&mut Native, root, &identity(&source), repo)?;
         verify_origin(&mut Native, &identity(&source), repo, packing, &sha)?;
         Ok(
             json!({"source":source,"runtime":{"ref":reference,"sha":sha,"workflow_ref":workflow_ref,
@@ -1285,6 +1341,7 @@ pub mod runtime {
         }
         #[derive(Default)]
         struct Service {
+            git: std::collections::VecDeque<Outcome<String>>,
             variables: std::collections::VecDeque<(&'static str, Outcome<String>)>,
             received: Vec<String>,
             replies: std::collections::VecDeque<Outcome<Reply>>,
@@ -1321,6 +1378,7 @@ pub mod runtime {
             fn new(values: &[Value]) -> Self {
                 Self {
                     received: vec![],
+                    git: Default::default(),
                     variables: Default::default(),
                     replies: values
                         .iter()
@@ -1771,6 +1829,90 @@ pub mod runtime {
                     );
                     assert_eq!(io.received.len(), i + 1);
                 }
+            }
+        }
+        impl Checkout for Service {
+            type Root = Path;
+            fn observe(&mut self, root: &Path, args: &[&str]) -> Outcome<String> {
+                assert_eq!(root, Path::new("/mock"));
+                self.received.push(args.join(" "));
+                self.git.pop_front().expect("unexpected git command")
+            }
+            fn parents(value: &str) -> Words<'_> {
+                Native::parents(value)
+            }
+        }
+        fn checkout_service() -> Service {
+            let mut io = Service::default();
+            io.git.extend([
+                Ok("b".repeat(40)),
+                Ok(format!(
+                    " \t{}\u{2003}{}\r\n",
+                    "c".repeat(40),
+                    "a".repeat(40)
+                )),
+            ]);
+            io.variables
+                .push_back(("GITHUB_REPOSITORY", Ok("A-b/._P".into())));
+            io
+        }
+        fn check_local(io: &mut Service) -> Outcome<()> {
+            checkout(io, Path::new("/mock"), &identity(&source()), "A-b/._P")
+        }
+
+        #[test]
+        fn checkout_requires_exactly_base_then_head_before_reading_the_repository() {
+            let mut io = checkout_service();
+            check_local(&mut io).unwrap();
+            assert_eq!(
+                io.received,
+                [
+                    "rev-parse HEAD",
+                    "show -s --format=%P HEAD",
+                    "GITHUB_REPOSITORY"
+                ]
+            );
+            let b = "c".repeat(40);
+            let h = "a".repeat(40);
+            for line in [
+                String::new(),
+                b.clone(),
+                format!("{h} {b}"),
+                format!("{b} {b}"),
+                format!("{b} {h} {b}"),
+            ] {
+                let mut io = checkout_service();
+                io.git[1] = Ok(line);
+                assert_eq!(
+                    check_local(&mut io).unwrap_err().to_string(),
+                    "source M parents are not B,H"
+                );
+                assert_eq!(io.received.len(), 2);
+            }
+        }
+        #[test]
+        fn checkout_preserves_git_failures_and_first_merge_or_repository_mismatch() {
+            for i in 0..2 {
+                let mut io = checkout_service();
+                io.git[i] = Err("git refused".into());
+                assert_eq!(check_local(&mut io).unwrap_err().to_string(), "git refused");
+                assert_eq!(io.received.len(), i + 1);
+            }
+            let mut io = checkout_service();
+            io.git[0] = Ok("a".repeat(40));
+            assert_eq!(
+                check_local(&mut io).unwrap_err().to_string(),
+                "checkout is not source merge M"
+            );
+            assert_eq!(io.received.len(), 1);
+            for (value, msg) in [
+                (Ok("a-b/._P".into()), "foreign source repository"),
+                (Err("variable missing".into()), "variable missing"),
+            ] {
+                let mut io = checkout_service();
+                io.variables[0].1 = value;
+                assert_eq!(check_local(&mut io).unwrap_err().to_string(), msg);
+                assert_eq!(io.received.len(), 3);
             }
         }
     }
