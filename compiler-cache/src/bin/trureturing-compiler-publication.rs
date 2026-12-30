@@ -213,25 +213,77 @@ const INPUT_PATHS: &[&str] = &[
     "src/OmegaChecks/*.py",
 ];
 
-#[cfg(not(verus_keep_ghost))]
-enum Failure {
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+enum PublicationFailure<E> {
     Unsupported(String),
-    Refused(Box<dyn Error>),
+    Refused(E),
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == PublicationFailure::Refused(error),
+))]
+fn refused<E>(error: E) -> PublicationFailure<E> {
+    PublicationFailure::Refused(error)
 }
 
 #[cfg(not(verus_keep_ghost))]
+type Failure = PublicationFailure<Box<dyn Error>>;
+
+#[cfg(not(verus_keep_ghost))]
 impl<E: Into<Box<dyn Error>>> From<E> for Failure {
+    // verus-boundary 5ca3e911956b0fa37c55c597f2a3fd1ea7551d88a5506980d33475f80134211e Box the original native error through Into and pass it to refused without converting it to text.
     fn from(error: E) -> Self {
-        Self::Refused(error.into())
+        refused(error.into())
     }
 }
 
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Failure>;
 
-#[cfg(not(verus_keep_ghost))]
-fn unsupported<T>(reason: impl Into<String>) -> Result<T> {
-    Err(Failure::Unsupported(reason.into()))
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    match out {
+        Err(PublicationFailure::Unsupported(message)) => message@ == reason@,
+        _ => false,
+    },
+))]
+fn unsupported<T, E>(reason: &str) -> std::result::Result<T, PublicationFailure<E>> {
+    Err(PublicationFailure::Unsupported(reason.to_string()))
+}
+
+// The addressed reader retries only an explicit unsupported result, never an I/O error.
+#[cfg_attr(verus_keep_ghost, verus_spec(code =>
+    requires
+        forall|value: T| emit.requires((value,)),
+        forall|message: String| retry.requires((message,)),
+        forall|error: E| reject.requires((error,)),
+    ensures match result {
+        Ok(value) => code == 0 && emit.ensures((value,), ()),
+        Err(PublicationFailure::Unsupported(message)) => code == 2 && retry.ensures((message,), ()),
+        Err(PublicationFailure::Refused(error)) => code == 1 && reject.ensures((error,), ()),
+    },
+))]
+fn finish_publication<T, E, O: FnOnce(T), U: FnOnce(String), R: FnOnce(E)>(
+    result: std::result::Result<T, PublicationFailure<E>>,
+    emit: O,
+    retry: U,
+    reject: R,
+) -> u8 {
+    match result {
+        Ok(value) => {
+            emit(value);
+            0
+        }
+        Err(PublicationFailure::Unsupported(message)) => {
+            retry(message);
+            2
+        }
+        Err(PublicationFailure::Refused(error)) => {
+            reject(error);
+            1
+        }
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -317,24 +369,68 @@ fn environment(root: &Path, platform: Platform) -> Result<Environment> {
     ))
 }
 
-#[cfg(not(verus_keep_ghost))]
-fn git(root: &Path, command: &[&str], paths: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("--no-optional-locks")
-        .arg("-C")
-        .arg(root)
-        .args(command)
-        .args(paths)
-        .output()?;
-    if !output.status.success() {
-        return Err(format!(
-            "git {}: {}",
-            command[0],
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        launch.requires(("git", "--no-optional-locks", "-C")),
+        forall|bytes: Vec<u8>| decode.requires((bytes,)) && failure.requires((bytes,)),
+    ensures exists |response: std::result::Result<(bool, Vec<u8>, Vec<u8>), E>|
+        #[trigger] launch.ensures(("git", "--no-optional-locks", "-C"), response) &&
+        match response {
+            Err(e) => out == Err::<String, E>(e),
+            Ok((ok, stdout, stderr)) => if ok { decode.ensures((stdout,), out) }
+                else { match out { Err(e) => failure.ensures((stderr,), e), Ok(_) => false } },
+        },
+))]
+fn git_response<E, L, D, F>(launch: L, decode: D, failure: F) -> std::result::Result<String, E>
+where
+    L: FnOnce(
+        &'static str,
+        &'static str,
+        &'static str,
+    ) -> std::result::Result<(bool, Vec<u8>, Vec<u8>), E>,
+    D: FnOnce(Vec<u8>) -> std::result::Result<String, E>,
+    F: FnOnce(Vec<u8>) -> E,
+{
+    let (ok, stdout, stderr) = launch("git", "--no-optional-locks", "-C")?;
+    if !ok {
+        return Err(failure(stderr));
     }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    decode(stdout)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary a11e192ad995b7fd19a938778c24862329a9a7d88d21c6d6ca21ad9cecd61ca5 Launch the supplied Git program, flags, checkout root, command and ordered path list, returning the native streams and status.
+fn git(root: &Path, command: &[&str], paths: &[&str]) -> Result<String> {
+    git_result(command, |program, locks, directory| {
+        let output = Command::new(program)
+            .arg(locks)
+            .arg(directory)
+            .arg(root)
+            .args(command)
+            .args(paths)
+            .output()?;
+        Ok((output.status.success(), output.stdout, output.stderr))
+    })
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 9d4d6a23fb409bdacbdc06fe7e9263cfcc259cada7e49f1aeafd277f7b9fe43e Bind git_response to strict UTF-8 stdout decoding and the original trimmed lossy stderr format. Callers provide a nonempty command.
+fn git_result(
+    command: &[&str],
+    launch: impl FnOnce(&'static str, &'static str, &'static str) -> Result<(bool, Vec<u8>, Vec<u8>)>,
+) -> Result<String> {
+    git_response(
+        launch,
+        |bytes| Ok(String::from_utf8(bytes)?.trim().to_owned()),
+        |bytes| {
+            format!(
+                "git {}: {}",
+                command[0],
+                String::from_utf8_lossy(&bytes).trim()
+            )
+            .into()
+        },
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -353,7 +449,186 @@ fn input_status(
     )
 }
 
+struct LeafReply {
+    code: Option<i32>,
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait LeafReader: Sized {
+    type Child;
+    type Pipe;
+    type Error;
+    type Value;
+    spec fn started(self, verb: Seq<char>) -> (Self, Result<(Self::Child, Self::Pipe), Self::Error>);
+    spec fn sent(self, pipe: Self::Pipe, bytes: Seq<u8>) -> (Self, Result<(), Self::Error>);
+    spec fn waited(self, child: Self::Child) -> (Self, Result<LeafReply, Self::Error>);
+    spec fn trimmed(bytes: Seq<u8>) -> String;
+    spec fn problem(prefix: Seq<char>, bytes: Seq<u8>) -> Self::Error;
+    spec fn parsed(bytes: Seq<u8>) -> Result<Self::Value, Self::Error>;
+    fn start(&mut self, verb: &str) -> (r: Result<(Self::Child, Self::Pipe), Self::Error>)
+        ensures (*final(self), r) == old(self).started(verb@);
+    fn write_close(&mut self, pipe: Self::Pipe, bytes: &[u8]) -> (r: Result<(), Self::Error>)
+        ensures (*final(self), r) == old(self).sent(pipe, bytes@);
+    fn wait(&mut self, child: Self::Child) -> (r: Result<LeafReply, Self::Error>)
+        ensures (*final(self), r) == old(self).waited(child);
+    fn diagnostic(bytes: &[u8]) -> (s: String) ensures s == Self::trimmed(bytes@);
+    fn error(prefix: &str, bytes: &[u8]) -> (e: Self::Error) ensures e == Self::problem(prefix@, bytes@);
+    fn decode(bytes: &[u8]) -> (r: Result<Self::Value, Self::Error>) ensures r == Self::parsed(bytes@);
+}
+
+spec fn leaf_result<L: LeafReader>(io: L, request: Seq<u8>, initial: bool)
+    -> (L, Result<L::Value, PublicationFailure<L::Error>>)
+{
+    let (started, handles) = io.started("leaf-input"@);
+    match handles {
+        Err(e) => (started, Err(PublicationFailure::Refused(e))),
+        Ok((child, pipe)) => {
+            let (sent, write) = started.sent(pipe, request);
+            let (ended, response) = sent.waited(child);
+            (ended, match response {
+                Err(e) => Err(PublicationFailure::Refused(e)),
+                Ok(out) => if initial && out.code == Some(2i32) {
+                    Err(PublicationFailure::Unsupported(L::trimmed(out.stderr@)))
+                } else if !out.success {
+                    Err(PublicationFailure::Refused(L::problem("compiler input: "@, out.stderr@)))
+                } else {
+                    match write {
+                        Err(e) => Err(PublicationFailure::Refused(e)),
+                        Ok(()) => match L::parsed(out.stdout@) {
+                            Err(e) => Err(PublicationFailure::Refused(e)),
+                            Ok(v) => Ok(v),
+                        },
+                    }
+                }
+            })
+        }
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
+trait LeafReader {
+    type Child;
+    type Pipe;
+    type Error;
+    type Value;
+    fn start(&mut self, verb: &str) -> std::result::Result<(Self::Child, Self::Pipe), Self::Error>;
+    fn write_close(
+        &mut self,
+        pipe: Self::Pipe,
+        bytes: &[u8],
+    ) -> std::result::Result<(), Self::Error>;
+    fn wait(&mut self, child: Self::Child) -> std::result::Result<LeafReply, Self::Error>;
+    fn diagnostic(bytes: &[u8]) -> String;
+    fn error(prefix: &str, bytes: &[u8]) -> Self::Error;
+    fn decode(bytes: &[u8]) -> std::result::Result<Self::Value, Self::Error>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures
+    (*final(io), result) == leaf_result(*old(io), request@, initial),
+))]
+fn read_leaf<L: LeafReader>(
+    io: &mut L,
+    request: &[u8],
+    initial: bool,
+) -> std::result::Result<L::Value, PublicationFailure<L::Error>> {
+    let (child, pipe) = match io.start("leaf-input") {
+        Ok(handles) => handles,
+        Err(e) => return Err(refused(e)),
+    };
+    // A failed write still requires a wait. The child's diagnostic takes priority.
+    let written = io.write_close(pipe, request);
+    let output = match io.wait(child) {
+        Ok(output) => output,
+        Err(e) => return Err(refused(e)),
+    };
+    if initial && output.code == Some(2) {
+        return Err(PublicationFailure::Unsupported(L::diagnostic(
+            &output.stderr,
+        )));
+    }
+    if !output.success {
+        return Err(refused(L::error("compiler input: ", &output.stderr)));
+    }
+    if let Err(e) = written {
+        return Err(refused(e));
+    }
+    match L::decode(&output.stdout) {
+        Ok(input) => Ok(input),
+        Err(e) => Err(refused(e)),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+struct Admission<'a> {
+    program: &'a Path,
+    root: &'a Path,
+    module: &'a OsStr,
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl LeafReader for Admission<'_> {
+    type Child = std::process::Child;
+    type Pipe = std::process::ChildStdin;
+    type Error = Box<dyn Error>;
+    type Value = Input;
+
+    // verus-boundary ef14b95f80b5b42f397435544eb1866a0b4d368c1e69f68c3fae4bc6cd446ada Start the requested admission verb with the original root and module. Stdio::piped supplies the retained child stdin.
+    fn start(&mut self, verb: &str) -> std::result::Result<(Self::Child, Self::Pipe), Self::Error> {
+        let mut child = Command::new(self.program)
+            .arg(verb)
+            .arg(self.root)
+            .arg(self.module)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let pipe = child.stdin.take().unwrap();
+        Ok((child, pipe))
+    }
+
+    // verus-boundary 2176c9ef668d4a676fce2aca003e95cf9d3bcc54aee17b76d9f36805f8b2c02e Write the request to the owned ChildStdin, which closes on return even on a write error.
+    fn write_close(
+        &mut self,
+        mut pipe: Self::Pipe,
+        bytes: &[u8],
+    ) -> std::result::Result<(), Self::Error> {
+        Ok(pipe.write_all(bytes)?)
+    }
+
+    // verus-boundary 955e7f977abacbf6f306838ce4f4ebdde24afd80dd22b6773c8eae97887ef326 Wait for the child, returning its native exit code, success flag and both byte streams.
+    fn wait(&mut self, child: Self::Child) -> std::result::Result<LeafReply, Self::Error> {
+        let out = child.wait_with_output()?;
+        Ok(LeafReply {
+            code: out.status.code(),
+            success: out.status.success(),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        })
+    }
+
+    // verus-boundary 3c25cbc9ee1823744d057f4f275c477f2b73fe723a264c0b25fab2cd351d891b Decode native stderr lossily and trim whitespace using the standard library.
+    fn diagnostic(bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).trim().to_owned()
+    }
+
+    // verus-boundary 6f0e46e4f92cf32e7b992fa5f23d867006b69c4b7e4b5b56b7b789dcd83e0112 Format the supplied prefix with the trimmed lossy stderr for the native diagnostic.
+    fn error(prefix: &str, bytes: &[u8]) -> Self::Error {
+        format!("{prefix}{}", String::from_utf8_lossy(bytes).trim()).into()
+    }
+
+    // verus-boundary 1864b011ac4b1d7576fb4d1a5a8be951b020a87a8d512cd719c6d60a4d56ab05 Deserialize the successful admission stdout with the original serde_json schema.
+    fn decode(bytes: &[u8]) -> std::result::Result<Input, Self::Error> {
+        Ok(serde_json::from_slice(bytes)?)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary d1d95541249305be2f99cb2d8188d7e618233686a0af2c2ff73837531ae8354d Serialize the original environment and bind read_leaf to the native paths and process handles.
 fn leaf(
     root: &Path,
     module: &OsStr,
@@ -362,27 +637,15 @@ fn leaf(
     initial: bool,
 ) -> Result<Input> {
     let request = serde_json::to_vec(env)?;
-    let mut child = Command::new(admission)
-        .arg("leaf-input")
-        .arg(root)
-        .arg(module)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child.stdin.take().unwrap();
-    let written = stdin.write_all(&request);
-    drop(stdin);
-    let output = child.wait_with_output()?;
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    if initial && output.status.code() == Some(2) {
-        return unsupported(diagnostic.trim());
-    }
-    if !output.status.success() {
-        return Err(format!("compiler input: {}", diagnostic.trim()).into());
-    }
-    written?;
-    Ok(serde_json::from_slice(&output.stdout)?)
+    read_leaf(
+        &mut Admission {
+            program: admission,
+            root,
+            module,
+        },
+        &request,
+        initial,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -431,7 +694,7 @@ fn recheck(root: &Path, module: &OsStr, admission: &Path, request: Recheck) -> R
         &serde_json::to_vec(&original.environment)?,
         &serde_json::to_vec(&env)?,
     ) {
-        return Err("checkout changed during compiler restore".into());
+        return Err(CHECKOUT_CHANGED.into());
     }
     let input = leaf(root, module, admission, &env, false)?;
     if !policy::same_leaf_input(
@@ -445,18 +708,63 @@ fn recheck(root: &Path, module: &OsStr, admission: &Path, request: Recheck) -> R
     recheck_checkout(root, &original.source, git)
 }
 
+const CHECKOUT_CHANGED: &str = "checkout changed during compiler restore";
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        status.requires(()),
+        changed.requires((CHECKOUT_CHANGED,)),
+    ensures match head {
+        Err(e) => out == Err::<(), E>(e),
+        Ok(actual) => exists |observation: std::result::Result<String, E>|
+            #[trigger] status.ensures((), observation) &&
+            match observation {
+                Err(e) => out == Err::<(), E>(e),
+                Ok(changes) => if vstd::utf8::encode_utf8(source@) == vstd::utf8::encode_utf8(actual@)
+                    && vstd::utf8::encode_utf8(changes@).len() == 0 {
+                    out == Ok::<(), E>(())
+                } else {
+                    match out { Err(e) => changed.ensures((CHECKOUT_CHANGED,), e), Ok(()) => false }
+                },
+            },
+    },
+))]
+fn confirm_checkout<E, S, F>(
+    source: &str,
+    head: std::result::Result<String, E>,
+    status: S,
+    changed: F,
+) -> std::result::Result<(), E>
+where
+    S: FnOnce() -> std::result::Result<String, E>,
+    F: FnOnce(&'static str) -> E,
+{
+    let head = head?;
+    // Status errors take precedence even if HEAD already differs.
+    let changes = status()?;
+    if !publication_policy::clean_checkout(
+        source.as_bytes(),
+        head.as_str().as_bytes(),
+        changes.as_str().as_bytes(),
+    ) {
+        return Err(changed(CHECKOUT_CHANGED));
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary 02fbf67f503ab51327db69cbe661e20bb0d2177b2dbae07abe11e51b2cce236f Pass the HEAD observation, the status reader for the same root and native error conversion to confirm_checkout.
 fn recheck_checkout(
     root: &Path,
     source: &str,
     observe_git: impl Fn(&Path, &[&str], &[&str]) -> Result<String>,
 ) -> Result<()> {
-    let head = observe_git(root, &["rev-parse", "--verify", "HEAD"], &[])?;
-    let status = input_status(root, observe_git)?;
-    if !policy::clean_checkout(source.as_bytes(), head.as_bytes(), status.as_bytes()) {
-        return Err("checkout changed during compiler restore".into());
-    }
-    Ok(())
+    confirm_checkout(
+        source,
+        observe_git(root, &["rev-parse", "--verify", "HEAD"], &[]),
+        || input_status(root, observe_git),
+        Failure::from,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1259,25 +1567,232 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         });
     }
-    match run(&args) {
-        Ok(value) => {
-            println!("{value}");
-            ExitCode::SUCCESS
-        }
-        Err(Failure::Unsupported(reason)) => {
-            eprintln!("{reason}");
-            ExitCode::from(2)
-        }
-        Err(Failure::Refused(error)) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
+    ExitCode::from(finish_publication(
+        run(&args),
+        |value| println!("{value}"),
+        |reason| eprintln!("{reason}"),
+        |error| eprintln!("{error}"),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Script {
+        start_error: bool,
+        write_error: bool,
+        reply: Option<LeafReply>,
+        events: Vec<&'static str>,
+    }
+
+    impl Script {
+        fn with_exit(code: Option<i32>) -> Self {
+            Self {
+                start_error: false,
+                write_error: false,
+                reply: Some(LeafReply {
+                    code,
+                    success: code == Some(0),
+                    stdout: br#"{"source":"src/A.lean","compiler_input":"key"}"#.to_vec(),
+                    stderr: b"  input rejected \xff\n".to_vec(),
+                }),
+                events: Vec::new(),
+            }
+        }
+    }
+
+    impl LeafReader for Script {
+        type Child = u8;
+        type Pipe = u8;
+        type Error = Box<dyn Error>;
+        type Value = Input;
+
+        fn start(&mut self, verb: &str) -> std::result::Result<(u8, u8), Self::Error> {
+            assert_eq!(verb, "leaf-input");
+            self.events.push("start");
+            if self.start_error {
+                return Err("spawn failed".into());
+            }
+            Ok((1, 2))
+        }
+
+        fn write_close(&mut self, pipe: u8, bytes: &[u8]) -> std::result::Result<(), Self::Error> {
+            assert_eq!(pipe, 2);
+            assert_eq!(bytes, b"request");
+            self.events.push("write and close");
+            if self.write_error {
+                return Err("write failed".into());
+            }
+            Ok(())
+        }
+
+        fn wait(&mut self, child: u8) -> std::result::Result<LeafReply, Self::Error> {
+            assert_eq!(child, 1);
+            self.events.push("wait");
+            self.reply.take().ok_or_else(|| "wait failed".into())
+        }
+
+        fn diagnostic(bytes: &[u8]) -> String {
+            Admission::diagnostic(bytes)
+        }
+
+        fn error(prefix: &str, bytes: &[u8]) -> Self::Error {
+            Admission::error(prefix, bytes)
+        }
+
+        fn decode(bytes: &[u8]) -> std::result::Result<Input, Self::Error> {
+            Admission::decode(bytes)
+        }
+    }
+
+    #[test]
+    fn leaf_exit_two_only_requests_fallback_on_the_initial_read() {
+        for (initial, code, fallback) in [
+            (true, Some(2), true),
+            (false, Some(2), false),
+            (true, Some(1), false),
+            (true, None, false),
+        ] {
+            let mut io = Script::with_exit(code);
+            io.write_error = true;
+            let result = read_leaf(&mut io, b"request", initial);
+            assert_eq!(io.events, ["start", "write and close", "wait"]);
+            match result {
+                Err(Failure::Unsupported(reason)) if fallback => {
+                    assert_eq!(reason, "input rejected \u{fffd}");
+                }
+                Err(Failure::Refused(error)) if !fallback => {
+                    assert_eq!(error.to_string(), "compiler input: input rejected \u{fffd}");
+                }
+                _ => panic!("incorrect fallback for initial={initial}, code={code:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn leaf_wait_and_status_precede_write_errors_and_decoding() {
+        for fault in ["start", "wait", "write", "decode", "ok"] {
+            let mut io = Script::with_exit(Some(0));
+            io.start_error = fault == "start";
+            io.write_error = matches!(fault, "wait" | "write");
+            if fault == "wait" {
+                io.reply = None;
+            } else if fault != "ok" {
+                io.reply.as_mut().unwrap().stdout.clear();
+            }
+            let result = read_leaf(&mut io, b"request", false);
+            if fault == "start" {
+                assert_eq!(io.events, ["start"]);
+            } else {
+                assert_eq!(io.events, ["start", "write and close", "wait"]);
+            }
+            match (fault, result) {
+                ("ok", Ok(v)) => assert_eq!(
+                    (v.source.as_str(), v.compiler_input.as_str()),
+                    ("src/A.lean", "key")
+                ),
+                ("decode", Err(Failure::Refused(e))) => assert!(e.is::<serde_json::Error>()),
+                ("start", Err(Failure::Refused(e))) => assert_eq!(e.to_string(), "spawn failed"),
+                ("wait", Err(Failure::Refused(e))) => assert_eq!(e.to_string(), "wait failed"),
+                ("write", Err(Failure::Refused(e))) => assert_eq!(e.to_string(), "write failed"),
+                _ => panic!("wrong leaf result for {fault}"),
+            }
+        }
+    }
+
+    #[test]
+    fn only_an_unsupported_publication_requests_the_rolling_reader() {
+        use std::cell::RefCell;
+        let text = "same message — 未支持";
+        let error = io::Error::new(io::ErrorKind::InvalidData, text);
+        for (result, code, stream, expected) in [
+            (Ok("result"), 0, "stdout", "result"),
+            (unsupported(text), 2, "unsupported", text),
+            (Err(Failure::from(error)), 1, "refused", text),
+        ] {
+            let events = RefCell::new(Vec::new());
+            let actual = finish_publication(
+                result,
+                |value| events.borrow_mut().push(("stdout", value.to_owned())),
+                |reason| events.borrow_mut().push(("unsupported", reason)),
+                |error| {
+                    let source = error.downcast_ref::<io::Error>().unwrap();
+                    assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+                    events.borrow_mut().push(("refused", source.to_string()));
+                },
+            );
+            assert_eq!(actual, code);
+            assert_eq!(events.into_inner(), [(stream, expected.to_owned())]);
+        }
+    }
+
+    #[test]
+    fn git_failure_uses_stderr_before_decoding_stdout() {
+        for kind in ["spawn", "status", "utf8", "clean"] {
+            let result = git_result(
+                &["status", "--porcelain=v1"],
+                |program, locks, directory| {
+                    assert_eq!(
+                        (program, locks, directory),
+                        ("git", "--no-optional-locks", "-C")
+                    );
+                    match kind {
+                        "spawn" => Err(io::Error::other("not started").into()),
+                        "status" => Ok((false, vec![0xff], b"  failed \xfe\n".to_vec())),
+                        "utf8" => Ok((true, vec![0xff], b"ignored".to_vec())),
+                        _ => Ok((true, b"  \n".to_vec(), b"ignored".to_vec())),
+                    }
+                },
+            );
+            match (kind, result) {
+                ("spawn", Err(Failure::Refused(e))) => assert!(e.is::<io::Error>()),
+                ("status", Err(Failure::Refused(e))) => {
+                    assert_eq!(e.to_string(), "git status: failed \u{fffd}");
+                }
+                ("utf8", Err(Failure::Refused(e))) => assert!(e.is::<std::string::FromUtf8Error>()),
+                ("clean", Ok(status)) => assert!(status.is_empty()),
+                _ => panic!("unexpected Git outcome for {kind}"),
+            }
+        }
+    }
+
+    #[test]
+    fn checkout_recheck_reads_status_before_refusing_a_changed_head() {
+        use std::cell::RefCell;
+        for (head_fails, expected) in [(true, "head error"), (false, "status error")] {
+            let calls = RefCell::new(Vec::new());
+            let result = recheck_checkout(
+                Path::new("fixture-checkout"),
+                "original",
+                |_, cmd, _| match cmd {
+                    ["rev-parse", "--verify", "HEAD"] => {
+                        calls.borrow_mut().push("head");
+                        if head_fails {
+                            Err("head error".into())
+                        } else {
+                            Ok("changed".to_owned())
+                        }
+                    }
+                    ["status", "--porcelain=v1", "--untracked-files=all", "--"] => {
+                        calls.borrow_mut().push("status");
+                        Err("status error".into())
+                    }
+                    _ => panic!("unexpected command"),
+                },
+            );
+            let Err(Failure::Refused(error)) = result else {
+                panic!("expected the first Git error");
+            };
+            assert_eq!(error.to_string(), expected);
+            let events = if head_fails {
+                vec!["head"]
+            } else {
+                vec!["head", "status"]
+            };
+            assert_eq!(calls.into_inner(), events);
+        }
+    }
 
     #[test]
     fn final_checkout_check_refuses_changed_report_selection() {
