@@ -488,6 +488,41 @@ fn import_name<S: Lex>(src: &mut &str) -> Scan<String> {
     Ok(unquote::<S>(word))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn preamble<S:Lex>(s:Text,implicit:bool)->Option<(Step,bool)>{
+    match through::<S>(scanned::<S>(s),"module"@){
+        None=>None,
+        Some((rest,Ok(word))) if word=="prelude"@=>match scanned::<S>(rest){
+            None=>None,
+            Some(next)=>Some((next,false)),
+        },
+        Some(step)=>Some((step,implicit && step.1.is_ok())),
+    }
+}
+spec fn first_view(s:Text,out:Scan<(&str,bool)>)->(Step,bool){
+    match out{
+        Err(e)=>((s,Err(e@)),false),
+        Ok((word,init))=>((s,Ok(word@)),init),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires preamble::<S>((*old(src))@,implicit).is_some(),
+    ensures preamble::<S>((*old(src))@,implicit)==Some(first_view((*final(src))@,out)),
+))]
+fn first_word<'a, S: Lex>(src: &mut &'a str, implicit: bool) -> Scan<(&'a str, bool)> {
+    let mut word = token::<S>(src)?;
+    if word == "module" {
+        word = token::<S>(src)?;
+    }
+    if word == "prelude" {
+        Ok((token::<S>(src)?, false))
+    } else {
+        Ok((word, implicit))
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
     use super::*;
@@ -536,13 +571,8 @@ mod runtime {
     fn parse(mut src: &str, implicit_init: bool) -> Result<Vec<String>> {
         let mut names = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut word = token::<Native>(&mut src)?;
-        if word == "module" {
-            word = token::<Native>(&mut src)?;
-        }
-        if word == "prelude" {
-            word = token::<Native>(&mut src)?;
-        } else if implicit_init {
+        let (mut word, init) = first_word::<Native>(&mut src, implicit_init)?;
+        if init {
             seen.insert(String::from("Init"));
             names.push(String::from("Init"));
         }
@@ -724,6 +754,32 @@ mod runtime {
                     err
                 );
             }
+        }
+        #[test]
+        fn report_mode_adds_init_only_without_an_exact_prelude() {
+            for src in ["", "module", "-- heading\n", "preludeX import X"] {
+                assert_eq!(report_imports(src).unwrap(), ["Init"]);
+                assert!(imports(src).unwrap().is_empty());
+            }
+            for src in ["prelude import A", "module /-x-/ prelude import A"] {
+                assert_eq!(report_imports(src).unwrap(), ["A"]);
+                assert_eq!(imports(src).unwrap(), ["A"]);
+            }
+            assert_eq!(report_imports("module import A").unwrap(), ["Init", "A"]);
+        }
+        #[test]
+        fn preamble_consumes_module_then_prelude_once_and_propagates_the_first_error() {
+            for src in ["module module ]", "prelude module ]", "prelude prelude ]"] {
+                assert!(imports(src).unwrap().is_empty());
+            }
+            assert_eq!(
+                imports("module ] /-").unwrap_err().to_string(),
+                "unbalanced header"
+            );
+            assert_eq!(
+                report_imports("module prelude /-").unwrap_err().to_string(),
+                "unterminated comment"
+            );
         }
     }
 }
