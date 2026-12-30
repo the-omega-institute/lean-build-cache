@@ -13075,6 +13075,341 @@ fn clear_in_order<V: LabelRows, I: LabelIo<V>>(
     }
 }
 
+// A split describes the original group, independent of the report kind.
+type SplitPairs<'a> = Vec<(&'a str, &'a str)>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type GroupKeys<'a> = Seq<(&'a str,&'a str)>;
+
+trait SplitCleanup:SplitRow {
+    spec fn sorted_keys(input:GroupKeys)->GroupKeys;
+    spec fn hash_input(schema:&Self,mathlib:&Self,members:GroupKeys)->Self;
+    fn save_label(pending:&mut PendingLabels<Self>,id:u64,asset:Self)
+        ensures final(pending)@==old(pending)@.insert(id,asset);
+    fn matches_list(&self,other:&Self)->(ok:bool) ensures ok==self.equal_json(other);
+    fn sort_keys(pairs:&mut SplitPairs)
+        ensures final(pairs)@==Self::sorted_keys(old(pairs)@),
+            final(pairs)@.to_multiset()==old(pairs)@.to_multiset(),
+            forall|i:int,j:int| 0<=i<j<final(pairs).len() ==> {
+                let a=#[trigger] final(pairs)@[i];
+                let b=#[trigger] final(pairs)@[j];
+                crate::compiler_keys::runtime::before(a.0@,b.0@) &&
+                    (a.0@==b.0@ ==> crate::compiler_keys::runtime::before(a.1@,b.1@))
+            };
+    fn split_payload(schema:&Self,mathlib:&Self,pairs:&SplitPairs)->(v:Self)
+        ensures v==Self::hash_input(schema,mathlib,pairs@);
+}
+
+spec fn matching_layout<V:SplitCleanup>(shards:&V,rows:ManifestRows<V>)->bool decreases rows.len(){
+    rows.len()==0 || (rows[0].1.list().is_some()
+        && shards.at(rows[0].0@).at("members"@).equal_json(rows[0].1)
+        && matching_layout(shards,rows.drop_first()))
+}
+spec fn cleanup_layout<'a,V:SplitCleanup+Selection<'a>>(shards:&V,layout:&'a V)->bool{
+    layout.selected_rows() matches Some(rows) && rows.len()>0 && matching_layout(shards,rows)
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait SplitCleanup: SplitRow {
+    fn save_label(pending: &mut PendingLabels<Self>, id: u64, asset: Self);
+    fn matches_list(&self, other: &Self) -> bool;
+    fn sort_keys(pairs: &mut SplitPairs);
+    fn split_payload(schema: &Self, mathlib: &Self, pairs: &SplitPairs) -> Self;
+}
+
+// Validate the entire layout before reading any target key.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==cleanup_layout(shards,layout)))]
+fn matching_split_layout<'a, V: SplitCleanup + Selection<'a>>(shards: &V, layout: &'a V) -> bool {
+    let Some(mut rows) = layout.selected_entries() else { return false };
+    let mut seen = false;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant cleanup_layout(shards,layout)==
+            ((seen || V::unread(&rows).len()>0) && matching_layout(shards,V::unread(&rows))),
+        decreases V::unread(&rows).len(),
+    ))]
+    loop {
+        let Some((k, list)) = V::next_selected(&mut rows) else { return seen };
+        if list.array().is_none() || !shards.get_field(k).get_field("members").matches_list(list) {
+            return false;
+        }
+        seen = true;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn label_text<V:ReleaseRow>(asset:&V)->&str {
+    match asset.at("label"@).as_name(){Some(s)=>s,None=>""}
+}
+spec fn marked_asset<V:ReleaseRow>(asset:&V,key:Seq<u8>)->bool{
+    &&& asset.at("state"@).as_name() matches Some(s) && s@=="uploaded"@
+    &&& key==label_text(asset).spec_bytes()
+    &&& archive_hex(label_text(asset))
+}
+spec fn local_splits(index_version:&str,owner:&str)->bool{
+    owner@==index_version@ || vstd::utf8::encode_utf8(index_version@+"-part-"@).is_prefix_of(owner.spec_bytes())
+}
+spec fn split_candidate<V:ReleaseRow>(raw:Seq<u8>,asset:&V)->Option<Seq<u8>>{
+    if raw.len()<11 || raw.take(6)!="split-".spec_bytes() || raw.skip(raw.len()-5)!=".json".spec_bytes(){
+        None
+    }else{
+        let key=raw.subrange(6,raw.len()-5);
+        if marked_asset(asset,key) && 1<=asset.number("size"@)<=134217728 {Some(key)}else{None}
+    }
+}
+
+spec fn pending_asset<V:ReleaseRow>(rows:Map<u64,V>,asset:&V)->(Map<u64,V>,RestoreResult<V,()>){
+    if asset.number("id"@)==0 {(rows,Err(V::diagnostic("invalid GitHub id"@)))}
+    else{(rows.insert(asset.number("id"@),*asset),Ok(()))}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(s=>ensures s==label_text(asset)))]
+fn label<V: ReleaseRow>(asset: &V) -> &str {
+    match asset.text_field("label") { Some(s) => s, None => "" }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==local_splits(root,owner)))]
+fn local_split_owner(root: &str, owner: &str) -> bool {
+    if owner == root {
+        return true;
+    }
+    let mut prefix = root.to_string();
+    prefix.push_str("-part-");
+    let start = prefix.as_str().as_bytes();
+    let raw = owner.as_bytes();
+    raw.len() >= start.len() && equal_bytes(&raw[..start.len()], start)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    split_candidate(name.spec_bytes(),asset)==match out{None=>None,Some(key)=>Some(key@)},
+))]
+fn temporary_split<'a, V: ReleaseRow>(name: &'a str, asset: &V) -> Option<&'a [u8]> {
+    let raw = name.as_bytes();
+    if raw.len() < 11 || !equal_bytes(&raw[..6], "split-".as_bytes())
+        || !equal_bytes(&raw[raw.len() - 5..], ".json".as_bytes())
+    {
+        return None;
+    }
+    let key = &raw[6..raw.len() - 5];
+    let size = asset.number_field("size");
+    if temporary_label(
+        label(asset).as_bytes(), key,
+        matches!(asset.text_field("state"), Some(s) if s == "uploaded"),
+        size > 0 && size <= LIMIT,
+    ) {
+        Some(key)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (final(pending)@,out)==pending_asset(old(pending)@,asset),
+))]
+fn remember_asset<V: SplitCleanup>(pending: &mut PendingLabels<V>, asset: &V) -> RestoreResult<V, ()> {
+    let Some(id) = github_id(asset.number_field("id")) else {
+        return Err(V::problem("invalid GitHub id"));
+    };
+    V::save_label(pending, id, asset.copy_row());
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn keyed_names<'a,V:SplitCleanup>(
+    targets:&'a V,pairs:GroupKeys<'a>,left:Seq<V>,
+)->RestoreResult<V,GroupKeys<'a>> decreases left.len(){
+    if left.len()==0{Ok(pairs)}
+    else{match left[0].text(){
+        None=>Err(V::diagnostic("invalid split member"@)),
+        Some(name)=>match targets.at(name@).at("key"@).as_name(){
+            None=>Err(V::diagnostic("invalid key"@)),
+            Some(key)=>keyed_names(targets,pairs.push((name,key)),left.drop_first()),
+        }
+    }}
+}
+spec fn keyed_layout<'a,V:SplitCleanup>(
+    targets:&'a V,pairs:GroupKeys<'a>,left:ManifestRows<'a,V>,
+)->RestoreResult<V,GroupKeys<'a>> decreases left.len(){
+    if left.len()==0{Ok(V::sorted_keys(pairs))}
+    else{match keyed_names(targets,pairs,left[0].1.list().unwrap()@){
+        Err(e)=>Err(e),Ok(next)=>keyed_layout(targets,next,left.drop_first()),
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    keyed_names(targets,initial@,items@)==match out{Err(e)=>Err(e),Ok(next)=>Ok(next@)},
+))]
+fn target_keys<'a, V: SplitCleanup>(
+    targets: &'a V, initial: SplitPairs<'a>, items: &'a [V],
+) -> RestoreResult<V, SplitPairs<'a>> {
+    let mut pairs = initial;
+    let mut left = items;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant keyed_names(targets,initial@,items@)==keyed_names(targets,pairs@,left@),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        let Some(name) = left[0].as_text() else { return Err(V::problem("invalid split member")) };
+        let Some(key) = targets.get_field(name).text_field("key") else { return Err(V::problem("invalid key")) };
+        pairs.push((name, key));
+        left = &left[1..];
+    }
+    Ok(pairs)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    requires cleanup_layout(index.at("shards"@),layout),
+    ensures keyed_layout(index.at("targets"@),Seq::empty(),layout.selected_rows().unwrap())==
+        match out{Err(e)=>Err(e),Ok(pairs)=>Ok(pairs@)},
+))]
+fn layout_keys<'a, V: SplitCleanup + Selection<'a>>(
+    index: &'a V, layout: &'a V,
+) -> RestoreResult<V, SplitPairs<'a>> {
+    let mut rows = layout.selected_entries().unwrap();
+    let targets = index.get_field("targets");
+    let mut pairs = Vec::new();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant targets==index.at("targets"@), matching_layout(index.at("shards"@),V::unread(&rows)),
+            keyed_layout(targets,Seq::empty(),layout.selected_rows().unwrap())==
+                keyed_layout(targets,pairs@,V::unread(&rows)),
+        decreases V::unread(&rows).len(),
+    ))]
+    loop {
+        let Some((_, list)) = V::next_selected(&mut rows) else {
+            V::sort_keys(&mut pairs);
+            return Ok(pairs);
+        };
+        pairs = target_keys(targets, pairs, list.array().unwrap())?;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn confirmed_split<V:SplitCleanup+for<'a> Selection<'a>,I:SplitSource<V>>(
+    io:I,index:&V,data:&V,key:Seq<u8>,
+)->(I,RestoreResult<V,bool>){
+    let layout=data.at("layout"@);
+    if !cleanup_layout(index.at("shards"@),layout){(io,Ok(false))}
+    else{match keyed_layout(index.at("targets"@),Seq::empty(),layout.selected_rows().unwrap()){
+        Err(e)=>(io,Err(e)),
+        Ok(pairs)=>match io.hashed(&V::hash_input(index.at("schema"@),index.at("mathlib"@),pairs)){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(hash))=>{
+                let stored=match data.at("fingerprint"@).as_name(){None=>""@,Some(s)=>s@};
+                (a,Ok(vstd::utf8::encode_utf8(stored)==vstd::utf8::encode_utf8(hash@) &&
+                    vstd::utf8::encode_utf8(stored)==key))
+            },
+        }
+    }}
+}
+
+spec fn downloaded_split<V:SplitCleanup+for<'a> Selection<'a>,I:SplitSource<V>>(
+    io:I,index:&V,name:&str,asset:&V,
+)->(I,RestoreResult<V,bool>){
+    match split_candidate(name.spec_bytes(),asset){
+        None=>(io,Ok(false)),
+        Some(key)=>match io.downloaded(asset){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(bytes))=>match a.decoded(bytes@){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(data))=>confirmed_split(b,index,&data,key),
+            },
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==downloaded_split(*old(io),index,name,asset),
+))]
+fn check_split_asset<V: SplitCleanup + for<'a> Selection<'a>, I: SplitSource<V>>(
+    io: &mut I, index: &V, name: &str, asset: &V,
+) -> RestoreResult<V, bool> {
+    let Some(key) = temporary_split(name, asset) else { return Ok(false) };
+    let bytes = io.split_bytes(asset)?;
+    let data = io.split_json(&bytes)?;
+    let layout = data.get_field("layout");
+    let matches = matching_split_layout(index.get_field("shards"), layout);
+    if !matches {
+        return Ok(false);
+    }
+    let members = layout_keys(index, layout)?;
+    let payload = V::split_payload(index.get_field("schema"), index.get_field("mathlib"), &members);
+    let calculated = io.split_hash(&payload)?;
+    let stored = match data.text_field("fingerprint") { Some(s) => s, None => "" };
+    // The caller has already excluded non-local releases.
+    Ok(split_matches(true, matches, stored.as_bytes(), calculated.as_str().as_bytes(), key))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type CleanupResult<V,I> = (I,(Map<u64,V>,RestoreResult<V,()>));
+
+spec fn collected_files<V:SplitCleanup+for<'a> Selection<'a>,I:SplitSource<V>>(
+    io:I,index:&V,rows:Map<u64,V>,left:UnitItems<V>,
+)->CleanupResult<V,I> decreases left.len(){
+    if left.len()==0{(io,(rows,Ok(())))}
+    else{
+        let (name,asset)=left[0];
+        match downloaded_split(io,index,name,asset){
+            (a,Err(e))=>(a,(rows,Err(e))),
+            (a,Ok(false))=>collected_files(a,index,rows,left.drop_first()),
+            (a,Ok(true))=>match pending_asset(rows,asset){
+                (next,Err(e))=>(a,(next,Err(e))),
+                (next,Ok(()))=>collected_files(a,index,next,left.drop_first()),
+            },
+        }
+    }
+}
+
+spec fn collected_release<V:SplitCleanup+for<'a> Selection<'a>,I:SplitSource<V>>(
+    io:I,index:&V,release:&V,rows:Map<u64,V>,
+)->CleanupResult<V,I>{
+    match release.at("tag_name"@).as_name(){
+        None=>(io,(rows,Err(V::diagnostic("invalid tag_name"@)))),
+        Some(owner)=>match index.at("version"@).as_name(){
+            None=>(io,(rows,Err(V::diagnostic("invalid version"@)))),
+            Some(root)=>if !local_splits(root,owner){(io,(rows,Ok(())))}
+            else{match release.indexed(){
+                Err(e)=>(io,(rows,Err(e))),
+                Ok(files)=>collected_files(io,index,rows,files),
+            }}
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),(final(pending)@,out))==collected_release(*old(io),index,release,old(pending)@),
+))]
+fn collect_release_splits<V: SplitCleanup + for<'a> Selection<'a>, I: SplitSource<V>>(
+    io: &mut I, index: &V, release: &V, pending: &mut PendingLabels<V>,
+) -> RestoreResult<V, ()> {
+    let Some(owner) = release.text_field("tag_name") else { return Err(V::problem("invalid tag_name")) };
+    let Some(root) = index.text_field("version") else { return Err(V::problem("invalid version")) };
+    if !local_split_owner(root, owner) {
+        return Ok(());
+    }
+    let catalog = release.unit_assets()?;
+    let mut it = V::first_asset(&catalog);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant collected_release(*old(io),index,release,old(pending)@)==
+            collected_files(*io,index,pending@,V::pending_assets(&it)),
+        decreases V::pending_assets(&it).len(),
+    ))]
+    loop {
+        let Some((name, asset)) = V::take_asset(&mut it) else { return Ok(()) };
+        if check_split_asset(io, index, name, asset)? {
+            remember_asset(pending, asset)?;
+        }
+    }
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -14070,7 +14405,7 @@ pub mod runtime {
                 if !audit && status == 1 {
                     let asset = asset.unwrap();
                     if temporary_label(
-                        label(asset).as_bytes(),
+                        label(*asset).as_bytes(),
                         field(row, "fingerprint")?.as_bytes(),
                         asset["state"] == "uploaded",
                         status == 1,
@@ -14092,77 +14427,248 @@ pub mod runtime {
         Ok(pending)
     }
 
-    // verus-boundary 62a1af9002d67b289e256039035052631956cbefd1a944b13e2bb468ce6f73e6 Read the optional label string from the Release JSON.
-    fn label(asset: &Value) -> &str {
-        asset["label"].as_str().unwrap_or_default()
+    impl SplitCleanup for Value {
+        // verus-boundary 29f87de9a693beec3d4e50e10507d524df782f6ed4e13b6949e0b89b240a0c20 Store the observed asset at its GitHub ID in the native BTreeMap, replacing any earlier entry.
+        fn save_label(pending: &mut PendingLabels<Self>, id: u64, asset: Self) {
+            pending.insert(id, asset);
+        }
+        // verus-boundary bb199aebf459617f793863a3a9fb18dcb4019d4474798f4d225d6a7880891d38 Compare the two native JSON values without coercing arrays or nested values.
+        fn matches_list(&self, other: &Self) -> bool {
+            self == other
+        }
+        // verus-boundary 04edf413f2175152da51f8c450e503ee2d694b33b90618aeb4ff4551bff22d14 Sort the borrowed name and key pairs using Rust tuple order, retaining duplicates.
+        fn sort_keys(pairs: &mut SplitPairs) {
+            pairs.sort_unstable();
+        }
+        // verus-boundary a0513711e27e9b80e281b7815c9e6b8cd3f5dc42c372c4c34eacf445e38e290c Serialize the schema, mathlib and supplied sorted pairs as the original JSON array.
+        fn split_payload(schema: &Self, mathlib: &Self, members: &SplitPairs) -> Self {
+            json!([schema, mathlib, members])
+        }
     }
 
+    // verus-boundary bb99f4d393b2daef1d8a2bc81d69f4165dd1629f6f368238a88b0d9ca9973d25 Bind collect_release_splits to the native download, JSON and fingerprint operations.
     fn collect_splits(
         index: &Value,
         release: &Value,
         pending: &mut BTreeMap<u64, Value>,
     ) -> Result<()> {
-        let owner = field(release, "tag_name")?;
-        let root = field(index, "version")?;
-        let local = owner == root
-            || owner
-                .strip_prefix(root)
-                .is_some_and(|s| s.starts_with("-part-"));
-        if !local {
-            return Ok(());
+        collect_release_splits(&mut UnitReceipts, index, release, pending)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct CleanupProbe {
+        reads: Vec<String>,
+        inputs: Vec<Value>,
+        hashes: Vec<Result<String>>,
+    }
+    #[cfg(test)]
+    impl UnitReleases<Value> for CleanupProbe {
+        fn lookup(&mut self, _: &str) -> Result<Option<Value>> {
+            panic!("unexpected release lookup")
         }
-        for (name, asset) in assets(release)? {
-            let Some(key) = name
-                .strip_prefix("split-")
-                .and_then(|s| s.strip_suffix(".json"))
-            else {
-                continue;
-            };
-            if !temporary_label(
-                label(asset).as_bytes(),
-                key.as_bytes(),
-                asset["state"] == "uploaded",
-                asset["size"]
-                    .as_u64()
-                    .is_some_and(|n| (1..=LIMIT).contains(&n)),
-            ) {
-                continue;
-            }
-            let data: Value = serde_json::from_slice(&read_bytes(asset)?)?;
-            let Some(layout) = data["layout"].as_object() else {
-                continue;
-            };
-            let matches = !layout.is_empty()
-                && layout
-                    .iter()
-                    .all(|(k, v)| v.is_array() && index["shards"][k]["members"] == *v);
-            if !matches {
-                continue;
-            }
-            let mut members = Vec::new();
-            for part in layout.values() {
-                for name in part.as_array().unwrap() {
-                    let name = name.as_str().ok_or("invalid split member")?;
-                    members.push((name, field(&index["targets"][name], "key")?));
-                }
-            }
-            members.sort_unstable();
-            // A split describes the original group, independent of the report kind.
-            let calculated = crate::staged_compiler::runtime::fingerprint(&json!([
-                index["schema"],
-                index["mathlib"],
-                members
-            ]))?;
-            if split_matches(
-                local,
-                matches,
-                data["fingerprint"].as_str().unwrap_or_default().as_bytes(),
-                calculated.as_bytes(),
-                key.as_bytes(),
-            ) {
-                pending.insert(identifier(asset)?, asset.clone());
+    }
+    #[cfg(test)]
+    impl SplitSource<Value> for CleanupProbe {
+        fn split_tags(&mut self, _: &Value) -> Result<Vec<String>> {
+            panic!("unexpected tag scan")
+        }
+        fn split_bytes(&mut self, asset: &Value) -> Result<Vec<u8>> {
+            self.reads.push(field(asset, "name")?.into());
+            match asset.get("data") {
+                None => Err("read".into()),
+                Some(Value::Null) => Ok(b"?".to_vec()),
+                Some(data) => Ok(serde_json::to_vec(data)?),
             }
         }
+        fn split_json(&mut self, data: &[u8]) -> Result<Value> {
+            UnitReceipts.split_json(data)
+        }
+        fn split_hash(&mut self, key: &Value) -> Result<String> {
+            self.inputs.push(key.clone());
+            self.hashes.remove(0)
+        }
+    }
+    #[cfg(test)]
+    impl CleanupProbe {
+        fn index() -> Value {
+            json!({"version":"vα","schema":"s","mathlib":"m","kind":"report",
+        "shards":{"A":{"members":["Ω","a"]},"B":{"members":["a"]}},
+        "targets":{"a":{"key":"k"},"Ω":{"key":"w"}}})
+        }
+        fn split(fp: &str) -> Value {
+            json!({"name":format!("split-{fp}.json"),"label":fp,"state":"uploaded","size":LIMIT,"id":3,
+        "data":{"layout":{"B":["a"],"A":["Ω","a"]},"fingerprint":fp}})
+        }
+    }
+
+    #[test]
+    fn worker_archive_collect_splits_local_and_limits() -> Result<()> {
+        let mut io = CleanupProbe::default();
+        let mut pending = BTreeMap::new();
+        let index = CleanupProbe::index();
+        for (i, r, err) in [
+            (Value::Null, Value::Null, "invalid tag_name"),
+            (Value::Null, json!({"tag_name":"x"}), "invalid version"),
+            (
+                index.clone(),
+                json!({"tag_name":"vα"}),
+                "missing release assets",
+            ),
+        ] {
+            assert_eq!(
+                collect_release_splits(&mut io, &i, &r, &mut pending)
+                    .unwrap_err()
+                    .to_string(),
+                err
+            );
+        }
+        for owner in ["v", "vα-report", "vα-part", "α-part-1"] {
+            collect_release_splits(&mut io, &index, &json!({"tag_name":owner}), &mut pending)?;
+        }
+        let fp = "a".repeat(64);
+        let file = CleanupProbe::split(&fp);
+        let run = |io: &mut CleanupProbe, owner: &str, f: Value| {
+            collect_release_splits(
+                io,
+                &index,
+                &json!({"tag_name":owner,"assets":[f]}),
+                &mut BTreeMap::new(),
+            )
+        };
+        for (field, value) in [
+            ("name", json!(format!("split-{fp}.JSON"))),
+            ("name", json!(format!("other-{fp}.json"))),
+            ("size", json!(0)),
+            ("size", json!(LIMIT + 1)),
+            ("size", Value::Null),
+            ("state", json!("pending")),
+            ("label", json!("b".repeat(64))),
+        ] {
+            let mut f = file.clone();
+            f[field] = value;
+            run(&mut io, "vα", f)?;
+        }
+        for key in ["a".repeat(63), "F".repeat(64), "α".repeat(32)] {
+            run(&mut io, "vα", CleanupProbe::split(&key))?;
+        }
+        assert!(io.reads.is_empty());
+        for owner in ["vα", "vα-part-", "vα-part-other"] {
+            let mut f = file.clone();
+            f["size"] = json!(1);
+            f.as_object_mut().unwrap().remove("data");
+            assert_eq!(run(&mut io, owner, f).unwrap_err().to_string(), "read");
+        }
+        assert_eq!(io.reads.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_collect_splits_layout_before_members() -> Result<()> {
+        let mut io = CleanupProbe::default();
+        let mut pending = BTreeMap::new();
+        let mut index = CleanupProbe::index();
+        index["shards"]["A"]["members"] = json!(["missing", 1]);
+        let mut run = |index: &Value, layout: Value| {
+            let mut file = CleanupProbe::split(&"a".repeat(64));
+            file["data"]["layout"] = layout;
+            collect_release_splits(
+                &mut io,
+                index,
+                &json!({"tag_name":"vα","assets":[file]}),
+                &mut pending,
+            )
+        };
+        for layout in [
+            Value::Null,
+            json!({}),
+            json!({"A":["missing",1],"B":[]}),
+            json!({"A":false}),
+        ] {
+            run(&index, layout)?;
+        }
+        assert_eq!(
+            run(&index, json!({"A":["missing",1]}))
+                .unwrap_err()
+                .to_string(),
+            "invalid key"
+        );
+        index["targets"]["missing"] = json!({"key":"k"});
+        assert_eq!(
+            run(&index, json!({"A":["missing",1]}))
+                .unwrap_err()
+                .to_string(),
+            "invalid split member"
+        );
+        assert!(pending.is_empty() && io.inputs.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_collect_splits_fingerprint_and_partial_writes() -> Result<()> {
+        let index = CleanupProbe::index();
+        let mut io = CleanupProbe::default();
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let first = CleanupProbe::split(&a);
+        let second = CleanupProbe::split(&b);
+        let mut pending = BTreeMap::from([(3, json!("old")), (7, json!("keep"))]);
+        let run = |io: &mut CleanupProbe, files: Value, pending: &mut BTreeMap<u64, Value>| {
+            collect_release_splits(
+                io,
+                &index,
+                &json!({"tag_name":"vα","assets":files}),
+                pending,
+            )
+        };
+        assert_eq!(
+            run(&mut io, json!([first, first]), &mut pending)
+                .unwrap_err()
+                .to_string(),
+            "duplicate release asset"
+        );
+        assert!(io.reads.is_empty());
+        let mut bad = first.clone();
+        bad["id"] = json!(0);
+        for (stored, calculated) in [(json!(a), &b), (json!(b), &b), (Value::Null, &a)] {
+            bad["data"]["fingerprint"] = stored;
+            io.hashes.push(Ok(calculated.clone()));
+            run(&mut io, json!([bad]), &mut pending)?;
+        }
+        bad["data"]["fingerprint"] = json!(a);
+        io.hashes = vec![Err("hash".into()), Ok(a.clone())];
+        for error in ["hash", "invalid GitHub id"] {
+            assert_eq!(
+                run(&mut io, json!([bad]), &mut pending)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+        }
+        assert_eq!(pending[&3], "old");
+        io.reads.clear();
+        io.hashes.push(Ok(a.clone()));
+        let mut broken = second.clone();
+        broken["data"] = Value::Null;
+        assert!(
+            run(&mut io, json!([broken, first]), &mut pending)
+                .unwrap_err()
+                .to_string()
+                .contains("expected value")
+        );
+        assert_eq!(
+            io.reads,
+            [format!("split-{a}.json"), format!("split-{b}.json")]
+        );
+        assert_eq!(pending[&3], first);
+        io.hashes = vec![Ok(a.clone()), Ok(b.clone())];
+        run(&mut io, json!([second, first]), &mut pending)?;
+        assert_eq!(pending[&3], second);
+        assert_eq!(pending[&7], "keep");
+        assert_eq!(
+            io.inputs,
+            vec![json!(["s", "m", [["a", "k"], ["a", "k"], ["Ω", "w"]]]); 8]
+        );
         Ok(())
     }
 
