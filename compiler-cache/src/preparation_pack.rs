@@ -803,8 +803,39 @@ pub mod runtime {
         Ok((options, root, context))
     }
 
-    #[cfg(not(verus_keep_ghost))]
-    pub fn run(args: &[OsString]) -> Outcome<()> {
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn command<D:Checkout+Launcher>(out:D,args:&[D::Path])->(D,Result<(),<D::V as Record>::Error>)
+        where D::Path:Argument,
+              Pipes<<D::Child as Process>::Input,<D::Child as Process>::Output>:Channel<V=D::V>
+    {
+        match entered(out,args){
+            (next,Err(e))=>(next,Err(e)),
+            (next,Ok((options,root,context)))=>match started(next,&root,options.directory,options.anchor,options.previous){
+                (launched,Err(e))=>(launched,Err(e)),
+                (launched,Ok(writer))=>{
+                    let sharded=options.anchor.is_some();
+                    let (pipes,result)=exchanged(writer.pipes,context,sharded,valid_anchor(options.anchor),options.previous.is_some());
+                    match concluded(writer.child,pipes,result).1{
+                        Err(e)=>(launched,Err(e)),
+                        Ok(material)=>reported(launched,context,*options.directory,sharded,material),
+                    }
+                }
+            }
+        }
+    }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+        (*final(out),r)==command(*old(out),args),
+    ))]
+    fn execute<D: Checkout + Launcher>(
+        out: &mut D,
+        args: &[D::Path],
+    ) -> Result<(), <D::V as Record>::Error>
+    where
+        D::Path: Argument,
+        Pipes<<D::Child as Process>::Input, <D::Child as Process>::Output>: Channel<V = D::V>,
+    {
         let (
             Arguments {
                 directory,
@@ -814,12 +845,12 @@ pub mod runtime {
             },
             root,
             context,
-        ) = enter(&mut Native, args)?;
+        ) = enter(out, args)?;
         let fixed = fixed(anchor);
         let Writer {
             mut child,
             mut pipes,
-        } = start(&mut Native, &root, directory, anchor, previous)?;
+        } = start(out, &root, directory, anchor, previous)?;
         let exchange = exchange(
             &mut pipes,
             &context,
@@ -828,7 +859,13 @@ pub mod runtime {
             previous.is_some(),
         );
         let material = conclude(&mut child, pipes, exchange)?;
-        report(&mut Native, &context, directory, anchor.is_some(), material)
+        report(out, &context, directory, anchor.is_some(), material)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 460a383bf5a4a1600367c82d346f4663a089678e46a42cb75cfaff47912b6e32 Forward the original native arguments and process adapters unchanged to the verified execute routine.
+    pub fn run(args: &[OsString]) -> Outcome<()> {
+        execute(&mut Native, args)
     }
 
     #[cfg(test)]
@@ -1188,6 +1225,8 @@ pub mod runtime {
         struct Transcript {
             path: Option<OsString>,
             fail: bool,
+            replies: String,
+            nonzero: bool,
             events: Vec<String>,
         }
         impl Destination for Transcript {
@@ -1216,7 +1255,7 @@ pub mod runtime {
             }
         }
         fn sample() -> Value {
-            json!({"source":{"pr":"12","head":"xyz"},"runtime":{"attempt":"07"}})
+            json!({"source":{"pr":"12","head":"xyz","target_ref":"dev"},"runtime":{"attempt":"07"}})
         }
         #[test]
         fn report_appends_two_lines_before_the_receipt_and_only_to_a_nonempty_path() {
@@ -1243,7 +1282,7 @@ pub mod runtime {
                 if let Some(name) = path.filter(|p| !p.is_empty()) {
                     expected.push(format!("append {name:?} {lines}"));
                 }
-                let receipt = json!({"bytes":12,"source":{"pr":"12","head":"xyz"},"runtime":{"attempt":"07"},"status":"packed"});
+                let receipt = json!({"bytes":12,"source":{"pr":"12","head":"xyz","target_ref":"dev"},"runtime":{"attempt":"07"},"status":"packed"});
                 expected.push(format!("{lines}LEAN_PR_CACHE {receipt}\n"));
                 assert_eq!(out.events, expected);
             }
@@ -1269,8 +1308,19 @@ pub mod runtime {
                 ]
             );
         }
+        struct MemoryChild(bool);
+        impl Process for MemoryChild {
+            type Input = Vec<u8>;
+            type Output = std::io::Cursor<Vec<u8>>;
+            type Error = Box<dyn Error>;
+            fn close_input(&mut self, _: Self::Input) {}
+            fn close_output(&mut self, _: Self::Output) {}
+            fn wait_for_writer(&mut self) -> Outcome<bool> {
+                Ok(self.0)
+            }
+        }
         impl Launcher for Transcript {
-            type Child = Child;
+            type Child = MemoryChild;
             fn current_exe(&mut self) -> Outcome<OsString> {
                 self.events.push("executable".into());
                 if self.fail {
@@ -1284,19 +1334,16 @@ pub mod runtime {
                 program: &str,
                 flags: [&str; 3],
                 args: Vec<&OsString>,
-            ) -> Outcome<Writer<Child>> {
+            ) -> Outcome<Writer<MemoryChild>> {
                 self.events.push(format!("{program} {flags:?} {args:?}"));
                 if self.path.is_none() {
                     return Err("spawn failure".into());
                 }
                 Ok(Writer {
-                    child: Child {
-                        events: vec![],
-                        status: Some(true),
-                    },
+                    child: MemoryChild(!self.nonzero),
                     pipes: Pipes {
-                        input: "in",
-                        output: "out",
+                        input: vec![],
+                        output: std::io::Cursor::new(self.replies.as_bytes().to_vec()),
                     },
                 })
             }
@@ -1406,6 +1453,86 @@ pub mod runtime {
                 );
                 assert_eq!(out.events.len(), count);
             }
+        }
+        fn memory() -> Transcript {
+            Transcript {
+                path: Some("file".into()),
+                replies: format!("{FACTS}{LAYOUT}{{\"material\":{{\"n\":9}}}}\n"),
+                ..Transcript::default()
+            }
+        }
+        #[test]
+        fn command_reports_the_admitted_material_only_after_the_observer_succeeds() {
+            let anchor = "f".repeat(40);
+            let args = [
+                "root",
+                "directory",
+                "--anchor",
+                &anchor,
+                "--previous-index",
+                "prior",
+            ]
+            .map(OsString::from);
+            for n in [2, 4, 6] {
+                let mut out = memory();
+                execute(&mut out, &args[..n]).unwrap();
+                assert_eq!(
+                    &out.events[..3],
+                    [
+                        "canonical \"root\"",
+                        "context \"/resolved\" pack",
+                        "executable"
+                    ]
+                );
+                assert!(out.events[3].contains("\"/resolved\", \"directory\""));
+                assert_eq!(out.events[4], "GITHUB_OUTPUT");
+                assert!(out.events[5].starts_with("append \"file\" artifact_name="));
+                let ns = if n == 2 {
+                    "lean-pr-preparation"
+                } else {
+                    "lean-pr-preparation-shards-v1"
+                };
+                let value = json!({"n":9,"source":{"pr":"12","head":"xyz","target_ref":"dev"},"runtime":{"attempt":"07"},"status":"packed"});
+                assert_eq!(
+                    out.events[6],
+                    format!(
+                        "artifact_name={ns}-12-xyz\nartifact_path=directory\nLEAN_PR_CACHE {value}\n"
+                    )
+                );
+            }
+        }
+        #[test]
+        fn command_stops_before_output_on_bad_anchor_wrong_layout_or_nonzero_status() {
+            for (id, layout, expected) in [
+                ("bad".into(), "{}", BAD_ANCHOR),
+                ("f".repeat(40), "{\"owner_ref\":\"other\"}", WRONG_TARGET),
+                ("f".repeat(40), LAYOUT.trim_end(), WRITER_FAILED),
+            ] {
+                let mut out = memory();
+                out.nonzero = true;
+                out.replies = format!("{FACTS}{layout}\n{{\"material\":{{}}}}\n");
+                let args = ["root", "dir", "--anchor", &id, "--previous-index", "file"]
+                    .map(OsString::from);
+                assert_eq!(execute(&mut out, &args).unwrap_err().to_string(), expected);
+                assert_eq!(out.events.len(), 4);
+            }
+        }
+        #[test]
+        fn command_keeps_context_failure_before_executable_lookup() {
+            let mut out = Transcript {
+                fail: true,
+                ..memory()
+            };
+            assert_eq!(
+                execute(&mut out, &["root", "d"].map(OsString::from))
+                    .unwrap_err()
+                    .to_string(),
+                "context failed"
+            );
+            assert_eq!(
+                out.events,
+                ["canonical \"root\"", "context \"/resolved\" pack"]
+            );
         }
     }
 }
