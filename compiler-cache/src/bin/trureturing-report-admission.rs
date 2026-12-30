@@ -2781,6 +2781,251 @@ where
     recheck_lake(zip, trace, lake, &fields, sidecar.as_str(), z, t)
 }
 
+type Check<I, R> = std::result::Result<R, <I as Inspector>::Fault>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Inspector:Sized {
+    type Fault;
+    type Path;
+    type Message;
+    spec fn joined(base:Seq<char>,file:Seq<char>)->Self::Path;
+    spec fn measurement(self,dir:Self::Path,file:Self::Path)->(Self,Check<Self,String>);
+    spec fn inspect_record(zip:Self::Path,trace:Self::Path)->Self::Message;
+    spec fn paths_record(files:[String;3])->Self::Message;
+    spec fn rejection(reason:Seq<char>)->Self::Fault;
+    spec fn document(self,dir:Self::Path,name:Seq<char>,root:Self::Path,module:Seq<char>,source:Seq<char>,sha:Seq<char>)
+        ->(Self,Check<Self,()>);
+    spec fn lake(self,dir:Self::Path,zip:Self::Path,hash:Self::Path,trace:Self::Path,lake_hash:Seq<char>,z:Seq<char>,t:Seq<char>)
+        ->(Self,Check<Self,()>);
+    fn join(base:&str,file:&str)->(p:Self::Path)
+        ensures p==Self::joined(base@,file@);
+    fn digest(&mut self,dir:&Self::Path,file:&Self::Path)->(r:Check<Self,String>)
+        ensures (*final(self),r)==old(self).measurement(*dir,*file);
+    fn inspect_message(zip:&Self::Path,trace:&Self::Path)->(m:Self::Message)
+        ensures m==Self::inspect_record(*zip,*trace);
+    fn paths_message(files:[String;3])->(m:Self::Message)
+        ensures m==Self::paths_record(files);
+    fn rejected(reason:&str)->(e:Self::Fault)
+        ensures e==Self::rejection(reason@);
+    fn verify_document(&mut self,dir:&Self::Path,name:&str,root:&Self::Path,module:&str,source:&str,sha:&str)->(r:Check<Self,()>)
+        ensures (*final(self),r)==old(self).document(*dir,name@,*root,module@,source@,sha@);
+    fn verify_lake(&mut self,dir:&Self::Path,zip:&Self::Path,hash:&Self::Path,trace:&Self::Path,lake_hash:&str,z:&str,t:&str)->(r:Check<Self,()>)
+        ensures (*final(self),r)==old(self).lake(*dir,*zip,*hash,*trace,lake_hash@,z@,t@);
+}
+
+spec fn after_inspection<I:Inspector+Input<Observations,Error=I::Fault>,O:Output<Record=I::Message,Error=I::Fault>>(
+    io:I,output:O,dir:I::Path,root:I::Path,module:Seq<char>,source:Seq<char>,owned:[String;3],
+    zip:I::Path,hash:I::Path,trace:I::Path,z:Seq<char>,t:Seq<char>) -> (I,O,Check<I,()>) {
+    match received::<Observations,I>(io){
+        (a,Err(e))=>(a,output,Err(e)),
+        (a,Ok(Observations::Invalid{error}))=>(a,output,Err(I::rejection("Inspector rejected the report: "@+error@))),
+        (a,Ok(Observations::Valid{document_sha256,lake_hashes}))=>
+            match a.document(dir,"inspection/raw-lean-report.json"@,root,module,source,document_sha256@) {
+                (b,Err(e))=>(b,output,Err(e)),
+                (b,Ok(()))=>match b.lake(dir,zip,hash,trace,lake_hashes@[0]@,z,t){
+                    (c,Err(e))=>(c,output,Err(e)),
+                    (c,Ok(()))=>{let (end,r)=sent(output,I::paths_record(owned));(c,end,r)},
+                },
+            },
+    }
+}
+
+spec fn inspecting<I:Inspector+Input<Observations,Error=I::Fault>,O:Output<Record=I::Message,Error=I::Fault>>(
+    io:I,output:O,dir:I::Path,root:I::Path,module:Seq<char>,source:Seq<char>,owned:[String;3]) -> (I,O,Check<I,()>) {
+    let file="lean-inspector/modules/"@+module+".zip"@;
+    let zip=I::joined("report"@,file);
+    let hash=I::joined("report"@,file+".hash"@);
+    let trace=I::joined("report"@,file+".trace"@);
+    match io.measurement(dir,zip) {
+        (a,Err(e))=>(a,output,Err(e)),
+        (a,Ok(z))=>match a.measurement(dir,trace) {
+            (b,Err(e))=>(b,output,Err(e)),
+            (b,Ok(t))=>match sent(output,I::inspect_record(zip,trace)){
+                (end,Err(e))=>(b,end,Err(e)),
+                (next,Ok(()))=>after_inspection(b,next,dir,root,module,source,owned,zip,hash,trace,z@,t@),
+            },
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Inspector: Sized {
+    type Fault;
+    type Path;
+    type Message;
+    fn join(base: &str, file: &str) -> Self::Path;
+    fn digest(&mut self, dir: &Self::Path, file: &Self::Path) -> Check<Self, String>;
+    fn inspect_message(zip: &Self::Path, trace: &Self::Path) -> Self::Message;
+    fn paths_message(files: [String; 3]) -> Self::Message;
+    fn rejected(reason: &str) -> Self::Fault;
+    fn verify_document(
+        &mut self,
+        dir: &Self::Path,
+        name: &str,
+        root: &Self::Path,
+        module: &str,
+        source: &str,
+        sha: &str,
+    ) -> Check<Self, ()>;
+    fn verify_lake(
+        &mut self,
+        dir: &Self::Path,
+        zip: &Self::Path,
+        hash: &Self::Path,
+        trace: &Self::Path,
+        lake_hash: &str,
+        z: &str,
+        t: &str,
+    ) -> Check<Self, ()>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl<I: BufRead> Inspector for I {
+    type Fault = Box<dyn Error>;
+    type Path = PathBuf;
+    type Message = Value;
+    // verus-boundary 2d771d6ad41736132903027d70e655b45ef73bd0d4cb1dafb611dab9ddfc43a8 Join the supplied relative path with the native path separator.
+    fn join(base: &str, file: &str) -> PathBuf {
+        Path::new(base).join(file)
+    }
+    // verus-boundary 10d05639b5959e93434d0f1061b65dbfb2b6dd8030553e88a04992fafdf8b140 Forward the native root and relative path to the verified digest reader.
+    fn digest(&mut self, dir: &PathBuf, file: &PathBuf) -> Result<String> {
+        digest_at(location(dir, file))
+    }
+    // verus-boundary 2b88285e101306766d2d9f8c417abb93624422b7eaa09b9826568c02458275a2 Encode the two supplied native paths as the original artifact and trace fields.
+    fn inspect_message(zip: &PathBuf, trace: &PathBuf) -> Value {
+        json!({"artifact":zip,"trace":trace})
+    }
+    // verus-boundary 3fe147c52c1f11f908b31775c9309a999f34c53f5ecbf1cd71a94b11581f28d1 Encode the supplied three paths in the original paths record.
+    fn paths_message(files: [String; 3]) -> Value {
+        json!({"paths":files})
+    }
+    // verus-boundary b777f26a8832a05c8bdd5416cb6b75f9028e8a2416603b3d26c810f2579a162a Box the complete diagnostic without changing its contents.
+    fn rejected(reason: &str) -> Box<dyn Error> {
+        reason.into()
+    }
+    // verus-boundary 917e7aa394afab31caa5e44f7ff0298c01edda447f179882acaf05a488b76aca Bind the native work and checkout paths to the verified document and source reader.
+    fn verify_document(
+        &mut self,
+        dir: &PathBuf,
+        name: &str,
+        root: &PathBuf,
+        module: &str,
+        source: &str,
+        sha: &str,
+    ) -> Result<()> {
+        check_document(
+            location(dir, Path::new(name)),
+            location(root, Path::new(source)),
+            module,
+            source,
+            sha,
+        )
+    }
+    // verus-boundary c5ef870a72ac186cf86b4c4709e448ed74fec71474079bdbcd64ecca6d95c314 Bind the native trace, sidecar, zip and trace reread to the verified Lake reader.
+    fn verify_lake(
+        &mut self,
+        dir: &PathBuf,
+        zip: &PathBuf,
+        hash: &PathBuf,
+        trace: &PathBuf,
+        lake_hash: &str,
+        z: &str,
+        t: &str,
+    ) -> Result<()> {
+        check_lake::<_, Value>(
+            location(dir, trace),
+            location(dir, hash),
+            location(dir, zip),
+            location(dir, trace),
+            lake_hash,
+            z,
+            t,
+        )
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),*final(output),r)==after_inspection(*old(io),*old(output),*dir,*root,module@,source@,owned,*zip,*hash,*trace,z@,t@)
+))]
+fn finish_inspection<
+    I: Inspector + Input<Observations, Error = I::Fault>,
+    O: Output<Record = I::Message, Error = I::Fault>,
+>(
+    io: &mut I,
+    output: &mut O,
+    dir: &I::Path,
+    root: &I::Path,
+    module: &str,
+    source: &str,
+    owned: [String; 3],
+    zip: &I::Path,
+    hash: &I::Path,
+    trace: &I::Path,
+    z: &str,
+    t: &str,
+) -> Check<I, ()> {
+    let (inspected, lake) = match inspection(receive(io)?) {
+        Err(e) => {
+            let mut message = String::new();
+            message.push_str("Inspector rejected the report: ");
+            message.push_str(e.as_str());
+            return Err(I::rejected(message.as_str()));
+        }
+        Ok(pair) => pair,
+    };
+    io.verify_document(
+        dir,
+        "inspection/raw-lean-report.json",
+        root,
+        module,
+        source,
+        inspected.as_str(),
+    )?;
+    io.verify_lake(dir, zip, hash, trace, lake.as_str(), z, t)?;
+    send(output, I::paths_message(owned))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),*final(output),r)==inspecting(*old(io),*old(output),*dir,*root,module@,source@,owned)
+))]
+fn inspect<
+    I: Inspector + Input<Observations, Error = I::Fault>,
+    O: Output<Record = I::Message, Error = I::Fault>,
+>(
+    io: &mut I,
+    output: &mut O,
+    dir: &I::Path,
+    root: &I::Path,
+    module: &str,
+    source: &str,
+    owned: [String; 3],
+) -> Check<I, ()> {
+    let files = paths(module);
+    let zip = I::join("report", files[0].as_str());
+    let hash = I::join("report", files[1].as_str());
+    let trace = I::join("report", files[2].as_str());
+    let z = io.digest(dir, &zip)?;
+    let t = io.digest(dir, &trace)?;
+    send(output, I::inspect_message(&zip, &trace))?;
+    finish_inspection(
+        io,
+        output,
+        dir,
+        root,
+        module,
+        source,
+        owned,
+        &zip,
+        &hash,
+        &trace,
+        z.as_str(),
+        t.as_str(),
+    )
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: JsonRequest = receive(input)?;
@@ -2828,31 +3073,15 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
         )),
         &request.source,
     )?;
-    let [zip, hash, trace] = paths(&request.module).map(|path| Path::new("report").join(path));
-    let zip_sha = digest_at(location(&request.work, &zip))?;
-    let trace_sha = digest_at(location(&request.work, &trace))?;
-    send(output, json!({"artifact": zip, "trace": trace}))?;
-
-    let (inspected_sha, lake_hash) = inspection(receive(input)?)
-        .map_err(|error| format!("Inspector rejected the report: {error}"))?;
-    let document_path = Path::new("inspection/raw-lean-report.json");
-    check_document(
-        location(&request.work, document_path),
-        location(&request.root, Path::new(&request.source)),
+    inspect(
+        input,
+        output,
+        &request.work,
+        &request.root,
         &request.module,
         &request.source,
-        &inspected_sha,
-    )?;
-    check_lake::<_, Value>(
-        location(&request.work, &trace),
-        location(&request.work, &hash),
-        location(&request.work, &zip),
-        location(&request.work, &trace),
-        &lake_hash,
-        &zip_sha,
-        &trace_sha,
-    )?;
-    send(output, json!({"paths": owned}))
+        owned,
+    )
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -4680,5 +4909,140 @@ mod admission_tests {
         fs::remove_file(base.join(hash)).unwrap();
         fs::remove_file(base.join(metadata)).unwrap();
         fs::remove_dir(base).unwrap();
+    }
+
+    fn inspection_files<T>(case: impl FnOnce(&PathBuf, &PathBuf, &PathBuf, &PathBuf) -> T) -> T {
+        let dir = std::env::temp_dir().join(format!(
+            "inspect-protocol-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let [zip, hash, trace] = paths("M").map(|p| Path::new("report").join(p));
+        fs::create_dir_all(dir.join(&zip).parent().unwrap()).unwrap();
+        fs::write(dir.join(&zip), b"inspected").unwrap();
+        fs::write(dir.join(&hash), b"0123456789abcdef").unwrap();
+        fs::write(dir.join(&trace), br#"{"outputs":"0123456789abcdef.zip"}"#).unwrap();
+        let out = case(&dir, &zip, &hash, &trace);
+        for p in [&zip, &hash, &trace] {
+            fs::remove_file(dir.join(p)).unwrap();
+        }
+        for p in [
+            "report/lean-inspector/modules",
+            "report/lean-inspector",
+            "report",
+            "",
+        ] {
+            fs::remove_dir(dir.join(p)).unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn inspector_reports_rejection_and_decode_failure_after_exact_request_only() {
+        inspection_files(|dir, zip, _, trace| {
+            for (body, reason) in [
+                (
+                    r#"{"inspector":"invalid","error":"bad α"}"#,
+                    "Inspector rejected the report: bad α",
+                ),
+                ("", "EOF while parsing a value at line 1 column 0"),
+            ] {
+                let mut output = vec![];
+                let err = inspect(
+                    &mut std::io::Cursor::new(body),
+                    &mut output,
+                    dir,
+                    dir,
+                    "M",
+                    "M.lean",
+                    paths("M"),
+                )
+                .unwrap_err();
+                assert_eq!(err.to_string(), reason);
+                assert_eq!(
+                    output,
+                    format!("{}\n", json!({"artifact":zip,"trace":trace})).as_bytes()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn inspector_checks_both_measurements_and_request_write_before_receiving() {
+        inspection_files(|dir, _, _, trace| {
+            let body = r#"{"inspector":"invalid","error":"unread"}"#;
+            let mut input = std::io::Cursor::new(body);
+            let mut output = vec![];
+            fs::remove_file(dir.join(trace)).unwrap();
+            assert!(
+                inspect(&mut input, &mut output, dir, dir, "M", "M.lean", paths("M"))
+                    .unwrap_err()
+                    .is::<io::Error>()
+            );
+            assert!(output.is_empty());
+            assert_eq!(input.position(), 0);
+            fs::write(dir.join(trace), b"trace").unwrap();
+            let mut short = &mut [0u8; 3][..];
+            let err =
+                inspect(&mut input, &mut short, dir, dir, "M", "M.lean", paths("M")).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().kind(),
+                io::ErrorKind::WriteZero
+            );
+            assert_eq!(input.position(), 0);
+        });
+    }
+
+    #[test]
+    fn inspector_returns_the_original_three_paths_only_after_document_and_lake_checks() {
+        inspection_files(|dir, zip, hash, trace| {
+            let digest = |data: &[u8]| format!("{:x}", Sha256::digest(data));
+            let source = b"def m := 1";
+            fs::write(dir.join("M.lean"), source).unwrap();
+            let document=json!({"schema":FORMAT,"modules":[{"module":"M","source_path":"M.lean","source_sha256":format!("sha256:{}",digest(source))}]}).to_string();
+            fs::create_dir(dir.join("inspection")).unwrap();
+            fs::write(dir.join("inspection/raw-lean-report.json"), &document).unwrap();
+            let request = json!({"artifact":zip,"trace":trace});
+            let owned = ["trace".to_owned(), "zip".into(), "hash".into()];
+            for (sha, sidecar, expected) in [
+                (digest(document.as_bytes()), "0123456789abcdef", None),
+                (
+                    "wrong".into(),
+                    "bad",
+                    Some(
+                        "report does not identify the inspected document, current module and source",
+                    ),
+                ),
+                (
+                    digest(document.as_bytes()),
+                    "bad",
+                    Some("report differs from its Lake output or sidecar"),
+                ),
+            ] {
+                fs::write(dir.join(hash), sidecar).unwrap();
+                let body=json!({"inspector":"valid","document_sha256":sha,"lake_hashes":["0123456789abcdef"]}).to_string();
+                let mut output = vec![];
+                let r = inspect(
+                    &mut std::io::Cursor::new(body),
+                    &mut output,
+                    dir,
+                    dir,
+                    "M",
+                    "M.lean",
+                    owned.clone(),
+                );
+                assert_eq!(r.err().map(|e| e.to_string()).as_deref(), expected);
+                let final_line = if expected.is_none() {
+                    format!("{}\n", json!({"paths":owned}))
+                } else {
+                    String::new()
+                };
+                assert_eq!(output, format!("{request}\n{final_line}").as_bytes());
+            }
+            fs::remove_file(dir.join("inspection/raw-lean-report.json")).unwrap();
+            fs::remove_dir(dir.join("inspection")).unwrap();
+            fs::remove_file(dir.join("M.lean")).unwrap();
+        });
     }
 }
