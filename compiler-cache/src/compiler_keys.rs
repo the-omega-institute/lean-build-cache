@@ -355,38 +355,419 @@ pub mod runtime {
         }
     }
 
+    type Counts<'a> = BTreeMap<&'a str, usize>;
+    type Reverse<'a> = BTreeMap<&'a str, Vec<&'a str>>;
+    type Ready<'a> = BTreeSet<&'a str>;
+    type Indexed<'a> = (Counts<'a>, Reverse<'a>, Ready<'a>);
+    type GraphIter<'a> = std::collections::btree_map::Iter<'a, String, Vec<String>>;
+    type Derived<G, T> = std::result::Result<T, <G as OrderGraph>::Fault>;
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    type GraphRows<'a>=Seq<(&'a String,&'a Vec<String>)>;
+    type Degrees=Map<Name,usize>;
+    type Index=(Degrees,Imports,Set<Name>);
+    pub(crate) open spec fn children(links:Imports,key:Name)->Seq<Name>{
+        if links.contains_key(key) {links[key]} else {Seq::empty()}
+    }
+    pub(crate) open spec fn row_names(xs:GraphRows)->Seq<Name>{xs.map_values(|p:(&String,&Vec<String>)|p.0@)}
+    pub(crate) trait OrderGraph:KeyGraph {
+        type Fault;
+        spec fn missing_error(key:Name)->Self::Fault;
+        spec fn sorted(&self)->GraphRows;
+        spec fn rest<'a>(it:&GraphIter<'a>)->GraphRows<'a>;
+        fn missing(key:&String)->(e:Self::Fault) ensures e==Self::missing_error(key@);
+        fn rows(&self)->(it:GraphIter<'_>) ensures Self::rest(&it)==self.sorted(),
+            row_names(self.sorted()).to_set()==self.imports().dom(),
+            forall|i:int| 0<=i<self.sorted().len() ==> self.imports()[(#[trigger] self.sorted()[i]).0@]==self.sorted()[i].1.deep_view();
+        fn next<'a>(it:&mut GraphIter<'a>)->(r:Option<(&'a String,&'a Vec<String>)>)
+            ensures match r {
+                None=>Self::rest(old(it)).len()==0,
+                Some(row)=>Self::rest(old(it)).len()>0 && row==Self::rest(old(it))[0] && Self::rest(final(it))==Self::rest(old(it)).drop_first(),
+            };
+        fn count<'a>(counts:&mut Counts<'a>,key:&'a str,value:usize)
+            ensures final(counts).deep_view()==old(counts).deep_view().insert(key@,value);
+        fn enqueue<'a>(ready:&mut Ready<'a>,key:&'a str)
+            ensures final(ready).deep_view()==old(ready).deep_view().insert(key@);
+        fn link<'a>(links:&mut Reverse<'a>,key:&'a str,child:&'a str)
+            ensures final(links).deep_view()==old(links).deep_view().insert(key@,children(old(links).deep_view(),key@).push(child@));
+    }
+
+    spec fn incoming<G:OrderGraph>(g:Imports,child:Name,deps:Seq<Name>,links:Imports)->Derived<G,Imports>
+        decreases deps.len()
+    {
+        if deps.len()==0 {Ok(links)}
+        else if !g.contains_key(deps[0]){Err(G::missing_error(deps[0]))}
+        else {incoming::<G>(g,child,deps.drop_first(),links.insert(deps[0],children(links,deps[0]).push(child)))}
+    }
+
+    spec fn prepare<G:OrderGraph>(g:Imports,xs:GraphRows,state:Index)->Derived<G,Index>
+        decreases xs.len()
+    {
+        if xs.len()==0 {Ok(state)}
+        else {
+            let k=xs[0].0@;
+            let deps=xs[0].1.deep_view();
+            match incoming::<G>(g,k,deps,state.1){
+                Err(e)=>Err(e),
+                Ok(next)=>prepare::<G>(g,xs.drop_first(),(state.0.insert(k,deps.len() as usize),next,
+                    if deps.len()==0{state.2.insert(k)}else{state.2})),
+            }
+        }
+    }
+
+    spec fn initialized<G:OrderGraph>(graph:&G)->Derived<G,Index>{
+        prepare::<G>(graph.imports(),graph.sorted(),(Map::empty(),Map::empty(),Set::empty()))
+    }
+
+    proof fn checked_deps<G:OrderGraph>(g:Imports,k:Name,deps:Seq<Name>,links:Imports)
+        requires incoming::<G>(g,k,deps,links).is_ok(),
+        ensures deps.to_set().subset_of(g.dom()),
+        decreases deps.len()
+    {
+        if deps.len()>0 {
+            checked_deps::<G>(g,k,deps.drop_first(),links.insert(deps[0],children(links,deps[0]).push(k)));
+            assert forall|x:Name| #[trigger] deps.to_set().contains(x) implies g.contains_key(x) by {
+                let i=choose|i:int| 0<=i<deps.len() && deps[i]==x;
+                if i>0 {assert(deps.drop_first()[i-1]==x);assert(deps.drop_first().to_set().contains(x));}
+            }
+        }
+    }
+    proof fn checked_rows<G:OrderGraph>(g:Imports,xs:GraphRows,state:Index)
+        requires prepare::<G>(g,xs,state).is_ok(),
+        ensures forall|i:int| 0<=i<xs.len() ==> (#[trigger] xs[i]).1.deep_view().to_set().subset_of(g.dom()),
+        decreases xs.len()
+    {
+        if xs.len()>0 {
+            let k=xs[0].0@;
+            let deps=xs[0].1.deep_view();
+            let next=incoming::<G>(g,k,deps,state.1);
+            checked_deps::<G>(g,k,deps,state.1);
+            checked_rows::<G>(g,xs.drop_first(),(state.0.insert(k,deps.len() as usize),next->Ok_0,
+                if deps.len()==0{state.2.insert(k)}else{state.2}));
+            assert forall|i:int| 0<=i<xs.len() implies (#[trigger] xs[i]).1.deep_view().to_set().subset_of(g.dom()) by {
+                if i>0{assert(xs.drop_first()[i-1]==xs[i]);}
+            }
+        }
+    }
+    }
+
     #[cfg(not(verus_keep_ghost))]
-    pub(crate) fn dependency_order(graph: &BTreeMap<String, Vec<String>>) -> Result<Vec<&str>> {
-        let mut pending = BTreeMap::new();
-        let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        let mut ready = BTreeSet::new();
-        for (name, deps) in graph {
-            pending.insert(name.as_str(), deps.len());
+    pub(crate) trait OrderGraph: KeyGraph {
+        type Fault;
+        fn missing(key: &String) -> Self::Fault;
+        fn rows(&self) -> GraphIter<'_>;
+        fn next<'a>(it: &mut GraphIter<'a>) -> Option<(&'a String, &'a Vec<String>)>;
+        fn count<'a>(counts: &mut Counts<'a>, key: &'a str, value: usize);
+        fn enqueue<'a>(ready: &mut Ready<'a>, key: &'a str);
+        fn link<'a>(links: &mut Reverse<'a>, key: &'a str, child: &'a str);
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl OrderGraph for BTreeMap<String, Vec<String>> {
+        type Fault = Box<dyn Error>;
+        // verus-boundary 525530103d5c6ca4f943f2ed557c8bcc545a30a69fa4474cbb2669ecc7c17ce3 Format the original missing-dependency diagnostic with the offending name and box the error.
+        fn missing(key: &String) -> Self::Fault {
+            format!("missing dependency: {key}").into()
+        }
+        // verus-boundary 03096b18d60e16c4f01e24761901ec77fa79441326dbfc7f2f27ab845199d48c Observe the native BTreeMap key-ordered iterator and its correspondence to each borrowed dependency vector.
+        fn rows(&self) -> GraphIter<'_> {
+            self.iter()
+        }
+        // verus-boundary bfa3fbc3d386adfd13e14cdc6693e54058186cab1eef390ce1f89e170d01d55e Advance the original BTreeMap iterator by one row.
+        fn next<'a>(it: &mut GraphIter<'a>) -> Option<(&'a String, &'a Vec<String>)> {
+            it.next()
+        }
+        // verus-boundary ad18f9a873518fb38e337ed05c27c63838c2186510338a73f4248e758200de85 Insert the supplied dependency count into the borrowed-key std BTreeMap.
+        fn count<'a>(counts: &mut Counts<'a>, key: &'a str, value: usize) {
+            counts.insert(key, value);
+        }
+        // verus-boundary 25b55df27fc9af80ebfa2aa2ad0ff617a0c248a125e9767d77c056b439cde4ae Insert the supplied name into the std BTreeSet by string content.
+        fn enqueue<'a>(ready: &mut Ready<'a>, key: &'a str) {
+            ready.insert(key);
+        }
+        // verus-boundary 9a5006ee3f02a6ed61cd7482790c0abc04094d64f4a2263cc46ad75ae15a67a8 Append one dependent to the native reverse-map vector without reordering or deduplicating.
+        fn link<'a>(links: &mut Reverse<'a>, key: &'a str, child: &'a str) {
+            links.entry(key).or_default().push(child);
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        incoming::<G>(g.imports(),child@,deps.deep_view(),old(links).deep_view())==
+            match out{Ok(())=>Ok(final(links).deep_view()),Err(e)=>Err(e)},
+    ))]
+    fn link_imports<'a, G: OrderGraph>(
+        g: &G,
+        child: &'a str,
+        deps: &'a Vec<String>,
+        links: &mut Reverse<'a>,
+    ) -> Derived<G, ()> {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(deps.deep_view().skip(0)==deps.deep_view());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=deps.len(),incoming::<G>(g.imports(),child@,deps.deep_view().skip(i as int),links.deep_view())
+                ==incoming::<G>(g.imports(),child@,deps.deep_view(),old(links).deep_view()),
+            decreases deps.len()-i,
+        ))]
+        while i < deps.len() {
+            let dep = &deps[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(deps.deep_view().skip(i as int)[0]==dep@);
+                assert(deps.deep_view().skip(i as int).drop_first()==deps.deep_view().skip(i+1));
+            }
+            if !g.contains(dep) {
+                return Err(G::missing(dep));
+            }
+            G::link(links, dep.as_str(), child);
+            i += 1;
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        initialized(graph)==match out{Err(e)=>Err(e),Ok((p,r,q))=>Ok((p.deep_view(),r.deep_view(),q.deep_view()))},
+        out.is_ok()==>all_known(graph.imports()),
+    ))]
+    fn index_imports<G: OrderGraph>(graph: &G) -> Derived<G, Indexed<'_>> {
+        let mut pending = Counts::new();
+        let mut reverse = Reverse::new();
+        let mut ready = Ready::new();
+        let mut it = graph.rows();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(pending);
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(reverse);
+            vstd::assert_maps_equal!(pending.deep_view(),Degrees::empty());
+            vstd::assert_maps_equal!(reverse.deep_view(),Imports::empty());
+            vstd::assert_sets_equal!(ready.deep_view(),Set::<Name>::empty());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant prepare::<G>(graph.imports(),G::rest(&it),(pending.deep_view(),reverse.deep_view(),ready.deep_view()))==initialized(graph),
+                row_names(graph.sorted()).to_set()==graph.imports().dom(),
+                forall|i:int| 0<=i<graph.sorted().len() ==> graph.imports()[(#[trigger] graph.sorted()[i]).0@]==graph.sorted()[i].1.deep_view(),
+            decreases G::rest(&it).len(),
+        ))]
+        loop {
+            let Some((name, deps)) = G::next(&mut it) else {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    checked_rows::<G>(graph.imports(),graph.sorted(),(Map::empty(),Map::empty(),Set::empty()));
+                    assert forall|x:Name| #[trigger] graph.imports().contains_key(x) implies graph.imports()[x].to_set().subset_of(graph.imports().dom()) by {
+                        let xs=graph.sorted();
+                        assert(row_names(xs).to_set().contains(x));
+                        let j=choose|j:int| 0<=j<xs.len() && row_names(xs)[j]==x;
+                        assert(xs[j].0@==x);
+                    }
+                }
+                return Ok((pending, reverse, ready));
+            };
+            G::count(&mut pending, name.as_str(), deps.len());
             if deps.is_empty() {
-                ready.insert(name.as_str());
+                G::enqueue(&mut ready, name.as_str());
             }
-            for dep in deps {
-                if !graph.contains_key(dep) {
-                    return Err(format!("missing dependency: {dep}").into());
-                }
-                reverse.entry(dep).or_default().push(name);
+            link_imports(graph, name.as_str(), deps, &mut reverse)?;
+        }
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    // Rust str order is lexicographic over its UTF-8 bytes.
+    pub(crate) open spec fn before(left:Name,right:Name)->bool{
+        let a=vstd::utf8::encode_utf8(left);
+        let b=vstd::utf8::encode_utf8(right);
+        a.is_prefix_of(b) || exists|i:int| 0<=i<a.len() && i<b.len() && a.take(i)==b.take(i) && a[i]<b[i]
+    }
+    pub(crate) trait ReadyGraph:OrderGraph{
+        spec fn message(s:Name)->Self::Fault;
+        spec fn first(ready:Set<Name>)->Name;
+        fn error(msg:&'static str)->(e:Self::Fault) ensures e==Self::message(msg@);
+        fn size(&self)->(n:usize) ensures n==self.imports().dom().len();
+        fn pop<'a>(q:&mut Ready<'a>)->(r:Option<&'a str>)
+            ensures match r{
+                None=>old(q).deep_view().len()==0 && *final(q)==*old(q),
+                Some(k)=>k@==Self::first(old(q).deep_view()) && old(q).deep_view().contains(k@) &&
+                    (forall|n:Name| #[trigger] old(q).deep_view().contains(n) ==> before(k@,n)) &&
+                    final(q).deep_view()==old(q).deep_view().remove(k@),
+            };
+        fn successors<'a,'b>(rev:&'b Reverse<'a>,name:&str)->(xs:&'b [&'a str])
+            ensures xs.deep_view()==children(rev.deep_view(),name@);
+        fn counter<'a,'b>(d:&'b mut Counts<'a>,name:&str)->(r:Option<&'b mut usize>)
+            ensures match r{
+                None=>!old(d).deep_view().contains_key(name@),
+                Some(n)=>old(d).deep_view().contains_key(name@) && *n==old(d).deep_view()[name@] &&
+                    final(d).deep_view()==old(d).deep_view().insert(name@,*final(n)),
+            };
+    }
+
+    type Queue=(Degrees,Set<Name>);
+    spec fn blocked(d:Degrees)->Set<Name>{
+        d.dom().filter(|x:Name|d[x]>0)
+    }
+    spec fn work(d:Degrees,q:Set<Name>)->nat{blocked(d).len()+q.len()}
+    spec fn forwarded<G:ReadyGraph>(d:Degrees,q:Set<Name>,xs:Seq<Name>)->Derived<G,Queue>
+        decreases xs.len()
+    {
+        if xs.len()==0{Ok((d,q))}
+        else {
+            let x=xs[0];
+            if !d.contains_key(x){Err(G::message("missing node"@))}
+            else if d[x]==0 {Err(G::message("duplicate dependency"@))}
+            else {forwarded::<G>(d.insert(x,(d[x]-1) as usize),if d[x]==1 {q.insert(x)}else{q},xs.drop_first())}
+        }
+    }
+
+    // Repeated imports remain repeated reverse edges. A child can move
+    // from a positive count to the ready set only on its last decrement.
+    proof fn forward_bound<G:ReadyGraph>(d:Degrees,q:Set<Name>,xs:Seq<Name>)
+        ensures match forwarded::<G>(d,q,xs){
+            Err(_)=>true,
+            Ok((after,ready))=>work(after,ready)<=work(d,q),
+        }
+        decreases xs.len()
+    {
+        if xs.len()>0 && d.contains_key(xs[0]) && d[xs[0]]>0 {
+            let x=xs[0];
+            let d2=d.insert(x,(d[x]-1) as usize);
+            let q2=if d[x]==1 {q.insert(x)}else{q};
+            forward_bound::<G>(d2,q2,xs.drop_first());
+            if d[x]==1 {
+                vstd::assert_sets_equal!(blocked(d2),blocked(d).remove(x));
+                assert(blocked(d).contains(x));
+            } else {
+                vstd::assert_sets_equal!(blocked(d2),blocked(d));
             }
         }
-        let mut order = Vec::with_capacity(graph.len());
-        while let Some(name) = ready.pop_first() {
+    }
+
+    spec fn drained<G:ReadyGraph>(links:Imports,expected:nat,d:Degrees,q:Set<Name>,order:Seq<Name>)->Derived<G,Seq<Name>>
+        decreases work(d,q)
+        via drain_terminates::<G>
+    {
+        if q.len()==0 {
+            if order.len()==expected {Ok(order)} else {Err(G::message("cycle in compiler dependencies"@))}
+        } else {
+            let n=G::first(q);
+            if !q.contains(n){Err(G::message("missing node"@))}
+            else {match forwarded::<G>(d,q.remove(n),children(links,n)){
+                Err(e)=>Err(e),
+                Ok((counts,ready))=>drained::<G>(links,expected,counts,ready,order.push(n)),
+            }}
+        }
+    }
+    #[via_fn]
+    proof fn drain_terminates<G:ReadyGraph>(links:Imports,expected:nat,d:Degrees,q:Set<Name>,order:Seq<Name>){
+        let n=G::first(q);
+        if q.contains(n){forward_bound::<G>(d,q.remove(n),children(links,n));}
+    }
+    pub(crate) closed spec fn derived<G:ReadyGraph>(graph:&G)->Derived<G,Seq<Name>>{
+        match initialized(graph){
+            Err(e)=>Err(e),
+            Ok((d,links,q))=>drained::<G>(links,graph.imports().dom().len(),d,q,Seq::empty()),
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    pub(crate) trait ReadyGraph: OrderGraph {
+        fn error(msg: &'static str) -> Self::Fault;
+        fn size(&self) -> usize;
+        fn pop<'a>(q: &mut Ready<'a>) -> Option<&'a str>;
+        fn successors<'a, 'b>(rev: &'b Reverse<'a>, name: &str) -> &'b [&'a str];
+        fn counter<'a, 'b>(d: &'b mut Counts<'a>, name: &str) -> Option<&'b mut usize>;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl ReadyGraph for BTreeMap<String, Vec<String>> {
+        // verus-boundary d343ca18d69f9efc3928ccc7d1747c595c4870e81a59475412e0ce2cba16b5e0 Convert the supplied static failure text into the original boxed Rust error.
+        fn error(msg: &'static str) -> Self::Fault {
+            msg.into()
+        }
+        // verus-boundary c6c327bcde750731057b1d3e75fe2624926ba88d04ee95beab6a12481020b407 Read the number of rows in the native BTreeMap.
+        fn size(&self) -> usize {
+            self.len()
+        }
+        // verus-boundary f019aca61cde74e8831f4a719a323b34f489b107eb708d432e460324fa8ec5ba Observe BTreeSet::pop_first on borrowed strings, returning and removing the smallest name in Rust string order.
+        fn pop<'a>(q: &mut Ready<'a>) -> Option<&'a str> {
+            q.pop_first()
+        }
+        // verus-boundary d321a850771da0872bc750d98ffb712702934bb44a582514d69c2ebdc3266301 Borrow the existing reverse-map vector as a slice, or the empty slice on a missing entry.
+        fn successors<'a, 'b>(rev: &'b Reverse<'a>, name: &str) -> &'b [&'a str] {
+            rev.get(name).map(Vec::as_slice).unwrap_or_default()
+        }
+        // verus-boundary ab93725c59cb222aa979336f52725b5d3b142f3c2c08c90ae0601fc6a7fd6294 Borrow the mutable usize stored for this name using the standard BTreeMap string lookup.
+        fn counter<'a, 'b>(d: &'b mut Counts<'a>, name: &str) -> Option<&'b mut usize> {
+            d.get_mut(name)
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        forwarded::<G>(old(pending).deep_view(),old(ready).deep_view(),xs.deep_view())==
+            match out{Err(e)=>Err(e),Ok(())=>Ok((final(pending).deep_view(),final(ready).deep_view()))},
+        out.is_ok()==>work(final(pending).deep_view(),final(ready).deep_view())<=work(old(pending).deep_view(),old(ready).deep_view()),
+    ))]
+    fn forward_imports<'a, G: ReadyGraph>(
+        pending: &mut Counts<'a>,
+        ready: &mut Ready<'a>,
+        xs: &[&'a str],
+    ) -> Derived<G, ()> {
+        let mut i = 0;
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(xs.deep_view().skip(0)==xs.deep_view());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=xs.len(),forwarded::<G>(pending.deep_view(),ready.deep_view(),xs.deep_view().skip(i as int))==
+                forwarded::<G>(old(pending).deep_view(),old(ready).deep_view(),xs.deep_view()),
+            decreases xs.len()-i,
+        ))]
+        while i < xs.len() {
+            let dependent = xs[i];
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(xs.deep_view().skip(i as int)[0]==dependent@);
+                assert(xs.deep_view().skip(i as int).drop_first()==xs.deep_view().skip(i+1));
+            }
+            let Some(count) = G::counter(pending, dependent) else {
+                return Err(G::error("missing node"));
+            };
+            let Some(next) = satisfy(*count) else {
+                return Err(G::error("duplicate dependency"));
+            };
+            *count = next;
+            if *count == 0 {
+                G::enqueue(ready, dependent);
+            }
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {forward_bound::<G>(old(pending).deep_view(),old(ready).deep_view(),xs.deep_view());}
+        Ok(())
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        derived(graph)==match out{Err(e)=>Err(e),Ok(xs)=>Ok(xs.deep_view())},
+        out matches Ok(xs) ==> all_known(graph.imports()) && xs@.len()==graph.imports().dom().len(),
+    ))]
+    pub(crate) fn dependency_order<G: ReadyGraph>(graph: &G) -> Derived<G, Vec<&str>> {
+        let (mut pending, reverse, mut ready) = index_imports(graph)?;
+        let mut order = Vec::with_capacity(graph.size());
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(order.deep_view()==Seq::<Name>::empty());}
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant all_known(graph.imports()),
+                drained::<G>(reverse.deep_view(),graph.imports().dom().len(),pending.deep_view(),ready.deep_view(),order.deep_view())==derived(graph),
+            decreases work(pending.deep_view(),ready.deep_view()),
+        ))]
+        loop {
+            let Some(name) = G::pop(&mut ready) else {
+                if !closed(graph.size(), order.len()) {
+                    return Err(G::error("cycle in compiler dependencies"));
+                }
+                return Ok(order);
+            };
+            #[cfg(verus_keep_ghost)]
+            let prior: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(order.deep_view()));
             order.push(name);
-            for dependent in reverse.get(name).into_iter().flatten() {
-                let count = pending.get_mut(dependent).ok_or("missing node")?;
-                *count = satisfy(*count).ok_or("duplicate dependency")?;
-                if *count == 0 {
-                    ready.insert(*dependent);
-                }
-            }
+            #[cfg(verus_keep_ghost)]
+            proof! {vstd::assert_seqs_equal!(order.deep_view(),prior@.push(name@));}
+            forward_imports::<G>(&mut pending, &mut ready, G::successors(&reverse, name))?;
         }
-        if !closed(graph.len(), order.len()) {
-            return Err("cycle in compiler dependencies".into());
-        }
-        Ok(order)
     }
 
     #[cfg(not(verus_keep_ghost))]
@@ -453,7 +834,9 @@ pub mod runtime {
     type Roots = BTreeSet<String>;
     type RootIter<'a> = std::collections::btree_set::Iter<'a, String>;
     #[cfg(verus_keep_ghost)]
-    use vstd::{assert_seqs_equal_internal, assert_sets_equal_internal};
+    use vstd::{
+        assert_seqs_equal_internal, assert_sets_equal_internal, map::assert_maps_equal_internal,
+    };
     #[cfg(verus_keep_ghost)]
     verus! {
     type Name=Seq<char>;
