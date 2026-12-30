@@ -724,14 +724,184 @@ fn module_inventory<S: Seed>(layout: &Groups) -> Option<Names<'_>> {
     }
 }
 
+type Required = Fields<Vec<String>>;
+const LAYOUT_ERROR: &str = "invalid Actions shard layout or module";
+const INCOMPLETE: &str = "invalid complete Actions shard index";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Snapshot:Seed{
+    spec fn keys<T>(m:&Fields<T>)->Set<Text>;
+    fn contains<T>(m:&Fields<T>,k:&str)->(r:bool) ensures r==Self::keys(m).contains(k@);
+    fn equal_keys<T>(m:&Fields<T>,e:&Entries)->(r:bool) ensures r==(Self::keys(m)==Self::keys(e));
+    fn source_keys(n:Names,s:&Entries)->(r:bool) ensures r==(Self::names(&n)==Self::keys(s));
+    fn key(p:&str,run:&str,a:&str)->(s:String) ensures s@==p@+run@+"-"@+a@;
+}
+spec fn digests<S:Snapshot>(xs:Seq<(String,String)>,layout:Option<&Groups>)->bool
+    decreases xs.len()
+{
+    if xs.len()==0{true}else{
+        let (k,v)=xs[0];
+        (match layout{None=>true,Some(g)=>S::keys(g).contains(k@)||k@=="extras"@||k@=="report"@})
+            && lower_hex(vstd::utf8::encode_utf8(v@),64) && digests::<S>(xs.drop_first(),layout)
+    }
+}
+spec fn real_group(xs:Seq<(String,Vec<String>)>,layout:Set<Text>)->bool
+    decreases xs.len()
+{
+    xs.len()!=0 && (layout.contains(xs[0].0@)||real_group(xs.drop_first(),layout))
+}
+spec fn unique_paths(ps:Seq<String>,seen:Set<Text>)->bool decreases ps.len(){
+    ps.len()==0 || (components(vstd::utf8::encode_utf8(ps[0]@),0,0) && !seen.contains(ps[0]@)
+        && unique_paths(ps.drop_first(),seen.insert(ps[0]@)))
+}
+spec fn covered(xs:Seq<(String,Vec<String>)>,entries:Set<Text>)->bool decreases xs.len(){
+    if xs.len()==0{true}else{
+        let (k,ps)=xs[0];
+        entries.contains(k@) && ps.len()>0 && unique_paths(ps@,Set::empty()) && covered(xs.drop_first(),entries)
+    }
+}
+spec fn admitted<S:Snapshot>(index:&Index,modules:Set<Text>)->bool{
+    index.state@=="complete"@ && owned(&index.owner)
+    && digests::<S>(S::ordered(&index.entries),Some(&index.layout))
+    && S::keys(&index.entries)==S::keys(&index.fingerprints)
+    && digests::<S>(S::ordered(&index.fingerprints),None)
+    && modules==S::keys(&index.sources) && digests::<S>(S::ordered(&index.sources),None)
+    && real_group(S::ordered(&index.required),S::keys(&index.layout))
+    && covered(S::ordered(&index.required),S::keys(&index.entries))
+}
+spec fn snapshot<S:Snapshot>(index:&Index)->Result<Text,Text>{
+    match inventory::<S>(S::ordered(&index.layout),Set::empty()){
+        None=>Err(LAYOUT_ERROR@),
+        Some(modules)=>if !admitted::<S>(index,modules){Err(INCOMPLETE@)}else{
+            match expected::<S>(&index.binding){
+                Err(e)=>Err(e),
+                Ok(a)=>Ok(a.1+index.owner.run@+"-"@+index.owner.attempt@)
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Snapshot: Seed {
+    fn contains<T>(m: &Fields<T>, k: &str) -> bool;
+    fn equal_keys<T>(m: &Fields<T>, e: &Entries) -> bool;
+    fn source_keys(n: Names, s: &Entries) -> bool;
+    fn key(p: &str, run: &str, a: &str) -> String;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==digests::<S>(S::ordered(m),layout)))]
+fn valid_digests<S: Snapshot>(m: &Entries, layout: Option<&Groups>) -> bool {
+    let mut it = S::rows(m);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant digests::<S>(S::pending(&it),layout)==digests::<S>(S::ordered(m),layout),
+        decreases S::pending(&it).len(),
+    ))]
+    loop {
+        let Some((k, v)) = S::next(&mut it) else {
+            return true;
+        };
+        if let Some(g) = layout {
+            let name = k.as_str();
+            if !S::contains(g, name) && name != "extras" && name != "report" {
+                return false;
+            }
+        }
+        if !hexadecimal(v.as_str().as_bytes(), 64) {
+            return false;
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==real_group(S::ordered(r),S::keys(g))))]
+fn requires_group<S: Snapshot>(r: &Required, g: &Groups) -> bool {
+    let mut it = S::rows(r);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant real_group(S::pending(&it),S::keys(g))==real_group(S::ordered(r),S::keys(g)),
+        decreases S::pending(&it).len(),
+    ))]
+    loop {
+        let Some((key, _)) = S::next(&mut it) else {
+            return false;
+        };
+        if S::contains(g, key.as_str()) {
+            return true;
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==unique_paths(xs@,Set::empty())))]
+fn valid_paths<S: Snapshot>(xs: &[String]) -> bool {
+    let mut seen = S::empty_names();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(xs@.skip(0),xs@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=xs.len(),unique_paths(xs@.skip(i as int),S::names(&seen))==unique_paths(xs@,Set::empty()),
+        decreases xs.len()-i,
+    ))]
+    while i < xs.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(xs@.skip(i as int).drop_first(),xs@.skip(i+1));}
+        let p = xs[i].as_str();
+        if !valid_path(p) || !S::add(&mut seen, p) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==covered(S::ordered(r),S::keys(e))))]
+fn required_entries<S: Snapshot>(r: &Required, e: &Entries) -> bool {
+    let mut it = S::rows(r);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant covered(S::pending(&it),S::keys(e))==covered(S::ordered(r),S::keys(e)),
+        decreases S::pending(&it).len(),
+    ))]
+    loop {
+        let Some((k, ps)) = S::next(&mut it) else {
+            return true;
+        };
+        if !S::contains(e, k.as_str()) || ps.is_empty() || !valid_paths::<S>(ps) {
+            return false;
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (match r{Err(s)=>Err(s@),Ok(s)=>Ok(s@)})==snapshot::<S>(i),
+))]
+fn snapshot_key<S: Snapshot>(i: &Index) -> Result<String, &'static str> {
+    let Some(modules) = module_inventory::<S>(&i.layout) else {
+        return Err(LAYOUT_ERROR);
+    };
+    let entries = valid_digests::<S>(&i.entries, Some(&i.layout));
+    let fingerprints =
+        S::equal_keys(&i.entries, &i.fingerprints) && valid_digests::<S>(&i.fingerprints, None);
+    let sources = S::source_keys(modules, &i.sources) && valid_digests::<S>(&i.sources, None);
+    let coverage = requires_group::<S>(&i.required, &i.layout)
+        && required_entries::<S>(&i.required, &i.entries);
+    if !complete_seed(
+        i.state.as_str() == "complete",
+        valid_owner(&i.owner),
+        entries,
+        fingerprints,
+        sources,
+        coverage,
+    ) {
+        return Err(INCOMPLETE);
+    }
+    let prefix = addresses::<S>(&i.binding)?.snapshot_prefix;
+    Ok(S::key(
+        prefix.as_str(),
+        i.owner.run.as_str(),
+        i.owner.attempt.as_str(),
+    ))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
         Addresses, Binding, Entries, Fields, Group, Index, Names, Owner, PlanInputs, Rows, SNAP,
-        Scope, Seed, Selection, Wire, complete_seed, identity_wire_reader, installation,
-        plan_wire_reader, valid_owner, valid_path, wire_reader,
+        Scope, Seed, Selection, Snapshot, Wire, identity_wire_reader, installation,
+        plan_wire_reader, wire_reader,
     };
-    use crate::digest;
+
     use crate::observer_io::{receive, send};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
@@ -972,47 +1142,28 @@ pub(super) mod runtime {
             m.insert(s)
         }
     }
-    impl Index {
-        // verus-boundary b0a73646ae1bd712ed32d2900f952e96307c7aa7a87e1963710a01908f1a2c03 Bind the ordered map and borrowed name set to the verified inventory.
-        fn module_inventory(&self) -> Option<BTreeSet<&str>> {
-            super::module_inventory::<Native>(&self.layout)
+    impl Snapshot for Native {
+        // verus-boundary 5509451379e8ba3d7c8d13228bdfad3a728efbb4de25d72b62449ebdc843820c Observe the native BTreeMap key membership.
+        fn contains<T>(m: &Fields<T>, k: &str) -> bool {
+            m.contains_key(k)
         }
+        // verus-boundary 1fc49eb7b61a87750e2a0b2f83649dd3c6279bcab8cdb777b90901ee8e757d71 Compare the two native BTreeMap key iterators in their shared ascending order.
+        fn equal_keys<T>(m: &Fields<T>, e: &Entries) -> bool {
+            m.keys().eq(e.keys())
+        }
+        // verus-boundary 7be64040abab4f629603a8f9ae465e0b659edad48c339ad6978016e245bdb556 Compare borrowed module names with native source keys in ascending string order.
+        fn source_keys(n: Names, s: &Entries) -> bool {
+            n.into_iter().eq(s.keys().map(String::as_str))
+        }
+        // verus-boundary 18fbae7bc472daabad3727a62449836dd4ab4b765ed59fae334964bfc7c2d0b8 Format the given prefix, run and attempt with the original dash.
+        fn key(p: &str, run: &str, a: &str) -> String {
+            format!("{p}{run}-{a}")
+        }
+    }
+    impl Index {
+        // verus-boundary 39ef2c167dd45b6cd305d7880ed0e7ffdc666f29db40674f80fd39984cb5af9b Bind the native index operations and box the original static failure.
         fn snapshot_key(&self) -> Result<String, Box<dyn Error>> {
-            let modules = self
-                .module_inventory()
-                .ok_or("invalid Actions shard layout or module")?;
-            let entries = self.entries.iter().all(|(key, value)| {
-                (self.layout.contains_key(key) || matches!(key.as_str(), "extras" | "report"))
-                    && digest(value)
-            });
-            let fingerprints = self.entries.keys().eq(self.fingerprints.keys())
-                && self.fingerprints.values().all(|value| digest(value));
-            let sources = modules
-                .into_iter()
-                .eq(self.sources.keys().map(String::as_str))
-                && self.sources.values().all(|value| digest(value));
-            let coverage = self
-                .required
-                .keys()
-                .any(|key| self.layout.contains_key(key))
-                && self.required.iter().all(|(key, paths)| {
-                    let mut seen = BTreeSet::new();
-                    self.entries.contains_key(key)
-                        && !paths.is_empty()
-                        && paths.iter().all(|p| valid_path(p) && seen.insert(p))
-                });
-            if !complete_seed(
-                self.state == "complete",
-                valid_owner(&self.owner),
-                entries,
-                fingerprints,
-                sources,
-                coverage,
-            ) {
-                return Err("invalid complete Actions shard index".into());
-            }
-            let prefix = self.binding.addresses()?.snapshot_prefix;
-            Ok(format!("{prefix}{}-{}", self.owner.run, self.owner.attempt))
+            Ok(super::snapshot_key::<Native>(self)?)
         }
     }
 
@@ -1030,6 +1181,7 @@ pub(super) mod runtime {
     }
     #[cfg(test)]
     mod tests {
+        use super::super::{valid_owner, valid_path};
         use super::*;
         fn owner() -> Owner {
             Owner {
@@ -1165,8 +1317,7 @@ pub(super) mod runtime {
         fn seed_inventory_checks_group_and_shard_limits_and_ordered_members() {
             let index = seed(seed_value());
             assert_eq!(
-                index
-                    .module_inventory()
+                super::super::module_inventory::<Native>(&index.layout)
                     .unwrap()
                     .into_iter()
                     .collect::<Vec<_>>(),
@@ -1177,7 +1328,12 @@ pub(super) mod runtime {
                 .map(|i| (0..4).map(|j| format!("M{i}_{j}")).collect())
                 .collect();
             input["layout"] = layout(json!(groups));
-            assert_eq!(seed(input.clone()).module_inventory().unwrap().len(), 32);
+            assert_eq!(
+                super::super::module_inventory::<Native>(&seed(input.clone()).layout)
+                    .unwrap()
+                    .len(),
+                32
+            );
             for invalid in [
                 json!([]),
                 json!([[]]),
@@ -1197,7 +1353,9 @@ pub(super) mod runtime {
                 json!([["A"], ["A"]]),
             ] {
                 input["layout"] = layout(invalid);
-                assert!(seed(input.clone()).module_inventory().is_none());
+                assert!(
+                    super::super::module_inventory::<Native>(&seed(input.clone()).layout).is_none()
+                );
             }
         }
         #[test]
@@ -1217,6 +1375,104 @@ pub(super) mod runtime {
                     "invalid Actions shard layout or module"
                 );
             }
+        }
+        #[test]
+        fn snapshot_hash_syntax_matches_the_existing_reader() {
+            for n in [0, 39, 40, 63, 64, 65] {
+                let s = "a".repeat(n);
+                assert_eq!(
+                    super::super::hexadecimal(s.as_bytes(), 64),
+                    crate::digest(&s)
+                );
+            }
+            let mut bytes = [b'0'; 64];
+            for byte in 0..=127 {
+                bytes[31] = byte;
+                let s = std::str::from_utf8(&bytes).unwrap();
+                assert_eq!(
+                    super::super::hexadecimal(&bytes, 64),
+                    crate::digest(s),
+                    "{byte}"
+                );
+            }
+        }
+        #[test]
+        fn snapshot_requires_exact_source_and_fingerprint_members_before_binding() {
+            let base = seed_value();
+            let group = base["layout"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            let want = format!("lean-shard-index-v1-{}-snapshot-23-4", sha("{}"));
+            assert_eq!(seed(base.clone()).snapshot_key().unwrap(), want);
+            let mut extended = base.clone();
+            for k in ["extras", "report"] {
+                extended["entries"][k] = json!("e".repeat(64));
+                extended["fingerprints"][k] = json!("f".repeat(64));
+            }
+            assert_eq!(seed(extended.clone()).snapshot_key().unwrap(), want);
+            for (field, value) in [
+                ("state", json!("resume")),
+                ("entries", json!({(group.clone()):"B".repeat(64)})),
+                (
+                    "sources",
+                    json!({"D5.A":"c".repeat(64),"Wrong":"d".repeat(64)}),
+                ),
+                (
+                    "sources",
+                    json!({"D5.A":"c".repeat(64),"Reg.Ω":"A".repeat(64)}),
+                ),
+                ("fingerprints", json!({"wrong":"d".repeat(64)})),
+                ("fingerprints", json!({(group.clone()):"D".repeat(64)})),
+                ("required", json!({})),
+                ("required", json!({(group.clone()):[]})),
+                ("required", json!({(group.clone()):["a","a"]})),
+                ("required", json!({(group.clone()):["../a"]})),
+                ("required", json!({(group.clone()):["x"],"missing":["y"]})),
+                (
+                    "owner",
+                    json!({"commit":"a".repeat(40),"ref":"refs/heads/dev","run":"01","attempt":"4"}),
+                ),
+            ] {
+                let mut bad = base.clone();
+                bad[field] = value;
+                bad["binding"]["has_runtime"] = json!(true);
+                assert_eq!(
+                    seed(bad).snapshot_key().unwrap_err().to_string(),
+                    "invalid complete Actions shard index",
+                    "{field}"
+                );
+            }
+            extended["required"] = json!({"extras":["a"]});
+            assert!(seed(extended.clone()).snapshot_key().is_err());
+            extended["required"][&group] = json!(["a"]);
+            assert_eq!(seed(extended.clone()).snapshot_key().unwrap(), want);
+            extended["binding"]["has_runtime"] = json!(true);
+            assert_eq!(
+                seed(extended).snapshot_key().unwrap_err().to_string(),
+                "missing runtime binding field"
+            );
+        }
+        #[test]
+        fn snapshot_preserves_runtime_and_owner_text_and_rejects_unmapped_entries() {
+            let mut index = seed(seed_value());
+            index.binding = runtime_binding();
+            index.owner.run = "7".repeat(60);
+            let want = format!(
+                "{}{}-4",
+                index.binding.addresses().unwrap().snapshot_prefix,
+                "7".repeat(60)
+            );
+            assert_eq!(index.snapshot_key().unwrap(), want);
+            index.entries.insert("extra".into(), "c".repeat(64));
+            index.fingerprints.insert("extra".into(), "c".repeat(64));
+            assert_eq!(
+                index.snapshot_key().unwrap_err().to_string(),
+                "invalid complete Actions shard index"
+            );
         }
         #[test]
         fn owner_uses_the_original_dev_or_nonempty_integration_reference_and_exact_commit() {
