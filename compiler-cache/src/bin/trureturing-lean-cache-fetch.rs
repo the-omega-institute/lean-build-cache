@@ -253,60 +253,311 @@ fn selects_the_numeric_release_operation_budget() {
     assert_eq!(operation_timeout(Some(leading_zeros.as_bytes())), Some(1));
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
 #[cfg(not(verus_keep_ghost))]
-#[derive(Default)]
-struct Request {
-    root: PathBuf,
-    mode: OsString,
+type Request = Query<OsString>;
+
+#[cfg_attr(not(verus_keep_ghost), derive(Default))]
+struct Query<A> {
+    root: A,
+    mode: A,
     tag: String,
-    targets: Vec<OsString>,
-    source_ref: OsString,
-    source_commit: OsString,
+    targets: Vec<A>,
+    source_ref: A,
+    source_commit: A,
     indexed: bool,
     approved: bool,
 }
 
-#[cfg(not(verus_keep_ghost))]
-impl Request {
-    fn parse(args: &[OsString]) -> Option<Self> {
-        let mut request = Self {
-            root: ".".into(),
-            mode: "production".into(),
-            ..Self::default()
-        };
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            match arg.to_str()? {
-                "--repository" => request.root = args.next()?.into(),
-                "--mode" => request.mode = args.next()?.clone(),
-                "--tag" => request.tag = args.next()?.to_str()?.to_owned(),
-                "--target" => request.targets.push(args.next()?.clone()),
-                "--source-ref" => request.source_ref = args.next()?.clone(),
-                "--source-commit" => request.source_commit = args.next()?.clone(),
-                "--approved-tag" | "--approved-producer" => {
-                    args.next()?;
-                    request.approved = true;
-                }
-                "--local-assets" => {
-                    args.next()?;
-                    // Local assets are valid only with an approved publication.
-                    request.approved = true;
-                }
-                "--indexed" => request.indexed = true,
-                "--refresh-stale" => (),
-                _ => return None,
-            }
-        }
-        Some(request)
-    }
+const MODULES: &str = "lean-modules-";
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Word: Sized {
+    spec fn decoded(&self) -> Option<&str>;
+    spec fn encoded(text: Seq<char>) -> Self;
+
+    fn text(&self) -> (out: Option<&str>) ensures out == self.decoded();
+    fn native(text: &str) -> (out: Self) ensures out == Self::encoded(text@);
+    fn duplicate(&self) -> (out: Self) ensures out == *self;
+    fn suffix<'a>(tag: &'a str, prefix: &str) -> (out: Option<&'a str>)
+        requires tag.spec_bytes().len() >= prefix.spec_bytes().len(),
+            tag.spec_bytes().take(prefix.spec_bytes().len() as int) == prefix.spec_bytes(),
+        ensures out is Some,
+            out.unwrap().spec_bytes() == tag.spec_bytes().skip(prefix.spec_bytes().len() as int);
+}
+
+struct Fields<A> {
+    root: A,
+    mode: A,
+    tag: Seq<char>,
+    targets: Seq<A>,
+    source_ref: A,
+    source_commit: A,
+    indexed: bool,
+    approved: bool,
+}
+
+spec fn fields<A>(q: Query<A>) -> Fields<A> {
+    Fields { root:q.root, mode:q.mode, tag:q.tag@, targets:q.targets@,
+        source_ref:q.source_ref, source_commit:q.source_commit, indexed:q.indexed, approved:q.approved }
+}
+
+spec fn defaults<A:Word>() -> Fields<A> {
+    Fields { root:A::encoded("."@), mode:A::encoded("production"@), tag:Seq::empty(),
+        targets:Seq::empty(), source_ref:A::encoded(""@), source_commit:A::encoded(""@),
+        indexed:false, approved:false }
+}
+
+spec fn parameters<A:Word>(args:Seq<A>, i:int, q:Fields<A>) -> Option<Fields<A>>
+    decreases args.len() - i,
+{
+    if i >= args.len() { Some(q) }
+    else if args[i].decoded() is None { None }
+    else {
+        let flag = args[i].decoded().unwrap()@;
+        if flag == "--indexed"@ { parameters(args, i+1, Fields { indexed:true, ..q }) }
+        else if flag == "--refresh-stale"@ { parameters(args, i+1, q) }
+        else if i+1 >= args.len() { None }
+        else {
+            let v = args[i+1];
+            if flag == "--repository"@ { parameters(args, i+2, Fields { root:v, ..q }) }
+            else if flag == "--mode"@ { parameters(args, i+2, Fields { mode:v, ..q }) }
+            else if flag == "--tag"@ {
+                match v.decoded() {
+                    Some(t) => parameters(args, i+2, Fields { tag:t@, ..q }),
+                    None => None,
+                }
+            } else if flag == "--target"@ { parameters(args, i+2, Fields { targets:q.targets.push(v), ..q }) }
+            else if flag == "--source-ref"@ { parameters(args, i+2, Fields { source_ref:v, ..q }) }
+            else if flag == "--source-commit"@ { parameters(args, i+2, Fields { source_commit:v, ..q }) }
+            else if flag == "--approved-tag"@ || flag == "--approved-producer"@ || flag == "--local-assets"@ {
+                parameters(args, i+2, Fields { approved:true, ..q })
+            } else { None }
+        }
+    }
+}
+
+spec fn addressed(tag: Seq<u8>) -> bool {
+    let prefix = MODULES.spec_bytes();
+    tag.len() == prefix.len() + 40 && tag.take(prefix.len() as int) == prefix
+        && forall|i:int| prefix.len() <= i < tag.len() ==>
+            (48 <= #[trigger] tag[i] <= 57 || 97 <= tag[i] <= 102)
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Word: Sized {
+    fn text(&self) -> Option<&str>;
+    fn native(text: &str) -> Self;
+    fn duplicate(&self) -> Self;
+    fn suffix<'a>(tag: &'a str, prefix: &str) -> Option<&'a str>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Word for OsString {
+    // verus-boundary ae0c9b20a20a3d7b4afaa8d0f7f0bd4e27537114aaf0d2fa98dec10fdf9ccd06 Borrow the original OS argument only if its bytes are UTF-8.
+    fn text(&self) -> Option<&str> {
+        self.to_str()
+    }
+    // verus-boundary b1139020de802e2458dd383ede81bcddcfeb90205ac490f5f343ba0d8c382bac Construct the native argument from the exact UTF-8 literal.
+    fn native(text: &str) -> Self {
+        text.into()
+    }
+    // verus-boundary a15b4b0318ac4ac0648d9170081189676b4417cc9a09a497b322ec23a43a2d1a Clone an OS argument without converting it to text.
+    fn duplicate(&self) -> Self {
+        self.clone()
+    }
+    // verus-boundary 80b4d4d46aaeda349359797cd30753e7129ce5fc377b544c566c3aa8ec074c67 Borrow the UTF-8 tail at the already verified prefix boundary.
+    fn suffix<'a>(tag: &'a str, prefix: &str) -> Option<&'a str> {
+        tag.get(prefix.len()..)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        (match out { Some(q) => Some(fields(q)), None => None }) == parameters(args@, 0, defaults()),
+    ))]
+fn parse<A: Word>(args: &[A]) -> Option<Query<A>> {
+    let mut q = Query {
+        root: A::native("."),
+        mode: A::native("production"),
+        tag: String::new(),
+        targets: Vec::new(),
+        source_ref: A::native(""),
+        source_commit: A::native(""),
+        indexed: false,
+        approved: false,
+    };
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i <= args.len(),
+                parameters(args@, i as int, fields(q)) == parameters(args@, 0, defaults()),
+            decreases args.len()-i,
+        ))]
+    while i < args.len() {
+        let flag = args[i].text()?;
+        if flag == "--indexed" {
+            q.indexed = true;
+            i += 1;
+        } else if flag == "--refresh-stale" {
+            i += 1;
+        } else {
+            if i + 1 >= args.len() {
+                return None;
+            }
+            let value = &args[i + 1];
+            if flag == "--repository" {
+                q.root = value.duplicate();
+            } else if flag == "--mode" {
+                q.mode = value.duplicate();
+            } else if flag == "--tag" {
+                q.tag = value.text()?.to_string();
+            } else if flag == "--target" {
+                q.targets.push(value.duplicate());
+            } else if flag == "--source-ref" {
+                q.source_ref = value.duplicate();
+            } else if flag == "--source-commit" {
+                q.source_commit = value.duplicate();
+            } else if flag == "--approved-tag"
+                || flag == "--approved-producer"
+                || flag == "--local-assets"
+            {
+                // Local assets are valid only with an approved publication.
+                q.approved = true;
+            } else {
+                return None;
+            }
+            i += 2;
+        }
+    }
+    Some(q)
+}
+
+impl<A: Word> Query<A> {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        (out is Some) == addressed(vstd::utf8::encode_utf8(self.tag@)),
+        out is Some ==> out.unwrap().spec_bytes() == vstd::utf8::encode_utf8(self.tag@).skip(MODULES.spec_bytes().len() as int),
+    ))]
     fn source(&self) -> Option<&str> {
-        let prefix = "lean-modules-";
-        if route_policy::addressed_tag(self.tag.as_bytes(), prefix.as_bytes()) {
-            self.tag.get(prefix.len()..)
+        let tag = self.tag.as_str();
+        if route_policy::addressed_tag(tag.as_bytes(), MODULES.as_bytes()) {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(tag.spec_bytes().take(MODULES.spec_bytes().len() as int) == MODULES.spec_bytes()); }
+            A::suffix(tag, MODULES)
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn original_defaults_and_last_scalar_keep_all_targets_in_order() {
+        let defaults = parse::<OsString>(&[]).unwrap();
+        assert_eq!(defaults.root, ".");
+        assert_eq!(defaults.mode, "production");
+        assert!(defaults.tag.is_empty() && defaults.targets.is_empty());
+        assert!(defaults.source_ref.is_empty() && defaults.source_commit.is_empty());
+        assert!(!defaults.approved && !defaults.indexed);
+        let args = [
+            "--mode",
+            "candidate",
+            "--repository",
+            "first",
+            "--tag",
+            "first",
+            "--target",
+            "dup",
+            "--indexed",
+            "--mode",
+            "production",
+            "--refresh-stale",
+            "--source-ref",
+            "ref",
+            "--target",
+            "--indexed",
+            "--source-commit",
+            "rev",
+            "--repository",
+            "last",
+            "--target",
+            "dup",
+            "--tag",
+            "last",
+            "--indexed",
+        ]
+        .map(OsString::from);
+        let q = parse(&args).unwrap();
+        assert!(q.indexed && !q.approved);
+        assert_eq!(q.root, "last");
+        assert_eq!(q.mode, "production");
+        assert_eq!(q.tag, "last");
+        assert_eq!(q.source_ref, "ref");
+        assert_eq!(q.source_commit, "rev");
+        assert_eq!(q.targets, ["dup", "--indexed", "dup"]);
+    }
+
+    #[test]
+    fn only_option_names_and_tags_require_text_and_missing_values_decline() {
+        let binary = OsString::from_vec(vec![0xff]);
+        assert!(parse(std::slice::from_ref(&binary)).is_none());
+        assert!(parse(&["--tag".into(), binary.clone()]).is_none());
+        assert!(parse(&["--unknown".into(), binary.clone()]).is_none());
+        let mut pairs = Vec::new();
+        for flag in [
+            "--repository",
+            "--mode",
+            "--target",
+            "--source-ref",
+            "--source-commit",
+        ] {
+            pairs.push(OsString::from(flag));
+            assert!(parse(&pairs).is_none());
+            pairs.push(binary.clone());
+        }
+        let q = parse(&pairs).unwrap();
+        assert_eq!(
+            [
+                q.root,
+                q.mode,
+                q.source_ref,
+                q.source_commit,
+                q.targets[0].clone()
+            ],
+            std::array::from_fn::<_, 5, _>(|_| binary.clone())
+        );
+        assert!(!q.approved);
+        for flag in ["--approved-tag", "--approved-producer", "--local-assets"] {
+            assert!(parse(&[OsString::from(flag)]).is_none());
+            let q = parse(&[flag.into(), binary.clone()]).unwrap();
+            assert!(q.approved);
+        }
+        assert!(parse(&[OsString::from("--tag")]).is_none());
+    }
+
+    #[test]
+    fn source_requires_the_exact_prefix_and_forty_lowercase_hex_bytes() {
+        let id = "0123456789abcdef".repeat(2) + "01234567";
+        for tag in [
+            id.clone(),
+            format!("lean-module-{id}"),
+            format!("lean-modules-{id}0"),
+            format!("lean-modules-{}", &id[..39]),
+            format!("lean-modules-{}", id.to_uppercase()),
+            format!("lean-modules-{}é", &id[..38]),
+            format!("lean-modules-{id}-report"),
+        ] {
+            let q = parse(&[OsString::from("--tag"), tag.into()]).unwrap();
+            assert_eq!(q.source(), None);
+        }
+        let q = parse(&[OsString::from("--tag"), format!("lean-modules-{id}").into()]).unwrap();
+        assert_eq!(q.source(), Some(id.as_str()));
     }
 }
 
@@ -346,7 +597,7 @@ fn route(request: Option<&Request>) -> io::Result<Route> {
     if !eligible {
         return Ok(Route::Compatibility);
     }
-    let root = req.root.canonicalize()?;
+    let root = Path::new(&req.root).canonicalize()?;
     let at_root = Path::new(&git(&root, &["--show-toplevel"])?) == root;
     let common = git(&root, &["--path-format=absolute", "--git-common-dir"])?;
     let linked = git(&root, &["--absolute-git-dir"])? != common;
@@ -410,7 +661,7 @@ fn run() -> io::Result<ExitCode> {
     if std::env::var_os("LEAN_COMPILER_CACHE").as_deref() == Some(OsStr::new("bundle")) {
         return compatibility(component, &args, true);
     }
-    let request = Request::parse(&args);
+    let request = parse(&args);
     if let Some(req) = request.as_ref() {
         let configured_index = std::env::var_os("LEAN_CACHE_INDEXED");
         let indexed = req.indexed || configured_index.as_deref() == Some(OsStr::new("1"));
