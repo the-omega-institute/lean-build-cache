@@ -736,6 +736,145 @@ fn request<I: RestoreInputs>(
     Ok(Some(args))
 }
 
+const NO_STATUS: &str = "No compiler promotion status was reported.";
+const BAD_STATUS: &str = "Unrecognized compiler promotion status.";
+const PUBLISHED: &str = "Compiler cache release published and verified (100%).";
+const SUPERSEDED: &str = "A newer compiler cache release superseded this version.";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait StatusIO: PlanInputs {
+    type Record;
+    type Destination;
+    spec fn incoming(&self)->(Self,Result<Vec<u8>,Self::Error>);
+    spec fn copied(&self,data:Seq<u8>)->(Self,Result<(),Self::Error>);
+    spec fn lines(data:Seq<u8>)->Arguments;
+    spec fn record(text:Text)->Option<Self::Record>;
+    spec fn string(r:&Self::Record,key:Text)->Option<Text>;
+    spec fn printed(&self,message:Text)->Self;
+    spec fn warned(&self,message:Text)->Self;
+    spec fn destination(&self)->(Self,Option<Self::Destination>);
+    spec fn empty(path:&Self::Destination)->bool;
+    spec fn added(&self,path:Self::Destination,message:Text)->(Self,Result<(),Self::Error>);
+    spec fn noted(&self,error:Self::Error)->Self;
+    fn receive(&mut self)->(r:Result<Vec<u8>,Self::Error>) ensures (*final(self),r)==old(self).incoming();
+    fn echo(&mut self,bytes:&[u8])->(r:Result<(),Self::Error>)
+        ensures (*final(self),r)==old(self).copied(bytes@);
+    fn last(bytes:&[u8])->(r:Option<Self::Record>)
+        ensures r==match last_status(Self::lines(bytes@)) {None=>None,Some(line)=>Self::record(line)};
+    fn field<'a>(record:&'a Self::Record,key:&str)->(r:Option<&'a str>)
+        ensures r.deep_view()==Self::string(record,key@);
+    fn say(&mut self,text:&str) ensures *final(self)==old(self).printed(text@);
+    fn warn(&mut self,text:&str) ensures *final(self)==old(self).warned(text@);
+    fn summary(&mut self)->(p:Option<Self::Destination>)
+        ensures (*final(self),p)==old(self).destination();
+    fn is_empty(path:&Self::Destination)->(b:bool) ensures b==Self::empty(path);
+    fn append(&mut self,path:Self::Destination,message:&str)->(r:Result<(),Self::Error>)
+        ensures (*final(self),r)==old(self).added(path,message@);
+    fn summary_error(&mut self,e:Self::Error) ensures *final(self)==old(self).noted(e);
+}
+
+spec fn last_status(lines:Arguments)->Option<Text> {
+    if lines.len()>0 {Some(lines.last())} else {None}
+}
+
+spec fn announcement<I:StatusIO>(data:Seq<u8>,version:Text)->Result<Text,Text> {
+    let row=match last_status(I::lines(data)) {
+        None=>None, Some(line)=>I::record(line),
+    };
+    match row {
+        None=>Err(NO_STATUS@),
+        Some(r)=>{
+            let same=version.len()!=0 && I::string(&r,"version"@)==Some(version);
+            let status=I::string(&r,"status"@);
+            if same && status==Some("published"@) {Ok(PUBLISHED@)}
+            else if same && status==Some("superseded"@) {Ok(SUPERSEDED@)}
+            else {Err(BAD_STATUS@)}
+        },
+    }
+}
+spec fn write_summary<I:StatusIO>(io:I,msg:Text)->I {
+    match io.printed(msg).destination() {
+        (next,None)=>next,
+        (next,Some(path))=>if I::empty(&path) {next}
+            else {match next.added(path,msg) {
+                (end,Err(e))=>end.noted(e),
+                (end,Ok(()))=>end,
+            }},
+    }
+}
+
+spec fn reported<I:StatusIO>(io:I,version:Text)->(I,Result<(),I::Error>) {
+    match io.incoming() {
+        (end,Err(e))=>(end,Err(e)),
+        (start,Ok(data))=>match start.copied(data@) {
+            (end,Err(e))=>(end,Err(e)),
+            (next,Ok(()))=>match announcement::<I>(data@,version) {
+                Err(msg)=>(next.warned(msg),Ok(())),
+                Ok(msg)=>(write_summary(next,msg),Ok(())),
+            },
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait StatusIO: PlanInputs {
+    type Record;
+    type Destination;
+    fn receive(&mut self) -> Result<Vec<u8>, Self::Error>;
+    fn echo(&mut self, bytes: &[u8]) -> Result<(), Self::Error>;
+    fn last(bytes: &[u8]) -> Option<Self::Record>;
+    fn field<'a>(record: &'a Self::Record, key: &str) -> Option<&'a str>;
+    fn say(&mut self, text: &str);
+    fn warn(&mut self, text: &str);
+    fn summary(&mut self) -> Option<Self::Destination>;
+    fn is_empty(path: &Self::Destination) -> bool;
+    fn append(&mut self, path: Self::Destination, message: &str) -> Result<(), Self::Error>;
+    fn summary_error(&mut self, e: Self::Error);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    ensures (match r {Ok(m)=>Ok(m@),Err(e)=>Err(e@)})==announcement::<I>(data@,version@),
+))]
+fn message<I: StatusIO>(data: &[u8], version: &str) -> Result<&'static str, &'static str> {
+    let record = match I::last(data) {
+        Some(r) => r,
+        None => return Err(NO_STATUS),
+    };
+    let same = !version.is_empty() && I::field(&record, "version") == Some(version);
+    let status = I::field(&record, "status");
+    match promotion(same, status == Some("published"), status == Some("superseded")) {
+        Promotion::Published => Ok(PUBLISHED),
+        Promotion::Superseded => Ok(SUPERSEDED),
+        Promotion::Unknown => Err(BAD_STATUS),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures (*final(io),out)==reported(*old(io),version@),
+))]
+fn report_promotion<I: StatusIO>(io: &mut I, version: &str) -> Result<(), I::Error> {
+    let data = io.receive()?;
+    io.echo(&data)?;
+    let text = match message::<I>(&data, version) {
+        Err(warning) => {
+            io.warn(warning);
+            return Ok(());
+        }
+        Ok(text) => text,
+    };
+    io.say(text);
+    if let Some(path) = io.summary() {
+        if !I::is_empty(&path) {
+            if let Err(e) = io.append(path, text) {
+                io.summary_error(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -891,44 +1030,63 @@ pub mod runtime {
         limits(&mut Native)
     }
 
-    fn report_promotion(version: &str) -> Result<()> {
-        let mut output = Vec::new();
-        io::stdin().read_to_end(&mut output)?;
-        io::stdout().write_all(&output)?;
-        let text = String::from_utf8_lossy(&output);
-        let Some(record) = text
-            .trim()
-            .lines()
-            .last()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        else {
-            eprintln!("No compiler promotion status was reported.");
-            return Ok(());
-        };
-        let message = match promotion(
-            !version.is_empty() && record["version"].as_str() == Some(version),
-            record["status"] == "published",
-            record["status"] == "superseded",
-        ) {
-            Promotion::Published => "Compiler cache release published and verified (100%).",
-            Promotion::Superseded => "A newer compiler cache release superseded this version.",
-            Promotion::Unknown => {
-                eprintln!("Unrecognized compiler promotion status.");
-                return Ok(());
-            }
-        };
-        println!("{message}");
-        if let Some(path) = env::var_os("GITHUB_STEP_SUMMARY").filter(|p| !p.is_empty()) {
-            if let Err(error) = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-                .and_then(|mut f| writeln!(f, "{message}"))
-            {
-                eprintln!("Could not write the compiler cache job summary: {error}");
-            }
+    impl StatusIO for Native {
+        type Record = Value;
+        type Destination = OsString;
+
+        // verus-boundary ab43443ab270e2bd56071418dd82bc28df440bffeed18b1b5039b784e24e6eb4 Read standard input to EOF and propagate the native read error.
+        fn receive(&mut self) -> Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            io::stdin().read_to_end(&mut bytes)?;
+            Ok(bytes)
         }
-        Ok(())
+
+        // verus-boundary 160bdc9c2170ed0b77e4a51c5ac2dc6005d0d33f8106b0f26ee0cccf2963482f Write the complete input byte slice to native stdout.
+        fn echo(&mut self, data: &[u8]) -> Result<()> {
+            Ok(io::stdout().write_all(data)?)
+        }
+
+        // verus-boundary 606ec440461aa93f66002ad2fb6005221fa9f56e66f5db7730de9eef43c19b44 Decode the last trimmed lossy UTF-8 line via Rust lines and serde_json, preserving absent or undecodable status.
+        fn last(data: &[u8]) -> Option<Value> {
+            String::from_utf8_lossy(data).trim().lines().last()
+                .and_then(|line| serde_json::from_str(line).ok())
+        }
+
+        // verus-boundary f3b67f3304143afac838863dc68d7e90921cb910fc671b036b448f3de4196a95 Project an optional string from a named JSON field.
+        fn field<'a>(record: &'a Value, key: &str) -> Option<&'a str> {
+            record[key].as_str()
+        }
+
+        // verus-boundary 3c84c8c49a95c64c49b4cdb9f6fb73424a83e211c99b26e8e92dd26c381120c6 Print a verified message and newline to stdout.
+        fn say(&mut self, text: &str) {
+            println!("{text}");
+        }
+
+        // verus-boundary 26da7c07f8a590732e17ac5f1054d547e607fe29c0e61d56e8add388741214c8 Print a verified warning and newline to stderr.
+        fn warn(&mut self, text: &str) {
+            eprintln!("{text}");
+        }
+
+        // verus-boundary 8b6e91c51b1bb0483b5f9d79abb1f858ec8d0ef05640f11725ce2de674a03d70 Read the optional native summary path, preserving non-Unicode strings.
+        fn summary(&mut self) -> Option<OsString> {
+            env::var_os("GITHUB_STEP_SUMMARY")
+        }
+
+        // verus-boundary cdb7ae5f5f1a5031efb6145f2b6ad695f9576127041f58908b24f2f3b7c05652 Use OsString emptiness without converting the native path.
+        fn is_empty(path: &OsString) -> bool {
+            path.is_empty()
+        }
+
+        // verus-boundary f793cf111fb6bab389632749e12d5b6a1fa068abcc428124f3b33a47e9c3e2fc Open or create the native job summary in append mode and write one line.
+        fn append(&mut self, path: OsString, message: &str) -> Result<()> {
+            let mut file = fs::OpenOptions::new().create(true).append(true).open(path)?;
+            Ok(writeln!(file, "{message}")?)
+        }
+
+        // verus-boundary 70860421e18a7fb042c7ccca93392a6c93471983245338baffc799492f79a3f3 Format the native summary I/O error on stderr.
+        fn summary_error(&mut self, error: Self::Error) {
+            eprintln!("Could not write the compiler cache job summary: {error}");
+        }
     }
 
     fn execute(args: &[OsString]) -> Result<ExitCode> {
@@ -967,7 +1125,7 @@ pub mod runtime {
                 } else if status != 0 {
                     return Ok(ExitCode::FAILURE);
                 } else if op == "module-promote" && kind == "compiler" {
-                    report_promotion(&version)?;
+                    report_promotion(&mut Native, &version)?;
                 }
             }
             _ => {
@@ -993,12 +1151,13 @@ pub mod runtime {
         use std::collections::VecDeque;
 
         struct Inputs {
+            data: Vec<u8>,
             words: VecDeque<(&'static str, std::result::Result<&'static str, &'static str>)>,
         }
 
         impl Inputs {
             fn new<const N: usize>(entries: [(&'static str, &'static str); N]) -> Self {
-                Self { words: entries.into_iter().map(|(k,v)|(k,Ok(v))).collect() }
+                Self { data: Vec::new(), words: entries.into_iter().map(|(k,v)|(k,Ok(v))).collect() }
             }
             fn step(&mut self, key: &str) -> Result<String> {
                 let (expected, value) = self.words.pop_front().expect("unexpected read");
@@ -1235,7 +1394,7 @@ pub mod runtime {
                     io.words[0].0 = "report";
                     io.words.pop_back();
                 }
-                let mut direct = Inputs { words: io.words.clone() };
+                let mut direct = Inputs { data: Vec::new(), words: io.words.clone() };
                 assert_eq!(request(&mut io, "module-plan", kind, "")?, Some(plan_args(&mut direct, kind)?));
                 io.finished();
                 direct.finished();
@@ -1274,6 +1433,117 @@ pub mod runtime {
             let mut io = Inputs::new([("compiler", ""), ("RUNNER_TEMP", "")]);
             assert_eq!(request(&mut io, "unknown", "", "").unwrap_err().to_string(), "unsupported module operation");
             io.finished();
+        }
+
+        impl StatusIO for Inputs {
+            type Record = Value;
+            type Destination = OsString;
+
+            fn receive(&mut self) -> Result<Vec<u8>> {
+                self.step("stdin")?;
+                Ok(self.data.clone())
+            }
+
+            fn echo(&mut self, data: &[u8]) -> Result<()> {
+                assert_eq!(data, self.data);
+                self.step("echo").map(drop)
+            }
+
+            fn last(data: &[u8]) -> Option<Value> {
+                Native::last(data)
+            }
+
+            fn field<'a>(record: &'a Value, key: &str) -> Option<&'a str> {
+                Native::field(record, key)
+            }
+
+            fn say(&mut self, text: &str) {
+                assert_eq!(self.step("stdout").unwrap(), text);
+            }
+
+            fn warn(&mut self, text: &str) {
+                assert_eq!(self.step("stderr").unwrap(), text);
+            }
+
+            fn summary(&mut self) -> Option<OsString> {
+                let name = self.step("summary").unwrap();
+                (name != "absent").then(|| name.into())
+            }
+
+            fn is_empty(path: &OsString) -> bool {
+                Native::is_empty(path)
+            }
+
+            fn append(&mut self, path: OsString, message: &str) -> Result<()> {
+                assert_eq!(self.step("append")?, path.to_str().unwrap());
+                assert_eq!(self.step("line")?, message);
+                Ok(())
+            }
+
+            fn summary_error(&mut self, e: Self::Error) {
+                assert_eq!(self.step("summary error").unwrap(), e.to_string());
+            }
+        }
+
+        const OK_TEXT: &str = "Compiler cache release published and verified (100%).";
+        const NEWER: &str = "A newer compiler cache release superseded this version.";
+
+        #[test]
+        fn promotion_echoes_raw_bytes_and_uses_only_the_last_complete_status() -> Result<()> {
+            for (status, text) in [("published", OK_TEXT), ("superseded", NEWER)] {
+                let mut io = Inputs::new([
+                    ("stdin", ""), ("echo", ""), ("stdout", text), ("summary", "a b"),
+                    ("append", "a b"), ("line", text),
+                ]);
+                io.data = b"\xff\n{\"version\":\"v\",\"status\":\"unknown\"}\n".to_vec();
+                io.data.extend(format!("{}\r\n \n", json!({"version":"v","status":status})).bytes());
+                report_promotion(&mut io, "v")?;
+                io.finished();
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn promotion_never_announces_an_invalid_last_line_or_mismatched_version() -> Result<()> {
+            for (version, record, missing) in [
+                ("v", "\r\n", true),
+                ("v", "{\"version\":\"v\",\"status\":\"published\"}\nnot-json", true),
+                ("v", "null", false),
+                ("v", "{\"version\":\"x\",\"status\":\"published\"}", false),
+                ("", "{\"version\":\"\",\"status\":\"superseded\"}", false),
+                ("v", "{\"version\":\"v\",\"status\":false}", false),
+                ("v", "{\"version\":1,\"status\":\"published\"}", false),
+            ] {
+                let diagnostic = if missing { "No compiler promotion status was reported." }
+                    else { "Unrecognized compiler promotion status." };
+                let mut io = Inputs::new([("stdin",""), ("echo",""), ("stderr",diagnostic)]);
+                io.data = record.as_bytes().to_vec();
+                report_promotion(&mut io, version)?;
+                io.finished();
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn promotion_propagates_stream_errors_but_missing_or_failed_summaries_are_optional() -> Result<()> {
+            for i in 0..2 {
+                let mut io = Inputs::new([("stdin", ""), ("echo", "")]);
+                io.words[i].1 = Err("stream");
+                assert_eq!(report_promotion(&mut io, "v").unwrap_err().to_string(), "stream");
+                assert_eq!(io.words.len(), 1-i);
+            }
+            for summary in ["absent", "", "/file"] {
+                let mut io = Inputs::new([
+                    ("stdin", ""), ("echo", ""), ("stdout", OK_TEXT), ("summary", summary),
+                ]);
+                if summary == "/file" {
+                    io.words.extend([("append", Err("denied")), ("summary error", Ok("denied"))]);
+                }
+                io.data = br#"{"version":"v","status":"published"}"#.to_vec();
+                report_promotion(&mut io, "v")?;
+                io.finished();
+            }
+            Ok(())
         }
     }
 }
