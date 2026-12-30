@@ -108,6 +108,38 @@ fn valid_path<S: Fields>(path: &str) -> bool {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn allowed<S:Fields>(meta:Text,links:bool,duplicate:bool)->Option<Text>{
+    match S::split(meta,' '){
+        None=>None,
+        Some((mode,rest))=>{
+            let merged=match S::split(rest,' '){None=>false,Some((_,stage))=>stage=="0"@};
+            if (mode=="100644"@ || mode=="100755"@ || (links && mode=="120000"@)) && merged && !duplicate{
+                Some(mode)
+            }else{None}
+        }
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out.deep_view()==allowed::<S>(meta@,links,duplicate)))]
+fn tracked_mode<S: Fields>(meta: &str, links: bool, duplicate: bool) -> Option<&str> {
+    let (mode, rest) = S::cut(meta, ' ')?;
+    // The middle field is opaque. The last field must be exactly "0", with no trailing fields.
+    let (_, stage) = S::cut(rest, ' ')?;
+    if index_entry(
+        mode == "100644" || mode == "100755",
+        mode == "120000",
+        links,
+        stage == "0",
+        duplicate,
+    ) {
+        Some(mode)
+    } else {
+        None
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub fn inventory(
     patterns: &[&str],
@@ -141,18 +173,11 @@ pub fn inventory(
         for row in rows.split_terminator('\0') {
             let (path, mode) = if tracked {
                 let (meta, path) = row.split_once('\t').ok_or("invalid Git entry")?;
-                let mut fields = meta.split(' ');
-                let mode = fields.next().unwrap_or_default();
-                let merged = fields.nth(1) == Some("0") && fields.next().is_none();
-                if !index_entry(
-                    matches!(mode, "100644" | "100755"),
-                    mode == "120000",
-                    allow_links,
-                    merged,
-                    paths.contains_key(path),
-                ) {
+                let Some(mode) =
+                    tracked_mode::<Native>(meta, allow_links, paths.contains_key(path))
+                else {
                     return Err(format!("unsupported index entry: {path}").into());
-                }
+                };
                 (path, Some(mode.to_owned()))
             } else {
                 (row, None)
@@ -203,5 +228,43 @@ mod tests {
         }
         assert!(valid_path::<Native>("A\u{2028}/B\u{200b}"));
         assert!(!valid_path::<Native>("A/B\u{85}C"));
+    }
+    #[test]
+    fn tracked_mode_requires_exact_stage_zero_but_leaves_the_object_field_opaque() {
+        for meta in ["100644 aa 0", "100644  0", "100644 非散列 0"] {
+            assert_eq!(tracked_mode::<Native>(meta, false, false), Some("100644"));
+        }
+        for meta in [
+            "",
+            "100644",
+            "100644 0",
+            " 100644 id 0",
+            "100644 id",
+            "100644 id 0 ",
+            "100644 id 00",
+            "100644 id 1",
+            "100644 id 2",
+            "100644 id 3",
+            "100644 id  0",
+            "100644 id 0 extra",
+        ] {
+            assert_eq!(tracked_mode::<Native>(meta, true, false), None, "{meta:?}");
+        }
+    }
+    #[test]
+    fn tracked_mode_only_allows_regular_modes_or_explicit_links_and_rejects_duplicates() {
+        for mode in [
+            "100644", "100755", "120000", "160000", "040000", "100600", "120001", "",
+        ] {
+            let meta = format!("{mode} hash 0");
+            for links in [false, true] {
+                let expected = matches!(mode, "100644" | "100755") || (links && mode == "120000");
+                assert_eq!(
+                    tracked_mode::<Native>(&meta, links, false),
+                    expected.then_some(mode)
+                );
+                assert_eq!(tracked_mode::<Native>(&meta, links, true), None);
+            }
+        }
     }
 }
