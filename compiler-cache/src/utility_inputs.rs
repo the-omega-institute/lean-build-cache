@@ -742,6 +742,76 @@ fn evidence<S: Evidence>(
     Ok(S::encode(path, c, cm, source, digest, r, rm))
 }
 
+type Rows<'a, T> = BTreeMap<&'a String, T>;
+#[cfg(verus_keep_ghost)]
+verus! {
+type Scopes=Map<Text,Set<Text>>;
+type Records<S>=Map<Text,<S as Evidence>::Value>;
+trait Project:Evidence{
+    fn starts(s:&str,p:&str)->(b:bool) ensures b==after(s@,p@).is_some();
+    fn suffix(s:&str,t:&str)->(b:bool) ensures b==(s@.len()>=t@.len() && s@.skip(s@.len()-t@.len())==t@);
+    fn empty(names:&Names)->(b:bool) ensures b==(names.deep_view()==Set::<Text>::empty());
+    spec fn scopes(rows:&Rows<'_,Names>)->Scopes;
+    spec fn records(rows:&Rows<'_,Self::Value>)->Records<Self>;
+    fn save_scope<'a>(rows:&mut Rows<'a,Names>,path:&'a String,names:Names)
+        ensures Self::scopes(final(rows))==Self::scopes(old(rows)).insert(path@,names.deep_view());
+    fn save_record<'a>(rows:&mut Rows<'a,Self::Value>,path:&'a String,v:Self::Value)
+        ensures Self::records(final(rows))==Self::records(old(rows)).insert(path@,v);
+}
+spec fn managed(p:Text)->bool{
+    p=="Trureturing.lean"@ || (after(p,"D5/"@).is_some() && p.len()>=".lean"@.len() && p.skip(p.len()-".lean"@.len())==".lean"@)
+}
+spec fn projected<S:Project>(files:Sources,p:Text,text:Text,scopes:Scopes,records:Records<S>)
+    ->(Scopes,Records<S>,Checked<S,()>){
+    match if managed(p){parsed::<S>(text)}else{None}{
+        None=>(scopes,records,Ok(())),
+        Some(u)=>{
+            let updated=if u.refs==Set::empty(){scopes}else{scopes.insert(p,u.refs)};
+            if u.refutes && u.claim.is_some() && u.result.is_some(){
+                match evidence_result::<S>(files,p,u.claim,u.result){
+                    Err(e)=>(updated,records,Err(e)),
+                    Ok(v)=>(updated,records.insert(p,v),Ok(())),
+                }
+            }else{(updated,records,Ok(()))}
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Project: Evidence {
+    fn starts(s: &str, p: &str) -> bool;
+    fn suffix(s: &str, t: &str) -> bool;
+    fn empty(names: &Names) -> bool;
+    fn save_scope<'a>(rows: &mut Rows<'a, Names>, path: &'a String, names: Names);
+    fn save_record<'a>(rows: &mut Rows<'a, Self::Value>, path: &'a String, v: Self::Value);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (S::scopes(final(scopes)),S::records(final(records)),out)==projected::<S>(files.deep_view(),path@,text@,S::scopes(old(scopes)),S::records(old(records))),
+))]
+fn project<'a, S: Project>(
+    files: &Files,
+    path: &'a String,
+    text: &str,
+    scopes: &mut Rows<'a, Names>,
+    records: &mut Rows<'a, S::Value>,
+) -> Checked<S, ()> {
+    let p = path.as_str();
+    if !(p == "Trureturing.lean" || S::starts(p, "D5/") && S::suffix(p, ".lean")) {
+        return Ok(());
+    }
+    let Some(u) = parse::<S>(text) else {
+        return Ok(());
+    };
+    if !S::empty(&u.references) {
+        S::save_scope(scopes, path, u.references);
+    }
+    if obligation(u.refutes, u.claim.is_some(), u.result.is_some()) {
+        let row = evidence::<S>(files, p, u.claim, u.result)?;
+        S::save_record(records, path, row);
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -863,23 +933,33 @@ pub mod runtime {
                 "claimSourcePath":source,"claimSourceSha256":digest,"resultGid":r.value,"resultModule":rm,"resultSelector":r.selector})
         }
     }
+    impl Project for Native {
+        // verus-boundary 5bd4cc660aeceb792669c1e008cac16e11d10ab62f98ba4c87435d49bb8cbf43 Test a literal prefix using std str::starts_with.
+        fn starts(s: &str, p: &str) -> bool {
+            s.starts_with(p)
+        }
+        // verus-boundary c157ab94e6d38f17d54eb1ead77def217ac58dc99ba013cf8564f5a92f9c246e Test a literal suffix using std str::ends_with.
+        fn suffix(s: &str, t: &str) -> bool {
+            s.ends_with(t)
+        }
+        // verus-boundary 466be8d90fb811ec5c6bc3a60c8db24e317a51292b32c2c15d479d399d035b2b Observe the native reference set's emptiness.
+        fn empty(names: &Names) -> bool {
+            names.is_empty()
+        }
+        // verus-boundary b70ec8a432a0540ca14c2408898baaf6a101bf532fb3b14c183d64da2b4a531c Store a set in the native ordered map under the original borrowed source path.
+        fn save_scope<'a>(rows: &mut Rows<'a, Names>, path: &'a String, names: Names) {
+            rows.insert(path, names);
+        }
+        // verus-boundary 6fc650fc00c611d0035e05633f7be9cbd1eb9377c60a4205072b091733745e63 Store the supplied serialized record in the native ordered map by borrowed path.
+        fn save_record<'a>(rows: &mut Rows<'a, Value>, path: &'a String, v: Value) {
+            rows.insert(path, v);
+        }
+    }
     pub(crate) fn read(files: BTreeMap<String, String>) -> Result<Value> {
         let mut scopes = BTreeMap::new();
         let mut utilities = BTreeMap::new();
         for (path, text) in &files {
-            if !(path == "Trureturing.lean" || path.starts_with("D5/") && path.ends_with(".lean")) {
-                continue;
-            }
-            let Some(u) = parse::<Native>(text) else {
-                continue;
-            };
-            if !u.references.is_empty() {
-                scopes.insert(path, u.references);
-            }
-            if !obligation(u.refutes, u.claim.is_some(), u.result.is_some()) {
-                continue;
-            }
-            utilities.insert(path, evidence::<Native>(&files, path, u.claim, u.result)?);
+            project::<Native>(&files, path, text, &mut scopes, &mut utilities)?;
         }
         Ok(json!({"scope_inputs":scopes,"utilities":utilities}))
     }
@@ -1279,6 +1359,67 @@ pub mod runtime {
                     err
                 );
             }
+        }
+        #[test]
+        fn only_managed_sources_with_references_contribute_scope_inputs() {
+            let text = document("kind=checker; basis=consumer=D5/S1/A/Claim.x");
+            for path in [
+                "Trureturing.lean",
+                "D5/A.lean",
+                "Reg/X.lean",
+                "Other.lean",
+                "D50/X.lean",
+                "D5/A.LEAN",
+                "Trureturing.lean2",
+            ] {
+                let key = path.to_string();
+                let mut scopes = Rows::new();
+                let mut records = Rows::new();
+                project::<Native>(&Files::new(), &key, &text, &mut scopes, &mut records).unwrap();
+                if path == "Trureturing.lean" || path == "D5/A.lean" {
+                    assert_eq!(
+                        scopes,
+                        Rows::from([(&key, Names::from(["D5.S1.A.Claim".into()]))])
+                    );
+                } else {
+                    assert!(scopes.is_empty());
+                }
+                assert!(records.is_empty());
+            }
+            let key = "D5/X.lean".to_string();
+            for raw in ["bad", "kind=checker; basis=terminal=task:D5-T0001"] {
+                let mut scopes = Rows::new();
+                let mut records = Rows::new();
+                project::<Native>(
+                    &Files::new(),
+                    &key,
+                    &document(raw),
+                    &mut scopes,
+                    &mut records,
+                )
+                .unwrap();
+                assert!(scopes.is_empty() && records.is_empty());
+            }
+        }
+        #[test]
+        fn scope_is_saved_before_the_first_missing_claim_source_but_no_partial_record_is_added() {
+            let text = document(
+                "kind=checker; basis=refutes=task:D5-T0001; result=D5/S0/A/R.r; claim=D5/S0/A/C.c",
+            );
+            let key = "D5/X.lean".to_string();
+            let mut scopes = Rows::new();
+            let mut records = Rows::new();
+            assert_eq!(
+                project::<Native>(&Files::new(), &key, &text, &mut scopes, &mut records)
+                    .unwrap_err()
+                    .to_string(),
+                "missing claim source: D5/S0/A/C.lean"
+            );
+            assert_eq!(
+                scopes[&key],
+                Names::from(["D5.S0.A.C".into(), "D5.S0.A.R".into()])
+            );
+            assert!(records.is_empty());
         }
     }
 }
