@@ -1944,6 +1944,137 @@ fn archive_flags(combined: bool, report: bool, facts: bool) -> bool {
     !facts && (!report || combined)
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::std_specs::iter::IteratorSpec;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type PathText = Seq<char>;
+trait ArchivePaths: Sized {
+    spec fn names(&self) -> Set<PathText>;
+    fn empty() -> (out:Self) ensures out.names() == Set::<PathText>::empty();
+    fn add(&mut self, path:String)
+        ensures final(self).names() == old(self).names().insert(path@);
+}
+spec fn path_prefix(root: PathText) -> PathText {
+    if root == "."@ { Seq::empty() } else { root.push('/') }
+}
+spec fn path_stem(name: PathText) -> PathText {
+    name.map_values(|c:char| if c == '.' { '/' } else { c })
+}
+spec fn companions(s: Set<PathText>, file: PathText) -> Set<PathText> {
+    s.insert(file).insert(file + ".hash"@).insert(file + ".trace"@)
+}
+spec fn plugin_files(
+    before: Set<PathText>, name: PathText, root: PathText, portable: bool, host: PathText,
+) -> Set<PathText> {
+    let p = path_prefix(root);
+    let obj = companions(before, p + "ir/"@ + path_stem(name) + ".c.o.export"@);
+    if name == "OmegaChecks.InitCompiler"@ {
+        let linux = if portable || host == "so"@ {
+            companions(obj, p + "lib/libtrureturing_OmegaChecks_InitCompiler.so"@)
+        } else { obj };
+        let mac = if portable || host == "dylib"@ {
+            companions(linux, p + "lib/libtrureturing_OmegaChecks_InitCompiler.dylib"@)
+        } else { linux };
+        if portable || host == "dll"@ {
+            companions(mac, p + "lib/trureturing_OmegaChecks_InitCompiler.dll"@)
+        } else { mac }
+    } else { obj }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ArchivePaths: Sized {
+    fn empty() -> Self;
+    fn add(&mut self, path: String);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == path_prefix(root@)))]
+fn build_prefix(root: &str) -> String {
+    let mut out = String::new();
+    if root != "." {
+        out.push_str(root);
+        out.push('/');
+    }
+    out
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == path_stem(name@)))]
+fn module_stem(name: &str) -> String {
+    let mut chars = name.chars();
+    let mut stem = String::new();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant stem@ + path_stem(chars.remaining()) == path_stem(name@),
+        decreases chars.remaining().len()
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let left: Ghost<Seq<char>> = verus_exec_expr!(Ghost(chars.remaining()));
+        let Some(c) = chars.next() else {
+            #[cfg(verus_keep_ghost)]
+            proof! { vstd::assert_seqs_equal!(path_stem(left@), Seq::<char>::empty()); }
+            return stem;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::assert_seqs_equal!(path_stem(left@),
+                seq![if c == '.' { '/' } else { c }] + path_stem(chars.remaining()));
+        }
+        stem.push(if c == '.' { '/' } else { c });
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(path => ensures path@ == base@ + suffix@))]
+fn with_suffix(base: &str, suffix: &str) -> String {
+    let mut path = String::new();
+    path.push_str(base);
+    path.push_str(suffix);
+    path
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(paths).names() == companions(old(paths).names(), file@)
+))]
+fn add_companions<P: ArchivePaths>(paths: &mut P, file: String) {
+    let hash = with_suffix(&file, ".hash");
+    let trace = with_suffix(&file, ".trace");
+    paths.add(file);
+    paths.add(hash);
+    paths.add(trace);
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    ensures final(paths).names() == plugin_files(old(paths).names(), name@, root@, portable, host@)
+))]
+fn add_plugin_paths<P: ArchivePaths>(paths: &mut P, name: &str, root: &str, portable: bool, host: &str) {
+    let prefix = build_prefix(root);
+    let mut object = with_suffix(&prefix, "ir/");
+    object.push_str(&module_stem(name));
+    object.push_str(".c.o.export");
+    add_companions(paths, object);
+    if name == "OmegaChecks.InitCompiler" {
+        if portable || host == "so" {
+            add_companions(paths, with_suffix(&prefix, "lib/libtrureturing_OmegaChecks_InitCompiler.so"));
+        }
+        if portable || host == "dylib" {
+            add_companions(paths, with_suffix(&prefix, "lib/libtrureturing_OmegaChecks_InitCompiler.dylib"));
+        }
+        if portable || host == "dll" {
+            add_companions(paths, with_suffix(&prefix, "lib/trureturing_OmegaChecks_InitCompiler.dll"));
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(paths => ensures
+    paths.names() == plugin_files(Set::empty(), name@, root@, portable, host@)
+))]
+fn plugin_inventory<P: ArchivePaths>(name: &str, root: &str, portable: bool, host: &str) -> P {
+    let mut paths = P::empty();
+    add_plugin_paths(&mut paths, name, root, portable, host);
+    paths
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -5463,27 +5594,57 @@ pub mod runtime {
         Ok(())
     }
 
+    impl ArchivePaths for BTreeSet<String> {
+        // verus-boundary 388aa366d193e02d2596fef64d544e5fbe3204636b1f616a53320961cd9a39af Construct the native ordered set used by the trace reader and archive installer.
+        fn empty() -> Self {
+            BTreeSet::new()
+        }
+
+        // verus-boundary d9a8c8d15b88477bde37c07ed61c41bd87e231f69e5ea8d1e47d8f5956ed7a57 Insert one generated String with the standard library's ordering and deduplication.
+        fn add(&mut self, path: String) {
+            self.insert(path);
+        }
+    }
+
+    // verus-boundary da0331baed730d03ec264de69014f5f527a1268f4d59c6cee9a746af0e9d4eab Supply the native DLL extension and ordered BTreeSet to plugin_inventory.
     pub(crate) fn plugin_paths(name: &str, root: &str, portable: bool) -> BTreeSet<String> {
-        let prefix = if root == "." {
-            String::new()
-        } else {
-            format!("{root}/")
-        };
-        let stem = name.replace('.', "/");
-        let mut outputs = vec![format!("{prefix}ir/{stem}.c.o.export")];
-        if name == "OmegaChecks.InitCompiler" {
-            for (lib, ext) in [("lib", "so"), ("lib", "dylib"), ("", "dll")] {
-                if portable || ext == env::consts::DLL_EXTENSION {
-                    outputs.push(format!(
-                        "{prefix}lib/{lib}trureturing_OmegaChecks_InitCompiler.{ext}"
-                    ));
+        plugin_inventory(name, root, portable, env::consts::DLL_EXTENSION)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn worker_archive_plugin_paths_in_trace_order() {
+        let name = "OmegaChecks.InitCompiler";
+        let object = "ir/OmegaChecks/InitCompiler.c.o.export";
+        let linux = "lib/libtrureturing_OmegaChecks_InitCompiler.so";
+        let mac = "lib/libtrureturing_OmegaChecks_InitCompiler.dylib";
+        let windows = "lib/trureturing_OmegaChecks_InitCompiler.dll";
+        for root in [".", "nested/native"] {
+            let prefix = if root == "." { "" } else { "nested/native/" };
+            let paths = |files: &[&str]| {
+                files.iter().flat_map(|file| {
+                    ["", ".hash", ".trace"].map(|suffix| format!("{prefix}{file}{suffix}"))
+                }).collect::<Vec<_>>()
+            };
+            for (host, library) in [("so", linux), ("dylib", mac), ("dll", windows), ("other", "")] {
+                let files = if library.is_empty() { vec![object] } else { vec![object, library] };
+                let local: BTreeSet<String> = plugin_inventory(name, root, false, host);
+                let portable: BTreeSet<String> = plugin_inventory(name, root, true, host);
+                if host == env::consts::DLL_EXTENSION {
+                    assert_eq!(plugin_paths(name, root, false), local);
                 }
+                assert_eq!(local.into_iter().collect::<Vec<_>>(), paths(&files));
+                assert_eq!(portable.into_iter().collect::<Vec<_>>(),
+                    paths(&[object, mac, linux, windows]));
+            }
+            assert_eq!(plugin_paths(name, root, true).into_iter()
+                .filter(|file| file.ends_with(".trace")).collect::<Vec<_>>(),
+                [object, mac, linux, windows].map(|file| format!("{prefix}{file}.trace")));
+            for portable in [false, true] {
+                assert_eq!(plugin_paths("Ω.甲.InitCompiler", root, portable).into_iter()
+                    .collect::<Vec<_>>(), paths(&["ir/Ω/甲/InitCompiler.c.o.export"]));
             }
         }
-        outputs
-            .into_iter()
-            .flat_map(|output| ["", ".hash", ".trace"].map(|suffix| format!("{output}{suffix}")))
-            .collect()
     }
 
     fn declared_paths(
