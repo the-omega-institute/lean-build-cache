@@ -339,16 +339,17 @@ struct ManifestRow {
     paths: [String; 3],
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct Unpacked {
     members: u64,
     inspector_available: bool,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case", tag = "inspector")]
+#[cfg_attr(
+    not(verus_keep_ghost),
+    derive(Deserialize),
+    serde(rename_all = "snake_case", tag = "inspector")
+)]
 enum Observations {
     Valid {
         document_sha256: String,
@@ -359,15 +360,13 @@ enum Observations {
     },
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct ReportDocument {
     schema: String,
     modules: [ReportRow; 1],
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct ReportRow {
     module: String,
     source_path: String,
@@ -2419,6 +2418,44 @@ fn archive_descriptor<'a, F: ArchiveFields, U: UploadFields<Error = F::Error>>(
     Ok((asset.id, bytes, sha))
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r == match observation {
+    Observations::Valid {document_sha256, lake_hashes}=>Ok((document_sha256,lake_hashes@[0])),
+    Observations::Invalid {error}=>Err(error),
+}))]
+fn inspection(observation: Observations) -> std::result::Result<(String, String), String> {
+    match observation {
+        Observations::Valid {
+            document_sha256,
+            lake_hashes: [lake_hash],
+        } => Ok((document_sha256, lake_hash)),
+        Observations::Invalid { error } => Err(error),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==(
+    document.schema@==FORMAT@ && document.modules@[0].module@==module@
+    && document.modules@[0].source_path@==source@ && document.modules@[0].source_sha256@=="sha256:"@+source_sha@
+    && measured@==inspected@
+)))]
+fn identifies_document(
+    document: &ReportDocument,
+    module: &str,
+    source: &str,
+    source_sha: &str,
+    measured: &str,
+    inspected: &str,
+) -> bool {
+    let row = &document.modules[0];
+    let mut expected = String::new();
+    expected.push_str("sha256:");
+    expected.push_str(source_sha);
+    document.schema.as_str() == FORMAT
+        && row.module.as_str() == module
+        && row.source_path.as_str() == source
+        && row.source_sha256.as_str() == expected.as_str()
+        && measured == inspected
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: JsonRequest = receive(input)?;
@@ -2480,41 +2517,25 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let trace_sha = sha256(&mut regular(location(&request.work, &trace))?)?.1;
     send(output, json!({"artifact": zip, "trace": trace}))?;
 
-    let (inspected_sha, [lake_hash]) = match receive(input)? {
-        Observations::Valid {
-            document_sha256,
-            lake_hashes,
-        } => (document_sha256, lake_hashes),
-        Observations::Invalid { error } => {
-            return Err(format!("Inspector rejected the report: {error}").into());
-        }
-    };
+    let (inspected_sha, lake_hash) = inspection(receive(input)?)
+        .map_err(|error| format!("Inspector rejected the report: {error}"))?;
     let document_path = Path::new("inspection/raw-lean-report.json");
     let mut document_file = regular(location(&request.work, document_path))?;
     let document_sha = sha256(&mut document_file)?.1;
     io::Seek::rewind(&mut document_file)?;
     let document: ReportDocument = serde_json::from_reader(BufReader::new(document_file))?;
-    let [row] = document.modules;
     let source_sha = sha256(&mut regular(location(
         &request.root,
         Path::new(&request.source),
     ))?)?
     .1;
-    if !bound(
-        &[
-            FORMAT,
-            &request.module,
-            &request.source,
-            &format!("sha256:{source_sha}"),
-            &document_sha,
-        ],
-        &[
-            &document.schema,
-            &row.module,
-            &row.source_path,
-            &row.source_sha256,
-            &inspected_sha,
-        ],
+    if !identifies_document(
+        &document,
+        &request.module,
+        &request.source,
+        &source_sha,
+        &document_sha,
+        &inspected_sha,
     ) {
         return Err(
             "report does not identify the inspected document, current module and source".into(),
@@ -3998,5 +4019,53 @@ mod admission_tests {
         let (id, n, text) = archive_descriptor(&fields, &raw).unwrap();
         assert_eq!((id, n, text), (7, u64::MAX, sha.as_str()));
         assert!(std::ptr::eq(text, fields["sha256"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn observation_keeps_the_two_digests_separate_and_preserves_the_rejection_text() {
+        let ok = serde_json::from_value(
+            json!({"inspector":"valid","document_sha256":"d","lake_hashes":["l"]}),
+        )
+        .unwrap();
+        assert_eq!(inspection(ok), Ok(("d".into(), "l".into())));
+        let no =
+            serde_json::from_value(json!({"inspector":"invalid","error":"fatal α\n"})).unwrap();
+        assert_eq!(inspection(no), Err("fatal α\n".into()));
+        for hashes in [json!([]), json!(["a", "b"]), Value::Null] {
+            assert!(
+                serde_json::from_value::<Observations>(
+                    json!({"inspector":"valid","document_sha256":"d","lake_hashes":hashes})
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn identifies_inspected_document_only_with_the_current_module_source_and_prefixed_hash() {
+        let raw = json!({"schema":FORMAT,"modules":[{"module":"A","source_path":"A.lean","source_sha256":"sha256:α"}]});
+        let check = |doc, sha: &str| {
+            identifies_document(
+                &serde_json::from_value(doc).unwrap(),
+                "A",
+                "A.lean",
+                "α",
+                "doc",
+                sha,
+            )
+        };
+        assert!(check(raw.clone(), "doc"));
+        assert!(!check(raw.clone(), "Doc"));
+        for (pointer, other) in [
+            ("/schema", "report-v1"),
+            ("/modules/0/module", "a"),
+            ("/modules/0/source_path", "./A.lean"),
+            ("/modules/0/source_sha256", "α"),
+            ("/modules/0/source_sha256", "sha256:Α"),
+        ] {
+            let mut bad = raw.clone();
+            *bad.pointer_mut(pointer).unwrap() = json!(other);
+            assert!(!check(bad, "doc"), "{pointer}");
+        }
     }
 }
