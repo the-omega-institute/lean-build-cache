@@ -565,6 +565,99 @@ impl Paths {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Pattern:Tree{
+    spec fn literal(p:Name)->Option<Name>;
+    fn first_star(p:&str)->(head:Option<&str>)
+        ensures Self::literal(p@)==match head{Some(h)=>Some(h@),None=>None};
+    spec fn last(p:Name)->Option<(Name,Name)>;
+    fn separate(p:&str)->(r:Option<(&str,&str)>)
+        ensures Self::last(p@)==match r{Some((d,n))=>Some((d@,n@)),None=>None};
+}
+spec fn split_path<S:Pattern>(p:Name)->(Name,Name){
+    match S::last(p){Some(pair)=>pair,None=>(""@,p)}
+}
+spec fn from_literal<S:Pattern>(s:S,root:S::Handle,p:Name,exclude:Seq<String>)->Scan<S>{
+    match excluded_by::<S>(exclude,p){
+        Err(e)=>(s,Set::empty(),Err(e)),
+        Ok(true)=>(s,Set::empty(),Ok(())),
+        Ok(false)=>{
+            let (prefix,name)=split_path::<S>(p);
+            let (s,found)=resolved::<S>(s,root,prefix);
+            match found{
+                Err(e)=>(s,Set::empty(),Err(e)),
+                Ok(None)=>(s,Set::empty(),Ok(())),
+                Ok(Some(dir))=>{
+                    let (s,r)=inspected::<S>(s,dir,name);
+                    match r{
+                        Err(e)=>(s,Set::empty(),Err(e)),
+                        Ok(None)=>(s,Set::empty(),Ok(())),
+                        Ok(Some(k))=>{
+                            let (names,out)=added::<S>(Set::empty(),p,k);
+                            (s,names,out)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+spec fn searched<S:Pattern>(s:S,root:S::Handle,p:Name,exc:Seq<String>)->Option<Scan<S>>{
+    match S::literal(p){
+        None=>Some(from_literal::<S>(s,root,p,exc)),
+        Some(head)=>{
+            let prefix=split_path::<S>(head).0;
+            let (s,r)=resolved::<S>(s,root,prefix);
+            match r{
+                Err(e)=>Some((s,Set::empty(),Err(e))),
+                Ok(None)=>Some((s,Set::empty(),Ok(()))),
+                Ok(Some(dir))=>scan::<S>(s,dir,prefix,p,exc,Set::empty(),None),
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Pattern: Tree {
+    fn first_star(p: &str) -> Option<&str>;
+    fn separate(p: &str) -> Option<(&str, &str)>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (r.0@,r.1@)==split_path::<S>(p@)))]
+fn split_path_at_end<S: Pattern>(p: &str) -> (&str, &str) {
+    match S::separate(p) {
+        Some(pair) => pair,
+        None => ("", p),
+    }
+}
+impl Paths {
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>requires old(found).deep_view()==Set::<Name>::empty(),
+        ensures Some((*final(s),final(found).deep_view(),r))==searched::<S>(*old(s),*root,pattern@,self.exclude@),
+    ))]
+    fn search<S: Pattern>(
+        &self,
+        s: &mut S,
+        root: &S::Handle,
+        pattern: &String,
+        found: &mut Found,
+    ) -> Read<S, ()> {
+        if let Some(head) = S::first_star(pattern.as_str()) {
+            let (prefix, _) = split_path_at_end::<S>(head);
+            if let Some(dir) = resolve(s, root, prefix)? {
+                self.walk(s, &dir, prefix, pattern.as_str(), found)?;
+            }
+        } else if !self.excluded::<S>(pattern.as_str())? {
+            let (prefix, name) = split_path_at_end::<S>(pattern.as_str());
+            if let Some(dir) = resolve(s, root, prefix)? {
+                if let Some(kind) = inspect(s, &dir, name)? {
+                    add::<S>(found, pattern.clone(), kind)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -710,25 +803,23 @@ pub mod runtime {
             Ok(entry.file_name().to_str()?)
         }
     }
+    impl Pattern for Native {
+        // verus-boundary 356299170cc082288e31211088986d3dcf0992367cd4ac35f3f82b1fe37d3439 Borrow the literal prefix preceding the first asterisk in the authored pattern.
+        fn first_star(p: &str) -> Option<&str> {
+            p.split_once('*').map(|(head, _)| head)
+        }
+        // verus-boundary 1f59c028abe00d86a8b19e61ff7de6e8e7775c7f74ada51ba1f44ee8c9fd2d8e Split the final slash once without trimming or normalizing either side.
+        fn separate(p: &str) -> Option<(&str, &str)> {
+            p.rsplit_once('/')
+        }
+    }
     impl Paths {
         fn expand(&self, root: &File) -> Result<BTreeSet<String>> {
             let mut result = BTreeSet::new();
             for item in &self.include {
                 let mut found = BTreeSet::new();
                 let pattern = &item.pattern;
-                if let Some((literal, _)) = pattern.split_once('*') {
-                    let prefix = literal.rsplit_once('/').map_or("", |(d, _)| d);
-                    if let Some(dir) = directory(root, prefix)? {
-                        self.walk(&mut Native, &dir, prefix, pattern, &mut found)?;
-                    }
-                } else if !self.excluded::<Native>(pattern)? {
-                    let (prefix, name) = pattern.rsplit_once('/').unwrap_or(("", pattern));
-                    if let Some(dir) = directory(root, prefix)? {
-                        if let Some(kind) = file_type(&dir, name)? {
-                            add::<Native>(&mut found, pattern.clone(), kind)?;
-                        }
-                    }
-                }
+                self.search(&mut Native, root, pattern, &mut found)?;
                 if !registration(item.optional, found.len()) {
                     return Err(format!("missing required registration {pattern}").into());
                 }
@@ -1250,6 +1341,67 @@ pub mod runtime {
                 assert_eq!(s.calls, expected);
                 assert_eq!(found, Found::from(["prior".to_owned()]));
             }
+        }
+        impl Pattern for Disk {
+            fn first_star(p: &str) -> Option<&str> {
+                Native::first_star(p)
+            }
+            fn separate(p: &str) -> Option<(&str, &str)> {
+                Native::separate(p)
+            }
+        }
+        #[test]
+        fn literal_exclusion_precedes_lookup_and_preserves_the_supplied_path() {
+            let p = paths(&[], &["skip/**"]);
+            let mut s = Disk {
+                kind: Some(Ok(FileType::RegularFile)),
+                ..Default::default()
+            };
+            let mut found = Found::new();
+            p.search(&mut s, &0, &"skip/R.lean".into(), &mut found)
+                .unwrap();
+            assert!(s.calls.is_empty());
+            p.search(&mut s, &0, &"P/Q/M.lean".into(), &mut found)
+                .unwrap();
+            assert_eq!(
+                s.calls,
+                ["clone 0", "open 1 P", "open 2 Q", "stat 3 M.lean"]
+            );
+            assert_eq!(found, Found::from(["P/Q/M.lean".into()]));
+            let mut found = Found::new();
+            s.kind = Some(Err(Errno::NOENT));
+            p.search(&mut s, &0, &"M.lean".into(), &mut found).unwrap();
+            assert!(found.is_empty());
+            assert_eq!(&s.calls[4..], ["clone 0", "stat 1 M.lean"]);
+        }
+        #[test]
+        fn search_walks_only_the_complete_directory_prefix_before_the_first_star() {
+            let p = paths(&[], &[]);
+            let mut s = Disk {
+                kind: Some(Ok(FileType::RegularFile)),
+                open_error: Some(Errno::NOENT),
+                ..Default::default()
+            };
+            let mut found = Found::new();
+            s.rows.push_back(Ok(vec![
+                Ok(b"Lambda.lean".to_vec()),
+                Ok(b"Other.lean".to_vec()),
+            ]));
+            p.search(&mut s, &0, &"Lib/L*.lean".into(), &mut found)
+                .unwrap();
+            assert_eq!(found, Found::from(["Lib/Lambda.lean".into()]));
+            assert_eq!(&s.calls[..3], ["clone 0", "open 1 Lib", "list 2"]);
+            s.calls.clear();
+            let mut found = Found::new();
+            p.search(&mut s, &0, &"a/bad/**/*.lean".into(), &mut found)
+                .unwrap();
+            assert!(found.is_empty());
+            assert_eq!(s.calls, ["clone 0", "open 1 a", "open 2 bad"]);
+            s.calls.clear();
+            s.rows.push_back(Ok(vec![]));
+            p.search(&mut s, &0, &"D*/A/*.lean".into(), &mut found)
+                .unwrap();
+            assert_eq!(s.calls, ["clone 0", "list 1", "next"]);
         }
     }
 }
