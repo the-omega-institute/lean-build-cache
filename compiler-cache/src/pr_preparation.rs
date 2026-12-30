@@ -66,7 +66,6 @@ pub mod runtime {
 
     #[cfg(not(verus_keep_ghost))]
     type Outcome<T> = Result<T, Box<dyn Error>>;
-    #[cfg(not(verus_keep_ghost))]
     const WORKFLOW: &str = ".github/workflows/lean-cache-publish.yml";
     #[cfg(not(verus_keep_ghost))]
     const SOURCE_FIELDS: [&str; 8] = [
@@ -616,13 +615,15 @@ pub mod runtime {
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary 424210666b1d1d11d8b27eb15b43d0780437284ef4afcefc13f58ea47154998e Forward the serde string and optional unsigned decimal representation to id_matches. The two JSON types are disjoint.
+    // verus-boundary 91037c6c877a211af7805b81771f1cdff025a28d46e25f61969e2a738d97702a Project the optional text and unsigned decimal rendering of the supplied serde value. These variants are disjoint.
+    fn identifier(value: &Value) -> Identifier<'_> {
+        (value.as_str(), value.as_u64().map(|n| n.to_string()))
+    }
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 057040b83d256920d9bb017248da8b394d50cddca5acc521162cd26e2d5ff89e Pass the two representations of this serde scalar to the verified id_matches with the original expected value.
     pub(crate) fn same_id(value: &Value, expected: &str) -> bool {
-        id_matches(
-            value.as_str(),
-            expected,
-            value.as_u64().map(|n| n.to_string()),
-        )
+        let (text, digits) = identifier(value);
+        id_matches(text, expected, digits)
     }
 
     const PR_NUMBER: &str = "source PR identity differs";
@@ -725,6 +726,95 @@ pub mod runtime {
         }
     }
 
+    const UNPROTECTED: &str = "producer target is not protected";
+    const NO_COMMIT: &str = "protected target has no commit identity";
+    const WRONG_ATTEMPT: &str = "source run does not bind the PR head and workflow";
+
+    type Identifier<'a> = (Option<&'a str>, Option<String>);
+    struct Attempt<'a> {
+        run: Identifier<'a>,
+        attempt: Identifier<'a>,
+        event: Option<&'a str>,
+        head: Option<&'a str>,
+        path: Option<&'a str>,
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait DispatchJson{
+        spec fn target_fields(&self)->(Option<bool>,Option<&str>);
+        spec fn source_job(&self)->Attempt<'_>;
+        fn target(&self)->(r:(Option<bool>,Option<&str>)) ensures r==self.target_fields();
+        fn job(&self)->(r:Attempt<'_>) ensures r==self.source_job();
+    }
+    spec fn protected_head(target:(Option<bool>,Option<&str>))->Result<&str,&'static str>{
+        if target.0!=Some(true){Err(UNPROTECTED)}
+        else{match target.1{
+            Some(sha) if revision(sha.spec_bytes())=>Ok(sha),
+            _=>Err(NO_COMMIT),
+        }}
+    }
+    spec fn same_number(id:Identifier,expected:&str)->bool{
+        (id.0 matches Some(s) && s.spec_bytes()==expected.spec_bytes()) ||
+        (id.1 matches Some(n) && n@==expected@)
+    }
+    spec fn job_result(job:Attempt,src:&Identity)->Admission{
+        if same_number(job.run,src.run)&&same_number(job.attempt,src.attempt)&&
+            matches_text(job.event,"pull_request")&&matches_text(job.head,src.head)&&matches_text(job.path,WORKFLOW)
+        {Ok(())}else{Err(WRONG_ATTEMPT)}
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait DispatchJson {
+        fn target(&self) -> (Option<bool>, Option<&str>);
+        fn job(&self) -> Attempt<'_>;
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==protected_head(value.target_fields()),))]
+    fn check_target<V: DispatchJson>(value: &V) -> Result<&str, &'static str> {
+        let (protected, head) = value.target();
+        require(matches!(protected, Some(true)), UNPROTECTED)?;
+        if let Some(sha) = head {
+            if commit_id(sha.as_bytes()) {
+                return Ok(sha);
+            }
+        }
+        Err(NO_COMMIT)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==job_result(value.source_job(),src),))]
+    fn check_attempt<V: DispatchJson>(value: &V, src: &Identity) -> Admission {
+        let job = value.job();
+        require(
+            source_attempt(
+                id_matches(job.run.0, src.run, job.run.1),
+                id_matches(job.attempt.0, src.attempt, job.attempt.1),
+                named(job.event, "pull_request"),
+                named(job.head, src.head),
+                named(job.path, WORKFLOW),
+            ),
+            WRONG_ATTEMPT,
+        )
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl DispatchJson for Value {
+        // verus-boundary 648d7fb552b5cf37fdae381452d75c9fec2d04d19bf77669d357b426631282b1 Borrow the optional protected flag and commit SHA string from the branch JSON response.
+        fn target(&self) -> (Option<bool>, Option<&str>) {
+            (self["protected"].as_bool(), self["commit"]["sha"].as_str())
+        }
+        // verus-boundary 1a58b866437fd31cbf2756f35b39acb32a096f13def536e5885e480eb29587ee Project source run and attempt identifiers and borrow optional event, head SHA and path strings from the run JSON.
+        fn job(&self) -> Attempt<'_> {
+            Attempt {
+                run: identifier(&self["id"]),
+                attempt: identifier(&self["run_attempt"]),
+                event: self["event"].as_str(),
+                head: self["head_sha"].as_str(),
+                path: self["path"].as_str(),
+            }
+        }
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub fn context(root: &Path, mode: &OsStr) -> Outcome<Value> {
         let packing = mode == "pack";
@@ -779,14 +869,7 @@ pub mod runtime {
             repo,
             &format!("branches/{}", branch.replace('/', "%2F")),
         )?;
-        require(
-            target["protected"] == true,
-            "producer target is not protected",
-        )?;
-        let target_head = target["commit"]["sha"]
-            .as_str()
-            .filter(|v| commit_id(v.as_bytes()))
-            .ok_or("protected target has no commit identity")?;
+        let target_head = check_target(&target)?;
         require_ancestor(
             &mut Native,
             repo,
@@ -806,16 +889,7 @@ pub mod runtime {
                 field("source_attempt")
             ),
         )?;
-        require(
-            source_attempt(
-                same_id(&attempt["id"], field("source_run")),
-                same_id(&attempt["run_attempt"], field("source_attempt")),
-                attempt["event"] == "pull_request",
-                attempt["head_sha"] == field("head"),
-                attempt["path"] == WORKFLOW,
-            ),
-            "source run does not bind the PR head and workflow",
-        )?;
+        check_attempt(&attempt, &identity(&source))?;
         require_ancestor(
             &mut Native,
             repo,
@@ -1305,6 +1379,66 @@ pub mod runtime {
                     assert_eq!(
                         check_pr(&pr, &src, "A-b/._P", packing),
                         Err("PR head or target changed, or PR is no longer open")
+                    );
+                }
+            }
+        }
+        #[test]
+        fn protection_is_checked_before_the_commit_and_a_protected_zero_commit_keeps_its_shape() {
+            for flag in [Value::Null, json!(false), json!(1), json!("true")] {
+                assert_eq!(
+                    check_target(&json!({"protected":flag})),
+                    Err("producer target is not protected")
+                );
+            }
+            for sha in [
+                Value::Null,
+                json!(4),
+                json!("f".repeat(39)),
+                json!("A".repeat(40)),
+            ] {
+                assert_eq!(
+                    check_target(&json!({"protected":true,"commit":{"sha":sha}})),
+                    Err("protected target has no commit identity")
+                );
+            }
+            for sha in ["0".repeat(40), "e".repeat(40)] {
+                assert_eq!(
+                    check_target(&json!({"protected":true,"commit":{"sha":sha}})),
+                    Ok(sha.as_str())
+                );
+            }
+        }
+        fn attempt() -> Value {
+            json!({"id":42,"run_attempt":2,"event":"pull_request","head_sha":"a".repeat(40),"path":".github/workflows/lean-cache-publish.yml"})
+        }
+        #[test]
+        fn attempt_ids_allow_strings_or_unsigned_numbers_but_bind_the_exact_event_head_and_path() {
+            let s = source();
+            let src = identity(&s);
+            for run in [json!(42), json!("42")] {
+                for number in [json!(2), json!("2")] {
+                    let mut a = attempt();
+                    a["id"] = run.clone();
+                    a["run_attempt"] = number;
+                    assert_eq!(check_attempt(&a, &src), Ok(()));
+                }
+            }
+            for (k, bad) in [
+                ("id", json!("042")),
+                ("id", json!(42.0)),
+                ("run_attempt", json!(-2)),
+                ("run_attempt", json!("02")),
+                ("event", json!("pull_request_target")),
+                ("head_sha", json!("b".repeat(40))),
+                ("path", json!("lean-cache-publish.yml")),
+            ] {
+                for v in [bad, Value::Null] {
+                    let mut a = attempt();
+                    a[k] = v;
+                    assert_eq!(
+                        check_attempt(&a, &src),
+                        Err("source run does not bind the PR head and workflow")
                     );
                 }
             }
