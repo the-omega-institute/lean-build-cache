@@ -427,6 +427,9 @@
             "compiler_archive::runtime::lake_reader_preserves_file_order_and_requires_one_line_per_input",
             "compiler_archive::runtime::trace_sections_require_pairs_and_unique_keys",
             "compiler_archive::runtime::trace_empty_checks_every_descendant_and_exact_lake_hash",
+            "compiler_imports::runtime::tests::classify_compiler_imports",
+            "compiler_imports::runtime::tests::record_checks_lake_hash_width_modes_and_field_types",
+            "compiler_imports::runtime::tests::exports_preserve_lake_order_mode_visibility_and_empty_transitives",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
             "--exact"
