@@ -1471,20 +1471,18 @@ struct Index {
     shards: BTreeMap<String, Value>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct Plan {
-    #[serde(flatten)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct Plan<V> {
+    #[cfg_attr(not(verus_keep_ghost), serde(flatten))]
     header: Header,
-    targets: BTreeMap<String, Value>,
-    compiler_dag: CompilerDag,
+    targets: BTreeMap<String, V>,
+    compiler_dag: CompilerDag<V>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct CompilerDag {
-    environment: Value,
-    modules: BTreeMap<String, Value>,
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct CompilerDag<V> {
+    environment: V,
+    modules: BTreeMap<String, V>,
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -1497,38 +1495,94 @@ struct CompilerRequest {
 }
 
 // The producer's seven-slot compiler DAG module row.
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct ModuleRow(String, String, String, Vec<Value>, bool, Vec<Value>, bool);
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct ModuleRow<V>(String, String, String, Vec<V>, bool, Vec<V>, bool);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PlanRow: PublishedAsset {
+    spec fn decoded(&self) -> Option<ModuleRow<Self>>;
+    fn keyed<'a>(rows: &'a BTreeMap<String, Self>, name: &str) -> (entry: Option<(&'a String, &'a Self)>)
+        ensures match entry {
+            None => !Self::directory(rows).contains_key(name@),
+            Some((key, row)) => Self::directory(rows).contains_key(name@)
+                && key@ == name@ && *row == Self::directory(rows)[name@],
+        };
+    fn decode(&self) -> (row: Option<ModuleRow<Self>>) ensures row == self.decoded();
+}
+
+spec fn independent_module<V: PlanRow>(plan: &Plan<V>, module: Seq<char>, source: Seq<u8>) -> Option<V> {
+    let targets = V::directory(&plan.targets);
+    let modules = V::directory(&plan.compiler_dag.modules);
+    if !targets.contains_key(module) || !modules.contains_key(module) { None }
+    else {
+        let graph = targets[module];
+        match modules[module].decoded() {
+            None => None,
+            Some(row) => if (graph.at("deps"@).list() matches Some(deps) && deps.len() == 0)
+                && vstd::utf8::encode_utf8(row.0@) == "trureturing".spec_bytes()
+                && vstd::utf8::encode_utf8(row.1@) == source
+                && vstd::utf8::encode_utf8(row.2@) == ".".spec_bytes()
+                && row.3.len() == 0 && !row.4 && row.5.len() == 0 && !row.6 {
+                Some(graph)
+            } else { None },
+        }
+    }
+}
+}
 
 #[cfg(not(verus_keep_ghost))]
-fn ordinary_module<'a>(plan: &'a Plan, module: &str, source: &str) -> Option<&'a Value> {
-    let (graph_name, graph) = plan.targets.get_key_value(module)?;
-    let (dag_name, row) = plan.compiler_dag.modules.get_key_value(module)?;
-    let ModuleRow(package, path, build, extra, conditional, shared, plugin) =
-        serde_json::from_value(row.clone()).ok()?;
-    let deps = graph.get("deps")?.as_array()?.len();
-    policy::ordinary_target(
+trait PlanRow: PublishedAsset {
+    fn keyed<'a>(rows: &'a BTreeMap<String, Self>, name: &str) -> Option<(&'a String, &'a Self)>;
+    fn decode(&self) -> Option<ModuleRow<Self>>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl PlanRow for Value {
+    // verus-boundary c340d8ad843d99927ba978f6622e7d633ab08a96b963e80b10cd00d696ffcbcf Borrow the native ordered map's stored key and value for the exact module name.
+    fn keyed<'a>(rows: &'a BTreeMap<String, Self>, name: &str) -> Option<(&'a String, &'a Self)> {
+        rows.get_key_value(name)
+    }
+
+    // verus-boundary 4bd6744299c868fb81f0e727415b0cbf02e7f0f700dc4dc5b888082d70d66c5e Decode the producer's seven-element JSON tuple with serde, preserving absence on a type or arity error.
+    fn decode(&self) -> Option<ModuleRow<Self>> {
+        serde_json::from_value(self.clone()).ok()
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    independent_module(plan, module@, source.spec_bytes()) ==
+        match out { Some(graph) => Some(*graph), None => None },
+))]
+fn ordinary_module<'a, V: PlanRow>(plan: &'a Plan<V>, module: &str, source: &str) -> Option<&'a V> {
+    let (graph_name, graph) = V::keyed(&plan.targets, module)?;
+    let (dag_name, row) = V::keyed(&plan.compiler_dag.modules, module)?;
+    let ModuleRow(package, path, build, extra, conditional, shared, plugin) = row.decode()?;
+    let deps = graph.get_field("deps").array()?.len();
+    if policy::ordinary_target(
         module.as_bytes(),
         source.as_bytes(),
         &policy::Module {
-            graph_name: graph_name.as_bytes(),
-            dag_name: dag_name.as_bytes(),
+            graph_name: graph_name.as_str().as_bytes(),
+            dag_name: dag_name.as_str().as_bytes(),
             deps,
-            package: package.as_bytes(),
-            source: path.as_bytes(),
-            build: build.as_bytes(),
+            package: package.as_str().as_bytes(),
+            source: path.as_str().as_bytes(),
+            build: build.as_str().as_bytes(),
             extra_builds: extra.len(),
             conditional_backends: conditional,
             shared_builds: shared.len(),
             plugin_input: plugin,
         },
-    )
-    .then_some(graph)
+    ) {
+        Some(graph)
+    } else {
+        None
+    }
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn compiler(request: CompilerRequest, index: Index, plan: Plan) -> Result<Value> {
+fn compiler(request: CompilerRequest, index: Index, plan: Plan<Value>) -> Result<Value> {
     let checkout = request.checkout;
     let module = request.module;
     let version = request.version.as_bytes();
@@ -2298,6 +2352,103 @@ mod tests {
                 compiler_input: "hash".into(),
             },
         }
+    }
+
+    fn module_plan() -> Plan<Value> {
+        serde_json::from_value(json!({
+            "schema":"lean-module-shards-v1", "kind":"compiler", "version":format!("lean-modules-{REV}"),
+            "mathlib":"no-packages", "source":REV,
+            "targets":{"A":{"key":"hash", "deps":[]}},
+            "compiler_dag":{
+                "environment":snapshot().environment,
+                "modules":{"A":["trureturing","src/A.lean",".",[],false,[],false]}
+            }
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn ordinary_module_requires_both_entries_and_an_empty_dependency_array() {
+        let mut plan = module_plan();
+        let graph = plan.targets.remove("A").unwrap();
+        assert!(ordinary_module(&plan, "A", "src/A.lean").is_none());
+        plan.targets.insert("A".into(), graph);
+        let row = plan.compiler_dag.modules.remove("A").unwrap();
+        plan.compiler_dag.modules.insert("a".into(), row.clone());
+        assert!(ordinary_module(&plan, "A", "src/A.lean").is_none());
+        plan.compiler_dag.modules.insert("A".into(), row);
+        for graph in [
+            json!({}),
+            json!({"deps":null}),
+            json!({"deps":{}}),
+            json!({"deps":["B"]}),
+        ] {
+            plan.targets.insert("A".into(), graph);
+            assert!(ordinary_module(&plan, "A", "src/A.lean").is_none());
+        }
+    }
+
+    #[test]
+    fn ordinary_module_checks_all_seven_slots_and_returns_the_original_graph() {
+        let mut plan = module_plan();
+        let graph = ordinary_module(&plan, "A", "src/A.lean").unwrap();
+        assert!(std::ptr::eq(graph, &plan.targets["A"]));
+        let original = plan.compiler_dag.modules["A"].clone();
+        for (slot, value) in [
+            (0, json!("other")),
+            (1, json!("src/a.lean")),
+            (2, json!("./")),
+            (3, json!(["extra"])),
+            (4, json!(true)),
+            (5, json!(["shared"])),
+            (6, json!(true)),
+            (6, json!(0)),
+        ] {
+            let mut changed = original.clone();
+            changed[slot] = value;
+            plan.compiler_dag.modules.insert("A".into(), changed);
+            assert!(
+                ordinary_module(&plan, "A", "src/A.lean").is_none(),
+                "slot {slot}"
+            );
+        }
+        let mut short = original.clone();
+        short.as_array_mut().unwrap().pop();
+        let mut long = original;
+        long.as_array_mut().unwrap().push(json!(false));
+        for malformed in [short, long] {
+            plan.compiler_dag.modules.insert("A".into(), malformed);
+            assert!(ordinary_module(&plan, "A", "src/A.lean").is_none());
+        }
+    }
+
+    #[test]
+    fn compiler_checks_identity_before_module_fallback_and_index_lookup() {
+        let run = |plan| {
+            let request = CompilerRequest {
+                module: "A".into(),
+                version: format!("lean-modules-{REV}"),
+                checkout: snapshot(),
+                assets: BTreeMap::new(),
+            };
+            let index = Index {
+                header: module_plan().header,
+                targets: BTreeMap::new(),
+                shards: BTreeMap::new(),
+            };
+            compiler(request, index, plan)
+        };
+        let mut invalid = module_plan();
+        invalid.header.kind = "report".into();
+        invalid.compiler_dag.modules.clear();
+        assert!(matches!(run(invalid), Err(Failure::Refused(e))
+            if e.to_string() == "compiler publication identity mismatch"));
+        let mut extra = module_plan();
+        extra.compiler_dag.modules.get_mut("A").unwrap()[4] = json!(true);
+        assert!(matches!(run(extra), Err(Failure::Unsupported(s))
+            if s == "module has dependency or backend obligations"));
+        assert!(matches!(run(module_plan()), Err(Failure::Refused(e))
+            if e.to_string() == "compiler inputs do not match the published plan"));
     }
 
     #[derive(Default)]
