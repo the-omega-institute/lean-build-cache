@@ -246,6 +246,89 @@ fn collect_pages<R: PageReader>(
     }
 }
 
+pub(crate) struct Github {
+    repository: String,
+    #[cfg(not(verus_keep_ghost))]
+    server_url: String,
+    #[cfg(not(verus_keep_ghost))]
+    temp: std::path::PathBuf,
+    #[cfg(not(verus_keep_ghost))]
+    run: Box<runtime::Runner>,
+    #[cfg(not(verus_keep_ghost))]
+    sleep: fn(std::time::Duration),
+}
+impl Github {
+    #[cfg(verus_keep_ghost)]
+    verus! {pub(crate) closed spec fn slug(&self)->Seq<char>{self.repository@}}
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==self.slug()))]
+    pub(crate) fn repository(&self) -> &str {
+        self.repository.as_str()
+    }
+}
+type Headers = std::collections::BTreeMap<String, String>;
+const REMAINING: &str = "x-ratelimit-remaining";
+const RESET: &str = "x-ratelimit-reset";
+const FILTER: &str = ".resources.core | select(.remaining == 0) | .reset";
+#[cfg(verus_keep_ghost)]
+verus! {
+type Text=Seq<char>;
+type Fields=Map<Text,Text>;
+trait Quota:Sized{
+    type Error;
+    spec fn command(self,p:Text,args:Seq<Text>,seconds:u64)->(Self,Result<(bool,Vec<u8>),Self::Error>);
+    spec fn fields(h:&Headers)->Fields;
+    spec fn seconds(out:Seq<u8>)->Option<u64>;
+    spec fn decimal(n:u64)->Text;
+    fn rate(&mut self,p:&str,args:&[&str],seconds:u64)->(r:Result<(bool,Vec<u8>),Self::Error>)
+        ensures (*final(self),r)==old(self).command(p@,args.deep_view(),seconds);
+    fn number(out:&[u8])->(r:Option<u64>) ensures r==Self::seconds(out@);
+    fn set(h:&mut Headers,k:&str,n:u64)
+        ensures Self::fields(final(h))==Self::fields(old(h)).insert(k@,Self::decimal(n));
+}
+spec fn query_args()->Seq<Text>{seq!["api"@,"rate_limit"@,"--jq"@,FILTER@]}
+spec fn observed_quota<Q:Quota>(s:Q,h:Fields)->(Q,Fields,Result<(),Q::Error>){
+    let (s,r)=s.command("gh"@,query_args(),30);
+    match r{
+        Err(e)=>(s,h,Err(e)),Ok((ok,out))=>{
+            let next=match Q::seconds(out@){
+                Some(n) if ok=>h.insert(REMAINING@,Q::decimal(0)).insert(RESET@,Q::decimal(n)),
+                _=>h,
+            };
+            (s,next,Ok(()))
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Quota {
+    type Error;
+    fn rate(
+        &mut self,
+        p: &str,
+        args: &[&str],
+        seconds: u64,
+    ) -> Result<(bool, Vec<u8>), Self::Error>;
+    fn number(out: &[u8]) -> Option<u64>;
+    fn set(h: &mut Headers, k: &str, n: u64);
+}
+// gh run download does not expose rate limit headers.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(q),Q::fields(final(h)),out)==observed_quota(*old(q),Q::fields(old(h))),
+))]
+fn quota<Q: Quota>(q: &mut Q, h: &mut Headers) -> Result<(), Q::Error> {
+    let args: &[&str] = &["api", "rate_limit", "--jq", FILTER];
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(args.deep_view(),query_args());}
+    let (ok, stdout) = q.rate("gh", args, 30)?;
+    if ok {
+        if let Some(n) = Q::number(&stdout) {
+            Q::set(h, REMAINING, 0);
+            Q::set(h, RESET, n);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::{History, Reply, fetch_depth, has_next, history_plan, history_prefix, pin_wait, reply};
@@ -261,19 +344,32 @@ pub(crate) mod runtime {
     use std::{
         collections::BTreeMap,
         fs,
-        path::{Path, PathBuf},
+        path::Path,
         process::{Command, Output},
         time::{Duration, Instant},
     };
 
-    type Runner = dyn Fn(&mut Command, u64) -> PinResult<Output> + Send + Sync;
+    pub(super) type Runner = dyn Fn(&mut Command, u64) -> PinResult<Output> + Send + Sync;
 
-    pub(crate) struct Github {
-        repository: String,
-        server_url: String,
-        temp: PathBuf,
-        run: Box<Runner>,
-        sleep: fn(Duration),
+    pub(crate) use super::Github;
+    struct Session<'a> {
+        client: &'a Github,
+    }
+    impl super::Quota for Session<'_> {
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary f8e0754df6a3164eb0b11976b8af8bd7f9a9364449f13fbf721da4312c444ab5 Delegate the supplied gh arguments and timeout to the bound runner and expose exit success and stdout.
+        fn rate(&mut self, p: &str, args: &[&str], seconds: u64) -> PinResult<(bool, Vec<u8>)> {
+            let out = (self.client.run)(Command::new(p).args(args), seconds)?;
+            Ok((out.status.success(), out.stdout))
+        }
+        // verus-boundary 3599c65ecaa103b0f0191139d1eb28bcbff377d77162410aee9ea78e416dc26d Use the original lossy UTF-8 decoding, trimming and native u64 parser.
+        fn number(out: &[u8]) -> Option<u64> {
+            String::from_utf8_lossy(out).trim().parse().ok()
+        }
+        // verus-boundary c9296787e4994167cb3d1bcc1749769568bac20fd9ef1cbdcc37f4a5e246c50b Write the specified lowercase field with a decimal integer to the native header map.
+        fn set(h: &mut super::Headers, k: &str, n: u64) {
+            h.insert(k.into(), n.to_string());
+        }
     }
 
     // The plan reader needs the final HTTP status, not a substring from a
@@ -357,10 +453,6 @@ pub(crate) mod runtime {
             }
         }
 
-        pub(crate) fn repository(&self) -> &str {
-            &self.repository
-        }
-
         // verus-boundary a8671592e3be410172be15ac2f5ba56cd14a8964674045d34d431b7259df59d6 Read the Actions artifact ZIP from gh and return the raw bytes.
         pub(crate) fn artifact(&self, id: u64) -> PinResult<Vec<u8>> {
             let mut command = Command::new("gh");
@@ -372,27 +464,6 @@ pub(crate) mod runtime {
                 .gh(&mut command, Read::Asset)?
                 .ok_or("missing compiler artifact")?
                 .body)
-        }
-
-        fn quota(&self, headers: &mut BTreeMap<String, String>) -> PinResult<()> {
-            // gh run download does not expose rate limit headers.
-            let output = (self.run)(
-                Command::new("gh").args([
-                    "api",
-                    "rate_limit",
-                    "--jq",
-                    ".resources.core | select(.remaining == 0) | .reset",
-                ]),
-                30,
-            )?;
-            if output.status.success() {
-                let reset = String::from_utf8_lossy(&output.stdout);
-                if let Ok(seconds) = reset.trim().parse::<u64>() {
-                    headers.insert("x-ratelimit-remaining".into(), "0".into());
-                    headers.insert("x-ratelimit-reset".into(), seconds.to_string());
-                }
-            }
-            Ok(())
         }
 
         fn gh(&self, command: &mut Command, read: Read<'_>) -> PinResult<Option<Response>> {
@@ -448,7 +519,7 @@ pub(crate) mod runtime {
                         .to_ascii_lowercase()
                         .contains("api rate limit exceeded")
                 {
-                    self.quota(&mut result.headers)?;
+                    super::quota(&mut Session { client: self }, &mut result.headers)?;
                 }
                 let Some(delay) = retry_delay(status, &result.headers, &message, attempt)? else {
                     return Err(
@@ -1010,6 +1081,74 @@ pub(crate) mod runtime {
             assert_eq!(run("T\nM\n", false).history(TIP, None)?, [TIP, MID]);
             assert!(run("", false).history(TIP, Some(TIP))?.is_empty());
             assert!(!history.exists());
+            Ok(())
+        }
+        #[test]
+        fn quota_only_replaces_two_headers_after_a_successful_numeric_reset() -> PinResult<()> {
+            for (code, body, expected) in [
+                (0, "  00042 \n", Some("42")),
+                (0, "18446744073709551615", Some("18446744073709551615")),
+                (0, "18446744073709551616", None),
+                (0, "0\n1", None),
+                (1, "42", None),
+            ] {
+                let client = mock(Path::new("."), move |program, args, seconds| {
+                    assert_eq!((program, seconds), ("gh", 30));
+                    assert_eq!(
+                        args,
+                        [
+                            "api",
+                            "rate_limit",
+                            "--jq",
+                            ".resources.core | select(.remaining == 0) | .reset"
+                        ]
+                    );
+                    Ok(output(code, body, ""))
+                });
+                let mut headers = BTreeMap::from([
+                    ("x-ratelimit-remaining".into(), "5".into()),
+                    ("x-ratelimit-reset".into(), "7".into()),
+                    ("retry-after".into(), "60".into()),
+                ]);
+                let mut wanted = headers.clone();
+                if let Some(n) = expected {
+                    wanted.insert("x-ratelimit-remaining".into(), "0".into());
+                    wanted.insert("x-ratelimit-reset".into(), n.into());
+                }
+                super::super::quota(&mut Session { client: &client }, &mut headers)?;
+                assert_eq!(headers, wanted);
+            }
+            Ok(())
+        }
+        #[test]
+        fn download_quota_runner_failure_precedes_backoff() -> PinResult<()> {
+            let dir = Scratch::named(&std::env::temp_dir(), "pin-quota-failure")?;
+            let count = Arc::new(Mutex::new(0usize));
+            let observed = count.clone();
+            let client = mock(&dir.0, move |program, args, timeout| {
+                assert_eq!(program, "gh");
+                let mut n = observed.lock().unwrap();
+                *n += 1;
+                match *n {
+                    1 => {
+                        assert_eq!((args[0], timeout), ("run", 120));
+                        Ok(output(1, "", "gh: API rate limit exceeded (HTTP 403)"))
+                    }
+                    2 => {
+                        assert_eq!((args[1], timeout), ("rate_limit", 30));
+                        Err("quota command failed".into())
+                    }
+                    _ => panic!("unexpected retry"),
+                }
+            });
+            assert_eq!(
+                client
+                    .download("9", "generation-pin-9", &dir.0)
+                    .unwrap_err()
+                    .to_string(),
+                "quota command failed"
+            );
+            assert_eq!(*count.lock().unwrap(), 2);
             Ok(())
         }
     }
