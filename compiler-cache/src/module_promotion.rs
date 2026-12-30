@@ -7820,6 +7820,268 @@ fn snapshot_file<V: ReleaseRow, L: SnapshotPath<V>>(path: &L) -> RestoreResult<V
     Ok(true)
 }
 
+// A checkpoint includes only files copied to the private snapshot. The
+// declared paths are visited in order even when optional files are absent.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PackedValue:OverlayOutput {
+    type Descriptions:TraceIndex;
+    spec fn base_entry(build:&Self)->Self;
+    spec fn plugin_entry(self)->Self;
+    spec fn variants(self,extra:&Self)->Self;
+    spec fn with_paths(self,files:Set<PathText>)->Self;
+    spec fn index(manifest:&Materialized<Self>)->Map<PathText,Self>;
+    fn pack_module<'a>(&'a self,name:&str)->(m:Option<&'a Self>) ensures m==self.item(name@);
+    fn for_build(build:&Self)->(v:Self) ensures v==Self::base_entry(build);
+    fn enable_plugin(&mut self) ensures *final(self)==(*old(self)).plugin_entry();
+    fn set_variants(&mut self,extra:&Self) ensures *final(self)==(*old(self)).variants(extra);
+    fn set_paths(&mut self,files:MemberNames)
+        ensures *final(self)==(*old(self)).with_paths(files.deep_view());
+    fn blank()->(m:Materialized<Self>) ensures Self::index(&m)==Map::empty();
+    fn contains(m:&Materialized<Self>,name:&str)->(r:bool) ensures r==Self::index(m).contains_key(name@);
+    fn add_entry(m:&mut Materialized<Self>,name:&str,entry:Self)
+        ensures Self::index(final(m))==Self::index(old(m)).insert(name@,entry);
+    fn descriptions()->(d:Self::Descriptions) ensures d.data()==Map::empty();
+    fn describe(d:&mut Self::Descriptions,path:&str,t:TraceOutputs)
+        ensures final(d).data()==old(d).data().insert(path.spec_bytes(),t);
+    fn complete(name:&str,entry:&Self,files:&MemberNames,traces:&Self::Descriptions)->(yes:bool)
+        ensures yes==member_outputs(name@,entry,files.deep_view(),traces.data());
+}
+
+trait PackIo<V:PackedValue>:Sized {
+    spec fn created(self)->(Self,RestoreResult<V,()>);
+    spec fn captured(self,path:PathText)->(Self,RestoreResult<V,bool>);
+    spec fn decoded(self,path:PathText)->(Self,RestoreResult<V,Option<TraceOutputs>>);
+    spec fn collected(self,name:PathText,entry:&V,conditional:bool,paths:&V)->(Self,RestoreResult<V,()>);
+    spec fn verified(self)->(Self,RestoreResult<V,()>);
+    fn create(&mut self)->(r:RestoreResult<V,()>) ensures (*final(self),r)==old(self).created();
+    fn capture(&mut self,path:&str)->(r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==old(self).captured(path@);
+    fn trace(&mut self,path:&str)->(r:RestoreResult<V,Option<TraceOutputs>>)
+        ensures (*final(self),r)==old(self).decoded(path@);
+    fn collect(&mut self,name:&str,entry:&V,conditional:bool,paths:&V)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).collected(name@,entry,conditional,paths);
+    fn finish(&mut self)->(r:RestoreResult<V,()>) ensures (*final(self),r)==old(self).verified();
+}
+
+spec fn packing_row<V:PackedValue>(module:&V)->V {
+    let base=V::base_entry(module.at("build"@));
+    let entry=if module.at("plugin_input"@).shape()==JsonShape::Bool(true){base.plugin_entry()}else{base};
+    let extra=module.at("extra_builds"@);
+    match extra.list(){Some(v) if v.len()>0=>entry.variants(extra),_=>entry}
+}
+
+spec fn packed_files<V:PackedValue,I:PackIo<V>>(
+    io:I,items:Seq<String>,files:Set<PathText>,traces:TraceMap,
+)->(I,RestoreResult<V,(Set<PathText>,TraceMap)>) decreases items.len() {
+    if items.len()==0 {(io,Ok((files,traces)))}
+    else {
+        let path=&items[0];
+        match io.captured(path@) {
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(false))=>packed_files(a,items.drop_first(),files,traces),
+            (a,Ok(true))=>{
+                let bytes=vstd::utf8::encode_utf8(path@);
+                let (b,r)=if bytes.len()>=6 && bytes.skip(bytes.len()-6)==".trace".spec_bytes() {
+                    a.decoded(path@)
+                }else{(a,Ok(None))};
+                match r {
+                    Err(e)=>(b,Err(e)),
+                    Ok(t)=>packed_files(b,items.drop_first(),files.insert(path@),
+                        match t {Some(v)=>traces.insert(bytes,v),None=>traces}),
+                }
+            }
+        }
+    }
+}
+
+spec fn packed_member<'a,V:PackedValue+ArchiveRow<'a>,I:PackIo<V>>(
+    io:I,name:&str,module:&V,host:PathText,
+)->(I,RestoreResult<V,V>) {
+    let entry=packing_row(module);
+    match expected_files(name@,&archive_row(&entry),false,false,host) {
+        Err(e)=>(io,Err(V::diagnostic(e@))),
+        Ok(paths)=>match packed_files(io,V::plugin_order(paths),Set::empty(),Map::empty()) {
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok((files,traces)))=>if !member_outputs(name@,&entry,files,traces) {
+                (a,Err(V::diagnostic("incomplete compiler outputs for "@+name@)))
+            }else{
+                let row=entry.with_paths(files);
+                let (b,r)=a.collected(name@,&row,true,row.at("paths"@));
+                (b,match r {Err(e)=>Err(e),Ok(())=>Ok(row)})
+            }
+        }
+    }
+}
+
+spec fn packed_rows<'a,V:PackedValue+ArchiveRow<'a>,I:PackIo<V>>(
+    io:I,modules:&V,items:Seq<V>,rows:Map<PathText,V>,host:PathText,
+)->(I,RestoreResult<V,Map<PathText,V>>) decreases items.len() {
+    if items.len()==0 {
+        if rows==Map::<PathText,V>::empty(){(io,Err(V::diagnostic("empty compiler archive"@)))}
+        else {
+            let (a,r)=io.verified();
+            (a,match r {Err(e)=>Err(e),Ok(())=>Ok(rows)})
+        }
+    }else{match items[0].text(){
+        None=>(io,Err(V::diagnostic("invalid unit member"@))),
+        Some(name)=>if !crate::shard_plan::module_name(name.spec_bytes()) || rows.contains_key(name@) {
+            (io,Err(V::diagnostic("invalid or repeated compiler module"@)))
+        }else{match modules.item(name@){
+            None=>(io,Err(V::diagnostic("missing compiler module"@))),
+            Some(module)=>match packed_member(io,name,module,host){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(row))=>packed_rows(a,modules,items.drop_first(),rows.insert(name@,row),host),
+            }
+        }}
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PackedValue: OverlayOutput {
+    type Descriptions: TraceIndex;
+    fn pack_module<'a>(&'a self, name: &str) -> Option<&'a Self>;
+    fn for_build(build: &Self) -> Self;
+    fn enable_plugin(&mut self);
+    fn set_variants(&mut self, extra: &Self);
+    fn set_paths(&mut self, files: MemberNames);
+    fn blank() -> Materialized<Self>;
+    fn contains(m: &Materialized<Self>, name: &str) -> bool;
+    fn add_entry(m: &mut Materialized<Self>, name: &str, entry: Self);
+    fn descriptions() -> Self::Descriptions;
+    fn describe(d: &mut Self::Descriptions, path: &str, t: TraceOutputs);
+    fn complete(name: &str, entry: &Self, files: &MemberNames, traces: &Self::Descriptions) -> bool;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PackIo<V: PackedValue> {
+    fn create(&mut self) -> RestoreResult<V, ()>;
+    fn capture(&mut self, path: &str) -> RestoreResult<V, bool>;
+    fn trace(&mut self, path: &str) -> RestoreResult<V, Option<TraceOutputs>>;
+    fn collect(&mut self, name: &str, entry: &V, conditional: bool, paths: &V) -> RestoreResult<V, ()>;
+    fn finish(&mut self) -> RestoreResult<V, ()>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(entry=>ensures entry==packing_row(module)))]
+fn pack_entry<V: PackedValue>(module: &V) -> V {
+    let mut entry = V::for_build(module.get_field("build"));
+    if matches!(module.get_field("plugin_input").json_shape(), JsonShape::Bool(true)) {
+        entry.enable_plugin();
+    }
+    let extra = module.get_field("extra_builds");
+    if let Some(items) = extra.array() {
+        if !items.is_empty() {
+            entry.set_variants(extra);
+        }
+    }
+    entry
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    packed_files(*old(io),items@,Set::empty(),Map::empty())==
+        (*final(io),match out {Err(e)=>Err(e),Ok((files,index))=>Ok((files.deep_view(),index.data()))}),
+))]
+fn capture_files<V: PackedValue, I: PackIo<V>>(
+    io: &mut I, items: Vec<String>,
+) -> RestoreResult<V, (MemberNames, V::Descriptions)> {
+    let mut files = MemberNames::new();
+    let mut traces = V::descriptions();
+    let mut it = items.into_iter();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(files.deep_view()==Set::<PathText>::empty());
+        assert(it.remaining()==items@);
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant packed_files(*old(io),items@,Set::empty(),Map::empty())
+            ==packed_files(*io,it.remaining(),files.deep_view(),traces.data()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        let Some(path) = it.next() else { return Ok((files, traces)) };
+        if io.capture(&path)? {
+            let bytes = path.as_str().as_bytes();
+            if bytes.len() >= 6 && equal_bytes(&bytes[bytes.len() - 6..], ".trace".as_bytes()) {
+                if let Some(trace) = io.trace(&path)? {
+                    V::describe(&mut traces, &path, trace);
+                }
+            }
+            V::remember(&mut files, path);
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==packed_member(*old(io),name,module,host@),
+))]
+fn pack_member<'a, V: PackedValue + ArchiveRow<'a>, I: PackIo<V>>(
+    io: &mut I, name: &str, module: &V, host: &str,
+) -> RestoreResult<V, V> {
+    let mut entry = pack_entry(module);
+    let paths = match declared_inventory::<V::Inventory, V>(name, &member_fields(&entry), false, false, host) {
+        Ok(paths) => paths,
+        Err(e) => return Err(V::problem(e)),
+    };
+    let (files, traces) = capture_files(io, V::ordered_plugin(paths))?;
+    if !V::complete(name, &entry, &files, &traces) {
+        return Err(V::named_error("incomplete compiler outputs for ", name));
+    }
+    entry.set_paths(files);
+    // Checkpoints verify ordinary outputs as well as variants.
+    io.collect(name, &entry, true, entry.get_field("paths"))?;
+    Ok(entry)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),match out {Err(e)=>Err(e),Ok(m)=>Ok(V::index(&m))})==
+        match old(io).created() {
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(()))=>packed_rows(a,modules,members@,Map::empty(),host@),
+        },
+))]
+fn make_manifest<'a, V: PackedValue + ArchiveRow<'a>, I: PackIo<V>>(
+    io: &mut I, modules: &V, members: &[V], host: &str,
+) -> RestoreResult<V, Materialized<V>> {
+    io.create()?;
+    let mut manifest = V::blank();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(members@.skip(0)==members@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(), (i==0)==(V::index(&manifest)==Map::<PathText,V>::empty()),
+            old(io).created().1 is Ok,
+            packed_rows(old(io).created().0,modules,members@,Map::empty(),host@)
+                ==packed_rows(*io,modules,members@.skip(i as int),V::index(&manifest),host@),
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let remaining=members@.skip(i as int);
+            assert(remaining[0]==members@[i as int]);
+            assert(remaining.drop_first()==members@.skip(i as int+1));
+        }
+        let Some(name) = members[i].as_text() else { return Err(V::problem("invalid unit member")) };
+        if !crate::shard_plan::valid_name(name) || V::contains(&manifest, name) {
+            return Err(V::problem("invalid or repeated compiler module"));
+        }
+        let Some(module) = modules.pack_module(name) else {
+            return Err(V::problem("missing compiler module"));
+        };
+        let entry = pack_member(io, name, module, host)?;
+        V::add_entry(&mut manifest, name, entry);
+        #[cfg(verus_keep_ghost)]
+        proof! { assert(V::index(&manifest).contains_key(name@)); }
+        i += 1;
+    }
+    if i == 0 {
+        return Err(V::problem("empty compiler archive"));
+    }
+    io.finish()?;
+    Ok(manifest)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
     ok == (owned && unique)
 ))]
@@ -16121,69 +16383,317 @@ pub mod runtime {
         Ok(())
     }
 
+    impl PackedValue for Value {
+        type Descriptions = BTreeMap<Vec<u8>, TraceOutputs>;
+        // verus-boundary 445dc23c079d8e26fb679e32aafba5a3ea8aac163708d84593ce58bbc5721f94 Look up the exact member key in serde_json without conflating absent and null.
+        fn pack_module<'a>(&'a self, name: &str) -> Option<&'a Self> {
+            self.get(name)
+        }
+        // verus-boundary f4cd498c80e88fe83ce93d2f96842a278ab91f4723d4cc761416bd3b9f163b2f Serialize the original build field into a fresh JSON object.
+        fn for_build(build: &Self) -> Self {
+            json!({"build":build})
+        }
+        // verus-boundary 66169e3a76c8e222f276c701eaaaca2547e6260a2c2445a348df31272a9db79d Set the selected JSON plugin flag to true.
+        fn enable_plugin(&mut self) {
+            self["plugin_input"] = json!(true);
+        }
+        // verus-boundary 12035199631b2aaf5607d62d095b314937e9207f8890d10a26eed89aa81fc7db Copy the selected JSON array under extra_builds.
+        fn set_variants(&mut self, extra: &Value) {
+            self["extra_builds"] = extra.clone();
+        }
+        // verus-boundary 79a8c8361ad168a5ed7e8b62ca24bbba102ae3a8092200b093a6759fa5a00461 Serialize the captured paths in native BTreeSet order.
+        fn set_paths(&mut self, files: MemberNames) {
+            self["paths"] = json!(files);
+        }
+        // verus-boundary 9f737650106b35eee9803a2e308f4ce2e51f785d3c6e7e68404ea950dc7693cd Allocate an empty native manifest map.
+        fn blank() -> Materialized<Self> {
+            BTreeMap::new()
+        }
+        // verus-boundary fa929b3394c6f2191d9d703ee2660d143a828ef13a6cd4500d65787abe8a921c Query the native manifest for the supplied member name.
+        fn contains(m: &Materialized<Self>, name: &str) -> bool {
+            m.contains_key(name)
+        }
+        // verus-boundary 75a92c997f486b33b6906b5af9d94beff37b0abf5b1b2efd49e1a7369f95bad3 Insert a completed member under the exact UTF-8 key.
+        fn add_entry(m: &mut Materialized<Self>, name: &str, entry: Self) {
+            m.insert(name.to_string(), entry);
+        }
+        // verus-boundary e7506f2311710e6146c4c72c0a613e034e616dd12209ced8fdecca8a3969fb86 Allocate the native index of decoded traces.
+        fn descriptions() -> Self::Descriptions {
+            BTreeMap::new()
+        }
+        // verus-boundary 41aa14c8ef61d12a49a4945ea97869c72df51e8c1c2e4f9078d9491102635dff Store the supplied trace under the original path bytes.
+        fn describe(d: &mut Self::Descriptions, path: &str, t: TraceOutputs) {
+            d.insert(path.as_bytes().to_vec(), t);
+        }
+        // verus-boundary 713013da9113ed348d3c7493915e43f407dae3a7283a09cf1ae23287e6c55866 Borrow the native set of captured paths for the verified complete_outputs.
+        fn complete(
+            name: &str,
+            entry: &Value,
+            files: &MemberNames,
+            traces: &Self::Descriptions,
+        ) -> bool {
+            complete_outputs(
+                name,
+                entry,
+                &files.iter().map(String::as_str).collect::<BTreeSet<_>>(),
+                traces,
+            )
+        }
+    }
+
+    struct Packing<'a> {
+        root: &'a std::path::Path,
+        private: PathBuf,
+        scratch: &'a Scratch,
+        checks: BackendChecks,
+    }
+    impl PackIo<Value> for Packing<'_> {
+        // verus-boundary cd597ceeb72b5063a0922dac1e5a269a5dd66cbe23948115f4965e9b37b8f4ee Create the fresh private files directory in the original scratch tree.
+        fn create(&mut self) -> Result<()> {
+            Ok(fs::create_dir(&self.private)?)
+        }
+        // verus-boundary 3e0a237e79708af36ffaff91a9c471af501ef20b3ca415f1070994a24c66e208 Pass the two roots and unmodified relative path to snapshot_output.
+        fn capture(&mut self, path: &str) -> Result<bool> {
+            snapshot_output(self.root, &self.private, path)
+        }
+        // verus-boundary afe5556cd7b572f3b2fab47d614c23b9f8934f0dcefe8da3bfce0dce58ae4d54 Open the private file and decode it through the existing TraceOutputs reader.
+        fn trace(&mut self, path: &str) -> Result<Option<TraceOutputs>> {
+            Ok(TraceOutputs::read(fs::File::open(self.private.join(path))?))
+        }
+        // verus-boundary 4ac20da6136194398b56e6f552b4db32ed2bc27f198b9488fc02faed1c74c711 Bind the private root and JSON fields to BackendChecks::collect.
+        fn collect(
+            &mut self,
+            name: &str,
+            entry: &Value,
+            conditional: bool,
+            paths: &Value,
+        ) -> Result<()> {
+            self.checks
+                .collect(&self.private, name, entry, conditional, paths)
+        }
+        // verus-boundary 0d4f6dd28aaa0c31b6b1a8a69ee277afeb0dbe0d7cb51a2c80cf25a4ed122e0f Move the accumulated checks into BackendChecks::verify with the original scratch root.
+        fn finish(&mut self) -> Result<()> {
+            std::mem::take(&mut self.checks).verify(&self.scratch.0)
+        }
+    }
+
+    // verus-boundary a838c6b7b84e83ceaa78718fd03343be8df10638ec0130c01d41ef015d379f08 Bind native paths, the host library extension and backend checks to make_manifest.
     fn pack_manifest(
         root: &std::path::Path,
         scratch: &Scratch,
         modules: &Value,
         members: &[Value],
     ) -> Result<BTreeMap<String, Value>> {
-        let private = scratch.0.join("files");
-        fs::create_dir(&private)?;
-        let mut manifest = BTreeMap::new();
-        let mut checks = BackendChecks::default();
-        for member in members {
-            let name = member.as_str().ok_or("invalid unit member")?;
-            if !name.split('.').all(|p| {
-                !p.is_empty()
-                    && p.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-            }) || manifest.contains_key(name)
-            {
-                return Err("invalid or repeated compiler module".into());
+        let mut io = Packing {
+            root,
+            private: scratch.0.join("files"),
+            scratch,
+            checks: BackendChecks::default(),
+        };
+        make_manifest(&mut io, modules, members, env::consts::DLL_EXTENSION)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct PackingProbe {
+        calls: Vec<String>,
+        fail: Option<usize>,
+        unavailable: Option<&'static str>,
+        malformed: bool,
+    }
+    #[cfg(test)]
+    impl PackingProbe {
+        fn call(&mut self, label: String) -> Result<()> {
+            self.calls.push(label.clone());
+            if self.fail == Some(self.calls.len()) {
+                return Err(label.into());
             }
-            let module = modules.get(name).ok_or("missing compiler module")?;
-            let mut entry = json!({"build":module["build"]});
-            if module["plugin_input"] == true {
-                entry["plugin_input"] = json!(true);
-            }
-            if module["extra_builds"]
-                .as_array()
-                .is_some_and(|v| !v.is_empty())
-            {
-                entry["extra_builds"] = module["extra_builds"].clone();
-            }
-            let mut files = BTreeSet::new();
-            let mut traces = BTreeMap::new();
-            for path in declared_paths(name, &entry, false, false)? {
-                if snapshot_output(root, &private, &path)? {
-                    if path.ends_with(".trace") {
-                        if let Some(trace) =
-                            TraceOutputs::read(fs::File::open(private.join(&path))?)
-                        {
-                            traces.insert(path.as_bytes().to_vec(), trace);
-                        }
-                    }
-                    files.insert(path);
-                }
-            }
-            if !complete_outputs(
+            Ok(())
+        }
+    }
+    #[cfg(test)]
+    impl PackIo<Value> for PackingProbe {
+        fn create(&mut self) -> Result<()> {
+            self.call("create".into())
+        }
+        fn capture(&mut self, path: &str) -> Result<bool> {
+            self.call(format!("copy {path}"))?;
+            Ok(self.unavailable != Some(path))
+        }
+        fn trace(&mut self, path: &str) -> Result<Option<TraceOutputs>> {
+            self.call(format!("read {path}"))?;
+            let body: &[u8] = if self.malformed {
+                b"["
+            } else {
+                br#"{"outputs":{"o":["a"],"i":"b","c":"c"}}"#
+            };
+            Ok(TraceOutputs::read(body))
+        }
+        fn collect(
+            &mut self,
+            name: &str,
+            entry: &Value,
+            conditional: bool,
+            paths: &Value,
+        ) -> Result<()> {
+            assert!(conditional);
+            assert_eq!(paths, &entry["paths"]);
+            self.call(format!("collect {name}"))
+        }
+        fn finish(&mut self) -> Result<()> {
+            self.call("verify".into())
+        }
+    }
+
+    #[test]
+    fn worker_archive_packing_members_and_order() -> Result<()> {
+        let modules = json!({
+            "B":{"build":".","plugin_input":true,"extra_builds":["native"],"report":true},
+            "A-1._2":{"build":".","plugin_input":1,"extra_builds":false},
+            "C":{"build":".","extra_builds":[]}
+        });
+        let mut io = PackingProbe {
+            unavailable: Some("ir/B.bc"),
+            ..Default::default()
+        };
+        let rows = make_manifest(
+            &mut io,
+            &modules,
+            &[json!("B"), json!("A-1._2"), json!("C")],
+            "so",
+        )?;
+        assert_eq!(rows.keys().collect::<Vec<_>>(), ["A-1._2", "B", "C"]);
+        let b = &rows["B"];
+        assert_eq!(b["plugin_input"], true);
+        assert_eq!(b["extra_builds"], json!(["native"]));
+        assert!(b.get("report").is_none());
+        for name in ["A-1._2", "C"] {
+            assert!(
+                rows[name].get("extra_builds").is_none()
+                    && rows[name].get("plugin_input").is_none()
+            );
+        }
+        let mut expected = vec!["create".to_owned()];
+        for name in ["B", "A-1._2", "C"] {
+            let paths = declared_inventory::<BTreeSet<String>, Value>(
                 name,
-                &entry,
-                &files.iter().map(String::as_str).collect::<BTreeSet<_>>(),
-                &traces,
-            ) {
-                return Err(format!("incomplete compiler outputs for {name}").into());
+                &member_fields(&rows[name]),
+                false,
+                false,
+                "so",
+            )?;
+            let mut copied = Vec::new();
+            for p in paths {
+                expected.push(format!("copy {p}"));
+                if p == "ir/B.bc" {
+                    continue;
+                }
+                if p.ends_with(".trace") {
+                    expected.push(format!("read {p}"));
+                }
+                copied.push(p);
             }
-            entry["paths"] = json!(files);
-            // Compiler checkpoints verify every ordinary output as well as variants.
-            checks.collect(&private, name, &entry, true, &entry["paths"])?;
-            manifest.insert(name.to_string(), entry);
+            assert_eq!(rows[name]["paths"], json!(copied));
+            expected.push(format!("collect {name}"));
         }
-        if manifest.is_empty() {
-            return Err("empty compiler archive".into());
+        expected.push("verify".to_string());
+        assert_eq!(io.calls, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_packing_first_error() -> Result<()> {
+        let modules = json!({"A":{"build":"."},"Z":null});
+        let mut io = PackingProbe::default();
+        make_manifest(&mut io, &modules, &[json!("A")], "so")?;
+        for (i, label) in io.calls.iter().enumerate() {
+            let mut failed = PackingProbe {
+                fail: Some(i + 1),
+                ..Default::default()
+            };
+            let err = make_manifest(&mut failed, &modules, &[json!("A")], "so").unwrap_err();
+            assert_eq!(err.to_string(), *label);
+            assert_eq!(failed.calls, io.calls[..=i]);
         }
-        checks.verify(&scratch.0)?;
-        Ok(manifest)
+        for (members, expected) in [
+            (vec![], "empty compiler archive"),
+            (vec![json!(1)], "invalid unit member"),
+            (vec![json!("A..B")], "invalid or repeated compiler module"),
+            (vec![json!("Ω")], "invalid or repeated compiler module"),
+            (vec![json!("missing")], "missing compiler module"),
+            (vec![json!("Z")], "invalid build"),
+            (
+                vec![json!("A"), json!("A")],
+                "invalid or repeated compiler module",
+            ),
+        ] {
+            let mut failed = PackingProbe::default();
+            assert_eq!(
+                make_manifest(&mut failed, &modules, &members, "so")
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+            if members.len() == 2 {
+                assert_eq!(failed.calls, io.calls[..io.calls.len() - 1]);
+            } else {
+                assert_eq!(failed.calls, ["create"]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_packing_trace_and_completeness() -> Result<()> {
+        let mut io = PackingProbe {
+            unavailable: Some("x.trace"),
+            ..Default::default()
+        };
+        let (files, traces) = capture_files(
+            &mut io,
+            vec![
+                ".trace".into(),
+                "x.trace".into(),
+                "Ω.trace".into(),
+                "Ω.trace.hash".into(),
+                "x".into(),
+            ],
+        )?;
+        assert_eq!(files.len(), 4);
+        assert_eq!(traces.len(), 2);
+        assert_eq!(
+            io.calls,
+            [
+                "copy .trace",
+                "read .trace",
+                "copy x.trace",
+                "copy Ω.trace",
+                "read Ω.trace",
+                "copy Ω.trace.hash",
+                "copy x"
+            ]
+        );
+        for (unavailable, malformed) in [
+            (Some("lib/lean/A.trace"), false),
+            (Some("ir/A.c.hash"), false),
+            (None, true),
+        ] {
+            let mut failed = PackingProbe {
+                unavailable,
+                malformed,
+                ..Default::default()
+            };
+            let err = make_manifest(
+                &mut failed,
+                &json!({"A":{"build":"."}}),
+                &[json!("A"), json!("unknown")],
+                "so",
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), "incomplete compiler outputs for A");
+            assert_eq!(failed.calls.last().unwrap(), "copy lib/lean/A.trace.hash");
+        }
+        Ok(())
     }
 
     fn write_compiler_archive(
