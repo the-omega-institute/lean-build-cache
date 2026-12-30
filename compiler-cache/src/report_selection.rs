@@ -873,6 +873,73 @@ impl Manifest {
     }
 }
 
+const TOOLCHAIN: &str = "lean-toolchain";
+const UNSUPPORTED: &str = "unsupported report execution contract";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Config:Declaration{
+    fn includes(paths:&Found,name:&str)->(r:bool) ensures r==paths.deep_view().contains(name@);
+}
+type Validation<S>=Option<(S,Read<S,()>)>;
+spec fn supported(x:Execution)->bool{
+    same(x.tools@,seq!["lake","lean"]) && same(x.platform@,seq!["system","machine"])
+    && same(x.environment@,seq!["LEAN_PATH","LEAN_SRC_PATH","LEAN_SYSROOT","ELAN_TOOLCHAIN","LEAN_OPTS"])
+}
+spec fn configured<S:Config>(s:S,root:S::Handle,m:Manifest,required:bool)->Validation<S>{
+    match m.report_execution{
+        None=>Some((s,if required{Err(S::failure("missing report execution contract"@))}else{Ok(())})),
+        Some(x)=>if x.toolchain@!=TOOLCHAIN@ || !wanted(m.config_inputs.include@,TOOLCHAIN@){
+            Some((s,Err(S::failure(UNSUPPORTED@))))
+        }else{
+            match expansion::<S>(s,root,m.config_inputs){
+                None=>None,
+                Some((t,Err(e)))=>Some((t,Err(e))),
+                Some((t,Ok(paths)))=>Some((t,if paths.contains(TOOLCHAIN@) && supported(x){Ok(())}else{Err(S::failure(UNSUPPORTED@))})),
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Config: Declaration {
+    fn includes(paths: &Found, name: &str) -> bool;
+}
+impl Execution {
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==supported(*self)))]
+    fn supported(&self) -> bool {
+        exact(&self.tools, &["lake", "lean"])
+            && exact(&self.platform, &["system", "machine"])
+            && exact(
+                &self.environment,
+                &[
+                    "LEAN_PATH",
+                    "LEAN_SRC_PATH",
+                    "LEAN_SYSROOT",
+                    "ELAN_TOOLCHAIN",
+                    "LEAN_OPTS",
+                ],
+            )
+    }
+}
+impl Manifest {
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures Some((*final(s),out))==configured::<S>(*old(s),*root,*self,required)))]
+    fn configure<S: Config>(&self, s: &mut S, root: &S::Handle, required: bool) -> Read<S, ()> {
+        if let Some(execution) = &self.report_execution {
+            if execution.toolchain.as_str() != TOOLCHAIN
+                || !self.config_inputs.required(TOOLCHAIN)
+                || !S::includes(&self.config_inputs.expand(s, root)?, TOOLCHAIN)
+                || !execution.supported()
+            {
+                return Err(S::error(UNSUPPORTED));
+            }
+        } else if required {
+            return Err(S::error("missing report execution contract"));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -989,6 +1056,12 @@ pub mod runtime {
             p.rsplit_once('/')
         }
     }
+    impl Config for Native {
+        // verus-boundary 08f8b037bb42238960ecd9300c05002e4b248da4093280bc4b95ec6c53b8fecc Look up an exact borrowed string in the expanded native set.
+        fn includes(paths: &Found, name: &str) -> bool {
+            paths.contains(name)
+        }
+    }
     impl Declaration for Native {
         // verus-boundary 9bda894caad0949409d67ff16ddfe2f3692bca032e31145b9290d2f5b1b9abbf Convert the original static diagnostic to the native boxed error.
         fn error(msg: &'static str) -> Self::Error {
@@ -1045,31 +1118,7 @@ pub mod runtime {
         };
         let report = &data.producer_scopes.lean_report;
         data.validate::<Native>()?;
-        if let Some(execution) = data.report_execution {
-            if execution.toolchain != "lean-toolchain"
-                || !data.config_inputs.required("lean-toolchain")
-                || !data
-                    .config_inputs
-                    .expand(&mut Native, &root)?
-                    .contains("lean-toolchain")
-                || !exact(&execution.tools, &["lake", "lean"])
-                || !exact(&execution.platform, &["system", "machine"])
-                || !exact(
-                    &execution.environment,
-                    &[
-                        "LEAN_PATH",
-                        "LEAN_SRC_PATH",
-                        "LEAN_SYSROOT",
-                        "ELAN_TOOLCHAIN",
-                        "LEAN_OPTS",
-                    ],
-                )
-            {
-                return Err("unsupported report execution contract".into());
-            }
-        } else if require_execution {
-            return Err("missing report execution contract".into());
-        }
+        data.configure(&mut Native, &root, require_execution)?;
         if require_execution {
             report.expand(&mut Native, &root)?;
             data.inspector_sources.expand(&mut Native, &root)?;
@@ -1804,6 +1853,94 @@ pub mod runtime {
                 }
             }
             assert!(m.validate::<Native>().is_ok());
+        }
+        impl Config for Disk {
+            fn includes(paths: &Found, name: &str) -> bool {
+                Native::includes(paths, name)
+            }
+        }
+        fn configured_manifest() -> Manifest {
+            let mut m = declared();
+            m.config_inputs = paths(&[("lean-toolchain", false)], &[]);
+            m.report_execution = Some(Execution {
+                toolchain: "lean-toolchain".into(),
+                tools: vec!["lean".into(), "lake".into()],
+                platform: vec!["machine".into(), "system".into()],
+                environment: [
+                    "LEAN_OPTS",
+                    "ELAN_TOOLCHAIN",
+                    "LEAN_SYSROOT",
+                    "LEAN_PATH",
+                    "LEAN_SRC_PATH",
+                ]
+                .map(String::from)
+                .to_vec(),
+            });
+            m
+        }
+        #[test]
+        fn execution_requirements_reject_missing_or_wrong_toolchain_before_expansion() {
+            let mut s = Disk::default();
+            let m = declared();
+            m.configure(&mut s, &0, false).unwrap();
+            assert_eq!(
+                m.configure(&mut s, &0, true).unwrap_err().to_string(),
+                "missing report execution contract"
+            );
+            let mut m = configured_manifest();
+            m.report_execution.as_mut().unwrap().toolchain = "other".into();
+            assert_eq!(
+                m.configure(&mut s, &0, false).unwrap_err().to_string(),
+                "unsupported report execution contract"
+            );
+            let mut m = configured_manifest();
+            m.config_inputs = paths(&[("lean-toolchain", true), ("*", false)], &[]);
+            assert_eq!(
+                m.configure(&mut s, &0, true).unwrap_err().to_string(),
+                "unsupported report execution contract"
+            );
+            assert!(s.calls.is_empty());
+        }
+        #[test]
+        fn execution_expands_all_config_inputs_before_checking_tool_lists() {
+            let mut m = configured_manifest();
+            let mut s = Disk {
+                kind: Some(Ok(FileType::RegularFile)),
+                ..Default::default()
+            };
+            m.configure(&mut s, &0, false).unwrap();
+            m.configure(&mut s, &0, true).unwrap();
+            m.config_inputs = paths(&[("lean-toolchain", false), ("other", false)], &[]);
+            m.report_execution.as_mut().unwrap().tools.clear();
+            s.kinds.insert((1, "other".into()), Err(Errno::NOENT));
+            assert_eq!(
+                m.configure(&mut s, &0, false).unwrap_err().to_string(),
+                "missing required registration other"
+            );
+            s.kinds.clear();
+            assert_eq!(
+                m.configure(&mut s, &0, false).unwrap_err().to_string(),
+                "unsupported report execution contract"
+            );
+            m.config_inputs = paths(&[("lean-toolchain", false)], &["lean-toolchain"]);
+            assert_eq!(
+                m.configure(&mut s, &0, true).unwrap_err().to_string(),
+                "missing required registration lean-toolchain"
+            );
+        }
+        #[test]
+        fn execution_lists_reject_duplicate_or_missing_entries_despite_matching_length() {
+            for i in 0..3 {
+                let mut x = configured_manifest().report_execution.unwrap();
+                assert!(x.supported());
+                let field = match i {
+                    0 => &mut x.tools,
+                    1 => &mut x.platform,
+                    _ => &mut x.environment,
+                };
+                field[0] = field[1].clone();
+                assert!(!x.supported());
+            }
         }
     }
 }
