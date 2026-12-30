@@ -2588,460 +2588,683 @@ impl ProducerProbe for NativeProbe {
     }
 }
 
+// Keep OS arguments borrowed. Only the verb is interpreted as text.
+enum Invocation<'a, A> {
+    Pin,
+    Assignment(&'a [A]),
+    Generation(&'a [A]),
+    PackShard(&'a [A]),
+    PackUnit(&'a [A], bool),
+    RestoreMembers(&'a [A]),
+    Fetch(&'a [A]),
+    Inventory(&'a [A], Option<&'a A>, Option<(&'a A, bool)>),
+    Lane(&'a [A]),
+    Worker(&'a [A]),
+    Scope(&'a A),
+    ScheduleCheck(&'a A),
+    Ready(&'a A),
+    Dispatch(&'a [A]),
+    Artifact(&'a A, Option<&'a A>),
+    Jobs(&'a A, &'a A),
+    ComposeMatrix(&'a A, &'a A),
+    SelectMatrix(&'a A, &'a A, &'a A),
+    Batch(&'a [A]),
+    CheckReceipts(&'a A, &'a A, Option<&'a A>),
+    Results(&'a A, bool),
+    Pending(&'a [A]),
+    Receipts(&'a A),
+    Discover(&'a A),
+    LegacyReceipt(&'a A, &'a A),
+    LegacyKeys(&'a [A]),
+    SourceKeys(&'a [A]),
+    Graph(&'a [A]),
+    UtilityInputs(&'a A),
+    UtilityWorkspace(&'a [A]),
+    SelectReports,
+    ReportKeys(&'a A, bool),
+    ReportCheckout(&'a A),
+    Shards(&'a A, bool),
+    Schedule(&'a A),
+    Recover(&'a A),
+    Publish(&'a A, bool),
+    Workers(&'a A, bool),
+    SelectInputs(&'a A),
+    LegacyInputs(&'a A),
+    Archive(&'a A),
+    Imports(&'a A),
+    Groups(&'a A),
+    ReportPlan(&'a A),
+    ObservePlan(&'a A),
+    PublishPlan(&'a A),
+    PlanReports,
+    ModulePlan,
+    Publication(publication_action::Action),
+    Coordinate(dispatch_action::Operation),
+    PlanCompiler,
+    RecoverReceipts(&'a [A]),
+    Baseline(&'a [A]),
+    Published(&'a [A], bool),
+    ShardRecovery(&'a [A]),
+    ReportPair(&'a A),
+    Layout(&'a A),
+    Replay,
+    Stage(&'a [A]),
+    ModuleIndex(&'a [A], bool),
+    Promote(&'a [A]),
+    Module(&'a [A]),
+    Adopt(&'a [A]),
+    Pack(&'a [A]),
+    Context(&'a A, &'a A),
+    ReportDigest(&'a [A]),
+    Approved(&'a A, &'a A),
+    PackageSeed(&'a [A]),
+    RestoreSeed(&'a [A]),
+    Custom(&'a [A], bool, bool),
+    Preflight(&'a [A], bool),
+    Snapshot(&'a [A], bool),
+    ReleaseBase(&'a [A]),
+    VerificationBase(&'a [A], bool),
+    InstallSparse(&'a [A]),
+    Marker(&'a [A]),
+    PrepareRelease(&'a [A]),
+    PrepareSparse(&'a [A]),
+    InstallBase(&'a [A]),
+    ColdSupport(&'a [A]),
+    Catalog(&'a [A]),
+    Staged(&'a [A]),
+    Checkpoint(&'a [A]),
+    Probe(&'a [A]),
+    Json(&'a [A]),
+}
+
+type Route<'a, A> = Option<Invocation<'a, A>>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn worker_route<'a, A>(name: &str, a: &'a [A], rest: &'a [A], files: &'a [A]) -> Route<'a, A> {
+    let n = a.len();
+    if name@ == "pin-compiler"@ && n == 1 { Some(Invocation::Pin) }
+    else if name@ == "run-compiler-units"@ { Some(Invocation::Assignment(rest)) }
+    else if name@ == "compiler-receipts-put"@ || name@ == "generation-get"@ { Some(Invocation::Generation(a)) }
+    else if name@ == "pack-compiler-shard"@ || name@ == "measure-compiler-shards"@
+        || name@ == "publish-compiler-shards"@ { Some(Invocation::PackShard(a)) }
+    else if name@ == "pack-compiler-unit"@ { Some(Invocation::PackUnit(rest, false)) }
+    else if name@ == "publish-compiler-unit"@ { Some(Invocation::PackUnit(rest, true)) }
+    else if name@ == "restore-compiler-members"@ { Some(Invocation::RestoreMembers(rest)) }
+    else if name@ == "fetch-compiler-archive"@ { Some(Invocation::Fetch(rest)) }
+    else if name@ == "compiler-archive-inventory"@ { Some(Invocation::Inventory(rest, None, None)) }
+    else if name@ == "select-compiler-archive"@ && n == 6 {
+        Some(Invocation::Inventory(files, Some(&a[5]), None))
+    } else if name@ == "stage-compiler-archive"@ && n == 7 {
+        Some(Invocation::Inventory(files, Some(&a[5]), Some((&a[6], false))))
+    } else if name@ == "restore-compiler-archive"@ && n == 7 {
+        Some(Invocation::Inventory(files, Some(&a[5]), Some((&a[6], true))))
+    } else if name@ == "compiler-lane-layout"@ { Some(Invocation::Lane(rest)) }
+    else if name@ == "run-compiler-shard-lane"@ { Some(Invocation::Worker(rest)) }
+    else if name@ == "compiler-receipt-scopes"@ && n == 2 { Some(Invocation::Scope(&a[1])) }
+    else if name@ == "check-compiler-schedule"@ && n == 2 { Some(Invocation::ScheduleCheck(&a[1])) }
+    else if name@ == "ready-compiler-batches"@ && n == 2 { Some(Invocation::Ready(&a[1])) }
+    else { None }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == worker_route(name, a, rest, files)))]
+fn worker_command<'a, A>(name: &str, a: &'a [A], rest: &'a [A], files: &'a [A]) -> Route<'a, A> {
+    use Invocation::*;
+    if a.len() == 1 && name == "pin-compiler" {
+        Some(Pin)
+    } else if name == "run-compiler-units" {
+        Some(Assignment(rest))
+    } else if name == "compiler-receipts-put" || name == "generation-get" {
+        Some(Generation(a))
+    } else if name == "pack-compiler-shard" || name == "measure-compiler-shards" || name == "publish-compiler-shards" {
+        Some(PackShard(a))
+    } else if name == "pack-compiler-unit" || name == "publish-compiler-unit" {
+        Some(PackUnit(rest, name == "publish-compiler-unit"))
+    } else if name == "restore-compiler-members" {
+        Some(RestoreMembers(rest))
+    } else if name == "fetch-compiler-archive" {
+        Some(Fetch(rest))
+    } else if name == "compiler-archive-inventory" {
+        Some(Inventory(rest, None, None))
+    } else if a.len() == 6 && name == "select-compiler-archive" {
+        Some(Inventory(files, Some(&a[5]), None))
+    } else if a.len() == 7 && (name == "stage-compiler-archive" || name == "restore-compiler-archive") {
+        Some(Inventory(files, Some(&a[5]), Some((&a[6], name == "restore-compiler-archive"))))
+    } else if name == "compiler-lane-layout" {
+        Some(Lane(rest))
+    } else if name == "run-compiler-shard-lane" {
+        Some(Worker(rest))
+    } else if a.len() == 2 && name == "compiler-receipt-scopes" {
+        Some(Scope(&a[1]))
+    } else if a.len() == 2 && name == "check-compiler-schedule" {
+        Some(ScheduleCheck(&a[1]))
+    } else if a.len() == 2 && name == "ready-compiler-batches" {
+        Some(Ready(&a[1]))
+    } else {
+        None
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn receipt_route<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route<'a, A> {
+    let n = a.len();
+    if (n == 2 && (name@ == "plan-compiler-dispatch"@ || name@ == "recover-compiler-dispatch"@
+        || name@ == "check-compiler-release"@)) || (n == 3 && name@ == "encode-compiler-dispatch"@) {
+        Some(Invocation::Dispatch(a))
+    } else if n == 2 && name@ == "compiler-result-artifact"@ { Some(Invocation::Artifact(&a[1], None)) }
+    else if n == 3 && name@ == "compiler-result-artifact"@ { Some(Invocation::Artifact(&a[1], Some(&a[2]))) }
+    else if n == 2 && (name@ == "select-compiler-runs"@ || name@ == "resolve-compiler-dispatch"@
+        || name@ == "compiler-job-results"@) { Some(Invocation::Jobs(&a[1], &a[0])) }
+    else if n == 3 && name@ == "compose-compiler-matrix"@ { Some(Invocation::ComposeMatrix(&a[1], &a[2])) }
+    else if n == 4 && name@ == "select-compiler-matrix"@ { Some(Invocation::SelectMatrix(&a[1], &a[2], &a[3])) }
+    else if name@ == "run-compiler-shard-batch"@ { Some(Invocation::Batch(rest)) }
+    else if n == 4 && name@ == "compiler-restore-inputs"@ { Some(Invocation::CheckReceipts(&a[1], &a[3], Some(&a[2]))) }
+    else if n == 2 && name@ == "check-compiler-results"@ { Some(Invocation::Results(&a[1], false)) }
+    else if n == 2 && name@ == "check-compiler-batch"@ { Some(Invocation::Results(&a[1], true)) }
+    else if n == 3 && name@ == "check-compiler-receipts"@ { Some(Invocation::CheckReceipts(&a[1], &a[2], None)) }
+    else if name@ == "compiler-pending-shards"@ { Some(Invocation::Pending(rest)) }
+    else if n == 2 && name@ == "compiler-receipts"@ { Some(Invocation::Receipts(&a[1])) }
+    else if n == 2 && name@ == "discover-legacy-inputs"@ { Some(Invocation::Discover(&a[1])) }
+    else if n == 3 && name@ == "check-legacy-receipt"@ { Some(Invocation::LegacyReceipt(&a[1], &a[2])) }
+    else if name@ == "legacy-checkpoint-keys"@ { Some(Invocation::LegacyKeys(rest)) }
+    else if name@ == "compiler-source-keys"@ { Some(Invocation::SourceKeys(rest)) }
+    else if name@ == "compiler-source-graph"@ { Some(Invocation::Graph(rest)) }
+    else { None }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == receipt_route(name, a, rest)))]
+fn receipt_command<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route<'a, A> {
+    use Invocation::*;
+    let n = a.len();
+    if (n == 2 && (name == "plan-compiler-dispatch" || name == "recover-compiler-dispatch"
+        || name == "check-compiler-release")) || (n == 3 && name == "encode-compiler-dispatch") {
+        Some(Dispatch(a))
+    } else if (n == 2 || n == 3) && name == "compiler-result-artifact" {
+        Some(Artifact(&a[1], a.get(2)))
+    } else if n == 2 && (name == "select-compiler-runs" || name == "resolve-compiler-dispatch"
+        || name == "compiler-job-results") {
+        Some(Jobs(&a[1], &a[0]))
+    } else if n == 3 && name == "compose-compiler-matrix" {
+        Some(ComposeMatrix(&a[1], &a[2]))
+    } else if n == 4 && name == "select-compiler-matrix" {
+        Some(SelectMatrix(&a[1], &a[2], &a[3]))
+    } else if name == "run-compiler-shard-batch" {
+        Some(Batch(rest))
+    } else if n == 4 && name == "compiler-restore-inputs" {
+        Some(CheckReceipts(&a[1], &a[3], Some(&a[2])))
+    } else if n == 2 && (name == "check-compiler-results" || name == "check-compiler-batch") {
+        Some(Results(&a[1], name == "check-compiler-batch"))
+    } else if n == 3 && name == "check-compiler-receipts" {
+        Some(CheckReceipts(&a[1], &a[2], None))
+    } else if name == "compiler-pending-shards" {
+        Some(Pending(rest))
+    } else if n == 2 && name == "compiler-receipts" {
+        Some(Receipts(&a[1]))
+    } else if n == 2 && name == "discover-legacy-inputs" {
+        Some(Discover(&a[1]))
+    } else if n == 3 && name == "check-legacy-receipt" {
+        Some(LegacyReceipt(&a[1], &a[2]))
+    } else if name == "legacy-checkpoint-keys" {
+        Some(LegacyKeys(rest))
+    } else if name == "compiler-source-keys" {
+        Some(SourceKeys(rest))
+    } else if name == "compiler-source-graph" {
+        Some(Graph(rest))
+    } else {
+        None
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn plan_route<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route<'a, A> {
+    if name@ == "report-utility-workspace"@ { Some(Invocation::UtilityWorkspace(rest)) }
+    else if a.len() == 1 && name@ == "select-report-modules"@ { Some(Invocation::SelectReports) }
+    else if a.len() != 2 { None }
+    else {
+        let p = &a[1];
+        if name@ == "report-utility-inputs"@ { Some(Invocation::UtilityInputs(p)) }
+        else if name@ == "project-report-targets"@ { Some(Invocation::ReportKeys(p, false)) }
+        else if name@ == "checkout-report-targets"@ { Some(Invocation::ReportCheckout(p)) }
+        else if name@ == "report-target-scope"@ { Some(Invocation::ReportKeys(p, true)) }
+        else if name@ == "plan-module-shards"@ { Some(Invocation::Shards(p, false)) }
+        else if name@ == "schedule-compiler-units"@ { Some(Invocation::Schedule(p)) }
+        else if name@ == "recover-compiler-candidates"@ { Some(Invocation::Recover(p)) }
+        else if name@ == "publish-compiler-catalog"@ { Some(Invocation::Publish(p, false)) }
+        else if name@ == "publish-compiler-plan"@ { Some(Invocation::Publish(p, true)) }
+        else if name@ == "snapshot-compiler-workers"@ { Some(Invocation::Workers(p, false)) }
+        else if name@ == "read-compiler-workers"@ { Some(Invocation::Workers(p, true)) }
+        else if name@ == "select-compiler-inputs"@ { Some(Invocation::SelectInputs(p)) }
+        else if name@ == "select-legacy-compiler-inputs"@ { Some(Invocation::LegacyInputs(p)) }
+        else if name@ == "read-compiler-archive"@ { Some(Invocation::Archive(p)) }
+        else if name@ == "classify-compiler-imports"@ { Some(Invocation::Imports(p)) }
+        else if name@ == "recover-compiler-groups"@ { Some(Invocation::Groups(p)) }
+        else if name@ == "plan-report-shards"@ { Some(Invocation::Shards(p, true)) }
+        else if name@ == "report-publication-plan"@ { Some(Invocation::ReportPlan(p)) }
+        else if name@ == "observe-report-plan"@ { Some(Invocation::ObservePlan(p)) }
+        else if name@ == "publish-report-plan"@ { Some(Invocation::PublishPlan(p)) }
+        else { None }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == plan_route(name, a, rest)))]
+fn plan_command<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route<'a, A> {
+    use Invocation::*;
+    if name == "report-utility-workspace" {
+        return Some(UtilityWorkspace(rest));
+    }
+    if a.len() == 1 && name == "select-report-modules" {
+        return Some(SelectReports);
+    }
+    if a.len() != 2 {
+        return None;
+    }
+    let p = &a[1];
+    if name == "report-utility-inputs" { Some(UtilityInputs(p)) }
+    else if name == "project-report-targets" { Some(ReportKeys(p, false)) }
+    else if name == "checkout-report-targets" { Some(ReportCheckout(p)) }
+    else if name == "report-target-scope" { Some(ReportKeys(p, true)) }
+    else if name == "plan-module-shards" { Some(Shards(p, false)) }
+    else if name == "schedule-compiler-units" { Some(Schedule(p)) }
+    else if name == "recover-compiler-candidates" { Some(Recover(p)) }
+    else if name == "publish-compiler-catalog" { Some(Publish(p, false)) }
+    else if name == "publish-compiler-plan" { Some(Publish(p, true)) }
+    else if name == "snapshot-compiler-workers" || name == "read-compiler-workers" {
+        Some(Workers(p, name == "read-compiler-workers"))
+    } else if name == "select-compiler-inputs" { Some(SelectInputs(p)) }
+    else if name == "select-legacy-compiler-inputs" { Some(LegacyInputs(p)) }
+    else if name == "read-compiler-archive" { Some(Archive(p)) }
+    else if name == "classify-compiler-imports" { Some(Imports(p)) }
+    else if name == "recover-compiler-groups" { Some(Groups(p)) }
+    else if name == "plan-report-shards" { Some(Shards(p, true)) }
+    else if name == "report-publication-plan" { Some(ReportPlan(p)) }
+    else if name == "observe-report-plan" { Some(ObservePlan(p)) }
+    else if name == "publish-report-plan" { Some(PublishPlan(p)) }
+    else { None }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn publication_route<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route<'a, A> {
+    let n = a.len();
+    if n == 1 && name@ == "plan-report-checkout"@ { Some(Invocation::PlanReports) }
+    else if n == 1 && name@ == "module-plan"@ { Some(Invocation::ModulePlan) }
+    else if n == 1 && name@ == "module-stage"@ { Some(Invocation::Publication(publication_action::Action::Stage)) }
+    else if n == 1 && name@ == "module-promote"@ { Some(Invocation::Publication(publication_action::Action::Promote)) }
+    else if n == 1 && name@ == "compiler-coordinate-prepare"@ { Some(Invocation::Coordinate(dispatch_action::Operation::Prepare)) }
+    else if n == 1 && name@ == "compiler-coordinate"@ { Some(Invocation::Coordinate(dispatch_action::Operation::Coordinate)) }
+    else if n == 1 && name@ == "compiler-assigned"@ { Some(Invocation::Coordinate(dispatch_action::Operation::Assigned)) }
+    else if n == 1 && name@ == "plan-compiler-checkout"@ { Some(Invocation::PlanCompiler) }
+    else if name@ == "recover-module-receipts"@ { Some(Invocation::RecoverReceipts(rest)) }
+    else if name@ == "read-published-index"@ { Some(Invocation::Baseline(rest)) }
+    else if name@ == "select-published-compiler"@ { Some(Invocation::Published(rest, false)) }
+    else if name@ == "restore-published-compiler"@ { Some(Invocation::Published(rest, true)) }
+    else if name@ == "module-shard-recovery"@ { Some(Invocation::ShardRecovery(rest)) }
+    else if n == 2 && name@ == "read-published-report-pair"@ { Some(Invocation::ReportPair(&a[1])) }
+    else if n == 2 && name@ == "recover-publication-layout"@ { Some(Invocation::Layout(&a[1])) }
+    else if n == 1 && name@ == "replay-compiler-plan"@ { Some(Invocation::Replay) }
+    else if name@ == "stage-module-index"@ { Some(Invocation::Stage(rest)) }
+    else if name@ == "reuse-module-index"@ { Some(Invocation::ModuleIndex(rest, true)) }
+    else if name@ == "assemble-module-index"@ { Some(Invocation::ModuleIndex(rest, false)) }
+    else if name@ == "promote-module-index"@ { Some(Invocation::Promote(rest)) }
+    else if name@ == "module-request"@ || name@ == "module-result"@ { Some(Invocation::Module(a)) }
+    else { None }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == publication_route(name, a, rest)))]
+fn publication_command<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route<'a, A> {
+    use Invocation::*;
+    if a.len() == 1 {
+        if name == "plan-report-checkout" { return Some(PlanReports); }
+        if name == "module-plan" { return Some(ModulePlan); }
+        if name == "module-stage" { return Some(Publication(publication_action::Action::Stage)); }
+        if name == "module-promote" { return Some(Publication(publication_action::Action::Promote)); }
+        if let Some(op) = dispatch_action::operation(name) { return Some(Coordinate(op)); }
+        if name == "plan-compiler-checkout" { return Some(PlanCompiler); }
+    }
+    if name == "recover-module-receipts" { Some(RecoverReceipts(rest)) }
+    else if name == "read-published-index" { Some(Baseline(rest)) }
+    else if name == "select-published-compiler" { Some(Published(rest, false)) }
+    else if name == "restore-published-compiler" { Some(Published(rest, true)) }
+    else if name == "module-shard-recovery" { Some(ShardRecovery(rest)) }
+    else if a.len() == 2 && name == "read-published-report-pair" { Some(ReportPair(&a[1])) }
+    else if a.len() == 2 && name == "recover-publication-layout" { Some(Layout(&a[1])) }
+    else if a.len() == 1 && name == "replay-compiler-plan" { Some(Replay) }
+    else if name == "stage-module-index" { Some(Stage(rest)) }
+    else if name == "reuse-module-index" { Some(ModuleIndex(rest, true)) }
+    else if name == "assemble-module-index" { Some(ModuleIndex(rest, false)) }
+    else if name == "promote-module-index" { Some(Promote(rest)) }
+    else if name == "module-request" || name == "module-result" { Some(Module(a)) }
+    else { None }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn preparation_route<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route<'a, A> {
+    if name@ == "adopt-preparation"@ { Some(Invocation::Adopt(rest)) }
+    else if name@ == "pack-preparation"@ { Some(Invocation::Pack(rest)) }
+    else if name@ == "preparation-context"@ && a.len() == 3 { Some(Invocation::Context(&a[1], &a[2])) }
+    else if name@ == "report-index-digest"@ { Some(Invocation::ReportDigest(rest)) }
+    else if name@ == "--match-approved-producer"@ && a.len() == 3 { Some(Invocation::Approved(&a[1], &a[2])) }
+    else if name@ == "--package-lake-seed"@ { Some(Invocation::PackageSeed(rest)) }
+    else if name@ == "restore-lake-seed"@ { Some(Invocation::RestoreSeed(rest)) }
+    else if name@ == "publish-candidate-v4"@ { Some(Invocation::Custom(rest, false, true)) }
+    else if name@ == "--candidate-v4-sequence"@ { Some(Invocation::Custom(rest, true, true)) }
+    else if name@ == "publish-custom-v4"@ { Some(Invocation::Custom(rest, false, false)) }
+    else if name@ == "--custom-v4-sequence"@ { Some(Invocation::Custom(rest, true, false)) }
+    else if name@ == "public-production-preflight"@ { Some(Invocation::Preflight(rest, false)) }
+    else if name@ == "--public-preflight-policy"@ { Some(Invocation::Preflight(rest, true)) }
+    else if name@ == "publish-verified-indexed"@ { Some(Invocation::Snapshot(rest, false)) }
+    else if name@ == "--verification-write-sequence"@ { Some(Invocation::Snapshot(rest, true)) }
+    else { None }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == preparation_route(name, a, rest)))]
+fn preparation_command<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Route<'a, A> {
+    use Invocation::*;
+    if name == "adopt-preparation" { Some(Adopt(rest)) }
+    else if name == "pack-preparation" { Some(Pack(rest)) }
+    else if a.len() == 3 && name == "preparation-context" { Some(Context(&a[1], &a[2])) }
+    else if name == "report-index-digest" { Some(ReportDigest(rest)) }
+    else if a.len() == 3 && name == "--match-approved-producer" { Some(Approved(&a[1], &a[2])) }
+    else if name == "--package-lake-seed" { Some(PackageSeed(rest)) }
+    else if name == "restore-lake-seed" { Some(RestoreSeed(rest)) }
+    else if name == "publish-candidate-v4" { Some(Custom(rest, false, true)) }
+    else if name == "--candidate-v4-sequence" { Some(Custom(rest, true, true)) }
+    else if name == "publish-custom-v4" { Some(Custom(rest, false, false)) }
+    else if name == "--custom-v4-sequence" { Some(Custom(rest, true, false)) }
+    else if name == "public-production-preflight" { Some(Preflight(rest, false)) }
+    else if name == "--public-preflight-policy" { Some(Preflight(rest, true)) }
+    else if name == "publish-verified-indexed" { Some(Snapshot(rest, false)) }
+    else if name == "--verification-write-sequence" { Some(Snapshot(rest, true)) }
+    else { None }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn restore_route<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Invocation<'a, A> {
+    if name@ == "select-release-base"@ { Invocation::ReleaseBase(rest) }
+    else if name@ == "select-sparse-verification"@ { Invocation::VerificationBase(rest, true) }
+    else if name@ == "select-verification-base"@ { Invocation::VerificationBase(rest, false) }
+    else if name@ == "install-release-base"@ || name@ == "install-sparse-base"@ { Invocation::InstallSparse(rest) }
+    else if name@ == "check-sparse-marker"@ { Invocation::Marker(rest) }
+    else if name@ == "prepare-release-compiler"@ { Invocation::PrepareRelease(rest) }
+    else if name@ == "prepare-sparse-base"@ { Invocation::PrepareSparse(rest) }
+    else if name@ == "install-verification-base"@ { Invocation::InstallBase(rest) }
+    else if name@ == "cold-compiler-support"@ { Invocation::ColdSupport(rest) }
+    else if name@ == "open-release-catalog"@ { Invocation::Catalog(rest) }
+    else if name@ == "check-staged-compiler"@ { Invocation::Staged(rest) }
+    else if name@ == "checkpoint-pack"@ || name@ == "checkpoint-restore"@ { Invocation::Checkpoint(a) }
+    else if name@ == "probe-producer"@ { Invocation::Probe(rest) }
+    else { Invocation::Json(a) }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == restore_route(name, a, rest)))]
+fn restore_command<'a, A>(name: &str, a: &'a [A], rest: &'a [A]) -> Invocation<'a, A> {
+    use Invocation::*;
+    if name == "select-release-base" { ReleaseBase(rest) }
+    else if name == "select-sparse-verification" { VerificationBase(rest, true) }
+    else if name == "select-verification-base" { VerificationBase(rest, false) }
+    else if name == "install-release-base" || name == "install-sparse-base" { InstallSparse(rest) }
+    else if name == "check-sparse-marker" { Marker(rest) }
+    else if name == "prepare-release-compiler" { PrepareRelease(rest) }
+    else if name == "prepare-sparse-base" { PrepareSparse(rest) }
+    else if name == "install-verification-base" { InstallBase(rest) }
+    else if name == "cold-compiler-support" { ColdSupport(rest) }
+    else if name == "open-release-catalog" { Catalog(rest) }
+    else if name == "check-staged-compiler" { Staged(rest) }
+    else if name == "checkpoint-pack" || name == "checkpoint-restore" { Checkpoint(a) }
+    else if name == "probe-producer" { Probe(rest) }
+    else { Json(a) }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn command_for<'a, A>(name: &str, a: &'a [A], rest: &'a [A], files: &'a [A]) -> Invocation<'a, A> {
+    if let Some(cmd) = worker_route(name, a, rest, files) { cmd }
+    else if let Some(cmd) = receipt_route(name, a, rest) { cmd }
+    else if let Some(cmd) = plan_route(name, a, rest) { cmd }
+    else if let Some(cmd) = publication_route(name, a, rest) { cmd }
+    else if let Some(cmd) = preparation_route(name, a, rest) { cmd }
+    else { restore_route(name, a, rest) }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out == command_for(name, a, rest, files)))]
+fn classify<'a, A>(name: &str, a: &'a [A], rest: &'a [A], files: &'a [A]) -> Invocation<'a, A> {
+    if let Some(cmd) = worker_command(name, a, rest, files) {
+        return cmd;
+    }
+    if let Some(cmd) = receipt_command(name, a, rest) {
+        return cmd;
+    }
+    if let Some(cmd) = plan_command(name, a, rest) {
+        return cmd;
+    }
+    if let Some(cmd) = publication_command(name, a, rest) {
+        return cmd;
+    }
+    if let Some(cmd) = preparation_command(name, a, rest) {
+        return cmd;
+    }
+    restore_command(name, a, rest)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    if a.len() == 0 { out == Invocation::Json(a) }
+    else { match C::unicode(&a[0]) {
+        None => out == Invocation::Json(a),
+        Some(name) => exists|rest: &[C::Arg], files: &[C::Arg]|
+            rest@ == a@.subrange(1, a.len() as int)
+            && files@ == (if a.len() >= 5 { a@.subrange(1, 5) } else { rest@ })
+            && #[trigger] command_for(name, a, rest, files) == out,
+    } },
+))]
+fn invocation<V: CompilerRow, C: PublicationCli<V>>(a: &[C::Arg]) -> Invocation<'_, C::Arg> {
+    if a.is_empty() {
+        return Invocation::Json(a);
+    }
+    let Some(name) = C::text(&a[0]) else {
+        return Invocation::Json(a);
+    };
+    let rest = &a[1..a.len()];
+    // Inventory takes four fixed inputs before the optional request and destination.
+    let files = if a.len() >= 5 { &a[1..5] } else { rest };
+    classify(name, a, rest, files)
+}
+
+// Declining adoption is silent. Only an error emits PR_CACHE_ERROR.
+#[cfg_attr(verus_keep_ghost, verus_spec(code =>
+    requires
+        forall|value: T| accept.requires((value,)),
+        forall|error: E| report.requires((error,)),
+    ensures match result {
+        Ok(value) => exists|accepted: bool| #[trigger] accept.ensures((value,), accepted)
+            && code == (if accepted { 0u8 } else { 2u8 }),
+        Err(error) => code == 2 && report.ensures((error,), ()),
+    },
+))]
+fn finish_preparation<T, E, A: FnOnce(T) -> bool, F: FnOnce(E)>(
+    result: std::result::Result<T, E>,
+    accept: A,
+    report: F,
+) -> u8 {
+    match result {
+        Ok(value) => if accept(value) { 0 } else { 2 },
+        Err(error) => {
+            report(error);
+            2
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(code =>
+    requires forall|error: E| report.requires((error,)),
+    ensures match result {
+        Ok(status) => code == status,
+        Err(error) => code == 1 && report.ensures((error,), ()),
+    },
+))]
+fn finish_probe<E, F: FnOnce(E)>(result: std::result::Result<u8, E>, report: F) -> u8 {
+    match result {
+        Ok(status) => status,
+        Err(error) => {
+            report(error);
+            1
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(code => ensures
+    code == if requested@ == observed@ && requested@.len() == 40
+        && (forall|i: int| 0 <= i < requested@.len() ==>
+            (48 <= (#[trigger] requested@[i]) <= 57 || 97 <= requested@[i] <= 102))
+        { 0u8 } else { 1u8 },
+))]
+fn approval_exit(requested: &[u8], observed: &[u8]) -> u8 {
+    if policy::approved_producer(requested, observed) { 0 } else { 1 }
+}
+
 #[cfg(not(verus_keep_ghost))]
+// verus-boundary cb75f4bcbe0159ba9993e52e443861fb94104fc0129e8ca64052fcde80b6baa4 Forward each typed invocation to its native handler and bind OS paths, standard streams and ExitCode.
+fn invoke(command: Invocation<'_, OsString>) -> ExitCode {
+    use Invocation::*;
+    match command {
+        Pin => compiler_pin::runtime::run(),
+        Assignment(args) => assigned_units::runtime::assignment_command(args),
+        Generation(args) => module_promotion::checkpoint_sdk::runtime::generation_command(args),
+        PackShard(args) => module_promotion::runtime::pack_shard_command(args),
+        PackUnit(args, publish) => module_promotion::runtime::pack_unit_command(args, publish),
+        RestoreMembers(args) => module_promotion::runtime::restore_command(args),
+        Fetch(args) => module_promotion::runtime::fetch_command(args),
+        Inventory(files, request, destination) => {
+            module_promotion::runtime::inventory_command(files, request, destination)
+        }
+        Lane(args) => compiler_pending::runtime::lane_command(args),
+        Worker(args) => compiler_pending::runtime::worker_command(args),
+        Scope(path) => compiler_pending::runtime::scope_command(path),
+        ScheduleCheck(path) => compiler_pending::runtime::schedule_command(path),
+        Ready(path) => compiler_ready::runtime::run(path),
+        Dispatch(args) => compiler_dispatch::runtime::run(args),
+        Artifact(path, extra) => compiler_jobs::runtime::artifact_command(
+            path, extra.map(OsString::as_os_str),
+        ),
+        Jobs(path, verb) => compiler_jobs::runtime::run(path, verb),
+        ComposeMatrix(plan, output) => compiler_matrix::runtime::build(plan, output),
+        SelectMatrix(plan, matrix, selection) => compiler_matrix::runtime::run(plan, matrix, selection),
+        Batch(args) => compiler_pending::runtime::batch_command(args),
+        CheckReceipts(path, receipts, assignment) => compiler_receipts::runtime::check_command(
+            path, receipts, assignment.map(OsString::as_os_str),
+        ),
+        Results(path, batch) => compiler_receipts::runtime::results_command(path, batch),
+        Pending(args) => compiler_pending::runtime::run(args),
+        Receipts(path) => module_promotion::runtime::receipt_command(path),
+        Discover(path) => legacy_discovery::runtime::run(path),
+        LegacyReceipt(descriptor, payload) => legacy_receipt::runtime::run(descriptor, payload),
+        LegacyKeys(args) => legacy_keys::runtime::run(args),
+        SourceKeys(args) => compiler_keys::runtime::run(args),
+        Graph(args) => source_graph::runtime::run(args),
+        UtilityInputs(path) => utility_inputs::runtime::run(path),
+        UtilityWorkspace(args) => utility_workspace::runtime::run(args),
+        SelectReports => report_selection::runtime::run(),
+        ReportKeys(path, scope) => compiler_keys::runtime::report(path, scope),
+        ReportCheckout(path) => compiler_keys::runtime::checkout(path),
+        Shards(path, report) => shard_plan::runtime::run(path, report),
+        Schedule(path) => compiler_schedule::runtime::run(path),
+        Recover(path) => compiler_recovery::runtime::run(path),
+        Publish(path, plan) => compiler_writer::runtime::run(path, plan),
+        Workers(path, read) => compiler_workers::runtime::run(path, read),
+        SelectInputs(path) => compiler_selection::runtime::run(path),
+        LegacyInputs(path) => compiler_legacy::runtime::run(path),
+        Archive(path) => compiler_archive::runtime::run(path),
+        Imports(path) => compiler_imports::runtime::run(path),
+        Groups(path) => compiler_layout::runtime::run(path),
+        ReportPlan(path) => report_matrix::runtime::run(path),
+        ObservePlan(path) => report_matrix::runtime::observe(path),
+        PublishPlan(path) => report_matrix::runtime::publish(path),
+        PlanReports => report_matrix::runtime::job(),
+        ModulePlan => compiler_checkout::runtime::plan_action(),
+        Publication(action) => publication_action::runtime::job(action),
+        Coordinate(op) => dispatch_action::runtime::job(op),
+        PlanCompiler => compiler_checkout::runtime::job(),
+        RecoverReceipts(args) => module_promotion::runtime::recover(args),
+        Baseline(args) => module_promotion::runtime::read_baseline(args),
+        Published(args, restore) => module_promotion::runtime::select_published(args, restore),
+        ShardRecovery(args) => module_shard::runtime::run(args),
+        ReportPair(path) => module_promotion::runtime::read_report_pair(path),
+        Layout(path) => module_promotion::runtime::recover_layout(path),
+        Replay => module_promotion::runtime::replay_compiler_plan(),
+        Stage(args) => module_promotion::runtime::stage(args),
+        ModuleIndex(args, reuse) => staged_compiler::runtime::module_index(args, reuse),
+        Promote(args) => module_promotion::runtime::run(args),
+        Module(args) => module_publication::runtime::run(args),
+        Adopt(args) => ExitCode::from(finish_preparation(
+            preparation_adopt::runtime::run(args),
+            |adopted| adopted,
+            |error| eprintln!("PR_CACHE_ERROR {error}"),
+        )),
+        Pack(args) => ExitCode::from(finish_preparation(
+            preparation_pack::runtime::run(args),
+            |()| true,
+            |error| eprintln!("PR_CACHE_ERROR {error}"),
+        )),
+        Context(root, mode) => ExitCode::from(finish_preparation(
+            pr_preparation::runtime::context(Path::new(root), mode),
+            |record| {
+                println!("{record}");
+                true
+            },
+            |error| eprintln!("PR_CACHE_ERROR {error}"),
+        )),
+        ReportDigest(args) => staged_compiler::runtime::report_index_digest(args),
+        Approved(requested, observed) => ExitCode::from(approval_exit(
+            requested.as_encoded_bytes(), observed.as_encoded_bytes(),
+        )),
+        PackageSeed(args) => ExitCode::from(compiler_workers::finish(
+            lake_seed::runtime::package(args),
+            |()| (),
+            |error| eprintln!("Lake seed packaging: {error}"),
+        )),
+        RestoreSeed(args) => lake_seed::runtime::run(args),
+        Custom(args, sequence, candidate) => custom_v4::runtime::run(args, sequence, candidate),
+        Preflight(args, policy) => public_preflight::runtime::run(args, policy),
+        Snapshot(args, sequence) => write_snapshot::runtime::run(args, sequence),
+        ReleaseBase(args) => sparse_base::select_packaged(args),
+        VerificationBase(args, sparse) => sparse_base::main(args, sparse),
+        InstallSparse(args) => sparse_base::install_sparse(args),
+        Marker(args) => sparse_base::check_marker(args),
+        PrepareRelease(args) => sparse_base::prepare_release(args),
+        PrepareSparse(args) => sparse_base::prepare_sparse(args),
+        InstallBase(args) => sparse_base::install(args),
+        ColdSupport(args) => cold_support::runtime::run(args),
+        Catalog(args) => release_catalog::runtime::run(args),
+        Staged(args) => staged_compiler::runtime::run(args),
+        Checkpoint(args) => checkpoint::runtime::run(args),
+        Probe(args) => ExitCode::from(finish_probe(
+            probe_producer(&mut NativeProbe, args),
+            |error| eprintln!("{error}"),
+        )),
+        Json(args) => ExitCode::from(finish_publication(
+            run(&mut PublicationFiles, args),
+            |value| println!("{value}"),
+            |reason| eprintln!("{reason}"),
+            |error| eprintln!("{error}"),
+        )),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 65986c798a8ff1ee894513ec031d1b949c93fa541628b35e1ada4421ee84d9a0 Read the OS argument vector without argv[0] and pass the verified invocation to the native adapter.
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if matches!(args.as_slice(), [cmd] if cmd == "pin-compiler") {
-        return compiler_pin::runtime::run();
-    }
-    if matches!(args.first(), Some(cmd) if cmd=="run-compiler-units") {
-        return assigned_units::runtime::assignment_command(&args[1..]);
-    }
-    if matches!(args.first(), Some(cmd) if cmd=="compiler-receipts-put" || cmd=="generation-get") {
-        return module_promotion::checkpoint_sdk::runtime::generation_command(&args);
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="pack-compiler-shard" || cmd=="measure-compiler-shards" || cmd=="publish-compiler-shards")
-    {
-        return module_promotion::runtime::pack_shard_command(&args);
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="pack-compiler-unit" || cmd=="publish-compiler-unit")
-    {
-        return module_promotion::runtime::pack_unit_command(
-            &args[1..],
-            args[0] == "publish-compiler-unit",
-        );
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="restore-compiler-members") {
-        return module_promotion::runtime::restore_command(&args[1..]);
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="fetch-compiler-archive") {
-        return module_promotion::runtime::fetch_command(&args[1..]);
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="compiler-archive-inventory") {
-        return module_promotion::runtime::inventory_command(&args[1..], None, None);
-    }
-    if matches!(args.as_slice(),[cmd,_,_,_,_,_] if cmd=="select-compiler-archive") {
-        return module_promotion::runtime::inventory_command(&args[1..5], Some(&args[5]), None);
-    }
-    if matches!(args.as_slice(),[cmd,_,_,_,_,_,_] if cmd=="stage-compiler-archive" || cmd=="restore-compiler-archive")
-    {
-        return module_promotion::runtime::inventory_command(
-            &args[1..5],
-            Some(&args[5]),
-            Some((&args[6], args[0] == "restore-compiler-archive")),
-        );
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="compiler-lane-layout") {
-        return compiler_pending::runtime::lane_command(&args[1..]);
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="run-compiler-shard-lane") {
-        return compiler_pending::runtime::worker_command(&args[1..]);
-    }
-    if matches!(args.as_slice(),[cmd,_] if cmd=="compiler-receipt-scopes") {
-        return compiler_pending::runtime::scope_command(&args[1]);
-    }
-    if matches!(args.as_slice(),[cmd,_] if cmd=="check-compiler-schedule") {
-        return compiler_pending::runtime::schedule_command(&args[1]);
-    }
-    if matches!(args.as_slice(),[cmd,_] if cmd=="ready-compiler-batches") {
-        return compiler_ready::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd,_] if cmd=="plan-compiler-dispatch" || cmd=="recover-compiler-dispatch" || cmd=="check-compiler-release")
-        || matches!(args.as_slice(), [cmd,_,_] if cmd=="encode-compiler-dispatch")
-    {
-        return compiler_dispatch::runtime::run(&args);
-    }
-    if matches!(args.as_slice(), [cmd,_] | [cmd,_,_] if cmd=="compiler-result-artifact") {
-        return compiler_jobs::runtime::artifact_command(
-            &args[1],
-            args.get(2).map(|arg| arg.as_os_str()),
-        );
-    }
-    if matches!(args.as_slice(),[cmd,_] if cmd=="select-compiler-runs" || cmd=="resolve-compiler-dispatch" || cmd=="compiler-job-results")
-    {
-        return compiler_jobs::runtime::run(&args[1], &args[0]);
-    }
-    if matches!(args.as_slice(),[cmd,_,_] if cmd=="compose-compiler-matrix") {
-        return compiler_matrix::runtime::build(&args[1], &args[2]);
-    }
-    if matches!(args.as_slice(),[cmd,_,_,_] if cmd=="select-compiler-matrix") {
-        return compiler_matrix::runtime::run(&args[1], &args[2], &args[3]);
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="run-compiler-shard-batch") {
-        return compiler_pending::runtime::batch_command(&args[1..]);
-    }
-    if matches!(args.as_slice(),[cmd,_,_,_] if cmd=="compiler-restore-inputs") {
-        return compiler_receipts::runtime::check_command(&args[1], &args[3], Some(&args[2]));
-    }
-    if matches!(args.as_slice(),[cmd,_] if cmd=="check-compiler-results" || cmd=="check-compiler-batch")
-    {
-        return compiler_receipts::runtime::results_command(
-            &args[1],
-            args[0] == "check-compiler-batch",
-        );
-    }
-    if matches!(args.as_slice(),[cmd,_,_] if cmd=="check-compiler-receipts") {
-        return compiler_receipts::runtime::check_command(&args[1], &args[2], None);
-    }
-    if matches!(args.first(),Some(cmd) if cmd=="compiler-pending-shards") {
-        return compiler_pending::runtime::run(&args[1..]);
-    }
-    if matches!(args.as_slice(),[cmd,_] if cmd=="compiler-receipts") {
-        return module_promotion::runtime::receipt_command(&args[1]);
-    }
-    if matches!(args.as_slice(),[cmd,_] if cmd=="discover-legacy-inputs") {
-        return legacy_discovery::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(),[cmd,_,_] if cmd=="check-legacy-receipt") {
-        return legacy_receipt::runtime::run(&args[1], &args[2]);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "legacy-checkpoint-keys")
-    {
-        return legacy_keys::runtime::run(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|command| command == "compiler-source-keys")
-    {
-        return compiler_keys::runtime::run(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|command| command == "compiler-source-graph")
-    {
-        return source_graph::runtime::run(&args[1..]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "report-utility-inputs") {
-        return utility_inputs::runtime::run(&args[1]);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "report-utility-workspace")
-    {
-        return utility_workspace::runtime::run(&args[1..]);
-    }
-    if matches!(args.as_slice(), [cmd] if cmd == "select-report-modules") {
-        return report_selection::runtime::run();
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "project-report-targets") {
-        return compiler_keys::runtime::report(&args[1], false);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "checkout-report-targets") {
-        return compiler_keys::runtime::checkout(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "report-target-scope") {
-        return compiler_keys::runtime::report(&args[1], true);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "plan-module-shards") {
-        return shard_plan::runtime::run(&args[1], false);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "schedule-compiler-units") {
-        return compiler_schedule::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "recover-compiler-candidates") {
-        return compiler_recovery::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "publish-compiler-catalog") {
-        return compiler_writer::runtime::run(&args[1], false);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "publish-compiler-plan") {
-        return compiler_writer::runtime::run(&args[1], true);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "snapshot-compiler-workers" || cmd=="read-compiler-workers")
-    {
-        return compiler_workers::runtime::run(&args[1], args[0] == "read-compiler-workers");
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "select-compiler-inputs") {
-        return compiler_selection::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "select-legacy-compiler-inputs") {
-        return compiler_legacy::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "read-compiler-archive") {
-        return compiler_archive::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "classify-compiler-imports") {
-        return compiler_imports::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "recover-compiler-groups") {
-        return compiler_layout::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "plan-report-shards") {
-        return shard_plan::runtime::run(&args[1], true);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "report-publication-plan") {
-        return report_matrix::runtime::run(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "observe-report-plan") {
-        return report_matrix::runtime::observe(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd, _] if cmd == "publish-report-plan") {
-        return report_matrix::runtime::publish(&args[1]);
-    }
-    if matches!(args.as_slice(), [cmd] if cmd == "plan-report-checkout") {
-        return report_matrix::runtime::job();
-    }
-    if matches!(args.as_slice(), [cmd] if cmd == "module-plan") {
-        return compiler_checkout::runtime::plan_action();
-    }
-    if let [cmd] = args.as_slice() {
-        if cmd == "module-stage" {
-            return publication_action::runtime::job(publication_action::Action::Stage);
-        }
-        if cmd == "module-promote" {
-            return publication_action::runtime::job(publication_action::Action::Promote);
-        }
-        if let Some(operation) = cmd.to_str().and_then(dispatch_action::operation) {
-            return dispatch_action::runtime::job(operation);
-        }
-    }
-    if matches!(args.as_slice(), [cmd] if cmd == "plan-compiler-checkout") {
-        return compiler_checkout::runtime::job();
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "recover-module-receipts")
-    {
-        return module_promotion::runtime::recover(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|command| command == "read-published-index")
-    {
-        return module_promotion::runtime::read_baseline(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "select-published-compiler")
-    {
-        return module_promotion::runtime::select_published(&args[1..], false);
-    }
-    if args
-        .first()
-        .is_some_and(|cmd| cmd == "restore-published-compiler")
-    {
-        return module_promotion::runtime::select_published(&args[1..], true);
-    }
-    if args.first().is_some_and(|cmd| cmd == "module-shard-recovery") {
-        return module_shard::runtime::run(&args[1..]);
-    }
-    if matches!(args.as_slice(),[arg, _] if arg=="read-published-report-pair") {
-        return module_promotion::runtime::read_report_pair(&args[1]);
-    }
-    if matches!(args.as_slice(),[arg, _] if arg == "recover-publication-layout") {
-        return module_promotion::runtime::recover_layout(&args[1]);
-    }
-    if matches!(args.as_slice(),[arg] if arg == "replay-compiler-plan") {
-        return module_promotion::runtime::replay_compiler_plan();
-    }
-    if args.first().is_some_and(|arg| arg == "stage-module-index") {
-        return module_promotion::runtime::stage(&args[1..]);
-    }
-    if args.first().is_some_and(|arg| arg == "reuse-module-index") {
-        return staged_compiler::runtime::module_index(&args[1..], true);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "assemble-module-index")
-    {
-        return staged_compiler::runtime::module_index(&args[1..], false);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "promote-module-index")
-    {
-        return module_promotion::runtime::run(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "module-request" || arg == "module-result")
-    {
-        return module_publication::runtime::run(&args);
-    }
-    if args.first().is_some_and(|arg| arg == "adopt-preparation") {
-        return match preparation_adopt::runtime::run(&args[1..]) {
-            Ok(true) => ExitCode::SUCCESS,
-            Ok(false) => ExitCode::from(2),
-            Err(error) => {
-                eprintln!("PR_CACHE_ERROR {error}");
-                ExitCode::from(2)
-            }
-        };
-    }
-    if args.first().is_some_and(|arg| arg == "pack-preparation") {
-        return match preparation_pack::runtime::run(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("PR_CACHE_ERROR {error}");
-                ExitCode::from(2)
-            }
-        };
-    }
-    if let [command, root, mode] = args.as_slice() {
-        if command == "preparation-context" {
-            return match pr_preparation::runtime::context(Path::new(root), mode) {
-                Ok(record) => {
-                    println!("{record}");
-                    ExitCode::SUCCESS
-                }
-                Err(error) => {
-                    eprintln!("PR_CACHE_ERROR {error}");
-                    ExitCode::from(2)
-                }
-            };
-        }
-    }
-    if args.first().is_some_and(|arg| arg == "report-index-digest") {
-        return staged_compiler::runtime::report_index_digest(&args[1..]);
-    }
-    if let [op, requested, observed] = args.as_slice() {
-        if op == "--match-approved-producer" {
-            return if publication_policy::approved_producer(
-                requested.as_encoded_bytes(),
-                observed.as_encoded_bytes(),
-            ) {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            };
-        }
-    }
-    if args.first().is_some_and(|arg| arg == "--package-lake-seed") {
-        return match lake_seed::runtime::package(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("Lake seed packaging: {error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    if args.first().is_some_and(|arg| arg == "restore-lake-seed") {
-        return lake_seed::runtime::run(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "publish-candidate-v4")
-    {
-        return custom_v4::runtime::run(&args[1..], false, true);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "--candidate-v4-sequence")
-    {
-        return custom_v4::runtime::run(&args[1..], true, true);
-    }
-    if args.first().is_some_and(|arg| arg == "publish-custom-v4") {
-        return custom_v4::runtime::run(&args[1..], false, false);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "--custom-v4-sequence")
-    {
-        return custom_v4::runtime::run(&args[1..], true, false);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "public-production-preflight")
-    {
-        return public_preflight::runtime::run(&args[1..], false);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "--public-preflight-policy")
-    {
-        return public_preflight::runtime::run(&args[1..], true);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "publish-verified-indexed")
-    {
-        return write_snapshot::runtime::run(&args[1..], false);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "--verification-write-sequence")
-    {
-        return write_snapshot::runtime::run(&args[1..], true);
-    }
-    if args.first().is_some_and(|arg| arg == "select-release-base") {
-        return sparse_base::select_packaged(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "select-sparse-verification")
-    {
-        return sparse_base::main(&args[1..], true);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "select-verification-base")
-    {
-        return sparse_base::main(&args[1..], false);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "install-release-base" || arg == "install-sparse-base")
-    {
-        return sparse_base::install_sparse(&args[1..]);
-    }
-    if args.first().is_some_and(|arg| arg == "check-sparse-marker") {
-        return sparse_base::check_marker(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "prepare-release-compiler")
-    {
-        return sparse_base::prepare_release(&args[1..]);
-    }
-    if args.first().is_some_and(|arg| arg == "prepare-sparse-base") {
-        return sparse_base::prepare_sparse(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "install-verification-base")
-    {
-        return sparse_base::install(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "cold-compiler-support")
-    {
-        return cold_support::runtime::run(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "open-release-catalog")
-    {
-        return release_catalog::runtime::run(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "check-staged-compiler")
-    {
-        return staged_compiler::runtime::run(&args[1..]);
-    }
-    if args
-        .first()
-        .is_some_and(|arg| arg == "checkpoint-pack" || arg == "checkpoint-restore")
-    {
-        return checkpoint::runtime::run(&args);
-    }
-    if args.first().is_some_and(|arg| arg == "probe-producer") {
-        return probe_producer(&mut NativeProbe, &args[1..])
-            .map(ExitCode::from)
-            .unwrap_or_else(|error| {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            });
-    }
-    ExitCode::from(finish_publication(
-        run(&mut PublicationFiles, &args),
-        |value| println!("{value}"),
-        |reason| eprintln!("{reason}"),
-        |error| eprintln!("{error}"),
-    ))
+    invoke(invocation::<Value, PublicationFiles>(&args))
 }
 
 #[cfg(test)]
@@ -3050,6 +3273,153 @@ mod tests {
 
     const REV: &str = "0123456789abcdef0123456789abcdef01234567";
     const TAG: &[u8] = b"lean-modules-0123456789abcdef0123456789abcdef01234567";
+
+    fn routed(args: &[OsString]) -> Invocation<'_, OsString> {
+        invocation::<Value, PublicationFiles>(args)
+    }
+
+    #[test]
+    fn archive_routes_keep_four_files_separate_from_request_and_destination() {
+        use Invocation::*;
+        let mut args = ["select-compiler-archive", "plan", "receipts", "owner", "archive",
+            "request", "destination"].map(OsString::from);
+        assert!(matches!(routed(&args[..6]), Inventory(files, Some(r), None)
+            if files == &args[1..5] && r == "request"));
+        assert!(matches!(routed(&args), Json(all) if all == args));
+        for (verb, restore) in [("stage-compiler-archive", false), ("restore-compiler-archive", true)] {
+            args[0] = verb.into();
+            assert!(matches!(routed(&args), Inventory(files, Some(r), Some((d, flag)))
+                if files == &args[1..5] && r == "request" && d == "destination" && flag == restore));
+            assert!(matches!(routed(&args[..6]), Json(all) if all == &args[..6]));
+        }
+        args[0] = "compiler-archive-inventory".into();
+        assert!(matches!(routed(&args), Inventory(files, None, None) if files == &args[1..]));
+        args[0] = "publish-compiler-unit".into();
+        assert!(matches!(routed(&args), PackUnit(files, true) if files == &args[1..]));
+        args[0] = "measure-compiler-shards".into();
+        assert!(matches!(routed(&args), PackShard(all) if all == args));
+    }
+
+    #[test]
+    fn receipt_routes_preserve_assignment_order_and_dispatch_arity() {
+        use Invocation::*;
+        let args = ["compiler-restore-inputs", "plan", "assignment", "receipts"].map(OsString::from);
+        assert!(matches!(routed(&args), CheckReceipts(p, r, Some(a))
+            if p == "plan" && r == "receipts" && a == "assignment"));
+        let args = ["check-compiler-receipts", "plan", "receipts"].map(OsString::from);
+        assert!(matches!(routed(&args), CheckReceipts(p, r, None) if p == "plan" && r == "receipts"));
+        let args = ["encode-compiler-dispatch", "plan", "output"].map(OsString::from);
+        assert!(matches!(routed(&args), Dispatch(all) if all == args));
+        assert!(matches!(routed(&args[..2]), Json(all) if all == &args[..2]));
+        let args = ["compiler-result-artifact", "file", "archive"].map(OsString::from);
+        assert!(matches!(routed(&args[..2]), Artifact(p, None) if p == "file"));
+        assert!(matches!(routed(&args), Artifact(p, Some(a)) if p == "file" && a == "archive"));
+        let args = ["compiler-job-results", "input"].map(OsString::from);
+        assert!(matches!(routed(&args), Jobs(p, cmd) if p == "input" && cmd == "compiler-job-results"));
+    }
+
+    #[test]
+    fn plans_distinguish_selection_report_scope_and_publication_modes() {
+        use Invocation::*;
+        let mut args = ["select-compiler-inputs", "data", "extra"].map(OsString::from);
+        assert!(matches!(routed(&args[..2]), SelectInputs(path) if path == "data"));
+        assert!(matches!(routed(&args), Json(all) if all == args));
+        args[0] = "select-legacy-compiler-inputs".into();
+        assert!(matches!(routed(&args[..2]), LegacyInputs(path) if path == "data"));
+        for (verb, plan) in [("publish-compiler-plan", true), ("publish-compiler-catalog", false)] {
+            args[0] = verb.into();
+            assert!(matches!(routed(&args[..2]), Publish(p, b) if p == "data" && b == plan));
+        }
+        for (verb, scope) in [("project-report-targets", false), ("report-target-scope", true)] {
+            args[0] = verb.into();
+            assert!(matches!(routed(&args[..2]), ReportKeys(p, b) if p == "data" && b == scope));
+        }
+        args[0] = "recover-compiler-groups".into();
+        assert!(matches!(routed(&args[..2]), Groups(path) if path == "data"));
+    }
+
+    #[test]
+    fn publication_jobs_require_a_single_verb_and_preserve_index_modes() {
+        use Invocation::*;
+        use dispatch_action::Operation;
+        use publication_action::Action;
+        let mut args = ["module-stage", "extra"].map(OsString::from);
+        assert!(matches!(routed(&args[..1]), Publication(Action::Stage)));
+        assert!(matches!(routed(&args), Json(_)));
+        args[0] = "module-promote".into();
+        assert!(matches!(routed(&args[..1]), Publication(Action::Promote)));
+        args[0] = "compiler-coordinate-prepare".into();
+        assert!(matches!(routed(&args[..1]), Coordinate(Operation::Prepare)));
+        args[0] = "compiler-coordinate".into();
+        assert!(matches!(routed(&args[..1]), Coordinate(Operation::Coordinate)));
+        assert!(matches!(routed(&args), Json(_)));
+        args[0] = "compiler-assigned".into();
+        assert!(matches!(routed(&args[..1]), Coordinate(Operation::Assigned)));
+        for (verb, reuse) in [("reuse-module-index", true), ("assemble-module-index", false)] {
+            args[0] = verb.into();
+            assert!(matches!(routed(&args), ModuleIndex(input, flag)
+                if input == &args[1..] && flag == reuse));
+        }
+        args[0] = "module-result".into();
+        assert!(matches!(routed(&args), Module(all) if all == args));
+    }
+
+    #[test]
+    fn preparation_keeps_candidate_and_sequence_independent() {
+        use Invocation::*;
+        for (verb, seq, candidate) in [
+            ("publish-candidate-v4", false, true),
+            ("--candidate-v4-sequence", true, true),
+            ("publish-custom-v4", false, false),
+            ("--custom-v4-sequence", true, false),
+        ] {
+            let args = [verb, "input"].map(OsString::from);
+            assert!(matches!(routed(&args), Custom(input, s, c)
+                if input == &args[1..] && s == seq && c == candidate));
+        }
+        let args = ["preparation-context", "root", "mode"].map(OsString::from);
+        assert!(matches!(routed(&args), Context(root, mode) if root == "root" && mode == "mode"));
+        assert!(matches!(routed(&args[..2]), Json(_)));
+        let args = ["--verification-write-sequence", "input"].map(OsString::from);
+        assert!(matches!(routed(&args), Snapshot(input, true) if input == &args[1..]));
+    }
+
+    #[test]
+    fn restore_and_fallback_preserve_raw_arguments_and_checkpoint_verb() {
+        use Invocation::*;
+        use std::os::unix::ffi::OsStringExt;
+        let raw = OsString::from_vec(vec![b'x', 0xff]);
+        let mut args = [OsString::from("select-sparse-verification"), raw.clone()];
+        assert!(matches!(routed(&args), VerificationBase([p], true) if p == &raw));
+        args[0] = "select-verification-base".into();
+        assert!(matches!(routed(&args), VerificationBase([p], false) if p == &raw));
+        args[0] = "checkpoint-restore".into();
+        assert!(matches!(routed(&args), Checkpoint(all) if all == args));
+        args[0] = "probe-producer".into();
+        assert!(matches!(routed(&args), Probe([p]) if p == &raw));
+        for verb in [raw, "checkout".into(), "pin-compiler".into(), "unknown".into()] {
+            args[0] = verb;
+            assert!(matches!(routed(&args), Json(all) if all == args));
+        }
+        assert!(matches!(routed(&[]), Json([])));
+    }
+
+    #[test]
+    fn command_exits_distinguish_silent_decline_errors_and_probe_status() {
+        let mut errors = Vec::new();
+        for (adopted, code) in [(false, 2), (true, 0)] {
+            assert_eq!(finish_preparation(Ok(adopted), |v| v, |e| errors.push(e)), code);
+        }
+        assert!(errors.is_empty());
+        assert_eq!(finish_preparation(Err("bad input"), |(): ()| panic!(), |e| errors.push(e)), 2);
+        assert_eq!(finish_probe(Ok(2), |e| errors.push(e)), 2);
+        assert_eq!(finish_probe(Ok(0), |e| errors.push(e)), 0);
+        assert_eq!(finish_probe(Err("io"), |e| errors.push(e)), 1);
+        assert_eq!(errors, ["bad input", "io"]);
+        assert_eq!(approval_exit(REV.as_bytes(), REV.as_bytes()), 0);
+        assert_eq!(approval_exit(REV.as_bytes(), &[b'0'; 40]), 1);
+        assert_eq!(approval_exit(&[b'A'; 40], &[b'A'; 40]), 1);
+    }
 
     fn published(kind: &str, assets: Value) -> ReleaseRequest<Value> {
         let suffix = if kind == "report" { "-report" } else { "" };
