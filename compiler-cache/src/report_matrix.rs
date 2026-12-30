@@ -45,6 +45,22 @@ use vstd::string::StringSliceAdditionalSpecFns;
 verus! {
 type Text=Seq<char>;
 trait ReportValue:Sized {
+    spec fn table(rows:&Self::Rows)->Table<Self>;
+    spec fn remaining(it:&Targets<'_>)->Pairs<Self>;
+    spec fn array(&self)->Option<Seq<Self>>;
+    spec fn pair(key:Text,v:Self)->Self;
+    fn list(&self)->(v:Option<&[Self]>) ensures match v{
+        None=>self.array().is_none(),Some(xs)=>self.array()==Some(xs@),
+    };
+    fn key_pair(key:&str,v:&Self)->(r:Self) ensures r==Self::pair(key@,*v);
+    fn iter(rows:&Self::Rows)->(it:Targets<'_>) ensures
+        Self::keys(rows).no_duplicates(),Self::keys(rows).to_set()==Self::table(rows).dom(),
+        Self::remaining(&it)==pairs(Self::table(rows),Self::keys(rows));
+    fn next<'a>(it:&mut Targets<'a>)->(r:Option<(&'a String,&'a Self)>) ensures match r{
+        None=>Self::remaining(old(it)).len()==0,
+        Some((k,v))=>Self::remaining(old(it)).len()>0 && Self::remaining(old(it))[0]==(k@,*v)
+            && Self::remaining(final(it))==Self::remaining(old(it)).drop_first(),
+    };
     type Fault;
     type Fields;
     spec fn error(msg:Text)->Self::Fault;
@@ -94,6 +110,10 @@ spec fn accepted<V:ReportValue>(row:&V,shard:&V,confirmed:bool,partial:bool)->bo
 }
 #[cfg(not(verus_keep_ghost))]
 trait ReportValue: Sized {
+    fn list(&self) -> Option<&[Self]>;
+    fn key_pair(key: &str, v: &Self) -> Self;
+    fn iter(rows: &Self::Rows) -> Targets<'_>;
+    fn next<'a>(it: &mut Targets<'a>) -> Option<(&'a String, &'a Self)>;
     type Fault;
     type Fields;
     fn failure(msg: &'static str) -> Self::Fault;
@@ -238,6 +258,57 @@ fn begin<V: ReportValue>(
     Ok((version, finished, resumed))
 }
 
+const BAD_TARGET: &str = "report keys are required for every target";
+#[cfg(not(verus_keep_ghost))]
+type Targets<'a> = std::collections::btree_map::Iter<'a, String, serde_json::Value>;
+#[cfg(verus_keep_ghost)]
+verus! {
+struct Targets<'a>{row:Ghost<&'a String>}
+type Table<V>=Map<Text,V>;
+type Pairs<V>=Seq<(Text,V)>;
+spec fn pairs<V>(rows:Table<V>,keys:Seq<Text>)->Pairs<V>{
+    keys.map(|i:int,key:Text|(key,rows[key]))
+}
+spec fn collected<V:ReportValue>(xs:Pairs<V>,prefix:Seq<V>)->Check<V,Seq<V>>
+    decreases xs.len()
+{
+    if xs.len()==0 {Ok(prefix)}
+    else{
+        let (name,row)=xs[0];
+        let key=row.at("key"@);
+        if row.at("report_inputs"@).array().is_none() || key.as_name().is_none(){
+            Err(V::error(BAD_TARGET@))
+        }else{
+            collected::<V>(xs.drop_first(),prefix.push(V::pair(name,*key)))
+        }
+    }
+}
+spec fn ordered<V:ReportValue>(targets:&V::Rows)->Check<V,Seq<V>>{
+    collected::<V>(pairs(V::table(targets),V::keys(targets)),Seq::empty())
+}
+spec fn input_view<V:ReportValue>(r:Check<V,Vec<V>>)->Check<V,Seq<V>>{
+    match r{Err(e)=>Err(e),Ok(v)=>Ok(v@)}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures input_view::<V>(r)==ordered::<V>(targets)))]
+fn report_keys<V: ReportValue>(targets: &V::Rows) -> Check<V, Vec<V>> {
+    let mut inputs = Vec::new();
+    let mut it = V::iter(targets);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant ordered::<V>(targets)==collected::<V>(V::remaining(&it),inputs@),
+        decreases V::remaining(&it).len(),
+    ))]
+    loop {
+        let Some((name, row)) = V::next(&mut it) else {
+            return Ok(inputs);
+        };
+        if row.field("report_inputs").list().is_none() || row.field("key").text().is_none() {
+            return Err(V::failure(BAD_TARGET));
+        }
+        inputs.push(V::key_pair(name.as_str(), row.field("key")));
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -270,6 +341,22 @@ pub mod runtime {
     }
 
     impl ReportValue for Value {
+        // verus-boundary ce70ca97b46eb639dbd33a22b57f42b9da99b1e64733597348be4c035dbb5d62 Borrow the serde_json array in its existing order.
+        fn list(&self) -> Option<&[Self]> {
+            self.as_array().map(Vec::as_slice)
+        }
+        // verus-boundary bd780d1fb61b3311f1c901ee6e57fb1172d44d0f99be1cc148ded40abc88f47a Encode one ordered target and key pair with the existing JSON codec.
+        fn key_pair(key: &str, v: &Self) -> Self {
+            json!([key, v])
+        }
+        // verus-boundary 5e4802750bc516ab46273c488971d5e3b9d6113eba9f40b717bcd7b03c3cc9da Iterate the existing target table in BTreeMap key order.
+        fn iter(rows: &Self::Rows) -> Targets<'_> {
+            rows.iter()
+        }
+        // verus-boundary 16cef9369aecf0add3f2dfb9593373c1ed2b08ab75ee49e0424168933496beeb Borrow the next key and value from the ordered map iterator.
+        fn next<'a>(it: &mut Targets<'a>) -> Option<(&'a String, &'a Self)> {
+            it.next()
+        }
         type Fault = Box<dyn Error>;
         type Fields = serde_json::Map<String, Value>;
         // verus-boundary e958b22ea01057db0313cf03903b904eebb7388c2527119c9a6c3f6591ad63e5 Box the supplied static diagnostic without changing its text.
@@ -343,13 +430,7 @@ pub mod runtime {
         } = req;
         let (version, finished, resumed) =
             begin(workers, capacity, &source, &base, &targets, &checkpoint)?;
-        let mut inputs = Vec::new();
-        for (name, row) in &targets {
-            if !row["report_inputs"].is_array() || !row["key"].is_string() {
-                return Err("report keys are required for every target".into());
-            }
-            inputs.push(json!([name, row["key"]]));
-        }
+        let inputs = report_keys::<Value>(&targets)?;
         let previous = if base.is_null() {
             json!({})
         } else {
@@ -787,6 +868,37 @@ pub mod runtime {
                 assert_eq!(
                     begin(2, 1, &source, &other, &rows, &checkpoint).unwrap(),
                     (tag.clone(), false, true)
+                );
+            }
+        }
+        #[test]
+        fn fingerprint_inputs_follow_target_key_order_without_sorting_the_values() {
+            let rows = Rows::from([
+                ("Z".into(), json!({"key":"A","report_inputs":[]})),
+                ("A".into(), json!({"key":"Z","report_inputs":[1]})),
+                ("a".into(), json!({"key":"","report_inputs":[]})),
+            ]);
+            assert_eq!(
+                report_keys::<Value>(&rows).unwrap(),
+                [json!(["A", "Z"]), json!(["Z", "A"]), json!(["a", ""])]
+            );
+            assert!(report_keys::<Value>(&Rows::new()).unwrap().is_empty());
+        }
+        #[test]
+        fn every_target_requires_both_an_input_array_and_a_string_key() {
+            for bad in [
+                json!({"key":"x"}),
+                json!({"key":"x","report_inputs":null}),
+                json!({"key":0,"report_inputs":[]}),
+                json!({"report_inputs":[]}),
+            ] {
+                let rows = Rows::from([
+                    ("A".into(), json!({"key":"a","report_inputs":[]})),
+                    ("B".into(), bad),
+                ]);
+                assert_eq!(
+                    report_keys::<Value>(&rows).unwrap_err().to_string(),
+                    "report keys are required for every target"
                 );
             }
         }
