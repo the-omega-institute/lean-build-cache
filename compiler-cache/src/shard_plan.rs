@@ -85,6 +85,82 @@ fn lightest(loads: &[u64]) -> usize {
     best
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn module_char(b:u8)->bool{
+    48<=b<=57 || 65<=b<=90 || 97<=b<=122 || b==95 || b==45
+}
+spec fn good_position(s:Seq<u8>,i:int)->bool{
+    module_char(s[i]) || (s[i]==46 && i>0 && i+1<s.len() && s[i-1]!=46)
+}
+pub(crate) closed spec fn module_name(s:Seq<u8>)->bool{
+    s.len()>0 && forall|i:int|0<=i<s.len() ==> #[trigger] good_position(s,i)
+}
+}
+
+// The planner and the assigned worker accept the same nonempty, dot-separated
+// ASCII segments. Digits, hyphens and underscores may also start a segment.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==module_name(name.spec_bytes())))]
+pub(crate) fn valid_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=bytes.len(),bytes@==name.spec_bytes(),
+            forall|k:int|0<=k<i ==> #[trigger] good_position(bytes@,k),
+        decreases bytes.len()-i,
+    ))]
+    while i < bytes.len() {
+        let b = bytes[i];
+        let ok = if b == b'.' {
+            i > 0 && i + 1 < bytes.len() && bytes[i - 1] != b'.'
+        } else {
+            (b'0' <= b && b <= b'9')
+                || (b'A' <= b && b <= b'Z')
+                || (b'a' <= b && b <= b'z')
+                || b == b'_'
+                || b == b'-'
+        };
+        if !ok {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(!good_position(bytes@,i as int));
+                assert(!module_name(bytes@)) by {
+                    if module_name(bytes@) { assert(good_position(bytes@,i as int)); }
+                }
+            }
+            return false;
+        }
+        i += 1;
+    }
+    !bytes.is_empty()
+}
+
+#[cfg(test)]
+#[test]
+fn planned_and_assigned_names_keep_nonempty_ascii_segments() {
+    for name in ["A", "A_b.Z-1", "2.0._.-", "3Foo.Bar", "A.-abc._1"] {
+        assert!(valid_name(name), "{name}");
+    }
+    for name in [
+        "", ".", ".A", "A.", "A..B", "A.B..C", "A B", "A/B", "A:B", "A\\B", "A\0B", "a.β", "A'",
+        "B+2",
+    ] {
+        assert!(!valid_name(name), "{name:?}");
+    }
+    for byte in 0..=127u8 {
+        let ch = char::from(byte);
+        let name = format!("A{ch}B");
+        assert_eq!(
+            valid_name(&name),
+            byte.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'),
+            "{byte}"
+        );
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -178,13 +254,7 @@ pub mod runtime {
         confirmed: BTreeSet<String>,
     }
 
-    pub(crate) fn valid_name(name: &str) -> bool {
-        name.split('.').all(|s| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        })
-    }
+    pub(crate) use super::valid_name;
 
     fn estimates(req: &Request) -> Result<Sizes> {
         let mut sizes = Sizes::new();

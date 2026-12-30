@@ -347,6 +347,7 @@ fn select_row<P: Selection>(plan: &mut P, key: &str, row: &P::Row, members: &[St
 pub mod runtime {
     use super::*;
     use crate::compiler_receipts::runtime::{checked as receipts, pending_unit, restore_inputs};
+    use crate::shard_plan::valid_name;
     use crate::module_promotion::{
         receipt_metadata,
         runtime::{
@@ -374,15 +375,6 @@ pub mod runtime {
             .as_array()
             .ok_or("invalid backend list")?;
         Ok(extra.is_empty())
-    }
-
-    fn valid_name(name: &str) -> bool {
-        name.split('.').all(|part| {
-            !part.is_empty()
-                && part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        })
     }
 
     fn trace_identities(modules: &Value, scope: &[String]) -> Result<BTreeMap<PathBuf, Value>> {
