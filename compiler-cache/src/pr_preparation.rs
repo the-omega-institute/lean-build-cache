@@ -45,7 +45,6 @@ pub fn source_attempt(
 }
 
 pub mod runtime {
-    #[cfg(not(verus_keep_ghost))]
     use super::{PrState, pr_state, source_attempt};
     #[cfg(not(verus_keep_ghost))]
     use crate::git;
@@ -626,6 +625,106 @@ pub mod runtime {
         )
     }
 
+    const PR_NUMBER: &str = "source PR identity differs";
+    const PR_CHANGED: &str = "PR head or target changed, or PR is no longer open";
+    const NO_LABEL: &str = "PR is no longer opted-in for preparation";
+    const LABEL: &str = "lean-cache-produce";
+
+    struct Pull<'a, V> {
+        number: Option<String>,
+        state: Option<&'a str>,
+        merged: Option<bool>,
+        head: Option<&'a str>,
+        branch: Option<&'a str>,
+        repository: Option<&'a str>,
+        labels: &'a [V],
+    }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait PullJson:Sized{
+        spec fn fields(&self)->Pull<'_,Self>;
+        spec fn label_name(&self)->Option<Seq<char>>;
+        fn pull(&self)->(r:Pull<'_,Self>) ensures r==self.fields();
+        fn label(&self)->(r:Option<&str>) ensures (match r{Some(s)=>Some(s@),None=>None})==self.label_name();
+    }
+    spec fn opted<V:PullJson>(labels:&[V])->bool{
+        exists|i:int|0<=i<labels@.len() && #[trigger] labels@[i].label_name()==Some(LABEL@)
+    }
+    spec fn matches_text(value:Option<&str>,expected:&str)->bool{
+        value matches Some(s) && s@==expected@
+    }
+    spec fn pr_result<V:PullJson>(p:Pull<V>,src:&Identity,repo:&str,packing:bool)->Admission{
+        if !(p.number matches Some(n) && n@==src.pr@){Err(PR_NUMBER)}
+        else if !matches_text(p.head,src.head) || !matches_text(p.branch,src.branch) ||
+            !matches_text(p.repository,repo) || !(matches_text(p.state,"open") || (packing && p.merged==Some(true))){Err(PR_CHANGED)}
+        else if !packing && !opted(p.labels){Err(NO_LABEL)}
+        else{Ok(())}
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait PullJson: Sized {
+        fn pull(&self) -> Pull<'_, Self>;
+        fn label(&self) -> Option<&str>;
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==opted(labels),))]
+    fn opted_in<V: PullJson>(labels: &[V]) -> bool {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=labels.len(),forall|j:int|0<=j<i ==> #[trigger] labels@[j].label_name()!=Some(LABEL@),
+            decreases labels.len()-i,
+        ))]
+        while i < labels.len() {
+            if named(labels[i].label(), LABEL) {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(opted(labels));}
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==pr_result(value.fields(),src,repo,packing),))]
+    fn check_pr<V: PullJson>(value: &V, src: &Identity, repo: &str, packing: bool) -> Admission {
+        let p = value.pull();
+        // The PR number must be a JSON unsigned integer, even when a string would match.
+        require(id_matches(None, src.pr, p.number), PR_NUMBER)?;
+        match pr_state(
+            named(p.state, "open"),
+            matches!(p.merged, Some(true)),
+            packing,
+            opted_in(p.labels),
+            named(p.head, src.head),
+            named(p.branch, src.branch),
+            named(p.repository, repo),
+        ) {
+            PrState::Changed => Err(PR_CHANGED),
+            PrState::LabelRemoved => Err(NO_LABEL),
+            PrState::Eligible => Ok(()),
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    impl PullJson for Value {
+        // verus-boundary a3c3d2635218ac2ebda0ce33662f1e2440dc815482e1ad7bb30c8fe614d5443d Project the unsigned PR number as decimal, optional typed state and identity fields, and label array or empty slice from serde JSON.
+        fn pull(&self) -> Pull<'_, Self> {
+            Pull {
+                number: self["number"].as_u64().map(|n| n.to_string()),
+                state: self["state"].as_str(),
+                merged: self["merged"].as_bool(),
+                head: self["head"]["sha"].as_str(),
+                branch: self["base"]["ref"].as_str(),
+                repository: self["base"]["repo"]["full_name"].as_str(),
+                labels: self["labels"].as_array().map_or(&[], Vec::as_slice),
+            }
+        }
+        // verus-boundary 27f6ba2613b6e608599db226511a1d6c115c6ff639322694961f7425285d569f Borrow the optional label name string from the serde JSON row.
+        fn label(&self) -> Option<&str> {
+            self["name"].as_str()
+        }
+    }
+
     #[cfg(not(verus_keep_ghost))]
     pub fn context(root: &Path, mode: &OsStr) -> Outcome<Value> {
         let packing = mode == "pack";
@@ -697,33 +796,7 @@ pub mod runtime {
         )?;
 
         let pr = api(&mut Native, repo, &format!("pulls/{}", field("pr")))?;
-        require(
-            pr["number"].is_u64() && same_id(&pr["number"], field("pr")),
-            "source PR identity differs",
-        )?;
-        let open = pr["state"] == "open";
-        let merged = pr["merged"] == true;
-        let same_head = pr["head"]["sha"] == field("head");
-        let same_target = pr["base"]["ref"] == branch;
-        let same_repository = pr["base"]["repo"]["full_name"] == repo;
-        let opted_in = pr["labels"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|l| l["name"] == "lean-cache-produce"));
-        match pr_state(
-            open,
-            merged,
-            packing,
-            opted_in,
-            same_head,
-            same_target,
-            same_repository,
-        ) {
-            PrState::Changed => {
-                return Err("PR head or target changed, or PR is no longer open".into());
-            }
-            PrState::LabelRemoved => return Err("PR is no longer opted-in for preparation".into()),
-            PrState::Eligible => {}
-        }
+        check_pr(&pr, &identity(&source), repo, packing)?;
         let attempt = api(
             &mut Native,
             repo,
@@ -1163,6 +1236,77 @@ pub mod runtime {
                         "repos/A/P/compare/B...T"
                     ]
                 );
+            }
+        }
+        fn pull() -> Value {
+            json!({"number":1,"state":"open","merged":false,"head":{"sha":"a".repeat(40)},
+                "base":{"ref":"integration-q/s","repo":{"full_name":"A-b/._P"}},
+                "labels":[null,{"name":"Lean-cache-produce"},{"name":"lean-cache-produce"}]})
+        }
+        #[test]
+        fn pr_number_must_be_an_unsigned_json_number_before_head_or_state_checks() {
+            let s = source();
+            let src = identity(&s);
+            let mut pr = pull();
+            assert_eq!(check_pr(&pr, &src, "A-b/._P", false), Ok(()));
+            pr["head"] = Value::Null;
+            for number in [
+                json!("1"),
+                json!(1.0),
+                json!(-1),
+                json!(true),
+                json!(2),
+                Value::Null,
+            ] {
+                pr["number"] = number;
+                assert_eq!(
+                    check_pr(&pr, &src, "A-b/._P", true),
+                    Err("source PR identity differs")
+                );
+            }
+            pr["number"] = json!(1);
+            assert_eq!(check_pr(&pr, &src, "A-b/._P", true), Err(PR_CHANGED));
+        }
+        #[test]
+        fn only_prepare_requires_an_exact_label_and_only_pack_accepts_a_merged_closed_pr() {
+            let s = source();
+            let src = identity(&s);
+            let mut pr = pull();
+            for labels in [
+                Value::Null,
+                json!({"name":"lean-cache-produce"}),
+                json!([{},null,{"name":"Lean-cache-produce"}]),
+            ] {
+                pr["labels"] = labels;
+                assert_eq!(
+                    check_pr(&pr, &src, "A-b/._P", false),
+                    Err("PR is no longer opted-in for preparation")
+                );
+                assert_eq!(check_pr(&pr, &src, "A-b/._P", true), Ok(()));
+            }
+            pr["state"] = json!("closed");
+            for merged in [json!(false), json!("true"), json!(1), Value::Null] {
+                pr["merged"] = merged;
+                assert_eq!(check_pr(&pr, &src, "A-b/._P", true), Err(PR_CHANGED));
+            }
+            pr["merged"] = json!(true);
+            assert_eq!(check_pr(&pr, &src, "A-b/._P", false), Err(PR_CHANGED));
+            assert_eq!(check_pr(&pr, &src, "A-b/._P", true), Ok(()));
+        }
+        #[test]
+        fn changed_head_branch_or_repository_precedes_label_removal_in_both_modes() {
+            let s = source();
+            let src = identity(&s);
+            for pointer in ["/head/sha", "/base/ref", "/base/repo/full_name"] {
+                let mut pr = pull();
+                pr["labels"] = Value::Null;
+                *pr.pointer_mut(pointer).unwrap() = json!("mismatch");
+                for packing in [false, true] {
+                    assert_eq!(
+                        check_pr(&pr, &src, "A-b/._P", packing),
+                        Err("PR head or target changed, or PR is no longer open")
+                    );
+                }
             }
         }
     }
