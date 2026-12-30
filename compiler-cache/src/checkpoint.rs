@@ -3,7 +3,8 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[cfg_attr(verus_keep_ghost, verifier::external)]
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 995c08ca4943bf2903e30ef7a6bb0786763dac94e90ef4a0abbd37410756de6c Embed the unchanged packaged checkpoint observer using include_str!.
 fn observer() -> &'static str {
     include_str!("checkpoint.py")
 }
@@ -50,9 +51,181 @@ pub fn commit(
     authorized && index_matches && requested == verified && (restoring || requested > 0)
 }
 
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+use crate::publication_policy::{equal_bytes, lowercase_hex};
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn ref_byte(c: u8) -> bool {
+    48 <= c <= 57 || 65 <= c <= 90 || 97 <= c <= 122
+        || c == 46 || c == 95 || c == 47 || c == 45
+}
+
+spec fn ref_pattern(b: Seq<u8>, prefix: Seq<u8>, suffix: Seq<u8>) -> bool {
+    prefix.len() + suffix.len() < b.len()
+        && b.take(prefix.len() as int) == prefix
+        && b.skip(b.len() - suffix.len()) == suffix
+        && forall|i:int| prefix.len() <= i < b.len() - suffix.len() ==> ref_byte(#[trigger] b[i])
+}
+
+spec fn positive(b: Seq<u8>) -> bool {
+    b.len() > 0 && b[0] != 48 && forall|i:int| 0 <= i < b.len() ==> 48 <= #[trigger] b[i] <= 57
+}
+
+spec fn trimmed(b: Seq<u8>, start: int) -> bool {
+    0 <= start <= b.len() && (start == b.len() || b[start] != 48)
+        && forall|i:int| 0 <= i < start ==> #[trigger] b[i] == 48
+}
+
+spec fn first_nonzero(b: Seq<u8>) -> int {
+    choose|start:int| #[trigger] trimmed(b, start)
+}
+
+proof fn unique_offset(b: Seq<u8>, i: int)
+    requires trimmed(b, i),
+    ensures first_nonzero(b) == i,
+{
+    assert(exists|start:int| #[trigger] trimmed(b, start));
+    let j = first_nonzero(b);
+    assert(trimmed(b, j));
+    if i < j { assert(b[i] == 48); }
+    if j < i { assert(b[j] == 48); }
+}
+
+spec fn precedes(a: Seq<u8>, b: Seq<u8>) -> bool {
+    a.len() < b.len() || (a.len() == b.len() &&
+        exists|i:int| 0 <= i < a.len() && (#[trigger] a[i]) < b[i]
+            && forall|j:int| 0 <= j < i ==> (#[trigger] a[j]) == b[j])
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == ref_pattern(value.spec_bytes(), prefix.spec_bytes(), suffix.spec_bytes()),
+))]
+fn branch_suffix(value: &str, prefix: &str, suffix: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut i = prefix.len();
+    if i >= bytes.len() || bytes.len() - i <= suffix.len() {
+        return false;
+    }
+    let end = bytes.len() - suffix.len();
+    if !equal_bytes(&bytes[0..i], prefix.as_bytes())
+        || !equal_bytes(&bytes[end..bytes.len()], suffix.as_bytes())
+    {
+        return false;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            bytes@ == value.spec_bytes(),
+            prefix.len() < end, prefix.len() <= i <= end,
+            end == bytes.len() - suffix.len(),
+            bytes@.take(prefix.len() as int) == prefix.spec_bytes(),
+            bytes@.skip(end as int) == suffix.spec_bytes(),
+            forall|j:int| prefix.len() <= j < i ==> ref_byte(#[trigger] bytes@[j]),
+        decreases end - i,
+    ))]
+    while i < end {
+        let c = bytes[i];
+        if !(b'0' <= c && c <= b'9' || b'A' <= c && c <= b'Z' || b'a' <= c && c <= b'z'
+            || c == b'.' || c == b'_' || c == b'/' || c == b'-')
+        {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(!ref_pattern(bytes@, prefix.spec_bytes(), suffix.spec_bytes())); }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == (value.spec_bytes().len() == len && forall|i:int| 0 <= i < len ==>
+        (48 <= #[trigger] value.spec_bytes()[i] <= 57 || 97 <= value.spec_bytes()[i] <= 102)),
+))]
+fn hex(value: &str, len: usize) -> bool {
+    lowercase_hex(value.as_bytes(), len)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == positive(value.spec_bytes())))]
+fn decimal(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'0' {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant bytes@ == value.spec_bytes(), i <= bytes.len(), bytes.len() > 0, bytes[0] != 48,
+            forall|j:int| 0 <= j < i ==> 48 <= #[trigger] bytes@[j] <= 57,
+        decreases bytes.len() - i,
+    ))]
+    while i < bytes.len() {
+        if bytes[i] < b'0' || bytes[i] > b'9' {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(!positive(bytes@)); }
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Keep the original byte-length comparison. Neither identifier has a machine-word limit.
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == precedes(a@, b@)))]
+fn shorter_or_less(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return a.len() < b.len();
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= a.len() == b.len(),
+            forall|j:int| 0 <= j < i ==> (#[trigger] a@[j]) == b@[j],
+        decreases a.len() - i,
+    ))]
+    while i < a.len() {
+        if a[i] != b[i] {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                if a@[i as int] < b@[i as int] {
+                    assert(precedes(a@, b@)) by {
+                        assert(forall|j:int| 0 <= j < i ==> (#[trigger] a@[j]) == b@[j]);
+                    }
+                } else {
+                    assert forall|k:int| 0 <= k < a.len() && (#[trigger] a@[k]) < b@[k]
+                        implies !(forall|j:int| 0 <= j < k ==> (#[trigger] a@[j]) == b@[j]) by {
+                        assert(k > i);
+                    }
+                }
+            }
+            return a[i] < b[i];
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+    ok == precedes(previous.spec_bytes(), current.spec_bytes().skip(first_nonzero(current.spec_bytes()))),
+))]
+fn earlier(previous: &str, current: &str) -> bool {
+    let bytes = current.as_bytes();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant bytes@ == current.spec_bytes(), i <= bytes.len(),
+            forall|j:int| 0 <= j < i ==> #[trigger] bytes@[j] == 48,
+        decreases bytes.len() - i,
+    ))]
+    while i < bytes.len() && bytes[i] == b'0' {
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { unique_offset(bytes@, i as int); }
+    shorter_or_less(previous.as_bytes(), &bytes[i..bytes.len()])
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
-    use super::{authorize, commit, observer, predecessor};
+    use super::{authorize, branch_suffix, commit, decimal, earlier, hex, observer, predecessor};
     use crate::observer_io::{receive, send};
     use serde_json::{Value, json};
     use std::collections::{BTreeMap, BTreeSet};
@@ -67,38 +240,13 @@ pub mod runtime {
         env::var(name).unwrap_or_default()
     }
 
-    fn branch_suffix(value: &str, prefix: &str) -> bool {
-        value.strip_prefix(prefix).is_some_and(|suffix| {
-            !suffix.is_empty()
-                && suffix
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._/-".contains(&c))
-        })
-    }
-
-    fn hex(value: &str, len: usize) -> bool {
-        value.len() == len
-            && value
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-    }
-
-    fn decimal(value: &str) -> bool {
-        !value.starts_with('0') && !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())
-    }
-
-    fn earlier(previous: &str, current: &str) -> bool {
-        let current = current.trim_start_matches('0');
-        previous.len() < current.len() || (previous.len() == current.len() && previous < current)
-    }
-
     fn manual() -> bool {
         let reference = env("STRATALINT_CACHE_SOURCE_REF");
         let source = env("STRATALINT_CACHE_SOURCE_COMMIT");
         env("GITHUB_EVENT_NAME") == "workflow_dispatch"
             && env("STRATALINT_CACHE_SOURCE_VALIDATED") == "true"
             && (reference == format!("refs/heads/{}", crate::publication_policy::BRANCH)
-                || branch_suffix(&reference, "refs/heads/integration-"))
+                || branch_suffix(&reference, "refs/heads/integration-", ""))
             && reference == env("GITHUB_REF")
             && hex(&source, 40)
             && source != "0".repeat(40)
@@ -138,14 +286,7 @@ pub mod runtime {
                 );
         let allowed = authorize(
             env("GITHUB_REF_PROTECTED") == "true",
-            reference
-                .strip_prefix("refs/heads/integration-ci-")
-                .and_then(|s| s.strip_suffix("-tests"))
-                .is_some_and(|s| {
-                    !s.is_empty()
-                        && s.bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b"._/-".contains(&c))
-                }),
+            branch_suffix(&reference, "refs/heads/integration-ci-", "-tests"),
             matches!(scenario.as_str(), "release-none" | "release-partial"),
             env("STRATALINT_CACHE_WRITES") == "true",
             env("GITHUB_EVENT_NAME") == "push",
@@ -278,6 +419,55 @@ pub mod runtime {
             Err(error) => {
                 eprintln!("{error}");
                 ExitCode::FAILURE
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn reference_uses_one_nonempty_ascii_segment_between_fixed_parts() {
+            for n in 0..=127u8 {
+                let c = char::from(n);
+                let expected = c.is_ascii_alphanumeric() || "._/-".contains(c);
+                assert_eq!(branch_suffix(&format!("head-{c}"), "head-", ""), expected);
+                assert_eq!(branch_suffix(&format!("head-{c}-tests"), "head-", "-tests"), expected);
+            }
+            assert!(branch_suffix("ci-a./Z-9_-tests", "ci-", "-tests"));
+            for bad in ["ci-tests", "ci--tests", "ci-α-tests", "Ci-x-tests", "ci-x-test", "ci"] {
+                assert!(!branch_suffix(bad, "ci-", "-tests"), "{bad}");
+            }
+            assert!(!branch_suffix("ci-", "ci-", ""));
+        }
+
+        #[test]
+        fn digest_width_and_decimal_ids_keep_distinct_grammars() {
+            for width in [40, 64] {
+                let value = "01abcdef".repeat(width / 8);
+                assert!(hex(&value, width));
+                assert!(!hex(&value.to_uppercase(), width));
+                assert!(!hex(&value, width + 1));
+                assert!(!hex(&value, width - 1));
+            }
+            assert!(decimal(&"9".repeat(4096)));
+            for bad in ["", "0", "01", "-1", "+1", "2a", "9 ", "３", "5\n"] {
+                assert!(!decimal(bad), "{bad}");
+            }
+        }
+
+        #[test]
+        fn attempt_order_strips_only_current_leading_zeros_and_never_overflows() {
+            let long = "9".repeat(4096);
+            assert!(earlier(&long, &format!("0001{long}")));
+            assert!(!earlier(&long, &format!("0{long}")));
+            for previous in ["", "0", "1", "2", "9", "10", "02", "19", "20", "201", "β"] {
+                for current in ["", "0", "0000", "0001", "0002", "10", "019", "20", "201", "α"] {
+                    let trimmed = current.trim_start_matches('0');
+                    let expected = (previous.len(), previous) < (trimmed.len(), trimmed);
+                    assert_eq!(earlier(previous, current), expected, "{previous} vs {current}");
+                }
             }
         }
     }
