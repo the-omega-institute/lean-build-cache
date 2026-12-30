@@ -6,9 +6,9 @@ mod report_policy;
 #[path = "../report_glob.rs"]
 mod report_glob;
 
-use report_policy::{bind_archive, bind_fields, missing_report_release};
 #[cfg(not(verus_keep_ghost))]
-use report_policy::{bind_archive_members, selected};
+use report_policy::bind_archive_members;
+use report_policy::{bind_archive, bind_fields, missing_report_release, selected};
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, de::DeserializeOwned};
 #[cfg(not(verus_keep_ghost))]
@@ -379,26 +379,21 @@ struct ReportRow {
     source_sha256: String,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
 struct ReportSelection {
     report_modules: PathSet,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize), serde(deny_unknown_fields))]
 struct PathSet {
     include: Vec<Include>,
     exclude: Vec<String>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize), serde(deny_unknown_fields))]
 struct Include {
     pattern: String,
-    #[serde(rename = "optional")]
+    #[cfg_attr(not(verus_keep_ghost), serde(rename = "optional"))]
     _optional: bool,
 }
 
@@ -1422,23 +1417,117 @@ fn archive_paths(work: &Path, module: &str, shard: &Shard, count: u64) -> Result
 #[cfg(not(verus_keep_ghost))]
 use report_glob::matches_glob;
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Matching: LookupCodec {
+    spec fn invalid(pattern: Seq<char>) -> Self::Error;
+    spec fn glob_result(pattern:Seq<char>,source:Seq<char>) -> Option<bool>;
+    fn matches(pattern:&str,source:&str) -> (r:Result<bool,Self::Error>)
+        ensures r == match Self::glob_result(pattern@,source@) {
+            Some(b) => Ok(b), None => Err(Self::invalid(pattern@)),
+        };
+}
+
+spec fn matched<C:Matching>(p:Seq<char>,source:Seq<char>) -> Result<bool,C::Error> {
+    match C::glob_result(p,source) {
+        Some(b) => Ok(b),
+        None => Err(C::invalid(p)),
+    }
+}
+
+spec fn evaluated<C:Matching>(inc:Seq<Include>, exc:Seq<String>, source:Seq<char>,
+    includes:Seq<bool>, excludes:Seq<bool>) -> Result<(),C::Error>
+    decreases inc.len()+exc.len(),
+{
+    if inc.len() > 0 {
+        match matched::<C>(inc[0].pattern@,source) {
+            Err(e) => Err(e),
+            Ok(b) => evaluated::<C>(inc.drop_first(),exc,source,includes.push(b),excludes),
+        }
+    } else if exc.len() > 0 {
+        match matched::<C>(exc[0]@,source) {
+            Err(e) => Err(e),
+            Ok(b) => evaluated::<C>(inc,exc.drop_first(),source,includes,excludes.push(b)),
+        }
+    } else if (exists|i:int| 0 <= i < includes.len() && #[trigger] includes[i])
+       && !(exists|j:int| 0 <= j < excludes.len() && #[trigger] excludes[j]) {
+        Ok(())
+    } else {
+        Err(C::absent("module is outside the checkout report selection"@))
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-fn select_module(root: &Path, source: &str) -> Result<()> {
-    let selection: ReportSelection = read(location(root, Path::new("lean-report-inputs.json")))?;
-    let includes = selection
-        .report_modules
-        .include
-        .iter()
-        .map(|row| matches_glob(&row.pattern, source))
-        .collect::<Result<Vec<_>>>()?;
-    let excludes = selection
-        .report_modules
-        .exclude
-        .iter()
-        .map(|pattern| matches_glob(pattern, source))
-        .collect::<Result<Vec<_>>>()?;
+trait Matching: LookupCodec {
+    fn matches(pattern: &str, source: &str) -> std::result::Result<bool, Self::Error>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Matching for Native {
+    // verus-boundary 4a75ac47d6d02f2b6c21f07c3c2a2496692854d09bd2724d938609b7d6d2cf2d Forward both strings unchanged to the existing report_glob reader and preserve its quoted error.
+    fn matches(pattern: &str, source: &str) -> Result<bool> {
+        matches_glob(pattern, source)
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r == match selection {
+        Err(e) => Err(e),
+        Ok(s) => evaluated::<C>(s.report_modules.include@,s.report_modules.exclude@,
+            source@,Seq::empty(),Seq::empty()),
+    },
+))]
+fn select_module<C: Matching>(
+    selection: std::result::Result<ReportSelection, C::Error>,
+    source: &str,
+) -> std::result::Result<(), C::Error> {
+    let patterns = selection?.report_modules;
+    let mut includes = Vec::with_capacity(patterns.include.len());
+    let mut excludes = Vec::new();
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(patterns.include@.skip(0) == patterns.include@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant selection == Ok(ReportSelection{report_modules:patterns}),
+            includes.len() <= patterns.include.len(), excludes.len()==0,
+            evaluated::<C>(patterns.include@,patterns.exclude@,source@,Seq::empty(),Seq::empty()) ==
+            evaluated::<C>(patterns.include@.skip(includes.len() as int),patterns.exclude@,source@,includes@,excludes@),
+        decreases patterns.include.len()-includes.len(),
+    ))]
+    while includes.len() < patterns.include.len() {
+        let i = includes.len();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(patterns.include@.skip(i as int).drop_first()==patterns.include@.skip(i+1));
+        }
+        let yes = C::matches(patterns.include[i].pattern.as_str(), source)?;
+        includes.push(yes);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(patterns.include@.skip(includes.len() as int)==Seq::<Include>::empty());
+        assert(patterns.exclude@.skip(0)==patterns.exclude@);
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant selection == Ok(ReportSelection{report_modules:patterns}),
+            excludes.len() <= patterns.exclude.len(),
+            evaluated::<C>(patterns.include@,patterns.exclude@,source@,Seq::empty(),Seq::empty()) ==
+            evaluated::<C>(Seq::empty(),patterns.exclude@.skip(excludes.len() as int),source@,includes@,excludes@),
+        decreases patterns.exclude.len()-excludes.len(),
+    ))]
+    while excludes.len() < patterns.exclude.len() {
+        let j = excludes.len();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(patterns.exclude@.skip(j as int).drop_first()==patterns.exclude@.skip(j+1));
+        }
+        let yes = C::matches(patterns.exclude[j].as_str(), source)?;
+        excludes.push(yes);
+    }
     if !selected(&includes, &excludes) {
-        return Err(Unsupported("module is outside the checkout report selection").into());
+        return Err(C::unsupported(
+            "module is outside the checkout report selection",
+        ));
     }
     Ok(())
 }
@@ -1605,7 +1694,13 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     if !unpacked.inspector_available {
         return Err(Unsupported("the independent Inspector is required for paired reports").into());
     }
-    select_module(&request.root, &request.source)?;
+    select_module::<Native>(
+        read(location(
+            &request.root,
+            Path::new("lean-report-inputs.json"),
+        )),
+        &request.source,
+    )?;
     let [zip, hash, trace] = paths(&request.module).map(|path| Path::new("report").join(path));
     let zip_sha = sha256(&mut regular(location(&request.work, &zip))?)?.1;
     let trace_sha = sha256(&mut regular(location(&request.work, &trace))?)?.1;
@@ -2396,5 +2491,58 @@ mod admission_tests {
         );
         assert_eq!(pipe.bytes, b"null\n");
         assert_eq!(pipe.flushed, [5]);
+    }
+
+    fn choose_module(inc: &[&str], exc: &[&str]) -> Result<()> {
+        let report_modules = PathSet {
+            include: inc
+                .iter()
+                .map(|p| Include {
+                    pattern: p.to_string(),
+                    _optional: true,
+                })
+                .collect(),
+            exclude: exc.iter().map(|p| p.to_string()).collect(),
+        };
+        select_module::<Native>(Ok(ReportSelection { report_modules }), "Dir/Leaf.lean")
+    }
+
+    #[test]
+    fn selection_keeps_the_first_bad_include_even_after_a_match() {
+        let read_error = select_module::<Native>(Err("checkout".into()), "source").unwrap_err();
+        assert_eq!(read_error.to_string(), "checkout");
+        assert!(!read_error.is::<Unsupported>());
+        let error = choose_module(&["Dir/**", "later?", "other?"], &["first?"]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unsafe report_modules pattern \"later?\""
+        );
+        assert!(!error.is::<Unsupported>());
+    }
+
+    #[test]
+    fn selection_checks_late_exclusions_even_when_selection_is_already_decided() {
+        for inc in [vec![], vec!["Dir/*"], vec!["Other.lean"]] {
+            let error = choose_module(&inc, &["Dir/*", "bad?", "end?"]).unwrap_err();
+            assert_eq!(error.to_string(), "unsafe report_modules pattern \"bad?\"");
+            assert!(!error.is::<Unsupported>());
+        }
+    }
+
+    #[test]
+    fn selection_requires_a_hit_and_no_exclusion_for_optional_patterns_too() {
+        assert!(choose_module(&["Other.lean", "Dir/**/Leaf.lean"], &["**/Other.lean"]).is_ok());
+        for (inc, exc) in [
+            (vec![], vec![]),
+            (vec!["dir/*"], vec![]),
+            (vec!["**"], vec!["Other", "**/Leaf.lean"]),
+        ] {
+            let e = choose_module(&inc, &exc).unwrap_err();
+            assert!(e.is::<Unsupported>());
+            assert_eq!(
+                e.to_string(),
+                "module is outside the checkout report selection"
+            );
+        }
     }
 }
