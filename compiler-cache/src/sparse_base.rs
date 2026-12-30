@@ -442,6 +442,116 @@ fn installation<I: Input, O: Output<I::Error>>(
     result(input)
 }
 
+enum Operation<'a> {
+    Select { strict: bool, named: bool },
+    Install { producer: &'a str, digest: &'a str },
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Observer: Sized {
+    type Error;
+    type Reader:Input<Error=Self::Error>;
+    type Writer:Output<Self::Error>;
+    type Child;
+    type Status;
+    type Code;
+    spec fn source()->&'static str;
+    fn script()->(r:&'static str) ensures r==Self::source();
+    spec fn started(self,program:&str,prefix:Seq<&str>,mode:Seq<&str>)->(Self,Result<(Self::Child,Self::Reader,Self::Writer),Self::Error>);
+    spec fn sent(self,state:<Self::Writer as Output<Self::Error>>::State)->Self;
+    spec fn ended(self,rest:Lines<Self::Error>)->Self;
+    spec fn waited(self,child:Self::Child)->(Self,Result<Self::Status,Self::Error>);
+    spec fn passed(status:Self::Status)->bool;
+    spec fn failure(status:Self::Status)->Self::Error;
+    spec fn printed(self,code:u8,receipt:String)->(Self,Self::Code);
+    fn spawn(&mut self,program:&str,prefix:&[&str],mode:&[&str])->(out:Result<(Self::Child,Self::Reader,Self::Writer),Self::Error>)
+        ensures (*final(self),out)==old(self).started(program,prefix@,mode@);
+    fn close_writer(&mut self,w:Self::Writer)
+        ensures *final(self)==old(self).sent(w.state());
+    fn close_reader(&mut self,r:Self::Reader)
+        ensures *final(self)==old(self).ended(r.remaining());
+    fn wait(&mut self,child:Self::Child)->(out:Result<Self::Status,Self::Error>)
+        ensures (*final(self),out)==old(self).waited(child);
+    fn success(status:&Self::Status)->(ok:bool) ensures ok==Self::passed(*status);
+    fn failed(status:Self::Status)->(err:Self::Error) ensures err==Self::failure(status);
+    fn print(&mut self,code:u8,receipt:String)->(out:Self::Code)
+        ensures (*final(self),out)==old(self).printed(code,receipt);
+}
+
+// Even a failed exchange closes stdin, then stdout, and waits for the
+// child. Its wait error or failing status takes precedence over the dialogue.
+spec fn observed<C:Observer>(c:C,mode:Seq<&str>,action:Operation)->(C,Result<C::Code,C::Error>){
+    let (child_state,pipes)=c.started("python3",seq!["-I","-B","-c",C::source()],mode);
+    match pipes{
+        Err(e)=>(child_state,Err(e)),
+        Ok((child,r,w))=>{
+            let (rest,sent,result)=match action{
+                Operation::Select{strict,named}=>selection::<C::Reader,C::Writer>(r.remaining(),w.state(),strict,named,None,None,false),
+                Operation::Install{producer,digest}=>install_dialog::<C::Reader,C::Writer>(r.remaining(),w.state(),producer,digest),
+            };
+            let (end,status)=child_state.sent(sent).ended(rest).waited(child);
+            match status{
+                Err(e)=>(end,Err(e)),
+                Ok(s)=>if !C::passed(s){(end,Err(C::failure(s)))}else{
+                    match result{
+                        Err(e)=>(end,Err(e)),
+                        Ok((code,receipt))=>{let (done,exit)=end.printed(code,receipt);(done,Ok(exit))}
+                    }
+                }
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Observer: Sized {
+    type Error;
+    type Reader: Input<Error = Self::Error>;
+    type Writer: Output<Self::Error>;
+    type Child;
+    type Status;
+    type Code;
+    fn script() -> &'static str;
+    fn spawn(
+        &mut self,
+        program: &str,
+        prefix: &[&str],
+        mode: &[&str],
+    ) -> Result<(Self::Child, Self::Reader, Self::Writer), Self::Error>;
+    fn close_writer(&mut self, w: Self::Writer);
+    fn close_reader(&mut self, r: Self::Reader);
+    fn wait(&mut self, child: Self::Child) -> Result<Self::Status, Self::Error>;
+    fn success(status: &Self::Status) -> bool;
+    fn failed(status: Self::Status) -> Self::Error;
+    fn print(&mut self, code: u8, receipt: String) -> Self::Code;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(observer),out)==observed(*old(observer),mode@,action),
+))]
+fn observe<C: Observer>(
+    observer: &mut C,
+    mode: &[&str],
+    action: Operation,
+) -> Result<C::Code, C::Error> {
+    let (child, mut input, mut output) =
+        observer.spawn("python3", &["-I", "-B", "-c", C::script()], mode)?;
+    let selection = match action {
+        Operation::Select { strict, named } => select(&mut input, &mut output, strict, named),
+        Operation::Install { producer, digest } => {
+            installation(&mut input, &mut output, producer, digest)
+        }
+    };
+    observer.close_writer(output);
+    observer.close_reader(input);
+    let status = observer.wait(child)?;
+    if !C::success(&status) {
+        return Err(C::failed(status));
+    }
+    let (code, receipt) = selection?;
+    Ok(observer.print(code, receipt))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{
     check_marker, install, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
@@ -449,6 +559,8 @@ pub use runtime::{
 
 #[cfg(not(verus_keep_ghost))]
 mod runtime {
+    use super::{Observer, Operation, observe};
+    #[cfg(test)]
     use super::{installation, select};
 
     use serde_json::json;
@@ -490,34 +602,63 @@ mod runtime {
         }
     }
 
-    fn observe(
-        mode: &[&str],
-        apply: impl FnOnce(
-            &mut BufReader<std::process::ChildStdout>,
-            &mut std::process::ChildStdin,
-        ) -> Result<(u8, String)>,
-    ) -> Result<ExitCode> {
-        let mut process = Command::new("python3")
-            .args(["-I", "-B", "-c", super::observer_script()])
-            .args(mode)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let mut input = BufReader::new(process.stdout.take().expect("piped stdout"));
-        let mut output = process.stdin.take().expect("piped stdin");
-        let selection = apply(&mut input, &mut output);
-        drop(output);
-        drop(input);
-        let status = process.wait()?;
-        if !status.success() {
-            return Err(format!(
+    struct Native;
+    impl Observer for Native {
+        type Error = Box<dyn Error>;
+        type Reader = BufReader<std::process::ChildStdout>;
+        type Writer = std::process::ChildStdin;
+        type Child = std::process::Child;
+        type Status = std::process::ExitStatus;
+        type Code = ExitCode;
+        // verus-boundary f5bb0174a614959e71b5549dc52b83c1bb17e58640191497397322a886c4d249 Forward the embedded observer source unchanged.
+        fn script() -> &'static str {
+            super::observer_script()
+        }
+        // verus-boundary b01b8b0086e2d320b36617b3e5ada7b7f6cb96e0e71d9d8f794d2bac8aa3cb70 Use the native process API with piped stdin and stdout, both present on a successful piped spawn.
+        fn spawn(
+            &mut self,
+            program: &str,
+            prefix: &[&str],
+            mode: &[&str],
+        ) -> Result<(Self::Child, Self::Reader, Self::Writer)> {
+            let mut process = Command::new(program)
+                .args(prefix)
+                .args(mode)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let input = BufReader::new(process.stdout.take().expect("piped stdout"));
+            let output = process.stdin.take().expect("piped stdin");
+            Ok((process, input, output))
+        }
+        // verus-boundary 9dc0297ce4d2f817a1614f3f12a7d8b23ca9fe0602f3ea8e22c3cfebd767f550 Drop the native child stdin handle.
+        fn close_writer(&mut self, w: Self::Writer) {
+            drop(w);
+        }
+        // verus-boundary 90afd076187fe6645d28fed3c187c2a7e23ded635d9f5c482e9fb131a90c7f47 Drop the buffered native child stdout handle.
+        fn close_reader(&mut self, r: Self::Reader) {
+            drop(r);
+        }
+        // verus-boundary 5d0c2f443565b0aa3d394dc5730b81e2dd3440a6f584eeda2f56de03a8db6593 Observe Child::wait and return its OS error unchanged.
+        fn wait(&mut self, mut child: Self::Child) -> Result<Self::Status> {
+            Ok(child.wait()?)
+        }
+        // verus-boundary 64fef21b7be616e7bd2e4d5325966c6d5d903b2029a80b22a5951348191a41f3 Forward the native exit status observation.
+        fn success(status: &Self::Status) -> bool {
+            status.success()
+        }
+        // verus-boundary a8234fc86867ca353916296410d97cc9986a1053256ea053fefcbc4dd313e062 Format the process status with the original error text.
+        fn failed(status: Self::Status) -> Self::Error {
+            format!(
                 "could not observe the protected verification source and its releases ({status})"
             )
-            .into());
+            .into()
         }
-        let (code, receipt) = selection?;
-        print!("{receipt}");
-        Ok(ExitCode::from(code))
+        // verus-boundary d7dde1d99fabd0d641770dbb719d4392aeedd1d4c904c9f6349f8f9c091508f5 Print the receipt verbatim and convert the byte to the native exit code.
+        fn print(&mut self, code: u8, receipt: String) -> Self::Code {
+            print!("{receipt}");
+            ExitCode::from(code)
+        }
     }
 
     fn run(args: &[OsString], named: bool, mode: Option<&str>) -> Result<ExitCode> {
@@ -537,9 +678,7 @@ mod runtime {
                     .ok_or("invalid installed publication path")?,
             ]);
         }
-        observe(&command, |input, output| {
-            select(input, output, strict, named)
-        })
+        observe(&mut Native, &command, Operation::Select { strict, named })
     }
 
     pub fn select_packaged(args: &[OsString]) -> ExitCode {
@@ -593,9 +732,11 @@ mod runtime {
                     .ok_or("invalid installed publication path")?;
                 command.extend([mode, path]);
             }
-            observe(&command, |input, output| {
-                installation(input, output, producer, digest)
-            })
+            observe(
+                &mut Native,
+                &command,
+                Operation::Install { producer, digest },
+            )
         }
         run(args, mode).unwrap_or_else(|error| {
             println!(
@@ -887,6 +1028,132 @@ mod runtime {
             }
             assert_eq!(replies.flushes, 3);
             assert_eq!(replies.bytes, b"inspect\nnext\nmiss\n");
+        }
+        struct Process {
+            data: &'static [u8],
+            trace: Vec<&'static str>,
+            args: Vec<String>,
+            output: Vec<u8>,
+            failure: &'static str,
+        }
+        impl Process {
+            fn new(data: &'static [u8], failure: &'static str) -> Self {
+                Self {
+                    data,
+                    trace: Vec::new(),
+                    args: Vec::new(),
+                    output: Vec::new(),
+                    failure,
+                }
+            }
+        }
+        impl super::Observer for Process {
+            type Child = ();
+            type Writer = Vec<u8>;
+            type Reader = &'static [u8];
+            type Error = Box<dyn std::error::Error>;
+            type Status = bool;
+            type Code = u8;
+            fn script() -> &'static str {
+                "observer"
+            }
+            fn spawn(
+                &mut self,
+                program: &str,
+                prefix: &[&str],
+                mode: &[&str],
+            ) -> Result<((), Self::Reader, Self::Writer)> {
+                assert_eq!(program, "python3");
+                assert_eq!(prefix, ["-I", "-B", "-c", "observer"]);
+                self.args = mode.iter().map(|s| s.to_string()).collect();
+                self.trace.push("spawn");
+                if self.failure == "spawn" {
+                    return Err("spawn error".into());
+                }
+                Ok(((), self.data, Vec::new()))
+            }
+            fn close_writer(&mut self, w: Vec<u8>) {
+                self.trace.push("close stdin");
+                self.output = w;
+            }
+            fn close_reader(&mut self, r: Self::Reader) {
+                self.trace.push("close stdout");
+                self.data = r;
+            }
+            fn wait(&mut self, _: ()) -> Result<bool> {
+                self.trace.push("wait");
+                if self.failure == "wait" {
+                    Err("wait error".into())
+                } else {
+                    Ok(self.failure != "status")
+                }
+            }
+            fn success(status: &bool) -> bool {
+                *status
+            }
+            fn failed(_: bool) -> Self::Error {
+                "status error".into()
+            }
+            fn print(&mut self, code: u8, receipt: String) -> u8 {
+                self.trace.push("print");
+                assert_eq!(receipt, "raw\n");
+                code
+            }
+        }
+
+        #[test]
+        fn observer_prioritizes_child_failure_and_closes_both_pipes_before_wait() {
+            for (failure, expected) in [
+                ("spawn", "spawn error"),
+                ("wait", "wait error"),
+                ("status", "status error"),
+                ("", crate::sparse_base::STOPPED),
+            ] {
+                let mut p = Process::new(b"", failure);
+                let r = super::observe(
+                    &mut p,
+                    &["named"],
+                    super::Operation::Select {
+                        named: true,
+                        strict: true,
+                    },
+                );
+                assert_eq!(r.unwrap_err().to_string(), expected);
+                assert_eq!(p.args, ["named"]);
+                if failure == "spawn" {
+                    assert_eq!(p.trace, ["spawn"]);
+                } else {
+                    assert_eq!(p.trace, ["spawn", "close stdin", "close stdout", "wait"]);
+                }
+            }
+        }
+        #[test]
+        fn observer_prints_the_original_receipt_only_after_successful_wait() {
+            let data=b"{\"kind\":\"manifest\",\"producer\":\"prior\",\"digest\":\"B\"}\n{\"kind\":\"result\",\"code\":9,\"receipt\":\"raw\\n\"}\nremaining";
+            for failure in ["status", ""] {
+                let mut p = Process::new(data, failure);
+                let r = super::observe(
+                    &mut p,
+                    &["install", "tag"],
+                    super::Operation::Install {
+                        producer: "prior",
+                        digest: "A",
+                    },
+                );
+                assert_eq!(p.args, ["install", "tag"]);
+                assert_eq!(p.output, b"reject\n");
+                assert_eq!(p.data, b"remaining");
+                if failure.is_empty() {
+                    assert_eq!(r.unwrap(), 9);
+                    assert_eq!(
+                        p.trace,
+                        ["spawn", "close stdin", "close stdout", "wait", "print"]
+                    );
+                } else {
+                    assert_eq!(r.unwrap_err().to_string(), "status error");
+                    assert_eq!(p.trace, ["spawn", "close stdin", "close stdout", "wait"]);
+                }
+            }
         }
         #[test]
         fn marker_must_match_the_workspace_schema_and_checkout() {
