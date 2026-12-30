@@ -632,6 +632,53 @@ fn append<S: Edges>(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Header:Edges{
+    spec fn references(text:Text,root:bool)->Set<Text>;
+    fn refs(text:&str,root:bool)->(r:Names) ensures r.deep_view()==Self::references(text@,root);
+    spec fn imported(text:Text)->ResultOf<Self,Seq<Text>>;
+    fn imports(text:&str)->(r:ResultOf<Self,Vec<String>>)
+        ensures Self::imported(text@)==match r{Err(e)=>Err(e),Ok(ns)=>Ok(ns.deep_view())};
+    fn distinct(names:Vec<String>)->(r:Names) ensures r.deep_view()==names.deep_view().to_set();
+}
+spec fn dependencies<S:Header>(known:Set<Text>,name:Text,text:Text,root:bool,stack:Seq<Text>)->(Seq<Text>,ResultOf<S,()>){
+    let refs=S::references(text,root);
+    match S::imported(text){
+        Err(e)=>(stack,Err(e)),
+        Ok(ns)=>{
+            let (pending,r)=appended::<S>(known,name,S::ordered(ns.to_set()),false,stack);
+            match r{
+                Err(e)=>(pending,Err(e)),
+                Ok(())=>appended::<S>(known,name,S::ordered(refs),true,pending)
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Header: Edges {
+    fn refs(text: &str, root: bool) -> Names;
+    fn imports(text: &str) -> ResultOf<Self, Vec<String>>;
+    fn distinct(names: Vec<String>) -> Names;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (final(stack).deep_view(),out)==dependencies::<S>(paths.deep_view().dom(),name@,text@,root,old(stack).deep_view()),
+    old(stack).deep_view().to_set().subset_of(paths.deep_view().dom()) ==> final(stack).deep_view().to_set().subset_of(paths.deep_view().dom()),
+))]
+fn enqueue<S: Header>(
+    paths: &Index<'_>,
+    name: &str,
+    text: &str,
+    root: bool,
+    stack: &mut Vec<String>,
+) -> ResultOf<S, ()> {
+    let refs = S::refs(text, root);
+    let deps = S::distinct(S::imports(text)?);
+    append::<S>(paths, name, deps, false, stack)?;
+    append::<S>(paths, name, refs, true, stack)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -804,6 +851,20 @@ pub mod runtime {
             format!("missing dependency {dep} of {name}").into()
         }
     }
+    impl Header for Native {
+        // verus-boundary df8abd88f81e89de9a137236b13a5bd5f57ab228aa5f0c6431be889ee6f51675 Forward this module's exact source and root status to the existing utility declaration reader.
+        fn refs(text: &str, root: bool) -> Names {
+            references(text, root)
+        }
+        // verus-boundary 6e61850cebdddf3d61b4cd8c97ff5afc4e32786e3e02bf4e190b6756a96aa281 Read Lean header imports through the original shared parser with its original diagnostic.
+        fn imports(text: &str) -> Result<Vec<String>> {
+            imports(text)
+        }
+        // verus-boundary a22bba25d6c69b7da5b9c42fc4ab28bff74d08f27bdcb8aec7b06e273eeba0df Convert just the imports to the native sorted set, preserving overlap with references.
+        fn distinct(names: Vec<String>) -> Names {
+            names.into_iter().collect()
+        }
+    }
     pub(crate) fn workspace(args: &[OsString]) -> Result<Value> {
         let targets = match args {
             [] => return read(capture(&mut Native, false)?),
@@ -824,10 +885,13 @@ pub mod runtime {
             }
             let path = paths[&name];
             let text = &files[path];
-            let refs = references(text, roots.contains(name.as_str()));
-            let deps = imports(text)?.into_iter().collect::<Names>();
-            append::<Native>(&paths, &name, deps, false, &mut pending)?;
-            append::<Native>(&paths, &name, refs, true, &mut pending)?;
+            enqueue::<Native>(
+                &paths,
+                &name,
+                text,
+                roots.contains(name.as_str()),
+                &mut pending,
+            )?;
         }
         drop(paths);
         files.retain(|path, _| {
@@ -1355,6 +1419,56 @@ pub mod runtime {
             assert_eq!(stack, ["before", "D5.A", "D5.B"]);
             append::<Mock>(&paths, "Root", names(&["D5.A"]), true, &mut stack).unwrap();
             assert_eq!(stack, ["before", "D5.A", "D5.B", "D5.A"]);
+        }
+        impl Header for Mock {
+            fn refs(text: &str, root: bool) -> Names {
+                if root && text == "overlap" {
+                    return names(&["D5.A", "Reg.X"]);
+                }
+                if text == "conflict" || text == "broken" {
+                    return names(&["Absent"]);
+                }
+                names(&[])
+            }
+            fn imports(text: &str) -> Result<Vec<String>> {
+                match text {
+                    "broken" => Err("broken import".into()),
+                    "conflict" => Ok(vec!["Reg.Missing".into()]),
+                    "overlap" => Ok(vec!["D5.B".into(), "D5.A".into(), "D5.B".into()]),
+                    _ => Ok(vec![]),
+                }
+            }
+            fn distinct(names: Vec<String>) -> Names {
+                Native::distinct(names)
+            }
+        }
+        #[test]
+        fn import_parse_and_owned_import_failures_precede_missing_references() {
+            let paths = Index::new();
+            for (text, msg) in [
+                ("broken", "broken import"),
+                ("conflict", "missing dependency Reg.Missing of Root"),
+            ] {
+                let mut stack = vec![];
+                assert_eq!(
+                    enqueue::<Mock>(&paths, "Root", text, true, &mut stack)
+                        .unwrap_err()
+                        .to_string(),
+                    msg
+                );
+                assert!(stack.is_empty());
+            }
+        }
+        #[test]
+        fn sorted_imports_precede_references_and_shared_names_remain_on_both_lists() {
+            let files = table(&["D5/A.lean", "D5/B.lean", "Reg/X.lean"]);
+            let paths = module_index::<Mock>(&files).unwrap();
+            let mut stack = vec![];
+            enqueue::<Mock>(&paths, "Root", "overlap", true, &mut stack).unwrap();
+            assert_eq!(stack, ["D5.A", "D5.B", "D5.A", "Reg.X"]);
+            stack.clear();
+            enqueue::<Mock>(&paths, "Root", "overlap", false, &mut stack).unwrap();
+            assert_eq!(stack, ["D5.A", "D5.B"]);
         }
     }
 }
