@@ -1344,12 +1344,171 @@ fn authorize_install<C: Protocol, H: Channel<C>>(
     stage::<C, H>(h, &selected, required, complete, scoped)
 }
 
+const NO_OBSERVATIONS: &str = "missing shard observation stream";
+const NO_COMMANDS: &str = "missing shard command stream";
+const FAILED_INSTALL: &str = "Actions shard installation did not finish";
+const RECEIPT: &str = "LEAN_ACTIONS_CACHE ";
+struct Status {
+    success: bool,
+    code: Option<i32>,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Installer<P,C:Protocol>:Driver<P,Data=C>{
+    type Child;
+    type Reader;
+    type Writer;
+    type Pipe:Channel<C>;
+    spec fn launch(self,program:Text,argv:Seq<&str>,exe:Self::File,root:P,state:P,args:Seq<Self::File>)->(Self,Result<Self::Child,C::Fault>);
+    spec fn output(self,c:Self::Child)->(Self,Self::Child,Option<Self::Reader>);
+    spec fn input(self,c:Self::Child)->(Self,Self::Child,Option<Self::Writer>);
+    spec fn streams(r:Self::Reader,w:Self::Writer)->Self::Pipe;
+    spec fn closed(self,p:Self::Pipe)->Self;
+    spec fn waited(self,c:Self::Child)->(Self,Result<Status,C::Fault>);
+    spec fn same_path(p:P,s:Text)->bool;
+    spec fn number(v:C::Value)->Option<u64>;
+    spec fn sent(self,p:Text,v:C::Value)->Self;
+    fn spawn(&mut self,program:&str,args:[&str;4],exe:Self::File,root:P,state:P,tail:&[Self::File])->(r:Result<Self::Child,C::Fault>)
+        ensures (*final(self),r)==old(self).launch(program@,args@,exe,root,state,tail@);
+    fn reader(&mut self,c:&mut Self::Child)->(r:Option<Self::Reader>) ensures (*final(self),*final(c),r)==old(self).output(*old(c));
+    fn writer(&mut self,c:&mut Self::Child)->(r:Option<Self::Writer>) ensures (*final(self),*final(c),r)==old(self).input(*old(c));
+    fn connect(r:Self::Reader,w:Self::Writer)->(p:Self::Pipe) ensures p==Self::streams(r,w);
+    fn close(&mut self,p:Self::Pipe) ensures *final(self)==old(self).closed(p);
+    fn wait(&mut self,c:Self::Child)->(r:Result<Status,C::Fault>) ensures (*final(self),r)==old(self).waited(c);
+    fn at(state:P,label:&str)->(r:bool) ensures r==Self::same_path(state,label@);
+    fn requested(v:&C::Value)->(r:Option<u64>) ensures r==Self::number(*v);
+    fn print(&mut self,prefix:&str,v:&C::Value) ensures *final(self)==old(self).sent(prefix@,*v);
+}
+type Answer<C> = Result<(<C as Protocol>::Value,<C as Protocol>::Value),<C as Codec>::Fault>;
+type Exit<C,D>=(D,Result<u8,<C as Codec>::Fault>);
+spec fn finished<P,C:Protocol,D:Installer<P,C>>(d:D,c:D::Child,r:Answer<C>)->Exit<C,D>{
+    let (after,w)=d.waited(c);
+    match w{
+        Err(e)=>(after,Err(e)),
+        Ok(status)=>if status.code==Some(2i32){(after,Ok(2))}
+        else{match r{
+            Err(e)=>(after,Err(e)),
+            Ok((result,receipt))=>if !status.success{(after,Err(C::error(FAILED_INSTALL@)))}
+            else{
+                let shown=if D::number(result)==Some(0u64){after}else{after.sent(RECEIPT@,receipt)};
+                (shown.sent(""@,result),Ok(0))
+            }
+        }}
+    }
+}
+spec fn running<P,C:Protocol,D:Installer<P,C>>(d:D,c:D::Child,state:P,out:Exit<C,D>)->bool{
+    let (first,child,r)=d.output(c);
+    match r{
+        None=>out==(first,Err(C::error(NO_OBSERVATIONS@))),
+        Some(reader)=>{
+            let (second,next,w)=first.input(child);
+            match w{
+                None=>out==(second,Err(C::error(NO_COMMANDS@))),
+                Some(writer)=>exists|p:D::Pipe,a:Answer<C>|
+                    #[trigger] authorization::<C,D::Pipe>(D::streams(reader,writer),D::same_path(state,"complete"@),(p,a))
+                    && out==finished::<P,C,D>(second.closed(p),next,a),
+            }
+        }
+    }
+}
+spec fn installed<P,C:Protocol,D:Installer<P,C>>(d:D,script:&str,root:P,state:P,tail:Seq<D::File>,out:Exit<C,D>)->bool{
+    let (first,r)=d.program();
+    match r{
+        Err(e)=>out==(first,Err(e)),
+        Ok(exe)=>{
+            let (after,result)=first.launch(PYTHON@,switches(script),exe,root,state,tail);
+            match result{
+                Err(e)=>out==(after,Err(e)),
+                Ok(child)=>running::<P,C,D>(after,child,state,out),
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Installer<P, C: Protocol>: Driver<P, Data = C> {
+    type Child;
+    type Reader;
+    type Writer;
+    type Pipe: Channel<C>;
+    fn spawn(
+        &mut self,
+        program: &str,
+        args: [&str; 4],
+        exe: Self::File,
+        root: P,
+        state: P,
+        tail: &[Self::File],
+    ) -> Result<Self::Child, C::Fault>;
+    fn reader(&mut self, c: &mut Self::Child) -> Option<Self::Reader>;
+    fn writer(&mut self, c: &mut Self::Child) -> Option<Self::Writer>;
+    fn connect(r: Self::Reader, w: Self::Writer) -> Self::Pipe;
+    fn close(&mut self, p: Self::Pipe);
+    fn wait(&mut self, c: Self::Child) -> Result<Status, C::Fault>;
+    fn at(state: P, label: &str) -> bool;
+    fn requested(v: &C::Value) -> Option<u64>;
+    fn print(&mut self, prefix: &str, v: &C::Value);
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(d),r)==finished::<P,C,D>(*old(d),child,answer),
+))]
+fn finish_install<P, C: Protocol, D: Installer<P, C>>(
+    d: &mut D,
+    child: D::Child,
+    answer: Result<(C::Value, C::Value), C::Fault>,
+) -> Result<u8, C::Fault> {
+    let status = d.wait(child)?;
+    if let Some(2) = status.code {
+        return Ok(2);
+    }
+    let (result, receipt) = answer?;
+    if !status.success {
+        return Err(C::failure(FAILED_INSTALL));
+    }
+    if !matches!(D::requested(&result), Some(0)) {
+        d.print(RECEIPT, &receipt)
+    }
+    d.print("", &result);
+    Ok(0)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures running::<P,C,D>(*old(d),child,state,(*final(d),r))))]
+fn run_install<P, C: Protocol, D: Installer<P, C>>(
+    d: &mut D,
+    child: D::Child,
+    state: P,
+) -> Result<u8, C::Fault> {
+    let mut child = child;
+    let Some(reader) = d.reader(&mut child) else {
+        return Err(C::failure(NO_OBSERVATIONS));
+    };
+    let Some(writer) = d.writer(&mut child) else {
+        return Err(C::failure(NO_COMMANDS));
+    };
+    let mut streams = D::connect(reader, writer);
+    let answer = authorize_install::<C, _>(&mut streams, D::at(state, "complete"));
+    d.close(streams);
+    finish_install::<P, C, D>(d, child, answer)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures installed::<P,C,D>(*old(d),script,root,state,tail@,(*final(d),r))))]
+fn checkout_install<P: Copy, C: Protocol, D: Installer<P, C>>(
+    d: &mut D,
+    script: &str,
+    root: P,
+    state: P,
+    tail: &[D::File],
+) -> Result<u8, C::Fault> {
+    let exe = d.exe()?;
+    let child = d.spawn(PYTHON, argv(script), exe, root, state, tail)?;
+    run_install::<P, C, D>(d, child, state)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
-        Addresses, Channel, Codec, Decision, Driver, Entries, Fields, Group, Index, Names,
-        Observation, Owner, PlanInputs, Protocol, Reply, Rows, SNAP, Scope, Seed, Selection,
-        Snapshot, Stage, Verified, Wire, identity_wire_reader, plan_wire_reader, wire_reader,
+        Addresses, Channel, Codec, Decision, Driver, Entries, Fields, Group, Index, Installer,
+        Names, Observation, Owner, PlanInputs, Protocol, Reply, Rows, SNAP, Scope, Seed, Selection,
+        Snapshot, Stage, Status, Verified, Wire, identity_wire_reader, plan_wire_reader,
+        wire_reader,
     };
 
     use crate::observer_io::{receive, send};
@@ -1613,7 +1772,7 @@ pub(super) mod runtime {
             send(&mut self.1, v)
         }
     }
-    // verus-boundary 1ddb6d1e064f5427e5098653b520fd93788aad21996c6fb498de72fef8a2d456 Bind native streams and serde values to the verified authorization exchange.
+    #[cfg(test)]
     fn authorize_install(
         reader: &mut impl BufRead,
         writer: &mut impl Write,
@@ -1622,43 +1781,82 @@ pub(super) mod runtime {
         super::authorize_install::<Native, _>(&mut Streams(reader, writer), complete)
     }
 
+    impl<'a> Installer<&'a Path, Native> for Native {
+        type Child = std::process::Child;
+        type Reader = BufReader<std::process::ChildStdout>;
+        type Writer = std::process::ChildStdin;
+        type Pipe = Streams<Self::Reader, Self::Writer>;
+        // verus-boundary f123139e57aa348745e19cf07d7537ad13dc46a4c4ba7f71f91de58da87dfbe3 Start the native command with the supplied argv and both original pipes.
+        fn spawn(
+            &mut self,
+            program: &str,
+            args: [&str; 4],
+            exe: Self::File,
+            root: &'a Path,
+            state: &'a Path,
+            tail: &[Self::File],
+        ) -> Result<Self::Child, Box<dyn Error>> {
+            Ok(Command::new(program)
+                .args(args)
+                .arg(exe)
+                .arg(root)
+                .arg(state)
+                .args(tail)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?)
+        }
+        // verus-boundary d7c7769c8cfb6779088d945bbf7343a61f0c27e16720c615ffc32fbb702f2cc4 Take and buffer the child stdout stream.
+        fn reader(&mut self, c: &mut Self::Child) -> Option<Self::Reader> {
+            c.stdout.take().map(BufReader::new)
+        }
+        // verus-boundary b62d569f8614097a0a3d7808cdd9137e9edee61e42f48cae357b18dc748ea949 Take the child stdin stream.
+        fn writer(&mut self, c: &mut Self::Child) -> Option<Self::Writer> {
+            c.stdin.take()
+        }
+        // verus-boundary c9d09d499530c818fb4f79844e055629b491d294deb82f34e8a5b0e986b25b4b Pair the supplied native reader and writer for the verified protocol.
+        fn connect(r: Self::Reader, w: Self::Writer) -> Self::Pipe {
+            Streams(r, w)
+        }
+        // verus-boundary b6e1c0c52fb88fd9deadadf8a1bfe6f222de81b25d4e6320fb089fb77a2ef2e1 Drop the native command writer then the observation reader as in the original scope.
+        fn close(&mut self, p: Self::Pipe) {
+            drop(p.1);
+            drop(p.0);
+        }
+        // verus-boundary 385a2e9fc32efafde2d98526f76903c549c23af1ee6bef98e64e68f1de3c90d8 Wait for the native child and expose its exit status or wait error.
+        fn wait(&mut self, mut c: Self::Child) -> Result<Status, Box<dyn Error>> {
+            let s = c.wait()?;
+            Ok(Status {
+                code: s.code(),
+                success: s.success(),
+            })
+        }
+        // verus-boundary 3cdbee1dc558be181341be2557e6322506c2ab6a9aae525ccf9b6196e5cdd1f0 Compare the supplied path to the native path spelling.
+        fn at(state: &'a Path, label: &str) -> bool {
+            state == Path::new(label)
+        }
+        // verus-boundary e81e57b2414e7ce71c08f88238b8d7ea7d1c7f9e1d4d2f707bd7241cffae150c Read the original unsigned JSON request count.
+        fn requested(v: &Value) -> Option<u64> {
+            v["requested"].as_u64()
+        }
+        // verus-boundary dcae80f85bf68f131a78d27bf2ec587a45c02988bdc806caf0b43d7997f90bbc Write the supplied prefix, JSON value and trailing newline.
+        fn print(&mut self, prefix: &str, v: &Value) {
+            println!("{prefix}{v}")
+        }
+    }
+    // verus-boundary 439cb1844bdda4905cde69dde96c8ff17b361c1ce6e285326c49e419422cf09d Bind the original embedded installer and convert the verified byte to ExitCode.
     pub(crate) fn checkout_install(
         root: &Path,
         state: &Path,
         args: &[std::path::PathBuf],
     ) -> Result<ExitCode, Box<dyn Error>> {
-        let mut child = Command::new("python3")
-            .args(["-I", "-B", "-c", super::install_reader()])
-            .arg(std::env::current_exe()?)
-            .arg(root)
-            .arg(state)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let result = {
-            let mut reader = BufReader::new(
-                child
-                    .stdout
-                    .take()
-                    .ok_or("missing shard observation stream")?,
-            );
-            let mut writer = child.stdin.take().ok_or("missing shard command stream")?;
-            authorize_install(&mut reader, &mut writer, state == Path::new("complete"))
-        };
-        let status = child.wait()?;
-        if status.code() == Some(2) {
-            return Ok(ExitCode::from(2));
-        }
-        let (result, receipt) = result?;
-        if !status.success() {
-            return Err("Actions shard installation did not finish".into());
-        }
-        if result["requested"] != 0 {
-            println!("LEAN_ACTIONS_CACHE {receipt}");
-        }
-        println!("{result}");
-        Ok(ExitCode::SUCCESS)
+        Ok(ExitCode::from(super::checkout_install::<_, Native, _>(
+            &mut Native,
+            super::install_reader(),
+            root,
+            state,
+            args,
+        )?))
     }
 
     impl Seed for Native {
@@ -2317,6 +2515,172 @@ pub(super) mod runtime {
                     assert_eq!(input, b"ignore\n");
                 }
             }
+        }
+        impl<'a> Installer<&'a Path, Native> for Mock {
+            type Child = ();
+            type Reader = std::io::Cursor<Vec<u8>>;
+            type Writer = Vec<u8>;
+            type Pipe = Streams<Self::Reader, Self::Writer>;
+            fn spawn(
+                &mut self,
+                program: &str,
+                args: [&str; 4],
+                exe: Self::File,
+                root: &'a Path,
+                state: &'a Path,
+                tail: &[Self::File],
+            ) -> Result<(), Box<dyn Error>> {
+                assert_eq!(program, "python3");
+                assert_eq!(args, ["-I", "-B", "-c", super::super::install_reader()]);
+                assert_eq!(exe, Path::new("program path"));
+                assert_eq!(root, Path::new("work"));
+                assert_eq!(
+                    tail,
+                    [
+                        std::path::PathBuf::from("--index"),
+                        "path with space".into()
+                    ]
+                );
+                self.events.push(format!("spawn {}", state.display()));
+                if self.broken == Some("spawn") {
+                    return Err("spawn".into());
+                }
+                Ok(())
+            }
+            fn reader(&mut self, _: &mut ()) -> Option<Self::Reader> {
+                self.events.push("reader".into());
+                (self.broken != Some("reader")).then(|| std::io::Cursor::new(self.stdout.clone()))
+            }
+            fn writer(&mut self, _: &mut ()) -> Option<Self::Writer> {
+                self.events.push("writer".into());
+                (self.broken != Some("writer")).then(Vec::new)
+            }
+            fn connect(r: Self::Reader, w: Self::Writer) -> Self::Pipe {
+                Streams(r, w)
+            }
+            fn close(&mut self, pipe: Self::Pipe) {
+                self.events.push(format!(
+                    "close {}",
+                    String::from_utf8(pipe.1).unwrap().lines().count()
+                ));
+            }
+            fn wait(&mut self, _: ()) -> Result<Status, Box<dyn Error>> {
+                self.events.push("wait".into());
+                if self.broken == Some("wait") {
+                    return Err("wait".into());
+                }
+                Ok(Status {
+                    success: self.code == Some(0),
+                    code: self.code,
+                })
+            }
+            fn at(state: &'a Path, label: &str) -> bool {
+                state == Path::new(label)
+            }
+            fn requested(v: &Value) -> Option<u64> {
+                v["requested"].as_u64()
+            }
+            fn print(&mut self, prefix: &str, v: &Value) {
+                self.events.push(format!("{prefix}{v}\n"))
+            }
+        }
+        fn install_mock(d: &mut Mock, state: &str) -> Result<u8, String> {
+            super::super::checkout_install::<_, Native, _>(
+                d,
+                super::super::install_reader(),
+                Path::new("work"),
+                Path::new(state),
+                &["--index".into(), "path with space".into()],
+            )
+            .map_err(|e| e.to_string())
+        }
+        fn install_reply(empty: bool) -> Mock {
+            let scope = if empty { json!([]) } else { Value::Null };
+            let verified = if empty {
+                json!({})
+            } else {
+                json!({"a":"A","b":"B","c":"A","d":"B"})
+            };
+            let mut d = Mock::reply(Value::Null);
+            d.stdout = format!(
+                "{}\n{}\n{{}}\n",
+                message(scope, true),
+                json!({"verified":verified})
+            )
+            .into_bytes();
+            d
+        }
+        #[test]
+        fn install_stops_at_the_first_missing_stream_before_authorization() {
+            for (broken, err, n) in [
+                ("exe", "exe", 1),
+                ("spawn", "spawn", 2),
+                ("reader", "missing shard observation stream", 3),
+                ("writer", "missing shard command stream", 4),
+            ] {
+                let mut d = install_reply(false);
+                d.broken = Some(broken);
+                assert_eq!(install_mock(&mut d, "complete").unwrap_err(), err);
+                assert_eq!(d.events, ["exe", "spawn complete", "reader", "writer"][..n]);
+            }
+        }
+        #[test]
+        fn install_wait_and_exit_two_precede_the_protocol_error() {
+            for (code, broken, want) in [
+                (Some(2), Some("wait"), Err("wait".to_owned())),
+                (Some(2), None, Ok(2)),
+                (
+                    Some(0),
+                    None,
+                    Err("cache observation stream closed".to_owned()),
+                ),
+                (
+                    None,
+                    None,
+                    Err("cache observation stream closed".to_owned()),
+                ),
+            ] {
+                let mut d = install_reply(false);
+                d.stdout.clear();
+                d.code = code;
+                d.broken = broken;
+                assert_eq!(install_mock(&mut d, "resume"), want);
+                assert_eq!(
+                    d.events,
+                    ["exe", "spawn resume", "reader", "writer", "close 0", "wait"]
+                );
+            }
+            for code in [Some(1), None] {
+                let mut d = install_reply(false);
+                d.code = code;
+                assert_eq!(
+                    install_mock(&mut d, "complete").unwrap_err(),
+                    "Actions shard installation did not finish"
+                );
+                assert_eq!(d.events.last().unwrap(), "wait");
+            }
+        }
+        #[test]
+        fn install_emits_a_receipt_only_for_nonempty_success_then_prints_the_result() {
+            for state in ["complete", "resume"] {
+                let mut d = install_reply(false);
+                assert_eq!(install_mock(&mut d, state), Ok(0));
+                assert_eq!(d.events[4..6], ["close 2", "wait"]);
+                let complete = state == "complete";
+                let receipt = json!({"layer":"shards","status":"restore","complete":complete,"requested":4,"restored":2,"missing":0,"extract_seconds":null,"install_seconds":null});
+                let summary = json!({"complete":complete,"requested":4,"available":2,"missing":[]});
+                assert_eq!(
+                    d.events[6..],
+                    [
+                        format!("LEAN_ACTIONS_CACHE {receipt}\n"),
+                        format!("{summary}\n")
+                    ]
+                );
+            }
+            let mut d = install_reply(true);
+            assert_eq!(install_mock(&mut d, "complete"), Ok(0));
+            let summary = json!({"complete":false,"requested":0,"available":0,"missing":[]});
+            assert_eq!(d.events[6..], [format!("{summary}\n")]);
         }
         #[test]
         fn owner_uses_the_original_dev_or_nonempty_integration_reference_and_exact_commit() {
