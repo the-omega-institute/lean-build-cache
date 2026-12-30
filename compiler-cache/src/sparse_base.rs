@@ -717,6 +717,104 @@ fn run<C: Installed, A: Argument>(
     invoke(env, mode, command, Operation::Select { strict, named })
 }
 
+const SELECT_USAGE: &str = "usage: select-release-base MODE [--previous-commit-only]";
+const SPARSE_ONLY: &str = "LEAN_CACHE_RELEASE_SPARSE_ONLY";
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Console:Installed{
+    type Arg:Argument;
+    spec fn variable(&self,key:Seq<char>)->Option<Self::Arg>;
+    spec fn printed_usage(self,msg:Seq<char>)->Self;
+    spec fn selection_error(self,mode:Seq<char>,e:Self::Error)->Self;
+    spec fn exit_code(n:u8)->Self::Code;
+    fn value(&self,key:&str)->(r:Option<Self::Arg>) ensures r==self.variable(key@);
+    fn usage(&mut self,msg:&str) ensures *final(self)==old(self).printed_usage(msg@);
+    fn failed_selection(&mut self,mode:&str,e:Self::Error)
+        ensures *final(self)==old(self).selection_error(mode@,e);
+    fn exit(n:u8)->(r:Self::Code) ensures r==Self::exit_code(n);
+}
+spec fn mode_of<A:Argument>(a:A)->Option<&'static str>{
+    if a.encoded()=="production".spec_bytes(){Some("production")}
+    else if a.encoded()=="verification".spec_bytes(){Some("verification")}
+    else{None}
+}
+spec fn reported<C:Console>(r:(C,Result<C::Code,C::Error>),mode:&str)->(C,C::Code){
+    match r.1{
+        Ok(code)=>(r.0,code),
+        Err(e)=>(r.0.selection_error(mode@,e),C::exit_code(2u8)),
+    }
+}
+spec fn packaged_selection<C:Console>(c:C,args:Seq<C::Arg>)->(C,C::Code){
+    match (if args.len()==0{None}else{mode_of(args[0])}){
+        None=>(c.printed_usage(SELECT_USAGE@),C::exit_code(2u8)),
+        Some(mode)=>{
+            let named=match c.variable(SPARSE_ONLY@){Some(v)=>v.encoded()=="1".spec_bytes(),None=>false};
+            reported(selected(c,args.drop_first(),named,Some(mode)),mode)
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Console: Installed {
+    type Arg: Argument;
+    fn value(&self, key: &str) -> Option<Self::Arg>;
+    fn usage(&mut self, msg: &str);
+    fn failed_selection(&mut self, mode: &str, e: Self::Error);
+    fn exit(n: u8) -> Self::Code;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==mode_of(*arg),))]
+fn mode<A: Argument>(arg: &A) -> Option<&'static str> {
+    use crate::publication_policy::equal_bytes;
+    if equal_bytes(arg.bytes(), "production".as_bytes()) {
+        Some("production")
+    } else if equal_bytes(arg.bytes(), "verification".as_bytes()) {
+        Some("verification")
+    } else {
+        None
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(c),out)==reported((*old(c),r),mode),
+))]
+fn report_selection<C: Console>(c: &mut C, r: Result<C::Code, C::Error>, mode: &str) -> C::Code {
+    match r {
+        Ok(code) => code,
+        Err(e) => {
+            c.failed_selection(mode, e);
+            C::exit(2)
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(c),out)==packaged_selection(*old(c),args@),
+))]
+fn packaged_selector<C: Console>(c: &mut C, args: &[C::Arg]) -> C::Code {
+    let Some(m) = (if args.is_empty() {
+        None
+    } else {
+        mode(&args[0])
+    }) else {
+        c.usage(SELECT_USAGE);
+        return C::exit(2);
+    };
+    let named = match c.value(SPARSE_ONLY) {
+        Some(s) => crate::publication_policy::equal_bytes(s.bytes(), "1".as_bytes()),
+        None => false,
+    };
+    let rest = &args[1..args.len()];
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(rest@==args@.drop_first());}
+    let r = run(c, rest, named, Some(m));
+    report_selection(c, r, m)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(c),out)==reported(selected(*old(c),args@,named,None),"verification"),
+))]
+fn select_unpacked<C: Console>(c: &mut C, args: &[C::Arg], named: bool) -> C::Code {
+    let r = run(c, args, named, None);
+    report_selection(c, r, "verification")
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::{
     check_marker, install, install_sparse, main, prepare_release, prepare_sparse, select_packaged,
@@ -847,21 +945,31 @@ mod runtime {
         }
     }
 
+    impl super::Console for Native {
+        type Arg = OsString;
+        // verus-boundary 9222a407a3a7412e9d10abe93d3b256d8c24dfaee789a8dcbd8497a20b63309f Read the named native environment value.
+        fn value(&self, key: &str) -> Option<Self::Arg> {
+            std::env::var_os(key)
+        }
+        // verus-boundary 5cfba1b042b1de64e555bb09842dadcd856cf98728bfb2878db15ce3f3fc938f Print the supplied usage message to native stderr.
+        fn usage(&mut self, msg: &str) {
+            eprintln!("{msg}");
+        }
+        // verus-boundary b9f85f605e2ad37a755ca22fc5dda98d815d3786adfc2db6674676188fcce539 Format the mode and error as the original JSON failure line on stdout.
+        fn failed_selection(&mut self, mode: &str, e: Self::Error) {
+            println!(
+                "LEAN_CACHE_SELECT-BASE {}",
+                json!({"status":"failed","reason":format!("{mode}: {e}")})
+            );
+        }
+        // verus-boundary eda16251265cccc9b8c1c579e7eb9e0353110e1fa82790be374c9896eba39390 Convert the supplied byte to a native exit code.
+        fn exit(n: u8) -> Self::Code {
+            ExitCode::from(n)
+        }
+    }
+    // verus-boundary 249725e76c22ea4bb628d16ec6c251b65e63ef5f12881ea07052ed7acce4d068 Forward the original arguments to packaged_selector with the native environment.
     pub fn select_packaged(args: &[OsString]) -> ExitCode {
-        let Some((mode, rest)) = args.split_first() else {
-            eprintln!("usage: select-release-base MODE [--previous-commit-only]");
-            return ExitCode::from(2);
-        };
-        let mode = match mode.to_str() {
-            Some(mode @ ("production" | "verification")) => mode,
-            _ => {
-                eprintln!("usage: select-release-base MODE [--previous-commit-only]");
-                return ExitCode::from(2);
-            }
-        };
-        let named = std::env::var_os("LEAN_CACHE_RELEASE_SPARSE_ONLY").as_deref()
-            == Some(std::ffi::OsStr::new("1"));
-        report_selection(super::run(&mut Native, rest, named, Some(mode)), mode)
+        super::packaged_selector(&mut Native, args)
     }
 
     fn install_base(args: &[OsString], mode: Option<&str>) -> ExitCode {
@@ -1071,21 +1179,9 @@ mod runtime {
         })
     }
 
+    // verus-boundary 1abfe9f1ea789716af393aa04887317b0791737fac14221bea983b0216e73623 Forward the original selector arguments and scope to select_unpacked.
     pub fn main(args: &[OsString], named: bool) -> ExitCode {
-        report_selection(super::run(&mut Native, args, named, None), "verification")
-    }
-
-    fn report_selection(result: Result<ExitCode>, mode: &str) -> ExitCode {
-        match result {
-            Ok(code) => code,
-            Err(e) => {
-                println!(
-                    "LEAN_CACHE_SELECT-BASE {}",
-                    json!({"status": "failed", "reason": format!("{mode}: {e}")})
-                );
-                ExitCode::from(2)
-            }
-        }
+        super::select_unpacked(&mut Native, args, named)
     }
 
     #[cfg(test)]
@@ -1196,6 +1292,80 @@ mod runtime {
                     output: Vec::new(),
                     failure,
                 }
+            }
+        }
+        impl crate::sparse_base::Console for Process {
+            type Arg = std::ffi::OsString;
+            fn value(&self, key: &str) -> Option<Self::Arg> {
+                assert_eq!(key, "LEAN_CACHE_RELEASE_SPARSE_ONLY");
+                match self.failure {
+                    "named" => Some("1".into()),
+                    "other" => Some("01".into()),
+                    _ => None,
+                }
+            }
+            fn usage(&mut self, msg: &str) {
+                self.trace.push("usage");
+                self.args.push(msg.to_owned());
+            }
+            fn failed_selection(&mut self, mode: &str, e: Self::Error) {
+                self.trace.push("selection error");
+                self.args.push(format!("{mode}: {e}"));
+            }
+            fn exit(n: u8) -> Self::Code {
+                n
+            }
+        }
+        #[test]
+        fn packaged_selection_rejects_wrong_mode_before_flags_and_preserves_error_prefixes() {
+            use crate::sparse_base::{packaged_selector, select_unpacked};
+            for args in [vec![], vec!["other".into(), "invalid".into()]] {
+                let mut p = Process::new(b"", "exe");
+                assert_eq!(packaged_selector(&mut p, &args), 2);
+                assert_eq!(p.trace, ["usage"]);
+                assert_eq!(
+                    p.args,
+                    ["usage: select-release-base MODE [--previous-commit-only]"]
+                );
+            }
+            let mut p = Process::new(b"", "exe");
+            assert_eq!(packaged_selector(&mut p, &["production".into()]), 2);
+            assert_eq!(p.trace, ["selection error"]);
+            assert_eq!(p.args, ["production: no executable"]);
+            let mut p = Process::new(b"", "exe");
+            assert_eq!(select_unpacked(&mut p, &["bad".into()], true), 2);
+            assert_eq!(p.trace, ["selection error"]);
+            assert_eq!(
+                p.args,
+                ["verification: Release selectors accept only [--previous-commit-only]"]
+            );
+        }
+        #[test]
+        fn packaged_selection_requires_the_exact_sparse_only_environment_value() {
+            let bytes=b"{\"kind\":\"source\",\"scope\":\"s\",\"commit\":\"head\"}\n{\"kind\":\"end\"}\n{\"kind\":\"result\",\"code\":0,\"receipt\":\"raw\\n\"}";
+            for (env, mode, kind) in [
+                ("named", "production", "named"),
+                ("other", "verification", "compatible"),
+                ("", "production", "compatible"),
+            ] {
+                let mut p = Process::new(bytes, env);
+                assert_eq!(
+                    crate::sparse_base::packaged_selector(&mut p, &[mode.into()]),
+                    0
+                );
+                assert_eq!(
+                    p.args,
+                    [
+                        kind,
+                        mode,
+                        "/prefix/bin/../lib/publication/tools/scripts/worktree"
+                    ]
+                );
+                assert_eq!(p.output, b"miss\n");
+                assert_eq!(
+                    p.trace,
+                    ["spawn", "close stdin", "close stdout", "wait", "print"]
+                );
             }
         }
         impl crate::sparse_base::Installed for Process {
