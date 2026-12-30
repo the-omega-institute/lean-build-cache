@@ -1268,6 +1268,395 @@ fn observe<'a, V: ReleaseRow, F: FnOnce(&str) -> DirectoryResult<V, V>>(
     Ok(V::save(stable, tag, files))
 }
 
+type Groups<'a, V> = std::collections::BTreeMap<&'a str, Vec<(&'a str, &'a V)>>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type Entries<'a,V>=Seq<(&'a str,&'a V)>;
+type Members<'a,V>=Map<Seq<char>,Entries<'a,V>>;
+
+trait PlanFields:ReleaseRow{
+    spec fn object(&self)->bool;
+    spec fn names(&self)->Seq<Seq<char>>;
+    spec fn replaced(&self,group:Seq<char>)->Self;
+    spec fn field_error(key:Seq<char>)->Self::Fault;
+    spec fn mismatch(name:Seq<char>)->Self::Fault;
+    spec fn groups<'a>(members:&Groups<'a,Self>)->Members<'a,Self>;
+    fn is_object(&self)->(ok:bool) ensures ok==self.object();
+    fn same_names(&self,other:&Self)->(ok:bool)
+        requires self.object(),other.object(),
+        ensures ok==(self.names()==other.names());
+    fn with_shard(&self,group:&str)->(copy:Self)
+        requires self.object(), ensures copy==self.replaced(group@);
+    fn same_value(&self,other:&Self)->(ok:bool) ensures ok==self.equal_json(other);
+    fn missing(key:&str)->(e:Self::Fault) ensures e==Self::field_error(key@);
+    fn different(name:&str)->(e:Self::Fault) ensures e==Self::mismatch(name@);
+    fn empty_groups<'a>()->(m:Groups<'a,Self>) ensures Self::groups(&m)==Members::<Self>::empty();
+    fn add_member<'a>(m:&mut Groups<'a,Self>,group:&'a str,name:&'a str,key:&'a Self)
+        ensures Self::groups(final(m))==append_member(Self::groups(old(m)),group@,name,key);
+}
+
+trait PlanEntries<'a>:PlanFields+'a{
+    type Cursor;
+    spec fn ordered(&'a self)->Entries<'a,Self>;
+    spec fn unread(cursor:&Self::Cursor)->Entries<'a,Self>;
+    fn entries(&'a self)->(it:Self::Cursor)
+        requires self.object(), ensures Self::unread(&it)==self.ordered();
+    fn advance(cursor:&mut Self::Cursor)->(row:Option<(&'a str,&'a Self)>)
+        ensures match row{
+            None=>Self::unread(old(cursor)).len()==0,
+            Some(pair)=>Self::unread(old(cursor)).len()>0 && pair==Self::unread(old(cursor))[0] &&
+                Self::unread(final(cursor))==Self::unread(old(cursor)).drop_first(),
+        };
+}
+
+spec fn append_member<'a,V>(m:Members<'a,V>,group:Seq<char>,name:&'a str,key:&'a V)->Members<'a,V>{
+    let prior=if m.contains_key(group){m[group]}else{Seq::empty()};
+    m.insert(group,prior.push((name,key)))
+}
+
+spec fn required_field<V:PlanFields>(row:&V,key:Seq<char>)->DirectoryResult<V,&str>{
+    match row.at(key).as_name(){
+        None=>Err(V::field_error(key)),
+        Some(s)=>Ok(s),
+    }
+}
+spec fn agrees<V:PlanFields>(plan:&V,index:&V,name:Seq<char>)->bool {
+    plan.at(name).shape()!=JsonShape::Null && index.at(name).equal_json(plan.at(name))
+}
+spec fn gate<V:PlanFields>(plan:&V,index:&V)->DirectoryResult<V,()>{
+    let indexed=index.at("targets"@);
+    let expected=plan.at("targets"@);
+    let kind=if nonempty(plan.at("historical_index"@).shape()){
+        index.at("kind"@).shape()==JsonShape::Null
+    }else {index.at("kind"@).equal_json(plan.at("kind"@))};
+    if !indexed.object(){Err(V::diagnostic("invalid indexed targets"@))}
+    else if !expected.object(){Err(V::diagnostic("invalid planned targets"@))}
+    else if !kind{Err(V::diagnostic("staged module publication kind differs from plan"@))}
+    else if !index.at("compiler_version"@).equal_json(plan.at("compiler_version"@)) ||
+        !index.at("combined_report_version"@).equal_json(plan.at("combined_report_version"@)){
+        Err(V::diagnostic("staged publication input version differs from plan"@))
+    }else if !agrees(plan,index,"schema"@) || !agrees(plan,index,"source"@) ||
+        !agrees(plan,index,"version"@) || !agrees(plan,index,"mathlib"@) || indexed.names()!=expected.names(){
+        Err(V::diagnostic("staged module index differs from publication plan"@))
+    }else{Ok(())}
+}
+
+spec fn input<'a,V:PlanFields>(planned:&V,name:&str,row:&'a V)->DirectoryResult<V,(&'a str,&'a V)>{
+    let target=planned.at(name@);
+    if !row.object(){Err(V::diagnostic("invalid indexed target"@))}
+    else{match required_field(target,"shard"@){
+        Err(e)=>Err(e),
+        Ok(group)=>if !row.replaced(group@).equal_json(target){Err(V::mismatch(name@))}
+            else{match required_field(row,"shard"@){
+                Err(e)=>Err(e),
+                Ok(owner)=>if row.at("key"@).shape()==JsonShape::Null{Err(V::diagnostic("missing target key"@))}
+                    else{Ok((owner,row.at("key"@)))},
+            }},
+    }}
+}
+
+spec fn grouped<'a,V:PlanFields>(planned:&V,rows:Entries<'a,V>,m:Members<'a,V>)->DirectoryResult<V,Members<'a,V>>
+    decreases rows.len()
+{
+    if rows.len()==0{Ok(m)}
+    else{
+        let (name,row)=rows[0];
+        match input(planned,name,row){
+            Err(e)=>Err(e),
+            Ok((owner,key))=>grouped(planned,rows.drop_first(),append_member(m,owner@,name,key)),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PlanFields: ReleaseRow {
+    fn is_object(&self) -> bool;
+    fn same_names(&self, other: &Self) -> bool;
+    fn with_shard(&self, group: &str) -> Self;
+    fn same_value(&self, other: &Self) -> bool;
+    fn missing(key: &str) -> Self::Fault;
+    fn different(name: &str) -> Self::Fault;
+    fn empty_groups<'a>() -> Groups<'a, Self>;
+    fn add_member<'a>(m: &mut Groups<'a, Self>, group: &'a str, name: &'a str, key: &'a Self);
+}
+#[cfg(not(verus_keep_ghost))]
+trait PlanEntries<'a>: PlanFields + 'a {
+    type Cursor;
+    fn entries(&'a self) -> Self::Cursor;
+    fn advance(cursor: &mut Self::Cursor) -> Option<(&'a str, &'a Self)>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==required_field(row,key@)))]
+fn field<'a, V: PlanFields>(row: &'a V, key: &str) -> DirectoryResult<V, &'a str> {
+    match row.text_field(key) {
+        Some(s) => Ok(s),
+        None => Err(V::missing(key)),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==agrees(plan,index,key@)))]
+fn header<V: PlanFields>(plan: &V, index: &V, key: &str) -> bool {
+    !matches!(plan.get_field(key).json_shape(), JsonShape::Null) && index.same_field(plan, key)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==gate(plan,index)))]
+fn check_headers<V: PlanFields>(plan: &V, index: &V) -> DirectoryResult<V, ()> {
+    let kind = if truthy(plan.get_field("historical_index")) {
+        matches!(index.get_field("kind").json_shape(), JsonShape::Null)
+    } else {
+        index.same_field(plan, "kind")
+    };
+    let indexed = index.get_field("targets");
+    let expected = plan.get_field("targets");
+    if !indexed.is_object() {
+        return Err(V::problem("invalid indexed targets"));
+    }
+    if !expected.is_object() {
+        return Err(V::problem("invalid planned targets"));
+    }
+    match plan_gate(
+        kind,
+        index.same_field(plan, "compiler_version")
+            && index.same_field(plan, "combined_report_version"),
+        header(plan, index, "schema")
+            && header(plan, index, "source")
+            && header(plan, index, "version")
+            && header(plan, index, "mathlib")
+            && indexed.same_names(expected),
+    ) {
+        1 => Err(V::problem(
+            "staged module publication kind differs from plan",
+        )),
+        2 => Err(V::problem(
+            "staged publication input version differs from plan",
+        )),
+        3 => Err(V::problem(
+            "staged module index differs from publication plan",
+        )),
+        _ => Ok(()),
+    }
+}
+
+// The physical group may differ after splitting. Compare the complete target
+// with only its shard restored to the original plan's value.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==input(planned,name,row)))]
+fn target_input<'a, V: PlanFields>(
+    planned: &V,
+    name: &str,
+    row: &'a V,
+) -> DirectoryResult<V, (&'a str, &'a V)> {
+    if !row.is_object() {
+        return Err(V::problem("invalid indexed target"));
+    }
+    let target = planned.get_field(name);
+    let group = field(target, "shard")?;
+    if !row.with_shard(group).same_value(target) {
+        return Err(V::different(name));
+    }
+    let owner = field(row, "shard")?;
+    let key = row.get_field("key");
+    if matches!(key.json_shape(), JsonShape::Null) {
+        return Err(V::problem("missing target key"));
+    }
+    Ok((owner, key))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (match out{Err(e)=>Err(e),Ok(m)=>Ok(V::groups(&m))})==match gate(plan,index){
+        Err(e)=>Err(e),
+        Ok(())=>grouped(plan.at("targets"@),index.at("targets"@).ordered(),Map::empty()),
+    },
+))]
+fn collect_targets<'a, V: PlanEntries<'a>>(
+    plan: &V,
+    index: &'a V,
+) -> DirectoryResult<V, Groups<'a, V>> {
+    check_headers(plan, index)?;
+    let expected = plan.get_field("targets");
+    let mut it = index.get_field("targets").entries();
+    let mut groups = V::empty_groups();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant gate(plan,index)==Ok(()),expected==plan.at("targets"@),
+            grouped(expected,V::unread(&it),V::groups(&groups))==
+                grouped(expected,index.at("targets"@).ordered(),Map::empty()),
+        decreases V::unread(&it).len(),
+    ))]
+    loop {
+        let Some((name, row)) = V::advance(&mut it) else {
+            return Ok(groups);
+        };
+        let (owner, key) = target_input(expected, name, row)?;
+        V::add_member(&mut groups, owner, name, key);
+    }
+}
+
+const SHARD_MISMATCH: &str = "staged module shards differ from indexed targets";
+const NO_IMPORTS: &str = "existing immutable compiler index has no verified import selection";
+type Group<'a, V> = Vec<(&'a str, &'a V)>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait GroupFields:PlanFields{
+    spec fn keys<'a>(m:Members<'a,Self>)->Seq<Seq<char>>;
+    spec fn member_json<'a>(pairs:Entries<'a,Self>)->Self;
+    spec fn schema()->Self;
+    spec fn qualified(&self)->Self;
+    spec fn address_of<'a>(domain:&Self,mathlib:&Self,pairs:Entries<'a,Self>)->DirectoryResult<Self,String>;
+    spec fn one(&self)->bool;
+    fn same_groups(&self,m:&Groups<Self>)->(yes:bool)
+        requires self.object(),ensures yes==(self.names()==Self::keys(Self::groups(m)));
+    fn members<'a,'b>(m:&'b Groups<'a,Self>,name:&str)->(out:Option<&'b Group<'a,Self>>)
+        ensures (out is Some)==Self::groups(m).contains_key(name@),
+            out is Some ==> out.unwrap()@==Self::groups(m)[name@];
+    fn names_for(pairs:&Group<Self>)->(v:Self) ensures v==Self::member_json(pairs@);
+    fn bare_schema()->(v:Self) ensures v==Self::schema();
+    fn with_kind(&self)->(v:Self) ensures v==self.qualified();
+    fn fingerprint(domain:&Self,mathlib:&Self,pairs:&Group<Self>)->(out:DirectoryResult<Self,String>)
+        ensures out==Self::address_of(domain,mathlib,pairs@);
+    fn numeric_one(&self)->(yes:bool) ensures yes==self.one();
+}
+
+spec fn group_check<V:GroupFields>(kind:&V,mathlib:&V,row:&V,pairs:Entries<V>)->DirectoryResult<V,()>{
+    let domain=if kind.shape()==JsonShape::Null{V::schema()}else{kind.qualified()};
+    match V::address_of(&domain,mathlib,pairs){
+        Err(e)=>Err(e),
+        Ok(sha)=>if row.at("members"@).equal_json(&V::member_json(pairs)) &&
+            equals(row,"fingerprint"@,sha@){Ok(())}else{Err(V::diagnostic(SHARD_MISMATCH@))},
+    }
+}
+
+spec fn verify_groups<V:GroupFields>(kind:&V,mathlib:&V,rows:Entries<V>,m:Members<V>)->DirectoryResult<V,()>
+    decreases rows.len()
+{
+    if rows.len()==0{Ok(())}
+    else{
+        let (key,row)=rows[0];
+        if !m.contains_key(key@){Err(V::diagnostic(SHARD_MISMATCH@))}
+        else{match group_check(kind,mathlib,row,m[key@]){
+            Err(e)=>Err(e),
+            Ok(())=>verify_groups(kind,mathlib,rows.drop_first(),m),
+        }}
+    }
+}
+
+spec fn verify_index<'a,V:GroupFields+PlanEntries<'a>>(plan:&V,index:&'a V,m:Members<'a,V>)->DirectoryResult<V,()>{
+    let shards=index.at("shards"@);
+    if !shards.object() || shards.names()!=V::keys(m){Err(V::diagnostic(SHARD_MISMATCH@))}
+    else {match verify_groups(index.at("kind"@),plan.at("mathlib"@),shards.ordered(),m){
+        Err(e)=>Err(e),
+        Ok(())=>{
+            let receipt=index.at("compiler_imports_verified"@);
+            if nonempty(plan.at("compiler_dag"@).at("coherent"@).shape()) &&
+                !(receipt.one() || receipt.shape()==JsonShape::Bool(true)){Err(V::diagnostic(NO_IMPORTS@))}
+            else{Ok(())}
+        }
+    }}
+}
+
+spec fn validated_plan<'a,V:GroupFields+PlanEntries<'a>>(plan:&V,index:&'a V)->DirectoryResult<V,()>{
+    match gate(plan,index){
+        Err(e)=>Err(e),
+        Ok(())=>match grouped(plan.at("targets"@),index.at("targets"@).ordered(),Map::empty()){
+            Err(e)=>Err(e),
+            Ok(m)=>verify_index(plan,index,m),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait GroupFields: PlanFields {
+    fn same_groups(&self, m: &Groups<Self>) -> bool;
+    fn members<'a, 'b>(m: &'b Groups<'a, Self>, name: &str) -> Option<&'b Group<'a, Self>>;
+    fn names_for(pairs: &Group<Self>) -> Self;
+    fn bare_schema() -> Self;
+    fn with_kind(&self) -> Self;
+    fn fingerprint(
+        domain: &Self,
+        mathlib: &Self,
+        pairs: &Group<Self>,
+    ) -> DirectoryResult<Self, String>;
+    fn numeric_one(&self) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==group_check(kind,mathlib,row,pairs@)))]
+fn check_group<V: GroupFields>(
+    kind: &V,
+    mathlib: &V,
+    row: &V,
+    pairs: &Group<V>,
+) -> DirectoryResult<V, ()> {
+    let names = V::names_for(pairs);
+    let domain = if matches!(kind.json_shape(), JsonShape::Null) {
+        V::bare_schema()
+    } else {
+        kind.with_kind()
+    };
+    let address = V::fingerprint(&domain, mathlib, pairs)?;
+    if !group_matches(
+        row.get_field("members").same_value(&names),
+        text_matches(row, "fingerprint", address.as_str()),
+    ) {
+        return Err(V::problem(SHARD_MISMATCH));
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires shards.object(),
+    ensures out==verify_groups(kind,mathlib,shards.ordered(),V::groups(m)),
+))]
+fn check_groups<'a, V: GroupFields + PlanEntries<'a>>(
+    kind: &V,
+    mathlib: &V,
+    shards: &'a V,
+    m: &Groups<V>,
+) -> DirectoryResult<V, ()> {
+    let mut cursor = shards.entries();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant verify_groups(kind,mathlib,V::unread(&cursor),V::groups(m))==
+            verify_groups(kind,mathlib,shards.ordered(),V::groups(m)),
+        decreases V::unread(&cursor).len(),
+    ))]
+    loop {
+        let Some((key, row)) = V::advance(&mut cursor) else {
+            return Ok(());
+        };
+        let Some(pairs) = V::members(m, key) else {
+            return Err(V::problem(SHARD_MISMATCH));
+        };
+        check_group(kind, mathlib, row, pairs)?;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==validated_plan(plan,index)))]
+fn validate_index<'a, V: GroupFields + PlanEntries<'a>>(
+    plan: &V,
+    index: &'a V,
+) -> DirectoryResult<V, ()> {
+    let members = collect_targets(plan, index)?;
+    let shards = index.get_field("shards");
+    if !shards.is_object() || !shards.same_groups(&members) {
+        return Err(V::problem(SHARD_MISMATCH));
+    }
+    check_groups(
+        index.get_field("kind"),
+        plan.get_field("mathlib"),
+        shards,
+        &members,
+    )?;
+    let verified = index.get_field("compiler_imports_verified");
+    let verified = verified.numeric_one() || matches!(verified.json_shape(), JsonShape::Bool(true));
+    if !imports_admitted(
+        truthy(plan.get_field("compiler_dag").get_field("coherent")),
+        verified,
+    ) {
+        return Err(V::problem(NO_IMPORTS));
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     pub(crate) use super::{matches_plan, truthy};
@@ -1287,6 +1676,172 @@ pub mod runtime {
     use std::process::{Command, ExitCode};
 
     pub(crate) use super::staged_index;
+
+    #[test]
+    fn group_validation_keeps_historical_addresses_and_checks_imports_last() {
+        let plan = json!({"schema":SCHEMA,"source":"s","version":"v","mathlib":"m","kind":"compiler","compiler_dag":{"coherent":true},
+        "targets":{"A":{"key":"a","shard":"01"},"B":{"key":"b","shard":"02"}}});
+        let mut index = plan.clone();
+        index["targets"]["A"]["shard"] = json!("split");
+        index["targets"]["B"]["shard"] = json!("split");
+        index["compiler_imports_verified"] = json!(true);
+        let typed = format!(
+            "{:x}",
+            Sha256::digest(br#"[["lean-module-shards-v1","compiler"],"m",[["A","a"],["B","b"]]]"#)
+        );
+        let legacy = format!(
+            "{:x}",
+            Sha256::digest(br#"["lean-module-shards-v1","m",[["A","a"],["B","b"]]]"#)
+        );
+        index["shards"] = json!({"split":{"members":["A","B"],"fingerprint":typed}});
+        check_plan(&plan, &index).unwrap();
+        for flag in [json!(1), json!(1.0), json!(true)] {
+            index["compiler_imports_verified"] = flag;
+            check_plan(&plan, &index).unwrap();
+        }
+        for flag in [json!("1"), json!(2), json!(false), Value::Null] {
+            index["compiler_imports_verified"] = flag;
+            assert_eq!(
+                check_plan(&plan, &index).unwrap_err().to_string(),
+                "existing immutable compiler index has no verified import selection"
+            );
+        }
+        for case in [
+            "no-map",
+            "empty",
+            "extra",
+            "names",
+            "fingerprint",
+            "new-key",
+        ] {
+            let mut bad = index.clone();
+            let mut original = plan.clone();
+            match case {
+                "no-map" => bad["shards"] = Value::Null,
+                "empty" => bad["shards"] = json!({}),
+                "extra" => bad["shards"]["x"] = json!({}),
+                "names" => bad["shards"]["split"]["members"] = json!(["B", "A"]),
+                "fingerprint" => bad["shards"]["split"]["fingerprint"] = json!(legacy),
+                "new-key" => {
+                    original["targets"]["B"]["key"] = json!("changed");
+                    bad["targets"]["B"]["key"] = json!("changed");
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                check_plan(&original, &bad).unwrap_err().to_string(),
+                "staged module shards differ from indexed targets",
+                "{case}"
+            );
+        }
+        let mut historical = plan;
+        historical["compiler_dag"]["coherent"] = json!(false);
+        check_plan(&historical, &index).unwrap();
+        historical["historical_index"] = json!(true);
+        index.as_object_mut().unwrap().remove("kind");
+        assert_eq!(
+            check_plan(&historical, &index).unwrap_err().to_string(),
+            "staged module shards differ from indexed targets"
+        );
+        index["shards"]["split"]["fingerprint"] = json!(legacy);
+        check_plan(&historical, &index).unwrap();
+    }
+
+    #[test]
+    fn planned_targets_allow_only_the_physical_shard_to_change() {
+        let original = json!({"kind":"compiler","schema":SCHEMA,"source":"s","version":"v","mathlib":"m","targets":{
+            "A":{"shard":"x","key":"first","deps":[]},
+            "B":{"shard":"y","key":2,"deps":["A"]},
+            "C":{"shard":"x","key":"third","deps":[]}}});
+        let mut split = original.clone();
+        split["targets"]["A"]["shard"] = json!("z");
+        split["targets"]["B"]["shard"] = json!("z");
+        let groups = collect_targets(&original, &split).unwrap();
+        assert_eq!(
+            json!(groups),
+            json!({"x":[["C","third"]],"z":[["A","first"],["B",2]]})
+        );
+        let mut historical = original.clone();
+        historical["historical_index"] = json!(true);
+        let mut old = split.clone();
+        old.as_object_mut().unwrap().remove("kind");
+        assert_eq!(collect_targets(&historical, &old).unwrap(), groups);
+
+        let headers = "staged module index differs from publication plan";
+        let version = "staged publication input version differs from plan";
+        for (case, expected) in [
+            ("index", "invalid indexed targets"),
+            ("plan", "invalid planned targets"),
+            ("kind", "staged module publication kind differs from plan"),
+            ("compiler", version),
+            ("combined", version),
+            ("null", headers),
+            ("source", headers),
+            ("subset", headers),
+            ("object", "invalid indexed target"),
+            ("missing-group", "missing or invalid shard"),
+            ("bad-plan", "missing or invalid shard"),
+            (
+                "deps",
+                "staged module inputs differ from publication plan: B",
+            ),
+            (
+                "key",
+                "staged module inputs differ from publication plan: A",
+            ),
+            ("null-key", "missing target key"),
+        ] {
+            let (mut p, mut i) = (original.clone(), split.clone());
+            match case {
+                "index" => {
+                    i["targets"] = Value::Null;
+                    p["targets"] = Value::Null;
+                }
+                "plan" => {
+                    p["targets"] = Value::Null;
+                    i["kind"] = Value::Null;
+                }
+                "kind" => {
+                    i["kind"] = Value::Null;
+                    i["compiler_version"] = json!("bad");
+                }
+                "compiler" => {
+                    i["compiler_version"] = json!("bad");
+                    i["mathlib"] = Value::Null;
+                }
+                "combined" => i["combined_report_version"] = json!(42),
+                "null" => {
+                    p["schema"] = Value::Null;
+                    i["schema"] = Value::Null;
+                }
+                "source" => i["source"] = json!("other"),
+                "subset" => {
+                    i["targets"].as_object_mut().unwrap().remove("A");
+                }
+                "object" => {
+                    i["targets"]["A"] = json!([]);
+                    p["targets"]["A"] = Value::Null;
+                }
+                "missing-group" => i["targets"]["A"]["shard"] = Value::Null,
+                "bad-plan" => p["targets"]["A"]["shard"] = json!(9),
+                "deps" => i["targets"]["B"]["deps"] = json!([]),
+                "key" => {
+                    i["targets"]["A"]["key"] = json!("changed");
+                    i["targets"]["B"] = Value::Null;
+                }
+                "null-key" => {
+                    p["targets"]["A"]["key"] = Value::Null;
+                    i["targets"]["A"]["key"] = Value::Null;
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                check_plan(&p, &i).unwrap_err().to_string(),
+                expected,
+                "{case}"
+            );
+        }
+    }
 
     #[test]
     fn staged_observer_retains_only_stable_catalogs_and_stops_before_mutating_on_error() {
@@ -2090,7 +2645,6 @@ pub mod runtime {
         assert!(!same_index_asset(1, 1, 1, 1, false, true));
         assert!(!same_index_asset(1, 1, MAX_INDEX + 1, MAX_INDEX + 1, true, true));
     }
-    const SHARD_MISMATCH: &str = "staged module shards differ from indexed targets";
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
     // verus-boundary ea643e3c8c16f97cdf48d2b637d5f3e209ec20070c513371366009c8ab369ba7 Open the selected cache file and cap the OS read at the limit supplied by capped_index.
@@ -2282,13 +2836,56 @@ pub mod runtime {
         }
     }
 
-    fn field<'a>(row: &'a Value, key: &str) -> Result<&'a str> {
-        row[key]
-            .as_str()
-            .ok_or_else(|| format!("missing or invalid {key}").into())
+    impl PlanFields for Value {
+        // verus-boundary 326383bb9decf1466ff345f1b3b19eb817a83771a7f6d737319830f4826269b6 Expose serde_json object membership without coercion.
+        fn is_object(&self) -> bool {
+            Value::is_object(self)
+        }
+        // verus-boundary 6cfebd5a84b06e3391acd8aa1b264878591a466509e733b03549c26bda87760b Compare the two validated native maps' key iterators in order.
+        fn same_names(&self, other: &Self) -> bool {
+            self.as_object()
+                .unwrap()
+                .keys()
+                .eq(other.as_object().unwrap().keys())
+        }
+        // verus-boundary e34c87c90c04e03b62386291033b818748fb4a133ae9cc1593c73f972f80dfb7 Clone the supplied JSON object and set only its shard field to the given string.
+        fn with_shard(&self, group: &str) -> Self {
+            let mut input = self.as_object().unwrap().clone();
+            input.insert("shard".into(), json!(group));
+            Value::Object(input)
+        }
+        // verus-boundary 3f75a9c3b4ad11c0c7fedcb0ebcf08385ae9574dd4cc5a4f2ae7bdb6cd27f1bd Use structural serde_json equality for complete target rows.
+        fn same_value(&self, other: &Self) -> bool {
+            self == other
+        }
+        // verus-boundary fa0868e7b9007949977d22f38de8d11a9bf0ac354fb385956e62cc8b08ff870f Format the missing string field diagnostic with the supplied field name.
+        fn missing(key: &str) -> Self::Fault {
+            format!("missing or invalid {key}").into()
+        }
+        // verus-boundary ca1bc9ecc115a507869871becf7056c395e30359c7680cbdd90bc6b829726122 Format the mismatched input diagnostic with the target name.
+        fn different(name: &str) -> Self::Fault {
+            format!("staged module inputs differ from publication plan: {name}").into()
+        }
+        // verus-boundary 5c7a4c05e87a505683bb42f6017bcf7030c0fe42d1da250f93c6b430cc025e9c Create the empty ordered map of borrowed group members.
+        fn empty_groups<'a>() -> Groups<'a, Self> {
+            BTreeMap::new()
+        }
+        // verus-boundary e2c60e357a12dfac6c1d59f47cc997924ae20fa09c463b9f5c89b39329f48dd7 Append the borrowed pair to the native per-group vector, creating an empty vector for a new key.
+        fn add_member<'a>(m: &mut Groups<'a, Self>, group: &'a str, name: &'a str, key: &'a Self) {
+            m.entry(group).or_default().push((name, key));
+        }
     }
-
-
+    impl<'a> PlanEntries<'a> for Value {
+        type Cursor = serde_json::map::Iter<'a>;
+        // verus-boundary 985ee3e0815a0d2d9365abb2eae6ea41024418f678a237428749cd15a9a5da78 Borrow the validated JSON object's native iterator.
+        fn entries(&'a self) -> Self::Cursor {
+            self.as_object().unwrap().iter()
+        }
+        // verus-boundary c59866af58b45b2af13824fff5b02a47878c2b351e6f155ce8c66d39c9e1f9f7 Advance the native iterator by one row and borrow the key as a string slice.
+        fn advance(cursor: &mut Self::Cursor) -> Option<(&'a str, &'a Self)> {
+            cursor.next().map(|(k, v)| (k.as_str(), v))
+        }
+    }
     // verus-boundary 7642de9ab512376ff8ccedfc3bd23ee81d4bb081ad6234defa5aa3f1ea6c8ff5 Read the JSON digest string and expose the ASCII slice selected by digest_bytes.
     pub(crate) fn digest(asset: &Value) -> Option<&str> {
         let raw = asset["digest"].as_str()?;
@@ -2578,81 +3175,42 @@ pub mod runtime {
         }
     }
 
+    impl GroupFields for Value {
+        // verus-boundary 5ac39387cc62e21bd2a4c90bd602f772cce2e49284bc97a9a6fa742783f754c5 Compare the native BTreeMap keys with the validated shard keys in their original order.
+        fn same_groups(&self, m: &Groups<Self>) -> bool {
+            m.keys()
+                .copied()
+                .eq(self.as_object().unwrap().keys().map(String::as_str))
+        }
+        // verus-boundary 053c84fc050dd9a992fe801f35112397ee7b45ba003c6f3cee3441de499ee7d7 Borrow the group vector from the BTreeMap by name.
+        fn members<'a, 'b>(m: &'b Groups<'a, Self>, name: &str) -> Option<&'b Group<'a, Self>> {
+            m.get(name)
+        }
+        // verus-boundary 1363cb38a11922b70d3990660d0ee6a02d18b34597da9fe7b9eb89a6ca7bf26d Serialize the ordered projection of member names using serde_json.
+        fn names_for(pairs: &Group<Self>) -> Self {
+            let names: Vec<_> = pairs.iter().map(|(name, _)| name).collect();
+            json!(names)
+        }
+        // verus-boundary f546d921425323f0a6a357b5b6d4ab2055d4711df07936c9398d59a243bb828e Construct the JSON string for the historical schema domain.
+        fn bare_schema() -> Self {
+            json!(SCHEMA)
+        }
+        // verus-boundary e23383300094800b7467ea9e3633447daa9e2b1ca686ec776874d2a29ddcc4bc Construct the schema and kind pair using the given JSON kind.
+        fn with_kind(&self) -> Self {
+            json!([SCHEMA, self])
+        }
+        // verus-boundary fdedd04de079f39dbc41d7c07880f30d1482b11eab67fdf494296e81da93616f Pass the supplied domain, environment and ordered member pairs to the existing JSON fingerprint codec.
+        fn fingerprint(domain: &Self, mathlib: &Self, pairs: &Group<Self>) -> Result<String> {
+            fingerprint(&json!([domain, mathlib, pairs]))
+        }
+        // verus-boundary 02a83fd40cef58a7f366006352f4442180f0042aef6c69e4c6f0968bc0afa750 Observe the existing serde_json floating-point equality with 1.0.
+        fn numeric_one(&self) -> bool {
+            self.as_f64() == Some(1.0)
+        }
+    }
+    // verus-boundary 1811c8b26dd4c1c12dcd11e634f5525c00ddc67c33d00372d34e8356adff207a Forward the concrete plan and index JSON values to validate_index for all checks.
     pub(crate) fn check_plan(plan: &Value, index: &Value) -> Result<()> {
-        let expected_kind = if truthy(&plan["historical_index"]) {
-            &Value::Null
-        } else {
-            &plan["kind"]
-        };
-        let targets = index["targets"]
-            .as_object()
-            .ok_or("invalid indexed targets")?;
-        let planned = plan["targets"]
-            .as_object()
-            .ok_or("invalid planned targets")?;
-        match plan_gate(
-            &index["kind"] == expected_kind,
-            ["compiler_version", "combined_report_version"]
-                .iter()
-                .all(|field| index[*field] == plan[*field]),
-            ["schema", "source", "version", "mathlib"]
-                .iter()
-                .all(|field| !plan[*field].is_null() && index[*field] == plan[*field])
-                && targets.keys().eq(planned.keys()),
-        ) {
-            1 => return Err("staged module publication kind differs from plan".into()),
-            2 => return Err("staged publication input version differs from plan".into()),
-            3 => return Err("staged module index differs from publication plan".into()),
-            _ => {}
-        }
-        let mut members: BTreeMap<&str, Vec<(&str, &Value)>> = BTreeMap::new();
-        for (name, row) in targets {
-            let mut input = row.as_object().ok_or("invalid indexed target")?.clone();
-            input.insert("shard".into(), json!(field(&planned[name], "shard")?));
-            if Value::Object(input) != planned[name] {
-                return Err(
-                    format!("staged module inputs differ from publication plan: {name}").into(),
-                );
-            }
-            members.entry(field(row, "shard")?).or_default().push((
-                name,
-                row.get("key")
-                    .filter(|v| !v.is_null())
-                    .ok_or("missing target key")?,
-            ));
-        }
-        let shards = index["shards"].as_object().ok_or(SHARD_MISMATCH)?;
-        if !members
-            .keys()
-            .copied()
-            .eq(shards.keys().map(String::as_str))
-        {
-            return Err(SHARD_MISMATCH.into());
-        }
-        for (group, row) in shards {
-            let members = &members[group.as_str()];
-            let names: Vec<_> = members.iter().map(|(name, _)| name).collect();
-            let domain = if index["kind"].is_null() {
-                json!(SCHEMA)
-            } else {
-                json!([SCHEMA, index["kind"]])
-            };
-            let address = fingerprint(&json!([domain, plan["mathlib"], members]))?;
-            if !group_matches(
-                row["members"] == json!(names),
-                row["fingerprint"] == address,
-            ) {
-                return Err(SHARD_MISMATCH.into());
-            }
-        }
-        let verified = index["compiler_imports_verified"].as_f64() == Some(1.0)
-            || index["compiler_imports_verified"] == true;
-        if !imports_admitted(truthy(&plan["compiler_dag"]["coherent"]), verified) {
-            return Err(
-                "existing immutable compiler index has no verified import selection".into(),
-            );
-        }
-        Ok(())
+        validate_index(plan, index)
     }
 
     // Python's compact JSON encodes non-ASCII scalars as UTF-16 escape sequences.
