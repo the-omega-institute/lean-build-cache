@@ -13809,6 +13809,68 @@ fn check_publication_base<V: ManifestValue>(base: &V, kind: &str) -> RestoreResu
     check_published_identity(base, tag, source, kind)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn original_publication<V:StageItem+ManifestValue,I:PromotionCommand<V>>(
+    io:I,tag:&str,kind:&str,filename:PathText,
+)->(I,RestoreResult<V,V>){
+    match I::slice(tag,13,53){
+        Some(source) if partial_tag(tag,source,kind@=="report"@)=>match io.required(tag@){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(row))=>match a.origin(&row,tag@,source@){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(()))=>match row.indexed(){
+                    Err(e)=>(b,Err(e)),
+                    Ok(files)=>match stage_named(files,filename){
+                        None=>(b,Err(V::diagnostic("missing original module publication base"@))),
+                        Some(asset)=>match b.downloaded(asset){
+                            (c,Err(e))=>(c,Err(e)),
+                            (c,Ok(data))=>match c.decoded(data@){
+                                (d,Err(e))=>(d,Err(e)),
+                                (d,Ok(index))=>match published_identity(&index,tag,source,kind){
+                                    Err(e)=>(d,Err(e)),
+                                    Ok(())=>match publication_base(&index,kind){
+                                        Err(e)=>(d,Err(e)),Ok(())=>(d,Ok(index)),
+                                    },
+                                }
+                            },
+                        },
+                    },
+                },
+            },
+        },
+        _=>(io,Err(V::diagnostic("invalid original publication version"@))),
+    }
+}
+}
+
+// Restoring a pinned base reads only the named final index. The identity
+// check must also run for JSON null, which is valid as an optional base.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==original_publication(*old(io),tag,kind,filename@),
+))]
+fn read_original_index<V: StageItem + ManifestValue, I: PromotionCommand<V>>(
+    io: &mut I, tag: &str, kind: &str, filename: &str,
+) -> RestoreResult<V, V> {
+    let Some(source) = I::range(tag, 13, 53) else {
+        return Err(V::problem("invalid original publication version"));
+    };
+    if !crate::publication_policy::addressed_tag(tag.as_bytes(), source.as_bytes(), kind == "report") {
+        return Err(V::problem("invalid original publication version"));
+    }
+    let release = io.require_release(tag)?;
+    io.verify_origin(&release, tag, source)?;
+    let catalog = release.unit_assets()?;
+    let Some(asset) = V::by_name(&catalog, filename) else {
+        return Err(V::problem("missing original module publication base"));
+    };
+    let data = io.download(asset)?;
+    let index = io.decode(&data)?;
+    check_published_identity(&index, tag, source, kind)?;
+    check_publication_base(&index, kind)?;
+    Ok(index)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -16298,21 +16360,105 @@ pub mod runtime {
         Ok(())
     }
 
+    // verus-boundary 28b5b55cb8c89124e9036d25a924b205c2985f21bb374b5bd74270e13a88004b Bind read_original_index to the required Release reader and the fixed final index name.
     fn original_index(tag: &str, kind: &str) -> Result<Value> {
-        let source = tag
-            .get(13..53)
-            .filter(|s| addressed_tag(tag.as_bytes(), s.as_bytes(), kind == "report"))
-            .ok_or("invalid original publication version")?;
-        let release = get(&format!("releases/tags/{tag}"))?;
-        check_source(&release, tag, source)?;
-        let catalog = assets(&release)?;
-        let asset = catalog
-            .get(FINAL)
-            .ok_or("missing original module publication base")?;
-        let index = serde_json::from_slice(&read_bytes(asset)?)?;
-        check_index_identity(&index, tag, source, kind)?;
-        validate_base(&index, kind)?;
-        Ok(index)
+        read_original_index(&mut UnitReceipts, tag, kind, FINAL)
+    }
+
+    #[test]
+    fn worker_archive_original_index_version_and_read_order() -> Result<()> {
+        let mut io = StageProbe::new(false);
+        let tag = io.plan["version"].as_str().unwrap().to_owned();
+        for bad in [
+            "".to_string(),
+            format!("{}λ{}", "a".repeat(12), "a".repeat(40)),
+            format!("lean-modules-{}λ", "a".repeat(39)),
+            format!("{tag}-report"),
+            format!("{tag}-part-2"),
+        ] {
+            assert_eq!(
+                read_original_index(&mut io, &bad, "compiler", FINAL)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid original publication version"
+            );
+        }
+        assert!(io.trace.calls.is_empty());
+        let run = |io: &mut StageProbe| read_original_index(io, &tag, "compiler", FINAL);
+        for (release, fail, message, calls) in [
+            (json!({}), Some("get"), "get", 1),
+            (json!({}), Some("prior"), "prior", 2),
+            (json!({}), None, "missing release assets", 2),
+            (
+                json!({"assets":[{"name":FINAL},{"name":FINAL}]}),
+                None,
+                "duplicate release asset",
+                2,
+            ),
+            (
+                json!({"assets":[{"name":CANDIDATE,"state":"uploaded"}]}),
+                None,
+                "missing original module publication base",
+                2,
+            ),
+            (
+                json!({"assets":[{"name":FINAL,"state":"uploaded"}]}),
+                Some("final"),
+                "final",
+                3,
+            ),
+        ] {
+            io.trace = ArchiveProbe::default();
+            io.trace.fail = fail;
+            io.prior = Some(release);
+            assert_eq!(run(&mut io).unwrap_err().to_string(), message);
+            assert_eq!(io.trace.calls, &["get", "prior", "final"][..calls]);
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_original_index_identity_before_base() -> Result<()> {
+        for report in [false, true] {
+            let mut io = StageProbe::new(report);
+            let tag = io.plan["version"].as_str().unwrap().to_owned();
+            let kind = if report { "report" } else { "compiler" };
+            io.prior = Some(
+                json!({"assets":[{"name":CANDIDATE,"state":"uploaded"},{"name":FINAL,"state":"uploaded"}]}),
+            );
+            let mut base = io.plan.clone();
+            base["shards"] = json!({});
+            base["targets"] = json!({});
+            let mut wrong = base.clone();
+            wrong["targets"] = Value::Null;
+            for (value, want) in [
+                (Value::Null, "published index identity differs from version"),
+                (json!({}), "published index identity differs from version"),
+                (wrong, "invalid publication base"),
+                (base.clone(), ""),
+            ] {
+                io.trace.calls.clear();
+                io.data = serde_json::to_vec(&value)?;
+                let got =
+                    read_original_index(&mut io, &tag, kind, FINAL).map_err(|e| e.to_string());
+                assert_eq!(
+                    got,
+                    if want.is_empty() {
+                        Ok(value)
+                    } else {
+                        Err(want.to_owned())
+                    }
+                );
+                assert_eq!(io.trace.calls, ["get", "prior", "final", "index"]);
+            }
+            io.data = b"?".to_vec();
+            assert!(
+                read_original_index(&mut io, &tag, kind, FINAL)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("expected value")
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_layout(layout: &Value, req: &Value, tag: &str) -> Result<()> {
