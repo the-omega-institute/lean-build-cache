@@ -2456,6 +2456,115 @@ fn identifies_document(
         && measured == inspected
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Trace {
+    spec fn text(&self, field:Seq<char>)->Option<&str>;
+    fn field(&self, field:&str)->(r:Option<&str>) ensures r==self.text(field@);
+}
+
+spec fn fresh_digest<W:Walk>(path:W)->Result<String,W::Error> where W::File:Payload<Error=W::Error> {
+    match checked_path(path){
+        Err(e)=>Err(e),Ok(file)=>match measured(file).1{Err(e)=>Err(e),Ok((_,s))=>Ok(s)},
+    }
+}
+
+spec fn same_output(hash:Seq<char>,out:Seq<char>,sidecar:Seq<char>,zip:Seq<char>,trace:Seq<char>,actual:Seq<char>,again:Seq<char>)->bool{
+    &&& vstd::utf8::encode_utf8(hash+".zip"@)==vstd::utf8::encode_utf8(out)
+    &&& vstd::utf8::encode_utf8(hash)==vstd::utf8::encode_utf8(sidecar)
+    &&& vstd::utf8::encode_utf8(zip)==vstd::utf8::encode_utf8(actual)
+    &&& vstd::utf8::encode_utf8(trace)==vstd::utf8::encode_utf8(again)
+}
+
+spec fn lake_result<W:Walk,T:Trace>(zip:W,trace:W,hash:&str,metadata:&T,sidecar:Seq<char>,z:Seq<char>,t:Seq<char>)->Result<(),W::Error>
+    where W::File:Payload<Error=W::Error>
+{
+    let fail=Err(W::error("report differs from its Lake output or sidecar"@));
+    if !lowercase(hash.spec_bytes(),16) {fail}
+    else {
+        match metadata.text("outputs"@) {
+            None=>Err(W::error("missing report Lake output"@)),
+            Some(out)=>match fresh_digest(zip) {
+                Err(e)=>Err(e),
+                Ok(artifact)=>match fresh_digest(trace) {
+                    Err(e)=>Err(e),
+                    Ok(after)=>if same_output(hash@,out@,sidecar,z,t,artifact@,after@){Ok(())}else{fail},
+                },
+            },
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Trace {
+    fn field(&self, field: &str) -> Option<&str>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Trace for Value {
+    // verus-boundary 867af27266feda0c179907e0aab619e3d94efc31f7511d36479dfc8ee77e5797 Use serde_json bracket access and project only string values from the supplied trace field.
+    fn field(&self, field: &str) -> Option<&str> {
+        self[field].as_str()
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==fresh_digest(path)))]
+fn digest_at<W: Walk>(path: W) -> std::result::Result<String, W::Error>
+where
+    W::File: Payload<Error = W::Error>,
+{
+    Ok(sha256(&mut regular(path)?)?.1)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==lake_result(zip,trace,hash,metadata,sidecar@,zip_sha@,trace_sha@)))]
+fn recheck_lake<W: Walk, T: Trace>(
+    zip: W,
+    trace: W,
+    hash: &str,
+    metadata: &T,
+    sidecar: &str,
+    zip_sha: &str,
+    trace_sha: &str,
+) -> std::result::Result<(), W::Error>
+where
+    W::File: Payload<Error = W::Error>,
+{
+    let mismatch = "report differs from its Lake output or sidecar";
+    if !hex(hash, 16) {
+        return Err(W::invalid(mismatch));
+    }
+    let Some(output) = metadata.field("outputs") else {
+        return Err(W::invalid("missing report Lake output"));
+    };
+    let mut name = String::new();
+    name.push_str(hash);
+    name.push_str(".zip");
+    // Check both fresh digests before deciding any field mismatch.
+    let actual = digest_at(zip)?;
+    let again = digest_at(trace)?;
+    let required = [name.as_str(), hash, zip_sha, trace_sha];
+    let observed = [output, sidecar, actual.as_str(), again.as_str()];
+    let ok = bound(&required, &observed);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if same_output(hash@,output@,sidecar@,zip_sha@,trace_sha@,actual@,again@) {
+            assert forall|i:int|0<=i<4 implies (#[trigger] required@[i]).spec_bytes()==observed@[i].spec_bytes() by {
+                assert(i==0 || i==1 || i==2 || i==3);
+            }
+        } else if ok{
+            assert(required@[0].spec_bytes()==observed@[0].spec_bytes());
+            assert(required@[1].spec_bytes()==observed@[1].spec_bytes());
+            assert(required@[2].spec_bytes()==observed@[2].spec_bytes());
+            assert(required@[3].spec_bytes()==observed@[3].spec_bytes());
+        }
+    }
+    if !ok {
+        return Err(W::invalid(mismatch));
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let request: JsonRequest = receive(input)?;
@@ -2513,8 +2622,8 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
         &request.source,
     )?;
     let [zip, hash, trace] = paths(&request.module).map(|path| Path::new("report").join(path));
-    let zip_sha = sha256(&mut regular(location(&request.work, &zip))?)?.1;
-    let trace_sha = sha256(&mut regular(location(&request.work, &trace))?)?.1;
+    let zip_sha = digest_at(location(&request.work, &zip))?;
+    let trace_sha = digest_at(location(&request.work, &trace))?;
     send(output, json!({"artifact": zip, "trace": trace}))?;
 
     let (inspected_sha, lake_hash) = inspection(receive(input)?)
@@ -2544,26 +2653,15 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
     let lake_trace: Value = read(location(&request.work, &trace))?;
     let mut sidecar = String::new();
     std::io::Read::read_to_string(&mut regular(location(&request.work, &hash))?, &mut sidecar)?;
-    if !hex(&lake_hash, 16)
-        || !bound(
-            &[
-                &format!("{lake_hash}.zip"),
-                &lake_hash,
-                &zip_sha,
-                &trace_sha,
-            ],
-            &[
-                lake_trace["outputs"]
-                    .as_str()
-                    .ok_or("missing report Lake output")?,
-                &sidecar,
-                &sha256(&mut regular(location(&request.work, &zip))?)?.1,
-                &sha256(&mut regular(location(&request.work, &trace))?)?.1,
-            ],
-        )
-    {
-        return Err("report differs from its Lake output or sidecar".into());
-    }
+    recheck_lake(
+        location(&request.work, &zip),
+        location(&request.work, &trace),
+        &lake_hash,
+        &lake_trace,
+        &sidecar,
+        &zip_sha,
+        &trace_sha,
+    )?;
     send(output, json!({"paths": owned}))
 }
 
@@ -4067,5 +4165,109 @@ mod admission_tests {
             *bad.pointer_mut(pointer).unwrap() = json!(other);
             assert!(!check(bad, "doc"), "{pointer}");
         }
+    }
+
+    #[test]
+    fn lake_requires_a_valid_hash_and_a_text_output_before_reopening_files() {
+        let work = Path::new("");
+        let check = |hash: &str, trace: &Value| {
+            recheck_lake(
+                location(work, Path::new("../blocked")),
+                location(work, Path::new("../forbidden")),
+                hash,
+                trace,
+                "",
+                "z",
+                "t",
+            )
+            .unwrap_err()
+            .to_string()
+        };
+        for hash in ["", "0123456789abcdeF", "0123456789abcdef0"] {
+            assert_eq!(
+                check(hash, &Value::Null),
+                "report differs from its Lake output or sidecar"
+            );
+        }
+        for trace in [Value::Null, json!({}), json!({"outputs":[]})] {
+            assert_eq!(
+                check("0123456789abcdef", &trace),
+                "missing report Lake output"
+            );
+        }
+    }
+
+    #[test]
+    fn lake_reopens_zip_then_trace_even_after_sidecar_or_output_mismatch() {
+        const HASH: &str = "0123456789abcdef";
+        let base = std::env::temp_dir().join(format!("paired-recheck-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let zip = Path::new("artifact.zip");
+        let trace = Path::new("artifact.zip.trace");
+        let data = json!({"outputs":"wrong"});
+        let check = || {
+            recheck_lake(
+                location(&base, zip),
+                location(&base, trace),
+                HASH,
+                &data,
+                "wrong",
+                "old",
+                "old",
+            )
+            .unwrap_err()
+        };
+        fs::create_dir(base.join(trace)).unwrap();
+        assert_eq!(
+            check().downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::write(base.join(zip), b"new").unwrap();
+        assert_eq!(
+            check().to_string(),
+            "report path does not identify a regular file"
+        );
+        fs::remove_dir(base.join(trace)).unwrap();
+        fs::write(base.join(trace), b"contents").unwrap();
+        assert_eq!(
+            check().to_string(),
+            "report differs from its Lake output or sidecar"
+        );
+        fs::remove_file(base.join(zip)).unwrap();
+        fs::remove_file(base.join(trace)).unwrap();
+        fs::remove_dir(base).unwrap();
+    }
+
+    #[test]
+    fn lake_binds_the_exact_output_suffix_sidecar_and_both_fresh_digests() {
+        let hash = "0123456789abcdef";
+        let base = std::env::temp_dir().join(format!("paired-output-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        fs::write(base.join("zip"), b"zip").unwrap();
+        fs::write(base.join("trace"), b"trace").unwrap();
+        let z = format!("{:x}", Sha256::digest(b"zip"));
+        let t = format!("{:x}", Sha256::digest(b"trace"));
+        let check = |name: &str, text: &str, zip: &str, trace: &str| {
+            recheck_lake(
+                location(&base, Path::new("zip")),
+                location(&base, Path::new("trace")),
+                hash,
+                &json!({"outputs":name}),
+                text,
+                zip,
+                trace,
+            )
+            .map_err(|e| e.to_string())
+        };
+        let name = "0123456789abcdef.zip";
+        assert_eq!(check(name, hash, &z, &t), Ok(()));
+        let diff = Err("report differs from its Lake output or sidecar".to_owned());
+        assert_eq!(check(hash, hash, &z, &t), diff);
+        assert_eq!(check(name, "0123456789abcdef\n", &z, &t), diff);
+        assert_eq!(check(name, hash, &t, &t), diff);
+        assert_eq!(check(name, hash, &z, &z), diff);
+        fs::remove_file(base.join("zip")).unwrap();
+        fs::remove_file(base.join("trace")).unwrap();
+        fs::remove_dir(base).unwrap();
     }
 }
