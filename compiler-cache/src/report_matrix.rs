@@ -1716,6 +1716,68 @@ fn persist<V: ReportValue, C: Storage<V>>(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Actions<V:ReportValue>:Runner<V>{
+    type Output;
+    spec fn empty_path(path:Self::Path)->bool;
+    spec fn opened(self,path:Self::Path)->(Self,Check<V,Self::Output>);
+    spec fn appended(self,file:Self::Output,indices:Seq<usize>,work:bool)->(Self,Check<V,()>);
+    fn is_empty_path(path:&Self::Path)->(r:bool) ensures r==Self::empty_path(*path);
+    fn open_output(&mut self,path:Self::Path)->(r:Check<V,Self::Output>) ensures (*final(self),r)==old(self).opened(path);
+    fn append(&mut self,file:Self::Output,indices:&Vec<usize>,work:bool)->(r:Check<V,()>)
+        ensures (*final(self),r)==old(self).appended(file,indices@,work);
+}
+spec fn indices(n:usize)->Seq<usize>{Seq::new(n as nat,|i:int|i as usize)}
+spec fn action_output<V:ReportValue,C:Actions<V>>(c:C,lanes:usize)->(C,Check<V,()>){
+    let (c,path)=c.variable("GITHUB_OUTPUT"@);
+    match path{
+        None=>(c,Ok(())),
+        Some(dest)=>if C::empty_path(dest){(c,Ok(()))}else{
+            let (c,file)=c.opened(dest);
+            match file{
+                Err(e)=>(c,Err(e)),
+                Ok(out)=>c.appended(out,indices(lanes),lanes>0)
+            }
+        }
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Actions<V: ReportValue>: Runner<V> {
+    type Output;
+    fn is_empty_path(path: &Self::Path) -> bool;
+    fn open_output(&mut self, path: Self::Path) -> Check<V, Self::Output>;
+    fn append(&mut self, file: Self::Output, indices: &Vec<usize>, work: bool) -> Check<V, ()>;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r@==indices(lanes)))]
+fn lane_numbers(lanes: usize) -> Vec<usize> {
+    let mut numbers = Vec::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=lanes,numbers@.len()==i,forall|j:int|0<=j<i ==> #[trigger] numbers@[j]==j,
+        decreases lanes-i,
+    ))]
+    while i < lanes {
+        numbers.push(i);
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(numbers@,indices(lanes));}
+    numbers
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(c),r)==action_output::<V,C>(*old(c),lanes)))]
+fn emit_matrix<V: ReportValue, C: Actions<V>>(c: &mut C, lanes: usize) -> Check<V, ()> {
+    if let Some(path) = c.path("GITHUB_OUTPUT") {
+        if !C::is_empty_path(&path) {
+            let file = c.open_output(path)?;
+            let matrix = lane_numbers(lanes);
+            c.append(file, &matrix, lanes > 0)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2112,26 +2174,37 @@ pub mod runtime {
             let _ = fs::remove_file(path);
         }
     }
+    // verus-boundary 9e27b3cacb608078d2257428d30aacbf70c343f4f415fe9c38bab7a859bf7976 Format the original two workflow output lines and preserve write errors.
+    fn write_matrix(mut file: impl std::io::Write, matrix: &Vec<usize>, work: bool) -> Result<()> {
+        writeln!(file, "matrix={{\"lane\": {matrix:?}}}\nhas_work={work}")?;
+        Ok(())
+    }
+    impl Actions<Value> for Native {
+        type Output = fs::File;
+        // verus-boundary 52fb2427191ec26981c44dd509aa282ef85e3739862a47adbbe8200c54eb6865 Test native path emptiness without normalization or Unicode conversion.
+        fn is_empty_path(path: &Self::Path) -> bool {
+            path.as_os_str().is_empty()
+        }
+        // verus-boundary 7a5ed0013e749f7ccdb2329d48c44d774b58f1b9d1f8e0c65c6cdc68d3e413c9 Open the original OS path with create and append semantics.
+        fn open_output(&mut self, path: Self::Path) -> Result<Self::Output> {
+            Ok(fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?)
+        }
+        // verus-boundary ef51711acaa5cc7ffca0615c08581587d1cba1e33e92be441d301c51877044cc Forward the verified indices and work flag to the workflow output writer.
+        fn append(&mut self, file: Self::Output, indices: &Vec<usize>, work: bool) -> Result<()> {
+            write_matrix(file, indices, work)
+        }
+    }
     fn checkout_plan() -> Result<Value> {
-        use std::{env, io::Write};
         let (source, dir, input) = checkout_input::<Value, _>(&mut Native)?;
         let result = observed::<Value, _>(&mut Native, input)?;
         let plan = &result["plan"];
         let (lanes, shards) = dimensions(plan, &source)?;
         let bytes = Native.wire(plan)?;
         persist(&mut Native, &dir, &bytes, &source, plan, &result)?;
-        if let Some(output) = env::var_os("GITHUB_OUTPUT").filter(|s| !s.is_empty()) {
-            let mut file = fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(output)?;
-            let matrix = (0..lanes).collect::<Vec<_>>();
-            writeln!(
-                file,
-                "matrix={{\"lane\": {matrix:?}}}\nhas_work={}",
-                lanes > 0
-            )?;
-        }
+        emit_matrix::<Value, _>(&mut Native, lanes)?;
         Ok(json!({"shards":shards,"lanes":lanes}))
     }
 
@@ -3020,6 +3093,7 @@ pub mod runtime {
             published: Value,
             encoded: Value,
             data: String,
+            lines: Vec<u8>,
         }
         impl Workspace {
             fn new() -> Self {
@@ -3040,6 +3114,7 @@ pub mod runtime {
                     published: Value::Null,
                     encoded: Value::Null,
                     data: String::new(),
+                    lines: vec![],
                 }
             }
             fn request(&self) -> Checkout {
@@ -3596,6 +3671,53 @@ pub mod runtime {
                 assert_eq!(w.events[..=i], steps[..=i]);
                 assert_eq!(&w.events[i + 1..], ["cleanup"]);
             }
+        }
+        impl Actions<Value> for Workspace {
+            type Output = String;
+            fn is_empty_path(path: &String) -> bool {
+                path.is_empty()
+            }
+            fn open_output(&mut self, path: String) -> Result<String> {
+                self.event("open output")?;
+                assert_eq!(path, " out ");
+                Ok(path)
+            }
+            fn append(&mut self, file: String, indices: &Vec<usize>, work: bool) -> Result<()> {
+                assert_eq!(file, " out ");
+                self.event("append")?;
+                write_matrix(&mut self.lines, indices, work)
+            }
+        }
+        #[test]
+        fn matrix_omits_only_unset_or_empty_paths_and_keeps_output_errors() {
+            for path in [None, Some(String::new())] {
+                let mut w = Workspace::new();
+                w.output_path = path;
+                emit_matrix::<Value, _>(&mut w, 2).unwrap();
+                assert_eq!(w.events, ["GITHUB_OUTPUT"]);
+                assert!(w.lines.is_empty());
+            }
+            for fail in ["open output", "append"] {
+                let mut w = Workspace::new();
+                w.output_path = Some(" out ".into());
+                w.fail = Some(fail);
+                assert_eq!(
+                    emit_matrix::<Value, _>(&mut w, 2).unwrap_err().to_string(),
+                    fail
+                );
+                assert_eq!(w.events.last().unwrap(), fail);
+                assert!(w.lines.is_empty());
+            }
+        }
+        #[test]
+        fn matrix_appends_zero_based_lane_numbers_and_the_exact_work_flag() {
+            let mut w = Workspace::new();
+            w.output_path = Some(" out ".into());
+            emit_matrix::<Value, _>(&mut w, 0).unwrap();
+            emit_matrix::<Value, _>(&mut w, 1).unwrap();
+            emit_matrix::<Value, _>(&mut w, 2).unwrap();
+            assert_eq!(w.lines,b"matrix={\"lane\": []}\nhas_work=false\nmatrix={\"lane\": [0]}\nhas_work=true\nmatrix={\"lane\": [0, 1]}\nhas_work=true\n");
+            assert_eq!(lane_numbers(20), (0..20).collect::<Vec<_>>());
         }
     }
 }
