@@ -549,6 +549,92 @@ fn receipt<S: History, D: Download<S>>(
     D::read_index(s, metadata, &out.stdout)
 }
 
+type Wanted<'a> = std::collections::BTreeSet<&'a str>;
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn prefixed(s:Name,p:Name)->bool{p.len()<=s.len() && s.take(p.len() as int)==p}
+trait Descriptor:Metadata{
+    spec fn parsed(text:Name)->Option<Vec<String>>;
+    spec fn members(set:&Wanted)->Set<Name>;
+    spec fn make(digest:Name,source:Name,keys:Seq<String>)->Self;
+    fn strip<'a>(s:&'a str,prefix:&str)->(r:Option<&'a str>) ensures
+        match r{
+            None=> !prefixed(s@,prefix@),
+            Some(d)=> prefixed(s@,prefix@) && d@==s@.skip(prefix@.len() as int),
+        };
+    fn parse(message:&str)->(r:Option<Vec<String>>) ensures r==Self::parsed(message@);
+    fn wanted(set:&Wanted,k:&str)->(b:bool) ensures b==Self::members(set).contains(k@);
+    fn build(digest:&str,source:&str,keys:Vec<String>)->(r:Self)
+        ensures r==Self::make(digest@,source@,keys@);
+}
+spec fn relevant(keys:Seq<String>,want:Set<Name>)->bool{
+    (forall|i:int|0<=i<keys.len()==>hex(vstd::utf8::encode_utf8(#[trigger] keys[i]@),64))
+    && (exists|i:int|0<=i<keys.len() && want.contains(#[trigger] keys[i]@))
+}
+spec fn described<V:Descriptor>(v:V,p:Name,want:Set<Name>)->Option<V>{
+    let tag=v.field("target"@);
+    match (v.field("name"@).string(),tag.field("target"@).field("oid"@).string(),tag.field("message"@).string()){
+        (Some(name),Some(source),Some(message)) if prefixed(name@,p)=>{
+            let digest=name@.skip(p.len() as int);
+            if hex(vstd::utf8::encode_utf8(digest),64) && hex(source.spec_bytes(),40){
+                match V::parsed(message@){
+                    Some(keys) if relevant(keys@,want)=>Some(V::make(digest,source@,keys@)),
+                    _=>None,
+                }
+            }else{None}
+        },
+        _=>None,
+    }
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Descriptor: Metadata {
+    fn strip<'a>(s: &'a str, prefix: &str) -> Option<&'a str>;
+    fn parse(message: &str) -> Option<Vec<String>>;
+    fn wanted(set: &Wanted, k: &str) -> bool;
+    fn build(digest: &str, source: &str, keys: Vec<String>) -> Self;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==relevant(keys@,V::members(want))))]
+fn advertised<V: Descriptor>(keys: &[String], want: &Wanted) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=keys.len(),forall|j:int|0<=j<i==>hex(vstd::utf8::encode_utf8(#[trigger] keys@[j]@),64),
+        decreases keys.len()-i,
+    ))]
+    while i < keys.len() {
+        if !lowercase_hex(keys[i].as_str().as_bytes(), 64) {
+            return false;
+        }
+        i += 1;
+    }
+    i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=keys.len(),forall|j:int|0<=j<keys.len()==>hex(vstd::utf8::encode_utf8(#[trigger] keys@[j]@),64),
+            forall|j:int|0<=j<i==> !V::members(want).contains(#[trigger] keys@[j]@),
+        decreases keys.len()-i,
+    ))]
+    while i < keys.len() {
+        if V::wanted(want, keys[i].as_str()) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==described(*row,prefix@,V::members(wanted))))]
+fn descriptor<V: Descriptor>(row: &V, prefix: &str, wanted: &Wanted) -> Option<V> {
+    let digest = V::strip(row.at("name").text()?, prefix)?;
+    let source = row.at("target").at("target").at("oid").text()?;
+    if !lowercase_hex(digest.as_bytes(), 64) || !lowercase_hex(source.as_bytes(), 40) {
+        return None;
+    }
+    let keys = V::parse(row.at("target").at("message").text()?)?;
+    if !advertised::<V>(&keys, wanted) {
+        return None;
+    }
+    Some(V::build(digest, source, keys))
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -717,19 +803,23 @@ pub(crate) mod runtime {
             stderr: out.stderr,
         })
     }
-    fn descriptor(row: &Value, prefix: &str, wanted: &BTreeSet<&str>) -> Option<Value> {
-        let digest = row["name"].as_str()?.strip_prefix(prefix)?;
-        let source = row["target"]["target"]["oid"].as_str()?;
-        if !lowercase_hex(digest.as_bytes(), 64) || !lowercase_hex(source.as_bytes(), 40) {
-            return None;
+    impl Descriptor for Value {
+        // verus-boundary 0dc2571382d8fa6034ffc2a9d3c2658d6478c8f346e1344c48ee1c193dbe023b Read the native str::strip_prefix result for the supplied prefix.
+        fn strip<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+            s.strip_prefix(prefix)
         }
-        let keys: Vec<String> = serde_json::from_str(row["target"]["message"].as_str()?).ok()?;
-        if keys.iter().any(|k| !lowercase_hex(k.as_bytes(), 64))
-            || !keys.iter().any(|k| wanted.contains(k.as_str()))
-        {
-            return None;
+        // verus-boundary 5b18014852c98c708c3491b9e4f6a45e8d8bca8db4fbc501dc08c031cbcbdc17 Observe serde decoding as a vector of strings without converting malformed values.
+        fn parse(message: &str) -> Option<Vec<String>> {
+            serde_json::from_str(message).ok()
         }
-        Some(json!({"digest":digest,"source":source,"advertised":keys}))
+        // verus-boundary e246ee0a49c9ab5207eddfbae30434f17f246639435d1f4a6b0ff2c866871af7 Observe native BTreeSet membership of the borrowed key.
+        fn wanted(set: &Wanted, k: &str) -> bool {
+            set.contains(k)
+        }
+        // verus-boundary 9125d9d7cd6db2c896af19b44b5640fd7ff903c251fc9017525fffdc81c14f4a Construct the original JSON descriptor from the supplied fields.
+        fn build(digest: &str, source: &str, keys: Vec<String>) -> Self {
+            json!({"digest":digest,"source":source,"advertised":keys})
+        }
     }
     fn page(prefix: &str, cursor: Option<&str>) -> Result<Value> {
         const QUERY: &str = r#"query($owner:String!, $name:String!, $prefix:String!, $cursor:String){repository(owner:$owner, name:$name){refs(refPrefix:"refs/tags/",query:$prefix,first:100,after:$cursor){nodes{name target{... on Tag{message target{oid}}}} pageInfo{endCursor hasNextPage}}}}"#;
@@ -1109,6 +1199,65 @@ pub(crate) mod runtime {
                     assert_eq!(runs, 0);
                 }
             }
+        }
+        #[test]
+        fn descriptor_requires_the_exact_tag_source_and_string_array() {
+            let key = "b".repeat(64);
+            let want = Wanted::from([key.as_str()]);
+            let digest = "c".repeat(64);
+            let source = "a".repeat(40);
+            let input = json!({"name":format!("tag-{digest}"),"target":{"target":{"oid":source},"message":json!([key]).to_string()}});
+            assert_eq!(
+                descriptor(&input, "tag-", &want),
+                Some(json!({"source":source,"digest":digest,"advertised":[key]}))
+            );
+            assert_eq!(descriptor(&input, "ag-", &want), None);
+            for bad in ["A".repeat(40), "a".repeat(39), "a".repeat(41)] {
+                let mut row = input.clone();
+                row["target"]["target"]["oid"] = json!(bad);
+                assert_eq!(descriptor(&row, "tag-", &want), None);
+            }
+            for name in [
+                format!("tag-{digest}x"),
+                format!("tag-{}", digest.to_uppercase()),
+                "tag-".to_string(),
+            ] {
+                let mut row = input.clone();
+                row["name"] = json!(name);
+                assert_eq!(descriptor(&row, "tag-", &want), None);
+            }
+            for bad in [
+                json!([key]),
+                json!("["),
+                json!(json!([key, 5]).to_string()),
+                Value::Null,
+            ] {
+                let mut row = input.clone();
+                row["target"]["message"] = bad;
+                assert_eq!(descriptor(&row, "tag-", &want), None);
+            }
+        }
+        #[test]
+        fn descriptor_validates_every_key_even_after_a_match_and_keeps_duplicates() {
+            let key = "b".repeat(64);
+            let other = "d".repeat(64);
+            let want = Wanted::from([key.as_str()]);
+            let tag = format!("tag-{}", "a".repeat(64));
+            let row = |keys: Value| json!({"name":tag,"target":{"target":{"oid":"f".repeat(40)},"message":keys.to_string()}});
+            for keys in [
+                json!([]),
+                json!([other]),
+                json!([key, ""]),
+                json!(["?", key]),
+                json!([key, "B".repeat(64)]),
+            ] {
+                assert!(descriptor(&row(keys), "tag-", &want).is_none());
+            }
+            let keys = json!([other, key, other, key]);
+            assert_eq!(
+                descriptor(&row(keys.clone()), "tag-", &want).unwrap()["advertised"],
+                keys
+            );
         }
         #[test]
         fn bucket_preserves_release_and_asset_first_errors() {
