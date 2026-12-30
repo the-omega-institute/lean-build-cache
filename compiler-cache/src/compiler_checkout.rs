@@ -416,6 +416,11 @@ fn start<S: Setup>(s: &mut S, missed: Option<String>) -> Checked<S, Start<S::Dir
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Document:Sized{
+    spec fn content(self)->Option<Seq<u8>>;
+    fn string_bytes(&self)->(v:Option<&[u8]>) ensures match v{
+        Some(x)=>self.content()==Some(x@),None=>self.content().is_none(),
+    };
+    fn same(&self,other:&Self)->(v:bool) ensures v==(*self==*other);
     spec fn recovery_value(plan:Self,schedule:Self)->Self;
     spec fn capture_value(plan:Self,recovered:Self,modules:Self)->Self;
     fn recovery_input(plan:&Self,schedule:&Self)->(v:Self)
@@ -472,6 +477,8 @@ spec fn inputs<S:Inputs<V>,V:Document>(s:S)->(S,Checked<S,(V,S::Interface,V)>){
 }
 #[cfg(not(verus_keep_ghost))]
 trait Document: Sized {
+    fn string_bytes(&self) -> Option<&[u8]>;
+    fn same(&self, other: &Self) -> bool;
     fn recovery_input(plan: &Self, schedule: &Self) -> Self;
     fn capture_input(plan: &Self, recovered: &Self, modules: &Self) -> Self;
     fn extract(&mut self, name: &str) -> Self;
@@ -794,6 +801,44 @@ fn capture<S: Workers<V>, V: Document>(
     s.capture(V::capture_input(plan, &recovered, modules))
 }
 
+const NO_SOURCE: &str = "missing planned source";
+const CHANGED: &str = "compiler source or environment changed";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn checked<S:Setup,V:Document>(source:Seq<u8>,plan:V,snapshot:V,keys:V)->Checked<S,()>{
+    match plan.member("source"@).content(){
+        None=>Err(S::diagnostic(NO_SOURCE@)),
+        Some(bytes)=>if source==bytes && snapshot.member("environment"@)==keys.member("environment"@)
+            && !plan.member("historical_index"@).boolean_true(){Ok(())}
+            else{Err(S::diagnostic(CHANGED@))},
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r==checked::<S,V>(source@,*plan,*snapshot,*keys)
+))]
+fn check_current<S: Setup, V: Document>(
+    source: &[u8],
+    plan: &V,
+    snapshot: &V,
+    keys: &V,
+) -> Checked<S, ()> {
+    let Some(selected) = plan.field("source").string_bytes() else {
+        return Err(S::error(NO_SOURCE));
+    };
+    if !current(
+        source,
+        selected,
+        snapshot
+            .field("environment")
+            .same(keys.field("environment")),
+        plan.field("historical_index").is_true(),
+    ) {
+        return Err(S::error(CHANGED));
+    }
+    Ok(())
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
     use super::*;
@@ -844,6 +889,14 @@ pub(crate) mod runtime {
     }
 
     impl Document for Value {
+        // verus-boundary 6f18a109cb668df52ca292f262d292ec5b334d782d166b2060e52f33e6640a47 Borrow the UTF-8 bytes of a native JSON string, without coercion.
+        fn string_bytes(&self) -> Option<&[u8]> {
+            self.as_str().map(str::as_bytes)
+        }
+        // verus-boundary b8b9ef36ef01af937018873cdf15bbe7dfc1789968db8e592b8946fe1834412f Compare the two JSON values with the native Value equality operation.
+        fn same(&self, other: &Self) -> bool {
+            self == other
+        }
         // verus-boundary f534b9b5d17e5edac29fad63282ed4acd3afea1b38dc2316e2d21fd9dffadd2b Encode the original two-field JSON recovery request.
         fn recovery_input(plan: &Self, schedule: &Self) -> Self {
             json!({"plan":plan,"schedule":schedule})
@@ -980,17 +1033,7 @@ pub(crate) mod runtime {
         } = info;
         let (plan, schedule) = schedule(&mut Native, &mut request, &modules, workers)?;
         let snapshot = capture(&mut Native, &plan, &schedule, &modules)?;
-        if !current(
-            source.as_bytes(),
-            plan["source"]
-                .as_str()
-                .ok_or("missing planned source")?
-                .as_bytes(),
-            snapshot["environment"] == keys["environment"],
-            plan["historical_index"] == true,
-        ) {
-            return Err("compiler source or environment changed".into());
-        }
+        check_current::<Native, _>(source.as_bytes(), &plan, &snapshot, &keys)?;
         request["workers"] = json!(workers);
         request["plan"] = plan;
         request["schedule"] = snapshot;
@@ -1654,6 +1697,48 @@ pub(crate) mod runtime {
                     failure
                 );
                 assert_eq!(h.calls, ["recover", "capture"][..n]);
+            }
+        }
+        #[test]
+        fn checkout_requires_a_string_source_before_environment_or_index_diagnostics() {
+            for plan in [
+                json!({}),
+                json!({"source":null}),
+                json!({"source":123,"historical_index":true}),
+            ] {
+                let err = check_current::<Host, _>(
+                    b"pinned",
+                    &plan,
+                    &json!({"environment":77}),
+                    &json!({}),
+                )
+                .unwrap_err();
+                assert_eq!(err.to_string(), "missing planned source");
+            }
+        }
+        #[test]
+        fn checkout_rechecks_exact_source_bytes_environment_and_history_after_capture() {
+            let plan = json!({"source":"π"});
+            let keys = json!({"environment":{"k":[1,2]}});
+            check_current::<Host, _>("π".as_bytes(), &plan, &keys, &keys).unwrap();
+            check_current::<Host, _>(
+                b"x",
+                &json!({"source":"x","historical_index":"true"}),
+                &json!({}),
+                &json!({"environment":null}),
+            )
+            .unwrap();
+            for (p, snapshot) in [
+                (json!({"source":"Π"}), keys.clone()),
+                (plan.clone(), json!({"environment":{"k":[2,1]}})),
+                (json!({"source":"π","historical_index":true}), keys.clone()),
+            ] {
+                assert_eq!(
+                    check_current::<Host, _>("π".as_bytes(), &p, &snapshot, &keys)
+                        .unwrap_err()
+                        .to_string(),
+                    "compiler source or environment changed"
+                );
             }
         }
     }
