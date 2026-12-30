@@ -68,41 +68,123 @@ struct Index {
     source: String,
     mathlib: String,
     compiler_version: Option<String>,
-    targets: BTreeMap<String, Target>,
+    targets: BTreeMap<String, Target<JsonFields>>,
     // A different shard can have a separate owner and need a different reader.
     #[serde(default)]
     shards: BTreeMap<String, Value>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct Target {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct Target<F> {
     shard: String,
-    #[serde(flatten)]
-    fields: BTreeMap<String, Value>,
+    #[cfg_attr(not(verus_keep_ghost), serde(flatten))]
+    fields: F,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait TargetFields: Sized {
+    type Value;
+    type Error;
+    spec fn lookup(&self, name: Seq<char>) -> Option<&Self::Value>;
+    spec fn string(value: &Self::Value) -> Option<&str>;
+    spec fn strings(value: &Self::Value) -> Result<Vec<String>, Self::Error>;
+    spec fn message(reason: Seq<char>) -> Self::Error;
+    fn get(&self, name: &str) -> (r: Option<&Self::Value>)
+        ensures r == self.lookup(name@);
+    fn as_str(value:&Self::Value) -> (r:Option<&str>)
+        ensures r == Self::string(value);
+    fn decode(value:&Self::Value) -> (r:Result<Vec<String>, Self::Error>)
+        ensures r == Self::strings(value);
+    fn error(reason: &'static str) -> (r:Self::Error)
+        ensures r == Self::message(reason@);
+}
+spec fn required_text<F: TargetFields>(fields:&F,name:Seq<char>) -> Result<&str,&'static str> {
+    match fields.lookup(name) {
+        Some(value) if F::string(value).is_some() => Ok(F::string(value).unwrap()),
+        _ => Err("missing or invalid report target field"),
+    }
+}
 }
 
 #[cfg(not(verus_keep_ghost))]
-impl Target {
-    fn compiler_input(&self) -> Result<&str> {
+trait TargetFields {
+    type Value;
+    type Error;
+    fn get(&self, name: &str) -> Option<&Self::Value>;
+    fn as_str(value: &Self::Value) -> Option<&str>;
+    fn decode(value: &Self::Value) -> std::result::Result<Vec<String>, Self::Error>;
+    fn error(reason: &'static str) -> Self::Error;
+}
+
+#[cfg(not(verus_keep_ghost))]
+type JsonFields = BTreeMap<String, Value>;
+
+#[cfg(not(verus_keep_ghost))]
+impl TargetFields for JsonFields {
+    type Value = Value;
+    type Error = Box<dyn Error>;
+    // verus-boundary 41899a12cd6190a910d013e26def627ce525af6adf49f28a2ef6544b30f80865 Borrow a JSON value from the flattened serde field map by its exact key.
+    fn get(&self, name: &str) -> Option<&Value> {
+        BTreeMap::get(self, name)
+    }
+    // verus-boundary 3c9ac5d1d32fd7fb4fae7d97d577a4163537e972d065d4af55647fc312b8da28 Use serde_json to project only a JSON string as borrowed text.
+    fn as_str(value: &Value) -> Option<&str> {
+        value.as_str()
+    }
+    // verus-boundary e8bfe5ed3de7950e7435eaf76ad2dcb74f09ebb9b99f62f5261107d5b788ef87 Deserialize the selected JSON value as the original vector of strings and box the serde error.
+    fn decode(value: &Value) -> Result<Vec<String>> {
+        Ok(Vec::<String>::deserialize(value)?)
+    }
+    // verus-boundary 70ecc6cd933c079d9d57aff5d2af2174cb5e00a9b481b1c7c8712315381627a2 Box the supplied static diagnostic without rewriting its text.
+    fn error(reason: &'static str) -> Self::Error {
+        reason.into()
+    }
+}
+
+impl<F: TargetFields> Target<F> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+        r == match self.fields.lookup("compiler_input"@) {
+            None => required_text(&self.fields, "key"@),
+            Some(value) => match F::string(value) {
+                Some(input) => Ok(input),
+                None => Err("invalid compiler input"),
+            },
+        },
+    ))]
+    fn compiler_input(&self) -> std::result::Result<&str, &'static str> {
         match self.fields.get("compiler_input") {
-            Some(value) => Ok(value.as_str().ok_or("invalid compiler input")?),
+            Some(value) => match F::as_str(value) {
+                Some(input) => Ok(input),
+                None => Err("invalid compiler input"),
+            },
             None => self.text("key"),
         }
     }
 
-    fn text(&self, name: &str) -> Result<&str> {
-        Ok(self
-            .fields
-            .get(name)
-            .and_then(Value::as_str)
-            .ok_or("missing or invalid report target field")?)
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+        r == required_text(&self.fields, name@),
+    ))]
+    fn text(&self, name: &str) -> std::result::Result<&str, &'static str> {
+        if let Some(value) = self.fields.get(name) {
+            if let Some(text) = F::as_str(value) {
+                return Ok(text);
+            }
+        }
+        Err("missing or invalid report target field")
     }
 
-    fn field<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
-        Ok(T::deserialize(
-            self.fields.get(name).ok_or("missing report target field")?,
-        )?)
+    #[cfg_attr(verus_keep_ghost, verus_spec(r => ensures
+        r == match self.fields.lookup("report_inputs"@) {
+            Some(value) => F::strings(value),
+            None => Err(F::message("missing report target field"@)),
+        },
+    ))]
+    fn report_inputs(&self) -> std::result::Result<Vec<String>, F::Error> {
+        match self.fields.get("report_inputs") {
+            Some(value) => F::decode(value),
+            None => Err(F::error("missing report target field")),
+        }
     }
 }
 
@@ -177,30 +259,65 @@ struct Asset {
     upload: serde_json::Map<String, Value>,
 }
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct Upload {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct Upload<D> {
     id: u64,
     state: String,
     size: u64,
-    digest: String,
+    digest: D,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait DigestText: Sized {
+    spec fn bytes(&self) -> Seq<u8>;
+    fn strip<'a>(&'a self, prefix:&str) -> (rest: Option<&'a str>)
+        ensures
+            rest.is_some() == (self.bytes().len() >= prefix.spec_bytes().len()
+                && self.bytes().take(prefix.spec_bytes().len() as int) == prefix.spec_bytes()),
+            rest.is_some() ==> rest.unwrap().spec_bytes() == self.bytes().skip(prefix.spec_bytes().len() as int);
+}
+spec fn upload_valid<D: DigestText>(u: Upload<D>, max_size: u64) -> bool {
+    let b = u.digest.bytes();
+    let p = "sha256:".spec_bytes();
+    0 < u.id && u.state@ == "uploaded"@ && 0 < u.size <= max_size
+    && b.len() == p.len() + 64 && b.take(p.len() as int) == p
+    && forall|j: int| 0 <= j < 64 ==> lower_hex(#[trigger] b.skip(p.len() as int)[j])
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait DigestText {
+    fn strip<'a>(&'a self, prefix: &str) -> Option<&'a str>;
 }
 
 #[cfg(not(verus_keep_ghost))]
-impl Upload {
-    fn sha256(&self, max_size: u64) -> Result<&str> {
-        let sha = self.digest.strip_prefix("sha256:");
+impl DigestText for String {
+    // verus-boundary 61dd5acd249d63ffa6051c364687f0344bfbdc95961ba3507ac8985bb049630e Borrow the suffix produced by Rust str::strip_prefix for the supplied literal.
+    fn strip<'a>(&'a self, prefix: &str) -> Option<&'a str> {
+        self.strip_prefix(prefix)
+    }
+}
+
+impl<D: DigestText> Upload<D> {
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+        out.is_ok() == upload_valid(*self, max_size),
+        out.is_ok() ==> out.unwrap().spec_bytes() ==
+            self.digest.bytes().skip("sha256:".spec_bytes().len() as int),
+        out.is_err() ==> out.unwrap_err()@ == "invalid report release asset metadata"@,
+    ))]
+    fn sha256(&self, max_size: u64) -> std::result::Result<&str, &'static str> {
+        let sha = self.digest.strip("sha256:");
         match sha {
             Some(sha)
                 if self.id > 0
-                    && self.state == "uploaded"
+                    && self.state.as_str() == "uploaded"
                     && self.size > 0
                     && self.size <= max_size
                     && hex(sha, 64) =>
             {
                 Ok(sha)
             }
-            _ => Err("invalid report release asset metadata".into()),
+            _ => Err("invalid report release asset metadata"),
         }
     }
 }
@@ -585,7 +702,7 @@ fn paired_shard(request: &Request, report: &Index, version: &str) -> Result<Shar
         .targets
         .get(module)
         .ok_or(Unsupported("module needs the report selection reader"))?;
-    let inputs: Vec<String> = target.field("report_inputs")?;
+    let inputs: Vec<String> = target.report_inputs()?;
     let inputs: Vec<_> = inputs.iter().map(String::as_str).collect();
     let expected_key = key(json!([
         "report-v1",
@@ -756,7 +873,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
         .ok_or(Unsupported(
             "promotion requires the rolling publication reader",
         ))?;
-    let index = Upload::deserialize(Value::Object(index.upload.clone()))?;
+    let index = Upload::<String>::deserialize(Value::Object(index.upload.clone()))?;
     let index_sha = index.sha256(MAX_METADATA)?;
     send(output, json!({"index_asset": index.id}))?;
 
@@ -783,7 +900,7 @@ fn run(input: &mut impl BufRead, output: &mut impl Write) -> Result<()> {
         .get("sha256")
         .and_then(Value::as_str)
         .ok_or("invalid report shard digest")?;
-    let asset = Upload::deserialize(Value::Object(asset.upload.clone()))?;
+    let asset = Upload::<String>::deserialize(Value::Object(asset.upload.clone()))?;
     let asset_sha = asset.sha256(bytes)?;
     if !hex(sha, 64) || !bind_archive(bytes, sha.as_bytes(), asset.size, asset_sha.as_bytes()) {
         return Err("report shard length or digest differs from release asset metadata".into());
@@ -934,5 +1051,83 @@ mod admission_tests {
         for name in ["", ".", ".A", "A.", "A..B", "A/B", "a-b", "a B", "α", "A.é"] {
             assert!(!module_name(name), "{name}");
         }
+    }
+
+    #[test]
+    fn upload_binds_state_id_positive_bounded_size_and_exact_digest() {
+        let sha = "fa".repeat(32);
+        let mut asset = Upload {
+            id: 1,
+            state: "uploaded".to_string(),
+            size: 5,
+            digest: format!("sha256:{sha}"),
+        };
+        let invalid = Err("invalid report release asset metadata");
+        assert_eq!(asset.sha256(5), Ok(sha.as_str()));
+        assert_eq!(asset.sha256(4), invalid);
+        asset.size = 0;
+        assert_eq!(asset.sha256(5), invalid);
+        asset.size = u64::MAX;
+        assert_eq!(asset.sha256(u64::MAX), Ok(sha.as_str()));
+        asset.size = 1;
+        asset.id = 0;
+        assert_eq!(asset.sha256(1), invalid);
+        asset.id = u64::MAX;
+        asset.state = "Uploaded".into();
+        assert_eq!(asset.sha256(1), invalid);
+        asset.state = "uploaded".into();
+        for digest in [
+            format!("SHA256:{sha}"),
+            format!("xsha256:{sha}"),
+            sha.clone(),
+            format!("sha256:{}", sha.to_uppercase()),
+            format!("sha256:{sha}0"),
+            "sha256:".into(),
+        ] {
+            asset.digest = digest;
+            assert_eq!(asset.sha256(1), invalid);
+        }
+    }
+
+    #[test]
+    fn compiler_inputs_only_fall_back_to_key_for_an_absent_field() {
+        let mut target: Target<JsonFields> =
+            serde_json::from_value(json!({"shard":"s","key":"old"})).unwrap();
+        assert_eq!(target.compiler_input(), Ok("old"));
+        assert_eq!(
+            target.text("compiler_input"),
+            Err("missing or invalid report target field")
+        );
+        for value in [json!(null), json!(false), json!([])] {
+            target.fields.insert("compiler_input".into(), value);
+            assert_eq!(target.compiler_input(), Err("invalid compiler input"));
+        }
+        target.fields.insert("compiler_input".into(), json!(""));
+        assert_eq!(target.compiler_input(), Ok(""));
+        target.fields.clear();
+        assert_eq!(
+            target.compiler_input(),
+            Err("missing or invalid report target field")
+        );
+    }
+
+    #[test]
+    fn report_inputs_keep_decoder_errors_order_and_duplicates() {
+        let mut target: Target<JsonFields> = serde_json::from_value(json!({"shard":"s"})).unwrap();
+        assert_eq!(
+            target.report_inputs().unwrap_err().to_string(),
+            "missing report target field"
+        );
+        for value in [json!(null), json!({"a":1}), json!(["a", null])] {
+            let error = Vec::<String>::deserialize(&value).unwrap_err().to_string();
+            target.fields.insert("report_inputs".into(), value);
+            assert_eq!(target.report_inputs().unwrap_err().to_string(), error);
+        }
+        target
+            .fields
+            .insert("report_inputs".into(), json!(["b", "a", "b"]));
+        assert_eq!(target.report_inputs().unwrap(), ["b", "a", "b"]);
+        target.fields.insert("report_inputs".into(), json!([]));
+        assert!(target.report_inputs().unwrap().is_empty());
     }
 }
