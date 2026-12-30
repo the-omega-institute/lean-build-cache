@@ -1100,6 +1100,62 @@ pub mod runtime {
             (tokens.next(), tokens.next(), tokens.next())
         }
     }
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Output:Environment{
+        spec fn result(source:&Self::Json,reference:&str,sha:&String,workflow:&String,run:String,attempt:String)->Self::Json;
+        fn record(source:&Self::Json,reference:&str,sha:&String,workflow:&String,run:String,attempt:String)->(v:Self::Json)
+            ensures v==Self::result(source,reference,sha,workflow,run,attempt);
+    }
+    spec fn recorded<O:Output>(io:O,source:&O::Json,reference:&str,sha:&String,workflow:&String)->(O,Result<O::Json,O::Error>){
+        match io.variable("GITHUB_RUN_ID"){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(run))=>match a.variable("GITHUB_RUN_ATTEMPT"){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(attempt))=>(b,Ok(O::result(source,reference,sha,workflow,run,attempt))),
+            }
+        }
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Output: Environment {
+        fn record(
+            source: &Self::Json,
+            reference: &str,
+            sha: &String,
+            workflow: &String,
+            run: String,
+            attempt: String,
+        ) -> Self::Json;
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures (*final(io),out)==recorded(*old(io),source,reference,sha,workflow),))]
+    fn finish<O: Output>(
+        io: &mut O,
+        source: &O::Json,
+        reference: &str,
+        sha: &String,
+        workflow: &String,
+    ) -> Result<O::Json, O::Error> {
+        let run = io.var("GITHUB_RUN_ID")?;
+        let attempt = io.var("GITHUB_RUN_ATTEMPT")?;
+        Ok(O::record(source, reference, sha, workflow, run, attempt))
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Output for Native {
+        // verus-boundary d8ca17e1a379f00075c3b5b34dfb42ea92cc9cd5abe1a4a729d8c686ab304936 Encode the supplied source and runtime fields into the native JSON object, projecting the same SHA to sha and workflow_sha.
+        fn record(
+            source: &Value,
+            reference: &str,
+            sha: &String,
+            workflow: &String,
+            run: String,
+            attempt: String,
+        ) -> Value {
+            json!({"source":source,"runtime":{"ref":reference,"sha":sha,"workflow_ref":workflow,
+                "workflow_sha":sha,"run":run,"attempt":attempt}})
+        }
+    }
     #[cfg(not(verus_keep_ghost))]
     pub fn context(root: &Path, mode: &OsStr) -> Outcome<Value> {
         let packing = mode == "pack";
@@ -1113,10 +1169,7 @@ pub mod runtime {
         let (sha, workflow_ref) = dispatch(&mut Native, &identity(&source), repo)?;
         checkout(&mut Native, root, &identity(&source), repo)?;
         verify_origin(&mut Native, &identity(&source), repo, packing, &sha)?;
-        Ok(
-            json!({"source":source,"runtime":{"ref":reference,"sha":sha,"workflow_ref":workflow_ref,
-            "workflow_sha":sha,"run":env::var("GITHUB_RUN_ID")?,"attempt":env::var("GITHUB_RUN_ATTEMPT")?}}),
-        )
+        finish(&mut Native, &source, reference, &sha, &workflow_ref)
     }
     #[cfg(test)]
     mod tests {
@@ -1913,6 +1966,50 @@ pub mod runtime {
                 io.variables[0].1 = value;
                 assert_eq!(check_local(&mut io).unwrap_err().to_string(), msg);
                 assert_eq!(io.received.len(), 3);
+            }
+        }
+        impl Output for Service {
+            fn record(
+                source: &Value,
+                reference: &str,
+                sha: &String,
+                workflow: &String,
+                run: String,
+                attempt: String,
+            ) -> Value {
+                Native::record(source, reference, sha, workflow, run, attempt)
+            }
+        }
+        fn recorded_service() -> Service {
+            let mut io = Service::default();
+            io.variables.extend([
+                ("GITHUB_RUN_ID", Ok("001".into())),
+                ("GITHUB_RUN_ATTEMPT", Ok("2 ".into())),
+            ]);
+            io
+        }
+        #[test]
+        fn record_keeps_runtime_run_and_attempt_as_supplied_and_repeats_the_pinned_sha() {
+            let mut io = recorded_service();
+            let out = finish(&mut io, &source(), "ref", &"sha".into(), &"workflow".into()).unwrap();
+            assert_eq!(
+                out,
+                json!({"source":source(),"runtime":{"ref":"ref","sha":"sha","workflow_sha":"sha","workflow_ref":"workflow","run":"001","attempt":"2 "}})
+            );
+            assert_eq!(io.received, ["GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT"]);
+        }
+        #[test]
+        fn missing_run_stops_before_the_attempt_and_neither_failure_produces_a_record() {
+            for i in 0..2 {
+                let mut io = recorded_service();
+                io.variables[i].1 = Err("variable unavailable".into());
+                assert_eq!(
+                    finish(&mut io, &source(), "ref", &"sha".into(), &"workflow".into())
+                        .unwrap_err()
+                        .to_string(),
+                    "variable unavailable"
+                );
+                assert_eq!(io.received.len(), i + 1);
             }
         }
     }
