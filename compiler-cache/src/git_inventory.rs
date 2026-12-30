@@ -273,6 +273,77 @@ fn read_rows<S: Entries>(
     }
 }
 
+struct Reply {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Decoder:Entries{
+    spec fn decoded(bytes:Seq<u8>)->Checked<Self,Text>;
+    spec fn diagnostic(bytes:Seq<u8>)->Self::Fault;
+    fn decode(bytes:&[u8])->(r:Checked<Self,&str>) ensures match r{
+        Err(e)=>Self::decoded(bytes@)==Err(e),
+        Ok(t)=>Self::decoded(bytes@)==Ok(t@) && bytes@==vstd::utf8::encode_utf8(t@),
+    };
+    fn stderr(bytes:&[u8])->(e:Self::Fault) ensures e==Self::diagnostic(bytes@);
+}
+spec fn root(out:&Reply)->bool{out.success && out.stdout@==seq![10u8]}
+spec fn received<S:Decoder>(paths:Table,out:&Reply,indexed:bool,links:bool)->(Table,Checked<S,()>){
+    if !out.success{(paths,Err(S::diagnostic(out.stderr@)))}
+    else{match S::decoded(out.stdout@){
+        Err(e)=>(paths,Err(e)),
+        Ok(rows)=>parsed::<S>(paths,rows,indexed,links),
+    }}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Decoder: Entries {
+    fn decode(bytes: &[u8]) -> Checked<Self, &str>;
+    fn stderr(bytes: &[u8]) -> Self::Fault;
+}
+#[cfg(not(verus_keep_ghost))]
+impl Decoder for Native {
+    // verus-boundary 4e0aa1abf50ca53f8d44299bf9f7dcd33694e22848a4e85e2ebe6bd76eca6d5e Borrow the complete native UTF-8 output or preserve the original Utf8Error.
+    fn decode(bytes: &[u8]) -> Checked<Self, &str> {
+        std::str::from_utf8(bytes).map_err(Into::into)
+    }
+    // verus-boundary 0287918d93db00d42355dbba520f70c25243df19f84ba5f37a8507e6800edda7 Retain the native lossy conversion of the complete stderr, including trailing newlines.
+    fn stderr(bytes: &[u8]) -> Self::Fault {
+        String::from_utf8_lossy(bytes).into_owned().into()
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==root(out)))]
+fn checkout_root(out: &Reply) -> bool {
+    let ok = out.success && out.stdout.len() == 1 && out.stdout[0] == b'\n';
+    #[cfg(verus_keep_ghost)]
+    proof! {if ok{vstd::assert_seqs_equal!(out.stdout@,seq![10u8]);}}
+    ok
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (final(paths).deep_view(),r)==received::<S>(old(paths).deep_view(),out,indexed,links)))]
+fn receive<S: Decoder>(
+    paths: &mut Paths,
+    out: &Reply,
+    indexed: bool,
+    links: bool,
+) -> Checked<S, ()> {
+    if !out.success {
+        return Err(S::stderr(out.stderr.as_slice()));
+    }
+    let rows = S::decode(out.stdout.as_slice())?;
+    read_rows::<S>(paths, rows, indexed, links)
+}
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary ef8671b8dcaa16f8c8f111d6a94b5917508771f3512735fc39a0dd11c808d0a0 Move the original exit status and both byte streams out of the native process output.
+fn reply_from(out: std::process::Output) -> Reply {
+    Reply {
+        success: out.status.success(),
+        stdout: out.stdout,
+        stderr: out.stderr,
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub fn inventory(
     patterns: &[&str],
@@ -283,7 +354,7 @@ pub fn inventory(
     let prefix = Command::new("git")
         .args(["rev-parse", "--show-prefix"])
         .output()?;
-    if !prefix.status.success() || prefix.stdout != b"\n" {
+    if !checkout_root(&reply_from(prefix)) {
         return Err("report workspace requires the Git checkout root".into());
     }
     let mut paths = std::collections::BTreeMap::new();
@@ -296,11 +367,7 @@ pub fn inventory(
             git.args(["--others", "--exclude-standard"]);
         }
         let output = git.arg("--").args(patterns).output()?;
-        if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
-        }
-        let rows = std::str::from_utf8(&output.stdout)?;
-        read_rows::<Native>(&mut paths, rows, indexed, allow_links)?;
+        receive::<Native>(&mut paths, &reply_from(output), indexed, allow_links)?;
     }
     Ok(paths)
 }
@@ -459,5 +526,46 @@ mod tests {
         assert!(paths.contains_key("中"));
         read_rows::<Native>(&mut paths, "B\0C\0", false, false).unwrap();
         assert_eq!(paths.into_keys().collect::<Vec<_>>(), ["A", "B", "C", "中"]);
+    }
+    fn reply(success: bool, stdout: &[u8]) -> Reply {
+        Reply {
+            success,
+            stdout: stdout.to_vec(),
+            stderr: b"failure:\xff\n".to_vec(),
+        }
+    }
+    #[test]
+    fn checkout_root_accepts_only_success_with_one_lf() {
+        assert!(checkout_root(&reply(true, b"\n")));
+        assert!(!checkout_root(&reply(false, b"\n")));
+        for stdout in [
+            b"".as_slice(),
+            b"\r\n",
+            b"\n\n",
+            b" \n",
+            b"sub/\n",
+            b"\xff",
+            b"\0",
+        ] {
+            assert!(!checkout_root(&reply(true, stdout)), "{stdout:?}");
+        }
+    }
+    #[test]
+    fn list_failure_uses_lossy_stderr_before_utf8_and_whole_output_utf8_before_framing() {
+        let mut paths = Paths::new();
+        let bytes = b"bad\0\xff";
+        let failed = receive::<Native>(&mut paths, &reply(false, bytes), true, false).unwrap_err();
+        assert_eq!(failed.to_string(), "failure:�\n");
+        let invalid = receive::<Native>(&mut paths, &reply(true, bytes), true, false).unwrap_err();
+        assert_eq!(
+            invalid
+                .downcast_ref::<std::str::Utf8Error>()
+                .unwrap()
+                .valid_up_to(),
+            4
+        );
+        assert!(paths.is_empty());
+        receive::<Native>(&mut paths, &reply(true, b"ok\0"), false, false).unwrap();
+        assert!(paths.contains_key("ok"));
     }
 }
