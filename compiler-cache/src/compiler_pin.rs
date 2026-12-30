@@ -157,12 +157,178 @@ fn decide(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Page:Sized {
+type Error;
+fn rows(&self,key:&str)->(r:Option<&[Self]>) ensures self.array(key@)==match r{Some(v)=>Some(v@),None=>None};
+fn text(&self,key:&str)->(r:Option<&str>) ensures r==self.string(key@);
+fn problem(msg:&'static str)->(r:Self::Error) ensures r==Self::failure(msg@);
+fn take(v:&mut Self)->(r:Self) ensures r==*old(v);
+fn jobs(run:&str)->(r:String) ensures r@=="actions/runs/"@+run@+"/jobs?filter=all&per_page=100"@;
+spec fn array(&self,key:Seq<char>)->Option<Seq<Self>>;
+spec fn string(&self,key:Seq<char>)->Option<&str>;
+spec fn failure(msg:Seq<char>)->Self::Error;
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Page: Sized {
+    type Error;
+    fn rows(&self, key: &str) -> Option<&[Self]>;
+    fn text(&self, key: &str) -> Option<&str>;
+    fn problem(msg: &'static str) -> Self::Error;
+    fn take(v: &mut Self) -> Self;
+    fn jobs(run: &str) -> String;
+}
+
+const NO_JOBS: &str = "missing run jobs";
+const NO_JOB_NAME: &str = "missing job name";
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn value(s:Option<&str>)->Seq<char>{match s{None=>""@,Some(x)=>x@}}
+spec fn skipped<T:Page>(rows:Seq<T>)->bool
+    decreases rows.len()
+{
+    rows.len()>0 && ((value(rows[0].string("name"@))=="Record superseded compiler workflow"@
+        && value(rows[0].string("conclusion"@))=="success"@) || skipped(rows.drop_first()))
+}
+spec fn jobs_result<T:Page>(rows:Seq<T>)->Result<bool,T::Error>
+    decreases rows.len()
+{
+    if rows.len()==0{Ok(false)}else{
+        let job=rows[0];
+        match job.string("name"@){
+            None=>Err(T::failure(NO_JOB_NAME@)),
+            Some(name)=>if (name.spec_bytes()=="pin".spec_bytes() || name.spec_bytes()=="publish / pin".spec_bytes())
+                && value(job.string("conclusion"@))=="success"@
+                && !(job.array("steps"@) matches Some(xs) && skipped(xs)){
+                    Ok(true)
+                }else{jobs_result(rows.drop_first())}
+        }
+    }
+}
+spec fn earlier_jobs<T:Page>(pages:Seq<T>)->Result<bool,T::Error>
+    decreases pages.len()
+{
+    if pages.len()==0{Ok(false)}else{match pages[0].array("jobs"@){
+        None=>Err(T::failure(NO_JOBS@)),
+        Some(rows)=>match jobs_result(rows){
+            Ok(false)=>earlier_jobs(pages.drop_first()),other=>other,
+        }
+    }}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r@==value(s)))]
+fn text_or_empty(s: Option<&str>) -> &str {
+    match s {
+        Some(x) => x,
+        None => "",
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==skipped(steps@)))]
+fn recorded_skip<T: Page>(steps: &[T]) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(steps@.skip(0)==steps@);}
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=steps.len(),skipped(steps@.skip(i as int))==skipped(steps@),
+        decreases steps.len()-i,
+    ))]
+    while i < steps.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(steps@.skip(i as int)[0]==steps@[i as int]);
+            assert(steps@.skip(i as int).drop_first()==steps@.skip(i+1));
+        }
+        let step = &steps[i];
+        if superseded_step(
+            text_or_empty(step.text("name")),
+            text_or_empty(step.text("conclusion")),
+        ) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==jobs_result(rows@)))]
+fn successful_job<T: Page>(rows: &[T]) -> Result<bool, T::Error> {
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(rows@.skip(0)==rows@);}
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=rows.len(),jobs_result(rows@.skip(i as int))==jobs_result(rows@),
+        decreases rows.len()-i,
+    ))]
+    while i < rows.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(rows@.skip(i as int)[0]==rows@[i as int]);
+            assert(rows@.skip(i as int).drop_first()==rows@.skip(i+1));
+        }
+        let job = &rows[i];
+        let skipped = match job.rows("steps") {
+            None => false,
+            Some(steps) => recorded_skip(steps),
+        };
+        let Some(name) = job.text("name") else {
+            return Err(T::problem(NO_JOB_NAME));
+        };
+        if pin_expected(
+            name.as_bytes(),
+            text_or_empty(job.text("conclusion")) == "success",
+            skipped,
+        ) {
+            return Ok(true);
+        }
+        i += 1;
+    }
+    Ok(false)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires forall|p:&str| #[trigger] fetch.requires((p,)),
+    ensures exists|p:&str,reply| #[trigger] fetch.ensures((p,),reply)
+        && p@=="actions/runs/"@+run@+"/jobs?filter=all&per_page=100"@
+        && r==match reply{Err(e)=>Err(e),Ok(pages)=>earlier_jobs(pages@)},
+))]
+fn prior_work<T: Page, F: FnOnce(&str) -> Result<Vec<T>, T::Error>>(
+    run: &str,
+    fetch: F,
+) -> Result<bool, T::Error> {
+    let endpoint = T::jobs(run);
+    let path = endpoint.as_str();
+    let fetched = fetch(path)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(fetched@.skip(0)==fetched@);}
+    let mut pages = fetched;
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=pages.len(),
+            path@=="actions/runs/"@+run@+"/jobs?filter=all&per_page=100"@,
+            fetch.ensures((path,),Ok(fetched)),
+            earlier_jobs(pages@.skip(i as int))==earlier_jobs(fetched@),
+        decreases pages.len()-i,
+    ))]
+    while i < pages.len() {
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<Seq<T>> = verus_exec_expr!(Ghost(pages@.skip(i as int)));
+        let page = T::take(&mut pages[i]);
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(prior@.drop_first()==pages@.skip(i+1));}
+        let Some(jobs) = page.rows("jobs") else {
+            return Err(T::problem(NO_JOBS));
+        };
+        if successful_job(jobs)? {
+            return Ok(true);
+        }
+        i += 1;
+    }
+    Ok(false)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(crate) mod runtime {
-    use super::{
-        Decision, Pin, Start, bind, decide, pin_expected, protected_tip, start, superseded_step,
-        workflow_environment,
-    };
+    use super::{Decision, Pin, Start, bind, decide, protected_tip, start, workflow_environment};
     use crate::module_promotion::runtime::Scratch;
     use crate::publication_policy::commit_id;
     use serde_json::Value;
@@ -193,28 +359,32 @@ pub(crate) mod runtime {
         output: &'a Path,
     }
 
-    fn prior_work(reads: &impl Reads, run: &str) -> PinResult<bool> {
-        let endpoint = format!("actions/runs/{run}/jobs?filter=all&per_page=100");
-        for page in reads.pages(&endpoint)? {
-            for job in page["jobs"].as_array().ok_or("missing run jobs")? {
-                let skipped = job["steps"].as_array().is_some_and(|steps| {
-                    steps.iter().any(|step| {
-                        superseded_step(
-                            step["name"].as_str().unwrap_or_default(),
-                            step["conclusion"].as_str().unwrap_or_default(),
-                        )
-                    })
-                });
-                if pin_expected(
-                    job["name"].as_str().ok_or("missing job name")?.as_bytes(),
-                    job["conclusion"] == "success",
-                    skipped,
-                ) {
-                    return Ok(true);
-                }
-            }
+    impl super::Page for Value {
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary 5392f72d6eb8dc4b8264cf8bc5c014bb238a2bc263dca5d120aecf6f3d6fbf42 Borrow the JSON array at the requested key, retaining non-arrays as absent.
+        fn rows(&self, key: &str) -> Option<&[Self]> {
+            self[key].as_array().map(Vec::as_slice)
         }
-        Ok(false)
+        // verus-boundary 89dbbbd7199410b795da9e377a7d5b7e20df250788406ec1dccbd2d78eccde23 Borrow the exact JSON string, without coercion.
+        fn text(&self, key: &str) -> Option<&str> {
+            self[key].as_str()
+        }
+        // verus-boundary acd9622c8b97940fcabfc1fe47c85b7f023ad201da9b35a96ee4a1fec89788b6 Box the supplied diagnostic unchanged.
+        fn problem(msg: &'static str) -> Self::Error {
+            msg.into()
+        }
+        // verus-boundary ecc65d9025c0dc7dfbd63e15bf2a7e5349da5c8385aba77c35b52ff6c5810080 Move the current JSON page out of the consumed vector slot.
+        fn take(v: &mut Self) -> Self {
+            v.take()
+        }
+        // verus-boundary 1a50f0c6e3489cbb8fd1030ada9fc66856c09cda2e479d8479524f20015a2a2e Format the existing all-attempt job listing endpoint.
+        fn jobs(run: &str) -> String {
+            format!("actions/runs/{run}/jobs?filter=all&per_page=100")
+        }
+    }
+    // verus-boundary 75af42111e51a41acd253e83d944bd1e82e4d03f9e49a2f3fa9ff929ae800372 Bind prior_work to the original paginated GitHub transport.
+    fn prior_work(reads: &impl Reads, run: &str) -> PinResult<bool> {
+        super::prior_work(run, |path| reads.pages(path))
     }
 
     // verus-boundary 3180d0e85992951f9d316e71c3e0cc117bb765f2cc1ba1078ac969a408a9d63e Read the configured branch from GitHub, pass the protection flag and commit bytes to protected_tip and report a rejected observation.
@@ -833,6 +1003,54 @@ pub(crate) mod runtime {
                 decide(tip, tip, tip, old, b"ahead"),
                 Decision::Publish
             ));
+        }
+
+        #[test]
+        fn prior_work_checks_exact_job_and_step_results_and_stops_at_first_pin() {
+            let skipped =
+                json!({"name":"Record superseded compiler workflow","conclusion":"success"});
+            for name in ["pin", "publish / pin"] {
+                let mut reads = RunLog {
+                    jobs: vec![json!({"jobs":[
+                    {"name":"pin ","conclusion":"success"},
+                    {"name":name,"conclusion":"cancelled"},
+                    {"name":name,"conclusion":"success","steps":[{},skipped]}
+                    ]})],
+                    ..Default::default()
+                };
+                assert!(!prior_work(&reads, "45").unwrap());
+                reads.jobs.extend([json!({"jobs":[
+ {"name":name,"conclusion":"success","steps":[{"name":"Record superseded compiler workflow","conclusion":"failure"}]},{}
+ ]}),Value::Null]);
+                assert!(prior_work(&reads, "45").unwrap());
+            }
+        }
+        #[test]
+        fn prior_work_keeps_transport_page_and_missing_name_errors_in_order() {
+            let named = json!({"name":"pin","conclusion":"success","steps":"not an array"});
+            let mut reads = RunLog {
+                jobs: vec![json!({"jobs":[named]}), Value::Null],
+                ..Default::default()
+            };
+            assert!(prior_work(&reads, "45").unwrap());
+            reads
+                .jobs
+                .insert(0, json!({"jobs":[{"conclusion":"failure"}]}));
+            assert_eq!(
+                prior_work(&reads, "45").unwrap_err().to_string(),
+                "missing job name"
+            );
+            reads.jobs.insert(0, json!({"jobs":false}));
+            assert_eq!(
+                prior_work(&reads, "45").unwrap_err().to_string(),
+                "missing run jobs"
+            );
+            let err = super::super::prior_work::<Value, _>("2", |path| {
+                assert_eq!(path, "actions/runs/2/jobs?filter=all&per_page=100");
+                Err("jobs unavailable".into())
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "jobs unavailable");
         }
     }
 }
