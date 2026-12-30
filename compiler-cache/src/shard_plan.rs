@@ -1890,6 +1890,210 @@ fn describe<T: Assets>(
     Ok((key, size))
 }
 
+const SHARD_SCHEMA: &str = "lean-module-shards-v1";
+type Published<T> = Result<<T as Output>::Value, <T as Output>::Fault>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Output:Assets {
+    type Value;
+    type Fault;
+    spec fn error(msg:Name)->Self::Fault;
+    fn invalid(msg:&'static str)->(e:Self::Fault) ensures e==Self::error(msg@);
+    spec fn field(member:Name,key:Name)->Self::Value;
+    spec fn input(rows:&BTreeMap<String,Target>,name:Name)->Option<Self::Value> {
+        if exists|k:String|#[trigger] rows@.contains_key(k) && k@==name {
+            let k=choose|k:String|#[trigger] rows@.contains_key(k) && k@==name;
+            Some(Self::field(name,rows@[k].key@))
+        } else {None}
+    }
+    fn pair(rows:&BTreeMap<String,Target>,member:&String)->(out:Option<Self::Value>)
+        ensures out==Self::input(rows,member@);
+    spec fn hashed(schema:Name,kind:Name,mathlib:Name,inputs:Seq<Self::Value>)->Result<String,Self::Fault>;
+    fn digest(schema:&str,kind:&String,mathlib:&String,inputs:Vec<Self::Value>)->(out:Result<String,Self::Fault>)
+        ensures out==Self::hashed(schema@,kind@,mathlib@,inputs@);
+    fn queued()->(work:Self::Work) ensures Self::items(&work)==Seq::<Job>::empty();
+    fn enqueue(work:&mut Self::Work,bytes:u64,name:&String)
+        ensures Self::items(final(work))==Self::items(old(work)).push((bytes,name@));
+    fn done(confirmed:&BTreeSet<String>,name:&String)->(ok:bool)
+        ensures ok==confirmed.deep_view().contains(name@);
+    fn count(covered:&BTreeSet<String>)->(n:usize)
+        ensures n==covered.deep_view().len();
+    spec fn row(key:Name,members:Seq<Name>,fingerprint:Name,kind:Name)->Self::Value;
+    fn save(shards:&mut BTreeMap<String,Self::Value>,name:String,key:String,members:Vec<String>,digest:String,kind:&String)
+        ensures final(shards)@==old(shards)@.insert(name,Self::row(key@,members.deep_view(),digest@,kind@));
+    spec fn encoded(sizes:Estimates,shards:Map<String,Self::Value>,lanes:Schedule)->Self::Value;
+    fn emit(sizes:Sizes,shards:BTreeMap<String,Self::Value>,lanes:Assignments)->(v:Self::Value)
+        ensures v==Self::encoded(sizes.deep_view(),shards@,lanes.deep_view());
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Output: Assets {
+    type Value;
+    type Fault;
+    fn invalid(msg: &'static str) -> Self::Fault;
+    fn pair(rows: &BTreeMap<String, Target>, member: &String) -> Option<Self::Value>;
+    fn digest(schema: &str, kind: &String, mathlib: &String, inputs: Vec<Self::Value>) -> Result<String, Self::Fault>;
+    fn queued() -> Self::Work;
+    fn enqueue(work: &mut Self::Work, bytes: u64, name: &String);
+    fn done(confirmed: &BTreeSet<String>, name: &String) -> bool;
+    fn count(covered: &BTreeSet<String>) -> usize;
+    fn save(shards: &mut BTreeMap<String, Self::Value>, name: String, key: String,
+            members: Vec<String>, digest: String, kind: &String);
+    fn emit(sizes: Sizes, shards: BTreeMap<String, Self::Value>, lanes: Assignments) -> Self::Value;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn shard_hash<T:Output>(req:&Request,members:Seq<Name>,inputs:Seq<T::Value>)
+    ->Result<String,T::Fault> decreases members.len()
+{
+    if members.len()==0 { T::hashed(SHARD_SCHEMA@,req.kind@,req.mathlib@,inputs) }
+    else {
+        match T::input(&req.targets,members[0]) {
+            None=>Err(T::error("unknown module"@)),
+            Some(pair)=>shard_hash::<T>(req,members.drop_first(),inputs.push(pair)),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures out==shard_hash::<T>(req,members.deep_view(),Seq::empty()),
+))]
+fn shard_fingerprint<T: Output>(req: &Request, members: &[String]) -> Result<String, T::Fault> {
+    let mut inputs = Vec::with_capacity(members.len());
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(members.deep_view().skip(0),members.deep_view()); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=members.len(),
+            shard_hash::<T>(req,members.deep_view().skip(i as int),inputs@)==
+                shard_hash::<T>(req,members.deep_view(),Seq::empty()),
+        decreases members.len()-i,
+    ))]
+    while i < members.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let tail=members.deep_view().skip(i as int);
+            assert(tail[0]==members@[i as int]@);
+            assert(tail.drop_first()==members.deep_view().skip(i+1));
+        }
+        let Some(pair) = T::pair(&req.targets, &members[i]) else {
+            return Err(T::invalid("unknown module"));
+        };
+        inputs.push(pair);
+        i += 1;
+    }
+    T::digest(SHARD_SCHEMA, &req.kind, &req.mathlib, inputs)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn scheduled<T:Output>(req:&Request,sizes:Estimates,report:bool,rows:Bins,
+    covered:Set<Name>,shards:Map<String,T::Value>,work:Seq<Job>)->Published<T>
+    decreases rows.len()
+{
+    if rows.len()==0 {
+        if covered.len()!=sizes.len() {Err(T::error("incomplete shard layout"@))}
+        else {
+            match distribution::<T>(work,req.workers) {
+                Err(e)=>Err(T::error(e@)),
+                Ok(lanes)=>Ok(T::encoded(sizes,shards,lanes)),
+            }
+        }
+    } else {
+        let (name,raw)=rows[0];
+        let members=T::alphabetized(raw@);
+        let (after,description)=described(req,&name,members,sizes,covered,report);
+        match description {
+            Err(e)=>Err(T::error(e@)),
+            Ok((key,size))=>match shard_hash::<T>(req,members,Seq::empty()) {
+                Err(e)=>Err(e),
+                Ok(hash)=>{
+                    let jobs=if req.confirmed.deep_view().contains(name@) {work} else {work.push((size,name@))};
+                    let row=T::row(key,members,hash@,req.kind@);
+                    scheduled::<T>(req,sizes,report,rows.drop_first(),after,shards.insert(name,row),jobs)
+                }
+            },
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>
+    ensures out==scheduled::<T>(req,sizes.deep_view(),report,T::pairs(groups.deep_view()),
+        Set::empty(),Map::empty(),Seq::empty()),
+))]
+fn assemble<T: Output>(req: &Request, sizes: Sizes, groups: Groups, report: bool) -> Published<T> {
+    let mut covered = BTreeSet::new();
+    let mut shards = BTreeMap::new();
+    let mut missing = T::queued();
+    let mut it = T::children(groups);
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_sets_equal!(covered.deep_view(),Set::<Name>::empty()); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant scheduled::<T>(req,sizes.deep_view(),report,T::left(&it),
+            covered.deep_view(),shards@,T::items(&missing))==
+            scheduled::<T>(req,sizes.deep_view(),report,T::pairs(groups.deep_view()),
+                Set::empty(),Map::empty(),Seq::empty()),
+        decreases T::left(&it).len(),
+    ))]
+    loop {
+        let Some((name, mut members)) = T::take(&mut it) else {
+            if T::count(&covered) != T::length(&sizes) {
+                return Err(T::invalid("incomplete shard layout"));
+            }
+            return match distribute::<T>(missing, req.workers) {
+                Err(e) => Err(T::invalid(e)),
+                Ok(lanes) => Ok(T::emit(sizes, shards, lanes)),
+            };
+        };
+        let (key, size) = match describe::<T>(req, &name, &mut members, &sizes, &mut covered, report) {
+            Err(e) => return Err(T::invalid(e)),
+            Ok(v) => v,
+        };
+        let digest = shard_fingerprint::<T>(req, &members)?;
+        if !T::done(&req.confirmed, &name) {
+            T::enqueue(&mut missing, size, &name);
+        }
+        T::save(&mut shards, name, key, members, digest, &req.kind);
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn planned<T:Output>(req:Request,out:Published<T>)->bool {
+    match header::<T>(&req) {
+        Err(msg)=>out==Err::<T::Value,T::Fault>(T::error(msg@)),
+        Ok((report,values))=>{
+            let view=Request{groups:None,..req};
+            exists|sizes:Sizes| sizes.deep_view()==values && match #[trigger] selection::<T>(&view,&sizes,req.groups,report) {
+                None=>false,
+                Some(Err(e))=>out==Err::<T::Value,T::Fault>(T::error(e@)),
+                Some(Ok(layout))=>out==scheduled::<T>(&view,values,report,T::pairs(layout),
+                    Set::empty(),Map::empty(),Seq::empty()),
+            }
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures planned::<T>(req,out)))]
+fn plan<T: Output>(mut req: Request) -> Published<T> {
+    let (report, sizes) = match planning_inputs::<T>(&req) {
+        Ok(v) => v,
+        Err(e) => return Err(T::invalid(e)),
+    };
+    let saved = req.groups.take();
+    let groups = match select_groups::<T>(&req, &sizes, saved, report) {
+        Ok(g) => g,
+        Err(e) => return Err(T::invalid(e)),
+    };
+    assemble::<T>(&req, sizes, groups, report)
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -2461,34 +2665,114 @@ pub mod runtime {
         assert_eq!(error(&req), "incomplete shard layout");
     }
 
-    fn plan(mut req: Request) -> Result<Value> {
-        let (report, sizes) = planning_inputs::<Native>(&req)?;
-        let saved = req.groups.take();
-        let groups = select_groups::<Native>(&req, &sizes, saved, report)?;
-        let mut covered = BTreeSet::new();
-        let mut shards = BTreeMap::new();
-        let mut missing = Vec::new();
-        for (name, mut members) in groups {
-            let (key, size) = describe::<Native>(&req, &name, &mut members, &sizes, &mut covered, report)?;
-            let inputs: Vec<_> = members
-                .iter()
-                .map(|m| json!([m, req.targets[m].key]))
-                .collect();
-            let digest = fingerprint(&json!([
-                ["lean-module-shards-v1", req.kind],
-                req.mathlib,
-                inputs
-            ]))?;
-            if !req.confirmed.contains(&name) {
-                missing.push((Reverse(size), name.clone()));
-            }
-            shards.insert(name,json!({"key":key,"asset":key,"members":members,"fingerprint":digest,"artifact_kind":req.kind}));
+    impl Output for Native {
+        type Value = Value;
+        type Fault = Box<dyn Error>;
+
+        // verus-boundary 4240cbe196c4e2febeee1d5da2f6a3cf425ed2c0f9f250acfaaece604871821c Box the selected static diagnostic with the standard error conversion.
+        fn invalid(msg: &'static str) -> Self::Fault {
+            msg.into()
         }
-        if covered.len() != sizes.len() {
-            return Err("incomplete shard layout".into());
+
+        // verus-boundary 289e342b877f845dabbad4db06d61003ae6888184980a2bd50ae09dece7bf410 Project the native ordered lookup as the original two-element JSON member and key pair.
+        fn pair(rows: &BTreeMap<String, Target>, member: &String) -> Option<Value> {
+            rows.get(member).map(|row| json!([member, row.key]))
         }
-        let lanes = distribute(missing, req.workers)?;
-        Ok(json!({"sizes":sizes,"shards":shards,"lanes":lanes}))
+
+        // verus-boundary 8429050477b8d86eb93ccaea78ec76d15bb670dfd84a3297baeefa7a9193af44 Serialize the supplied schema, kind, mathlib and ordered input pairs for the staged compiler fingerprint codec.
+        fn digest(schema: &str, kind: &String, mathlib: &String, inputs: Vec<Value>) -> Result<String> {
+            fingerprint(&json!([[schema, kind], mathlib, inputs]))
+        }
+
+        // verus-boundary bccfc02f63734098bb7f1cb879b747406fd9c9edb9b58c54996d7b40b9b731cf Construct the empty native vector of reverse weights and group names.
+        fn queued() -> Self::Work {
+            Vec::new()
+        }
+
+        // verus-boundary cc97e6f890bce6a859a7150ba6e6630539340865c3af5d0980fb85517ab494be Wrap one weight in Reverse and append its owned group name to the native work vector.
+        fn enqueue(work: &mut Self::Work, bytes: u64, name: &String) {
+            work.push((Reverse(bytes), name.clone()));
+        }
+
+        // verus-boundary 83f5896e3c4ea43ff3f3b9fe827627bf787dccf6337e535d32d1c001b277d81b Query membership of the exact key in the native ordered confirmation set.
+        fn done(confirmed: &BTreeSet<String>, name: &String) -> bool {
+            confirmed.contains(name)
+        }
+
+        // verus-boundary bd6ea1a8e459acce41903ec8091fc77acc3e47c43b0fb65a3b066a0c209e325e Return the native ordered set cardinality.
+        fn count(covered: &BTreeSet<String>) -> usize {
+            covered.len()
+        }
+
+        // verus-boundary ca09b9da0971c1a1094fd16fed4a97d68d13bca2aa3bddb9cab8f1b17cc2bd7c Insert the JSON shard record with its original asset alias, ordered members, fingerprint and kind.
+        fn save(shards: &mut BTreeMap<String, Value>, name: String, key: String,
+                members: Vec<String>, digest: String, kind: &String) {
+            shards.insert(name, json!({
+                "key":key,"asset":key,"members":members,"fingerprint":digest,"artifact_kind":kind
+            }));
+        }
+
+        // verus-boundary 439818c6492bec632b0123086570ed67c16da1228062db61d545bd17e19a68d3 Serialize the verified size map, shard records and worker lanes in the original JSON object.
+        fn emit(sizes: Sizes, shards: BTreeMap<String, Value>, lanes: Assignments) -> Value {
+            json!({"sizes":sizes,"shards":shards,"lanes":lanes})
+        }
+    }
+
+    #[test]
+    fn plan_fingerprints_sorted_keys_with_the_exact_publication_domain() -> Result<()> {
+        let mut req = json!({
+            "kind":"compiler","workers":2,"capacity":20,"mathlib":"math","mathlib_version":"v",
+            "groups":{"G":["B","A"]},"targets":{"B":{"key":"b2"},"A":{"key":"a1"}},
+            "compiler_keys":{"G":"base"},"confirmed":["G"]
+        });
+        let compiler = compiler_groups(req.clone())?;
+        assert_eq!(compiler, json!({
+            "sizes":{"A":712650,"B":712650},"lanes":[],
+            "shards":{"G":{"members":["A","B"],"key":"v-G.tar.gz","asset":"v-G.tar.gz",
+                "fingerprint":"d34d1fe970716715a958fb0c876928ac946b013dd3dc99326b1607d07ef8c385",
+                "artifact_kind":"compiler"}}
+        }));
+        req["kind"] = json!("report");
+        req["confirmed"] = json!([]);
+        let report = compiler_groups(req)?;
+        assert_eq!(report, json!({
+            "sizes":{"A":712650,"B":712650},"lanes":[["G"]],
+            "shards":{"G":{"members":["A","B"],"key":"base-report","asset":"base-report",
+                "fingerprint":"6e2e51efccd49048698751c9741330c115a49e5ff6de02f8d221b5a3a5262928",
+                "artifact_kind":"report"}}
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_finishes_coverage_before_scheduling_and_excludes_confirmed_loads() -> Result<()> {
+        let mut req = json!({
+            "kind":"compiler","workers":1,"capacity":19,"mathlib":"math","mathlib_version":"v",
+            "targets":{"A":{"key":"x"},"B":{"key":"y"},"C":{"key":"z"}},
+            "legacy":{"targets":{"A":{"bytes":u64::MAX},"B":{"bytes":1},"C":{"bytes":2}}},
+            "groups":{"X":["A"],"Y":["B"]}
+        });
+        let failure = |v: &Value| compiler_groups(v.clone()).unwrap_err().to_string();
+        assert_eq!(failure(&req), "incomplete shard layout");
+        req["groups"]["Z"] = json!(["C"]);
+        assert_eq!(failure(&req), "worker load overflow");
+        req["confirmed"] = json!(["X"]);
+        let result = compiler_groups(req)?;
+        assert_eq!(result["lanes"], json!([["Z","Y"]]));
+        assert_eq!(result["shards"]["X"]["members"], json!(["A"]));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_rejects_ill_typed_requests_and_preserves_empty_publications() -> Result<()> {
+        let mut req = json!({
+            "kind":"compiler","workers":1,"capacity":1,"mathlib":"v","mathlib_version":"v",
+            "targets":{},"groups":{},"confirmed":[]
+        });
+        assert_eq!(compiler_groups(req.clone())?, json!({"sizes":{},"shards":{},"lanes":[]}));
+        req["confirmed"] = json!([42]);
+        assert!(compiler_groups(req).unwrap_err().is::<serde_json::Error>());
+        Ok(())
     }
 
     // verus-boundary b655f6924c298fbbb9e25fc0374500b10b5956590bc100a9d92c7fbed3e90bcb Forward weighted groups and the original worker count to the checked allocator and box its static error.
@@ -2499,8 +2783,9 @@ pub mod runtime {
         Ok(super::distribute::<Native>(missing, workers)?)
     }
 
+    // verus-boundary ba109e82adb4e34202d04048cd8f926ee9be54e0f835b467d7c8d7e0c5078471 Deserialize the caller's serde_json value and forward the typed request to the checked planner.
     pub(crate) fn compiler_groups(request: Value) -> Result<Value> {
-        plan(serde_json::from_value(request)?)
+        plan::<Native>(serde_json::from_value(request)?)
     }
 
     #[test]
@@ -2613,7 +2898,7 @@ pub mod runtime {
             req.compiler_keys.insert(name.clone(), key.clone());
         }
         req.groups = Some(groups);
-        let mut value = plan(req)?;
+        let mut value = plan::<Native>(req)?;
         value["compiler_version"] = Value::String(index.version);
         Ok(value)
     }
@@ -2623,7 +2908,7 @@ pub mod runtime {
             if bind_report {
                 report_plan(serde_json::from_slice(&data)?)
             } else {
-                plan(serde_json::from_slice(&data)?)
+                plan::<Native>(serde_json::from_slice(&data)?)
             }
         }) {
             Ok(value) => {
