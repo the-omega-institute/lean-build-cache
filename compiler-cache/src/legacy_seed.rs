@@ -307,25 +307,182 @@ fn valid_path(path: &str) -> bool {
     valid_segment(b, start, i)
 }
 
+type Fields<T> = std::collections::BTreeMap<String, T>;
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+struct Binding {
+    canonical: String,
+    fields: Option<Fields<String>>,
+    has_runtime: bool,
+}
+#[cfg_attr(not(verus_keep_ghost), derive(Serialize))]
+struct Addresses {
+    prefix: String,
+    snapshot_prefix: String,
+    legacy_prefix: Option<String>,
+}
+const BINDING_TYPE: &str = "runtime binding must be an object";
+const BINDING_FIELDS: &str = "missing runtime binding field";
+const V1: &str = "lean-shard-index-v1-";
+const V2: &str = "lean-shard-index-v2-";
+const SNAP: &str = "snapshot-";
+
+type Rows<'a, T> = std::collections::btree_map::Iter<'a, String, T>;
+#[cfg(verus_keep_ghost)]
+verus! {
+type Text=Seq<char>;
+spec fn texts(xs:Seq<&str>)->Seq<Text>{xs.map(|_:int,s:&str|s@)}
+proof fn add_text(xs:Seq<&str>,s:&str) ensures texts(xs.push(s))==texts(xs).push(s@){vstd::assert_seqs_equal!(texts(xs.push(s)),texts(xs).push(s@));}
+
+trait Wire{
+    spec fn ordered<T>(m:&Fields<T>)->Seq<(String,T)>;
+    spec fn pending<T>(it:&Rows<T>)->Seq<(String,T)>;
+    spec fn hash(t:Text)->Text;
+    spec fn object(xs:Seq<Text>)->Text;
+    fn rows<'a,T>(m:&'a Fields<T>)->(it:Rows<'a,T>) ensures Self::pending(&it)==Self::ordered(m);
+    fn next<'a,T>(it:&mut Rows<'a,T>)->(r:Option<(&'a String,&'a T)>) ensures match r {
+        None=>Self::pending(old(it)).len()==0,
+        Some((k,v))=>Self::pending(old(it)).len()>0 && (*k,*v)==Self::pending(old(it))[0]
+            && Self::pending(final(it))==Self::pending(old(it)).drop_first(),
+    };
+    fn sha(text:&str)->(h:String) ensures h@==Self::hash(text@);
+    fn joined(w:&[&str])->(s:String) ensures s@==Self::object(texts(w@));
+    fn prefix(version:&str,h:&str)->(s:String) ensures s@==version@+h@+"-"@;
+    fn snapshot(p:&str)->(s:String) ensures s@==p@+SNAP@;
+    fn historical(p:&str,h:&str)->(s:String) ensures s@==p@+SNAP@+h@+"-"@;
+}
+type Keys=(Text,Text,Option<Text>);
+type Wires=(Seq<Text>,Seq<Text>);
+spec fn common(k:Text)->bool{
+    k=="arch"@ || k=="mathlib"@ || k=="os"@ || k=="schema"@
+}
+spec fn wires(xs:Seq<(String,String)>,d:Seq<Text>,l:Seq<Text>)->Wires
+    decreases xs.len()
+{
+    if xs.len()==0{(d,l)}else{
+        let k=xs[0].0@;
+        let w=xs[0].1@;
+        wires(xs.drop_first(),if k=="runtime"@ || common(k){d.push(w)}else{d},
+            if k!="runtime"@{l.push(w)}else{l})
+    }
+}
+spec fn addresses_view(r:Result<Addresses,&'static str>)->Result<Keys,Text>{
+    match r{
+        Err(s)=>Err(s@),
+        Ok(a)=>Ok((a.prefix@,a.snapshot_prefix@,match a.legacy_prefix{None=>None,Some(p)=>Some(p@)})),
+    }
+}
+spec fn expected<W:Wire>(b:&Binding)->Result<Keys,Text>{
+    if !b.has_runtime{
+        let p=V1@+W::hash(b.canonical@)+"-"@;
+        Ok((p,p+SNAP@,None))
+    }else{match b.fields{
+        None=>Err(BINDING_TYPE@),
+        Some(m)=>{
+            let (domain,old)=wires(W::ordered(&m),Seq::empty(),Seq::empty());
+            if domain.len()!=5{Err(BINDING_FIELDS@)}else{
+                let h=W::hash(W::object(old));
+                let p=V2@+W::hash(W::object(domain))+"-"@;
+                Ok((p,p+SNAP@+h+"-"@,Some(V1@+h+"-"@)))
+            }
+        }
+    }}
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Wire {
+    fn rows<'a, T>(m: &'a Fields<T>) -> Rows<'a, T>;
+    fn next<'a, T>(it: &mut Rows<'a, T>) -> Option<(&'a String, &'a T)>;
+    fn sha(text: &str) -> String;
+    fn joined(w: &[&str]) -> String;
+    fn prefix(version: &str, h: &str) -> String;
+    fn snapshot(p: &str) -> String;
+    fn historical(p: &str, h: &str) -> String;
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(o=>ensures
+    (texts(o.0@),texts(o.1@))==wires(W::ordered(m),Seq::empty(),Seq::empty()),
+))]
+fn fields<W: Wire>(m: &Fields<String>) -> (Vec<&str>, Vec<&str>) {
+    let mut domain = Vec::new();
+    let mut legacy = Vec::new();
+    let mut it = W::rows(m);
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(texts(domain@),Seq::<Text>::empty());}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant wires(W::pending(&it),texts(domain@),texts(legacy@))==wires(W::ordered(m),Seq::empty(),Seq::empty()),
+        decreases W::pending(&it).len(),
+    ))]
+    loop {
+        let Some((key, wire)) = W::next(&mut it) else {
+            return (domain, legacy);
+        };
+        let w = wire.as_str();
+        let k = key.as_str();
+        let (in_domain, in_legacy) = address_membership(
+            k == "runtime",
+            k == "arch" || k == "mathlib" || k == "os" || k == "schema",
+        );
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(in_domain==(key@=="runtime"@ || common(key@)));
+            assert(in_legacy==(key@!="runtime"@));
+            assert(wires(W::pending(&it),if in_domain{texts(domain@).push(w@)}else{texts(domain@)},
+                 if in_legacy{texts(legacy@).push(w@)}else{texts(legacy@)})==wires(W::ordered(m),Seq::empty(),Seq::empty()));
+        }
+        if in_domain {
+            #[cfg(verus_keep_ghost)]
+            proof! {add_text(domain@,w);}
+            domain.push(w);
+        }
+        if in_legacy {
+            #[cfg(verus_keep_ghost)]
+            proof! {add_text(legacy@,w);}
+            legacy.push(w);
+        }
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures addresses_view(out)==expected::<W>(b)))]
+fn addresses<W: Wire>(b: &Binding) -> Result<Addresses, &'static str> {
+    if !b.has_runtime {
+        let prefix = W::prefix(V1, W::sha(b.canonical.as_str()).as_str());
+        return Ok(Addresses {
+            snapshot_prefix: W::snapshot(prefix.as_str()),
+            prefix,
+            legacy_prefix: None,
+        });
+    }
+    let Some(ref m) = b.fields else {
+        return Err(BINDING_TYPE);
+    };
+    let (domain, legacy) = fields::<W>(m);
+    if domain.len() != 5 {
+        return Err(BINDING_FIELDS);
+    }
+    let prefix = W::prefix(V2, W::sha(W::joined(&domain).as_str()).as_str());
+    let historical = W::sha(W::joined(&legacy).as_str());
+    Ok(Addresses {
+        snapshot_prefix: W::historical(prefix.as_str(), historical.as_str()),
+        legacy_prefix: Some(W::prefix(V1, historical.as_str())),
+        prefix,
+    })
+}
+
 #[cfg(not(verus_keep_ghost))]
 pub(super) mod runtime {
     use super::{
-        Owner, address_membership, complete_seed, identity_wire_reader, installation,
-        plan_wire_reader, restore_entry, seed_group, seed_shard, valid_owner, valid_path,
-        wire_reader,
+        Addresses, Binding, Fields, Owner, Rows, SNAP, Wire, complete_seed, identity_wire_reader,
+        installation, plan_wire_reader, restore_entry, seed_group, seed_shard, valid_owner,
+        valid_path, wire_reader,
     };
     use crate::digest;
     use crate::observer_io::{receive, send};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
     use std::error::Error;
     use std::io::{BufRead, BufReader, Write};
     use std::path::Path;
     use std::process::{Command, ExitCode, Stdio};
-
-    type Fields<T> = BTreeMap<String, T>;
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -340,64 +497,46 @@ pub(super) mod runtime {
         required: Fields<Vec<String>>,
     }
 
-    #[derive(Deserialize)]
-    struct Binding {
-        canonical: String,
-        fields: Option<Fields<String>>,
-        has_runtime: bool,
-    }
-
     // verus-boundary 27bc38631c4a12002f65f898f93e123a4fab7278fd2a9bfb074cc5de70cc45db Compute SHA-256 of the supplied canonical UTF-8 bytes with sha2 and lowercase hex formatting.
     fn sha(text: &str) -> String {
         format!("{:x}", Sha256::digest(text.as_bytes()))
     }
 
-    #[derive(Serialize)]
-    struct Addresses {
-        prefix: String,
-        snapshot_prefix: String,
-        legacy_prefix: Option<String>,
+    struct Native;
+    impl Wire for Native {
+        // verus-boundary 68f6abc09ff34b82766d537fac448af39cf47a37d3223e72632e9cb544e7d52a Borrow the native string-keyed BTreeMap in its original ascending order.
+        fn rows<'a, T>(m: &'a Fields<T>) -> Rows<'a, T> {
+            m.iter()
+        }
+        // verus-boundary 0f614beb45caa8b5d6208cb6a708653fee0942562384936655a1c870d732d381 Observe the next native key and value or iterator exhaustion.
+        fn next<'a, T>(it: &mut Rows<'a, T>) -> Option<(&'a String, &'a T)> {
+            it.next()
+        }
+        // verus-boundary 23dd184bd52375f81ad1c2c6ae0c3f94a441355ec40715c526b0ee34a659c6e3 Forward the supplied canonical bytes to the original sha2 formatter.
+        fn sha(text: &str) -> String {
+            sha(text)
+        }
+        // verus-boundary 57aa750b5cce424ed7602f4b8d2e5f0d18437199d7f53c03faa383ed16c23dd9 Join the supplied canonical field encodings with commas inside braces.
+        fn joined(w: &[&str]) -> String {
+            format!("{{{}}}", w.join(","))
+        }
+        // verus-boundary 5af1d8549b74c7eb64536efa331810d08c15a5dea6d552f7a70bf6dcce3a0c26 Format the supplied version and SHA-256 text with one trailing dash.
+        fn prefix(version: &str, h: &str) -> String {
+            format!("{version}{h}-")
+        }
+        // verus-boundary 01db53544ac7b7b972ace6f8502d7c697992d9dbc780a674d80b0179b978a996 Append the fixed snapshot label to the supplied prefix.
+        fn snapshot(p: &str) -> String {
+            format!("{p}{SNAP}")
+        }
+        // verus-boundary 693384191c2e2e6344d608bfa833f364e6ef38510a14fd34f3c600617cdf1cb0 Format the supplied snapshot prefix and historical digest with one trailing dash.
+        fn historical(p: &str, h: &str) -> String {
+            format!("{p}{SNAP}{h}-")
+        }
     }
-
     impl Binding {
+        // verus-boundary 7e6d87222e02ffc413e4697262fb94331a8e8652e164f9849bf0b2e3ecf25783 Bind the native field iterator and formatting operations and convert the original static error to a boxed error.
         fn addresses(&self) -> Result<Addresses, Box<dyn Error>> {
-            if !self.has_runtime {
-                let prefix = format!("lean-shard-index-v1-{}-", sha(&self.canonical));
-                return Ok(Addresses {
-                    snapshot_prefix: format!("{prefix}snapshot-"),
-                    prefix,
-                    legacy_prefix: None,
-                });
-            }
-            let fields = self
-                .fields
-                .as_ref()
-                .ok_or("runtime binding must be an object")?;
-            let mut domain = Vec::new();
-            let mut legacy = Vec::new();
-            for (key, wire) in fields {
-                let (in_domain, in_legacy) = address_membership(
-                    key == "runtime",
-                    matches!(key.as_str(), "arch" | "mathlib" | "os" | "schema"),
-                );
-                if in_domain {
-                    domain.push(wire.as_str());
-                }
-                if in_legacy {
-                    legacy.push(wire.as_str());
-                }
-            }
-            if domain.len() != 5 {
-                return Err("missing runtime binding field".into());
-            }
-            let hash_fields = |values: &[&str]| sha(&format!("{{{}}}", values.join(",")));
-            let prefix = format!("lean-shard-index-v2-{}-", hash_fields(&domain));
-            let historical = hash_fields(&legacy);
-            Ok(Addresses {
-                snapshot_prefix: format!("{prefix}snapshot-{historical}-"),
-                legacy_prefix: Some(format!("lean-shard-index-v1-{historical}-")),
-                prefix,
-            })
+            Ok(super::addresses::<Native>(self)?)
         }
     }
 
@@ -657,6 +796,80 @@ pub(super) mod runtime {
                 reference: "refs/heads/dev".to_string(),
                 run: "23".into(),
                 attempt: "4".into(),
+            }
+        }
+        fn runtime_binding() -> Binding {
+            let fields = [
+                ("runtime", r#""runtime":"r""#),
+                ("arch", r#""arch":"arm64""#),
+                ("os", r#""os":"linux""#),
+                ("schema", r#""schema":"v1""#),
+                ("config", r#""config":"\u03a9""#),
+                ("mathlib", r#""mathlib":"m""#),
+                ("execution", r#""execution":1.0"#),
+            ];
+            Binding {
+                has_runtime: true,
+                canonical: "unused".into(),
+                fields: Some(
+                    fields
+                        .into_iter()
+                        .map(|(k, w)| (k.into(), w.into()))
+                        .collect(),
+                ),
+            }
+        }
+        #[test]
+        fn historical_address_hashes_the_supplied_wire_without_reencoding() {
+            let canonical = r#"{"k":"\u03a9","n":1.0}"#;
+            let observed = Binding {
+                has_runtime: false,
+                canonical: canonical.into(),
+                fields: None,
+            }
+            .addresses()
+            .unwrap();
+            let prefix = format!(
+                "lean-shard-index-v1-{:x}-",
+                Sha256::digest(canonical.as_bytes())
+            );
+            assert_eq!(observed.snapshot_prefix, format!("{prefix}snapshot-"));
+            assert_eq!(observed.prefix, prefix);
+            assert_eq!(observed.legacy_prefix, None);
+        }
+        #[test]
+        fn runtime_domain_includes_five_ordered_fields_while_snapshot_excludes_only_runtime() {
+            let addresses = runtime_binding().addresses().unwrap();
+            let domain =
+                br#"{"arch":"arm64","mathlib":"m","os":"linux","runtime":"r","schema":"v1"}"#;
+            let old=br#"{"arch":"arm64","config":"\u03a9","execution":1.0,"mathlib":"m","os":"linux","schema":"v1"}"#;
+            let prefix = format!("lean-shard-index-v2-{:x}-", Sha256::digest(domain));
+            let historical = format!("{:x}", Sha256::digest(old));
+            assert_eq!(
+                addresses.snapshot_prefix,
+                format!("{prefix}snapshot-{historical}-")
+            );
+            assert_eq!(
+                addresses.legacy_prefix,
+                Some(format!("lean-shard-index-v1-{historical}-"))
+            );
+            assert_eq!(addresses.prefix, prefix);
+        }
+        #[test]
+        fn missing_runtime_object_and_missing_fields_retain_distinct_errors() {
+            let mut b = runtime_binding();
+            b.fields = None;
+            assert_eq!(
+                b.addresses().err().unwrap().to_string(),
+                "runtime binding must be an object"
+            );
+            for name in ["runtime", "mathlib", "os", "arch", "schema"] {
+                let mut b = runtime_binding();
+                b.fields.as_mut().unwrap().remove(name);
+                assert_eq!(
+                    b.addresses().err().unwrap().to_string(),
+                    "missing runtime binding field"
+                );
             }
         }
         #[test]
