@@ -939,6 +939,304 @@
       "edges": []
     },
     {
+      "path": ".github/workflows/cache-release-publish.yml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": ".github/actions/compiler-tools/action.yml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-compiler-release-writer.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-generation-compile.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-publication.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-verify.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": ".github/workflows/ci-compiler-release-writer.yml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/cache-release-publish.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": ".github/workflows/ci-lean-generation-compile.yml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-compiler-release-writer.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": ".github/workflows/ci-lean-module-publication.yml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-compiler-release-writer.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": ".github/workflows/ci-lean-module-verify.yml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-publication.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "examples/reader/.gitignore",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "examples/reader/Core.lean",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-compiler-release-writer.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-generation-compile.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-publication.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-verify.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:examples/reader/Entry.lean"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "examples/reader/Entry.lean",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-compiler-release-writer.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-generation-compile.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-publication.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-verify.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "examples/reader/Side.lean",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-compiler-release-writer.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-generation-compile.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-publication.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-verify.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "examples/reader/lake-manifest.json",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-compiler-release-writer.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-generation-compile.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-publication.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-verify.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/actions/compiler-tools/action.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "examples/reader/lakefile.toml",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-compiler-release-writer.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-generation-compile.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-publication.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-verify.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/actions/compiler-tools/action.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
+      "path": "examples/reader/lean-toolchain",
+      "owner": "host",
+      "surface": "product",
+      "cost": "unmeasured",
+      "edges": [
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-compiler-release-writer.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-generation-compile.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-publication.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/workflows/ci-lean-module-verify.yml"
+        },
+        {
+          "kind": "runtime-input",
+          "to": "file:.github/actions/compiler-tools/action.yml"
+        }
+      ],
+      "verification": {
+        "role": "data",
+        "roots": []
+      }
+    },
+    {
       "path": "AGENTS.md",
       "owner": "host",
       "surface": "instruction-policy",
