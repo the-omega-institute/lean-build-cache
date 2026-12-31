@@ -356,8 +356,10 @@ pub(crate) mod runtime {
         }
     }
 
-    // verus-boundary e111a55e73f12430ed3fbba04ed2c27ded54c2a63a8edcb525548bd6af280f0b Extract the unique changed direct row and compare the complete residual JSON trees, including declaration order, after removing just the two interchangeable fields.
+    // verus-boundary 7bc27121de7c9ed57da862df62bda128936813382ca0495774c9a05d4466ce1a Decode the changed direct row in the two name-ordered lock tables and compare all remaining JSON including declaration order after removing just the two interchangeable fields.
     fn change(mut a: Pair, mut b: Pair) -> Option<(String, String, String, String)> {
+        crate::compiler_keys::runtime::order_alias_lock(&mut a.1)?;
+        crate::compiler_keys::runtime::order_alias_lock(&mut b.1)?;
         let left = a.1["packages"].as_array()?;
         let right = b.1["packages"].as_array()?;
         let mut different = left
@@ -507,6 +509,40 @@ pub(crate) mod runtime {
             ));
             assert_eq!(change(old.clone(), new.clone()), expect);
             assert_eq!(change(new.clone(), old.clone()), expect);
+            // Lake may reorder the lock table without changing declaration order.
+            let mut locked = old.clone();
+            let mut tagged = new.clone();
+            for (config, manifest) in [&mut locked, &mut tagged] {
+                config["require"].as_array_mut().unwrap().push(json!({
+                    "name":"other", "git":"https://github.com/example/other", "rev":"b".repeat(40)
+                }));
+                manifest["packages"].as_array_mut().unwrap().push(json!({
+                    "name":"other", "type":"git", "url":"https://github.com/example/other",
+                    "rev":"b".repeat(40), "inputRev":"b".repeat(40), "inherited":false
+                }));
+            }
+            tagged.1["packages"].as_array_mut().unwrap().reverse();
+            assert_eq!(change(locked.clone(), tagged.clone()), expect);
+            assert_eq!(change(tagged.clone(), locked.clone()), expect);
+            let mut reordered = tagged.clone();
+            reordered.0["require"].as_array_mut().unwrap().reverse();
+            assert!(change(locked.clone(), reordered).is_none());
+            let mut modified = tagged.clone();
+            modified.1["packages"][0]["rev"] = json!("c".repeat(40));
+            assert!(change(locked.clone(), modified).is_none());
+            assert!(change(old.clone(), tagged.clone()).is_none());
+            for invalid in [None, Some(json!("dep")), Some(json!("")), Some(json!(17))] {
+                let (mut a, mut b) = (locked.clone(), tagged.clone());
+                for p in [&mut a.1["packages"][1], &mut b.1["packages"][0]] {
+                    match &invalid {
+                        Some(name) => p["name"] = name.clone(),
+                        None => {
+                            p.as_object_mut().unwrap().remove("name");
+                        }
+                    }
+                }
+                assert!(change(a, b).is_none());
+            }
             let mut bare = old.clone();
             bare.1["packages"][0]
                 .as_object_mut()

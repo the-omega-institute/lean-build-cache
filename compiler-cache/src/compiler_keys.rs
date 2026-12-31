@@ -900,6 +900,28 @@ pub mod runtime {
         Ok(())
     }
 
+    // The alias comparison may ignore lock row order, never require order.
+    // Use the key encoder's name check and sort on the two private copies.
+    #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures
+        ok == (check_names(old(ps)@, Seq::empty()) matches Ok(rows)
+            && rows.len() > 0 && !is_text(rows[0].at("name"@), ""@)),
+        ok ==> check_names(old(ps)@, Seq::empty()) == Ok(final(ps)@)
+            && xs_ordered(old(ps)@, final(ps)@) && unique_names(final(ps)@),
+    ))]
+    fn order_alias_rows<V: Manifest>(ps: &mut Vec<V>) -> bool {
+        if order_packages(ps, &[]).is_err() {
+            return false;
+        }
+        // The empty name sorts first.
+        !ps.is_empty() && !text_is(ps[0].field("name"), "")
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 73671453ee8537a8cc32a436b9ce06bd187fee2c14fce9cdc6e14d7d56cc4c01 Borrow only the decoded manifest packages array for the checked ordering used by the alias reader.
+    pub(crate) fn order_alias_lock(lock: &mut Value) -> Option<()> {
+        order_alias_rows(lock.get_mut("packages")?.as_array_mut()?).then_some(())
+    }
+
     // A compiler root with no Mathlib owner can use its existing complete
     // package pin. Compare sorted copies, but hash require in declaration order.
     #[cfg(verus_keep_ghost)]
