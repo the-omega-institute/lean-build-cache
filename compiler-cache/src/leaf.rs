@@ -21,7 +21,7 @@ fn accepts_only_the_ordinary_header_from_the_command_suite() {
 
 #[cfg(not(verus_keep_ghost))]
 use {
-    crate::module_settings::{project, rows},
+    crate::module_settings::{project_compiler, rows},
     serde::Deserialize,
     serde_json::{Value, json},
     sha2::{Digest, Sha256},
@@ -677,9 +677,9 @@ impl Source<Value> for Checkout<'_> {
     fn manifest(&self, file: &str) -> Result<Value> {
         crate::read(&self.0.join(file))
     }
-    // verus-boundary 4e4006edf8f9a53292f7c9ecd301271f633db0c0d39a5b6a006ebefafbd1b787 Forward to the same shared module settings projection as the planner.
+    // verus-boundary a551267fdb39c2fc9f6951543447c95f6ce88bc222075858d1973823eac7cb51 Forward the leaf's Lake configuration to the shared build-bound compiler projection.
     fn projection(config: &Value, name: &str) -> Result<(Value, bool)> {
-        project(config, name)
+        project_compiler(config, name)
     }
     // verus-boundary ae3079841e6f3632991b18c8dd4612ba00cf84a8249887f4da80973f65b6f3f3 Materialize the compact input tuple including the empty imports array.
     fn input_row(

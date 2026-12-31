@@ -601,8 +601,60 @@ fn project_settings<V: Settings>(config: &V, name: &str) -> Checked<V, (V, bool)
     settings.put("lean_exe", V::list(executables));
     Ok((settings, custom))
 }
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out => ensures
+    out == match projected(config,name) {
+        Ok((v,custom)) => match config.member("version"@) {
+            Some(version) if include_package_version => Ok((v.with("version"@,*version),custom)),
+            _ => Ok((v,custom)),
+        },
+        Err(e) => Err(e),
+    },
+))]
+fn compiler_settings<V: Settings>(
+    config: &V,
+    name: &str,
+    include_package_version: bool,
+) -> Checked<V, (V, bool)> {
+    let (mut settings, custom) = project_settings(config, name)?;
+    if include_package_version {
+        if let Some(version) = config.entry("version") {
+            settings.put("version", version.copy());
+        }
+    }
+    Ok((settings, custom))
+}
+
+// Only the trusted build may select the format for the two compiler readers.
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary 87dcb142a1b56aae3f779a8ebd50150c55e7de5e46eb5ca34fa1ca0b77399243 Bind the original JSON interface to the verified shared projection.
+const COMPILER_INCLUDE_PACKAGE_VERSION: bool = match option_env!("LEAN_CACHE_COMPILER_KEY_FORMAT") {
+    None => false,
+    Some(format) => {
+        assert!(
+            matches!(format.as_bytes(), b"include-package-version"),
+            "invalid LEAN_CACHE_COMPILER_KEY_FORMAT",
+        );
+        assert!(
+            matches!(
+                (option_env!("LEAN_CACHE_REPOSITORY"), option_env!("LEAN_CACHE_BRANCH")),
+                (Some(repo), Some(branch)) if !repo.is_empty() && !branch.is_empty()
+            ),
+            "LEAN_CACHE_COMPILER_KEY_FORMAT requires an explicitly bound repository and branch",
+        );
+        true
+    }
+};
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary b8d32e6f54cf8e030dab1c5be7ce0d80bc6b34562ff025b1c706038faeada417 Pass the build-time format to the verified compiler projection.
+pub(crate) fn project_compiler(config: &Value, name: &str) -> Result<(Value, bool)> {
+    compiler_settings(config, name, COMPILER_INCLUDE_PACKAGE_VERSION)
+}
+
+// The publisher's v1 checkpoint reader uses this adapter. The leaf binary does not.
+#[cfg(not(verus_keep_ghost))]
+#[allow(dead_code)]
+// verus-boundary 0fe8e1cc5ece33fc34401a908429d6fd0d922d309b6d5cad45d9a67832324844 Bind the original JSON interface to the verified shared projection.
 pub(crate) fn project(config: &Value, name: &str) -> Result<(Value, bool)> {
     project_settings(config, name)
 }
@@ -801,6 +853,28 @@ mod tests {
         let mut changed = original.clone();
         changed["lean_lib"][0]["version"] = json!("different");
         assert_ne!(project(&changed, "A").unwrap(), baseline);
+
+        for version in [None, Some(Value::Null), Some(json!("0.7.1"))] {
+            let mut config = original.clone();
+            let mut versioned = baseline.clone();
+            match version {
+                Some(value) => {
+                    config["version"] = value.clone();
+                    versioned.0["version"] = value;
+                }
+                None => {
+                    config.as_object_mut().unwrap().remove("version");
+                }
+            }
+            assert_eq!(compiler_settings(&config, "A", false).unwrap(), baseline);
+            assert_eq!(compiler_settings(&config, "A", true).unwrap(), versioned);
+            let selected = if COMPILER_INCLUDE_PACKAGE_VERSION {
+                &versioned
+            } else {
+                &baseline
+            };
+            assert_eq!(&project_compiler(&config, "A").unwrap(), selected);
+        }
     }
     #[test]
     fn project_preserves_selection_before_scope_validation_and_first_error() {
@@ -820,6 +894,10 @@ mod tests {
             ),
         ] {
             assert_eq!(project(&config, "A").unwrap_err().to_string(), error);
+            assert_eq!(
+                compiler_settings(&config, "A", true).unwrap_err().to_string(),
+                error
+            );
         }
     }
 }

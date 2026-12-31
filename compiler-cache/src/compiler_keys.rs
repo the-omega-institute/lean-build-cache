@@ -116,7 +116,7 @@ fn known_package(root: bool, name: Option<&str>, package: &str) -> bool {
 pub mod runtime {
     use super::*;
     #[cfg(not(verus_keep_ghost))]
-    use crate::module_settings::{project, rows};
+    use crate::module_settings::{project_compiler, rows};
     #[cfg(not(verus_keep_ghost))]
     use crate::staged_compiler::runtime::fingerprint;
     #[cfg(not(verus_keep_ghost))]
@@ -4823,9 +4823,9 @@ pub mod runtime {
         fn is_false(&self) -> bool {
             self == false
         }
-        // verus-boundary 1ee40870bbf3738f4886dce9d214514646a4ba4c42be648993c8dd4480c9daa5 Forward the Lake configuration projection and its custom flag to module_settings::project.
+        // verus-boundary f4c5ef3b075debc380d8131768a0dd419da5c6170c1e53d1ffc04edc69296cb4 Forward the graph's Lake configuration to the shared build-bound compiler projection.
         fn projected(&self, name: &str) -> KeyResult<Self, (Self, bool)> {
-            project(self, name)
+            project_compiler(self, name)
         }
         // verus-boundary 116c424c57e5d2ee1d905a26b849ffbbc1cdef42258a8dba3b3667ed9f736a19 Apply the original staged_compiler::fingerprint codec and digest to the supplied JSON.
         fn hash(&self) -> KeyResult<Self, String> {
