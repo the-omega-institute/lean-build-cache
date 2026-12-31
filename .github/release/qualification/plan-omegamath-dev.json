@@ -1,7 +1,7 @@
 {
   "repository": "the-omega-institute/lean-build-cache",
-  "source": "bb419fbcbb1eaf952d97ab1c3176d570b44d4fea",
-  "tree": "9597382e4b0cf253a72acbada3a4e44f87ea5b36",
+  "source": "94397d9410ca431dfedd07318615eb764a9110eb",
+  "tree": "d6541598781e2212eaf534f9a58f53b88b2743c6",
   "binding": {
     "repository": "the-omega-institute/omegamath",
     "branch": "dev"
@@ -20,11 +20,25 @@
   "notices": {
     "LICENSE.txt": {
       "path": ".chrono-harness/licenses/trureturing-Apache-2.0.txt",
-      "sha256": "e51c336ed5c00e29b163e2e9bfb97ad01b61a3f83cc3241382b1f5c2ac971d32"
+      "sha256": "e51c336ed5c00e29b163e2e9bfb97ad01b61a3f83cc3241382b1f5c2ac971d32",
+      "bytes": 18166
     },
     "SOURCES.md": {
       "path": "SOURCES.md",
-      "sha256": "badff1a6ced3a60f0f0093de1b8c8f515723a5977732d11a10a89ff5057cc67f"
+      "sha256": "badff1a6ced3a60f0f0093de1b8c8f515723a5977732d11a10a89ff5057cc67f",
+      "bytes": 20003
+    },
+    "THIRD-PARTY-NOTICES.txt": {
+      "path": ".chrono-harness/licenses/compiler-tools/THIRD-PARTY-NOTICES.txt",
+      "sha256": "8dd5457382df5ef0ad543579dd321670116d3406309054c1b63e9a333e7d0b21",
+      "bytes": 562357,
+      "origin": "recipe"
+    },
+    "RUST-COPYRIGHT-library.html": {
+      "path": ".chrono-harness/licenses/compiler-tools/RUST-COPYRIGHT-library.html",
+      "sha256": "90567e2718bf7fd65a71a3a43c5596488e80e5f51ed02bfea6fec54458b5f3d1",
+      "bytes": 425661,
+      "origin": "recipe"
     }
   }
 }
