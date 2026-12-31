@@ -1,7 +1,7 @@
 {
   "repository": "the-omega-institute/lean-build-cache",
-  "source": "360e69725045dea34781da8fb961a12fce534d72",
-  "tree": "fabae8f5b11821dea343f780c457d47ef7d56ec9",
+  "source": "8dc1b1bdc01445c9f48c7a7e7f813342d1ac2e46",
+  "tree": "fd52788b09fe6094202b5052fb5e3011429d0eb8",
   "binding": {
     "repository": "the-omega-institute/gln",
     "branch": "main"
