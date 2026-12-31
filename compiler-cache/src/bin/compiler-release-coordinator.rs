@@ -691,6 +691,19 @@ fn number_batches<P, V, S>(
 
 #[cfg(verus_keep_ghost)]
 verus! {
+trait OutputWire: Sized {
+    spec fn field(&self,name:Seq<char>)->Option<Self>;
+    fn same(&self,other:&Self,name:&str)->(equal:bool)
+        ensures equal==(self.field(name@)==other.field(name@));
+}
+spec fn compatible<T:OutputWire>(pair:(bool,&T,&T))->bool {
+    let (context,a,b)=pair;
+    a.field("sha256"@)==b.field("sha256"@) && a.field("bytes"@)==b.field("bytes"@) &&
+    (!context || (a.field("cache_id"@)==b.field("cache_id"@) && a.field("version"@)==b.field("version"@)))
+}
+spec fn compatible_batch<T:OutputWire>(pairs:Seq<(bool,&T,&T)>)->bool {
+    forall|i:int| 0<=i<pairs.len() ==> compatible(#[trigger] pairs[i])
+}
 enum BatchAction<E> {
     Validate(Seq<char>,Result<(),E>),
     Lanes(Result<(),E>),
@@ -698,38 +711,79 @@ enum BatchAction<E> {
 }
 trait BatchIo {
     type Error;
+    type Row:OutputWire;
     spec fn actions(&self) -> Seq<BatchAction<Self::Error>>;
+    spec fn overlap(&self)->Seq<(bool,&Self::Row,&Self::Row)>;
+    spec fn conflict_error()->Self::Error;
+    fn conflict()->(e:Self::Error) ensures e==Self::conflict_error();
+    fn overlaps(&self)->(v:Vec<(bool,&Self::Row,&Self::Row)>) ensures v@==self.overlap();
     fn validate(&mut self, phase:&str)->(r:Result<(),Self::Error>)
-        ensures final(self).actions()==old(self).actions().push(BatchAction::Validate(phase@,r));
+        ensures final(self).actions()==old(self).actions().push(BatchAction::Validate(phase@,r)),
+            final(self).overlap()==old(self).overlap();
     fn record_lanes(&mut self)->(r:Result<(),Self::Error>)
         ensures final(self).actions()==old(self).actions().push(BatchAction::Lanes(r));
     fn record_units(&mut self)->(r:Result<(),Self::Error>)
+        requires compatible_batch(old(self).overlap()),
         ensures final(self).actions()==old(self).actions().push(BatchAction::Units(r));
 }
 }
 #[cfg(not(verus_keep_ghost))]
+trait OutputWire {
+    fn same(&self, other: &Self, name: &str) -> bool;
+}
+#[cfg(not(verus_keep_ghost))]
 trait BatchIo {
     type Error;
+    type Row: OutputWire;
+    fn conflict() -> Self::Error;
+    fn overlaps(&self) -> Vec<(bool, &Self::Row, &Self::Row)>;
     fn validate(&mut self, phase: &str) -> Result<(), Self::Error>;
     fn record_lanes(&mut self) -> Result<(), Self::Error>;
     fn record_units(&mut self) -> Result<(), Self::Error>;
 }
 
-// Schedule.accept in the source coordinator asks check-compiler-batch to
-// validate the phase, exact assignments and identities before any update.
+// A refresh may already have supplied a still-running job's output to a child.
+// Legacy units can move between parts. Contextual units bind the worker address,
+// while physical shards may provide the same output at another location.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures ok==compatible_batch(pairs@)))]
+fn compatible_outputs<T: OutputWire>(pairs: &[(bool, &T, &T)]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=pairs.len(),
+            forall|j:int| 0<=j<i ==> compatible(#[trigger] pairs@[j]),
+        decreases pairs.len()-i,
+    ))]
+    while i < pairs.len() {
+        let (context, previous, next) = pairs[i];
+        if !previous.same(next, "sha256")
+            || !previous.same(next, "bytes")
+            || (context && (!previous.same(next, "cache_id") || !previous.same(next, "version")))
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+// Keep the publisher's original diagnostic first. Check every overlap before
+// adding any new member of a late batch.
 #[cfg_attr(verus_keep_ghost,verus_spec(out =>
     ensures ({
         let log=old(io).actions();
         let checked=log.push(BatchAction::Validate(phase@,Ok(())));
-        final(io).actions()==checked.push(if phase@=="shards"@ {BatchAction::Lanes(out)}
-            else {BatchAction::Units(out)}) ||
-        (out is Err && final(io).actions()==log.push(BatchAction::Validate(phase@,out)))
+        (out is Err && final(io).actions()==log.push(BatchAction::Validate(phase@,out))) ||
+        (if phase@=="shards"@ {final(io).actions()==checked.push(BatchAction::Lanes(out))}
+         else if compatible_batch(old(io).overlap()) {final(io).actions()==checked.push(BatchAction::Units(out))}
+         else {out==Err::<(),T::Error>(T::conflict_error()) && final(io).actions()==checked})
     }),
 ))]
 fn accept_batch<T: BatchIo>(io: &mut T, phase: &str) -> Result<(), T::Error> {
     io.validate(phase)?;
     if phase == "shards" {
         io.record_lanes()
+    } else if !compatible_outputs(&io.overlaps()) {
+        Err(T::conflict())
     } else {
         io.record_units()
     }
@@ -3547,8 +3601,33 @@ pub mod runtime {
         query: &'a mut Query<'q>,
     }
 
+    impl OutputWire for Value {
+        // verus-boundary a2b6fb2fbd8c1f73a8eb00b91934d83d3355d46f476fefc1a00e0efaf709dc07 Compare two optional serde fields by their exact JSON values, including absence.
+        fn same(&self, other: &Self, name: &str) -> bool {
+            self.get(name) == other.get(name)
+        }
+    }
+
     impl BatchIo for Batch<'_, '_> {
         type Error = Box<dyn std::error::Error>;
+        type Row = Value;
+        // verus-boundary f7ff9b18e6289be7dbefbaefb9025625da2f7cd67efe1b3daa24999e22a887cd Convert the late receipt conflict diagnostic to the coordinator's boxed error.
+        fn conflict() -> Self::Error {
+            "conflicting compiler unit receipt".into()
+        }
+        // verus-boundary 80cace3719dd3681821975cc952341e71b1ad8a60490a7d6170e1d75fc52e41b Borrow the intersection of the validated batch and the live serde map by unit key, with the plan's context field presence.
+        fn overlaps(&self) -> Vec<(bool, &Value, &Value)> {
+            self.result
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, row)| {
+                    let previous = self.receipts.get(key)?;
+                    let context = self.units.get(key)?.get("context").is_some();
+                    Some((context, previous, row))
+                })
+                .collect()
+        }
         // verus-boundary 0d70f1134087e758ed89edff0a8f8bd0f5ff67713595c7bb6f4bb15a373a65a0 Encode the assigned unit rows and exact reply as JSON, then pass the original phase and assignment to the installed check-compiler-batch and propagate its verdict.
         fn validate(&mut self, phase: &str) -> Result<()> {
             let units: Rows = self
@@ -3577,6 +3656,144 @@ pub mod runtime {
         fn record_units(&mut self) -> Result<()> {
             self.receipts.extend(object(&self.result)?.clone());
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn fixture() -> (Value, Value, Value, String, String) {
+            let first = "1".repeat(64);
+            let last = "2".repeat(64);
+            let mut units = json!({});
+            let mut rows = json!({});
+            for key in [&first, &last] {
+                let asset = format!("compiler-unit-{key}.tar.gz");
+                let mut unit = json!({
+                    "key":asset, "asset":asset, "fingerprint":key,
+                    "members":[format!("M{key}")], "artifact_kind":"compiler"
+                });
+                rows[key] = unit.clone();
+                rows[key]["version"] = json!("actions-cache");
+                rows[key]["cache_id"] = json!("3".repeat(64));
+                rows[key]["sha256"] = json!("4".repeat(64));
+                rows[key]["bytes"] = json!(16);
+                unit["rank"] = json!(0);
+                unit["deps"] = json!([]);
+                unit["context"] = json!(false);
+                units[key] = unit;
+            }
+            let plan = json!({"lanes":[],"compiler_dag":{"units":units}});
+            let pending = json!({"units":[first,last],"lanes":[],"lane_units":{}});
+            (plan, pending, rows, first, last)
+        }
+
+        fn admit(cmd: &str, _: &Value) -> Result<Value> {
+            assert_eq!(cmd, "check-compiler-schedule");
+            Ok(Value::Null)
+        }
+
+        #[test]
+        fn late_conflict_does_not_commit_a_partial_batch() {
+            let (plan, pending, rows, first, last) = fixture();
+            let assignment = [json!(first), json!(last)];
+            for key in [&last, &first] {
+                let saved = json!({(key):rows[key]});
+                for (field, changed) in [
+                    ("bytes", json!(17)),
+                    ("sha256", json!("5".repeat(64))),
+                    ("cache_id", json!("6".repeat(64))),
+                    ("version", json!("other")),
+                    ("cache_id", Value::Null),
+                ] {
+                    let mut s =
+                        Schedule::new(&plan, pending.clone(), saved.clone(), &mut admit).unwrap();
+                    let mut reply = rows.clone();
+                    reply[key][field] = changed;
+                    let mut calls = 0;
+                    let error = s
+                        .accept("units", &assignment, reply.clone(), &mut |cmd, req| {
+                            calls += 1;
+                            assert_eq!(cmd, "check-compiler-batch");
+                            assert_eq!(req["assignment"], json!(assignment));
+                            assert_eq!(req["receipts"], reply);
+                            Ok(Value::Null)
+                        })
+                        .unwrap_err();
+                    assert_eq!(calls, 1);
+                    assert_eq!(error.to_string(), "conflicting compiler unit receipt");
+                    assert_eq!(json!(s.receipts), saved);
+                    assert!(s.finished.is_empty());
+                }
+            }
+        }
+
+        #[test]
+        fn duplicate_receipts_allow_same_output_at_another_location() {
+            let (mut plan, pending, mut rows, first, last) = fixture();
+            for key in [&first, &last] {
+                plan["compiler_dag"]["units"][key]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("context");
+                rows[key].as_object_mut().unwrap().remove("cache_id");
+            }
+            let mut previous = rows.clone();
+            previous[&last]["version"] = json!(format!("lean-modules-{}-part-2", "a".repeat(40)));
+            let mut s = Schedule::new(&plan, pending, previous, &mut admit).unwrap();
+            let mut check = |cmd: &str, _: &Value| {
+                assert_eq!(cmd, "check-compiler-batch");
+                Ok(Value::Null)
+            };
+            for _ in 0..2 {
+                s.accept(
+                    "units",
+                    &[json!(last), json!(first)],
+                    rows.clone(),
+                    &mut check,
+                )
+                .unwrap();
+                assert_eq!(json!(s.receipts), rows);
+                assert_eq!(s.receipts.len(), 2);
+            }
+            for (field, changed) in [("sha256", json!("d".repeat(64))), ("bytes", json!(32))] {
+                let mut late = rows.clone();
+                late[&last][field] = changed;
+                let err = s
+                    .accept("units", &[json!(last), json!(first)], late, &mut check)
+                    .unwrap_err();
+                assert_eq!(err.to_string(), "conflicting compiler unit receipt");
+                assert_eq!(json!(s.receipts), rows);
+            }
+        }
+
+        #[test]
+        fn refreshed_output_keeps_publisher_error_first() {
+            let (mut plan, pending, rows, first, last) = fixture();
+            plan["compiler_dag"]["units"][&last]["context"] = Value::Null;
+            let mut previous = json!({(&last):rows[&last]});
+            previous[&last]["physical"] = json!([{"group":"G"}]);
+            let mut s = Schedule::new(&plan, pending, previous.clone(), &mut admit).unwrap();
+            let mut late = rows.clone();
+            late[&last].as_object_mut().unwrap().remove("cache_id");
+            let assignment = [json!(first), json!(last)];
+            let err = s
+                .accept("units", &assignment, late.clone(), &mut |_, _| {
+                    Err("publisher rejected".into())
+                })
+                .unwrap_err();
+            assert_eq!(err.to_string(), "publisher rejected");
+            assert_eq!(json!(s.receipts), previous);
+            let mut check = |_: &str, _: &Value| Ok(Value::Null);
+            let err = s
+                .accept("units", &assignment, late, &mut check)
+                .unwrap_err();
+            assert_eq!(err.to_string(), "conflicting compiler unit receipt");
+            assert_eq!(json!(s.receipts), previous);
+            s.accept("units", &assignment, rows.clone(), &mut check)
+                .unwrap();
+            assert_eq!(json!(s.receipts), rows);
         }
     }
 
