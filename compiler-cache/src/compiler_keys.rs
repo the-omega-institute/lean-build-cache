@@ -126,6 +126,8 @@ pub mod runtime {
     use std::collections::{BTreeMap, BTreeSet};
     #[cfg(not(verus_keep_ghost))]
     use std::{env, error::Error, ffi::OsString, fs, path::Path, process::ExitCode};
+    #[cfg(verus_keep_ghost)]
+    use vstd::string::StringSliceAdditionalSpecFns;
     #[cfg(not(verus_keep_ghost))]
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -896,6 +898,216 @@ pub mod runtime {
             return Err(V::Graph::error("duplicate package in manifest"));
         }
         Ok(())
+    }
+
+    // A compiler root with no Mathlib owner can use its existing complete
+    // package pin. Compare sorted copies, but hash require in declaration order.
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn git_reference<V:KeyData>(p:&V,r:&V,rev:&str)->bool {
+        let input=p.at("inputRev"@);
+        match r.member("rev"@) {
+            None=>input.json_null(),
+            Some(v)=>v.as_name() matches Some(s) && s@.len()>0 &&
+                (is_text(input,s@) || (input.json_null() && s@==rev@)) &&
+                (!crate::module_page::revision(s.spec_bytes()) || rev@==s@),
+        }
+    }
+    spec fn git_pair<V:KeyData>(p:&V,r:&V)->bool {
+        &&& is_text(p.at("type"@),"git"@)
+        &&& p.at("name"@).as_name() matches Some(n) && n@.len()>0 && is_text(r.at("name"@),n@)
+        &&& p.at("url"@).as_name() matches Some(u) && u@.len()>0 && is_text(r.at("git"@),u@)
+        &&& p.at("subDir"@).json_null() || is_text(p.at("subDir"@),""@)
+        &&& p.member("inherited"@).is_none() || p.at("inherited"@).json_false()
+        &&& r.object_keys() matches Some(ks) && all_allowed(ks)
+        &&& match r.member("scope"@) {
+            Some(v)=>v.as_name() matches Some(s) && is_text(p.at("scope"@),s@),
+            None=>p.at("scope"@).json_null() || is_text(p.at("scope"@),""@),
+        }
+        &&& p.at("rev"@).as_name() matches Some(rev) &&
+            crate::module_page::revision(rev.spec_bytes()) && git_reference(p,r,rev)
+    }
+    spec fn direct_git<V:KeyData>(ps:Seq<V>,rs:Seq<V>)->bool {
+        ps.len()==rs.len() && (forall|i:int| 0<=i<ps.len() ==> git_pair(#[trigger] &ps[i],&rs[i]))
+    }
+    spec fn git_root<V:KeyData>(compiler:bool,ps:Seq<V>)->bool {
+        compiler && ps.len()>0 && forall|i:int| 0<=i<ps.len() ==>
+            !is_text((#[trigger] ps[i]).at("name"@),"mathlib"@)
+    }
+    spec fn git_digest<V:KeyData>(manifest:V,ps:Seq<V>,dsl:bool,config:V)->KeyResult<V,Option<String>>{
+        let invalid=Err(V::Graph::message("inconsistent Git dependencies"@));
+        if dsl {invalid} else {match config.lake_entries("require"@) {
+            Err(e)=>Err(e),
+            Ok(rs)=>match check_names(ps,rs) {
+                Err(e)=>Err(e),
+                Ok(sorted)=>if !direct_git(sorted,V::ordered(rs)){invalid}
+                else {match manifest.without_packages() {
+                    None=>Err(V::Graph::message("invalid manifest"@)),
+                    Some(lock)=>match lock.lock_input(sorted,rs).digest(){
+                        Err(e)=>Err(e),Ok(d)=>Ok(Some(d)),
+                    },
+                }},
+            },
+        }}
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==git_reference(p,r,rev)))]
+    fn git_ref_matches<V: KeyData>(p: &V, r: &V, rev: &str) -> bool {
+        let input = p.field("inputRev");
+        let Some(request) = r.entry("rev") else {
+            return input.null();
+        };
+        let Some(s) = request.label() else {
+            return false;
+        };
+        !s.is_empty()
+            && (text_is(input, s) || (input.null() && s == rev))
+            && (!crate::publication_policy::commit_id(s.as_bytes()) || rev == s)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==git_pair(p,r)))]
+    fn git_matches<V: KeyData>(p: &V, r: &V) -> bool {
+        let Some(name) = p.field("name").label() else {
+            return false;
+        };
+        let Some(url) = p.field("url").label() else {
+            return false;
+        };
+        let Some(rev) = p.field("rev").label() else {
+            return false;
+        };
+        let Some(keys) = r.fields() else { return false };
+        let sub = p.field("subDir");
+        let scope = p.field("scope");
+        if let Some(request) = r.entry("scope") {
+            let Some(s) = request.label() else {
+                return false;
+            };
+            if !text_is(scope, s) {
+                return false;
+            }
+        } else if !scope.null() && !text_is(scope, "") {
+            return false;
+        }
+        text_is(p.field("type"), "git")
+            && !name.is_empty()
+            && text_is(r.field("name"), name)
+            && !url.is_empty()
+            && text_is(r.field("git"), url)
+            && (sub.null() || text_is(sub, ""))
+            && (p.entry("inherited").is_none() || p.field("inherited").is_false())
+            && valid_fields::<V>(keys)
+            && crate::publication_policy::commit_id(rev.as_bytes())
+            && git_ref_matches(p, r, rev)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==direct_git(ps@,rs@)))]
+    fn direct_git_rows<V: KeyData>(ps: &[V], rs: &[V]) -> bool {
+        if ps.len() != rs.len() {
+            return false;
+        }
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=ps.len(), ps.len()==rs.len(),
+                forall|j:int| 0<=j<i ==> git_pair(#[trigger] &ps@[j],&rs@[j]),
+            decreases ps.len()-i,
+        ))]
+        while i < ps.len() {
+            if !git_matches(&ps[i], &rs[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==git_root(compiler,ps@)))]
+    fn needs_git_lock<V: KeyData>(compiler: bool, ps: &[V]) -> bool {
+        if !compiler || ps.is_empty() {
+            return false;
+        }
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=ps.len(), forall|j:int| 0<=j<i ==>
+                !is_text((#[trigger] ps@[j]).at("name"@),"mathlib"@),
+            decreases ps.len()-i,
+        ))]
+        while i < ps.len() {
+            if text_is(ps[i].field("name"), "mathlib") {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        out==git_digest(manifest,ps@,executable,config),
+    ))]
+    fn complete_partition<V: Manifest>(
+        manifest: V,
+        ps: &[V],
+        executable: bool,
+        config: V,
+    ) -> KeyResult<V, Option<String>> {
+        if executable {
+            return Err(V::Graph::error("inconsistent Git dependencies"));
+        }
+        let rs = config.lake_rows("require")?;
+        let mut packages = V::copy_rows(ps);
+        order_packages(&mut packages, rs)?;
+        let mut requests = V::copy_rows(rs);
+        V::by_name(&mut requests);
+        if !direct_git_rows(packages.as_slice(), requests.as_slice()) {
+            return Err(V::Graph::error("inconsistent Git dependencies"));
+        }
+        let Some(lock) = manifest.clear_packages() else {
+            return Err(V::Graph::error("invalid manifest"));
+        };
+        Ok(Some(lock.full_wire(packages.as_slice(), rs).hash()?))
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires observe.requires(()),
+        ensures if !git_root(compiler,ps@) {out==Ok(None)} else {
+            (out matches Err(e) && observe.ensures((),Err(e))) ||
+                exists|facts:(bool,V)| #[trigger] observe.ensures((),Ok(facts))
+                    && out==git_digest(*manifest,ps@,facts.0,facts.1)
+        },
+    ))]
+    fn git_partition<V: Manifest + ScopeData, F: FnOnce() -> KeyResult<V, (bool, V)>>(
+        compiler: bool,
+        manifest: &V,
+        ps: &[V],
+        observe: F,
+    ) -> KeyResult<V, Option<String>> {
+        if !needs_git_lock(compiler, ps) {
+            return Ok(None);
+        }
+        let (executable, config) = observe()?;
+        complete_partition(manifest.duplicate_json(), ps, executable, config)
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 5dd8ce22120afcd211424708a5e043d6697441bf1964decc20cad87b3f1f5b2a Borrow package rows from the same JSON observation and supply only filesystem and TOML observations to git_partition.
+    pub(crate) fn git_root_partition(
+        root: &Path,
+        compiler: bool,
+        manifest: &Value,
+    ) -> Result<Option<String>> {
+        let rows = manifest["packages"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        git_partition(compiler, manifest, rows, || {
+            let config: toml::Value =
+                toml::from_str(&fs::read_to_string(root.join("lakefile.toml"))?)?;
+            Ok((
+                root.join("lakefile.lean").try_exists()?,
+                serde_json::to_value(config)?,
+            ))
+        })
     }
 
     #[cfg_attr(verus_keep_ghost,verus_spec(rows=>ensures values(rows@)==selected(xs@,mathlib,requirement)))]

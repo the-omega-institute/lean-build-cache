@@ -354,7 +354,13 @@ fn replay_saved_compiler_plan(program: &str, op: &str) -> usize {
 }
 
 fn standalone_compiler() {
-    let d = fixture("standalone");
+    for git_only in [false, true] {
+        compiler_lock_case(git_only);
+    }
+}
+
+fn compiler_lock_case(git_only: bool) {
+    let d = fixture(if git_only { "git-inputs" } else { "standalone" });
     symlink(env::current_exe().unwrap(), d.0.join("lean")).unwrap();
     d.file("lean-toolchain", "leanprover/lean4:v4.35.0\n");
     const CONFIG: &str = "name='reader'\ndefaultTargets=['Reader']\n[[lean_lib]]\nname='Reader'\n";
@@ -396,7 +402,11 @@ fn standalone_compiler() {
         assert_eq!(fs::read(&writes).unwrap(), b"");
         assert_eq!(fs::read(&outputs).unwrap(), b"");
         assert!(!d.0.join("module-plan.json").exists());
+        assert!(!d.0.join(PLAN).exists());
     };
+    if git_only {
+        return git_compiler(&d, CONFIG, &lock, key, plan, refused);
+    }
     refused();
     let rev = "b".repeat(40);
     let package = json!({"name":"mathlib","rev":rev,"inputRev":"v4.35.0"});
@@ -500,6 +510,108 @@ fn standalone_compiler() {
             .contains("compiler environment differs from plan")
     );
     println!("Standalone compiler keys, cold plan, worker and lock isolation passed");
+}
+
+fn git_compiler(
+    d: &Fixture,
+    config_prefix: &str,
+    lock: &Path,
+    key: impl Fn() -> process::Output,
+    plan: impl Fn() -> process::Output,
+    refused: impl Fn(),
+) {
+    // A Git-only root gets the complete lock pin, never either dependency's
+    // commit. No request can go missing or silently resolve from another source.
+    let left = "a".repeat(40);
+    let right = "b".repeat(40);
+    let alpha = json!({"name":"alpha","type":"git","url":"https://src/alpha","rev":left,"inputRev":left,"inherited":false});
+    let beta = json!({"name":"beta","type":"git","url":"https://src/beta","rev":right,"inputRev":"v1","inherited":false});
+    let first = format!("[[require]]\nname='alpha'\ngit='https://src/alpha'\nrev='{left}'\n");
+    let second = "[[require]]\nname='beta'\ngit='https://src/beta'\nrev='v1'\n";
+    let config = format!("{config_prefix}{first}{second}");
+    let saved_lock = json!({"name":"reader","packages":[beta,alpha]});
+    d.file("lakefile.toml", &config);
+    for (field, bad) in [
+        ("name", json!("alpha")),
+        ("name", json!("third")),
+        ("rev", json!("B".repeat(40))),
+        ("rev", json!("a".repeat(64))),
+        ("rev", Value::Null),
+        ("type", json!("path")),
+        ("url", json!("https://other/beta")),
+        ("url", json!("")),
+        ("inputRev", json!("v2")),
+        ("inherited", json!(true)),
+        ("scope", json!("other")),
+        ("subDir", json!("other")),
+    ] {
+        let mut broken = saved_lock.clone();
+        broken["packages"][0][field] = bad;
+        fs::write(&lock, broken.to_string()).unwrap();
+        refused();
+    }
+    let mut moved = saved_lock.clone();
+    moved["packages"][1]["rev"] = json!(right);
+    fs::write(&lock, moved.to_string()).unwrap();
+    refused();
+    fs::write(&lock, saved_lock.to_string()).unwrap();
+    for invalid in [
+        format!("{config_prefix}{first}{first}"),
+        format!("{config_prefix}{second}"),
+        format!("{config}path='local'\n"),
+    ] {
+        d.file("lakefile.toml", invalid);
+        refused();
+    }
+    d.file("lakefile.toml", &config);
+    let dsl = d.file("lakefile.lean", "");
+    refused();
+    fs::remove_file(dsl).unwrap();
+    let git_keys = || {
+        let out = key();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let actual = git_keys();
+    let wire = json!([{"name":"reader"}, [alpha,beta], [
+        {"name":"alpha","git":"https://src/alpha","rev":left},
+        {"name":"beta","git":"https://src/beta","rev":"v1"}
+    ]]);
+    let digest = format!("{:x}", Sha256::digest(wire.to_string()));
+    assert!(
+        actual["environment"][1][0]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{digest}/"))
+    );
+    let mut reordered = saved_lock.clone();
+    reordered["packages"].as_array_mut().unwrap().reverse();
+    fs::write(&lock, reordered.to_string()).unwrap();
+    assert_eq!(git_keys(), actual);
+    d.file("lakefile.toml", format!("{config_prefix}{second}{first}"));
+    assert_ne!(git_keys()["environment"], actual["environment"]);
+    d.file("lakefile.toml", &config);
+    let mut updated = saved_lock.clone();
+    updated["packages"][0]["rev"] = json!("c".repeat(40));
+    fs::write(&lock, updated.to_string()).unwrap();
+    let changed = git_keys();
+    assert_ne!(changed["environment"], actual["environment"]);
+    assert_ne!(
+        changed["targets"]["Reader"]["key"],
+        actual["targets"]["Reader"]["key"]
+    );
+    fs::write(&lock, saved_lock.to_string()).unwrap();
+    let result = plan();
+    assert!(result.status.success(), "{result:?}");
+    let cold: Value = serde_json::from_slice(&fs::read(d.0.join(PLAN)).unwrap()).unwrap();
+    assert_eq!(cold["mathlib"], digest);
+    assert_eq!(cold["mathlib_version"], digest);
+    assert_eq!(cold["compiler_dag"]["environment"], actual["environment"]);
+    assert_eq!(
+        cold["targets"]["Reader"]["key"],
+        actual["targets"]["Reader"]["key"]
+    );
+    println!("Git-only compiler lock, ordered inputs and cold plan passed");
 }
 
 fn nested_compiler_sources() {
