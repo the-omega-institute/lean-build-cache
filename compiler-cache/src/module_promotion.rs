@@ -14968,6 +14968,164 @@ fn write_report_layout<V: StageItem + LayoutRow + for<'a> Selection<'a>, I: Repo
     persist_report_layout(io, layout, tag, source)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PublicationEvidence<V:StageItem>:Sized{
+    spec fn marker(self,hash:PathText,tag:PathText)->(Self,RestoreResult<V,String>);
+    spec fn reference(self,path:PathText)->(Self,RestoreResult<V,Option<V>>);
+    fn marker_hash(&mut self,hash:&str,tag:&str)->(r:RestoreResult<V,String>)
+        ensures (*final(self),r)==old(self).marker(hash@,tag@);
+    fn optional_ref(&mut self,path:&str)->(r:RestoreResult<V,Option<V>>)
+        ensures (*final(self),r)==old(self).reference(path@);
+}
+
+spec fn legacy_match<V:ReleaseRow>(row:&V,reference:PathText,source:&str)->RestoreResult<V,bool>{
+    match row.at("object"@).at("sha"@).as_name(){
+        None=>Err(V::diagnostic("invalid sha"@)),
+        Some(commit)=>if {
+            &&& row.at("ref"@).as_name() matches Some(s) && s@==reference
+            &&& commit.spec_bytes().len()==40
+            &&& forall|i:int| 0<=i<commit.spec_bytes().len() ==>
+                (('0' as u8)<=(#[trigger] commit.spec_bytes()[i])<=('9' as u8)
+                 || ('a' as u8)<=commit.spec_bytes()[i]<=('f' as u8))
+        }{Ok(commit@==source@)}
+        else{Err(V::diagnostic("invalid published module cache ref"@))},
+    }
+}
+
+spec fn legacy_publication<V:StageItem,I:PublicationEvidence<V>>(io:I,source:&str,report:bool)
+    ->(I,RestoreResult<V,bool>){
+    let name=if report{"heads/lean-modules-published-report"@}else{"heads/lean-modules-published"@};
+    match io.reference("git/ref/"@+name){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(None))=>(a,Ok(false)),
+        (a,Ok(Some(row)))=>(a,legacy_match(&row,"refs/"@+name,source)),
+    }
+}
+
+spec fn final_index_hash<V:UnitPart>(index:&V)->RestoreResult<V,&str>{
+    match index.at("digest"@).as_name(){
+        None=>Err(V::diagnostic("invalid digest"@)),
+        Some(raw)=>if (V::stripped_sha(raw) matches Some(s) && archive_hex(s))
+            && 0<index.number("size"@)<=LIMIT {Ok(raw)}
+            else{Err(V::diagnostic("invalid module index metadata"@))},
+    }
+}
+
+spec fn published_evidence<V:StageItem,I:PublicationEvidence<V>>(
+    io:I,index:&V,items:UnitItems<V>,tag:&str,source:&str,report:bool,
+)->(I,RestoreResult<V,bool>){
+    let label=index.at("label"@).as_name();
+    match final_index_hash(index){
+        Err(e)=>(io,Err(e)),
+        Ok(hash)=>if !report && (label matches Some(s) && s@=="verified-compiler-index"@){(io,Ok(true))}
+        else{match stage_uploaded(stage_named(items,"published.json"@)){
+            Some(row)=>match io.marker(hash@,tag@){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(d))=>if (row.at("digest"@).as_name() matches Some(s) && s.spec_bytes()=="sha256:".spec_bytes()+vstd::utf8::encode_utf8(d@)){(a,Ok(true))}
+                    else{(a,Err(V::diagnostic("module promotion differs from release index"@)))},
+            },
+            None=>if report && (label matches Some(s) && s@=="verified-report-index"@){(io,Ok(true))}
+                else{legacy_publication::<V,I>(io,source,report)},
+        }},
+    }
+}
+
+spec fn published_admission<V:StageItem,I:PublicationEvidence<V>>(
+    io:I,release:&V,tag:&str,source:&str,report:bool,
+)->(I,RestoreResult<V,bool>){
+    if !(release.at("tag_name"@).as_name() matches Some(s) && s@==tag@){
+        (io,Err(V::diagnostic("release name differs from requested tag"@)))
+    }else if !public_owner(release,tag){(io,Ok(false))}
+    else{match release.indexed(){
+        Err(e)=>(io,Err(e)),
+        Ok(items)=>match stage_uploaded(stage_named(items,"index.json"@)){
+            None=>(io,Ok(false)),
+            Some(index)=>published_evidence(io,index,items,tag,source,report),
+        },
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PublicationEvidence<V: StageItem> {
+    fn marker_hash(&mut self, hash: &str, tag: &str) -> RestoreResult<V, String>;
+    fn optional_ref(&mut self, path: &str) -> RestoreResult<V, Option<V>>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==legacy_match(row,reference@,source)))]
+fn match_legacy_ref<V: ReleaseRow>(row: &V, reference: &str, source: &str) -> RestoreResult<V, bool> {
+    let Some(commit) = row.get_field("object").text_field("sha") else {
+        return Err(V::problem("invalid sha"));
+    };
+    if !matches!(row.text_field("ref"), Some(s) if s == reference)
+        || !crate::publication_policy::commit_id(commit.as_bytes())
+    {
+        return Err(V::problem("invalid published module cache ref"));
+    }
+    Ok(commit == source)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==legacy_publication::<V,I>(*old(io),source,report),
+))]
+fn check_legacy_publication<V: StageItem, I: PublicationEvidence<V>>(
+    io: &mut I, source: &str, report: bool,
+) -> RestoreResult<V, bool> {
+    let name = if report { "heads/lean-modules-published-report" } else { "heads/lean-modules-published" };
+    let mut path = "git/ref/".to_string();
+    path.push_str(name);
+    let Some(row) = io.optional_ref(&path)? else { return Ok(false) };
+    let mut reference = "refs/".to_string();
+    reference.push_str(name);
+    match_legacy_ref(&row, &reference, source)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==final_index_hash(index)))]
+fn published_digest<V: UnitPart>(index: &V) -> RestoreResult<V, &str> {
+    let Some(hash) = index.text_field("digest") else { return Err(V::problem("invalid digest")) };
+    if !matches!(V::sha_suffix(hash), Some(s) if lowercase_hex(s.as_bytes(), 64))
+        || !release_metadata_size("index.json", index.number_field("size"))
+    {
+        return Err(V::problem("invalid module index metadata"));
+    }
+    Ok(hash)
+}
+
+// Compiler labels take precedence over the marker. Report labels are
+// sufficient only when there is no uploaded marker.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==published_admission(*old(io),release,tag,source,report),
+))]
+fn accept_published_index<V: StageItem, I: PublicationEvidence<V>>(
+    io: &mut I, release: &V, tag: &str, source: &str, report: bool,
+) -> RestoreResult<V, bool> {
+    if !matches!(release.text_field("tag_name"), Some(s) if s == tag) {
+        return Err(V::problem("release name differs from requested tag"));
+    }
+    if !regular_shard_owner(release, tag) {
+        return Ok(false);
+    }
+    let items = release.unit_assets()?;
+    let Some(index) = uploaded_asset(&items, "index.json") else { return Ok(false) };
+    let hash = published_digest(index)?;
+    let label = index.text_field("label");
+    if compiler_label(!report, matches!(label, Some(s) if s == "verified-compiler-index")) {
+        return Ok(true);
+    }
+    if let Some(marker) = uploaded_asset(&items, "published.json") {
+        let digest = io.marker_hash(hash, tag)?;
+        if !shard_digest(marker.text_field("digest"), digest.as_str()) {
+            return Err(V::problem("module promotion differs from release index"));
+        }
+        return Ok(true);
+    }
+    if report && matches!(label, Some(s) if s == "verified-report-index") {
+        return Ok(true);
+    }
+    check_legacy_publication(io, source, report)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -16628,61 +16786,246 @@ pub mod runtime {
         }
     }
 
+    impl PublicationEvidence<Value> for UnitReceipts {
+        // verus-boundary 2e5d08f8126a35ba6064974c0b937e055e46eb58d1c786ed84377d2b94c38ba8 Serialize the original two JSON fields using serde_json and hash those exact bytes with sha2.
+        fn marker_hash(&mut self, hash: &str, tag: &str) -> Result<String> {
+            let record = serde_json::to_vec(&json!({"index_digest":hash,"version":tag}))?;
+            Ok(sha(&record))
+        }
+        // verus-boundary cd20fa31ae7bd5d07f436bfbc89617425af9363a3e471c85cf94b9b837e7c3bb Read the supplied GitHub ref path with the existing optional transport.
+        fn optional_ref(&mut self, path: &str) -> Result<Option<Value>> {
+            optional(path)
+        }
+    }
+
+    // verus-boundary d1edf580d729952dbccaabfb0f5d456bcabb9c78e07a5a50d6d82b64846897bc Forward the release, tag, source and report flag to accept_published_index.
     fn published_index_accepted(
         release: &Value,
         tag: &str,
         source: &str,
         report: bool,
     ) -> Result<bool> {
-        if release["tag_name"] != tag {
-            return Err("release name differs from requested tag".into());
-        }
-        if !regular(release, tag) {
-            return Ok(false);
-        }
-        let catalog = assets(release)?;
-        let Some(index) = catalog.get(FINAL).filter(|a| a["state"] == "uploaded") else {
-            return Ok(false);
-        };
-        let hash = field(index, "digest")?;
-        if !hash
-            .strip_prefix("sha256:")
-            .is_some_and(|s| lowercase_hex(s.as_bytes(), 64))
-            || !index["size"]
-                .as_u64()
-                .is_some_and(|n| (1..=LIMIT).contains(&n))
-        {
-            return Err("invalid module index metadata".into());
-        }
-        if compiler_label(!report, index["label"] == "verified-compiler-index") {
-            return Ok(true);
-        }
-        if let Some(marker) = catalog
-            .get("published.json")
-            .filter(|a| a["state"] == "uploaded")
-        {
-            let record = serde_json::to_vec(&json!({"index_digest":hash,"version":tag}))?;
-            if marker["digest"] != format!("sha256:{}", sha(&record)) {
-                return Err("module promotion differs from release index".into());
+        accept_published_index(&mut UnitReceipts, release, tag, source, report)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct PublishedProbe {
+        calls: Vec<String>,
+        legacy: Option<Value>,
+        fail: bool,
+    }
+    #[cfg(test)]
+    impl PublicationEvidence<Value> for PublishedProbe {
+        fn marker_hash(&mut self, hash: &str, tag: &str) -> Result<String> {
+            self.calls.push(format!("record {hash} {tag}"));
+            if self.fail {
+                return Err("marker unavailable".into());
             }
-            return Ok(true);
+            UnitReceipts.marker_hash(hash, tag)
         }
-        if report && index["label"] == "verified-report-index" {
-            return Ok(true);
+        fn optional_ref(&mut self, path: &str) -> Result<Option<Value>> {
+            self.calls.push(path.into());
+            if self.fail {
+                return Err("ref unavailable".into());
+            }
+            Ok(self.legacy.clone())
         }
-        let marker = if report {
-            "heads/lean-modules-published-report"
-        } else {
-            "heads/lean-modules-published"
-        };
-        let Some(legacy) = optional(&format!("git/ref/{marker}"))? else {
-            return Ok(false);
-        };
-        let commit = field(&legacy["object"], "sha")?;
-        if legacy["ref"] != format!("refs/{marker}") || !commit_id(commit.as_bytes()) {
-            return Err("invalid published module cache ref".into());
+    }
+    #[cfg(test)]
+    impl PublishedProbe {
+        fn release() -> Value {
+            json!({"tag_name":"tag","draft":false,"prerelease":false,
+        "assets":[{"name":"index.json","state":"uploaded","digest":format!("sha256:{}","b".repeat(64)),"size":1}]})
         }
-        Ok(commit == source)
+        fn accepts(&mut self, release: &Value, report: bool) -> Result<bool> {
+            self.calls.clear();
+            accept_published_index(self, release, "tag", &"a".repeat(40), report)
+        }
+    }
+    #[test]
+    fn worker_archive_published_index_release_and_first_error() -> Result<()> {
+        let mut io = PublishedProbe::default();
+        let mut r = json!({"tag_name":"other","draft":true});
+        assert_eq!(
+            io.accepts(&r, false).unwrap_err().to_string(),
+            "release name differs from requested tag"
+        );
+        r["tag_name"] = json!("tag");
+        for (draft, pre) in [
+            (json!(true), json!(false)),
+            (json!(false), Value::Null),
+            (Value::Null, json!(false)),
+            (json!(false), json!(true)),
+        ] {
+            r["draft"] = draft;
+            r["prerelease"] = pre;
+            assert!(!io.accepts(&r, false)?);
+            assert!(io.calls.is_empty());
+        }
+        r["prerelease"] = json!(false);
+        assert_eq!(
+            io.accepts(&r, false).unwrap_err().to_string(),
+            "missing release assets"
+        );
+        let mut r = PublishedProbe::release();
+        r["assets"][0]["label"] = json!("verified-compiler-index");
+        r["assets"]
+            .as_array_mut()
+            .unwrap()
+            .extend([json!({"name":"extra"}), json!({"name":"extra"})]);
+        assert_eq!(
+            io.accepts(&r, false).unwrap_err().to_string(),
+            "duplicate release asset"
+        );
+        for asset in [
+            json!({"name":"candidate-index.json","state":"uploaded"}),
+            json!({"name":"index.json","state":"starter"}),
+        ] {
+            r["assets"] = json!([asset]);
+            assert!(!io.accepts(&r, false)?);
+            assert!(io.calls.is_empty());
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_published_index_digest_and_limits() -> Result<()> {
+        let mut io = PublishedProbe::default();
+        let mut r = PublishedProbe::release();
+        r["assets"][0]["label"] = json!("verified-compiler-index");
+        for n in [json!(1), json!(LIMIT)] {
+            r["assets"][0]["size"] = n;
+            assert!(io.accepts(&r, false)?);
+        }
+        for n in [
+            json!(0),
+            json!(LIMIT + 1),
+            json!(-1),
+            json!(1.0),
+            json!("1"),
+            Value::Null,
+        ] {
+            r["assets"][0]["size"] = n;
+            assert_eq!(
+                io.accepts(&r, false).unwrap_err().to_string(),
+                "invalid module index metadata"
+            );
+        }
+        r["assets"][0]["digest"] = Value::Null;
+        assert_eq!(
+            io.accepts(&r, false).unwrap_err().to_string(),
+            "invalid digest"
+        );
+        r["assets"][0]["size"] = json!(1);
+        for d in [
+            "b".repeat(64),
+            format!("sha256:{}", "B".repeat(64)),
+            format!("sha256:{}", "b".repeat(63)),
+            format!("sha256:{}", "b".repeat(65)),
+        ] {
+            r["assets"][0]["digest"] = json!(d);
+            assert_eq!(
+                io.accepts(&r, false).unwrap_err().to_string(),
+                "invalid module index metadata"
+            );
+            assert!(io.calls.is_empty());
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_published_index_marker_precedence() -> Result<()> {
+        let mut io = PublishedProbe::default();
+        let hash = format!("sha256:{}", "b".repeat(64));
+        let record = format!("{{\"index_digest\":\"{hash}\",\"version\":\"tag\"}}");
+        let digest = format!("sha256:{}", sha(record.as_bytes()));
+        for report in [false, true] {
+            let mut r = PublishedProbe::release();
+            let label = if report {
+                "verified-report-index"
+            } else {
+                "verified-compiler-index"
+            };
+            r["assets"][0]["label"] = json!(label);
+            r["assets"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"published.json","state":"uploaded","digest":"bad"}));
+            let got = io.accepts(&r, report);
+            if report {
+                assert_eq!(
+                    got.unwrap_err().to_string(),
+                    "module promotion differs from release index"
+                );
+                assert_eq!(io.calls, [format!("record {hash} tag")]);
+            } else {
+                assert!(got?);
+                assert!(io.calls.is_empty());
+            }
+            r["assets"][1]["state"] = json!("starter");
+            assert!(io.accepts(&r, report)?);
+            assert!(io.calls.is_empty());
+            r["assets"][0]["label"] = Value::Null;
+            r["assets"][1]["state"] = json!("uploaded");
+            r["assets"][1]["digest"] = json!(digest);
+            assert!(io.accepts(&r, report)?);
+            assert_eq!(io.calls, [format!("record {hash} tag")]);
+            io.fail = true;
+            assert_eq!(
+                io.accepts(&r, report).unwrap_err().to_string(),
+                "marker unavailable"
+            );
+            assert_eq!(io.calls, [format!("record {hash} tag")]);
+            io.fail = false;
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_published_index_legacy_paths_and_identity() -> Result<()> {
+        for report in [false, true] {
+            let mut r = PublishedProbe::release();
+            r["assets"][0]["label"] = json!(if report {
+                "verified-compiler-index"
+            } else {
+                "verified-report-index"
+            });
+            let name = if report {
+                "heads/lean-modules-published-report"
+            } else {
+                "heads/lean-modules-published"
+            };
+            let mut io = PublishedProbe::default();
+            assert!(!io.accepts(&r, report)?);
+            assert_eq!(io.calls, [format!("git/ref/{name}")]);
+            io.fail = true;
+            assert_eq!(
+                io.accepts(&r, report).unwrap_err().to_string(),
+                "ref unavailable"
+            );
+            io.fail = false;
+            io.legacy = Some(json!({"ref":false,"object":{}}));
+            assert_eq!(
+                io.accepts(&r, report).unwrap_err().to_string(),
+                "invalid sha"
+            );
+            for (reference, commit) in [
+                ("other".into(), "a".repeat(40)),
+                (format!("refs/{name}"), "a".repeat(39)),
+                (format!("refs/{name}"), "A".repeat(40)),
+            ] {
+                io.legacy = Some(json!({"ref":reference,"object":{"sha":commit}}));
+                assert_eq!(
+                    io.accepts(&r, report).unwrap_err().to_string(),
+                    "invalid published module cache ref"
+                );
+            }
+            for (symbol, ok) in [("a", true), ("b", false)] {
+                io.legacy =
+                    Some(json!({"ref":format!("refs/{name}"),"object":{"sha":symbol.repeat(40)}}));
+                assert_eq!(io.accepts(&r, report)?, ok);
+                assert_eq!(io.calls, [format!("git/ref/{name}")]);
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn published(source: &str, report: bool) -> Result<Option<Value>> {
