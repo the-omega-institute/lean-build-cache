@@ -1,0 +1,11 @@
+name = "reader"
+defaultTargets = ["Core", "Entry", "Side"]
+
+[[lean_lib]]
+name = "Core"
+
+[[lean_lib]]
+name = "Entry"
+
+[[lean_lib]]
+name = "Side"
