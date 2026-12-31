@@ -26,6 +26,14 @@ PUBLISHER="$RUNNER_TEMP/target/release/trureturing-compiler-publication"
 `"$PUBLISHER" compiler-source-keys`，默认读取声明的全部目标。可以追加多个模块名，
 逐个参数传入。两者把 JSON 写到标准输出，使用前先检查退出码。
 
+同一仓库从多个 Lake 工作区发布时，为各个命名工作区选用固定的
+`LEAN_COMPILER_WORKSPACE`。使用 1 至 48 个 ASCII 小写字母、数字或下划线。
+从准备好的工作区运行各项操作，并在规划、编译、暂存、验收和晋升时传入同一个名称。
+根工作区不设置变量，继续使用 `lean-modules-<source>`。命名工作区使用
+`lean-modules-<source>-workspace-<name>`。要求传入标签时使用完整地址。
+上传 pin 时，命名工作区使用 `generation-pin-<run-id>-workspace-<name>`，
+根工作区使用 `generation-pin-<run-id>`。
+
 宿主负责凭据、并发、检出固定源码、准备依赖和验证父任务仍然有效。
 受保护工作流使用真实 Actions 环境和 `INPUT_KIND=compiler`，通过发布程序调用下列操作。
 

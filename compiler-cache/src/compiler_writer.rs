@@ -1,45 +1,13 @@
 //! Persist a compiler plan only for the protected publisher and its clean checkout.
-use crate::publication_policy::{PLAN_ASSET, addressed_tag, release_metadata_size};
+use crate::publication_policy::{PLAN_ASSET, compiler_tag, release_metadata_size};
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
-#[cfg(verus_keep_ghost)]
-verus! {
-spec fn compiler_address(tag: Seq<u8>, source: Seq<u8>) -> bool {
-    let prefix = "lean-modules-".spec_bytes();
-    tag.len() == 53 && source.len() == 40 && tag == prefix + source &&
-        forall|i: int| 0 <= i < 40 ==> ('0' as u8) <= (#[trigger] source[i]) <= ('9' as u8)
-            || ('a' as u8) <= source[i] <= ('f' as u8)
-}
-}
-
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
-    ok == (protected && compiler && coherent && compiler_address(tag@, source@))
+    ok == (protected && compiler && coherent && crate::publication_policy::compiler_address(tag@, source@))
 ))]
 fn allowed(protected: bool, compiler: bool, coherent: bool, tag: &[u8], source: &[u8]) -> bool {
-    let ok = protected
-        && compiler
-        && coherent
-        && tag.len() == 53
-        && source.len() == 40
-        && addressed_tag(tag, source, false);
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        reveal_strlit("lean-modules-");
-        reveal_strlit("");
-        vstd::string::is_ascii_spec_bytes("lean-modules-");
-        vstd::string::is_ascii_spec_bytes("");
-        let prefix = "lean-modules-".spec_bytes();
-        if ok {
-            vstd::assert_seqs_equal!(tag@.subrange(13, 53).subrange(0, 40), tag@.subrange(13, 53));
-            vstd::assert_seqs_equal!(tag@, prefix + source@);
-        } else if compiler_address(tag@, source@) {
-            vstd::assert_seqs_equal!(tag@.subrange(0, 13), prefix);
-            vstd::assert_seqs_equal!(tag@.subrange(13, 53).subrange(0, 40), source@);
-            vstd::assert_seqs_equal!(tag@.subrange(13, 53).subrange(40, 40), "".spec_bytes());
-        }
-    }
-    ok
+    protected && compiler && coherent && compiler_tag(tag, source)
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok => ensures
@@ -185,7 +153,7 @@ spec fn persisted<E>(log: Seq<Step<E>>, i: int, admission: Result<(), E>, layout
         Ok(()) => n > 0 && match log[i] {
             Step::Header(Err(e)) => n == 1 && out == Err(e),
             Step::Header(Ok(h)) => if !(h.repository && h.compiler && h.schema && h.coherent
-                    && compiler_address(h.tag.spec_bytes(), h.source.spec_bytes())) {
+                    && crate::publication_policy::compiler_address(h.tag.spec_bytes(), h.source.spec_bytes())) {
                 n == 1 && out is Err
             } else { n >= 2 && match log[i+1] {
                 Step::Checkout(s, r) => s == h.source@ && match r {
@@ -1343,12 +1311,17 @@ pub(crate) mod runtime {
     impl<'a> Writer<'a> for Plan<'a> {
         type Error = Box<dyn std::error::Error>;
 
-        // verus-boundary 6783088dd12973812deb3285d15a49a63efd2ef3ea282f0914712550ac006c23 Project the repository environment and the source, tag, kind, schema and coherence JSON fields for persist_plan.
+        // verus-boundary e4711d35d8d717f054ff425ea6056ecc9c253a68ae0640336d50b6307f43a38b Project the repository and plan fields and admit only the configured compiler workspace.
         fn header(&mut self) -> Result<Header<'a>> {
             let plan = self.0;
+            let source = plan["source"].as_str().ok_or("missing compiler source")?;
+            let tag = plan["version"].as_str().ok_or("missing compiler version")?;
+            if tag != crate::publication_policy::configured_compiler_version(source)? {
+                return Err("compiler publication workspace differs from its configuration".into());
+            }
             Ok(Header {
-                source: plan["source"].as_str().ok_or("missing compiler source")?,
-                tag: plan["version"].as_str().ok_or("missing compiler version")?,
+                source,
+                tag,
                 repository: env::var("GITHUB_REPOSITORY")? == crate::publication_policy::REPO,
                 compiler: plan["kind"] == "compiler",
                 schema: plan["schema"] == "lean-module-shards-v1",

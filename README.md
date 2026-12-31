@@ -31,6 +31,17 @@ From the prepared Lake root, `"$PUBLISHER" compiler-source-graph` and
 Pass module names as separate arguments to inspect a subset. Both write JSON
 to stdout. Check the exit code before consuming the file.
 
+When a repository publishes from several Lake workspaces, choose a stable
+`LEAN_COMPILER_WORKSPACE` for each named workspace. Use 1–48 lowercase ASCII
+letters, digits or underscores. Run each operation from its prepared Lake
+workspace and pass the same name to the planner, workers, staging, verifier
+and promotion. The root keeps the existing `lean-modules-<source>` address
+when the variable is unset. Named workspaces use
+`lean-modules-<source>-workspace-<name>`. Supply the complete tag when an
+operation asks for it. Upload the pin as
+`generation-pin-<run-id>-workspace-<name>` for named workspaces and
+`generation-pin-<run-id>` for the root.
+
 The protected host owns credentials, concurrency, source checkout, dependency
 preparation and active parent verification. It runs the following operations
 through the publisher with the real Actions environment and `INPUT_KIND=compiler`.

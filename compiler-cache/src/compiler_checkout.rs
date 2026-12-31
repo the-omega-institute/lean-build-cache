@@ -1208,8 +1208,11 @@ pub(crate) mod runtime {
     }
 
     impl Layout<Value> for Native {
-        // verus-boundary 1e1722bca8b27df0ef02871e58d83dc3edf2ca9ea6493bba9110438cdbfb4fed Forward the layout request unchanged to the compiler planner.
-        fn layout(&mut self, input: Value) -> Result<Value> {
+        // verus-boundary dc87d156762a6051dcbe38546f27364a2299a70531c61c56fc9187afcd79dde5 Add the observed workspace to the native layout request and forward it to the compiler planner.
+        fn layout(&mut self, mut input: Value) -> Result<Value> {
+            if let Some(workspace) = crate::publication_policy::compiler_workspace()? {
+                input["workspace"] = json!(workspace);
+            }
             crate::compiler_layout::runtime::layout(input)
         }
     }

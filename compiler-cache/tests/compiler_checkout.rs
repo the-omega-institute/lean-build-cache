@@ -583,6 +583,7 @@ fn nested_compiler_sources() {
         cmd.env("INPUT_KIND", "compiler")
             .env("GITHUB_OUTPUT", other.join("outputs"))
             .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+            .env("LEAN_COMPILER_WORKSPACE", "comparison")
             .env("COLD_PLAN", "1");
         cmd
     };
@@ -596,6 +597,12 @@ fn nested_compiler_sources() {
     assert!(!other.join(PLAN).exists());
     success(plan().output().unwrap());
     let saved: Value = serde_json::from_slice(&fs::read(other.join(PLAN)).unwrap()).unwrap();
+    assert_eq!(saved["source"], SOURCE);
+    assert_eq!(
+        saved["version"],
+        format!("lean-modules-{SOURCE}-workspace-comparison"),
+        "planning a second workspace must leave the original root Release address available"
+    );
     let mut dag = saved["compiler_dag"].clone();
     let worker = |dag: &Value| {
         fs::write(other.join("dag"), dag.to_string()).unwrap();
@@ -1251,6 +1258,8 @@ fn stage_candidate_before_final_publication() {
         ("report", "upload\ncache\n", true),
         ("created", "create\nupload\ncache\n", true),
         ("resume", "cache\n", true),
+        ("left-workspace-resume", "cache\n", true),
+        ("right-workspace-resume", "cache\n", true),
         ("final", "upload\ncache\n", true),
         ("starter", "delete\nupload\ncache\n", true),
         ("occupied", "", false),
@@ -1264,13 +1273,24 @@ fn stage_candidate_before_final_publication() {
     ]
     .into_iter()
     .flat_map(|row| {
-        let replay = matches!(row.0, "cold" | "cold-resume");
+        let replay = matches!(row.0, "cold" | "cold-resume" | "left-workspace-resume" | "right-workspace-resume");
         std::iter::once((row, false)).chain(replay.then_some((row, true)))
     }) {
         let dir = fixture(&format!("stage-{case}"));
         dir.file("Trureturing.lean", "");
         let report = matches!(case, "report" | "cold-report");
-        let suffix = if report { "-report" } else { "" };
+        let workspace = match case {
+            "left-workspace-resume" => Some("left"),
+            "right-workspace-resume" => Some("right"),
+            _ => None,
+        };
+        let suffix = match workspace {
+            Some("left") => "-workspace-left",
+            Some("right") => "-workspace-right",
+            _ if report => "-report",
+            _ => "",
+        };
+        let resume = case == "resume" || workspace.is_some();
         let kind = if report { "report" } else { "compiler" };
         let tag = format!("lean-modules-{source}{suffix}");
         let schema = "lean-module-shards-v1";
@@ -1400,7 +1420,7 @@ fn stage_candidate_before_final_publication() {
         dir.file("plan", plan.to_string());
         dir.file(
             "partials",
-            if case == "resume" {
+            if resume {
                 String::from("unused")
             } else {
                 index["shards"].to_string()
@@ -1445,7 +1465,7 @@ fn stage_candidate_before_final_publication() {
             dir.file("split", &body);
             entries.push(json!({"name":format!("split-{identity}.json"),"id":15,"size":body.len(),"state":"uploaded","digest":format!("sha256:{:x}",Sha256::digest(body.as_bytes()))}));
         }
-        if matches!(case, "resume" | "final" | "conflict" | "cold-resume") {
+        if resume || matches!(case, "final" | "conflict" | "cold-resume") {
             let mut stored = candidate.clone();
             if case == "conflict" {
                 plan["targets"]["A"]["key"] = json!("changed");
@@ -1515,6 +1535,9 @@ fn stage_candidate_before_final_publication() {
             }
             stage
         };
+        if let Some(workspace) = workspace {
+            stage.env("LEAN_COMPILER_WORKSPACE", workspace);
+        }
         let result = stage
             .env("CASE", case)
             .env(
@@ -1599,7 +1622,7 @@ fn stage_candidate_before_final_publication() {
         }
         let expected = match case {
             "report" | "cold-report" => format!("report_sha256={hash}\n"),
-            "resume" | "final" | "cold-resume" => format!("candidate_sha256={hash}\n"),
+            _ if resume || matches!(case, "final" | "cold-resume") => format!("candidate_sha256={hash}\n"),
             _ => String::new(),
         };
         assert_eq!(fs::read_to_string(output).unwrap(), expected, "{case}");
@@ -2912,7 +2935,11 @@ fn inventory(endpoint: &str) {
 }
 
 fn cold_gh(args: &[&str]) {
-    let tag = format!("lean-modules-{SOURCE}");
+    let tag = if Path::new("src/Entry.lean").is_file() {
+        format!("lean-modules-{SOURCE}-workspace-comparison")
+    } else {
+        format!("lean-modules-{SOURCE}")
+    };
     match args {
         ["release", "upload", target, "-R", REPO, path] => {
             let name = Path::new(path).file_name().unwrap().to_str().unwrap();
@@ -3218,6 +3245,10 @@ fn restore_compiler_files() {
         "legacy-plan",
         "interrupted",
         "promoted",
+        "named-staged",
+        "named-published",
+        "wrong-workspace",
+        "wrong-workspace-index",
         "wrong-plan",
         "wrong-index",
         "corrupt-index",
@@ -3243,7 +3274,13 @@ fn restore_compiler_files() {
             "lake-manifest.json",
             json!({"packages":[{"name":"mathlib","rev":"a".repeat(40)}]}).to_string(),
         );
-        let tag = format!("lean-modules-{SOURCE}");
+        let scoped = matches!(case, "named-staged" | "named-published"
+            | "wrong-workspace" | "wrong-workspace-index");
+        let tag = if scoped {
+            format!("lean-modules-{SOURCE}-workspace-comparison")
+        } else {
+            format!("lean-modules-{SOURCE}")
+        };
         let other = format!("{tag}-part-2");
         let mut index = json!({"schema":"lean-module-shards-v1","kind":"compiler",
             "version":tag,"source":SOURCE,"mathlib":"a".repeat(40),"targets":{},"shards":{}});
@@ -3325,6 +3362,7 @@ fn restore_compiler_files() {
             "verified-no-v2" => index["compiler_imports_verified"] = json!(1),
             "wrong-plan" => plan["mathlib"] = json!("b".repeat(40)),
             "wrong-index" => index["source"] = json!("b".repeat(40)),
+            "wrong-workspace-index" => index["version"] = json!(format!("lean-modules-{SOURCE}-workspace-portable")),
             "missing-dep" | "unknown-root-missing-dep" => {
                 plan["targets"]["D5.Root"]["deps"] = json!(["Unknown"]);
             }
@@ -3340,7 +3378,7 @@ fn restore_compiler_files() {
             _ => {}
         }
         let mut plan_name = "compiler-plan-v2.json";
-        let name = if matches!(case, "interrupted" | "promoted" | "unknown-final-root") {
+        let name = if matches!(case, "interrupted" | "promoted" | "named-published" | "unknown-final-root") {
             "index.json"
         } else {
             "candidate-index.json"
@@ -3359,7 +3397,7 @@ fn restore_compiler_files() {
         let data = index.to_string().into_bytes();
         let digest = sha(&data);
         let mut meta = asset(12, name, &data);
-        if matches!(case, "promoted" | "unknown-final-root") {
+        if matches!(case, "promoted" | "named-published" | "unknown-final-root") {
             meta["label"] = json!("verified-compiler-index");
         }
         assets.push(meta);
@@ -3378,7 +3416,7 @@ fn restore_compiler_files() {
         );
         let output = d.file("observed", "");
         let events = d.file("events", "");
-        let staged = !matches!(case, "promoted" | "unknown-final-root");
+        let staged = !matches!(case, "promoted" | "named-published" | "unknown-final-root");
         let (roots, missing) = match case {
             "unknown-root" => ("Missing\n", Some("Missing")),
             "mixed-unknown-root" => ("D5.Root\nZed\nAlpha\n", Some("Alpha")),
@@ -3388,7 +3426,11 @@ fn restore_compiler_files() {
             _ => ("D5.Root\nD5.Root\n", None),
         };
         let cache = matches!(case, "warm" | "damaged-cache");
-        let result = command(&d, "module-shard-recovery")
+        let mut restore = command(&d, "module-shard-recovery");
+        if scoped {
+            restore.env("LEAN_COMPILER_WORKSPACE", if case == "wrong-workspace" { "portable" } else { "comparison" });
+        }
+        let result = restore
             .args([
                 "restore",
                 "compiler",
@@ -3419,13 +3461,14 @@ fn restore_compiler_files() {
             || matches!(
                 case,
                 "cold" | "warm" | "damaged-cache" | "legacy-plan" | "interrupted" | "promoted"
+                    | "named-staged" | "named-published"
             );
         assert_eq!(
             result.status.code(),
             Some(i32::from(!valid)),
             "{case}: {result:?}"
         );
-        let received = if staged && !matches!(case, "wrong-index" | "corrupt-index") {
+        let received = if staged && !matches!(case, "wrong-index" | "corrupt-index" | "wrong-workspace" | "wrong-workspace-index") {
             format!("candidate_sha256={digest}\n")
         } else {
             String::new()
@@ -3465,7 +3508,7 @@ fn restore_compiler_files() {
             let leaf = d.0.join(".lake/build/lib/lean/Leaf.olean");
             if valid {
                 assert_eq!(fs::read(leaf).unwrap(), b"example");
-                let trace = fs::read_to_string(events).unwrap();
+                let trace = fs::read_to_string(&events).unwrap();
                 assert_eq!(
                     trace,
                     match case {
@@ -3487,6 +3530,10 @@ fn restore_compiler_files() {
             }
         } else {
             assert!(!result.stderr.is_empty(), "{case}");
+        }
+        if matches!(case, "wrong-workspace" | "wrong-workspace-index") {
+            assert!(!d.0.join(".lake/build").exists(), "{case}");
+            assert!(fs::read_to_string(events).unwrap().is_empty(), "{case}");
         }
     }
 }

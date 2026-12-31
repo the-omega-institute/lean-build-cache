@@ -254,11 +254,8 @@ verus! {
         vstd::utf8::encode_utf8(s@)
     }
 
-    spec fn accepts(doc: Document, role: Role, source: String) -> bool {
-        let n = "lean-modules-".spec_bytes().len() as int;
-        &&& n <= doc.version@.len()
-        &&& doc.version@.subrange(0, n) == "lean-modules-".spec_bytes()
-        &&& doc.version@.subrange(n, doc.version@.len() as int) == wire(source)
+    spec fn accepts(doc: Document, role: Role, source: String, workspace: Option<&str>) -> bool {
+        &&& doc.version@ == vstd::utf8::encode_utf8(crate::publication_policy::workspace_version(source@,label(workspace)))
         &&& (if doc.kind is Some { doc.kind->Some_0@ == "compiler".spec_bytes() }
              else { role is Published })
         &&& (role is Layout || (doc.source@ == wire(source)
@@ -268,21 +265,18 @@ verus! {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(action => ensures
     (action is Skip) == (role is PendingIndex && doc.kind is None),
-    (action is Accept) == accepts(*doc, *role, *source),
+    (action is Accept) == accepts(*doc, *role, *source, workspace),
 ))]
-fn bound_document(doc: &Document, role: &Role, source: &String) -> Admission {
+fn bound_document(doc: &Document, role: &Role, source: &String, workspace: Option<&str>) -> Admission {
     let compiler = match &doc.kind {
         Some(kind) => equal_bytes(kind.as_slice(), "compiler".as_bytes()),
         None if matches!(role, Role::PendingIndex) => return Admission::Skip,
         None => matches!(role, Role::Published),
     };
-    let tag = doc.version.as_slice();
-    let prefix = "lean-modules-".as_bytes();
+    let expected = crate::publication_policy::compiler_version(source.as_str(), workspace);
     let sha = source.as_str().as_bytes();
     if compiler
-        && tag.len() >= prefix.len()
-        && equal_bytes(&tag[0..prefix.len()], prefix)
-        && equal_bytes(&tag[prefix.len()..tag.len()], sha)
+        && equal_bytes(doc.version.as_slice(), expected.as_str().as_bytes())
         && (matches!(role, Role::Layout)
             || equal_bytes(doc.source.as_slice(), sha)
                 && equal_bytes(doc.schema.as_slice(), "lean-module-shards-v1".as_bytes()))
@@ -372,11 +366,11 @@ enum Decision {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    spec fn decides(snapshot: Snapshot, source: String, publishing: bool, take: bool) -> bool {
+    spec fn decides(snapshot: Snapshot, source: String, publishing: bool, take: bool, workspace: Option<&str>) -> bool {
         match snapshot {
             None => !take,
             Some((role, doc)) => if role is PendingIndex && doc.kind is None { !take }
-                else { accepts(doc, role, source) && take == (publishing == (role is Published)) },
+                else { accepts(doc, role, source, workspace) && take == (publishing == (role is Published)) },
         }
     }
 }
@@ -387,20 +381,21 @@ verus! {
     match snapshot {
         Err(e) => result == Err::<Decision, E>(e),
         Ok(fact) => result is Ok
-            && ((result->Ok_0 is Take) == decides(fact, *source, publishing, true))
-            && ((result->Ok_0 is Skip) == decides(fact, *source, publishing, false)),
+            && ((result->Ok_0 is Take) == decides(fact, *source, publishing, true, workspace))
+            && ((result->Ok_0 is Skip) == decides(fact, *source, publishing, false, workspace)),
     }
 ))]
 fn eligible<E>(
     source: &String,
     publishing: bool,
     snapshot: Result<Snapshot, E>,
+    workspace: Option<&str>,
 ) -> Result<Decision, E> {
     let Some((role, doc)) = snapshot? else {
         return Ok(Decision::Skip);
     };
     let published = matches!(role, Role::Published);
-    match bound_document(&doc, &role, source) {
+    match bound_document(&doc, &role, source, workspace) {
         Admission::Reject => Ok(Decision::Invalid(role)),
         Admission::Skip => Ok(Decision::Skip),
         Admission::Accept if published == publishing => Ok(Decision::Take),
@@ -412,34 +407,34 @@ fn eligible<E>(
 verus! {
     #[verifier::prophetic]
     spec fn observed<E, F: Fn(Query) -> Result<Snapshot, E>>(
-        read: F, source: String, publishing: bool, take: bool,
+        read: F, source: String, publishing: bool, take: bool, workspace: Option<&str>,
     ) -> bool {
         exists|r| #[trigger] read.ensures((Query { source: &source, publishing },), r)
-            && r is Ok && decides(r->Ok_0, source, publishing, take)
+            && r is Ok && decides(r->Ok_0, source, publishing, take, workspace)
     }
 
     #[verifier::prophetic]
     spec fn skipped<E, F: Fn(Query) -> Result<Snapshot, E>>(
-        rows: Seq<String>, publishing: bool, first: Option<usize>, read: F, n: int,
+        rows: Seq<String>, publishing: bool, first: Option<usize>, read: F, n: int, workspace: Option<&str>,
     ) -> bool {
         forall|j: int| 0 <= j < n ==> {
             let i = #[trigger] position(rows.len() as int, first, j, publishing);
-            0 <= i < rows.len() && observed(read, rows[i], publishing, false)
+            0 <= i < rows.len() && observed(read, rows[i], publishing, false, workspace)
         }
     }
 
     #[verifier::prophetic]
     spec fn walked<E, F: Fn(Query) -> Result<Snapshot, E>>(
-        rows: Seq<String>, publishing: bool, request: Option<&str>, read: F, out: Option<String>,
+        rows: Seq<String>, publishing: bool, request: Option<&str>, read: F, out: Option<String>, workspace: Option<&str>,
     ) -> bool {
         exists|first| #[trigger] located(rows, request, first) && match out {
-            None => skipped(rows, publishing, first, read, rows.len() as int),
+            None => skipped(rows, publishing, first, read, rows.len() as int, workspace),
             Some(source) => exists|step: int| 0 <= step < rows.len()
-                && #[trigger] skipped(rows, publishing, first, read, step)
+                && #[trigger] skipped(rows, publishing, first, read, step, workspace)
                 && {
                     let i = position(rows.len() as int, first, step, publishing);
                     0 <= i < rows.len() && source == rows[i]
-                        && observed(read, source, publishing, true)
+                        && observed(read, source, publishing, true, workspace)
                 },
         }
     }
@@ -449,7 +444,7 @@ verus! {
     requires
         forall|q: Query| #[trigger] read.requires((q,)),
         forall|s: &String, k: &Role| #[trigger] reject.requires((s, k)),
-    ensures result is Ok ==> walked(rows@, publishing, request, *read, result->Ok_0),
+    ensures result is Ok ==> walked(rows@, publishing, request, *read, result->Ok_0, workspace),
 ))]
 fn walk<E, F, R>(
     rows: &[String],
@@ -457,6 +452,7 @@ fn walk<E, F, R>(
     request: Option<&str>,
     read: &F,
     reject: &R,
+    workspace: Option<&str>,
 ) -> Result<Option<String>, E>
 where
     F: Fn(Query) -> Result<Snapshot, E>,
@@ -467,7 +463,7 @@ where
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             step <= rows.len(), located(rows@, request, first),
-            skipped(rows@, publishing, first, *read, step as int),
+            skipped(rows@, publishing, first, *read, step as int, workspace),
             forall|q: Query| #[trigger] read.requires((q,)),
             forall|s: &String, k: &Role| #[trigger] reject.requires((s, k)),
         decreases rows.len() - step,
@@ -481,20 +477,20 @@ where
         let source = &rows[index];
         let query = Query { source, publishing };
         let snapshot = read(query);
-        let decision = eligible(source, publishing, snapshot)?;
+        let decision = eligible(source, publishing, snapshot, workspace)?;
         // Both exits must agree with this read, even if another read of the
         // same source could return a different fact or an error.
         match decision {
             Decision::Take => {
                 #[cfg(verus_keep_ghost)]
-                proof! { assert(snapshot is Ok && decides(snapshot->Ok_0, *source, publishing, true)); }
+                proof! { assert(snapshot is Ok && decides(snapshot->Ok_0, *source, publishing, true, workspace)); }
                 return Ok(Some(source.clone()));
             }
             Decision::Skip => {}
             Decision::Invalid(role) => return Err(reject(source, &role)),
         }
         #[cfg(verus_keep_ghost)]
-        proof! { assert(snapshot is Ok && decides(snapshot->Ok_0, *source, publishing, false)); }
+        proof! { assert(snapshot is Ok && decides(snapshot->Ok_0, *source, publishing, false, workspace)); }
         step += 1;
     }
     Ok(None)
@@ -519,10 +515,10 @@ where
     },
     result is Ok ==> {
         let marker = result->Ok_0.0;
-        (marker is Some && walked(recent@, true, None, read, marker))
-            || (walked(recent@, true, None, read, None)
+        (marker is Some && walked(recent@, true, None, read, marker, workspace))
+            || (walked(recent@, true, None, read, None, workspace)
                 && exists|prev| #[trigger] older.ensures((), prev) && prev is Ok
-                    && walked(prev->Ok_0@, true, None, read, marker))
+                    && walked(prev->Ok_0@, true, None, read, marker, workspace))
     },
     result is Ok ==> {
         let (marker, selected) = result->Ok_0;
@@ -531,8 +527,8 @@ where
             selected@ == tip@
         } else {
             exists|next| #[trigger] refresh.ensures((&marker,), next) && next is Ok
-                && (walked(next->Ok_0@, false, hint, read, Some(selected))
-                    || (walked(next->Ok_0@, false, hint, read, None) && selected@ == tip@))
+                && (walked(next->Ok_0@, false, hint, read, Some(selected), workspace)
+                    || (walked(next->Ok_0@, false, hint, read, None, workspace) && selected@ == tip@))
         }
     },
 ))]
@@ -545,6 +541,7 @@ fn choose<E, F, R, H, T, B>(
     read: F,
     reject: R,
     bad_request: B,
+    workspace: Option<&str>,
 ) -> Result<(Option<String>, String), E>
 where
     F: Fn(Query) -> Result<Snapshot, E>,
@@ -553,10 +550,10 @@ where
     T: FnOnce(&Option<String>) -> Result<Vec<String>, E>,
     B: FnOnce() -> E,
 {
-    let mut marker = walk(recent, true, None, &read, &reject)?;
+    let mut marker = walk(recent, true, None, &read, &reject, workspace)?;
     if marker.is_none() {
         let before = older()?;
-        marker = walk(before.as_slice(), true, None, &read, &reject)?;
+        marker = walk(before.as_slice(), true, None, &read, &reject, workspace)?;
     }
     let request = match preferred {
         Some(sha) if !sha.as_bytes().is_empty() => {
@@ -573,7 +570,7 @@ where
         }
     }
     let rows = refresh(&marker)?;
-    let selected = match walk(rows.as_slice(), false, request, &read, &reject)? {
+    let selected = match walk(rows.as_slice(), false, request, &read, &reject, workspace)? {
         Some(source) => source,
         None => tip.to_owned(),
     };
@@ -706,6 +703,11 @@ const MISSING_OBJECT: &str = "missing tag object";
 verus! {
 trait Tag:Reference {
 fn strip<'a>(name:&'a str,prefix:&str)->(r:Option<&'a str>) ensures match r{None=> !prefixed(name@,prefix@),Some(s)=>prefixed(name@,prefix@)&&s@==name@.skip(prefix@.len() as int)};
+fn before_suffix<'a>(name:&'a str,suffix:&str)->(r:Option<&'a str>) ensures
+    match r{
+        None=>!suffixed(name@,suffix@),
+        Some(s)=>suffixed(name@,suffix@)&&s@==name@.take((name@.len()-suffix@.len()) as int),
+    };
 fn object(&self)->(r:Option<Self>) ensures r==self.tag_object();
 fn take(row:&mut Self)->(r:Self) ensures r==*old(row);
 fn empty<V>()->(r:Catalog<V>) ensures Self::entries(&r)==Map::empty();
@@ -717,6 +719,7 @@ spec fn entries<V>(rows:&Catalog<V>)->Map<Seq<char>,V>;
 #[cfg(not(verus_keep_ghost))]
 trait Tag: Reference {
     fn strip<'a>(name: &'a str, prefix: &str) -> Option<&'a str>;
+    fn before_suffix<'a>(name: &'a str, suffix: &str) -> Option<&'a str>;
     fn object(&self) -> Option<Self>;
     fn take(row: &mut Self) -> Self;
     fn empty<V>() -> Catalog<V>;
@@ -732,32 +735,45 @@ spec fn prefixed(s:Seq<char>,p:Seq<char>)->bool{
 spec fn lookup<V>(m:Map<Seq<char>,V>,k:Seq<char>)->Option<V>{
     if m.contains_key(k){Some(m[k])}else{None}
 }
-spec fn tag_rows<T:Tag>(xs:Seq<T>,seen:Names<T>)->Result<Names<T>,T::Error>
+spec fn suffixed(s:Seq<char>,end:Seq<char>)->bool{
+    end.len()<=s.len() && s.skip((s.len()-end.len()) as int)==end
+}
+spec fn tag_key(name:Seq<char>,suffix:Seq<char>)->Option<Seq<char>>{
+    if !prefixed(name,TAG_PREFIX@){None}
+    else{
+        let rest=name.skip(TAG_PREFIX@.len() as int);
+        if !suffixed(rest,suffix){None}
+        else{
+            let key=rest.take((rest.len()-suffix.len()) as int);
+            if full_id(vstd::utf8::encode_utf8(key)){Some(key)}else{None}
+        }
+    }
+}
+spec fn tag_rows<T:Tag>(xs:Seq<T>,seen:Names<T>,suffix:Seq<char>)->Result<Names<T>,T::Error>
     decreases xs.len()
 {
     if xs.len()==0{Ok(seen)}else{
         match T::string(&xs[0],"ref"@){
             Err(e)=>Err(e),
             Ok(name)=>{
-                let key=name@.skip(TAG_PREFIX@.len() as int);
-                if prefixed(name@,TAG_PREFIX@) && full_id(vstd::utf8::encode_utf8(key)){
+                if let Some(key)=tag_key(name@,suffix){
                     match xs[0].tag_object(){
                         None=>Err(T::problem(MISSING_OBJECT@)),
-                        Some(obj)=>tag_rows(xs.drop_first(),seen.insert(key,Some(obj))),
+                        Some(obj)=>tag_rows(xs.drop_first(),seen.insert(key,Some(obj)),suffix),
                     }
-                }else{tag_rows(xs.drop_first(),seen)}
+                }else{tag_rows(xs.drop_first(),seen,suffix)}
             }
         }
     }
 }
-spec fn tag_pages<T:Tag>(pages:Seq<T>,seen:Names<T>)->Result<Names<T>,T::Error>
+spec fn tag_pages<T:Tag>(pages:Seq<T>,seen:Names<T>,suffix:Seq<char>)->Result<Names<T>,T::Error>
     decreases pages.len()
 {
     if pages.len()==0{Ok(seen)}else{match T::array(pages[0]){
         None=>Err(T::problem(INVALID_REFS@)),
-        Some(page)=>match tag_rows(page,seen){
+        Some(page)=>match tag_rows(page,seen,suffix){
             Err(e)=>Err(e),
-            Ok(next)=>tag_pages(pages.drop_first(),next),
+            Ok(next)=>tag_pages(pages.drop_first(),next,suffix),
         }
     }}
 }
@@ -766,16 +782,16 @@ spec fn tagged<T:Tag>(out:Result<Tags<T>,T::Error>)->Result<Names<T>,T::Error>{
 }
 }
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
-    tagged(r)==tag_rows(rows@,T::entries(&seen)),
+    tagged(r)==tag_rows(rows@,T::entries(&seen),suffix@),
 ))]
-fn collect_tags<T: Tag>(rows: &[T], seen: Tags<T>) -> Result<Tags<T>, T::Error> {
+fn collect_tags<T: Tag>(rows: &[T], seen: Tags<T>, suffix: &str) -> Result<Tags<T>, T::Error> {
     let mut tags = seen;
     let mut i = 0;
     #[cfg(verus_keep_ghost)]
     proof! {assert(rows@.skip(0)==rows@);}
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant i<=rows.len(),
-            tag_rows(rows@.skip(i as int),T::entries(&tags))==tag_rows(rows@,T::entries(&seen)),
+            tag_rows(rows@.skip(i as int),T::entries(&tags),suffix@)==tag_rows(rows@,T::entries(&seen),suffix@),
         decreases rows.len()-i,
     ))]
     while i < rows.len() {
@@ -786,7 +802,11 @@ fn collect_tags<T: Tag>(rows: &[T], seen: Tags<T>) -> Result<Tags<T>, T::Error> 
         }
         let row = &rows[i];
         let name = row.text("ref")?;
-        if let Some(source) = T::strip(name, TAG_PREFIX) {
+        let source = match T::strip(name, TAG_PREFIX) {
+            Some(rest) => T::before_suffix(rest, suffix),
+            None => None,
+        };
+        if let Some(source) = source {
             if crate::publication_policy::commit_id(source.as_bytes()) {
                 let Some(object) = row.object() else {
                     return Err(T::failure(MISSING_OBJECT));
@@ -801,10 +821,11 @@ fn collect_tags<T: Tag>(rows: &[T], seen: Tags<T>) -> Result<Tags<T>, T::Error> 
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>
     requires fetch.requires((TAGS_API,)),
     ensures exists|reply| #[trigger] fetch.ensures((TAGS_API,),reply) &&
-        tagged(r)==match reply{Err(e)=>Err(e),Ok(v)=>tag_pages(v@,Map::empty())},
+        tagged(r)==match reply{Err(e)=>Err(e),Ok(v)=>tag_pages(v@,Map::empty(),suffix@)},
 ))]
 fn publication_refs<T: Tag, F: FnOnce(&str) -> Result<Vec<T>, T::Error>>(
     fetch: F,
+    suffix: &str,
 ) -> Result<Tags<T>, T::Error> {
     let mut tags = T::empty();
     let fetched = fetch(TAGS_API)?;
@@ -814,7 +835,7 @@ fn publication_refs<T: Tag, F: FnOnce(&str) -> Result<Vec<T>, T::Error>>(
     let mut i = 0;
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant i<=pages.len(),fetch.ensures((TAGS_API,),Ok(fetched)),
-            tag_pages(pages@.skip(i as int),T::entries(&tags))==tag_pages(fetched@,Map::empty()),
+            tag_pages(pages@.skip(i as int),T::entries(&tags),suffix@)==tag_pages(fetched@,Map::empty(),suffix@),
         decreases pages.len()-i,
     ))]
     while i < pages.len() {
@@ -826,7 +847,7 @@ fn publication_refs<T: Tag, F: FnOnce(&str) -> Result<Vec<T>, T::Error>>(
         let Some(rows) = page.rows() else {
             return Err(T::failure(INVALID_REFS));
         };
-        tags = collect_tags(rows, tags)?;
+        tags = collect_tags(rows, tags, suffix)?;
         i += 1;
     }
     Ok(tags)
@@ -1297,7 +1318,8 @@ fn refresh<S: Scan>(
 #[cfg(verus_keep_ghost)]
 verus! {
 trait Inspect:Scan {
-fn name(source:&str)->(r:String) ensures r@=="lean-modules-"@+source@;
+fn workspace(&self)->(name:Option<&str>) ensures label(name)==self.scope();
+spec fn scope(&self)->Option<Seq<char>>;
 fn release(&mut self,tag:&str,source:&str,object:&Self::Row)->(r:Result<Catalog<Self::Row>,Self::Error>) ensures (*final(self),r)==old(self).exact(tag@,source@,*object);
 fn promoted(&mut self,tag:&str,source:&str,assets:&Catalog<Self::Row>,marker:Option<&str>,report:bool)->(r:Result<Option<Self::Row>,Self::Error>) ensures (*final(self),r)==old(self).index(tag@,source@,*assets,label(marker),report);
 fn decode(row:Self::Row)->(r:Document) ensures r==Self::decoded(row);
@@ -1310,7 +1332,7 @@ spec fn plan(self,assets:Catalog<Self::Row>)->(Self,Result<Snapshot,Self::Error>
 }
 #[cfg(not(verus_keep_ghost))]
 trait Inspect: Scan {
-    fn name(source: &str) -> String;
+    fn workspace(&self) -> Option<&str>;
     fn release(
         &mut self,
         tag: &str,
@@ -1333,7 +1355,7 @@ trait Inspect: Scan {
 verus! {
 spec fn inspected<S:Inspect>(s:S,source:Seq<char>,publishing:bool,m:Option<Seq<char>>,object:S::Row)
     ->(S,Result<Snapshot,S::Error>){
-    let tag="lean-modules-"@+source;
+    let tag=crate::publication_policy::workspace_version(source,s.scope());
     let (s,r)=s.exact(tag,source,object);
     match r{
         Err(e)=>(s,Err(e)),
@@ -1372,7 +1394,7 @@ fn observe<S: Inspect>(
     let Some(object) = current.claim(source)? else {
         return Ok(None);
     };
-    let tag = S::name(source.as_str());
+    let tag = crate::publication_policy::compiler_version(source.as_str(), s.workspace());
     let assets = s.release(tag.as_str(), source.as_str(), &object)?;
     let mark = if publishing { marker } else { None };
     if let Some(doc) = s.promoted(tag.as_str(), source.as_str(), &assets, mark, false)? {
@@ -1421,7 +1443,7 @@ trait Picker: Inspect {
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures {
-    let tag="lean-modules-"@+source@;
+    let tag=crate::publication_policy::workspace_version(source@,s.scope());
     r==match role{
         Role::Published=>S::bad_index(tag),
         Role::Candidate=>S::bad_plan(tag,CANDIDATE@),
@@ -1430,8 +1452,8 @@ trait Picker: Inspect {
         Role::PendingIndex=>S::bad_plan(tag,index@),
     }
 },))]
-fn mismatch<S: Picker>(source: &String, role: &Role, index: &str) -> S::Error {
-    let tag = S::name(source.as_str());
+fn mismatch<S: Picker>(s: &S, source: &String, role: &Role, index: &str) -> S::Error {
+    let tag = crate::publication_policy::compiler_version(source.as_str(), s.workspace());
     let name = match role {
         Role::Published => return S::index_error(tag.as_str()),
         Role::Candidate => CANDIDATE,
@@ -1469,8 +1491,9 @@ fn select<S: Picker>(
         || reader.earlier(&refs, borrowed(&marker)),
         |published| reader.renew(&refs, tip, published),
         |q| reader.sample(&refs, borrowed(&marker), q),
-        |source, role| mismatch::<S>(source, role, index),
+        |source, role| mismatch(reader, source, role, index),
         || S::Row::failure(BAD_PREFERENCE),
+        reader.workspace(),
     )
 }
 
@@ -1518,6 +1541,10 @@ pub(crate) mod runtime {
         fn strip<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
             name.strip_prefix(prefix)
         }
+        // verus-boundary bf79eb1fa303dacad6ff258e58f4d7caff8e88b95570ed485938658923dfb3b7 Borrow native UTF-8 text before the supplied suffix when it is present.
+        fn before_suffix<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+            name.strip_suffix(suffix)
+        }
         // verus-boundary 7875834eab3169273d001b52bbc09272aa1749bb3261d0e7751a2868e7409074 Clone the object field when present, including explicit JSON null.
         fn object(&self) -> Option<Self> {
             self.get("object").cloned()
@@ -1535,11 +1562,13 @@ pub(crate) mod runtime {
             rows.insert(name, value)
         }
     }
-    // verus-boundary 0aebda5f9584b7d701004b6aea1ace84a1e6316a61b7e7280eae5d7e6eead0f4 Bind publication_refs to the GitHub pages reader at its supplied endpoint.
+    // verus-boundary 497a30c609485442e4659972a3cfc1e25172d3a11165373138cc3bd0702ca6b9 Bind publication_refs to GitHub's paginated reader with the configured exact workspace suffix.
     pub(crate) fn publication_refs(
         reads: &impl Reads,
+        workspace: Option<&str>,
     ) -> PinResult<BTreeMap<String, Option<Value>>> {
-        super::publication_refs(|path| reads.pages(path))
+        let scope = workspace.map_or_else(String::new, |name| format!("-workspace-{name}"));
+        super::publication_refs(|path| reads.pages(path), &scope)
     }
 
     // verus-boundary 6f9c13294269659ea059c7c9238c6cd9ea4b58f979a04286b7ea8a47d36c6e0c Project a serde_json string as UTF-8 bytes and supply an empty slice for non-string values.
@@ -1718,17 +1747,20 @@ pub(crate) mod runtime {
         }
     }
 
-    struct Reader<'a, R>(&'a R);
+    struct Reader<'a, R>(&'a R, Option<&'a str>);
     impl<R: Reads> super::Scan for Reader<'_, R> {
         type Error = Box<dyn std::error::Error>;
         type Row = Value;
-        // verus-boundary 30993d4501e19627ca686aba61fef99e70ac7c7dd245c438cbff532bcb2e569f Forward the supplied mode to the original marker reader.
+        // verus-boundary 5a0a5995b9c2d4e6e19d8245c173364263518bc56e50be91cd9cdcc6398316b5 Read legacy markers only for their original root and report lanes.
         fn marker(&mut self, report: bool) -> Result<Option<String>, Self::Error> {
+            if !report && self.1.is_some() {
+                return Ok(None);
+            }
             marker_source(self.0, report)
         }
-        // verus-boundary d3c0a6604050a4e5ef9a4e1e7860d71db48e7f6de0e4c7db6e828cd9be79803f Forward to the original paginated tag reader.
+        // verus-boundary 49f0c2975405ea1160f3e8d4cdef4d57c978737988c424f299d6b88e57c39306 Forward the original transport and selected workspace to the paginated tag reader.
         fn tags(&mut self) -> Result<super::Tags<Self::Row>, Self::Error> {
-            publication_refs(self.0)
+            publication_refs(self.0, self.1)
         }
         // verus-boundary 784dd3055d5e951cfbedccd4226d5284ac1e0458ce1cd6b208256aa52849116d Read the original first-parent history at the supplied bounds.
         fn history(&mut self, tip: &str, marker: Option<&str>) -> Result<Vec<String>, Self::Error> {
@@ -1745,9 +1777,9 @@ pub(crate) mod runtime {
     }
 
     impl<R: Reads> super::Inspect for Reader<'_, R> {
-        // verus-boundary b2421a73c88b553d03d3dc80db893b53d933c0caa3e133b3d406554227f7f0fe Format the requested source as the original compiler tag.
-        fn name(source: &str) -> String {
-            format!("lean-modules-{source}")
+        // verus-boundary 43eba8c59c57286884bfde859c2ee9fbfe9224d9c296e1726f26dea3c603038d Project the borrowed workspace scope from the publication reader.
+        fn workspace(&self) -> Option<&str> {
+            self.1
         }
         // verus-boundary 3108be08bc17300fbcda50487afeeef206873de9c0acefd5dd8c4b1a97f48628 Forward the object and source to the verified exact release reader.
         fn release(
@@ -1785,27 +1817,27 @@ pub(crate) mod runtime {
         fn hold(table: Listing<Self::Row>) -> Self::Cursor {
             std::cell::RefCell::new(table)
         }
-        // verus-boundary e802b9bbecf7fe07a11062272c00d854cc79732fec938da822f8d75e3950dc23 Supply the current remaining count to older without consuming a tag.
+        // verus-boundary 19d297c34a1653c4fcffb2ddacb1c8147cf5ebcf979d96fee87dfa5e8d6212d4 Supply the current remaining count to older without consuming a tag.
         fn earlier(&self, c: &Self::Cursor, m: Option<&str>) -> Result<Vec<String>, Self::Error> {
-            older(&mut Reader(self.0), m, c.borrow().remaining)
+            older(&mut Reader(self.0, self.1), m, c.borrow().remaining)
         }
-        // verus-boundary ba88cab60f0879ed8b6baaa934b7120c5076cb2c22e59e4d0bb20cd53c20bdd3 Lend the same listing to refresh for the selected publication boundary.
+        // verus-boundary 0845f9ab483e291e326b06974048ac60a2961b548133209e76445af0b292dbe8 Lend the same listing to refresh for the selected publication boundary.
         fn renew(
             &self,
             c: &Self::Cursor,
             tip: &str,
             boundary: &Option<String>,
         ) -> Result<Vec<String>, Self::Error> {
-            refresh(&mut Reader(self.0), &mut *c.borrow_mut(), tip, boundary)
+            refresh(&mut Reader(self.0, self.1), &mut *c.borrow_mut(), tip, boundary)
         }
-        // verus-boundary 554f3662f0a8ef45775f1060e4dbeae4d2d917a83f25755a28964a84b908dfb9 Lend the current tag listing to observe for one query.
+        // verus-boundary f800727665e6419803f29c2755f7a50dcbbd788d4164a3f8648ade2aed4b307b Lend the current tag listing to observe for one query.
         fn sample(
             &self,
             c: &Self::Cursor,
             m: Option<&str>,
             q: Query,
         ) -> Result<Snapshot, Self::Error> {
-            observe(&mut Reader(self.0), &mut *c.borrow_mut(), m, q)
+            observe(&mut Reader(self.0, self.1), &mut *c.borrow_mut(), m, q)
         }
         // verus-boundary ab74d7e60d2584120251688314078f17c62f706b185fab3963abeed68ce2d0db Render the index binding failure for the exact compiler tag.
         fn index_error(tag: &str) -> Self::Error {
@@ -1816,13 +1848,14 @@ pub(crate) mod runtime {
             format!("compiler plan {tag}/{name} differs from its source").into()
         }
     }
-    // verus-boundary 71172deccaa604a716f575150632a72b7e06a403451b44039e05019cb2416b43 Bind the original Reads implementation and index asset name to verified select.
+    // verus-boundary 5ea7d013a93ab428517498f3929e6c5ceab8ddc22998f3c9578d636b5e7155fd Bind the original Reads implementation and index asset name to verified select.
     pub(crate) fn select(
         reads: &impl Reads,
         tip: &str,
         preferred: Option<&str>,
+        workspace: Option<&str>,
     ) -> PinResult<(Option<String>, String)> {
-        super::select(&mut Reader(reads), tip, preferred, INDEX_ASSET)
+        super::select(&mut Reader(reads, workspace), tip, preferred, INDEX_ASSET)
     }
 
     #[cfg(test)]
@@ -1903,7 +1936,7 @@ pub(crate) mod runtime {
 
         fn run(calls: Vec<Read>, preferred: Option<&str>) -> PinResult<(Option<String>, String)> {
             let mock = Mock(RefCell::new(calls.into()));
-            let result = select(&mock, TIP, preferred);
+            let result = select(&mock, TIP, preferred, None);
             assert!(mock.0.borrow().is_empty(), "missing reads: {result:?}");
             result
         }
@@ -2326,7 +2359,7 @@ pub(crate) mod runtime {
                 json!([overwrite]),
             ];
             let mock = Mock(RefCell::new([Tags(pages)].into()));
-            let got = publication_refs(&mock).unwrap();
+            let got = publication_refs(&mock, None).unwrap();
             assert_eq!(
                 got,
                 BTreeMap::from([
@@ -2356,12 +2389,12 @@ pub(crate) mod runtime {
                 ),
             ] {
                 let mock = Mock(RefCell::new([Tags(pages)].into()));
-                assert_eq!(publication_refs(&mock).unwrap_err().to_string(), message);
+                assert_eq!(publication_refs(&mock, None).unwrap_err().to_string(), message);
                 assert!(mock.0.borrow().is_empty());
             }
             let error = crate::pin_selection::publication_refs::<Value, _>(|_| {
                 Err("page read failed".into())
-            })
+            }, "")
             .unwrap_err();
             assert_eq!(error.to_string(), "page read failed");
         }
@@ -2609,7 +2642,7 @@ pub(crate) mod runtime {
             ];
             assert_eq!(run(calls, None).unwrap(), (None, TIP.to_owned()));
             let mock = Mock(RefCell::new([History(OLD, None, vec![])].into()));
-            assert!(older(&mut Reader(&mock), Some(OLD), 1).unwrap().is_empty());
+            assert!(older(&mut Reader(&mock, None), Some(OLD), 1).unwrap().is_empty());
             assert!(mock.0.borrow().is_empty());
         }
 
@@ -2625,7 +2658,7 @@ pub(crate) mod runtime {
                 .into(),
             ));
             let mut current = listing(BTreeMap::from([(TIP.to_owned(), Some(Value::Null))]));
-            let mut source = Reader(&mock);
+            let mut source = Reader(&mock, None);
             assert!(
                 refresh(&mut source, &mut current, TIP, &None)
                     .unwrap()
@@ -2664,7 +2697,7 @@ pub(crate) mod runtime {
                     Some(tag(OLD)["object"].clone()),
                 )]));
                 let got = observe(
-                    &mut Reader(&mock),
+                    &mut Reader(&mock, None),
                     &mut current,
                     Some(OLD),
                     Query {
@@ -2694,7 +2727,7 @@ pub(crate) mod runtime {
                 "compiler tag already read in this listing".into(),
             ] {
                 let result = observe(
-                    &mut Reader(&none),
+                    &mut Reader(&none, None),
                     &mut current,
                     None,
                     Query {
@@ -2711,7 +2744,7 @@ pub(crate) mod runtime {
         fn selection_rejects_bad_tip_before_api_and_marker_fault_before_resume_hint() {
             let none = Mock(RefCell::new(VecDeque::new()));
             assert_eq!(
-                select(&none, "bad", Some("bad")).unwrap_err().to_string(),
+                select(&none, "bad", Some("bad"), None).unwrap_err().to_string(),
                 "invalid protected dev tip"
             );
             assert_eq!(

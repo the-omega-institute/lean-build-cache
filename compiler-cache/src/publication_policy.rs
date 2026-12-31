@@ -252,6 +252,156 @@ pub open spec fn tag_matches(version: Seq<u8>, source: Seq<u8>, report: bool) ->
     && rest.subrange(0, source.len() as int) == source
     && rest.subrange(source.len() as int, rest.len() as int) == suffix
 }
+
+pub(crate) open spec fn workspace_name(value: Seq<u8>) -> bool {
+    1 <= value.len() <= 48 && forall|i: int| 0 <= i < value.len() ==>
+        (b'a' <= (#[trigger] value[i]) <= b'z' || b'0' <= value[i] <= b'9' || value[i] == b'_')
+}
+
+pub(crate) open spec fn compiler_address(version: Seq<u8>, source: Seq<u8>) -> bool {
+    if version.len() <= 64 { tag_matches(version, source, false) } else {
+        tag_matches(version.take(53), source, false)
+        && version.subrange(53, 64) == "-workspace-".spec_bytes()
+        && workspace_name(version.skip(64))
+    }
+}
+
+pub(crate) open spec fn publication_address(version: Seq<u8>, source: Seq<u8>, report: bool) -> bool {
+    if report { tag_matches(version, source, true) } else { compiler_address(version, source) }
+}
+
+pub(crate) open spec fn compiler_root(version: Seq<u8>) -> bool {
+    version.len() >= 53 && compiler_address(version,version.subrange(13,53))
+}
+
+pub(crate) open spec fn same_workspace(left: Seq<u8>, right: Seq<u8>) -> bool {
+    left.len() >= 53 && right.len() >= 53 && left.skip(53) == right.skip(53)
+}
+
+pub(crate) open spec fn workspace_version(source: Seq<char>, workspace: Option<Seq<char>>) -> Seq<char> {
+    let root="lean-modules-"@+source;
+    match workspace {
+        None => root,
+        Some(name) => (root+"-workspace-"@)+name,
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid == workspace_name(value@)))]
+pub(crate) fn valid_workspace(value: &[u8]) -> bool {
+    if value.is_empty() || value.len() > 48 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= value.len(), 1 <= value.len() <= 48,
+            forall|j: int| 0 <= j < i ==> (b'a' <= (#[trigger] value@[j]) <= b'z'
+                || b'0' <= value@[j] <= b'9' || value@[j] == b'_'),
+        decreases value.len() - i,
+    ))]
+    while i < value.len() {
+        let byte = value[i];
+        if !(b'a' <= byte && byte <= b'z' || b'0' <= byte && byte <= b'9' || byte == b'_') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid == compiler_address(version@, source@)))]
+pub(crate) fn compiler_tag(version: &[u8], source: &[u8]) -> bool {
+    if version.len() <= 64 {
+        return addressed_tag(version, source, false);
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal_strlit("-workspace-");
+        vstd::string::is_ascii_spec_bytes("-workspace-");
+        reveal_strlit("lean-modules-");
+        reveal_strlit("");
+        vstd::string::is_ascii_spec_bytes("lean-modules-");
+        vstd::string::is_ascii_spec_bytes("");
+    }
+    addressed_tag(&version[..53], source, false)
+        && equal_bytes(&version[53..64], "-workspace-".as_bytes())
+        && valid_workspace(&version[64..])
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures
+    valid == publication_address(version@, source@, report),
+))]
+pub(crate) fn publication_tag(version: &[u8], source: &[u8], report: bool) -> bool {
+    if report { addressed_tag(version, source, true) } else { compiler_tag(version, source) }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(valid => ensures valid == compiler_root(version@)))]
+pub(crate) fn compiler_release_tag(version: &[u8]) -> bool {
+    version.len() >= 53 && compiler_tag(version,&version[13..53])
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(equal => ensures equal == same_workspace(left@, right@)))]
+pub(crate) fn matching_workspace(left: &[u8], right: &[u8]) -> bool {
+    left.len() >= 53 && right.len() >= 53 && equal_bytes(&left[53..], &right[53..])
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(version => ensures
+    version@ == workspace_version(source@, match workspace { None => None, Some(name) => Some(name@) }),
+))]
+pub(crate) fn compiler_version(source: &str, workspace: Option<&str>) -> String {
+    let mut version = "lean-modules-".to_string();
+    version.push_str(source);
+    if let Some(workspace) = workspace {
+        version.push_str("-workspace-");
+        version.push_str(workspace);
+    }
+    version
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary c905258962573aba4cc776e9aa3a528e00641c1ef16ed96550cf4195351a5d5f Reads the host's optional compiler workspace selection and preserves native decoding errors.
+pub(crate) fn compiler_workspace() -> Result<Option<String>, Box<dyn std::error::Error>> {
+    match std::env::var("LEAN_COMPILER_WORKSPACE") {
+        Ok(value) if valid_workspace(value.as_bytes()) => Ok(Some(value)),
+        Ok(_) => Err("invalid compiler workspace identifier".into()),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 440f4dacc36cc461dbf21b744c2e46e5a8748f6fe9687b5b7907b8520b0c6d0b Obtain the configured workspace from the OS and delegate to the version constructor.
+pub(crate) fn configured_compiler_version(source: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let workspace = compiler_workspace()?;
+    Ok(compiler_version(source, workspace.as_deref()))
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 1c17a402b7f692d88303a8d60d4755d88d96f020fba6fdb36c11e886fcc977cd Decode the source field from the wire address and apply the checked workspace comparison.
+pub(crate) fn check_compiler_workspace_address(tag: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let source = tag.get(13..53).ok_or("invalid module version")?;
+    let workspace = compiler_workspace()?;
+    match accepts_compiler_workspace_address(tag, source, workspace.as_deref()) {
+        0 => Ok(()),
+        1 => Err("invalid module version".into()),
+        _ => Err("compiler publication differs from the configured workspace".into()),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result ==
+    if !compiler_address(tag.spec_bytes(),source.spec_bytes()) {1u8}
+    else if tag@ != workspace_version(source@,
+        match workspace{None=>None,Some(s)=>Some(s@)}) {2u8}
+    else {0u8},
+))]
+pub(crate) fn accepts_compiler_workspace_address(tag: &str, source: &str, workspace: Option<&str>) -> u8 {
+    if !compiler_tag(tag.as_bytes(), source.as_bytes()) {
+        return 1;
+    }
+    if tag != compiler_version(source, workspace).as_str() {
+        return 2;
+    }
+    0
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == tag_matches(version@, source@, report)))]

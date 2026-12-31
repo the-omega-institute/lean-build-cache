@@ -875,7 +875,7 @@ fn compare<S: Compare>(
 verus! {
 trait Attempt:Sized {
 type Error;
-fn name(id:&str)->(r:String) ensures r@=="generation-pin-"@+id@;
+fn name(id:&str,workspace:Option<&str>)->(r:String) ensures r@==pin_name(id@,workspace);
 fn start(&mut self,name:&str)->(r:Result<(Start,String),Self::Error>) ensures (*final(self),r)==old(self).began(name@);
 fn select(&mut self,tip:&str,preferred:Option<&str>)->(r:Result<(Option<String>,String),Self::Error>) ensures (*final(self),r)==old(self).selected(tip@,preferred);
 fn restore(&mut self,name:&str)->(r:Result<String,Self::Error>) ensures (*final(self),r)==old(self).saved(name@);
@@ -894,7 +894,7 @@ spec fn error(reason:Seq<char>)->Self::Error;
 #[cfg(not(verus_keep_ghost))]
 trait Attempt: Sized {
     type Error;
-    fn name(id: &str) -> String;
+    fn name(id: &str, workspace: Option<&str>) -> String;
     fn start(&mut self, name: &str) -> Result<(Start, String), Self::Error>;
     fn select(
         &mut self,
@@ -926,6 +926,10 @@ const OLDER: &str = "superseded=true\n";
 verus! {
 type PinResultOf<S>=(S,Result<(),<S as Attempt>::Error>);
 spec fn optional(s:Option<&str>)->Option<Seq<char>>{match s{None=>None,Some(x)=>Some(x@)}}
+spec fn pin_name(id:Seq<char>,workspace:Option<&str>)->Seq<char>{
+    let root="generation-pin-"@+id;
+    match workspace{None=>root,Some(name)=>(root+"-workspace-"@)+name@}
+}
 spec fn final_fields(source:Seq<char>,upload:bool,extra:Seq<char>)->Seq<char>{
     "source="@+source+"\nupload="@+(if upload{"true"@}else{"false"@})+"\n"@+extra
 }
@@ -941,8 +945,8 @@ spec fn publish<S:Attempt>(s:S,source:Seq<char>,tip:Seq<char>,selected:Seq<char>
         }
     }
 }
-spec fn pinned<S:Attempt>(s:S,id:Seq<char>,preferred:Option<&str>)->PinResultOf<S>{
-    let name="generation-pin-"@+id;
+spec fn pinned<S:Attempt>(s:S,id:Seq<char>,preferred:Option<&str>,workspace:Option<&str>)->PinResultOf<S>{
+    let name=pin_name(id,workspace);
     let (s,r)=s.began(name);
     match r{
         Err(e)=>(s,Err(e)),
@@ -985,10 +989,10 @@ fn publish_pin<S: Attempt>(
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
-    (*final(s),r)==pinned(*old(s),id@,preferred),
+    (*final(s),r)==pinned(*old(s),id@,preferred,workspace),
 ))]
-fn pin<S: Attempt>(s: &mut S, id: &str, preferred: Option<&str>) -> Result<(), S::Error> {
-    let name = S::name(id);
+fn pin<S: Attempt>(s: &mut S, id: &str, preferred: Option<&str>, workspace: Option<&str>) -> Result<(), S::Error> {
+    let name = S::name(id, workspace);
     let (plan, tip) = s.start(name.as_str())?;
     match plan {
         Start::Choose | Start::Restore => (),
@@ -1238,6 +1242,7 @@ pub(crate) mod runtime {
         retry: bool,
         workflow: &'a str,
         preferred: Option<&'a str>,
+        workspace: Option<&'a str>,
         temp: &'a Path,
         output: &'a Path,
     }
@@ -1492,21 +1497,24 @@ pub(crate) mod runtime {
     }
     impl<R: Reads> super::Attempt for Current<'_, '_, R> {
         type Error = Box<dyn std::error::Error>;
-        // verus-boundary 74815113cdafbacad7dcb032c299571ea84725c4f07c8f3ee8d838dedfb4df4e Format the generation-specific compiler pin name.
-        fn name(id: &str) -> String {
-            format!("generation-pin-{id}")
+        // verus-boundary bd89422198bde19840a755936f2e57013f1e886bb3e17671d9232706ccbbdeae Format the generation pin artifact name with the optional workspace suffix.
+        fn name(id: &str, workspace: Option<&str>) -> String {
+            match workspace {
+                None => format!("generation-pin-{id}"),
+                Some(name) => format!("generation-pin-{id}-workspace-{name}"),
+            }
         }
         // verus-boundary c8fe682cc70db7b3d110dd9584948cfbb78100f251180a719071aacf6479e113 Pass the run and pin name to the verified planner.
         fn start(&mut self, name: &str) -> Result<(Start, String), Self::Error> {
             plan(self.reads, self.run, name)
         }
-        // verus-boundary b486b90b816475d27b0a296df7cfcf37230d22ce5ef99afdac27786961a9f20c Forward the protected tip and resume preference to pin_selection.
+        // verus-boundary 8bd875246246985c6f2b9a8a2a33181fef3cf362e0884133a40e0e77c2058363 Forward the protected tip, resume preference and configured workspace to pin_selection.
         fn select(
             &mut self,
             tip: &str,
             preferred: Option<&str>,
         ) -> Result<(Option<String>, String), Self::Error> {
-            crate::pin_selection::runtime::select(self.reads, tip, preferred)
+            crate::pin_selection::runtime::select(self.reads, tip, preferred, self.run.workspace)
         }
         // verus-boundary 2e338395c0c575f1a7e59fe7b72a6439fb1c1da00e4b2ca5bd8ad01043132258 Bind the selected run to the verified saved-pin reader.
         fn restore(&mut self, name: &str) -> Result<String, Self::Error> {
@@ -1535,9 +1543,9 @@ pub(crate) mod runtime {
             reason.into()
         }
     }
-    // verus-boundary 45f359d9cc0df167d6345af62659948831c2ad1b58a6d8f205b5f5d0915899f3 Supply the run ID, preferred source and bound reader to the verified pin operation.
+    // verus-boundary 3ccc9c4316b7a22641d5a75c4525b2d001b3f2df4d0bcb63de19b6f7fe411019 Supply the run identifier, workspace, preferred source and bound reader to the verified pin operation.
     fn pin(reads: &impl Reads, run: &Run<'_>) -> PinResult<()> {
-        super::pin(&mut Current { reads, run }, run.id, run.preferred)
+        super::pin(&mut Current { reads, run }, run.id, run.preferred, run.workspace)
     }
 
     struct Actions;
@@ -1574,7 +1582,7 @@ pub(crate) mod runtime {
         fn utf8(v: &Self::Native) -> Option<&str> {
             v.to_str()
         }
-        // verus-boundary 9e19e354a4f7812889a28e6cca73775d676f5913c612d5ed638edfe530a1695b Bind the verified invocation to the existing run structure and pin entry.
+        // verus-boundary 4ed978b93e652fb8e9958cd706e87f63ef6dcc5b73721815de00bf8f17806804 Bind the verified invocation and native workspace configuration to the retained pin entry.
         fn run(
             &mut self,
             client: &Self::Client,
@@ -1585,6 +1593,7 @@ pub(crate) mod runtime {
             temp: &Self::Location,
             output: &Self::Location,
         ) -> Result<(), Self::Error> {
+            let workspace = crate::publication_policy::compiler_workspace()?;
             pin(
                 client,
                 &Run {
@@ -1592,6 +1601,7 @@ pub(crate) mod runtime {
                     retry,
                     workflow,
                     preferred,
+                    workspace: workspace.as_deref(),
                     temp,
                     output,
                 },
@@ -1694,6 +1704,7 @@ pub(crate) mod runtime {
                 retry: true,
                 workflow: OLD,
                 preferred: None,
+                workspace: None,
                 temp: &dir.0,
                 output,
             }
@@ -2509,7 +2520,7 @@ pub(crate) mod runtime {
         }
         impl super::super::Attempt for AttemptLog {
             type Error = &'static str;
-            fn name(id: &str) -> String {
+            fn name(id: &str, _: Option<&str>) -> String {
                 format!("generation-pin-{id}")
             }
             fn start(&mut self, name: &str) -> Result<(Start, String), Self::Error> {
@@ -2576,7 +2587,7 @@ pub(crate) mod runtime {
                     calls: vec![],
                     output: None,
                 };
-                assert_eq!(super::super::pin(&mut io, "45", Some(OLD)), Err(fail));
+                assert_eq!(super::super::pin(&mut io, "45", Some(OLD), None), Err(fail));
                 assert_eq!(io.calls, steps[..=i]);
                 assert!(io.output.is_none());
             }
@@ -2622,7 +2633,7 @@ pub(crate) mod runtime {
                     calls: vec![],
                     output: None,
                 };
-                super::super::pin(&mut io, "45", Some(OLD)).unwrap();
+                super::super::pin(&mut io, "45", Some(OLD), None).unwrap();
                 assert_eq!(io.output, Some((source.map(str::to_owned), expected)));
                 if io.calls.len() == 2 {
                     assert_eq!(io.calls, ["plan", "emit"]);
