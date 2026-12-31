@@ -683,6 +683,68 @@ fn nested_compiler_sources() {
             );
         }
     }
+    assert_eq!(saved["mathlib_version"], "v4.35.0");
+    let layout = fs::read(other.join(LAYOUT)).unwrap();
+    let writes = fs::read(other.join("writes")).unwrap();
+    let rev = "b".repeat(40);
+    let mut package = json!({
+        "name":"mathlib", "type":"git", "rev":rev, "inherited":false,
+        "url":"https://github.com/leanprover-community/mathlib4"
+    });
+    for (case, label) in [
+        ("missing", None),
+        ("null", Some(Value::Null)),
+        ("sha", Some(json!(rev))),
+    ] {
+        if let Some(input) = label {
+            package["inputRev"] = input;
+        }
+        fs::write(
+            other.join("lake-manifest.json"),
+            json!({"packages":[package]}).to_string(),
+        )
+        .unwrap();
+        // A new checkout must not replace a saved tagged publication layout.
+        let stale = plan().output().unwrap();
+        assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+        assert!(
+            String::from_utf8_lossy(&stale.stderr)
+                .contains("module publication layout differs from checkout")
+        );
+        assert_eq!(fs::read(other.join(LAYOUT)).unwrap(), layout);
+        assert_eq!(fs::read(other.join("writes")).unwrap(), writes);
+        // The fixture serves release assets from the checkout, not RUNNER_TEMP.
+        let fresh = fixture(case);
+        symlink(env::current_exe().unwrap(), fresh.0.join("lean")).unwrap();
+        fresh.file("lean-toolchain", "leanprover/lean4:v4.35.0\n");
+        fresh.file(
+            "lakefile.toml",
+            "name='reader'\ndefaultTargets=['Reader']\n[[lean_lib]]\nname='Reader'\n",
+        );
+        fresh.file("Reader.lean", "import Std\n");
+        fresh.file(
+            "lake-manifest.json",
+            json!({"packages":[package]}).to_string(),
+        );
+        success(
+            command(&fresh, "plan-compiler-checkout")
+                .env("INPUT_KIND", "compiler")
+                .env("GITHUB_OUTPUT", fresh.0.join("outputs"))
+                .env("LEAN_MODULE_ACTIONS_CACHE", "1")
+                .env("COLD_PLAN", "1")
+                .env("SAMPLE_PACKAGE", "1")
+                .output()
+                .unwrap(),
+        );
+        let current: Value =
+            serde_json::from_slice(&fs::read(fresh.0.join(PLAN)).unwrap()).unwrap();
+        assert_eq!(current["mathlib"], rev);
+        assert_eq!(current["mathlib_version"], rev);
+        assert_eq!(
+            current["compiler_dag"]["environment"],
+            saved["compiler_dag"]["environment"]
+        );
+    }
     println!("Nested Lake graph, keys, reverse dependencies, checkout and worker paths passed");
 }
 
