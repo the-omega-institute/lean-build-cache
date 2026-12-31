@@ -2,22 +2,31 @@
 
 A tool archive contains `trureturing-compiler-publication` and
 `compiler-release-coordinator`. Install them into the same versioned directory.
-Choose the archive by native platform and the repository and branch it was
-built for.
+Choose the archive by native platform, build-time repository and branch, and
+the compiler key format used by the host's published cache.
 
-| Build-time repository and branch | Qualified systems |
-| --- | --- |
-| `the-omega-institute/gln`, `main` (default build plan) | Ubuntu 24.04 x86-64 and arm64, macOS 15 arm64 |
-| `the-omega-institute/lean-build-cache`, `main` | Ubuntu 24.04 x86-64 |
-| `the-omega-institute/omegamath`, `dev` | Ubuntu 24.04 x86-64 |
+| Build-time repository and branch | Compiler key format | Qualification targets |
+| --- | --- | --- |
+| `the-omega-institute/gln`, `main` (default build plan) | Default | Ubuntu 24.04 x86-64 and arm64, macOS 15 arm64 |
+| `the-omega-institute/lean-build-cache`, `main` | Default | Ubuntu 24.04 x86-64 |
+| `the-omega-institute/omegamath`, `dev` | Default | Ubuntu 24.04 x86-64 |
+| `the-omega-institute/omegamath`, `dev` | `include-package-version` | Ubuntu 24.04 x86-64 |
+| `the-omega-institute/trureturing`, `dev` | `include-package-version` | Ubuntu 24.04 arm64 |
 
-These are the systems used for candidate qualification. The download
-procedure applies once a public release lists a matching archive. The Linux
-publisher uses system zlib. For another binding, use a trusted source build with both
-`LEAN_CACHE_REPOSITORY` and `LEAN_CACHE_BRANCH` set at build time. Use the full
-source commit and locked dependencies from the build plan. Building with both
-variables absent selects the original `the-omega-institute/trureturing` and
-`dev` binding. A partial binding fails compilation.
+The download procedure applies once a public release lists a matching archive.
+The Linux publisher uses system zlib. For another binding, use a trusted
+source build with both `LEAN_CACHE_REPOSITORY` and `LEAN_CACHE_BRANCH` set at
+build time. Use the full source commit and locked dependencies from the build
+plan. Building with both variables absent selects the original
+`the-omega-institute/trureturing` and `dev` binding. A partial binding fails
+compilation.
+
+The default key projection excludes the package version. For a historical
+cache that used the package version, qualify the separate pair whose trusted
+build plan sets `"compiler_key_format": "include-package-version"`. The recipe
+sets `LEAN_CACHE_COMPILER_KEY_FORMAT` at build time from that field. It unsets
+the variable for a plan that omits the field, and rejects an empty or unknown
+field value. The installed tools use the compiled format on every invocation.
 
 ## Pin the library
 
@@ -40,7 +49,10 @@ version record. Choose `BUNDLE` for the repository, branch and native
 platform. For example, the gln Linux x86-64 build uses
 `gln-main-linux-x86_64`. The other bindings use the prefixes
 `lean-build-cache-main` and `omegamath-dev`. The other platform suffixes
-are `linux-aarch64` and `macos-aarch64`.
+are `linux-aarch64` and `macos-aarch64`. The historical format uses the
+qualification bundle names `omegamath-dev-include-package-version-linux-x86_64`
+and `trureturing-dev-include-package-version-linux-aarch64`. Use the trusted
+version record to check that the intended bundle is available.
 
 Use an empty working directory and a new absolute installation path. This
 example uses sh, curl, jq, shasum, unzip, file, realpath and standard Unix
@@ -88,7 +100,10 @@ installed binary cannot change those decisions. The host must separately
 satisfy its normal source, protected-branch and credential checks to write
 shared cache data. [Compiler publication workflow](../README.md#compiler-publication-candidate)
 
-Keep the previous verified directory for the same platform and binding.
+Keep the previous verified directory and its plan for the same platform and
+binding. Before adopting a historical-format pair, compare its keys against
+the published index and verify an actual inherited shard restore, including
+the installed bytes and a Lean build with rebuilding disabled.
 If you need to revert, restore the previous host pin or point it at that entire
 tool directory. Check its own `installed.sha256` and run the host's read-only
 qualification before resuming writes. If you rebuild the prior pair, use its

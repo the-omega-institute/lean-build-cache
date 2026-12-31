@@ -29,6 +29,12 @@ operation=${1:-}
 test "$#" = 4 || test "$#" = 5 ||
     fail 'usage: candidate.sh build SOURCE PLATFORM OUTPUT [PLAN] | install ASSETS TRUSTED_SUMS DESTINATION [PLAN]'
 plan=$(realpath "${5:-$here/plan.json}")
+key_format=$(jq -ers '
+    select(length == 1) | .[0] |
+    if has("compiler_key_format") then
+        .compiler_key_format | select(. == "include-package-version")
+    else "" end
+' "$plan") || fail 'invalid compiler_key_format in build plan'
 
 verified_source() {
     remote=$(git -C "$1" remote get-url origin)
@@ -104,6 +110,11 @@ case "$operation" in
             .operation == "build.compiler-cache" and .tool == "cargo" and
             .argv == ["build","--release","--locked","--manifest-path","compiler-cache/Cargo.toml","--target-dir",".chrono-harness/state/compiler-cache/cargo"]' \
             "$source/.chrono-harness/projects.json" > /dev/null
+        if test -n "$key_format"; then
+            export LEAN_CACHE_COMPILER_KEY_FORMAT="$key_format"
+        else
+            unset LEAN_CACHE_COMPILER_KEY_FORMAT
+        fi
         export LEAN_CACHE_REPOSITORY LEAN_CACHE_BRANCH
         LEAN_CACHE_REPOSITORY=$(jq -er .binding.repository "$plan")
         LEAN_CACHE_BRANCH=$(jq -er .binding.branch "$plan")
