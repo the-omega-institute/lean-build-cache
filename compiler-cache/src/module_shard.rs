@@ -4,6 +4,70 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+use crate::compiler_keys::runtime::KeyGraph;
+use std::collections::BTreeSet;
+
+#[cfg(verus_keep_ghost)]
+use crate::compiler_keys::runtime::refs;
+
+// The ordinary closure intentionally intersects its roots with the graph.
+// An addressed compiler restore must account for every explicit root first.
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out.is_none() == roots.deep_view().subset_of(graph.imports().dom()),
+    out matches Some(name) ==> roots.deep_view().contains(name@)
+        && !graph.imports().contains_key(name@),
+))]
+fn first_missing_root<'a, G: KeyGraph>(graph: &G, roots: &'a BTreeSet<String>) -> Option<&'a String> {
+    let mut remaining = G::roots(roots);
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant refs(G::remaining(&remaining)).to_set().difference(graph.imports().dom())
+            == roots.deep_view().difference(graph.imports().dom()),
+        decreases G::remaining(&remaining).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        let before: Ghost<Seq<&String>> = verus_exec_expr!(Ghost(G::remaining(&remaining)));
+        let Some(name) = G::next_root(&mut remaining) else {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(refs(before@).len() == 0);
+                assert(refs(before@).to_set() == Set::<Seq<char>>::empty());
+                assert(roots.deep_view().difference(graph.imports().dom())
+                    == refs(before@).to_set().difference(graph.imports().dom()));
+                assert forall|key: Seq<char>| #[trigger] roots.deep_view().contains(key)
+                    implies graph.imports().dom().contains(key) by {
+                    if !graph.imports().dom().contains(key) {
+                        assert(roots.deep_view().difference(graph.imports().dom()).contains(key));
+                        assert(!refs(before@).to_set().contains(key));
+                    }
+                }
+                assert(roots.deep_view().subset_of(graph.imports().dom()));
+            }
+            return None;
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let tail = refs(G::remaining(&remaining));
+            assert(refs(before@).drop_first() == tail);
+            assert(refs(before@)[0] == name@);
+            assert(refs(before@) == seq![name@] + tail);
+            broadcast use vstd::seq_lib::lemma_seq_concat_contains_all_elements;
+            vstd::assert_sets_equal!(refs(before@).to_set(), tail.to_set().insert(name@));
+        }
+        if !graph.contains(name) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(refs(before@).to_set().contains(name@));
+                assert(refs(before@).to_set().difference(graph.imports().dom()).contains(name@));
+                assert(roots.deep_view().difference(graph.imports().dom()).contains(name@));
+                assert(roots.deep_view().contains(name@));
+                assert(!roots.deep_view().subset_of(graph.imports().dom()));
+            }
+            return Some(name);
+        }
+    }
+}
+
 pub enum ShardTargets {
     Skip,
     File,
@@ -367,7 +431,7 @@ pub(crate) mod runtime {
             targets(self.roots)
         }
 
-        // verus-boundary 558e268fa46e44c6979ccb3e499b5ad2d0e7fed1f978d64d00b505c250ae7288 Decode dependency rows for dependency_order and import_closure, call the #631 installer, and serialize its restored intersection as JSON counts.
+        // verus-boundary 3b6623c80bb435639c62d24e46e56e07c3fc8a0d4db637b98ba3d8a8dd69e468 Decode dependency rows, pass the deduplicated requested roots to first_missing_root and use the existing closure and installer for the validated scope. Format the missing-root error and emit the existing JSON counts.
         fn install(
             &mut self,
             index: &Value,
@@ -387,6 +451,9 @@ pub(crate) mod runtime {
                 .iter()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
+            if let Some(name) = first_missing_root(&graph, &requested) {
+                return Err(format!("unknown Lean module: {name}").into());
+            }
             let wanted = import_closure(&graph, &requested);
             rows.retain(|name, _| wanted.contains(name));
             let outcome = select_checkout(index, &checkout, Some(head), false, false, None)?;

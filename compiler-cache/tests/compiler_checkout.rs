@@ -3160,6 +3160,11 @@ fn restore_compiler_files() {
         "wrong-index",
         "corrupt-index",
         "missing-dep",
+        "unknown-root",
+        "mixed-unknown-root",
+        "unknown-legacy-root",
+        "unknown-final-root",
+        "unknown-root-missing-dep",
         "key-miss",
         "bad-shard",
         "bad-owner",
@@ -3258,7 +3263,9 @@ fn restore_compiler_files() {
             "verified-no-v2" => index["compiler_imports_verified"] = json!(1),
             "wrong-plan" => plan["mathlib"] = json!("b".repeat(40)),
             "wrong-index" => index["source"] = json!("b".repeat(40)),
-            "missing-dep" => plan["targets"]["D5.Root"]["deps"] = json!(["Unknown"]),
+            "missing-dep" | "unknown-root-missing-dep" => {
+                plan["targets"]["D5.Root"]["deps"] = json!(["Unknown"]);
+            }
             "key-miss" => index["targets"]["Leaf"]["key"] = json!("c".repeat(64)),
             "bad-owner" => index["shards"]["one"]["members"] = json!(["D5.Root", "Leaf"]),
             "bad-shard" => {
@@ -3271,13 +3278,16 @@ fn restore_compiler_files() {
             _ => {}
         }
         let mut plan_name = "compiler-plan-v2.json";
-        let name = if matches!(case, "interrupted" | "promoted") {
+        let name = if matches!(case, "interrupted" | "promoted" | "unknown-final-root") {
             "index.json"
         } else {
             "candidate-index.json"
         };
         let assets = release["assets"].as_array_mut().unwrap();
-        if matches!(case, "legacy-plan" | "verified-no-v2") {
+        if matches!(
+            case,
+            "legacy-plan" | "unknown-legacy-root" | "verified-no-v2"
+        ) {
             assets.push(json!({"name":plan_name,"state":"starter","size":0}));
             plan_name = "compiler-plan-v1.json";
         }
@@ -3287,7 +3297,7 @@ fn restore_compiler_files() {
         let data = index.to_string().into_bytes();
         let digest = sha(&data);
         let mut meta = asset(12, name, &data);
-        if case == "promoted" {
+        if matches!(case, "promoted" | "unknown-final-root") {
             meta["label"] = json!("verified-compiler-index");
         }
         assets.push(meta);
@@ -3306,7 +3316,15 @@ fn restore_compiler_files() {
         );
         let output = d.file("observed", "");
         let events = d.file("events", "");
-        let staged = case != "promoted";
+        let staged = !matches!(case, "promoted" | "unknown-final-root");
+        let (roots, missing) = match case {
+            "unknown-root" => ("Missing\n", Some("Missing")),
+            "mixed-unknown-root" => ("D5.Root\nZed\nAlpha\n", Some("Alpha")),
+            "unknown-legacy-root" => ("D5.Root\nInit\n", Some("Init")),
+            "unknown-final-root" => ("D5.Root\nMissing\n", Some("Missing")),
+            "unknown-root-missing-dep" => ("D5.Root\nMissing\n", None),
+            _ => ("D5.Root\nD5.Root\n", None),
+        };
         let cache = matches!(case, "warm" | "damaged-cache");
         let result = command(&d, "module-shard-recovery")
             .args([
@@ -3316,7 +3334,7 @@ fn restore_compiler_files() {
                 &tag,
                 "targets-file",
             ])
-            .arg(d.file("roots", "D5.Root\nD5.Root\n"))
+            .arg(d.file("roots", roots))
             .env("GH_TOKEN", "fixture")
             .env("TAG", &tag)
             .env("EXACT", case)
@@ -3360,6 +3378,17 @@ fn restore_compiler_files() {
             !d.0.join(".lake/build/lib/lean/D5/S0/Foo/Other.olean")
                 .exists()
         );
+        if missing.is_some() || case == "unknown-root-missing-dep" {
+            let detail = match missing {
+                Some(root) => format!("unknown Lean module: {root}"),
+                None => "missing dependency: Unknown".to_owned(),
+            };
+            let diagnostic = format!("module-shard-recovery restore: {detail}\n");
+            assert_eq!(result.stderr, diagnostic.as_bytes(), "{case}");
+            assert!(result.stdout.is_empty(), "{case}: {result:?}");
+            assert_eq!(fs::read_to_string(&events).unwrap(), "release plan\n", "{case}");
+            assert!(!d.0.join(".lake/build").exists(), "{case}");
+        }
         if valid || matches!(case, "key-miss" | "conflict") {
             let n = if valid { 2 } else { 1 };
             assert_eq!(
