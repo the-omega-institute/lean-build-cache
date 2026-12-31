@@ -18918,6 +18918,196 @@ fn cache_staged_index<V: StageItem, I: CandidateCache<V>>(
     Ok(())
 }
 
+const CHECKPOINT_RANGE_LIMIT: u64 = 1024 * 1024;
+
+struct CheckpointRangeRequest {
+    start: u64,
+    end: u64,
+    length: u64,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn checkpoint_range_length(size:u64,offset:u64,next:u64)->int{
+    if next <= size-offset {next as int} else {size-offset}
+}
+
+spec fn checkpoint_next_range(next:u64)->int{
+    if (next as int)*2 <= CHECKPOINT_RANGE_LIMIT { (next as int)*2 }
+    else { CHECKPOINT_RANGE_LIMIT as int }
+}
+}
+
+// State maintained by the only production reader, starting at offset zero
+// with a positive 32 KiB window and clipping each request to the asset end.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires offset < size, 0 < next <= CHECKPOINT_RANGE_LIMIT,
+    ensures r.start==offset, r.length==checkpoint_range_length(size,offset,next),
+        0 < r.length <= CHECKPOINT_RANGE_LIMIT, offset+r.length <= size,
+        r.end==offset+r.length-1, r.end < size,
+))]
+fn checkpoint_range_request(size: u64, offset: u64, next: u64) -> CheckpointRangeRequest {
+    let length = next.min(size - offset);
+    CheckpointRangeRequest { start: offset, end: offset + length - 1, length }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires 0 < next <= CHECKPOINT_RANGE_LIMIT,
+    ensures r==checkpoint_next_range(next), 0 < r <= CHECKPOINT_RANGE_LIMIT,
+))]
+fn grow_checkpoint_range(next: u64) -> u64 {
+    (next * 2).min(CHECKPOINT_RANGE_LIMIT)
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait CheckpointRangeIo:Sized{
+    type Child;
+    type Fault;
+    type Status;
+    spec fn spawned(id:u64,start:u64,end:u64)->Result<Self::Child,Self::Fault>;
+    spec fn received(child:Self::Child,limit:u64)
+        ->(Self::Child,Vec<u8>,Result<usize,Self::Fault>);
+    spec fn waited(child:Self::Child)->Result<Self::Status,Self::Fault>;
+    spec fn success(status:&Self::Status)->bool;
+    spec fn invalid()->Self::Fault;
+    spec fn copied(self,buf:Seq<u8>)->(Self,Seq<u8>,Result<usize,Self::Fault>);
+    spec fn from_bytes(data:Seq<u8>)->Self;
+
+    fn start_range(id:u64,start:u64,end:u64)->(r:Result<Self::Child,Self::Fault>)
+        ensures r==Self::spawned(id,start,end);
+    fn receive_range(child:&mut Self::Child,limit:u64)->(r:(Vec<u8>,Result<usize,Self::Fault>))
+        ensures (*final(child),r.0,r.1)==Self::received(*old(child),limit),
+            r.1 matches Ok(n) ==> n==r.0@.len() && n<=limit;
+    fn wait_range(child:Self::Child)->(r:Result<Self::Status,Self::Fault>)
+        ensures r==Self::waited(child);
+    fn range_success(status:&Self::Status)->(r:bool) ensures r==Self::success(status);
+    fn invalid_range()->(e:Self::Fault) ensures e==Self::invalid();
+    fn copy_buffer(&mut self,buf:&mut [u8])->(r:Result<usize,Self::Fault>)
+        ensures (*final(self),final(buf)@,r)==old(self).copied(old(buf)@),
+            final(buf)@.len()==old(buf)@.len(),
+            r matches Ok(n) ==> n<=old(buf)@.len();
+    fn range_buffer(data:Vec<u8>)->(r:Self) ensures r==Self::from_bytes(data@);
+}
+
+spec fn checkpoint_range_bytes<I:CheckpointRangeIo>(id:u64,req:&CheckpointRangeRequest)
+    ->Result<Vec<u8>,I::Fault>{
+    match I::spawned(id,req.start,req.end){
+        Err(e)=>Err(e),
+        Ok(child)=>{
+            let (child,bytes,read)=I::received(child,(req.length+1) as u64);
+            match I::waited(child){
+                Err(e)=>Err(e),
+                Ok(status)=>match read{
+                    Err(e)=>Err(e),
+                    Ok(n)=>if n!=req.length || !I::success(&status){Err(I::invalid())}else{Ok(bytes)},
+                },
+            }
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait CheckpointRangeIo: Sized {
+    type Child;
+    type Fault;
+    type Status;
+    fn start_range(id: u64, start: u64, end: u64) -> Result<Self::Child, Self::Fault>;
+    fn receive_range(child: &mut Self::Child, limit: u64) -> (Vec<u8>, Result<usize, Self::Fault>);
+    fn wait_range(child: Self::Child) -> Result<Self::Status, Self::Fault>;
+    fn range_success(status: &Self::Status) -> bool;
+    fn invalid_range() -> Self::Fault;
+    fn copy_buffer(&mut self, buf: &mut [u8]) -> Result<usize, Self::Fault>;
+    fn range_buffer(data: Vec<u8>) -> Self;
+}
+
+// Join after consuming the pipe. Wait errors take precedence over read errors.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires 0 < request.length <= CHECKPOINT_RANGE_LIMIT,
+    ensures r==checkpoint_range_bytes::<I>(id,request),
+        r matches Ok(bytes) ==> bytes@.len()==request.length,
+))]
+fn fetch_checkpoint_range<I: CheckpointRangeIo>(
+    id: u64, request: &CheckpointRangeRequest,
+) -> Result<Vec<u8>, I::Fault> {
+    let mut child = I::start_range(id, request.start, request.end)?;
+    let (bytes, read) = I::receive_range(&mut child, request.length + 1);
+    let status = I::wait_range(child)?;
+    if read? as u64 != request.length || !I::range_success(&status) {
+        return Err(I::invalid_range());
+    }
+    Ok(bytes)
+}
+struct CheckpointRangeReader<I> {
+    id: u64,
+    size: u64,
+    offset: u64,
+    next: u64,
+    bytes: I,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn checkpoint_refilled<I:CheckpointRangeIo>(
+    before:&CheckpointRangeReader<I>,buf:Seq<u8>,request:&CheckpointRangeRequest,bytes:Vec<u8>,
+)->(CheckpointRangeReader<I>,Seq<u8>,Result<usize,I::Fault>){
+    let (cursor,out,result)=I::from_bytes(bytes@).copied(buf);
+    (CheckpointRangeReader{
+        id:before.id, size:before.size,
+        offset:(before.offset+request.length) as u64,
+        next:checkpoint_next_range(before.next) as u64, bytes:cursor,
+    },out,result)
+}
+
+spec fn checkpoint_read_result<I:CheckpointRangeIo>(
+    before:&CheckpointRangeReader<I>,buf:Seq<u8>,
+)->(CheckpointRangeReader<I>,Seq<u8>,Result<usize,I::Fault>){
+    let (cursor,out,read)=before.bytes.copied(buf);
+    let unchanged=CheckpointRangeReader{
+        id:before.id, size:before.size, offset:before.offset, next:before.next, bytes:cursor,
+    };
+    match read{
+        Err(e)=>(unchanged,out,Err(e)),
+        Ok(n)=>if n>0 || out.len()==0 || before.offset==before.size{
+            (unchanged,out,Ok(n))
+        }else{
+            let length=checkpoint_range_length(before.size,before.offset,before.next);
+            let request=CheckpointRangeRequest{
+                start:before.offset,end:(before.offset+length-1) as u64,length:length as u64,
+            };
+            match checkpoint_range_bytes::<I>(before.id,&request){
+                Err(e)=>(unchanged,out,Err(e)),
+                Ok(bytes)=>checkpoint_refilled(before,out,&request,bytes),
+            }
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires old(reader).offset <= old(reader).size, 0 < old(reader).next <= CHECKPOINT_RANGE_LIMIT,
+    ensures (*final(reader),final(buf)@,r)==checkpoint_read_result(old(reader),old(buf)@),
+        final(reader).id==old(reader).id, final(reader).size==old(reader).size,
+        old(reader).offset <= final(reader).offset <= final(reader).size,
+        0 < final(reader).next <= CHECKPOINT_RANGE_LIMIT,
+        final(buf)@.len()==old(buf)@.len(),
+        r matches Ok(n) ==> n<=old(buf)@.len(),
+))]
+fn read_checkpoint_range<I: CheckpointRangeIo>(
+    reader: &mut CheckpointRangeReader<I>, buf: &mut [u8],
+) -> Result<usize, I::Fault> {
+    let n = reader.bytes.copy_buffer(buf)?;
+    if n > 0 || buf.is_empty() || reader.offset == reader.size {
+        return Ok(n);
+    }
+    let request = checkpoint_range_request(reader.size, reader.offset, reader.next);
+    let bytes = fetch_checkpoint_range::<I>(reader.id, &request)?;
+    reader.offset += request.length;
+    reader.next = grow_checkpoint_range(reader.next);
+    reader.bytes = I::range_buffer(bytes);
+    reader.bytes.copy_buffer(buf)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -28095,49 +28285,223 @@ pub mod runtime {
         assert_eq!(plan["targets"]["B"]["shard"], "y");
     }
 
-    struct AssetRange {
-        id: u64,
-        size: u64,
-        offset: u64,
-        next: u64,
-        bytes: std::io::Cursor<Vec<u8>>,
-    }
+    type AssetRange = CheckpointRangeReader<std::io::Cursor<Vec<u8>>>;
 
-    impl std::io::Read for AssetRange {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            use std::io::Error;
-            use std::process::Stdio;
-            let n = self.bytes.read(buf)?;
-            if n > 0 || buf.is_empty() || self.offset == self.size {
-                return Ok(n);
-            }
-            let length = self.next.min(self.size - self.offset);
-            let end = self.offset + length - 1;
-            let mut child = api(&format!("releases/assets/{}", self.id))
+    impl CheckpointRangeIo for std::io::Cursor<Vec<u8>> {
+        type Child = std::process::Child;
+        type Fault = std::io::Error;
+        type Status = ExitStatus;
+
+        // verus-boundary 4c2fdd36eedecf1fe8722ebcee2f5af297c68f062e08a43116a8bb557b680947 Spawn the native GitHub asset command with the exact byte range and its output pipe.
+        fn start_range(id: u64, start: u64, end: u64) -> std::io::Result<Self::Child> {
+            api(&format!("releases/assets/{id}"))
                 .args([
                     "-H",
                     "Accept: application/octet-stream",
                     "-H",
-                    &format!("Range: bytes={}-{end}", self.offset),
+                    &format!("Range: bytes={start}-{end}"),
                 ])
                 .stdout(Stdio::piped())
-                .spawn()?;
-            let mut bytes = Vec::new();
-            let read = child
-                .stdout
-                .take()
-                .unwrap()
-                .take(length + 1)
-                .read_to_end(&mut bytes);
-            let status = child.wait()?;
-            if read? as u64 != length || !status.success() {
-                return Err(Error::other("invalid compiler checkpoint range"));
-            }
-            self.offset += length;
-            self.next = (self.next * 2).min(1024 * 1024);
-            self.bytes = std::io::Cursor::new(bytes);
-            self.bytes.read(buf)
+                .spawn()
         }
+
+        // verus-boundary fa88b97048f34a5ad32d32f1a3a822698ac654eee82b5d64af32162cb6aad5c2 Consume the original stdout pipe with the supplied byte limit and retain its native read result.
+        fn receive_range(child: &mut Self::Child, limit: u64) -> (Vec<u8>, std::io::Result<usize>) {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            let read = child.stdout.take().unwrap().take(limit).read_to_end(&mut bytes);
+            (bytes, read)
+        }
+
+        // verus-boundary 44ef6653f425e9e9914ab43058ec7452ce477c914657b2fa91fa7b9fb1c832ee Join the original child and return the native wait result.
+        fn wait_range(mut child: Self::Child) -> std::io::Result<ExitStatus> {
+            child.wait()
+        }
+
+        // verus-boundary 3da24b0b3f79b9735af2be5c4ddd7e1baa900bcd3af53289c1f15e2a51f56a74 Expose the operating system exit status via ExitStatus::success.
+        fn range_success(status: &ExitStatus) -> bool {
+            status.success()
+        }
+
+        // verus-boundary 4838bd74037064ad0e39c153a9971ddd324b3bab0ab7406d72094b4597ab8841 Construct the original I/O diagnostic for an invalid compiler checkpoint range.
+        fn invalid_range() -> std::io::Error {
+            std::io::Error::other("invalid compiler checkpoint range")
+        }
+
+        // verus-boundary 591c17d0f7f2ee764660b523dca824163bba7ea72f3477429745081aa9cc8d0f Read the existing native cursor into the supplied buffer with Read::read.
+        fn copy_buffer(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(self, buf)
+        }
+
+        // verus-boundary 5c730a591ab6093f99edc5c13d6e1e8663317c6b5bb9f3bf6179ace85c51d490 Make a native cursor at offset zero over the verified range bytes.
+        fn range_buffer(data: Vec<u8>) -> Self {
+            Self::new(data)
+        }
+    }
+
+    impl std::io::Read for AssetRange {
+        // verus-boundary af0cf2bdc837d0974f518bd18fd765d20ff0a4ba9e2b122bbf9d07d2e9dd941d Bind the original cursor to read_checkpoint_range. The only constructor starts at offset zero and a 32 KiB window.
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            read_checkpoint_range(self, buf)
+        }
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct CheckpointRangeProbe(std::io::Cursor<Vec<u8>>);
+
+    #[cfg(test)]
+    std::thread_local! {
+        static CHECKPOINT_RANGE_TEST: std::cell::RefCell<(u8, Vec<Value>)> =
+            const { std::cell::RefCell::new((0, Vec::new())) };
+    }
+
+    #[cfg(test)]
+    impl CheckpointRangeProbe {
+        fn event(value: Value) -> u8 {
+            CHECKPOINT_RANGE_TEST.with_borrow_mut(|(mode, events)| {
+                events.push(value);
+                *mode
+            })
+        }
+    }
+
+    #[cfg(test)]
+    impl CheckpointRangeIo for CheckpointRangeProbe {
+        type Child = CheckpointRangeRequest;
+        type Status = bool;
+        type Fault = std::io::Error;
+        fn start_range(id: u64, start: u64, end: u64) -> std::io::Result<Self::Child> {
+            if Self::event(json!(["spawn", id, start, end])) == 1 {
+                return Err(std::io::Error::other("spawn"));
+            }
+            Ok(CheckpointRangeRequest {
+                start,
+                end,
+                length: end - start + 1,
+            })
+        }
+        fn receive_range(child: &mut Self::Child, limit: u64) -> (Vec<u8>, std::io::Result<usize>) {
+            let mode = Self::event(json!(["read", limit]));
+            let count = match mode {
+                2 => child.length - 1,
+                3 => child.length + 1,
+                _ => child.length,
+            };
+            let bytes = vec![7; count as usize];
+            let result = if mode == 4 || mode == 5 {
+                Err(std::io::Error::other("read"))
+            } else {
+                Ok(bytes.len())
+            };
+            (bytes, result)
+        }
+        fn wait_range(_: Self::Child) -> std::io::Result<bool> {
+            match Self::event(json!("wait")) {
+                5 => Err(std::io::Error::other("wait")),
+                6 => Ok(false),
+                _ => Ok(true),
+            }
+        }
+        fn range_success(status: &bool) -> bool {
+            Self::event(json!("status"));
+            *status
+        }
+        fn invalid_range() -> std::io::Error {
+            std::io::Error::other("invalid compiler checkpoint range")
+        }
+        fn copy_buffer(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            std::io::Read::read(&mut self.0, buf)
+        }
+        fn range_buffer(bytes: Vec<u8>) -> Self {
+            Self(std::io::Cursor::new(bytes))
+        }
+    }
+
+    #[test]
+    fn worker_archive_checkpoint_range_window_and_cap() {
+        for (size, offset, next, length) in [
+            (7, 6, 32768, 1),
+            (70_000, 0, 32768, 32768),
+            (u64::MAX, u64::MAX - 3, 32768, 3),
+        ] {
+            let request = checkpoint_range_request(size, offset, next);
+            assert_eq!(
+                (request.start, request.end, request.length),
+                (offset, offset + length - 1, length)
+            );
+        }
+        assert_eq!(grow_checkpoint_range(32768), 65536);
+        assert_eq!(grow_checkpoint_range(600_000), 1024 * 1024);
+        assert_eq!(grow_checkpoint_range(1024 * 1024), 1024 * 1024);
+    }
+
+    #[test]
+    fn worker_archive_checkpoint_range_wait_first_error() -> Result<()> {
+        let request = checkpoint_range_request(8, 3, 10);
+        let expected = [
+            json!(["spawn", 9, 3, 7]),
+            json!(["read", 6]),
+            json!("wait"),
+            json!("status"),
+        ];
+        for (mode, count, error) in [
+            (0, 4, None),
+            (1, 1, Some("spawn")),
+            (2, 3, Some("invalid compiler checkpoint range")),
+            (3, 3, Some("invalid compiler checkpoint range")),
+            (4, 3, Some("read")),
+            (5, 3, Some("wait")),
+            (6, 4, Some("invalid compiler checkpoint range")),
+        ] {
+            CHECKPOINT_RANGE_TEST.replace((mode, Vec::new()));
+            let out = fetch_checkpoint_range::<CheckpointRangeProbe>(9, &request);
+            match error {
+                Some(e) => assert_eq!(out.unwrap_err().to_string(), e),
+                None => assert_eq!(out?, vec![7; 5]),
+            }
+            assert_eq!(CHECKPOINT_RANGE_TEST.take().1, &expected[..count]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_checkpoint_range_buffer_before_network() -> Result<()> {
+        CHECKPOINT_RANGE_TEST.replace((0, Vec::new()));
+        let mut reader = CheckpointRangeReader {
+            id: 123,
+            size: 8,
+            offset: 3,
+            next: 3,
+            bytes: CheckpointRangeProbe(std::io::Cursor::new(vec![1, 2, 3])),
+        };
+        assert_eq!(read_checkpoint_range(&mut reader, &mut [])?, 0);
+        let mut buf = [99; 2];
+        assert_eq!(read_checkpoint_range(&mut reader, &mut buf)?, 2);
+        assert_eq!(buf, [1, 2]);
+        assert_eq!(read_checkpoint_range(&mut reader, &mut buf)?, 1);
+        assert_eq!(buf, [3, 2]);
+        assert_eq!(CHECKPOINT_RANGE_TEST.take().1, Vec::<Value>::new());
+        assert_eq!(read_checkpoint_range(&mut reader, &mut buf)?, 2);
+        assert_eq!((reader.offset, reader.next, buf), (6, 6, [7, 7]));
+        assert_eq!(read_checkpoint_range(&mut reader, &mut buf)?, 1);
+        assert_eq!(read_checkpoint_range(&mut reader, &mut buf)?, 2);
+        assert_eq!((reader.offset, reader.next, buf), (8, 12, [7, 7]));
+        assert_eq!(read_checkpoint_range(&mut reader, &mut buf)?, 0);
+        assert_eq!(
+            CHECKPOINT_RANGE_TEST.take().1,
+            [
+                json!(["spawn", 123, 3, 5]),
+                json!(["read", 4]),
+                json!("wait"),
+                json!("status"),
+                json!(["spawn", 123, 6, 7]),
+                json!(["read", 3]),
+                json!("wait"),
+                json!("status"),
+            ]
+        );
+        Ok(())
     }
 
     const BOUND_CACHE: bool = option_env!("LEAN_CACHE_REPOSITORY").is_some();
