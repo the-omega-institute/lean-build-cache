@@ -17096,6 +17096,1121 @@ fn recover_report_files<V: ManifestValue, I: ReportRecovery<V>>(
     Ok(installed)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn report_choice<'a,V:PackedValue>(
+    index:&'a V,current:&V,name:PathText,mixed:bool,direct:bool,installed:Set<PathText>,
+)->RestoreResult<V,Option<(&'a str,bool)>>{
+    match (index.at("targets"@).item(name),current.at("key"@).as_name()){
+        (Some(row),Some(key)) if key@.len()>0=>{
+            let prior=row.at("key"@).as_name();
+            let exact=prior matches Some(old) && old@==key@;
+            if mixed && (row.item("report_inputs"@).is_none() || !exact || installed.contains(name)){
+                Ok(None)
+            }else if prior.is_none(){
+                Err(V::diagnostic("invalid key"@))
+            }else if exact || (direct && (index.at("kind"@).as_name() matches Some(k) && k@=="report"@)){
+                match row.at("shard"@).as_name(){
+                    Some(group)=>Ok(Some((group,!exact))),
+                    None=>Err(V::diagnostic("invalid shard"@)),
+                }
+            }else{Ok(None)}
+        },
+        _=>Ok(None),
+    }
+}
+}
+
+// A mixed target with no matching key is skipped before the strict field read.
+// Only separate reports can project a different key through the direct driver.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r==report_choice(index,current,name@,mixed,direct,installed.deep_view()),
+))]
+fn choose_report_target<'a, V: PackedValue>(
+    index: &'a V, current: &V, name: &str, mixed: bool, direct: bool, installed: &MemberNames,
+) -> RestoreResult<V, Option<(&'a str, bool)>> {
+    let Some(row) = index.get_field("targets").pack_module(name) else { return Ok(None) };
+    let Some(key) = current.text_field("key") else { return Ok(None) };
+    if key.is_empty() {
+        return Ok(None);
+    }
+    let prior = row.text_field("key");
+    if mixed && !combined_report(
+        mixed, row.has_field("report_inputs"), matches!(prior, Some(s) if s == key),
+        V::present(installed, name),
+    ) {
+        return Ok(None);
+    }
+    let Some(old) = prior else { return Err(V::problem("invalid key")) };
+    let equal = key == old;
+    let separate = matches!(index.text_field("kind"), Some(s) if s == "report");
+    if !report_selected(equal, direct, separate) {
+        return Ok(None);
+    }
+    let Some(group) = row.text_field("shard") else { return Err(V::problem("invalid shard")) };
+    Ok(Some((group, !equal)))
+}
+
+type ReportBatches<'a> = std::collections::BTreeMap<&'a str, BuildRoots<'a>>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+proof fn projected_name(names:Set<&str>,key:&str)
+    ensures names.insert(key).map(|s:&str|s@)==names.map(|s:&str|s@).insert(key@),
+{
+    let after=names.insert(key).map(|s:&str|s@);
+    assert forall|v:PathText| #[trigger] after.contains(v)
+        == names.map(|s:&str|s@).insert(key@).contains(v) by {
+        if names.insert(key).map(|s:&str|s@).contains(v) {
+            let s=choose|s:&str| names.insert(key).contains(s) && s@==v;
+            if s!=key {assert(names.contains(s));}
+        }else if v!=key@ && names.map(|s:&str|s@).contains(v){
+            let s=choose|s:&str| names.contains(s) && s@==v;
+            assert(names.insert(key).contains(s));
+        }else{assert(names.insert(key).contains(key));}
+    }
+    assert(names.insert(key).map(|s:&str|s@) =~= names.map(|s:&str|s@).insert(key@));
+}
+
+type ReportSets = Map<PathText,Set<PathText>>;
+spec fn add_report_name(groups:ReportSets,group:PathText,name:PathText)->ReportSets{
+    let before=if groups.contains_key(group){groups[group]}else{Set::empty()};
+    groups.insert(group,before.insert(name))
+}
+trait ReportTarget<'a>:PackedValue+Selection<'a>{
+    fn add_report(groups:&mut ReportBatches<'a>,group:&'a str,name:&'a str)
+        ensures final(groups).deep_view()==add_report_name(old(groups).deep_view(),group@,name@);
+}
+
+spec fn planned_reports<'a,V:ReportTarget<'a>>(
+    index:&'a V,mixed:bool,direct:bool,installed:Set<PathText>,rows:ManifestRows<'a,V>,
+    groups:ReportSets,candidates:Set<PathText>,
+)->RestoreResult<V,(ReportSets,Set<PathText>)> decreases rows.len(){
+    if rows.len()==0 {Ok((groups,candidates))}
+    else{
+        let (name,current)=rows[0];
+        match report_choice(index,current,name@,mixed,direct,installed){
+            Err(e)=>Err(e),
+            Ok(None)=>planned_reports(index,mixed,direct,installed,rows.drop_first(),groups,candidates),
+            Ok(Some((group,project)))=>planned_reports(index,mixed,direct,installed,rows.drop_first(),
+                add_report_name(groups,group@,name@),if project{candidates.insert(name@)}else{candidates}),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReportTarget<'a>: PackedValue + Selection<'a> {
+    fn add_report(groups: &mut ReportBatches<'a>, group: &'a str, name: &'a str);
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    planned_reports(index,mixed,match driver {None=>true,Some(d)=>d@=="direct"@},installed.deep_view(),
+        V::unread(&rows),Map::empty(),Set::empty())==match r{
+            Err(e)=>Err(e),Ok((groups,candidates))=>Ok((groups.deep_view(),candidates@.map(|s:&str|s@))),
+        },
+))]
+fn group_reports<'a, V: ReportTarget<'a>>(
+    index: &'a V, mixed: bool, driver: Option<&str>, installed: &MemberNames, rows: V::Cursor,
+) -> RestoreResult<V, (ReportBatches<'a>, BuildRoots<'a>)> {
+    let mut rest = rows;
+    let direct = match driver { None => true, Some(value) => value == "direct" };
+    let mut groups = ReportBatches::new();
+    let mut candidates = BuildRoots::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(groups);
+        assert(groups.deep_view().dom()==Set::<PathText>::empty());
+        assert(groups.deep_view()==Map::empty());
+        assert(candidates@.map(|s:&str|s@)==Set::<PathText>::empty());
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant direct==(match driver {None=>true,Some(d)=>d@=="direct"@}),
+            planned_reports(index,mixed,direct,installed.deep_view(),V::unread(&rows),Map::empty(),Set::empty())
+            ==planned_reports(index,mixed,direct,installed.deep_view(),V::unread(&rest),groups.deep_view(),candidates@.map(|s:&str|s@)),
+        decreases V::unread(&rest).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(planned_reports,2); }
+        let Some((name,current)) = V::next_selected(&mut rest) else { return Ok((groups,candidates)) };
+        let Some((group, project)) = choose_report_target(index, current, name, mixed, direct, installed)?
+        else { continue };
+        V::add_report(&mut groups, group, name);
+        if project {
+            let key = name.as_str();
+            #[cfg(verus_keep_ghost)]
+            proof! { projected_name(candidates@,key); }
+            V::insert_root(&mut candidates, key);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReportWire<V:ReleaseRow>:Sized{
+    spec fn sent(self,op:PathText,args:V)->(Self,RestoreResult<V,()>);
+    spec fn flushed(self)->(Self,RestoreResult<V,()>);
+    spec fn received(self)->(Self,RestoreResult<V,String>);
+    spec fn parsed(line:PathText)->RestoreResult<V,V>;
+    fn send_request(&mut self,op:&str,args:V)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).sent(op@,args);
+    fn flush_request(&mut self)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).flushed();
+    fn receive_line(&mut self)->(r:RestoreResult<V,String>)
+        ensures (*final(self),r)==old(self).received();
+    fn parse_line(line:&str)->(r:RestoreResult<V,V>) ensures r==Self::parsed(line@);
+}
+
+spec fn checked_reply<V:ReleaseRow>(op:PathText,reply:RestoreResult<V,V>)->RestoreResult<V,V>{
+    match reply{
+        Err(e)=>Err(e),
+        Ok(v)=>if v.shape()==JsonShape::Null || v.item("error"@).is_some(){
+            Err(V::diagnostic("report check failed: "@+op))
+        }else{Ok(v)},
+    }
+}
+
+spec fn report_exchange<V:ReleaseRow,I:ReportWire<V>>(
+    io:I,op:PathText,args:V,
+)->(I,RestoreResult<V,V>){
+    match io.sent(op,args){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(()))=>match a.flushed(){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(()))=>match b.received(){
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(line))=>(c,checked_reply::<V>(op,I::parsed(line@))),
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReportWire<V: ReleaseRow> {
+    fn send_request(&mut self, op: &str, args: V) -> RestoreResult<V, ()>;
+    fn flush_request(&mut self) -> RestoreResult<V, ()>;
+    fn receive_line(&mut self) -> RestoreResult<V, String>;
+    fn parse_line(line: &str) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==report_exchange(*old(io),op@,args),
+))]
+fn check_report_reply<'a, V: ArchiveRow<'a>, I: ReportWire<V>>(
+    io: &mut I, op: &str, args: V,
+) -> RestoreResult<V, V> {
+    io.send_request(op, args)?;
+    io.flush_request()?;
+    let line = io.receive_line()?;
+    let result = I::parse_line(line.as_str())?;
+    if matches!(result.json_shape(), JsonShape::Null) || result.has_field("error") {
+        return Err(V::named_error("report check failed: ", op));
+    }
+    Ok(result)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReportExit<V:ReleaseRow>:Sized{
+    type Status;
+    spec fn waited(self)->(Self,RestoreResult<V,Self::Status>);
+    spec fn exited(status:&Self::Status)->bool;
+    fn wait_for_reports(&mut self)->(s:RestoreResult<V,Self::Status>)
+        ensures (*final(self),s)==old(self).waited();
+    fn success(status:&Self::Status)->(ok:bool) ensures ok==Self::exited(status);
+}
+
+spec fn report_outcome<V:ReleaseRow,C:ReportExit<V>>(
+    child:C,work:RestoreResult<V,()>,
+)->(C,RestoreResult<V,()>){
+    match child.waited(){
+        (c,Err(e))=>(c,Err(e)),
+        (c,Ok(s))=>(c,match work{
+            Err(e)=>Err(e),
+            Ok(())=>if C::exited(&s){Ok(())}else{
+                Err(V::diagnostic("report checks exited unsuccessfully"@))
+            },
+        }),
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReportExit<V: ReleaseRow> {
+    type Status;
+    fn wait_for_reports(&mut self) -> RestoreResult<V, Self::Status>;
+    fn success(status: &Self::Status) -> bool;
+}
+
+// Always join after closing the pipes. A wait error takes precedence over
+// work errors, while an unsuccessful exit is considered only after success.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(child),r)==report_outcome::<V,C>(*old(child),work),
+))]
+fn finish_report_checks<V: ReleaseRow, C: ReportExit<V>>(
+    child: &mut C, work: RestoreResult<V, ()>,
+) -> RestoreResult<V, ()> {
+    let status = child.wait_for_reports()?;
+    work?;
+    if !C::success(&status) {
+        return Err(V::problem("report checks exited unsuccessfully"));
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn requested_report_keys<'a,V:ReportValue+Selection<'a>>(
+    row:&'a V,exact:&BuildRoots,missing:PathText,different:PathText,
+)->RestoreResult<V,()>{
+    match row.selected_rows(){
+        None=>Err(V::diagnostic(missing)),
+        Some(rows)=>if matching_names(V::ordered(exact@),rows){Ok(())}else{Err(V::diagnostic(different))},
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r==requested_report_keys(row,exact,missing@,different@),
+))]
+fn check_report_keys<'a, V: ReportValue + Selection<'a>>(
+    row: &'a V, exact: &BuildRoots<'_>, missing: &'static str, different: &'static str,
+) -> RestoreResult<V, ()> {
+    let Some(mut rows) = row.selected_entries() else { return Err(V::problem(missing)) };
+    let mut names = V::report_names(exact);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant row.selected_rows().is_some(),
+            matching_names(V::ordered(exact@),row.selected_rows().unwrap())
+                ==matching_names(V::left_names(&names),V::unread(&rows)),
+        decreases V::left_names(&names).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(matching_names,2); }
+        match (V::next_selected(&mut rows), V::next_name(&mut names)) {
+            (None, None) => return Ok(()),
+            (Some((name, _)), Some(expected)) if name.as_str() == expected => (),
+            _ => return Err(V::problem(different)),
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn installed_report_names<V:ReportValue>(
+    exact:Set<PathText>,seen:Set<PathText>,left:Seq<String>,
+)->(Set<PathText>,RestoreResult<V,()>) decreases left.len(){
+    if left.len()==0{(seen,Ok(()))}
+    else if !exact.contains(left[0]@) || seen.contains(left[0]@){
+        (seen,Err(V::diagnostic("unexpected installed report"@)))
+    }else{installed_report_names::<V>(exact,seen.insert(left[0]@),left.drop_first())}
+}
+}
+
+// Keep the names already returned by the driver when a later item is invalid.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (final(installed).deep_view(),r)==installed_report_names::<V>(
+        exact.outputs(),old(installed).deep_view(),restored@),
+))]
+fn record_report_names<V: ReportValue, S: OutputPaths>(
+    exact: &S, installed: &mut MemberNames, restored: Vec<String>,
+) -> RestoreResult<V, ()> {
+    let mut it = restored.into_iter();
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant installed_report_names::<V>(exact.outputs(),old(installed).deep_view(),restored@)
+            ==installed_report_names::<V>(exact.outputs(),installed.deep_view(),it.remaining()),
+        decreases it.remaining().len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(installed_report_names,2); }
+        let Some(name) = it.next() else { return Ok(()) };
+        if !exact.has_output(&name) || !V::remember(installed, name) {
+            return Err(V::problem("unexpected installed report"));
+        }
+    }
+}
+
+struct ReportDirs<'a, P> {
+    root: &'a P,
+    stage: &'a P,
+    dest: &'a P,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReportDriver<V:ReleaseRow>:ReportWire<V>{
+    type Path;
+    spec fn origins(d:&ReportDirs<Self::Path>,name:PathText,source:&V,utility:&V)->V;
+    spec fn traces(d:&ReportDirs<Self::Path>,exact:Set<&str>,flag:bool)->V;
+    spec fn triple(value:V)->RestoreResult<V,[V;3]>;
+    spec fn stream(d:&ReportDirs<Self::Path>,hashes:V,local:V,invalid:V)->V;
+    spec fn installation(d:&ReportDirs<Self::Path>,files:&V,bad:V)->V;
+    spec fn restored(value:V)->RestoreResult<V,Vec<String>>;
+    spec fn evidence(d:&ReportDirs<Self::Path>,staged:Set<&str>,proofs:&V)->V;
+    spec fn confirmed(self,head:PathText)->(Self,RestoreResult<V,()>);
+
+    fn source_args(d:&ReportDirs<Self::Path>,name:&str,source:&V,utility:&V)->(v:V)
+        ensures v==Self::origins(d,name@,source,utility);
+    fn trace_args(d:&ReportDirs<Self::Path>,exact:&BuildRoots,flag:bool)->(v:V)
+        ensures v==Self::traces(d,exact@,flag);
+    fn findings(value:V)->(r:RestoreResult<V,[V;3]>) ensures r==Self::triple(value);
+    fn stream_args(d:&ReportDirs<Self::Path>,hashes:V,local:V,invalid:V)->(v:V)
+        ensures v==Self::stream(d,hashes,local,invalid);
+    fn install_args(d:&ReportDirs<Self::Path>,files:&V,bad:V)->(v:V)
+        ensures v==Self::installation(d,files,bad);
+    fn report_list(value:V)->(r:RestoreResult<V,Vec<String>>) ensures r==Self::restored(value);
+    fn projection_args(d:&ReportDirs<Self::Path>,staged:&BuildRoots,proofs:&V)->(v:V)
+        ensures v==Self::evidence(d,staged@,proofs);
+    fn recheck(&mut self,head:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).confirmed(head@);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReportDriver<V: ReleaseRow>: ReportWire<V> {
+    type Path;
+    fn source_args(d: &ReportDirs<Self::Path>, name: &str, source: &V, utility: &V) -> V;
+    fn trace_args(d: &ReportDirs<Self::Path>, exact: &BuildRoots<'_>, flag: bool) -> V;
+    fn findings(value: V) -> RestoreResult<V, [V; 3]>;
+    fn stream_args(d: &ReportDirs<Self::Path>, hashes: V, local: V, invalid: V) -> V;
+    fn install_args(d: &ReportDirs<Self::Path>, files: &V, bad: V) -> V;
+    fn report_list(value: V) -> RestoreResult<V, Vec<String>>;
+    fn projection_args(d: &ReportDirs<Self::Path>, staged: &BuildRoots<'_>, proofs: &V) -> V;
+    fn recheck(&mut self, head: &str) -> RestoreResult<V, ()>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn checked_sources<V:ReleaseRow,I:ReportDriver<V>>(
+    io:I,paths:&ReportDirs<I::Path>,checkout:&V,names:Seq<&str>,
+)->(I,RestoreResult<V,()>) decreases names.len(){
+    if names.len()==0{(io,Ok(()))}
+    else{
+        let module=checkout.at("modules"@).at(names[0]@);
+        let args=I::origins(paths,names[0]@,module.at("source"@),module.at("report_utility"@));
+        match report_exchange(io,"report-source"@,args){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(answer))=>if answer.shape()==JsonShape::Bool(true){
+                checked_sources(a,paths,checkout,names.drop_first())
+            }else{(a,Err(V::diagnostic("report source differs from checkout"@)))},
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==checked_sources(*old(io),paths,checkout,V::ordered(exact@)),
+))]
+fn check_report_sources<'a, V: ReportValue + ArchiveRow<'a>, I: ReportDriver<V>>(
+    io: &mut I, paths: &ReportDirs<I::Path>, checkout: &V, exact: &BuildRoots<'_>,
+) -> RestoreResult<V, ()> {
+    let mut names = V::report_names(exact);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant checked_sources(*old(io),paths,checkout,V::ordered(exact@))
+            ==checked_sources(*io,paths,checkout,V::left_names(&names)),
+        decreases V::left_names(&names).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(checked_sources,2); }
+        let Some(name) = V::next_name(&mut names) else { return Ok(()) };
+        let module = checkout.get_field("modules").get_field(name);
+        let args = I::source_args(paths, name, module.get_field("source"), module.get_field("report_utility"));
+        let answer = check_report_reply(io, "report-source", args)?;
+        if !matches!(answer.json_shape(), JsonShape::Bool(true)) {
+            return Err(V::problem("report source differs from checkout"));
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn report_installation<V:ReleaseRow,I:ReportDriver<V>>(
+    io:I,paths:&ReportDirs<I::Path>,head:PathText,files:&V,bad:V,
+)->(I,RestoreResult<V,Vec<String>>){
+    if bad.list().is_none(){(io,Err(V::diagnostic("invalid report trace findings"@)))}
+    else{match io.confirmed(head){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(()))=>match report_exchange(a,"report-install"@,I::installation(paths,files,bad)){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(value))=>(b,I::restored(value)),
+        }
+    }}
+}
+
+spec fn report_stream<V:ReportValue+for<'b> ArchiveRow<'b>,I:ReportDriver<V>>(
+    io:I,paths:&ReportDirs<I::Path>,head:PathText,checkout:&V,files:&V,exact:&BuildRoots,parts:[V;3],
+)->(I,RestoreResult<V,Vec<String>>){
+    match requested_report_keys(&parts[0],exact,"missing report hashes"@,"incomplete report trace plan"@){
+        Err(e)=>(io,Err(e)),
+        Ok(())=>match checked_sources(io,paths,checkout,V::ordered(exact@)){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(()))=>match report_exchange(a,"report-hash-stream"@,I::stream(paths,parts[0],parts[1],parts[2])){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(bad))=>report_installation(b,paths,head,files,bad),
+            }
+        }
+    }
+}
+
+spec fn exact_installation<V:ReportValue+for<'b> ArchiveRow<'b>,I:ReportDriver<V>>(
+    io:I,paths:&ReportDirs<I::Path>,head:PathText,checkout:&V,files:&V,exact:&BuildRoots,
+)->(I,RestoreResult<V,Vec<String>>){
+    match report_exchange(io,"report-traces"@,I::traces(paths,exact@,false)){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(reply))=>match I::triple(reply){
+            Err(e)=>(a,Err(e)),
+            Ok(parts)=>report_stream(a,paths,head,checkout,files,exact,parts),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==exact_installation(*old(io),paths,head@,checkout,files,exact),
+))]
+fn install_exact_reports<V: ReportValue + for<'b> ArchiveRow<'b>, I: ReportDriver<V>>(
+    io: &mut I, paths: &ReportDirs<I::Path>, head: &str, checkout: &V, files: &V, exact: &BuildRoots<'_>,
+) -> RestoreResult<V, Vec<String>> {
+    let traces = check_report_reply(io, "report-traces", I::trace_args(paths, exact, false))?;
+    let [hashes, local, invalid] = I::findings(traces)?;
+    check_report_keys(&hashes, exact, "missing report hashes", "incomplete report trace plan")?;
+    check_report_sources(io, paths, checkout, exact)?;
+    let args = I::stream_args(paths, hashes, local, invalid);
+    let bad = check_report_reply(io, "report-hash-stream", args)?;
+    if bad.array().is_none() {
+        return Err(V::problem("invalid report trace findings"));
+    }
+    io.recheck(head)?;
+    let response = check_report_reply(io, "report-install", I::install_args(paths, files, bad))?;
+    I::report_list(response)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn projection_status<V:ReportValue+for<'b> ArchiveRow<'b>,I:ReportDriver<V>>(
+    io:I,paths:&ReportDirs<I::Path>,head:PathText,proofs:&V,staged:&BuildRoots,
+)->(I,RestoreResult<V,()>){
+    match proofs.selected_rows(){
+        None=>(io,Err(V::diagnostic("missing report proofs"@))),
+        Some(rows)=>if staged@.len()==0 && rows.len()==0{(io,Ok(()))}
+            else{match io.confirmed(head){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(()))=>match report_exchange(a,"report-projections"@,I::evidence(paths,staged@,proofs)){
+                    (b,Err(e))=>(b,Err(e)),
+                    (b,Ok(answer))=>if answer.shape()==JsonShape::Bool(true){(b,Ok(()))}
+                        else{(b,Err(V::diagnostic("cannot stage report evidence"@)))},
+                }
+            }}
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==projection_status(*old(io),paths,head@,proofs,staged),
+))]
+fn project_reports<V: ReportValue + for<'b> ArchiveRow<'b>, I: ReportDriver<V>>(
+    io: &mut I, paths: &ReportDirs<I::Path>, head: &str, proofs: &V, staged: &BuildRoots<'_>,
+) -> RestoreResult<V, ()> {
+    let Some(mut entries) = proofs.selected_entries() else {
+        return Err(V::problem("missing report proofs"));
+    };
+    if !staged.is_empty() || V::next_selected(&mut entries).is_some() {
+        io.recheck(head)?;
+        let response = check_report_reply(io, "report-projections", I::projection_args(paths, staged, proofs))?;
+        if !matches!(response.json_shape(), JsonShape::Bool(true)) {
+            return Err(V::problem("cannot stage report evidence"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type AppliedReports<V,I> = (I,Set<PathText>,RestoreResult<V,()>);
+spec fn before_projections<'a,V:ReportValue+for<'b> ArchiveRow<'b>,I:ReportDriver<V>>(
+    io:I,paths:&ReportDirs<I::Path>,head:PathText,checkout:&V,files:&V,exact:&BuildRoots<'a>,seen:Set<PathText>,
+)->AppliedReports<V,I> where BuildRoots<'a>: OutputPaths {
+    match requested_report_keys(files,exact,"missing report files"@,"report selection differs from request"@){
+        Err(e)=>(io,seen,Err(e)),
+        Ok(())=>if exact@.len()==0{(io,seen,Ok(()))}
+            else{match exact_installation(io,paths,head,checkout,files,exact){
+                (a,Err(e))=>(a,seen,Err(e)),
+                (a,Ok(names))=>{
+                    let (next,r)=installed_report_names::<V>(exact.outputs(),seen,names@);
+                    (a,next,r)
+                }
+            }}
+    }
+}
+
+spec fn installed_group<'a,V:ReportValue+for<'b> ArchiveRow<'b>,I:ReportDriver<V>>(
+    io:I,paths:&ReportDirs<I::Path>,head:PathText,checkout:&V,result:&V,
+    exact:&BuildRoots<'a>,staged:&BuildRoots<'a>,seen:Set<PathText>,
+)->AppliedReports<V,I> where BuildRoots<'a>: OutputPaths {
+    match before_projections(io,paths,head,checkout,result.at("members"@),exact,seen){
+        (a,next,Err(e))=>(a,next,Err(e)),
+        (a,next,Ok(()))=>{
+            let (b,r)=projection_status(a,paths,head,result.at("proofs"@),staged);
+            (b,next,r)
+        }
+    }
+}
+}
+
+// The driver may already have installed exact matches when projection fails.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),final(installed).deep_view(),r)==installed_group(
+        *old(io),paths,head@,checkout,result,exact,staged,old(installed).deep_view()),
+))]
+fn apply_report_group<'a, V: ReportValue + for<'b> ArchiveRow<'b>, I: ReportDriver<V>>(
+    io: &mut I, paths: &ReportDirs<I::Path>, head: &str, checkout: &V,
+    result: &V, exact: &BuildRoots<'a>, staged: &BuildRoots<'a>, installed: &mut MemberNames,
+) -> RestoreResult<V, ()>
+where
+    BuildRoots<'a>: OutputPaths,
+{
+    let files = result.get_field("members");
+    check_report_keys(files, exact, "missing report files", "report selection differs from request")?;
+    if !exact.is_empty() {
+        let names = install_exact_reports(io, paths, head, checkout, files, exact)?;
+        record_report_names::<V, _>(exact, installed, names)?;
+    }
+    project_reports(io, paths, head, result.get_field("proofs"), staged)
+}
+
+struct ReportDownload<P, S> {
+    _scratch: S,
+    archive: P,
+    stage: P,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReportStore<V:ReleaseRow>:Sized{
+    type Path;
+    type Scratch;
+    spec fn lake_dir(self,lake:&Self::Path)->(Self,RestoreResult<V,bool>);
+    spec fn private_dir(self,lake:&Self::Path,label:PathText)->(Self,RestoreResult<V,Self::Scratch>);
+    spec fn part_path(s:&Self::Scratch,leaf:PathText)->Self::Path;
+    spec fn allocated(self,s:&Self::Scratch,size:u64)->(Self,RestoreResult<V,()>);
+    spec fn downloaded(self,row:&V,path:&Self::Path,report:bool)->(Self,RestoreResult<V,()>);
+    spec fn verified(self,path:&Self::Path,size:u64,digest:PathText)->(Self,RestoreResult<V,bool>);
+    spec fn request(path:&Self::Path,size:u64,digest:PathText,fp:&V,members:&V,names:Set<&str>,stage:&Self::Path)->V;
+    spec fn projection(request:V,names:Set<&str>)->V;
+    spec fn inspected(self,head:PathText,group:PathText,row:&V,path:&Self::Path,names:Set<&str>,stage:&Self::Path)
+        ->(Self,RestoreResult<V,V>);
+    spec fn split<'a>(names:Set<&'a str>,candidates:Set<PathText>)->(BuildRoots<'a>,BuildRoots<'a>);
+
+    fn directory(&mut self,lake:&Self::Path)->(r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==old(self).lake_dir(lake);
+    fn create_scratch(&mut self,lake:&Self::Path,label:&str)->(r:RestoreResult<V,Self::Scratch>)
+        ensures (*final(self),r)==old(self).private_dir(lake,label@);
+    fn file(s:&Self::Scratch,leaf:&str)->(p:Self::Path) ensures p==Self::part_path(s,leaf@);
+    fn reserve(&mut self,s:&Self::Scratch,size:u64)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).allocated(s,size);
+    fn fetch(&mut self,row:&V,path:&Self::Path,report:bool)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).downloaded(row,path,report);
+    fn verify(&mut self,path:&Self::Path,size:u64,digest:&str)->(r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==old(self).verified(path,size,digest@);
+    fn shard_request(path:&Self::Path,size:u64,digest:&str,fp:&V,members:&V,names:&BuildRoots,stage:&Self::Path)->(r:V)
+        ensures r==Self::request(path,size,digest@,fp,members,names@,stage);
+    fn staged_request(request:V,names:&BuildRoots)->(r:V)
+        ensures r==Self::projection(request,names@);
+    fn inspect_mixed(&mut self,head:&str,group:&str,row:&V,path:&Self::Path,names:&BuildRoots,stage:&Self::Path)
+        ->(r:RestoreResult<V,V>) ensures (*final(self),r)==old(self).inspected(head@,group@,row,path,names@,stage);
+    fn partition<'a>(names:&BuildRoots<'a>,candidates:&BuildRoots<'a>)->(r:(BuildRoots<'a>,BuildRoots<'a>))
+        ensures r==Self::split(names@,candidates@.map(|s:&str|s@)),
+            r.0.deep_view()==names.deep_view().intersect(candidates.deep_view()),
+            r.1.deep_view()==names.deep_view().difference(candidates.deep_view());
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReportStore<V: ReleaseRow> {
+    type Path;
+    type Scratch;
+    fn directory(&mut self, lake: &Self::Path) -> RestoreResult<V, bool>;
+    fn create_scratch(&mut self, lake: &Self::Path, label: &str) -> RestoreResult<V, Self::Scratch>;
+    fn file(s: &Self::Scratch, leaf: &str) -> Self::Path;
+    fn reserve(&mut self, s: &Self::Scratch, size: u64) -> RestoreResult<V, ()>;
+    fn fetch(&mut self, row: &V, path: &Self::Path, report: bool) -> RestoreResult<V, ()>;
+    fn verify(&mut self, path: &Self::Path, size: u64, digest: &str) -> RestoreResult<V, bool>;
+    fn shard_request(path: &Self::Path, size: u64, digest: &str, fp: &V, members: &V,
+        names: &BuildRoots<'_>, stage: &Self::Path) -> V;
+    fn staged_request(request: V, names: &BuildRoots<'_>) -> V;
+    fn inspect_mixed(&mut self, head: &str, group: &str, row: &V, path: &Self::Path,
+        names: &BuildRoots<'_>, stage: &Self::Path) -> RestoreResult<V, V>;
+    fn partition<'a>(names: &BuildRoots<'a>, candidates: &BuildRoots<'a>) -> (BuildRoots<'a>, BuildRoots<'a>);
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn report_download<V:ReleaseRow,S:ReportStore<V>>(
+    io:S,lake:&S::Path,row:&V,mixed:bool,size:u64,digest:&str,
+)->(S,RestoreResult<V,ReportDownload<S::Path,S::Scratch>>){
+    let invalid=V::diagnostic("invalid report download"@);
+    if size==0 || !archive_hex(digest){(io,Err(invalid))}
+    else{match io.lake_dir(lake){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(false))=>(a,Err(invalid)),
+        (a,Ok(true))=>match a.private_dir(lake,"published-reports"@){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(s))=>{
+                let archive=S::part_path(&s,"report"@);
+                let stage=S::part_path(&s,"verified"@);
+                match b.allocated(&s,size){
+                    (c,Err(e))=>(c,Err(e)),
+                    (c,Ok(()))=>match c.downloaded(row,&archive,!mixed){
+                        (d,Err(e))=>(d,Err(e)),
+                        (d,Ok(()))=>match d.verified(&archive,size,digest@){
+                            (f,Err(e))=>(f,Err(e)),
+                            (f,Ok(false))=>(f,Err(V::diagnostic("report archive digest mismatch"@))),
+                            (f,Ok(true))=>(f,Ok(ReportDownload{_scratch:s,archive,stage})),
+                        }
+                    }
+                }
+            }
+        }
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==report_download(*old(io),lake,row,mixed,size,digest),
+))]
+fn download_report<V: ReleaseRow, S: ReportStore<V>>(
+    io: &mut S, lake: &S::Path, row: &V, mixed: bool, size: u64, digest: &str,
+) -> RestoreResult<V, ReportDownload<S::Path, S::Scratch>> {
+    if !receipt_metadata(true, size, digest.as_bytes()) || !io.directory(lake)? {
+        return Err(V::problem("invalid report download"));
+    }
+    let scratch = io.create_scratch(lake, "published-reports")?;
+    let archive = S::file(&scratch, "report");
+    let stage = S::file(&scratch, "verified");
+    io.reserve(&scratch, size)?;
+    io.fetch(row, &archive, !mixed)?;
+    if !io.verify(&archive, size, digest)? {
+        return Err(V::problem("report archive digest mismatch"));
+    }
+    Ok(ReportDownload { _scratch: scratch, archive, stage })
+}
+
+struct ReportLocation<P> {
+    root: P,
+    lake: P,
+    dest: P,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn report_inspection<V:ReleaseRow,S:ReportStore<V>,I:ReportDriver<V,Path=S::Path>>(
+    store:S,io:I,head:PathText,group:PathText,row:&V,mixed:bool,archive:&S::Path,stage:&S::Path,
+    size:u64,digest:PathText,names:Set<&str>,staged:Set<&str>,exact:Set<&str>,
+)->(S,I,RestoreResult<V,V>){
+    if mixed {
+        let (next,r)=store.inspected(head,group,row,archive,exact,stage);
+        (next,io,r)
+    }else{
+        let request=S::request(archive,size,digest,row.at("fingerprint"@),row.at("members"@),names,stage);
+        let (next,r)=if staged.len()==0{
+            report_exchange(io,"report-shard"@,request)
+        }else{
+            report_exchange(io,"report-projection-shard"@,S::projection(request,staged))
+        };
+        (store,next,r)
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(store),*final(io),r)==report_inspection(*old(store),*old(io),head@,group@,row,mixed,
+        &download.archive,&download.stage,size,digest@,names@,staged@,exact@),
+))]
+fn inspect_report_shard<'a, V: ArchiveRow<'a>, S: ReportStore<V>, I: ReportDriver<V, Path = S::Path>>(
+    store: &mut S, io: &mut I, head: &str, group: &str, row: &V, mixed: bool,
+    download: &ReportDownload<S::Path, S::Scratch>, size: u64, digest: &str,
+    names: &BuildRoots<'_>, staged: &BuildRoots<'_>, exact: &BuildRoots<'_>,
+) -> RestoreResult<V, V> {
+    let request = S::shard_request(
+        &download.archive, size, digest, row.get_field("fingerprint"), row.get_field("members"),
+        names, &download.stage,
+    );
+    if mixed {
+        store.inspect_mixed(head, group, row, &download.archive, exact, &download.stage)
+    } else if staged.is_empty() {
+        check_report_reply(io, "report-shard", request)
+    } else {
+        check_report_reply(io, "report-projection-shard", S::staged_request(request, staged))
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type GroupResult<V,S,I> = (S,I,Set<PathText>,RestoreResult<V,()>);
+spec fn report_group<'a,V:ReportValue+for<'b> ArchiveRow<'b>,S:ReportStore<V>,I:ReportDriver<V,Path=S::Path>>(
+    store:S,io:I,dirs:&ReportLocation<S::Path>,head:PathText,index:&V,checkout:&V,mixed:bool,
+    group:PathText,names:Set<&'a str>,candidates:Set<PathText>,seen:Set<PathText>,
+)->GroupResult<V,S,I> where BuildRoots<'a>: OutputPaths {
+    let row=index.at("shards"@).at(group);
+    match (row.byte_count(),row.at("sha256"@).as_name()){
+        (None,_)=>(store,io,seen,Err(V::diagnostic("missing report archive size"@))),
+        (_,None)=>(store,io,seen,Err(V::diagnostic("invalid sha256"@))),
+        (Some(size),Some(digest))=>match report_download(store,&dirs.lake,row,mixed,size,digest){
+            (s,Err(e))=>(s,io,seen,Err(e)),
+            (s,Ok(d))=>{
+                let (staged,exact)=S::split(names,candidates);
+                match report_inspection(s,io,head,group,row,mixed,&d.archive,&d.stage,size,digest@,names,staged@,exact@){
+                    (a,b,Err(e))=>(a,b,seen,Err(e)),
+                    (a,b,Ok(result))=>{
+                        let paths=ReportDirs{root:&dirs.root,stage:&d.stage,dest:&dirs.dest};
+                        let (c,changed,r)=installed_group(b,&paths,head,checkout,&result,&exact,&staged,seen);
+                        (a,c,changed,r)
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+// Keep the private directory alive through verification, installation and projection.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(store),*final(io),final(installed).deep_view(),r)==report_group(
+        *old(store),*old(io),dirs,head@,index,checkout,mixed,group@,names@,candidates@.map(|s:&str|s@),old(installed).deep_view()),
+))]
+fn restore_report_group<'a, V: ReportValue + for<'b> ArchiveRow<'b>, S: ReportStore<V>, I: ReportDriver<V, Path = S::Path>>(
+    store: &mut S, io: &mut I, dirs: &ReportLocation<S::Path>, head: &str, index: &V,
+    checkout: &V, mixed: bool, group: &str, names: &BuildRoots<'a>, candidates: &BuildRoots<'a>,
+    installed: &mut MemberNames,
+) -> RestoreResult<V, ()>
+where
+    BuildRoots<'a>: OutputPaths,
+{
+    let row = index.get_field("shards").get_field(group);
+    let Some(size) = row.archive_size() else { return Err(V::problem("missing report archive size")) };
+    let Some(digest) = row.text_field("sha256") else { return Err(V::problem("invalid sha256")) };
+    let download = download_report(store, &dirs.lake, row, mixed, size, digest)?;
+    let (staged, exact) = S::partition(names, candidates);
+    let result = inspect_report_shard(
+        store, io, head, group, row, mixed, &download, size, digest, names, &staged, &exact,
+    )?;
+    let paths = ReportDirs { root: &dirs.root, stage: &download.stage, dest: &dirs.dest };
+    apply_report_group(io, &paths, head, checkout, &result, &exact, &staged, installed)
+}
+
+type ReportBatch<'a> = (&'a str, BuildRoots<'a>);
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn report_order(groups:ReportSets,items:Seq<ReportBatch>)->bool{
+    &&& groups.dom()==items.map_values(|item:ReportBatch|item.0@).to_set()
+    &&& forall|i:int| 0<=i<items.len() ==> groups[items[i].0@]==(#[trigger] items[i]).1.deep_view()
+    &&& forall|i:int,j:int| 0<=i<j<items.len() ==>
+        (#[trigger] items[i]).0@ != (#[trigger] items[j]).0@ &&
+        crate::compiler_keys::runtime::before(items[i].0@,items[j].0@)
+}
+
+trait ReportOrder<'a>:ReportValue {
+    type Batches;
+    spec fn by_shard(groups:ReportSets)->Seq<ReportBatch<'a>>;
+    spec fn remaining_shards(it:&Self::Batches)->Seq<ReportBatch<'a>>;
+    fn into_reports(groups:ReportBatches<'a>)->(it:Self::Batches)
+        ensures Self::remaining_shards(&it)==Self::by_shard(groups.deep_view()),
+            report_order(groups.deep_view(),Self::remaining_shards(&it));
+    fn next_reports(it:&mut Self::Batches)->(r:Option<ReportBatch<'a>>)
+        ensures match r{
+            None=>Self::remaining_shards(old(it)).len()==0,
+            Some(item)=>Self::remaining_shards(old(it)).len()>0 &&
+                Self::remaining_shards(old(it))[0]==item &&
+                Self::remaining_shards(final(it))==Self::remaining_shards(old(it)).drop_first(),
+        };
+}
+spec fn report_batches<'a,V:ReportValue+for<'b> ArchiveRow<'b>,S:ReportStore<V>,I:ReportDriver<V,Path=S::Path>>(
+    store:S,io:I,dirs:&ReportLocation<S::Path>,head:PathText,index:&V,checkout:&V,mixed:bool,
+    items:Seq<ReportBatch<'a>>,candidates:Set<PathText>,seen:Set<PathText>,
+)->GroupResult<V,S,I> where BuildRoots<'a>: OutputPaths
+    decreases items.len()
+{
+    if items.len()==0{(store,io,seen,Ok(()))}
+    else{
+        let (group,names)=items[0];
+        match report_group(store,io,dirs,head,index,checkout,mixed,group@,names@,candidates,seen){
+            (a,b,after,Err(e))=>(a,b,after,Err(e)),
+            (a,b,after,Ok(()))=>report_batches(a,b,dirs,head,index,checkout,mixed,items.drop_first(),candidates,after),
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReportOrder<'a>: ReportValue {
+    type Batches;
+    fn into_reports(groups: ReportBatches<'a>) -> Self::Batches;
+    fn next_reports(it: &mut Self::Batches) -> Option<ReportBatch<'a>>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(store),*final(io),final(installed).deep_view(),r)==report_batches(
+        *old(store),*old(io),dirs,head@,index,checkout,mixed,V::by_shard(groups.deep_view()),
+        candidates@.map(|s:&str|s@),old(installed).deep_view()),
+))]
+fn run_report_batches<'a, V: ReportOrder<'a> + for<'b> ArchiveRow<'b>, S: ReportStore<V>, I: ReportDriver<V, Path = S::Path>>(
+    store: &mut S, io: &mut I, dirs: &ReportLocation<S::Path>, head: &str, index: &V,
+    checkout: &V, mixed: bool, groups: ReportBatches<'a>, candidates: &BuildRoots<'a>,
+    installed: &mut MemberNames,
+) -> RestoreResult<V, ()>
+where
+    BuildRoots<'a>: OutputPaths,
+{
+    let mut items = V::into_reports(groups);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant report_batches(*old(store),*old(io),dirs,head@,index,checkout,mixed,V::by_shard(groups.deep_view()),
+            candidates@.map(|s:&str|s@),old(installed).deep_view())==
+            report_batches(*store,*io,dirs,head@,index,checkout,mixed,V::remaining_shards(&items),
+                candidates@.map(|s:&str|s@),installed.deep_view()),
+        decreases V::remaining_shards(&items).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(report_batches,2); }
+        let Some((group, names)) = V::next_reports(&mut items) else { return Ok(()) };
+        restore_report_group(store, io, dirs, head, index, checkout, mixed, group, &names, candidates, installed)?;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReportProcess<V:ReleaseRow,S:ReportStore<V>>:ReportExit<V>{
+    type Input;
+    type Output;
+    type Channel:ReportDriver<V,Path=S::Path>;
+    spec fn stdin(self)->(Self,Option<Self::Input>);
+    spec fn stdout(self)->(Self,Option<Self::Output>);
+    spec fn channel(input:Self::Input,output:Self::Output)->Self::Channel;
+    fn take_input(&mut self)->(r:Option<Self::Input>) ensures (*final(self),r)==old(self).stdin();
+    fn take_response(&mut self)->(r:Option<Self::Output>) ensures (*final(self),r)==old(self).stdout();
+    fn connect(input:Self::Input,output:Self::Output)->(r:Self::Channel) ensures r==Self::channel(input,output);
+}
+
+spec fn report_work<'a,V:ReportOrder<'a>+for<'b> ArchiveRow<'b>,S:ReportStore<V>,C:ReportProcess<V,S>>(
+    child:C,store:S,dirs:&ReportLocation<S::Path>,head:PathText,index:&V,checkout:&V,mixed:bool,
+    groups:ReportSets,candidates:Set<PathText>,seen:Set<PathText>,
+)->(C,Set<PathText>,RestoreResult<V,()>) where BuildRoots<'a>:OutputPaths {
+    match child.stdin(){
+        (a,None)=>(a,seen,Err(V::diagnostic("missing report input"@))),
+        (a,Some(input))=>match a.stdout(){
+            (b,None)=>(b,seen,Err(V::diagnostic("missing report response"@))),
+            (b,Some(output))=>{
+                let io=C::channel(input,output);
+                let (_,_,after,r)=report_batches(store,io,dirs,head,index,checkout,mixed,
+                    V::by_shard(groups),candidates,seen);
+                (b,after,r)
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReportProcess<V: ReleaseRow, S: ReportStore<V>>: ReportExit<V> {
+    type Input;
+    type Output;
+    type Channel: ReportDriver<V, Path = S::Path>;
+    fn take_input(&mut self) -> Option<Self::Input>;
+    fn take_response(&mut self) -> Option<Self::Output>;
+    fn connect(input: Self::Input, output: Self::Output) -> Self::Channel;
+}
+
+// Both pipe handles are scoped to the work, including when the reader is missing.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(child),final(installed).deep_view(),r)==report_work(
+        *old(child),*old(store),dirs,head@,index,checkout,mixed,groups.deep_view(),
+        candidates@.map(|s:&str|s@),old(installed).deep_view()),
+))]
+fn drive_report_checks<'a, V: ReportOrder<'a> + for<'b> ArchiveRow<'b>, S: ReportStore<V>, C: ReportProcess<V, S>>(
+    child: &mut C, store: &mut S, dirs: &ReportLocation<S::Path>, head: &str, index: &V, checkout: &V,
+    mixed: bool, groups: ReportBatches<'a>, candidates: &BuildRoots<'a>, installed: &mut MemberNames,
+) -> RestoreResult<V, ()>
+where
+    BuildRoots<'a>: OutputPaths,
+{
+    let Some(input) = child.take_input() else { return Err(V::problem("missing report input")) };
+    let Some(output) = child.take_response() else { return Err(V::problem("missing report response")) };
+    let mut io = C::connect(input, output);
+    run_report_batches(store, &mut io, dirs, head, index, checkout, mixed, groups, candidates, installed)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+// Flattening a BTreeMap in shard order keeps the last shard for a repeated key.
+spec fn assigned_reports(groups:ReportSets,assignments:Map<PathText,PathText>)->bool{
+    &&& forall|g:PathText,n:PathText| groups.contains_key(g) && (#[trigger] groups[g].contains(n)) ==>
+        assignments.contains_key(n) && crate::compiler_keys::runtime::before(g,assignments[n])
+    &&& forall|n:PathText| #[trigger] assignments.contains_key(n) ==>
+        groups.contains_key(assignments[n]) && groups[assignments[n]].contains(n)
+}
+
+trait ReportHost<V:for<'b> SelectedRow<'b>>:Sized{
+    type Runtime;
+    type Path;
+    type Store:ReportStore<V,Path=Self::Path>;
+    type Child:ReportProcess<V,Self::Store>;
+    spec fn mode(self,key:PathText)->(Self,Option<String>);
+    spec fn flat<'a>(groups:ReportSets)->AssignedModules<'a>;
+    spec fn current(self)->(Self,RestoreResult<V,Self::Path>);
+    spec fn joined(base:&Self::Path,part:PathText)->Self::Path;
+    spec fn empty_catalog()->Self::Store;
+    spec fn started(self,runtime:&Self::Runtime,arg:PathText)->(Self,RestoreResult<V,Self::Child>);
+
+    fn read_mode(&mut self,key:&str)->(r:Option<String>) ensures (*final(self),r)==old(self).mode(key@);
+    fn assignments<'a>(groups:&ReportBatches<'a>)->(r:PublishedAssignments<'a>)
+        ensures r@==Self::flat(groups.deep_view()),assigned_reports(groups.deep_view(),r.deep_view());
+    fn confirm<'a>(index:&'a V,assignments:&PublishedAssignments<'a>)->(r:RestoreResult<V,()>)
+        ensures r==checked_selection(index,assignments@);
+    fn root_path(&mut self)->(r:RestoreResult<V,Self::Path>) ensures (*final(self),r)==old(self).current();
+    fn join_path(base:&Self::Path,part:&str)->(p:Self::Path) ensures p==Self::joined(base,part@);
+    fn new_store()->(s:Self::Store) ensures s==Self::empty_catalog();
+    fn start(&mut self,runtime:&Self::Runtime,arg:&str)->(r:RestoreResult<V,Self::Child>)
+        ensures (*final(self),r)==old(self).started(runtime,arg@);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReportHost<V: for<'b> SelectedRow<'b>> {
+    type Runtime;
+    type Path;
+    type Store: ReportStore<V, Path = Self::Path>;
+    type Child: ReportProcess<V, Self::Store>;
+    fn read_mode(&mut self, key: &str) -> Option<String>;
+    fn assignments<'a>(groups: &ReportBatches<'a>) -> PublishedAssignments<'a>;
+    fn confirm<'a>(index: &'a V, assignments: &PublishedAssignments<'a>) -> RestoreResult<V, ()>;
+    fn root_path(&mut self) -> RestoreResult<V, Self::Path>;
+    fn join_path(base: &Self::Path, part: &str) -> Self::Path;
+    fn new_store() -> Self::Store;
+    fn start(&mut self, runtime: &Self::Runtime, arg: &str) -> RestoreResult<V, Self::Child>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn started_reports<'a,V:ReportOrder<'a>+for<'b> SelectedRow<'b>,H:ReportHost<V>>(
+    host:H,head:PathText,index:&V,checkout:&V,mixed:bool,runtime:&H::Runtime,
+    groups:ReportSets,candidates:Set<PathText>,seen:Set<PathText>,
+)->AppliedReports<V,H> where BuildRoots<'a>:OutputPaths {
+    match host.current(){
+        (a,Err(e))=>(a,seen,Err(e)),
+        (a,Ok(root))=>{
+            let lake=H::joined(&root,".lake"@);
+            let dirs=ReportLocation{root,lake,dest:H::joined(&lake,"build"@)};
+            match a.started(runtime,"report-archive-checks"@){
+                (b,Err(e))=>(b,seen,Err(e)),
+                (b,Ok(child))=>{
+                    let (c,after,work)=report_work(child,H::empty_catalog(),&dirs,head,index,checkout,mixed,groups,candidates,seen);
+                    (b,after,report_outcome::<V,H::Child>(c,work).1)
+                }
+            }
+        }
+    }
+}
+spec fn selected_reports<'a,V:ReportOrder<'a>+for<'b> SelectedRow<'b>,H:ReportHost<V>>(
+    host:H,head:PathText,index:&V,checkout:&V,mixed:bool,runtime:&H::Runtime,
+    groups:ReportSets,candidates:Set<PathText>,seen:Set<PathText>,
+)->AppliedReports<V,H> where BuildRoots<'a>:OutputPaths {
+    if groups.dom()==Set::<PathText>::empty(){(host,seen,Ok(()))}
+    else{
+        let validate=if mixed{checked_selection(index,H::flat(groups))}else{Ok(())};
+        match validate{
+            Err(e)=>(host,seen,Err(e)),
+            Ok(())=>started_reports(host,head,index,checkout,mixed,runtime,groups,candidates,seen),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(host),final(installed).deep_view(),r)==selected_reports(*old(host),head@,index,checkout,mixed,
+        runtime,groups.deep_view(),candidates@.map(|s:&str|s@),old(installed).deep_view()),
+))]
+fn install_report_batches<'a, V: ReportOrder<'a> + for<'b> SelectedRow<'b>, H: ReportHost<V>>(
+    host: &mut H, head: &str, index: &'a V, checkout: &V, mixed: bool, runtime: &H::Runtime,
+    groups: ReportBatches<'a>, candidates: &BuildRoots<'a>, installed: &mut MemberNames,
+) -> RestoreResult<V, ()>
+where
+    BuildRoots<'a>: OutputPaths,
+{
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::std_specs::btree::lemma_btree_map_deepview_dom(groups);
+        if groups@.len()>0 {
+            let shard=groups@.dom().choose();
+            assert(groups@.dom().contains(shard));
+            assert(groups.deep_view().dom().contains(shard@));
+        }else{
+            assert(groups.deep_view().dom()==Set::<PathText>::empty());
+        }
+    }
+    if groups.is_empty() {
+        return Ok(());
+    }
+    if mixed {
+        H::confirm(index, &H::assignments(&groups))?;
+    }
+    let root = host.root_path()?;
+    let lake = H::join_path(&root, ".lake");
+    let dest = H::join_path(&lake, "build");
+    let dirs = ReportLocation { root, lake, dest };
+    let mut store = H::new_store();
+    let mut child = host.start(runtime, "report-archive-checks")?;
+    let work = drive_report_checks(
+        &mut child, &mut store, &dirs, head, index, checkout, mixed, groups, candidates, installed,
+    );
+    finish_report_checks(&mut child, work)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn report_restoration<'a,V:for<'c> ReportTarget<'c>+ReportOrder<'a>+for<'b> SelectedRow<'b>,H:ReportHost<V>>(
+    host:H,head:PathText,index:&'a V,checkout:&'a V,runtime:&H::Runtime,seen:Set<PathText>,
+)->AppliedReports<V,H> where BuildRoots<'a>: OutputPaths {
+    let mixed=index.item("kind"@).is_none();
+    match checkout.at("reports"@).selected_rows(){
+        None=>(host,seen,Ok(())),
+        Some(rows)=>{
+            let (a,driver)=host.mode("STRATALINT_SCOPED_REPORT_DRIVER"@);
+            let direct=match driver{None=>true,Some(s)=>s@=="direct"@};
+            match planned_reports(index,mixed,direct,seen,rows,Map::empty(),Set::empty()){
+                Err(e)=>(a,seen,Err(e)),
+                Ok((groups,candidates))=>selected_reports(a,head,index,checkout,mixed,runtime,groups,candidates,seen),
+            }
+        }
+    }
+}
+}
+
+// A missing reports object does not consult the driver. Only a missing kind
+// denotes a mixed index, and only those groups need compiler ownership checks.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(host),final(installed).deep_view(),r)==report_restoration(
+        *old(host),head@,index,checkout,runtime,old(installed).deep_view()),
+))]
+fn restore_report_targets<'a, V: for<'c> ReportTarget<'c> + ReportOrder<'a> + for<'b> SelectedRow<'b>, H: ReportHost<V>>(
+    host: &mut H, head: &str, index: &'a V, checkout: &'a V,
+    runtime: &H::Runtime, installed: &mut MemberNames,
+) -> RestoreResult<V, ()>
+where
+    BuildRoots<'a>: OutputPaths,
+{
+    let mixed = !index.has_field("kind");
+    let Some(rows) = checkout.get_field("reports").selected_entries() else { return Ok(()) };
+    let driver = host.read_mode("STRATALINT_SCOPED_REPORT_DRIVER");
+    let mode = match &driver { None => None, Some(s) => Some(s.as_str()) };
+    let (groups, candidates) = group_reports(index, mixed, mode, installed, rows)?;
+    install_report_batches(host, head, index, checkout, mixed, runtime, groups, &candidates, installed)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -21086,6 +22201,223 @@ pub mod runtime {
         }
     }
 
+    impl<'a> ReportTarget<'a> for Value {
+        // verus-boundary ef04dbe16a9e037bbd71adbb33464ba11842632f55d58f593995158f310961f9 Insert the borrowed name in the native BTreeSet for this BTreeMap entry.
+        fn add_report(groups: &mut ReportBatches<'a>, group: &'a str, name: &'a str) {
+            groups.entry(group).or_default().insert(name);
+        }
+    }
+
+    pub(super) struct ReportChannel<W, R, C> {
+        reader: R,
+        input: W,
+        checks: C,
+    }
+
+    impl<W: std::io::Write, R: std::io::BufRead, C> ReportWire<Value> for ReportChannel<W, R, C> {
+        // verus-boundary 387d0bf4d5c2f7fc667852b87c555f900e038cfb991922eac08341e980e36658 Serialize one operation and argument pair and write the original newline to the pipe.
+        fn send_request(&mut self, op: &str, args: Value) -> Result<()> {
+            Ok(writeln!(self.input, "{}", json!([op, args]))?)
+        }
+        // verus-boundary 18c91192fab399a856a7756ecf26b67c22952f537a8bc0ee226e3fdc41a6c8f3 Flush the native writer and forward its I/O error.
+        fn flush_request(&mut self) -> Result<()> {
+            Ok(self.input.flush()?)
+        }
+        // verus-boundary 813bf00a48d8acfb0e92021ab1fafe8d0e9357b34e07ad0b23d6e1900ea8b2b0 Read a single UTF-8 line including its delimiter using the buffered child output.
+        fn receive_line(&mut self) -> Result<String> {
+            let mut line = String::new();
+            self.reader.read_line(&mut line)?;
+            Ok(line)
+        }
+        // verus-boundary c68990092257061e8a604c0fe1746f4c1bfe74c0280e755e77956b87c244099f Decode the original line as a serde_json value, including errors on empty input.
+        fn parse_line(line: &str) -> Result<Value> {
+            Ok(serde_json::from_str(line)?)
+        }
+    }
+
+    impl<W: std::io::Write, R: std::io::BufRead, C: ReceiptSource<Value>> ReportDriver<Value>
+        for ReportChannel<W, R, C>
+    {
+        type Path = PathBuf;
+        // verus-boundary f67335bd39beb7d9af5e8f9c18395e9e1d571fe307920e0cfa7b925e8320d933 Join the module zip path and serialize the original source and utility fields.
+        fn source_args(d: &ReportDirs<PathBuf>, name: &str, source: &Value, utility: &Value) -> Value {
+            let zip = d.stage.join("lean-inspector/modules").join(format!("{name}.zip"));
+            json!([d.root, zip, name, source, utility])
+        }
+        // verus-boundary 12905fea30a01de4a6a5e4ef39e418a180f4c8996d75a886a34e440908304e3a Encode the staged and destination paths, exact names and trace flag in request order.
+        fn trace_args(d: &ReportDirs<PathBuf>, exact: &BuildRoots<'_>, flag: bool) -> Value {
+            json!([d.stage, d.dest, exact, flag])
+        }
+        // verus-boundary c9e1ddbe20e52a9e898fa0999d885be79d2042c540f80fd3471c52e7723ae3df Deserialize exactly three serde_json fields and propagate the original conversion error.
+        fn findings(value: Value) -> Result<[Value; 3]> {
+            Ok(serde_json::from_value(value)?)
+        }
+        // verus-boundary ad54a3bf2d06c6b837be8b0c43c1f624265560725fa08a1b837542c10ad3fe12 Serialize the native paths and the three trace payloads in wire order.
+        fn stream_args(d: &ReportDirs<PathBuf>, hashes: Value, local: Value, invalid: Value) -> Value {
+            json!([d.root, d.stage, d.dest, hashes, local, invalid])
+        }
+        // verus-boundary cda91bbfb2c89ac90c6ea0052f2360e9a3d2f733f2ffca56bb5331577930a20e Serialize the destination, staging path, member map and findings for installation.
+        fn install_args(d: &ReportDirs<PathBuf>, files: &Value, bad: Value) -> Value {
+            json!([d.dest, d.stage, files, bad])
+        }
+        // verus-boundary db8907d5ac735d33fb130c9e52aae2297536502ba57dda784533407e2a70849b Decode the installed strings with serde_json, retaining their order and duplicates.
+        fn report_list(value: Value) -> Result<Vec<String>> {
+            Ok(serde_json::from_value(value)?)
+        }
+        // verus-boundary d1435a6edce340e16bf73c42927daf63e36fe3dea18764784f817422003ff5e6 Serialize the staging path, destination, projected names and proof map.
+        fn projection_args(d: &ReportDirs<PathBuf>, staged: &BuildRoots<'_>, proofs: &Value) -> Value {
+            json!([d.stage, d.dest, staged, proofs])
+        }
+        // verus-boundary fc5e589683975cb3dbb9316d82a1ed530347aa6070803ffbdf58242b020a9f2c Pass the unchanged source to the existing checkout operation.
+        fn recheck(&mut self, head: &str) -> Result<()> {
+            self.checks.checkout(head)
+        }
+    }
+
+    impl ReportStore<Value> for Catalogs {
+        type Path = PathBuf;
+        type Scratch = Scratch;
+        // verus-boundary cb3576753be439812bdfec3920d968470cbef66459963a5b8e1706a7f00baa17 Read symlink metadata and expose the native directory bit without following links.
+        fn directory(&mut self, lake: &PathBuf) -> Result<bool> {
+            Ok(fs::symlink_metadata(lake)?.is_dir())
+        }
+        // verus-boundary 0505f78192039e6d026b2113f70dba9b28c93583090be2bd95e6487b4f553f68 Forward the original label and Lake root to the private scratch allocator.
+        fn create_scratch(&mut self, lake: &PathBuf, label: &str) -> Result<Scratch> {
+            Scratch::named(lake, label)
+        }
+        // verus-boundary 705d08d6b40b4218d5b24de072f31be28bad437e08ed6cc809beda92c58810be Resolve the supplied leaf below the owned native scratch path.
+        fn file(s: &Scratch, leaf: &str) -> PathBuf {
+            s.0.join(leaf)
+        }
+        // verus-boundary 8bd8632b47005a88b077af7e29c0f45533c4891069f1128098390f687cc541f5 Forward the scratch directory and byte count to check_space.
+        fn reserve(&mut self, s: &Scratch, size: u64) -> Result<()> {
+            check_space(&s.0, size)
+        }
+        // verus-boundary b57b3008ceb3645b6534e989ecb69b6e818b205fc9f2ab1e69430ff273fd2a38 Forward the original row, archive path and report flag to fetch_shard.
+        fn fetch(&mut self, row: &Value, path: &PathBuf, report: bool) -> Result<()> {
+            self.fetch_shard(row, path, report)
+        }
+        // verus-boundary 55b855ac27f2c66c3e171338425a9a2a99a2905a4b51d10f98e4a787a0138ff4 Pass the native path, size and digest unchanged to verified_payload.
+        fn verify(&mut self, path: &PathBuf, size: u64, digest: &str) -> Result<bool> {
+            verified_payload(path, size, digest)
+        }
+        // verus-boundary abb6ab9ca44a5c742a5124bfb241e53b49d243fa5da2663061cfb89bf4fb053e Serialize the seven original fields in report archive request order.
+        fn shard_request(
+            path: &PathBuf, size: u64, digest: &str, fp: &Value, members: &Value,
+            names: &BuildRoots<'_>, stage: &PathBuf,
+        ) -> Value {
+            json!([path, size, digest, fp, members, names, stage])
+        }
+        // verus-boundary 984f68561b09f0c755f54c53cf8d8f96e9ef1df2050fc122d31a0f840743db92 Encode the archive request and the native sorted projection set as a JSON pair.
+        fn staged_request(request: Value, names: &BuildRoots<'_>) -> Value {
+            json!([request, names])
+        }
+        // verus-boundary 3287dae0a7edba29f6e728f5e503277421f9e829b61d1407dab74c34bc838d2f Bind the single-row native plan, exact names and stage to the existing inspect_archive implementation.
+        fn inspect_mixed(
+            &mut self, head: &str, group: &str, row: &Value, path: &PathBuf,
+            names: &BuildRoots<'_>, stage: &PathBuf,
+        ) -> Result<Value> {
+            let plan = ArchivePlan {
+                source: head.to_owned(),
+                rows: json!({(group):row}),
+                dag: Value::Null,
+                owners: Value::Null,
+                fallbacks: Value::Null,
+            };
+            inspect_archive(&plan, group, path, None, None, Some((names, stage)))
+        }
+        // verus-boundary a6c3cd331c3f1e1fb364ceb7de50776acee88ecd5d79def5aa28f565ccf4a547 Materialize BTreeSet intersection and difference with the candidate set, in that order.
+        fn partition<'a>(names: &BuildRoots<'a>, candidates: &BuildRoots<'a>) -> (BuildRoots<'a>, BuildRoots<'a>) {
+            let staged = names.intersection(candidates).copied().collect();
+            let exact = names.difference(candidates).copied().collect();
+            (staged, exact)
+        }
+    }
+
+    impl ReportExit<Value> for std::process::Child {
+        type Status = ExitStatus;
+        // verus-boundary 5da91dc1bba35b2c6ef49c54c67bde2b486100da476cd83c3cf9c79f20ffe94f Join the native child and propagate its I/O result.
+        fn wait_for_reports(&mut self) -> Result<ExitStatus> {
+            Ok(self.wait()?)
+        }
+        // verus-boundary e3c8eb2d0a8d6765d07d94f423d850a4f9a42b9b67390e299d00805fa17a5280 Expose the operating system exit status through ExitStatus::success.
+        fn success(status: &ExitStatus) -> bool {
+            status.success()
+        }
+    }
+
+    impl<'a> ReportOrder<'a> for Value {
+        type Batches = std::collections::btree_map::IntoIter<&'a str, BuildRoots<'a>>;
+        // verus-boundary cae1093bbc9b82a332a9f8341b4f682b913c05443c5d68c83e57a87506753d1c Consume the BTreeMap iterator in ascending UTF-8 shard order.
+        fn into_reports(groups: ReportBatches<'a>) -> Self::Batches {
+            groups.into_iter()
+        }
+        // verus-boundary b4644e2d4b70af2364cca9d6a1c86e644e17db8ce4f80b651bad08827d2e1696 Advance the native shard iterator once, retaining the entire name set.
+        fn next_reports(it: &mut Self::Batches) -> Option<ReportBatch<'a>> {
+            it.next()
+        }
+    }
+
+    impl ReportProcess<Value, Catalogs> for std::process::Child {
+        type Input = std::process::ChildStdin;
+        type Output = std::process::ChildStdout;
+        type Channel = ReportChannel<Self::Input, std::io::BufReader<Self::Output>, UnitReceipts>;
+        // verus-boundary 7b253e4a1683015656a67a203f7ed6d96861e852153a4ab9cf662e189d46737d Move the optional stdin handle out of the child.
+        fn take_input(&mut self) -> Option<Self::Input> {
+            self.stdin.take()
+        }
+        // verus-boundary 8727118dacc29526b78d5edc7a8fdebbca6e51aa6b311e6a6cb5558fbd06747a Move the optional stdout handle out of the child.
+        fn take_response(&mut self) -> Option<Self::Output> {
+            self.stdout.take()
+        }
+        // verus-boundary ffd979982550d1aec1a45bb03800563c22ff85ac159c8a6c16bb4a20652e9bb5 Bind the native input and buffered output handles to the checkout verifier.
+        fn connect(input: Self::Input, output: Self::Output) -> Self::Channel {
+            ReportChannel { reader: std::io::BufReader::new(output), input, checks: UnitReceipts }
+        }
+    }
+
+    impl ReportHost<Value> for UnitReceipts {
+        type Runtime = OsString;
+        type Path = PathBuf;
+        type Store = Catalogs;
+        type Child = std::process::Child;
+        // verus-boundary 8ced7b689a636a7c77a977252a4c53d4cd11e32df7792a02fd12c11eba5b7a65 Read the driver environment variable, returning None on missing or non-Unicode input.
+        fn read_mode(&mut self, key: &str) -> Option<String> {
+            env::var(key).ok()
+        }
+        // verus-boundary c09f561726ce284382175da70bf45a265d23035ed8844331050d349a1422cbbd Flatten the borrowed names and shards into a BTreeMap in native shard order.
+        fn assignments<'a>(groups: &ReportBatches<'a>) -> PublishedAssignments<'a> {
+            groups.iter()
+                .flat_map(|(&group, names)| names.iter().map(move |&name| (name, group)))
+                .collect()
+        }
+        // verus-boundary 08c0810b5b0bd4b4eb86d3d1a7c43eaf6ba93c51d8314a7b17ef7668bedfcd8c Forward the complete assignment table to check_selected and its verified selection checks.
+        fn confirm<'a>(index: &'a Value, assignments: &PublishedAssignments<'a>) -> Result<()> {
+            check_selected(index, assignments)
+        }
+        // verus-boundary dadafd40a18b3e99fc6e6a8cfa3c8eb23d988ccf49bc12e56cc1155ad634f504 Return the process working directory or the OS error.
+        fn root_path(&mut self) -> Result<PathBuf> {
+            Ok(env::current_dir()?)
+        }
+        // verus-boundary ac73ce760075d5d7dd686ed77a3d6bb5edb495860bf1d36ec2084979876db59c Join one supplied component onto the native path.
+        fn join_path(base: &PathBuf, part: &str) -> PathBuf {
+            base.join(part)
+        }
+        // verus-boundary 27538ed411df70a763e89b4120358c015831ef48a390d898084d0879a0d6c72e Initialize the same empty per-installation catalog.
+        fn new_store() -> Catalogs {
+            Catalogs::default()
+        }
+        // verus-boundary 7107e47afbab43474254f266279cc26e25d7b46f2a82b1560dc548f62f04b2ce Spawn the supplied runtime with its single argument, piped stdin and piped stdout.
+        fn start(&mut self, runtime: &OsString, arg: &str) -> Result<Self::Child> {
+            Ok(Command::new(runtime)
+                .arg(arg)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?)
+        }
+    }
+
+    // verus-boundary 45ec759ed2d834d287a7d329d968b6e476aff548222fcc652d0299e649a0eb7d Bind native report operations and the caller's installed set to restore_report_targets.
     fn install_reports(
         head: &str,
         report: &Value,
@@ -21093,181 +22425,941 @@ pub mod runtime {
         runtime: &OsString,
         installed: &mut BTreeSet<String>,
     ) -> Result<()> {
-        use std::io::{BufRead, BufReader, Write};
-        let mixed = report.get("kind").is_none();
-        let Some(expected) = checkout["reports"].as_object() else {
-            return Ok(());
-        };
-        let direct = env::var("STRATALINT_SCOPED_REPORT_DRIVER").map_or(true, |v| v == "direct");
-        let mut groups = BTreeMap::<&str, BTreeSet<&str>>::new();
-        let mut candidates = BTreeSet::new();
-        for (name, current) in expected {
-            let Some(row) = report["targets"].get(name) else {
-                continue;
-            };
-            let Some(key) = current["key"].as_str().filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            if mixed
-                && !combined_report(
-                    mixed,
-                    row.get("report_inputs").is_some(),
-                    row["key"] == key,
-                    installed.contains(name),
-                )
-            {
-                continue;
-            }
-            let equal = key == field(row, "key")?;
-            if report_selected(equal, direct, report["kind"] == "report") {
-                groups.entry(field(row, "shard")?).or_default().insert(name);
-                if !equal {
-                    candidates.insert(name.as_str());
-                }
+        restore_report_targets(&mut UnitReceipts, head, report, checkout, runtime, installed)
+    }
+
+    #[test]
+    fn worker_archive_report_targets_mixed_and_first_error() -> Result<()> {
+        let mut index = json!({"targets":{"A":{"report_inputs":null,"key":"one","shard":"g"},
+      "B":{"report_inputs":false,"key":"two","shard":"g"},"C":{"key":"c"},
+      "D":{"key":null,"report_inputs":1},"E":{"key":"x","report_inputs":true}}});
+        let rows = json!({"A":{"key":"one"},"B":{"key":"two"},"C":{"key":"c"},"D":{"key":"d"},"E":{"key":"old"}});
+        let installed = MemberNames::from(["B".to_string()]);
+        let (b, p) = group_reports(
+            &index,
+            true,
+            None,
+            &installed,
+            rows.selected_entries().unwrap(),
+        )?;
+        assert_eq!(b, ReportBatches::from([("g", BuildRoots::from(["A"]))]));
+        assert!(p.is_empty());
+        index["targets"]["A"]["shard"] = Value::Null;
+        assert_eq!(
+            group_reports(
+                &index,
+                true,
+                None,
+                &installed,
+                rows.selected_entries().unwrap()
+            )
+            .unwrap_err()
+            .to_string(),
+            "invalid shard"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_report_targets_direct_and_projection() -> Result<()> {
+        let mut index = json!({"kind":"report","targets":{"A":{"key":"x","shard":"h"},"B":{"key":"b","shard":"g"},"C":{"key":"c","shard":"g"},"D":{"key":"d","shard":"g"}}});
+        let rows = json!({"A":{"key":"a"},"B":{"key":"b"},"C":{"key":"α"},"D":{"key":"d"},"unknown":{"key":"k"}});
+        for driver in [None, Some("direct"), Some(""), Some("DIRECT")] {
+            let (b, p) = group_reports(
+                &index,
+                false,
+                driver,
+                &MemberNames::new(),
+                rows.selected_entries().unwrap(),
+            )?;
+            if driver == Some("direct") || driver.is_none() {
+                assert_eq!(p, BuildRoots::from(["A", "C"]));
+                assert_eq!(
+                    b,
+                    ReportBatches::from([
+                        ("h", BuildRoots::from(["A"])),
+                        ("g", BuildRoots::from(["B", "C", "D"]))
+                    ])
+                );
+            } else {
+                assert!(p.is_empty());
+                assert_eq!(
+                    b,
+                    ReportBatches::from([("g", BuildRoots::from(["B", "D"]))])
+                );
             }
         }
-        if groups.is_empty() {
-            return Ok(());
-        }
-        if mixed {
-            let assignments = groups
-                .iter()
-                .flat_map(|(&group, names)| names.iter().map(move |&name| (name, group)))
-                .collect();
-            check_selected(report, &assignments)?;
-        }
-        let root = env::current_dir()?;
-        let lake = root.join(".lake");
-        let dest = lake.join("build");
-        let mut catalog = Catalogs::default();
-        let mut child = Command::new(runtime)
-            .arg("report-archive-checks")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?;
-        let outcome = (|| -> Result<()> {
-            let mut input = child.stdin.take().ok_or("missing report input")?;
-            let mut reader = BufReader::new(child.stdout.take().ok_or("missing report response")?);
-            let mut check = |op: &str, args: Value| -> Result<Value> {
-                writeln!(input, "{}", json!([op, args]))?;
-                input.flush()?;
-                let mut line = String::new();
-                reader.read_line(&mut line)?;
-                let result: Value = serde_json::from_str(&line)?;
-                if result.is_null() || result.get("error").is_some() {
-                    return Err(format!("report check failed: {op}").into());
-                }
-                Ok(result)
-            };
-            for (group, names) in groups {
-                let row = &report["shards"][group];
-                let size = row["bytes"].as_u64().ok_or("missing report archive size")?;
-                let digest = field(row, "sha256")?;
-                if !receipt_metadata(true, size, digest.as_bytes())
-                    || !fs::symlink_metadata(&lake)?.is_dir()
-                {
-                    return Err("invalid report download".into());
-                }
-                let scratch = Scratch::named(&lake, "published-reports")?;
-                let archive = scratch.0.join("report");
-                let stage = scratch.0.join("verified");
-                check_space(&scratch.0, size)?;
-                catalog.fetch_shard(row, &archive, !mixed)?;
-                if !verified_payload(&archive, size, digest)? {
-                    return Err("report archive digest mismatch".into());
-                }
-                let staged: BTreeSet<_> = names.intersection(&candidates).copied().collect();
-                let exact: BTreeSet<_> = names.difference(&candidates).copied().collect();
-                let request = json!([
-                    archive,
-                    size,
-                    digest,
-                    row["fingerprint"],
-                    row["members"],
-                    names,
-                    stage
-                ]);
-                let result = if mixed {
-                    let plan = ArchivePlan {
-                        source: head.to_owned(),
-                        rows: json!({(group):row}),
-                        dag: Value::Null,
-                        owners: Value::Null,
-                        fallbacks: Value::Null,
-                    };
-                    inspect_archive(&plan, group, &archive, None, None, Some((&exact, &stage)))?
-                } else if staged.is_empty() {
-                    check("report-shard", request)?
-                } else {
-                    check("report-projection-shard", json!([request, staged]))?
-                };
-                let files = result["members"]
-                    .as_object()
-                    .ok_or("missing report files")?;
-                if !files.keys().map(String::as_str).eq(exact.iter().copied()) {
-                    return Err("report selection differs from request".into());
-                }
-                if !exact.is_empty() {
-                    let traces = check("report-traces", json!([stage, dest, exact, false]))?;
-                    let [hashes, local, invalid]: [Value; 3] = serde_json::from_value(traces)?;
-                    if !hashes
-                        .as_object()
-                        .ok_or("missing report hashes")?
-                        .keys()
-                        .map(String::as_str)
-                        .eq(exact.iter().copied())
-                    {
-                        return Err("incomplete report trace plan".into());
-                    }
-                    for name in &exact {
-                        let module = &checkout["modules"][*name];
-                        let zip = stage
-                            .join("lean-inspector/modules")
-                            .join(format!("{name}.zip"));
-                        if check(
-                            "report-source",
-                            json!([root, zip, name, module["source"], module["report_utility"]]),
-                        )? != true
-                        {
-                            return Err("report source differs from checkout".into());
-                        }
-                    }
-                    let bad = check(
-                        "report-hash-stream",
-                        json!([root, stage, dest, hashes, local, invalid]),
-                    )?;
-                    if !bad.is_array() {
-                        return Err("invalid report trace findings".into());
-                    }
-                    verify_checkout(head)?;
-                    let restored: Vec<String> = serde_json::from_value(check(
-                        "report-install",
-                        json!([dest, stage, files, bad]),
-                    )?)?;
-                    for name in restored {
-                        if !exact.contains(name.as_str()) || !installed.insert(name) {
-                            return Err("unexpected installed report".into());
-                        }
-                    }
-                }
-                let proofs = result["proofs"]
-                    .as_object()
-                    .ok_or("missing report proofs")?;
-                if !staged.is_empty() || !proofs.is_empty() {
-                    verify_checkout(head)?;
-                    if check("report-projections", json!([stage, dest, staged, proofs]))? != true {
-                        return Err("cannot stage report evidence".into());
-                    }
-                }
-            }
-            Ok(())
-        })();
-        let status = child.wait()?;
-        outcome?;
-        if !status.success() {
-            return Err("report checks exited unsuccessfully".into());
+        for kind in [Value::Null, json!("compiler")] {
+            index["kind"] = kind;
+            let (b, p) = group_reports(
+                &index,
+                false,
+                None,
+                &MemberNames::new(),
+                rows.selected_entries().unwrap(),
+            )?;
+            assert!(p.is_empty());
+            assert_eq!(
+                b,
+                ReportBatches::from([("g", BuildRoots::from(["B", "D"]))])
+            );
         }
         Ok(())
+    }
+
+    #[test]
+    fn worker_archive_report_targets_invalid_keys_and_shards() -> Result<()> {
+        let mut index = json!({"kind":"report","targets":{"A":{"key":null},"B":{"key":"b"}}});
+        let run = |index: &Value, rows: &Value, driver: Option<&str>| {
+            group_reports(
+                index,
+                false,
+                driver,
+                &MemberNames::new(),
+                rows.selected_entries().unwrap(),
+            )
+            .map(|(b, p)| (b.len(), p.len()))
+        };
+        for bad in [json!({}), json!({"key":0}), json!({"key":""})] {
+            assert_eq!(run(&index, &json!({"A":bad}), None)?, (0, 0));
+        }
+        let rows = json!({"A":{"key":"a"},"B":{"key":"b"}});
+        assert_eq!(
+            run(&index, &rows, None).unwrap_err().to_string(),
+            "invalid key"
+        );
+        index["targets"]["A"]["key"] = json!("x");
+        assert_eq!(run(&index, &json!({"A":{"key":"a"}}), Some("off"))?, (0, 0));
+        assert_eq!(
+            run(&index, &rows, None).unwrap_err().to_string(),
+            "invalid shard"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_report_check_bytes_and_replies() -> Result<()> {
+        let mut channel = ReportChannel {
+            checks: ArchiveProbe::default(),
+            input: Vec::<u8>::new(),
+            reader: b"false\n{\"error\":null}\nnull\n{\"ok\":true}\n[\n".as_slice(),
+        };
+        assert_eq!(
+            check_report_reply(&mut channel, "report-shard", json!(["A\n", "δ"]))?,
+            false
+        );
+        assert_eq!(
+            channel.input,
+            "[\"report-shard\",[\"A\\n\",\"δ\"]]\n".as_bytes()
+        );
+        for op in ["report-source", "report-projections"] {
+            assert_eq!(
+                check_report_reply(&mut channel, op, Value::Null)
+                    .unwrap_err()
+                    .to_string(),
+                format!("report check failed: {op}")
+            );
+        }
+        assert_eq!(
+            check_report_reply(&mut channel, "report-shard", json!([]))?,
+            json!({"ok":true})
+        );
+        for line in ["[\n", ""] {
+            assert_eq!(
+                check_report_reply(&mut channel, "report-traces", Value::Null)
+                    .unwrap_err()
+                    .to_string(),
+                serde_json::from_str::<Value>(line).unwrap_err().to_string()
+            );
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    impl ReportWire<Value> for ArchiveProbe {
+        fn send_request(&mut self, op: &str, args: Value) -> Result<()> {
+            assert_eq!(op, "report-install");
+            assert_eq!(args, json!(["data"]));
+            self.hit("write")
+        }
+        fn flush_request(&mut self) -> Result<()> {
+            self.hit("flush")
+        }
+        fn receive_line(&mut self) -> Result<String> {
+            self.hit("read")?;
+            Ok("[]".into())
+        }
+        fn parse_line(line: &str) -> Result<Value> {
+            Ok(serde_json::from_str(line)?)
+        }
+    }
+    #[test]
+    fn worker_archive_report_check_flush_and_first_error() {
+        let steps = ["write", "flush", "read"];
+        for (i, &step) in steps.iter().enumerate() {
+            let mut trace = ArchiveProbe {
+                fail: Some(step),
+                ..Default::default()
+            };
+            assert_eq!(
+                check_report_reply(&mut trace, "report-install", json!(["data"]))
+                    .unwrap_err()
+                    .to_string(),
+                step
+            );
+            assert_eq!(trace.calls, &steps[..=i]);
+        }
+    }
+
+    #[cfg(test)]
+    impl ReportExit<Value> for ArchiveProbe {
+        type Status = bool;
+        fn wait_for_reports(&mut self) -> Result<bool> {
+            self.hit("wait")?;
+            Ok(self.result == Some(json!(true)))
+        }
+        fn success(status: &bool) -> bool {
+            *status
+        }
+    }
+    #[test]
+    fn worker_archive_report_wait_and_error_priority() {
+        for status in [None, Some(false), Some(true)] {
+            for failed in [false, true] {
+                let mut io = ArchiveProbe {
+                    result: status.map(Value::Bool),
+                    fail: if status.is_none() { Some("wait") } else { None },
+                    ..Default::default()
+                };
+                let work = if failed {
+                    Err("earlier".into())
+                } else {
+                    Ok(())
+                };
+                let result = finish_report_checks(&mut io, work).map_err(|e| e.to_string());
+                assert_eq!(io.calls, ["wait"]);
+                assert_eq!(
+                    result,
+                    match (status, failed) {
+                        (None, _) => Err("wait".into()),
+                        (_, true) => Err("earlier".into()),
+                        (Some(false), false) => Err("report checks exited unsuccessfully".into()),
+                        (Some(true), false) => Ok(()),
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn worker_archive_report_keys_exact_order_and_shape() -> Result<()> {
+        let names = BuildRoots::from(["A", "δ"]);
+        for (missing, other) in [
+            (
+                "missing report files",
+                "report selection differs from request",
+            ),
+            ("missing report hashes", "incomplete report trace plan"),
+        ] {
+            let run = |v: &Value| check_report_keys(v, &names, missing, other);
+            run(&json!({"A":false,"δ":null}))?;
+            for value in [json!([]), Value::Null] {
+                assert_eq!(run(&value).unwrap_err().to_string(), missing);
+            }
+            for value in [
+                json!({}),
+                json!({"A":1}),
+                json!({"A":1,"E":1}),
+                json!({"A":1,"δ":1,"Ω":1}),
+                json!({"A":1,"δ":1,"ζ":1}),
+            ] {
+                assert_eq!(run(&value).unwrap_err().to_string(), other);
+            }
+        }
+        check_report_keys(&json!({}), &BuildRoots::new(), "missing", "different")
+    }
+    #[test]
+    fn worker_archive_report_installed_before_first_invalid() -> Result<()> {
+        let exact = BuildRoots::from(["A", "B", "C"]);
+        for invalid in ["unknown", "A", "B"] {
+            let mut installed = MemberNames::from(["B".into()]);
+            let result = record_report_names::<Value, _>(
+                &exact,
+                &mut installed,
+                vec!["A".into(), invalid.into(), "C".into()],
+            );
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "unexpected installed report"
+            );
+            assert_eq!(installed, MemberNames::from(["A".into(), "B".into()]));
+        }
+        let mut installed = MemberNames::new();
+        record_report_names::<Value, _>(&exact, &mut installed, vec!["C".into(), "B".into()])?;
+        assert_eq!(installed, MemberNames::from(["B".into(), "C".into()]));
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn run_report_group(
+        exact: &BuildRoots<'_>,
+        staged: &BuildRoots<'_>,
+        proofs: Value,
+        replies: &[Value],
+        fail: bool,
+    ) -> (Result<()>, MemberNames, Vec<Value>, Vec<&'static str>) {
+        let checkout =
+            json!({"modules":{"A":{"source":"a","report_utility":"u"},"B":{"source":null}}});
+        let root = PathBuf::from("root");
+        let stage = PathBuf::from("stage");
+        let dest = PathBuf::from("build");
+        let paths = ReportDirs {
+            root: &root,
+            stage: &stage,
+            dest: &dest,
+        };
+        let wire = replies.iter().map(|v| format!("{v}\n")).collect::<String>();
+        let mut io = ReportChannel {
+            input: vec![],
+            reader: wire.as_bytes(),
+            checks: ArchiveProbe {
+                fail: fail.then_some("checkout"),
+                ..Default::default()
+            },
+        };
+        let mut installed = MemberNames::new();
+        let mut result = json!({"members":{},"proofs":proofs});
+        for name in exact {
+            result["members"][*name] = json!(true);
+        }
+        let out = apply_report_group(
+            &mut io,
+            &paths,
+            "source",
+            &checkout,
+            &result,
+            exact,
+            staged,
+            &mut installed,
+        );
+        let lines = String::from_utf8(io.input)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        (out, installed, lines, io.checks.calls)
+    }
+
+    #[test]
+    fn worker_archive_report_exact_requests_and_projection() -> Result<()> {
+        let replies = [
+            json!([{"A":1,"B":2},3,4]),
+            json!(true),
+            json!(true),
+            json!(["bad"]),
+            json!(["B"]),
+            json!(true),
+        ];
+        let (out, installed, lines, calls) = run_report_group(
+            &BuildRoots::from(["B", "A"]),
+            &BuildRoots::from(["P"]),
+            json!({}),
+            &replies,
+            false,
+        );
+        out?;
+        assert_eq!(installed, MemberNames::from(["B".into()]));
+        assert_eq!(calls, ["checkout", "checkout"]);
+        assert_eq!(
+            lines,
+            [
+                json!(["report-traces", ["stage", "build", ["A", "B"], false]]),
+                json!([
+                    "report-source",
+                    ["root", "stage/lean-inspector/modules/A.zip", "A", "a", "u"]
+                ]),
+                json!([
+                    "report-source",
+                    [
+                        "root",
+                        "stage/lean-inspector/modules/B.zip",
+                        "B",
+                        null,
+                        null
+                    ]
+                ]),
+                json!(["report-hash-stream",["root","stage","build",{"A":1,"B":2},3,4]]),
+                json!(["report-install",["build","stage",{"A":true,"B":true},["bad"]]]),
+                json!(["report-projections", ["stage", "build", ["P"], {}]])
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_report_exact_stops_before_install() {
+        let exact = BuildRoots::from(["A"]);
+        let valid = [
+            json!([{"A":"hash"},0,1]),
+            json!(true),
+            json!([]),
+            json!(["A"]),
+        ];
+        for (i, bad, error) in [
+            (0, json!([{}, 0, 1]), "incomplete report trace plan"),
+            (1, json!(1), "report source differs from checkout"),
+            (2, json!({}), "invalid report trace findings"),
+            (3, json!(["other"]), "unexpected installed report"),
+        ] {
+            let mut replies = valid.clone();
+            replies[i] = bad;
+            let (out, installed, lines, calls) =
+                run_report_group(&exact, &BuildRoots::new(), Value::Null, &replies, false);
+            assert_eq!(out.unwrap_err().to_string(), error);
+            assert!(installed.is_empty());
+            assert_eq!(lines.len(), i + 1);
+            assert_eq!(calls.len(), usize::from(i == 3));
+        }
+        let (out, installed, lines, calls) =
+            run_report_group(&exact, &BuildRoots::new(), json!({}), &valid, true);
+        assert_eq!(out.unwrap_err().to_string(), "checkout");
+        assert!(installed.is_empty());
+        assert_eq!(lines.len(), 3);
+        assert_eq!(calls, ["checkout"]);
+    }
+
+    #[test]
+    fn worker_archive_report_proof_error_after_install() {
+        let exact = BuildRoots::from(["A"]);
+        let replies = [
+            json!([{"A":0},0,1]),
+            json!(true),
+            json!([]),
+            json!(["A"]),
+            json!(1),
+        ];
+        for (proofs, n, error) in [
+            (Value::Null, 4, "missing report proofs"),
+            (json!({"A":"proof"}), 5, "cannot stage report evidence"),
+        ] {
+            let (out, installed, lines, calls) =
+                run_report_group(&exact, &BuildRoots::new(), proofs, &replies, false);
+            assert_eq!(out.unwrap_err().to_string(), error);
+            assert!(installed.contains("A"));
+            assert_eq!(lines.len(), n);
+            assert_eq!(calls.len(), n - 3);
+        }
+        let (out, installed, lines, calls) = run_report_group(
+            &BuildRoots::new(),
+            &BuildRoots::new(),
+            json!({}),
+            &[],
+            false,
+        );
+        out.unwrap();
+        assert!(installed.is_empty());
+        assert!(lines.is_empty());
+        assert!(calls.is_empty());
+        let (out, installed, lines, calls) = run_report_group(
+            &BuildRoots::new(),
+            &BuildRoots::from(["B"]),
+            json!({}),
+            &[json!(true)],
+            false,
+        );
+        out.unwrap();
+        assert!(installed.is_empty());
+        assert_eq!(lines.len(), 1);
+        assert_eq!(calls, ["checkout"]);
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct ReportDisk(ArchiveProbe);
+    #[cfg(test)]
+    impl ReportStore<Value> for ReportDisk {
+        type Path = PathBuf;
+        type Scratch = PathBuf;
+        fn directory(&mut self, lake: &PathBuf) -> Result<bool> {
+            assert_eq!(lake, &PathBuf::from("root/.lake"));
+            self.0.hit("directory")?;
+            Ok(self.0.fail != Some("file"))
+        }
+        fn create_scratch(&mut self, lake: &PathBuf, label: &str) -> Result<PathBuf> {
+            assert_eq!(label, "published-reports");
+            self.0.hit("scratch")?;
+            Ok(lake.join("temp"))
+        }
+        fn file(s: &PathBuf, leaf: &str) -> PathBuf {
+            s.join(leaf)
+        }
+        fn reserve(&mut self, s: &PathBuf, size: u64) -> Result<()> {
+            assert_eq!(s, &PathBuf::from("root/.lake/temp"));
+            assert_eq!(size, 7);
+            self.0.hit("space")
+        }
+        fn fetch(&mut self, row: &Value, path: &PathBuf, report: bool) -> Result<()> {
+            assert_eq!(path, &PathBuf::from("root/.lake/temp/report"));
+            assert_eq!(row["bytes"], 7);
+            self.0.hit(if report {
+                "fetch-report"
+            } else {
+                "fetch-mixed"
+            })
+        }
+        fn verify(&mut self, path: &PathBuf, size: u64, digest: &str) -> Result<bool> {
+            assert_eq!(path, &PathBuf::from("root/.lake/temp/report"));
+            assert_eq!(size, 7);
+            assert_eq!(digest, "a".repeat(64));
+            self.0.hit("verify")?;
+            Ok(self.0.fail != Some("mismatch"))
+        }
+        fn shard_request(
+            path: &PathBuf,
+            size: u64,
+            digest: &str,
+            fp: &Value,
+            members: &Value,
+            names: &BuildRoots<'_>,
+            stage: &PathBuf,
+        ) -> Value {
+            Catalogs::shard_request(path, size, digest, fp, members, names, stage)
+        }
+        fn staged_request(request: Value, names: &BuildRoots<'_>) -> Value {
+            Catalogs::staged_request(request, names)
+        }
+        fn inspect_mixed(
+            &mut self,
+            head: &str,
+            group: &str,
+            row: &Value,
+            path: &PathBuf,
+            names: &BuildRoots<'_>,
+            stage: &PathBuf,
+        ) -> Result<Value> {
+            assert_eq!((head, group), ("source", "g"));
+            assert_eq!(row["bytes"], 7);
+            assert_eq!(path, &PathBuf::from("root/.lake/temp/report"));
+            assert_eq!(stage, &PathBuf::from("root/.lake/temp/verified"));
+            assert_eq!(names, &BuildRoots::from(["A"]));
+            self.0.hit("inspect")?;
+            Ok(json!({"members":{"A":1},"proofs":{}}))
+        }
+        fn partition<'a>(
+            names: &BuildRoots<'a>,
+            candidates: &BuildRoots<'a>,
+        ) -> (BuildRoots<'a>, BuildRoots<'a>) {
+            Catalogs::partition(names, candidates)
+        }
+    }
+    #[cfg(test)]
+    fn report_disk_case(
+        row: Value,
+        mixed: bool,
+        project: bool,
+        fail: Option<&'static str>,
+    ) -> (Result<()>, Vec<&'static str>, Vec<Value>, MemberNames) {
+        let mut store = ReportDisk::default();
+        store.0.fail = fail;
+        let mut replies = vec![
+            json!({"members":{"A":1},"proofs":{}}),
+            json!([{"A":0},0,0]),
+            json!(true),
+            json!([]),
+            json!(["A"]),
+            json!(true),
+        ];
+        if mixed {
+            replies.remove(0);
+        }
+        let wire = replies.iter().map(|v| format!("{v}\n")).collect::<String>();
+        let mut io = ReportChannel {
+            input: Vec::new(),
+            reader: wire.as_bytes(),
+            checks: ArchiveProbe::default(),
+        };
+        let dirs = ReportLocation {
+            root: "root".into(),
+            lake: "root/.lake".into(),
+            dest: "root/.lake/build".into(),
+        };
+        let mut names = BuildRoots::from(["A"]);
+        if project {
+            names.insert("P");
+        }
+        let mut installed = MemberNames::new();
+        let out = restore_report_group(
+            &mut store,
+            &mut io,
+            &dirs,
+            "source",
+            &json!({"shards":{"g":row}}),
+            &Value::Null,
+            mixed,
+            "g",
+            &names,
+            &BuildRoots::from(["P", "X"]),
+            &mut installed,
+        );
+        let lines = String::from_utf8(io.input)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        (out, store.0.calls, lines, installed)
+    }
+    #[test]
+    fn worker_archive_report_download_metadata_first() {
+        for (row, error) in [
+            (Value::Null, "missing report archive size"),
+            (json!({"bytes":-1}), "missing report archive size"),
+            (json!({"bytes":0}), "invalid sha256"),
+            (
+                json!({"bytes":0,"sha256":"a".repeat(64)}),
+                "invalid report download",
+            ),
+            (
+                json!({"bytes":7,"sha256":"A".repeat(64)}),
+                "invalid report download",
+            ),
+            (
+                json!({"bytes":7,"sha256":"a".repeat(63)}),
+                "invalid report download",
+            ),
+        ] {
+            let (out, calls, lines, installed) =
+                report_disk_case(row, false, false, Some("directory"));
+            assert_eq!(out.unwrap_err().to_string(), error);
+            assert!(calls.is_empty() && lines.is_empty() && installed.is_empty());
+        }
+    }
+    #[test]
+    fn worker_archive_report_download_failures_stop_before_driver() {
+        let row = json!({"bytes":7,"sha256":"a".repeat(64)});
+        let order = [
+            "directory",
+            "scratch",
+            "space",
+            "fetch-mixed",
+            "verify",
+            "inspect",
+        ];
+        for (fail, n, error) in order
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (s, i + 1, s))
+            .chain([
+                ("file", 1, "invalid report download"),
+                ("mismatch", 5, "report archive digest mismatch"),
+            ])
+        {
+            let (out, calls, lines, installed) =
+                report_disk_case(row.clone(), true, false, Some(fail));
+            assert_eq!(out.unwrap_err().to_string(), error);
+            assert_eq!(calls, &order[..n]);
+            assert!(lines.is_empty() && installed.is_empty());
+        }
+    }
+    #[test]
+    fn worker_archive_report_shard_routing_and_bytes() -> Result<()> {
+        let row = json!({"bytes":7,"sha256":"a".repeat(64),"members":["A","P"],"fingerprint":"fp"});
+        for (mixed, project) in [(true, false), (false, false), (false, true)] {
+            let (out, calls, lines, installed) =
+                report_disk_case(row.clone(), mixed, project, None);
+            out?;
+            assert_eq!(installed, MemberNames::from(["A".into()]));
+            assert_eq!(calls[3], if mixed { "fetch-mixed" } else { "fetch-report" });
+            if mixed {
+                assert_eq!(calls.last(), Some(&"inspect"));
+                assert_eq!(lines[0][0], "report-traces");
+            } else {
+                assert_eq!(calls.last(), Some(&"verify"));
+                let names = if project {
+                    json!(["A", "P"])
+                } else {
+                    json!(["A"])
+                };
+                let request = json!([
+                    "root/.lake/temp/report",
+                    7,
+                    "a".repeat(64),
+                    "fp",
+                    ["A", "P"],
+                    names,
+                    "root/.lake/temp/verified"
+                ]);
+                assert_eq!(
+                    lines[0],
+                    if project {
+                        json!(["report-projection-shard", [request, ["P"]]])
+                    } else {
+                        json!(["report-shard", request])
+                    }
+                );
+            }
+            assert_eq!(lines.len(), 4 + usize::from(!mixed) + usize::from(project));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct ReportSession {
+        log: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+        fault: Option<&'static str>,
+        mode: Option<String>,
+        replies: Vec<u8>,
+    }
+    #[cfg(test)]
+    impl ReportSession {
+        fn event(&self, name: &'static str) {
+            self.log.borrow_mut().push(name);
+        }
+        fn run(
+            &mut self,
+            report: &Value,
+            checkout: &Value,
+            installed: &mut MemberNames,
+        ) -> Result<()> {
+            self.log.borrow_mut().clear();
+            restore_report_targets(
+                self,
+                "source",
+                report,
+                checkout,
+                &OsString::from("test runtime"),
+                installed,
+            )
+        }
+    }
+    #[cfg(test)]
+    impl ReportHost<Value> for ReportSession {
+        type Runtime = OsString;
+        type Path = PathBuf;
+        type Store = ReportDisk;
+        type Child = ReportSession;
+        fn read_mode(&mut self, key: &str) -> Option<String> {
+            self.event("mode");
+            assert_eq!(key, "STRATALINT_SCOPED_REPORT_DRIVER");
+            self.mode.clone()
+        }
+        fn assignments<'a>(groups: &ReportBatches<'a>) -> PublishedAssignments<'a> {
+            UnitReceipts::assignments(groups)
+        }
+        fn confirm<'a>(index: &'a Value, assignments: &PublishedAssignments<'a>) -> Result<()> {
+            UnitReceipts::confirm(index, assignments)
+        }
+        fn root_path(&mut self) -> Result<PathBuf> {
+            self.event("cwd");
+            if self.fault == Some("cwd") {
+                return Err("cwd".into());
+            }
+            Ok("root".into())
+        }
+        fn join_path(base: &PathBuf, part: &str) -> PathBuf {
+            UnitReceipts::join_path(base, part)
+        }
+        fn new_store() -> ReportDisk {
+            ReportDisk::default()
+        }
+        fn start(&mut self, runtime: &OsString, arg: &str) -> Result<ReportSession> {
+            self.event("spawn");
+            assert_eq!(runtime, "test runtime");
+            assert_eq!(arg, "report-archive-checks");
+            if self.fault == Some("spawn") {
+                return Err("spawn".into());
+            }
+            Ok(Self {
+                log: self.log.clone(),
+                fault: self.fault,
+                replies: std::mem::take(&mut self.replies),
+                ..Self::default()
+            })
+        }
+    }
+    #[cfg(test)]
+    impl ReportExit<Value> for ReportSession {
+        type Status = bool;
+        fn wait_for_reports(&mut self) -> Result<bool> {
+            self.event("wait");
+            if self.fault == Some("wait") {
+                return Err("wait".into());
+            }
+            Ok(self.fault != Some("exit"))
+        }
+        fn success(status: &bool) -> bool {
+            *status
+        }
+    }
+    #[cfg(test)]
+    impl ReportProcess<Value, ReportDisk> for ReportSession {
+        type Input = Vec<u8>;
+        type Output = std::io::Cursor<Vec<u8>>;
+        type Channel = ReportChannel<Self::Input, Self::Output, ArchiveProbe>;
+        fn take_input(&mut self) -> Option<Self::Input> {
+            self.event("input");
+            (self.fault != Some("input")).then(Vec::new)
+        }
+        fn take_response(&mut self) -> Option<Self::Output> {
+            self.event("output");
+            (self.fault != Some("output"))
+                .then(|| std::io::Cursor::new(std::mem::take(&mut self.replies)))
+        }
+        fn connect(input: Self::Input, reader: Self::Output) -> Self::Channel {
+            ReportChannel {
+                input,
+                reader,
+                checks: ArchiveProbe::default(),
+            }
+        }
+    }
+    #[cfg(test)]
+    fn grouped_report_case() -> (Value, Value) {
+        let mut index = selected_index();
+        index["targets"] = json!({"A":{"key":"one","shard":"b","report_inputs":false},"B":{"key":"two","shard":"a","report_inputs":null}});
+        for (group, name) in [("a", "B"), ("b", "A")] {
+            index["shards"][group] = json!({"bytes":7,"sha256":"a".repeat(64),"version":ShardProbe::tag("a"),"asset":format!("{group}.tar.gz"),"members":[name]});
+        }
+        (
+            index,
+            json!({"reports":{"A":{"key":"one"},"B":{"key":"two"}}}),
+        )
+    }
+    #[test]
+    fn worker_archive_report_mixed_validates_all_before_start() -> Result<()> {
+        let (mut report, checkout) = grouped_report_case();
+        let mut session = ReportSession {
+            fault: Some("cwd"),
+            ..Default::default()
+        };
+        let mut names = MemberNames::new();
+        for no_map in [Value::Null, json!({"reports":[]})] {
+            session.run(&report, &no_map, &mut names)?;
+            assert!(session.log.borrow().is_empty());
+        }
+        session.run(&report, &json!({"reports":{}}), &mut names)?;
+        assert_eq!(*session.log.borrow(), ["mode"]);
+        assert_eq!(
+            session
+                .run(&report, &checkout, &mut names)
+                .unwrap_err()
+                .to_string(),
+            "cwd"
+        );
+        report["shards"]["b"]["members"] = json!(["B"]);
+        assert_eq!(
+            session
+                .run(&report, &checkout, &mut names)
+                .unwrap_err()
+                .to_string(),
+            "inconsistent selected shard members"
+        );
+        assert_eq!(*session.log.borrow(), ["mode"]);
+        report["kind"] = Value::Null;
+        assert_eq!(
+            session
+                .run(&report, &checkout, &mut names)
+                .unwrap_err()
+                .to_string(),
+            "cwd"
+        );
+        assert_eq!(*session.log.borrow(), ["mode", "cwd"]);
+        assert!(names.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_report_driver_empty_and_direct() -> Result<()> {
+        let (mut report, checkout) = grouped_report_case();
+        report["kind"] = json!("report");
+        report["targets"]["A"]["key"] = json!("old");
+        report["targets"].as_object_mut().unwrap().remove("B");
+        let mut names = MemberNames::new();
+        let mut session = ReportSession {
+            mode: Some(String::new()),
+            ..Default::default()
+        };
+        session.run(&report, &checkout, &mut names)?;
+        assert_eq!(*session.log.borrow(), ["mode"]);
+        for mode in [None, Some("direct".into())] {
+            session.mode = mode;
+            session.replies = b"{\"members\":{},\"proofs\":{}}\ntrue\n".to_vec();
+            session.run(&report, &checkout, &mut names)?;
+            assert_eq!(
+                *session.log.borrow(),
+                ["mode", "cwd", "spawn", "input", "output", "wait"]
+            );
+            assert!(names.is_empty());
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_report_pipes_join_on_first_error() {
+        let (mut report, checkout) = grouped_report_case();
+        report["kind"] = json!("report");
+        report["shards"]["a"]["bytes"] = Value::Null;
+        for (fail, error, calls) in [
+            ("cwd", "cwd", &["mode", "cwd"][..]),
+            ("spawn", "spawn", &["mode", "cwd", "spawn"]),
+            (
+                "input",
+                "missing report input",
+                &["mode", "cwd", "spawn", "input", "wait"],
+            ),
+            (
+                "output",
+                "missing report response",
+                &["mode", "cwd", "spawn", "input", "output", "wait"],
+            ),
+            (
+                "wait",
+                "wait",
+                &["mode", "cwd", "spawn", "input", "output", "wait"],
+            ),
+            (
+                "exit",
+                "missing report archive size",
+                &["mode", "cwd", "spawn", "input", "output", "wait"],
+            ),
+        ] {
+            let mut session = ReportSession {
+                fault: Some(fail),
+                ..Default::default()
+            };
+            let mut names = MemberNames::new();
+            let result = session.run(&report, &checkout, &mut names);
+            assert_eq!(result.unwrap_err().to_string(), error);
+            assert_eq!(*session.log.borrow(), calls);
+            assert!(names.is_empty());
+        }
+    }
+    #[test]
+    fn worker_archive_report_batches_keep_installed_prefix() {
+        let (mut report, checkout) = grouped_report_case();
+        report["kind"] = json!("report");
+        let mut names = MemberNames::from(["prior".into()]);
+        let replies = [
+            json!({"members":{"B":0},"proofs":{}}),
+            json!([{"B":1},0,0]),
+            json!(true),
+            json!([]),
+            json!(["B"]),
+        ];
+        let mut session = ReportSession {
+            fault: Some("exit"),
+            replies: replies
+                .iter()
+                .map(|v| format!("{v}\n"))
+                .collect::<String>()
+                .into_bytes(),
+            ..Default::default()
+        };
+        report["shards"]["b"]["sha256"] = Value::Null;
+        let result = session.run(&report, &checkout, &mut names);
+        assert_eq!(result.unwrap_err().to_string(), "invalid sha256");
+        assert_eq!(names, MemberNames::from(["prior".into(), "B".into()]));
+        assert_eq!(
+            *session.log.borrow(),
+            ["mode", "cwd", "spawn", "input", "output", "wait"]
+        );
     }
 
     fn install_published(
