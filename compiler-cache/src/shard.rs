@@ -18,18 +18,18 @@ use std::process::{Command, Stdio};
 #[cfg(not(verus_keep_ghost))]
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-#[cfg(not(verus_keep_ghost))]
-#[derive(Deserialize)]
-struct Member {
+#[cfg_attr(not(verus_keep_ghost), derive(Deserialize))]
+#[cfg_attr(not(verus_keep_ghost), serde(expecting = "struct Member"))]
+struct Row<V> {
     build: String,
     paths: Vec<String>,
-    #[serde(default)]
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
     extra_builds: Vec<String>,
-    #[serde(default)]
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
     plugin_input: bool,
-    #[serde(default)]
+    #[cfg_attr(not(verus_keep_ghost), serde(default))]
     report: bool,
-    compiler_assembly: Option<Value>,
+    compiler_assembly: Option<V>,
 }
 
 #[cfg(verus_keep_ghost)]
@@ -190,64 +190,466 @@ fn chrono<S: Cache>(
 }
 
 #[cfg(not(verus_keep_ghost))]
-fn ordinary_paths(name: &str, row: &Member, stage: &Path) -> Result<()> {
-    if name.split('.').any(|part| {
-        part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    }) || row.build != "."
-        || !row.extra_builds.is_empty()
-        || row.plugin_input
-        || row.report
-    {
-        return Err("unsupported compiler module layout".into());
-    }
-    let relative = name.replace('.', "/");
-    let trace = format!("lib/lean/{relative}.trace");
-    let data: Value = read(&stage.join(&trace))?;
-    let outputs = &data["outputs"];
-    let oleans = outputs["o"]
-        .as_array()
-        .ok_or("missing Lake olean outputs")?;
-    let module_format = outputs["m"] == true;
-    let names = ["olean", "olean.server", "olean.private"];
-    if oleans.len() != if module_format { 3 } else { 1 } {
-        return Err("invalid Lake olean outputs".into());
-    }
-    let mut products: Vec<_> = names.iter().copied().zip(oleans).collect();
-    products.extend([("ilean", &outputs["i"]), ("c", &outputs["c"])]);
-    for (suffix, field) in [("ir.sig", "rs"), ("ir", "r"), ("bc", "b")] {
-        if let Some(output) = outputs.get(field) {
-            products.push((suffix, output));
+type Member = Row<Value>;
+const LAYOUT: &str = "unsupported compiler module layout";
+const OLEANS: &str = "missing Lake olean outputs";
+const COUNT: &str = "invalid Lake olean outputs";
+const DESCRIPTION: &str = "invalid compiler output in Lake trace";
+const PRODUCT: &str = "compiler product differs from its Lake trace";
+const PATHS: &str = "archive owner paths differ from the Lake module outputs";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn module_byte(s:Seq<u8>,i:int)->bool{
+    let c=s[i];
+    65<=c<=90 || 97<=c<=122 || c==95 || 48<=c<=57 ||
+        c==46 && i>0 && s[i-1]!=46 && i+1<s.len()
+}
+spec fn ordinary(s:Seq<u8>)->bool{
+    s.len()>0 && forall |i:int|0<=i<s.len() ==> #[trigger]module_byte(s,i)
+}
+spec fn layout<V>(name:&str,row:&Row<V>)->bool{
+    ordinary(name.spec_bytes()) && row.build@=="."@ && row.extra_builds@.len()==0 && !row.plugin_input && !row.report
+}
+spec fn hash_digit(c:u8)->bool{48<=c<=57 || 97<=c<=102}
+spec fn hash_text(b:Seq<u8>)->bool{
+    b.len()==16 && forall|i:int|0<=i<16 ==> hash_digit(#[trigger] b[i])
+}
+}
+// Archive names, unlike the fast leaf reader, allow digits at the start of a component.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==ordinary(s@)))]
+fn module_name(s: &[u8]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=s.len(),forall|j:int|0<=j<i ==> #[trigger]module_byte(s@,j),
+        decreases s.len()-i,
+    ))]
+    while i < s.len() {
+        let c = s[i];
+        if !((b'A' <= c && c <= b'Z')
+            || (b'a' <= c && c <= b'z')
+            || c == b'_'
+            || (b'0' <= c && c <= b'9')
+            || (c == b'.' && i > 0 && s[i - 1] != b'.' && i + 1 < s.len()))
+        {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(!ordinary(s@)) by{if ordinary(s@){assert(module_byte(s@,i as int));}}}
+            return false;
         }
+        i += 1;
     }
-    let mut expected = BTreeSet::from([trace]);
-    for (suffix, description) in products {
-        let dir = if matches!(suffix, "c" | "bc") {
-            "ir"
-        } else {
-            "lib/lean"
-        };
-        let path = format!("{dir}/{relative}.{suffix}");
-        let sidecar = format!("{path}.hash");
-        let hash = description
-            .as_str()
-            .and_then(|s| s.strip_suffix(&format!(".{suffix}")))
-            .filter(|s| {
-                s.len() == 16
-                    && s.bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-            .ok_or("invalid compiler output in Lake trace")?;
-        if std::fs::read(stage.join(&sidecar))? != hash.as_bytes() || !stage.join(&path).is_file() {
-            return Err("compiler product differs from its Lake trace".into());
+    !s.is_empty()
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==layout(name,row)))]
+fn supported<V>(name: &str, row: &Row<V>) -> bool {
+    module_name(name.as_bytes())
+        && row.build.as_str() == "."
+        && row.extra_builds.is_empty()
+        && !row.plugin_input
+        && !row.report
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==hash_text(b@)))]
+fn lake_hash(b: &[u8]) -> bool {
+    if b.len() != 16 {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=16,b.len()==16,forall|j:int|0<=j<i ==> hash_digit(#[trigger] b@[j]),
+        decreases 16-i,
+    ))]
+    while i < 16 {
+        let c = b[i];
+        if !((b'0' <= c && c <= b'9') || (b'a' <= c && c <= b'f')) {
+            return false;
         }
-        expected.extend([path, sidecar]);
+        i += 1;
     }
-    if row.paths.len() != expected.len() || row.paths.iter().any(|path| !expected.remove(path)) {
-        return Err("archive owner paths differ from the Lake module outputs".into());
+    true
+}
+
+type Checked<S, T> = std::result::Result<T, <S as Lake>::Error>;
+type Product<'a, V> = (&'static str, &'static str, &'a V);
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Lake:Sized{
+    type Error;
+    type Json;
+    type Paths;
+    spec fn problem(msg:Seq<char>)->Self::Error;
+    spec fn value(obj:&Self::Json,k:Seq<char>)->&Self::Json;
+    spec fn member(obj:&Self::Json,k:Seq<char>)->Option<&Self::Json>;
+    spec fn elements(v:&Self::Json)->Option<&[Self::Json]>;
+    spec fn flag(v:&Self::Json)->Option<bool>;
+    spec fn string(v:&Self::Json)->Option<&str>;
+    spec fn stripped(text:&str,suffix:Seq<char>)->Option<&str>;
+    spec fn base(name:Seq<char>)->Seq<char>;
+    spec fn document(&self,path:Seq<char>)->Checked<Self,Self::Json>;
+    spec fn content(&self,path:Seq<char>)->Checked<Self,Vec<u8>>;
+    spec fn regular(&self,path:Seq<char>)->bool;
+    spec fn keys(set:&Self::Paths)->Set<Seq<char>>;
+    fn err(msg:&'static str)->(e:Self::Error) ensures e==Self::problem(msg@);
+    fn at<'a>(obj:&'a Self::Json,k:&str)->(v:&'a Self::Json) ensures v==Self::value(obj,k@);
+    fn get<'a>(obj:&'a Self::Json,k:&str)->(v:Option<&'a Self::Json>) ensures v==Self::member(obj,k@);
+    fn array(v:&Self::Json)->(r:Option<&[Self::Json]>) ensures r==Self::elements(v);
+    fn boolean(v:&Self::Json)->(r:Option<bool>) ensures r==Self::flag(v);
+    fn text(v:&Self::Json)->(r:Option<&str>) ensures r==Self::string(v);
+    fn strip<'a>(s:&'a str,suffix:&str)->(r:Option<&'a str>) ensures r==Self::stripped(s,suffix@);
+    fn relative(name:&str)->(s:String) ensures s@==Self::base(name@);
+    fn path(dir:&str,rel:&str,suffix:&str)->(p:String) ensures p@==file_path(dir@,rel@,suffix@);
+    fn sidecar(p:&str)->(s:String) ensures s@==p@+".hash"@;
+    fn trace(&self,p:&str)->(v:Checked<Self,Self::Json>) ensures v==self.document(p@);
+    fn read_hash(&self,p:&str)->(v:Checked<Self,Vec<u8>>) ensures v==self.content(p@);
+    fn product_exists(&self,p:&str)->(b:bool) ensures b==self.regular(p@);
+    fn empty()->(s:Self::Paths) ensures Self::keys(&s)==Set::empty();
+    fn add(s:&mut Self::Paths,p:String) ensures Self::keys(final(s))==Self::keys(old(s)).insert(p@);
+    fn len(s:&Self::Paths)->(n:usize) ensures n==Self::keys(s).len();
+    fn remove(s:&mut Self::Paths,p:&str)->(b:bool)
+        ensures b==Self::keys(old(s)).contains(p@),Self::keys(final(s))==Self::keys(old(s)).remove(p@);
+}
+spec fn file_path(d:Seq<char>,name:Seq<char>,s:Seq<char>)->Seq<char>{
+    d+"/"@+name+"."@+s
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Lake: Sized {
+    type Error;
+    type Json;
+    type Paths;
+    fn err(msg: &'static str) -> Self::Error;
+    fn at<'a>(obj: &'a Self::Json, k: &str) -> &'a Self::Json;
+    fn get<'a>(obj: &'a Self::Json, k: &str) -> Option<&'a Self::Json>;
+    fn array(v: &Self::Json) -> Option<&[Self::Json]>;
+    fn boolean(v: &Self::Json) -> Option<bool>;
+    fn text(v: &Self::Json) -> Option<&str>;
+    fn strip<'a>(s: &'a str, suffix: &str) -> Option<&'a str>;
+    fn relative(name: &str) -> String;
+    fn path(dir: &str, rel: &str, suffix: &str) -> String;
+    fn sidecar(p: &str) -> String;
+    fn trace(&self, p: &str) -> Checked<Self, Self::Json>;
+    fn read_hash(&self, p: &str) -> Checked<Self, Vec<u8>>;
+    fn product_exists(&self, p: &str) -> bool;
+    fn empty() -> Self::Paths;
+    fn add(s: &mut Self::Paths, p: String);
+    fn len(s: &Self::Paths) -> usize;
+    fn remove(s: &mut Self::Paths, p: &str) -> bool;
+}
+#[cfg(not(verus_keep_ghost))]
+impl<P: AsRef<Path>> Lake for P {
+    type Json = Value;
+    type Error = Box<dyn Error>;
+    type Paths = BTreeSet<String>;
+    // verus-boundary 39ff3a2d14c120fe3ddc9dd7cf65860549fb98d185166aa738a7c988fa56a9d5 Box a static Lake diagnostic.
+    fn err(msg: &'static str) -> Self::Error {
+        msg.into()
+    }
+    // verus-boundary db1ca58751cc0034eba62b75123d2dfcd2ee58f9ee23ca8c8e5532e8afd20ccf Read a required JSON entry with serde_json's null fallback.
+    fn at<'a>(obj: &'a Value, k: &str) -> &'a Value {
+        &obj[k]
+    }
+    // verus-boundary 7ef21fbe8e1f607de219d3946fef0c4f2d2f6514865dd1ed5c573a9024efddb3 Read an optional JSON key preserving explicit null.
+    fn get<'a>(obj: &'a Value, k: &str) -> Option<&'a Value> {
+        obj.get(k)
+    }
+    // verus-boundary d55770fe9f7e2ae52e631e559bead569c757febc91bfbaee79a0c7eeecf0f6f5 Expose a borrowed JSON array as a slice.
+    fn array(v: &Value) -> Option<&[Value]> {
+        v.as_array().map(Vec::as_slice)
+    }
+    // verus-boundary e2796f930098d9316c9ef061cb715db3100fdd88e0896b098107ee345a3053ac Extract only a native JSON boolean.
+    fn boolean(v: &Value) -> Option<bool> {
+        v.as_bool()
+    }
+    // verus-boundary e9c221055537710e37ec9344a9513d098b91411125ae6c6e6f9205449af5f41f Borrow a decoded JSON string.
+    fn text(v: &Value) -> Option<&str> {
+        v.as_str()
+    }
+    // verus-boundary 0ea6ce94e3cff12f06535ef6bfa92adf956d36e067f3bdea3b63c53b061f15c8 Borrow the exact prefix before the supplied suffix with str::strip_suffix.
+    fn strip<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+        s.strip_suffix(suffix)
+    }
+    // verus-boundary 60cae952115bcac454387051624f2fff189a08145e068494c8a960eb8b4a063e Use Rust string replacement to turn module separators into path separators.
+    fn relative(name: &str) -> String {
+        name.replace('.', "/")
+    }
+    // verus-boundary bffc50f727d63143c55b669c00fb1e1cf9bd80abb8be4a8a74414d0fdca1a1c8 Format the relative artifact path from its directory, module and suffix.
+    fn path(dir: &str, rel: &str, suffix: &str) -> String {
+        format!("{dir}/{rel}.{suffix}")
+    }
+    // verus-boundary 1d271b0667775fe4d4d4cfb26468f4195a34388f6169502bc61f1ed70f2169bd Append the Lake sidecar extension to a relative product name.
+    fn sidecar(p: &str) -> String {
+        format!("{p}.hash")
+    }
+    // verus-boundary 3e00e803f37b17cc9173cdcaec6d2248e297b5b5d9214363c5f00703655e1ed0 Read the staged trace through the shared JSON reader.
+    fn trace(&self, p: &str) -> Result<Value> {
+        read(&self.as_ref().join(p))
+    }
+    // verus-boundary c81c33d5f4b0b61ea141a8c746eba82fdc4f34607eec095339f266ef704d0424 Read the complete sidecar with no trimming.
+    fn read_hash(&self, p: &str) -> Result<Vec<u8>> {
+        Ok(std::fs::read(self.as_ref().join(p))?)
+    }
+    // verus-boundary dcc3cb003bde93cb57b51d82c83c00041ce58e9d2b1588e58c37f9b4f4a7779f Observe a product with the original native is_file operation.
+    fn product_exists(&self, p: &str) -> bool {
+        self.as_ref().join(p).is_file()
+    }
+    // verus-boundary 1e4861d8fc46083c4ff0e862d85878f625358f982b7cf702c3404a14f926e753 Allocate an empty native set of product paths.
+    fn empty() -> Self::Paths {
+        BTreeSet::new()
+    }
+    // verus-boundary d343335ed3f0ded34bd10f1c706b97d644a629520729fa58ecde342eff0660d2 Insert an owned path into the native set.
+    fn add(s: &mut Self::Paths, p: String) {
+        s.insert(p);
+    }
+    // verus-boundary 94b696a49ecbca293dbdfcb2afc862c2c8e1f27de93be903db75532727809ff2 Observe the native set cardinality.
+    fn len(s: &Self::Paths) -> usize {
+        s.len()
+    }
+    // verus-boundary 62f77a2e0db99003a68e2248b13c67a3f17402a7f2c38f22b0a039c5d00b0efc Consume at most one exact member of the native path set.
+    fn remove(s: &mut Self::Paths, p: &str) -> bool {
+        s.remove(p)
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn required<'a,S:Lake>(out:&'a S::Json,arr:&'a [S::Json],modern:bool)->Seq<Product<'a,S::Json>>{
+    let a=Seq::empty().push(("lib/lean","olean",&arr[0]));
+    let b=if modern{a.push(("lib/lean","olean.server",&arr[1])).push(("lib/lean","olean.private",&arr[2]))}else{a};
+    b.push(("lib/lean","ilean",S::value(out,"i"@))).push(("ir","c",S::value(out,"c"@)))
+}
+spec fn additional<'a,V>(list:Seq<Product<'a,V>>,dir:&'static str,suffix:&'static str,v:Option<&'a V>)->Seq<Product<'a,V>>{
+    match v{Some(item)=>list.push((dir,suffix,item)),None=>list}
+}
+spec fn schedule<S:Lake>(out:&S::Json)->Checked<S,Seq<Product<'_,S::Json>>>{
+    let modern=S::flag(S::value(out,"m"@))==Some(true);
+    match S::elements(S::value(out,"o"@)){
+        None=>Err(S::problem(OLEANS@)),
+        Some(a)=>if a@.len()!=(if modern{3int}else{1int}){
+            Err(S::problem(COUNT@))
+        }else{
+            let l=required::<S>(out,a,modern);
+            let l=additional(l,"lib/lean","ir.sig",S::member(out,"rs"@));
+            let l=additional(l,"lib/lean","ir",S::member(out,"r"@));
+            Ok(additional(l,"ir","bc",S::member(out,"b"@)))
+        },
+    }
+}
+spec fn fingerprint<'a,S:Lake>(desc:&'a S::Json,suffix:&str)->Option<&'a str>{
+    match S::string(desc){
+        Some(text)=>match S::stripped(text,suffix@){
+            Some(prefix)=>match S::stripped(prefix,"."@){
+                Some(h) if hash_text(h.spec_bytes())=>Some(h),
+                _=>None,
+            },
+            None=>None,
+        },
+        None=>None,
+    }
+}
+spec fn product<S:Lake>(stage:&S,rel:Seq<char>,item:Product<'_,S::Json>)->Checked<S,(Seq<char>,Seq<char>)>{
+    let path=file_path(item.0@,rel,item.1@);
+    let side=path+".hash"@;
+    match fingerprint::<S>(item.2,item.1){
+        None=>Err(S::problem(DESCRIPTION@)),
+        Some(h)=>match stage.content(side){
+            Err(e)=>Err(e),
+            Ok(bytes)=>if bytes@==h.spec_bytes() && stage.regular(path){Ok((path,side))}else{Err(S::problem(PRODUCT@))},
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    schedule::<S>(out)==match r{Ok(xs)=>Ok(xs@),Err(e)=>Err(e)}))]
+fn products<S: Lake>(out: &S::Json) -> Checked<S, Vec<Product<'_, S::Json>>> {
+    let Some(arr) = S::array(S::at(out, "o")) else {
+        return Err(S::err(OLEANS));
+    };
+    let modern = matches!(S::boolean(S::at(out, "m")), Some(true));
+    if arr.len() != if modern { 3 } else { 1 } {
+        return Err(S::err(COUNT));
+    }
+    let mut rows = Vec::new();
+    rows.push(("lib/lean", "olean", &arr[0]));
+    if modern {
+        rows.push(("lib/lean", "olean.server", &arr[1]));
+        rows.push(("lib/lean", "olean.private", &arr[2]));
+    }
+    rows.push(("lib/lean", "ilean", S::at(out, "i")));
+    rows.push(("ir", "c", S::at(out, "c")));
+    if let Some(v) = S::get(out, "rs") {
+        rows.push(("lib/lean", "ir.sig", v));
+    }
+    if let Some(v) = S::get(out, "r") {
+        rows.push(("lib/lean", "ir", v));
+    }
+    if let Some(v) = S::get(out, "b") {
+        rows.push(("ir", "bc", v));
+    }
+    Ok(rows)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==fingerprint::<S>(desc,suffix)))]
+fn hash_of<'a, S: Lake>(desc: &'a S::Json, suffix: &str) -> Option<&'a str> {
+    let hash = S::strip(S::strip(S::text(desc)?, suffix)?, ".")?;
+    if lake_hash(hash.as_bytes()) {
+        Some(hash)
+    } else {
+        None
+    }
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    product(stage,rel@,item)==match r{Ok((path,side))=>Ok((path@,side@)),Err(e)=>Err(e)}))]
+fn verify_product<S: Lake>(
+    stage: &S,
+    rel: &str,
+    item: Product<'_, S::Json>,
+) -> Checked<S, (String, String)> {
+    let (dir, suffix, description) = item;
+    let Some(hash) = hash_of::<S>(description, suffix) else {
+        return Err(S::err(DESCRIPTION));
+    };
+    let path = S::path(dir, rel, suffix);
+    let side = S::sidecar(path.as_str());
+    let bytes = stage.read_hash(side.as_str())?;
+    if !matches_sidecar(bytes.as_slice(), hash.as_bytes()) || !stage.product_exists(path.as_str()) {
+        return Err(S::err(PRODUCT));
+    }
+    Ok((path, side))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==(bytes@==expected@)))]
+fn matches_sidecar(bytes: &[u8], expected: &[u8]) -> bool {
+    if bytes.len() != expected.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant bytes.len()==expected.len(),i<=bytes.len(),
+        forall |j:int|0<=j<i==>#[trigger]bytes@[j]==expected@[j],
+        decreases bytes.len()-i,
+    ))]
+    while i < bytes.len() {
+        if bytes[i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(bytes@,expected@);}
+    true
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn expected<S:Lake>(stage:&S,rel:Seq<char>,xs:Seq<Product<'_,S::Json>>,paths:Set<Seq<char>>)->Checked<S,Set<Seq<char>>>
+    decreases xs.len()
+{
+    if xs.len()==0{Ok(paths)}
+    else{match product(stage,rel,xs[0]){
+        Err(e)=>Err(e),
+        Ok((path,side))=>expected(stage,rel,xs.drop_first(),paths.insert(path).insert(side)),
+    }}
+}
+spec fn consumed(paths:Set<Seq<char>>,xs:Seq<String>)->bool decreases xs.len(){
+    xs.len()==0 || (paths.contains(xs[0]@) && consumed(paths.remove(xs[0]@),xs.drop_first()))
+}
+spec fn exact(paths:Set<Seq<char>>,xs:Seq<String>)->bool{
+    paths.len()==xs.len() && consumed(paths,xs)
+}
+spec fn validated<S:Lake>(stage:&S,path:Seq<char>,rel:Seq<char>,paths:Seq<String>)->Checked<S,()>{
+    match stage.document(path){
+        Err(e)=>Err(e),
+        Ok(doc)=>match schedule::<S>(S::value(&doc,"outputs"@)){
+            Err(e)=>Err(e),
+            Ok(items)=>match expected(stage,rel,items,Set::empty().insert(path)){
+                Err(e)=>Err(e),
+                Ok(set)=>if exact(set,paths){Ok(())}else{Err(S::problem(PATHS@))},
+            },
+        },
+    }
+}
+spec fn ordinary_result<S:Lake>(name:&str,row:&Row<S::Json>,stage:&S)->Checked<S,()>{
+    let rel=S::base(name@);
+    if !layout(name,row){Err(S::problem(LAYOUT@))}
+    else{validated(stage,file_path("lib/lean"@,rel,"trace"@),rel,row.paths@)}
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures expected(stage,rel@,xs@,Set::empty().insert(trace@))==match r{
+    Ok(s)=>Ok(S::keys(&s)),Err(e)=>Err(e)}))]
+fn verified_paths<S: Lake>(
+    stage: &S,
+    rel: &str,
+    trace: String,
+    xs: &[Product<'_, S::Json>],
+) -> Checked<S, S::Paths> {
+    let mut paths = S::empty();
+    S::add(&mut paths, trace);
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(xs@.skip(0)==xs@);}
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=xs.len(),
+        expected(stage,rel@,xs@,Set::empty().insert(trace@))==expected(stage,rel@,xs@.skip(i as int),S::keys(&paths)),
+        decreases xs.len()-i,
+    ))]
+    while i < xs.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let remaining=xs@.skip(i as int);
+            assert(remaining[0]==xs@[i as int]);
+            assert(remaining.drop_first()==xs@.skip(i as int+1));
+        }
+        let (p, s) = verify_product(stage, rel, xs[i])?;
+        S::add(&mut paths, p);
+        S::add(&mut paths, s);
+        i += 1;
+    }
+    Ok(paths)
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==exact(S::keys(&claimed),xs@)))]
+fn owner_matches<S: Lake>(claimed: S::Paths, xs: &[String]) -> bool {
+    let mut paths = claimed;
+    if S::len(&paths) != xs.len() {
+        return false;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(xs@.skip(0)==xs@);}
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=xs.len(),
+            exact(S::keys(&claimed),xs@)==consumed(S::keys(&paths),xs@.skip(i as int)),
+        decreases xs.len()-i,
+    ))]
+    while i < xs.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let remaining=xs@.skip(i as int);
+            assert(remaining[0]==xs@[i as int]);
+            assert(remaining.drop_first()==xs@.skip(i as int+1));
+        }
+        if !S::remove(&mut paths, xs[i].as_str()) {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(!exact(S::keys(&claimed),xs@));}
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==ordinary_result(name,row,stage)))]
+fn ordinary_paths<S: Lake>(name: &str, row: &Row<S::Json>, stage: &S) -> Checked<S, ()> {
+    if !supported(name, row) {
+        return Err(S::err(LAYOUT));
+    }
+    let rel = S::relative(name);
+    let trace = S::path("lib/lean", rel.as_str(), "trace");
+    let doc = stage.trace(trace.as_str())?;
+    let items = products::<S>(S::at(&doc, "outputs"))?;
+    let paths = verified_paths(stage, rel.as_str(), trace, items.as_slice())?;
+    if !owner_matches::<S>(paths, row.paths.as_slice()) {
+        return Err(S::err(PATHS));
     }
     Ok(())
 }
-
 #[cfg(not(verus_keep_ghost))]
 pub(crate) fn install(
     index: &Index,
@@ -301,7 +703,7 @@ pub(crate) fn install(
         }
     }
     let member = members.get(name).ok_or("module absent from shard")?;
-    ordinary_paths(name, member, stage)?;
+    ordinary_paths(name, member, &stage)?;
     let mut paths = BTreeSet::from(["shard-members.json"]);
     for row in members.values() {
         for name in &row.paths {
@@ -538,5 +940,253 @@ mod tests {
             );
             assert_eq!(io.waits, 1);
         }
+    }
+
+    use std::fs;
+    const HASH: &str = "0123456789abcdef";
+    const MOD: &str = "9.M_2";
+    const TRACE: &str = "lib/lean/9/M_2.trace";
+
+    struct Stage(PathBuf);
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    impl Stage {
+        fn new() -> Self {
+            static ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "lean-shard-test-{}-{}",
+                std::process::id(),
+                ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+        fn put(&self, path: &str, data: impl AsRef<[u8]>) {
+            let p = self.0.join(path);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, data).unwrap();
+        }
+        fn outputs(&self, out: &Value) {
+            self.put(TRACE, json!({"outputs":out}).to_string());
+        }
+        fn check(&self, row: &Value) -> Result<()> {
+            let typed: Member = serde_json::from_value(row.clone())?;
+            ordinary_paths(MOD, &typed, &self.0)
+        }
+        fn rejected(&self, row: &Value, msg: &str) {
+            assert_eq!(self.check(row).unwrap_err().to_string(), msg);
+        }
+        fn fixture(modern: bool, optional: u8) -> (Self, Value, Value) {
+            let stage = Self::new();
+            let mut files = vec![TRACE.to_owned()];
+            let mut out = json!({"o":["0123456789abcdef.olean"],"i":"0123456789abcdef.ilean","c":"0123456789abcdef.c"});
+            let mut paths = vec!["lib/lean/9/M_2.olean", "lib/lean/9/M_2.ilean", "ir/9/M_2.c"];
+            if modern {
+                out["m"] = json!(true);
+                out["o"] = json!([
+                    "0123456789abcdef.olean",
+                    "0123456789abcdef.olean.server",
+                    "0123456789abcdef.olean.private"
+                ]);
+                paths.extend([
+                    "lib/lean/9/M_2.olean.server",
+                    "lib/lean/9/M_2.olean.private",
+                ]);
+            }
+            for (mask, key, suffix, p) in [
+                (1, "rs", "ir.sig", "lib/lean/9/M_2.ir.sig"),
+                (2, "r", "ir", "lib/lean/9/M_2.ir"),
+                (4, "b", "bc", "ir/9/M_2.bc"),
+            ] {
+                if optional & mask != 0 {
+                    out[key] = json!(format!("{HASH}.{suffix}"));
+                    paths.push(p);
+                }
+            }
+            stage.outputs(&out);
+            for path in paths {
+                let hash = format!("{path}.hash");
+                stage.put(path, b"");
+                stage.put(&hash, HASH);
+                files.push(path.to_owned());
+                files.push(hash);
+            }
+            files.reverse();
+            (stage, json!({"build":".","paths":files}), out)
+        }
+    }
+    #[test]
+    fn ordinary_names_accept_digits_and_underscores_but_not_empty_or_unsafe_components() {
+        for n in ["0", "8.A.1", "A.0", "_._", "D5.Example", MOD] {
+            assert!(module_name(n.as_bytes()), "{n}");
+        }
+        for n in [
+            "", ".", "..A", "A.", "A..B", "a b", "a/b", "A@", "中", "M\n", "x-y",
+        ] {
+            assert!(!module_name(n.as_bytes()), "{n}");
+        }
+    }
+    #[test]
+    fn ordinary_layout_rejects_special_builds_plugins_and_reports_before_opening_the_trace() {
+        let stage = Stage::new();
+        let row = json!({"build":".","paths":[]});
+        for (k, v) in [
+            ("build", json!("")),
+            ("extra_builds", json!(["."])),
+            ("plugin_input", json!(true)),
+            ("report", json!(true)),
+        ] {
+            let mut changed = row.clone();
+            changed[k] = v;
+            stage.rejected(&changed, "unsupported compiler module layout");
+        }
+        assert_eq!(
+            stage
+                .check(&row)
+                .unwrap_err()
+                .downcast::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        stage.put(TRACE, b"!");
+        assert!(stage.check(&row).unwrap_err().is::<serde_json::Error>());
+    }
+    #[test]
+    fn ordinary_products_require_exact_olean_counts_and_only_boolean_true_means_module() {
+        let (stage, row, mut out) = Stage::fixture(false, 0);
+        for v in [json!("true"), json!(false), json!(1), Value::Null] {
+            out["m"] = v;
+            stage.outputs(&out);
+            stage.check(&row).unwrap();
+        }
+        for v in [json!({}), json!({"o":null}), json!({"o":"bad"})] {
+            stage.outputs(&v);
+            stage.rejected(&row, "missing Lake olean outputs");
+        }
+        for v in [
+            json!({"o":[]}),
+            json!({"o":[1,2]}),
+            json!({"m":true,"o":[1]}),
+            json!({"m":true,"o":[1,2,3,4]}),
+        ] {
+            stage.outputs(&v);
+            stage.rejected(&row, "invalid Lake olean outputs");
+        }
+    }
+    #[test]
+    fn ordinary_products_bind_both_layouts_and_each_combination_of_optional_outputs() {
+        for modern in [false, true] {
+            for mask in 0..8 {
+                let (stage, row, _) = Stage::fixture(modern, mask);
+                stage.check(&row).unwrap();
+            }
+        }
+    }
+    #[test]
+    fn ordinary_descriptions_distinguish_absence_from_null_and_preserve_product_order() {
+        let (stage, row, out) = Stage::fixture(true, 0);
+        for k in ["i", "c", "rs", "r", "b"] {
+            let mut o = out.clone();
+            o[k] = Value::Null;
+            stage.outputs(&o);
+            stage.rejected(&row, "invalid compiler output in Lake trace");
+        }
+        let mut o = out;
+        o["o"].as_array_mut().unwrap().swap(1, 2);
+        stage.outputs(&o);
+        stage.rejected(&row, "invalid compiler output in Lake trace");
+        stage.put("lib/lean/9/M_2.olean.hash", "!");
+        stage.rejected(&row, "compiler product differs from its Lake trace");
+    }
+    #[test]
+    fn ordinary_hash_is_sixteen_lower_hex_bytes_followed_by_the_exact_dot_and_suffix() {
+        for s in [
+            "0123456789abcde.olean",
+            "00123456789abcdef.olean",
+            "0123456789abcdeF.olean",
+            "0123456789abcdeg.olean",
+            "0123456789abcdefolean",
+            "0123456789abcdef.olean.",
+            "0123456789abcdef.ilean",
+            "0123456789abcdef..olean",
+            "123456789abcdeé.olean",
+        ] {
+            assert!(hash_of::<PathBuf>(&json!(s), "olean").is_none(), "{s}");
+        }
+        assert_eq!(
+            hash_of::<PathBuf>(&json!("0123456789abcdef.olean"), "olean"),
+            Some(HASH)
+        );
+        assert!(hash_of::<PathBuf>(&json!(1), "olean").is_none());
+    }
+    #[test]
+    fn ordinary_sidecars_match_exact_bytes_and_precede_the_product_file_check() {
+        let (stage, row, _) = Stage::fixture(false, 0);
+        let f = stage.0.join("ir/9/M_2.c");
+        let side = "ir/9/M_2.c.hash";
+        for bad in ["0123456789abcdef\n", "0123456789abcde0", ""] {
+            stage.put(side, bad);
+            stage.rejected(&row, "compiler product differs from its Lake trace");
+        }
+        fs::remove_file(&f).unwrap();
+        fs::remove_file(stage.0.join(side)).unwrap();
+        assert_eq!(
+            stage
+                .check(&row)
+                .unwrap_err()
+                .downcast::<std::io::Error>()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+        stage.put(side, HASH);
+        stage.rejected(&row, "compiler product differs from its Lake trace");
+        fs::create_dir(&f).unwrap();
+        stage.rejected(&row, "compiler product differs from its Lake trace");
+    }
+    #[test]
+    fn ordinary_ownership_allows_reordering_but_rejects_duplicates_extra_and_missing_products() {
+        let (stage, row, _) = Stage::fixture(false, 0);
+        stage.check(&row).unwrap();
+        let mut copy = row.clone();
+        copy["paths"][0] = copy["paths"][1].clone();
+        stage.rejected(
+            &copy,
+            "archive owner paths differ from the Lake module outputs",
+        );
+        let mut extra = row.clone();
+        extra["paths"].as_array_mut().unwrap().push(json!("unused"));
+        stage.rejected(
+            &extra,
+            "archive owner paths differ from the Lake module outputs",
+        );
+        let mut missing = row.clone();
+        assert_eq!(
+            missing["paths"].as_array_mut().unwrap().pop(),
+            Some(json!(TRACE))
+        );
+        stage.rejected(
+            &missing,
+            "archive owner paths differ from the Lake module outputs",
+        );
+    }
+    #[test]
+    fn ordinary_json_preserves_member_type_diagnostics_and_original_defaults() {
+        let err = serde_json::from_slice::<Member>(b"null").err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "invalid type: null, expected struct Member at line 1 column 4"
+        );
+        let member: Member = serde_json::from_value(json!({"build":".","paths":[]})).unwrap();
+        assert!(
+            member.extra_builds.is_empty()
+                && !member.plugin_input
+                && !member.report
+                && member.compiler_assembly.is_none()
+        );
     }
 }
