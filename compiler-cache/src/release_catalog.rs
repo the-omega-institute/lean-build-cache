@@ -890,16 +890,16 @@ trait Invocation:Sized{
     fn head(&mut self,root:&Self::Arg,args:&[&str])->(r:Result<(bool,Vec<u8>),Self::Fault>) ensures (*final(self),r)==old(self).git(root,args@);
     fn trim(bytes:&[u8])->(r:Result<&str,Self::Fault>) ensures r==Self::text(bytes@);
     fn fail(reason:&'static str)->(e:Self::Fault) ensures e==Self::failure(reason@);
-    fn tag(source:&str)->(s:String) ensures s@=="lean-modules-"@+source@;
     fn path(tag:&str)->(s:String) ensures s@=="releases/tags/"@+tag@;
-    fn check(&mut self,root:&Self::Arg,source:&str,tag:&str,path:&str,bound:bool)->(r:Result<(),Self::Fault>)
-        requires pinned(source),tag@=="lean-modules-"@+source@,path@=="releases/tags/"@+tag@,
+    fn check(&mut self,root:&Self::Arg,source:&str,tag:&str,path:&str,bound:bool,workspace:Option<&str>)->(r:Result<(),Self::Fault>)
+        requires pinned(source),tag@==crate::publication_policy::workspace_version(source@,
+            match workspace{None=>None,Some(s)=>Some(s@)}),path@=="releases/tags/"@+tag@,
         ensures (*final(self),r)==old(self).checked(root,source@,tag@,path@,bound);
     fn success(self,tag:&str)->(code:Self::Code) ensures code==self.opened(tag@);
     fn error(self,e:Self::Fault)->(code:Self::Code) ensures code==self.failed(e);
 }
 
-spec fn execute<C:Invocation>(io:C,args:&[C::Arg],bound:bool)->C::Code{
+spec fn execute<C:Invocation>(io:C,args:&[C::Arg],bound:bool,workspace:Option<Seq<char>>)->C::Code{
     if args.len()!=2{io.failed(C::failure(USAGE@))}
     else if !C::matches(&args@[0],"--repository"@){io.failed(C::failure(EXPECTED@))}
     else{
@@ -912,7 +912,7 @@ spec fn execute<C:Invocation>(io:C,args:&[C::Arg],bound:bool)->C::Code{
                 Err(e)=>read.failed(e),
                 Ok(source)=>if !pinned(source){read.failed(C::failure(BAD_TAG@))}
                 else{
-                    let tag="lean-modules-"@+source@;
+                    let tag=crate::publication_policy::workspace_version(source@,workspace);
                     let path="releases/tags/"@+tag;
                     let (checked,r)=read.checked(root,source@,tag,path,bound);
                     match r{Err(e)=>checked.failed(e),Ok(())=>checked.opened(tag)}
@@ -932,7 +932,6 @@ trait Invocation: Sized {
     fn head(&mut self, root: &Self::Arg, args: &[&str]) -> Result<(bool, Vec<u8>), Self::Fault>;
     fn trim(bytes: &[u8]) -> Result<&str, Self::Fault>;
     fn fail(reason: &'static str) -> Self::Fault;
-    fn tag(source: &str) -> String;
     fn path(tag: &str) -> String;
     fn check(
         &mut self,
@@ -941,13 +940,16 @@ trait Invocation: Sized {
         tag: &str,
         path: &str,
         bound: bool,
+        workspace: Option<&str>,
     ) -> Result<(), Self::Fault>;
     fn success(self, tag: &str) -> Self::Code;
     fn error(self, e: Self::Fault) -> Self::Code;
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==execute(io,args,bound)))]
-fn run_command<C: Invocation>(mut io: C, args: &[C::Arg], bound: bool) -> C::Code {
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==execute(io,args,bound,match workspace{None=>None,Some(s)=>Some(s@)}),
+))]
+fn run_command<C: Invocation>(mut io: C, args: &[C::Arg], bound: bool, workspace: Option<&str>) -> C::Code {
     if args.len() != 2 {
         return io.error(C::fail(USAGE));
     }
@@ -967,9 +969,9 @@ fn run_command<C: Invocation>(mut io: C, args: &[C::Arg], bound: bool) -> C::Cod
     if !crate::publication_policy::commit_id(source.as_bytes()) {
         return io.error(C::fail(BAD_TAG));
     }
-    let tag = C::tag(source);
+    let tag = crate::publication_policy::compiler_version(source, workspace);
     let path = C::path(tag.as_str());
-    match io.check(root, source, tag.as_str(), path.as_str(), bound) {
+    match io.check(root, source, tag.as_str(), path.as_str(), bound, workspace) {
         Err(e) => io.error(e),
         Ok(()) => io.success(tag.as_str()),
     }
@@ -1232,15 +1234,11 @@ pub mod runtime {
         fn fail(reason: &'static str) -> Fault {
             reason.into()
         }
-        // verus-boundary 136ac3d0c09bf7603299da9b9a0dcfc2095777da57bc7e09f13420f4b8fb3c4c Format the original lean-modules tag using the pinned source.
-        fn tag(source: &str) -> String {
-            format!("lean-modules-{source}")
-        }
         // verus-boundary 0cb0563720a4515d4f5e9b486eb4ee872e39d8e45343d39e3f6680070d6dbfcb Format the original lookup path for the selected tag.
         fn path(tag: &str) -> String {
             format!("releases/tags/{tag}")
         }
-        // verus-boundary 72d5a6b60dd9553c25ad10f7c17470e0d8a9b34485e9aadc96dcd4772ab26d94 Borrow the catalog for the OS checkout and forward the bound context to verified_release.
+        // verus-boundary 82afe4d24acd12bc3c9180c071c82a921dbdd5d7d8fe89e605d6f92f51152ef7 Borrow the catalog for the OS checkout and forward the bound context to verified_release.
         fn check(
             &mut self,
             root: &OsString,
@@ -1248,6 +1246,7 @@ pub mod runtime {
             tag: &str,
             path: &str,
             bound: bool,
+            _workspace: Option<&str>,
         ) -> Result<()> {
             let observer = Catalog::start(Path::new(root))?;
             verified_release(&mut &observer, path, tag, source, bound)
@@ -1264,9 +1263,13 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary 7bd20bc0711b5eb1c47fc7f7af1672acc7ff9937ac7fa4531e292b685162152e Forward OS arguments and the compile-time repository binding to run_command.
+    // verus-boundary c8488f2c6b369e59fbf2f27deeb430abc260d493aeaedc0854a320c694f741b9 Forward OS arguments, compile-time repository binding and configured workspace to run_command.
     pub fn run(args: &[OsString]) -> ExitCode {
-        run_command(Cli, args, option_env!("LEAN_CACHE_REPOSITORY").is_some())
+        let workspace = match crate::publication_policy::compiler_workspace() {
+            Ok(workspace) => workspace,
+            Err(error) => return Cli.error(error),
+        };
+        run_command(Cli, args, option_env!("LEAN_CACHE_REPOSITORY").is_some(), workspace.as_deref())
     }
 
     #[cfg(test)]
@@ -1827,9 +1830,6 @@ pub mod runtime {
             fn fail(reason: &'static str) -> Fault {
                 Cli::fail(reason)
             }
-            fn tag(source: &str) -> String {
-                Cli::tag(source)
-            }
             fn path(tag: &str) -> String {
                 Cli::path(tag)
             }
@@ -1840,10 +1840,11 @@ pub mod runtime {
                 tag: &str,
                 path: &str,
                 bound: bool,
+                workspace: Option<&str>,
             ) -> Result<()> {
                 assert_eq!(root, "./checkout");
                 assert_eq!(source, SOURCE);
-                assert_eq!(tag, format!("lean-modules-{SOURCE}"));
+                assert_eq!(tag, crate::publication_policy::compiler_version(SOURCE, workspace));
                 assert_eq!(path, format!("releases/tags/{tag}"));
                 verified_release(&mut self.api, path, tag, source, bound)
             }
@@ -1886,7 +1887,7 @@ pub mod runtime {
                     git: Some(output),
                     api: Script::default(),
                 };
-                let (reads, requests, res) = run_command(io, args, true);
+                let (reads, requests, res) = run_command(io, args, true, None);
                 assert_eq!((reads, requests), (count, 0));
                 assert_eq!(res.unwrap_err().to_string(), why);
             }
@@ -1905,7 +1906,7 @@ pub mod runtime {
                     git: Some(valid_head()),
                     api,
                 };
-                let (reads, requests, res) = run_command(io, &args, true);
+                let (reads, requests, res) = run_command(io, &args, true, None);
                 assert_eq!((reads, requests), (1, 3));
                 if valid {
                     assert_eq!(res.unwrap(), tag)

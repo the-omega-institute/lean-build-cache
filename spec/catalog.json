@@ -123,6 +123,7 @@
       "acceptance": [
         "Skip a superseded unpinned workflow. Reject missing required, expired and repeated pin artifacts. Restore only the recorded source.",
         "Use the original publication boundary and resume order. Recheck a preferred candidate, fail on conflicting metadata and propagate read errors.",
+        "Bind the release, saved pin and historical receipt lookup to the configured compiler workspace. Keep the unscoped address and marker for the root workspace.",
         "Separate direct release identity, verified compiler labels, physical assets and input equality. Reject changed archives, duplicate members and changed input observations.",
         "Prove the production decisions on the registered root. Supply decoded observations in Rust tests. The caller remains responsible for authenticating and validating inputs."
       ],
@@ -200,6 +201,7 @@
         "Accept Release asset compiler-plan-v2.json through 1 GiB (1,073,741,824 bytes). The local saved plan may carry one additional trailing LF. Keep v1 plans and other Release metadata, including indexes, layouts, catalogs and shard manifests, at 128 MiB. Verify the original asset length and digest.",
         "Resume from verified unit and physical receipts. Dispatch only eligible work, reconcile uncertain submissions without duplicate writes and reject mismatched child results.",
         "Check the staged index against the pinned plan and its physical assets. Require independent verification before promotion. Establish real restore and reuse in the host workflow.",
+        "Publish and restore distinct compiler artifacts for named Lake workspaces at one repository commit. Reject a mismatched workspace address or physical owner before installing artifacts.",
         "Run registered strict proofs and Rust command doubles. Keep live host evidence separate from local observations and incomplete proof coverage."
       ],
       "requires": [
@@ -210,6 +212,7 @@
       ],
       "evidence": [
         "https://github.com/the-omega-institute/lean-build-cache/issues/19",
+        "https://github.com/the-omega-institute/lean-build-cache/issues/47",
         "https://github.com/the-omega-institute/lean-build-cache/issues/13",
         "https://github.com/the-omega-institute/lean-build-cache/pull/30",
         "https://github.com/the-omega-institute/lean-build-cache/commit/b21e5ff50d4dc26b7b4feff3ed7f0ce0f787cb89",

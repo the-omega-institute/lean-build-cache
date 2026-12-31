@@ -1196,19 +1196,23 @@ fn read_worker_archive<I: ArchiveIo>(row: &ArchiveFields<'_>, io: &mut I) -> Wor
 #[cfg(verus_keep_ghost)]
 verus! {
 spec fn physical_tag(tag: Seq<u8>, report: bool) -> bool {
-    let end = if report { 60int } else { 53int };
-    tag.len() >= end && tag.take(13) == "lean-modules-".spec_bytes()
+    if !report { crate::staged_compiler::compiler_physical(tag) } else {
+    tag.len() >= 60 && tag.take(13) == "lean-modules-".spec_bytes()
         && (forall|j:int| 13 <= j < 53 ==>
             48 <= (#[trigger] tag[j]) <= 57 || 97 <= tag[j] <= 102)
-        && (!report || tag.subrange(53,60) == "-report".spec_bytes())
-        && crate::staged_compiler::valid_part(tag.skip(end))
+        && tag.subrange(53,60) == "-report".spec_bytes()
+        && crate::staged_compiler::valid_part(tag.skip(60))
+    }
 }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(ok => ensures ok == physical_tag(tag.spec_bytes(), report)))]
 fn shard_owner(tag: &str, report: bool) -> bool {
+    if !report {
+        return crate::staged_compiler::shard_tag(tag);
+    }
     let bytes = tag.as_bytes();
-    let end = if report { 60 } else { 53 };
+    let end = 60;
     if bytes.len() < end {
         return false;
     }
@@ -1234,9 +1238,6 @@ fn shard_owner(tag: &str, report: bool) -> bool {
                 #[trigger] source@[i] == bytes@[13+i] by {}
             assert forall|j:int| 13 <= j < 53 implies
                 #[trigger] bytes@[j] == source@[j-13] by {}
-        }
-        if !report {
-            vstd::assert_seqs_equal!(rest.skip(40), "".spec_bytes());
         }
     }
     crate::publication_policy::addressed_tag(root, source, report)
@@ -8870,7 +8871,7 @@ spec fn plan_identity<V:ReleaseRow>(plan:&V,source:&str)->bool {
     &&& forall|i:int| 0<=i<40 ==> (48<=(#[trigger] id[i])<=57 || 97<=id[i]<=102)
     &&& plan.at("kind"@).as_name() matches Some(k) && k@=="compiler"@
     &&& plan.at("schema"@).as_name() matches Some(s) && s@=="lean-module-shards-v1"@
-    &&& plan.at("version"@).as_name() matches Some(v) && v@=="lean-modules-"@+source@
+    &&& plan.at("version"@).as_name() matches Some(v) && crate::publication_policy::compiler_address(v.spec_bytes(),source.spec_bytes())
 }
 
 spec fn checked_plan_input<V:ReleaseRow,I:UnitPlanIo<V>>(io:I,path:&I::Path)
@@ -8929,9 +8930,7 @@ fn read_receipt_plan<V: ReleaseRow, I: UnitPlanIo<V>>(
     {
         return Err(V::problem("invalid compiler receipt plan"));
     }
-    let mut version = "lean-modules-".to_string();
-    version.push_str(source);
-    if !matches!(plan.text_field("version"), Some(v) if v == version.as_str()) {
+    if !matches!(plan.text_field("version"), Some(v) if crate::publication_policy::compiler_tag(v.as_bytes(),source.as_bytes())) {
         return Err(V::problem("invalid compiler receipt plan"));
     }
     io.check_source(source)?;
@@ -9098,14 +9097,22 @@ spec fn add_owned(tags:TagOrder,name:&str,report:bool)->TagOrder {
     if physical_tag(name.spec_bytes(),report){new_tag(tags,name@)}else{tags}
 }
 
+spec fn scoped_history(name:&str,version:&str,report:bool)->bool{
+    if !report && crate::publication_policy::compiler_root(version.spec_bytes()){
+        exists|end:int| #[trigger] crate::staged_compiler::compiler_part_root(name.spec_bytes(),end)
+            && crate::publication_policy::same_workspace(name.spec_bytes().take(end),version.spec_bytes())
+    }else{physical_tag(name.spec_bytes(),report)}
+}
+
 spec fn page_nodes<V:RestoreJson>(
-    tags:TagOrder,base:Option<&str>,report:bool,left:Seq<V>,
+    tags:TagOrder,base:Option<&str>,report:bool,version:&str,left:Seq<V>,
 )->RestoreResult<V,(TagOrder,bool)> decreases left.len() {
     if left.len()==0 {Ok((tags,false))}
     else {match left[0].at("name"@).as_name(){
         None=>Err(V::diagnostic("invalid name"@)),
         Some(s)=>if base matches Some(b) && b@==s@{Ok((tags,true))}
-            else{page_nodes(add_owned(tags,s,report),base,report,left.drop_first())},
+            else{page_nodes(if scoped_history(s,version,report){new_tag(tags,s@)}else{tags},
+                base,report,version,left.drop_first())},
     }}
 }
 
@@ -9129,17 +9136,17 @@ spec fn overflow_nodes<V:RestoreJson,I:TagSource<V>>(
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    page_nodes(initial.order(),base,report,items@)==match out {
+    page_nodes(initial.order(),base,report,version,items@)==match out {
         Err(e)=>Err(e),Ok((tags,stop))=>Ok((tags.order(),stop)),
     },
 ))]
 fn read_page_nodes<V: RestoreJson>(
-    initial: ReleaseTags, base: Option<&str>, report: bool, items: &[V],
+    initial: ReleaseTags, base: Option<&str>, report: bool, version: &str, items: &[V],
 ) -> RestoreResult<V, (ReleaseTags, bool)> {
     let mut tags = initial;
     let mut rest = items;
     #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant page_nodes(initial.order(),base,report,items@)==page_nodes(tags.order(),base,report,rest@),
+        invariant page_nodes(initial.order(),base,report,version,items@)==page_nodes(tags.order(),base,report,version,rest@),
         decreases rest.len(),
     ))]
     while !rest.is_empty() {
@@ -9147,7 +9154,12 @@ fn read_page_nodes<V: RestoreJson>(
         if matches!(base, Some(b) if b == name) {
             return Ok((tags, true));
         }
-        if shard_owner(name, report) {
+        let belongs = if !report && crate::publication_policy::compiler_release_tag(version.as_bytes()) {
+            crate::staged_compiler::same_shard_workspace(name, version)
+        } else {
+            shard_owner(name, report)
+        };
+        if belongs {
             add_tag::<V>(&mut tags, name);
         }
         rest = &rest[1..];
@@ -9189,12 +9201,12 @@ fn read_overflow_nodes<V: RestoreJson, I: TagSource<V>>(
 #[cfg(verus_keep_ghost)]
 verus! {
 spec fn tag_page<V:RestoreJson>(
-    tags:TagOrder,base:Option<&str>,report:bool,page:&V,
+    tags:TagOrder,base:Option<&str>,report:bool,version:&str,page:&V,
 )->RestoreResult<V,(TagOrder,Option<PathText>)> {
     let refs=page.at("data"@).at("repository"@).at("refs"@);
     match refs.at("nodes"@).list(){
         None=>Err(V::diagnostic("invalid release tag page"@)),
-        Some(nodes)=>match page_nodes(tags,base,report,nodes@){
+        Some(nodes)=>match page_nodes(tags,base,report,version,nodes@){
             Err(e)=>Err(e), Ok((next,true))=>Ok((next,None)),
             Ok((next,false))=>{
                 let info=refs.at("pageInfo"@);
@@ -9213,18 +9225,18 @@ spec fn tag_page<V:RestoreJson>(
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    tag_page(tags.order(),base,report,page)==match out {
+    tag_page(tags.order(),base,report,version,page)==match out {
         Err(e)=>Err(e),Ok((next,after))=>Ok((next.order(),after.deep_view())),
     },
 ))]
 fn read_tag_page<V: RestoreJson>(
-    tags: ReleaseTags, base: Option<&str>, report: bool, page: &V,
+    tags: ReleaseTags, base: Option<&str>, report: bool, version: &str, page: &V,
 ) -> RestoreResult<V, (ReleaseTags, Option<String>)> {
     let refs = page.get_field("data").get_field("repository").get_field("refs");
     let Some(nodes) = refs.get_field("nodes").array() else {
         return Err(V::problem("invalid release tag page"));
     };
-    let (next, stop) = read_page_nodes(tags, base, report, nodes)?;
+    let (next, stop) = read_page_nodes(tags, base, report, version, nodes)?;
     if stop {
         return Ok((next, None));
     }
@@ -9246,19 +9258,19 @@ verus! {
 type TagOutcome<V,I> = (I,RestoreResult<V,TagOrder>);
 
 spec fn tag_pages<V:RestoreJson,I:TagSource<V>>(
-    io:I,owner:PathText,repo:PathText,base:Option<&str>,report:bool,
+    io:I,owner:PathText,repo:PathText,base:Option<&str>,report:bool,version:&str,
     tags:TagOrder,cursors:Set<PathText>,after:Option<PathText>,
 )->Option<TagOutcome<V,I>> decreases usize::MAX-cursors.len() {
     match io.queried(owner,repo,after){
         (a,Err(e))=>Some((a,Err(e))),
-        (a,Ok(page))=>match tag_page(tags,base,report,&page){
+        (a,Ok(page))=>match tag_page(tags,base,report,version,&page){
             Err(e)=>Some((a,Err(e))),
             Ok((done,None))=>Some((a,Ok(done))),
             Ok((next,Some(token)))=>{
                 if token.len()==0 || cursors.contains(token) {
                     Some((a,Err(V::diagnostic("invalid release tag cursor"@))))
                 }else if cursors.len()<usize::MAX {
-                    tag_pages(a,owner,repo,base,report,next,cursors.insert(token),Some(token))
+                    tag_pages(a,owner,repo,base,report,version,next,cursors.insert(token),Some(token))
                 }else{None}
             }
         }
@@ -9273,11 +9285,11 @@ spec fn observed_tags<V:RestoreJson>(result:RestoreResult<V,ReleaseTags>)->Resto
 // Each successful continuation inserted a previously unseen cursor. The
 // bound follows from BTreeSet::len and adds no page limit to the protocol.
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    tag_pages(*old(io),owner@,repo@,base,report,initial.order(),Set::empty(),None)
+    tag_pages(*old(io),owner@,repo@,base,report,version,initial.order(),Set::empty(),None)
         ==Some((*final(io),observed_tags::<V>(out))),
 ))]
 fn read_tag_pages<V: RestoreJson, I: TagSource<V>>(
-    io: &mut I, owner: &str, repo: &str, base: Option<&str>, report: bool, initial: ReleaseTags,
+    io: &mut I, owner: &str, repo: &str, base: Option<&str>, report: bool, version: &str, initial: ReleaseTags,
 ) -> RestoreResult<V, ReleaseTags> {
     let mut tags = initial;
     let mut cursor = None;
@@ -9286,13 +9298,13 @@ fn read_tag_pages<V: RestoreJson, I: TagSource<V>>(
     proof! { assert(cursors.deep_view()==Set::<PathText>::empty()); }
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant cursors.deep_view().len()<=usize::MAX,
-            tag_pages(*old(io),owner@,repo@,base,report,initial.order(),Set::empty(),None)
-                ==tag_pages(*io,owner@,repo@,base,report,tags.order(),cursors.deep_view(),cursor.deep_view()),
+            tag_pages(*old(io),owner@,repo@,base,report,version,initial.order(),Set::empty(),None)
+                ==tag_pages(*io,owner@,repo@,base,report,version,tags.order(),cursors.deep_view(),cursor.deep_view()),
         decreases usize::MAX-cursors.deep_view().len(),
     ))]
     loop {
         let page = io.page(owner, repo, &cursor)?;
-        let (next, after) = read_tag_page(tags, base, report, &page)?;
+        let (next, after) = read_tag_page(tags, base, report, version, &page)?;
         let Some(token) = after else { return Ok(next) };
         #[cfg(verus_keep_ghost)]
         let seen: Ghost<Set<PathText>> = verus_exec_expr!(Ghost(cursors.deep_view()));
@@ -9309,12 +9321,12 @@ fn read_tag_pages<V: RestoreJson, I: TagSource<V>>(
 #[cfg(verus_keep_ghost)]
 verus! {
 spec fn before_overflow<V:RestoreJson,I:TagSource<V>>(
-    io:I,project:PathText,plan:&V,report:bool,tags:TagOrder,
+    io:I,project:PathText,plan:&V,report:bool,version:&str,tags:TagOrder,
 )->Option<TagOutcome<V,I>>{
     if plan.at("source_only"@).shape()==JsonShape::Bool(true){Some((io,Ok(tags)))}
     else{match I::project(project){
         None=>Some((io,Err(V::diagnostic("invalid publisher repository"@)))),
-        Some((owner,name))=>tag_pages(io,owner,name,plan.at("base_version"@).as_name(),report,tags,Set::empty(),None),
+        Some((owner,name))=>tag_pages(io,owner,name,plan.at("base_version"@).as_name(),report,version,tags,Set::empty(),None),
     }}
 }
 
@@ -9325,7 +9337,7 @@ spec fn listed_tags<V:RestoreJson,I:TagSource<V>>(
         None=>Some((io,Err(V::diagnostic("invalid version"@)))),
         Some(tag)=>{
             let start=new_tag((Seq::empty(),Set::empty()),tag@);
-            match before_overflow(io,project,plan,report,start){
+            match before_overflow(io,project,plan,report,tag,start){
                 None=>None, Some((a,Err(e)))=>Some((a,Err(e))),
                 Some((a,Ok(tags)))=>{
                     let prefix=tag@+"-part-"@;
@@ -9362,7 +9374,7 @@ fn read_release_tags<V: RestoreJson, I: TagSource<V>>(
         let Some((owner, name)) = I::project_names(project) else {
             return Err(V::problem("invalid publisher repository"));
         };
-        tags = read_tag_pages(io, owner, name, plan.text_field("base_version"), report, tags)?;
+        tags = read_tag_pages(io, owner, name, plan.text_field("base_version"), report, tag, tags)?;
     }
     // Sibling jobs may have published overflow parts since the tag scan.
     let mut prefix = tag.to_string();
@@ -9518,47 +9530,11 @@ spec fn visit_tags<V:UnitPart,I:RecoverySource<V>>(io:I,left:Seq<String>)
     }}
 }
 
-spec fn recovery_root(tag:Seq<u8>)->bool {
-    physical_tag(tag,false) &&
-        !(exists|i:int| 0<=i && i+6<=tag.len() && #[trigger] tag.subrange(i,i+6)=="-part-".spec_bytes())
-}
-
-// A physical compiler tag has a fixed prefix and 40 hex bytes. Only the
-// optional part suffix can contain "-part-".
-proof fn recovery_root_length(tag:Seq<u8>)
-    ensures recovery_root(tag)==(physical_tag(tag,false) && tag.len()==53)
-{
-    reveal_strlit("-part-");
-    reveal_strlit("lean-modules-");
-    vstd::string::is_ascii_spec_bytes("-part-");
-    vstd::string::is_ascii_spec_bytes("lean-modules-");
-    if physical_tag(tag,false) {
-        if tag.len()>53 {
-            assert(crate::staged_compiler::valid_part(tag.skip(53)));
-            assert(tag.len()>59);
-            assert(tag.skip(53).take(6)==tag.subrange(53,59));
-            assert(tag.subrange(53,53int+6)=="-part-".spec_bytes());
-            assert(!recovery_root(tag));
-        } else {
-            assert forall|i:int| 0<=i && i+6<=tag.len() implies
-                #[trigger] tag.subrange(i,i+6)!="-part-".spec_bytes() by {
-                assert(tag.subrange(i,i+6)[1]==tag[i+1]);
-                if i+1<13 {
-                    assert(tag.take(13)[i+1]==tag[i+1]);
-                    assert forall|j:int| 0<=j<13 implies #[trigger] "lean-modules-".spec_bytes()[j]!=112u8 by {}
-                } else {
-                    assert(48<=tag[i+1]<=57 || 97<=tag[i+1]<=102);
-                }
-            }
-        }
-    }
-}
-
 spec fn recovery_visits<V:UnitPart,I:RecoverySource<V>>(io:I,plan:&V)->VisitResult<V,I>{
     match plan.at("version"@).as_name() {
         None=>(io,Err(V::diagnostic("invalid version"@))),
         Some(v)=>if (plan.at("kind"@).as_name() matches Some(k) && k@=="compiler"@)
-            && recovery_root(v.spec_bytes()){
+            && crate::publication_policy::compiler_root(v.spec_bytes()){
             match io.queried(v@,plan.at("base_version"@),false,false){
                 (a,Err(e))=>(a,Err(e)),(a,Ok(tags))=>visit_tags(a,tags@),
             }
@@ -9615,15 +9591,11 @@ fn visit_compiler_assets<V: UnitPart + MemberFile, I: RecoverySource<V>>(
     io: &mut I, plan: &V,
 ) -> RestoreResult<V, ()> {
     let Some(version) = plan.text_field("version") else { return Err(V::problem("invalid version")) };
-    #[cfg(verus_keep_ghost)]
-    proof! { recovery_root_length(version.spec_bytes()); }
     if !matches!(plan.text_field("kind"), Some(k) if k == "compiler")
-        || !shard_owner(version, false) || version.as_bytes().len() != 53
+        || !crate::publication_policy::compiler_release_tag(version.as_bytes())
     {
         return Err(V::problem("invalid compiler recovery version"));
     }
-    #[cfg(verus_keep_ghost)]
-    proof! { assert(recovery_root(version.spec_bytes())); }
     let tags = io.candidates(version, plan.get_field("base_version"), false, false)?;
     let mut rest = tags.as_slice();
     #[cfg_attr(verus_keep_ghost,verus_spec(
@@ -11877,6 +11849,7 @@ trait StageIo<V:StageItem>:UnitPlanIo<V>+UnitReleases<V> {
     spec fn repository(self)->(Self,RestoreResult<V,String>);
     spec fn publisher(self,report:bool)->(Self,RestoreResult<V,()>);
     spec fn head(self)->(Self,RestoreResult<V,String>);
+    spec fn scoped(self,tag:PathText)->(Self,RestoreResult<V,()>);
     spec fn trimmed(head:PathText)->PathText;
     spec fn origin(self,row:&V,tag:PathText,source:PathText)->(Self,RestoreResult<V,()>);
     spec fn downloaded(self,asset:&V)->(Self,RestoreResult<V,Vec<u8>>);
@@ -11898,6 +11871,8 @@ trait StageIo<V:StageItem>:UnitPlanIo<V>+UnitReleases<V> {
     fn authorize(&mut self,report:bool)->(r:RestoreResult<V,()>)
         ensures (*final(self),r)==old(self).publisher(report);
     fn revision(&mut self)->(r:RestoreResult<V,String>) ensures (*final(self),r)==old(self).head();
+    fn verify_workspace(&mut self,tag:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).scoped(tag@);
     fn trim_end(head:&str)->(s:&str) ensures s@==Self::trimmed(head@);
     fn verify_origin(&mut self,row:&V,tag:&str,source:&str)->(r:RestoreResult<V,()>)
         ensures (*final(self),r)==old(self).origin(row,tag@,source@);
@@ -11941,6 +11916,7 @@ trait StageIo<V: StageItem>: UnitPlanIo<V> + UnitReleases<V> {
     fn repo(&mut self) -> RestoreResult<V, String>;
     fn authorize(&mut self, report: bool) -> RestoreResult<V, ()>;
     fn revision(&mut self) -> RestoreResult<V, String>;
+    fn verify_workspace(&mut self, tag: &str) -> RestoreResult<V, ()>;
     fn trim_end(head: &str) -> &str;
     fn verify_origin(&mut self, row: &V, tag: &str, source: &str) -> RestoreResult<V, ()>;
     fn download(&mut self, asset: &V) -> RestoreResult<V, Vec<u8>>;
@@ -11989,7 +11965,10 @@ spec fn stage_permission<'a,V:StageItem,I:StageIo<V>>(io:I,plan:&'a V,expected:&
                         &&& plan.at("schema"@).as_name() matches Some(s) && s@=="lean-module-shards-v1"@
                         &&& partial_tag(p.tag,p.source,p.report)
                         &&& vstd::utf8::encode_utf8(I::trimmed(head@))==p.source.spec_bytes()
-                    }{(c,Ok(p))}else{(c,Err(V::diagnostic("invalid publisher or checkout for staging"@)))}
+                    }{
+                        let (d,r)=if p.report{(c,Ok(()))}else{c.scoped(p.tag@)};
+                        (d,match r{Err(e)=>Err(e),Ok(())=>Ok(p)})
+                    }else{(c,Err(V::diagnostic("invalid publisher or checkout for staging"@)))}
                 }
             }
         }
@@ -12022,12 +12001,15 @@ fn admit_stage<'a, V: StageItem, I: StageIo<V>>(
     if !matches!(plan.text_field("schema"), Some(s) if s == "lean-module-shards-v1")
         || !stage_allowed(
             protected,
-            crate::publication_policy::addressed_tag(p.tag.as_bytes(), p.source.as_bytes(), p.report),
+            crate::publication_policy::publication_tag(p.tag.as_bytes(), p.source.as_bytes(), p.report),
             I::trim_end(&head).as_bytes(),
             p.source.as_bytes(),
         )
     {
         return Err(V::problem("invalid publisher or checkout for staging"));
+    }
+    if !p.report {
+        io.verify_workspace(p.tag)?;
     }
     Ok(p)
 }
@@ -12762,7 +12744,7 @@ fn authorize_promotion<V: StageItem, I: PromotionCommand<V>>(
 ))]
 fn promotion_commit<V: StageItem, I: PromotionCommand<V>>(tag: &str, report: bool) -> RestoreResult<V, &str> {
     if let Some(source) = I::range(tag, 13, 53) {
-        if crate::publication_policy::addressed_tag(tag.as_bytes(), source.as_bytes(), report) {
+        if crate::publication_policy::publication_tag(tag.as_bytes(), source.as_bytes(), report) {
             return Ok(source);
         }
     }
@@ -12783,7 +12765,10 @@ spec fn promotion_lookup<V:StageItem,I:PromotionCommand<V>>(io:I,kind:&str,repor
         Err(e)=>(io,Err(e)),
         Ok(source)=>{
             let name=if report {"LEAN_REPORT_VERIFIED_INDEX_SHA256"@}else{"LEAN_COMPILER_VERIFIED_INDEX_SHA256"@};
-            match io.expected(name){
+            let (io,scope)=if report{(io,Ok(()))}else{io.scoped(tag@)};
+            match scope{
+                Err(e)=>(io,Err(e)),
+                Ok(())=>match io.expected(name){
                 (a,Err(e))=>(a,Err(e)),
                 (a,Ok(hash))=>{
                     if !digest_text(hash@){
@@ -12796,6 +12781,7 @@ spec fn promotion_lookup<V:StageItem,I:PromotionCommand<V>>(io:I,kind:&str,repor
                         }
                     }}
                 }
+                },
             }
         }
     }
@@ -12831,6 +12817,9 @@ fn promote_version<V: StageItem, I: PromotionCommand<V>>(
     io: &mut I, kind: &str, report: bool, audit: bool, tag: &str,
 ) -> RestoreResult<V, V> {
     let source = promotion_commit::<V, I>(tag, report)?;
+    if !report {
+        io.verify_workspace(tag)?;
+    }
     let expected = io.expected_hash(if report {
         "LEAN_REPORT_VERIFIED_INDEX_SHA256"
     } else {
@@ -13414,21 +13403,24 @@ fn collect_release_splits<V: SplitCleanup + for<'a> Selection<'a>, I: SplitSourc
 #[cfg(verus_keep_ghost)]
 verus! {
 spec fn shard_groups<'a,V:ReleaseRow>(
-    report:bool,groups:OwnerRows<'a,V>,left:ManifestRows<'a,V>,
+    report:bool,root:Option<&str>,groups:OwnerRows<'a,V>,left:ManifestRows<'a,V>,
 )->RestoreResult<V,OwnerRows<'a,V>> decreases left.len(){
     if left.len()==0{Ok(groups)}
     else{match left[0].1.at("version"@).as_name(){
         None=>Err(V::diagnostic("invalid version"@)),
-        Some(owner)=>if !physical_tag(owner.spec_bytes(),report){
+        Some(owner)=>if !(match root{
+            Some(version)=>scoped_history(owner,version,report),
+            None=>physical_tag(owner.spec_bytes(),report),
+        }){
             Err(V::diagnostic("invalid module cache release tag"@))
-        }else{shard_groups(report,with_receipt(groups,owner,left[0]),left.drop_first())},
+        }else{shard_groups(report,root,with_receipt(groups,owner,left[0]),left.drop_first())},
     }}
 }
 
 spec fn index_groups<'a,V:Selection<'a>>(index:&'a V,report:bool)->RestoreResult<V,OwnerRows<'a,V>>{
     match index.at("shards"@).selected_rows(){
         None=>Err(V::diagnostic("missing index shards"@)),
-        Some(rows)=>shard_groups(report,Map::empty(),rows),
+        Some(rows)=>shard_groups(report,index.at("version"@).as_name(),Map::empty(),rows),
     }
 }
 
@@ -13446,19 +13438,25 @@ fn group_index_shards<'a, V: Selection<'a> + ConfirmationRows<'a>>(
     index: &'a V, report: bool,
 ) -> RestoreResult<V, ReceiptGroups<'a, V>> {
     let mut groups = ReceiptGroups::new();
+    let root = index.text_field("version");
     let Some(mut rows) = index.get_field("shards").selected_entries() else {
         return Err(V::problem("missing index shards"));
     };
     #[cfg(verus_keep_ghost)]
     proof! { assert(grouped_receipts(groups)==Map::empty()); }
     #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant index_groups(index,report)==shard_groups(report,grouped_receipts(groups),V::unread(&rows)),
+        invariant index_groups(index,report)==shard_groups(report,root,grouped_receipts(groups),V::unread(&rows)),
         decreases V::unread(&rows).len(),
     ))]
     loop {
         let Some((name, row)) = V::next_selected(&mut rows) else { return Ok(groups) };
         let Some(owner) = row.text_field("version") else { return Err(V::problem("invalid version")) };
-        if !shard_owner(owner, report) {
+        let belongs = match root {
+            Some(version) if !report && crate::publication_policy::compiler_release_tag(version.as_bytes()) =>
+                crate::staged_compiler::same_shard_workspace(owner, version),
+            _ => shard_owner(owner, report),
+        };
+        if !belongs {
             return Err(V::problem("invalid module cache release tag"));
         }
         V::group_receipt(&mut groups, owner, name, row);
@@ -13800,7 +13798,7 @@ fn check_publication_base<V: ManifestValue>(base: &V, kind: &str) -> RestoreResu
     }
     let Some(source) = base.text_field("source") else { return Err(V::problem("invalid source")) };
     let Some(tag) = base.text_field("version") else { return Err(V::problem("invalid version")) };
-    if !crate::publication_policy::addressed_tag(tag.as_bytes(), source.as_bytes(), kind == "report")
+    if !crate::publication_policy::publication_tag(tag.as_bytes(), source.as_bytes(), kind == "report")
         || !base.get_field("targets").is_map()
         || !base.get_field("shards").is_map()
     {
@@ -13855,7 +13853,7 @@ fn read_original_index<V: StageItem + ManifestValue, I: PromotionCommand<V>>(
     let Some(source) = I::range(tag, 13, 53) else {
         return Err(V::problem("invalid original publication version"));
     };
-    if !crate::publication_policy::addressed_tag(tag.as_bytes(), source.as_bytes(), kind == "report") {
+    if !crate::publication_policy::publication_tag(tag.as_bytes(), source.as_bytes(), kind == "report") {
         return Err(V::problem("invalid original publication version"));
     }
     let release = io.require_release(tag)?;
@@ -14157,6 +14155,27 @@ spec fn input_source(s:&str)->bool{
     &&& forall|i:int| 0<=i<b.len() ==> 48<=(#[trigger] b[i])<=57 || 97<=b[i]<=102
 }
 
+spec fn workspace_input<V:PublicationRow>(req:&V,base:&V,kind:&str,source:&str)->RestoreResult<V,PathText>{
+    let address=match req.at("workspace"@).shape(){
+        JsonShape::Null=>Ok(if kind@=="report"@{
+            crate::publication_policy::workspace_version(source@,None)+"-report"@
+        }else{crate::publication_policy::workspace_version(source@,None)}),
+        _=>match req.at("workspace"@).as_name(){
+            Some(name) if kind@=="compiler"@ && crate::publication_policy::workspace_name(name.spec_bytes())=>
+                Ok(crate::publication_policy::workspace_version(source@,Some(name@))),
+            _=>Err(V::diagnostic("invalid compiler workspace identifier"@)),
+        },
+    };
+    match address{
+        Err(e)=>Err(e),
+        Ok(tag)=>match base.at("version"@).as_name(){
+            Some(v) if !crate::publication_policy::same_workspace(v.spec_bytes(),vstd::utf8::encode_utf8(tag))=>
+                Err(V::diagnostic("compiler publication workspace differs from its baseline"@)),
+            _=>Ok(tag),
+        },
+    }
+}
+
 spec fn publication_request<'a,V:PublicationRow>(req:&'a V,base:&V)->RestoreResult<V,(&'a str,&'a str,PathText)>{
     match req.at("kind"@).as_name(){
         None=>Err(V::diagnostic("invalid kind"@)),
@@ -14170,7 +14189,10 @@ spec fn publication_request<'a,V:PublicationRow>(req:&'a V,base:&V)->RestoreResu
             else if req.at("mathlib_version"@).as_name().is_none(){Err(V::diagnostic("invalid mathlib_version"@))}
             else{match publication_base(base,kind){
                 Err(e)=>Err(e),
-                Ok(())=>Ok((kind,source,"lean-modules-"@+source@+if kind@=="report"@{"-report"@}else{""@})),
+                Ok(())=>match workspace_input(req,base,kind,source){
+                    Ok(tag)=>Ok((kind,source,tag)),
+                    Err(e)=>Err(e),
+                },
             }},
         }},
     }
@@ -14200,8 +14222,9 @@ fn check_input_request<'a, V: PublicationRow>(
     let Some(kind) = req.text_field("kind") else { return Err(V::problem("invalid kind")) };
     #[cfg(verus_keep_ghost)]
     proof! { reveal_strlit("compiler"); reveal_strlit("report"); }
-    let suffix = if kind == "compiler" { "" } else if kind == "report" { "-report" }
-        else { return Err(V::problem("invalid module kind")) };
+    if kind != "compiler" && kind != "report" {
+        return Err(V::problem("invalid module kind"));
+    }
     let Some(source) = req.text_field("source") else { return Err(V::problem("invalid source")) };
     if !crate::publication_policy::commit_id(source.as_bytes()) || req.number_field("capacity") == 0 {
         return Err(V::problem("invalid publication inputs"));
@@ -14216,9 +14239,29 @@ fn check_input_request<'a, V: PublicationRow>(
         return Err(V::problem("invalid mathlib_version"));
     }
     check_publication_base(base, kind)?;
-    let mut tag = "lean-modules-".to_string();
-    tag.push_str(source);
-    tag.push_str(suffix);
+    let workspace = req.get_field("workspace");
+    let tag = if matches!(workspace.json_shape(), JsonShape::Null) {
+        let mut tag = crate::publication_policy::compiler_version(source, None);
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_strlit("-report"); }
+        if kind == "report" {
+            tag.push_str("-report");
+        }
+        tag
+    } else {
+        let Some(name) = req.text_field("workspace") else {
+            return Err(V::problem("invalid compiler workspace identifier"));
+        };
+        if kind != "compiler" || !crate::publication_policy::valid_workspace(name.as_bytes()) {
+            return Err(V::problem("invalid compiler workspace identifier"));
+        }
+        crate::publication_policy::compiler_version(source, Some(name))
+    };
+    if let Some(v) = base.text_field("version") {
+        if !crate::publication_policy::matching_workspace(v.as_bytes(), tag.as_str().as_bytes()) {
+            return Err(V::problem("compiler publication workspace differs from its baseline"));
+        }
+    }
     Ok((kind, source, tag))
 }
 
@@ -15026,6 +15069,7 @@ spec fn published_evidence<V:StageItem,I:PublicationEvidence<V>>(
                     else{(a,Err(V::diagnostic("module promotion differs from release index"@)))},
             },
             None=>if report && (label matches Some(s) && s@=="verified-report-index"@){(io,Ok(true))}
+                else if !report && tag.spec_bytes().len()>64{(io,Ok(false))}
                 else{legacy_publication::<V,I>(io,source,report)},
         }},
     }
@@ -15123,6 +15167,9 @@ fn accept_published_index<V: StageItem, I: PublicationEvidence<V>>(
     if report && matches!(label, Some(s) if s == "verified-report-index") {
         return Ok(true);
     }
+    if !report && tag.as_bytes().len() > 64 {
+        return Ok(false);
+    }
     check_legacy_publication(io, source, report)
 }
 
@@ -15151,32 +15198,37 @@ trait GitLines<'a>:ArchiveRow<'a> {
         ensures r==if Self::git_records(text@).len()==0 {None}else{Some(Self::git_records(text@).last())};
 }
 
-spec fn advertised_tag<'a,V:DiscoveryText>(tag:&'a str,target:&str,report:bool)->RestoreResult<V,Option<&'a str>>{
+spec fn requested_tag(source:PathText,report:bool,workspace:Option<Seq<char>>)->PathText{
+    if report{crate::publication_policy::workspace_version(source,None)+"-report"@}
+    else{crate::publication_policy::workspace_version(source,workspace)}
+}
+
+spec fn advertised_tag<'a,V:DiscoveryText>(tag:&'a str,target:&str,report:bool,workspace:Option<Seq<char>>)->RestoreResult<V,Option<&'a str>>{
     let plain=match V::Suffix::stripped(tag@,"^{}"@){Some(s)=>s,None=>tag};
     match V::Slices::slice(plain,13,53){
-        Some(source) if partial_tag(plain,source,report)=>
+        Some(source) if partial_tag(plain,source,report) && plain@==requested_tag(source@,report,workspace)=>
             if target@==source@ && tag@==plain@ {Ok(Some(source))}
             else{Err(V::diagnostic("module tag differs from its claimed source"@))},
         _=>Ok(None),
     }
 }
-spec fn advertised_source<V:DiscoveryText>(line:&str,report:bool)->RestoreResult<V,Option<&str>>{
+spec fn advertised_source<V:DiscoveryText>(line:&str,report:bool,workspace:Option<Seq<char>>)->RestoreResult<V,Option<&str>>{
     match V::columns(line){
         None=>Ok(None),
         Some((target,reference))=>match V::Refs::unprefixed(reference){
             None=>Ok(None),
-            Some(tag)=>advertised_tag::<V>(tag,target,report),
+            Some(tag)=>advertised_tag::<V>(tag,target,report,workspace),
         },
     }
 }
-spec fn advertised_sources<V:DiscoveryText>(rows:Seq<&str>,seen:Set<PathText>,report:bool)
+spec fn advertised_sources<V:DiscoveryText>(rows:Seq<&str>,seen:Set<PathText>,report:bool,workspace:Option<Seq<char>>)
     ->RestoreResult<V,Set<PathText>> decreases rows.len()
 {
     if rows.len()==0 {Ok(seen)}
-    else {match advertised_source::<V>(rows[0],report){
+    else {match advertised_source::<V>(rows[0],report,workspace){
         Err(e)=>Err(e),
-        Ok(None)=>advertised_sources::<V>(rows.drop_first(),seen,report),
-        Ok(Some(source))=>advertised_sources::<V>(rows.drop_first(),seen.insert(source@),report),
+        Ok(None)=>advertised_sources::<V>(rows.drop_first(),seen,report,workspace),
+        Ok(Some(source))=>advertised_sources::<V>(rows.drop_first(),seen.insert(source@),report,workspace),
     }}
 }
 }
@@ -15197,8 +15249,10 @@ trait GitLines<'a>: ArchiveRow<'a> {
     fn last_line(text: &'a str) -> Option<&'a str>;
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==advertised_source::<V>(line,report)))]
-fn advertised_commit<V: DiscoveryText>(line: &str, report: bool) -> RestoreResult<V, Option<&str>> {
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r==advertised_source::<V>(line,report,match workspace {None=>None,Some(s)=>Some(s@)}),
+))]
+fn advertised_commit<'a, V: DiscoveryText>(line: &'a str, report: bool, workspace: Option<&str>) -> RestoreResult<V, Option<&'a str>> {
     let Some((target, reference)) = V::tab(line) else { return Ok(None) };
     let Some(tag) = V::Refs::strip_ref(reference) else { return Ok(None) };
     let plain = match V::Suffix::strip(tag, "^{}") {
@@ -15206,7 +15260,12 @@ fn advertised_commit<V: DiscoveryText>(line: &str, report: bool) -> RestoreResul
         None => tag,
     };
     let Some(source) = V::Slices::range(plain, 13, 53) else { return Ok(None) };
-    if !crate::publication_policy::addressed_tag(plain.as_bytes(), source.as_bytes(), report) {
+    let mut expected = crate::publication_policy::compiler_version(source, if report { None } else { workspace });
+    #[cfg(verus_keep_ghost)]
+    proof! { reveal_strlit("-report"); }
+    if report { expected.push_str("-report"); }
+    if !crate::publication_policy::publication_tag(plain.as_bytes(), source.as_bytes(), report)
+        || plain != expected.as_str() {
         return Ok(None);
     }
     if target != source || tag != plain {
@@ -15216,25 +15275,25 @@ fn advertised_commit<V: DiscoveryText>(line: &str, report: bool) -> RestoreResul
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
-    advertised_sources::<V>(V::git_records(refs@),Set::empty(),report)==match r {
+    advertised_sources::<V>(V::git_records(refs@),Set::empty(),report,match workspace {None=>None,Some(s)=>Some(s@)})==match r {
         Ok(tags)=>Ok(tags.outputs()), Err(e)=>Err(e),
     },
 ))]
 fn read_advertisement<'a, V: DiscoveryText + GitLines<'a>>(
-    refs: &'a str, report: bool,
+    refs: &'a str, report: bool, workspace: Option<&str>,
 ) -> RestoreResult<V, V::Files> {
     let mut tags = V::paths();
     let mut rows = V::git_lines(refs);
     #[cfg_attr(verus_keep_ghost,verus_spec(
-        invariant advertised_sources::<V>(V::git_records(refs@),Set::empty(),report)
-            ==advertised_sources::<V>(V::pending_lines(&rows),tags.outputs(),report),
+        invariant advertised_sources::<V>(V::git_records(refs@),Set::empty(),report,match workspace {None=>None,Some(s)=>Some(s@)})
+            ==advertised_sources::<V>(V::pending_lines(&rows),tags.outputs(),report,match workspace {None=>None,Some(s)=>Some(s@)}),
         decreases V::pending_lines(&rows).len(),
     ))]
     loop {
         #[cfg(verus_keep_ghost)]
         proof! {reveal_with_fuel(advertised_sources,2);}
         let Some(line) = V::pop_line(&mut rows) else { return Ok(tags) };
-        if let Some(source) = advertised_commit::<V>(line, report)? {
+        if let Some(source) = advertised_commit::<V>(line, report, workspace)? {
             V::keep(&mut tags, source);
         }
     }
@@ -15496,7 +15555,7 @@ spec fn protected_history<V:for<'b> GitLines<'b>,I:DiscoveryIo<V>>(
     }}
 }
 spec fn discovery<V:DiscoveryText+for<'b> GitLines<'b>,I:DiscoveryIo<V>>(
-    io:I,repo:PathText,branch:PathText,report:bool,
+    io:I,repo:PathText,branch:PathText,report:bool,workspace:Option<Seq<char>>,
 )->PublicationSearch<V,I>{
     match io.started(){
         (a,Err(e))=>(a,Err(e)),
@@ -15505,7 +15564,7 @@ spec fn discovery<V:DiscoveryText+for<'b> GitLines<'b>,I:DiscoveryIo<V>>(
             let pattern=if report{"refs/tags/lean-modules-*-report*"@}else{"refs/tags/lean-modules-*"@};
             match a.ran(&w,seq!["-c"@,"protocol.version=2"@,"ls-remote"@,"--tags"@,endpoint,pattern]){
                 (b,Err(e))=>(b,Err(e)),
-                (b,Ok(refs))=>match advertised_sources::<V>(V::git_records(refs@),Set::empty(),report){
+                (b,Ok(refs))=>match advertised_sources::<V>(V::git_records(refs@),Set::empty(),report,workspace){
                     Err(e)=>(b,Err(e)),
                     Ok(tags)=>protected_history::<V,I>(b,&w,endpoint,branch,tags,report),
                 }
@@ -15553,10 +15612,10 @@ fn search_branch<'a, V: for<'b> GitLines<'b>, I: DiscoveryIo<V>>(
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
-    (*final(io),found_publication::<V>(r))==discovery::<V,I>(*old(io),repo@,branch@,report),
+    (*final(io),found_publication::<V>(r))==discovery::<V,I>(*old(io),repo@,branch@,report,match workspace {None=>None,Some(s)=>Some(s@)}),
 ))]
 fn discover_publication<V: DiscoveryText + for<'b> GitLines<'b>, I: DiscoveryIo<V>>(
-    io: &mut I, repo: &str, branch: &str, report: bool,
+    io: &mut I, repo: &str, branch: &str, report: bool, workspace: Option<&str>,
 ) -> RestoreResult<V, Option<(String, V)>> {
     let work = io.history_scratch()?;
     let mut endpoint = "https://github.com/".to_string();
@@ -15568,7 +15627,7 @@ fn discover_publication<V: DiscoveryText + for<'b> GitLines<'b>, I: DiscoveryIo<
     proof! {vstd::assert_seqs_equal!(args.deep_view(),
         seq!["-c"@,"protocol.version=2"@,"ls-remote"@,"--tags"@,endpoint@,pattern@]);}
     let refs = io.run_git(&work, args)?;
-    let tags = read_advertisement::<V>(refs.as_str(), report)?;
+    let tags = read_advertisement::<V>(refs.as_str(), report, workspace)?;
     search_branch::<V, I>(io, &work, &endpoint, branch, tags, report)
 }
 
@@ -16305,8 +16364,7 @@ trait ExactPublication<V:StageItem>:PublicationEvidence<V>{
 spec fn exact_publication<V:StageItem,I:ExactPublication<V>>(
     io:I,source:&str,report:bool,tag:&str,reply:(I,RestoreResult<V,Option<V>>),
 )->bool{
-    &&& tag@==if report{"lean-modules-"@+source@+"-report"@}else{"lean-modules-"@+source@}
-    &&& reply==match io.reference("releases/tags/"@+tag@){
+    reply==match io.reference("releases/tags/"@+tag@){
         (a,Err(e))=>(a,Err(e)),
         (a,Ok(None))=>(a,Ok(None)),
         (a,Ok(Some(row)))=>match published_admission(a,&row,tag,source,report){
@@ -16324,33 +16382,22 @@ trait ExactPublication<V: StageItem>: PublicationEvidence<V> {
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    exists|tag:&str| #[trigger] exact_publication(*old(io),source,report,tag,(*final(io),out)),
+    exact_publication(*old(io),source,report,tag,(*final(io),out)),
 ))]
 fn lookup_published<V: StageItem, I: ExactPublication<V>>(
-    io: &mut I, source: &str, report: bool,
+    io: &mut I, source: &str, report: bool, tag: &str,
 ) -> RestoreResult<V, Option<V>> {
-    let mut tag = "lean-modules-".to_string();
-    tag.push_str(source);
-    if report {
-        tag.push_str("-report");
-    }
     let mut path = "releases/tags/".to_string();
-    path.push_str(tag.as_str());
-    let out = match io.optional_ref(path.as_str()) {
+    path.push_str(tag);
+    match io.optional_ref(path.as_str()) {
         Err(e) => Err(e),
         Ok(None) => Ok(None),
-        Ok(Some(row)) => match io.admit(&row, tag.as_str(), source, report) {
+        Ok(Some(row)) => match io.admit(&row, tag, source, report) {
             Err(e) => Err(e),
             Ok(false) => Ok(None),
             Ok(true) => Ok(Some(row)),
         },
-    };
-    #[cfg(verus_keep_ghost)]
-    {
-        let witness = tag.as_str();
-        proof! { assert(exact_publication(*old(io),source,report,witness,(*io,out))); }
     }
-    out
 }
 
 // An explicit version cannot fall back to the first parent. Only the
@@ -16371,7 +16418,11 @@ spec fn baseline_lookup<V:StageItem,I:PromotionCommand<V>+ReportAncestry<V>+Disc
                 Some(s) if partial_tag(tag,s,report)=>match io.lookup(s@,report){
                     (a,Err(e))=>(a,Err(e)),
                     (a,Ok(None))=>(a,Ok(None)),
-                    (a,Ok(Some(row)))=>(a,Ok(Some((s@,row)))),
+                    (a,Ok(Some(row)))=>match row.at("tag_name"@).as_name(){
+                        None=>(a,Err(V::diagnostic("invalid tag_name"@))),
+                        Some(name) if name@==tag@=>(a,Ok(Some((s@,row)))),
+                        Some(_)=>(a,Err(V::diagnostic("release name differs from requested tag"@))),
+                    },
                 },
                 _=>invalid,
             }
@@ -16391,10 +16442,14 @@ fn lookup_baseline<V: StageItem, I: PromotionCommand<V> + ReportAncestry<V> + Di
     }
     let Some(tag) = I::text(&args[1]) else { return Err(V::problem("invalid module version")) };
     let Some(source) = I::range(tag, 13, 53) else { return Err(V::problem("invalid module version")) };
-    if !crate::publication_policy::addressed_tag(tag.as_bytes(), source.as_bytes(), report) {
+    if !crate::publication_policy::publication_tag(tag.as_bytes(), source.as_bytes(), report) {
         return Err(V::problem("invalid module version"));
     }
     let Some(row) = io.publication(source, report)? else { return Ok(None) };
+    let Some(name) = row.text_field("tag_name") else { return Err(V::problem("invalid tag_name")) };
+    if name != tag {
+        return Err(V::problem("release name differs from requested tag"));
+    }
     Ok(Some((source.to_string(), row)))
 }
 
@@ -19987,20 +20042,7 @@ trait PartialRow:UnitPart+OverlayOutput {
 }
 
 spec fn partial_tag(tag:&str,source:&str,report:bool)->bool{
-    let t=tag.spec_bytes();
-    let s=source.spec_bytes();
-    let p="lean-modules-".spec_bytes();
-    let tail=if report {"-report".spec_bytes()}else{"".spec_bytes()};
-    &&& s.len()==40
-    &&& forall|i:int| 0<=i<40 ==> 48<=(#[trigger] s[i])<=57 || 97<=s[i]<=102
-    &&& p.len()<=t.len()
-    &&& t.subrange(0,p.len() as int)==p
-    &&& {
-        let rest=t.subrange(p.len() as int,t.len() as int);
-        &&& rest.len()==s.len()+tail.len()
-        &&& rest.subrange(0,s.len() as int)==s
-        &&& rest.subrange(s.len() as int,rest.len() as int)==tail
-    }
+    crate::publication_policy::publication_address(tag.spec_bytes(),source.spec_bytes(),report)
 }
 
 spec fn partial_plan<V:ReleaseRow>(plan:&V)->RestoreResult<V,PartialPlan>{
@@ -20056,7 +20098,7 @@ fn read_partial_plan<V: ReleaseRow>(plan: &V) -> RestoreResult<V, PartialPlan<'_
     let Some(tag) = plan.text_field("version") else { return Err(V::problem("invalid version")) };
     let Some(source) = plan.text_field("source") else { return Err(V::problem("invalid source")) };
     if !matches!(plan.text_field("schema"), Some(s) if s == "lean-module-shards-v1")
-        || !crate::publication_policy::addressed_tag(tag.as_bytes(), source.as_bytes(), report)
+        || !crate::publication_policy::publication_tag(tag.as_bytes(), source.as_bytes(), report)
     {
         return Err(V::problem("invalid publication plan"));
     }
@@ -23527,9 +23569,14 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary 42aea54264d14c76aba4500d0fa13ca152e9a15c8ba423dd87232b1777ce8c94 Supply the native optional Release reader and the original source and report flag to lookup_published.
+    // verus-boundary 55b95ca2b52342b8dc0605cc9e9417199af19b3d5a2b28080d26fb071d1b067d Supply the native optional Release reader with the configured compiler address or the report address.
     pub(crate) fn published(source: &str, report: bool) -> Result<Option<Value>> {
-        lookup_published(&mut UnitReceipts, source, report)
+        let tag = if report {
+            format!("lean-modules-{source}-report")
+        } else {
+            crate::publication_policy::configured_compiler_version(source)?
+        };
+        lookup_published(&mut UnitReceipts, source, report, &tag)
     }
 
     #[cfg(test)]
@@ -23557,7 +23604,7 @@ pub mod runtime {
                     legacy: Some(release.clone()),
                     ..Default::default()
                 };
-                assert_eq!(lookup_published(&mut io, source, report)?, Some(release));
+                assert_eq!(lookup_published(&mut io, source, report, &tag)?, Some(release));
                 assert_eq!(
                     io.calls,
                     [
@@ -23573,12 +23620,13 @@ pub mod runtime {
     fn worker_archive_published_optional_error_and_rejection() -> Result<()> {
         let mut io = PublishedProbe::default();
         let path = "releases/tags/lean-modules-x";
-        assert_eq!(lookup_published(&mut io, "x", false)?, None);
+        let tag = "lean-modules-x";
+        assert_eq!(lookup_published(&mut io, "x", false, tag)?, None);
         assert_eq!(io.calls, [path]);
         io.calls.clear();
         io.fail = true;
         assert_eq!(
-            lookup_published(&mut io, "x", false)
+            lookup_published(&mut io, "x", false, tag)
                 .unwrap_err()
                 .to_string(),
             "ref unavailable"
@@ -23589,7 +23637,7 @@ pub mod runtime {
         for wrong in [true, false] {
             io.calls.clear();
             io.legacy = Some(row.clone());
-            let out = lookup_published(&mut io, "x", false);
+            let out = lookup_published(&mut io, "x", false, tag);
             if wrong {
                 assert_eq!(
                     out.unwrap_err().to_string(),
@@ -23613,7 +23661,7 @@ pub mod runtime {
             legacy: Some(row),
             ..Default::default()
         };
-        assert_eq!(lookup_published(&mut io, "x", true)?, None);
+        assert_eq!(lookup_published(&mut io, "x", true, "lean-modules-x-report")?, None);
         assert_eq!(
             io.calls,
             [
@@ -23689,9 +23737,10 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary 7c0aa399a77138cc5619e7d200de398f7a4dd8aa36e0713ae26f5890676e7483 Pass the installed repository and branch and the requested kind to discover_publication.
+    // verus-boundary 604341fbbd03dec5e0bf7fdb62b6fd42e5188b9d19f72ccee0331565ba338805 Pass the installed repository, branch, requested kind and host-selected workspace to discover_publication.
     fn previous_publication(report: bool) -> Result<Option<(String, Value)>> {
-        discover_publication::<Value, _>(&mut UnitReceipts, REPO, BRANCH, report)
+        let workspace = if report { None } else { crate::publication_policy::compiler_workspace()? };
+        discover_publication::<Value, _>(&mut UnitReceipts, REPO, BRANCH, report, workspace.as_deref())
     }
 
     #[cfg(test)]
@@ -23733,7 +23782,7 @@ pub mod runtime {
             Ok(())
         }
         fn search(&mut self, report: bool) -> Result<Option<(String, Value)>> {
-            discover_publication::<Value, _>(self, "o/r", "stable", report)
+            discover_publication::<Value, _>(self, "o/r", "stable", report, None)
         }
     }
     #[cfg(test)]
@@ -23924,8 +23973,14 @@ pub mod runtime {
         baseline_bytes(published_baseline(args))
     }
 
-    // verus-boundary dc9bf195218566e4b938b250b57b11ab824ab8c76f786892a3c824c2b2b89020 Bind the original OS arguments and final index filename to read_published_baseline with the native Release and first-parent readers.
+    // verus-boundary 8a3df1cba74604f9874a4ebb3c533ec118c4918d0bbdc79d3fec1173894a0c9b Validate explicit compiler scope, then bind OS arguments to the native Release and first-parent readers.
     fn published_baseline(args: &[OsString]) -> Result<Option<(Vec<u8>, Value)>> {
+        if let [kind, tag] = args {
+            if kind == "compiler" {
+                let tag = tag.to_str().ok_or("invalid module version")?;
+                crate::publication_policy::check_compiler_workspace_address(tag)?;
+            }
+        }
         read_published_baseline(&mut UnitReceipts, args, FINAL)
     }
 
@@ -24070,6 +24125,12 @@ pub mod runtime {
                 json!({"tag_name":null}),
                 Some("prior"),
                 "invalid tag_name",
+                false,
+            ),
+            (
+                json!({"tag_name":format!("{}-workspace-other", tag.as_str().unwrap())}),
+                Some("prior"),
+                "release name differs from requested tag",
                 false,
             ),
             (json!({"tag_name":tag}), Some("prior"), "prior", true),
@@ -27180,6 +27241,11 @@ pub mod runtime {
     // verus-boundary 32999f744a3db60f6fa76684cf2c66d6897d0fb2c37433e2d123ae00bd5b312d Forward the native JSON base and kind to check_publication_base without interpretation.
     pub(crate) fn validate_base(base: &Value, kind: &str) -> Result<()> {
         check_publication_base(base, kind)
+    }
+
+    // verus-boundary 2bf288db39e1d4fbc3862ba0974cff8f104dba738c1c402373aab760ad13537c Run the checked compiler shard ownership walk before a restore installs bytes.
+    pub(crate) fn validate_compiler_owners(index: &Value) -> Result<()> {
+        group_index_shards(index, false).map(|_| ())
     }
 
     #[test]
@@ -41069,9 +41135,11 @@ pub(super) fn pack_group_checks_first_failure_before_link_or_publish() -> Result
         }
     }
 
-    // verus-boundary cddac94b330fdc5121e3c55591936101b07580528a5e8c1d00ffa95e43ca0ec8 Forward the original OS path to read_receipt_plan with native file, JSON and checkout operations.
+    // verus-boundary b37889e215a6307d4f40ce351b47b67b9fcadb68c4e0f7dba814882508b9ed55 Read the checkout plan and enforce its configured publication address before returning it to workers.
     pub(crate) fn checked_compiler_plan(path: &std::ffi::OsStr) -> Result<(String, Value)> {
-        read_receipt_plan(&mut UnitReceipts, path)
+        let (source, plan) = read_receipt_plan(&mut UnitReceipts, path)?;
+        crate::publication_policy::check_compiler_workspace_address(field(&plan, "version")?)?;
+        Ok((source, plan))
     }
 
     pub(super) struct UnitReceipts;
@@ -41871,7 +41939,7 @@ pub(super) fn pack_group_checks_first_failure_before_link_or_publish() -> Result
     pub(crate) use super::SavedPlan;
 
     // Only a definitive absence may authorize a new checkout plan.
-    // verus-boundary c3d9ed3190fdc7ca45194d0eed894e13a695f9d541bd756e9ea3735420cba20c Connect publisher admission, environment, Git HEAD and the addressed Release and ref API to lookup_saved_plan.
+    // verus-boundary 385e99ecf20b83eee1be1571ef63e1d01b6a33e94e1eb0d8bfab4cffa9eec3e4 Connect publisher admission, workspace selection, Git HEAD and the addressed Release and ref API to lookup_saved_plan.
     pub(crate) fn saved_compiler_plan() -> Result<(String, Option<SavedPlan>)> {
         crate::module_publication::runtime::admit_compiler_plan()?;
         lookup_saved_plan(
@@ -41885,7 +41953,7 @@ pub(super) fn pack_group_checks_first_failure_before_link_or_publish() -> Result
             },
             |source| verify_checkout(source),
             |source| {
-                let tag = format!("lean-modules-{source}");
+                let tag = crate::publication_policy::configured_compiler_version(source)?;
                 Ok(optional(&format!("releases/tags/{tag}"))?.map(|release| (tag, release)))
             },
             |source, (tag, release)| {
@@ -42390,6 +42458,10 @@ pub(super) fn pack_group_checks_first_failure_before_link_or_publish() -> Result
                 Command::new("git").args(["rev-parse", "HEAD"]).output()?,
             )?)?)
         }
+        // verus-boundary a9b5a9cf948eef6697f8d1e23a0d66fc205c58c5d2b9d053730f91aa5e2e4b88 Pass the addressed compiler tag to the native configured-workspace adapter.
+        fn verify_workspace(&mut self, tag: &str) -> Result<()> {
+            crate::publication_policy::check_compiler_workspace_address(tag)
+        }
         // verus-boundary 76f428a10f564b2d3681618d73459fe440efe7e3ce40df6dfe1887beb812753b Borrow the slice returned by the standard Unicode trim_end operation.
         fn trim_end(head: &str) -> &str {
             head.trim_end()
@@ -42578,6 +42650,10 @@ pub(super) fn pack_group_checks_first_failure_before_link_or_publish() -> Result
         fn revision(&mut self) -> Result<String> {
             self.trace.hit("head")?;
             Ok(self.head.clone())
+        }
+        fn verify_workspace(&mut self, tag: &str) -> Result<()> {
+            assert_eq!(tag, self.plan["version"]);
+            Ok(())
         }
         fn trim_end(s: &str) -> &str {
             UnitReceipts::trim_end(s)

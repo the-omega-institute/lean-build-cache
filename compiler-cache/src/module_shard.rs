@@ -301,10 +301,9 @@ pub(crate) mod runtime {
         missing_plan,
         runtime::{
             assets, check_index_identity, check_source, field, published, read_bytes, restore_head,
-            select_checkout, validate_base,
+            select_checkout, validate_base, validate_compiler_owners,
         },
     };
-    use crate::publication_policy::addressed_tag;
     use crate::staged_compiler::runtime::{Observer, digest, staged_index, truthy};
     use serde_json::{Value, json};
     use std::{
@@ -320,11 +319,11 @@ pub(crate) mod runtime {
     // lean_module_remote.published accepts only a promoted Release. Keep
     // #631's label, marker, historical ref and source checks. The index cache
     // carries bytes only and never supplies the authoritative digest.
-    // verus-boundary ae5732d8436bbf637ec3558ea6b44c57585143c6689383381468bc0ef22bc7d7 Fetch #631 promotion evidence and the tag ref, then use the selected asset metadata for the #668 byte reader and check_index_identity.
+    // verus-boundary ccc102ef6dc8ca5bf44fe9e2a0ba3614a9d95cd2df00ad305a5a0e67d59a71dc Parse compiler coordinates and authenticate the exact promoted index.
     fn published_index(observer: &Observer, tag: &str) -> Result<Option<Value>> {
         let source = tag
             .get(13..53)
-            .filter(|s| addressed_tag(tag.as_bytes(), s.as_bytes(), false))
+            .filter(|s| crate::publication_policy::compiler_tag(tag.as_bytes(), s.as_bytes()))
             .ok_or("invalid module version")?;
         let Some(release) = published(source, false)? else {
             return Ok(None);
@@ -394,9 +393,10 @@ pub(crate) mod runtime {
             published_index(&self.observer, self.tag)
         }
 
-        // verus-boundary e8eaea8223e4ff0c7c912de1cdfacdf39efd18e88c28d205b600a21350d19326 Read the Git head and status, then supply the validated index source and actual head to same_checkout.
+        // verus-boundary 81bb17512ebe65d9c30eb30f800e43d0a09bd0a97a3cf46c8b0995c789ab3ca4 Verify index identity and ownership of its physical shards before reading the checkout.
         fn checkout(&mut self, index: &Value) -> Result<(String, bool)> {
             validate_base(index, "compiler")?;
+            validate_compiler_owners(index)?;
             let head = restore_head()?;
             let same = same_checkout(
                 index["kind"] == "compiler",
@@ -468,7 +468,7 @@ pub(crate) mod runtime {
         }
     }
 
-    // verus-boundary a60300c4b3ab558d910a8c38effbdc70f7bb00bcaa08c2d8d20c2ea7443e76bd Decode OS arguments and target file text, apply boolean, exact_inputs and module_shard_forward, then open the Release observer.
+    // verus-boundary 0ff99d91ed01f4afbe7192a67a282e573bd05ede904eff5c1a53ee7f87e54242 Decode the reader invocation, bind exact compiler workspace coordinates and open the Release observer.
     fn command(args: &[OsString]) -> Result<u8> {
         let [entry, kind, staged, version, mode, file] = args else {
             return Err("expected restore KIND STAGED VERSION MODE TARGETS".into());
@@ -492,6 +492,7 @@ pub(crate) mod runtime {
         }
         let roots: Vec<_> = names.split_whitespace().map(OsString::from).collect();
         let tag = version.to_str().ok_or("invalid module version")?;
+        crate::publication_policy::check_compiler_workspace_address(tag)?;
         let mut io = Recovery {
             observer: Observer::start(Path::new("."))?,
             tag,

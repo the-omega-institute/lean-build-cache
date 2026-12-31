@@ -203,7 +203,9 @@ where
     Ok(bytes)
 }
 
-use crate::publication_policy::{addressed_tag, equal_bytes, lowercase_hex};
+#[cfg(test)]
+use crate::publication_policy::addressed_tag;
+use crate::publication_policy::{equal_bytes, lowercase_hex};
 #[cfg(verus_keep_ghost)]
 use vstd::string::StringSliceAdditionalSpecFns;
 
@@ -214,6 +216,7 @@ spec fn hex_of_length(bytes:Seq<u8>,width:int)->bool{
         ('0' as u8)<=(#[trigger] bytes[j])<=('9' as u8) || ('a' as u8)<=bytes[j]<=('f' as u8)
 }
 
+#[cfg(test)]
 spec fn generation(tag:Seq<u8>)->bool{
     tag.len()>=53 && tag.take(13)=="lean-modules-".spec_bytes() &&
         hex_of_length(tag.subrange(13,53),40)
@@ -230,6 +233,7 @@ pub(crate) open spec fn valid_part(suffix:Seq<u8>)->bool{
     (out is Some)==generation(tag@),
     out is Some ==> out.unwrap()@==tag@.subrange(13,53),
 ))]
+#[cfg(test)]
 fn source_bytes(tag: &[u8]) -> Option<&[u8]> {
     if tag.len() < 53 {
         return None;
@@ -288,12 +292,112 @@ pub(crate) fn canonical_part(suffix: &[u8]) -> bool {
     true
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+pub(crate) open spec fn part_boundary(tag: Seq<u8>, end: int) -> bool {
+    64 <= end <= tag.len() && (end == tag.len() || tag[end] == b'-')
+        && forall|j:int| 64 <= j < end ==> (#[trigger] tag[j]) != b'-'
+}
+
+pub(crate) open spec fn compiler_part_root(tag: Seq<u8>, end: int) -> bool {
+    if tag.len() < 53 { false }
+    else if tag.len() >= 64 && tag.subrange(53,64) == "-workspace-".spec_bytes() {
+        part_boundary(tag,end)
+            && crate::publication_policy::compiler_root(tag.take(end))
+            && valid_part(tag.skip(end))
+    } else {
+        end == 53 && crate::publication_policy::compiler_root(tag.take(53)) && valid_part(tag.skip(53))
+    }
+}
+
+pub(crate) open spec fn compiler_physical(tag: Seq<u8>) -> bool {
+    exists|end:int| #[trigger] compiler_part_root(tag,end)
+}
+
+proof fn unique_boundary(tag: Seq<u8>, left: int, right: int)
+    requires part_boundary(tag,left), part_boundary(tag,right)
+    ensures left == right
+{
+    if left < right { assert(tag[left] != b'-'); }
+    if right < left { assert(tag[right] != b'-'); }
+}
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    out==(generation(tag.spec_bytes()) && valid_part(tag.spec_bytes().skip(53))),
+    out.is_some()==compiler_physical(tag.spec_bytes()),
+    out matches Some(end) ==> compiler_part_root(tag.spec_bytes(), end as int) && end <= tag.spec_bytes().len(),
+    out matches Some(end) ==> forall|other:int| #[trigger] compiler_part_root(tag.spec_bytes(),other) ==> other==end,
 ))]
-fn shard_tag(tag: &str) -> bool {
+pub(crate) fn shard_root_length(tag: &str) -> Option<usize> {
     let bytes = tag.as_bytes();
-    source_bytes(bytes).is_some() && canonical_part(&bytes[53..])
+    if bytes.len() < 53 {
+        return None;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        reveal_strlit("-workspace-");
+        vstd::string::is_ascii_spec_bytes("-workspace-");
+    }
+    let mut end = 53;
+    let scoped = bytes.len() >= 64 && equal_bytes(&bytes[53..64], "-workspace-".as_bytes());
+    if scoped {
+        end = 64;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant 64 <= end <= bytes.len(),
+                forall|j:int| 64 <= j < end ==> (#[trigger] bytes@[j]) != b'-',
+            decreases bytes.len()-end,
+        ))]
+        while end < bytes.len() && bytes[end] != b'-' {
+            end += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(part_boundary(bytes@,end as int));
+            assert forall|i:int| #[trigger] part_boundary(bytes@,i) implies i==end as int by {
+                unique_boundary(bytes@,i,end as int);
+            }
+        }
+    }
+    let root = crate::publication_policy::compiler_release_tag(&bytes[..end]);
+    let part = canonical_part(&bytes[end..]);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(compiler_part_root(bytes@,end as int) == (root && part));
+        assert forall|other:int| #[trigger] compiler_part_root(bytes@,other)
+            implies other==end as int by {
+            if scoped { unique_boundary(bytes@,end as int,other); }
+        }
+        assert(compiler_physical(bytes@) == (root && part)) by {
+            if compiler_part_root(bytes@,end as int) {
+                assert(exists|i:int| #[trigger] compiler_part_root(bytes@,i));
+            }
+            if compiler_physical(bytes@) {
+                let witness = choose|i:int| compiler_part_root(bytes@,i);
+                assert(witness==end as int);
+            }
+        }
+    }
+    if root && part {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==compiler_physical(tag.spec_bytes())))]
+pub(crate) fn shard_tag(tag: &str) -> bool {
+    shard_root_length(tag).is_some()
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==
+    (exists|end:int| #[trigger] compiler_part_root(tag.spec_bytes(),end)
+        && crate::publication_policy::same_workspace(tag.spec_bytes().take(end), version.spec_bytes())),
+))]
+pub(crate) fn same_shard_workspace(tag: &str, version: &str) -> bool {
+    let Some(end) = shard_root_length(tag) else {
+        return false;
+    };
+    crate::publication_policy::matching_workspace(&tag.as_bytes()[..end], version.as_bytes())
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
@@ -502,7 +606,7 @@ spec fn rechecked<O:IndexRead>(io:&O,tag:&str,source:Seq<u8>,name:&str,first:&O:
     (after,out)
 }
 pub(crate) closed spec fn lookup_index<O:IndexRead>(io:&O,tag:&str)->(O,IndexResult<O,Option<O::Row>>){
-    if !generation(tag.spec_bytes()) || tag.spec_bytes().len()!=53 {
+    if !crate::publication_policy::compiler_root(tag.spec_bytes()) {
         (*io,Err(O::message("invalid staged module version"@)))
     } else {
         let (after,result)=io.lookup(tag@);
@@ -570,12 +674,11 @@ pub(crate) fn staged_index<O: IndexRead>(
     observer: &mut O,
     tag: &str,
 ) -> IndexResult<O, Option<O::Row>> {
-    let Some(source) = source_bytes(tag.as_bytes()) else {
-        return Err(O::error("invalid staged module version"));
-    };
-    if tag.as_bytes().len() != 53 {
+    let bytes = tag.as_bytes();
+    if !crate::publication_policy::compiler_release_tag(bytes) {
         return Err(O::error("invalid staged module version"));
     }
+    let source = &bytes[13..53];
     let Some((name, selected)) = choose_index::<O>(observer.files(tag)?) else {
         return Ok(None);
     };
@@ -614,7 +717,7 @@ type Address<'a>=(&'a str,&'a str);
 spec fn location<O:IndexRead>(row:&O::Row)->IndexResult<O,Address> {
     match row.at("version"@).as_name(){
         None=>Err(O::message("missing or invalid version"@)),
-        Some(owner)=>if !generation(owner.spec_bytes()) || !valid_part(owner.spec_bytes().skip(53)) {
+        Some(owner)=>if !compiler_physical(owner.spec_bytes()) {
             Err(O::message("invalid module cache release tag"@))
         } else {match row.at("asset"@).as_name(){
             None=>Err(O::message("missing or invalid asset"@)),
@@ -1896,14 +1999,7 @@ trait ModuleValue:Compose {
 }
 
 spec fn is_address(version:Seq<u8>,source:Seq<u8>,report:bool)->bool{
-    let prefix="lean-modules-".spec_bytes();
-    let suffix=if report{"-report".spec_bytes()}else{"".spec_bytes()};
-    let rest=version.subrange(prefix.len() as int,version.len() as int);
-    hex_of_length(source,40) && prefix.len()<=version.len() &&
-        version.subrange(0,prefix.len() as int)==prefix &&
-        rest.len()==source.len()+suffix.len() &&
-        rest.subrange(0,source.len() as int)==source &&
-        rest.subrange(source.len() as int,rest.len() as int)==suffix
+    crate::publication_policy::publication_address(version,source,report)
 }
 
 spec fn may_reuse<V:Compose>(plan:&V)->DirectoryResult<V,()>{
@@ -1960,7 +2056,7 @@ trait ModuleValue: Compose {
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==may_reuse(plan)))]
 fn check_layout<V: Compose>(plan: &V) -> DirectoryResult<V, ()> {
     let report = text_matches(plan, "kind", "report");
-    let addressed = addressed_tag(
+    let addressed = crate::publication_policy::publication_tag(
         field(plan, "version")?.as_bytes(),
         field(plan, "source")?.as_bytes(),
         report,
@@ -4135,9 +4231,15 @@ pub mod runtime {
         fn open(root: &'a OsString) -> Result<Self> {
             Self::start(Path::new(root))
         }
-        // verus-boundary 30568370247b324d71d072b15fc5ebd88ed95ef2704458998e8cd007898655c9 Read the bounded original plan path and pass its bytes to the strict JSON decoder.
+        // verus-boundary ea16677730be30792ab514ec7fa4cfbc6b65e40c28fcffa49033484de3850346 Decode the bounded plan and bind the compiler publication to the configured workspace.
         fn load(path: &OsString) -> Result<Value> {
-            decode(&bounded_plan(Path::new(path))?)
+            let plan = decode(&bounded_plan(Path::new(path))?)?;
+            if plan["kind"] == "compiler" {
+                if let Some(version) = plan["version"].as_str() {
+                    crate::publication_policy::check_compiler_workspace_address(version)?;
+                }
+            }
+            Ok(plan)
         }
     }
 
