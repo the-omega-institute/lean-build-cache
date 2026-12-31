@@ -1209,6 +1209,35 @@ mod tests {
             );
             assert_eq!(*ws.calls.borrow(), CALLS);
         }
+        for version in [Value::Null, json!("0.7.1")] {
+            let mut ws = example();
+            ws.config["version"] = version.clone();
+            let expected_settings = if option_env!("LEAN_CACHE_COMPILER_KEY_FORMAT").is_some() {
+                hash(json!({
+                    "name": "trureturing",
+                    "lean_lib": [{"name":"Project"}],
+                    "lean_exe": [],
+                    "version": version
+                }))
+            } else {
+                settings.clone()
+            };
+            let expected = hash(json!([
+                env,
+                "trureturing",
+                pin,
+                "D5/Example.lean",
+                ".",
+                expected_settings,
+                format!("{:x}", Sha256::digest(&ws.body)),
+                []
+            ]));
+            assert_eq!(
+                resolve_input(&ws, "D5.Example", &env).unwrap(),
+                json!({"source":"D5/Example.lean","compiler_input":expected})
+            );
+            assert_eq!(*ws.calls.borrow(), CALLS);
+        }
         let ws = example();
         assert_eq!(
             resolve_input(&ws, "D5.Example", &json!("环境"))

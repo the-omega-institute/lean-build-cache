@@ -5336,7 +5336,11 @@ pub mod runtime {
             "modules":{"A":module("A"),"B":module("B"),"C":module("C")},"roots":["C"]});
         // Fixed original compact wire bytes, independent of the production JSON builder.
         let hash = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
-        let settings = hash(r#"{"lean_exe":[],"lean_lib":[],"name":"toy"}"#);
+        let settings = hash(if option_env!("LEAN_CACHE_COMPILER_KEY_FORMAT").is_some() {
+            r#"{"lean_exe":[],"lean_lib":[],"name":"toy","version":"0.7.1"}"#
+        } else {
+            r#"{"lean_exe":[],"lean_lib":[],"name":"toy"}"#
+        });
         let key = |name: &str, pin: &str, digest: &str, pairs: &str| {
             hash(&format!(
                 r#"[["lean",["linux"],"toolchain"],"toy","{pin}","{name}.lean",".","{settings}","{digest}",{pairs}]"#
@@ -5354,7 +5358,7 @@ pub mod runtime {
                 vec![
                     input_env(),
                     Graph(mode, Ok(data.clone())),
-                    Load("toy", Ok(json!({"name":"toy"}))),
+                    Load("toy", Ok(json!({"name":"toy","version":"0.7.1"}))),
                     File("A.lean", Ok("a".repeat(64))),
                     File("B.lean", Ok("b".repeat(64))),
                     File("C.lean", Ok("c".repeat(64))),
