@@ -304,69 +304,474 @@ fn key<V: Record>(record: &V) -> Fallible<String, V::Fault> {
     }
     Ok(V::digest(&bytes))
 }
+
+const MISSING: &str = "missing Lake packages";
+const MALFORMED: &str = "invalid Lake packages";
+const UNNAMED: &str = "invalid package name";
+const REPEATED: &str = "duplicate resolved package";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Package:Record{
+    spec fn string(&self,k:Seq<char>)->Option<&str>;
+    spec fn removal(self,k:Seq<char>)->(Self,Option<Self>);
+    spec fn array(&self)->Option<Seq<Self>>;
+    spec fn ordered(items:Seq<Self>,field:Seq<char>)->Seq<Self>;
+    spec fn deps(&self,k:Seq<char>)->Fallible<Seq<Self>,Self::Fault>;
+    spec fn bundled(&self,packages:Seq<&Self>,requirements:Seq<&Self>)->Self;
+    fn text(&self,k:&str)->(out:Option<&str>) ensures out==self.string(k@);
+    fn remove(&mut self,k:&str)->(out:Option<Self>) ensures (*final(self),out)==old(self).removal(k@);
+    fn items(&self)->(out:Option<&[Self]>) ensures self.array()==match out{None=>None,Some(v)=>Some(v@)};
+    fn sorted(items:&[Self],field:&str)->(out:Vec<Self>) ensures out@==Self::ordered(items@,field@);
+    fn required(&self,k:&str)->(out:Fallible<&[Self],Self::Fault>)
+        ensures self.deps(k@)==match out{Ok(v)=>Ok(v@),Err(e)=>Err(e)};
+    fn bundle(&self,packages:&[&Self],requirements:&[&Self])->(out:Self)
+        ensures out==self.bundled(packages@,requirements@);
+}
+spec fn named<V:Package>(items:Seq<V>)->bool{
+    forall|i:int|0<=i<items.len() ==> (#[trigger]items[i]).string("name"@) is Some
+}
+spec fn same_name<V:Package>(a:&V,b:&V)->bool{
+    match (a.string("name"@),b.string("name"@)){
+        (Some(x),Some(y))=> x@==y@,
+        _=>false,
+    }
+}
+spec fn repeated<V:Package>(items:Seq<V>)->bool{
+    exists|i:int|1<=i<items.len() && #[trigger]same_name(&items[i],&items[i-1])
+}
+spec fn keep<V:Package>(item:&V,requirement:bool)->bool{
+    if requirement {match item.string("path"@){Some(s)=>s@.len()>0,None=>false}}
+    else{match item.string("type"@){Some(s)=>s@=="path"@,None=>false}}
+}
+spec fn paths<V:Package>(xs:Seq<V>,requirements:bool,acc:Seq<&V>)->Seq<&V>
+    decreases xs.len()
+{
+    if xs.len()==0{acc}else{
+        paths(xs.drop_first(),requirements,if keep(&xs[0],requirements){acc.push(&xs[0])}else{acc})
+    }
+}
+spec fn pin_result<V:Package>(config:&V,lock:V)->Fallible<String,V::Fault>{
+    let (left,packages)=lock.removal("packages"@);
+    match packages {
+        None=>Err(V::rejected(MISSING@)),
+        Some(p)=>match p.array(){
+            None=>Err(V::rejected(MALFORMED@)),
+            Some(a)=>if !named(a){Err(V::rejected(UNNAMED@))}else{
+                let ordered=V::ordered(a,"name"@);
+                if repeated(ordered){Err(V::rejected(REPEATED@))}
+                else{match config.deps("require"@){
+                    Err(e)=>Err(e),
+                    Ok(xs)=>hashed(&left.bundled(paths(ordered,false,Seq::empty()),paths(xs,true,Seq::empty()))),
+                }}
+            },
+        }
+    }
+}
+}
+
 #[cfg(not(verus_keep_ghost))]
-pub(crate) fn input(root: &Path, name: &str, environment: &Value) -> Result<Value> {
-    if name.split('.').any(|segment| {
-        segment.is_empty()
-            || segment.as_bytes()[0].is_ascii_digit()
-            || !segment
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
-    }) {
-        return Err("invalid Lean module name".into());
+trait Package: Record {
+    fn text(&self, k: &str) -> Option<&str>;
+    fn remove(&mut self, k: &str) -> Option<Self>;
+    fn items(&self) -> Option<&[Self]>;
+    fn sorted(items: &[Self], field: &str) -> Vec<Self>;
+    fn required(&self, k: &str) -> Fallible<&[Self], Self::Fault>;
+    fn bundle(&self, packages: &[&Self], requirements: &[&Self]) -> Self;
+}
+#[cfg(not(verus_keep_ghost))]
+impl Package for Value {
+    // verus-boundary 2528d07c624ee4fc04ec6734f89114123af6beb1b75e47b102c5e99d54d0eda7 Borrow the JSON member as a string, preserving the absence of non-string values.
+    fn text(&self, k: &str) -> Option<&str> {
+        self[k].as_str()
     }
-    let source = format!("{}.lean", name.replace('.', "/"));
-    let body = fs::read(root.join(&source))?;
-    if root.join("lakefile.lean").exists() {
-        return Err("module needs general input resolution".into());
+    // verus-boundary d43fa9f2482e0b1b177e19b4f2390d5df2b53cf48b1d7ae60801d7634b36d6b5 Remove the named JSON member from the native object if present.
+    fn remove(&mut self, k: &str) -> Option<Self> {
+        self.as_object_mut().and_then(|o| o.remove(k))
     }
-    let HeaderReading { errors, result } =
-        read_header(&Checkout(root), &body).map_err(HeaderObservationError)?;
-    if !result
-        .is_some_and(|header| ordinary_header(errors.len(), header.is_module, &header.imports))
-    {
-        return Err("Lean header needs general input resolution".into());
+    // verus-boundary 510f1641b2d6a3bdf5a97f3984bcae1fbccbc08cf08801004bef5dcec2aafd3c Borrow the native JSON array as a slice.
+    fn items(&self) -> Option<&[Self]> {
+        self.as_array().map(Vec::as_slice)
     }
-    let cfg: toml::Value = toml::from_str(&fs::read_to_string(root.join("lakefile.toml"))?)?;
-    let cfg = serde_json::to_value(cfg)?;
-    if cfg["name"] != "trureturing" {
-        return Err("module needs another package owner".into());
+    // verus-boundary 2d708072116581f9a04b4a94cfa551131e6769a67bac92d6c3337db0b983ea8e Clone the package array and use the stable standard sort on the supplied string field.
+    fn sorted(items: &[Self], field: &str) -> Vec<Self> {
+        let mut sorted = items.to_vec();
+        sorted.sort_by(|a, b| a[field].as_str().cmp(&b[field].as_str()));
+        sorted
     }
-    let mut lock: Value = crate::read(&root.join("lake-manifest.json"))?;
-    let packages = lock
-        .as_object_mut()
-        .and_then(|v| v.remove("packages"))
-        .ok_or("missing Lake packages")?;
-    let mut packages = packages.as_array().ok_or("invalid Lake packages")?.clone();
-    if packages.iter().any(|p| p["name"].as_str().is_none()) {
-        return Err("invalid package name".into());
+    // verus-boundary ce8eb23ef569e61ea4fae7e0e3b2df4e8e3a2dac8906aea58cb49c65194a4f2c Delegate configuration row decoding to the existing module settings reader.
+    fn required(&self, k: &str) -> Result<&[Self]> {
+        rows(self, k)
     }
-    packages.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    if packages.windows(2).any(|p| p[0]["name"] == p[1]["name"]) {
-        return Err("duplicate resolved package".into());
+    // verus-boundary 9b9feb8bbcc6325b6060f7046854d81648bc1de95d59d6f6149c793ed72cadf3 Serialize the lock remainder and both selected slices as a JSON triple.
+    fn bundle(&self, packages: &[&Self], requirements: &[&Self]) -> Self {
+        json!([self, packages, requirements])
     }
-    let packages: Vec<_> = packages.iter().filter(|p| p["type"] == "path").collect();
-    let requirements: Vec<_> = rows(&cfg, "require")?
-        .iter()
-        .filter(|r| r["path"].as_str().is_some_and(|p| !p.is_empty()))
-        .collect();
-    let pin = key(&json!([lock, packages, requirements]))?;
-    let (selected, custom) = project(&cfg, name)?;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==named(items@),))]
+fn all_named<V: Package>(items: &[V]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=items.len(),forall|k:int|0<=k<i ==> (#[trigger]items@[k]).string("name"@) is Some,
+        decreases items.len()-i,
+    ))]
+    while i < items.len() {
+        if items[i].text("name").is_none() {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(items@[i as int].string("name"@) is None);}
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(yes=>ensures yes==repeated(items@),))]
+fn duplicate<V: Package>(items: &[V]) -> bool {
+    let mut i = 1usize;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant 1<=i, forall|k:int|1<=k<i && k<items.len() ==> !(#[trigger]same_name(&items@[k],&items@[k-1])),
+        decreases items.len()-i,
+    ))]
+    while i < items.len() {
+        if let (Some(a), Some(b)) = (items[i].text("name"), items[i - 1].text("name")) {
+            if a == b {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(same_name(&items@[i as int],&items@[i-1]));}
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==keep(item,requirement),))]
+fn path_entry<V: Package>(item: &V, requirement: bool) -> bool {
+    if requirement {
+        match item.text("path") {
+            Some(s) => !s.is_empty(),
+            None => false,
+        }
+    } else {
+        match item.text("type") {
+            Some(s) => s == "path",
+            None => false,
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==paths(xs@,requirements,Seq::empty()),))]
+fn path_rows<V: Package>(xs: &[V], requirements: bool) -> Vec<&V> {
+    let mut kept = Vec::new();
+    let mut i = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! {assert(xs@.skip(0)==xs@);}
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=xs.len(),kept.len()<=i,
+            paths(xs@,requirements,Seq::empty())==paths(xs@.skip(i as int),requirements,kept@),
+        decreases xs.len()-i,
+    ))]
+    while i < xs.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {assert(xs@.skip(i as int).drop_first()==xs@.skip(i+1));}
+        if path_entry(&xs[i], requirements) {
+            kept.push(&xs[i]);
+        }
+        i += 1;
+    }
+    kept
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==pin_result(config,lock),))]
+fn package_pin<V: Package>(config: &V, mut lock: V) -> Fallible<String, V::Fault> {
+    let Some(packages) = lock.remove("packages") else {
+        return Err(V::failure(MISSING));
+    };
+    let Some(items) = packages.items() else {
+        return Err(V::failure(MALFORMED));
+    };
+    if !all_named(items) {
+        return Err(V::failure(UNNAMED));
+    }
+    let sorted = V::sorted(items, "name");
+    if duplicate(&sorted) {
+        return Err(V::failure(REPEATED));
+    }
+    let packages = path_rows(&sorted, false);
+    let requirements = path_rows(config.required("require")?, true);
+    key(&lock.bundle(&packages, &requirements))
+}
+
+const NAME: &str = "invalid Lean module name";
+const LAKE: &str = "module needs general input resolution";
+const HEADER: &str = "Lean header needs general input resolution";
+const OWNER: &str = "module needs another package owner";
+const CUSTOM: &str = "custom Lake options require the general compiler reader";
+const PACKAGE: &str = "trureturing";
+
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn valid_at(s:Seq<u8>,i:int)->bool{
+    let b=s[i];
+    let first=i==0 || s[i-1]==46;
+    ||| 65<=b<=90 || 97<=b<=122 || b==95
+    ||| !first && (48<=b<=57 || b==46 && i+1<s.len())
+}
+spec fn legal(s:Seq<u8>)->bool{
+    s.len()>0 && forall|i:int|0<=i<s.len() ==> #[trigger]valid_at(s,i)
+}
+spec fn ordinary(r:HeaderReading)->bool{
+    r.errors@.len()==0 && match r.result{
+        None=>false,
+        Some(h)=>!h.is_module && h.imports.len()==2 &&
+            implicit_init_spec(&h.imports@[0],false) && implicit_init_spec(&h.imports@[1],true),
+    }
+}
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==legal(s@),))]
+fn module_name(s: &[u8]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=s.len(),forall|j:int|0<=j<i ==> #[trigger]valid_at(s@,j),
+        decreases s.len()-i,
+    ))]
+    while i < s.len() {
+        let b = s[i];
+        let first = i == 0 || s[i - 1] == b'.';
+        if !((b'A' <= b && b <= b'Z')
+            || (b'a' <= b && b <= b'z')
+            || b == b'_'
+            || !first && ((b'0' <= b && b <= b'9') || (b == b'.' && i + 1 < s.len())))
+        {
+            #[cfg(verus_keep_ghost)]
+            proof! {assert(!valid_at(s@,i as int));assert(!legal(s@)) by{if legal(s@){assert(valid_at(s@,i as int));}}}
+            return false;
+        }
+        i += 1;
+    }
+    !s.is_empty()
+}
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==ordinary(r),))]
+fn accepted(r: HeaderReading) -> bool {
+    match r.result {
+        None => false,
+        Some(h) => ordinary_header(r.errors.len(), h.is_module, &h.imports),
+    }
+}
+
+type Answer<H, V> = Fallible<V, <H as HeaderReader>::Fault>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Source<V:Package>:HeaderReader<Fault=V::Fault>{
+    spec fn file(name:Seq<char>)->String;
+    spec fn contents(&self,file:Seq<char>)->Fallible<Vec<u8>,V::Fault>;
+    spec fn exists(&self,path:Seq<char>)->bool;
+    spec fn observed(e:V::Fault)->V::Fault;
+    spec fn config(&self,file:Seq<char>)->Answer<Self,V>;
+    spec fn lock(&self,file:Seq<char>)->Answer<Self,V>;
+    spec fn selected(config:&V,name:Seq<char>)->Fallible<(V,bool),V::Fault>;
+    spec fn record(env:&V,owner:Seq<char>,pin:String,source:Seq<char>,dir:Seq<char>,settings:String,digest:String)->V;
+    spec fn output(source:String,input:String)->V;
+    fn path(name:&str)->(s:String) ensures s==Self::file(name@);
+    fn read(&self,path:&str)->(r:Fallible<Vec<u8>,V::Fault>) ensures r==self.contents(path@);
+    fn present(&self,path:&str)->(r:bool) ensures r==self.exists(path@);
+    fn observation(e:V::Fault)->(r:V::Fault) ensures r==Self::observed(e);
+    fn settings(&self,file:&str)->(r:Answer<Self,V>) ensures r==self.config(file@);
+    fn manifest(&self,file:&str)->(r:Answer<Self,V>) ensures r==self.lock(file@);
+    fn projection(config:&V,name:&str)->(r:Fallible<(V,bool),V::Fault>) ensures r==Self::selected(config,name@);
+    fn input_row(env:&V,owner:&str,pin:String,source:&str,dir:&str,settings:String,digest:String)->(r:V)
+        ensures r==Self::record(env,owner@,pin,source@,dir@,settings,digest);
+    fn reply(source:String,input:String)->(r:V) ensures r==Self::output(source,input);
+}
+
+spec fn leaf_key<V:Package,H:Source<V>>(config:&V,name:Seq<char>,env:&V,file:String,body:Seq<u8>,pin:String)->Answer<H,V>{
+    match H::selected(config,name){
+        Err(e)=>Err(e),
+        Ok((selected,custom))=>if custom{Err(V::rejected(CUSTOM@))}else{
+            match hashed(&selected){
+                Err(e)=>Err(e),
+                Ok(settings)=>match hashed(&H::record(env,PACKAGE@,pin,file@,"."@,settings,V::hash(body))){
+                    Err(e)=>Err(e),
+                    Ok(input)=>Ok(H::output(file,input)),
+                },
+            }
+        }
+    }
+}
+spec fn package_result<V:Package,H:Source<V>>(io:&H,name:Seq<char>,env:&V,file:String,body:Seq<u8>)->Answer<H,V>{
+    match io.config("lakefile.toml"@){
+        Err(e)=>Err(e),
+        Ok(config)=>if !(match config.string("name"@){Some(s)=>s@==PACKAGE@,None=>false}){Err(V::rejected(OWNER@))}else{
+            match io.lock("lake-manifest.json"@){
+                Err(e)=>Err(e),
+                Ok(lock)=>match pin_result(&config,lock){
+                    Err(e)=>Err(e),
+                    Ok(pin)=>leaf_key::<V,H>(&config,name,env,file,body,pin),
+                }
+            }
+        }
+    }
+}
+spec fn resolve<V:Package,H:Source<V>>(io:&H,name:&str,env:&V)->Answer<H,V>{
+    let file=H::file(name@);
+    if !legal(name.spec_bytes()){Err(V::rejected(NAME@))}else{
+        match io.contents(file@){
+            Err(e)=>Err(e),
+            Ok(body)=>if io.exists("lakefile.lean"@){Err(V::rejected(LAKE@))}
+            else{match header_outcome(io,body@){
+                Err(e)=>Err(H::observed(e)),
+                Ok(r)=>if !ordinary(r){Err(V::rejected(HEADER@))}
+                       else{package_result::<V,H>(io,name@,env,file,body@)},
+            }},
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Source<V: Package>: HeaderReader<Fault = V::Fault> {
+    fn path(name: &str) -> String;
+    fn read(&self, path: &str) -> Fallible<Vec<u8>, V::Fault>;
+    fn present(&self, path: &str) -> bool;
+    fn observation(e: V::Fault) -> V::Fault;
+    fn settings(&self, file: &str) -> Answer<Self, V>;
+    fn manifest(&self, file: &str) -> Answer<Self, V>;
+    fn projection(config: &V, name: &str) -> Fallible<(V, bool), V::Fault>;
+    fn input_row(
+        env: &V,
+        owner: &str,
+        pin: String,
+        source: &str,
+        dir: &str,
+        settings: String,
+        digest: String,
+    ) -> V;
+    fn reply(source: String, input: String) -> V;
+}
+#[cfg(not(verus_keep_ghost))]
+impl Source<Value> for Checkout<'_> {
+    // verus-boundary 9be0fb8cfd6adfa12033e40be2d55d24646b6964447706cb2efc2e31c215f2e7 Format the validated dotted name as a relative Lean source path.
+    fn path(name: &str) -> String {
+        format!("{}.lean", name.replace('.', "/"))
+    }
+    // verus-boundary 1f9fdd98b2efa4215982abead41bdebe88db78fc4ef6cd5bba7fdeb892007a86 Read the source file as unmodified bytes relative to the checkout.
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        Ok(fs::read(self.0.join(path))?)
+    }
+    // verus-boundary a674ee41b1764a08d962d2818fa6bedcc0a04f027a17071198f862d2b60c4464 Query native path existence with the original Path::exists semantics.
+    fn present(&self, path: &str) -> bool {
+        self.0.join(path).exists()
+    }
+    // verus-boundary 90b47d3a04b38cafb8008c06b121f9f0d78c2ad8179c85cf7a5e72e09bb44477 Box the native observation error using the type recognized by the CLI.
+    fn observation(e: Box<dyn Error>) -> Box<dyn Error> {
+        Box::new(HeaderObservationError(e))
+    }
+    // verus-boundary 7a18cdecf0f901ddad817174eea941b5567b50431fcb98729491fd04a7a4bce9 Read UTF-8 TOML and convert to JSON using the two original decoders.
+    fn settings(&self, file: &str) -> Result<Value> {
+        let config: toml::Value = toml::from_str(&fs::read_to_string(self.0.join(file))?)?;
+        Ok(serde_json::to_value(config)?)
+    }
+    // verus-boundary f7de05e96ac98e2cd5e9263ea8935ae4fd6035a180902f2a7ed1c5bca5d565cb Delegate JSON file reading to the CLI reader.
+    fn manifest(&self, file: &str) -> Result<Value> {
+        crate::read(&self.0.join(file))
+    }
+    // verus-boundary 4e4006edf8f9a53292f7c9ecd301271f633db0c0d39a5b6a006ebefafbd1b787 Forward to the same shared module settings projection as the planner.
+    fn projection(config: &Value, name: &str) -> Result<(Value, bool)> {
+        project(config, name)
+    }
+    // verus-boundary ae3079841e6f3632991b18c8dd4612ba00cf84a8249887f4da80973f65b6f3f3 Materialize the compact input tuple including the empty imports array.
+    fn input_row(
+        env: &Value,
+        owner: &str,
+        pin: String,
+        source: &str,
+        dir: &str,
+        settings: String,
+        digest: String,
+    ) -> Value {
+        json!([env, owner, pin, source, dir, settings, digest, []])
+    }
+    // verus-boundary 65baa7671b772061d1836d2a702a3d8b884ed8f0e714751b0734e08ac1d8a88e Construct the two original JSON reply fields.
+    fn reply(source: String, input: String) -> Value {
+        json!({"source":source,"compiler_input":input})
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==leaf_key::<V,H>(config,name@,env,file,body@,pin),))]
+fn finish<V: Package, H: Source<V>>(
+    config: &V,
+    name: &str,
+    env: &V,
+    file: String,
+    body: &[u8],
+    pin: String,
+) -> Answer<H, V> {
+    let (selected, custom) = H::projection(config, name)?;
     if custom {
-        return Err("custom Lake options require the general compiler reader".into());
+        return Err(V::failure(CUSTOM));
     }
     let settings = key(&selected)?;
-    let input = key(&json!([
-        environment,
-        "trureturing",
+    let input = key(&H::input_row(
+        env,
+        PACKAGE,
         pin,
-        source,
+        &file,
         ".",
         settings,
-        format!("{:x}", Sha256::digest(body)),
-        []
-    ]))?;
-    Ok(json!({"source":source,"compiler_input":input}))
+        V::digest(body),
+    ))?;
+    Ok(H::reply(file, input))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==package_result::<V,H>(io,name@,env,file,body@),))]
+fn package_input<V: Package, H: Source<V>>(
+    io: &H,
+    name: &str,
+    env: &V,
+    file: String,
+    body: &[u8],
+) -> Answer<H, V> {
+    let config = io.settings("lakefile.toml")?;
+    let owned = match config.text("name") {
+        Some(s) => s == PACKAGE,
+        None => false,
+    };
+    if !owned {
+        return Err(V::failure(OWNER));
+    }
+    let lock = io.manifest("lake-manifest.json")?;
+    let pin = package_pin(&config, lock)?;
+    finish::<V, H>(&config, name, env, file, body, pin)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==resolve(io,name,env),))]
+fn resolve_input<V: Package, H: Source<V>>(io: &H, name: &str, env: &V) -> Answer<H, V> {
+    if !module_name(name.as_bytes()) {
+        return Err(V::failure(NAME));
+    }
+    let file = H::path(name);
+    let body = io.read(&file)?;
+    if io.present("lakefile.lean") {
+        return Err(V::failure(LAKE));
+    }
+    let reading = match read_header(io, &body) {
+        Err(e) => return Err(H::observation(e)),
+        Ok(r) => r,
+    };
+    if !accepted(reading) {
+        return Err(V::failure(HEADER));
+    }
+    package_input(io, name, env, file, &body)
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary 2960cf41c3cd7941098261ea5ec1895472df0bd90fcfc5ed70fa030f111368a0 Forward native checkout and JSON arguments to the verified leaf resolver.
+pub(crate) fn input(root: &Path, name: &str, environment: &Value) -> Result<Value> {
+    resolve_input(&Checkout(root), name, environment)
 }
 
 #[cfg(test)]
@@ -528,5 +933,290 @@ mod tests {
         }
         assert_eq!(key(&Sample(false)), Err("encoding failed"));
         assert_eq!(key(&Sample(true)), Err(NON_ASCII));
+    }
+
+    #[test]
+    fn package_pin_keeps_the_lock_remainder_sorts_only_packages_and_filters_paths() {
+        let lock = json!({"version":"1.1.0","packages":[{"name":"b","type":"path"},{"name":"a","type":"git"},{"name":"B","type":"path"},{"name":"","type":null}]});
+        let config = json!({"require":[{"path":"z"},{"path":""},{"path":3},{"name":"no path"},{"path":"a"}]});
+        let expected = json!([{"version":"1.1.0"},[{"name":"B","type":"path"},{"name":"b","type":"path"}],[{"path":"z"},{"path":"a"}]]);
+        assert_eq!(package_pin(&config, lock).unwrap(), key(&expected).unwrap());
+        assert_eq!(
+            package_pin(&json!({}), json!({"packages":[]})).unwrap(),
+            key(&json!([{}, [], []])).unwrap()
+        );
+    }
+    #[test]
+    fn package_pin_rejects_missing_or_invalid_names_before_duplicates_and_config_errors() {
+        let bad = json!({"require":null});
+        for (lock, reason) in [
+            (json!(null), MISSING),
+            (json!({}), MISSING),
+            (json!({"packages":true}), MALFORMED),
+            (
+                json!({"packages":[{"name":"a"},{"name":"a"},{"name":false}]}),
+                UNNAMED,
+            ),
+            (
+                json!({"packages":[{"name":"a"},{"name":"b"},{"name":"a"}]}),
+                REPEATED,
+            ),
+            (json!({"packages":[]}), "expected Lake configuration array"),
+        ] {
+            assert_eq!(package_pin(&bad, lock).unwrap_err().to_string(), reason);
+        }
+    }
+
+    #[test]
+    fn module_names_need_nonempty_ascii_segments_without_leading_digits() {
+        for name in [
+            "", ".", "..", ".A", "A.", "1", "A.0", "A..B", "A.é", "A-B", "A/leaf", "A. b", "A'+",
+        ] {
+            assert!(!module_name(name.as_bytes()), "{name}");
+        }
+        for name in ["A", "Z9", "_", "_.X", "_a2.B_3", "D5.Example"] {
+            assert!(module_name(name.as_bytes()));
+        }
+        for b in 0..=255u8 {
+            let init = b.is_ascii_alphabetic() || b == b'_';
+            assert_eq!(module_name(&[b]), init);
+            assert_eq!(module_name(&[b'A', b'.', b]), init);
+            assert_eq!(module_name(&[b'A', b]), init || b.is_ascii_digit());
+        }
+    }
+    struct Workspace {
+        body: Vec<u8>,
+        config: Value,
+        lock: Value,
+        header: Vec<u8>,
+        fail: &'static str,
+        calls: std::cell::RefCell<Vec<&'static str>>,
+    }
+    fn example() -> Workspace {
+        let imports: Value = crate::fixture_json(header_fixtures(), "IMPLICIT_IMPORTS = ");
+        Workspace {
+            body: b"def sample := 1\n".to_vec(),
+            config: json!({"name":"trureturing","lean_lib":[{"name":"Project","roots":["D5"]}]}),
+            lock: json!({"version":"1.1.0","packages":[]}),
+            header: serde_json::to_vec(
+                &json!({"imports":[{"errors":[],"result":{"isModule":false,"imports":imports}}]}),
+            )
+            .unwrap(),
+            fail: "",
+            calls: Default::default(),
+        }
+    }
+    impl HeaderReader for Workspace {
+        type Fault = Box<dyn Error>;
+        type Child = (Vec<u8>, Vec<u8>, bool);
+        type Output = std::process::Output;
+        fn spawn(&self, program: &str, flags: [&str; 2]) -> Result<Self::Child> {
+            self.calls.borrow_mut().push("spawn");
+            assert_eq!((program, flags), ("lean", ["--deps-json", "/dev/stdin"]));
+            if self.fail == "tool" {
+                return Err("reader unavailable".into());
+            }
+            Ok((self.body.clone(), self.header.clone(), false))
+        }
+        fn write_and_close(child: &mut Self::Child, body: &[u8]) -> Result<()> {
+            assert_eq!(child.0, body);
+            child.2 = true;
+            Ok(())
+        }
+        fn wait(child: Self::Child) -> Result<Self::Output> {
+            assert!(child.2);
+            Ok(output(0, &child.1))
+        }
+        fn success(out: &Self::Output) -> bool {
+            Checkout::success(out)
+        }
+        fn status_error(out: &Self::Output) -> Self::Fault {
+            Checkout::status_error(out)
+        }
+        fn decode(out: &Self::Output) -> Result<HeaderReading> {
+            Checkout::decode(out)
+        }
+    }
+    impl Source<Value> for Workspace {
+        fn path(name: &str) -> String {
+            Checkout::path(name)
+        }
+        fn read(&self, path: &str) -> Result<Vec<u8>> {
+            self.calls.borrow_mut().push("source");
+            assert_eq!(path, "D5/Example.lean");
+            if self.fail == "source" {
+                return Err("cannot read".into());
+            }
+            Ok(self.body.clone())
+        }
+        fn present(&self, path: &str) -> bool {
+            self.calls.borrow_mut().push("exists");
+            assert_eq!(path, "lakefile.lean");
+            self.fail == "lean"
+        }
+        fn observation(e: Box<dyn Error>) -> Box<dyn Error> {
+            Checkout::observation(e)
+        }
+        fn settings(&self, path: &str) -> Result<Value> {
+            self.calls.borrow_mut().push("toml");
+            assert_eq!(path, "lakefile.toml");
+            if self.fail == "toml" {
+                return Err("invalid TOML".into());
+            }
+            Ok(self.config.clone())
+        }
+        fn manifest(&self, path: &str) -> Result<Value> {
+            self.calls.borrow_mut().push("lock");
+            assert_eq!(path, "lake-manifest.json");
+            if self.fail == "lock" {
+                return Err("missing lock".into());
+            }
+            Ok(self.lock.clone())
+        }
+        fn projection(config: &Value, name: &str) -> Result<(Value, bool)> {
+            Checkout::projection(config, name)
+        }
+        fn input_row(
+            env: &Value,
+            owner: &str,
+            pin: String,
+            source: &str,
+            dir: &str,
+            settings: String,
+            digest: String,
+        ) -> Value {
+            Checkout::input_row(env, owner, pin, source, dir, settings, digest)
+        }
+        fn reply(source: String, input: String) -> Value {
+            Checkout::reply(source, input)
+        }
+    }
+    const CALLS: [&str; 5] = ["source", "exists", "spawn", "toml", "lock"];
+    fn rejected(ws: &Workspace, expected: &str, n: usize, observation: bool) {
+        let err = resolve_input(ws, "D5.Example", &Value::Null).unwrap_err();
+        assert_eq!(err.to_string(), expected);
+        assert_eq!(err.is::<HeaderObservationError>(), observation);
+        assert_eq!(*ws.calls.borrow(), &CALLS[..n]);
+    }
+    #[test]
+    fn leaf_validates_the_name_before_the_source_and_reads_before_the_lakefile_check() {
+        let mut ws = example();
+        assert_eq!(
+            resolve_input(&ws, "D5..Example", &Value::Null)
+                .unwrap_err()
+                .to_string(),
+            NAME
+        );
+        assert!(ws.calls.borrow().is_empty());
+        ws.fail = "source";
+        rejected(&ws, "cannot read", 1, false);
+        let mut ws = example();
+        ws.fail = "lean";
+        rejected(&ws, LAKE, 2, false);
+    }
+    #[test]
+    fn leaf_marks_only_tool_or_wire_failures_as_header_observation_errors() {
+        let mut ws = example();
+        ws.fail = "tool";
+        rejected(
+            &ws,
+            "could not observe the source header: reader unavailable",
+            3,
+            true,
+        );
+        for data in [b"invalid".as_slice(), br#"{"imports":[]}"#] {
+            let mut ws = example();
+            ws.header = data.to_vec();
+            let e = resolve_input(&ws, "D5.Example", &Value::Null).unwrap_err();
+            assert!(e.is::<HeaderObservationError>());
+            assert_eq!(*ws.calls.borrow(), &CALLS[..3]);
+        }
+    }
+    #[test]
+    fn leaf_defers_nonordinary_headers_to_the_general_reader_before_reading_toml() {
+        let imports: Vec<Value> = crate::fixture_json(header_fixtures(), "IMPLICIT_IMPORTS = ");
+        for row in [
+            json!({"errors":["unclosed"]}),
+            json!({"errors":["warning"],"result":{"isModule":false,"imports":imports}}),
+            json!({"errors":[],"result":{"isModule":true,"imports":imports}}),
+            json!({"errors":[],"result":{"isModule":false,"imports":[]}}),
+            json!({"errors":[],"result":{"isModule":false,"imports":[imports[0],imports[1],imports[0]]}}),
+        ] {
+            let mut ws = example();
+            ws.header = serde_json::to_vec(&json!({"imports":[row]})).unwrap();
+            rejected(&ws, HEADER, 3, false);
+        }
+    }
+    #[test]
+    fn leaf_rejects_another_owner_before_the_manifest_and_keeps_file_errors() {
+        let mut ws = example();
+        ws.fail = "toml";
+        rejected(&ws, "invalid TOML", 4, false);
+        for owner in [Value::Null, json!("TRURETURING"), json!("elsewhere")] {
+            let mut ws = example();
+            ws.config["name"] = owner;
+            ws.fail = "lock";
+            rejected(&ws, OWNER, 4, false);
+        }
+        let mut ws = example();
+        ws.fail = "lock";
+        rejected(&ws, "missing lock", 5, false);
+    }
+    #[test]
+    fn leaf_requires_a_valid_pin_before_project_settings_and_rejects_custom_options() {
+        let mut ws = example();
+        ws.config["lean_lib"] = Value::Null;
+        ws.lock["packages"] = Value::Null;
+        rejected(&ws, MALFORMED, 5, false);
+        let mut ws = example();
+        ws.config["lean_lib"] = Value::Null;
+        rejected(&ws, "expected Lake configuration array", 5, false);
+        let mut ws = example();
+        ws.config["weakLeanArgs"] = json!(["-j2"]);
+        rejected(&ws, CUSTOM, 5, false);
+        let mut ws = example();
+        ws.config["srcDir"] = json!("é");
+        rejected(&ws, NON_ASCII, 5, false);
+    }
+    #[test]
+    fn leaf_key_binds_the_unmodified_source_settings_environment_and_lock_bytes() {
+        let env = json!(["lean", ["rev/linux-arm64"], ""]);
+        let hash =
+            |value: Value| format!("{:x}", Sha256::digest(serde_json::to_vec(&value).unwrap()));
+        let pin = hash(json!([{"version":"1.1.0"},[],[]]));
+        let settings =
+            hash(json!({"name":"trureturing","lean_lib":[{"name":"Project"}],"lean_exe":[]}));
+        for body in [
+            b"def sample := 1\n".as_slice(),
+            b"def sample := 2\n",
+            b"-- import A\r\n/- /- nested -/ -/\r\n",
+            b"def sample := \"import A\"\n",
+            b"\xff\0\n",
+        ] {
+            let mut ws = example();
+            ws.body = body.to_vec();
+            let expected = hash(json!([
+                env,
+                "trureturing",
+                pin,
+                "D5/Example.lean",
+                ".",
+                settings,
+                format!("{:x}", Sha256::digest(body)),
+                []
+            ]));
+            assert_eq!(
+                resolve_input(&ws, "D5.Example", &env).unwrap(),
+                json!({"source":"D5/Example.lean","compiler_input":expected})
+            );
+            assert_eq!(*ws.calls.borrow(), CALLS);
+        }
+        let ws = example();
+        assert_eq!(
+            resolve_input(&ws, "D5.Example", &json!("环境"))
+                .unwrap_err()
+                .to_string(),
+            NON_ASCII
+        );
     }
 }
