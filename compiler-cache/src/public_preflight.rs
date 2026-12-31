@@ -263,38 +263,120 @@ pub mod runtime {
         Ok(())
     }
 
+    const USAGE: &str = "public-production-preflight requires REPOSITORY SOURCE_REF SOURCE_COMMIT";
+    const LOCATE: &str = "could not locate public cache preflight: ";
+    const OBSERVE: &str = "could not observe public cache preflight: ";
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Launcher:Host{
+        spec fn usage(self,message:Seq<char>)->Self;
+        spec fn diagnostic(self,prefix:Seq<char>,error:Self::Error)->Self;
+        spec fn current(self)->(Self,Result<Self::Arg,Self::Error>);
+        spec fn replaced(self,program:Seq<char>,flags:[&str;3],exe:Self::Arg,args:Seq<Self::Arg>)->(Self,Self::Error);
+        fn bad_usage(&mut self,s:&str) ensures *final(self)==old(self).usage(s@);
+        fn report(&mut self,prefix:&str,e:Self::Error) ensures *final(self)==old(self).diagnostic(prefix@,e);
+        fn executable(&mut self)->(r:Result<Self::Arg,Self::Error>) ensures (*final(self),r)==old(self).current();
+        fn replace(&mut self,program:&str,flags:[&str;3],exe:Self::Arg,args:&[Self::Arg])->(e:Self::Error)
+            ensures (*final(self),e)==old(self).replaced(program@,flags,exe,args@);
+    }
+    spec fn invoked<L:Launcher>(host:L,args:&[L::Arg],internal:bool)->(L,u8){
+        if internal{
+            if args.len()!=2{(host,2u8)}
+            else{
+                match decision(host,&args@[0],&args@[1]){
+                    (next,Ok(()))=>(next,0u8),
+                    (next,Err(e))=>(next.diagnostic(""@,e),2u8),
+                }
+            }
+        }else if args.len()!=3{(host.usage(USAGE@),2u8)}
+        else{
+            match host.current(){
+                (next,Err(e))=>(next.diagnostic(LOCATE@,e),2u8),
+                (next,Ok(exe))=>{
+                    let (end,e)=next.replaced("python3"@,["-I","-B","-c"],exe,args@);
+                    (end.diagnostic(OBSERVE@,e),2u8)
+                },
+            }
+        }
+    }
+    }
     #[cfg(not(verus_keep_ghost))]
-    pub fn run(args: &[OsString], internal: bool) -> ExitCode {
+    trait Launcher: Host {
+        fn bad_usage(&mut self, s: &str);
+        fn report(&mut self, prefix: &str, e: Self::Error);
+        fn executable(&mut self) -> Result<Self::Arg, Self::Error>;
+        fn replace(
+            &mut self,
+            program: &str,
+            flags: [&str; 3],
+            exe: Self::Arg,
+            args: &[Self::Arg],
+        ) -> Self::Error;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Launcher for Native {
+        // verus-boundary 62c7c733fae8a8c9ae35c5fd45d754181d20ad901f259157007b6ea319a1e6f5 Print the usage diagnostic on native stderr.
+        fn bad_usage(&mut self, s: &str) {
+            eprintln!("{s}")
+        }
+        // verus-boundary df9c37d7697f109a385e36d02c8a8c4853728d9bacc3391bd21c96d2f7bcbc72 Format a native error and its prefix on stderr.
+        fn report(&mut self, prefix: &str, e: Self::Error) {
+            eprintln!("{prefix}{e}")
+        }
+        // verus-boundary c7c4005f5307acbf5b40838e40a4e61e04468847004b9398bca55f507b597af2 Read the current executable path as an OS string.
+        fn executable(&mut self) -> Outcome<OsString> {
+            Ok(std::env::current_exe()?.into_os_string())
+        }
+        // verus-boundary 51505838f5754b972f972b8bba1951e162f3e465ba68305b8ccf7015fb9b830a Invoke Unix exec with the embedded script and native arguments and box its return error.
+        fn replace(
+            &mut self,
+            program: &str,
+            flags: [&str; 3],
+            exe: OsString,
+            args: &[OsString],
+        ) -> Self::Error {
+            Command::new(program)
+                .args(flags)
+                .arg(super::observer())
+                .arg(exe)
+                .args(args)
+                .exec()
+                .into()
+        }
+    }
+    #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(host),r)==invoked(*old(host),args,internal),))]
+    fn execute<L: Launcher>(host: &mut L, args: &[L::Arg], internal: bool) -> u8 {
         if internal {
-            let [reference, source] = args else {
-                return ExitCode::from(2);
-            };
-            return match decide(&mut Native, reference, source) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("{error}");
-                    ExitCode::from(2)
+            if args.len() != 2 {
+                return 2;
+            }
+            return match decide(host, &args[0], &args[1]) {
+                Ok(()) => 0,
+                Err(e) => {
+                    host.report("", e);
+                    2
                 }
             };
         }
-        let [root, reference, source] = args else {
-            eprintln!("public-production-preflight requires REPOSITORY SOURCE_REF SOURCE_COMMIT");
-            return ExitCode::from(2);
-        };
-        let exe = match std::env::current_exe() {
+        if args.len() != 3 {
+            host.bad_usage(USAGE);
+            return 2;
+        }
+        let exe = match host.executable() {
             Ok(exe) => exe,
-            Err(error) => {
-                eprintln!("could not locate public cache preflight: {error}");
-                return ExitCode::from(2);
+            Err(e) => {
+                host.report(LOCATE, e);
+                return 2;
             }
         };
-        let error = Command::new("python3")
-            .args(["-I", "-B", "-c", super::observer()])
-            .arg(exe)
-            .args([root, reference, source])
-            .exec();
-        eprintln!("could not observe public cache preflight: {error}");
-        ExitCode::from(2)
+        let error = host.replace("python3", ["-I", "-B", "-c"], exe, args);
+        host.report(OBSERVE, error);
+        2
+    }
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary 2cbcfa85234b8c14b45ae4c23fbc211414674b7bce645c1ecd39bb422158e3e1 Forward OS arguments to execute and convert its result to the native exit code.
+    pub fn run(args: &[OsString], internal: bool) -> ExitCode {
+        ExitCode::from(execute(&mut Native, args, internal))
     }
 
     #[cfg(test)]
@@ -509,6 +591,109 @@ pub mod runtime {
                 );
                 assert_eq!(io.lines, ["destination", "read-manifest", "flush", "read"]);
             }
+        }
+
+        impl Launcher for Mock {
+            fn bad_usage(&mut self, s: &str) {
+                self.lines.push(s.into())
+            }
+            fn report(&mut self, prefix: &str, e: Self::Error) {
+                self.lines.push(format!("{prefix}{e}"))
+            }
+            fn executable(&mut self) -> Outcome<OsString> {
+                self.lines.push("locate".into());
+                if self.fail == "locate" {
+                    return Err("path failed".into());
+                }
+                Ok("local publisher".into())
+            }
+            fn replace(
+                &mut self,
+                program: &str,
+                flags: [&str; 3],
+                exe: OsString,
+                args: &[OsString],
+            ) -> Self::Error {
+                use std::os::unix::ffi::OsStringExt;
+                assert_eq!(program, "python3");
+                assert_eq!(flags, ["-I", "-B", "-c"]);
+                assert_eq!(exe, "local publisher");
+                assert_eq!(
+                    args,
+                    [
+                        OsString::from_vec(vec![b'/', 255]),
+                        "refs/heads/x".into(),
+                        "sha".into()
+                    ]
+                );
+                self.lines.push("exec".into());
+                "exec failed".into()
+            }
+        }
+        #[test]
+        fn internal_arity_failure_is_silent_and_external_usage_precedes_executable_lookup() {
+            let mut mock = Mock::default();
+            for n in 0..=4 {
+                let args = vec![OsString::new(); n];
+                if n != 2 {
+                    assert_eq!(execute(&mut mock, &args, true), 2);
+                    assert!(mock.lines.is_empty());
+                }
+                if n != 3 {
+                    assert_eq!(execute(&mut mock, &args, false), 2);
+                    assert_eq!(
+                        mock.lines,
+                        [
+                            "public-production-preflight requires REPOSITORY SOURCE_REF SOURCE_COMMIT"
+                        ]
+                    );
+                    mock.lines.clear();
+                }
+            }
+        }
+        #[test]
+        fn internal_diagnostic_is_a_successful_reply_and_wire_errors_exit_two() {
+            let mut mock = Mock::default();
+            assert_eq!(execute(&mut mock, &["ref".into(), "".into()], true), 0);
+            assert_eq!(mock.lines, ["destination", EXPLICIT]);
+            mock.lines.clear();
+            mock.fail = "read";
+            assert_eq!(execute(&mut mock, &["".into(), "".into()], true), 2);
+            assert_eq!(
+                mock.lines,
+                ["destination", READ, "flush", "read", "read failure"]
+            );
+        }
+        #[test]
+        fn external_preflight_preserves_native_paths_and_separate_launch_errors() {
+            use std::os::unix::ffi::OsStringExt;
+            let args = [
+                OsString::from_vec(vec![b'/', 255]),
+                "refs/heads/x".into(),
+                "sha".into(),
+            ];
+            let mut mock = Mock {
+                fail: "locate",
+                ..Mock::default()
+            };
+            assert_eq!(execute(&mut mock, &args, false), 2);
+            assert_eq!(
+                mock.lines,
+                [
+                    "locate",
+                    "could not locate public cache preflight: path failed"
+                ]
+            );
+            mock = Mock::default();
+            assert_eq!(execute(&mut mock, &args, false), 2);
+            assert_eq!(
+                mock.lines,
+                [
+                    "locate",
+                    "exec",
+                    "could not observe public cache preflight: exec failed"
+                ]
+            );
         }
     }
 }
