@@ -927,6 +927,7 @@
             "source_graph::runtime::tests::inspector_sources_check_archive_and_manifest",
             "source_graph::runtime::tests::collection_preserves_selection_and_ownership",
             "compiler_keys::runtime::root_package_requires_the_declared_lake_name",
+            "compiler_keys::runtime::exact_checkout_needs_visible_root_for_every_lock",
             "compiler_keys::runtime::import_closure_keeps_only_reachable_known_roots_and_handles_cycles",
             "compiler_keys::runtime::dependency_order_pops_smallest_ready_node_and_counts_repeated_edges",
             "compiler_keys::runtime::dependency_order_checks_all_missing_edges_before_cycles",

@@ -410,8 +410,14 @@ pub(crate) mod runtime {
         .then_some((name, url, tag, rev))
     }
 
-    // verus-boundary 8d3eeee5be2919c74d37daff87118d11265d6057977883b2d7244851f77415c7 Observe Lake's package root, overrides and one physical Git checkout per decoded package row.
-    pub(crate) fn ready(lock: &Value, rows: &[Value]) -> bool {
+    // verus-boundary 84db1e19e22c86848422fbcafb1b228f14be7a92ea3dd839d56f4cbd6117a4e9 Read index flags over the same paths as input_status. Missing workspace or Git observations yield None.
+    pub(crate) fn root_visible() -> Option<bool> {
+        let root = Path::new(".");
+        crate::with_input_paths(root, |paths| visible(root, paths)).ok()?
+    }
+
+    // verus-boundary 4c1a332ad47fbc653ab34cdfdf00667e0db24665e38168c7440fdc1881bd1478 Observe Lake's package root, overrides and one physical Git checkout per decoded package row.
+    pub(crate) fn ready(lock: &Value, rows: &[Value], root_visible: Option<bool>) -> bool {
         let overridden = ["LAKE_PKG_URL_MAP", "LAKE_PACKAGES"]
             .iter()
             .any(|s| env::var_os(s).is_some())
@@ -420,12 +426,11 @@ pub(crate) mod runtime {
                 Ok(false)
             );
         let standard = lock["packagesDir"] == ".lake/packages";
-        let root_visible = visible(Path::new("."), crate::INPUT_PATHS);
         let observations = rows.iter().map(package).collect();
         materialized(rows.len(), standard, root_visible, overridden, observations)
     }
 
-    // verus-boundary c397bd80f27198aa5356ce379f62d63b7c5cc54f93e900fadd550b819c416325 Read the two TOML checkouts, current package Git observations and the remote tag. Missing I/O is an unavailable alternative. No checkout files are modified.
+    // verus-boundary 78e597576821e46116f3dafc8409c2c409237fd4c4cc42b061c1b4bab7eb2446 Read the two TOML checkouts, current package Git observations and the remote tag. Missing I/O is an unavailable alternative. No checkout files are modified.
     pub(crate) fn inputs(source: &str) -> Option<Pair> {
         if !crate::publication_policy::commit_id(source.as_bytes())
             || crate::publication_policy::compiler_workspace()
@@ -451,7 +456,7 @@ pub(crate) mod runtime {
             old.clone(),
             (serde_json::to_value(config).ok()?, live.clone()),
         )?;
-        if !ready(&live, rows) {
+        if !ready(&live, rows, root_visible()) {
             return None;
         }
         let observed = resolve(&name, &url, &tag)?;

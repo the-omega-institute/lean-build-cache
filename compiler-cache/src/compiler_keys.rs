@@ -1042,28 +1042,52 @@ pub mod runtime {
         true
     }
 
+    // Every exact hit needs visible root inputs. Only the standalone Git
+    // partition additionally requires one checkout per locked dependency.
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>
         requires observe.requires(()),
         ensures
-            if !git_root(true,ps@) { out==Ok::<(),&str>(()) }
+            if root_visible!=Some(true) { out==Err::<(),&str>("incomplete Git package checkout") }
+            else if !git_root(true,ps@) { out==Ok::<(),&str>(()) }
             else { (out==Ok::<(),&str>(()) && observe.ensures((),true)) ||
                 (out==Err::<(),&str>("incomplete Git package checkout") && observe.ensures((),false)) },
     ))]
     fn require_git_checkout<V: KeyData, F: FnOnce() -> bool>(
-        ps: &[V], observe: F,
+        ps: &[V], root_visible: Option<bool>, observe: F,
     ) -> std::result::Result<(), &'static str> {
-        if needs_git_lock(true, ps) && !observe() {
+        if !matches!(root_visible, Some(true)) || (needs_git_lock(true, ps) && !observe()) {
             return Err("incomplete Git package checkout");
         }
         Ok(())
     }
 
+    #[cfg(test)]
+    #[test]
+    fn exact_checkout_needs_visible_root_for_every_lock() {
+        let err = Err("incomplete Git package checkout");
+        let direct = [json!({"name":"dep","type":"git"})];
+        let mathlib = [json!({"name":"mathlib"})];
+        let unexpected = || panic!("unexpected dependency checkout");
+        for rows in [&[][..], &mathlib[..], &direct[..]] {
+            for hidden in [None, Some(false)] {
+                assert_eq!(require_git_checkout(rows, hidden, unexpected), err);
+            }
+        }
+        for rows in [&[][..], &mathlib[..]] {
+            assert_eq!(require_git_checkout(rows, Some(true), unexpected), Ok(()));
+        }
+        assert_eq!(require_git_checkout(&direct, Some(true), || false), err);
+        assert_eq!(require_git_checkout(&direct, Some(true), || true), Ok(()));
+    }
+
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary 37227c80eb2eb85d68a53eac14a76a2d0f32d9be45221ec07fbeda859204bcb5 Read the live lock, using its own package array for both partition selection and the physical checkout observer.
+    // verus-boundary b2e70012fec3e61990fcc1c4a51ddd041030beceaf60e504eafa8ddc71fd7848 Pass the live lock and root index observation to the exact checkout decision and its package observer.
     pub(crate) fn verify_git_checkout() -> Result<()> {
+        use crate::compiler_alias::runtime::{ready, root_visible};
         let lock: Value = serde_json::from_slice(&fs::read("lake-manifest.json")?)?;
         let rows = lock.lake_rows("packages")?;
-        require_git_checkout(rows, || crate::compiler_alias::runtime::ready(&lock, rows))?;
+        let visible = root_visible();
+        require_git_checkout(rows, visible, || ready(&lock, rows, visible))?;
         Ok(())
     }
 
