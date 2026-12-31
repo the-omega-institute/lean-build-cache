@@ -216,6 +216,109 @@ fn release_label(rev: &str, input: String, same: bool) -> Option<String> {
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn groups(value:usize, right:nat) -> Seq<char>
+    decreases value
+{
+    let leading = if value<10 {Seq::empty()} else {
+        let more=groups(value/10,((right+1)%3) as nat);
+        if right%3==2 {more.push(',')} else {more}
+    };
+    leading.push(((48+value%10) as u8) as char)
+}
+spec fn uppercase(n:u8)->char {
+    (if n<10 {(48+n) as u8} else {(55+n) as u8}) as char
+}
+spec fn escaped(bytes:Seq<u8>,end:nat)->Seq<char>
+    decreases end
+{
+    if end==0 {Seq::empty()} else {
+        let prev=escaped(bytes,(end-1) as nat);
+        let c=bytes[end-1];
+        if 65<=c<=90 || 97<=c<=122 || 48<=c<=57 || c==45 || c==46 || c==95 || c==126 || c==47 {
+            prev.push(c as char)
+        } else {prev.push('%').push(uppercase(c/16)).push(uppercase(c%16))}
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(text=>
+    requires right<=2,
+    ensures text@==groups(value,right as nat),
+    decreases value,
+))]
+fn decimal_group(value: usize, right: u8) -> String {
+    let mut text = if value < 10 {
+        String::new()
+    } else {
+        let mut prefix = decimal_group(value / 10, (right + 1) % 3);
+        if right == 2 {
+            prefix.push(',');
+        }
+        prefix
+    };
+    text.push((b'0' + (value % 10) as u8) as char);
+    text
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==groups(value,0)))]
+fn grouped(value: usize) -> String {
+    decimal_group(value, 0)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(c=>requires n<16,ensures c==uppercase(n)))]
+fn hex(n: u8) -> char {
+    (if n < 10 { n + b'0' } else { n + 55 }) as char
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out@==escaped(name.spec_bytes(),name.spec_bytes().len())))]
+fn quote(name: &str) -> String {
+    let bytes = name.as_bytes();
+    let mut encoded = String::new();
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=bytes.len(),encoded@==escaped(bytes@,i as nat),
+        decreases bytes.len()-i,
+    ))]
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                encoded.push(b as char)
+            }
+            _ => {
+                encoded.push('%');
+                encoded.push(hex(b / 16));
+                encoded.push(hex(b % 16));
+            }
+        }
+        i += 1;
+    }
+    encoded
+}
+
+struct Page {
+    title: String,
+    navigation: String,
+    content: String,
+}
+impl Page {
+    #[cfg_attr(verus_keep_ghost,verus_spec(text=>ensures text@==
+        if self.navigation@.len()==0 { self.content@ } else { self.navigation@+" · "@+self.content@ }
+    ))]
+    fn body(&self) -> String {
+        if self.navigation.is_empty() {
+            return self.content.clone();
+        }
+        let mut text = self.navigation.clone();
+        text.push_str(" · ");
+        text.push_str(&self.content);
+        text
+    }
+}
+
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -363,43 +466,6 @@ pub mod runtime {
     fn checkout(index: &Value) -> Result<Option<String>> {
         let lock = publication_lock(index["kind"] == "compiler")?;
         Ok(lock.and_then(|(rev, input)| release_label(&rev, input, index["mathlib"] == rev)))
-    }
-
-    fn grouped(value: usize) -> String {
-        let mut text = value.to_string();
-        let mut pos = text.len();
-        while pos > 3 {
-            pos -= 3;
-            text.insert(pos, ',');
-        }
-        text
-    }
-
-    fn quote(name: &str) -> String {
-        let mut encoded = String::new();
-        for byte in name.bytes() {
-            if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-                encoded.push(byte as char)
-            } else {
-                write!(encoded, "%{byte:02X}").unwrap()
-            }
-        }
-        encoded
-    }
-
-    struct Page {
-        title: String,
-        navigation: String,
-        content: String,
-    }
-    impl Page {
-        fn body(&self) -> String {
-            if self.navigation.is_empty() {
-                self.content.clone()
-            } else {
-                format!("{} · {}", self.navigation, self.content)
-            }
-        }
     }
 
     // Callers have checked the root and each owner against the source-tag grammar.
@@ -674,5 +740,64 @@ pub mod runtime {
             old.as_ref().is_some_and(|p| release["body"] == p.content),
         );
         Ok((!keep).then_some((page.title, body)))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn page_groups_decimal_triples_from_the_right() {
+        for (n, s) in [
+            (0, "0"),
+            (7, "7"),
+            (999, "999"),
+            (1000, "1,000"),
+            (10_003, "10,003"),
+            (999_999, "999,999"),
+            (1_000_000, "1,000,000"),
+            (12_345_678, "12,345,678"),
+        ] {
+            assert_eq!(grouped(n), s);
+        }
+        let digits = usize::MAX.to_string();
+        let mut parts: Vec<_> = digits
+            .as_bytes()
+            .rchunks(3)
+            .map(|s| std::str::from_utf8(s).unwrap())
+            .collect();
+        parts.reverse();
+        assert_eq!(grouped(usize::MAX), parts.join(","));
+    }
+    #[cfg(test)]
+    #[test]
+    fn page_escapes_utf8_bytes_with_uppercase_hex_and_keeps_slashes() {
+        assert_eq!(quote(""), "");
+        assert_eq!(
+            quote("aZ09-._~/ π+%?#\n🎯"),
+            "aZ09-._~/%20%CF%80%2B%25%3F%23%0A%F0%9F%8E%AF"
+        );
+        for b in 0..=127u8 {
+            let s = (b as char).to_string();
+            let expected = if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+                s.clone()
+            } else {
+                format!("%{b:02X}")
+            };
+            assert_eq!(quote(&s), expected);
+        }
+    }
+    #[cfg(test)]
+    #[test]
+    fn page_joins_only_nonempty_navigation_without_trimming() {
+        for (navigation, content, expected) in [
+            ("", "text\n", "text\n"),
+            (" ", "", "  · "),
+            ("Go", " 源", "Go ·  源"),
+        ] {
+            let p = Page {
+                title: "ignored".into(),
+                navigation: navigation.into(),
+                content: content.into(),
+            };
+            assert_eq!(p.body(), expected);
+        }
     }
 }
