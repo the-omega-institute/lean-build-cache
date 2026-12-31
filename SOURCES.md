@@ -95,8 +95,20 @@ For [#19](https://github.com/the-omega-institute/lean-build-cache/issues/19)
 the port raises the original 128 MiB limit to 1 GiB for `compiler-plan-v2.json`
 alone. The writer, pin selector and Release reader share the exact name and
 size policy in [publication_policy.rs](compiler-cache/src/publication_policy.rs).
-The staged reader accounts for the LF appended by the checkout operation.
-The original asset format, length and digest checks are unchanged.
+The staged reader accounts for the single LF appended to the local plan by
+the checkout operation. v1 plans, indexes, layouts, catalogs and shard
+manifests retain the 128 MiB limit. Readers still verify the original asset
+format, length and digest. [v2 size change and boundary tests](https://github.com/the-omega-institute/lean-build-cache/commit/b21e5ff50d4dc26b7b4feff3ed7f0ce0f787cb89)
+
+The [#13 checkout and prepare work](https://github.com/the-omega-institute/lean-build-cache/issues/13)
+uses the production package in this repository. The installed publisher
+provides `module-plan`, `replay-compiler-plan` and `compiler-coordinate-prepare`.
+The root-crate planner proposed in PR #30 preserves earlier source and
+regression evidence for the compiler predicates and the original launcher.
+Its public `PlanPublisher` is exercised by that PR's Rust tests. The checked
+gln and Trureturing workflows call their pinned publisher binaries.
+[PR #30 fixed source](https://github.com/the-omega-institute/lean-build-cache/commit/304e251002427ea7aae76c8324b070bedfbbfae0)
+· [Installed planner and replay cases](https://github.com/the-omega-institute/lean-build-cache/commit/9bdeb2fb13da2e8ccb61175d1abbeb2e63d86a46)
 
 The host supplies Git, gh, curl, the pinned Lean and Lake toolchain and the
 resolved package dependencies. Put [chrono-ci 0.2.0](https://github.com/the-omega-institute/trureturing/blob/22368a348c494f2659568ee1ad264788e1609cbf/Meta/publisher-dispatch/mise.toml)
