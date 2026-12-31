@@ -116,7 +116,7 @@ fn known_package(root: bool, name: Option<&str>, package: &str) -> bool {
 pub mod runtime {
     use super::*;
     #[cfg(not(verus_keep_ghost))]
-    use crate::module_settings::{project, rows};
+    use crate::module_settings::{project_compiler, rows};
     #[cfg(not(verus_keep_ghost))]
     use crate::staged_compiler::runtime::fingerprint;
     #[cfg(not(verus_keep_ghost))]
@@ -4823,9 +4823,9 @@ pub mod runtime {
         fn is_false(&self) -> bool {
             self == false
         }
-        // verus-boundary 1ee40870bbf3738f4886dce9d214514646a4ba4c42be648993c8dd4480c9daa5 Forward the Lake configuration projection and its custom flag to module_settings::project.
+        // verus-boundary f4c5ef3b075debc380d8131768a0dd419da5c6170c1e53d1ffc04edc69296cb4 Forward the graph's Lake configuration to the shared build-bound compiler projection.
         fn projected(&self, name: &str) -> KeyResult<Self, (Self, bool)> {
-            project(self, name)
+            project_compiler(self, name)
         }
         // verus-boundary 116c424c57e5d2ee1d905a26b849ffbbc1cdef42258a8dba3b3667ed9f736a19 Apply the original staged_compiler::fingerprint codec and digest to the supplied JSON.
         fn hash(&self) -> KeyResult<Self, String> {
@@ -5336,7 +5336,11 @@ pub mod runtime {
             "modules":{"A":module("A"),"B":module("B"),"C":module("C")},"roots":["C"]});
         // Fixed original compact wire bytes, independent of the production JSON builder.
         let hash = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
-        let settings = hash(r#"{"lean_exe":[],"lean_lib":[],"name":"toy"}"#);
+        let settings = hash(if option_env!("LEAN_CACHE_COMPILER_KEY_FORMAT").is_some() {
+            r#"{"lean_exe":[],"lean_lib":[],"name":"toy","version":"0.7.1"}"#
+        } else {
+            r#"{"lean_exe":[],"lean_lib":[],"name":"toy"}"#
+        });
         let key = |name: &str, pin: &str, digest: &str, pairs: &str| {
             hash(&format!(
                 r#"[["lean",["linux"],"toolchain"],"toy","{pin}","{name}.lean",".","{settings}","{digest}",{pairs}]"#
@@ -5354,7 +5358,7 @@ pub mod runtime {
                 vec![
                     input_env(),
                     Graph(mode, Ok(data.clone())),
-                    Load("toy", Ok(json!({"name":"toy"}))),
+                    Load("toy", Ok(json!({"name":"toy","version":"0.7.1"}))),
                     File("A.lean", Ok("a".repeat(64))),
                     File("B.lean", Ok("b".repeat(64))),
                     File("C.lean", Ok("c".repeat(64))),
