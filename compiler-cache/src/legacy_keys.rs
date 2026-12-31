@@ -475,9 +475,14 @@ spec fn prepared<V:Module>(row:&V,n:Text,c:Entries<V>)->Read<V,(&str,&str,V)>{
             Some(p)=>if !c.contains_key(o@){Err(V::failure("unknown module owner"@))}
             else{match c[o@].project(n){
                 Err(e)=>Err(e),
-                Ok((v,_))=>Ok((o,p,match c[o@].member("require"@){
-                    None=>v,Some(r)=>v.set("require"@,*r),
-                })),
+                Ok((v,_))=>{
+                    let legacy=match c[o@].member("version"@){
+                        None=>v,Some(version)=>v.set("version"@,*version),
+                    };
+                    Ok((o,p,match c[o@].member("require"@){
+                        None=>legacy,Some(r)=>legacy.set("require"@,*r),
+                    }))
+                },
             }}
         }
     }
@@ -543,6 +548,10 @@ fn prepare<'a, V: Module>(
         return Err(V::error("unknown module owner"));
     };
     let (mut settings, _) = config.settings(name)?;
+    // Historical checkpoint writers included the package version, even when null.
+    if let Some(version) = config.entry("version") {
+        settings.assign("version", version);
+    }
     if let Some(require) = config.entry("require") {
         settings.assign("require", require);
     }
@@ -1168,13 +1177,20 @@ pub(crate) mod runtime {
             let targets = Targets::from([("B", json!({"key":"b"})), ("A", json!({"key":"a"}))]);
             let row = json!({"source":"c.lean","package":"p","build":["c.olean"]});
             let mut io = Mock::default();
-            for r in [
-                Some(json!([{"name":"β","rev":"1"}])),
-                Some(Value::Null),
-                None,
+            for (r, version) in [
+                (Some(json!([{"name":"β","rev":"1"}])), None),
+                (Some(Value::Null), None),
+                (None, None),
+                (None, Some(json!("0.1.0"))),
+                (Some(json!([{"name":"β","rev":"1"}])), Some(json!("0.1.0"))),
+                (Some(Value::Null), Some(Value::Null)),
             ] {
                 let mut config = json!({"name":"p","defaultTargets":["C"]});
                 let mut projected = json!({"name":"p","lean_lib":[],"lean_exe":[]});
+                if let Some(v) = version {
+                    config["version"] = v.clone();
+                    projected["version"] = v;
+                }
                 if let Some(v) = r {
                     config["require"] = v.clone();
                     projected["require"] = v;
@@ -1193,7 +1209,19 @@ pub(crate) mod runtime {
                 .unwrap();
                 assert_eq!(got, json!({"key":expected,"deps":["A","B"]}));
             }
-            assert_eq!(io.reads, ["source c.lean"; 3]);
+            // Fixed v1 vector, independent of the current projection and fingerprint helpers.
+            let config = json!({
+                "name":"p", "version":"0.1.0",
+                "require":[{"name":"dep","rev":"1"}],
+                "lean_lib":[{"name":"C","version":"inner"}]
+            });
+            let configs = Table::from([("p".to_owned(), config)]);
+            let got = module(&mut io, &row, "C", "domain", &configs, &graph, &targets).unwrap();
+            assert_eq!(
+                got["key"],
+                "0d7374c4185cd2e71cac08e744aab6b6cd05f9cfcb95e12410f983540f4e592e"
+            );
+            assert_eq!(io.reads, ["source c.lean"; 7]);
         }
         #[test]
         fn module_checks_owner_source_projection_and_dependencies_before_file() {
