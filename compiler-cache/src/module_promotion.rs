@@ -20818,17 +20818,59 @@ pub mod runtime {
         Ok(())
     }
 
+    struct SelectionStreams;
+
+    impl ArchiveConsole<Value, Box<dyn Error>> for SelectionStreams {
+        // verus-boundary 93b070b3522a5f184e293d97d356dcce3b792beb8bdfc78454cebdbbdf30b120 Print the supplied selection with the native JSON line printer.
+        fn stdout(&mut self, value: Value) {
+            ArchiveStreams.stdout(value);
+        }
+        // verus-boundary 653ef576233232197e92b02e0507405ca1de41e6f9c17332eb827db314a2f0be Write the original published compiler selection prefix and native error display to stderr.
+        fn stderr(&mut self, error: Box<dyn Error>) {
+            eprintln!("published compiler selection: {error}");
+        }
+    }
+
+    // verus-boundary 8e3fc204531809964307ffb36aeb9f3ced093bd239965caea5b2f14100763ea9 Pass the OS arguments and install flag to published_selection and convert the verified report_pair_line status to ExitCode.
     pub fn select_published(args: &[OsString], install: bool) -> ExitCode {
-        match published_selection(args, install) {
-            Ok(Some(selection)) => {
-                println!("{selection}");
-                ExitCode::SUCCESS
-            }
-            Ok(None) => ExitCode::from(2),
-            Err(e) => {
-                eprintln!("published compiler selection: {e}");
-                ExitCode::FAILURE
-            }
+        ExitCode::from(report_pair_line(
+            &mut SelectionStreams,
+            published_selection(args, install),
+        ))
+    }
+
+    #[test]
+    fn worker_archive_selection_status_and_streams() {
+        let args = ["version".into(), "file".into()];
+        for install in [false, true] {
+            let mut io = selection_probe();
+            let mut lines = ArchiveLines::default();
+            io.prior = None;
+            assert_eq!(
+                report_pair_line(&mut lines, select_publication(&mut io, &args, install)),
+                2
+            );
+            assert!(lines.0.is_empty());
+            assert_eq!(io.trace.calls, ["roots", "baseline"]);
+            io.prior = Some(json!(true));
+            io.trace.fail = Some("select");
+            assert_eq!(
+                report_pair_line(&mut lines, select_publication(&mut io, &args, install)),
+                1
+            );
+            assert_eq!(lines.0, [Err("select".into())]);
+            io.trace.fail = None;
+            assert_eq!(
+                report_pair_line(&mut lines, select_publication(&mut io, &args, install)),
+                0
+            );
+            assert_eq!(
+                lines.0,
+                [
+                    Err("select".into()),
+                    Ok(json!([install.then_some("saved"), false, false]))
+                ]
+            );
         }
     }
 
