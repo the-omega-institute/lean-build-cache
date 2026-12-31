@@ -255,41 +255,175 @@ pub mod runtime {
             }
         }
     }
-    #[cfg(not(verus_keep_ghost))]
-    pub fn run(args: &[OsString], internal: bool, candidate: bool) -> ExitCode {
-        if internal && args.is_empty() {
-            return match sequence(&mut Source(io::stdin().lock()), &mut Console, candidate) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    eprintln!("{e}");
-                    ExitCode::from(2)
-                }
-            };
+
+    const BAD_CUSTOM: &str = "publish-custom-v4 requires REPOSITORY SOURCE_REF SOURCE_COMMIT";
+    const BAD_CANDIDATE: &str = "publish-candidate-v4 requires REPOSITORY SOURCE_REF SOURCE_COMMIT";
+    const SPAWN: &str = "could not start v4 publication observations: ";
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Launcher:Sized{
+        type Arg;
+        type Error;
+        spec fn usage(self,message:Seq<char>)->Self;
+        spec fn diagnostic(self,prefix:Seq<char>,error:Self::Error)->Self;
+        spec fn current(self)->(Self,Result<Self::Arg,Self::Error>);
+        spec fn replaced(self,python:Seq<char>,flags:[&str;3],exe:Self::Arg,mode:Seq<char>,args:Seq<Self::Arg>)->(Self,Self::Error);
+        fn invalid(&mut self,message:&str) ensures *final(self)==old(self).usage(message@);
+        fn error(&mut self,prefix:&str,error:Self::Error) ensures *final(self)==old(self).diagnostic(prefix@,error);
+        fn executable(&mut self)->(r:Result<Self::Arg,Self::Error>) ensures (*final(self),r)==old(self).current();
+        fn replace(&mut self,python:&str,flags:[&str;3],exe:Self::Arg,mode:&str,args:&[Self::Arg])->(e:Self::Error)
+            ensures (*final(self),e)==old(self).replaced(python@,flags,exe,mode@,args@);
+    }
+    spec fn launched<L:Launcher>(host:L,args:&[L::Arg],candidate:bool)->L{
+        if args.len()!=3{
+            host.usage(if candidate{BAD_CANDIDATE@}else{BAD_CUSTOM@})
+        }else{
+            match host.current(){
+                (next,Err(e))=>next.diagnostic(""@,e),
+                (next,Ok(exe))=>{
+                    let (end,e)=next.replaced("python3"@,["-I","-B","-c"],exe,
+                        if candidate{"candidate"@}else{"production"@},args@);
+                    end.diagnostic(SPAWN@,e)
+                },
+            }
         }
-        let [root, reference, source] = args else {
-            let command = if candidate {
-                "publish-candidate-v4"
-            } else {
-                "publish-custom-v4"
-            };
-            eprintln!("{command} requires REPOSITORY SOURCE_REF SOURCE_COMMIT");
-            return ExitCode::from(2);
-        };
-        let exe = match std::env::current_exe() {
-            Ok(v) => v,
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Launcher {
+        type Arg;
+        type Error;
+        fn invalid(&mut self, message: &str);
+        fn error(&mut self, prefix: &str, error: Self::Error);
+        fn executable(&mut self) -> Result<Self::Arg, Self::Error>;
+        fn replace(
+            &mut self,
+            python: &str,
+            flags: [&str; 3],
+            exe: Self::Arg,
+            mode: &str,
+            args: &[Self::Arg],
+        ) -> Self::Error;
+    }
+    #[cfg(not(verus_keep_ghost))]
+    struct Native;
+    #[cfg(not(verus_keep_ghost))]
+    impl Launcher for Native {
+        type Arg = OsString;
+        type Error = Box<dyn std::error::Error>;
+        // verus-boundary 0ab4b898903cb21cb98c2407e214535a371fc8556d653e44e4bf6737928de5c8 Write the usage diagnostic and newline to native stderr.
+        fn invalid(&mut self, message: &str) {
+            eprintln!("{message}");
+        }
+        // verus-boundary dd55d8e3ee4b0b83ffd40cf6705f1038bb39fd16cde10b664bb0cc6c090aae67 Display a prefix and the native error on stderr.
+        fn error(&mut self, prefix: &str, error: Self::Error) {
+            eprintln!("{prefix}{error}");
+        }
+        // verus-boundary c7c4005f5307acbf5b40838e40a4e61e04468847004b9398bca55f507b597af2 Request the running executable path and convert it to an OS string.
+        fn executable(&mut self) -> Outcome<OsString> {
+            Ok(std::env::current_exe()?.into_os_string())
+        }
+        // verus-boundary 3ddb15f2a95c16137b286e1249bb583b41776e4c2759a61780d56436e6eaf512 Pass the supplied arguments and embedded observer source to Unix exec and box its return error.
+        fn replace(
+            &mut self,
+            python: &str,
+            flags: [&str; 3],
+            exe: OsString,
+            mode: &str,
+            args: &[OsString],
+        ) -> Self::Error {
+            Command::new(python)
+                .args(flags)
+                .arg(super::observer())
+                .arg(exe)
+                .arg(mode)
+                .args(args)
+                .exec()
+                .into()
+        }
+    }
+    // A successful exec replaces the process. Every return through this path is a failure.
+    #[cfg_attr(verus_keep_ghost,verus_spec(status=>ensures
+        *final(host)==launched(*old(host),args,candidate),status==2u8,
+    ))]
+    fn launch<L: Launcher>(host: &mut L, args: &[L::Arg], candidate: bool) -> u8 {
+        if args.len() != 3 {
+            host.invalid(if candidate { BAD_CANDIDATE } else { BAD_CUSTOM });
+            return 2;
+        }
+        let exe = match host.executable() {
+            Ok(exe) => exe,
             Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(2);
+                host.error("", e);
+                return 2;
             }
         };
-        let e = Command::new("python3")
-            .args(["-I", "-B", "-c", super::observer()])
-            .arg(exe)
-            .arg(if candidate { "candidate" } else { "production" })
-            .args([root, reference, source])
-            .exec();
-        eprintln!("could not start v4 publication observations: {e}");
-        ExitCode::from(2)
+        let mode = if candidate { "candidate" } else { "production" };
+        let error = host.replace("python3", ["-I", "-B", "-c"], exe, mode, args);
+        host.error(SPAWN, error);
+        2
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Runtime:Launcher{
+        type Reader:Input<Error=Self::Error>;
+        type Writer:Output<Error=Self::Error>;
+        spec fn opened(self)->(Self,Self::Reader,Self::Writer);
+        fn streams(&mut self)->(r:(Self::Reader,Self::Writer))
+            ensures (*final(self),r.0,r.1)==old(self).opened();
+    }
+    spec fn invoked<H:Runtime>(host:H,args:&[H::Arg],internal:bool,candidate:bool)->(H,u8){
+        if internal && args.len()==0 {
+            let (next,reader,out)=host.opened();
+            match exchanged(reader,out,CustomAction::CheckSource,candidate).2 {
+                Ok(())=>(next,0u8),
+                Err(e)=>(next.diagnostic(""@,e),2u8),
+            }
+        }else{(launched(host,args,candidate),2u8)}
+    }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    trait Runtime: Launcher {
+        type Reader: Input<Error = Self::Error>;
+        type Writer: Output<Error = Self::Error>;
+        fn streams(&mut self) -> (Self::Reader, Self::Writer);
+    }
+    #[cfg(not(verus_keep_ghost))]
+    impl Runtime for Native {
+        type Reader = Source<io::StdinLock<'static>>;
+        type Writer = Console;
+        // verus-boundary a788ad6e833f2e36580b61f093fa5f321afba4c175509079b904b47c000d8945 Lock process stdin and select the native stdout adapter.
+        fn streams(&mut self) -> (Self::Reader, Self::Writer) {
+            (Source(io::stdin().lock()), Console)
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(status=>ensures
+        (*final(host),status)==invoked(*old(host),args,internal,candidate),
+    ))]
+    fn execute<H: Runtime>(host: &mut H, args: &[H::Arg], internal: bool, candidate: bool) -> u8 {
+        if internal && args.is_empty() {
+            let result = {
+                let (mut reader, mut out) = host.streams();
+                sequence(&mut reader, &mut out, candidate)
+            };
+            match result {
+                Ok(()) => 0,
+                Err(e) => {
+                    host.error("", e);
+                    2
+                }
+            }
+        } else {
+            launch(host, args, candidate)
+        }
+    }
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary d2305aaa4b217ab43e53fec54111285d06c74f93b6638de860198e9838e824ec Forward the command arguments to execute and convert its byte to the native ExitCode.
+    pub fn run(args: &[OsString], internal: bool, candidate: bool) -> ExitCode {
+        ExitCode::from(execute(&mut Native, args, internal, candidate))
     }
 
     #[cfg(test)]
@@ -546,6 +680,161 @@ pub mod runtime {
             );
             assert_eq!(input.0, b"\"missing\"\n");
             assert_eq!(out.events, ["inspect-release", "flush"]);
+        }
+
+        #[derive(Default)]
+        struct Mock {
+            data: &'static [u8],
+            seen: Vec<String>,
+            args: Vec<OsString>,
+            fail: bool,
+        }
+        impl Launcher for Mock {
+            type Arg = OsString;
+            type Error = Box<dyn std::error::Error>;
+            fn invalid(&mut self, message: &str) {
+                self.seen.push(message.to_owned());
+            }
+            fn error(&mut self, prefix: &str, error: Self::Error) {
+                self.seen.push(format!("{prefix}{error}"));
+            }
+            fn executable(&mut self) -> Outcome<OsString> {
+                self.seen.push("exe".into());
+                if self.fail {
+                    Err("unavailable".into())
+                } else {
+                    Ok("pub lisher".into())
+                }
+            }
+            fn replace(
+                &mut self,
+                python: &str,
+                flags: [&str; 3],
+                exe: OsString,
+                mode: &str,
+                args: &[OsString],
+            ) -> Self::Error {
+                assert_eq!(python, "python3");
+                assert_eq!(flags, ["-I", "-B", "-c"]);
+                assert_eq!(exe, "pub lisher");
+                self.seen.push(mode.into());
+                self.args = args.to_vec();
+                "exec failed".into()
+            }
+        }
+        #[test]
+        fn launch_checks_three_arguments_before_reading_the_executable_in_either_mode() {
+            for candidate in [false, true] {
+                for n in [0, 1, 2, 4, 5] {
+                    let mut mock = Mock::default();
+                    assert_eq!(launch(&mut mock, &vec![OsString::new(); n], candidate), 2);
+                    let command = if candidate {
+                        "publish-candidate-v4"
+                    } else {
+                        "publish-custom-v4"
+                    };
+                    assert_eq!(
+                        mock.seen,
+                        [format!(
+                            "{command} requires REPOSITORY SOURCE_REF SOURCE_COMMIT"
+                        )]
+                    );
+                }
+            }
+        }
+        #[test]
+        fn executable_failure_skips_exec_and_has_no_launch_diagnostic_prefix() {
+            let mut mock = Mock {
+                fail: true,
+                ..Mock::default()
+            };
+            assert_eq!(
+                launch(&mut mock, &["x", "y", "z"].map(OsString::from), true),
+                2
+            );
+            assert_eq!(mock.seen, ["exe", "unavailable"]);
+            assert!(mock.args.is_empty());
+        }
+        #[test]
+        fn launch_keeps_isolation_mode_and_native_argument_bytes_in_order() {
+            use std::os::unix::ffi::OsStringExt;
+            let args = ["dir x".into(), OsString::from_vec(vec![255]), "".into()];
+            for (candidate, mode) in [(false, "production"), (true, "candidate")] {
+                let mut mock = Mock::default();
+                assert_eq!(launch(&mut mock, &args, candidate), 2);
+                assert_eq!(mock.args, args);
+                assert_eq!(
+                    mock.seen,
+                    [
+                        "exe",
+                        mode,
+                        "could not start v4 publication observations: exec failed"
+                    ]
+                );
+            }
+        }
+
+        impl Runtime for Mock {
+            type Reader = Source<&'static [u8]>;
+            type Writer = Sink;
+            fn streams(&mut self) -> (Self::Reader, Self::Writer) {
+                self.seen.push("streams".into());
+                (Source(self.data), Sink::default())
+            }
+        }
+        #[test]
+        fn only_an_empty_internal_invocation_reads_observations() {
+            for internal in [true, false] {
+                let mut mock = Mock::default();
+                let args = ["owner/repo", "refs/heads/r", "abc"].map(OsString::from);
+                assert_eq!(execute(&mut mock, &args, internal, true), 2);
+                assert_eq!(mock.args, args);
+                assert_eq!(
+                    mock.seen,
+                    [
+                        "exe",
+                        "candidate",
+                        "could not start v4 publication observations: exec failed"
+                    ]
+                );
+            }
+            let mut mock = Mock::default();
+            assert_eq!(execute(&mut mock, &[], false, false), 2);
+            assert_eq!(
+                mock.seen,
+                ["publish-custom-v4 requires REPOSITORY SOURCE_REF SOURCE_COMMIT"]
+            );
+        }
+        #[test]
+        fn internal_failed_is_a_protocol_reply_and_does_not_set_the_process_exit_code() {
+            for candidate in [true, false] {
+                let mut mock = Mock {
+                    data: b"\"failed\"\n!\n",
+                    ..Mock::default()
+                };
+                assert_eq!(execute(&mut mock, &[], true, candidate), 0);
+                assert_eq!(mock.seen, ["streams"]);
+            }
+        }
+        #[test]
+        fn internal_existing_release_needs_validation_only_in_production() {
+            for candidate in [true, false] {
+                let mut mock = Mock {
+                    data: b"\"source\"\n\"existing\"\n",
+                    ..Mock::default()
+                };
+                let status = execute(&mut mock, &[], true, candidate);
+                if candidate {
+                    assert_eq!(status, 0);
+                    assert_eq!(mock.seen, ["streams"]);
+                } else {
+                    assert_eq!(status, 2);
+                    assert_eq!(
+                        mock.seen,
+                        ["streams", "incomplete custom publication observations"]
+                    );
+                }
+            }
         }
     }
 }
