@@ -19677,6 +19677,253 @@ fn stage_compiler_shard<V: ShardReceipt, I: ShardStageIo<V>>(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ShardPublishIo<V:ReleaseRow>:Sized{
+    type Path;
+    spec fn joined(dir:&Self::Path,leaf:PathText)->Self::Path;
+    spec fn stage(self,name:PathText,path:&Self::Path,digest:PathText,size:u64)
+        ->(Self,RestoreResult<V,String>);
+    spec fn cached(self,key:PathText,digest:PathText,path:&Self::Path)->Self;
+    fn shard_file(dir:&Self::Path,leaf:&str)->(p:Self::Path) ensures p==Self::joined(dir,leaf@);
+    fn stage_file(&mut self,name:&str,path:&Self::Path,digest:&str,size:u64)->(r:RestoreResult<V,String>)
+        ensures (*final(self),r)==old(self).stage(name@,path,digest@,size);
+    fn cache_file(&mut self,key:&str,digest:&str,path:&Self::Path)
+        ensures *final(self)==old(self).cached(key@,digest@,path);
+}
+
+spec fn published_shard_row<V:RestoreJson+Expansion,I:ShardPublishIo<V>>(
+    io:I,dir:&I::Path,name:PathText,row:V,
+)->(I,V,RestoreResult<V,()>){
+    let path=I::joined(dir,name+".tar.gz"@);
+    match row.at("sha256"@).as_name(){
+        None=>(io,row,Err(V::diagnostic("invalid sha256"@))),
+        Some(digest)=>match row.byte_count(){
+            None=>(io,row,Err(V::diagnostic("missing compiler shard size"@))),
+            Some(size)=>match row.at("asset"@).as_name(){
+                None=>(io,row,Err(V::diagnostic("invalid asset"@))),
+                Some(asset)=>match io.stage(asset@,&path,digest@,size){
+                    (a,Err(e))=>(a,row,Err(e)),
+                    (a,Ok(tag))=>match row.at("key"@).as_name(){
+                        None=>(a,row,Err(V::diagnostic("invalid key"@))),
+                        Some(key)=>{
+                            let b=a.cached(key@,digest@,&path);
+                            let updated=row.set_json("version"@,V::string_value(tag@));
+                            if !updated.object(){(b,updated,Err(V::diagnostic("invalid shard row"@)))}
+                            else if updated.item("split_required"@).is_none(){(b,updated,Ok(()))}
+                            else{(b,updated.without("split_required"@),Ok(()))}
+                        },
+                    },
+                },
+            },
+        },
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ShardPublishIo<V: ReleaseRow> {
+    type Path;
+    fn shard_file(dir: &Self::Path, leaf: &str) -> Self::Path;
+    fn stage_file(&mut self, name: &str, path: &Self::Path, digest: &str, size: u64) -> RestoreResult<V, String>;
+    fn cache_file(&mut self, key: &str, digest: &str, path: &Self::Path);
+}
+
+// A failed key read leaves the staged asset in place and the local row unchanged.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),*final(row),r)==published_shard_row(*old(io),dir,name@,*old(row)),
+))]
+fn publish_shard_row<V: RestoreJson + Expansion, I: ShardPublishIo<V>>(
+    io: &mut I, dir: &I::Path, name: &str, row: &mut V,
+) -> RestoreResult<V, ()> {
+    let path = I::shard_file(dir, &with_suffix(name, ".tar.gz"));
+    let Some(digest) = row.text_field("sha256") else { return Err(V::problem("invalid sha256")); };
+    let Some(size) = row.archive_size() else { return Err(V::problem("missing compiler shard size")); };
+    let Some(asset) = row.text_field("asset") else { return Err(V::problem("invalid asset")); };
+    let tag = io.stage_file(asset, &path, digest, size)?;
+    let Some(key) = row.text_field("key") else { return Err(V::problem("invalid key")); };
+    io.cache_file(key, digest, &path);
+    *row.edit("version") = V::json_name(&tag);
+    if row.remove_group("split_required").is_none() {
+        return Err(V::problem("invalid shard row"));
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ShardSplitIo<V:ReleaseRow>:ShardPublishIo<V>{
+    spec fn serialized(self,group:PathText,fp:PathText,assembly:PathText,layout:Map<String,V>)
+        ->(Self,RestoreResult<V,String>);
+    spec fn fingerprint(self,group:PathText,fp:PathText,assembly:PathText)
+        ->(Self,RestoreResult<V,String>);
+    spec fn wrote(self,path:&Self::Path,data:Seq<u8>)->(Self,RestoreResult<V,()>);
+    spec fn hashed(data:Seq<u8>)->PathText;
+    fn split_count(rows:&Materialized<V>)->(n:usize) ensures n==rows@.dom().len();
+    fn split_wire(&mut self,group:&str,fp:&str,assembly:&str,rows:&Materialized<V>)
+        ->(r:RestoreResult<V,String>)
+        ensures (*final(self),r)==old(self).serialized(group@,fp@,assembly@,
+            rows@.map_values(|row:V|*row.at("members"@)));
+    fn split_fingerprint(&mut self,group:&str,fp:&str,assembly:&str)->(r:RestoreResult<V,String>)
+        ensures (*final(self),r)==old(self).fingerprint(group@,fp@,assembly@);
+    fn write_split(&mut self,path:&Self::Path,data:&[u8])->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).wrote(path,data@);
+    fn split_hash(data:&[u8])->(r:String) ensures r@==Self::hashed(data@);
+}
+
+spec fn published_split_file<V:ReleaseRow,I:ShardSplitIo<V>>(
+    io:I,dir:&I::Path,group:PathText,fp:PathText,assembly:PathText,data:String,
+)->(I,RestoreResult<V,()>){
+    let bytes=vstd::utf8::encode_utf8(data@);
+    if bytes.len()>LIMIT{(io,Err(V::diagnostic("oversized compiler split"@)))}
+    else{match io.fingerprint(group,fp,assembly){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(key))=>{
+            let name="split-"@+key@+".json"@;
+            let path=I::joined(dir,name);
+            match a.wrote(&path,bytes){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(()))=>{
+                    let (c,r)=b.stage(name,&path,I::hashed(bytes),bytes.len() as u64);
+                    (c,match r{Err(e)=>Err(e),Ok(_)=>Ok(())})
+                },
+            }
+        },
+    }}
+}
+spec fn published_split_before_rows<V:ReleaseRow,I:ShardSplitIo<V>>(
+    io:I,dir:&I::Path,group:PathText,parent:&V,rows:Map<String,V>,count:nat,
+)->(I,RestoreResult<V,()>){
+    if count<=1{(io,Ok(()))}
+    else{match parent.at("fingerprint"@).as_name(){
+        None=>(io,Err(V::diagnostic("invalid fingerprint"@))),
+        Some(fp)=>match parent.at("assembly"@).as_name(){
+            None=>(io,Err(V::diagnostic("invalid assembly"@))),
+            Some(assembly)=>match io.serialized(group,fp@,assembly@,rows.map_values(|v:V|*v.at("members"@))){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(data))=>published_split_file(a,dir,group,fp@,assembly@,data),
+            },
+        },
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ShardSplitIo<V: ReleaseRow>: ShardPublishIo<V> {
+    fn split_count(rows: &Materialized<V>) -> usize;
+    fn split_wire(&mut self, group:&str, fp:&str, assembly:&str, rows:&Materialized<V>)
+        -> RestoreResult<V,String>;
+    fn split_fingerprint(&mut self, group:&str, fp:&str, assembly:&str) -> RestoreResult<V,String>;
+    fn write_split(&mut self, path:&Self::Path, data:&[u8]) -> RestoreResult<V,()>;
+    fn split_hash(data:&[u8]) -> String;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==published_split_before_rows(*old(io),dir,group@,parent,rows@,rows@.dom().len()),
+))]
+fn stage_split_layout<V: ReleaseRow,I: ShardSplitIo<V>>(
+    io: &mut I, dir: &I::Path, group: &str, parent: &V, rows: &Materialized<V>,
+) -> RestoreResult<V, ()> {
+    let count = I::split_count(rows);
+    if count <= 1 {
+        return Ok(());
+    }
+    let Some(fp) = parent.text_field("fingerprint") else { return Err(V::problem("invalid fingerprint")); };
+    let Some(assembly) = parent.text_field("assembly") else { return Err(V::problem("invalid assembly")); };
+    let data = io.split_wire(group, fp, assembly, rows)?;
+    let bytes = data.as_str().as_bytes();
+    let size = bytes.len() as u64;
+    if size > LIMIT {
+        return Err(V::problem("oversized compiler split"));
+    }
+    let fingerprint = io.split_fingerprint(group, fp, assembly)?;
+    let name = with_suffix(&with_suffix("split-", &fingerprint), ".json");
+    let path = I::shard_file(dir, &name);
+    io.write_split(&path, bytes)?;
+    io.stage_file(&name, &path, &I::split_hash(bytes), size)?;
+    Ok(())
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ShardRowOrder<V:ReleaseRow>:ShardSplitIo<V>{
+    spec fn key_order(rows:Map<String,V>)->Seq<String>;
+    fn shard_keys(rows:&Materialized<V>)->(keys:Vec<String>)
+        ensures keys@==Self::key_order(rows@), keys@.to_set()==rows@.dom(),
+            forall|i:int,j:int| 0<=i<j<keys@.len() ==>
+                (#[trigger] keys@[i]) != (#[trigger] keys@[j]) &&
+                crate::compiler_keys::runtime::before(keys@[i]@,keys@[j]@);
+    fn row_mut<'a>(rows:&'a mut Materialized<V>,name:&String)->(r:&'a mut V)
+        requires old(rows)@.contains_key(*name),
+        ensures *r==old(rows)@[*name], final(rows)@==old(rows)@.insert(*name,*final(r));
+}
+
+spec fn published_physical_rows<V:RestoreJson+Expansion,I:ShardRowOrder<V>>(
+    io:I,dir:&I::Path,rows:Map<String,V>,keys:Seq<String>,
+)->(I,Map<String,V>,RestoreResult<V,()>)
+    decreases keys.len()
+{
+    if keys.len()==0{(io,rows,Ok(()))}
+    else{
+        let key=keys[0];
+        match published_shard_row(io,dir,key@,rows[key]){
+            (a,row,Err(e))=>(a,rows.insert(key,row),Err(e)),
+            (a,row,Ok(()))=>published_physical_rows(a,dir,rows.insert(key,row),keys.drop_first()),
+        }
+    }
+}
+
+spec fn published_shard_rows<V:RestoreJson+Expansion,I:ShardRowOrder<V>>(
+    io:I,dir:&I::Path,group:PathText,parent:&V,rows:Map<String,V>,
+)->(I,Map<String,V>,RestoreResult<V,()>){
+    match published_split_before_rows(io,dir,group,parent,rows,rows.dom().len()){
+        (a,Err(e))=>(a,rows,Err(e)),
+        (a,Ok(()))=>published_physical_rows(a,dir,rows,I::key_order(rows)),
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ShardRowOrder<V: ReleaseRow>: ShardSplitIo<V> {
+    fn shard_keys(rows: &Materialized<V>) -> Vec<String>;
+    fn row_mut<'a>(rows: &'a mut Materialized<V>, name: &String) -> &'a mut V;
+}
+
+// The split descriptor is published first. Earlier completed rows remain in
+// the caller's map when a later upload or cache-key read fails.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),final(rows)@,r)==published_shard_rows(*old(io),dir,group@,parent,old(rows)@),
+))]
+fn publish_compiler_shards<V: RestoreJson + Expansion, I: ShardRowOrder<V>>(
+    io: &mut I, group: &str, parent: &V, dir: &I::Path, rows: &mut Materialized<V>,
+) -> RestoreResult<V, ()> {
+    stage_split_layout(io, dir, group, parent, rows)?;
+    let keys = I::shard_keys(rows);
+    let mut cursor = 0;
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(keys@.skip(0), keys@); }
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant cursor<=keys.len(), keys@.to_set()==rows@.dom(),
+            published_shard_rows(*old(io),dir,group@,parent,old(rows)@)
+                ==published_physical_rows(*io,dir,rows@,keys@.skip(cursor as int)),
+        decreases keys.len()-cursor,
+    ))]
+    while cursor < keys.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            reveal_with_fuel(published_physical_rows,2);
+            let suffix=keys@.skip(cursor as int);
+            assert(suffix[0]==keys@[cursor as int]);
+            assert(suffix.drop_first()==keys@.skip(cursor as int+1));
+            assert(keys@.to_set().contains(keys@[cursor as int]));
+        }
+        let key = &keys[cursor];
+        let row = I::row_mut(rows, key);
+        publish_shard_row(io, dir, key, row)?;
+        cursor += 1;
+    }
+    Ok(())
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -36800,46 +37047,334 @@ pub mod runtime {
         Ok(())
     }
 
-    impl ShardPublisher {
+    struct ShardOutputPublisher<'a>(&'a ShardPublisher);
 
+    impl ShardPublishIo<Value> for ShardOutputPublisher<'_> {
+        type Path = PathBuf;
+
+        // verus-boundary f663eda9278ffd91505451241ef5c09bf8e23cb1761b3a433d9ce476030d75d0 Join the supplied leaf to the original native staging directory.
+        fn shard_file(dir: &PathBuf, leaf: &str) -> PathBuf {
+            dir.join(leaf)
+        }
+
+        // verus-boundary ea1cd5199f176f3789d0f4a9732cbad656d90ac322edcf4ed28907ba840044c7 Forward the original asset name, path, digest and bytes to the verified shard stager.
+        fn stage_file(&mut self, name: &str, path: &PathBuf, digest: &str, size: u64) -> Result<String> {
+            self.0.stage(name, path, digest, size)
+        }
+
+        // verus-boundary 394a7ed4f5c06e19c19ef925b19cc53bc48179d0e52259171975022ae2ec18ea Forward the original cache key, digest and native path to cache_module.
+        fn cache_file(&mut self, key: &str, digest: &str, path: &PathBuf) {
+            cache_module(key, digest, path);
+        }
+    }
+
+    impl ShardSplitIo<Value> for ShardOutputPublisher<'_> {
+        // verus-boundary 4a552253a9cab331df3bd488de94ba8dc8e7bedb94b7f2d6219f088bed6e4452 Read the native BTreeMap length of the current output rows.
+        fn split_count(rows: &Materialized<Value>) -> usize {
+            rows.len()
+        }
+
+        // verus-boundary 1414d6bf265f0c2ce86192d79133bf0ebdb2b23ce0dd18cbb90eb7f4df40233f Serialize the original group identity and member map with wire_json.
+        fn split_wire(
+            &mut self, group: &str, fp: &str, assembly: &str, rows: &Materialized<Value>,
+        ) -> Result<String> {
+            let layout = rows.iter().map(|(name,row)| (name,&row["members"]))
+                .collect::<BTreeMap<_,_>>();
+            crate::staged_compiler::runtime::wire_json(
+                &json!({"group":group,"fingerprint":fp,"assembly":assembly,"layout":layout}),
+            )
+        }
+
+        // verus-boundary d2584f18a15110a6d5cc9f19e8ac03b13e38eb9f73328c9baf30eed362b2085e Hash the original group, parent fingerprint and assembly array through the registered fingerprint.
+        fn split_fingerprint(&mut self, group: &str, fp: &str, assembly: &str) -> Result<String> {
+            crate::staged_compiler::runtime::fingerprint(&json!([group,fp,assembly]))
+        }
+
+        // verus-boundary 55922c01a2e790af7892d41df21f648b220809282552090c0094db481100c538 Write the exact split descriptor bytes and propagate native I/O errors.
+        fn write_split(&mut self, path: &PathBuf, data: &[u8]) -> Result<()> {
+            Ok(fs::write(path,data)?)
+        }
+
+        // verus-boundary 51ca63e48aca0b49811e057eba55cf11aff651c5b5ca600dbef59c0cedcf4108 Compute the existing lowercase SHA-256 checksum of the split descriptor bytes.
+        fn split_hash(data: &[u8]) -> String {
+            sha(data)
+        }
+    }
+
+    impl ShardRowOrder<Value> for ShardOutputPublisher<'_> {
+        // verus-boundary cefed5cc86e2c5d92a48e41267512ada91191df119f4adc460fdeb2b0befc6c5 Collect the native BTreeMap keys in ascending UTF-8 order.
+        fn shard_keys(rows: &Materialized<Value>) -> Vec<String> {
+            rows.keys().cloned().collect()
+        }
+
+        // verus-boundary 3f889f3caf2e3a4ef76bd82cac5fa49b7526db3fc37e56135415b4ab405d9db7 Borrow the existing mutable row associated with a previously collected key.
+        fn row_mut<'a>(rows: &'a mut Materialized<Value>, name: &String) -> &'a mut Value {
+            rows.get_mut(name).unwrap()
+        }
+    }
+
+    impl ShardPublisher {
+        // verus-boundary 7957fa5e58c4f2c4e987f8e9647b6c7a405d86116a4e0af121a549df5c54e7bf Bind the native staging and publication operations to publish_compiler_shards.
         fn publish(
-            &self,
-            group: &str,
-            parent: &Value,
-            dir: &std::path::Path,
+            &self, group: &str, parent: &Value, dir: &std::path::Path,
             rows: &mut BTreeMap<String, Value>,
         ) -> Result<()> {
-            use crate::staged_compiler::runtime::{fingerprint, wire_json};
-            if rows.len() > 1 {
-                let fp = field(parent, "fingerprint")?;
-                let assembly = field(parent, "assembly")?;
-                let layout = rows
-                    .iter()
-                    .map(|(name, row)| (name, &row["members"]))
-                    .collect::<BTreeMap<_, _>>();
-                let data = wire_json(
-                    &json!({"group":group,"fingerprint":fp,"assembly":assembly,"layout":layout}),
-                )?;
-                if data.len() as u64 > LIMIT {
-                    return Err("oversized compiler split".into());
-                }
-                let name = format!("split-{}.json", fingerprint(&json!([group, fp, assembly]))?);
-                let path = dir.join(&name);
-                fs::write(&path, &data)?;
-                self.stage(&name, &path, &sha(data.as_bytes()), data.len() as u64)?;
-            }
-            for (name, row) in rows {
-                let path = dir.join(format!("{name}.tar.gz"));
-                let digest = field(row, "sha256")?;
-                let bytes = row["bytes"].as_u64().ok_or("missing compiler shard size")?;
-                let tag = self.stage(field(row, "asset")?, &path, digest, bytes)?;
-                cache_module(field(row, "key")?, digest, &path);
-                row["version"] = json!(tag);
-                row.as_object_mut()
-                    .ok_or("invalid shard row")?
-                    .remove("split_required");
+            publish_compiler_shards(&mut ShardOutputPublisher(self),group,parent,&dir.to_path_buf(),rows)
+        }
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct ShardPublishProbe {
+        events: Vec<Value>,
+        fail: Option<&'static str>,
+        oversized: bool,
+    }
+
+    #[cfg(test)]
+    impl ShardPublishProbe {
+        fn record(&mut self, kind: &'static str, payload: Value) -> Result<()> {
+            self.events.push(json!([kind, payload]));
+            if self.fail == Some(kind) {
+                return Err(kind.into());
             }
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    impl ShardPublishIo<Value> for ShardPublishProbe {
+        type Path = PathBuf;
+        fn shard_file(dir: &PathBuf, leaf: &str) -> PathBuf {
+            dir.join(leaf)
+        }
+        fn stage_file(
+            &mut self,
+            name: &str,
+            path: &PathBuf,
+            digest: &str,
+            size: u64,
+        ) -> Result<String> {
+            self.record("stage", json!([name, path, digest, size]))?;
+            if self.fail == Some(name) {
+                return Err(name.to_owned().into());
+            }
+            Ok(format!("placed-{name}"))
+        }
+        fn cache_file(&mut self, key: &str, digest: &str, path: &PathBuf) {
+            self.record("cache", json!([key, digest, path])).unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    impl ShardSplitIo<Value> for ShardPublishProbe {
+        fn split_count(rows: &Materialized<Value>) -> usize {
+            rows.len()
+        }
+        fn split_wire(
+            &mut self,
+            group: &str,
+            fp: &str,
+            assembly: &str,
+            rows: &Materialized<Value>,
+        ) -> Result<String> {
+            let layout = rows
+                .iter()
+                .map(|(name, row)| (name, &row["members"]))
+                .collect::<BTreeMap<_, _>>();
+            self.record("wire", json!([group, fp, assembly, layout]))?;
+            if self.oversized {
+                return Ok("x".repeat((LIMIT + 1) as usize));
+            }
+            Ok("é\n".into())
+        }
+        fn split_fingerprint(&mut self, group: &str, fp: &str, assembly: &str) -> Result<String> {
+            self.record("fingerprint", json!([group, fp, assembly]))?;
+            Ok("layout".into())
+        }
+        fn write_split(&mut self, path: &PathBuf, data: &[u8]) -> Result<()> {
+            self.record("write", json!([path, data]))
+        }
+        fn split_hash(data: &[u8]) -> String {
+            assert_eq!(data, "é\n".as_bytes());
+            "layout hash".into()
+        }
+    }
+
+    #[cfg(test)]
+    impl ShardRowOrder<Value> for ShardPublishProbe {
+        fn shard_keys(rows: &Materialized<Value>) -> Vec<String> {
+            rows.keys().cloned().collect()
+        }
+        fn row_mut<'a>(rows: &'a mut Materialized<Value>, name: &String) -> &'a mut Value {
+            rows.get_mut(name).unwrap()
+        }
+    }
+
+    #[cfg(test)]
+    fn shard_publish_probe_rows() -> Materialized<Value> {
+        Materialized::from([
+            (
+                "a".into(),
+                json!({"members":["a"],"sha256":"first-hash","bytes":0,"asset":"first","key":"a-cache","split_required":null}),
+            ),
+            (
+                "β".into(),
+                json!({"members":["β"],"sha256":"last-hash","bytes":5,"asset":"last","key":"β-cache",
+                               "split_required":true,"version":"old"}),
+            ),
+        ])
+    }
+
+    #[test]
+    fn worker_archive_shard_publish_split_before_rows() -> Result<()> {
+        let parent = json!({"fingerprint":"fp","assembly":"assembly"});
+        let mut rows = shard_publish_probe_rows();
+        let mut io = ShardPublishProbe::default();
+        let dir = PathBuf::from("archive");
+        publish_compiler_shards(&mut io, "grp", &parent, &dir, &mut rows)?;
+        assert_eq!(
+            io.events,
+            [
+                json!(["wire",["grp","fp","assembly",{"a":["a"],"β":["β"]}]]),
+                json!(["fingerprint", ["grp", "fp", "assembly"]]),
+                json!(["write", ["archive/split-layout.json", [195, 169, 10]]]),
+                json!([
+                    "stage",
+                    [
+                        "split-layout.json",
+                        "archive/split-layout.json",
+                        "layout hash",
+                        3
+                    ]
+                ]),
+                json!(["stage", ["first", "archive/a.tar.gz", "first-hash", 0]]),
+                json!(["cache", ["a-cache", "first-hash", "archive/a.tar.gz"]]),
+                json!(["stage", ["last", "archive/β.tar.gz", "last-hash", 5]]),
+                json!(["cache", ["β-cache", "last-hash", "archive/β.tar.gz"]]),
+            ]
+        );
+        assert_eq!(rows["a"]["version"], "placed-first");
+        assert_eq!(rows["β"]["version"], "placed-last");
+        assert!(!rows.values().any(|r| r.get("split_required").is_some()));
+        rows.remove("a");
+        io.events.clear();
+        publish_compiler_shards(&mut io, "grp", &Value::Null, &dir, &mut rows)?;
+        assert_eq!(
+            io.events,
+            [
+                json!(["stage", ["last", "archive/β.tar.gz", "last-hash", 5]]),
+                json!(["cache", ["β-cache", "last-hash", "archive/β.tar.gz"]]),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_shard_publish_split_failure_order() {
+        let mut rows = shard_publish_probe_rows();
+        let initial = rows.clone();
+        let dir = PathBuf::from("archive");
+        for (parent, fail, oversized, want, events) in [
+            (Value::Null, None, false, "invalid fingerprint", &[][..]),
+            (
+                json!({"fingerprint":"fp"}),
+                None,
+                false,
+                "invalid assembly",
+                &[],
+            ),
+            (
+                json!({"fingerprint":"fp","assembly":"asm"}),
+                Some("wire"),
+                false,
+                "wire",
+                &["wire"],
+            ),
+            (
+                json!({"fingerprint":"fp","assembly":"asm"}),
+                None,
+                true,
+                "oversized compiler split",
+                &["wire"],
+            ),
+            (
+                json!({"fingerprint":"fp","assembly":"asm"}),
+                Some("fingerprint"),
+                false,
+                "fingerprint",
+                &["wire", "fingerprint"],
+            ),
+            (
+                json!({"fingerprint":"fp","assembly":"asm"}),
+                Some("write"),
+                false,
+                "write",
+                &["wire", "fingerprint", "write"],
+            ),
+            (
+                json!({"fingerprint":"fp","assembly":"asm"}),
+                Some("split-layout.json"),
+                false,
+                "split-layout.json",
+                &["wire", "fingerprint", "write", "stage"],
+            ),
+        ] {
+            let mut io = ShardPublishProbe {
+                fail,
+                oversized,
+                ..Default::default()
+            };
+            assert_eq!(
+                publish_compiler_shards(&mut io, "grp", &parent, &dir, &mut rows)
+                    .unwrap_err()
+                    .to_string(),
+                want
+            );
+            assert_eq!(
+                io.events
+                    .iter()
+                    .map(|e| e[0].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                events
+            );
+            assert_eq!(rows, initial);
+        }
+    }
+
+    #[test]
+    fn worker_archive_shard_publish_failure_keeps_completed_rows() {
+        let dir = PathBuf::from("archive");
+        let parent = json!({"fingerprint":"fp","assembly":"assembly"});
+        for (key, fail, error) in [
+            ("key", None, "invalid key"),
+            ("bytes", None, "missing compiler shard size"),
+            ("asset", None, "invalid asset"),
+            ("sha256", None, "invalid sha256"),
+            ("unread", Some("last"), "last"),
+        ] {
+            let mut rows = shard_publish_probe_rows();
+            rows.get_mut("β").unwrap()[key] = Value::Null;
+            let last = rows.get("β").unwrap().clone();
+            let mut io = ShardPublishProbe {
+                fail,
+                ..Default::default()
+            };
+            assert_eq!(
+                publish_compiler_shards(&mut io, "grp", &parent, &dir, &mut rows)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(rows["a"]["version"], "placed-first");
+            assert!(rows["a"].get("split_required").is_none());
+            assert_eq!(rows["β"], last);
+            let want_last = if key == "key" || key == "unread" {
+                json!(["stage", ["last", "archive/β.tar.gz", "last-hash", 5]])
+            } else {
+                json!(["cache", ["a-cache", "first-hash", "archive/a.tar.gz"]])
+            };
+            assert_eq!(io.events.last(), Some(&want_last));
         }
     }
 
