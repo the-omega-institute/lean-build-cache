@@ -62,7 +62,7 @@ fn address<V: IndexFields>(row: &V) -> Result<String, String> {
     Ok(key)
 }
 
-use crate::compiler_schedule::runtime::{ScheduleOps, fronts};
+use crate::compiler_schedule::runtime::{GraphDiagnostic, ScheduleOps, fronts};
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(verus_keep_ghost)]
 use vstd::{map::assert_maps_equal_internal, std_specs::iter::IteratorSpec, string::StringSliceAdditionalSpecFns};
@@ -141,9 +141,14 @@ fn mark_level<T: ScheduleOps>(graph: &Graph, level: Names, cold: &mut Names) {
                 graph.deep_view(),Ok::<Vec<Names>,&'static str>(levels)) &&
             final(cold).deep_view()==propagated::<T>(graph.deep_view(),levels@,old(cold).deep_view()),
     },
+    out is Ok ==> *final(diagnostic)==*old(diagnostic),
 ))]
-fn invalidate<T: ScheduleOps>(graph: &Graph, cold: &mut Names) -> Result<(), &'static str> {
-    let levels = match fronts::<T>(graph) {
+fn invalidate<T: ScheduleOps>(
+    graph: &Graph,
+    cold: &mut Names,
+    diagnostic: &mut Option<GraphDiagnostic>,
+) -> Result<(), &'static str> {
+    let levels = match fronts::<T>(graph, diagnostic) {
         Err(_reason) => {
             #[cfg(verus_keep_ghost)]
             proof! {
@@ -157,6 +162,7 @@ fn invalidate<T: ScheduleOps>(graph: &Graph, cold: &mut Names) -> Result<(), &'s
     let mut it = levels.into_iter();
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant
+            *diagnostic==*old(diagnostic),
             crate::compiler_schedule::runtime::result_for(graph.deep_view(),Ok::<Vec<Names>,&'static str>(levels)),
             forall|i:int| 0<=i<it.remaining().len() ==>
                 (#[trigger] it.remaining()[i]).deep_view().subset_of(graph.deep_view().dom()),
@@ -393,10 +399,11 @@ trait Input: ReleaseRow {
     fn entries(rows: &Documents<Self>) -> Entries<'_, Self>;
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(b=>ensures
-    b==missing_import(targets,deps.deep_view()),
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out.is_some()==missing_import(targets,deps.deep_view()),
+    out matches Some(d) ==> deps.deep_view().contains(d@) && V::read(targets,d@).is_none(),
 ))]
-fn missing<V: Input>(targets: &Documents<V>, deps: &Names) -> bool {
+fn missing<'a, V: Input>(targets: &Documents<V>, deps: &'a Names) -> Option<&'a String> {
     let mut it = V::Ops::keys(deps);
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant
@@ -409,7 +416,7 @@ fn missing<V: Input>(targets: &Documents<V>, deps: &Names) -> bool {
         #[cfg(verus_keep_ghost)]
         let before: Ghost<Seq<&String>> = verus_exec_expr!(Ghost(it.remaining()));
         let Some(d) = it.next() else {
-            return false;
+            return None;
         };
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -417,7 +424,7 @@ fn missing<V: Input>(targets: &Documents<V>, deps: &Names) -> bool {
             assert(deps.deep_view().contains(d@));
         }
         if V::row(targets, d).is_none() {
-            return true;
+            return Some(d);
         }
     }
 }
@@ -427,12 +434,27 @@ fn missing<V: Input>(targets: &Documents<V>, deps: &Names) -> bool {
         Err(e)=>Err(e),
         Ok((deps,facade))=>Ok((deps.deep_view(),facade)),
     },
+    r is Ok ==> *final(diagnostic)==*old(diagnostic),
+    *final(diagnostic)!=*old(diagnostic) ==> (
+        r==Err::<(Names,bool),V::Fault>(V::diagnostic("unknown compiler dependency"@)) &&
+        match *final(diagnostic) {
+            Some(GraphDiagnostic::MissingEdge{importer,dependency}) =>
+                importer@==name@ && V::read(targets,dependency@).is_none() &&
+                match (row.at("deps"@).imports(),V::read(modules,name@)) {
+                    (Ok(ids),Some(module)) => ids.deep_view().contains(dependency@) ||
+                        (dependency@=="OmegaBuild.Plan"@ &&
+                            module.at("conditional_backends"@).shape()==JsonShape::Bool(true)),
+                    _=>false,
+                },
+            _=>false,
+        }),
 ))]
 fn imports<V: Input>(
     row: &V,
     name: &String,
     targets: &Documents<V>,
     modules: &Documents<V>,
+    diagnostic: &mut Option<GraphDiagnostic>,
 ) -> InputResult<V, (Names, bool)> {
     let mut deps = row.get_field("deps").decode_names()?;
     let Some(module) = V::row(modules, name) else {
@@ -450,7 +472,11 @@ fn imports<V: Input>(
         Some(extra) => extra.len() == 2,
         None => false,
     };
-    if missing::<V>(targets, &deps) {
+    if let Some(dependency) = missing::<V>(targets, &deps) {
+        *diagnostic = Some(GraphDiagnostic::MissingEdge {
+            importer: name.clone(),
+            dependency: dependency.clone(),
+        });
         return Err(V::problem("unknown compiler dependency"));
     }
     Ok((deps, facade))
@@ -492,8 +518,13 @@ spec fn linked(g:Imports,facades:Seq<Name>,basis:Set<Name>,found:Set<Name>)->Res
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
     scanned(targets,modules,V::sorted(targets),Map::empty(),Set::empty(),Set::empty())==
         match out {Err(e)=>Err(e),Ok((g,f,b))=>Ok((g.deep_view(),f.deep_view(),b.deep_view()))},
+    out is Ok ==> *final(diagnostic)==*old(diagnostic),
 ))]
-fn scan<V: Input>(targets: &Documents<V>, modules: &Documents<V>) -> InputResult<V, (Graph, Names, Names)> {
+fn scan<V: Input>(
+    targets: &Documents<V>,
+    modules: &Documents<V>,
+    diagnostic: &mut Option<GraphDiagnostic>,
+) -> InputResult<V, (Graph, Names, Names)> {
     let mut graph = Graph::new();
     let mut facades = Names::new();
     let mut basis = Names::new();
@@ -508,13 +539,14 @@ fn scan<V: Input>(targets: &Documents<V>, modules: &Documents<V>) -> InputResult
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant scanned(targets,modules,rows.remaining(),graph.deep_view(),facades.deep_view(),basis.deep_view())
             ==scanned(targets,modules,V::sorted(targets),Map::empty(),Set::empty(),Set::empty()),
+            *diagnostic==*old(diagnostic),
         decreases rows.remaining().len(),
     ))]
     loop {
         let Some((name, row)) = rows.next() else {
             return Ok((graph, facades, basis));
         };
-        let (deps, facade) = imports(row, name, targets, modules)?;
+        let (deps, facade) = imports(row, name, targets, modules, diagnostic)?;
         if facade {
             V::Ops::insert(&mut facades, name);
         }
@@ -588,11 +620,13 @@ spec fn inputs<V:Input>(targets:&Documents<V>,modules:&Documents<V>,out:InputRes
         Err(e)=>Err(e),
         Ok((g,b,f))=>Ok((g.deep_view(),b.deep_view(),f.deep_view())),
     }),
+    out is Ok ==> *final(diagnostic)==*old(diagnostic),
 ))]
 fn dependencies<V: Input>(
     targets: &Documents<V>, modules: &Documents<V>,
+    diagnostic: &mut Option<GraphDiagnostic>,
 ) -> InputResult<V, (Graph, Names, Names)> {
-    let (graph, facades, candidates) = scan(targets, modules)?;
+    let (graph, facades, candidates) = scan(targets, modules, diagnostic)?;
     let basis = if V::Ops::len(&facades) == 0 {
         let empty = Names::new();
         #[cfg(verus_keep_ghost)]
@@ -2117,6 +2151,7 @@ fn complete_selection<V: ImportRows>(
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
     final_selection(plan,base,prior,modules,&inherited,&rows,&owners,bad,graph,cold.deep_view(),
         match out{Err(e)=>Err(e),Ok(data)=>Ok(selected(&data))}),
+    out is Ok ==> *final(diagnostic)==*old(diagnostic),
 ))]
 fn finish_selection<V: ImportRows>(
     plan: &V,
@@ -2129,10 +2164,11 @@ fn finish_selection<V: ImportRows>(
     bad: &Owners,
     graph: &Graph,
     cold: Names,
+    diagnostic: &mut Option<GraphDiagnostic>,
 ) -> InputResult<V, Selected<V>> {
     let mut cold = cold;
 
-    if let Err(e) = invalidate::<V::Ops>(graph, &mut cold) {
+    if let Err(e) = invalidate::<V::Ops>(graph, &mut cold, diagnostic) {
         return Err(V::problem(e));
     }
     let answer = complete_selection(plan, base, prior, modules, inherited, rows, owners, bad, cold);
@@ -2244,31 +2280,35 @@ spec fn chosen<V:Plan,I:for<'a> Inspection<'a,V>>(
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
     committing(plan,base,prior,modules,targets,graph,&inherited,&rows,&owners,history,
         *old(io),*final(io),match out{Err(e)=>Err(e),Ok(data)=>Ok(selected(&data))}),
+    out is Ok ==> *final(diagnostic)==*old(diagnostic),
 ))]
 fn choose_for_graph<V: Plan, I: for<'a> Inspection<'a,V>>(
     plan: &V, base: &V, prior: &Documents<V>, modules: &Documents<V>,
     targets: &Documents<V>, graph: &Graph, inherited: Documents<V>,
     rows: Documents<V>, owners: Owners, history: &Owners, io: &mut I,
+    diagnostic: &mut Option<GraphDiagnostic>,
 ) -> InputResult<V, Selected<V>> {
     let mut owners = owners;
     let (cold, unusable) = choose_cold(
         base, graph, targets, modules, &rows, history, &mut owners, io,
     )?;
-    finish_selection(plan, base, prior, modules, inherited, rows, owners, &unusable, graph, cold)
+    finish_selection(plan, base, prior, modules, inherited, rows, owners, &unusable, graph, cold, diagnostic)
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
     chosen(plan,base,prior,modules,targets,graph,&inherited,*old(io),*final(io),
         match out{Err(e)=>Err(e),Ok(data)=>Ok(selected(&data))}),
+    out is Ok ==> *final(diagnostic)==*old(diagnostic),
 ))]
 fn choose_sources<V: Plan, I: for<'a> Inspection<'a,V>>(
     plan: &V, base: &V, prior: &Documents<V>, modules: &Documents<V>,
     targets: &Documents<V>, graph: &Graph, inherited: Documents<V>, io: &mut I,
+    diagnostic: &mut Option<GraphDiagnostic>,
 ) -> InputResult<V, Selected<V>> {
     let (mut rows, mut owners) = inherited_rows(targets, &inherited)?;
     let historical = restore_history(base, prior, targets, &mut rows, &mut owners)?;
     choose_for_graph(plan, base, prior, modules, targets, graph, inherited,
-        rows, owners, &historical, io)
+        rows, owners, &historical, io, diagnostic)
 }
 
 struct Selection<V> {
@@ -2327,25 +2367,29 @@ spec fn selection_result<V:Plan,I:Confirmation<V>+for<'a> Inspection<'a,V>>(
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
     archives(plan,base,modules,targets,graph,*old(io),*final(io),
         match out{Err(e)=>Err(e),Ok(data)=>Ok(selected(&data))}),
+    out is Ok ==> *final(diagnostic)==*old(diagnostic),
 ))]
 fn select_archives<V: Plan, I: Confirmation<V> + for<'a> Inspection<'a,V>>(
     plan: &V, base: &V, modules: &Documents<V>, targets: &Documents<V>, graph: &Graph, io: &mut I,
+    diagnostic: &mut Option<GraphDiagnostic>,
 ) -> InputResult<V, Selected<V>> {
     let inherited = plan.get_field("inherited").decode_rows()?;
     let prior = prior_rows(base, io)?;
-    choose_sources(plan, base, &prior, modules, targets, graph, inherited, io)
+    choose_sources(plan, base, &prior, modules, targets, graph, inherited, io, diagnostic)
 }
 
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
     selection_result(plan,base,modules,*old(io),*final(io),
         match out{Err(e)=>Err(e),Ok(data)=>Ok(selection_view(&data))}),
+    out is Ok ==> *final(diagnostic)==*old(diagnostic),
 ))]
-fn select<V: Plan, I: Confirmation<V> + for<'a> Inspection<'a,V>>(
+fn select_with_diagnostic<V: Plan, I: Confirmation<V> + for<'a> Inspection<'a,V>>(
     plan: &V, base: &V, modules: &Documents<V>, io: &mut I,
+    diagnostic: &mut Option<GraphDiagnostic>,
 ) -> InputResult<V, Selection<V>> {
     let targets = current_targets(plan, base)?;
-    let (graph, basis, foundation) = dependencies(&targets, modules)?;
-    let chosen = select_archives(plan, base, modules, &targets, &graph, io)?;
+    let (graph, basis, foundation) = dependencies(&targets, modules, diagnostic)?;
+    let chosen = select_archives(plan, base, modules, &targets, &graph, io, diagnostic)?;
     Ok(Selection { graph, basis, foundation, chosen })
 }
 
@@ -2551,15 +2595,19 @@ pub mod runtime {
         })
     }
 
-    // verus-boundary 1b8317a24f1432e85b4eae694d9775097292112ffeda1759c67bfd607e675cc5 Unpack the native request, forward the verified selection result or error, and serialize the plan, owners, rows, cold names and graph fields to the existing JSON shape.
+    // verus-boundary 7f9b2e913818974c9d3240e9e1eab35da014fea845a3f0b14e9d48b4b5f2b020 Forward the verified selection and optional node evidence, serializing success to the original JSON shape.
     fn encode_selection(req: Request) -> Result<Value> {
         let Request {
             mut plan,
             base,
             modules,
         } = req;
+        let mut diagnostic = None;
+        let result = super::select_with_diagnostic(
+            &plan, &base, &modules, &mut Catalogs::default(), &mut diagnostic,
+        );
         let Selection { graph, basis, foundation, chosen } =
-            super::select(&plan, &base, &modules, &mut Catalogs::default())?;
+            crate::graph_summary::runtime::attach(result, diagnostic)?;
         let Selected { inherited, rows, owners, cold } = chosen;
         plan["inherited"] = json!(inherited);
         Ok(
@@ -2568,13 +2616,16 @@ pub mod runtime {
         )
     }
 
-    // verus-boundary 88452970f7e1a276fb247709e771331344bf2beba07c193ac2f295522bbfd54d Connect native file reads and strict serde request decoding to the verified selector and worker result handler with selection-specific streams.
+    // verus-boundary 93c8c8812713474d6d9978a76acce3be653824d978ab0add5303cfea6d2d2049 Connect the original native request and streams to selection; append graph evidence only while reporting its error.
     pub fn run(path: &OsStr) -> ExitCode {
         let request = || -> Result<Value> { encode_selection(serde_json::from_slice(&fs::read(path)?)?) };
         ExitCode::from(crate::compiler_workers::finish(
             request(),
             |value| println!("{value}"),
-            |err| eprintln!("compiler selection: {err}"),
+            |err| {
+                eprintln!("compiler selection: {err}");
+                crate::graph_summary::runtime::record_failure(err.as_ref());
+            },
         ))
     }
 
@@ -2681,7 +2732,7 @@ pub mod runtime {
                         break;
                     }
                 }
-                assert_eq!(invalidate::<Graph>(&graph, &mut cold), Ok(()));
+                assert_eq!(invalidate::<Graph>(&graph, &mut cold, &mut None), Ok(()));
                 assert_eq!(cold, expected, "edges={edges}, seeds={seeds}");
             }
         }
@@ -2697,26 +2748,44 @@ pub mod runtime {
             let graph: Graph = serde_json::from_value(input)?;
             let mut cold = Names::from(["A".to_owned()]);
             assert_eq!(
-                invalidate::<Graph>(&graph, &mut cold),
+                invalidate::<Graph>(&graph, &mut cold, &mut None),
                 Err("cyclic compiler imports")
             );
             assert_eq!(cold, Names::from(["A".to_owned()]));
         }
         let modules = json!({"A":{},"B":{}});
+        let rows: Rows = serde_json::from_value(modules.clone())?;
         let mut plan = json!({"kind":"compiler","targets":{"A":{"deps":["A"]},"B":{"deps":["missing"]}},"inherited":{}});
+        let checked = |plan: &Value, diagnostic: &mut Option<GraphDiagnostic>| {
+            select_with_diagnostic(plan, &Value::Null, &rows, &mut Catalogs::default(), diagnostic)
+        };
+        let mut diagnostic = None;
         assert_eq!(
-            selection(plan.clone(), Value::Null, &modules)
-                .unwrap_err()
-                .to_string(),
+            selection(plan.clone(), Value::Null, &modules).unwrap_err().to_string(),
             "unknown compiler dependency"
         );
-        plan["targets"]["B"]["deps"] = json!([]);
         assert_eq!(
-            selection(plan, Value::Null, &modules)
-                .unwrap_err()
-                .to_string(),
+            checked(&plan, &mut diagnostic).err().unwrap().to_string(),
+            "unknown compiler dependency"
+        );
+        assert_eq!(diagnostic, Some(GraphDiagnostic::MissingEdge {
+            importer: "B".into(), dependency: "missing".into(),
+        }));
+        plan["targets"]["B"]["deps"] = json!([]);
+        diagnostic = None;
+        assert_eq!(
+            selection(plan.clone(), Value::Null, &modules).unwrap_err().to_string(),
             "cyclic compiler imports"
         );
+        assert_eq!(
+            checked(&plan, &mut diagnostic).err().unwrap().to_string(),
+            "cyclic compiler imports"
+        );
+        assert_eq!(diagnostic, Some(GraphDiagnostic::Cycle { path: ["A", "A"].map(String::from).to_vec() }));
+        plan["inherited"] = json!([]);
+        diagnostic = None;
+        assert!(checked(&plan, &mut diagnostic).err().unwrap().is::<serde_json::Error>());
+        assert_eq!(diagnostic, None);
         Ok(())
     }
 
@@ -2744,7 +2813,7 @@ pub mod runtime {
         ] {
             modules.get_mut("Facade").unwrap()["extra_builds"] = wrong;
             assert_eq!(
-                dependencies(&targets, &modules)?,
+                dependencies(&targets, &modules, &mut None)?,
                 (expected.clone(), Names::new(), Names::new())
             );
         }
@@ -2757,7 +2826,7 @@ pub mod runtime {
             .extend(["OmegaInit", "OmegaMathlib.Linear"].map(String::from));
         let basis = Names::from(["OmegaInit", "OmegaMathlib.Linear"].map(String::from));
         let all = Names::from(["OmegaInit", "OmegaMathlib.Linear", "Nested", "Leaf"].map(String::from));
-        assert_eq!(dependencies(&targets, &modules)?, (expected, basis, all));
+        assert_eq!(dependencies(&targets, &modules, &mut None)?, (expected, basis, all));
         Ok(())
     }
 
@@ -2765,36 +2834,46 @@ pub mod runtime {
     fn dependency_scan_preserves_first_error_and_only_true_adds_backend_plan() -> Result<()> {
         let mut targets: Rows = serde_json::from_value(json!({"A":{"deps":false},"Z":{"deps":null}}))?;
         let mut modules = Rows::new();
+        let mut diagnostic = None;
         assert!(
-            dependencies(&targets, &modules)
+            dependencies(&targets, &modules, &mut diagnostic)
                 .unwrap_err()
                 .is::<serde_json::Error>()
         );
+        assert_eq!(diagnostic, None);
         targets.insert("A".into(), json!({"deps":["missing"]}));
         assert_eq!(
-            dependencies(&targets, &modules).unwrap_err().to_string(),
+            dependencies(&targets, &modules, &mut diagnostic).unwrap_err().to_string(),
             "missing compiler module"
         );
+        assert_eq!(diagnostic, None);
         modules.insert("A".into(), json!({}));
         assert_eq!(
-            dependencies(&targets, &modules).unwrap_err().to_string(),
+            dependencies(&targets, &modules, &mut diagnostic).unwrap_err().to_string(),
             "unknown compiler dependency"
         );
+        assert_eq!(diagnostic, Some(GraphDiagnostic::MissingEdge {
+            importer: "A".into(), dependency: "missing".into(),
+        }));
         targets.remove("Z");
         targets.insert("A".into(), json!({"deps":[]}));
         for flag in [json!(false), json!(null), json!("true"), json!(1)] {
             modules.insert("A".into(), json!({"conditional_backends":flag}));
-            assert!(dependencies(&targets, &modules)?.0["A"].is_empty());
+            assert!(dependencies(&targets, &modules, &mut None)?.0["A"].is_empty());
         }
         modules.insert("A".into(), json!({"conditional_backends":true}));
+        diagnostic = None;
         assert_eq!(
-            dependencies(&targets, &modules).unwrap_err().to_string(),
+            dependencies(&targets, &modules, &mut diagnostic).unwrap_err().to_string(),
             "unknown compiler dependency"
         );
+        assert_eq!(diagnostic, Some(GraphDiagnostic::MissingEdge {
+            importer: "A".into(), dependency: "OmegaBuild.Plan".into(),
+        }));
         targets.insert("OmegaBuild.Plan".into(), json!({"deps":[]}));
         modules.insert("OmegaBuild.Plan".into(), json!({}));
         assert_eq!(
-            dependencies(&targets, &modules)?.0["A"],
+            dependencies(&targets, &modules, &mut None)?.0["A"],
             Names::from(["OmegaBuild.Plan".to_owned()])
         );
         Ok(())
@@ -3523,6 +3602,7 @@ pub mod runtime {
             &Owners::new(),
             &graph,
             Names::from(["A".to_string()]),
+            &mut None,
         )?;
         assert_eq!(cold, Names::from(["A", "B", "C"].map(String::from)));
         assert_eq!(
@@ -3552,6 +3632,7 @@ pub mod runtime {
                 &Owners::new(),
                 graph,
                 Names::from(["A".to_string()]),
+                &mut None,
             )
             .err()
             .unwrap()
@@ -3692,10 +3773,15 @@ pub mod runtime {
         let targets: Rows = serde_json::from_value(json!({"A":{"key":"old","deps":[]}}))?;
         let modules = Rows::from([("A".to_string(), json!({}))]);
         let graph: Graph = serde_json::from_value(json!({"A":[]}))?;
-        let run = |io: &mut FakeCatalogs| select_archives(&plan, &base, &modules, &targets, &graph, io);
-        assert_eq!(run(&mut io).err().unwrap().to_string(), "confirm");
+        let run = |graph: &Graph, io: &mut FakeCatalogs, diagnostic: &mut Option<GraphDiagnostic>| {
+            select_archives(&plan, &base, &modules, &targets, graph, io, diagnostic)
+        };
+        let mut diagnostic = None;
+        assert_eq!(run(&graph, &mut io, &mut diagnostic).err().unwrap().to_string(), "confirm");
+        assert_eq!(diagnostic, None);
         io.fail = None;
-        let chosen = run(&mut io)?;
+        let chosen = run(&graph, &mut io, &mut diagnostic)?;
+        assert_eq!(diagnostic, None);
         assert_eq!(json!(chosen.owners), json!({"A":"v/a"}));
         assert_eq!(json!(chosen.rows), json!({"v/a":base["shards"]["g"]}));
         assert!(chosen.cold.is_empty());

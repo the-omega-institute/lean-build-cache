@@ -114,6 +114,7 @@ fn known_package(root: bool, name: Option<&str>, package: &str) -> bool {
 }
 
 pub mod runtime {
+    use crate::compiler_schedule::runtime::GraphDiagnostic;
     use super::*;
     #[cfg(not(verus_keep_ghost))]
     use crate::module_settings::{project_compiler, rows};
@@ -1559,6 +1560,7 @@ pub mod runtime {
             ensures final(ready).deep_view()==old(ready).deep_view().insert(key@);
         fn link<'a>(links:&mut Reverse<'a>,key:&'a str,child:&'a str)
             ensures final(links).deep_view()==old(links).deep_view().insert(key@,children(old(links).deep_view(),key@).push(child@));
+        fn own_name(name:&str)->(r:String) ensures r@==name@;
     }
 
     // A dependency can appear more than once in the same header. Match
@@ -1704,6 +1706,35 @@ pub mod runtime {
         prepare::<G>(graph.imports(),graph.sorted(),(Map::empty(),Map::empty(),Set::empty()))
     }
 
+    spec fn first_absent(g:Imports,deps:Seq<Name>)->Option<Name>
+        decreases deps.len()
+    {
+        if deps.len()==0 {None}
+        else if !g.contains_key(deps[0]) {Some(deps[0])}
+        else {first_absent(g,deps.drop_first())}
+    }
+
+    spec fn first_missing(g:Imports,rows:GraphRows)->Option<(Name,Name)>
+        decreases rows.len()
+    {
+        if rows.len()==0 {None}
+        else {
+            match first_absent(g,rows[0].1.deep_view()) {
+                Some(dep)=>Some((rows[0].0@,dep)),
+                None=>first_missing(g,rows.drop_first()),
+            }
+        }
+    }
+
+    spec fn matches_missing(issue:&Option<GraphDiagnostic>,edge:Option<(Name,Name)>)->bool {
+        match (issue,edge) {
+            (Some(GraphDiagnostic::MissingEdge { importer,dependency }),Some((i,d)))=>
+                importer@==i && dependency@==d,
+            (None,None)=>true,
+            _=>false,
+        }
+    }
+
     proof fn checked_deps<G:OrderGraph>(g:Imports,k:Name,deps:Seq<Name>,links:Imports)
         requires incoming::<G>(g,k,deps,links).is_ok(),
         ensures deps.to_set().subset_of(g.dom()),
@@ -1745,6 +1776,7 @@ pub mod runtime {
         fn count<'a>(counts: &mut Counts<'a>, key: &'a str, value: usize);
         fn enqueue<'a>(ready: &mut Ready<'a>, key: &'a str);
         fn link<'a>(links: &mut Reverse<'a>, key: &'a str, child: &'a str);
+        fn own_name(name: &str) -> String;
     }
     #[cfg(not(verus_keep_ghost))]
     impl OrderGraph for BTreeMap<String, Vec<String>> {
@@ -1773,17 +1805,27 @@ pub mod runtime {
         fn link<'a>(links: &mut Reverse<'a>, key: &'a str, child: &'a str) {
             links.entry(key).or_default().push(child);
         }
+        // verus-boundary b77e2073825cac33695adaa8828b99e847959ee2c849a17b0f695ecc5b96d48e Own the supplied diagnostic name with the same UTF-8 bytes.
+        fn own_name(name: &str) -> String {
+            name.to_owned()
+        }
     }
 
-    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-        incoming::<G>(g.imports(),child@,deps.deep_view(),old(links).deep_view())==
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires old(diagnostic).is_none(),
+        ensures incoming::<G>(g.imports(),child@,deps.deep_view(),old(links).deep_view())==
             match out{Ok(())=>Ok(final(links).deep_view()),Err(e)=>Err(e)},
+        out.is_ok()==first_absent(g.imports(),deps.deep_view()).is_none(),
+        matches_missing(final(diagnostic),match first_absent(g.imports(),deps.deep_view()) {
+            Some(d)=>Some((child@,d)),None=>None,
+        }),
     ))]
     fn link_imports<'a, G: OrderGraph>(
         g: &G,
         child: &'a str,
         deps: &'a Vec<String>,
         links: &mut Reverse<'a>,
+        diagnostic: &mut Option<GraphDiagnostic>,
     ) -> Derived<G, ()> {
         let mut i = 0;
         #[cfg(verus_keep_ghost)]
@@ -1791,6 +1833,8 @@ pub mod runtime {
         #[cfg_attr(verus_keep_ghost,verus_spec(
             invariant i<=deps.len(),incoming::<G>(g.imports(),child@,deps.deep_view().skip(i as int),links.deep_view())
                 ==incoming::<G>(g.imports(),child@,deps.deep_view(),old(links).deep_view()),
+                first_absent(g.imports(),deps.deep_view().skip(i as int))==first_absent(g.imports(),deps.deep_view()),
+                diagnostic.is_none(),
             decreases deps.len()-i,
         ))]
         while i < deps.len() {
@@ -1801,7 +1845,12 @@ pub mod runtime {
                 assert(deps.deep_view().skip(i as int).drop_first()==deps.deep_view().skip(i+1));
             }
             if !g.contains(dep) {
-                return Err(G::missing(dep));
+                let error = G::missing(dep);
+                *diagnostic = Some(GraphDiagnostic::MissingEdge {
+                    importer: G::own_name(child),
+                    dependency: G::own_name(dep.as_str()),
+                });
+                return Err(error);
             }
             G::link(links, dep.as_str(), child);
             i += 1;
@@ -1809,12 +1858,18 @@ pub mod runtime {
         Ok(())
     }
 
-    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-        initialized(graph)==match out{Err(e)=>Err(e),Ok((p,r,q))=>Ok((p.deep_view(),r.deep_view(),q.deep_view()))},
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires old(diagnostic).is_none(),
+        ensures initialized(graph)==match out{Err(e)=>Err(e),Ok((p,r,q))=>Ok((p.deep_view(),r.deep_view(),q.deep_view()))},
         out.is_ok()==>all_known(graph.imports()),
         out matches Ok((p,r,q)) ==> indexing(graph.imports(),Seq::empty(),(p.deep_view(),r.deep_view(),q.deep_view())),
+        out.is_ok()==first_missing(graph.imports(),graph.sorted()).is_none(),
+        matches_missing(final(diagnostic),first_missing(graph.imports(),graph.sorted())),
     ))]
-    fn index_imports<G: OrderGraph>(graph: &G) -> Derived<G, Indexed<'_>> {
+    fn index_imports<'a, G: OrderGraph>(
+        graph: &'a G,
+        diagnostic: &mut Option<GraphDiagnostic>,
+    ) -> Derived<G, Indexed<'a>> {
         let mut pending = Counts::new();
         let mut reverse = Reverse::new();
         let mut ready = Ready::new();
@@ -1831,9 +1886,13 @@ pub mod runtime {
             invariant prepare::<G>(graph.imports(),G::rest(&it),(pending.deep_view(),reverse.deep_view(),ready.deep_view()))==initialized(graph),
                 row_names(graph.sorted()).to_set()==graph.imports().dom(),row_names(graph.sorted()).no_duplicates(),
                 forall|i:int| 0<=i<graph.sorted().len() ==> graph.imports()[(#[trigger] graph.sorted()[i]).0@]==graph.sorted()[i].1.deep_view(),
+                first_missing(graph.imports(),G::rest(&it))==first_missing(graph.imports(),graph.sorted()),
+                diagnostic.is_none(),
             decreases G::rest(&it).len(),
         ))]
         loop {
+            #[cfg(verus_keep_ghost)]
+            let rows: Ghost<GraphRows<'a>> = verus_exec_expr!(Ghost(G::rest(&it)));
             let Some((name, deps)) = G::next(&mut it) else {
                 #[cfg(verus_keep_ghost)]
                 proof! {
@@ -1859,7 +1918,16 @@ pub mod runtime {
             if deps.is_empty() {
                 G::enqueue(&mut ready, name.as_str());
             }
-            link_imports(graph, name.as_str(), deps, &mut reverse)?;
+            let linked = link_imports(graph, name.as_str(), deps, &mut reverse, diagnostic);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(first_missing(graph.imports(),rows@)==
+                    match first_absent(graph.imports(),deps.deep_view()) {
+                        Some(d)=>Some((name@,d)),
+                        None=>first_missing(graph.imports(),G::rest(&it)),
+                    });
+            }
+            linked?;
         }
     }
     #[cfg(verus_keep_ghost)]
@@ -1890,6 +1958,12 @@ pub mod runtime {
                 Some(n)=>old(d).deep_view().contains_key(name@) && *n==old(d).deep_view()[name@] &&
                     final(d).deep_view()==old(d).deep_view().insert(name@,*final(n)),
             };
+        fn lookup_count(d:&Counts<'_>,name:&str)->(r:Option<usize>)
+            ensures r.is_some()==d.deep_view().contains_key(name@),
+                r.is_some() ==> r.unwrap()==d.deep_view()[name@];
+        fn import_row<'a>(&'a self,name:&str)->(r:&'a Vec<String>)
+            requires self.imports().contains_key(name@),
+            ensures r.deep_view()==self.imports()[name@];
     }
 
     type Queue=(Degrees,Set<Name>);
@@ -2010,17 +2084,18 @@ pub mod runtime {
         });
     }
 
-    spec fn drained<G:ReadyGraph>(links:Imports,expected:nat,d:Degrees,q:Set<Name>,order:Seq<Name>)->Derived<G,Seq<Name>>
+    // The second component identifies the original exhausted-queue cycle branch.
+    spec fn drained<G:ReadyGraph>(links:Imports,expected:nat,d:Degrees,q:Set<Name>,order:Seq<Name>)->(Derived<G,Seq<Name>>,bool)
         decreases work(d,q)
         via drain_terminates::<G>
     {
         if q.len()==0 {
-            if order.len()==expected {Ok(order)} else {Err(G::message("cycle in compiler dependencies"@))}
+            if order.len()==expected {(Ok(order),false)} else {(Err(G::message("cycle in compiler dependencies"@)),true)}
         } else {
             let n=G::first(q);
-            if !q.contains(n){Err(G::message("missing node"@))}
+            if !q.contains(n){(Err(G::message("missing node"@)),false)}
             else {match forwarded::<G>(d,q.remove(n),children(links,n)){
-                Err(e)=>Err(e),
+                Err(e)=>(Err(e),false),
                 Ok((counts,ready))=>drained::<G>(links,expected,counts,ready,order.push(n)),
             }}
         }
@@ -2033,7 +2108,26 @@ pub mod runtime {
     pub(crate) closed spec fn derived<G:ReadyGraph>(graph:&G)->Derived<G,Seq<Name>>{
         match initialized(graph){
             Err(e)=>Err(e),
-            Ok((d,links,q))=>drained::<G>(links,graph.imports().dom().len(),d,q,Seq::empty()),
+            Ok((d,links,q))=>drained::<G>(links,graph.imports().dom().len(),d,q,Seq::empty()).0,
+        }
+    }
+    spec fn order_cycles<G:ReadyGraph>(graph:&G)->bool {
+        match initialized(graph) {
+            Err(_)=>false,
+            Ok((d,links,q))=>drained::<G>(links,graph.imports().dom().len(),d,q,Seq::empty()).1,
+        }
+    }
+    spec fn order_issue<G:ReadyGraph>(graph:&G,issue:&Option<GraphDiagnostic>)->bool {
+        match initialized(graph) {
+            Err(_)=>matches_missing(issue,first_missing(graph.imports(),graph.sorted())),
+            Ok(_)=>{
+                if order_cycles(graph) {
+                    match issue {
+                        Some(GraphDiagnostic::Cycle { path })=>closed_path(graph.imports(),path.deep_view()),
+                        _=>false,
+                    }
+                } else {issue.is_none()}
+            },
         }
     }
     }
@@ -2044,6 +2138,8 @@ pub mod runtime {
         fn pop<'a>(q: &mut Ready<'a>) -> Option<&'a str>;
         fn successors<'a, 'b>(rev: &'b Reverse<'a>, name: &str) -> &'b [&'a str];
         fn counter<'a, 'b>(d: &'b mut Counts<'a>, name: &str) -> Option<&'b mut usize>;
+        fn lookup_count(d: &Counts<'_>, name: &str) -> Option<usize>;
+        fn import_row<'a>(&'a self, name: &str) -> &'a Vec<String>;
     }
     #[cfg(not(verus_keep_ghost))]
     impl ReadyGraph for BTreeMap<String, Vec<String>> {
@@ -2066,6 +2162,303 @@ pub mod runtime {
         // verus-boundary ab93725c59cb222aa979336f52725b5d3b142f3c2c08c90ae0601fc6a7fd6294 Borrow the mutable usize stored for this name using the standard BTreeMap string lookup.
         fn counter<'a, 'b>(d: &'b mut Counts<'a>, name: &str) -> Option<&'b mut usize> {
             d.get_mut(name)
+        }
+        // verus-boundary 62934e851ebefc44af1d661390c6b98433f89c693f236d8ad15394e5bacfada5 Read a borrowed-name entry of the native BTreeMap without modifying it.
+        fn lookup_count(d: &Counts<'_>, name: &str) -> Option<usize> {
+            d.get(name).copied()
+        }
+        // verus-boundary a0decbc95948a425504ce05c503f28e99e464737e01c1afae162a907cfdf5a4c Borrow the native row for a name already proved to exist.
+        fn import_row<'a>(&'a self, name: &str) -> &'a Vec<String> {
+            &self[name]
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn walk_edges(g:Imports,xs:Seq<Name>)->bool {
+        forall|i:int| 0<=i && i+1<xs.len() ==>
+            g.contains_key(#[trigger] xs[i]) && g[xs[i]].to_set().contains(xs[i+1])
+    }
+
+    spec fn closed_path(g:Imports,xs:Seq<Name>)->bool {
+        &&& xs.len()>=2
+        &&& xs[0]==xs.last()
+        &&& xs.drop_last().no_duplicates()
+        &&& walk_edges(g,xs)
+    }
+
+    spec fn has_blocked_dep(d:Degrees,xs:Seq<Name>)->bool {
+        exists|i:int| 0<=i<xs.len() && blocked(d).contains(#[trigger] xs[i])
+    }
+
+    spec fn residual(g:Imports,d:Degrees)->bool {
+        &&& d.dom()==g.dom()
+        &&& forall|n:Name| #[trigger] blocked(d).contains(n) ==> has_blocked_dep(d,g[n])
+    }
+
+    proof fn still_waiting(xs:Seq<Name>,done:Set<Name>)
+        ensures waiting(xs,done)>0 ==> exists|i:int| 0<=i<xs.len() && !done.contains(#[trigger] xs[i]),
+        decreases xs.len(),
+    {
+        if waiting(xs,done)>0 {
+            assert(xs.len()>0);
+            if done.contains(xs[0]) {
+                let rest=xs.drop_first();
+                still_waiting(rest,done);
+                let i=choose|i:int| 0<=i<rest.len() && !done.contains(#[trigger] rest[i]);
+                assert(xs[i+1]==rest[i]);
+                assert(0<=i+1<xs.len() && !done.contains(xs[i+1]));
+            } else {
+                assert(!done.contains(xs[0]));
+            }
+        }
+    }
+
+    proof fn residual_after_drain(g:Imports,d:Degrees,q:Set<Name>,order:Seq<Name>)
+        requires all_known(g),progress(g,d,q,order),q.len()==0,
+            order.len()!=g.dom().len(),
+        ensures residual(g,d),!blocked(d).is_empty(),
+    {
+        let done=order.to_set();
+        assert(q.is_empty());
+        assert forall|n:Name| #[trigger] d.contains_key(n) implies
+            blocked(d).contains(n)==!done.contains(n) by {
+            if d[n]==0 && !done.contains(n) { assert(q.contains(n)); }
+        }
+        order.unique_seq_to_set();
+        if blocked(d).is_empty() {
+            vstd::assert_sets_equal!(done,g.dom());
+        }
+        assert forall|n:Name| #[trigger] blocked(d).contains(n) implies has_blocked_dep(d,g[n]) by {
+            let xs=g[n];
+            assert(waiting(xs,done)>0);
+            still_waiting(xs,done);
+            let i=choose|i:int| 0<=i<xs.len() && !done.contains(#[trigger] xs[i]);
+            assert(xs.to_set().contains(xs[i]));
+            assert(g.contains_key(xs[i]));
+            assert(blocked(d).contains(xs[i]));
+        }
+    }
+
+    proof fn close_walk(g:Imports,xs:Seq<Name>,last:Name,start:int,owned:Seq<Name>)
+        requires
+            0<=start<xs.len(),xs[start]==last,xs.no_duplicates(),
+            walk_edges(g,xs.push(last)),owned==xs.skip(start).push(last),
+        ensures closed_path(g,owned),
+    {
+        let full=xs.push(last);
+        vstd::assert_seqs_equal!(owned,full.skip(start));
+        assert(owned.len()>=2);
+        assert(owned[0]==xs[start]);
+        assert(owned.last()==last);
+        vstd::assert_seqs_equal!(owned.drop_last(),xs.skip(start));
+        assert(owned.drop_last().no_duplicates()) by {
+            let body=owned.drop_last();
+            assert forall|i:int,j:int| 0<=i<body.len() && 0<=j<body.len() && i!=j implies body[i]!=body[j] by {
+                assert(body[i]==owned[i] && body[j]==owned[j]);
+                assert(owned[i]==xs[start+i]);
+                assert(owned[j]==xs[start+j]);
+            }
+        }
+        assert(walk_edges(g,owned)) by {
+            assert forall|i:int| 0<=i && i+1<owned.len() implies
+                g.contains_key(#[trigger] owned[i]) && g[owned[i]].to_set().contains(owned[i+1]) by {
+                assert(full[start+i]==owned[i]);
+                assert(full[start+i+1]==owned[i+1]);
+            }
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==blocked(d.deep_view()).contains(name@)))]
+    fn is_blocked<G: ReadyGraph>(d: &Counts<'_>, name: &str) -> bool {
+        match G::lookup_count(d, name) {
+            Some(count) => count > 0,
+            None => false,
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires d.deep_view().dom()==graph.imports().dom(),!blocked(d.deep_view()).is_empty(),
+        ensures out.is_some(),blocked(d.deep_view()).contains(out.unwrap()@),
+    ))]
+    fn first_blocked<'a, G: ReadyGraph>(graph: &'a G, d: &Counts<'_>) -> Option<&'a str> {
+        let mut it = graph.rows();
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant !row_names(G::rest(&it)).to_set().intersect(blocked(d.deep_view())).is_empty(),
+            decreases G::rest(&it).len(),
+        ))]
+        loop {
+            #[cfg(verus_keep_ghost)]
+            let rows: Ghost<GraphRows<'a>> = verus_exec_expr!(Ghost(G::rest(&it)));
+            let Some((key, _)) = G::next(&mut it) else {
+                #[cfg(verus_keep_ghost)]
+                proof! {assert(row_names(rows@).len()==0);}
+                return None;
+            };
+            let name = key.as_str();
+            if is_blocked::<G>(d, name) {
+                return Some(name);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let before=row_names(rows@);
+                let after=row_names(G::rest(&it));
+                assert(before[0]==name@);
+                assert(after==before.drop_first());
+                let node=before.to_set().intersect(blocked(d.deep_view())).choose();
+                let i=choose|i:int| 0<=i<before.len() && before[i]==node;
+                assert(i>0);
+                assert(after[i-1]==node);
+                assert(after.to_set().intersect(blocked(d.deep_view())).contains(node));
+            }
+        }
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires has_blocked_dep(d.deep_view(),deps.deep_view()),
+        ensures out.is_some(),blocked(d.deep_view()).contains(out.unwrap()@),
+            deps.deep_view().to_set().contains(out.unwrap()@),
+    ))]
+    fn first_blocked_dep<'a, G: ReadyGraph>(deps: &'a Vec<String>, d: &Counts<'_>) -> Option<&'a str> {
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant i<=deps.len(),forall|j:int| 0<=j<i ==> !blocked(d.deep_view()).contains(#[trigger] deps.deep_view()[j]),
+                has_blocked_dep(d.deep_view(),deps.deep_view()),
+            decreases deps.len()-i,
+        ))]
+        while i < deps.len() {
+            let name = deps[i].as_str();
+            if is_blocked::<G>(d, name) {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let xs=deps.deep_view();
+                    assert(xs[i as int]==name@);
+                    assert(xs.contains(name@));
+                    assert(xs.to_set().contains(name@));
+                }
+                return Some(name);
+            }
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let xs=deps.deep_view();
+            let j=choose|j:int| 0<=j<xs.len() && blocked(d.deep_view()).contains(#[trigger] xs[j]);
+            assert(j<i);
+        }
+        None
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires start<walk.len(),
+        ensures out.deep_view()==walk.deep_view().skip(start as int).push(last@),
+    ))]
+    fn own_cycle_suffix<G: ReadyGraph>(walk: &Vec<&str>, start: usize, last: &str) -> Vec<String> {
+        let mut path = Vec::new();
+        let mut i = start;
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant start<=i<=walk.len(),path.deep_view()==walk.deep_view().subrange(start as int,i as int),
+            decreases walk.len()-i,
+        ))]
+        while i < walk.len() {
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(path.deep_view()));
+            path.push(G::own_name(walk[i]));
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                vstd::assert_seqs_equal!(path.deep_view(),before@.push(walk.deep_view()[i as int]));
+                vstd::assert_seqs_equal!(path.deep_view(),walk.deep_view().subrange(start as int,i+1));
+            }
+            i += 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        let suffix: Ghost<Seq<Name>> = verus_exec_expr!(Ghost(path.deep_view()));
+        path.push(G::own_name(last));
+        #[cfg(verus_keep_ghost)]
+        proof! {vstd::assert_seqs_equal!(path.deep_view(),suffix@.push(last@));}
+        path
+    }
+
+    // An exhausted Kahn queue leaves each blocked vertex with a blocked import.
+    // A repeated name identifies the cycle suffix, even if the walk began off it.
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires residual(graph.imports(),d.deep_view()),!blocked(d.deep_view()).is_empty(),
+        ensures closed_path(graph.imports(),out.deep_view()),
+    ))]
+    fn cycle_path<G: ReadyGraph>(graph: &G, d: &Counts<'_>) -> Vec<String> {
+        let mut name = first_blocked(graph, d).unwrap();
+        let mut positions = Counts::new();
+        let mut walk = Vec::new();
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            vstd::std_specs::btree::lemma_btree_map_deepview_dom(positions);
+            vstd::assert_maps_equal!(positions.deep_view(),Degrees::empty());
+            assert(walk.deep_view()==Seq::<Name>::empty());
+            vstd::assert_sets_equal!(walk.deep_view().to_set(),Set::<Name>::empty());
+        }
+        #[cfg_attr(verus_keep_ghost,verus_spec(
+            invariant residual(graph.imports(),d.deep_view()),
+                blocked(d.deep_view()).contains(name@),
+                positions.deep_view().dom()==walk.deep_view().to_set(),
+                positions.deep_view().dom().subset_of(blocked(d.deep_view())),
+                walk.deep_view().no_duplicates(),walk_edges(graph.imports(),walk.deep_view().push(name@)),
+                forall|i:int| 0<=i<walk.len() ==> positions.deep_view()[#[trigger] walk.deep_view()[i]]==i,
+            decreases blocked(d.deep_view()).difference(positions.deep_view().dom()).len(),
+        ))]
+        loop {
+            if let Some(start) = G::lookup_count(&positions, name) {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    let xs=walk.deep_view();
+                    assert(xs.to_set().contains(name@));
+                    let i=choose|i:int| 0<=i<xs.len() && xs[i]==name@;
+                    assert(i==start);
+                }
+                let path = own_cycle_suffix::<G>(&walk, start, name);
+                #[cfg(verus_keep_ghost)]
+                proof! {close_walk(graph.imports(),walk.deep_view(),name@,start as int,path.deep_view());}
+                return path;
+            }
+            let i = walk.len();
+            #[cfg(verus_keep_ghost)]
+            let before: Ghost<(Seq<Name>,Degrees)> = verus_exec_expr!(Ghost((walk.deep_view(),positions.deep_view())));
+            G::count(&mut positions, name, i);
+            walk.push(name);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(graph.imports().contains_key(name@));
+                assert(has_blocked_dep(d.deep_view(),graph.imports()[name@]));
+            }
+            let dep = first_blocked_dep::<G>(graph.import_row(name), d).unwrap();
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let xs=walk.deep_view();
+                let left=blocked(d.deep_view()).difference(before@.1.dom());
+                assert(!before@.0.to_set().contains(name@));
+                vstd::assert_seqs_equal!(xs,before@.0.push(name@));
+                before@.0.lemma_push_to_set_commute(name@);
+                assert(xs.no_duplicates());
+                assert forall|j:int| 0<=j<xs.len() implies positions.deep_view()[#[trigger] xs[j]]==j by {
+                    if j<i {assert(xs[j]==before@.0[j] && xs[j]!=name@);}
+                    else {assert(xs[j]==name@);}
+                }
+                vstd::assert_sets_equal!(blocked(d.deep_view()).difference(positions.deep_view().dom()),left.remove(name@));
+                assert(left.contains(name@));
+                let extended=xs.push(dep@);
+                assert(walk_edges(graph.imports(),extended)) by {
+                    assert forall|j:int| 0<=j && j+1<extended.len() implies
+                        graph.imports().contains_key(#[trigger] extended[j])
+                            && graph.imports()[extended[j]].to_set().contains(extended[j+1]) by {
+                        if j+1<xs.len() {
+                            assert(extended[j]==xs[j] && extended[j+1]==xs[j+1]);
+                        } else {
+                            assert(extended[j]==name@ && extended[j+1]==dep@);
+                        }
+                    }
+                }
+            }
+            name = dep;
         }
     }
 
@@ -2117,7 +2510,21 @@ pub mod runtime {
             && precedence(graph.imports(),xs.deep_view()) && xs.deep_view().to_set()==graph.imports().dom(),
     ))]
     pub(crate) fn dependency_order<G: ReadyGraph>(graph: &G) -> Derived<G, Vec<&str>> {
-        let (mut pending, reverse, mut ready) = index_imports(graph)?;
+        dependency_order_with_diagnostic(graph, &mut None)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires old(diagnostic).is_none(),
+        ensures derived(graph)==match out{Err(e)=>Err(e),Ok(xs)=>Ok(xs.deep_view())},
+        out matches Ok(xs) ==> all_known(graph.imports()) && xs@.len()==graph.imports().dom().len()
+            && precedence(graph.imports(),xs.deep_view()) && xs.deep_view().to_set()==graph.imports().dom(),
+        order_issue(graph,final(diagnostic)),out.is_ok() ==> final(diagnostic).is_none(),
+    ))]
+    fn dependency_order_with_diagnostic<'a, G: ReadyGraph>(
+        graph: &'a G,
+        diagnostic: &mut Option<GraphDiagnostic>,
+    ) -> Derived<G, Vec<&'a str>> {
+        let (mut pending, reverse, mut ready) = index_imports(graph, diagnostic)?;
         let mut order = Vec::with_capacity(graph.size());
         #[cfg(verus_keep_ghost)]
         proof! {assert(order.deep_view()==Seq::<Name>::empty());
@@ -2125,7 +2532,9 @@ pub mod runtime {
         #[cfg_attr(verus_keep_ghost,verus_spec(
             invariant all_known(graph.imports()),progress(graph.imports(),pending.deep_view(),ready.deep_view(),order.deep_view()),
                 reverse_counts(graph.imports(),graph.imports().dom(),reverse.deep_view()),
-                drained::<G>(reverse.deep_view(),graph.imports().dom().len(),pending.deep_view(),ready.deep_view(),order.deep_view())==derived(graph),
+                initialized(graph).is_ok(),diagnostic.is_none(),
+                drained::<G>(reverse.deep_view(),graph.imports().dom().len(),pending.deep_view(),ready.deep_view(),order.deep_view())
+                    ==(derived(graph),order_cycles(graph)),
             decreases work(pending.deep_view(),ready.deep_view()),
         ))]
         loop {
@@ -2134,7 +2543,15 @@ pub mod runtime {
                 verus_exec_expr!(Ghost((pending.deep_view(), ready.deep_view())));
             let Some(name) = G::pop(&mut ready) else {
                 if !closed(graph.size(), order.len()) {
-                    return Err(G::error("cycle in compiler dependencies"));
+                    let error = G::error("cycle in compiler dependencies");
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        residual_after_drain(graph.imports(),pending.deep_view(),ready.deep_view(),order.deep_view());
+                    }
+                    *diagnostic = Some(GraphDiagnostic::Cycle {
+                        path: cycle_path(graph, &pending),
+                    });
+                    return Err(error);
                 }
                 #[cfg(verus_keep_ghost)]
                 proof! {
@@ -5371,6 +5788,14 @@ pub mod runtime {
         keyed_targets(&[], true, &mut KeyReader(None))
     }
 
+    #[cfg(not(verus_keep_ghost))]
+    // verus-boundary a30b1d6290df53c6e90647233736f1231bbf44768a09412ee759235878a10f88 Pass the original native checkout inputs and the caller's diagnostic slot to the verified key path.
+    pub(crate) fn checkout_targets_with_diagnostic(
+        diagnostic: &mut Option<GraphDiagnostic>,
+    ) -> Result<(Value, std::path::PathBuf)> {
+        keyed_targets_with_diagnostic(&[], true, &mut KeyReader(None), diagnostic)
+    }
+
     #[cfg(verus_keep_ghost)]
     verus! {
     spec fn keyed_prefix<V:KeyData,S:KeySource<V>>(env:&Env,data:&V,dir:&S::Path,graph:Imports,headers:Imports,
@@ -5455,13 +5880,23 @@ pub mod runtime {
             order, prefix, log, data.with_keys(*env, table)));
     }
 
-    spec fn keyed<V:KeyData,S:KeySource<V>>(args:Seq<S::Arg>,planning:bool,prefix:Reads<V,S>,log:Reads<V,S>,out:KeyResult<V,(V,S::Path)>)->bool{
-        (out matches Err(e) && log==prefix.push(SourceStep::Environment(Err(e))))
+    spec fn graph_issue<V:KeyData>(data:&V,diagnostic:&Option<GraphDiagnostic>)->bool {
+        match (data.at("graph"@).decoded(),data.at("external"@).decoded()) {
+            (Ok(graph),Ok(_))=>order_issue(&graph,diagnostic),
+            _=>diagnostic.is_none(),
+        }
+    }
+    spec fn keyed<V:KeyData,S:KeySource<V>>(args:Seq<S::Arg>,planning:bool,prefix:Reads<V,S>,log:Reads<V,S>,
+        out:KeyResult<V,(V,S::Path)>,diagnostic:Option<&Option<GraphDiagnostic>>)->bool
+    {
+        let no_issue=match diagnostic {Some(slot)=>slot.is_none(),None=>true};
+        (out matches Err(e) && log==prefix.push(SourceStep::Environment(Err(e))) && no_issue)
         || exists|env:Env|{
             let seen=#[trigger] prefix.push(SourceStep::Environment(Ok(env)));
-            (out matches Err(e) && log==seen.push(SourceStep::Graph(args,planning,Err(e))))
+            (out matches Err(e) && log==seen.push(SourceStep::Graph(args,planning,Err(e))) && no_issue)
             || exists|data:V,dir:S::Path| graph_keys::<V,S>(&env,&data,&dir,
                 #[trigger] seen.push(SourceStep::Graph(args,planning,Ok((data,dir)))),log,out)
+                && match diagnostic {Some(slot)=>graph_issue(&data,slot),None=>true}
         }
     }
     }
@@ -5525,18 +5960,21 @@ pub mod runtime {
         Ok(targets)
     }
 
-    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-        graph_keys::<V,S>(env,&data,&dir,old(io).log(),final(io).log(),out),
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>
+        requires old(diagnostic).is_none(),
+        ensures graph_keys::<V,S>(env,&data,&dir,old(io).log(),final(io).log(),out),
+        graph_issue(&data,final(diagnostic)),out.is_ok() ==> final(diagnostic).is_none(),
     ))]
     fn graph_targets<V: KeyData, S: KeySource<V>>(
         env: &Env,
         data: V,
         dir: S::Path,
         io: &mut S,
+        diagnostic: &mut Option<GraphDiagnostic>,
     ) -> KeyResult<V, (V, S::Path)> {
         let graph = data.field("graph").decode()?;
         let headers = data.field("external").decode()?;
-        let names = dependency_order(&graph)?;
+        let names = dependency_order_with_diagnostic(&graph, diagnostic)?;
         let targets = build_keys(env, &data, &dir, &graph, &headers, &names, io)?;
         #[cfg(verus_keep_ghost)]
         proof! {
@@ -5547,16 +5985,31 @@ pub mod runtime {
     }
 
     #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-        keyed::<V,S>(args@,planning,old(io).log(),final(io).log(),out),
+        keyed::<V,S>(args@,planning,old(io).log(),final(io).log(),out,None),
     ))]
     fn keyed_targets<V: KeyData, S: KeySource<V>>(
         args: &[S::Arg],
         planning: bool,
         io: &mut S,
     ) -> KeyResult<V, (V, S::Path)> {
+        let mut diagnostic = None;
+        keyed_targets_with_diagnostic(args, planning, io, &mut diagnostic)
+    }
+
+    #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+        keyed::<V,S>(args@,planning,old(io).log(),final(io).log(),out,Some(final(diagnostic))),
+        out.is_ok() ==> final(diagnostic).is_none(),
+    ))]
+    fn keyed_targets_with_diagnostic<V: KeyData, S: KeySource<V>>(
+        args: &[S::Arg],
+        planning: bool,
+        io: &mut S,
+        diagnostic: &mut Option<GraphDiagnostic>,
+    ) -> KeyResult<V, (V, S::Path)> {
+        *diagnostic = None;
         let env = io.environment()?;
         let (data, interface) = io.graph_for(args, planning)?;
-        graph_targets(&env, data, interface, io)
+        graph_targets(&env, data, interface, io, diagnostic)
     }
 
     #[cfg(test)]
@@ -5712,6 +6165,97 @@ pub mod runtime {
             "missing package"
         );
     }
+    #[cfg(test)]
+    #[test]
+    fn keyed_targets_records_first_missing_importer_and_dependency_before_cycle() {
+        let data = json!({
+            "graph": {"Loop":["Loop"], "Z":["MissingLaterRow"], "A":["Loop","z","a"]},
+            "external": {}
+        });
+        let mut io = Reader(vec![input_env(), Input::Graph(true, Ok(data))].into());
+        let mut diagnostic = None;
+        let error = keyed_targets_with_diagnostic(&[], true, &mut io, &mut diagnostic).unwrap_err();
+        assert_eq!(error.to_string(), "missing dependency: z");
+        assert!(matches!(
+            diagnostic,
+            Some(GraphDiagnostic::MissingEdge { importer, dependency })
+                if importer == "A" && dependency == "z"
+        ));
+        assert!(io.0.is_empty());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn keyed_targets_records_only_the_closed_import_cycle() {
+        for (graph, expected) in [
+            (
+                json!({"A":["Leaf","B"],"B":["Leaf","C"],"C":["D"],"D":["B"],"Leaf":[]}),
+                vec!["B", "C", "D", "B"],
+            ),
+            (json!({"Loop":["Loop"]}), vec!["Loop", "Loop"]),
+        ] {
+            let data = json!({"graph": graph, "external": {}});
+            let mut io = Reader(vec![input_env(), Input::Graph(true, Ok(data))].into());
+            let mut diagnostic = None;
+            let error =
+                keyed_targets_with_diagnostic(&[], true, &mut io, &mut diagnostic).unwrap_err();
+            assert_eq!(error.to_string(), "cycle in compiler dependencies");
+            let Some(GraphDiagnostic::Cycle { path }) = diagnostic else {
+                panic!("expected the closed import cycle");
+            };
+            assert_eq!(path, expected);
+            assert!(io.0.is_empty());
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn keyed_targets_clears_previous_graph_diagnostic_before_reading_inputs() {
+        let cyclic = json!({"graph":{"Loop":["Loop"]},"external":{}});
+        let empty = json!({"graph":{},"external":{}});
+        let mut diagnostic = None;
+        for (steps, error) in [
+            (vec![Input::Environment(Err("platform".into()))], "platform"),
+            (vec![input_env(), Input::Graph(true, Err("read graph".into()))], "read graph"),
+            (
+                vec![
+                    input_env(),
+                    Input::Graph(true, Ok(json!({"graph":{"A":["missing"]},"external":0}))),
+                ],
+                "invalid type: integer `0`, expected a map",
+            ),
+        ] {
+            let mut io = Reader(vec![input_env(), Input::Graph(true, Ok(cyclic.clone()))].into());
+            assert_eq!(
+                keyed_targets_with_diagnostic(&[], true, &mut io, &mut diagnostic)
+                    .unwrap_err()
+                    .to_string(),
+                "cycle in compiler dependencies"
+            );
+            assert!(matches!(
+                diagnostic.as_ref(),
+                Some(GraphDiagnostic::Cycle { .. })
+            ));
+            assert!(io.0.is_empty());
+
+            let mut io = Reader(steps.into());
+            assert_eq!(
+                keyed_targets_with_diagnostic(&[], true, &mut io, &mut diagnostic)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert!(diagnostic.is_none());
+            assert!(io.0.is_empty());
+        }
+        let mut io = Reader(vec![input_env(), Input::Graph(true, Ok(empty))].into());
+        let (out, dir) = keyed_targets_with_diagnostic(&[], true, &mut io, &mut diagnostic).unwrap();
+        assert_eq!(out["targets"], json!({}));
+        assert_eq!(dir, Path::new("interface"));
+        assert!(diagnostic.is_none());
+        assert!(io.0.is_empty());
+    }
+
     #[cfg(test)]
     #[test]
     fn keyed_targets_preserve_package_projection_header_and_file_error_order() {

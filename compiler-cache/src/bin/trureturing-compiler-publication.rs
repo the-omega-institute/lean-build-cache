@@ -3168,6 +3168,374 @@ fn approval_exit(requested: &[u8], observed: &[u8]) -> u8 {
     if policy::approved_producer(requested, observed) { 0 } else { 1 }
 }
 
+mod graph_summary {
+    #[cfg(verus_keep_ghost)]
+    use super::*;
+    use crate::compiler_schedule::runtime::GraphDiagnostic;
+    use std::result::Result;
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    spec fn plain_byte(b: u8) -> bool {
+        (b'0' <= b <= b'9') || (b'A' <= b <= b'Z') || (b'a' <= b <= b'z')
+            || b == b'.' || b == b'_' || b == b'-'
+    }
+
+    spec fn hex_character(n: u8) -> char {
+        (if n < 10 { (b'0' + n) as u8 } else { (55 + n) as u8 }) as char
+    }
+
+    spec fn literal_bytes(bytes: Seq<u8>, n: nat) -> Seq<char>
+        decreases n,
+    {
+        if n == 0 { Seq::empty() } else {
+            let before = literal_bytes(bytes, (n - 1) as nat);
+            let b = bytes[n - 1];
+            if plain_byte(b) { before.push(b as char) }
+            else { before + ("\\x"@).push(hex_character(b / 16)).push(hex_character(b % 16)) }
+        }
+    }
+
+    spec fn quoted(bytes: Seq<u8>) -> Seq<char> {
+        "\""@ + literal_bytes(bytes, bytes.len()) + "\""@
+    }
+
+    spec fn path_text(path: Seq<String>, n: nat) -> Seq<char>
+        decreases n,
+    {
+        if n == 0 { Seq::empty() } else {
+            path_text(path, (n - 1) as nat)
+                + (if n == 1 { Seq::empty() } else { " -> "@ })
+                + quoted(vstd::utf8::encode_utf8(path[n - 1]@))
+        }
+    }
+
+    spec fn summary_text(diagnostic: &GraphDiagnostic) -> Seq<char> {
+        match diagnostic {
+            GraphDiagnostic::MissingEdge { importer, dependency } =>
+                "\n\n    Compiler graph: missing dependency "@
+                    + quoted(vstd::utf8::encode_utf8(importer@)) + " -> "@
+                    + quoted(vstd::utf8::encode_utf8(dependency@)) + "\n"@,
+            GraphDiagnostic::Cycle { path } =>
+                "\n\n    Compiler graph: cycle "@ + path_text(path@, path@.len()) + "\n"@,
+        }
+    }
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => requires n < 16, ensures out == hex_character(n)))]
+    fn hex(n: u8) -> char {
+        (if n < 10 { b'0' + n } else { 55 + n }) as char
+    }
+
+    // Escape the original UTF-8 bytes losslessly. Node data never supplies
+    // a raw quote, newline, Markdown delimiter, or HTML character.
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        ensures final(text)@ == old(text)@ + quoted(name.spec_bytes()),
+    ))]
+    fn push_node(text: &mut String, name: &str) {
+        text.push_str("\"");
+        let bytes = name.as_bytes();
+        let mut i = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant i <= bytes.len(),
+                bytes@ == name.spec_bytes(),
+                text@ == old(text)@ + "\""@ + literal_bytes(bytes@, i as nat),
+            decreases bytes.len() - i,
+        ))]
+        while i < bytes.len() {
+            let b = bytes[i];
+            match b {
+                b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'.' | b'_' | b'-' => text.push(b as char),
+                _ => {
+                    text.push_str("\\x");
+                    text.push(hex(b / 16));
+                    text.push(hex(b % 16));
+                }
+            }
+            i += 1;
+        }
+        text.push_str("\"");
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures out@ == summary_text(diagnostic)))]
+    fn render(diagnostic: &GraphDiagnostic) -> String {
+        let mut text = String::new();
+        match diagnostic {
+            GraphDiagnostic::MissingEdge { importer, dependency } => {
+                text.push_str("\n\n    Compiler graph: missing dependency ");
+                push_node(&mut text, importer.as_str());
+                text.push_str(" -> ");
+                push_node(&mut text, dependency.as_str());
+            }
+            GraphDiagnostic::Cycle { path } => {
+                text.push_str("\n\n    Compiler graph: cycle ");
+                let mut i = 0;
+                #[cfg_attr(verus_keep_ghost, verus_spec(
+                    invariant i <= path.len(),
+                        text@ == "\n\n    Compiler graph: cycle "@ + path_text(path@, i as nat),
+                    decreases path.len() - i,
+                ))]
+                while i < path.len() {
+                    if i != 0 {
+                        text.push_str(" -> ");
+                    }
+                    push_node(&mut text, path[i].as_str());
+                    i += 1;
+                }
+            }
+        }
+        text.push_str("\n");
+        text
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(out =>
+        requires forall|e:E, d:GraphDiagnostic| wrap.requires((e,d)),
+        ensures match (result, diagnostic) {
+            (Err(e), Some(d)) => out matches Err(tagged) && wrap.ensures((e,d),tagged),
+            _ => out == result,
+        },
+    ))]
+    fn attach_if_failed<T, E, F: FnOnce(E, GraphDiagnostic) -> E>(
+        result: Result<T, E>,
+        diagnostic: Option<GraphDiagnostic>,
+        wrap: F,
+    ) -> Result<T, E> {
+        match (result, diagnostic) {
+            (Err(error), Some(detail)) => Err(wrap(error, detail)),
+            (result, _) => result,
+        }
+    }
+
+    #[cfg(verus_keep_ghost)]
+    verus! {
+    trait Summary: Sized {
+        type Path;
+        spec fn observed_path(self) -> (Self, Option<Self::Path>);
+        spec fn attempted_append(self, path: Self::Path, text: Seq<char>) -> Self;
+        fn path(&mut self) -> (out: Option<Self::Path>)
+            ensures (*final(self), out) == old(self).observed_path();
+        fn append(&mut self, path: Self::Path, text: &str)
+            ensures *final(self) == old(self).attempted_append(path, text@);
+    }
+
+    spec fn summary_effect<S: Summary>(io: S, diagnostic: Option<&GraphDiagnostic>) -> S {
+        match diagnostic {
+            None => io,
+            Some(d) => {
+                let (observed, path) = io.observed_path();
+                match path {
+                    None => observed,
+                    Some(path) => observed.attempted_append(path, summary_text(d)),
+                }
+            }
+        }
+    }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    trait Summary: Sized {
+        type Path;
+        fn path(&mut self) -> Option<Self::Path>;
+        fn append(&mut self, path: Self::Path, text: &str);
+    }
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(ensures *final(io) == summary_effect(*old(io), diagnostic)))]
+    fn append_diagnostic<S: Summary>(io: &mut S, diagnostic: Option<&GraphDiagnostic>) {
+        if let Some(diagnostic) = diagnostic {
+            if let Some(path) = io.path() {
+                io.append(path, render(diagnostic).as_str());
+            }
+        }
+    }
+
+    #[cfg(not(verus_keep_ghost))]
+    pub(crate) mod runtime {
+        use super::*;
+        use std::{env, error::Error, ffi::OsString, fmt, fs::OpenOptions, io::Write};
+
+        #[derive(Debug)]
+        struct GraphFailure {
+            error: Box<dyn Error>,
+            diagnostic: GraphDiagnostic,
+        }
+
+        impl fmt::Display for GraphFailure {
+            // verus-boundary 32e0f80da887d9b64adc9c67b9012ad8436ddd9dfea55103b625e3bb59cb5083 Delegate the original failure's Display to the same formatter.
+            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(self.error.as_ref(), formatter)
+            }
+        }
+
+        impl Error for GraphFailure {
+            // verus-boundary 6958c2c32a194c3e8f30fc7290ecb4539dd6347ee0c20649df658ed67bcf656b Expose the original boxed error as the diagnostic wrapper's source.
+            fn source(&self) -> Option<&(dyn Error + 'static)> {
+                Some(self.error.as_ref())
+            }
+        }
+
+        // verus-boundary 7f1deae94b05b07e01234d0a185924102edc77098a1d1b977e9ad875fabdadd5 Retain the supplied diagnostic and move the original boxed error unchanged.
+        pub(crate) fn with_diagnostic(error: Box<dyn Error>, diagnostic: GraphDiagnostic) -> Box<dyn Error> {
+            Box::new(GraphFailure { error, diagnostic })
+        }
+
+        // verus-boundary 558462309691289138ffdfaeaf354f600b898e21e9f73bd9a57ecde5b0d6ac38 Bind the verified attachment decision to the native boxed error adapter.
+        pub(crate) fn attach<T>(
+            result: Result<T, Box<dyn Error>>,
+            diagnostic: Option<GraphDiagnostic>,
+        ) -> Result<T, Box<dyn Error>> {
+            attach_if_failed(result, diagnostic, with_diagnostic)
+        }
+
+        struct NativeSummary;
+
+        impl Summary for NativeSummary {
+            type Path = OsString;
+
+            // verus-boundary bea2b63aa2f201ee59673058430361e034746b065cafb44ff6d195335a237758 Observe a nonempty native Actions summary path without decoding it as Unicode.
+            fn path(&mut self) -> Option<OsString> {
+                env::var_os("GITHUB_STEP_SUMMARY").filter(|path| !path.is_empty())
+            }
+
+            // verus-boundary c80cbc0174490651a83f17dce5b7937c3f6f9c97ca0359cd9ca52e918381432e Attempt one append of the verified text; leave OS failures out of both streams and the exit status.
+            fn append(&mut self, path: OsString, text: &str) {
+                if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+                    let _ = file.write_all(text.as_bytes());
+                }
+            }
+        }
+
+        // verus-boundary c162b846648c8eadd7f654ce358e6b22a730f688a7dd38b4b5e6adf22e34e439 Borrow the diagnostic only from the actual native error being reported.
+        pub(crate) fn diagnostic<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a GraphDiagnostic> {
+            error.downcast_ref::<GraphFailure>().map(|failure| &failure.diagnostic)
+        }
+
+        // verus-boundary 67754d0bf8e247a348357b6f096da4a5f55e81d7563ca0c1e2fdc68338a2eb51 Bind the error's graph diagnostic to the verified summary writer at an existing CLI failure exit.
+        pub(crate) fn record_failure(error: &(dyn Error + 'static)) {
+            append_diagnostic(&mut NativeSummary, diagnostic(error));
+        }
+
+        #[cfg(test)]
+        pub(crate) fn assert_failure_summary_contract() {
+            struct ObservedSummary {
+                enabled: bool,
+                write_fails: bool,
+                lookups: usize,
+                attempts: Vec<String>,
+                text: String,
+            }
+
+            impl Summary for ObservedSummary {
+                type Path = ();
+
+                fn path(&mut self) -> Option<()> {
+                    self.lookups += 1;
+                    self.enabled.then_some(())
+                }
+
+                fn append(&mut self, _: (), text: &str) {
+                    self.attempts.push(text.into());
+                    if !self.write_fails {
+                        self.text.push_str(text);
+                    }
+                }
+            }
+
+            let dependency = "X\n```<>&\"\\\r\u{202e}";
+            let expected = concat!(
+                "\n\n    Compiler graph: missing dependency ",
+                r#""Alpha" -> "X\x0A\x60\x60\x60\x3C\x3E\x26\x22\x5C\x0D\xE2\x80\xAE""#,
+                "\n",
+            );
+            for (enabled, write_fails) in [(false, false), (true, true), (true, false)] {
+                let mut summary = ObservedSummary {
+                    enabled,
+                    write_fails,
+                    lookups: 0,
+                    attempts: Vec::new(),
+                    text: "previous summary\n".into(),
+                };
+                let selection = crate::compiler_selection::runtime::selection(
+                    serde_json::json!({
+                        "kind":"compiler", "targets":{"Alpha":{"deps":[dependency]}}, "inherited":{}
+                    }),
+                    serde_json::Value::Null,
+                    &serde_json::json!({"Alpha": {}}),
+                );
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                let status = crate::compiler_workers::finish(
+                    selection,
+                    |plan| stdout.push(plan),
+                    |err| {
+                        stderr.push(format!("compiler selection: {err}\n"));
+                        append_diagnostic(&mut summary, diagnostic(err.as_ref()));
+                    },
+                );
+                assert_eq!(status, 1);
+                assert!(stdout.is_empty());
+                assert_eq!(stderr, ["compiler selection: unknown compiler dependency\n"]);
+                assert_eq!(summary.lookups, 1);
+                if enabled {
+                    assert_eq!(summary.attempts, [expected]);
+                } else {
+                    assert!(summary.attempts.is_empty());
+                }
+                assert_eq!(summary.text, if enabled && !write_fails {
+                    format!("previous summary\n{expected}")
+                } else {
+                    "previous summary\n".into()
+                });
+            }
+
+            let selection = serde_json::json!({
+                "plan": {"kind":"compiler","targets":{"A":{"key":"A"},"B":{"key":"B"}},"mathlib":"m"},
+                "graph":{"A":["B"],"B":["A"]},"seeds":{"owners":{},"rows":{}},
+                "cold":["A","B"],"basis":[],"foundation":[]
+            });
+            let failed = crate::compiler_schedule::runtime::scheduled(
+                selection, &serde_json::json!({"A":{}, "B":{}}), 1,
+            ).unwrap_err();
+            assert_eq!(failed.to_string(), "cyclic compiler schedule");
+            assert_eq!(
+                render(diagnostic(failed.as_ref()).unwrap()),
+                "\n\n    Compiler graph: cycle \"A\" -> \"B\" -> \"A\"\n",
+            );
+
+            let mut summary = ObservedSummary {
+                enabled: true, write_fails: false, lookups: 0,
+                attempts: Vec::new(), text: String::new(),
+            };
+            let error = std::io::Error::other("original failure");
+            let original: Box<dyn Error> = Box::new(error);
+            let untagged = attach::<()>(Err(original), None).unwrap_err();
+            assert!(untagged.is::<std::io::Error>());
+            append_diagnostic(&mut summary, diagnostic(untagged.as_ref()));
+            assert_eq!(summary.lookups, 0);
+            assert!(summary.attempts.is_empty());
+
+            let edge = || GraphDiagnostic::MissingEdge { importer: "A".into(), dependency: "B".into() };
+            assert_eq!(attach(Ok(7), Some(edge())).unwrap(), 7);
+            let early = with_diagnostic(Box::new(std::io::Error::other("first failure")), edge());
+            assert_eq!(early.to_string(), "first failure");
+            assert!(early.source().unwrap().is::<std::io::Error>());
+            assert_eq!(diagnostic(early.as_ref()), Some(&edge()));
+
+            let directory = env::temp_dir().join(format!("compiler-summary-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&directory).unwrap();
+            let path = directory.join("summary");
+            std::fs::write(&path, b"existing summary\n").unwrap();
+            NativeSummary.append(path.clone().into_os_string(), expected);
+            NativeSummary.append(directory.clone().into_os_string(), expected);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                [b"existing summary\n".as_slice(), expected.as_bytes()].concat(),
+            );
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir(directory).unwrap();
+        }
+    }
+}
+
 #[cfg(not(verus_keep_ghost))]
 // verus-boundary cb169b14157fa2df09ed7766b826845e9098d3a4b371003bc6792f2f535bd403 Forward each typed invocation to its native handler and bind OS paths, standard streams and ExitCode.
 fn invoke(command: Invocation<'_, OsString>) -> ExitCode {
@@ -3457,6 +3825,7 @@ mod tests {
         assert_eq!(approval_exit(REV.as_bytes(), REV.as_bytes()), 0);
         assert_eq!(approval_exit(REV.as_bytes(), &[b'0'; 40]), 1);
         assert_eq!(approval_exit(&[b'A'; 40], &[b'A'; 40]), 1);
+        graph_summary::runtime::assert_failure_summary_contract();
     }
 
     fn published(kind: &str, assets: Value) -> ReleaseRequest<Value> {

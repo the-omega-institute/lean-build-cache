@@ -3394,6 +3394,10 @@
       "edges": [
         {
           "kind": "runtime-input",
+          "to": "file:compiler-cache/src/compiler_schedule.rs"
+        },
+        {
+          "kind": "runtime-input",
           "to": "file:compiler-cache/src/compiler_alias.rs"
         },
         {
