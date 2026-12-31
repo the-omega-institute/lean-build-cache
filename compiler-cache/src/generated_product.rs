@@ -486,7 +486,7 @@ pub(crate) mod runtime {
 
         impl Fixture {
             fn new() -> Result<Self> {
-                let directory = scratch(&std::env::temp_dir().join("unused"))?;
+                let directory = scratch(&std::env::temp_dir().canonicalize()?.join("unused"))?;
                 let request = directory.0.join("request.json");
                 let product = directory.0.join("producer");
                 let bundle = directory.0.join("bundle");
