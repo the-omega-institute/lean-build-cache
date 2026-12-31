@@ -104,7 +104,7 @@ pub(crate) mod runtime {
     use super::*;
     #[cfg(not(verus_keep_ghost))]
     use crate::compiler_receipts::runtime::{
-        Selected, assembly_rows, checked_results, complete_rows,
+        Selected, assembly_rows, bind_inventory, checked_results, complete_rows,
     };
     #[cfg(not(verus_keep_ghost))]
     use crate::module_promotion::runtime::{
@@ -4238,19 +4238,23 @@ pub(crate) mod runtime {
     }
     }
 
-    // Receipt identity remains the responsibility of checked_results.
-    // Its error takes precedence over every pending schedule diagnostic.
+    // Validate the original schedule before checking the recovered inventory.
     #[cfg_attr(verus_keep_ghost,verus_spec(out =>
         requires check.requires((input,)),
+            forall|u:&V::Rows,r:&V::Rows| #[trigger] bind.requires((u,r)),
         ensures exists|r:Checked<V,(&V::Rows,&V::Rows)>| #[trigger] check.ensures((input,),r) &&
-            out==match r {
-                Err(e)=>Err(e),
-                Ok((units,receipts))=>physical_plan(input,V::table(units),V::table(receipts).dom()),
+            match r {
+                Err(e)=>out==Err(e),
+                Ok((units,receipts))=>match physical_plan(input,V::table(units),V::table(receipts).dom()) {
+                    Err(e)=>out==Err(e),
+                    Ok(())=>bind.ensures((units,receipts),out),
+                },
             },
     ))]
-    fn check_schedule<'a, V: Entries<'a>, F>(input: &'a V, check: F) -> Checked<V, ()>
+    fn check_schedule<'a, V: Entries<'a>, F, B>(input: &'a V, check: F, bind: B) -> Checked<V, ()>
     where
         F: FnOnce(&'a V) -> Checked<V, (&'a V::Rows, &'a V::Rows)>,
+        B: FnOnce(&'a V::Rows, &'a V::Rows) -> Checked<V, ()>,
     {
         let (units, receipts) = check(input)?;
         let pending = input.field("pending");
@@ -4269,16 +4273,18 @@ pub(crate) mod runtime {
             ));
         }
         check_unit_deps::<V>(&keys, units, receipts)?;
-        check_lane_deps::<V>(&keys, lane_units, receipts)
+        check_lane_deps::<V>(&keys, lane_units, receipts)?;
+        bind(units, receipts)
     }
 
     #[cfg(not(verus_keep_ghost))]
-    // verus-boundary 424109b2c08393e48f0a96b3d9753857b0858367637987241138ea7ef77e388f Read the native file and decode serde_json for check_schedule with the original checked_results callback, converting the verified finish status to ExitCode.
+    // verus-boundary b7785874ad27572c085e57b6166603019dbffd5fac34cb25185c69001f26dc4c Read the native file and decode serde_json for check_schedule with the checked_results and bind_inventory callbacks, converting the verified finish status to ExitCode.
     pub fn schedule_command(path: &OsString) -> ExitCode {
         let check = || {
             check_schedule(
                 &serde_json::from_slice(&std::fs::read(path)?)?,
                 checked_results,
+                bind_inventory,
             )
         };
         ExitCode::from(finish::<Value, _, _>(check(), &mut ()))
@@ -7247,12 +7253,122 @@ pub(crate) mod runtime {
         }
 
         #[test]
+        fn schedule_binds_recovered_workers_after_existing_diagnostics() {
+            use sha2::{Digest, Sha256};
+            let hash = |v: Value| format!("{:x}", Sha256::digest(serde_json::to_vec(&v).unwrap()));
+            let a = "f".repeat(64);
+            let b = "a".repeat(64); // Child sorts before its parent.
+            let digest = "b".repeat(64);
+            let parent = hash(json!(["lean-compiler-checkpoint-v3", a, []]));
+            let child = hash(json!([
+                "lean-compiler-checkpoint-v3",
+                b,
+                [[a, parent, digest]]
+            ]));
+            let unit = |key: &str, deps: Value| {
+                json!({"context":null,"key":key,"fingerprint":key,"members":[key],
+                    "asset":"archive","artifact_kind":"compiler","deps":deps})
+            };
+            let mut input = json!({
+                "units":{(a.clone()):unit(&a,json!([])),(b.clone()):unit(&b,json!([a]))},
+                "pending":{"units":[],"lanes":[],"lane_units":{}},"lane_count":1
+            });
+            for (key, id) in [(&a, &parent), (&b, &child)] {
+                let mut row = input["units"][key].clone();
+                row["version"] = json!("actions-cache");
+                row["sha256"] = json!(digest);
+                row["cache_id"] = json!(id);
+                row["bytes"] = json!(2);
+                input["receipts"][key] = row;
+            }
+            let run = |r: &Value| {
+                check_schedule(r, checked_results, bind_inventory).map_err(|e| e.to_string())
+            };
+            assert_eq!(run(&input), Ok(()));
+            let mut missing = input.clone();
+            missing["receipts"].as_object_mut().unwrap().remove(&a);
+            // Partial result files deliberately omit parents from earlier batches.
+            checked_results(&missing).unwrap();
+            assert_eq!(
+                run(&missing).unwrap_err(),
+                "missing compiler prerequisite receipt"
+            );
+            missing["pending"] = json!({"units":[],"lanes":[0],"lane_units":{"0":[a,b]}});
+            assert_eq!(
+                run(&missing).unwrap_err(),
+                "physical plan omits a compiler prerequisite"
+            );
+            missing["receipts"][&b]["asset"] = json!("other");
+            assert_eq!(
+                run(&missing).unwrap_err(),
+                "compiler receipt differs from planned inputs"
+            );
+            input["pending"] = json!({"units":[],"lanes":[0],"lane_units":{"0":[a,b]}});
+            input["units"][&b]["context"] = json!(false);
+            assert_eq!(run(&input), Ok(()));
+            for (key, field, value, want) in [
+                (
+                    &b,
+                    "cache_id",
+                    json!("0".repeat(64)),
+                    "compiler checkpoint differs from selected prerequisites",
+                ),
+                (
+                    &a,
+                    "sha256",
+                    json!("1".repeat(64)),
+                    "compiler checkpoint differs from selected prerequisites",
+                ),
+                (
+                    &a,
+                    "cache_id",
+                    json!("2".repeat(64)),
+                    "compiler checkpoint differs from selected prerequisites",
+                ),
+                (
+                    &a,
+                    "version",
+                    json!("old"),
+                    "invalid compiler worker cache address",
+                ),
+                (
+                    &a,
+                    "cache_id",
+                    json!("F".repeat(64)),
+                    "invalid compiler worker cache address",
+                ),
+                (&b, "cache_id", Value::Null, "invalid compiler cache_id"),
+            ] {
+                let mut wrong = input.clone();
+                wrong["receipts"][key][field] = value;
+                assert_eq!(run(&wrong).unwrap_err(), want);
+            }
+            // With no context the original Release row has no worker address.
+            for key in [&a, &b] {
+                input["units"][key]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("context");
+                input["receipts"][key]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("cache_id");
+                input["receipts"][key]["version"] = json!("old-part-1");
+            }
+            assert_eq!(run(&input), Ok(()));
+        }
+
+        #[test]
         fn check_schedule_reports_the_first_invalid_layer() {
             let a = "a".repeat(64);
             let b = "b".repeat(64);
             let mut req = json!({"units":{(a.clone()):{"deps":[b]},(b.clone()):{"deps":[]}},
                 "receipts":{},"pending":{"units":[a,a],"lanes":[1,1],"lane_units":{"01":[]}}});
-            let err = |r: &Value| check_schedule(r, checked_results).unwrap_err().to_string();
+            let err = |r: &Value| {
+                check_schedule(r, checked_results, bind_inventory)
+                    .unwrap_err()
+                    .to_string()
+            };
             req["receipts"] = json!({"missing":{}});
             assert_eq!(err(&req), "unknown compiler receipt");
             req["receipts"] = json!({});
@@ -7281,7 +7397,7 @@ pub(crate) mod runtime {
             req["pending"]["lane_units"] = json!({"1":[b,b]});
             assert_eq!(err(&req), "physical plan omits a compiler prerequisite");
             req["pending"]["lane_units"] = json!({"1":[b,a]});
-            check_schedule(&req, checked_results).unwrap();
+            check_schedule(&req, checked_results, bind_inventory).unwrap();
         }
 
         #[test]
@@ -7290,10 +7406,14 @@ pub(crate) mod runtime {
             let last = (u64::MAX - 1).to_string();
             let mut req = json!({"units":{(key.clone()):{"deps":[]}},"receipts":{},"lane_count":u64::MAX,
                 "pending":{"units":[key],"lanes":[u64::MAX-1],"lane_units":{(last):[]}}});
-            let err = |r: &Value| check_schedule(r, checked_results).unwrap_err().to_string();
+            let err = |r: &Value| {
+                check_schedule(r, checked_results, bind_inventory)
+                    .unwrap_err()
+                    .to_string()
+            };
             assert_eq!(err(&req), "unknown or duplicate pending compiler unit");
             req["pending"]["units"] = json!([]);
-            check_schedule(&req, checked_results).unwrap();
+            check_schedule(&req, checked_results, bind_inventory).unwrap();
             req["pending"]["lanes"] = json!([u64::MAX]);
             assert_eq!(
                 err(&req),

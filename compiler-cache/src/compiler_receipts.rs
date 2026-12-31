@@ -1055,6 +1055,38 @@ fn result_address<'a>(
     Ok((sha, size, version))
 }
 
+// A complete schedule and a restored row use the same worker address.
+// Legacy receipts have no checkpoint, even if they carry extra fields.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires read_id.requires(()), invalid.requires(()),
+    ensures !context ==> out == Ok(None),
+        context ==> exists|decoded:Result<&str,E>| #[trigger] read_id.ensures((),decoded)
+            && match decoded {
+                Err(e) => out == Err(e),
+                Ok(id) => if version@ != "actions-cache"@ || !valid_hex(id.spec_bytes()) {
+                    out matches Err(e) && invalid.ensures((),e)
+                } else { out == Ok(Some(id)) },
+            },
+))]
+fn worker_id<'a, E>(
+    context: bool,
+    version: &str,
+    read_id: impl FnOnce() -> Result<&'a str, E>,
+    invalid: impl FnOnce() -> E,
+) -> Result<Option<&'a str>, E> {
+    if !context {
+        return Ok(None);
+    }
+    let decoded = read_id();
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(read_id.ensures((),decoded)); }
+    let id = decoded?;
+    if !worker_address(version, id.as_bytes()) {
+        return Err(invalid());
+    }
+    Ok(Some(id))
+}
+
 // Only context-bearing rows have a worker cache address. Validate the physical
 // descriptor against the row including that address, before a parent can use it.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -1093,16 +1125,9 @@ where
     P: FnOnce(T, &'a T) -> Result<T, E>,
     F: FnOnce() -> E,
 {
-    if !context {
+    let Some(id) = worker_id(context, version, read_id, invalid)? else {
         return Ok(row);
-    }
-    let decoded = read_id();
-    #[cfg(verus_keep_ghost)]
-    proof! { assert(read_id.ensures((),decoded)); }
-    let id = decoded?;
-    if !worker_address(version, id.as_bytes()) {
-        return Err(invalid());
-    }
+    };
     let addressed = cache(row, id);
     #[cfg(verus_keep_ghost)]
     proof! { assert(cache.ensures((row,id),addressed)); }
@@ -2712,6 +2737,38 @@ pub(crate) mod runtime {
             result_identity(key, unit, receipt)?;
             Ok(maps)
         })
+    }
+
+    // A schedule contains the entire recovered inventory. Batch and refresh
+    // replies can be partial and continue to use checked_results on its own.
+    // verus-boundary 79e0434277d318453f419b595cdd54663dad032b3e0082cda11237e5e75fef6a Borrow context and address fields from serde rows for completed_receipts and worker_id, and supply checkpoint_id over the same inventory to bind_parents.
+    pub(crate) fn bind_inventory(units: &Rows, entries: &Rows) -> Result<()> {
+        completed_receipts(
+            entries.iter(),
+            (entries, Vec::new()),
+            |(rows, ids), (key, row)| -> Result<_> {
+                let unit = receipt_unit(units.get(key))?;
+                let id = worker_id(
+                    unit.get("context").is_some(),
+                    field(row, "version")?,
+                    || field(row, "cache_id"),
+                    || "invalid compiler worker cache address".into(),
+                )?;
+                let ids = include_found(ids, id, |mut ids, id| {
+                    ids.push((key, id));
+                    ids
+                });
+                Ok((rows, ids))
+            },
+            |rows, ids| {
+                bind_parents(
+                    ids,
+                    |&key| checkpoint_id(&units[key], key, rows),
+                    || "compiler checkpoint differs from selected prerequisites".into(),
+                )
+            },
+        )?;
+        Ok(())
     }
 
     // verus-boundary 2686dacae9bae8cef41071f57dfc9e1b6e7bb280a865f6a8ae8f41a6c600f753 Decode the serde unit or lane batch and supply map cardinalities, set sizes and sequence equality to assigned_batch.
