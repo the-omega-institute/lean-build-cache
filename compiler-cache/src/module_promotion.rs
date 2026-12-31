@@ -15916,6 +15916,144 @@ fn report_pair_line<V, E, C: ArchiveConsole<V, E>>(streams: &mut C, result: Resu
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait SeedRow:DiscoveryText+SplitCleanup{
+    spec fn integer(&self)->Option<i64>;
+    fn signed_number(&self)->(n:Option<i64>) ensures n==self.integer();
+}
+
+// Match the integer literal in the original JSON comparison. Floating zero is distinct.
+spec fn legacy_seed<V:SeedRow>(flag:&V)->bool{
+    flag.shape()==JsonShape::Null || flag.shape()==JsonShape::Bool(false) || flag.integer()==Some(0)
+}
+spec fn seed_asset<'a,V:SeedRow>(index:&V,files:UnitItems<'a,V>)->Option<&'a V>{
+    match stage_named(files,"compiler-plan-v2.json"@){
+        None if legacy_seed(index.at("compiler_imports_verified"@))=>stage_named(files,"compiler-plan-v1.json"@),
+        asset=>asset,
+    }
+}
+spec fn seed_parts<V:SeedRow>(parts:Seq<V>,lib:PathText)->bool decreases parts.len(){
+    parts.len()==0 || ((parts[0].text() matches Some(s)
+        && (V::Refs::project(s@) matches Some((rev,_)) && rev==lib))
+        && seed_parts(parts.drop_first(),lib))
+}
+spec fn seed_paths<V:SeedRow>(environment:&V,lib:PathText)->bool{
+    environment.list() matches Some(values) && values.len()>1
+        && (values[1].list() matches Some(parts) && parts.len()>0 && seed_parts(parts@,lib))
+}
+spec fn seed_plan<V:SeedRow>(index:&V,plan:&V,environment:&V)->RestoreResult<V,bool>{
+    match index.at("mathlib"@).as_name(){
+        None=>Err(V::diagnostic("invalid mathlib"@)),
+        Some(lib)=>Ok({
+            &&& plan.at("schema"@).equal_json(index.at("schema"@))
+            &&& plan.at("kind"@).equal_json(index.at("kind"@))
+            &&& plan.at("source"@).equal_json(index.at("source"@))
+            &&& plan.at("version"@).equal_json(index.at("version"@))
+            &&& plan.at("mathlib"@).equal_json(index.at("mathlib"@))
+            &&& plan.at("compiler_dag"@).at("environment"@).equal_json(environment)
+            &&& seed_paths(environment,lib@)
+        }),
+    }
+}
+spec fn seed_read<V:SeedRow,I:SplitSource<V>>(io:I,index:&V,release:&V,environment:&V)
+    ->(I,RestoreResult<V,bool>){
+    match release.indexed(){
+        Err(e)=>(io,Err(e)),
+        Ok(files)=>match seed_asset(index,files){
+            None=>(io,Ok(false)),
+            Some(asset)=>match io.downloaded(asset){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(data))=>match a.decoded(data@){
+                    (b,Err(e))=>(b,Err(e)),
+                    (b,Ok(plan))=>(b,seed_plan(index,&plan,environment)),
+                }
+            }
+        }
+    }
+}
+spec fn plain_seed<V:ReleaseRow>(module:&V)->bool{
+    &&& module.at("package"@).as_name() matches Some(s) && (s@=="trureturing"@ || s@=="reg"@)
+    &&& module.at("plugin_input"@).shape()==JsonShape::Bool(false)
+    &&& module.at("conditional_backends"@).shape()==JsonShape::Bool(false)
+    &&& module.at("extra_builds"@).list() matches Some(a) && a.len()==0
+    &&& module.at("shared_builds"@).list() matches Some(b) && b.len()==0
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait SeedRow: DiscoveryText + SplitCleanup {
+    fn signed_number(&self) -> Option<i64>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==seed_paths(environment,mathlib@)))]
+fn seed_revisions<V: SeedRow>(environment: &V, mathlib: &str) -> bool {
+    let Some(values) = environment.array() else { return false };
+    if values.len() < 2 { return false; }
+    let Some(parts) = values[1].array() else { return false };
+    if parts.is_empty() { return false; }
+    let mut left = parts;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant seed_paths(environment,mathlib@)==seed_parts(left@,mathlib@),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_with_fuel(seed_parts,2);}
+        let Some(s) = left[0].as_text() else { return false };
+        let Some((rev, _)) = V::Refs::project_names(s) else { return false };
+        if rev != mathlib { return false; }
+        left = &left[1..];
+    }
+    true
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==seed_plan(index,plan,environment)))]
+fn match_seed_plan<V: SeedRow>(index: &V, plan: &V, environment: &V) -> RestoreResult<V, bool> {
+    let Some(mathlib) = index.text_field("mathlib") else { return Err(V::problem("invalid mathlib")) };
+    Ok(plan.same_field(index, "schema") && plan.same_field(index, "kind")
+        && plan.same_field(index, "source") && plan.same_field(index, "version")
+        && plan.same_field(index, "mathlib")
+        && plan.get_field("compiler_dag").get_field("environment").matches_list(environment)
+        && seed_revisions(environment, mathlib))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==seed_read(*old(io),index,release,environment),
+))]
+fn read_seed_environment<V: SeedRow, I: SplitSource<V>>(
+    io: &mut I, index: &V, release: &V, environment: &V,
+) -> RestoreResult<V, bool> {
+    let catalog = release.unit_assets()?;
+    let flag = index.get_field("compiler_imports_verified");
+    let legacy = matches!(flag.json_shape(), JsonShape::Null | JsonShape::Bool(false))
+        || flag.signed_number() == Some(0);
+    #[cfg(verus_keep_ghost)]
+    proof! { crate::publication_policy::compiler_plan_limit(); }
+    let asset = match V::by_name(&catalog, PLAN_ASSET) {
+        None if legacy => V::by_name(&catalog, "compiler-plan-v1.json"),
+        current => current,
+    };
+    let Some(asset) = asset else { return Ok(false) };
+    let data = io.split_bytes(asset)?;
+    let plan = io.split_json(&data)?;
+    match_seed_plan(index, &plan, environment)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==plain_seed(module)))]
+fn ordinary_seed_input<V: ReleaseRow>(module: &V) -> bool {
+    let local = matches!(module.text_field("package"), Some(s) if s == "trureturing" || s == "reg");
+    let plugin = !matches!(module.get_field("plugin_input").json_shape(), JsonShape::Bool(false));
+    let conditional = !matches!(module.get_field("conditional_backends").json_shape(), JsonShape::Bool(false));
+    let extra = match module.get_field("extra_builds").array() {
+        Some(items) => items.len(), None => usize::MAX,
+    };
+    let shared = match module.get_field("shared_builds").array() {
+        Some(items) => items.len(), None => usize::MAX,
+    };
+    seed_layout(local, plugin, conditional, extra, shared)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -18474,49 +18612,166 @@ pub mod runtime {
         );
     }
 
-    fn seed_environment(index: &Value, release: &Value, environment: &Value) -> Result<bool> {
-        let catalog = assets(release)?;
-        let legacy = matches!(
-            index.get("compiler_imports_verified"),
-            None | Some(Value::Null | Value::Bool(false))
-        ) || index["compiler_imports_verified"] == 0;
-        let Some(asset) = catalog.get(PLAN_ASSET).or_else(|| {
-            if legacy {
-                catalog.get("compiler-plan-v1.json")
-            } else {
-                None
-            }
-        }) else {
-            return Ok(false);
-        };
-        let plan: Value = serde_json::from_slice(&read_bytes(asset)?)?;
-        let mathlib = field(index, "mathlib")?;
-        Ok(["schema", "kind", "source", "version", "mathlib"]
-            .iter()
-            .all(|k| plan[*k] == index[*k])
-            && plan["compiler_dag"]["environment"] == *environment
-            && environment[1].as_array().is_some_and(|parts| {
-                !parts.is_empty()
-                    && parts.iter().all(|p| {
-                        p.as_str()
-                            .and_then(|s| s.split_once('/'))
-                            .is_some_and(|(rev, _)| rev == mathlib)
-                    })
-            }))
+    impl SeedRow for Value {
+        // verus-boundary b1b76866711af2524718570da39058c7fce497aa3dc5bb6a824aecd989585ba4 Observe the native serde_json signed integer without coercing floating point or other JSON variants.
+        fn signed_number(&self) -> Option<i64> {
+            self.as_i64()
+        }
     }
 
+    // verus-boundary 67229a4e71a0bf09d3149dc6867d0405603f03da890a348e47e1807846e22989 Pass the supplied rows to read_seed_environment using the existing Release reader and JSON decoder.
+    fn seed_environment(index: &Value, release: &Value, environment: &Value) -> Result<bool> {
+        read_seed_environment(&mut UnitReceipts, index, release, environment)
+    }
+
+    // verus-boundary 9912c6c5925806e1ec3041db5d3310c4346269fb16363fe5184d7b10f50311d6 Forward the supplied native module to ordinary_seed_input.
     fn ordinary_seed(module: &Value) -> bool {
-        seed_layout(
-            matches!(module["package"].as_str(), Some("trureturing" | "reg")),
-            module["plugin_input"] != false,
-            module["conditional_backends"] != false,
-            module["extra_builds"]
-                .as_array()
-                .map_or(usize::MAX, Vec::len),
-            module["shared_builds"]
-                .as_array()
-                .map_or(usize::MAX, Vec::len),
-        )
+        ordinary_seed_input(module)
+    }
+
+    #[test]
+    fn worker_archive_seed_plan_priority_and_integer_flags() -> Result<()> {
+        let env = json!(["x", ["m/"]]);
+        let mut index = json!({"mathlib":"m"});
+        let plan = json!({"mathlib":"m","compiler_dag":{"environment":env}});
+        let old = "compiler-plan-v1.json";
+        let release = json!({"assets":[{"name":old,"data":plan}]});
+        let mut io = SplitProbe::default();
+        assert!(read_seed_environment(&mut io, &index, &release, &env)?);
+        assert_eq!(io.reads, [old]);
+        for (flag, allow) in [
+            (Value::Null, true),
+            (json!(false), true),
+            (json!(0), true),
+            (json!(0.0), false),
+            (json!(-0.0), false),
+            (json!("0"), false),
+            (json!(true), false),
+            (json!(-1), false),
+            (json!(1), false),
+            (json!([]), false),
+        ] {
+            index["compiler_imports_verified"] = flag;
+            let mut io = SplitProbe::default();
+            assert_eq!(
+                read_seed_environment(&mut io, &index, &release, &env)?,
+                allow
+            );
+            assert_eq!(io.reads.len(), usize::from(allow));
+            assert_eq!(io.decoded, usize::from(allow));
+            let both = json!({"assets":[release["assets"][0],{"name":PLAN_ASSET,"data":plan}]});
+            io.reads.clear();
+            assert!(read_seed_environment(&mut io, &index, &both, &env)?);
+            assert_eq!(io.reads, [PLAN_ASSET]);
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_seed_catalog_decode_and_first_error() -> Result<()> {
+        let env = json!([null, ["m/x"]]);
+        let old = "compiler-plan-v1.json";
+        let release = json!({"assets":[{"name":old},{"name":PLAN_ASSET,"state":"starter"}]});
+        let index = Value::Null;
+        let mut io = SplitProbe::default();
+        for (catalog, reason) in [
+            (json!({}), "missing release assets"),
+            (json!({"assets":[{}]}), "invalid name"),
+            (
+                json!({"assets":[{"name":PLAN_ASSET},{"name":"x"},{"name":"x"}]}),
+                "duplicate release asset",
+            ),
+        ] {
+            assert_eq!(
+                read_seed_environment(&mut io, &index, &catalog, &env)
+                    .unwrap_err()
+                    .to_string(),
+                reason
+            );
+        }
+        assert!(!read_seed_environment(
+            &mut io,
+            &index,
+            &json!({"assets":[]}),
+            &env
+        )?);
+        assert!(io.reads.is_empty());
+        for fail in [Some("read"), Some("decode"), None] {
+            let mut io = SplitProbe::default();
+            io.fail = fail;
+            let reason = read_seed_environment(&mut io, &index, &release, &env)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(io.reads, [PLAN_ASSET]);
+            assert_eq!(io.decoded, usize::from(fail != Some("read")));
+            assert_eq!(
+                reason,
+                match fail {
+                    Some("read") => "read".to_owned(),
+                    Some("decode") => serde_json::from_slice::<Value>(b"{")
+                        .unwrap_err()
+                        .to_string(),
+                    _ => "invalid mathlib".into(),
+                }
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_seed_revisions_and_identity() -> Result<()> {
+        let env = json!(["x", ["m/β", "m/", "m/x/y"]]);
+        let index = json!({"schema":1,"source":"s","version":"v","kind":"compiler","mathlib":"m"});
+        let mut plan = index.clone();
+        plan["compiler_dag"] = json!({"environment":env});
+        assert!(match_seed_plan(&index, &plan, &env)?);
+        for key in ["schema", "kind", "source", "version", "mathlib"] {
+            let mut bad = plan.clone();
+            bad[key] = Value::Null;
+            assert!(!match_seed_plan(&index, &bad, &env)?);
+        }
+        assert!(!match_seed_plan(&index, &plan, &json!(["x", ["m/a"]]))?);
+        for invalid in [
+            Value::Null,
+            json!({}),
+            json!([1]),
+            json!([1, "m/a"]),
+            json!([1, []]),
+            json!([1, ["m/a", null]]),
+            json!([1, ["m/a", "m"]]),
+            json!([1, ["m/a", "M/b"]]),
+        ] {
+            assert!(!seed_revisions(&invalid, "m"));
+        }
+        assert!(seed_revisions(&json!([0, ["/"]]), ""));
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_seed_requires_explicit_plain_inputs() {
+        let mut row = json!({"package":"reg","plugin_input":false,"conditional_backends":false,"extra_builds":[],"shared_builds":[]});
+        assert!(ordinary_seed(&row));
+        row["package"] = json!("trureturing");
+        assert!(ordinary_seed(&row));
+        for key in [
+            "package",
+            "plugin_input",
+            "conditional_backends",
+            "extra_builds",
+            "shared_builds",
+        ] {
+            let mut bad = row.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            assert!(!ordinary_seed(&bad));
+            for v in [
+                Value::Null,
+                json!("Reg"),
+                json!(0),
+                json!(true),
+                json!({}),
+                json!([0]),
+            ] {
+                bad[key] = v;
+                assert!(!ordinary_seed(&bad));
+            }
+        }
     }
 
     fn check_selected(index: &Value, assignments: &BTreeMap<&str, &str>) -> Result<()> {
