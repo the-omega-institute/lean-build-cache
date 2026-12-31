@@ -201,6 +201,80 @@ fn parent<'a, F: Components<'a>>(
         dir = child(io, &dir, part, &prefix, log, create)?;
     }
 }
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Recovery:Tree{
+    spec fn path(buf:&Self::Buf)->&Self::Path;
+    spec fn name(path:&Self::Path)->&Self::Part;
+    spec fn metadata(self,dir:Self::Dir,key:&Self::Part)->(Self,Io<Self,Self::Stat>);
+    spec fn device(a:Self::Stat,b:Self::Stat)->bool;
+    spec fn inode(a:Self::Stat,b:Self::Stat)->bool;
+    spec fn removed(self,dir:Self::Dir,key:&Self::Part,directory:bool)->(Self,Io<Self,()>);
+    fn borrow(buf:&Self::Buf)->(p:&Self::Path) ensures p==Self::path(buf);
+    fn basename(path:&Self::Path)->(s:&Self::Part) ensures s==Self::name(path);
+    fn stat(&mut self,dir:&Self::Dir,key:&Self::Part)->(r:Io<Self,Self::Stat>)
+        ensures (*final(self),r)==old(self).metadata(*dir,key);
+    fn same_device(a:&Self::Stat,b:&Self::Stat)->(b1:bool) ensures b1==Self::device(*a,*b);
+    fn same_inode(a:&Self::Stat,b:&Self::Stat)->(b1:bool) ensures b1==Self::inode(*a,*b);
+    fn unlink(&mut self,dir:&Self::Dir,key:&Self::Part)->(r:Io<Self,()>)
+        ensures (*final(self),r)==old(self).removed(*dir,key,false);
+    fn rmdir(&mut self,dir:&Self::Dir,key:&Self::Part)->(r:Io<Self,()>)
+        ensures (*final(self),r)==old(self).removed(*dir,key,true);
+}
+spec fn reversed<F:Recovery+for<'a> Components<'a>>(io:F,anchor:F::Dir,entry:Created<F>)->(F,Io<F,()>){
+    let relative=F::path(&entry.relative);
+    match directory(io,anchor,relative,Seq::empty(),false){
+        (a,_,Err(e))=>(a,Err(e)),
+        (a,_,Ok(dir))=>{
+            let name=F::name(relative);
+            match a.metadata(dir,name){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(found))=>if F::device(found,entry.identity) && F::inode(found,entry.identity){
+                    b.removed(dir,name,entry.directory)
+                }else{(b,Ok(()))}
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait Recovery: Tree {
+    fn borrow(buf: &Self::Buf) -> &Self::Path;
+    fn basename(path: &Self::Path) -> &Self::Part;
+    fn stat(&mut self, dir: &Self::Dir, key: &Self::Part) -> Io<Self, Self::Stat>;
+    fn same_device(a: &Self::Stat, b: &Self::Stat) -> bool;
+    fn same_inode(a: &Self::Stat, b: &Self::Stat) -> bool;
+    fn unlink(&mut self, dir: &Self::Dir, key: &Self::Part) -> Io<Self, ()>;
+    fn rmdir(&mut self, dir: &Self::Dir, key: &Self::Part) -> Io<Self, ()>;
+}
+
+// Reopen each parent without creating anything. Compare the link itself
+// with the recorded identity, even when a symlink now occupies that name.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==reversed(*old(io),*anchor,entry),
+))]
+fn rollback<F: Recovery + for<'a> Components<'a>>(
+    io: &mut F,
+    anchor: &F::Dir,
+    entry: Created<F>,
+) -> Io<F, ()> {
+    let relative = F::borrow(&entry.relative);
+    let dir = parent(io, anchor, relative, &mut Vec::new(), false)?;
+    let name = F::basename(relative);
+    let current = io.stat(&dir, name)?;
+    if !can_rollback(
+        F::same_device(&current, &entry.identity),
+        F::same_inode(&current, &entry.identity),
+    ) {
+        return Ok(());
+    }
+    if entry.directory {
+        io.rmdir(&dir, name)
+    } else {
+        io.unlink(&dir, name)
+    }
+}
 #[cfg(not(verus_keep_ghost))]
 pub use runtime::install;
 
@@ -284,24 +358,36 @@ mod runtime {
             it.next()
         }
     }
-    fn rollback(anchor: &OwnedFd, entry: Created<Local>) -> io::Result<()> {
-        let dir = parent(&mut Local, anchor, &entry.relative, &mut vec![], false)?;
-        let name = entry.relative.file_name().unwrap();
-        let current = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if super::can_rollback(
-            current.st_dev == entry.identity.st_dev,
-            current.st_ino == entry.identity.st_ino,
-        ) {
-            let flags = if entry.directory {
-                AtFlags::REMOVEDIR
-            } else {
-                AtFlags::empty()
-            };
-            unlinkat(&dir, name, flags)?;
+    impl Recovery for Local {
+        // verus-boundary 76537691d7f9f9a767d6757f959c1de35fcc2a65b4374887149ec9c9827204c4 Borrow the original journal path without encoding it.
+        fn borrow(buf: &PathBuf) -> &Path {
+            buf.as_path()
         }
-        Ok(())
+        // verus-boundary 5e6035b501418696c718218445d0ab2a8878a59320ba383e9cfeb2c3cb14b7d7 Extract the final native component of a validated path.
+        fn basename(path: &Path) -> &OsStr {
+            path.file_name().unwrap()
+        }
+        // verus-boundary acde1db1d7545c754d76c74840a15c567e5993c46fa51ff046097e5089abefca Observe the physical directory entry relative to its descriptor without following symlinks.
+        fn stat(&mut self, dir: &OwnedFd, key: &OsStr) -> io::Result<Stat> {
+            Ok(statat(dir, key, AtFlags::SYMLINK_NOFOLLOW)?)
+        }
+        // verus-boundary ca773c13227c6b7d0fba4145ffc9d9d2559b9aa78e5bbe6548043322c14921b5 Compare the device numbers returned by the operating system.
+        fn same_device(a: &Stat, b: &Stat) -> bool {
+            a.st_dev == b.st_dev
+        }
+        // verus-boundary 5845c661d1df7f576223982c4a7a091af6525a381b631ae8c19ba10d5071fab3 Compare the inode numbers returned by the operating system.
+        fn same_inode(a: &Stat, b: &Stat) -> bool {
+            a.st_ino == b.st_ino
+        }
+        // verus-boundary 9b71d4c0b8134875768bf60e7386ed50ca40a557d14bbfb70ee4d58d175beb5c Remove one file name from the opened directory.
+        fn unlink(&mut self, dir: &OwnedFd, key: &OsStr) -> io::Result<()> {
+            Ok(unlinkat(dir, key, AtFlags::empty())?)
+        }
+        // verus-boundary ee211f244fb8703bf53c2a7364842a67c8a135886b6966f4166af8f853ae44e3 Remove one empty directory with the native REMOVEDIR flag.
+        fn rmdir(&mut self, dir: &OwnedFd, key: &OsStr) -> io::Result<()> {
+            Ok(unlinkat(dir, key, AtFlags::REMOVEDIR)?)
+        }
     }
-
     /// The caller owns the private stage and supplies verified, normalized relative names.
     /// The root may be absent, but its parent must exist. Hard links never overwrite.
     pub fn install(root: &Path, stage: &Path, files: &BTreeSet<String>) -> io::Result<()> {
@@ -345,7 +431,7 @@ mod runtime {
         if result.is_err() {
             for entry in journal.into_iter().rev() {
                 // Preserve the installation error and keep rolling back independent paths.
-                let _ = rollback(&anchor, entry);
+                let _ = rollback(&mut Local, &anchor, entry);
             }
         }
         result
@@ -363,6 +449,7 @@ mod runtime {
             ids: VecDeque<io::Result<(u32, u32)>>,
             trace: Vec<String>,
             fail_clone: bool,
+            removals: VecDeque<io::Result<()>>,
         }
         fn fail(message: &'static str) -> io::Error {
             io::Error::other(message)
@@ -595,6 +682,125 @@ mod runtime {
             );
             assert_eq!(log.len(), 1);
             assert!(!tmp.0.join(folder).join("new").exists());
+        }
+        impl Recovery for Script {
+            fn borrow(buf: &PathBuf) -> &Path {
+                Local::borrow(buf)
+            }
+            fn basename(path: &Path) -> &OsStr {
+                Local::basename(path)
+            }
+            fn stat(&mut self, dir: &u32, key: &OsStr) -> io::Result<Self::Stat> {
+                self.trace
+                    .push(format!("stat {dir} {}", key.to_str().unwrap()));
+                self.ids.pop_front().unwrap()
+            }
+            fn same_device(a: &Self::Stat, b: &Self::Stat) -> bool {
+                a.0 == b.0
+            }
+            fn same_inode(a: &Self::Stat, b: &Self::Stat) -> bool {
+                a.1 == b.1
+            }
+            fn unlink(&mut self, dir: &u32, key: &OsStr) -> io::Result<()> {
+                self.trace
+                    .push(format!("unlink {dir} {}", key.to_str().unwrap()));
+                self.removals.pop_front().unwrap()
+            }
+            fn rmdir(&mut self, dir: &u32, key: &OsStr) -> io::Result<()> {
+                self.trace
+                    .push(format!("rmdir {dir} {}", key.to_str().unwrap()));
+                self.removals.pop_front().unwrap()
+            }
+        }
+        fn entry(directory: bool) -> Created<Script> {
+            Created {
+                relative: PathBuf::from("a/file"),
+                identity: (4, 6),
+                directory,
+            }
+        }
+        #[test]
+        fn rollback_requires_both_identity_fields_and_the_original_entry_kind() {
+            for directory in [false, true] {
+                for current in [(4, 6), (3, 6), (4, 7), (3, 7)] {
+                    let mut io = Script::default();
+                    io.opens.push_back(Ok(2));
+                    io.ids.push_back(Ok(current));
+                    io.removals.push_back(Ok(()));
+                    rollback(&mut io, &1, entry(directory)).unwrap();
+                    let mut trace = vec!["dup 1", "open 1 a", "stat 2 file"];
+                    if current == (4, 6) {
+                        trace.push(if directory {
+                            "rmdir 2 file"
+                        } else {
+                            "unlink 2 file"
+                        });
+                    }
+                    assert_eq!(io.trace, trace);
+                }
+            }
+        }
+        #[test]
+        fn rollback_never_creates_a_missing_parent_and_returns_each_observation_error() {
+            for (msg, n) in [("absent", 2), ("stat", 3), ("remove", 4)] {
+                let mut io = Script::default();
+                io.opens.push_back(if n == 2 { Err(msg) } else { Ok(2) });
+                io.ids
+                    .push_back(if n == 3 { Err(fail(msg)) } else { Ok((4, 6)) });
+                io.removals.push_back(Err(fail(msg)));
+                assert_eq!(
+                    rollback(&mut io, &1, entry(false)).unwrap_err().to_string(),
+                    msg
+                );
+                assert_eq!(io.trace.len(), n);
+            }
+        }
+        #[test]
+        fn rollback_does_not_follow_a_replacement_link_to_the_original_inode() {
+            use std::os::unix::fs::symlink;
+            let tmp = Scratch::new();
+            let anchor = open(&tmp.0, DIRECTORY, Mode::empty()).unwrap();
+            let path = tmp.0.join("entry");
+            fs::write(&path, b"unchanged").unwrap();
+            let identity = Local.stat(&anchor, OsStr::new("entry")).unwrap();
+            fs::rename(&path, tmp.0.join("other")).unwrap();
+            symlink("other", &path).unwrap();
+            rollback(
+                &mut Local,
+                &anchor,
+                Created {
+                    relative: PathBuf::from("entry"),
+                    identity,
+                    directory: false,
+                },
+            )
+            .unwrap();
+            assert!(path.is_symlink());
+            assert_eq!(fs::read(&path).unwrap(), b"unchanged");
+        }
+        #[test]
+        fn rollback_unlinks_only_the_recorded_file_then_removes_the_empty_directory() {
+            let tmp = Scratch::new();
+            let anchor = open(&tmp.0, DIRECTORY, Mode::empty()).unwrap();
+            let relative = Path::new("new/f");
+            let mut log = vec![];
+            let dir = parent(&mut Local, &anchor, relative, &mut log, true).unwrap();
+            fs::write(tmp.0.join(relative), b"test").unwrap();
+            let identity = Local.stat(&dir, OsStr::new("f")).unwrap();
+            rollback(
+                &mut Local,
+                &anchor,
+                Created {
+                    relative: relative.to_path_buf(),
+                    identity,
+                    directory: false,
+                },
+            )
+            .unwrap();
+            assert!(tmp.0.join("new").is_dir());
+            assert!(!tmp.0.join(relative).exists());
+            rollback(&mut Local, &anchor, log.pop().unwrap()).unwrap();
+            assert!(!tmp.0.join("new").exists());
         }
     }
 }
