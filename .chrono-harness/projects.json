@@ -1223,6 +1223,7 @@
             "--",
             "module_settings::tests::",
             "observer_io::tests::",
+            "leaf::",
             "legacy_seed::"
           ]
         },
