@@ -19304,6 +19304,379 @@ fn make_shard_publisher<V: ReleaseRow + MemberFile, I: ShardPublisherIo<V>>(
     })
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ShardReceipt:ReleaseRow {
+    spec fn unsigned_size(&self)->Option<u64>;
+    fn receipt_size(&self)->(r:Option<u64>) ensures r==self.unsigned_size();
+}
+
+spec fn staged_shard_id<V:ReleaseRow>(row:&V)->RestoreResult<V,u64>{
+    let id=row.number("id"@);
+    if id==0 {Err(V::diagnostic("invalid GitHub id"@))} else {Ok(id)}
+}
+
+spec fn shard_has_text<V:ReleaseRow>(row:&V,key:PathText,value:PathText)->bool{
+    row.at(key).as_name() matches Some(text) && text@==value
+}
+spec fn staged_shard_match<V:ShardReceipt>(row:&V,name:PathText,digest:PathText,size:u64)->bool{
+    shard_has_text(row,"name"@,name) && row.number("id"@)!=0
+        && shard_has_text(row,"state"@,"uploaded"@) && row.unsigned_size()==Some(size)
+        && shard_has_text(row,"digest"@,"sha256:"@+digest)
+}
+spec fn staged_shard_occupied<V:ReleaseRow>(row:Option<&V>,count:usize)->bool{
+    (row matches Some(asset) && shard_has_text(asset,"state"@,"starter"@)) || (row.is_none() && count>=900)
+}
+spec fn refreshed_shard<V:ReleaseRow>(row:&V,tag:PathText,id:u64)->RestoreResult<V,()>{
+    let changed=V::diagnostic("compiler release changed during upload"@);
+    if !shard_has_text(row,"tag_name"@,tag) || row.at("draft"@).shape()!=JsonShape::Bool(false)
+        || row.at("prerelease"@).shape()!=JsonShape::Bool(false){
+        Err(changed)
+    }else{match staged_shard_id(row){
+        Err(e)=>Err(e),
+        Ok(actual)=>if actual==id{Ok(())}else{Err(changed)}
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ShardReceipt: ReleaseRow {
+    fn receipt_size(&self) -> Option<u64>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==staged_shard_id(row)))]
+fn staging_release_id<V: ReleaseRow>(row: &V) -> RestoreResult<V, u64> {
+    match github_id(row.number_field("id")) {
+        Some(id) => Ok(id),
+        None => Err(V::problem("invalid GitHub id")),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==shard_has_text(row,key@,value@)))]
+fn shard_field_matches<V: ReleaseRow>(row: &V, key: &str, value: &str) -> bool {
+    matches!(row.text_field(key), Some(actual) if actual == value)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==staged_shard_match(row,name@,digest@,size)))]
+fn matches_staged_shard<V: ShardReceipt>(row: &V, name: &str, digest: &str, size: u64) -> bool {
+    shard_field_matches(row, "name", name)
+        && staging_release_id(row).is_ok()
+        && shard_field_matches(row, "state", "uploaded")
+        && row.receipt_size() == Some(size)
+        && shard_field_matches(row, "digest", &with_suffix("sha256:", digest))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==staged_shard_occupied(row,count)))]
+fn shard_slot_occupied<V: ReleaseRow>(row: Option<&V>, count: usize) -> bool {
+    let starter = match row {
+        Some(asset) => shard_field_matches(asset, "state", "starter"),
+        None => false,
+    };
+    occupied_part(row.is_some(), starter, count)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==refreshed_shard(row,tag@,id)))]
+fn check_refreshed_shard<V: ReleaseRow>(row: &V, tag: &str, id: u64) -> RestoreResult<V, ()> {
+    let draft = match row.get_field("draft").json_shape() { JsonShape::Bool(b) => Some(b), _ => None };
+    let prerelease = match row.get_field("prerelease").json_shape() { JsonShape::Bool(b) => Some(b), _ => None };
+    let regular = regular_release(shard_field_matches(row, "tag_name", tag), draft, prerelease);
+    if !regular || staging_release_id(row)? != id {
+        return Err(V::problem("compiler release changed during upload"));
+    }
+    Ok(())
+}
+enum ShardStageResult {
+    Stored,
+    NextPart,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ShardStageIo<V:ShardReceipt>:Sized {
+    type Path: ?Sized;
+    type Output;
+    spec fn ready(self,path:&Self::Path,size:u64,digest:PathText)->(Self,RestoreResult<V,bool>);
+    spec fn optional(self,path:PathText)->(Self,RestoreResult<V,Option<V>>);
+    spec fn created(self,tag:PathText,source:PathText)->(Self,RestoreResult<V,V>);
+    spec fn source_checked(self,row:&V,tag:PathText,source:PathText)->(Self,RestoreResult<V,()>);
+    spec fn asset<'a>(self,release:&'a V,name:PathText)->(Self,RestoreResult<V,(Option<&'a V>,usize)>);
+    spec fn uploaded(self,stager:&Self::Path,id:u64,name:PathText,digest:PathText,path:&Self::Path)
+        ->(Self,RestoreResult<V,Self::Output>);
+    spec fn success(output:&Self::Output)->bool;
+    spec fn receipt(output:&Self::Output)->RestoreResult<V,V>;
+    spec fn required(self,path:PathText)->(Self,RestoreResult<V,V>);
+    spec fn checked(output:Self::Output)->RestoreResult<V,()>;
+    spec fn conflict(name:PathText)->V::Fault;
+    spec fn decimal(part:usize)->PathText;
+
+    fn check_payload(&mut self,path:&Self::Path,size:u64,digest:&str)->(r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==old(self).ready(path,size,digest@);
+    fn optional_release(&mut self,path:&str)->(r:RestoreResult<V,Option<V>>)
+        ensures (*final(self),r)==old(self).optional(path@);
+    fn create_shard_release(&mut self,tag:&str,source:&str)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).created(tag@,source@);
+    fn check_shard_source(&mut self,row:&V,tag:&str,source:&str)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).source_checked(row,tag@,source@);
+    fn shard_catalog<'a>(&mut self,release:&'a V,name:&str)->(r:RestoreResult<V,(Option<&'a V>,usize)>)
+        ensures (*final(self),r)==old(self).asset(release,name@);
+    fn upload_shard(&mut self,stager:&Self::Path,id:u64,name:&str,digest:&str,path:&Self::Path)
+        ->(r:RestoreResult<V,Self::Output>) ensures (*final(self),r)==old(self).uploaded(stager,id,name@,digest@,path);
+    fn upload_succeeded(output:&Self::Output)->(r:bool) ensures r==Self::success(output);
+    fn upload_receipt(output:&Self::Output)->(r:RestoreResult<V,V>) ensures r==Self::receipt(output);
+    fn required_release(&mut self,path:&str)->(r:RestoreResult<V,V>) ensures (*final(self),r)==old(self).required(path@);
+    fn checked_upload(output:Self::Output)->(r:RestoreResult<V,()>) ensures r==Self::checked(output);
+    fn shard_conflict(name:&str)->(r:V::Fault) ensures r==Self::conflict(name@);
+    fn part_number(part:usize)->(r:String) ensures r@==Self::decimal(part);
+}
+
+spec fn stage_confirmed<V:ShardReceipt,I:ShardStageIo<V>>(
+    io:I,endpoint:PathText,tag:PathText,id:u64,name:PathText,digest:PathText,size:u64,output:I::Output,
+)->(I,RestoreResult<V,ShardStageResult>){
+    if I::success(&output){(io,match I::receipt(&output){
+        Err(e)=>Err(e),
+        Ok(row)=>if staged_shard_match(&row,name,digest,size){Ok(ShardStageResult::Stored)}
+            else{Err(V::diagnostic("unexpected compiler asset receipt"@))},
+    })}
+    else{match io.required(endpoint){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(release))=>match refreshed_shard(&release,tag,id){
+            Err(e)=>(a,Err(e)),
+            Ok(())=>match a.asset(&release,name){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok((current,count)))=>{
+                    if current matches Some(asset) && staged_shard_match(asset,name,digest,size){(b,Ok(ShardStageResult::Stored))}
+                    else if staged_shard_occupied(current,count){(b,Ok(ShardStageResult::NextPart))}
+                    else{(b,match I::checked(output){
+                        Err(e)=>Err(e), Ok(())=>Err(V::diagnostic("unconfirmed compiler upload"@)),
+                    })}
+                }
+            },
+        },
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ShardStageIo<V: ShardReceipt> {
+    type Path: ?Sized;
+    type Output;
+    fn check_payload(&mut self, path: &Self::Path, size: u64, digest: &str) -> RestoreResult<V, bool>;
+    fn optional_release(&mut self, path: &str) -> RestoreResult<V, Option<V>>;
+    fn create_shard_release(&mut self, tag: &str, source: &str) -> RestoreResult<V, V>;
+    fn check_shard_source(&mut self, row: &V, tag: &str, source: &str) -> RestoreResult<V, ()>;
+    fn shard_catalog<'a>(&mut self, release: &'a V, name: &str) -> RestoreResult<V, (Option<&'a V>, usize)>;
+    fn upload_shard(&mut self, stager: &Self::Path, id: u64, name: &str, digest: &str, path: &Self::Path)
+        -> RestoreResult<V, Self::Output>;
+    fn upload_succeeded(output: &Self::Output) -> bool;
+    fn upload_receipt(output: &Self::Output) -> RestoreResult<V, V>;
+    fn required_release(&mut self, path: &str) -> RestoreResult<V, V>;
+    fn checked_upload(output: Self::Output) -> RestoreResult<V, ()>;
+    fn shard_conflict(name: &str) -> V::Fault;
+    fn part_number(part: usize) -> String;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==stage_confirmed(*old(io),endpoint@,tag@,id,name@,digest@,size,output),
+))]
+fn confirm_staged_shard<V: ShardReceipt, I: ShardStageIo<V>>(
+    io: &mut I, endpoint: &str, tag: &str, id: u64, name: &str, digest: &str, size: u64, output: I::Output,
+) -> RestoreResult<V, ShardStageResult> {
+    if I::upload_succeeded(&output) {
+        let row = I::upload_receipt(&output)?;
+        if matches_staged_shard(&row, name, digest, size) {
+            return Ok(ShardStageResult::Stored);
+        }
+        return Err(V::problem("unexpected compiler asset receipt"));
+    }
+    let refreshed = io.required_release(endpoint)?;
+    check_refreshed_shard(&refreshed, tag, id)?;
+    let (current, count) = io.shard_catalog(&refreshed, name)?;
+    if let Some(row) = current {
+        if matches_staged_shard(row, name, digest, size) {
+            return Ok(ShardStageResult::Stored);
+        }
+    }
+    if shard_slot_occupied(current, count) {
+        return Ok(ShardStageResult::NextPart);
+    }
+    I::checked_upload(output)?;
+    Err(V::problem("unconfirmed compiler upload"))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn shard_release_row<V:ShardReceipt,I:ShardStageIo<V>>(
+    io:I,endpoint:PathText,tag:PathText,source:PathText,planner:bool,
+)->(I,RestoreResult<V,V>){
+    match io.optional(endpoint){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(Some(row)))=>(a,Ok(row)),
+        (a,Ok(None))=>if planner{(a,Err(V::diagnostic("missing planner release"@)))}
+            else{a.created(tag,source)},
+    }
+}
+spec fn stage_after_catalog<V:ShardReceipt,I:ShardStageIo<V>>(
+    io:I,stager:&I::Path,release:&V,endpoint:PathText,tag:PathText,name:PathText,digest:PathText,
+    size:u64,path:&I::Path,current:Option<&V>,count:usize,
+)->(I,RestoreResult<V,ShardStageResult>){
+    if staged_shard_occupied(current,count){(io,Ok(ShardStageResult::NextPart))}
+    else{match current{
+        Some(row)=>if staged_shard_match(row,name,digest,size){(io,Ok(ShardStageResult::Stored))}
+            else{(io,Err(I::conflict(name)))},
+        None=>match staged_shard_id(release){
+            Err(e)=>(io,Err(e)),
+            Ok(id)=>match io.uploaded(stager,id,name,digest,path){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(out))=>stage_confirmed(a,endpoint,tag,id,name,digest,size,out),
+            },
+        },
+    }}
+}
+spec fn stage_shard_on_part<V:ShardReceipt,I:ShardStageIo<V>>(
+    io:I,stager:&I::Path,tag:PathText,source:PathText,planner:bool,
+    name:PathText,digest:PathText,size:u64,path:&I::Path,
+)->(I,RestoreResult<V,ShardStageResult>){
+    let endpoint="releases/tags/"@+tag;
+    match shard_release_row(io,endpoint,tag,source,planner){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(release))=>match a.source_checked(&release,tag,source){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(()))=>match b.asset(&release,name){
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok((current,count)))=>stage_after_catalog(c,stager,&release,endpoint,tag,name,digest,size,path,current,count),
+            },
+        },
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==stage_shard_on_part(*old(io),stager,tag@,source@,planner,name@,digest@,size,path),
+))]
+fn stage_shard_part<V: ShardReceipt, I: ShardStageIo<V>>(
+    io: &mut I, stager: &I::Path, tag: &str, source: &str, planner: bool,
+    name: &str, digest: &str, size: u64, path: &I::Path,
+) -> RestoreResult<V, ShardStageResult> {
+    let endpoint = with_suffix("releases/tags/", tag);
+    let release = match io.optional_release(&endpoint)? {
+        Some(row) => row,
+        None if planner => return Err(V::problem("missing planner release")),
+        None => io.create_shard_release(tag, source)?,
+    };
+    io.check_shard_source(&release, tag, source)?;
+    let (existing, count) = io.shard_catalog(&release, name)?;
+    if shard_slot_occupied(existing, count) {
+        return Ok(ShardStageResult::NextPart);
+    }
+    if let Some(row) = existing {
+        if matches_staged_shard(row, name, digest, size) {
+            return Ok(ShardStageResult::Stored);
+        }
+        return Err(I::shard_conflict(name));
+    }
+    let id = staging_release_id(&release)?;
+    let output = io.upload_shard(stager, id, name, digest, path)?;
+    confirm_staged_shard(io, &endpoint, tag, id, name, digest, size, output)
+}
+
+const SHARD_OVERFLOW_PART_END: usize = 10_000_000;
+const SHARD_OVERFLOW_ATTEMPTS: usize = 9_998;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn shard_part_limit(part:usize,attempts:usize)->bool{
+    part < SHARD_OVERFLOW_PART_END && attempts < SHARD_OVERFLOW_ATTEMPTS
+}
+spec fn shard_part_tag<V:ShardReceipt,I:ShardStageIo<V>>(version:PathText,part:usize)->PathText{
+    if part==1{version}else{version+"-part-"@+I::decimal(part)}
+}
+spec fn shard_stage_parts<V:ShardReceipt,I:ShardStageIo<V>>(
+    io:I,stager:&I::Path,source:PathText,version:PathText,part:usize,lane:usize,count:usize,
+    attempts:usize,name:PathText,digest:PathText,size:u64,path:&I::Path,
+)->(I,RestoreResult<V,PathText>)
+    decreases SHARD_OVERFLOW_ATTEMPTS-attempts, if part==1 {1int} else {0int}
+{
+    if part!=1 && !shard_part_limit(part,attempts){(io,Err(V::diagnostic("compiler release capacity exhausted"@)))}
+    else{
+        let tag=shard_part_tag::<V,I>(version,part);
+        match stage_shard_on_part(io,stager,tag,source,part==1,name,digest,size,path){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(ShardStageResult::Stored))=>(a,Ok(tag)),
+            (a,Ok(ShardStageResult::NextPart))=>if part==1 {
+                let first=if lane>usize::MAX-2{SHARD_OVERFLOW_PART_END}else{(2+lane) as usize};
+                shard_stage_parts(a,stager,source,version,first,lane,count,attempts,name,digest,size,path)
+            }else{
+                let next=(part as int)+count;
+                let after=if next>=SHARD_OVERFLOW_PART_END{SHARD_OVERFLOW_PART_END}else{next as usize};
+                shard_stage_parts(a,stager,source,version,after,lane,count,(attempts+1) as usize,name,digest,size,path)
+            },
+        }
+    }
+}
+
+spec fn shard_staging_result<V:ShardReceipt,I:ShardStageIo<V>>(
+    io:I,stager:&I::Path,source:PathText,version:PathText,lane:usize,count:usize,
+    name:PathText,digest:PathText,size:u64,path:&I::Path,
+)->(I,RestoreResult<V,PathText>){
+    match io.ready(path,size,digest){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(false))=>(a,Err(V::diagnostic("local compiler asset changed"@))),
+        (a,Ok(true))=>shard_stage_parts(a,stager,source,version,1,lane,count,0,name,digest,size,path),
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r@==shard_part_tag::<V,I>(version@,part)))]
+fn format_shard_part<V: ShardReceipt, I: ShardStageIo<V>>(version: &str, part: usize) -> String {
+    if part == 1 {
+        version.to_owned()
+    } else {
+        let prefix = with_suffix(version, "-part-");
+        with_suffix(&prefix, &I::part_number(part))
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>
+    requires lane < count, lane <= usize::MAX-2,
+    ensures (*final(io),match r{Err(e)=>Err(e),Ok(tag)=>Ok(tag@)})
+        ==shard_staging_result(*old(io),stager,source@,version@,lane,count,name@,digest@,size,path),
+))]
+fn stage_compiler_shard<V: ShardReceipt, I: ShardStageIo<V>>(
+    io: &mut I, stager: &I::Path, source: &str, version: &str, lane: usize, count: usize,
+    name: &str, path: &I::Path, digest: &str, size: u64,
+) -> RestoreResult<V, String> {
+    if !io.check_payload(path, size, digest)? {
+        return Err(V::problem("local compiler asset changed"));
+    }
+    let mut part = 1;
+    let mut attempts = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant lane < count, lane <= usize::MAX-2,
+            1 <= part, attempts <= SHARD_OVERFLOW_ATTEMPTS, part==1 ==> attempts==0,
+            shard_staging_result(*old(io),stager,source@,version@,lane,count,name@,digest@,size,path)
+                ==shard_stage_parts(*io,stager,source@,version@,part,lane,count,attempts,name@,digest@,size,path),
+        decreases SHARD_OVERFLOW_ATTEMPTS-attempts, if part==1 {1int}else{0int},
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(shard_stage_parts,2); }
+        if part != 1 && (part >= SHARD_OVERFLOW_PART_END || attempts >= SHARD_OVERFLOW_ATTEMPTS) {
+            return Err(V::problem("compiler release capacity exhausted"));
+        }
+        let tag = format_shard_part::<V,I>(version, part);
+        match stage_shard_part(io, stager, &tag, source, part == 1, name, digest, size, path)? {
+            ShardStageResult::Stored => return Ok(tag),
+            ShardStageResult::NextPart => (),
+        }
+        if part == 1 {
+            part = 2 + lane;
+        } else {
+            attempts += 1;
+            part = if count >= SHARD_OVERFLOW_PART_END - part { SHARD_OVERFLOW_PART_END } else { part + count };
+        }
+    }
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -36031,87 +36404,403 @@ pub mod runtime {
         Ok(())
     }
 
-    impl ShardPublisher {
-
-        fn stage(
-            &self,
-            name: &str,
-            path: &std::path::Path,
-            digest: &str,
-            bytes: u64,
-        ) -> Result<String> {
-            if !verified_payload(path, bytes, digest)? {
-                return Err("local compiler asset changed".into());
-            }
-            let matches = |v: &Value| {
-                v["name"] == name
-                    && identifier(v).is_ok()
-                    && v["state"] == "uploaded"
-                    && v["size"] == bytes
-                    && v["digest"] == format!("sha256:{digest}")
-            };
-            // The planner owns part one. Each lane can create only its own overflow parts.
-            let extra = (2 + self.lane..10_000_000).step_by(self.count).take(9998);
-            for part in std::iter::once(1).chain(extra) {
-                let tag = if part == 1 {
-                    self.version.clone()
-                } else {
-                    format!("{}-part-{part}", self.version)
-                };
-                let endpoint = format!("releases/tags/{tag}");
-                let release = match optional(&endpoint)? {
-                    Some(r) => r,
-                    None if part == 1 => return Err("missing planner release".into()),
-                    None => create_release(&tag, &self.source, false)?,
-                };
-                check_source(&release, &tag, &self.source)?;
-                let catalog = assets(&release)?;
-                let existing = catalog.get(name);
-                if occupied_part(
-                    existing.is_some(),
-                    existing.is_some_and(|v| v["state"] == "starter"),
-                    catalog.len(),
-                ) {
-                    continue;
-                }
-                if let Some(row) = existing {
-                    if matches(row) {
-                        return Ok(tag);
-                    }
-                    return Err(format!("immutable compiler asset conflict: {name}").into());
-                }
-                let id = identifier(&release)?;
-                let out = Command::new(&self.stager)
-                    .args(["stage-release-asset", REPO, &id.to_string(), name, digest])
-                    .arg(path)
-                    .output()?;
-                if out.status.success() {
-                    if matches(&serde_json::from_slice(&out.stdout)?) {
-                        return Ok(tag);
-                    }
-                    return Err("unexpected compiler asset receipt".into());
-                }
-                // A concurrent worker may have filled the last slot during this upload.
-                let refreshed = get(&endpoint)?;
-                if !regular(&refreshed, &tag) || identifier(&refreshed)? != id {
-                    return Err("compiler release changed during upload".into());
-                }
-                let catalog = assets(&refreshed)?;
-                let current = catalog.get(name);
-                if current.is_some_and(|v| matches(v)) {
-                    return Ok(tag);
-                }
-                if !occupied_part(
-                    current.is_some(),
-                    current.is_some_and(|v| v["state"] == "starter"),
-                    catalog.len(),
-                ) {
-                    checked(out)?;
-                    return Err("unconfirmed compiler upload".into());
-                }
-            }
-            Err("compiler release capacity exhausted".into())
+    impl ShardReceipt for Value {
+        // verus-boundary 01935835ba2ca775ea7d43006756379bcd375d72a0ffbd44a2307cb7927d5cca Read the JSON size as an unsigned integer, distinguishing zero from absent and other types.
+        fn receipt_size(&self) -> Option<u64> {
+            self["size"].as_u64()
         }
+    }
+
+    impl ShardStageIo<Value> for UnitReceipts {
+        type Path = std::path::Path;
+        type Output = Output;
+
+        // verus-boundary 699693ba4e98d8554052ebd6c758eea5fbbca01ddd5191eda34863347b55288d Pass the unchanged path, byte count and digest to verified_payload.
+        fn check_payload(&mut self, path: &Self::Path, size: u64, digest: &str) -> Result<bool> {
+            verified_payload(path, size, digest)
+        }
+
+        // verus-boundary 4d7d48950c95a76a77eb6f1e3b4f914b2074724acd2d19829d34cc81a2bd8f55 Read the optional Release from the original addressed endpoint.
+        fn optional_release(&mut self, path: &str) -> Result<Option<Value>> {
+            optional(path)
+        }
+
+        // verus-boundary ff34cc0c2e63fe1288e7e52e4b382a7c7dbcffe524ccab0f6838a9f3ebe24784 Forward the supplied tag and source to the original compiler Release creator.
+        fn create_shard_release(&mut self, tag: &str, source: &str) -> Result<Value> {
+            create_release(tag, source, false)
+        }
+
+        // verus-boundary 5e8d4526a60a9ea3ceeb392d0dbd7119ce1dff5f9427eaeb17e323c24d388e52 Forward the original Release, tag and source to check_source.
+        fn check_shard_source(&mut self, row: &Value, tag: &str, source: &str) -> Result<()> {
+            check_source(row, tag, source)
+        }
+
+        // verus-boundary a1d65f4e0794c3c6a53d3afd978338724009e89c08a74f2b45ea27cac4910320 Return the borrowed named asset and native catalog length from the original duplicate-checking index.
+        fn shard_catalog<'a>(&mut self, release: &'a Value, name: &str) -> Result<(Option<&'a Value>, usize)> {
+            let catalog = assets(release)?;
+            Ok((catalog.get(name).copied(), catalog.len()))
+        }
+
+        // verus-boundary 17f52bdfba0a52ad6fa43a2436a9103bdc4d0191f5d758faec6429718c3c0eac Run the protected stager with its original repository, identifier, name, digest and native path arguments.
+        fn upload_shard(&mut self, stager: &Self::Path, id: u64, name: &str, digest: &str, path: &Self::Path) -> Result<Output> {
+            Ok(Command::new(stager)
+                .args(["stage-release-asset", REPO, &id.to_string(), name, digest])
+                .arg(path)
+                .output()?)
+        }
+
+        // verus-boundary 5f6ca252906d41a23aadfe7bf95109a9778f2ac1a3c922e65a25f7dbb4e12844 Expose the stager's native process exit status.
+        fn upload_succeeded(output: &Output) -> bool {
+            output.status.success()
+        }
+
+        // verus-boundary e86a76edba17ab26508d2610f3df531844b2add8903b7fb7e3fa146d3f4769a1 Decode the original stager stdout as JSON, preserving any serde error.
+        fn upload_receipt(output: &Output) -> Result<Value> {
+            Ok(serde_json::from_slice(&output.stdout)?)
+        }
+
+        // verus-boundary 3bf0881b80794c9608ed1acc8ee187c5fd8e7d95d74d519e5bd399145c2a4573 Read the original addressed Release endpoint using get.
+        fn required_release(&mut self, path: &str) -> Result<Value> {
+            get(path)
+        }
+
+        // verus-boundary 91f1d3bc104de55a59d774c0148e9298a808699075725120bed69cd3f6ded19d Pass the original stager output to checked and discard only successful stdout bytes.
+        fn checked_upload(output: Output) -> Result<()> {
+            checked(output).map(|_| ())
+        }
+
+        // verus-boundary f2f4652a78d01f70d20e2dd355a943c36bb88f1b0953e84478f2ee891e4ad872 Encode the original conflict diagnostic with the supplied asset name.
+        fn shard_conflict(name: &str) -> Box<dyn Error> {
+            format!("immutable compiler asset conflict: {name}").into()
+        }
+
+        // verus-boundary c647732bdcf3f05cd16c09d7fad88aa9c7e48320f870bc8d8a34ffd3ea8c1c23 Format the native part number in decimal.
+        fn part_number(part: usize) -> String {
+            part.to_string()
+        }
+    }
+
+    impl ShardPublisher {
+        // verus-boundary bc9848cae1393fafedc742b977734ecfe3c605f6df81fea243e6de08b01e0a53 Supply the native stager and the original validated shard assignment to stage_compiler_shard.
+        fn stage(
+            &self, name: &str, path: &std::path::Path, digest: &str, bytes: u64,
+        ) -> Result<String> {
+            stage_compiler_shard(
+                &mut UnitReceipts, &self.stager, &self.source, &self.version, self.lane, self.count,
+                name, path, digest, bytes,
+            )
+        }
+    }
+
+    #[test]
+    fn worker_archive_shard_stage_metadata_exact() -> Result<()> {
+        let row = json!({"name":"file","id":1,"state":"uploaded","size":0,"digest":"sha256:hash"});
+        assert!(matches_staged_shard(&row, "file", "hash", 0));
+        for (k, v) in [
+            ("name", json!("other")),
+            ("id", json!(0)),
+            ("state", json!("starter")),
+            ("size", Value::Null),
+            ("size", json!(0.0)),
+            ("size", json!(-1)),
+            ("digest", json!("hash")),
+        ] {
+            let mut changed = row.clone();
+            changed[k] = v;
+            assert!(!matches_staged_shard(&changed, "file", "hash", 0));
+        }
+        assert!(!shard_slot_occupied(Some(&row), 900));
+        assert!(!shard_slot_occupied(None::<&Value>, 899));
+        assert!(shard_slot_occupied(None::<&Value>, 900));
+        assert!(shard_slot_occupied(Some(&json!({"state":"starter"})), 1));
+        let mut release = json!({"tag_name":"tag","draft":false,"prerelease":false,"id":7});
+        check_refreshed_shard(&release, "tag", 7)?;
+        release["id"] = json!(0);
+        assert_eq!(
+            check_refreshed_shard(&release, "tag", 7)
+                .unwrap_err()
+                .to_string(),
+            "invalid GitHub id"
+        );
+        release["prerelease"] = Value::Null;
+        assert_eq!(
+            check_refreshed_shard(&release, "tag", 7)
+                .unwrap_err()
+                .to_string(),
+            "compiler release changed during upload"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct ShardStageProbe {
+        events: Vec<Value>,
+        before: u8,
+        upload: u8,
+        after: u8,
+    }
+
+    #[cfg(test)]
+    impl ShardStageProbe {
+        fn release(tag: &str, kind: u8) -> Value {
+            let item = match kind {
+                1 => json!({"name":"A","id":4,"state":"starter"}),
+                2 => json!({"name":"A","id":4,"state":"uploaded","size":43,"digest":"sha256:fp"}),
+                3 => json!({"name":"A","id":4,"state":"uploaded","size":17,"digest":"sha256:fp"}),
+                _ => Value::Null,
+            };
+            json!({"tag_name":tag,"id":if kind==4{0}else if kind==6{8}else{7},
+                "draft":if kind==4{Value::Null}else{json!(false)},"prerelease":false,
+                "row":item,"count":if kind==5{900}else{0}})
+        }
+    }
+
+    #[cfg(test)]
+    impl ShardStageIo<Value> for ShardStageProbe {
+        type Path = str;
+        type Output = u8;
+        fn check_payload(&mut self, path: &str, size: u64, digest: &str) -> Result<bool> {
+            self.events.push(json!(["verify", path, size, digest]));
+            Ok(path != "bad path")
+        }
+        fn optional_release(&mut self, path: &str) -> Result<Option<Value>> {
+            self.events.push(json!(["lookup", path]));
+            let tag = path.strip_prefix("releases/tags/").unwrap();
+            if tag == "v" && self.before == 7 {
+                return Ok(None);
+            }
+            if tag == "v" || self.before == 8 {
+                Ok(Some(Self::release(
+                    tag,
+                    if self.before == 8 { 1 } else { self.before },
+                )))
+            } else {
+                Ok(None)
+            }
+        }
+        fn create_shard_release(&mut self, tag: &str, source: &str) -> Result<Value> {
+            self.events.push(json!(["create", tag, source]));
+            Ok(Self::release(tag, 0))
+        }
+        fn check_shard_source(&mut self, row: &Value, tag: &str, source: &str) -> Result<()> {
+            self.events.push(json!(["source", tag, source]));
+            assert_eq!(row["tag_name"], tag);
+            Ok(())
+        }
+        fn shard_catalog<'a>(
+            &mut self,
+            row: &'a Value,
+            name: &str,
+        ) -> Result<(Option<&'a Value>, usize)> {
+            self.events.push(json!(["assets", row["tag_name"], name]));
+            Ok((
+                row.get("row").filter(|r| !r.is_null()),
+                row["count"].as_u64().unwrap() as usize,
+            ))
+        }
+        fn upload_shard(
+            &mut self,
+            stager: &str,
+            id: u64,
+            name: &str,
+            digest: &str,
+            path: &str,
+        ) -> Result<u8> {
+            self.events
+                .push(json!(["upload", stager, id, name, digest, path]));
+            Ok(self.upload)
+        }
+        fn upload_succeeded(output: &u8) -> bool {
+            *output != 3
+        }
+        fn upload_receipt(output: &u8) -> Result<Value> {
+            match output {
+                0 => Ok(Self::release("unused", 2)["row"].clone()),
+                1 => Err("decode upload".into()),
+                _ => Ok(Self::release("unused", 3)["row"].clone()),
+            }
+        }
+        fn required_release(&mut self, path: &str) -> Result<Value> {
+            self.events.push(json!(["refresh", path]));
+            let tag = path.strip_prefix("releases/tags/").unwrap();
+            Ok(Self::release(tag, self.after))
+        }
+        fn checked_upload(_: u8) -> Result<()> {
+            Err("upload transport".into())
+        }
+        fn shard_conflict(name: &str) -> Box<dyn Error> {
+            format!("immutable compiler asset conflict: {name}").into()
+        }
+        fn part_number(part: usize) -> String {
+            part.to_string()
+        }
+    }
+
+    #[test]
+    fn worker_archive_shard_stage_planner_and_overflow_limits() -> Result<()> {
+        let call = |io: &mut ShardStageProbe, lane, count, path| {
+            stage_compiler_shard(
+                io,
+                "/trusted/stager",
+                "source",
+                "v",
+                lane,
+                count,
+                "A",
+                path,
+                "fp",
+                43,
+            )
+        };
+        let mut io = ShardStageProbe {
+            before: 7,
+            ..Default::default()
+        };
+        assert_eq!(
+            call(&mut io, 0, 3, "bad path").unwrap_err().to_string(),
+            "local compiler asset changed"
+        );
+        assert_eq!(io.events, [json!(["verify", "bad path", 43, "fp"])]);
+        io.events.clear();
+        assert_eq!(
+            call(&mut io, 0, 3, "archive").unwrap_err().to_string(),
+            "missing planner release"
+        );
+        assert_eq!(
+            io.events,
+            [
+                json!(["verify", "archive", 43, "fp"]),
+                json!(["lookup", "releases/tags/v"])
+            ]
+        );
+        io.events.clear();
+        io.before = 1;
+        assert_eq!(call(&mut io, 2, 3, "archive")?, "v-part-4");
+        assert!(io.events.contains(&json!(["create", "v-part-4", "source"])));
+        assert_eq!(
+            io.events.last(),
+            Some(&json!([
+                "upload",
+                "/trusted/stager",
+                7,
+                "A",
+                "fp",
+                "archive"
+            ]))
+        );
+        assert_eq!(
+            io.events.as_slice(),
+            &[
+                json!(["verify", "archive", 43, "fp"]),
+                json!(["lookup", "releases/tags/v"]),
+                json!(["source", "v", "source"]),
+                json!(["assets", "v", "A"]),
+                json!(["lookup", "releases/tags/v-part-4"]),
+                json!(["create", "v-part-4", "source"]),
+                json!(["source", "v-part-4", "source"]),
+                json!(["assets", "v-part-4", "A"]),
+                json!(["upload", "/trusted/stager", 7, "A", "fp", "archive"]),
+            ]
+        );
+        for (lane, count, total) in [
+            (0, 1, 9999),
+            (2, 3, 9999),
+            (9_999_997, 9_999_998, 2),
+            (9_999_998, 9_999_999, 1),
+        ] {
+            let mut full = ShardStageProbe {
+                before: 8,
+                ..Default::default()
+            };
+            assert_eq!(
+                call(&mut full, lane, count, "archive")
+                    .unwrap_err()
+                    .to_string(),
+                "compiler release capacity exhausted"
+            );
+            let visited: Vec<&str> = full
+                .events
+                .iter()
+                .filter(|e| e[0] == "lookup")
+                .map(|e| e[1].as_str().unwrap())
+                .collect();
+            assert_eq!(visited.len(), total);
+            if total > 1 {
+                assert_eq!(visited[1], format!("releases/tags/v-part-{}", 2 + lane));
+                if total > 2 {
+                    assert_eq!(
+                        visited[2],
+                        format!("releases/tags/v-part-{}", 2 + lane + count)
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_shard_stage_refresh_and_first_error() -> Result<()> {
+        let call = |io: &mut ShardStageProbe| {
+            stage_compiler_shard(
+                io,
+                "/trusted/stager",
+                "source",
+                "v",
+                0,
+                1,
+                "A",
+                "archive",
+                "fp",
+                43,
+            )
+        };
+        for (before, upload, after, want, refresh) in [
+            (2, 3, 4, Ok("v"), false),
+            (3, 0, 0, Err("immutable compiler asset conflict: A"), false),
+            (0, 1, 2, Err("decode upload"), false),
+            (0, 2, 2, Err("unexpected compiler asset receipt"), false),
+            (0, 3, 2, Ok("v"), true),
+            (0, 3, 4, Err("compiler release changed during upload"), true),
+            (0, 3, 6, Err("compiler release changed during upload"), true),
+            (0, 3, 3, Err("upload transport"), true),
+            (0, 3, 0, Err("upload transport"), true),
+        ] {
+            let mut io = ShardStageProbe {
+                before,
+                upload,
+                after,
+                ..Default::default()
+            };
+            assert_eq!(
+                call(&mut io).map_err(|e| e.to_string()),
+                want.map(str::to_owned).map_err(str::to_owned)
+            );
+            assert_eq!(io.events.iter().any(|e| e[0] == "refresh"), refresh);
+        }
+        for busy in [1, 5] {
+            let mut io = ShardStageProbe {
+                upload: 3,
+                after: busy,
+                ..Default::default()
+            };
+            let first = stage_shard_part(
+                &mut io,
+                "/trusted/stager",
+                "v",
+                "source",
+                true,
+                "A",
+                "fp",
+                43,
+                "archive",
+            )?;
+            assert!(matches!(first, ShardStageResult::NextPart));
+        }
+        Ok(())
+    }
+
+    impl ShardPublisher {
 
         fn publish(
             &self,
