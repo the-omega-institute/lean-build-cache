@@ -519,6 +519,21 @@ fn request_mode(verb: Option<&str>, target_count: usize) -> Result<Mode, u8> {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
+    out == (match first {
+        Some(name) if name@ == "--file"@ =>
+            if has_path { Ok(true) } else { Err(2u8) },
+        _ => Ok(false),
+    }),
+))]
+fn config_prefix(first: Option<&str>, has_path: bool) -> Result<bool, u8> {
+    match first {
+        Some("--file") if has_path => Ok(true),
+        Some("--file") => Err(2),
+        _ => Ok(false),
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(code => ensures match mode {
     Mode::Stage => stage_result(history(old(p)), history(final(p)), code),
     Mode::Restore => restore_result(history(old(p)), history(final(p)), code),
@@ -572,7 +587,7 @@ mod runtime {
     const MAPPING: &str = "outputs.jsonl";
     const RECEIPT: &str = "artifact-facets.json";
     const USAGE: &str =
-        "compiler-artifact-facets stage|restore PACKAGE SCRATCH STAGED TARGET:FACET...";
+        "compiler-artifact-facets [--file CONFIG] stage|restore PACKAGE SCRATCH STAGED TARGET:FACET...";
 
     #[derive(Serialize, Deserialize)]
     struct Receipt {
@@ -582,6 +597,7 @@ mod runtime {
 
     struct Workspace<'a> {
         package: &'a str,
+        config: Option<PathBuf>,
         scratch: PathBuf,
         staged: PathBuf,
         targets: Vec<String>,
@@ -634,11 +650,14 @@ mod runtime {
         })
     }
 
-    // verus-boundary 098311d516fdd132552266cf80aedc975e3cbebfb27265f38714ba2a3ca85e1a Configure the real Lake child with the caller's private cache and closed stdin.
+    // verus-boundary e14e99ff7486bfeb01fec99e0482b80b2d4bc9c651037bfb41098843b6f1b137 Configure the real Lake child with the selected descriptor, caller's private cache and closed stdin.
     fn lake(workspace: &Workspace<'_>) -> Command {
         let mut command = Command::new("lake");
+        command.arg("--no-cache");
+        if let Some(config) = &workspace.config {
+            command.arg("--file").arg(config);
+        }
         command
-            .arg("--no-cache")
             .env("LAKE_CACHE_DIR", &workspace.scratch)
             .env("LAKE_ARTIFACT_CACHE", "true")
             .env("LAKE_RESTORE_ARTIFACTS", "true")
@@ -739,8 +758,20 @@ mod runtime {
         }
     }
 
-    // verus-boundary 2cfd963b64e2095e98c8b43cf7701d0a4c35c4083c28afe9cfe4d4c068daf1b8 Decode OS arguments, reserve the caller's scratch directory and forward the verified request and mode results.
+    // verus-boundary 3e863a5c542b0a5c04354b1a5b62d4fb647dbfa24b98e56eec11c9602f3235e1 Decode OS arguments, reserve the caller's scratch directory and forward the verified request options and mode results.
     pub(crate) fn run(args: &[OsString]) -> ExitCode {
+        let file = config_prefix(
+            args.first().and_then(|arg| arg.to_str()),
+            args.get(1).is_some_and(|path| !path.is_empty()),
+        );
+        let (config, args) = match file {
+            Ok(true) => (Some(PathBuf::from(&args[1])), &args[2..]),
+            Ok(false) => (None, args),
+            Err(code) => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(code);
+            }
+        };
         let [verb, package, scratch, staged, targets @ ..] = args else {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -778,6 +809,7 @@ mod runtime {
         };
         let mut workspace = Workspace {
             package,
+            config,
             scratch,
             staged,
             targets,
@@ -865,6 +897,7 @@ mod runtime {
             }
             let workspace = Workspace {
                 package,
+                config: None,
                 scratch: "/private/test cache".into(),
                 staged: "/private/test stage".into(),
                 targets: qualified,
@@ -902,6 +935,35 @@ mod runtime {
                 })
                 .unwrap();
                 assert!(matches!(observation, Observation::Command(Some(0))));
+            }
+        }
+
+        #[test]
+        fn explicit_configuration_is_passed_to_every_lake_invocation() {
+            assert_eq!(config_prefix(None, false), Ok(false));
+            assert_eq!(config_prefix(Some("stage"), true), Ok(false));
+            assert_eq!(config_prefix(Some("--file"), false), Err(2));
+            assert_eq!(config_prefix(Some("--file"), true), Ok(true));
+            assert_eq!(run(&["--file".into()]), ExitCode::from(2));
+            assert_eq!(run(&["--file".into(), "".into()]), ExitCode::from(2));
+            let workspace = Workspace {
+                package: "facet_fixture",
+                config: Some("/private/alternate package.toml".into()),
+                scratch: "/private/cache".into(),
+                staged: "/private/stage".into(),
+                targets: vec!["@facet_fixture/probe:exe".into()],
+            };
+            let configuration = ["--no-cache", "--file", "/private/alternate package.toml"];
+            for command in [
+                lake(&workspace),
+                lake_build(&workspace, Step::Build),
+                lake_build(&workspace, Step::Replay),
+            ] {
+                assert_eq!(command.get_program(), "lake");
+                assert_eq!(
+                    command.get_args().take(3).collect::<Vec<_>>(),
+                    configuration
+                );
             }
         }
 
