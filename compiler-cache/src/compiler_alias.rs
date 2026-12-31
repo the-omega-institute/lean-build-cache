@@ -32,19 +32,42 @@ pub(crate) fn prefer_exact<T, F: FnOnce() -> Option<(T, usize)>>(
     current
 }
 
+// A clean status can omit tracked files. ls-files -v reports S for a skipped
+// path and lower-case flags for entries Git assumes unchanged. Neither is
+// evidence of a complete checkout, even if HEAD is exactly the recorded SHA.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok == (flags.len()>0 && forall|i:int| 0<=i<flags.len() ==>
+        (#[trigger] flags@[i]) == 72u8),
+))]
+fn complete_index(flags: &[u8]) -> bool {
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=flags.len(), forall|j:int| 0<=j<i ==> (#[trigger] flags@[j]) == 72u8,
+        decreases flags.len()-i,
+    ))]
+    while i < flags.len() {
+        if flags[i] != b'H' {
+            return false;
+        }
+        i += 1;
+    }
+    !flags.is_empty()
+}
+
 struct Checkout {
     revision: String,
     head: String,
     url: String,
     origin: String,
     effective: String,
+    visible: bool,
     clean: bool,
 }
 
 #[cfg(verus_keep_ghost)]
 verus! {
 spec fn bound(p:&Checkout)->bool {
-    p.clean && p.url@.len()>0 && p.url@==p.origin@ && p.url@==p.effective@
+    p.visible && p.clean && p.url@.len()>0 && p.url@==p.origin@ && p.url@==p.effective@
         && crate::module_page::revision(vstd::utf8::encode_utf8(p.revision@))
         && p.head@==p.revision@
 }
@@ -52,7 +75,8 @@ spec fn bound(p:&Checkout)->bool {
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==bound(p)))]
 fn bound_checkout(p: &Checkout) -> bool {
-    p.clean
+    p.visible
+        && p.clean
         && !p.url.is_empty()
         && p.url.as_str() == p.origin.as_str()
         && p.url.as_str() == p.effective.as_str()
@@ -82,7 +106,7 @@ fn all_bound(rows: &[Checkout]) -> bool {
 // Neither an absent package nor a checkout with the right HEAD but missing
 // sources is a complete observation of that partition.
 #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
-    ok == (expected>0 && default_paths && !overridden && match rows {
+    ok == (expected>0 && default_paths && root_visible == Some(true) && !overridden && match rows {
         None=>false,Some(xs)=>xs.len()==expected &&
             forall|i:int| 0<=i<xs.len() ==> bound(#[trigger] &xs[i]),
     }),
@@ -90,11 +114,17 @@ fn all_bound(rows: &[Checkout]) -> bool {
 fn materialized(
     expected: usize,
     default_paths: bool,
+    root_visible: Option<bool>,
     overridden: bool,
     rows: Option<Vec<Checkout>>,
 ) -> bool {
     let Some(rows) = rows else { return false };
-    expected > 0 && default_paths && !overridden && rows.len() == expected && all_bound(&rows)
+    expected > 0
+        && default_paths
+        && matches!(root_visible, Some(true))
+        && !overridden
+        && rows.len() == expected
+        && all_bound(&rows)
 }
 
 // Only one side is a release tag. The other side is the full locked
@@ -111,25 +141,55 @@ fn direct(request: &str, input: Option<&str>, revision: &str) -> bool {
         }
 }
 
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out == if old@==rev@ && (a.is_none() || (a matches Some(s) && s@==rev@)) {
+        if b matches Some(t) && t@==new@ {Some(new)} else {None}
+    } else if new@==rev@ && (b.is_none() || (b matches Some(s) && s@==rev@)) {
+        if a matches Some(t) && t@==old@ {Some(old)} else {None}
+    } else {None},
+))]
+fn other_pin<'a>(
+    old: &'a str,
+    a: Option<&str>,
+    new: &'a str,
+    b: Option<&str>,
+    rev: &str,
+) -> Option<&'a str> {
+    if direct(old, a, rev) {
+        if matches!(b,Some(v) if v==new) {
+            return Some(new);
+        }
+    } else if direct(new, b, rev) {
+        if matches!(a,Some(v) if v==old) {
+            return Some(old);
+        }
+    }
+    None
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
-    ok == (same_fields && release && tag@.len()>0 && request@==tag@
-        && (input matches Some(s) && s@==tag@)
-        && crate::module_page::revision(revision.spec_bytes())
-       ),
+    ok == (unique && explicit && git && at_root && (same_url || (implicit && same_scope))
+        && same_fields && release && crate::module_page::revision(revision.spec_bytes())),
 ))]
 fn tag_matches(
+    unique: bool,
+    explicit: bool,
+    git: bool,
+    at_root: bool,
+    same_url: bool,
+    implicit: bool,
+    same_scope: bool,
     same_fields: bool,
     release: bool,
-    tag: &str,
-    request: &str,
-    input: Option<&str>,
     revision: &str,
 ) -> bool {
-    same_fields
+    unique
+        && explicit
+        && git
+        && at_root
+        && (same_url || (implicit && same_scope))
+        && same_fields
         && release
-        && !tag.is_empty()
-        && request == tag
-        && matches!(input,Some(s) if s==tag)
         && crate::publication_policy::commit_id(revision.as_bytes())
 }
 
@@ -186,7 +246,24 @@ pub(crate) mod runtime {
         ))
     }
 
-    // verus-boundary f9fd924aedda5f1c0e319c881f42d008a0f5b0184af03b9ca34c291395ebfd22 Decode the checked-out package's own Git root, HEAD, raw and effective URL and all changes outside generated Lake build outputs.
+    // verus-boundary c1a5906d3a7d036ac295125edb32b97807f97ddd511db13e23fb8dcfc320c7b8 Decode Git's NUL-terminated ls-files -v records into one flag per tracked path. Paths can contain whitespace and newlines.
+    fn index_flags(raw: &str) -> Option<Vec<u8>> {
+        raw.strip_suffix('\0')?
+            .split('\0')
+            .map(|row| match row.as_bytes() {
+                [flag, b' ', _, ..] => Some(*flag),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // verus-boundary 08ba913dc5aa02b93c3ebf995312ec223d155eebbede277731d5ff327d9437ae Read only Git index flags under the requested checkout and pathspec. No working tree or index updates.
+    fn visible(dir: &Path, paths: &[&str]) -> Option<bool> {
+        let raw = crate::git(dir, &["ls-files", "-v", "-z", "--"], paths).ok()?;
+        Some(complete_index(&index_flags(&raw)?))
+    }
+
+    // verus-boundary ad7fb2641a16146c7700a71de90eeb8acd06715e8f540e7ec25ea118e729ac25 Decode the checked-out package's own Git root, HEAD, raw and effective URL and all changes outside generated Lake build outputs.
     fn package(p: &Value) -> Option<Checkout> {
         let name = p["name"].as_str()?;
         let dir = Path::new(".lake/packages").join(name);
@@ -209,6 +286,7 @@ pub(crate) mod runtime {
             url: p["url"].as_str()?.into(),
             origin: crate::git(&dir, &["config", "--get-all", "remote.origin.url"], &[]).ok()?,
             effective: crate::git(&dir, &["remote", "get-url", "--all", "origin"], &[]).ok()?,
+            visible: visible(&dir, &[])?,
             clean: crate::git(
                 &dir,
                 &[
@@ -278,7 +356,7 @@ pub(crate) mod runtime {
         }
     }
 
-    // verus-boundary f190a15ee17ecd92c6f4a6efd7a2b8aa0672d60aa6bf55a88de94ac7e9896927 Extract the unique changed direct row and compare the complete residual JSON trees, including declaration order, after removing just the two interchangeable fields.
+    // verus-boundary e111a55e73f12430ed3fbba04ed2c27ded54c2a63a8edcb525548bd6af280f0b Extract the unique changed direct row and compare the complete residual JSON trees, including declaration order, after removing just the two interchangeable fields.
     fn change(mut a: Pair, mut b: Pair) -> Option<(String, String, String, String)> {
         let left = a.1["packages"].as_array()?;
         let right = b.1["packages"].as_array()?;
@@ -288,9 +366,7 @@ pub(crate) mod runtime {
             .enumerate()
             .filter(|(_, (x, y))| x != y);
         let (i, (x, y)) = different.next()?;
-        if different.next().is_some() {
-            return None;
-        }
+        let one_change = different.next().is_none();
         let name = x["name"].as_str()?.to_owned();
         let rev = x["rev"].as_str()?.to_owned();
         let url = x["url"].as_str()?.to_owned();
@@ -300,42 +376,41 @@ pub(crate) mod runtime {
             .enumerate()
             .filter(|(_, r)| r["name"] == name);
         let (j, old) = matches.next()?;
-        if matches.next().is_some()
-            || x["inherited"] != false
-            || x["type"] != "git"
-            || !x["subDir"].is_null()
-            || (old["git"] != url
-                && !(old.get("git").is_none()
-                    && old["scope"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty() && x["scope"] == s)))
-        {
-            return None;
-        }
+        let unique = one_change && matches.next().is_none();
+        let explicit = x["inherited"] == false;
+        let git = x["type"] == "git";
+        let at_root = x["subDir"].is_null();
+        let same_url = old["git"] == url;
+        let implicit = old.get("git").is_none();
+        let same_scope = old["scope"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && x["scope"] == s);
         let new = b.0["require"].get(j)?;
         let old_req = old["rev"].as_str()?;
         let new_req = new["rev"].as_str()?;
-        let (tag, requested, spelling) = if direct(old_req, input(x)?, &rev) {
-            (input(y)??, new_req, input(y)?)
-        } else if direct(new_req, input(y)?, &rev) {
-            (input(x)??, old_req, input(x)?)
-        } else {
-            return None;
-        };
-        let tag = tag.to_owned();
-        let request = requested.to_owned();
-        let spelling = spelling.map(str::to_owned);
+        let tag = other_pin(old_req, input(x)?, new_req, input(y)?, &rev)?.to_owned();
         for pair in [&mut a, &mut b] {
             pair.1["packages"][i].as_object_mut()?.remove("inputRev");
             pair.0["require"][j].as_object_mut()?.remove("rev");
         }
         let release =
             crate::module_page::version(&crate::module_page::runtime::version_fields(&tag));
-        tag_matches(a == b, release, &tag, &request, spelling.as_deref(), &rev)
-            .then_some((name, url, tag, rev))
+        tag_matches(
+            unique,
+            explicit,
+            git,
+            at_root,
+            same_url,
+            implicit,
+            same_scope,
+            a == b,
+            release,
+            &rev,
+        )
+        .then_some((name, url, tag, rev))
     }
 
-    // verus-boundary b215b35bbccb57de4a0b7761e6c98a7e0a8681d57c83950b5ec45dfa82d2d17f Observe Lake's package root, overrides and one physical Git checkout per decoded package row.
+    // verus-boundary 8d3eeee5be2919c74d37daff87118d11265d6057977883b2d7244851f77415c7 Observe Lake's package root, overrides and one physical Git checkout per decoded package row.
     pub(crate) fn ready(lock: &Value, rows: &[Value]) -> bool {
         let overridden = ["LAKE_PKG_URL_MAP", "LAKE_PACKAGES"]
             .iter()
@@ -345,8 +420,9 @@ pub(crate) mod runtime {
                 Ok(false)
             );
         let standard = lock["packagesDir"] == ".lake/packages";
+        let root_visible = visible(Path::new("."), crate::INPUT_PATHS);
         let observations = rows.iter().map(package).collect();
-        materialized(rows.len(), standard, overridden, observations)
+        materialized(rows.len(), standard, root_visible, overridden, observations)
     }
 
     // verus-boundary c397bd80f27198aa5356ce379f62d63b7c5cc54f93e900fadd550b819c416325 Read the two TOML checkouts, current package Git observations and the remote tag. Missing I/O is an unavailable alternative. No checkout files are modified.
@@ -456,6 +532,16 @@ pub(crate) mod runtime {
 
         #[test]
         fn physical_packages_and_peeled_tag_must_match() {
+            let flags = index_flags("H file with space\0H name\nS misleading.lean\0").unwrap();
+            assert!(complete_index(&flags));
+            for hidden in ["S", "s", "h", "M"] {
+                let raw = format!("H Core.lean\0{hidden} LeftInput.lean\0");
+                assert!(!complete_index(&index_flags(&raw).unwrap()));
+            }
+            assert!(!complete_index(&[]));
+            for malformed in ["", "H Core.lean", "H \0", "H\0", "H x\0\0"] {
+                assert_eq!(index_flags(malformed), None);
+            }
             let sha = "b".repeat(40);
             let reference = "refs/tags/v1.2.3";
             let direct = format!("{sha}\t{reference}");
@@ -481,15 +567,35 @@ pub(crate) mod runtime {
                 url: "r".into(),
                 origin: "r".into(),
                 effective: "r".into(),
+                visible: true,
                 clean: true,
             };
             assert!(all_bound(&[good(), good()]));
-            assert!(materialized(1, true, false, Some(vec![good()])));
-            assert!(!materialized(1, true, false, None));
-            assert!(!materialized(2, true, false, Some(vec![good()])));
-            assert!(!materialized(1, true, true, Some(vec![good()])));
-            assert!(!materialized(1, false, false, Some(vec![good()])));
+            assert!(materialized(1, true, Some(true), false, Some(vec![good()])));
+            assert!(!materialized(1, true, Some(true), false, None));
+            assert!(!materialized(
+                2,
+                true,
+                Some(true),
+                false,
+                Some(vec![good()])
+            ));
+            assert!(!materialized(1, true, Some(true), true, Some(vec![good()])));
+            assert!(!materialized(
+                1,
+                false,
+                Some(true),
+                false,
+                Some(vec![good()])
+            ));
+            for absent in [None, Some(false)] {
+                assert!(!materialized(1, true, absent, false, Some(vec![good()])));
+            }
             for bad in [
+                Checkout {
+                    visible: false,
+                    ..good()
+                },
                 Checkout {
                     clean: false,
                     ..good()

@@ -16768,6 +16768,8 @@ fn pick_checkout_targets<'a, V: CheckoutRow<'a>>(
 verus! {
 trait CheckoutInstall<V:ManifestValue>:ReceiptSource<V>{
     type Runtime;
+    spec fn package_status(&self)->RestoreResult<V,()>;
+    fn verify_packages(&self)->(r:RestoreResult<V,()>) ensures r==self.package_status();
     spec fn preview<'a>(version:&V,groups:Grouped,exact:Seq<&'a String>,seeds:Seq<&'a String>)->V;
     spec fn installed<'a>(self,head:PathText,index:&V,checkout:&V,groups:Grouped,seeds:Seq<&'a String>)
         ->(Self,RestoreResult<V,V>);
@@ -16812,7 +16814,9 @@ spec fn checkout_result<'a,V:CheckoutRow<'a>,I:CheckoutInstall<V>>(
         Err(e)=>(io,Err(e)),
         Ok(p)=>match checked_selection(index,p.assignments){
             Err(e)=>(io,Err(e)),
-            Ok(())=>match source{
+            Ok(())=>match if p.exact.len()==0 {Ok::<(),V::Fault>(())} else {io.package_status()} {
+                Err(e)=>(io,Err(e)),
+                Ok(())=>match source{
                 None=>(io,Ok(I::preview(index.at("version"@),p.selected,p.exact,p.seeds))),
                 Some(head)=>match io.installed(head@,index,checkout,p.selected,p.seeds){
                     (a,Err(e))=>(a,Err(e)),
@@ -16820,6 +16824,7 @@ spec fn checkout_result<'a,V:CheckoutRow<'a>,I:CheckoutInstall<V>>(
                         None=>(a,Ok(result)),
                         Some(runtime)=>checkout_report(a,head@,index,checkout,runtime,result),
                     },
+                },
                 },
             }
         }
@@ -16830,6 +16835,7 @@ spec fn checkout_result<'a,V:CheckoutRow<'a>,I:CheckoutInstall<V>>(
 #[cfg(not(verus_keep_ghost))]
 trait CheckoutInstall<V: ManifestValue>: ReceiptSource<V> {
     type Runtime;
+    fn verify_packages(&self) -> RestoreResult<V, ()>;
     fn preview_json(version: &V, groups: &ReportGroups, exact: &[&String], seeds: &[&String]) -> V;
     fn install_compiler(&mut self, head: String, index: &V, checkout: &V, groups: &ReportGroups,
         seeds: &[&String]) -> RestoreResult<V, V>;
@@ -16868,6 +16874,11 @@ fn recover_checkout<'a, V: CheckoutRow<'a>, I: CheckoutInstall<V>>(
 ) -> RestoreResult<V, V> {
     let picks = pick_checkout_targets(index, checkout, seed, compatible)?;
     verify_selected(index, &picks.assignments)?;
+    // Neither a preview nor an installer may report an exact hit from a
+    // partial checkout. Pure seed selections do not assert source equality.
+    if !picks.exact.is_empty() {
+        io.verify_packages()?;
+    }
     let Some(head) = source else {
         return Ok(I::preview_json(index.get_field("version"), &picks.selected, &picks.exact, &picks.seeds));
     };
@@ -25199,6 +25210,11 @@ pub mod runtime {
     impl CheckoutInstall<Value> for UnitReceipts {
         type Runtime = OsString;
 
+        // verus-boundary 2015ca80265ed4a5b1fb325f72669390bf55b6d379d79005eec40c158b80e565 Observe the live root lock and its Git checkouts before exposing an exact result.
+        fn verify_packages(&self) -> Result<()> {
+            crate::compiler_keys::runtime::verify_git_checkout()
+        }
+
         // verus-boundary f59b07854b19c5ae5f5e0998cf603fade365c42d6cadf59284634ea95a8b6a22 Serialize the supplied version, group map and ordered name lists as the preview JSON object.
         fn preview_json(version: &Value, groups: &ReportGroups, exact: &[&String], seeds: &[&String]) -> Value {
             json!({"version":version,"selected":groups,"exact":exact,"seeds":seeds})
@@ -25265,6 +25281,9 @@ pub mod runtime {
     #[cfg(test)]
     impl CheckoutInstall<Value> for ArchiveProbe {
         type Runtime = OsString;
+        fn verify_packages(&self) -> Result<()> {
+            if self.fail == Some("packages") { Err("packages".into()) } else { Ok(()) }
+        }
         fn preview_json(
             v: &Value,
             g: &ReportGroups,
@@ -25324,7 +25343,9 @@ pub mod runtime {
     #[test]
     fn worker_archive_checkout_prior_key_and_first_error() -> Result<()> {
         let (mut index, mut checkout) = checkout_fixture();
-        let run = |i: &Value, c: &Value| select_checkout(i, c, None, false, false, None);
+        let run = |i: &Value, c: &Value| {
+            recover_checkout(&mut ArchiveProbe::default(), i, c, None, false, false, None)
+        };
         assert_eq!(
             run(&index, &json!({})).unwrap_err().to_string(),
             "missing checkout targets"
@@ -25383,13 +25404,13 @@ pub mod runtime {
         assert!(io.calls.is_empty());
         checkout["modules"]["C"]["plugin_input"] = json!(true);
         assert_eq!(
-            select_checkout(&index, &checkout, None, true, true, None)?["seeds"],
+            recover_checkout(&mut io, &index, &checkout, None, true, true, None)?["seeds"],
             json!([])
         );
         checkout["targets"]["C"]["key"] = json!("a".repeat(64));
         index["targets"]["C"]["key"] = Value::Null;
         assert_eq!(
-            select_checkout(&index, &checkout, None, true, true, None)?["exact"],
+            recover_checkout(&mut io, &index, &checkout, None, true, true, None)?["exact"],
             json!(["A", "C"])
         );
         Ok(())
@@ -25399,6 +25420,7 @@ pub mod runtime {
     fn worker_archive_checkout_coverage_before_install() {
         let (mut index, checkout) = checkout_fixture();
         let mut io = ArchiveProbe::default();
+        io.fail = Some("packages");
         index["shards"]["a"]["members"] = json!(["A"]);
         let run = |io: &mut ArchiveProbe, i: &Value| {
             recover_checkout(
@@ -25417,6 +25439,16 @@ pub mod runtime {
         );
         assert!(io.calls.is_empty());
         index["shards"]["a"]["members"] = json!(["A", "C"]);
+        assert_eq!(run(&mut io, &index).unwrap_err().to_string(), "packages");
+        let preview = recover_checkout(&mut io, &index, &checkout, None, true, true, None);
+        assert_eq!(preview.unwrap_err().to_string(), "packages");
+        assert!(io.calls.is_empty());
+        let mut missed = checkout.clone();
+        missed["targets"]["A"]["key"] = json!("changed");
+        let seeds = recover_checkout(&mut io, &index, &missed, None, true, true, None).unwrap();
+        assert_eq!(seeds["exact"], json!([]));
+        assert_eq!(seeds["seeds"], json!(["A", "C"]));
+        assert!(io.calls.is_empty());
         io.fail = Some("install");
         assert_eq!(run(&mut io, &index).unwrap_err().to_string(), "install");
         assert_eq!(io.calls, ["install"]);

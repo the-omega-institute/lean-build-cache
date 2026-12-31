@@ -432,7 +432,7 @@ pub(crate) mod runtime {
             targets(self.roots)
         }
 
-        // verus-boundary 085558d643b492ce73331227da413b53df898999156a56d606580a97f06303c8 Decode dependency rows, pass the deduplicated requested roots to first_missing_root and use the existing closure and installer for the validated scope. Format the missing-root error and emit the existing JSON counts.
+        // verus-boundary c24e5d4604de933be666101e4bf15ba19d858bf6c3c73d4c3209170a658bb3f8 Decode dependency rows, pass the deduplicated requested roots to first_missing_root and use the existing closure and installer for the validated scope. Format the missing-root error and emit the existing JSON counts.
         fn install(
             &mut self,
             index: &Value,
@@ -459,9 +459,6 @@ pub(crate) mod runtime {
             rows.retain(|name, _| wanted.contains(name));
             let source = field(index, "source")?;
             let exact = crate::module_promotion::runtime::exact_count(index, &checkout)?;
-            if exact != 0 {
-                crate::compiler_keys::runtime::verify_git_checkout()?;
-            }
             let checkout = crate::compiler_alias::prefer_exact(
                 self.staged, head == source, checkout, exact, wanted.len(), || {
                     let mut other = crate::compiler_keys::runtime::replay_targets(self.roots, source)?;
