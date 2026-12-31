@@ -149,6 +149,9 @@ mod source_graph;
 #[path = "../module_settings.rs"]
 mod module_settings;
 
+#[path = "../compiler_alias.rs"]
+mod compiler_alias;
+
 #[path = "../compiler_keys.rs"]
 mod compiler_keys;
 #[path = "../legacy_discovery.rs"]

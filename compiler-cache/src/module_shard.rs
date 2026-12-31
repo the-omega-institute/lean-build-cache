@@ -379,6 +379,7 @@ pub(crate) mod runtime {
     struct Recovery<'a> {
         observer: Observer<'a>,
         tag: &'a str,
+        staged: bool,
         roots: &'a [OsString],
     }
     impl Reader for Recovery<'_> {
@@ -431,7 +432,7 @@ pub(crate) mod runtime {
             targets(self.roots)
         }
 
-        // verus-boundary 3b6623c80bb435639c62d24e46e56e07c3fc8a0d4db637b98ba3d8a8dd69e468 Decode dependency rows, pass the deduplicated requested roots to first_missing_root and use the existing closure and installer for the validated scope. Format the missing-root error and emit the existing JSON counts.
+        // verus-boundary c24e5d4604de933be666101e4bf15ba19d858bf6c3c73d4c3209170a658bb3f8 Decode dependency rows, pass the deduplicated requested roots to first_missing_root and use the existing closure and installer for the validated scope. Format the missing-root error and emit the existing JSON counts.
         fn install(
             &mut self,
             index: &Value,
@@ -456,6 +457,17 @@ pub(crate) mod runtime {
             }
             let wanted = import_closure(&graph, &requested);
             rows.retain(|name, _| wanted.contains(name));
+            let source = field(index, "source")?;
+            let exact = crate::module_promotion::runtime::exact_count(index, &checkout)?;
+            let checkout = crate::compiler_alias::prefer_exact(
+                self.staged, head == source, checkout, exact, wanted.len(), || {
+                    let mut other = crate::compiler_keys::runtime::replay_targets(self.roots, source)?;
+                    let rows = other["targets"].as_object_mut()?;
+                    rows.retain(|name, _| wanted.contains(name));
+                    let count = crate::module_promotion::runtime::exact_count(index, &other).ok()?;
+                    Some((other, count))
+                },
+            );
             let outcome = select_checkout(index, &checkout, Some(head), false, false, None)?;
             let compiled: BTreeSet<String> = serde_json::from_value(outcome["restored"].clone())?;
             let exact = wanted.intersection(&compiled).count();
@@ -468,7 +480,7 @@ pub(crate) mod runtime {
         }
     }
 
-    // verus-boundary 0ff99d91ed01f4afbe7192a67a282e573bd05ede904eff5c1a53ee7f87e54242 Decode the reader invocation, bind exact compiler workspace coordinates and open the Release observer.
+    // verus-boundary e1e6fa33e8f5978e9667e8bbe92b6a499c894a5389132891eeb80ca781b7dfcf Decode the reader invocation, bind exact compiler workspace coordinates and open the Release observer.
     fn command(args: &[OsString]) -> Result<u8> {
         let [entry, kind, staged, version, mode, file] = args else {
             return Err("expected restore KIND STAGED VERSION MODE TARGETS".into());
@@ -496,6 +508,7 @@ pub(crate) mod runtime {
         let mut io = Recovery {
             observer: Observer::start(Path::new("."))?,
             tag,
+            staged,
             roots: &roots,
         };
         restore_published(&mut io, staged)
