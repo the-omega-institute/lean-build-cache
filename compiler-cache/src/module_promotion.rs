@@ -40009,16 +40009,26 @@ pub(super) fn pack_group_checks_first_failure_before_link_or_publish() -> Result
         physical_packing_tests::pack_group_checks_first_failure_before_link_or_publish()
     }
 
+    // verus-boundary 1c5d1f8ee56a5e7dfd62cbad3b611491dc9a16a9f1db6561a0f1a8bdaf717a45 Send the checked pack command result to the native streams and exit status.
     pub fn pack_shard_command(args: &[OsString]) -> ExitCode {
-        match pack_physical(args) {
-            Ok(row) => {
-                println!("{row}");
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
+        ExitCode::from(archive_line(&mut ArchiveStreams, pack_physical(args)))
+    }
+
+    #[test]
+    fn worker_archive_physical_pack_command_status_and_streams() {
+        for (command, measure) in [("pack-compiler-shard", false), ("measure-compiler-shards", true)] {
+            let args = physical_pack_arguments(command.into());
+            let mut io = PhysicalPackProbe::default();
+            let mut lines = ArchiveLines::default();
+            assert_eq!(archive_line(&mut lines, pack_physical_args(&mut io, &args)), 0);
+            let Ok(row) = &lines.0[0] else {
+                panic!("expected one successful output");
+            };
+            assert_eq!(row[6], measure);
+            let row = row.clone();
+            io.0.fail = Some("modules");
+            assert_eq!(archive_line(&mut lines, pack_physical_args(&mut io, &args)), 1);
+            assert_eq!(lines.0, [Ok(row), Err("modules".into())]);
         }
     }
 
