@@ -1,4 +1,4 @@
-//! A read-only alternative for a changed spelling of one direct Git pin.
+//! A read-only alternative for changed spellings of direct Git pins.
 //! Never substitute an index key. The original selector must accept every
 //! recalculated key before this alternative can replace even a partial hit.
 #[cfg(verus_keep_ghost)]
@@ -169,7 +169,7 @@ fn other_pin<'a>(
 
 #[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
     ok == (unique && explicit && git && at_root && (same_url || (implicit && same_scope))
-        && same_fields && release && crate::module_page::revision(revision.spec_bytes())),
+        && release && crate::module_page::revision(revision.spec_bytes())),
 ))]
 fn tag_matches(
     unique: bool,
@@ -179,7 +179,6 @@ fn tag_matches(
     same_url: bool,
     implicit: bool,
     same_scope: bool,
-    same_fields: bool,
     release: bool,
     revision: &str,
 ) -> bool {
@@ -188,9 +187,59 @@ fn tag_matches(
         && git
         && at_root
         && (same_url || (implicit && same_scope))
-        && same_fields
         && release
         && crate::publication_policy::commit_id(revision.as_bytes())
+}
+
+// Name, origin, release tag and locked revision, in lock name order.
+type Pin = (String, String, String, String);
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out == if same_fields && pins.len()>0 { Some(pins) } else { None },
+))]
+fn candidate(pins: Vec<Pin>, same_fields: bool) -> Option<Vec<Pin>> {
+    if same_fields && !pins.is_empty() {
+        Some(pins)
+    } else {
+        None
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn confirmed(pin:&Pin, observed:&String)->bool {
+    let requested = vstd::utf8::encode_utf8(pin.3@);
+    crate::module_page::revision(requested) && requested == vstd::utf8::encode_utf8(observed@)
+}
+}
+
+// Two distinct origins can use the same tag name for different commits.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures
+    ok == (pins.len()>0 && pins.len()==observed.len() &&
+        forall|i:int| 0<=i<pins.len() ==> #[trigger] confirmed(&pins[i], &observed[i])),
+))]
+fn all_confirmed(pins: &[Pin], observed: &[String]) -> bool {
+    if pins.is_empty() || pins.len() != observed.len() {
+        return false;
+    }
+    let mut i = 0;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant i<=pins.len(), pins.len()==observed.len(),
+            forall|j:int| 0<=j<i ==> #[trigger] confirmed(&pins[j], &observed[j]),
+        decreases pins.len()-i,
+    ))]
+    while i < pins.len() {
+        if !crate::publication_policy::approved_producer(
+            pins[i].3.as_str().as_bytes(),
+            observed[i].as_str().as_bytes(),
+        ) {
+            #[cfg(verus_keep_ghost)]
+            proof! { assert(!confirmed(&pins[i as int], &observed[i as int])); }
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -356,60 +405,58 @@ pub(crate) mod runtime {
         }
     }
 
-    // verus-boundary 7bc27121de7c9ed57da862df62bda128936813382ca0495774c9a05d4466ce1a Decode the changed direct row in the two name-ordered lock tables and compare all remaining JSON including declaration order after removing just the two interchangeable fields.
-    fn change(mut a: Pair, mut b: Pair) -> Option<(String, String, String, String)> {
+    // verus-boundary 36c1a530d2870481b23852b92c4a606f999b2648e7906552d4ed53e5efc70de6 Decode every differing lock row in name order and its declaration at the original index. Compare all residual JSON after removing only each checked pair of spelling fields.
+    fn change(mut a: Pair, mut b: Pair) -> Option<Vec<Pin>> {
         crate::compiler_keys::runtime::order_alias_lock(&mut a.1)?;
         crate::compiler_keys::runtime::order_alias_lock(&mut b.1)?;
-        let left = a.1["packages"].as_array()?;
-        let right = b.1["packages"].as_array()?;
-        let mut different = left
-            .iter()
-            .zip(right)
-            .enumerate()
-            .filter(|(_, (x, y))| x != y);
-        let (i, (x, y)) = different.next()?;
-        let one_change = different.next().is_none();
-        let name = x["name"].as_str()?.to_owned();
-        let rev = x["rev"].as_str()?.to_owned();
-        let url = x["url"].as_str()?.to_owned();
-        let mut matches = a.0["require"]
-            .as_array()?
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r["name"] == name);
-        let (j, old) = matches.next()?;
-        let unique = one_change && matches.next().is_none();
-        let explicit = x["inherited"] == false;
-        let git = x["type"] == "git";
-        let at_root = x["subDir"].is_null();
-        let same_url = old["git"] == url;
-        let implicit = old.get("git").is_none();
-        let same_scope = old["scope"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty() && x["scope"] == s);
-        let new = b.0["require"].get(j)?;
-        let old_req = old["rev"].as_str()?;
-        let new_req = new["rev"].as_str()?;
-        let tag = other_pin(old_req, input(x)?, new_req, input(y)?, &rev)?.to_owned();
-        for pair in [&mut a, &mut b] {
-            pair.1["packages"][i].as_object_mut()?.remove("inputRev");
-            pair.0["require"][j].as_object_mut()?.remove("rev");
+        let mut declarations = std::collections::BTreeMap::new();
+        for (j, r) in a.0["require"].as_array()?.iter().enumerate() {
+            if let Some(name) = r["name"].as_str() {
+                declarations
+                    .entry(name.to_owned())
+                    .and_modify(|(_, unique)| *unique = false)
+                    .or_insert((j, true));
+            }
         }
-        let release =
-            crate::module_page::version(&crate::module_page::runtime::version_fields(&tag));
-        tag_matches(
-            unique,
-            explicit,
-            git,
-            at_root,
-            same_url,
-            implicit,
-            same_scope,
-            a == b,
-            release,
-            &rev,
-        )
-        .then_some((name, url, tag, rev))
+        let mut pins = Vec::new();
+        let left = a.1["packages"].as_array_mut()?;
+        let right = b.1["packages"].as_array_mut()?;
+        for (x, y) in left.iter_mut().zip(right) {
+            if x == y {
+                continue;
+            }
+            let name = x["name"].as_str()?.to_owned();
+            let rev = x["rev"].as_str()?.to_owned();
+            let url = x["url"].as_str()?.to_owned();
+            let &(j, unique) = declarations.get(&name)?;
+            let old = a.0["require"].get_mut(j)?;
+            let new = b.0["require"].get_mut(j)?;
+            let old_req = old["rev"].as_str()?;
+            let new_req = new["rev"].as_str()?;
+            let tag = other_pin(old_req, input(x)?, new_req, input(y)?, &rev)?.to_owned();
+            let same_scope = old["scope"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && x["scope"] == s);
+            if !tag_matches(
+                unique,
+                x["inherited"] == false,
+                x["type"] == "git",
+                x["subDir"].is_null(),
+                old["git"] == url,
+                old.get("git").is_none(),
+                same_scope,
+                crate::module_page::version(&crate::module_page::runtime::version_fields(&tag)),
+                &rev,
+            ) {
+                return None;
+            }
+            x.as_object_mut()?.remove("inputRev");
+            y.as_object_mut()?.remove("inputRev");
+            old.as_object_mut()?.remove("rev");
+            new.as_object_mut()?.remove("rev");
+            pins.push((name, url, tag, rev));
+        }
+        candidate(pins, a == b)
     }
 
     // verus-boundary 84db1e19e22c86848422fbcafb1b228f14be7a92ea3dd839d56f4cbd6117a4e9 Read index flags over the same paths as input_status. Missing workspace or Git observations yield None.
@@ -432,7 +479,7 @@ pub(crate) mod runtime {
         materialized(rows.len(), standard, root_visible, overridden, observations)
     }
 
-    // verus-boundary 78e597576821e46116f3dafc8409c2c409237fd4c4cc42b061c1b4bab7eb2446 Read the two TOML checkouts, current package Git observations and the remote tag. Missing I/O is an unavailable alternative. No checkout files are modified.
+    // verus-boundary e4ea5cd2ef043aa2e51c26d3cbfcc6cca121d79885a733d21b733b84a07e40ae Read the two TOML checkouts and current Git observations. Resolve each changed tag against its own bound origin in pin order. Missing I/O yields no alternative.
     pub(crate) fn inputs(source: &str) -> Option<Pair> {
         if !crate::publication_policy::commit_id(source.as_bytes())
             || crate::publication_policy::compiler_workspace()
@@ -454,16 +501,18 @@ pub(crate) mod runtime {
         let config: toml::Value =
             toml::from_str(&fs::read_to_string("lakefile.toml").ok()?).ok()?;
         let old = prior(source)?;
-        let (name, url, tag, revision) = change(
+        let pins = change(
             old.clone(),
             (serde_json::to_value(config).ok()?, live.clone()),
         )?;
         if !ready(&live, rows, root_visible()) {
             return None;
         }
-        let observed = resolve(&name, &url, &tag)?;
-        crate::publication_policy::approved_producer(revision.as_bytes(), observed.as_bytes())
-            .then_some(old)
+        let observed = pins
+            .iter()
+            .map(|(name, url, tag, _)| resolve(name, url, tag))
+            .collect::<Option<Vec<_>>>()?;
+        all_confirmed(&pins, &observed).then_some(old)
     }
 
     #[cfg(test)]
@@ -501,12 +550,12 @@ pub(crate) mod runtime {
             let mut new = old.clone();
             new.0["require"][0]["rev"] = json!(tag);
             new.1["packages"][0]["inputRev"] = json!(tag);
-            let expect = Some((
+            let expect = Some(vec![(
                 "dep".to_owned(),
                 url.to_owned(),
                 tag.to_owned(),
                 sha.clone(),
-            ));
+            )]);
             assert_eq!(change(old.clone(), new.clone()), expect);
             assert_eq!(change(new.clone(), old.clone()), expect);
             // Lake may reorder the lock table without changing declaration order.
@@ -524,6 +573,37 @@ pub(crate) mod runtime {
             tagged.1["packages"].as_array_mut().unwrap().reverse();
             assert_eq!(change(locked.clone(), tagged.clone()), expect);
             assert_eq!(change(tagged.clone(), locked.clone()), expect);
+            // Both origins use the same release name but point at distinct commits.
+            let mut both = tagged.clone();
+            both.0["require"][1]["rev"] = json!(tag);
+            both.1["packages"][0]["inputRev"] = json!(tag);
+            let mut pins = expect.clone().unwrap();
+            pins.push((
+                "other".to_owned(),
+                "https://github.com/example/other".to_owned(),
+                tag.to_owned(),
+                "b".repeat(40),
+            ));
+            assert_eq!(change(locked.clone(), both.clone()), Some(pins.clone()));
+            assert_eq!(change(both.clone(), locked.clone()), Some(pins.clone()));
+            assert!(all_confirmed(&pins, &[sha.clone(), "b".repeat(40)]));
+            assert!(!all_confirmed(&pins, &["b".repeat(40), sha.clone()]));
+            assert!(!all_confirmed(&pins, &[sha.clone(), "c".repeat(40)]));
+            assert!(!all_confirmed(&pins, std::slice::from_ref(&sha)));
+            assert!(!all_confirmed(&[], &[]));
+            assert!(change(locked.clone(), locked.clone()).is_none());
+            let (mut a, mut b) = (locked.clone(), both.clone());
+            for config in [&mut a.0, &mut b.0] {
+                let rows = config["require"].as_array_mut().unwrap();
+                rows.push(rows[1].clone());
+            }
+            assert!(change(a, b).is_none());
+            let mut wrong = both.clone();
+            wrong.1["packages"][0]["rev"] = json!("c".repeat(40));
+            assert!(change(locked.clone(), wrong).is_none());
+            let mut dirty = both.clone();
+            dirty.0["require"][1]["scope"] = json!("elsewhere");
+            assert!(change(locked.clone(), dirty).is_none());
             let mut reordered = tagged.clone();
             reordered.0["require"].as_array_mut().unwrap().reverse();
             assert!(change(locked.clone(), reordered).is_none());
