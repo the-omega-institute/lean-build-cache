@@ -16353,6 +16353,153 @@ fn lookup_published<V: StageItem, I: ExactPublication<V>>(
     out
 }
 
+// An explicit version cannot fall back to the first parent. Only the
+// one-argument form searches the branch history.
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn baseline_lookup<V:StageItem,I:PromotionCommand<V>+ReportAncestry<V>+DiscoveryIo<V>>(
+    io:I,args:Seq<I::Arg>,report:bool,
+)->PublicationSearch<V,I>{
+    if args.len()==1{
+        let (a,r)=io.prior(report);
+        (a,found_publication::<V>(r))
+    }else{
+        let invalid=(io,Err(V::diagnostic("invalid module version"@)));
+        match I::arg(&args[1]){
+            None=>invalid,
+            Some(tag)=>match I::slice(tag,13,53){
+                Some(s) if partial_tag(tag,s,report)=>match io.lookup(s@,report){
+                    (a,Err(e))=>(a,Err(e)),
+                    (a,Ok(None))=>(a,Ok(None)),
+                    (a,Ok(Some(row)))=>(a,Ok(Some((s@,row)))),
+                },
+                _=>invalid,
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires 1<=args.len()<=2,
+    ensures (*final(io),found_publication::<V>(out))==baseline_lookup::<V,I>(*old(io),args@,report),
+))]
+fn lookup_baseline<V: StageItem, I: PromotionCommand<V> + ReportAncestry<V> + DiscoveryIo<V>>(
+    io: &mut I, args: &[I::Arg], report: bool,
+) -> RestoreResult<V, Option<(String, V)>> {
+    if args.len() == 1 {
+        return io.prior_release(report);
+    }
+    let Some(tag) = I::text(&args[1]) else { return Err(V::problem("invalid module version")) };
+    let Some(source) = I::range(tag, 13, 53) else { return Err(V::problem("invalid module version")) };
+    if !crate::publication_policy::addressed_tag(tag.as_bytes(), source.as_bytes(), report) {
+        return Err(V::problem("invalid module version"));
+    }
+    let Some(row) = io.publication(source, report)? else { return Ok(None) };
+    Ok(Some((source.to_string(), row)))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type BaselineReply<V,I> = (I,RestoreResult<V,Option<(Vec<u8>,V)>>);
+spec fn baseline_index<V:StageItem,I:PromotionCommand<V>>(
+    io:I,row:V,source:&str,kind:&str,filename:PathText,
+)->BaselineReply<V,I>{
+    match row.at("tag_name"@).as_name(){
+        None=>(io,Err(V::diagnostic("invalid tag_name"@))),
+        Some(tag)=>match io.origin(&row,tag@,source@){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(()))=>match row.indexed(){
+                Err(e)=>(a,Err(e)),
+                Ok(files)=>match stage_named(files,filename){
+                    None=>(a,Err(V::diagnostic("missing published index"@))),
+                    Some(asset)=>match a.downloaded(asset){
+                        (b,Err(e))=>(b,Err(e)),
+                        (b,Ok(bytes))=>match b.decoded(bytes@){
+                            (c,Err(e))=>(c,Err(e)),
+                            (c,Ok(index))=>match published_identity(&index,tag,source,kind){
+                                Err(e)=>(c,Err(e)),
+                                Ok(())=>(c,Ok(Some((bytes,row)))),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+// Check the identity of the decoded document, then return the original
+// bytes and Release. A baseline need not contain a target or shard table.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==baseline_index(*old(io),row,source,kind,filename@),
+))]
+fn load_baseline_index<V: StageItem, I: PromotionCommand<V>>(
+    io: &mut I, row: V, source: &str, kind: &str, filename: &str,
+) -> RestoreResult<V, Option<(Vec<u8>, V)>> {
+    let Some(tag) = row.text_field("tag_name") else { return Err(V::problem("invalid tag_name")) };
+    io.verify_origin(&row, tag, source)?;
+    let catalog = row.unit_assets()?;
+    let Some(asset) = V::by_name(&catalog, filename) else {
+        return Err(V::problem("missing published index"));
+    };
+    let bytes = io.download(asset)?;
+    let index = io.decode(&bytes)?;
+    check_published_identity(&index, tag, source, kind)?;
+    Ok(Some((bytes, row)))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn baseline_read<V:StageItem,I:PromotionCommand<V>>(
+    io:I,row:V,commit:PathText,kind:&str,filename:PathText,reply:BaselineReply<V,I>,
+)->bool{
+    exists|s:&str| s@==commit && reply==#[trigger] baseline_index(io,row,s,kind,filename)
+}
+
+spec fn requested_baseline<V:StageItem,I:PromotionCommand<V>+ReportAncestry<V>+DiscoveryIo<V>>(
+    io:I,args:Seq<I::Arg>,filename:PathText,reply:BaselineReply<V,I>,
+)->bool{
+    if args.len()!=1 && args.len()!=2 {
+        reply==(io,Err(V::diagnostic("expected compiler|report [VERSION]"@)))
+    }else{match I::arg(&args[0]){
+        Some(kind) if kind@=="compiler"@ || kind@=="report"@=>
+            match baseline_lookup::<V,I>(io,args,kind@=="report"@){
+                (a,Err(e))=>reply==(a,Err(e)),
+                (a,Ok(None))=>reply==(a,Ok(None)),
+                (a,Ok(Some((commit,row))))=>baseline_read(a,row,commit,kind,filename,reply),
+            },
+        _=>reply==(io,Err(V::diagnostic("invalid module kind"@))),
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    requested_baseline(*old(io),args@,filename@,(*final(io),out)),
+))]
+fn read_published_baseline<V: StageItem, I: PromotionCommand<V> + ReportAncestry<V> + DiscoveryIo<V>>(
+    io: &mut I, args: &[I::Arg], filename: &str,
+) -> RestoreResult<V, Option<(Vec<u8>, V)>> {
+    if args.len() != 1 && args.len() != 2 {
+        return Err(V::problem("expected compiler|report [VERSION]"));
+    }
+    let Some(kind) = I::text(&args[0]) else { return Err(V::problem("invalid module kind")) };
+    let report = kind == "report";
+    if !report && kind != "compiler" {
+        return Err(V::problem("invalid module kind"));
+    }
+    let Some((commit, row)) = lookup_baseline(io, args, report)? else { return Ok(None) };
+    let source = commit.as_str();
+    let reply = load_baseline_index(io, row, source, kind, filename);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let before=baseline_lookup::<V,I>(*old(io),args@,report).0;
+        assert((*io,reply)==baseline_index(before,row,source,kind,filename@));
+        assert(baseline_read(before,row,commit@,kind,filename@,(*io,reply)));
+    }
+    reply
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -17155,7 +17302,7 @@ pub mod runtime {
     use super::*;
     use crate::module_publication::runtime::check_publisher;
     use crate::publication_policy::{
-        Release, addressed_tag, release_matches, verified_index,
+        Release, release_matches, verified_index,
     };
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -18659,39 +18806,242 @@ pub mod runtime {
         baseline_bytes(published_baseline(args))
     }
 
+    // verus-boundary dc9bf195218566e4b938b250b57b11ab824ab8c76f786892a3c824c2b2b89020 Bind the original OS arguments and final index filename to read_published_baseline with the native Release and first-parent readers.
     fn published_baseline(args: &[OsString]) -> Result<Option<(Vec<u8>, Value)>> {
-        let (kind, version) = match args {
-            [kind] => (kind, None),
-            [kind, version] => (kind, Some(version)),
-            _ => return Err("expected compiler|report [VERSION]".into()),
-        };
-        let kind = kind.to_str().ok_or("invalid module kind")?;
-        let report = match kind {
-            "compiler" => false,
-            "report" => true,
-            _ => return Err("invalid module kind".into()),
-        };
-        let selected = match version {
-            Some(version) => {
-                let tag = version.to_str().ok_or("invalid module version")?;
-                let source = tag
-                    .get(13..53)
-                    .filter(|s| addressed_tag(tag.as_bytes(), s.as_bytes(), report))
-                    .ok_or("invalid module version")?;
-                published(source, report)?.map(|release| (source.to_owned(), release))
+        read_published_baseline(&mut UnitReceipts, args, FINAL)
+    }
+
+    #[cfg(test)]
+    impl DiscoveryIo<Value> for StageProbe {
+        type Work = ();
+        type Path = ();
+        fn publication(&mut self, commit: &str, report: bool) -> Result<Option<Value>> {
+            self.trace.hit("explicit")?;
+            assert_eq!(commit, self.plan["source"]);
+            assert_eq!(report, self.report());
+            Ok(self.prior.clone())
+        }
+        fn history_scratch(&mut self) -> Result<()> {
+            unreachable!()
+        }
+        fn run_git(&mut self, _: &(), _: &[&str]) -> Result<String> {
+            unreachable!()
+        }
+        fn get_branch(&mut self, _: &str) -> Result<Value> {
+            unreachable!()
+        }
+        fn shallow_file(&mut self, _: &()) -> ((), bool) {
+            unreachable!()
+        }
+        fn read_shallow(&mut self, _: ()) -> Result<String> {
+            unreachable!()
+        }
+        fn depth_option(_: u64) -> String {
+            unreachable!()
+        }
+    }
+    #[cfg(test)]
+    impl ReportAncestry<Value> for StageProbe {
+        fn prior_release(&mut self, report: bool) -> Result<Option<(String, Value)>> {
+            self.trace.hit("first-parent")?;
+            assert_eq!(report, self.report());
+            Ok(self
+                .prior
+                .clone()
+                .map(|row| (self.plan["source"].as_str().unwrap().into(), row)))
+        }
+        fn comparison(&mut self, _: &str) -> Result<Value> {
+            unreachable!()
+        }
+    }
+    #[cfg(test)]
+    impl StageProbe {
+        fn baseline_request(&mut self, explicit: bool) -> Result<Option<(Vec<u8>, Value)>> {
+            let args = [
+                OsString::from(self.plan["kind"].as_str().unwrap()),
+                OsString::from(self.plan["version"].as_str().unwrap()),
+            ];
+            read_published_baseline(self, &args[..if explicit { 2 } else { 1 }], FINAL)
+        }
+        fn baseline_release(&self) -> Value {
+            json!({"tag_name":self.plan["version"],"extra":[null,1],"assets":[
+    {"name":CANDIDATE,"state":"uploaded"},{"name":FINAL,"state":"uploaded"}]})
+        }
+    }
+
+    #[test]
+    fn worker_archive_published_baseline_arguments_and_byte_range() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(vec![0xff]);
+        let mut io = StageProbe::new(false);
+        let arity = "expected compiler|report [VERSION]";
+        let kind = "invalid module kind";
+        for (args, error) in [
+            (vec![], arity),
+            (vec![bad.clone(), bad.clone(), bad.clone()], arity),
+            (vec![bad.clone(), bad.clone()], kind),
+            (vec!["Compiler".into(), bad.clone()], kind),
+            (
+                vec!["compiler".into(), bad.clone()],
+                "invalid module version",
+            ),
+        ] {
+            assert_eq!(
+                read_published_baseline(&mut io, &args, FINAL)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+        }
+        let tag = io.plan["version"].as_str().unwrap().to_owned();
+        let split_start = format!("{}é{}", "x".repeat(12), "a".repeat(39));
+        let split_end = format!("{}é", &tag[..52]);
+        assert!(split_start.get(13..53).is_none());
+        assert!(split_end.get(13..53).is_none());
+        for version in [
+            split_start,
+            split_end,
+            tag[..52].into(),
+            tag.to_uppercase(),
+            format!("{tag}-report"),
+            format!("{tag}x"),
+            format!("lean-modules-{}", "A".repeat(40)),
+        ] {
+            let args = ["compiler".into(), version.into()];
+            assert_eq!(
+                read_published_baseline(&mut io, &args, FINAL)
+                    .unwrap_err()
+                    .to_string(),
+                "invalid module version"
+            );
+        }
+        assert_eq!(
+            read_published_baseline(&mut io, &["report".into(), tag.into()], FINAL)
+                .unwrap_err()
+                .to_string(),
+            "invalid module version"
+        );
+        assert!(io.trace.calls.is_empty());
+    }
+
+    #[test]
+    fn worker_archive_published_baseline_missing_and_lookup_errors() -> Result<()> {
+        for report in [false, true] {
+            for (explicit, lookup) in [(true, "explicit"), (false, "first-parent")] {
+                let mut io = StageProbe::new(report);
+                assert_eq!(io.baseline_request(explicit)?, None);
+                assert_eq!(io.trace.calls, [lookup]);
+                io.trace.calls.clear();
+                io.trace.fail = Some(lookup);
+                assert_eq!(
+                    io.baseline_request(explicit).unwrap_err().to_string(),
+                    lookup
+                );
+                assert_eq!(io.trace.calls, [lookup]);
             }
-            None => previous_publication(report)?,
-        };
-        let Some((source, release)) = selected else {
-            return Ok(None);
-        };
-        let tag = field(&release, "tag_name")?;
-        check_source(&release, tag, &source)?;
-        let catalog = assets(&release)?;
-        let bytes = read_bytes(catalog.get(FINAL).ok_or("missing published index")?)?;
-        let index: Value = serde_json::from_slice(&bytes)?;
-        check_index_identity(&index, tag, &source, kind)?;
-        Ok(Some((bytes, release)))
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_published_baseline_source_before_assets() {
+        let mut io = StageProbe::new(false);
+        let tag = io.plan["version"].clone();
+        for (release, fail, error, prior) in [
+            (
+                json!({"tag_name":null}),
+                Some("prior"),
+                "invalid tag_name",
+                false,
+            ),
+            (json!({"tag_name":tag}), Some("prior"), "prior", true),
+            (
+                json!({"tag_name":tag}),
+                None,
+                "missing release assets",
+                true,
+            ),
+            (
+                json!({"tag_name":tag,"assets":[{"name":FINAL},{"name":FINAL}]}),
+                None,
+                "duplicate release asset",
+                true,
+            ),
+            (
+                json!({"tag_name":tag,"assets":[{"name":CANDIDATE,"state":"uploaded"}]}),
+                None,
+                "missing published index",
+                true,
+            ),
+        ] {
+            io.trace.calls.clear();
+            io.trace.fail = fail;
+            io.prior = Some(release);
+            assert_eq!(io.baseline_request(true).unwrap_err().to_string(), error);
+            assert_eq!(
+                io.trace.calls,
+                &["explicit", "prior"][..if prior { 2 } else { 1 }]
+            );
+        }
+    }
+
+    #[test]
+    fn worker_archive_published_baseline_final_bytes_and_failures() -> Result<()> {
+        for report in [false, true] {
+            for (explicit, lookup) in [(true, "explicit"), (false, "first-parent")] {
+                let mut io = StageProbe::new(report);
+                io.prior = Some(io.baseline_release());
+                io.data = format!(" \t{}\r\n", io.plan).into_bytes();
+                let steps = [lookup, "prior", "final", "index"];
+                let got = io.baseline_request(explicit)?.unwrap();
+                assert_eq!(got.0, io.data);
+                assert_eq!(Some(got.1), io.prior);
+                assert_eq!(io.trace.calls, steps);
+                for i in 1..steps.len() {
+                    io.trace.calls.clear();
+                    io.trace.fail = Some(steps[i]);
+                    assert_eq!(
+                        io.baseline_request(explicit).unwrap_err().to_string(),
+                        steps[i]
+                    );
+                    assert_eq!(io.trace.calls, &steps[..=i]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_published_baseline_decoding_and_identity() -> Result<()> {
+        for report in [false, true] {
+            let mut io = StageProbe::new(report);
+            io.prior = Some(io.baseline_release());
+            io.data = vec![b'{'];
+            assert!(
+                io.baseline_request(true)
+                    .unwrap_err()
+                    .is::<serde_json::Error>()
+            );
+            let identity = "published index identity differs from version";
+            for key in ["schema", "kind", "source", "version"] {
+                let mut wrong = io.plan.clone();
+                wrong[key] = Value::Null;
+                io.data = serde_json::to_vec(&wrong)?;
+                assert_eq!(io.baseline_request(true).unwrap_err().to_string(), identity);
+            }
+            let mut old = io.plan.clone();
+            old.as_object_mut().unwrap().remove("kind");
+            io.data = serde_json::to_vec(&old)?;
+            if report {
+                assert_eq!(
+                    io.baseline_request(false).unwrap_err().to_string(),
+                    identity
+                );
+            } else {
+                assert_eq!(io.baseline_request(false)?.unwrap().0, io.data);
+            }
+        }
+        Ok(())
     }
 
     impl<'a> CompanionRow<'a> for Value {
