@@ -116,19 +116,40 @@ fn lock_index(objects: bool, names: &[&[u8]]) -> Result<usize, &'static str> {
     }
 }
 
+// Lake permits a Git lock without inputRev. Only the compiler can use the
+// resolved commit as its shard prefix in that case. Keep explicit labels exact.
 #[cfg_attr(verus_keep_ghost,verus_spec(result => ensures
-    result.is_ok() == (revision(rev@) && (release(parts) || input@ == rev@)),
-    !revision(rev@) ==> result == Err::<(),&str>("invalid mathlib revision"),
-    revision(rev@) && !release(parts) && input@ != rev@ ==> result == Err::<(),&str>("expected a mathlib release version"),
+    result == if !revision(rev.spec_bytes()) {
+        Err::<&str,&str>("invalid mathlib revision")
+    } else if compiler && git && url@ != ""@ && absent {
+        Ok::<&str,&str>(rev)
+    } else if release(parts) || input.spec_bytes() == rev.spec_bytes() {
+        Ok::<&str,&str>(input)
+    } else {
+        Err::<&str,&str>("expected a mathlib release version")
+    },
 ))]
-fn validate_mathlib(rev: &[u8], input: &[u8], parts: &Version) -> Result<(), &'static str> {
-    if !crate::publication_policy::commit_id(rev) {
+fn mathlib_label<'a>(
+    rev: &'a str,
+    input: &'a str,
+    parts: &Version,
+    compiler: bool,
+    git: bool,
+    url: &str,
+    absent: bool,
+) -> Result<&'a str, &'static str> {
+    if !crate::publication_policy::commit_id(rev.as_bytes()) {
         return Err("invalid mathlib revision");
     }
-    if !version(parts) && !crate::publication_policy::approved_producer(input, rev) {
+    if compiler && git && url != "" && absent {
+        return Ok(rev);
+    }
+    if !version(parts)
+        && !crate::publication_policy::approved_producer(input.as_bytes(), rev.as_bytes())
+    {
         return Err("expected a mathlib release version");
     }
-    Ok(())
+    Ok(input)
 }
 
 // This is a partition and shard filename prefix, never a revision or a release.
@@ -1152,7 +1173,7 @@ pub mod runtime {
         publication_lock(false)
     }
 
-    // verus-boundary adf2665bae8f570bab6150a7697623ef80483b072e39dafec343883818848d36 Observe the manifest file and JSON array length, then supply the original lock reader to publication_pair.
+    // verus-boundary d50c0445db1152b395f3bd72f91e975c1ced8ba7d31ca9b11ad91111ba7faeb3 Read the manifest and package count, forwarding the caller's compiler flag to both lock readers.
     pub(crate) fn publication_lock(compiler: bool) -> Result<Option<(String, String)>> {
         let path = Path::new("lake-manifest.json");
         if !path.is_file() {
@@ -1161,11 +1182,11 @@ pub mod runtime {
         let manifest: Value = serde_json::from_slice(&fs::read(path)?)?;
         let count = manifest["packages"].as_array().map(Vec::len);
         let standalone = standalone_partition(Path::new("."), compiler, count)?;
-        publication_pair(standalone, || locked_mathlib(&manifest)).map(Some)
+        publication_pair(standalone, || locked_mathlib(&manifest, compiler)).map(Some)
     }
 
-    // verus-boundary 86230cb8a608439eb2123b7d689f431c817b24bc5097c46a68b900f1710d86ca Decode package objects, names, rev and inputRev with serde_json. lock_index and validate_mathlib decide acceptance.
-    fn locked_mathlib(manifest: &Value) -> Result<(String, String)> {
+    // verus-boundary a82e94409d703122f2862f98d1c711139408caf3f8bb3c0a85b969b4dd8f9ced Decode package names, Git fields and inputRev nullness with serde_json. lock_index and mathlib_label decide acceptance.
+    fn locked_mathlib(manifest: &Value, compiler: bool) -> Result<(String, String)> {
         let packages = manifest["packages"]
             .as_array()
             .ok_or("missing manifest packages")?;
@@ -1176,8 +1197,61 @@ pub mod runtime {
         let package = &packages[lock_index(packages.iter().all(Value::is_object), &names)?];
         let rev = package["rev"].as_str().unwrap_or_default();
         let input = package["inputRev"].as_str().unwrap_or_default();
-        validate_mathlib(rev.as_bytes(), input.as_bytes(), &version_fields(input))?;
-        Ok((rev.to_owned(), input.to_owned()))
+        let label = mathlib_label(
+            rev,
+            input,
+            &version_fields(input),
+            compiler,
+            package["type"] == "git",
+            package["url"].as_str().unwrap_or_default(),
+            package["inputRev"].is_null(),
+        )?;
+        Ok((rev.to_owned(), label.to_owned()))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn optional_git_label_is_compiler_only_and_never_repairs_invalid_locks() {
+        use serde_json::json;
+        let rev = "b".repeat(40);
+        let mut lock = json!({"packages":[{
+            "name":"mathlib", "type":"git", "url":"https://github.com/leanprover-community/mathlib4",
+            "rev":rev, "inherited":false
+        }]});
+        for label in [None, Some(Value::Null)] {
+            if let Some(value) = label {
+                lock["packages"][0]["inputRev"] = value;
+            }
+            assert_eq!(
+                locked_mathlib(&lock, true).unwrap(),
+                (rev.clone(), rev.clone())
+            );
+            assert!(locked_mathlib(&lock, false).is_err());
+            for (field, value) in [
+                ("rev", json!(&rev[..39])),
+                ("rev", Value::Null),
+                ("type", json!("path")),
+                ("url", json!("")),
+                ("url", Value::Null),
+                ("inputRev", json!("")),
+                ("inputRev", json!(false)),
+                ("inputRev", json!("main")),
+                ("inputRev", json!("a".repeat(40))),
+            ] {
+                let mut bad = lock.clone();
+                bad["packages"][0][field] = value;
+                assert!(locked_mathlib(&bad, true).is_err(), "{bad}");
+            }
+        }
+        for label in [&rev[..], "v4.35.0"] {
+            lock["packages"][0]["inputRev"] = json!(label);
+            for compiler in [false, true] {
+                assert_eq!(
+                    locked_mathlib(&lock, compiler).unwrap(),
+                    (rev.clone(), label.to_owned())
+                );
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1191,7 +1265,7 @@ pub mod runtime {
         for input in [&rev[..], "v4.35.0", "v4.35.0-rc.1", "v1.0.0-RC-2"] {
             lock["packages"][1]["inputRev"] = json!(input);
             assert_eq!(
-                locked_mathlib(&lock).unwrap(),
+                locked_mathlib(&lock, false).unwrap(),
                 (rev.clone(), input.to_owned())
             );
         }
@@ -1210,15 +1284,15 @@ pub mod runtime {
             &rev.to_uppercase(),
         ] {
             lock["packages"][1]["inputRev"] = json!(input);
-            assert!(locked_mathlib(&lock).is_err(), "{input}");
+            assert!(locked_mathlib(&lock, false).is_err(), "{input}");
         }
         lock["packages"][1]["inputRev"] = json!(rev);
         lock["packages"][1]["rev"] = json!("main");
-        assert!(locked_mathlib(&lock).is_err());
+        assert!(locked_mathlib(&lock, false).is_err());
         lock["packages"][1]["rev"] = json!(rev);
         lock["packages"][0] = lock["packages"][1].clone();
-        assert!(locked_mathlib(&lock).is_err());
-        assert!(locked_mathlib(&json!({"packages":[]})).is_err());
+        assert!(locked_mathlib(&lock, false).is_err());
+        assert!(locked_mathlib(&json!({"packages":[]}), false).is_err());
     }
 
     #[cfg(test)]

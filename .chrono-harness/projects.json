@@ -1154,6 +1154,7 @@
             "compiler_imports::runtime::tests::modes_use_distinct_exports_and_known_transitive_hashes",
             "compiler_imports::runtime::tests::command_classifies_the_original_request_and_prints_one_json_line",
             "compiler_imports::runtime::tests::command_stops_at_read_or_decode_error_and_keeps_the_original_diagnostic",
+            "module_page::runtime::optional_git_label_is_compiler_only_and_never_repairs_invalid_locks",
             "module_page::runtime::mathlib_allows_only_the_resolved_commit_or_release",
             "module_page::runtime::no_packages_requires_an_explicit_empty_compiler_lock",
             "module_page::runtime::page_groups_decimal_triples_from_the_right",
