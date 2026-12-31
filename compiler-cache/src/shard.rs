@@ -1188,17 +1188,15 @@ pub(crate) fn install(
         executable,
     )
 }
-#[cfg(test)]
-fn install_fixtures() -> &'static str {
-    include_str!("../tests/install.py")
-}
+#[cfg(any(test, verus_keep_ghost))]
+const INSTALL_FIXTURES: &str = include_str!("../tests/install.py");
 
 #[cfg(test)]
 #[test]
 fn binds_products_to_the_lake_trace_from_the_command_suite() {
     use std::fs;
 
-    let outputs: Value = crate::fixture_json(install_fixtures(), "INSTALL_OUTPUTS = ");
+    let outputs: Value = crate::fixture_json(INSTALL_FIXTURES, "INSTALL_OUTPUTS = ");
     let stage = std::env::temp_dir().join(format!("lean-cache-shard-{}", std::process::id()));
     fs::create_dir(&stage).unwrap();
     let result = (|| {

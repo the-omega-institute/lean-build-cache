@@ -1,8 +1,9 @@
 //! The checkout supplies staged archives and observes the remote draft, recovery and final read-back.
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 7a05af3bf429d22fe90c9f6678bddac65b3d407fdc0812b28fbb39ec4f396f9a Embed the existing Python observer via include_str! without interpreting it.
+const OBSERVER: &str = include_str!("../write_snapshot.py");
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == OBSERVER))]
 fn observer_script() -> &'static str {
-    include_str!("../write_snapshot.py")
+    OBSERVER
 }
 
 #[cfg(verus_keep_ghost)]

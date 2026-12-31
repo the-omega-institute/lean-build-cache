@@ -3,10 +3,11 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 995c08ca4943bf2903e30ef7a6bb0786763dac94e90ef4a0abbd37410756de6c Embed the unchanged packaged checkpoint observer using include_str!.
+const OBSERVER: &str = include_str!("checkpoint.py");
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == OBSERVER))]
 fn observer() -> &'static str {
-    include_str!("checkpoint.py")
+    OBSERVER
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(allowed => ensures allowed == (

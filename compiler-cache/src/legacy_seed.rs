@@ -2,13 +2,14 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary aa5b82d1a2ef36504372040d437dd44605732535187588ae4a2904f7ea4cfd8b Embed the original index observer and its call with include_str! and concat!.
+const SEED_READER: &str = concat!(
+    include_str!("python_json_wire.py"),
+    "\nwrite_seed_wire(sys.argv[1])\n"
+);
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == SEED_READER))]
 fn wire_reader() -> &'static str {
-    concat!(
-        include_str!("python_json_wire.py"),
-        "\nwrite_seed_wire(sys.argv[1])\n"
-    )
+    SEED_READER
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -29,15 +30,16 @@ fn plan_wire_reader() -> &'static str {
     )
 }
 
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 1b1dee1e244ed250a638460c7762009369109bb9057837e5fbfe74fa56e845af Embed the original installer and planner with include_str! and concat!.
+const INSTALL_READER: &str = concat!(
+    include_str!("actions_install.py"),
+    "\n",
+    include_str!("python_json_wire.py"),
+    "\nprint(json.dumps(observe_plan(*sys.argv[1:4], sys.argv[4:], install), separators=(',', ':')))\n"
+);
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == INSTALL_READER))]
 fn install_reader() -> &'static str {
-    concat!(
-        include_str!("actions_install.py"),
-        "\n",
-        include_str!("python_json_wire.py"),
-        "\nprint(json.dumps(observe_plan(*sys.argv[1:4], sys.argv[4:], install), separators=(',', ':')))\n"
-    )
+    INSTALL_READER
 }
 
 /// The complete runtime domain binds the platform, toolchain and schema.

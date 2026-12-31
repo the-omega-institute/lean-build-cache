@@ -1,8 +1,12 @@
 //! The Make publisher uses the observed install lock and resolved package list before rejecting a public write.
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 00e216b850693ed1a79971fc9189be884cfb5594c3a30554b8a9832e845e2d8f Embed the public preflight observer with include_str.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+const OBSERVER: &str = include_str!("../public_preflight.py");
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == OBSERVER))]
 fn observer() -> &'static str {
-    include_str!("../public_preflight.py")
+    OBSERVER
 }
 
 pub mod runtime {

@@ -10,10 +10,8 @@ mod shard;
 #[cfg(verus_keep_ghost)]
 use vstd::{prelude::*, string::StringSliceAdditionalSpecFns};
 
-#[cfg(test)]
-fn admission_fixtures() -> &'static str {
-    include_str!("../tests/admission.py")
-}
+#[cfg(any(test, verus_keep_ghost))]
+const ADMISSION_FIXTURES: &str = include_str!("../tests/admission.py");
 
 #[cfg(test)]
 fn fixture_json<T: serde::de::DeserializeOwned>(suite: &str, name: &str) -> T {
@@ -30,7 +28,7 @@ fn rejects_changed_archive_readings_from_command_suite() {
     use sha2::{Digest, Sha256};
 
     let [original, modified, empty]: [String; 3] =
-        fixture_json(admission_fixtures(), "ADMISSION_ARCHIVES = ");
+        fixture_json(ADMISSION_FIXTURES, "ADMISSION_ARCHIVES = ");
     let identity = policy::Identity {
         module: b"D5.Example".to_vec(),
         environment: b"lean".to_vec(),

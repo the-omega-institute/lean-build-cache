@@ -27,10 +27,11 @@ fn artifact_matches(
     same_id && same_name && live && same_run && same_sha
 }
 
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 845a931fc752d7e80e0f6865ae75b2e777ea59cc6fd812f30e61fae8820e32e5 Embed the registered Python process source. Archive and transport behavior are outside this Rust proof.
+const TRANSPORT: &str = include_str!("preparation_adopt.py");
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == TRANSPORT))]
 fn transport() -> &'static str {
-    include_str!("preparation_adopt.py")
+    TRANSPORT
 }
 
 pub mod runtime {

@@ -3,15 +3,13 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-#[cfg(test)]
-fn header_fixtures() -> &'static str {
-    include_str!("../tests/leaf.py")
-}
+#[cfg(any(test, verus_keep_ghost))]
+const HEADER_FIXTURES: &str = include_str!("../tests/leaf.py");
 
 #[cfg(test)]
 #[test]
 fn accepts_only_the_ordinary_header_from_the_command_suite() {
-    let mut imports: Vec<Import> = crate::fixture_json(header_fixtures(), "IMPLICIT_IMPORTS = ");
+    let mut imports: Vec<Import> = crate::fixture_json(HEADER_FIXTURES, "IMPLICIT_IMPORTS = ");
     assert!(ordinary_header(0, false, &imports));
     assert!(!ordinary_header(0, true, &imports));
     assert!(!ordinary_header(1, false, &imports));
@@ -993,7 +991,7 @@ mod tests {
         calls: std::cell::RefCell<Vec<&'static str>>,
     }
     fn example() -> Workspace {
-        let imports: Value = crate::fixture_json(header_fixtures(), "IMPLICIT_IMPORTS = ");
+        let imports: Value = crate::fixture_json(HEADER_FIXTURES, "IMPLICIT_IMPORTS = ");
         Workspace {
             body: b"def sample := 1\n".to_vec(),
             config: json!({"name":"trureturing","lean_lib":[{"name":"Project","roots":["D5"]}]}),
@@ -1134,7 +1132,7 @@ mod tests {
     }
     #[test]
     fn leaf_defers_nonordinary_headers_to_the_general_reader_before_reading_toml() {
-        let imports: Vec<Value> = crate::fixture_json(header_fixtures(), "IMPLICIT_IMPORTS = ");
+        let imports: Vec<Value> = crate::fixture_json(HEADER_FIXTURES, "IMPLICIT_IMPORTS = ");
         for row in [
             json!({"errors":["unclosed"]}),
             json!({"errors":["warning"],"result":{"isModule":false,"imports":imports}}),

@@ -21,10 +21,11 @@ pub fn accepts_layout(supplied: bool, matching_target: bool) -> bool {
 }
 
 // The archive codec is an external process. Its source is a registered build input.
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary 24dacbfa65a02ec8d48548905a332b7b3fbf555324a293331a415c0ef319cd0b Embed the registered Python archive observer as the native child program. Its I/O and archive behavior are outside this Rust proof.
+const OBSERVER: &str = include_str!("preparation_pack.py");
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == OBSERVER))]
 fn observer() -> &'static str {
-    include_str!("preparation_pack.py")
+    OBSERVER
 }
 
 pub mod runtime {

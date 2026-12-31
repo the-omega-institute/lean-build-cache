@@ -1,8 +1,9 @@
 //! Select the first compatible verification Release in GitHub's publication order.
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary a0000e95cc9608ce5a7d61a8869d97466af1f58ec79da3255f1e1790803a40fc Embed the original observer input using the Rust include_str! macro.
+const OBSERVER: &str = include_str!("../sparse_observer.py");
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == OBSERVER))]
 fn observer_script() -> &'static str {
-    include_str!("../sparse_observer.py")
+    OBSERVER
 }
 
 #[cfg(verus_keep_ghost)]

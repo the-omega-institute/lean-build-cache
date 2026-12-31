@@ -1,8 +1,12 @@
 //! Rust owns the v4 transaction. The release supplies the pinned Lake and GitHub observers.
-#[cfg(not(verus_keep_ghost))]
-// verus-boundary d7fc8458c15e9e0edc4ed16aa138f4276a600c0c3b02fdc56b1c560b9cf19001 Embed the pinned Python observer source with include_str.
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+const OBSERVER: &str = include_str!("../custom_v4.py");
+
+#[cfg_attr(verus_keep_ghost, verus_spec(result => ensures result == OBSERVER))]
 fn observer() -> &'static str {
-    include_str!("../custom_v4.py")
+    OBSERVER
 }
 
 pub mod runtime {
