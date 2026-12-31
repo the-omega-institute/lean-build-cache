@@ -15126,6 +15126,452 @@ fn accept_published_index<V: StageItem, I: PublicationEvidence<V>>(
     check_legacy_publication(io, source, report)
 }
 
+// Keep references borrowed from ls-remote. The same native borrowed set
+// used by ArchiveRow records exactly which sources remain to be checked.
+#[cfg(verus_keep_ghost)]
+verus! {
+trait DiscoveryText:StageItem+RestoreJson {
+    type Refs:TagSource<Self>;
+    type Suffix:BackendIo<Self>;
+    type Slices:PromotionCommand<Self>;
+    spec fn columns(line:&str)->Option<(&str,&str)>;
+    fn tab(line:&str)->(r:Option<(&str,&str)>)
+        ensures r==Self::columns(line), r.is_some()==line@.contains('\t'),
+            r matches Some((a,b)) ==> line@==a@+seq!['\t']+b@ && !a@.contains('\t');
+}
+trait GitLines<'a>:ArchiveRow<'a> {
+    type Lines;
+    spec fn git_records(text:PathText)->Seq<&'a str>;
+    spec fn pending_lines(rows:&Self::Lines)->Seq<&'a str>;
+    fn git_lines(text:&'a str)->(rows:Self::Lines) ensures Self::pending_lines(&rows)==Self::git_records(text@);
+    fn pop_line(rows:&mut Self::Lines)->(r:Option<&'a str>)
+        ensures r==if Self::pending_lines(old(rows)).len()==0 {None}else{Some(Self::pending_lines(old(rows))[0])},
+            r.is_some() ==> Self::pending_lines(final(rows))==Self::pending_lines(old(rows)).drop_first();
+    fn last_line(text:&'a str)->(r:Option<&'a str>)
+        ensures r==if Self::git_records(text@).len()==0 {None}else{Some(Self::git_records(text@).last())};
+}
+
+spec fn advertised_tag<'a,V:DiscoveryText>(tag:&'a str,target:&str,report:bool)->RestoreResult<V,Option<&'a str>>{
+    let plain=match V::Suffix::stripped(tag@,"^{}"@){Some(s)=>s,None=>tag};
+    match V::Slices::slice(plain,13,53){
+        Some(source) if partial_tag(plain,source,report)=>
+            if target@==source@ && tag@==plain@ {Ok(Some(source))}
+            else{Err(V::diagnostic("module tag differs from its claimed source"@))},
+        _=>Ok(None),
+    }
+}
+spec fn advertised_source<V:DiscoveryText>(line:&str,report:bool)->RestoreResult<V,Option<&str>>{
+    match V::columns(line){
+        None=>Ok(None),
+        Some((target,reference))=>match V::Refs::unprefixed(reference){
+            None=>Ok(None),
+            Some(tag)=>advertised_tag::<V>(tag,target,report),
+        },
+    }
+}
+spec fn advertised_sources<V:DiscoveryText>(rows:Seq<&str>,seen:Set<PathText>,report:bool)
+    ->RestoreResult<V,Set<PathText>> decreases rows.len()
+{
+    if rows.len()==0 {Ok(seen)}
+    else {match advertised_source::<V>(rows[0],report){
+        Err(e)=>Err(e),
+        Ok(None)=>advertised_sources::<V>(rows.drop_first(),seen,report),
+        Ok(Some(source))=>advertised_sources::<V>(rows.drop_first(),seen.insert(source@),report),
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait DiscoveryText: StageItem + RestoreJson {
+    type Refs: TagSource<Self>;
+    type Suffix: BackendIo<Self>;
+    type Slices: PromotionCommand<Self>;
+    fn tab(line: &str) -> Option<(&str, &str)>;
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait GitLines<'a>: ArchiveRow<'a> {
+    type Lines;
+    fn git_lines(text: &'a str) -> Self::Lines;
+    fn pop_line(rows: &mut Self::Lines) -> Option<&'a str>;
+    fn last_line(text: &'a str) -> Option<&'a str>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==advertised_source::<V>(line,report)))]
+fn advertised_commit<V: DiscoveryText>(line: &str, report: bool) -> RestoreResult<V, Option<&str>> {
+    let Some((target, reference)) = V::tab(line) else { return Ok(None) };
+    let Some(tag) = V::Refs::strip_ref(reference) else { return Ok(None) };
+    let plain = match V::Suffix::strip(tag, "^{}") {
+        Some(s) => s,
+        None => tag,
+    };
+    let Some(source) = V::Slices::range(plain, 13, 53) else { return Ok(None) };
+    if !crate::publication_policy::addressed_tag(plain.as_bytes(), source.as_bytes(), report) {
+        return Ok(None);
+    }
+    if target != source || tag != plain {
+        return Err(V::problem("module tag differs from its claimed source"));
+    }
+    Ok(Some(source))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    advertised_sources::<V>(V::git_records(refs@),Set::empty(),report)==match r {
+        Ok(tags)=>Ok(tags.outputs()), Err(e)=>Err(e),
+    },
+))]
+fn read_advertisement<'a, V: DiscoveryText + GitLines<'a>>(
+    refs: &'a str, report: bool,
+) -> RestoreResult<V, V::Files> {
+    let mut tags = V::paths();
+    let mut rows = V::git_lines(refs);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant advertised_sources::<V>(V::git_records(refs@),Set::empty(),report)
+            ==advertised_sources::<V>(V::pending_lines(&rows),tags.outputs(),report),
+        decreases V::pending_lines(&rows).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_with_fuel(advertised_sources,2);}
+        let Some(line) = V::pop_line(&mut rows) else { return Ok(tags) };
+        if let Some(source) = advertised_commit::<V>(line, report)? {
+            V::keep(&mut tags, source);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait DiscoveryIo<V:ReleaseRow>:Sized {
+    type Work;
+    type Path;
+    spec fn started(self)->(Self,RestoreResult<V,Self::Work>);
+    spec fn ran(self,w:&Self::Work,args:Seq<PathText>)->(Self,RestoreResult<V,String>);
+    spec fn branch(self,path:PathText)->(Self,RestoreResult<V,V>);
+    spec fn lookup(self,commit:PathText,report:bool)->(Self,RestoreResult<V,Option<V>>);
+    spec fn boundary(self,w:&Self::Work)->(Self,(Self::Path,bool));
+    spec fn loaded(self,path:Self::Path)->(Self,RestoreResult<V,String>);
+    spec fn depth_arg(depth:u64)->PathText;
+    fn history_scratch(&mut self)->(r:RestoreResult<V,Self::Work>) ensures (*final(self),r)==old(self).started();
+    fn run_git(&mut self,w:&Self::Work,args:&[&str])->(r:RestoreResult<V,String>)
+        ensures (*final(self),r)==old(self).ran(w,args.deep_view());
+    fn get_branch(&mut self,path:&str)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).branch(path@);
+    fn publication(&mut self,commit:&str,report:bool)->(r:RestoreResult<V,Option<V>>)
+        ensures (*final(self),r)==old(self).lookup(commit@,report);
+    fn shallow_file(&mut self,w:&Self::Work)->(r:(Self::Path,bool))
+        ensures (*final(self),r)==old(self).boundary(w);
+    fn read_shallow(&mut self,path:Self::Path)->(r:RestoreResult<V,String>)
+        ensures (*final(self),r)==old(self).loaded(path);
+    fn depth_option(depth:u64)->(arg:String) ensures arg@==Self::depth_arg(depth);
+}
+
+type PublicationSearch<V,I> = (I,RestoreResult<V,Option<(PathText,V)>>);
+spec fn found_publication<V:ReleaseRow>(out:RestoreResult<V,Option<(String,V)>>)
+    ->RestoreResult<V,Option<(PathText,V)>>{
+    match out {Err(e)=>Err(e),Ok(None)=>Ok(None),Ok(Some((s,v)))=>Ok(Some((s@,v)))}
+}
+spec fn first_parent_match<V:ReleaseRow,I:DiscoveryIo<V>>(
+    io:I,rows:Seq<&str>,tags:Set<PathText>,report:bool,
+)->(I,Set<PathText>,RestoreResult<V,Option<(PathText,V)>>) decreases rows.len(){
+    if rows.len()==0 {(io,tags,Ok(None))}
+    else {
+        let commit=rows[0]@;
+        if !tags.contains(commit){first_parent_match::<V,I>(io,rows.drop_first(),tags,report)}
+        else{
+            let left=tags.remove(commit);
+            match io.lookup(commit,report){
+                (a,Err(e))=>(a,left,Err(e)),
+                (a,Ok(Some(v)))=>(a,left,Ok(Some((commit,v)))),
+                (a,Ok(None))=>first_parent_match::<V,I>(a,rows.drop_first(),left,report),
+            }
+        }
+    }
+}
+
+spec fn shallow_match(rows:Seq<&str>,parents:Seq<&str>)->bool decreases rows.len(){
+    rows.len()!=0 && ((parents.len()!=0 && rows[0]@==parents.last()@) || shallow_match(rows.drop_first(),parents))
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait DiscoveryIo<V: ReleaseRow> {
+    type Work;
+    type Path;
+    fn history_scratch(&mut self) -> RestoreResult<V, Self::Work>;
+    fn run_git(&mut self, w: &Self::Work, args: &[&str]) -> RestoreResult<V, String>;
+    fn get_branch(&mut self, path: &str) -> RestoreResult<V, V>;
+    fn publication(&mut self, commit: &str, report: bool) -> RestoreResult<V, Option<V>>;
+    fn shallow_file(&mut self, w: &Self::Work) -> (Self::Path, bool);
+    fn read_shallow(&mut self, path: Self::Path) -> RestoreResult<V, String>;
+    fn depth_option(depth: u64) -> String;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),final(tags).outputs(),found_publication::<V>(r))
+        ==first_parent_match::<V,I>(*old(io),V::git_records(parents@),old(tags).outputs(),report),
+))]
+fn check_parents<'a, V: for<'b> GitLines<'b>, I: DiscoveryIo<V>>(
+    io: &mut I, parents: &str, tags: &mut <V as ArchiveRow<'a>>::Files, report: bool,
+) -> RestoreResult<V, Option<(String, V)>> {
+    let mut rows = V::git_lines(parents);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant first_parent_match::<V,I>(*old(io),V::git_records(parents@),old(tags).outputs(),report)
+            ==first_parent_match::<V,I>(*io,V::pending_lines(&rows),tags.outputs(),report),
+        decreases V::pending_lines(&rows).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_with_fuel(first_parent_match,2);}
+        let Some(commit) = V::pop_line(&mut rows) else { return Ok(None) };
+        #[cfg(verus_keep_ghost)]
+        let prior: Ghost<Set<PathText>> = verus_exec_expr!(Ghost(tags.outputs()));
+        if V::discard(tags, commit) {
+            if let Some(release) = io.publication(commit, report)? {
+                return Ok(Some((commit.to_string(), release)));
+            }
+        } else {
+            #[cfg(verus_keep_ghost)]
+            proof! {vstd::assert_sets_equal!(tags.outputs(),prior@);}
+        }
+    }
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(b=>ensures
+    b==shallow_match(V::git_records(shallow@),V::git_records(parents@)),
+))]
+fn at_shallow_boundary<'a, V: GitLines<'a>>(shallow: &'a str, parents: &'a str) -> bool {
+    let mut rows = V::git_lines(shallow);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant shallow_match(V::git_records(shallow@),V::git_records(parents@))
+            ==shallow_match(V::pending_lines(&rows),V::git_records(parents@)),
+        decreases V::pending_lines(&rows).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_with_fuel(shallow_match,2);}
+        let Some(line) = V::pop_line(&mut rows) else { return false };
+        if matches!(V::last_line(parents), Some(last) if line == last) {
+            return true;
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn deeper_history<V:for<'b> GitLines<'b>,I:DiscoveryIo<V>>(
+    io:I,w:&I::Work,parents:PathText,
+)->(I,RestoreResult<V,bool>){
+    let (a,(path,exists))=io.boundary(w);
+    if !exists {(a,Ok(false))}
+    else{match a.loaded(path){
+        (b,Err(e))=>(b,Err(e)),
+        (b,Ok(data))=>(b,Ok(shallow_match(V::git_records(data@),V::git_records(parents)))),
+    }}
+}
+spec fn history_page<V:for<'b> GitLines<'b>,I:DiscoveryIo<V>>(
+    io:I,w:&I::Work,endpoint:PathText,tip:PathText,depth:u64,
+)->(I,RestoreResult<V,String>){
+    match io.ran(w,seq!["fetch"@,"--quiet"@,"--no-tags"@,"--filter=tree:0"@,I::depth_arg(depth),endpoint,tip]){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(_))=>a.ran(w,seq!["rev-list"@,"--first-parent"@,tip]),
+    }
+}
+spec fn search_history<V:for<'b> GitLines<'b>,I:DiscoveryIo<V>>(
+    io:I,w:&I::Work,endpoint:PathText,tip:PathText,depth:u64,tags:Set<PathText>,report:bool,
+)->PublicationSearch<V,I> decreases u64::MAX-depth {
+    if tags==Set::empty() || depth==0 {(io,Ok(None))}
+    else {match history_page::<V,I>(io,w,endpoint,tip,depth){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(parents))=>match first_parent_match::<V,I>(a,V::git_records(parents@),tags,report){
+            (b,_,Err(e))=>(b,Err(e)),
+            (b,_,Ok(Some(pair)))=>(b,Ok(Some(pair))),
+            (b,left,Ok(None))=>match deeper_history::<V,I>(b,w,parents@){
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(false))=>(c,Ok(None)),
+                (c,Ok(true))=>if depth*2>u64::MAX {(c,Err(V::diagnostic("history depth overflow"@)))}
+                    else{search_history::<V,I>(c,w,endpoint,tip,(depth*2) as u64,left,report)},
+            },
+        }
+    }}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==deeper_history::<V,I>(*old(io),w,parents@),
+))]
+fn still_shallow<V: for<'b> GitLines<'b>, I: DiscoveryIo<V>>(
+    io: &mut I, w: &I::Work, parents: &str,
+) -> RestoreResult<V, bool> {
+    let (path, exists) = io.shallow_file(w);
+    if !exists {
+        return Ok(false);
+    }
+    Ok(at_shallow_boundary::<V>(io.read_shallow(path)?.as_str(), parents))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==history_page::<V,I>(*old(io),w,endpoint@,tip@,depth),
+))]
+fn fetch_parents<V: for<'b> GitLines<'b>, I: DiscoveryIo<V>>(
+    io: &mut I, w: &I::Work, endpoint: &str, tip: &str, depth: u64,
+) -> RestoreResult<V, String> {
+    let option = I::depth_option(depth);
+    let args: &[&str] = &[
+        "fetch", "--quiet", "--no-tags", "--filter=tree:0", option.as_str(), endpoint, tip,
+    ];
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(args.deep_view(),
+        seq!["fetch"@,"--quiet"@,"--no-tags"@,"--filter=tree:0"@,option@,endpoint@,tip@]);}
+    io.run_git(w, args)?;
+    let list: &[&str] = &["rev-list", "--first-parent", tip];
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(list.deep_view(),seq!["rev-list"@,"--first-parent"@,tip@]);}
+    io.run_git(w, list)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),found_publication::<V>(r))
+        ==search_history::<V,I>(*old(io),w,endpoint@,tip@,128,tags.outputs(),report),
+))]
+fn find_in_history<'a, V: for<'b> GitLines<'b>, I: DiscoveryIo<V>>(
+    io: &mut I, w: &I::Work, endpoint: &str, tip: &str,
+    tags: <V as ArchiveRow<'a>>::Files, report: bool,
+) -> RestoreResult<V, Option<(String, V)>> {
+    let mut pending = tags;
+    let mut depth = 128u64;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant depth>0,
+            search_history::<V,I>(*old(io),w,endpoint@,tip@,128,tags.outputs(),report)
+                ==search_history::<V,I>(*io,w,endpoint@,tip@,depth,pending.outputs(),report),
+        decreases u64::MAX-depth,
+    ))]
+    while !V::no_files(&pending) {
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_with_fuel(search_history,2);}
+        let parents = fetch_parents::<V, I>(io, w, endpoint, tip, depth)?;
+        if let Some(pair) = check_parents::<V, I>(io, parents.as_str(), &mut pending, report)? {
+            return Ok(Some(pair));
+        }
+        // Even if the final tag was rejected, the shallow read and depth
+        // calculation can still fail before the next emptiness check.
+        if !still_shallow::<V, I>(io, w, parents.as_str())? {
+            return Ok(None);
+        }
+        let Some(next) = depth.checked_mul(2) else {
+            return Err(V::problem("history depth overflow"));
+        };
+        depth = next;
+    }
+    Ok(None)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn branch_head<V:ReleaseRow>(row:&V,branch:PathText)->RestoreResult<V,&str>{
+    match row.at("commit"@).at("sha"@).as_name(){
+        None=>Err(V::diagnostic("invalid sha"@)),
+        Some(tip)=>if {
+            &&& row.at("protected"@).shape()==JsonShape::Bool(true)
+            &&& tip.spec_bytes().len()==40
+            &&& forall|i:int| 0<=i<tip.spec_bytes().len() ==>
+                48<=(#[trigger] tip.spec_bytes()[i])<=57 || 97<=tip.spec_bytes()[i]<=102
+        }{Ok(tip)}
+        else{Err(V::diagnostic("module discovery requires protected "@+branch))},
+    }
+}
+spec fn protected_history<V:for<'b> GitLines<'b>,I:DiscoveryIo<V>>(
+    io:I,w:&I::Work,endpoint:PathText,branch:PathText,tags:Set<PathText>,report:bool,
+)->PublicationSearch<V,I>{
+    if tags==Set::empty(){(io,Ok(None))}
+    else {match io.branch("branches/"@+branch){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(row))=>match branch_head(&row,branch){
+            Err(e)=>(a,Err(e)),
+            Ok(tip)=>match a.ran(w,seq!["init"@,"--bare"@,"--quiet"@]){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(_))=>search_history::<V,I>(b,w,endpoint,tip@,128,tags,report),
+            }
+        }
+    }}
+}
+spec fn discovery<V:DiscoveryText+for<'b> GitLines<'b>,I:DiscoveryIo<V>>(
+    io:I,repo:PathText,branch:PathText,report:bool,
+)->PublicationSearch<V,I>{
+    match io.started(){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(w))=>{
+            let endpoint="https://github.com/"@+repo+".git"@;
+            let pattern=if report{"refs/tags/lean-modules-*-report*"@}else{"refs/tags/lean-modules-*"@};
+            match a.ran(&w,seq!["-c"@,"protocol.version=2"@,"ls-remote"@,"--tags"@,endpoint,pattern]){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(refs))=>match advertised_sources::<V>(V::git_records(refs@),Set::empty(),report){
+                    Err(e)=>(b,Err(e)),
+                    Ok(tags)=>protected_history::<V,I>(b,&w,endpoint,branch,tags,report),
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==branch_head(row,branch@)))]
+fn protected_tip<'a, V: ArchiveRow<'a>>(
+    row: &'a V, branch: &str,
+) -> RestoreResult<V, &'a str> {
+    let Some(tip) = row.get_field("commit").text_field("sha") else {
+        return Err(V::problem("invalid sha"));
+    };
+    if !matches!(row.get_field("protected").json_shape(), JsonShape::Bool(true))
+        || !crate::publication_policy::commit_id(tip.as_bytes())
+    {
+        return Err(V::named_error("module discovery requires protected ", branch));
+    }
+    Ok(tip)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),found_publication::<V>(r))
+        ==protected_history::<V,I>(*old(io),w,endpoint@,branch@,tags.outputs(),report),
+))]
+fn search_branch<'a, V: for<'b> GitLines<'b>, I: DiscoveryIo<V>>(
+    io: &mut I, w: &I::Work, endpoint: &str, branch: &str,
+    tags: <V as ArchiveRow<'a>>::Files, report: bool,
+) -> RestoreResult<V, Option<(String, V)>> {
+    if V::no_files(&tags) {
+        return Ok(None);
+    }
+    let mut path = "branches/".to_string();
+    path.push_str(branch);
+    let row = io.get_branch(&path)?;
+    let tip = protected_tip(&row, branch)?;
+    let init: &[&str] = &["init", "--bare", "--quiet"];
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(init.deep_view(),seq!["init"@,"--bare"@,"--quiet"@]);}
+    io.run_git(w, init)?;
+    find_in_history::<V, I>(io, w, endpoint, tip, tags, report)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),found_publication::<V>(r))==discovery::<V,I>(*old(io),repo@,branch@,report),
+))]
+fn discover_publication<V: DiscoveryText + for<'b> GitLines<'b>, I: DiscoveryIo<V>>(
+    io: &mut I, repo: &str, branch: &str, report: bool,
+) -> RestoreResult<V, Option<(String, V)>> {
+    let work = io.history_scratch()?;
+    let mut endpoint = "https://github.com/".to_string();
+    endpoint.push_str(repo);
+    endpoint.push_str(".git");
+    let pattern = if report { "refs/tags/lean-modules-*-report*" } else { "refs/tags/lean-modules-*" };
+    let args: &[&str] = &["-c", "protocol.version=2", "ls-remote", "--tags", endpoint.as_str(), pattern];
+    #[cfg(verus_keep_ghost)]
+    proof! {vstd::assert_seqs_equal!(args.deep_view(),
+        seq!["-c"@,"protocol.version=2"@,"ls-remote"@,"--tags"@,endpoint@,pattern@]);}
+    let refs = io.run_git(&work, args)?;
+    let tags = read_advertisement::<V>(refs.as_str(), report)?;
+    search_branch::<V, I>(io, &work, &endpoint, branch, tags, report)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -15928,7 +16374,7 @@ pub mod runtime {
     use super::*;
     use crate::module_publication::runtime::check_publisher;
     use crate::publication_policy::{
-        Release, addressed_tag, commit_id, release_matches, verified_index,
+        Release, addressed_tag, release_matches, verified_index,
     };
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -17037,79 +17483,298 @@ pub mod runtime {
         Ok(published_index_accepted(&release, &tag, source, report)?.then_some(release))
     }
 
+    impl DiscoveryText for Value {
+        type Refs = TagTransport<fn(Command) -> Result<Vec<u8>>, fn(&str) -> Result<Value>>;
+        type Suffix = BackendChecks;
+        type Slices = UnitReceipts;
+
+        // verus-boundary 12bee16ba5c5729c12e9a4d382f0a89da3e6bd1cb03afd3450b7e561d4e7c8d7 Borrow the two fields split at the first tab using native str::split_once.
+        fn tab(line: &str) -> Option<(&str, &str)> {
+            line.split_once('\t')
+        }
+    }
+
+    impl<'a> GitLines<'a> for Value {
+        type Lines = std::str::Lines<'a>;
+
+        // verus-boundary f5cbbcd3840cf46de714a56ae7155f74c574032e7f1e46a60e0ea2cf140636ea Borrow native str::lines, retaining its CRLF and terminal newline handling.
+        fn git_lines(text: &'a str) -> Self::Lines {
+            text.lines()
+        }
+        // verus-boundary 8cedab903229eebc33d96af05dce17c9a28d60fa3caf430124aca46082f3c16f Advance the borrowed str::Lines iterator by one record.
+        fn pop_line(rows: &mut Self::Lines) -> Option<&'a str> {
+            rows.next()
+        }
+        // verus-boundary 7eb939610f7e2081a20264b0af6739ec7e9886175f1933f10cc238942b95e7c1 Return the last native str::lines record or None for empty input.
+        fn last_line(text: &'a str) -> Option<&'a str> {
+            text.lines().last()
+        }
+    }
+
+    impl DiscoveryIo<Value> for UnitReceipts {
+        type Work = Scratch;
+        type Path = PathBuf;
+
+        // verus-boundary 0febf313949d32b377d603388feca8ae3e731264fd789522c314e81b9341a4ba Create a private Scratch using the existing filesystem implementation.
+        fn history_scratch(&mut self) -> Result<Scratch> {
+            Scratch::new()
+        }
+        // verus-boundary e66e2b98a3018d3de4d61bfd3b3dc0bdf0c52056efeaa25b6476d956ac63247d Pass the ordered arguments to the scratch Git process and return its decoded output or error.
+        fn run_git(&mut self, work: &Scratch, args: &[&str]) -> Result<String> {
+            work.git(args)
+        }
+        // verus-boundary 7b1334db73fe1fdd95e13d881cf625e0e6497b44fa550dc234c39009f0ec7037 Pass the selected branch path to the existing JSON reader.
+        fn get_branch(&mut self, path: &str) -> Result<Value> {
+            get(path)
+        }
+        // verus-boundary f1a7e30cf563e6b504cbc700cde6decfd85c1d6bf47672ad0ead16d58d2e1609 Forward the first-parent commit and kind to the original published lookup.
+        fn publication(&mut self, commit: &str, report: bool) -> Result<Option<Value>> {
+            published(commit, report)
+        }
+        // verus-boundary 3e982dfa98be2b5258c9a4b0a348788142b8bc6dfe96640c29f342373d0d5209 Join the native shallow path and return the original Path::exists observation.
+        fn shallow_file(&mut self, work: &Scratch) -> (PathBuf, bool) {
+            let path = work.0.join("shallow");
+            let exists = path.exists();
+            (path, exists)
+        }
+        // verus-boundary 558ce018c3dd54c208eec1e97b9d8d8d09ccebcb1a6cbc94344075cf27da63b9 Read the supplied shallow file with the original UTF-8 filesystem error.
+        fn read_shallow(&mut self, path: PathBuf) -> Result<String> {
+            Ok(fs::read_to_string(path)?)
+        }
+        // verus-boundary adc1d363d729e007da32510dfb6ce8926b9d2e642b089a773ab90e5023772a03 Format the supplied unsigned depth for the Git fetch option.
+        fn depth_option(depth: u64) -> String {
+            format!("--depth={depth}")
+        }
+    }
+
+    // verus-boundary 7c0aa399a77138cc5619e7d200de398f7a4dd8aa36e0713ae26f5890676e7483 Pass the installed repository and branch and the requested kind to discover_publication.
     fn previous_publication(report: bool) -> Result<Option<(String, Value)>> {
-        let work = Scratch::new()?;
-        let endpoint = format!("https://github.com/{REPO}.git");
-        let refs = work.git(&[
-            "-c",
-            "protocol.version=2",
-            "ls-remote",
-            "--tags",
-            &endpoint,
-            if report {
+        discover_publication::<Value, _>(&mut UnitReceipts, REPO, BRANCH, report)
+    }
+
+    #[cfg(test)]
+    struct DiscoveryProbe {
+        calls: Vec<String>,
+        fail: usize,
+        refs: String,
+        head: Value,
+        pages: std::collections::VecDeque<String>,
+        shallow: Option<String>,
+        win: String,
+    }
+    #[cfg(test)]
+    impl DiscoveryProbe {
+        fn new(report: bool) -> Self {
+            let (a, b, c) = Self::keys();
+            let suffix = if report { "-report" } else { "" };
+            let refs = format!(
+                "{a}\trefs/tags/lean-modules-{a}{suffix}\r\n{b}\trefs/tags/lean-modules-{b}{suffix}\n{a}\trefs/tags/lean-modules-{a}{suffix}\n"
+            );
+            Self {
+                calls: Vec::new(),
+                fail: 0,
+                refs,
+                head: json!({"protected":true,"commit":{"sha":c}}),
+                pages: [format!("{c}\n{a}\n{a}\n"), format!("{c}\n{a}\n{b}\n")].into(),
+                shallow: Some(format!("other\n{a}\r\n")),
+                win: b,
+            }
+        }
+        fn keys() -> (String, String, String) {
+            ("a".repeat(40), "b".repeat(40), "c".repeat(40))
+        }
+        fn record(&mut self, action: String) -> Result<()> {
+            self.calls.push(action);
+            if self.calls.len() == self.fail {
+                return Err(format!("fault {}", self.fail).into());
+            }
+            Ok(())
+        }
+        fn search(&mut self, report: bool) -> Result<Option<(String, Value)>> {
+            discover_publication::<Value, _>(self, "o/r", "stable", report)
+        }
+    }
+    #[cfg(test)]
+    impl DiscoveryIo<Value> for DiscoveryProbe {
+        type Work = ();
+        type Path = ();
+        fn history_scratch(&mut self) -> Result<()> {
+            self.record("scratch".into())
+        }
+        fn run_git(&mut self, _: &(), args: &[&str]) -> Result<String> {
+            self.record(args.join(" "))?;
+            Ok(match args[0] {
+                "-c" => self.refs.clone(),
+                "init" | "fetch" => String::new(),
+                "rev-list" => self.pages.pop_front().expect("unexpected history page"),
+                _ => panic!("unexpected command {args:?}"),
+            })
+        }
+        fn get_branch(&mut self, path: &str) -> Result<Value> {
+            self.record(path.into())?;
+            Ok(self.head.clone())
+        }
+        fn publication(&mut self, commit: &str, report: bool) -> Result<Option<Value>> {
+            self.record(format!("published {commit} {report}"))?;
+            Ok((commit == self.win).then(|| json!({"tag":commit,"report":report})))
+        }
+        fn shallow_file(&mut self, _: &()) -> ((), bool) {
+            self.calls.push("exists".into());
+            ((), self.shallow.is_some())
+        }
+        fn read_shallow(&mut self, _: ()) -> Result<String> {
+            self.record("read".into())?;
+            Ok(self.shallow.clone().unwrap())
+        }
+        fn depth_option(depth: u64) -> String {
+            <UnitReceipts as DiscoveryIo<Value>>::depth_option(depth)
+        }
+    }
+    #[test]
+    fn worker_archive_previous_tag_identity_and_peeling() -> Result<()> {
+        let (a, b, _) = DiscoveryProbe::keys();
+        for report in [false, true] {
+            let suffix = if report { "-report" } else { "" };
+            let opposite = if report { "" } else { "-report" };
+            let tag = format!("lean-modules-{a}{suffix}");
+            let valid = format!("{a}\trefs/tags/{tag}");
+            for line in [format!("{valid}^{{}}"), format!("{b}\trefs/tags/{tag}")] {
+                let mut io = DiscoveryProbe::new(report);
+                io.refs = format!("{valid}\n{line}\n");
+                io.fail = 3;
+                assert_eq!(
+                    io.search(report).unwrap_err().to_string(),
+                    "module tag differs from its claimed source"
+                );
+                assert_eq!(io.calls.len(), 2);
+            }
+            let upper = a.to_uppercase();
+            let mut io = DiscoveryProbe::new(report);
+            io.refs = format!(
+                "{a}\trefs/heads/{tag}\n{valid}-part-1\nnonsense\n{b}\trefs/tags/lean-modules-{a}{opposite}\n{b}\trefs/tags/lean-modules-{upper}{suffix}\n{b}\trefs/tags/lean-modules-{}é{suffix}\n{valid}\tjunk\n",
+                "a".repeat(39)
+            );
+            assert_eq!(io.search(report)?, None);
+            assert_eq!(io.calls.len(), 2);
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_previous_protected_tip_and_first_error() {
+        let (_, _, c) = DiscoveryProbe::keys();
+        for row in [
+            json!(null),
+            json!({"protected":false,"commit":{"sha":1}}),
+            json!({"protected":1,"commit":{"sha":c}}),
+            json!({"protected":false,"commit":{"sha":c}}),
+            json!({"protected":true,"commit":{"sha":c.to_uppercase()}}),
+            json!({"protected":true,"commit":{"sha":"c"}}),
+        ] {
+            let mut io = DiscoveryProbe::new(false);
+            let expected = if row["commit"]["sha"].is_string() {
+                "module discovery requires protected stable"
+            } else {
+                "invalid sha"
+            };
+            io.head = row;
+            io.fail = 4;
+            assert_eq!(io.search(false).unwrap_err().to_string(), expected);
+            assert_eq!(io.calls.len(), 3);
+        }
+    }
+    #[test]
+    fn worker_archive_previous_first_parent_and_failures() -> Result<()> {
+        let (a, b, c) = DiscoveryProbe::keys();
+        for report in [false, true] {
+            let mut io = DiscoveryProbe::new(report);
+            assert_eq!(
+                io.search(report)?,
+                Some((b.clone(), json!({"tag":b,"report":report})))
+            );
+            let endpoint = "https://github.com/o/r.git";
+            let pattern = if report {
                 "refs/tags/lean-modules-*-report*"
             } else {
                 "refs/tags/lean-modules-*"
-            },
-        ])?;
-        let mut tags = BTreeSet::new();
-        for line in refs.lines() {
-            let Some((target, reference)) = line.split_once('\t') else {
-                continue;
             };
-            let Some(tag) = reference.strip_prefix("refs/tags/") else {
-                continue;
+            let fetch = |depth| {
+                format!("fetch --quiet --no-tags --filter=tree:0 --depth={depth} {endpoint} {c}")
             };
-            let plain = tag.strip_suffix("^{}").unwrap_or(tag);
-            if let Some(source) = plain
-                .get(13..53)
-                .filter(|s| addressed_tag(plain.as_bytes(), s.as_bytes(), report))
-            {
-                if target != source || tag != plain {
-                    return Err("module tag differs from its claimed source".into());
+            let list = format!("rev-list --first-parent {c}");
+            let calls: Vec<String> = vec![
+                "scratch".into(),
+                format!("-c protocol.version=2 ls-remote --tags {endpoint} {pattern}"),
+                "branches/stable".into(),
+                "init --bare --quiet".into(),
+                fetch(128),
+                list.clone(),
+                format!("published {a} {report}"),
+                "exists".into(),
+                "read".into(),
+                fetch(256),
+                list,
+                format!("published {b} {report}"),
+            ];
+            assert_eq!(io.calls, calls);
+            for fail in 1..=calls.len() {
+                if calls[fail - 1] == "exists" {
+                    continue;
                 }
-                tags.insert(source);
+                let mut io = DiscoveryProbe::new(report);
+                io.fail = fail;
+                assert_eq!(
+                    io.search(report).unwrap_err().to_string(),
+                    format!("fault {fail}")
+                );
+                assert_eq!(io.calls, calls[..fail]);
             }
+            let mut io = DiscoveryProbe::new(report);
+            io.win = a.clone();
+            assert_eq!(
+                io.search(report)?,
+                Some((a.clone(), json!({"tag":a,"report":report})))
+            );
+            assert_eq!(io.calls, calls[..7]);
         }
-        if tags.is_empty() {
-            return Ok(None);
-        }
-        let branch = get(&format!("branches/{BRANCH}"))?;
-        let tip = field(&branch["commit"], "sha")?;
-        if branch["protected"] != true || !commit_id(tip.as_bytes()) {
-            return Err(format!("module discovery requires protected {BRANCH}").into());
-        }
-        work.git(&["init", "--bare", "--quiet"])?;
-        let mut depth = 128u64;
-        while !tags.is_empty() {
-            work.git(&[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--filter=tree:0",
-                &format!("--depth={depth}"),
-                &endpoint,
-                tip,
-            ])?;
-            let parents = work.git(&["rev-list", "--first-parent", tip])?;
-            for commit in parents.lines() {
-                if tags.remove(commit) {
-                    if let Some(release) = published(commit, report)? {
-                        return Ok(Some((commit.into(), release)));
-                    }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_previous_shallow_after_rejection() -> Result<()> {
+        let (a, _, c) = DiscoveryProbe::keys();
+        for shallow in [None, Some(String::new()), Some(c.clone())] {
+            let mut io = DiscoveryProbe::new(false);
+            io.shallow = shallow;
+            assert_eq!(io.search(false)?, None);
+            assert_eq!(
+                io.calls.last().unwrap(),
+                if io.shallow.is_some() {
+                    "read"
+                } else {
+                    "exists"
                 }
-            }
-            let shallow = work.0.join("shallow");
-            if !shallow.exists()
-                || !fs::read_to_string(shallow)?
-                    .lines()
-                    .any(|s| Some(s) == parents.lines().last())
-            {
-                break;
-            }
-            depth = depth.checked_mul(2).ok_or("history depth overflow")?;
+            );
+            assert_eq!(io.pages.len(), 1);
         }
-        Ok(None)
+        let mut empty = DiscoveryProbe::new(false);
+        empty.pages[0].clear();
+        empty.shallow = Some("\n".into());
+        assert_eq!(empty.search(false)?, None);
+        assert_eq!(empty.pages.len(), 1);
+        let mut io = DiscoveryProbe::new(false);
+        io.refs = format!("{a}\trefs/tags/lean-modules-{a}");
+        io.fail = 9;
+        assert_eq!(io.search(false).unwrap_err().to_string(), "fault 9");
+        assert_eq!(&io.calls[7..], ["exists", "read"]);
+        let mut io = DiscoveryProbe::new(false);
+        io.pages = vec![c.clone(); 57].into();
+        io.shallow = Some(c);
+        assert_eq!(
+            io.search(false).unwrap_err().to_string(),
+            "history depth overflow"
+        );
+        assert!(io.pages.is_empty());
+        assert!(io.calls[io.calls.len() - 4].contains("--depth=9223372036854775808 "));
+        Ok(())
     }
 
     pub(crate) fn baseline(args: &[OsString]) -> Result<Option<Vec<u8>>> {
@@ -18897,7 +19562,7 @@ pub mod runtime {
         }
     }
 
-    struct TagTransport<Q, G> {
+    pub(super) struct TagTransport<Q, G> {
         query: Q,
         get: G,
     }
@@ -23001,7 +23666,7 @@ pub mod runtime {
     }
 
     #[derive(Default)]
-    struct BackendChecks {
+    pub(super) struct BackendChecks {
         hashes: BTreeMap<PathBuf, String>,
         plugins: Vec<PathBuf>,
     }
@@ -29652,7 +30317,7 @@ pub mod runtime {
         read_receipt_plan(&mut UnitReceipts, path)
     }
 
-    struct UnitReceipts;
+    pub(super) struct UnitReceipts;
 
     #[cfg(test)]
     impl UnitPlanIo<Value> for ArchiveProbe {
