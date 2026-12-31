@@ -16054,6 +16054,245 @@ fn ordinary_seed_input<V: ReleaseRow>(module: &V) -> bool {
     seed_layout(local, plugin, conditional, extra, shared)
 }
 
+type PublishedAssignments<'a> = std::collections::BTreeMap<&'a str, &'a str>;
+type ShardAddresses<'a> = std::collections::BTreeSet<(&'a str, &'a str)>;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type AssignedModules<'a> = Map<&'a str,&'a str>;
+type UsedAssets<'a> = Set<(&'a str,&'a str)>;
+
+spec fn required_shards<'a>(assignments:AssignedModules<'a>)->Set<PathText>{
+    assignments.dom().map(|name:&'a str| assignments[name]@)
+}
+trait SelectedRow<'a>:ArchiveRow<'a>+DiscoveryText{
+    fn required_groups(assignments:&PublishedAssignments<'a>)->(groups:Self::Files)
+        ensures groups.outputs()==required_shards(assignments@);
+    fn assigned_group(assignments:&PublishedAssignments<'a>,name:&str)->(r:Option<&'a str>)
+        ensures r==if assignments@.contains_key(name){
+            Some(assignments@[name])}else{None};
+    fn member_counts(found:&BuildRoots,assignments:&PublishedAssignments)->(sizes:(usize,usize))
+        ensures sizes.0==found@.len(),sizes.1==assignments@.len();
+    fn claim_address(used:&mut ShardAddresses<'a>,owner:&'a str,asset:&'a str)->(fresh:bool)
+        ensures fresh==!old(used)@.contains((owner,asset)),
+            final(used)@==old(used)@.insert((owner,asset));
+}
+
+// Read both address fields before checking syntax. A collision is an
+// address error even if the later row has no digest.
+spec fn selected_metadata<'a,V:SelectedRow<'a>>(used:UsedAssets<'a>,group:PathText,row:&'a V)
+    ->RestoreResult<V,UsedAssets<'a>>{
+    let invalid=V::diagnostic("invalid selected shard metadata"@);
+    match row.at("version"@).as_name(){
+        None=>Err(V::diagnostic("invalid version"@)),
+        Some(owner)=>match row.at("asset"@).as_name(){
+            None=>Err(V::diagnostic("invalid asset"@)),
+            Some(asset)=>if {
+                &&& crate::shard_plan::module_name(vstd::utf8::encode_utf8(group))
+                &&& crate::shard_plan::module_name(asset.spec_bytes())
+                &&& V::Suffix::stripped(asset@,".tar.gz"@).is_some()
+                &&& physical_tag(owner.spec_bytes(),false)
+                &&& !used.contains((owner,asset))
+            }{match row.at("sha256"@).as_name(){
+                None=>Err(V::diagnostic("invalid sha256"@)),
+                Some(digest)=>if archive_hex(digest) && row.number("bytes"@)>0{
+                    Ok(used.insert((owner,asset)))
+                }else{Err(invalid)},
+            }}else{Err(invalid)},
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait SelectedRow<'a>: ArchiveRow<'a> + DiscoveryText {
+    fn required_groups(assignments: &PublishedAssignments<'a>) -> Self::Files;
+    fn assigned_group(assignments: &PublishedAssignments<'a>, name: &str) -> Option<&'a str>;
+    fn member_counts(found: &BuildRoots, assignments: &PublishedAssignments) -> (usize, usize);
+    fn claim_address(used: &mut ShardAddresses<'a>, owner: &'a str, asset: &'a str) -> bool;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    selected_metadata(old(used)@,group@,row)==match r {Ok(())=>Ok(final(used)@),Err(e)=>Err(e)},
+))]
+fn check_selected_metadata<'a, V: SelectedRow<'a>>(
+    used: &mut ShardAddresses<'a>, group: &str, row: &'a V,
+) -> RestoreResult<V, ()> {
+    let Some(owner) = row.text_field("version") else { return Err(V::problem("invalid version")) };
+    let Some(asset) = row.text_field("asset") else { return Err(V::problem("invalid asset")) };
+    if !crate::shard_plan::valid_name(group)
+        || !crate::shard_plan::valid_name(asset)
+        || V::Suffix::strip(asset, ".tar.gz").is_none()
+        || !shard_owner(owner, false)
+        || !V::claim_address(used, owner, asset)
+    {
+        return Err(V::problem("invalid selected shard metadata"));
+    }
+    let Some(digest) = row.text_field("sha256") else { return Err(V::problem("invalid sha256")) };
+    if !lowercase_hex(digest.as_bytes(), 64) || row.number_field("bytes") == 0 {
+        return Err(V::problem("invalid selected shard metadata"));
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn requested_member<'a,V:ReleaseRow>(assignments:AssignedModules<'a>,group:PathText,name:&'a str,found:Set<&'a str>)
+    ->RestoreResult<V,Set<&'a str>>{
+    if !assignments.contains_key(name){Ok(found)}
+    else if assignments[name]@!=group || found.contains(name){
+        Err(V::diagnostic("conflicting published compiler member"@))
+    }else{Ok(found.insert(name))}
+}
+
+spec fn selected_names<'a,V:SelectedRow<'a>>(
+    index:&V,assignments:AssignedModules<'a>,group:PathText,selected:bool,
+    local:Set<&'a str>,found:Set<&'a str>,left:Seq<V>,
+)->RestoreResult<V,Set<&'a str>> decreases left.len(){
+    if left.len()==0 {Ok(found)}
+    else{match left[0].text(){
+        None=>if selected{Err(V::diagnostic("malformed selected compiler member"@))}
+            else{selected_names(index,assignments,group,selected,local,found,left.drop_first())},
+        Some(name)=>if selected && (local.contains(name)
+            || !(index.at("targets"@).at(name@).at("shard"@).as_name() matches Some(s) && s@==group)){
+            Err(V::diagnostic("inconsistent selected shard members"@))
+        }else{match requested_member::<V>(assignments,group,name,found){
+            Err(e)=>Err(e),
+            Ok(next)=>selected_names(index,assignments,group,selected,
+                if selected {local.insert(name)}else{local}, next,left.drop_first()),
+        }},
+    }}
+}
+spec fn checked_members<'a,V:SelectedRow<'a>>(
+    index:&V,assignments:AssignedModules<'a>,group:PathText,selected:bool,
+    found:Set<&'a str>,row:&'a V,
+)->RestoreResult<V,Set<&'a str>>{
+    match row.at("members"@).list(){
+        None=>Ok(found),
+        Some(items)=>selected_names(index,assignments,group,selected,Set::empty(),found,items@),
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    requested_member::<V>(assignments@,group@,name,old(found)@)
+        ==match r{Ok(())=>Ok(final(found)@),Err(e)=>Err(e)},
+))]
+fn check_assigned_member<'a, V: SelectedRow<'a>>(
+    assignments: &PublishedAssignments<'a>, group: &str, name: &'a str, found: &mut BuildRoots<'a>,
+) -> RestoreResult<V, ()> {
+    if let Some(expected) = V::assigned_group(assignments, name) {
+        if !archive_owner(expected == group, V::insert_root(found, name)) {
+            return Err(V::problem("conflicting published compiler member"));
+        }
+    }
+    Ok(())
+}
+
+// Unselected shards can still conflict with a requested member. Only the
+// selected shards require well-formed, unique names with matching owners.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    checked_members(index,assignments@,group@,selected,old(found)@,row)
+        ==match r{Ok(())=>Ok(final(found)@),Err(e)=>Err(e)},
+))]
+fn check_published_members<'a, V: SelectedRow<'a>>(
+    index: &V, assignments: &PublishedAssignments<'a>, group: &str,
+    selected: bool, found: &mut BuildRoots<'a>, row: &'a V,
+) -> RestoreResult<V, ()> {
+    let mut members = BuildRoots::new();
+    let Some(mut left) = row.get_field("members").array() else { return Ok(()) };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant checked_members(index,assignments@,group@,selected,old(found)@,row)
+            ==selected_names(index,assignments@,group@,selected,members@,found@,left@),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_with_fuel(selected_names,2);}
+        if let Some(name) = left[0].as_text() {
+            if selected && (!V::insert_root(&mut members, name)
+                || !matches!(index.get_field("targets").get_field(name).text_field("shard"),
+                    Some(s) if s == group))
+            {
+                return Err(V::problem("inconsistent selected shard members"));
+            }
+            check_assigned_member::<V>(assignments, group, name, found)?;
+        } else if selected {
+            return Err(V::problem("malformed selected compiler member"));
+        }
+        left = &left[1..];
+    }
+    Ok(())
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn selected_rows_checked<'a,V:SelectedRow<'a>>(
+    index:&V,assignments:AssignedModules<'a>,groups:Set<PathText>,
+    used:UsedAssets<'a>,found:Set<&'a str>,left:ManifestRows<'a,V>,
+)->RestoreResult<V,()> decreases left.len(){
+    if left.len()==0 {
+        if found.len()==assignments.len(){Ok(())}
+        else{Err(V::diagnostic("missing published compiler member"@))}
+    }else{
+        let group=left[0].0;
+        let row=left[0].1;
+        let selected=groups.contains(group@);
+        let address=if selected {selected_metadata(used,group@,row)}else{Ok(used)};
+        match address {
+            Err(e)=>Err(e),
+            Ok(claimed)=>match checked_members(index,assignments,group@,selected,found,row){
+                Err(e)=>Err(e),
+                Ok(next)=>selected_rows_checked(index,assignments,groups,claimed,next,left.drop_first()),
+            },
+        }
+    }
+}
+
+spec fn checked_selection<'a,V:SelectedRow<'a>>(
+    index:&'a V,assignments:AssignedModules<'a>,
+)->RestoreResult<V,()>{
+    match index.at("shards"@).selected_rows(){
+        None=>Err(V::diagnostic("missing published shards"@)),
+        Some(rows)=>selected_rows_checked(index,assignments,required_shards(assignments),
+            Set::empty(),Set::empty(),rows),
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures r==checked_selection(index,assignments@)))]
+fn verify_selected<'a, V: SelectedRow<'a>>(
+    index: &'a V, assignments: &PublishedAssignments<'a>,
+) -> RestoreResult<V, ()> {
+    let mut found = BuildRoots::new();
+    let mut used = ShardAddresses::new();
+    let groups = V::required_groups(assignments);
+    let Some(mut rows) = index.get_field("shards").selected_entries() else {
+        return Err(V::problem("missing published shards"));
+    };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant checked_selection(index,assignments@)==selected_rows_checked(
+            index,assignments@,groups.outputs(),used@,found@,V::unread(&rows)),
+        decreases V::unread(&rows).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_with_fuel(selected_rows_checked,2);}
+        let Some((group, row)) = V::next_selected(&mut rows) else {
+            let (matches, expected) = V::member_counts(&found, assignments);
+            if matches != expected {
+                return Err(V::problem("missing published compiler member"));
+            }
+            return Ok(());
+        };
+        let selected = groups.has_output(group.as_str());
+        if selected {
+            check_selected_metadata(&mut used, group.as_str(), row)?;
+        }
+        check_published_members(index, assignments, group.as_str(), selected, &mut found, row)?;
+    }
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -18774,52 +19013,174 @@ pub mod runtime {
         }
     }
 
+    impl<'a> SelectedRow<'a> for Value {
+        // verus-boundary 1ce0786f7293a8106623d254d94c271b16bd5ec0c96932dab1eb2dff5d76531c Collect the borrowed values of the native assignment map in a BTreeSet.
+        fn required_groups(assignments: &PublishedAssignments<'a>) -> Self::Files {
+            assignments.values().copied().collect()
+        }
+
+        // verus-boundary c1552e760b5fb8ad923e4fa7d4d6b88e84ac6198590e3c5e1bdcdb58f6bbcf9a Look up the borrowed shard name by member in the native BTreeMap.
+        fn assigned_group(assignments: &PublishedAssignments<'a>, name: &str) -> Option<&'a str> {
+            assignments.get(name).copied()
+        }
+
+        // verus-boundary 2c41e2a38990480583bf5609b89436956293222e01479db34b89f282cce413a5 Read both native collection lengths for the coverage check in verify_selected.
+        fn member_counts(found: &BuildRoots, assignments: &PublishedAssignments) -> (usize, usize) {
+            (found.len(), assignments.len())
+        }
+
+        // verus-boundary cb80f924d5623f8e567263d3d8825ad9e0d2bb03c31f5f0d4165c6efacfd9a26 Return the native BTreeSet insertion result for this exact (owner, asset) pair.
+        fn claim_address(used: &mut ShardAddresses<'a>, owner: &'a str, asset: &'a str) -> bool {
+            used.insert((owner, asset))
+        }
+    }
+
+    // verus-boundary ef4143ea6ad2fab67d0c37fadaa758d9aef543e8e0d3849c3180ce934c6da60e Pass the JSON index and original borrowed assignments unchanged to verify_selected.
     fn check_selected(index: &Value, assignments: &BTreeMap<&str, &str>) -> Result<()> {
-        use crate::shard_plan::runtime::valid_name;
-        let mut found = BTreeSet::new();
-        let mut addresses = BTreeSet::new();
-        let groups: BTreeSet<_> = assignments.values().copied().collect();
-        for (group, row) in index["shards"]
-            .as_object()
-            .ok_or("missing published shards")?
-        {
-            let selected = groups.contains(group.as_str());
-            if selected {
-                let owner = field(row, "version")?;
-                let asset = field(row, "asset")?;
-                if !valid_name(group)
-                    || !valid_name(asset)
-                    || !asset.ends_with(".tar.gz")
-                    || !shard_owner(owner, false)
-                    || !addresses.insert((owner, asset))
-                    || !lowercase_hex(field(row, "sha256")?.as_bytes(), 64)
-                    || row["bytes"].as_u64().unwrap_or(0) == 0
-                {
-                    return Err("invalid selected shard metadata".into());
-                }
-            }
-            let mut members = BTreeSet::new();
-            for member in row["members"].as_array().into_iter().flatten() {
-                if selected && !member.is_string() {
-                    return Err("malformed selected compiler member".into());
-                }
-                let Some(name) = member.as_str() else {
-                    continue;
-                };
-                if selected && (!members.insert(name) || index["targets"][name]["shard"] != *group)
-                {
-                    return Err("inconsistent selected shard members".into());
-                }
-                if let Some(expected) = assignments.get(name) {
-                    if !archive_owner(*expected == group, found.insert(name)) {
-                        return Err("conflicting published compiler member".into());
-                    }
-                }
-            }
+        verify_selected(index, assignments)
+    }
+
+    #[cfg(test)]
+    fn selected_index() -> Value {
+        json!({"shards":{"a":{"version":ShardProbe::tag("a"),"asset":"a.tar.gz",
+         "sha256":"d".repeat(64),"bytes":1,"members":["A"]}},
+         "targets":{"A":{"shard":"a"},"B":{"shard":"b"},"C":{"shard":"a"}}})
+    }
+
+    #[test]
+    fn worker_archive_selected_shard_fields_and_first_error() -> Result<()> {
+        let requested = BTreeMap::from([("A", "a")]);
+        let mut index = selected_index();
+        check_selected(&index, &requested)?;
+        let good = index["shards"]["a"].clone();
+        let failure = |index: &Value| check_selected(index, &requested).unwrap_err().to_string();
+        for (row, msg) in [
+            (json!({"asset":1}), "invalid version"),
+            (json!({"version":"bad"}), "invalid asset"),
+            (
+                json!({"version":"bad","asset":"a.tar.gz"}),
+                "invalid selected shard metadata",
+            ),
+            (
+                json!({"version":good["version"],"asset":"a.tar.gz","members":[0]}),
+                "invalid sha256",
+            ),
+        ] {
+            index["shards"]["a"] = row;
+            assert_eq!(failure(&index), msg);
         }
-        if found.len() != assignments.len() {
-            return Err("missing published compiler member".into());
+        let invalid = "invalid selected shard metadata";
+        for (key, bad) in [
+            ("version", json!(format!("{}-report", ShardProbe::tag("a")))),
+            ("version", json!(format!("{}-part-1", ShardProbe::tag("a")))),
+            ("asset", json!("a..tar.gz")),
+            ("asset", json!("a.zip")),
+            ("sha256", json!("a".repeat(63))),
+            ("sha256", json!("A".repeat(64))),
+            ("bytes", json!(null)),
+            ("bytes", json!(0)),
+            ("bytes", json!(-1)),
+            ("bytes", json!(1.0)),
+        ] {
+            index["shards"]["a"] = good.clone();
+            index["shards"]["a"][key] = bad;
+            assert_eq!(failure(&index), invalid);
         }
+        let bad_group = json!({"shards":{"a..b":good},"targets":{"A":{"shard":"a..b"}}});
+        assert_eq!(
+            check_selected(&bad_group, &BTreeMap::from([("A", "a..b")]))
+                .unwrap_err()
+                .to_string(),
+            invalid
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_selected_shard_address_before_digest() -> Result<()> {
+        let mut index = selected_index();
+        let both = BTreeMap::from([("A", "a"), ("B", "b")]);
+        let owner = ShardProbe::tag("a");
+        index["shards"]["b"] =
+            json!({"version":owner,"asset":"a.tar.gz","members":["B"],"bytes":u64::MAX});
+        let failure = |index: &Value| check_selected(index, &both).unwrap_err().to_string();
+        assert_eq!(failure(&index), "invalid selected shard metadata");
+        index["shards"]["b"]["version"] = json!(format!("{owner}-part-2"));
+        assert_eq!(failure(&index), "invalid sha256");
+        index["shards"]["b"]["sha256"] = json!("0".repeat(64));
+        check_selected(&index, &both)?;
+        index["shards"]["b"]["version"] = json!(owner);
+        index["shards"]["b"]["asset"] = json!("b.tar.gz");
+        check_selected(&index, &both)
+    }
+
+    #[test]
+    fn worker_archive_selected_shard_members_and_coverage() -> Result<()> {
+        let mut index = selected_index();
+        let one = BTreeMap::from([("A", "a")]);
+        let empty = BTreeMap::new();
+        for root in [json!({}), json!({"shards":[]}), json!({"shards":null})] {
+            assert_eq!(
+                check_selected(&root, &empty).unwrap_err().to_string(),
+                "missing published shards"
+            );
+        }
+        check_selected(&json!({"shards":{}}), &empty)?;
+        let members = "inconsistent selected shard members";
+        let missing = "missing published compiler member";
+        for (value, msg) in [
+            (json!(null), missing),
+            (json!("A"), missing),
+            (json!([]), missing),
+            (json!(["A", 1]), "malformed selected compiler member"),
+            (json!(["A", "A"]), members),
+            (json!(["A", "C", "C"]), members),
+            (json!(["A", "X"]), members),
+            (json!(["A", "B"]), members),
+        ] {
+            index["shards"]["a"]["members"] = value;
+            assert_eq!(check_selected(&index, &one).unwrap_err().to_string(), msg);
+        }
+        index["shards"]["a"]["members"] = json!(["C", "A"]);
+        check_selected(&index, &one)?;
+        check_selected(&index, &BTreeMap::from([("A", "a"), ("C", "a")]))?;
+        index["targets"]["C"]["shard"] = json!(null);
+        assert_eq!(
+            check_selected(&index, &one).unwrap_err().to_string(),
+            members
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_selected_shard_unselected_conflict() -> Result<()> {
+        let mut index = selected_index();
+        let one = BTreeMap::from([("A", "a")]);
+        index["shards"]["b"] = json!({"members":[false,"B","B","X"]});
+        check_selected(&index, &one)?;
+        let conflict = "conflicting published compiler member";
+        index["shards"]["b"]["members"] = json!([false, "A"]);
+        assert_eq!(
+            check_selected(&index, &one).unwrap_err().to_string(),
+            conflict
+        );
+        index["shards"]["a"]["members"] = json!([]);
+        assert_eq!(
+            check_selected(&index, &one).unwrap_err().to_string(),
+            conflict
+        );
+        check_selected(&index, &BTreeMap::new())?;
+        index["shards"]["a"]["members"] = json!(["B"]);
+        let both = BTreeMap::from([("A", "a"), ("B", "b")]);
+        assert_eq!(
+            check_selected(&index, &both).unwrap_err().to_string(),
+            "inconsistent selected shard members"
+        );
+        index["targets"]["B"]["shard"] = json!("a");
+        assert_eq!(
+            check_selected(&index, &both).unwrap_err().to_string(),
+            conflict
+        );
         Ok(())
     }
 
