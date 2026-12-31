@@ -18840,6 +18840,84 @@ fn create_addressed_release<V: StageItem, I: ReleasePost<V>>(
     I::decode_post(&I::checked_post(response)?)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait CandidateCache<V:StageItem>:Sized{
+    type Scratch;
+    type Path;
+    spec fn env(self,key:PathText)->(Self,Option<String>);
+    spec fn prepared(self)->(Self,RestoreResult<V,Self::Scratch>);
+    spec fn joined(dir:&Self::Scratch,leaf:PathText)->Self::Path;
+    spec fn written(self,path:&Self::Path,data:Seq<u8>)->(Self,RestoreResult<V,()>);
+    spec fn cached(self,key:PathText,digest:PathText,path:&Self::Path)->Self;
+
+    fn cache_mode(&mut self,key:&str)->(r:Option<String>) ensures (*final(self),r)==old(self).env(key@);
+    fn cache_scratch(&mut self)->(r:RestoreResult<V,Self::Scratch>) ensures (*final(self),r)==old(self).prepared();
+    fn cache_path(dir:&Self::Scratch,leaf:&str)->(r:Self::Path) ensures r==Self::joined(dir,leaf@);
+    fn write_index(&mut self,path:&Self::Path,data:&[u8])->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).written(path,data@);
+    fn tag_suffix(tag:&str)->(s:Option<&str>)
+        ensures s.is_some()==("lean-modules-"@.is_prefix_of(tag@)),
+            s matches Some(t) ==> t@==tag@.skip("lean-modules-"@.len() as int);
+    fn put_index(&mut self,key:&str,digest:&str,path:&Self::Path)
+        ensures *final(self)==old(self).cached(key@,digest@,path);
+}
+
+spec fn candidate_cached<V:StageItem,I:CandidateCache<V>>(
+    io:I,tag:PathText,digest:PathText,data:Seq<u8>,leaf:PathText,
+)->(I,RestoreResult<V,()>){
+    let (a,mode)=io.env("LEAN_MODULE_ACTIONS_CACHE"@);
+    if !(mode matches Some(s) && s@=="1"@){(a,Ok(()))}
+    else{match a.prepared(){
+        (b,Err(e))=>(b,Err(e)),
+        (b,Ok(s))=>{
+            let path=I::joined(&s,leaf);
+            match b.written(&path,data){
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(()))=>if "lean-modules-"@.is_prefix_of(tag){
+                    (c.cached("lean-module-index-"@+tag.skip("lean-modules-"@.len() as int),digest,&path),Ok(()))
+                }else{(c,Err(V::diagnostic("invalid module tag"@)))},
+            }
+        }
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait CandidateCache<V: StageItem> {
+    type Scratch;
+    type Path;
+    fn cache_mode(&mut self, key: &str) -> Option<String>;
+    fn cache_scratch(&mut self) -> RestoreResult<V, Self::Scratch>;
+    fn cache_path(dir: &Self::Scratch, leaf: &str) -> Self::Path;
+    fn write_index(&mut self, path: &Self::Path, data: &[u8]) -> RestoreResult<V, ()>;
+    fn tag_suffix(tag: &str) -> Option<&str>;
+    fn put_index(&mut self, key: &str, digest: &str, path: &Self::Path);
+}
+
+// The original write can fail before an invalid tag is examined.
+#[cfg_attr(verus_keep_ghost, verus_spec(r=>ensures
+    (*final(io),r)==candidate_cached(*old(io),tag@,digest@,data@,leaf@),
+))]
+fn cache_staged_index<V: StageItem, I: CandidateCache<V>>(
+    io: &mut I, tag: &str, digest: &str, data: &[u8], leaf: &str,
+) -> RestoreResult<V, ()> {
+    let mode = io.cache_mode("LEAN_MODULE_ACTIONS_CACHE");
+    let flag = match &mode { Some(s) => Some(s.as_str()), None => None };
+    if !module_cache_enabled(flag) {
+        return Ok(());
+    }
+    let dir = io.cache_scratch()?;
+    let file = I::cache_path(&dir, leaf);
+    io.write_index(&file, data)?;
+    let Some(suffix) = I::tag_suffix(tag) else {
+        return Err(V::problem("invalid module tag"));
+    };
+    let key = with_suffix("lean-module-index-", suffix);
+    io.put_index(&key, digest, &file);
+    Ok(())
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -25711,20 +25789,151 @@ pub mod runtime {
         }
     }
 
-    fn cache_candidate(tag: &str, digest: &str, data: &[u8]) -> Result<()> {
-        if env::var("LEAN_MODULE_ACTIONS_CACHE").as_deref() != Ok("1") {
-            return Ok(());
+    impl CandidateCache<Value> for UnitReceipts {
+        type Scratch = Scratch;
+        type Path = PathBuf;
+
+        // verus-boundary 9856a135256fd1ef490b79a9c1cad18223e7d5796f10c4f96302bb2763c687b9 Read the original cache mode with the native missing and non-Unicode outcomes.
+        fn cache_mode(&mut self, key: &str) -> Option<String> {
+            env::var(key).ok()
         }
-        let dir = Scratch::new()?;
-        let file = dir.0.join(FINAL);
-        fs::write(&file, data)?;
-        let key = format!(
-            "lean-module-index-{}",
+
+        // verus-boundary 283fdb86a5ddfa017a57aeef02e47d00377961ec2c56889205ab238c13b40c1b Allocate the original private Scratch directory.
+        fn cache_scratch(&mut self) -> Result<Scratch> {
+            Scratch::new()
+        }
+
+        // verus-boundary 8875a9d28739b3ce4d7dba5f1e3837371b66b377dc9d1268024ec7600bff8d11 Join the supplied leaf onto the native scratch directory.
+        fn cache_path(dir: &Scratch, leaf: &str) -> PathBuf {
+            dir.0.join(leaf)
+        }
+
+        // verus-boundary be9bacfe7d2971c3c6fb45c1cfdbcea746cba12bb024264e24402a70b6da834f Write the supplied index bytes unchanged and propagate the native I/O error.
+        fn write_index(&mut self, path: &PathBuf, data: &[u8]) -> Result<()> {
+            Ok(fs::write(path, data)?)
+        }
+
+        // verus-boundary 259aec5ebf7c64a34a9caf403ec381bc3c1f580c983f876cf36da7d8bbcc7a45 Borrow the exact suffix after the literal lean-modules- prefix with native UTF-8 string slicing.
+        fn tag_suffix(tag: &str) -> Option<&str> {
             tag.strip_prefix("lean-modules-")
-                .ok_or("invalid module tag")?
-        );
-        cache_module(&key, digest, &file);
+        }
+
+        // verus-boundary 4dccdc23aaa7aef71692a43c9102500c51970364a96bbc8cbdb769685fcd9570 Pass the original cache key, digest and native path to cache_module.
+        fn put_index(&mut self, key: &str, digest: &str, path: &PathBuf) {
+            cache_module(key, digest, path)
+        }
+    }
+
+    // verus-boundary d6550544b2786480338d1aa415b5b718d1395b3ff58f9ce025173a43363969eb Bind the original final index filename and native operations to cache_staged_index.
+    fn cache_candidate(tag: &str, digest: &str, data: &[u8]) -> Result<()> {
+        cache_staged_index(&mut UnitReceipts, tag, digest, data, FINAL)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct CandidateCacheProbe {
+        mode: Option<String>,
+        fail: Option<&'static str>,
+        events: Vec<Value>,
+    }
+
+    #[cfg(test)]
+    impl CandidateCacheProbe {
+        fn call(&mut self, name: &'static str, data: Value) -> Result<()> {
+            self.events.push(json!([name, data]));
+            if self.fail == Some(name) {
+                return Err(name.into());
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    impl CandidateCache<Value> for CandidateCacheProbe {
+        type Scratch = PathBuf;
+        type Path = PathBuf;
+        fn cache_mode(&mut self, key: &str) -> Option<String> {
+            self.events.push(json!(["mode", key]));
+            self.mode.clone()
+        }
+        fn cache_scratch(&mut self) -> Result<PathBuf> {
+            self.call("scratch", Value::Null)?;
+            Ok(PathBuf::from("repo/scratch"))
+        }
+        fn cache_path(dir: &PathBuf, leaf: &str) -> PathBuf {
+            dir.join(leaf)
+        }
+        fn write_index(&mut self, path: &PathBuf, data: &[u8]) -> Result<()> {
+            self.call("write", json!([path, data]))
+        }
+        fn tag_suffix(tag: &str) -> Option<&str> {
+            UnitReceipts::tag_suffix(tag)
+        }
+        fn put_index(&mut self, key: &str, digest: &str, path: &PathBuf) {
+            self.events.push(json!(["put", key, digest, path]));
+        }
+    }
+
+    #[test]
+    fn worker_archive_cache_candidate_flag_and_exact_bytes() -> Result<()> {
+        let mode = json!(["mode", "LEAN_MODULE_ACTIONS_CACHE"]);
+        let bytes = [0, 255, 13, 10];
+        for flag in [None, Some("01"), Some(""), Some("1 ")] {
+            let mut io = CandidateCacheProbe {
+                mode: flag.map(str::to_owned),
+                ..Default::default()
+            };
+            cache_staged_index(&mut io, "invalid", "digest", &bytes, "index.json")?;
+            assert_eq!(io.events, [mode.clone()]);
+        }
+        for (tag, key) in [
+            ("lean-modules-", "lean-module-index-"),
+            ("lean-modules-标签/δ", "lean-module-index-标签/δ"),
+            (
+                "lean-modules-lean-modules-x",
+                "lean-module-index-lean-modules-x",
+            ),
+        ] {
+            let mut io = CandidateCacheProbe {
+                mode: Some("1".into()),
+                ..Default::default()
+            };
+            cache_staged_index(&mut io, tag, "摘要", &bytes, "index.json")?;
+            assert_eq!(
+                io.events,
+                [
+                    mode.clone(),
+                    json!(["scratch", null]),
+                    json!(["write", ["repo/scratch/index.json", [0, 255, 13, 10]]]),
+                    json!(["put", key, "摘要", "repo/scratch/index.json"]),
+                ]
+            );
+        }
         Ok(())
+    }
+
+    #[test]
+    fn worker_archive_cache_candidate_write_before_tag_error() {
+        let order = [
+            json!(["mode", "LEAN_MODULE_ACTIONS_CACHE"]),
+            json!(["scratch", null]),
+            json!(["write", ["repo/scratch/index.json", []]]),
+        ];
+        for (fail, n, error) in [
+            (Some("scratch"), 2, "scratch"),
+            (Some("write"), 3, "write"),
+            (None, 3, "invalid module tag"),
+        ] {
+            let mut io = CandidateCacheProbe {
+                mode: Some("1".into()),
+                fail,
+                ..Default::default()
+            };
+            let result =
+                cache_staged_index(&mut io, "xlean-modules-A", "digest", b"", "index.json");
+            assert_eq!(result.unwrap_err().to_string(), error);
+            assert_eq!(io.events, &order[..n]);
+        }
     }
 
     // verus-boundary f816c1414353754bc89ef82d5bcc82f72d2bb02f7ce215aba42bab1c263a437a Connect the job flag, SDK or process output and stderr warning to module_put_failed and cache_call.
