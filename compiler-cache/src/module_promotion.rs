@@ -18730,6 +18730,116 @@ where
     Ok(I::finish_compiler(index.get_field("version"), applied))
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReleasePost<V:StageItem>:PublicationEvidence<V>{
+    type Response;
+    spec fn short(source:&str)->PathText;
+    spec fn posted(self,tag:PathText,source:PathText,title:PathText,body:PathText)
+        ->(Self,RestoreResult<V,Self::Response>);
+    spec fn succeeded(response:&Self::Response)->bool;
+    spec fn stdout(response:Self::Response)->RestoreResult<V,Vec<u8>>;
+    spec fn parsed(bytes:Seq<u8>)->RestoreResult<V,V>;
+    fn source_prefix(source:&str)->(s:&str)
+        ensures s@==Self::short(source), s.spec_bytes()==source.spec_bytes().take(8),
+            source.spec_bytes().len()>=8;
+    fn post_release(&mut self,tag:&str,source:&str,title:&str,body:&str)
+        ->(r:RestoreResult<V,Self::Response>)
+        ensures (*final(self),r)==old(self).posted(tag@,source@,title@,body@);
+    fn post_succeeded(response:&Self::Response)->(ok:bool) ensures ok==Self::succeeded(response);
+    fn checked_post(response:Self::Response)->(r:RestoreResult<V,Vec<u8>>)
+        ensures r==Self::stdout(response);
+    fn decode_post(bytes:&[u8])->(r:RestoreResult<V,V>) ensures r==Self::parsed(bytes@);
+}
+
+spec fn release_title(report:bool,short:PathText)->PathText{
+    (if report{"Lean module report · "@}else{"Lean compilation cache · "@})+short
+}
+
+spec fn release_body(report:bool,bound:bool,repo:PathText)->PathText{
+    let purpose=if report{
+        "Tools use this report to read verification results by module. Available after index verification."@
+    }else{
+        "CI uses this cache to restore compiled Lean modules. Available after index verification."@
+    };
+    if !report && bound{purpose}
+    else{purpose+" [Download the latest Truth snapshot and DAG](https://github.com/"@+repo+"/releases/latest)"@}
+}
+
+spec fn decoded_post<V:StageItem,I:ReleasePost<V>>(out:I::Response)->RestoreResult<V,V>{
+    match I::stdout(out){
+        Err(e)=>Err(e),
+        Ok(bytes)=>I::parsed(bytes@),
+    }
+}
+
+spec fn created_release<V:StageItem,I:ReleasePost<V>>(
+    io:I,tag:PathText,source:&str,report:bool,bound:bool,repo:PathText,
+)->(I,RestoreResult<V,V>){
+    match io.posted(tag,source@,release_title(report,I::short(source)),release_body(report,bound,repo)){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(out))=>if I::succeeded(&out){(a,decoded_post::<V,I>(out))}
+            else{match a.reference("releases/tags/"@+tag){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(Some(row)))=>(b,Ok(row)),
+                (b,Ok(None))=>(b,decoded_post::<V,I>(out)),
+            }},
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReleasePost<V: StageItem>: PublicationEvidence<V> {
+    type Response;
+    fn source_prefix(source: &str) -> &str;
+    fn post_release(&mut self, tag: &str, source: &str, title: &str, body: &str)
+        -> RestoreResult<V, Self::Response>;
+    fn post_succeeded(response: &Self::Response) -> bool;
+    fn checked_post(response: Self::Response) -> RestoreResult<V, Vec<u8>>;
+    fn decode_post(bytes: &[u8]) -> RestoreResult<V, V>;
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r=>ensures r@==release_title(report,short@)))]
+fn post_release_title(report: bool, short: &str) -> String {
+    let name = if report { "Lean module report · " } else { "Lean compilation cache · " };
+    with_suffix(name, short)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r=>ensures r@==release_body(report,bound,repo@)))]
+fn post_release_body(report: bool, bound: bool, repo: &str) -> String {
+    let purpose = if report {
+        "Tools use this report to read verification results by module. Available after index verification."
+    } else {
+        "CI uses this cache to restore compiled Lean modules. Available after index verification."
+    };
+    if !report && bound {
+        purpose.to_owned()
+    } else {
+        let start = with_suffix(purpose, " [Download the latest Truth snapshot and DAG](https://github.com/");
+        let link = with_suffix(&start, repo);
+        with_suffix(&link, "/releases/latest)")
+    }
+}
+
+// Only an unsuccessful POST status checks for a concurrently created release.
+#[cfg_attr(verus_keep_ghost, verus_spec(r=>ensures
+    (*final(io),r)==created_release(*old(io),tag@,source,report,bound,repo@),
+))]
+fn create_addressed_release<V: StageItem, I: ReleasePost<V>>(
+    io: &mut I, tag: &str, source: &str, report: bool, bound: bool, repo: &str,
+) -> RestoreResult<V, V> {
+    let title = post_release_title(report, I::source_prefix(source));
+    let body = post_release_body(report, bound, repo);
+    let response = io.post_release(tag, source, &title, &body)?;
+    if !I::post_succeeded(&response) {
+        let path = with_suffix("releases/tags/", tag);
+        if let Some(found) = io.optional_ref(&path)? {
+            return Ok(found);
+        }
+    }
+    I::decode_post(&I::checked_post(response)?)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -25399,47 +25509,206 @@ pub mod runtime {
         super::finalize(&mut io, final_asset, report, data, &readback)
     }
 
+    impl ReleasePost<Value> for UnitReceipts {
+        type Response = Output;
+
+        // verus-boundary 57213241d40d21482c2bc01edddc0f63617b54d4f128e361173ea990ff8b79ba Borrow the first eight source bytes with the original UTF-8 slice precondition and panic behavior.
+        fn source_prefix(source: &str) -> &str {
+            &source[..8]
+        }
+
+        // verus-boundary 7a970c7385ea0340ce8c3ca9ca8b417fb167cf3e15959a9a5d722b277f55ec7e Run the original POST with its supplied tag, source, title and body and return the native output.
+        fn post_release(&mut self, tag: &str, source: &str, title: &str, body: &str) -> Result<Output> {
+            Ok(api("releases")
+                .args([
+                    "-X",
+                    "POST",
+                    "-f",
+                    &format!("tag_name={tag}"),
+                    "-f",
+                    &format!("target_commitish={source}"),
+                    "-f",
+                    &format!("name={title}"),
+                    "-f",
+                    &format!("body={body}"),
+                    "-f",
+                    "make_latest=false",
+                ])
+                .output()?)
+        }
+
+        // verus-boundary 8a6a5b6d2add2f9a2de3480cafabd4f90ccc51e00c0c7d0cf7a18e991ecadc24 Expose the POST process exit status.
+        fn post_succeeded(response: &Output) -> bool {
+            response.status.success()
+        }
+
+        // verus-boundary b1994988024eef6e50a553a12fa423bdfb82f2886e7195e15f5b677320278cf7 Pass the original POST output to checked and propagate any transport diagnostic.
+        fn checked_post(response: Output) -> Result<Vec<u8>> {
+            checked(response)
+        }
+
+        // verus-boundary 1e656d68abe0239786fc302604394771e5be608b11ffb2dfe0dddd2ac7880b8e Deserialize the original response bytes with serde_json.
+        fn decode_post(bytes: &[u8]) -> Result<Value> {
+            Ok(serde_json::from_slice(bytes)?)
+        }
+    }
+
+    // verus-boundary 728bf13a08aa9a41e3719369a0d806a8833bdf5be47a3bb8ffbfdb9ad26b86b6 Bind the native POST transport, compile-time repository mode and optional lookup to create_addressed_release.
     fn create_release(tag: &str, source: &str, report: bool) -> Result<Value> {
-        let (title, purpose) = if report {
+        create_addressed_release(
+            &mut UnitReceipts, tag, source, report, option_env!("LEAN_CACHE_REPOSITORY").is_some(), REPO,
+        )
+    }
+
+    #[test]
+    fn worker_archive_create_release_arguments_and_bound_body() -> Result<()> {
+        let repo = "owner/repo";
+        let mut io = ReleaseCreateProbe::default();
+        for (report, bound, title, purpose) in [
             (
-                "Lean module report",
-                "Tools use this report to read verification results by module.",
-            )
-        } else {
-            (
-                "Lean compilation cache",
+                false,
+                false,
+                "Lean compilation cache · éééé",
                 "CI uses this cache to restore compiled Lean modules.",
-            )
-        };
-        let title = format!("{title} · {}", &source[..8]);
-        let body = if !report && option_env!("LEAN_CACHE_REPOSITORY").is_some() {
-            format!("{purpose} Available after index verification.")
-        } else {
-            format!("{purpose} Available after index verification. [Download the latest Truth snapshot and DAG](https://github.com/{REPO}/releases/latest)")
-        };
-        let response = api("releases")
-            .args([
-                "-X",
-                "POST",
-                "-f",
-                &format!("tag_name={tag}"),
-                "-f",
-                &format!("target_commitish={source}"),
-                "-f",
-                &format!("name={title}"),
-                "-f",
-                &format!("body={body}"),
-                "-f",
-                "make_latest=false",
-            ])
-            .output()?;
-        if !response.status.success() {
-            // A concurrent planner may have created the same addressed release.
-            if let Some(found) = optional(&format!("releases/tags/{tag}"))? {
-                return Ok(found);
+            ),
+            (
+                false,
+                true,
+                "Lean compilation cache · éééé",
+                "CI uses this cache to restore compiled Lean modules.",
+            ),
+            (
+                true,
+                false,
+                "Lean module report · éééé",
+                "Tools use this report to read verification results by module.",
+            ),
+            (
+                true,
+                true,
+                "Lean module report · éééé",
+                "Tools use this report to read verification results by module.",
+            ),
+        ] {
+            let source = "éééé-tail";
+            let row = create_addressed_release(&mut io, "T α/ß", source, report, bound, repo)?;
+            assert_eq!(row, json!({"from":"post"}));
+            let suffix = if !report && bound {
+                ""
+            } else {
+                " [Download the latest Truth snapshot and DAG](https://github.com/owner/repo/releases/latest)"
+            };
+            assert_eq!(
+                io.events.as_slice(),
+                &[json!([
+                    "T α/ß",
+                    source,
+                    title,
+                    format!("{purpose} Available after index verification.{suffix}")
+                ])]
+            );
+            io.events.clear();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_create_release_rechecks_only_failed_status() -> Result<()> {
+        let source = "a123456789";
+        for (post, lookup, expected) in [
+            (0, 2, Ok(json!({"from":"post"}))),
+            (1, 1, Err("decode POST")),
+            (2, 0, Err("POST status")),
+            (2, 1, Ok(json!({"from":"lookup"}))),
+            (2, 2, Err("lookup error")),
+            (2, 3, Ok(Value::Null)),
+            (3, 1, Err("POST spawn")),
+        ] {
+            let mut io = ReleaseCreateProbe {
+                post,
+                lookup,
+                events: Vec::new(),
+            };
+            let result = create_addressed_release(&mut io, "a/b", source, false, true, "repo");
+            assert_eq!(
+                result.map_err(|e| e.to_string()),
+                expected.map_err(str::to_owned)
+            );
+            assert_eq!(io.events.len(), if post == 2 { 2 } else { 1 });
+            if post == 2 {
+                assert_eq!(io.events[1], json!("releases/tags/a/b"));
             }
         }
-        Ok(serde_json::from_slice(&checked(response)?)?)
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_create_release_short_source_panics_before_post() {
+        for source in ["123", "1234567é"] {
+            let mut io = ReleaseCreateProbe::default();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                create_addressed_release(&mut io, "tag", source, true, false, "repo")
+            }));
+            assert!(result.is_err());
+            assert!(io.events.is_empty());
+        }
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct ReleaseCreateProbe {
+        post: u8,
+        lookup: u8,
+        events: Vec<Value>,
+    }
+
+    #[cfg(test)]
+    impl PublicationEvidence<Value> for ReleaseCreateProbe {
+        fn marker_hash(&mut self, _: &str, _: &str) -> Result<String> {
+            unreachable!()
+        }
+        fn optional_ref(&mut self, path: &str) -> Result<Option<Value>> {
+            self.events.push(json!(path));
+            match self.lookup {
+                0 => Ok(None),
+                1 => Ok(Some(json!({"from":"lookup"}))),
+                2 => Err("lookup error".into()),
+                _ => Ok(Some(Value::Null)),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    impl ReleasePost<Value> for ReleaseCreateProbe {
+        type Response = u8;
+        fn source_prefix(source: &str) -> &str {
+            UnitReceipts::source_prefix(source)
+        }
+        fn post_release(&mut self, tag: &str, source: &str, title: &str, body: &str) -> Result<u8> {
+            self.events.push(json!([tag, source, title, body]));
+            if self.post == 3 {
+                Err("POST spawn".into())
+            } else {
+                Ok(self.post)
+            }
+        }
+        fn post_succeeded(response: &u8) -> bool {
+            *response != 2
+        }
+        fn checked_post(response: u8) -> Result<Vec<u8>> {
+            match response {
+                0 => Ok(b"valid".to_vec()),
+                1 => Ok(b"bad".to_vec()),
+                _ => Err("POST status".into()),
+            }
+        }
+        fn decode_post(bytes: &[u8]) -> Result<Value> {
+            if bytes == b"valid" {
+                Ok(json!({"from":"post"}))
+            } else {
+                Err("decode POST".into())
+            }
+        }
     }
 
     fn cache_candidate(tag: &str, digest: &str, data: &[u8]) -> Result<()> {
