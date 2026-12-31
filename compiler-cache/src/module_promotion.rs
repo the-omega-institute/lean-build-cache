@@ -22241,6 +22241,148 @@ where
     }
     result
 }
+const SHARD_COMMAND_USAGE: &str =
+    "expected shard command PLAN RECEIPTS GROUP DESTINATION or publish-compiler-shards PLAN RECEIPTS GROUP LANE";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PhysicalPackIo<V:ReleaseRow>:UnitPlanIo<V>{
+    type Arg;
+    type Dest;
+    type Publisher;
+    spec fn text(arg:&Self::Arg)->Option<&str>;
+    spec fn native(arg:&Self::Arg)->&Self::Path;
+    spec fn plans(self,path:&Self::Path)->(Self,RestoreResult<V,(String,V)>);
+    spec fn checked(self,plan:&V,receipts:&V)->(Self,RestoreResult<V,V>);
+    spec fn modules(self,dag:&V)->(Self,RestoreResult<V,V>);
+    spec fn publisher(self,plan:&V,group:PathText,lane:&Self::Arg)->(Self,RestoreResult<V,Self::Publisher>);
+    spec fn lake(self)->(Self,RestoreResult<V,Self::Dest>);
+    spec fn absolute(self,arg:&Self::Arg)->(Self,RestoreResult<V,Self::Dest>);
+    spec fn packed(self,source:PathText,plan:V,received:&V,modules:&V,group:PathText,
+        dest:Self::Dest,measure:bool,publisher:Option<Self::Publisher>)->(Self,RestoreResult<V,V>);
+
+    fn pack_text(arg:&Self::Arg)->(r:Option<&str>) ensures r==Self::text(arg);
+    fn pack_path(arg:&Self::Arg)->(r:&Self::Path) ensures r==Self::native(arg);
+    fn pack_plan(&mut self,path:&Self::Path)->(r:RestoreResult<V,(String,V)>)
+        ensures (*final(self),r)==old(self).plans(path);
+    fn pack_receipts(&mut self,plan:&V,received:&V)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).checked(plan,received);
+    fn pack_modules(&mut self,dag:&V)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).modules(dag);
+    fn shard_publisher(&mut self,plan:&V,group:&str,lane:&Self::Arg)->(r:RestoreResult<V,Self::Publisher>)
+        ensures (*final(self),r)==old(self).publisher(plan,group@,lane);
+    fn lake_destination(&mut self)->(r:RestoreResult<V,Self::Dest>) ensures (*final(self),r)==old(self).lake();
+    fn absolute_destination(&mut self,arg:&Self::Arg)->(r:RestoreResult<V,Self::Dest>)
+        ensures (*final(self),r)==old(self).absolute(arg);
+    fn pack_job(&mut self,source:&str,plan:V,received:&V,modules:&V,group:&str,
+        dest:Self::Dest,measure:bool,publisher:Option<Self::Publisher>)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).packed(source@,plan,received,modules,group@,dest,measure,publisher);
+}
+
+spec fn physical_pack_dest<V:ReleaseRow,I:PhysicalPackIo<V>>(
+    io:I,source:PathText,plan:V,receipts:&V,modules:&V,group:PathText,
+    dest:&I::Arg,publish:bool,measure:bool,
+)->(I,RestoreResult<V,V>){
+    let (a,publisher)=if publish{
+        let (next,r)=io.publisher(&plan,group,dest);
+        (next,match r{Ok(p)=>Ok(Some(p)),Err(e)=>Err(e)})
+    }else{(io,Ok(None))};
+    match publisher{
+        Err(e)=>(a,Err(e)),
+        Ok(p)=>{
+            let (b,to)=if p.is_some(){a.lake()}else{a.absolute(dest)};
+            match to{
+                Err(e)=>(b,Err(e)),
+                Ok(d)=>b.packed(source,plan,receipts,modules,group,d,measure,p),
+            }
+        }
+    }
+}
+spec fn physical_pack_input<V:ReleaseRow,I:PhysicalPackIo<V>>(
+    io:I,source:PathText,plan:V,receipt:&I::Path,group:PathText,dest:&I::Arg,publish:bool,measure:bool,
+)->(I,RestoreResult<V,V>){
+    match io.raw(receipt){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(bytes))=>match a.decoded(bytes@){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(data))=>match b.checked(&plan,&data){
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(receipts))=>match c.modules(plan.at("compiler_dag"@)){
+                    (d,Err(e))=>(d,Err(e)),
+                    (d,Ok(modules))=>physical_pack_dest(d,source,plan,&receipts,&modules,group,dest,publish,measure),
+                },
+            },
+        },
+    }
+}
+spec fn physical_pack_call<V:ReleaseRow,I:PhysicalPackIo<V>>(
+    io:I,args:Seq<I::Arg>,
+)->(I,RestoreResult<V,V>){
+    if args.len()!=5{(io,Err(V::diagnostic(SHARD_COMMAND_USAGE@)))}
+    else{match I::text(&args[3]){
+        None=>(io,Err(V::diagnostic("invalid compiler group"@))),
+        Some(group)=>match io.plans(I::native(&args[1])){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok((source,plan)))=>{
+                let command=I::text(&args[0]);
+                let publish=command matches Some(s) && s@=="publish-compiler-shards"@;
+                let measure=!(command matches Some(s) && s@=="pack-compiler-shard"@);
+                physical_pack_input(a,source@,plan,I::native(&args[2]),group@,&args[4],publish,measure)
+            },
+        },
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PhysicalPackIo<V: ReleaseRow>: UnitPlanIo<V> {
+    type Arg;
+    type Dest;
+    type Publisher;
+    fn pack_text(arg: &Self::Arg) -> Option<&str>;
+    fn pack_path(arg: &Self::Arg) -> &Self::Path;
+    fn pack_plan(&mut self, path: &Self::Path) -> RestoreResult<V, (String,V)>;
+    fn pack_receipts(&mut self, plan: &V, received: &V) -> RestoreResult<V,V>;
+    fn pack_modules(&mut self, dag: &V) -> RestoreResult<V,V>;
+    fn shard_publisher(&mut self, plan: &V, group: &str, lane: &Self::Arg) -> RestoreResult<V,Self::Publisher>;
+    fn lake_destination(&mut self) -> RestoreResult<V,Self::Dest>;
+    fn absolute_destination(&mut self, arg: &Self::Arg) -> RestoreResult<V,Self::Dest>;
+    fn pack_job(&mut self, source:&str, plan:V, received:&V, modules:&V, group:&str,
+        dest:Self::Dest, measure:bool, publisher:Option<Self::Publisher>) -> RestoreResult<V,V>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==physical_pack_dest(*old(io),source@,plan,receipts,modules,group@,dest,publish,measure),
+))]
+fn pack_to_destination<V: ReleaseRow,I: PhysicalPackIo<V>>(
+    io: &mut I, source: &str, plan: V, receipts: &V, modules: &V, group: &str,
+    dest: &I::Arg, publish: bool, measure: bool,
+) -> RestoreResult<V,V> {
+    let publisher = if publish { Some(io.shard_publisher(&plan,group,dest)?) } else { None };
+    let destination = if publisher.is_some() { io.lake_destination()? } else { io.absolute_destination(dest)? };
+    io.pack_job(source,plan,receipts,modules,group,destination,measure,publisher)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures (*final(io),r)==physical_pack_call(*old(io),args@)))]
+fn pack_physical_args<V: ReleaseRow,I: PhysicalPackIo<V>>(
+    io: &mut I, args: &[I::Arg],
+) -> RestoreResult<V,V> {
+    let [command, path, receipt, group, destination] = args else {
+        return Err(V::problem(SHARD_COMMAND_USAGE));
+    };
+    let Some(group) = I::pack_text(group) else { return Err(V::problem("invalid compiler group")); };
+    let (source,plan) = io.pack_plan(I::pack_path(path))?;
+    let bytes = io.read(I::pack_path(receipt))?;
+    let data = io.decode(&bytes)?;
+    let receipts = io.pack_receipts(&plan,&data)?;
+    let modules = io.pack_modules(plan.get_field("compiler_dag"))?;
+    let command = I::pack_text(command);
+    let publish = matches!(command, Some(value) if value == "publish-compiler-shards");
+    let measure = !matches!(command, Some(value) if value == "pack-compiler-shard");
+    pack_to_destination(io,&source,plan,&receipts,&modules,group,destination,publish,measure)
+}
+
+
 #[cfg(not(verus_keep_ghost))]
 pub mod runtime {
     use super::*;
@@ -38898,37 +39040,223 @@ pub mod runtime {
         }
     }
 
+    impl PhysicalPackIo<Value> for UnitReceipts {
+        type Arg = OsString;
+        type Dest = PathBuf;
+        type Publisher = ShardPublisher;
+        // verus-boundary aa26736666091680bce67e077364ef30868ca8395c1ec76afdfc83394f2d6a6d Read the argument as native UTF-8 when representable.
+        fn pack_text(arg: &OsString) -> Option<&str> {
+            arg.to_str()
+        }
+        // verus-boundary 3746ff708f7b2382c897a3f9307041620742b9003efa3cbb6f5066bc945b3b37 Borrow the exact native receipt or plan argument.
+        fn pack_path(arg: &OsString) -> &Self::Path {
+            arg.as_os_str()
+        }
+        // verus-boundary f3fa2bf9a57b8cbff486a11bb53401c3fd13fa525b5942ee4bfb136873bf3f6f Pass the original plan argument through the established plan and checkout checks.
+        fn pack_plan(&mut self, path: &Self::Path) -> Result<(String, Value)> {
+            checked_compiler_plan(path)
+        }
+        // verus-boundary dadd27b3af66d34ac7476d707d6d184ad4fa0a7dd66a1adc16be08f769a859e2 Validate the decoded original receipt with the existing checked receipt reader.
+        fn pack_receipts(&mut self, plan: &Value, received: &Value) -> Result<Value> {
+            crate::compiler_receipts::runtime::checked(plan, received)
+        }
+        // verus-boundary 381d784b144166f8e342ca0b8656f9c2f3a51bb2e7ddf8312e6e95882b10bdf1 Extract the checked compiler modules from the original DAG.
+        fn pack_modules(&mut self, dag: &Value) -> Result<Value> {
+            crate::compiler_workers::runtime::checked_modules(dag)
+        }
+        // verus-boundary faae83497040d88bb43c26565604a5eff352ea09c7b0c17c6dfa1ef85c567882 Forward the plan, group and original native lane to the checked shard publisher.
+        fn shard_publisher(
+            &mut self,
+            plan: &Value,
+            group: &str,
+            lane: &OsString,
+        ) -> Result<ShardPublisher> {
+            ShardPublisher::new(plan, group, lane)
+        }
+        // verus-boundary 8679d639411d98a9b702fb146a70a056ccbb91383e25a64eb0db2cd0cc39ea70 Observe the current directory and append the original Lake destination.
+        fn lake_destination(&mut self) -> Result<PathBuf> {
+            Ok(env::current_dir()?.join(".lake"))
+        }
+        // verus-boundary d77f1d9bf351d67eff127d4e5797cec0b73c51e972500a369f6465a41bbf8ac1 Use the original OS argument with the native absolute path operation.
+        fn absolute_destination(&mut self, arg: &OsString) -> Result<PathBuf> {
+            Ok(std::path::absolute(arg)?)
+        }
+        // verus-boundary 6cdd5bb395dc46c24b32bfecbc887b20001a7f80a55e2119df7bdb7a8106936f Forward the admitted request to the checked physical group packer.
+        fn pack_job(
+            &mut self,
+            source: &str,
+            plan: Value,
+            received: &Value,
+            modules: &Value,
+            group: &str,
+            dest: PathBuf,
+            measure: bool,
+            publisher: Option<ShardPublisher>,
+        ) -> Result<Value> {
+            pack_group(
+                source, plan, received, modules, group, dest, measure, publisher,
+            )
+        }
+    }
+
+    // verus-boundary 209fbb27ff5e60360e666e4860cb1bb9ac13df60d3e83ed66df2ecb30414e76a Bind the native arguments to the checked pack command orchestration.
     fn pack_physical(args: &[OsString]) -> Result<Value> {
-        let [command, path, receipts, group, destination] = args else {
-            return Err("expected shard command PLAN RECEIPTS GROUP DESTINATION or publish-compiler-shards PLAN RECEIPTS GROUP LANE".into());
-        };
-        let group = group.to_str().ok_or("invalid compiler group")?;
-        let (source, plan) = checked_compiler_plan(path)?;
-        let received = crate::compiler_receipts::runtime::checked(
-            &plan,
-            &serde_json::from_slice(&fs::read(receipts)?)?,
-        )?;
-        let modules = crate::compiler_workers::runtime::checked_modules(&plan["compiler_dag"])?;
-        let publisher = if command == "publish-compiler-shards" {
-            Some(ShardPublisher::new(&plan, group, destination)?)
-        } else {
-            None
-        };
-        let dest = if publisher.is_some() {
-            env::current_dir()?.join(".lake")
-        } else {
-            std::path::absolute(destination)?
-        };
-        pack_group(
-            &source,
-            plan,
-            &received,
-            &modules,
-            group,
-            dest,
-            command != "pack-compiler-shard",
-            publisher,
-        )
+        pack_physical_args(&mut UnitReceipts, args)
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct PhysicalPackProbe(ArchiveProbe);
+
+    #[cfg(test)]
+    impl UnitPlanIo<Value> for PhysicalPackProbe {
+        type Path = std::ffi::OsStr;
+        fn read(&mut self, path: &Self::Path) -> Result<Vec<u8>> {
+            assert_eq!(path.as_encoded_bytes(), b"r\xff");
+            self.0.hit("read")?;
+            Ok(br#"{"receipts":true}"#.to_vec())
+        }
+        fn decode(&mut self, bytes: &[u8]) -> Result<Value> {
+            self.0.hit("decode")?;
+            Ok(serde_json::from_slice(bytes)?)
+        }
+        fn check_source(&mut self, _: &str) -> Result<()> {
+            unreachable!()
+        }
+        fn list(&mut self, _: &str) -> Result<Value> {
+            unreachable!()
+        }
+    }
+
+    #[cfg(test)]
+    impl PhysicalPackIo<Value> for PhysicalPackProbe {
+        type Arg = OsString;
+        type Dest = PathBuf;
+        type Publisher = String;
+        fn pack_text(arg: &OsString) -> Option<&str> {
+            arg.to_str()
+        }
+        fn pack_path(arg: &OsString) -> &std::ffi::OsStr {
+            arg.as_os_str()
+        }
+        fn pack_plan(&mut self, path: &std::ffi::OsStr) -> Result<(String, Value)> {
+            assert_eq!(path.as_encoded_bytes(), b"p\xfe");
+            self.0.hit("plan")?;
+            Ok((
+                "source".into(),
+                json!({"compiler_dag":"dag","source":"source"}),
+            ))
+        }
+        fn pack_receipts(&mut self, plan: &Value, data: &Value) -> Result<Value> {
+            assert_eq!(plan["compiler_dag"], "dag");
+            assert_eq!(data, &json!({"receipts":true}));
+            self.0.hit("checked")?;
+            Ok(json!("verified receipts"))
+        }
+        fn pack_modules(&mut self, dag: &Value) -> Result<Value> {
+            assert_eq!(dag, "dag");
+            self.0.hit("modules")?;
+            Ok(json!("verified modules"))
+        }
+        fn shard_publisher(&mut self, plan: &Value, group: &str, lane: &OsString) -> Result<String> {
+            assert!(plan.is_object());
+            assert_eq!(group, "group/Ω");
+            assert_eq!(lane.as_encoded_bytes(), b"d\xfd");
+            self.0.hit("publisher")?;
+            Ok("publisher".into())
+        }
+        fn lake_destination(&mut self) -> Result<PathBuf> {
+            self.0.hit("lake")?;
+            Ok("/checkout/.lake".into())
+        }
+        fn absolute_destination(&mut self, arg: &OsString) -> Result<PathBuf> {
+            assert_eq!(arg.as_encoded_bytes(), b"d\xfd");
+            self.0.hit("absolute")?;
+            Ok("/absolute/archive".into())
+        }
+        fn pack_job(
+            &mut self,
+            source: &str,
+            plan: Value,
+            received: &Value,
+            modules: &Value,
+            group: &str,
+            dest: PathBuf,
+            measure: bool,
+            publisher: Option<String>,
+        ) -> Result<Value> {
+            self.0.hit("pack")?;
+            Ok(json!([
+                source, plan, received, modules, group, dest, measure, publisher
+            ]))
+        }
+    }
+
+    #[cfg(test)]
+    fn physical_pack_arguments(command: OsString) -> [OsString; 5] {
+        use std::os::unix::ffi::OsStringExt;
+        [
+            command,
+            OsString::from_vec(b"p\xfe".to_vec()),
+            OsString::from_vec(b"r\xff".to_vec()),
+            "group/Ω".into(),
+            OsString::from_vec(b"d\xfd".to_vec()),
+        ]
+    }
+
+    #[test]
+    fn worker_archive_physical_pack_routing_and_first_error() -> Result<()> {
+        use std::os::unix::ffi::OsStringExt;
+        for (cmd, measure, publish) in [
+            ("pack-compiler-shard".into(), false, false),
+            ("pack-compiler-shards".into(), true, false),
+            ("publish-compiler-shards".into(), true, true),
+            (OsString::from_vec(vec![0xf1]), true, false),
+        ] {
+            let args = physical_pack_arguments(cmd);
+            let mut io = PhysicalPackProbe::default();
+            let value = pack_physical_args(&mut io, &args)?;
+            assert_eq!(
+                value,
+                json!(["source",{"compiler_dag":"dag","source":"source"},"verified receipts",
+                    "verified modules","group/Ω",if publish{"/checkout/.lake"}else{"/absolute/archive"},measure,
+                    publish.then_some("publisher")])
+            );
+            let mut order = vec!["plan", "read", "decode", "checked", "modules"];
+            if publish {
+                order.extend(["publisher", "lake"])
+            } else {
+                order.push("absolute")
+            }
+            order.push("pack");
+            assert_eq!(io.0.calls, order);
+            for (i, &fail) in order.iter().enumerate() {
+                let mut io = PhysicalPackProbe(ArchiveProbe {
+                    fail: Some(fail),
+                    ..Default::default()
+                });
+                assert_eq!(
+                    pack_physical_args(&mut io, &args).unwrap_err().to_string(),
+                    fail
+                );
+                assert_eq!(io.0.calls, &order[..=i]);
+            }
+            let mut io = PhysicalPackProbe::default();
+            assert_eq!(
+                pack_physical_args(&mut io, &args[..4])
+                    .unwrap_err()
+                    .to_string(),
+                SHARD_COMMAND_USAGE
+            );
+            let mut args = args;
+            args[3] = OsString::from_vec(vec![0xfe]);
+            assert_eq!(
+                pack_physical_args(&mut io, &args).unwrap_err().to_string(),
+                "invalid compiler group"
+            );
+            assert!(io.0.calls.is_empty());
+        }
+        Ok(())
     }
 
     pub(crate) fn publish_group(
