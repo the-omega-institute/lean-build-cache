@@ -171,6 +171,33 @@
         "https://github.com/the-omega-institute/lean-build-cache/issues/11",
         "https://github.com/the-omega-institute/lean-build-cache/issues/11#issuecomment-8191251301"
       ]
+    },
+    {
+      "id": "cache/compiler-publication-package",
+      "title": "Run the original compiler publication package in a protected Lake workspace",
+      "behavior": "A trusted workflow builds the imported publisher and coordinator at one revision. The publisher binds writes to the configured repository, protected branch and workflow, then hands a source-pinned plan and scoped receipts to the assigned workers.",
+      "acceptance": [
+        "Read default and explicit Lake targets from a prepared checkout. Preserve the original package inputs, dependency keys, physical shard ownership and compiler artifacts.",
+        "Reject a self-selected publisher and a mismatched source. Permit a cold checkout only on a confirmed replay miss. Reject invalid saved data.",
+        "Accept Release asset compiler-plan-v2.json through 1 GiB (1,073,741,824 bytes). The local saved plan may carry one additional trailing LF. Keep v1 plans and other Release metadata, including indexes, layouts, catalogs and shard manifests, at 128 MiB. Verify the original asset length and digest.",
+        "Resume from verified unit and physical receipts. Dispatch only eligible work, reconcile uncertain submissions without duplicate writes and reject mismatched child results.",
+        "Check the staged index against the pinned plan and its physical assets. Require independent verification before promotion. Establish real restore and reuse in the host workflow.",
+        "Run registered strict proofs and Rust command doubles. Keep live host evidence separate from local observations and incomplete proof coverage."
+      ],
+      "requires": [
+        "cache/compiler-key-fields",
+        "cache/compiler-source",
+        "cache/compiler-checkpoints",
+        "cache/compiler-promotion"
+      ],
+      "evidence": [
+        "https://github.com/the-omega-institute/lean-build-cache/issues/19",
+        "https://github.com/the-omega-institute/lean-build-cache/issues/13",
+        "https://github.com/the-omega-institute/lean-build-cache/pull/30",
+        "https://github.com/the-omega-institute/lean-build-cache/commit/b21e5ff50d4dc26b7b4feff3ed7f0ce0f787cb89",
+        "https://github.com/the-omega-institute/trureturing/actions/runs/52521946171",
+        "https://github.com/the-omega-institute/lean-build-cache/commit/ff5eddadfdd585ff01ebae7dc3acc8ccdc9414a7"
+      ]
     }
   ],
   "deliveries": [

@@ -1,0 +1,30 @@
+[package]
+name = "trureturing-compiler-cache"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
+
+[dependencies]
+lean-build-cache = { path = ".." }
+process_control = "=5.2.0"
+base64 = "0.22.1"
+rustix = { version = "1", features = ["fs", "process"] }
+time = { version = "=0.3.55", features = ["formatting", "parsing"] }
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+rawzip = "0.5.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+toml = "0.8"
+unicode-general-category = "1"
+
+uuid = { version = "=1.29.3", features = ["v4"] }
+
+[[test]]
+name = "compiler_checkout"
+harness = false

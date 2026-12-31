@@ -2,6 +2,55 @@
 
 [English](README.md) · [路线图](https://github.com/the-omega-institute/lean-build-cache/issues/1)
 
+## 编译缓存发布候选
+
+[原包移植](compiler-cache/) 正在做 [宿主联验](https://github.com/the-omega-institute/lean-build-cache/issues/19)，
+尚有运行时函数缺少严格证明。把库的固定提交检出到 Lean 工作区之外。
+由受信工作流在**构建时**把 `LEAN_CACHE_REPOSITORY` 固定为目标组织和仓名，
+把 `LEAN_CACHE_BRANCH` 固定为受保护分支名。两者都不设时保留上游原配置，
+只设一个会编译失败。运行时传入的同名变量无法改写这些值。
+
+在已设置这两项的 Linux runner 上，从库根执行以下命令，将两个程序放在同一目录。
+
+```sh
+cd compiler-cache
+cargo build --release --locked --target-dir "$RUNNER_TEMP/target" \
+  --bin trureturing-compiler-publication --bin compiler-release-coordinator
+PUBLISHER="$RUNNER_TEMP/target/release/trureturing-compiler-publication"
+```
+
+在已准备好的 Lake 根目录运行 `"$PUBLISHER" compiler-source-graph` 或
+`"$PUBLISHER" compiler-source-keys`，默认读取声明的全部目标。可以追加多个模块名，
+逐个参数传入。两者把 JSON 写到标准输出，使用前先检查退出码。
+
+宿主负责凭据、并发、检出固定源码、准备依赖和验证父任务仍然有效。
+受保护工作流使用真实 Actions 环境和 `INPUT_KIND=compiler`，通过发布程序调用下列操作。
+
+| 操作 | 交接内容 |
+| --- | --- |
+| `pin-compiler` | 读取步骤输出中的源码提交或跳过状态，保留固定源码的制品供重试使用。 |
+| `module-plan` | 设置 `LEAN_MODULE_ACTIONS_CACHE=1`，先重放固定源码对应的计划。仅缺少 Release、缺少计划资产或遇到零字节 `starter` 时允许冷规划。此步可能写目录缓存和 Release 资产，替换 `$RUNNER_TEMP/module-plan.json` 前会再核对检出源码。 |
+| `compiler-coordinate-prepare` | 读取计划和现有回执，保留临时目录下的 `compiler-resume/module-plan.json` 和 `compiler-resume/pending.json`。 |
+| `compiler-coordinate` | 调用同目录协调器，派发未完成工作并核对结果。 |
+| `compiler-assigned` | 已核准的子任务按计划和分配执行，向父任务交回 `compiler-result/result.json`。 |
+| `module-stage` | 受保护的父任务读取 `$RUNNER_TEMP/module-plan.json`，仅在暂存成功后把同目录的 `module-index.json.partial` 改名为 `module-index.json`。 |
+| `module-shard-recovery restore compiler STAGED TAG targets-file FILE` | 在干净的检出中恢复。暂存索引用 `true`，正式索引用 `false`。缺少索引退出 3，恢复不全退出 1。 |
+| `module-promote` | 提供 `INPUT_VERSION` 和独立验证得到的 `LEAN_COMPILER_VERIFIED_INDEX_SHA256`（64 位小写十六进制）。发布程序核对索引与分片，读回正式索引后确认验收标签。 |
+
+Release 中的 `compiler-plan-v2.json` 最多为 1 GiB（1,073,741,824 字节）。
+本地 `module-plan.json` 末尾可额外附加一个换行符（LF）。
+v1 计划、索引、布局、目录和分片清单仍受原有的 128 MiB 限制。
+发布超过 128 MiB 的计划前须先升级所有读取端，旧版会拒绝这类计划。
+长度或摘要出错时，重放失败，不会转为冷规划。
+
+`LEAN_COMPILER_WORKERS` 影响新计划和物理分片分组，重放时沿用已保存的分组。
+`COMPILER_MAX_ACTIVE` 单独限制同时派发的任务数。按[固定版本说明](SOURCES.md#compiler-publication-package)
+准备外部工具。首次暂存可能没有摘要输出。恢复会跳过空文件，只统计图中存在的根及其传递依赖。
+晋升前须复查暂存资产，在禁止补编的条件下用 Lake 核对全部预期目标，再采信独立验证的索引摘要。
+只完成计划或派发仍不能确认正式索引已发布。
+
+## 本地检查
+
 在已解析依赖、可以信任的 Lake 工作区运行 `lean-build-cache Probe.Basic`。
 它用 `lake build --no-cache --no-build Probe.Basic` 检查单个目标，关闭标准输入，
 超时为 300 秒。禁用构建缓存下载和补编。Lake 仍可执行项目配置并写入诊断记录，

@@ -60,3 +60,65 @@ The sample contains their SHA-256 readings, imports, index keys and ordered depe
 keys. The package and settings arrays are projections of the [lock](https://github.com/the-omega-institute/trureturing/blob/22368a348c494f2659568ee1ad264788e1609cbf/lake-manifest.json)
 and [configuration](https://github.com/the-omega-institute/trureturing/blob/22368a348c494f2659568ee1ad264788e1609cbf/lakefile.toml).
 The fixture supplies these projections. It covers neither live graph discovery nor authorization.
+
+## Compiler publication package
+
+The [initial import](https://github.com/the-omega-institute/lean-build-cache/commit/ff5eddadfdd585ff01ebae7dc3acc8ccdc9414a7)
+preserves all 111 entries in the [#631 package](https://github.com/the-omega-institute/trureturing-harness-lean/tree/0932320c4d359c3a8f4b163cf10eb75c6f08add1/compiler-cache),
+including the Cargo manifest, lockfile, binary entry points, Lean resources and tests.
+Its Git tree is `18ae4d4be826c0da5d805795d892a5037f33fcae`. The publisher also
+includes [scoped_install.rs](https://github.com/the-omega-institute/trureturing-harness-lean/blob/0932320c4d359c3a8f4b163cf10eb75c6f08add1/tools/shared/scoped_install.rs),
+blob `5216b42c4651af9bdc87833245df1d656b989e8f`. The package declares Apache-2.0.
+
+The [deployed command inventory](https://github.com/the-omega-institute/trureturing-harness-lean/issues/1105#issuecomment-8190797248)
+for run 52521946171 used several releases. Planning used #631. The assignment
+launcher selected [#563](https://github.com/the-omega-institute/trureturing-harness-lean/blob/e4ba6ef27a9a8d3cd08393fa7b6ea619f13b36b6/compiler-cache/src/assigned_units.rs).
+Shards used [#589](https://github.com/the-omega-institute/trureturing-harness-lean/blob/da8716313f1d27c0ddf4d7dee3299e275fb01a2f/compiler-cache/src/module_promotion.rs)
+and staging used [#347](https://github.com/the-omega-institute/trureturing-harness-lean/blob/9e0b4f33b95583dc05dc4871a33267b11b6c38ec/compiler-cache/src/module_promotion.rs).
+Promotion used [#334](https://github.com/the-omega-institute/trureturing-harness-lean/blob/59438b06dd7779568a9fbdfe5bb41d8554d8fa51/compiler-cache/src/module_promotion.rs).
+The local package uses one publication binary.
+
+| Local path under `compiler-cache` | Fixed source and scope |
+| --- | --- |
+| `src/compiler_pin.rs`, `src/pin_*.rs`, catalog transport, rate, operation budget and sparse manifest | [#1003](https://github.com/the-omega-institute/trureturing-harness-lean/tree/c37db21571d9cdfb19f13b6555ed7540a2c382b0/compiler-cache/src) with the configured repository and branch. The compiler-only history decision follows [history_plan](https://github.com/the-omega-institute/trureturing-harness-lean/blob/1dd1368b5113f7c990177e7be35c3371b225f10b/compiler-cache/src/pin_transport.rs#L83-L116). |
+| `src/release_catalog.rs`, `src/staged_asset.rs`, `src/staged_compiler.rs` | [#668](https://github.com/the-omega-institute/trureturing-harness-lean/tree/5bdfac718488eae3e01a57d9006974351505405b/compiler-cache/src) supplies the Rust observer. Verify optional cached bytes against the Release metadata. Its staged check does not install Lean files. |
+| `src/compiler_checkout.rs`, `src/module_promotion.rs`, `src/module_publication.rs`, `tests/compiler_checkout.rs` | The compiler branch of [#1116](https://github.com/the-omega-institute/trureturing-harness-lean/tree/66a89cea83ebcce496b8e896594716f85606db3b/compiler-cache) binds replay and cold planning to one source. Keep the host operation name `module-plan`, the original checkout commands and the #631 layout, recovery and persistence APIs. The standalone replay returns 3 for a confirmed miss. |
+| `src/compiler_receipts.rs` | Reuse [physical receipt selection and recording](https://github.com/the-omega-institute/trureturing-harness-lean/blob/66a89cea83ebcce496b8e896594716f85606db3b/compiler-cache/src/receipt_selection.rs) and the [worker prerequisite cases](https://github.com/the-omega-institute/trureturing-harness-lean/blob/66a89cea83ebcce496b8e896594716f85606db3b/compiler-cache/src/compiler_receipts.rs) in the original #631 module. |
+| `src/plan_action.rs`, `src/dispatch_action.rs`, `src/compiler_checkpoint.rs`, `src/checkpoint_sdk.rs` | Shared process I/O and Rust translations of the compiler operations in [run.mjs](https://github.com/the-omega-institute/trureturing/blob/22368a348c494f2659568ee1ad264788e1609cbf/.github/actions/lean-cache-shards/run.mjs#L357-L942), using the root library's admission and transport decisions. |
+| `src/publication_action.rs`, `tests/fixtures/promotion.rs` | Translate the compiler [stage](https://github.com/the-omega-institute/trureturing/blob/22368a348c494f2659568ee1ad264788e1609cbf/.github/actions/lean-cache-shards/run.mjs#L944-L957) and [promotion](https://github.com/the-omega-institute/trureturing/blob/22368a348c494f2659568ee1ad264788e1609cbf/.github/actions/lean-cache-shards/run.mjs#L1179-L1192) operations. Run the [original transfer cases](https://github.com/the-omega-institute/trureturing-harness-lean/blob/0932320c4d359c3a8f4b163cf10eb75c6f08add1/compiler-cache/tests/staged_compiler.rs#L8441-L8736) with Git and GitHub responses supplied by Rust doubles. |
+| `src/module_shard.rs` | The [#641 route](https://github.com/the-omega-institute/trureturing-harness-lean/blob/e4453739eb25d4e8df63fc94afa1b7ae93bb88b5/tools/compiled-judge-runtime/src/runtime/native/module_shard.rs#L199-L301) and its [addressed compiler restore](https://github.com/the-omega-institute/trureturing-tools/blob/46ede580147cee8cf0cf0f717e274ee7b7e017a7/tools/scripts/worktree/lean_module_cache.py#L1104-L1172) use the #668 candidate reader and the #631 installer. Retain the installer's clean checkout requirement. Only compiler targets supplied in a file are supported here. |
+| `src/bin/compiler-release-coordinator.rs` | The [Python coordinator](https://github.com/the-omega-institute/trureturing/blob/22368a348c494f2659568ee1ad264788e1609cbf/.github/scripts/compiler-release-coordinator.py) and its [tests](https://github.com/the-omega-institute/trureturing/blob/22368a348c494f2659568ee1ad264788e1609cbf/.github/scripts/test-compiler-release-coordinator.py) translated to Rust. Resolve the publisher and dispatch classifier beside the coordinator. |
+| `src/source_graph.rs`, `src/compiler_keys.rs`, `src/module_page.rs`, `src/assigned_units.rs` | Bind the root Lake package and its declared targets. Accept an exact mathlib input revision only when it equals the resolved commit. Run the original batches of Lake targets in the prepared root. Omit the original host's report links for bound compiler releases. |
+| `tests/compiler_checkout.rs`, `tests/fixtures/` | Use the [upstream Rust doubles](https://github.com/the-omega-institute/trureturing-harness-lean/blob/d082fbc40245173028bf205046e9b2c0085e3449/compiler-cache/tests/compiler_checkout.rs) and [staged scenarios](https://github.com/the-omega-institute/trureturing-harness-lean/blob/1dd1368b5113f7c990177e7be35c3371b225f10b/compiler-cache/tests/staged_compiler.rs). Keep subprocess responses in Rust. |
+
+For [#19](https://github.com/the-omega-institute/lean-build-cache/issues/19)
+the port raises the original 128 MiB limit to 1 GiB for `compiler-plan-v2.json`
+alone. The writer, pin selector and Release reader share the exact name and
+size policy in [publication_policy.rs](compiler-cache/src/publication_policy.rs).
+The staged reader accounts for the single LF appended to the local plan by
+the checkout operation. v1 plans, indexes, layouts, catalogs and shard
+manifests retain the 128 MiB limit. Readers still verify the original asset
+format, length and digest. [v2 size change and boundary tests](https://github.com/the-omega-institute/lean-build-cache/commit/b21e5ff50d4dc26b7b4feff3ed7f0ce0f787cb89)
+
+The [#13 checkout and prepare work](https://github.com/the-omega-institute/lean-build-cache/issues/13)
+uses the production package in this repository. The installed publisher
+provides `module-plan`, `replay-compiler-plan` and `compiler-coordinate-prepare`.
+The root-crate planner proposed in PR #30 preserves earlier source and
+regression evidence for the compiler predicates and the original launcher.
+Its public `PlanPublisher` is exercised by that PR's Rust tests. The checked
+gln and Trureturing workflows call their pinned publisher binaries.
+[PR #30 fixed source](https://github.com/the-omega-institute/lean-build-cache/commit/304e251002427ea7aae76c8324b070bedfbbfae0)
+· [Installed planner and replay cases](https://github.com/the-omega-institute/lean-build-cache/commit/9bdeb2fb13da2e8ccb61175d1abbeb2e63d86a46)
+
+The host supplies Git, gh, curl, the pinned Lean and Lake toolchain and the
+resolved package dependencies. Put [chrono-ci 0.2.0](https://github.com/the-omega-institute/trureturing/blob/22368a348c494f2659568ee1ad264788e1609cbf/Meta/publisher-dispatch/mise.toml)
+beside the two binaries for dispatch. Set `TRURETURING_COMPILER_SHARD_STAGER`
+to the absolute path of the verified [chrono-host-release 0.2.3](https://github.com/chrono-harness/chrono-harness-host-release/releases/tag/v0.2.3)
+binary for shard uploads.
+
+Set `LEAN_CACHE_ACTION_PATH` to an absolute checkout of [actions/cache](https://github.com/actions/cache/tree/3edfce9056124e459a23f683a21433670d47daca).
+The bound publisher checks the restore-only and save-only bundles and runs
+them under Node 24 with the Actions v2 runtime. The original script imported
+`@actions/cache` 5.3.0. These unmodified bundles use 6.2.0 and do not return
+the numeric save ID. Confirm the original key by reading the bytes back.
+Mocked responses cannot demonstrate interoperability with the hosted service.

@@ -2,6 +2,64 @@
 
 [简体中文](README.zh-CN.md) · [Roadmap](https://github.com/the-omega-institute/lean-build-cache/issues/1)
 
+## Compiler publication candidate
+
+The [compiler-cache port](compiler-cache/) is under [integration testing](https://github.com/the-omega-institute/lean-build-cache/issues/19).
+The package still has unverified runtime functions. Keep its checkout at a
+fixed revision outside the Lean workspace. The trusted workflow must set
+`LEAN_CACHE_REPOSITORY` to the intended owner/repository and
+`LEAN_CACHE_BRANCH` to its protected branch name at **build time**.
+Omitting both retains the original upstream installation. A partial binding
+fails to build. Values supplied at execution cannot change this policy.
+
+From the library checkout in a Linux runner with those settings, build both
+binaries in one directory.
+
+```sh
+cd compiler-cache
+cargo build --release --locked --target-dir "$RUNNER_TEMP/target" \
+  --bin trureturing-compiler-publication --bin compiler-release-coordinator
+PUBLISHER="$RUNNER_TEMP/target/release/trureturing-compiler-publication"
+```
+
+From the prepared Lake root, `"$PUBLISHER" compiler-source-graph` and
+`"$PUBLISHER" compiler-source-keys` read the declared default targets.
+Pass module names as separate arguments to inspect a subset. Both write JSON
+to stdout. Check the exit code before consuming the file.
+
+The protected host owns credentials, concurrency, source checkout, dependency
+preparation and active parent verification. It runs the following operations
+through the publisher with the real Actions environment and `INPUT_KIND=compiler`.
+
+| Operation | Handoff |
+| --- | --- |
+| `pin-compiler` | Read the selected source or skip state from the step outputs. Preserve the pin artifact for retries. |
+| `module-plan` | Set `LEAN_MODULE_ACTIONS_CACHE=1`. Replay the plan for the pinned source. Only a missing Release, a missing plan asset or an empty `starter` permits cold planning. This step can write the catalog and Release assets. It rechecks the checkout before replacing `$RUNNER_TEMP/module-plan.json`. |
+| `compiler-coordinate-prepare` | Read the plan and inventory. Preserve `compiler-resume/module-plan.json` and `compiler-resume/pending.json` under the runner temporary directory. |
+| `compiler-coordinate` | Call the sibling coordinator to dispatch pending work and reconcile results. |
+| `compiler-assigned` | The verified child uses the supplied plan and assignment. Forward `compiler-result/result.json` to the parent. |
+| `module-stage` | The protected parent reads `$RUNNER_TEMP/module-plan.json`. Only a successful stage renames `module-index.json.partial` to `module-index.json` in that directory. |
+| `module-shard-recovery restore compiler STAGED TAG targets-file FILE` | Pass `true` for a staged index and `false` for a published one. Use a clean checkout. A missing index returns 3. A partial restore returns 1. |
+| `module-promote` | Supply `INPUT_VERSION` and the independent verifier's `LEAN_COMPILER_VERIFIED_INDEX_SHA256` (64 lowercase hex digits). The protected publisher checks the staged bytes and shards, then reads back the final index before accepting its label. |
+
+The Release asset `compiler-plan-v2.json` accepts up to 1 GiB (1,073,741,824 bytes).
+The local `module-plan.json` can contain one additional trailing LF. The
+128 MiB limits on v1 plans, indexes, layouts, catalogs and shard manifests
+still apply. Upgrade all readers before publishing a plan over 128 MiB.
+Older readers reject it. A size or digest error stops replay and does
+not authorize cold planning.
+
+`LEAN_COMPILER_WORKERS` affects new plans and physical lanes. Replaying a
+saved plan preserves its lanes. `COMPILER_MAX_ACTIVE` separately limits concurrent
+dispatches. Use the [pinned external tools](SOURCES.md#compiler-publication-package).
+The first stage can omit the digest output. Verify the staged assets separately.
+The restore operation skips an empty file and counts the dependency closure
+of roots present in the graph. Verify every intended target with Lake builds
+disabled before accepting the digest. A successful plan or dispatch alone
+gives no assurance of a published index.
+
+## Local probe
+
 From a trusted Lake workspace with resolved dependencies, run the built
 `lean-build-cache Probe.Basic` to check one target. The CLI runs
 `lake build --no-cache --no-build Probe.Basic` with closed stdin and a

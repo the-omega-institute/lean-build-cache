@@ -109,9 +109,9 @@ pub fn get_with_retry<G: WaitGet>(command: &mut G, size: u64)
 
 // Translated from lean-cache-shards/run.mjs at 22368a348c494f2659568ee1ad264788e1609cbf.
 // Keep the compiler child flag, cache-version paths and the JS safe integer limit.
-use super::admission::{PublisherEnv, PublisherRefs, require_publisher};
+use super::admission::{PublisherEnv, PublisherRefs, require_compiler_dispatch, require_publisher};
 #[cfg(verus_keep_ghost)]
-use super::admission::permitted;
+use super::admission::{compiler_child, permitted};
 
 verus! {
 
@@ -361,6 +361,416 @@ pub fn compiler_entry<'a>(
         return None;
     }
     parse_checkpoint(kind, key)
+}
+
+}
+
+// run.mjs:374–410, 567–585, 672–737. The cache methods below observe
+// checkpointRequest at its existing boundary, including its reservation
+// options. The SDK archive and file effects do not attest to their contents.
+use super::pin_selection::matches_bytes;
+
+verus! {
+
+#[derive(Debug, PartialEq, Eq, Copy, Clone)]
+pub enum CacheError {
+    Address,
+    Publisher,
+    Io,
+    NoServiceUrl,
+    Copy,
+    UnexpectedKey,
+    Miss,
+    Corrupt,
+    Checksum,
+    Unpublished,
+}
+
+impl CacheError {
+    pub fn exit_code(&self) -> (code: u8)
+        ensures code == match self {
+            CacheError::Miss => 4u8,
+            CacheError::Corrupt => 5u8,
+            _ => 1u8,
+        },
+    {
+        match self {
+            CacheError::Miss => 4,
+            CacheError::Corrupt => 5,
+            _ => 1,
+        }
+    }
+}
+
+/// The same inputs as restoreCache([path], key, prefixes, {lookupOnly})
+/// and saveCache([path], key). A compiler invocation has its own temporary
+/// workspace. Digest observations are lowercase SHA-256 over the file.
+pub trait Cache {
+    fn prepare(&mut self, path: &str, temporary: bool) -> Result<(), CacheError>;
+    fn cleanup(&mut self, path: &str) -> Result<(), CacheError>;
+    fn same_file(&self, a: &str, b: &str) -> bool;
+    fn remove(&mut self, path: &str) -> Result<(), CacheError>;
+    fn copy(&mut self, from: &str, to: &str) -> Result<(), CacheError>;
+    fn digest(&self, file: &str) -> Result<Vec<u8>, CacheError>;
+    fn size(&self, file: &str) -> Result<u64, CacheError>;
+    fn delay(&mut self, ms: u64);
+    fn random_hex(&mut self) -> Result<String, CacheError>;
+    fn restore(
+        &mut self, path: &str, key: &str, prefix: Option<&str>, lookup_only: bool,
+        catalog_restore: Option<&str>,
+    ) -> Result<Option<String>, CacheError>;
+    fn save(
+        &mut self, path: &str, key: &str, verify_reservation: bool, preserve_failed_receipt: bool,
+    ) -> Result<i64, CacheError>;
+}
+
+fn restore_checkpoint<C: Cache>(
+    cache: &mut C, path: &str, key: &str, wait: bool, recover: bool, catalog: Option<&str>,
+) -> (result: Result<Option<String>, CacheError>)
+    ensures
+        result is Ok && result->Ok_0 is Some ==> {
+            let k = key.spec_bytes();
+            let s = vstd::utf8::encode_utf8(result->Ok_0->Some_0@);
+            s == k || (recover && k.len() <= s.len() && s.take(k.len() as int) == k
+                && retry_suffix(s.skip(k.len() as int)))
+        },
+{
+    let mut prefix = String::new();
+    prefix.push_str(key);
+    prefix.push_str("-retry-");
+    let restore = if recover { Some(prefix.as_str()) } else { None };
+    let delays = [0u64, 1000, 2000, 4000, 8000, 16000];
+    let end = if wait { 6usize } else { 1usize };
+    let mut i = 0usize;
+    while i < end
+        invariant i <= end, end <= 6,
+        decreases end - i,
+    {
+        if delays[i] != 0 {
+            cache.delay(delays[i]);
+        }
+        if catalog.is_some() {
+            cache.remove(path)?;
+        }
+        if let Some(matched) = cache.restore(path, key, restore, false, catalog)? {
+            if matches_key(key.as_bytes(), matched.as_str().as_bytes(), recover) {
+                return Ok(Some(matched));
+            }
+            return Err(CacheError::UnexpectedKey);
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn check_digest<C: Cache>(cache: &C, path: &str, digest: &str, read: bool)
+    -> (result: Result<(), CacheError>)
+    ensures result is Ok ==> hexadecimal(digest.spec_bytes(), 64),
+{
+    let observed = cache.digest(path)?;
+    if lowercase_hex(digest.as_bytes(), 64) && equal_bytes(digest.as_bytes(), &observed) {
+        Ok(())
+    } else if read {
+        Err(CacheError::Corrupt)
+    } else {
+        Err(CacheError::Checksum)
+    }
+}
+
+/// compiler-assigned is the receipt fetch inside the admitted child dispatch.
+/// Only compiler-receipts-put can return immediately on a finalized save.
+pub fn generation_index<C: Cache>(
+    cache: &mut C, refs: &PublisherRefs, env: &PublisherEnv,
+    operation: &str, digest: &str, file: &str,
+) -> (result: Result<(), CacheError>)
+    ensures
+        result is Ok ==> (
+            hexadecimal(digest.spec_bytes(), 64) && file.spec_bytes().len() > 0
+            && (operation@ == "generation-get"@
+                || (operation@ == "compiler-assigned"@ && permitted(refs, env, Some("compiler"), true)
+                    && compiler_child(refs, env))
+                || (operation@ == "generation-put"@ && permitted(refs, env, None, false))
+                || (operation@ == "compiler-receipts-put"@ && permitted(refs, env, Some("compiler"), false)))
+        ),
+{
+    if !lowercase_hex(digest.as_bytes(), 64) || file.as_bytes().len() == 0 {
+        return Err(CacheError::Address);
+    }
+    let put = operation == "generation-put" || operation == "compiler-receipts-put";
+    let receipt = operation == "compiler-receipts-put" || operation == "compiler-assigned";
+    if put {
+        let kind = if receipt { Some("compiler") } else { None };
+        if require_publisher(refs, env, kind, false).is_err() {
+            return Err(CacheError::Publisher);
+        }
+        check_digest(cache, file, digest, false)?;
+    } else if operation == "compiler-assigned" {
+        if require_compiler_dispatch(refs, env, true).is_err() {
+            return Err(CacheError::Publisher);
+        }
+    } else if operation != "generation-get" {
+        return Err(CacheError::Address);
+    }
+    let path = "build/lean-cache/generation/index.json";
+    let mut key = String::new();
+    key.push_str("lean-generation-v1-");
+    key.push_str(digest);
+    cache.prepare(path, false)?;
+    let same = cache.same_file(file, path);
+    if !put || !same {
+        cache.remove(path)?;
+    }
+    let mut restored = restore_checkpoint(cache, path, key.as_str(), receipt && !put, false, None)?;
+    if put && restored.is_none() {
+        if !same {
+            cache.copy(file, path)?;
+        }
+        check_digest(cache, path, digest, false)?;
+        let id = cache.save(path, key.as_str(), true, false)?;
+        if receipt && id > 0 && id <= 9007199254740991 {
+            return Ok(());
+        }
+        cache.remove(path)?;
+        restored = restore_checkpoint(cache, path, key.as_str(), receipt, false, None)?;
+    }
+    if restored.is_none() {
+        return Err(if put { CacheError::Unpublished } else { CacheError::Miss });
+    }
+    check_digest(cache, path, digest, !put)?;
+    if !put && !same {
+        cache.copy(path, file)?;
+    }
+    Ok(())
+}
+
+}
+
+verus! {
+
+pub open spec fn key_units(s: Seq<u8>, n: nat) -> int
+    recommends n <= s.len()
+    decreases n,
+{
+    if n == 0 {
+        0
+    } else {
+        let byte = s[n as int - 1];
+        key_units(s, (n - 1) as nat)
+            + if byte >= 240 { 2int } else if 128 <= byte < 192 { 0int } else { 1int }
+    }
+}
+
+pub open spec fn valid_key(s: Seq<u8>) -> bool {
+    &&& s.len() > 0
+    &&& key_units(s, s.len()) <= 512
+    &&& forall|j: int| 0 <= j < s.len() ==> (#[trigger] s[j]) != 44 && s[j] != 10 && s[j] != 13
+}
+
+fn module_key(s: &[u8]) -> (valid: bool)
+    ensures valid == valid_key(s@),
+{
+    let mut i = 0usize;
+    let mut units = 0u128;
+    while i < s.len()
+        invariant
+            i <= s.len(), units <= 2 * i, units == key_units(s@, i as nat),
+            forall|j: int| 0 <= j < i ==> (#[trigger] s@[j]) != 44 && s@[j] != 10 && s@[j] != 13,
+        decreases s.len() - i,
+    {
+        let byte = s[i];
+        if byte == b',' || byte == 10 || byte == 13 {
+            return false;
+        }
+        if byte >= 240 {
+            units += 2;
+        } else if byte < 128 || byte >= 192 {
+            units += 1;
+        }
+        proof {
+            reveal_with_fuel(key_units, 2);
+            assert((i + 1) - 1 == i);
+        }
+        i += 1;
+    }
+    s.len() > 0 && units <= 512
+}
+
+fn module_payload<C: Cache>(
+    cache: &mut C, put: bool, key: &str, digest: &str, file: &str, path: &str,
+) -> (result: Result<(), CacheError>)
+    ensures
+        result is Ok ==> hexadecimal(digest.spec_bytes(), 64),
+{
+    if put {
+        let hit = cache.restore(path, key, None, true, None)?;
+        if match hit { Some(matched) => matched.as_str() != key, None => true } {
+            check_digest(cache, file, digest, false)?;
+            cache.copy(file, path)?;
+            cache.save(path, key, false, true)?;
+        }
+    }
+    cache.remove(path)?;
+    if restore_checkpoint(cache, path, key, put, false, None)?.is_none() {
+        return Err(CacheError::Miss);
+    }
+    check_digest(cache, path, digest, true)?;
+    if !put && cache.copy(path, file).is_err() {
+        return Err(CacheError::Copy);
+    }
+    Ok(())
+}
+
+/// Only the original compiler path enters this library. Host overlay, run
+/// artifacts and report publication have their own authority in the host.
+pub fn module_cache_entry<C: Cache>(
+    cache: &mut C, refs: &PublisherRefs, env: &PublisherEnv, operation: &str,
+    key: &str, digest: &str, file: &str,
+) -> (result: Result<(), CacheError>)
+    ensures result is Ok ==> (
+        valid_key(key.spec_bytes()) && hexadecimal(digest.spec_bytes(), 64)
+        && file.spec_bytes().len() > 0
+        && (operation@ == "module-get"@
+            || (operation@ == "module-put"@ && permitted(refs, env, Some("compiler"), true)
+                && (key.spec_bytes().len() < 7
+                    || key.spec_bytes().skip(key.spec_bytes().len() as int - 7) != "-report".spec_bytes())))
+    ),
+{
+    let put = operation == "module-put";
+    let bytes = key.as_bytes();
+    if put {
+        let report = bytes.len() >= 7
+            && equal_bytes(&bytes[bytes.len() - 7..bytes.len()], "-report".as_bytes());
+        let kind = if report { "report" } else { "compiler" };
+        if require_publisher(refs, env, Some(kind), true).is_err() {
+            return Err(CacheError::Publisher);
+        }
+    } else if operation != "module-get" {
+        return Err(CacheError::Address);
+    }
+    if !module_key(bytes) || !lowercase_hex(digest.as_bytes(), 64) || file.as_bytes().len() == 0 {
+        return Err(CacheError::Address);
+    }
+    let mut path = String::new();
+    path.push_str("build/lean-cache/modules/");
+    path.push_str(digest);
+    path.push_str("/payload");
+    cache.prepare(path.as_str(), false)?;
+    let result = module_payload(cache, put, key, digest, file, path.as_str());
+    cache.remove(path.as_str())?;
+    result
+}
+
+}
+
+verus! {
+
+fn verify_checkpoint<C: Cache>(cache: &C, path: &str, digest: &str, bytes: u64)
+    -> (result: Result<(u64, Vec<u8>), CacheError>)
+    ensures result is Ok ==> (
+        result->Ok_0.0 == bytes && result->Ok_0.1@ == digest.spec_bytes()
+    ),
+{
+    let size = cache.size(path)?;
+    if size != bytes {
+        return Err(CacheError::Checksum);
+    }
+    let observed = cache.digest(path)?;
+    if !matches_bytes(bytes, size, digest.as_bytes(), &observed) {
+        return Err(CacheError::Checksum);
+    }
+    Ok((size, observed))
+}
+
+fn transfer<C: Cache>(
+    cache: &mut C, put: bool, catalog: bool, key: &str, path: &str, file: &str, digest: &str, bytes: u64,
+) -> (result: Result<(u64, Vec<u8>), CacheError>)
+    ensures result is Ok ==> (
+        result->Ok_0.0 == bytes && result->Ok_0.1@ == digest.spec_bytes()
+    ),
+{
+    let context = if !catalog { None }
+        else if put { Some("compiler-cache-put catalog readback") }
+        else { Some("compiler-cache-get catalog restore") };
+    if put {
+        cache.copy(file, path)?;
+        let checked = verify_checkpoint(cache, path, digest, bytes)?;
+        let receipt = cache.save(path, key, true, false)?;
+        if receipt > 0 {
+            return Ok(checked);
+        }
+        cache.remove(path)?;
+        if restore_checkpoint(cache, path, key, true, true, context)?.is_some() {
+            return verify_checkpoint(cache, path, digest, bytes);
+        }
+        // A save-only action reports finalization without the entry ID. Its
+        // original address must be recovered, never reserved a second time.
+        if receipt == 0 {
+            return Err(CacheError::Unpublished);
+        }
+        let suffix = cache.random_hex()?;
+        if !lowercase_hex(suffix.as_str().as_bytes(), 16) {
+            return Err(CacheError::Address);
+        }
+        let mut retry = String::new();
+        retry.push_str(key);
+        retry.push_str("-retry-");
+        retry.push_str(suffix.as_str());
+        cache.copy(file, path)?;
+        verify_checkpoint(cache, path, digest, bytes)?;
+        cache.save(path, retry.as_str(), true, false)?;
+        cache.remove(path)?;
+        if restore_checkpoint(cache, path, retry.as_str(), true, false, context)?.is_none() {
+            return Err(CacheError::Unpublished);
+        }
+        return verify_checkpoint(cache, path, digest, bytes);
+    }
+    if restore_checkpoint(cache, path, key, false, true, context)?.is_none() {
+        return Err(CacheError::Miss);
+    }
+    let checked = verify_checkpoint(cache, path, digest, bytes)?;
+    cache.copy(path, file)?;
+    Ok(checked)
+}
+
+/// compiler-cache-put and compiler-cache-get, after the argument count check.
+/// A catalog address has a single digest, repeated in the key. The original
+/// action runs on Linux and requires an absolute input or output filename.
+pub fn compiler_transfer<C: Cache>(
+    cache: &mut C, refs: &PublisherRefs, env: &PublisherEnv, put: bool,
+    kind: &str, id: &str, digest: &str, raw: &str, file: &str,
+) -> (result: Result<(), CacheError>)
+    ensures result is Ok ==> (
+        permitted(refs, env, Some("compiler"), kind@ == "unit"@)
+        && (kind@ == "unit"@ || (kind@ == "catalog"@ && id@ == digest@))
+        && hexadecimal(id.spec_bytes(), 64) && hexadecimal(digest.spec_bytes(), 64)
+        && raw.spec_bytes().len() > 0 && raw.spec_bytes()[0] != 48
+        && decimal_prefix(raw.spec_bytes(), raw.spec_bytes().len()) is Some
+        && file.spec_bytes().len() > 0 && file.spec_bytes()[0] == 47
+    ),
+{
+    let (prefix, path) = match compiler_checkpoint(refs, env, kind) {
+        Ok(address) => address,
+        Err(_) => return Err(CacheError::Publisher),
+    };
+    let catalog = kind == "catalog";
+    let filename = file.as_bytes();
+    if filename.len() == 0 || filename[0] != b'/' || !lowercase_hex(id.as_bytes(), 64)
+        || !lowercase_hex(digest.as_bytes(), 64) || (catalog && id != digest) {
+        return Err(CacheError::Address);
+    }
+    let Some(bytes) = checkpoint_bytes(raw.as_bytes()) else { return Err(CacheError::Address); };
+    let mut key = String::new();
+    key.push_str(prefix);
+    key.push_str(id);
+    key.push_str("-");
+    key.push_str(digest);
+    key.push_str("-");
+    key.push_str(raw);
+    cache.prepare(path, true)?;
+    let result = transfer(cache, put, catalog, key.as_str(), path, file, digest, bytes);
+    cache.cleanup(path)?;
+    result?;
+    Ok(())
 }
 
 }

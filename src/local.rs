@@ -1,16 +1,29 @@
-use super::{Lake, Observation, Report, Request};
+use super::Observation;
+#[cfg(not(verus_keep_ghost))]
+use super::{Lake, Report, Request};
 
+#[cfg(not(verus_keep_ghost))]
 use process_control::{ChildExt, Control};
+#[cfg(not(verus_keep_ghost))]
 use std::{
     io::{self, Write},
     process::{Command, Stdio},
     time::Duration,
 };
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_spec(escape => ensures escape == observation.is_none()))]
+fn escape_target(observation: &Option<Observation>) -> bool {
+    observation.is_none()
+}
+
+#[cfg(not(verus_keep_ghost))]
 pub struct LocalLake;
 
+#[cfg(not(verus_keep_ghost))]
 impl Lake for LocalLake {
-    // verus-boundary 8b985b1733f399252849c9edaf5bbe734c904cd2a1d3b8f98cfdb67d8370f33d Spawn and wait for the external command, converting OS output and timeout to raw observations.
+    // verus-boundary 90b12d08ffc1ce470948f31259760a664da6da52074cb95d5d807153ac37853e Spawn and wait for the external command, converting OS output and timeout to raw observations.
     fn run(&mut self, request: Request<'_>) -> Observation {
         let output = Command::new(request.program)
             .args(request.args)
@@ -33,8 +46,9 @@ impl Lake for LocalLake {
     }
 }
 
+#[cfg(not(verus_keep_ghost))]
 impl Report<'_> {
-    // verus-boundary 00aca0bc56af2dfb8530e1a705e1a70320f0b6ca74b8dbd3823ce82023711844 Transcribe the result and raw command diagnostics to the two output streams.
+    // verus-boundary 27beec977aeb17f6823d085eb0bf5e9315b32761600ece000a85fb8981b89d0c Transcribe the result and raw command diagnostics to the two output streams.
     pub fn write_to(&self, mut out: impl Write, mut log: impl Write) -> io::Result<()> {
         let (label, _) = self.status();
         match &self.observation {
@@ -47,9 +61,10 @@ impl Report<'_> {
             Some(Observation::Timeout) => writeln!(log, "lake timed out")?,
             None => writeln!(log, "usage: lean-build-cache MODULE")?,
         }
-        match self.observation {
-            Some(_) => writeln!(out, "{label}\t{}", self.target)?,
-            None => writeln!(out, "{label}\t{}", self.target.escape_debug())?,
+        if escape_target(&self.observation) {
+            writeln!(out, "{label}\t{}", self.target.escape_debug())?;
+        } else {
+            writeln!(out, "{label}\t{}", self.target)?;
         }
         Ok(())
     }
