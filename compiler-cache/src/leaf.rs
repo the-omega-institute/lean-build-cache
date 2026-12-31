@@ -24,7 +24,7 @@ fn accepts_only_the_ordinary_header_from_the_command_suite() {
 
 #[cfg(not(verus_keep_ghost))]
 use {
-    crate::module_settings::{project, rows},
+    crate::module_settings::{project_for, rows, workspace_format},
     serde::Deserialize,
     serde_json::{Value, json},
     sha2::{Digest, Sha256},
@@ -205,7 +205,7 @@ pub(crate) fn input(root: &Path, name: &str, environment: &Value) -> Result<Valu
         .filter(|r| r["path"].as_str().is_some_and(|p| !p.is_empty()))
         .collect();
     let pin = key(&json!([lock, packages, requirements]))?;
-    let (selected, custom) = project(&cfg, name)?;
+    let (selected, custom) = project_for(&cfg, name, workspace_format(root)?)?;
     if custom {
         return Err("custom Lake options require the general compiler reader".into());
     }
