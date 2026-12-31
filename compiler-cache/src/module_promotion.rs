@@ -16823,6 +16823,206 @@ fn recover_checkout<'a, V: CheckoutRow<'a>, I: CheckoutInstall<V>>(
     Ok(result)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait SelectionRequest<V:StageItem>:PromotionCommand<V>{
+    spec fn roots(self,file:&Self::Arg)->(Self,RestoreResult<V,Vec<Self::Arg>>);
+    spec fn baseline(self,kind:PathText,version:&Self::Arg)->(Self,RestoreResult<V,Option<(Vec<u8>,V)>>);
+    spec fn revision_for_restore(self)->(Self,RestoreResult<V,String>);
+    spec fn preview_graph(self,roots:Seq<Self::Arg>)->(Self,RestoreResult<V,V>);
+    spec fn restore_graph(self,roots:Seq<Self::Arg>)->(Self,RestoreResult<V,V>);
+    spec fn environment(self,index:&V,release:&V,env:&V)->(Self,RestoreResult<V,bool>);
+    spec fn unavailable(self,prefix:PathText,error:V::Fault)->Self;
+    spec fn chosen_targets(self,index:&V,checkout:&V,head:Option<String>,seed:bool,compatible:bool,
+        judge:Option<&Self::Arg>)->(Self,RestoreResult<V,V>);
+
+    fn target_roots(&mut self,file:&Self::Arg)->(r:RestoreResult<V,Vec<Self::Arg>>)
+        ensures (*final(self),r)==old(self).roots(file);
+    fn read_version(&mut self,kind:&str,version:&Self::Arg)->(r:RestoreResult<V,Option<(Vec<u8>,V)>>)
+        ensures (*final(self),r)==old(self).baseline(kind@,version);
+    fn restore_revision(&mut self)->(r:RestoreResult<V,String>)
+        ensures (*final(self),r)==old(self).revision_for_restore();
+    fn preview_targets(&mut self,roots:&[Self::Arg])->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).preview_graph(roots@);
+    fn restore_targets(&mut self,roots:&[Self::Arg])->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).restore_graph(roots@);
+    fn seed_matches(&mut self,index:&V,release:&V,env:&V)->(r:RestoreResult<V,bool>)
+        ensures (*final(self),r)==old(self).environment(index,release,env);
+    fn seed_warning(&mut self,prefix:&str,error:V::Fault)
+        ensures *final(self)==old(self).unavailable(prefix@,error);
+    fn choose_targets(&mut self,index:&V,checkout:&V,head:Option<String>,seed:bool,compatible:bool,
+        judge:Option<&Self::Arg>)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).chosen_targets(index,checkout,head,seed,compatible,judge);
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait SelectionRequest<V: StageItem>: PromotionCommand<V> {
+    fn target_roots(&mut self, file: &Self::Arg) -> RestoreResult<V, Vec<Self::Arg>>;
+    fn read_version(&mut self, kind: &str, version: &Self::Arg) -> RestoreResult<V, Option<(Vec<u8>, V)>>;
+    fn restore_revision(&mut self) -> RestoreResult<V, String>;
+    fn preview_targets(&mut self, roots: &[Self::Arg]) -> RestoreResult<V, V>;
+    fn restore_targets(&mut self, roots: &[Self::Arg]) -> RestoreResult<V, V>;
+    fn seed_matches(&mut self, index: &V, release: &V, env: &V) -> RestoreResult<V, bool>;
+    fn seed_warning(&mut self, prefix: &str, error: V::Fault);
+    fn choose_targets(&mut self, index: &V, checkout: &V, head: Option<String>, seed: bool,
+        compatible: bool, judge: Option<&Self::Arg>) -> RestoreResult<V, V>;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn selection_request<V:StageItem,I:SelectionRequest<V>>(args:&[I::Arg],install:bool)
+    ->RestoreResult<V,(bool,Option<&I::Arg>)>{
+    let n=args.len();
+    let reports=install && n>=2 && (I::arg(&args[n-2]) matches Some(s) && s@=="--reports"@);
+    let k=if reports{n-2}else{n as int};
+    let runtime=if reports{Some(&args[n-1])}else{None};
+    if k==2 {Ok((false,runtime))}
+    else if k==3 && (I::arg(&args[2]) matches Some(s) && s@=="--lake-seed"@) {Ok((true,runtime))}
+    else{Err(V::diagnostic("usage: select-published-compiler VERSION TARGETS_FILE [--lake-seed]"@))}
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==selection_request::<V,I>(args,install),
+    out is Ok ==> args.len()>=2,
+))]
+fn selection_arguments<V: StageItem, I: SelectionRequest<V>>(
+    args: &[I::Arg], install: bool,
+) -> RestoreResult<V, (bool, Option<&I::Arg>)> {
+    let n = args.len();
+    let (k, judge) = if install && n >= 2 && matches!(I::text(&args[n - 2]), Some(s) if s == "--reports") {
+        (n - 2, Some(&args[n - 1]))
+    } else {
+        (n, None)
+    };
+    if k == 2 {
+        return Ok((false, judge));
+    }
+    if k == 3 && matches!(I::text(&args[2]), Some(s) if s == "--lake-seed") {
+        return Ok((true, judge));
+    }
+    Err(V::problem("usage: select-published-compiler VERSION TARGETS_FILE [--lake-seed]"))
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type SelectionResult<V,I> = (I,RestoreResult<V,Option<V>>);
+
+spec fn requested_checkout<V:StageItem,I:SelectionRequest<V>>(
+    io:I,index:&V,release:&V,checkout:&V,head:Option<String>,seed:bool,judge:Option<&I::Arg>,
+)->SelectionResult<V,I>{
+    let (a,compatible)=if seed{
+        match io.environment(index,release,checkout.at("environment"@)){
+            (a,Ok(ok))=>(a,ok),
+            (a,Err(e))=>(a.unavailable("Lake seed environment unavailable: "@,e),false),
+        }
+    }else{(io,false)};
+    let (b,selected)=a.chosen_targets(index,checkout,head,seed,compatible,judge);
+    (b,match selected{Ok(v)=>Ok(Some(v)),Err(e)=>Err(e)})
+}
+
+spec fn selection_from_index<V:StageItem+ManifestValue,I:SelectionRequest<V>>(
+    io:I,index:&V,release:&V,roots:Seq<I::Arg>,install:bool,seed:bool,judge:Option<&I::Arg>,
+)->SelectionResult<V,I>{
+    match publication_base(index,"compiler"){
+        Err(e)=>(io,Err(e)),
+        Ok(())=>if install{
+            match io.revision_for_restore(){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(head))=>match a.restore_graph(roots){
+                    (b,Err(e))=>(b,Err(e)),
+                    (b,Ok(checkout))=>requested_checkout(b,index,release,&checkout,Some(head),seed,judge),
+                }
+            }
+        }else{
+            match io.preview_graph(roots){
+                (a,Err(e))=>(a,Err(e)),
+                (a,Ok(checkout))=>requested_checkout(a,index,release,&checkout,None,seed,judge),
+            }
+        }
+    }
+}
+
+spec fn selection_for_args<V:StageItem+ManifestValue,I:SelectionRequest<V>>(
+    io:I,args:&[I::Arg],install:bool,
+)->SelectionResult<V,I>{
+    match selection_request::<V,I>(args,install){
+        Err(e)=>(io,Err(e)),
+        Ok((seed,judge))=>match io.roots(&args[1]){
+            (a,Err(e))=>(a,Err(e)),
+            (a,Ok(roots))=>if roots@.len()==0{
+                (a,Err(V::diagnostic("missing requested compiler targets"@)))
+            }else{match a.baseline("compiler"@,&args[0]){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(None))=>(b,Ok(None)),
+                (b,Ok(Some((bytes,release))))=>match b.decoded(bytes@){
+                    (c,Err(e))=>(c,Err(e)),
+                    (c,Ok(index))=>selection_from_index(c,&index,&release,roots@,install,seed,judge),
+                }
+            }}
+        }
+    }
+}
+}
+
+// A failed seed comparison disables seeds but leaves exact matches eligible.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==requested_checkout(*old(io),index,release,checkout,head,seed,judge),
+))]
+fn select_from_graph<V: StageItem, I: SelectionRequest<V>>(
+    io: &mut I, index: &V, release: &V, checkout: &V, head: Option<String>,
+    seed: bool, judge: Option<&I::Arg>,
+) -> RestoreResult<V, Option<V>> {
+    let compatible = if seed {
+        match io.seed_matches(index, release, checkout.get_field("environment")) {
+            Ok(ok) => ok,
+            Err(e) => {
+                io.seed_warning("Lake seed environment unavailable: ", e);
+                false
+            }
+        }
+    } else {
+        false
+    };
+    Ok(Some(io.choose_targets(index, checkout, head, seed, compatible, judge)?))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==selection_from_index(*old(io),index,release,roots@,install,seed,judge),
+))]
+fn select_from_index<V: StageItem + ManifestValue, I: SelectionRequest<V>>(
+    io: &mut I, index: &V, release: &V, roots: &[I::Arg], install: bool,
+    seed: bool, judge: Option<&I::Arg>,
+) -> RestoreResult<V, Option<V>> {
+    check_publication_base(index, "compiler")?;
+    let (source, checkout) = if install {
+        let head = io.restore_revision()?;
+        (Some(head), io.restore_targets(roots)?)
+    } else {
+        (None, io.preview_targets(roots)?)
+    };
+    select_from_graph(io, index, release, &checkout, source, seed, judge)
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),out)==selection_for_args(*old(io),args,install),
+))]
+fn select_publication<V: StageItem + ManifestValue, I: SelectionRequest<V>>(
+    io: &mut I, args: &[I::Arg], install: bool,
+) -> RestoreResult<V, Option<V>> {
+    let (seed, judge) = selection_arguments::<V, I>(args, install)?;
+    let roots = io.target_roots(&args[1])?;
+    if roots.is_empty() {
+        return Err(V::problem("missing requested compiler targets"));
+    }
+    let Some((bytes, release)) = io.read_version("compiler", &args[0])? else {
+        return Ok(None);
+    };
+    let index = io.decode(&bytes)?;
+    select_from_index(io, &index, &release, &roots, install, seed, judge)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -20013,47 +20213,277 @@ pub mod runtime {
         Ok(())
     }
 
-    fn published_selection(args: &[OsString], install: bool) -> Result<Option<Value>> {
-        let (args, judge) = match args {
-            [prefix @ .., flag, runtime] if install && flag == "--reports" => {
-                (prefix, Some(runtime))
-            }
-            _ => (args, None),
-        };
-        let (version, roots, seed) = match args {
-            [v, r] => (v, r, false),
-            [v, r, flag] if flag == "--lake-seed" => (v, r, true),
-            _ => {
-                return Err(
-                    "usage: select-published-compiler VERSION TARGETS_FILE [--lake-seed]".into(),
-                );
-            }
-        };
-        let roots: Vec<_> = fs::read_to_string(roots)?
-            .split_whitespace()
-            .map(OsString::from)
-            .collect();
-        if roots.is_empty() {
-            return Err("missing requested compiler targets".into());
+    impl SelectionRequest<Value> for UnitReceipts {
+        // verus-boundary b77e3f677938adee0c500f05d8e06ca81c30308393be5419d7f0c4a817e8744f Read the native target file as UTF-8 and collect split_whitespace tokens as OS strings in input order.
+        fn target_roots(&mut self, file: &OsString) -> Result<Vec<OsString>> {
+            Ok(fs::read_to_string(file)?.split_whitespace().map(OsString::from).collect())
         }
-        let Some((bytes, release)) = published_baseline(&["compiler".into(), version.clone()])?
-        else {
-            return Ok(None);
-        };
-        let index: Value = serde_json::from_slice(&bytes)?;
-        validate_base(&index, "compiler")?;
-        let source = install.then(restore_head).transpose()?;
-        let checkout = if install {
-            crate::compiler_keys::runtime::restore_targets(&roots)?
-        } else {
-            crate::compiler_keys::runtime::targets(&roots)?
-        };
-        let compatible = seed
-            && seed_environment(&index, &release, &checkout["environment"]).unwrap_or_else(|err| {
-                eprintln!("Lake seed environment unavailable: {err}");
-                false
-            });
-        select_checkout(&index, &checkout, source, seed, compatible, judge).map(Some)
+        // verus-boundary a60d79496e438d9d78232f8aede4d6dc7d186ef529121e84a5f6bed5d1849288 Forward the kind and unmodified OS version to published_baseline.
+        fn read_version(&mut self, kind: &str, version: &OsString) -> Result<Option<(Vec<u8>, Value)>> {
+            published_baseline(&[kind.into(), version.clone()])
+        }
+        // verus-boundary eb1d3d2411a8d142a0afcd805a349c15a385e0e6e99aeb7632d3a2ec9fe39bfe Forward to restore_head with the existing Git and checkout readers.
+        fn restore_revision(&mut self) -> Result<String> {
+            restore_head()
+        }
+        // verus-boundary 8c0a2d9bac0627065977713ab771f62eb9a3262fc25154247b74459b091d9746 Forward the supplied roots to compiler_keys::runtime::targets.
+        fn preview_targets(&mut self, roots: &[OsString]) -> Result<Value> {
+            crate::compiler_keys::runtime::targets(roots)
+        }
+        // verus-boundary a85e9abc2d58bb4e485ae0c1facc39363eab3e8c88110cc19a8c767ea56944fb Forward the supplied roots to compiler_keys::runtime::restore_targets.
+        fn restore_targets(&mut self, roots: &[OsString]) -> Result<Value> {
+            crate::compiler_keys::runtime::restore_targets(roots)
+        }
+        // verus-boundary 7b6cda83bbb97ea29d54f7dae6ce1c5244b2097556fd04b97f0def1f808edeb7 Forward all three JSON values to seed_environment.
+        fn seed_matches(&mut self, index: &Value, release: &Value, env: &Value) -> Result<bool> {
+            seed_environment(index, release, env)
+        }
+        // verus-boundary dd206f43c495ed4b1469e6b7cae7cad620b5ea8a5d144af38440bad7d9b00cdc Print the supplied prefix and native error display to stderr.
+        fn seed_warning(&mut self, prefix: &str, error: Box<dyn Error>) {
+            eprintln!("{prefix}{error}");
+        }
+        // verus-boundary d2fe1676ee2b530a7148b0ff366f373e1007b40e60012b1665133ea82aa77da3 Forward the checkout, selection flags and optional driver to select_checkout.
+        fn choose_targets(
+            &mut self, index: &Value, checkout: &Value, head: Option<String>, seed: bool,
+            compatible: bool, judge: Option<&OsString>,
+        ) -> Result<Value> {
+            select_checkout(index, checkout, head, seed, compatible, judge)
+        }
+    }
+
+    // verus-boundary 29d95ce1799b0a3aa0d967798ea44c64e15d681f59fb58b48580143f273853f5 Bind the OS arguments, install flag and existing readers to select_publication.
+    fn published_selection(args: &[OsString], install: bool) -> Result<Option<Value>> {
+        select_publication(&mut UnitReceipts, args, install)
+    }
+
+    #[cfg(test)]
+    impl SelectionRequest<Value> for StageProbe {
+        fn target_roots(&mut self, file: &OsString) -> Result<Vec<OsString>> {
+            assert_eq!(file, "file");
+            self.trace.hit("roots")?;
+            Ok(self.lines.iter().map(OsString::from).collect())
+        }
+        fn read_version(
+            &mut self,
+            kind: &str,
+            version: &OsString,
+        ) -> Result<Option<(Vec<u8>, Value)>> {
+            assert_eq!(kind, "compiler");
+            assert_eq!(version, "version");
+            self.trace.hit("baseline")?;
+            Ok(self.prior.clone().map(|r| (self.data.clone(), r)))
+        }
+        fn restore_revision(&mut self) -> Result<String> {
+            self.trace.hit("head")?;
+            Ok("saved".into())
+        }
+        fn preview_targets(&mut self, roots: &[OsString]) -> Result<Value> {
+            assert_eq!(roots, ["B", "A", "B"]);
+            self.trace.hit("preview")?;
+            Ok(json!({"environment":"preview"}))
+        }
+        fn restore_targets(&mut self, roots: &[OsString]) -> Result<Value> {
+            assert_eq!(roots, ["B", "A", "B"]);
+            self.trace.hit("restore")?;
+            Ok(json!({"environment":"restore"}))
+        }
+        fn seed_matches(&mut self, index: &Value, release: &Value, env: &Value) -> Result<bool> {
+            assert_eq!(index, &self.plan);
+            assert_eq!(release, self.prior.as_ref().unwrap());
+            assert_eq!(env, *self.trace.calls.last().unwrap());
+            self.trace.hit("seed")?;
+            Ok(release == true)
+        }
+        fn seed_warning(&mut self, prefix: &str, error: Box<dyn Error>) {
+            assert_eq!(prefix, "Lake seed environment unavailable: ");
+            assert_eq!(error.to_string(), "seed");
+            self.trace.calls.push("warn");
+        }
+        fn choose_targets(
+            &mut self,
+            index: &Value,
+            checkout: &Value,
+            head: Option<String>,
+            seed: bool,
+            compatible: bool,
+            judge: Option<&OsString>,
+        ) -> Result<Value> {
+            self.trace.hit("select")?;
+            assert_eq!(index, &self.plan);
+            assert_eq!(
+                checkout["environment"],
+                if head.is_some() { "restore" } else { "preview" }
+            );
+            assert_eq!(judge, self.output.as_ref());
+            Ok(json!([head, seed, compatible]))
+        }
+    }
+    #[cfg(test)]
+    fn selection_probe() -> StageProbe {
+        let mut io = StageProbe::new(false);
+        io.plan["targets"] = json!({});
+        io.plan["shards"] = json!({});
+        io.data = serde_json::to_vec(&io.plan).unwrap();
+        io.lines = vec!["B".into(), "A".into(), "B".into()];
+        io.output = None;
+        io.prior = Some(json!(true));
+        io
+    }
+
+    #[test]
+    fn worker_archive_selection_flags_and_raw_runtime() -> Result<()> {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = OsString::from_vec(vec![0xff]);
+        let args: [OsString; 5] = [
+            "version".into(),
+            "file".into(),
+            "--lake-seed".into(),
+            "--reports".into(),
+            raw.clone(),
+        ];
+        let mut io = selection_probe();
+        let usage = "usage: select-published-compiler VERSION TARGETS_FILE [--lake-seed]";
+        for (a, install) in [
+            (&args[..0], true),
+            (&args[..1], false),
+            (&args[..4], true),
+            (&args[..], false),
+            (&args[3..], true),
+            (&args[2..], true),
+        ] {
+            assert_eq!(
+                select_publication(&mut io, a, install)
+                    .unwrap_err()
+                    .to_string(),
+                usage
+            );
+        }
+        for flag in [raw.clone(), "--reports".into(), "--LAKE-SEED".into()] {
+            assert_eq!(
+                select_publication(&mut io, &["version".into(), "file".into(), flag], false)
+                    .unwrap_err()
+                    .to_string(),
+                usage
+            );
+        }
+        assert!(io.trace.calls.is_empty());
+        io.output = Some(raw.clone());
+        assert_eq!(
+            select_publication(&mut io, &args, true)?,
+            Some(json!(["saved", true, true]))
+        );
+        assert_eq!(
+            io.trace.calls,
+            [
+                "roots", "baseline", "index", "head", "restore", "seed", "select"
+            ]
+        );
+        io.trace.calls.clear();
+        assert_eq!(
+            select_publication(
+                &mut io,
+                &["version".into(), "file".into(), "--reports".into(), raw],
+                true
+            )?,
+            Some(json!(["saved", false, false]))
+        );
+        assert_eq!(
+            io.trace.calls,
+            ["roots", "baseline", "index", "head", "restore", "select"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_selection_roots_miss_and_index() -> Result<()> {
+        let args = ["version".into(), "file".into()];
+        let mut io = selection_probe();
+        io.lines.clear();
+        assert_eq!(
+            select_publication(&mut io, &args, true)
+                .unwrap_err()
+                .to_string(),
+            "missing requested compiler targets"
+        );
+        assert_eq!(io.trace.calls, ["roots"]);
+        let mut io = selection_probe();
+        io.prior = None;
+        assert_eq!(select_publication(&mut io, &args, true)?, None);
+        assert_eq!(io.trace.calls, ["roots", "baseline"]);
+        for (bytes, error) in [
+            (
+                b"[".as_slice(),
+                serde_json::from_slice::<Value>(b"[")
+                    .unwrap_err()
+                    .to_string(),
+            ),
+            (b"{}", "invalid source".into()),
+        ] {
+            let mut io = selection_probe();
+            io.data = bytes.to_vec();
+            assert_eq!(
+                select_publication(&mut io, &args, true)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(io.trace.calls, ["roots", "baseline", "index"]);
+        }
+        let mut io = selection_probe();
+        io.plan = Value::Null;
+        io.data = b"null".to_vec();
+        assert_eq!(
+            select_publication(&mut io, &args, false)?,
+            Some(json!([null, false, false]))
+        );
+        assert_eq!(
+            io.trace.calls,
+            ["roots", "baseline", "index", "preview", "select"]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_selection_preview_restore_first_error() {
+        let args = ["version".into(), "file".into()];
+        let preview = ["roots", "baseline", "index", "preview", "select"];
+        let restore = ["roots", "baseline", "index", "head", "restore", "select"];
+        for (install, steps) in [(false, preview.as_slice()), (true, restore.as_slice())] {
+            for (i, &step) in steps.iter().enumerate() {
+                let mut io = selection_probe();
+                io.trace.fail = Some(step);
+                assert_eq!(
+                    select_publication(&mut io, &args, install)
+                        .unwrap_err()
+                        .to_string(),
+                    step
+                );
+                assert_eq!(io.trace.calls, &steps[..=i]);
+            }
+        }
+    }
+
+    #[test]
+    fn worker_archive_selection_seed_warning_and_fallback() -> Result<()> {
+        let args = ["version".into(), "file".into(), "--lake-seed".into()];
+        for (same, fail) in [(true, false), (false, false), (true, true)] {
+            let mut io = selection_probe();
+            io.prior = Some(json!(same));
+            if fail {
+                io.trace.fail = Some("seed");
+            }
+            assert_eq!(
+                select_publication(&mut io, &args, false)?,
+                Some(json!([null, true, same && !fail]))
+            );
+            let mut steps = vec!["roots", "baseline", "index", "preview", "seed"];
+            if fail {
+                steps.push("warn");
+            }
+            steps.push("select");
+            assert_eq!(io.trace.calls, steps);
+        }
+        Ok(())
     }
 
     impl RestoreRevision<Value> for UnitReceipts {
