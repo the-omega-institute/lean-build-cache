@@ -1527,5 +1527,207 @@ pub mod runtime {
             req["lanes"] = json!({"256":[]});
             assert_eq!(groups(&req), json!([["shards", [256]], ["units", ["a"]]]));
         }
+
+        // Schedule.take cases and the joined-tail projection from test-compiler-release-coordinator.py
+        // at 22368a348c494f2659568ee1ad264788e1609cbf. A dispatch reserves work.
+        // Only an explicit completion puts its keys in the next request's receipts.
+        fn key(i: usize) -> String {
+            format!("{i:064x}")
+        }
+
+        fn ids(indices: &[usize]) -> Vec<String> {
+            indices.iter().copied().map(key).collect()
+        }
+
+        fn example(deps: &[&[usize]], lanes: &[&[usize]]) -> Value {
+            let mut graph = json!({
+                "mode":"dispatch", "units":{}, "waiting":[], "received":[], "lanes":{},
+                "unit_size":1, "shard_size":1, "limit":1, "slots":null
+            });
+            for (i, parents) in deps.iter().enumerate() {
+                graph["units"][key(i)] = json!({"rank":parents.len(),"deps":ids(parents)});
+            }
+            graph["waiting"] = json!((0..deps.len()).map(key).collect::<Vec<_>>());
+            for (i, members) in lanes.iter().enumerate() {
+                graph["lanes"][i.to_string()] = json!(ids(members));
+            }
+            graph
+        }
+
+        fn take(graph: &mut Value, cap: usize, slots: Option<usize>) -> Value {
+            graph["unit_size"] = json!(cap);
+            graph["slots"] = json!(slots);
+            let mut wave = dispatch(graph.clone()).unwrap();
+            assert!(wave.len() <= 1);
+            let Some(group) = wave.pop() else {
+                return Value::Null;
+            };
+            let batch = group[1].as_array().unwrap();
+            assert!(!batch.is_empty());
+            if group[0] == "units" {
+                let waiting = graph["waiting"].as_array_mut().unwrap();
+                let before = waiting.len();
+                waiting.retain(|k| !batch.contains(k));
+                assert_eq!(before - waiting.len(), batch.len());
+            } else {
+                assert_eq!(group[0], "shards");
+                for lane in batch {
+                    assert!(
+                        graph["lanes"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove(&lane.to_string())
+                            .is_some()
+                    );
+                }
+            }
+            group
+        }
+
+        #[test]
+        fn receipts_release_only_ready_dependents_and_physical_shards() {
+            let mut graph = example(&[&[], &[0], &[], &[1, 2]], &[&[0], &[0, 1, 2, 3]]);
+            graph["waiting"] = json!(ids(&[1, 2, 3]));
+            graph["received"] = json!(ids(&[0]));
+            assert_eq!(take(&mut graph, 2, None), json!(["shards", [0]]));
+            assert_eq!(take(&mut graph, 2, Some(1)), json!(["units", ids(&[1, 2])]));
+            assert_eq!(take(&mut graph, 2, None), Value::Null);
+            graph["received"] = json!(ids(&[0, 1, 2]));
+            assert_eq!(take(&mut graph, 2, None), json!(["units", ids(&[3])]));
+            graph["received"] = json!(ids(&[0, 1, 2, 3]));
+            assert_eq!(take(&mut graph, 2, None), json!(["shards", [1]]));
+        }
+
+        #[test]
+        fn chains_share_setup_and_forks_release_work_to_other_runners() {
+            let mut graph = example(&[&[], &[0], &[1], &[2], &[2], &[3], &[4]], &[]);
+            assert_eq!(take(&mut graph, 8, None), json!(["units", ids(&[0, 1, 2])]));
+            assert_eq!(take(&mut graph, 8, None), Value::Null);
+            graph["received"] = json!(ids(&[0, 1, 2]));
+            assert_eq!(take(&mut graph, 2, None), json!(["units", ids(&[3, 5])]));
+            assert_eq!(take(&mut graph, 2, None), json!(["units", ids(&[4, 6])]));
+        }
+
+        #[test]
+        fn narrow_joined_tail_projection_stops_when_a_shard_can_start() {
+            let deps: &[&[usize]] = &[&[], &[0], &[0], &[1, 2], &[1], &[3, 4], &[4], &[5, 6]];
+            let mut graph = example(deps, &[&[3], &[7]]);
+            let mut done = Keys::new();
+            let mut submitted = Vec::new();
+            loop {
+                let group = take(&mut graph, 8, None);
+                if group.is_null() {
+                    break;
+                }
+                if group[0] == "units" {
+                    for k in group[1].as_array().unwrap() {
+                        let name = k.as_str().unwrap();
+                        for parent in graph["units"][name]["deps"].as_array().unwrap() {
+                            assert!(done.contains(parent.as_str().unwrap()));
+                        }
+                        assert!(done.insert(name.to_owned()));
+                    }
+                    graph["received"] = json!(done);
+                }
+                submitted.push(group);
+            }
+            assert_eq!(submitted[0], json!(["units", ids(&[0, 1, 2, 3])]));
+            assert_eq!(submitted[1], json!(["shards", [0]]));
+            assert_eq!(submitted.last().unwrap(), &json!(["shards", [1]]));
+            assert_eq!(done, (0..8).map(key).collect::<Keys>());
+        }
+
+        #[test]
+        fn serial_prefix_larger_plan_preserves_batch_cap_and_shard_boundary() {
+            let mut deps: Vec<&[usize]> = vec![&[], &[0], &[0], &[1, 2], &[3], &[3], &[4, 5]];
+            deps.extend([&[6][..]; 10]);
+            for cap in [5, 8] {
+                let mut graph = example(&deps, if cap == 5 { &[] } else { &[&[3]] });
+                assert_eq!(
+                    take(&mut graph, cap, None),
+                    json!(["units", ids(&[0, 1, 2, 3])])
+                );
+                graph["received"] = json!(ids(&[0, 1, 2, 3]));
+                if cap == 8 {
+                    assert_eq!(take(&mut graph, cap, None), json!(["shards", [0]]));
+                }
+                assert_eq!(
+                    take(&mut graph, cap, None),
+                    json!(["units", ids(&[4, 5, 6])])
+                );
+            }
+        }
+
+        #[test]
+        fn narrow_tail_waits_for_active_units_and_keeps_parallel_batches() {
+            let mut deps: Vec<&[usize]> = vec![&[], &[0], &[0], &[1, 2]];
+            deps.extend([&[3][..]; 6]);
+            let next = [4, 5, 6, 7, 8, 9];
+            deps.extend(next.chunks(1));
+            deps.push(&[]);
+            let mut busy = example(&deps, &[]);
+            assert_eq!(
+                busy["waiting"].as_array_mut().unwrap().pop(),
+                Some(json!(key(16)))
+            );
+            assert_eq!(take(&mut busy, 16, None), json!(["units", ids(&[0])]));
+            let mut graph = example(&deps[..16], &[]);
+            assert_eq!(
+                take(&mut graph, 16, None),
+                json!(["units", ids(&[0, 1, 2, 3])])
+            );
+            graph["received"] = json!(ids(&[0, 1, 2, 3]));
+            let mut rest = Keys::new();
+            for _ in 0..2 {
+                let group = take(&mut graph, 16, None);
+                assert_eq!(group[0], "units");
+                for k in group[1].as_array().unwrap() {
+                    assert!(rest.insert(k.as_str().unwrap().to_owned()));
+                }
+            }
+            assert_eq!(rest, (4..16).map(key).collect::<Keys>());
+        }
+
+        #[test]
+        fn wide_batches_share_setup_across_more_than_64_children() {
+            let mut graph = example(&[&[][..]; 600], &[]);
+            let mut taken = Keys::new();
+            for n in 0..75 {
+                let group = take(&mut graph, 8, Some(500 - n));
+                assert_eq!(group[0], "units");
+                let batch = group[1].as_array().unwrap();
+                assert_eq!(batch.len(), 8);
+                for k in batch {
+                    assert!(taken.insert(k.as_str().unwrap().to_owned()));
+                }
+            }
+            assert_eq!(taken, (0..600).map(key).collect::<Keys>());
+            assert_eq!(take(&mut graph, 8, Some(425)), Value::Null);
+        }
+
+        fn blocked(roots: usize, children: usize) -> Value {
+            let parents: Vec<_> = (0..children).map(|i| i % roots).collect();
+            let mut deps: Vec<&[usize]> = vec![&[]; roots];
+            deps.extend(parents.chunks(1));
+            example(&deps, &[])
+        }
+
+        #[test]
+        fn many_waiting_successors_do_not_force_single_unit_runners() {
+            let mut graph = blocked(12, 120);
+            for first in [0, 4, 8] {
+                let expected: Vec<_> = (first..first + 4).map(key).collect();
+                assert_eq!(take(&mut graph, 8, Some(500)), json!(["units", expected]));
+            }
+            assert_eq!(take(&mut graph, 8, None), Value::Null);
+        }
+        #[test]
+        fn three_unit_batches_fill_before_dispatch_without_waiting_for_blocked_work() {
+            let mut graph = blocked(8, 32);
+            for batch in [&[0, 1, 2][..], &[3, 4, 5], &[6, 7]] {
+                assert_eq!(take(&mut graph, 3, None), json!(["units", ids(batch)]));
+            }
+            assert_eq!(take(&mut graph, 3, None), Value::Null);
+        }
     }
 }
