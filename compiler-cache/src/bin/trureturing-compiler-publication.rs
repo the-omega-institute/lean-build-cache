@@ -916,7 +916,7 @@ spec fn checkout_result<I: CheckoutReader>(
     start: I, end: I, version: &[u8], module: &[u8], source: &str, platform: Platform,
     out: CheckoutResult<Checkout, I::Error>,
 ) -> bool {
-    if !publication_policy::tag_matches(version@, source.spec_bytes(), false)
+    if !publication_policy::compiler_address(version@, source.spec_bytes())
         || !publication_policy::ordinary_name(module) {
         end == start && fallback(out, REQUIRES_SOURCE)
     } else {
@@ -1009,7 +1009,7 @@ fn initial_checkout<I: CheckoutReader>(
     source: &str,
     platform: Platform,
 ) -> CheckoutResult<Checkout, I::Error> {
-    if !publication_policy::addressed_tag(version, source.as_bytes(), false)
+    if !publication_policy::compiler_tag(version, source.as_bytes())
         || !publication_policy::ordinary_module(module)
     {
         return unsupported(REQUIRES_SOURCE);
@@ -1102,7 +1102,7 @@ impl CheckoutReader for Admission<'_> {
 }
 
 #[cfg(not(verus_keep_ghost))]
-// verus-boundary e752c8b19d70eeaca563984d8479ebdefb913fd72b4377da4039f9dcf1a7697c Pass the original OS module bytes and stripped version suffix to initial_checkout, which checks the full tag and source.
+// verus-boundary bb016408661ae103e8bab186edefe1ce3776b249a02e7111848979e20fa2a930 Read the compiler source field and workspace setting before handing the full address to initial_checkout.
 fn checkout(
     root: &Path,
     version: &str,
@@ -1110,7 +1110,10 @@ fn checkout(
     admission: &Path,
     platform: Platform,
 ) -> Result<Checkout> {
-    let source = version.strip_prefix("lean-modules-").unwrap_or_default();
+    let source = version.get(13..53).unwrap_or_default();
+    if policy::compiler_tag(version.as_bytes(), source.as_bytes()) {
+        policy::check_compiler_workspace_address(version)?;
+    }
     initial_checkout(
         &mut Admission {
             program: admission,
@@ -1292,7 +1295,7 @@ spec fn identified<V>(request: &ReleaseRequest<V>) -> bool {
     let source = vstd::utf8::encode_utf8(request.source@);
     let release = request.release;
     let reference = request.reference;
-    &&& policy::tag_matches(version, source, request.kind is Report)
+    &&& policy::publication_address(version, source, request.kind is Report)
     &&& vstd::utf8::encode_utf8(release.tag_name@) == version
     &&& !release.draft && !release.prerelease
     &&& vstd::utf8::encode_utf8(reference.name@) == "refs/tags/".spec_bytes() + version
@@ -1405,7 +1408,7 @@ fn release<V: PublishedAsset>(request: ReleaseRequest<V>) -> ReleaseResult<V, As
         vstd::string::is_ascii_spec_bytes("verified-report-index");
         vstd::string::is_ascii_spec_bytes("verified-compiler-index");
     }
-    if !policy::addressed_tag(version, source, report)
+    if !policy::publication_tag(version, source, report)
         || !policy::release_matches(
             version,
             source,
@@ -1720,7 +1723,7 @@ spec fn compiler_result<V: CompilerRow>(q: &CompilerRequest<V>, index: &Index<V>
     let version = vstd::utf8::encode_utf8(q.version@);
     match revision_of(q.checkout.environment.1@) {
         None => out == Err(rejection::<V>(INVALID_REVISION)),
-        Some(rev) => if !policy::tag_matches(version, source, false)
+        Some(rev) => if !policy::compiler_address(version, source)
             || !matches_header(&index.header, source, version, rev)
             || !matches_header(&plan.header, source, version, rev) {
             out == Err(rejection::<V>(WRONG_IDENTITY))
@@ -1895,7 +1898,7 @@ fn compiler<V: CompilerRow>(
     let Some(mathlib) = partition_revision(&checkout.environment.1) else {
         return Err(refused(V::problem(INVALID_REVISION)));
     };
-    if !policy::addressed_tag(version, source, false)
+    if !policy::compiler_tag(version, source)
         || !policy::compiler_headers(
             &index.header.facts(),
             &plan.header.facts(),
@@ -3512,6 +3515,11 @@ mod tests {
         assert_eq!(rows["分片"], other);
         assert_eq!(rows["index.json"], index);
         assert_eq!(rows["compiler-plan-v2.json"], plan);
+        let mut named = published("compiler", json!([index, plan]));
+        named.version.push_str("-workspace-comparison");
+        named.release.tag_name = named.version.clone();
+        named.reference.name = format!("refs/tags/{}", named.version);
+        assert_eq!(release(named).ok().unwrap()["compiler-plan-v2.json"], plan);
         let rows = release(published("report", json!([report]))).ok().unwrap();
         assert_eq!(rows["index.json"], report);
     }

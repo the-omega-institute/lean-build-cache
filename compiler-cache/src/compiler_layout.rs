@@ -832,6 +832,7 @@ fn receipts<V: Allocation + for<'a> CatalogIter<'a>, I: Splits<V>>(
 
 struct Source<V> {
     source: String,
+    workspace: Option<String>,
     mathlib: String,
     mathlib_version: String,
     capacity: u64,
@@ -994,6 +995,8 @@ pub mod runtime {
     #[serde(deny_unknown_fields)]
     struct Request {
         source: String,
+        #[serde(default)]
+        workspace: Option<String>,
         mathlib: String,
         mathlib_version: String,
         capacity: u64,
@@ -1098,11 +1101,11 @@ pub mod runtime {
     }
 
     impl Planner<Value> for Published {
-        // verus-boundary ed7f25050f18d0c9f4cf7c4bce3dfb85d799160b5628781d1c3587cbe632e737 Encode the compiler request with serde_json and forward the existing publication input lookup and its errors.
+        // verus-boundary 4870acfcac892929070970919e746b2bec94e92fa18b659076ea25593740746f Encode the compiler request with serde_json and forward the existing publication input lookup and its errors.
         fn read(&mut self, source: &Source<Value>, targets: &Rows) -> Result<Value> {
             publication_inputs(json!({"kind":"compiler","source":source.source,"mathlib":source.mathlib,
                 "mathlib_version":source.mathlib_version,"capacity":source.capacity,"targets":targets,
-                "base":source.base,"legacy":source.legacy}))
+                "base":source.base,"legacy":source.legacy,"workspace":source.workspace}))
         }
 
         // verus-boundary cdd7352730088fbe149c52084fd68b03946fa1b56d3fb7ec3496c1c070c40bdc Encode the one-worker compiler grouping request with the recovered capacity and legacy rows and forward the allocator result.
@@ -1127,13 +1130,13 @@ pub mod runtime {
             json!({"plan":plan,"finished":true,"resumed":false,"base":base})
         }
 
-        // verus-boundary 20c728b8a48481dfc7c9bae88cb804a0a86381a7deeb864b80779fb7896b44d2 Serialize the lean-module-shards-v1 plan with the source tag and the exact assigned targets, groups and source-only flag.
+        // verus-boundary 02060eded7e533681b3de115bf1e2e67369cdf3cc47df7503aaa11057ec5a4ae Serialize the lean-module-shards-v1 plan with its computed publication address and exact assigned targets.
         fn assemble(
             source: &Source<Value>, targets: &Rows, capacity: &Value, shards: &Value,
             version: &Value, source_only: bool,
         ) -> Value {
             json!({"schema":"lean-module-shards-v1","kind":"compiler","source":source.source,
-                "version":format!("lean-modules-{}",source.source),"mathlib":source.mathlib,
+                "version":crate::publication_policy::compiler_version(&source.source,source.workspace.as_deref()),"mathlib":source.mathlib,
                 "mathlib_version":source.mathlib_version,"capacity":capacity,"targets":targets,
                 "shards":shards,"base_version":version,"source_only":source_only})
         }
@@ -1149,10 +1152,10 @@ pub mod runtime {
         }
     }
 
-    // verus-boundary 20592b2186ff1ab8f18394269e5175b29bdc356f7293f6f6104db1cda4394587 Unpack the native serde request fields and connect the verified recovery function to the Release reader.
+    // verus-boundary 27a64f504b91eb4e60b80e583f0f928f8cc839a2b67ef42fb85a81698b1bf445 Unpack the native serde request fields and connect the verified recovery function to the Release reader.
     fn decode(req: Request) -> Result<Value> {
-        let Request { source, mathlib, mathlib_version, capacity, targets, base, legacy } = req;
-        let origin = Source { source, mathlib, mathlib_version, capacity, base, legacy };
+        let Request { source, workspace, mathlib, mathlib_version, capacity, targets, base, legacy } = req;
+        let origin = Source { source, workspace, mathlib, mathlib_version, capacity, base, legacy };
         super::recover(&origin, targets, &mut Published)
     }
 
@@ -1418,7 +1421,7 @@ pub mod runtime {
     fn origin() -> Source<Value> {
         Source {
             source: "test".into(), mathlib: "m".into(), mathlib_version: "v".into(),
-            capacity: 99, base: json!("request"), legacy: json!("old"),
+            workspace: None, capacity: 99, base: json!("request"), legacy: json!("old"),
         }
     }
 

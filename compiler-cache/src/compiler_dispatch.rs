@@ -986,12 +986,12 @@ pub(crate) mod runtime {
         }
     }
 
-    // verus-boundary b293469b7308109388e00701448e6c187592c9087a8d05919cbdd5bda5f0879c Read the serde fields and compare the wire tag with the formatted tag. The verified release predicate decides acceptance.
+    // verus-boundary 27761cc20e0e2d5165fbcbcc7cf08b74c1cd2d183bb397df1290d0bb3f9b4ffa Read the serde fields and compare the wire tag with the selected workspace address before verified release admission.
     fn check(data: Value) -> Result<Value> {
         let source = data["source"].as_str().ok_or("missing compiler source")?;
         if !release(
             data["kind"] == "compiler",
-            data["version"] == format!("lean-modules-{source}"),
+            data["version"] == crate::publication_policy::configured_compiler_version(source)?,
             source.as_bytes(),
         ) {
             return Err("invalid pinned compiler release".into());

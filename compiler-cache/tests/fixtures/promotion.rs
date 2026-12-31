@@ -167,6 +167,9 @@ pub fn promote_verified_indexes_without_live_writes() {
         ("retry", "compiler", "", true),
         ("repair", "compiler", "label\n", true),
         ("recover", "compiler", "delete\nupload\nlabel\n", true),
+        ("left-workspace", "compiler", "upload\nlabel\n", true),
+        ("right-workspace", "compiler", "upload\nlabel\n", true),
+        ("wrong-workspace", "compiler", "", false),
         // Existing finalizer cases from #18, now running through the original
         // Release transport and action, with no network access.
         ("lost-upload", "compiler", "upload\nlabel\n", true),
@@ -212,7 +215,14 @@ pub fn promote_verified_indexes_without_live_writes() {
         let dir = fixture(case);
         let report = kind == "report";
         let audit = case == "audit" || case.starts_with("published");
-        let version = if report {
+        let workspace = match case {
+            "left-workspace" | "wrong-workspace" => Some("left"),
+            "right-workspace" => Some("right"),
+            _ => None,
+        };
+        let version = if let Some(workspace) = workspace {
+            format!("{tag}-workspace-{workspace}")
+        } else if report {
             format!("{tag}-report")
         } else {
             tag.clone()
@@ -360,6 +370,9 @@ pub fn promote_verified_indexes_without_live_writes() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_trureturing-compiler-publication"));
         let summary = dir.0.join("summary");
         cmd.env_clear();
+        if let Some(workspace) = workspace {
+            cmd.env("LEAN_COMPILER_WORKSPACE", if case == "wrong-workspace" { "right" } else { workspace });
+        }
         if action {
             cmd.arg("module-promote")
                 .env("INPUT_KIND", kind)

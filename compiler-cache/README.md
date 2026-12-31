@@ -3,7 +3,7 @@
 ## Staging and restoring Lake artifact facets
 
 From a trusted Lake 4.35 workspace with resolved dependencies, use the local
-artifact cache to transfer compiled object, library and executable facets.
+artifact cache to transfer compiled Lean module, object, library and executable facets.
 Supply one Lake package and explicit target facets in the same order on the
 writer and reader. For example, a package with the module and library `Facet`
 and the executable `probe` can run:
@@ -14,6 +14,9 @@ trureturing-compiler-publication compiler-artifact-facets stage facet_fixture \
 trureturing-compiler-publication compiler-artifact-facets restore facet_fixture \
     /private/reader-cache /private/facet-stage +Facet:o Facet:static Facet:shared probe:exe
 ```
+
+Use the explicit module selector `+Facet:olean` to stage or restore a Lean
+module with the same selected configuration and freshness checks.
 
 Use a clean workspace for the reader verification and a new scratch directory
 for each invocation. The writer also requires a new staging directory. The
