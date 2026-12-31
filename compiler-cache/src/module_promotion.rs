@@ -18211,6 +18211,525 @@ where
     install_report_batches(host, head, index, checkout, mixed, runtime, groups, &candidates, installed)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn requested_compiler_names(
+    names:Seq<&str>,seeds:Set<PathText>,members:Seq<PathText>,local:Set<PathText>,
+)->(Seq<PathText>,Set<PathText>) decreases names.len(){
+    if names.len()==0{(members,local)}
+    else{
+        let name=names[0]@;
+        requested_compiler_names(names.drop_first(),seeds,members.push(name),
+            if seeds.contains(name){local.insert(name)}else{local})
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ensures
+    final(members).deep_view()==old(members).deep_view().push(name@),
+))]
+fn append_compiler_member(members: &mut Vec<String>, name: &str) {
+    members.push(name.to_owned());
+    #[cfg(verus_keep_ghost)]
+    proof! { vstd::assert_seqs_equal!(members.deep_view(), old(members).deep_view().push(name@)); }
+}
+
+// Members retain request order and duplicates. Only requested seeds enter the set.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (r.0.deep_view(),r.1.deep_view())==requested_compiler_names(names@,seeds.outputs(),Seq::empty(),Set::empty()),
+))]
+fn compiler_archive_members<V: RestoreJson, P: OutputPaths>(
+    names: &[&str], seeds: &P,
+) -> (Vec<String>, MemberNames) {
+    let mut members = Vec::<String>::new();
+    let mut local = MemberNames::new();
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::assert_seqs_equal!(members.deep_view(), Seq::<PathText>::empty());
+        vstd::assert_sets_equal!(local.deep_view(), Set::<PathText>::empty());
+    }
+    let mut left = names;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant requested_compiler_names(names@,seeds.outputs(),Seq::empty(),Set::empty())==
+            requested_compiler_names(left@,seeds.outputs(),members.deep_view(),local.deep_view()),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        let name = left[0];
+        append_compiler_member(&mut members, name);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            reveal_with_fuel(requested_compiler_names, 2);
+        }
+        if seeds.has_output(name) {
+            V::remember(&mut local, name.to_owned());
+        }
+        left = &left[1..];
+    }
+    (members, local)
+}
+
+struct InstalledCompiler {
+    restored: MemberNames,
+    seeded: MemberNames,
+    conflicts: MemberNames,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PublishedCompilerRow:RestoreFields{
+    fn decode_conflicts(&self)->(r:RestoreResult<Self,Vec<String>>) ensures r==self.names();
+}
+type CompilerSets = (Set<PathText>,Set<PathText>,Set<String>);
+spec fn compiler_sets(applied:&InstalledCompiler)->CompilerSets{
+    (applied.restored.deep_view(),applied.seeded.deep_view(),applied.conflicts@)
+}
+spec fn compiler_keys_by_seed<V>(rows:ManifestRows<V>,seeds:Set<PathText>,before:CompilerSets)
+    ->CompilerSets decreases rows.len(){
+    if rows.len()==0{before}
+    else{
+        let name=rows[0].0@;
+        let (restored,seeded,conflicts)=before;
+        let after=if seeds.contains(name){(restored,seeded.insert(name),conflicts)}
+            else{(restored.insert(name),seeded,conflicts)};
+        compiler_keys_by_seed(rows.drop_first(),seeds,after)
+    }
+}
+spec fn compiler_changes<'a,V:PublishedCompilerRow+Selection<'a>>(
+    result:&'a V,seeds:Set<PathText>,before:CompilerSets,
+)->(CompilerSets,RestoreResult<V,()>){
+    match result.at("conflicts"@).names(){
+        Err(e)=>(before,Err(e)),
+        Ok(names)=>{
+            let next=(before.0,before.1,before.2.union(names@.to_set()));
+            match result.at("restored"@).selected_rows(){
+                None=>(next,Err(V::diagnostic("missing installed compiler members"@))),
+                Some(rows)=>(compiler_keys_by_seed(rows,seeds,next),Ok(())),
+            }
+        }
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PublishedCompilerRow: RestoreFields {
+    fn decode_conflicts(&self) -> RestoreResult<Self, Vec<String>>;
+}
+
+// A restored key is classified against all requested seeds, even if it was
+// absent from this shard's request. The conflicts array is decoded first.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (compiler_sets(final(applied)),r)==compiler_changes(result,seeds.outputs(),compiler_sets(old(applied))),
+))]
+fn collect_compiler_members<'a, V: PublishedCompilerRow + Selection<'a>, P: OutputPaths>(
+    result: &'a V, seeds: &P, applied: &mut InstalledCompiler,
+) -> RestoreResult<V, ()> {
+    V::extend(&mut applied.conflicts, result.get_field("conflicts").decode_conflicts()?);
+    let Some(mut rows) = result.get_field("restored").selected_entries() else {
+        return Err(V::problem("missing installed compiler members"));
+    };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant compiler_changes(result,seeds.outputs(),compiler_sets(old(applied)))==
+            (compiler_keys_by_seed(V::unread(&rows),seeds.outputs(),compiler_sets(applied)),Ok(())),
+        decreases V::unread(&rows).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(compiler_keys_by_seed,2); }
+        let Some((name, _)) = V::next_selected(&mut rows) else { return Ok(()) };
+        if seeds.has_output(name.as_str()) {
+            V::remember(&mut applied.seeded, name.clone());
+        } else {
+            V::remember(&mut applied.restored, name.clone());
+        }
+    }
+}
+type CompilerBatch<'a> = (&'a str, &'a Vec<&'a str>);
+type CompilerBatches<'a> = std::collections::btree_map::Iter<'a, &'a str, Vec<&'a str>>;
+
+struct CompilerInputs<V> {
+    targets: V,
+    owners: V,
+    rows: V,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait CompilerGroups:Expansion{
+    spec fn by_owner<'a>(groups:Grouped)->Seq<CompilerBatch<'a>>;
+    spec fn unvisited<'a>(it:&CompilerBatches<'a>)->Seq<CompilerBatch<'a>>;
+    fn compiler_groups<'a>(groups:&'a ReportGroups<'a>)->(it:CompilerBatches<'a>)
+        ensures Self::unvisited(&it)==Self::by_owner(groups.deep_view()),
+            groups.deep_view().dom()==Self::unvisited(&it).map_values(|item:CompilerBatch|item.0@).to_set(),
+            forall|i:int| 0<=i<Self::unvisited(&it).len() ==>
+                groups.deep_view()[Self::unvisited(&it)[i].0@]==(#[trigger] Self::unvisited(&it)[i]).1.deep_view(),
+            forall|i:int,j:int| 0<=i<j<Self::unvisited(&it).len() ==>
+                (#[trigger] Self::unvisited(&it)[i]).0@!=(#[trigger] Self::unvisited(&it)[j]).0@ &&
+                crate::compiler_keys::runtime::before(Self::unvisited(&it)[i].0@,Self::unvisited(&it)[j].0@);
+    fn next_compiler_group<'a>(it:&mut CompilerBatches<'a>)->(r:Option<CompilerBatch<'a>>)
+        ensures match r{
+            None=>Self::unvisited(old(it)).len()==0,
+            Some(item)=>Self::unvisited(old(it)).len()>0 && item==Self::unvisited(old(it))[0] &&
+                Self::unvisited(final(it))==Self::unvisited(old(it)).drop_first(),
+        };
+}
+spec fn compiler_targets<V:Expansion>(
+    checkout:&V,group:PathText,names:Seq<&str>,targets:V,owners:V,
+)->(V,V) decreases names.len(){
+    if names.len()==0{(targets,owners)}
+    else{
+        let name=names[0]@;
+        compiler_targets(checkout,group,names.drop_first(),
+            targets.set_json(name,*checkout.at("targets"@).at(name)),
+            owners.set_json(name,V::string_value(group)))
+    }
+}
+spec fn compiler_input_rows<V:Expansion>(
+    index:&V,checkout:&V,items:Seq<CompilerBatch>,prior:CompilerInputs<V>,
+)->CompilerInputs<V> decreases items.len(){
+    if items.len()==0{prior}
+    else{
+        let (group,names)=items[0];
+        let rows=prior.rows.set_json(group@,*index.at("shards"@).at(group@));
+        let (targets,owners)=compiler_targets(checkout,group@,names@,prior.targets,prior.owners);
+        compiler_input_rows(index,checkout,items.drop_first(),CompilerInputs{targets,owners,rows})
+    }
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait CompilerGroups: Expansion {
+    fn compiler_groups<'a>(groups: &'a ReportGroups<'a>) -> CompilerBatches<'a>;
+    fn next_compiler_group<'a>(it: &mut CompilerBatches<'a>) -> Option<CompilerBatch<'a>>;
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ensures
+    (*final(targets),*final(owners))==compiler_targets(checkout,group@,names@,*old(targets),*old(owners)),
+))]
+fn copy_compiler_targets<V: Expansion>(
+    checkout: &V, group: &str, names: &[&str], targets: &mut V, owners: &mut V,
+) {
+    let mut left = names;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant compiler_targets(checkout,group@,names@,*old(targets),*old(owners))
+            ==compiler_targets(checkout,group@,left@,*targets,*owners),
+        decreases left.len(),
+    ))]
+    while !left.is_empty() {
+        let name = left[0];
+        *targets.edit(name) = checkout.get_field("targets").get_field(name).copy_row();
+        *owners.edit(name) = V::json_name(group);
+        left = &left[1..];
+    }
+}
+
+// Copy every selected row, even for an empty group. Equal target names keep
+// the last owner visited in the native shard order.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    r==compiler_input_rows(index,checkout,V::by_owner(groups.deep_view()),
+        CompilerInputs{targets:I::empty_rows(),owners:I::empty_rows(),rows:I::empty_rows()}),
+))]
+fn published_compiler_inputs<'a, V: CompilerGroups, I: ReceiptSource<V>>(
+    index: &V, checkout: &V, groups: &'a ReportGroups<'a>,
+) -> CompilerInputs<V> {
+    let mut out = CompilerInputs { targets: I::empty(), owners: I::empty(), rows: I::empty() };
+    let mut it = V::compiler_groups(groups);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant compiler_input_rows(index,checkout,V::by_owner(groups.deep_view()),
+            CompilerInputs{targets:I::empty_rows(),owners:I::empty_rows(),rows:I::empty_rows()})
+            ==compiler_input_rows(index,checkout,V::unvisited(&it),out),
+        decreases V::unvisited(&it).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! {reveal_with_fuel(compiler_input_rows,2);}
+        let Some((group, names)) = V::next_compiler_group(&mut it) else { return out };
+        *out.rows.edit(group) = index.get_field("shards").get_field(group).copy_row();
+        copy_compiler_targets(checkout, group, names, &mut out.targets, &mut out.owners);
+    }
+}
+#[cfg(verus_keep_ghost)]
+verus! {
+trait PublishedCompilerIo<V:ManifestValue>:ReceiptSource<V>{
+    type Lake;
+    type Build;
+    type Scratch;
+    type Archive;
+    spec fn located(self)->(Self,RestoreResult<V,Self::Lake>);
+    spec fn exists(self,lake:&Self::Lake)->(Self,RestoreResult<V,bool>);
+    spec fn created(self,lake:&Self::Lake)->(Self,RestoreResult<V,()>);
+    spec fn directory(self,lake:&Self::Lake)->(Self,RestoreResult<V,bool>);
+    spec fn destination(lake:&Self::Lake,part:PathText)->Self::Build;
+    spec fn captured(self,targets:V,modules:&V,kind:PathText,coherent:bool)->(Self,RestoreResult<V,V>);
+    spec fn private_dir(self,lake:&Self::Lake,label:PathText)->(Self,RestoreResult<V,Self::Scratch>);
+    spec fn space(self,temp:&Self::Scratch,size:u64)->(Self,RestoreResult<V,()>);
+    spec fn payload(self,row:&V,temp:&Self::Scratch)->(Self,RestoreResult<V,Option<Self::Archive>>);
+    spec fn archive_result(self,plan:&ResolvedArchive<V>,key:PathText,file:&Self::Archive,
+        members:Seq<PathText>,seeds:Set<PathText>,candidates:bool,verify:bool,build:&Self::Build,restore:bool)
+        ->(Self,RestoreResult<V,V>);
+    spec fn summary(version:&V,sets:CompilerSets)->V;
+
+    fn lake_root(&mut self)->(r:RestoreResult<V,Self::Lake>) ensures (*final(self),r)==old(self).located();
+    fn lake_exists(&mut self,lake:&Self::Lake)->(r:RestoreResult<V,bool>) ensures (*final(self),r)==old(self).exists(lake);
+    fn create_lake(&mut self,lake:&Self::Lake)->(r:RestoreResult<V,()>) ensures (*final(self),r)==old(self).created(lake);
+    fn lake_directory(&mut self,lake:&Self::Lake)->(r:RestoreResult<V,bool>) ensures (*final(self),r)==old(self).directory(lake);
+    fn build_path(lake:&Self::Lake,part:&str)->(r:Self::Build) ensures r==Self::destination(lake,part@);
+    fn capture_compiler(&mut self,targets:V,modules:&V,kind:&str,coherent:bool)->(r:RestoreResult<V,V>)
+        ensures (*final(self),r)==old(self).captured(targets,modules,kind@,coherent);
+    fn seed_keys<'a>(names:&[&'a String])->(s:BuildRoots<'a>) where BuildRoots<'a>:OutputPaths
+        ensures s.outputs()==names@.map_values(|n:&String|n@).to_set();
+    fn compiler_temp(&mut self,lake:&Self::Lake,label:&str)->(r:RestoreResult<V,Self::Scratch>)
+        ensures (*final(self),r)==old(self).private_dir(lake,label@);
+    fn reserve_compiler(&mut self,temp:&Self::Scratch,size:u64)->(r:RestoreResult<V,()>)
+        ensures (*final(self),r)==old(self).space(temp,size);
+    fn compiler_file(&mut self,row:&V,temp:&Self::Scratch)->(r:RestoreResult<V,Option<Self::Archive>>)
+        ensures (*final(self),r)==old(self).payload(row,temp);
+    fn read_compiler(&mut self,plan:&ResolvedArchive<V>,key:&str,file:&Self::Archive,
+        members:Vec<String>,seeds:MemberNames,candidates:bool,verify:bool,build:&Self::Build,restore:bool)
+        ->(r:RestoreResult<V,V>) ensures (*final(self),r)==old(self).archive_result(
+            plan,key@,file,members.deep_view(),seeds.deep_view(),candidates,verify,build,restore);
+    fn finish_compiler(version:&V,sets:InstalledCompiler)->(out:V)
+        ensures out==Self::summary(version,compiler_sets(&sets));
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait PublishedCompilerIo<V: ManifestValue>: ReceiptSource<V> {
+    type Lake;
+    type Build;
+    type Scratch;
+    type Archive;
+    fn lake_root(&mut self) -> RestoreResult<V, Self::Lake>;
+    fn lake_exists(&mut self, lake: &Self::Lake) -> RestoreResult<V, bool>;
+    fn create_lake(&mut self, lake: &Self::Lake) -> RestoreResult<V, ()>;
+    fn lake_directory(&mut self, lake: &Self::Lake) -> RestoreResult<V, bool>;
+    fn build_path(lake: &Self::Lake, part: &str) -> Self::Build;
+    fn capture_compiler(&mut self, targets: V, modules: &V, kind: &str, coherent: bool) -> RestoreResult<V, V>;
+    fn seed_keys<'a>(names: &[&'a String]) -> BuildRoots<'a>;
+    fn compiler_temp(&mut self, lake: &Self::Lake, label: &str) -> RestoreResult<V, Self::Scratch>;
+    fn reserve_compiler(&mut self, temp: &Self::Scratch, size: u64) -> RestoreResult<V, ()>;
+    fn compiler_file(&mut self, row: &V, temp: &Self::Scratch) -> RestoreResult<V, Option<Self::Archive>>;
+    fn read_compiler(
+        &mut self, plan: &ResolvedArchive<V>, key: &str, file: &Self::Archive, members: Vec<String>,
+        seeds: MemberNames, candidates: bool, verify: bool, build: &Self::Build, restore: bool,
+    ) -> RestoreResult<V, V>;
+    fn finish_compiler(version: &V, sets: InstalledCompiler) -> V;
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn published_lake<V:ManifestValue,I:PublishedCompilerIo<V>>(io:I)->(I,RestoreResult<V,I::Lake>){
+    match io.located(){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(lake))=>match a.exists(&lake){
+            (b,Err(e))=>(b,Err(e)),
+            (b,Ok(exists))=>match if exists{(b,Ok(()))}else{b.created(&lake)}{
+                (c,Err(e))=>(c,Err(e)),
+                (c,Ok(()))=>match c.directory(&lake){
+                    (d,Err(e))=>(d,Err(e)),
+                    (d,Ok(false))=>(d,Err(V::diagnostic("unsafe Lake directory"@))),
+                    (d,Ok(true))=>(d,Ok(lake)),
+                }
+            }
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==published_lake::<V,I>(*old(io)),
+))]
+fn prepare_compiler_lake<V: ManifestValue, I: PublishedCompilerIo<V>>(io: &mut I) -> RestoreResult<V, I::Lake> {
+    let lake = io.lake_root()?;
+    if !io.lake_exists(&lake)? {
+        io.create_lake(&lake)?;
+    }
+    if !io.lake_directory(&lake)? {
+        return Err(V::problem("unsafe Lake directory"));
+    }
+    Ok(lake)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+type CompilerGroupResult<V,I>=(I,CompilerSets,RestoreResult<V,()>);
+spec fn published_payload<V:PublishedCompilerRow+ManifestValue,I:PublishedCompilerIo<V>>(
+    io:I,lake:&I::Lake,row:&V,
+)->(I,RestoreResult<V,(I::Scratch,I::Archive)>){
+    match io.private_dir(lake,"published-compiler"@){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(temp))=>match row.byte_count(){
+            None=>(a,Err(V::diagnostic("missing published size"@))),
+            Some(size)=>match a.space(&temp,size){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(()))=>match b.payload(row,&temp){
+                    (c,Err(e))=>(c,Err(e)),
+                    (c,Ok(None))=>(c,Err(V::diagnostic("missing published compiler archive"@))),
+                    (c,Ok(Some(path)))=>(c,Ok((temp,path))),
+                }
+            }
+        }
+    }
+}
+spec fn published_group<V:PublishedCompilerRow+ManifestValue+for<'b> Selection<'b>,I:PublishedCompilerIo<V>>(
+    io:I,lake:&I::Lake,build:&I::Build,plan:&ResolvedArchive<V>,key:PathText,names:Seq<&str>,
+    seeds:Set<PathText>,before:CompilerSets,
+)->CompilerGroupResult<V,I>{
+    match published_payload(io,lake,plan.rows.at(key)){
+        (a,Err(e))=>(a,before,Err(e)),
+        (a,Ok((_,path)))=>{
+            let (members,local)=requested_compiler_names(names,seeds,Seq::empty(),Set::empty());
+            match a.archive_result(plan,key,&path,members,local,false,true,build,true){
+                (b,Err(e))=>(b,before,Err(e)),
+                (b,Ok(result))=>{
+                    let (changed,r)=compiler_changes(&result,seeds,before);
+                    (b,changed,r)
+                }
+            }
+        }
+    }
+}
+}
+
+// Scratch allocation precedes the size check. Zero still goes to check_space.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==published_payload(*old(io),lake,row),
+))]
+fn published_compiler_file<V: PublishedCompilerRow + ManifestValue, I: PublishedCompilerIo<V>>(
+    io: &mut I, lake: &I::Lake, row: &V,
+) -> RestoreResult<V, (I::Scratch, I::Archive)> {
+    let scratch = io.compiler_temp(lake, "published-compiler")?;
+    let Some(size) = row.archive_size() else { return Err(V::problem("missing published size")) };
+    io.reserve_compiler(&scratch, size)?;
+    let Some(file) = io.compiler_file(row, &scratch)? else {
+        return Err(V::problem("missing published compiler archive"));
+    };
+    Ok((scratch, file))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),compiler_sets(final(applied)),r)==published_group(
+        *old(io),lake,build,plan,key@,names@,seeds.outputs(),compiler_sets(old(applied))),
+))]
+fn restore_published_group<
+    V: PublishedCompilerRow + ManifestValue + for<'b> Selection<'b>, I: PublishedCompilerIo<V>, P: OutputPaths,
+>(
+    io: &mut I, lake: &I::Lake, build: &I::Build, plan: &ResolvedArchive<V>, key: &str,
+    names: &[&str], seeds: &P, applied: &mut InstalledCompiler,
+) -> RestoreResult<V, ()> {
+    let row = plan.rows.get_field(key);
+    let (_scratch, file) = published_compiler_file(io, lake, row)?;
+    let (members, local) = compiler_archive_members::<V, _>(names, seeds);
+    let result = io.read_compiler(plan, key, &file, members, local, false, true, build, true)?;
+    collect_compiler_members(&result, seeds, applied)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn published_groups<V:PublishedCompilerRow+ManifestValue+for<'b> Selection<'b>,I:PublishedCompilerIo<V>>(
+    io:I,lake:&I::Lake,build:&I::Build,plan:&ResolvedArchive<V>,left:Seq<CompilerBatch>,
+    seeds:Set<PathText>,before:CompilerSets,
+)->CompilerGroupResult<V,I> decreases left.len(){
+    if left.len()==0{(io,before,Ok(()))}
+    else{
+        let (key,names)=left[0];
+        match published_group(io,lake,build,plan,key@,names@,seeds,before){
+            (a,changed,Err(e))=>(a,changed,Err(e)),
+            (a,changed,Ok(()))=>published_groups(a,lake,build,plan,left.drop_first(),seeds,changed),
+        }
+    }
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),compiler_sets(final(applied)),r)==published_groups(
+        *old(io),lake,build,plan,V::by_owner(groups.deep_view()),seeds.outputs(),compiler_sets(old(applied))),
+))]
+fn restore_published_groups<'a,
+    V: CompilerGroups + PublishedCompilerRow + for<'b> Selection<'b>, I: PublishedCompilerIo<V>, P: OutputPaths,
+>(
+    io: &mut I, lake: &I::Lake, build: &I::Build, plan: &ResolvedArchive<V>, groups: &'a ReportGroups<'a>,
+    seeds: &P, applied: &mut InstalledCompiler,
+) -> RestoreResult<V, ()> {
+    let mut it = V::compiler_groups(groups);
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant published_groups(*old(io),lake,build,plan,V::by_owner(groups.deep_view()),seeds.outputs(),compiler_sets(old(applied)))
+            ==published_groups(*io,lake,build,plan,V::unvisited(&it),seeds.outputs(),compiler_sets(applied)),
+        decreases V::unvisited(&it).len(),
+    ))]
+    loop {
+        #[cfg(verus_keep_ghost)]
+        proof! { reveal_with_fuel(published_groups,2); }
+        let Some((group, names)) = V::next_compiler_group(&mut it) else { return Ok(()) };
+        restore_published_group(io, lake, build, plan, group, names, seeds, applied)?;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn compiler_installation<V:CompilerGroups+PublishedCompilerRow+for<'b> Selection<'b>,I:PublishedCompilerIo<V>>(
+    io:I,source:String,index:&V,checkout:&V,groups:Grouped,seeds:Set<PathText>,
+)->(I,RestoreResult<V,V>){
+    match published_lake::<V,I>(io){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(lake))=>{
+            let build=I::destination(&lake,"build"@);
+            let items=V::by_owner(groups);
+            let inputs=compiler_input_rows(index,checkout,items,
+                CompilerInputs{targets:I::empty_rows(),owners:I::empty_rows(),rows:I::empty_rows()});
+            match a.captured(inputs.targets,checkout.at("modules"@),"compiler"@,true){
+                (b,Err(e))=>(b,Err(e)),
+                (b,Ok(dag))=>{
+                    let plan=ResolvedArchive{source,rows:inputs.rows,owners:inputs.owners,dag,fallbacks:I::empty_rows()};
+                    match published_groups(b,&lake,&build,&plan,items,seeds,(Set::empty(),Set::empty(),Set::empty())){
+                        (c,_,Err(e))=>(c,Err(e)),
+                        (c,applied,Ok(()))=>match c.verified(source@){
+                            (d,Err(e))=>(d,Err(e)),
+                            (d,Ok(()))=>(d,Ok(I::summary(index.at("version"@),applied))),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+}
+
+// Even an empty request captures the compiler plan and verifies the checkout.
+#[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
+    (*final(io),r)==compiler_installation(*old(io),source,index,checkout,groups.deep_view(),
+        seeds@.map_values(|n:&String|n@).to_set()),
+))]
+fn install_compiler_groups<'a, 's,
+    V: CompilerGroups + PublishedCompilerRow + for<'b> Selection<'b>, I: PublishedCompilerIo<V>,
+>(
+    io: &mut I, source: String, index: &V, checkout: &V, groups: &'a ReportGroups<'a>, seeds: &[&'s String],
+) -> RestoreResult<V, V>
+where
+    BuildRoots<'s>: OutputPaths,
+{
+    let mut applied = InstalledCompiler {
+        restored: MemberNames::new(), seeded: MemberNames::new(), conflicts: MemberNames::new(),
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::assert_sets_equal!(applied.restored.deep_view(), Set::<PathText>::empty());
+        vstd::assert_sets_equal!(applied.seeded.deep_view(), Set::<PathText>::empty());
+        vstd::assert_sets_equal!(applied.conflicts@, Set::<String>::empty());
+    }
+    let lake = prepare_compiler_lake::<V, I>(io)?;
+    let build = I::build_path(&lake, "build");
+    let inputs = published_compiler_inputs::<V, I>(index, checkout, groups);
+    let dag = io.capture_compiler(inputs.targets, checkout.get_field("modules"), "compiler", true)?;
+    let plan = ResolvedArchive {
+        source, dag, owners: inputs.owners, rows: inputs.rows, fallbacks: I::empty(),
+    };
+    let requested = I::seed_keys(seeds);
+    restore_published_groups(io, &lake, &build, &plan, groups, &requested, &mut applied)?;
+    io.checkout(&plan.source)?;
+    Ok(I::finish_compiler(index.get_field("version"), applied))
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -23362,6 +23881,88 @@ pub mod runtime {
         );
     }
 
+    impl CompilerGroups for Value {
+        // verus-boundary 317fca6639ae51522d2b305b49f60df51d98f4df4cfc7fbbbab4b5de6ca1376a Borrow ordered shard entries from the native BTreeMap, retaining each member vector.
+        fn compiler_groups<'a>(groups: &'a ReportGroups<'a>) -> CompilerBatches<'a> {
+            groups.iter()
+        }
+        // verus-boundary abf02fd68249a7405e0cb39ee7ce0e0463e01cc159d8aef19cea01b5787ca33c Advance the native BTreeMap iterator once and return the borrowed group and members.
+        fn next_compiler_group<'a>(it: &mut CompilerBatches<'a>) -> Option<CompilerBatch<'a>> {
+            it.next().map(|(&group, names)| (group, names))
+        }
+    }
+
+    impl PublishedCompilerRow for Value {
+        // verus-boundary 7c9dfa6e2016100e77fb02acc5f804caff714baf33772702b3bbdb57da35cbc6 Deserialize the supplied JSON value into the original conflict vector, including native serde errors.
+        fn decode_conflicts(&self) -> Result<Vec<String>> {
+            Ok(serde_json::from_value(self.clone())?)
+        }
+    }
+
+    impl PublishedCompilerIo<Value> for UnitReceipts {
+        type Lake = PathBuf;
+        type Build = OsString;
+        type Scratch = Scratch;
+        type Archive = PathBuf;
+        // verus-boundary f5a752551951e7f40bc622d678ecb99e4f1da55cdcb61c3f6c4bd21a219eaef6 Read the current directory and append the original Lake directory component.
+        fn lake_root(&mut self) -> Result<PathBuf> {
+            Ok(env::current_dir()?.join(".lake"))
+        }
+        // verus-boundary 9463e0f821571d309af507e3f6923eb03a976a30b99067197d688d0773fd543a Return the native existence check, including its I/O error.
+        fn lake_exists(&mut self, lake: &PathBuf) -> Result<bool> {
+            Ok(lake.try_exists()?)
+        }
+        // verus-boundary 17dc5d76207face8b8264f1c4d89059ed057c216bd21198532e180d5c697e249 Create the requested Lake directory and forward the I/O result.
+        fn create_lake(&mut self, lake: &PathBuf) -> Result<()> {
+            Ok(fs::create_dir(lake)?)
+        }
+        // verus-boundary a14143a74d66cfaa07ff4bccd250c7332b90f590bcef6878ad6bc712dcab227e Observe the native directory classification without following symbolic links.
+        fn lake_directory(&mut self, lake: &PathBuf) -> Result<bool> {
+            Ok(fs::symlink_metadata(lake)?.is_dir())
+        }
+        // verus-boundary 9dd788cf2d063ca15a5ccf97ec337e831b5f56967d49170bebad42a19cef9279 Join the supplied build component and retain native path bytes.
+        fn build_path(lake: &PathBuf, part: &str) -> OsString {
+            lake.join(part).into_os_string()
+        }
+        // verus-boundary 2366fe1529f3eaba55c22d78b0ca08bb8fd83acfdd2b805040f268e2a3c27be0 Encode the supplied compiler targets and modules in the original worker schedule and forward capture.
+        fn capture_compiler(&mut self, targets: Value, modules: &Value, kind: &str, coherent: bool) -> Result<Value> {
+            crate::compiler_workers::runtime::capture(json!({
+                "schedule":{"units":{},"coherent":coherent},
+                "plan":{"kind":kind,"targets":targets},
+                "modules":modules
+            }))
+        }
+        // verus-boundary 082c98942531342ca15020ef38c0e2408263815e4ad0df5188d8866f42b22768 Collect the original borrowed seed names into a native BTreeSet.
+        fn seed_keys<'a>(names: &[&'a String]) -> BuildRoots<'a> {
+            names.iter().map(|n| n.as_str()).collect()
+        }
+        // verus-boundary 9aa402f5ed7c29f65cbe37c4fd1b148bfb6c3616ca5a322cfcd957ad77771dc4 Forward the Lake root and supplied label to Scratch::named.
+        fn compiler_temp(&mut self, lake: &PathBuf, label: &str) -> Result<Scratch> {
+            Scratch::named(lake, label)
+        }
+        // verus-boundary 2df5483e1b2ba17beaee3d328117d521dbabbcb3435fbb7eaf3ce6fbeae003df Forward the unmodified scratch path and byte count to check_space.
+        fn reserve_compiler(&mut self, temp: &Scratch, size: u64) -> Result<()> {
+            check_space(&temp.0, size)
+        }
+        // verus-boundary fd07c9c7052c429e4bac56a7fb5faf45decd6362d22aa129133e198f23762f93 Forward the row and scratch directory to worker_archive and return the resulting path.
+        fn compiler_file(&mut self, row: &Value, temp: &Scratch) -> Result<Option<PathBuf>> {
+            Ok(worker_archive(row, temp)?.map(|(_, file)| file))
+        }
+        // verus-boundary 2274fc36f66d7a493a79f5779073c65d04ff159356d7fb6707bcfecac5071dac Bind the original plan, members, seed set, flags and native paths to read_archive.
+        fn read_compiler(
+            &mut self, plan: &ArchivePlan, key: &str, file: &PathBuf, members: Vec<String>,
+            lake_seeds: MemberNames, candidates: bool, verify_outputs: bool, build: &OsString, restore: bool,
+        ) -> Result<Value> {
+            let request = RestoreRequest { members, lake_seeds, candidates, verify_outputs };
+            read_archive(plan, key, file, Some(request), Some((build, restore)))
+        }
+        // verus-boundary 2cb20c6eb078c598d8e0f37afca07e9e50e1760f8ab5338c6344371d7f2aa5de Serialize the original version and the three native ordered result sets.
+        fn finish_compiler(version: &Value, sets: InstalledCompiler) -> Value {
+            json!({"version":version,"restored":sets.restored,"seeded":sets.seeded,"conflicts":sets.conflicts})
+        }
+    }
+
+    // verus-boundary 29f9771a1dc544c8d8078719ea9b7664ebd2863b208c2f49e81a15f4341166f4 Bind the native compiler installation operations to the verified install_compiler_groups entry.
     fn install_published(
         source: String,
         index: &Value,
@@ -23369,80 +23970,290 @@ pub mod runtime {
         selected: &BTreeMap<&str, Vec<&str>>,
         seeds: &[&String],
     ) -> Result<Value> {
-        let mut restored = BTreeSet::new();
-        let mut seeded = BTreeSet::new();
-        let mut conflicts = BTreeSet::new();
-        let lake = env::current_dir()?.join(".lake");
-        if !lake.try_exists()? {
-            fs::create_dir(&lake)?;
-        }
-        if !fs::symlink_metadata(&lake)?.is_dir() {
-            return Err("unsafe Lake directory".into());
-        }
-        let build = lake.join("build").into_os_string();
-        let mut targets = json!({});
-        let mut owners = json!({});
-        let mut rows = json!({});
-        for (group, names) in selected {
-            rows[*group] = index["shards"][*group].clone();
-            for name in names {
-                targets[*name] = checkout["targets"][*name].clone();
-                owners[*name] = json!(group);
-            }
-        }
-        let dag = crate::compiler_workers::runtime::capture(json!({
-            "schedule":{"units":{},"coherent":true},
-            "plan":{"kind":"compiler","targets":targets},
-            "modules":checkout["modules"]
-        }))?;
-        let plan = ArchivePlan {
-            source,
-            dag,
-            owners,
-            rows,
-            fallbacks: json!({}),
-        };
-        let seeds: BTreeSet<_> = seeds.iter().map(|n| n.as_str()).collect();
-        for (group, names) in selected {
-            let row = &plan.rows[*group];
-            let scratch = Scratch::named(&lake, "published-compiler")?;
-            check_space(
-                &scratch.0,
-                row["bytes"].as_u64().ok_or("missing published size")?,
-            )?;
-            let (_, archive) =
-                worker_archive(row, &scratch)?.ok_or("missing published compiler archive")?;
-            let request = RestoreRequest {
-                members: names.iter().map(|n| n.to_string()).collect(),
-                lake_seeds: names
-                    .iter()
-                    .copied()
-                    .filter(|n| seeds.contains(n))
-                    .map(str::to_owned)
-                    .collect(),
-                candidates: false,
-                verify_outputs: true,
-            };
-            let result = read_archive(&plan, group, &archive, Some(request), Some((&build, true)))?;
-            conflicts.extend(serde_json::from_value::<Vec<String>>(
-                result["conflicts"].clone(),
-            )?);
-            for name in result["restored"]
-                .as_object()
-                .ok_or("missing installed compiler members")?
-                .keys()
-            {
-                if seeds.contains(name.as_str()) {
-                    seeded.insert(name.clone());
+        install_compiler_groups(&mut UnitReceipts, source, index, checkout, selected, seeds)
+    }
+    #[test]
+    fn worker_archive_published_member_order_and_seed_subset() {
+        let seeds = BuildRoots::from(["z", "α", "unrequested"]);
+        for names in [vec![], vec!["z", "A", "α", "z", "A"]] {
+            let (members, local) = compiler_archive_members::<Value, _>(&names, &seeds);
+            assert_eq!(members, names);
+            assert_eq!(
+                local,
+                if names.is_empty() {
+                    MemberNames::new()
                 } else {
-                    restored.insert(name.clone());
+                    MemberNames::from(["α".into(), "z".into()])
                 }
+            );
+        }
+    }
+    #[test]
+    fn worker_archive_published_conflicts_and_installed_keys() -> Result<()> {
+        let mut applied = InstalledCompiler {
+            restored: MemberNames::from(["prior".into()]),
+            seeded: MemberNames::new(),
+            conflicts: MemberNames::from(["old".into()]),
+        };
+        let seeds = BuildRoots::from(["b", "unrequested"]);
+        for broken in [Value::Null, json!([false])] {
+            let expected = serde_json::from_value::<Vec<String>>(broken.clone()).unwrap_err();
+            let out = collect_compiler_members(&json!({"conflicts":broken}), &seeds, &mut applied);
+            assert_eq!(out.unwrap_err().to_string(), expected.to_string());
+            assert_eq!(applied.conflicts, MemberNames::from(["old".into()]));
+        }
+        let out = collect_compiler_members(
+            &json!({"conflicts":["C","C"],"restored":[]}),
+            &seeds,
+            &mut applied,
+        );
+        assert_eq!(
+            out.unwrap_err().to_string(),
+            "missing installed compiler members"
+        );
+        assert_eq!(
+            applied.conflicts,
+            MemberNames::from(["old".into(), "C".into()])
+        );
+        let data = json!({"conflicts":["D","old"],"restored":{"a":false,"prior":null,"unrequested":0,"b":true}});
+        collect_compiler_members(&data, &seeds, &mut applied)?;
+        assert_eq!(
+            applied.restored,
+            MemberNames::from(["a".into(), "prior".into()])
+        );
+        assert_eq!(
+            applied.seeded,
+            MemberNames::from(["b".into(), "unrequested".into()])
+        );
+        assert_eq!(
+            applied.conflicts,
+            MemberNames::from(["C".into(), "D".into(), "old".into()])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worker_archive_published_groups_rows_and_last_owner() {
+        let index = json!({"shards":{"Ω":"last","a":null,"empty":3},"targets":{"A":"ignored"}});
+        let checkout = json!({"targets":{"A":"local","B":false},"shards":{"Ω":"ignored"}});
+        let selected = ReportGroups::from([
+            ("Ω", vec!["A", "B"]),
+            ("a", vec!["A", "A", "C"]),
+            ("absent", vec!["D"]),
+            ("empty", vec![]),
+        ]);
+        let out = published_compiler_inputs::<_, UnitReceipts>(&index, &checkout, &selected);
+        assert_eq!(
+            out.rows,
+            json!({"a":null,"Ω":"last","empty":3,"absent":null})
+        );
+        assert_eq!(
+            out.targets,
+            json!({"A":"local","B":false,"C":null,"D":null})
+        );
+        assert_eq!(out.owners, json!({"A":"Ω","B":"Ω","C":"a","D":"absent"}));
+        let empty =
+            published_compiler_inputs::<_, UnitReceipts>(&index, &checkout, &ReportGroups::new());
+        assert_eq!(
+            [empty.targets, empty.owners, empty.rows],
+            [json!({}), json!({}), json!({})]
+        );
+    }
+
+    #[cfg(test)]
+    impl PublishedCompilerIo<Value> for ArchiveProbe {
+        type Lake = ();
+        type Build = ();
+        type Scratch = ();
+        type Archive = Value;
+        fn lake_root(&mut self) -> Result<()> {
+            self.hit("root")
+        }
+        fn lake_exists(&mut self, _: &()) -> Result<bool> {
+            self.hit("exists")?;
+            Ok(self.result.is_some())
+        }
+        fn create_lake(&mut self, _: &()) -> Result<()> {
+            self.hit("create")
+        }
+        fn lake_directory(&mut self, _: &()) -> Result<bool> {
+            self.hit("metadata")?;
+            Ok(self.fail != Some("link"))
+        }
+        fn build_path(_: &(), part: &str) {
+            assert_eq!(part, "build");
+        }
+        fn capture_compiler(
+            &mut self,
+            targets: Value,
+            modules: &Value,
+            kind: &str,
+            coherent: bool,
+        ) -> Result<Value> {
+            self.hit("capture")?;
+            assert_eq!(kind, "compiler");
+            assert!(coherent);
+            assert_eq!(modules, &json!({"A":"source"}));
+            assert!(targets == json!({}) || targets == json!({"A":1,"B":null,"C":3}));
+            Ok(json!({"seen":targets}))
+        }
+        fn seed_keys<'a>(seeds: &[&'a String]) -> BuildRoots<'a> {
+            UnitReceipts::seed_keys(seeds)
+        }
+        fn compiler_temp(&mut self, _: &(), label: &str) -> Result<()> {
+            assert_eq!(label, "published-compiler");
+            self.hit("temp")
+        }
+        fn reserve_compiler(&mut self, _: &(), size: u64) -> Result<()> {
+            assert!(size == 0 || size == 17);
+            self.hit("space")
+        }
+        fn compiler_file(&mut self, row: &Value, _: &()) -> Result<Option<Value>> {
+            self.hit("worker")?;
+            Ok((self.fail != Some("miss")).then(|| row.clone()))
+        }
+        fn read_compiler(
+            &mut self,
+            plan: &ArchivePlan,
+            key: &str,
+            file: &Value,
+            members: Vec<String>,
+            local: MemberNames,
+            candidates: bool,
+            verify: bool,
+            _: &(),
+            restore: bool,
+        ) -> Result<Value> {
+            assert!(!candidates && verify && restore);
+            assert_eq!(plan.source, "source");
+            assert_eq!(plan.dag, json!({"seen":{"A":1,"B":null,"C":3}}));
+            assert_eq!(plan.owners, json!({"A":"a","B":"a","C":"z"}));
+            assert_eq!(plan.fallbacks, json!({}));
+            assert_eq!(file, &plan.rows[key]);
+            if key == "a" {
+                self.hit("a")?;
+                assert_eq!(file["bytes"], 0);
+                assert_eq!(members, ["B", "A", "A"]);
+                assert_eq!(local, MemberNames::from(["A".into()]));
+                Ok(json!({"restored":{"A":true,"B":0},"conflicts":["Y","X"]}))
+            } else {
+                assert_eq!(key, "z");
+                self.hit("z")?;
+                assert_eq!(file["bytes"], 17);
+                assert_eq!(members, ["C"]);
+                assert!(local.is_empty());
+                Ok(json!({"restored":{"C":null,"other":false},"conflicts":["X","Z"]}))
             }
         }
-        verify_checkout(&plan.source)?;
-        Ok(
-            json!({"version":index["version"],"restored":restored,"seeded":seeded,"conflicts":conflicts}),
+        fn finish_compiler(version: &Value, sets: InstalledCompiler) -> Value {
+            UnitReceipts::finish_compiler(version, sets)
+        }
+    }
+    #[cfg(test)]
+    fn replay_published_compiler(
+        probe: &mut ArchiveProbe,
+        selected: bool,
+        size: Value,
+    ) -> Result<Value> {
+        let groups = if selected {
+            ReportGroups::from([("z", vec!["C"]), ("a", vec!["B", "A", "A"])])
+        } else {
+            ReportGroups::new()
+        };
+        let index = json!({"version":"V","shards":{"a":{"bytes":size},"z":{"bytes":17},"extra":1}});
+        let checkout = json!({"targets":{"A":1,"C":3},"modules":{"A":"source"}});
+        install_compiler_groups(
+            probe,
+            "source".into(),
+            &index,
+            &checkout,
+            &groups,
+            &[&"A".into(), &"other".into(), &"A".into()],
         )
+    }
+    #[test]
+    fn worker_archive_published_empty_capture_and_checkout() -> Result<()> {
+        for existing in [false, true] {
+            let mut io = ArchiveProbe {
+                result: existing.then_some(Value::Null),
+                ..Default::default()
+            };
+            let output = replay_published_compiler(&mut io, false, Value::Null)?;
+            assert_eq!(
+                output,
+                json!({"version":"V","restored":[],"seeded":[],"conflicts":[]})
+            );
+            let mut expected = vec!["root", "exists"];
+            if !existing {
+                expected.push("create");
+            }
+            expected.extend(["metadata", "capture", "checkout"]);
+            assert_eq!(io.calls, expected);
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_published_compiler_order_receipt_and_first_error() -> Result<()> {
+        let order = [
+            "root", "exists", "create", "metadata", "capture", "temp", "space", "worker", "a",
+            "temp", "space", "worker", "z", "checkout",
+        ];
+        let mut io = ArchiveProbe::default();
+        let output = replay_published_compiler(&mut io, true, json!(0))?;
+        assert_eq!(io.calls, order);
+        assert_eq!(
+            output,
+            json!({"version":"V","restored":["B","C"],"seeded":["A","other"],"conflicts":["X","Y","Z"]})
+        );
+        for &fail in &order {
+            let mut io = ArchiveProbe {
+                fail: Some(fail),
+                ..Default::default()
+            };
+            assert_eq!(
+                replay_published_compiler(&mut io, true, json!(0))
+                    .unwrap_err()
+                    .to_string(),
+                fail
+            );
+            assert_eq!(
+                io.calls,
+                &order[..=order.iter().position(|&s| s == fail).unwrap()]
+            );
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_published_temp_before_size_and_archive_miss() {
+        for (fail, size, error, n) in [
+            (Some("link"), Value::Null, "unsafe Lake directory", 4),
+            (Some("temp"), Value::Null, "temp", 6),
+            (None, Value::Null, "missing published size", 6),
+            (None, json!(-1), "missing published size", 6),
+            (
+                Some("miss"),
+                json!(0),
+                "missing published compiler archive",
+                8,
+            ),
+        ] {
+            let mut io = ArchiveProbe {
+                fail,
+                ..Default::default()
+            };
+            assert_eq!(
+                replay_published_compiler(&mut io, true, size)
+                    .unwrap_err()
+                    .to_string(),
+                error
+            );
+            assert_eq!(
+                io.calls,
+                &[
+                    "root", "exists", "create", "metadata", "capture", "temp", "space", "worker"
+                ][..n]
+            );
+        }
     }
 
     // verus-boundary 1024f2b0bd4efa384ae21013ab7940fd857cf6c102e98343290437a9512afe14 Forward the native published index and all three unmodified identity strings to check_published_identity.
