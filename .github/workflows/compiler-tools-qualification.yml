@@ -17,10 +17,24 @@ jobs:
         include:
           - platform: linux-x86_64
             runner: ubuntu-24.04
+            binding: gln-main
+            plan: plan.json
           - platform: linux-aarch64
             runner: ubuntu-24.04-arm
+            binding: gln-main
+            plan: plan.json
           - platform: macos-aarch64
             runner: macos-15
+            binding: gln-main
+            plan: plan.json
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            binding: lean-build-cache-main
+            plan: plan-lean-build-cache-main.json
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            binding: omegamath-dev
+            plan: plan-omegamath-dev.json
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -31,9 +45,15 @@ jobs:
       - name: Read the fixed source revision
         shell: sh
         id: source
+        env:
+          PLAN_FILE: ${{ matrix.plan }}
+          PLATFORM: ${{ matrix.platform }}
         run: |
           set -eu
-          revision=$(jq -er '.source | select(test("^[0-9a-f]{40}$"))' recipe/.github/release/qualification/plan.json)
+          revision=$(jq -er --arg platform "$PLATFORM" '
+            select(any(.platforms[]; .id == $platform)) |
+            .source | select(test("^[0-9a-f]{40}$"))
+          ' "recipe/.github/release/qualification/$PLAN_FILE")
           printf 'revision=%s\n' "$revision" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -45,10 +65,12 @@ jobs:
         shell: sh
         env:
           PLATFORM: ${{ matrix.platform }}
+          PLAN_FILE: ${{ matrix.plan }}
         run: |
           set -eu
           cd "$GITHUB_WORKSPACE"
           recipe="$PWD/recipe/.github/release/qualification"
+          plan="$recipe/$PLAN_FILE"
           out="$RUNNER_TEMP/compiler-tools"
           mkdir "$out"
           printf '%s\n' "$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_REF" "$GITHUB_WORKFLOW_SHA" \
@@ -56,9 +78,9 @@ jobs:
           out="$out/build"
           for tool in git jq file shasum rustup cc; do command -v "$tool"; done
           rustup toolchain install 1.95.0 --profile minimal
-          sh "$recipe/candidate.sh" build "$PWD/source" "$PLATFORM" "$out"
-          sh "$recipe/candidate.sh" install "$out/assets" "$out/assets/SHA256SUMS" "$out/installed"
-          sh "$recipe/exercise.sh" "$out/installed" "$out/exercise"
+          sh "$recipe/candidate.sh" build "$PWD/source" "$PLATFORM" "$out" "$plan"
+          sh "$recipe/candidate.sh" install "$out/assets" "$out/assets/SHA256SUMS" "$out/installed" "$plan"
+          sh "$recipe/exercise.sh" "$out/installed" "$out/exercise" "$plan"
           case "$RUNNER_OS" in
             Linux) ldd "$out/installed/trureturing-compiler-publication" "$out/installed/compiler-release-coordinator" ;;
             macOS) otool -L "$out/installed/trureturing-compiler-publication" "$out/installed/compiler-release-coordinator" ;;
@@ -66,7 +88,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
-          name: compiler-tools-${{ matrix.platform }}-${{ github.run_attempt }}
+          name: compiler-tools-${{ matrix.binding }}-${{ matrix.platform }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/compiler-tools/build/assets/
             ${{ runner.temp }}/compiler-tools/build/installed/installed.sha256
