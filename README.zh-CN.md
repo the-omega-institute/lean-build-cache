@@ -26,6 +26,14 @@ PUBLISHER="$RUNNER_TEMP/target/release/trureturing-compiler-publication"
 `"$PUBLISHER" compiler-source-keys`，默认读取声明的全部目标。可以追加多个模块名，
 逐个参数传入。两者把 JSON 写到标准输出，使用前先检查退出码。
 
+不依赖 Mathlib 的编译工作区使用普通 `lakefile.toml`，并在 `lake-manifest.json`
+中明确列出 `packages` 数组。没有依赖声明且数组为空时沿用 `no-packages` 分区。
+只有直接 Git 依赖时，每条声明都要按包名、Git 地址、作用域和请求的版本对应一条锁记录，
+且每条记录都要有解析后的完整提交。此路径不接受传递依赖、包子目录、本地路径依赖或
+可执行 Lake 配置。宿主仍要核对实际检出的依赖。编译器沿用完整锁摘要作为分区，
+按包名排序锁记录，保留声明顺序。摘要变化会使该工作区所有模块的键失效。
+含 Mathlib 的工作区沿用原有修订与发布命名规则。
+
 同一仓库从多个 Lake 工作区发布时，为各个命名工作区选用固定的
 `LEAN_COMPILER_WORKSPACE`。使用 1 至 48 个 ASCII 小写字母、数字或下划线。
 从准备好的工作区运行各项操作，并在规划、编译、暂存、验收和晋升时传入同一个名称。

@@ -31,6 +31,17 @@ From the prepared Lake root, `"$PUBLISHER" compiler-source-graph` and
 Pass module names as separate arguments to inspect a subset. Both write JSON
 to stdout. Check the exit code before consuming the file.
 
+For compiler inputs without Mathlib, use a plain `lakefile.toml` and an explicit
+`packages` array in `lake-manifest.json`. An empty lock with no requirements keeps
+the `no-packages` partition. For direct Git dependencies, match every requirement
+to one lock row by name, Git URL, scope and requested revision. Each row needs
+a full resolved commit. This path excludes inherited dependencies, subdirectories,
+path requirements and executable Lake configurations. The host must verify the
+actual checkouts. The compiler uses the existing complete lock digest as its
+partition, sorting package rows by name and preserving requirement order.
+A change to this digest invalidates all module keys in the workspace.
+Roots with Mathlib keep their existing revision and release naming rules.
+
 When a repository publishes from several Lake workspaces, choose a stable
 `LEAN_COMPILER_WORKSPACE` for each named workspace. Use 1–48 lowercase ASCII
 letters, digits or underscores. Run each operation from its prepared Lake

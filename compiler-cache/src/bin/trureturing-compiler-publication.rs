@@ -434,20 +434,21 @@ verus! {
 trait EnvironmentSource {
     type Error;
     type Variable;
+    type Lock;
     spec fn observed(&self, name: Seq<char>) -> Self::Variable;
     spec fn encoded(v: Self::Variable) -> Seq<u8>;
     spec fn decoded(v: Self::Variable) -> Option<String>;
-    spec fn packages(&self, name: Seq<char>) -> Result<Vec<Package>, Self::Error>;
-    spec fn key(&self, compiler: bool, count: Option<usize>) -> Result<Option<&'static str>, Self::Error>;
+    spec fn packages(&self, name: Seq<char>) -> Result<(Vec<Package>, Self::Lock), Self::Error>;
+    spec fn key(&self, lock: Self::Lock) -> Result<Option<String>, Self::Error>;
     spec fn trimmed(&self, name: Seq<char>) -> Result<String, Self::Error>;
     spec fn lowercase(value: Seq<char>) -> String;
     spec fn failure(message: Seq<char>) -> Self::Error;
     fn variable(&self, name: &str) -> (v: Self::Variable) ensures v == self.observed(name@);
     fn bytes(v: &Self::Variable) -> (s: &[u8]) ensures s@ == Self::encoded(*v);
     fn text(v: Self::Variable) -> (s: Option<String>) ensures s == Self::decoded(v);
-    fn manifest(&self, name: &str) -> (r: Result<Vec<Package>, Self::Error>) ensures r == self.packages(name@);
-    fn standalone(&self, compiler: bool, count: Option<usize>) -> (r: Result<Option<&'static str>, Self::Error>)
-        ensures r == self.key(compiler, count);
+    fn manifest(&self, name: &str) -> (r: Result<(Vec<Package>, Self::Lock), Self::Error>) ensures r == self.packages(name@);
+    fn standalone(&self, lock: &Self::Lock) -> (r: Result<Option<String>, Self::Error>)
+        ensures r == self.key(*lock);
     fn toolchain(&self, name: &str) -> (r: Result<String, Self::Error>) ensures r == self.trimmed(name@);
     fn lower(s: &str) -> (r: String) ensures r == Self::lowercase(s@);
     fn error(message: &'static str) -> (e: Self::Error) ensures e == Self::failure(message@);
@@ -462,7 +463,7 @@ spec fn env_revision<I: EnvironmentSource>(io: &I) -> Result<Seq<char>, I::Error
     } else {
         match io.packages("lake-manifest.json"@) {
             Err(e) => Err(e),
-            Ok(rows) => match io.key(true, Some(rows.len())) {
+            Ok((rows, lock)) => match io.key(lock) {
                 Err(e) => Err(e),
                 Ok(Some(key)) => Ok(key@),
                 Ok(None) => match package_rev(rows@) {
@@ -479,15 +480,12 @@ spec fn env_revision<I: EnvironmentSource>(io: &I) -> Result<Seq<char>, I::Error
 trait EnvironmentSource {
     type Error;
     type Variable;
+    type Lock;
     fn variable(&self, name: &str) -> Self::Variable;
     fn bytes(v: &Self::Variable) -> &[u8];
     fn text(v: Self::Variable) -> Option<String>;
-    fn manifest(&self, name: &str) -> std::result::Result<Vec<Package>, Self::Error>;
-    fn standalone(
-        &self,
-        compiler: bool,
-        count: Option<usize>,
-    ) -> std::result::Result<Option<&'static str>, Self::Error>;
+    fn manifest(&self, name: &str) -> std::result::Result<(Vec<Package>, Self::Lock), Self::Error>;
+    fn standalone(&self, lock: &Self::Lock) -> std::result::Result<Option<String>, Self::Error>;
     fn toolchain(&self, name: &str) -> std::result::Result<String, Self::Error>;
     fn lower(s: &str) -> String;
     fn error(message: &'static str) -> Self::Error;
@@ -523,8 +521,12 @@ fn read_environment<I: EnvironmentSource>(
     ) {
         return Err(I::error("overridden compiler environment"));
     }
-    let packages = io.manifest("lake-manifest.json")?;
-    let key = io.standalone(true, Some(packages.len()))?;
+    let (packages, lock) = io.manifest("lake-manifest.json")?;
+    let partition = io.standalone(&lock)?;
+    let key = match &partition {
+        Some(value) => Some(value.as_str()),
+        None => None,
+    };
     let resolved = manifest_revision(&packages);
     let revision = match module_page::compiler_revision(key, resolved) {
         Ok(rev) => rev,
@@ -548,6 +550,7 @@ struct CheckoutFiles<'a>(&'a Path);
 impl EnvironmentSource for CheckoutFiles<'_> {
     type Error = Failure;
     type Variable = OsString;
+    type Lock = serde_json::Value;
 
     // verus-boundary 080584a603ec03eca5c2da0b4eda399ac73b5aad10a9018084ce867cb731b881 Read one OS variable, treating an unset value as the original empty OsString.
     fn variable(&self, name: &str) -> OsString {
@@ -564,14 +567,18 @@ impl EnvironmentSource for CheckoutFiles<'_> {
         v.into_string().ok()
     }
 
-    // verus-boundary 97c1face88db11c9ee1573a74693113b9c6c713486d19df687e90df739b88ef6 Read the named manifest at the checkout root using the existing serde schema and return its package rows.
-    fn manifest(&self, name: &str) -> Result<Vec<Package>> {
-        Ok(read::<Manifest>(&self.0.join(name))?.packages)
+    // verus-boundary 5574c3d9739237ca543c77fd200807be663414da138c179033bf67ce24f1507e Decode the original typed rows and the complete JSON lock from one read at the checkout root.
+    fn manifest(&self, name: &str) -> Result<(Vec<Package>, Self::Lock)> {
+        let bytes = fs::read(self.0.join(name))?;
+        let rows = serde_json::from_slice::<Manifest>(&bytes)?.packages;
+        Ok((rows, serde_json::from_slice(&bytes)?))
     }
 
-    // verus-boundary fae2d4cd663ad49e65997205c861d9ee1576dc6329219b6bac4dce68b45bdc7b Forward the same checkout root, compiler flag and package count to the existing Lake standalone check.
-    fn standalone(&self, compiler: bool, count: Option<usize>) -> Result<Option<&'static str>> {
-        Ok(module_page::runtime::standalone_partition(self.0, compiler, count)?)
+    // verus-boundary ba819cb73388d315a38e620b6d6c31ab8eeee066239b26b5f6edda4915f61134 Forward the checkout root and observed lock to the shared compiler partition reader.
+    fn standalone(&self, lock: &Self::Lock) -> Result<Option<String>> {
+        Ok(module_page::runtime::standalone_partition(
+            self.0, true, lock,
+        )?)
     }
 
     // verus-boundary 5efee7872cea9ff0eaa7d98ca9a467f0d8ed3dc2b89914896b07ac96ff4b53cc Read the named UTF-8 file relative to the checkout and apply standard whitespace trimming.
@@ -4477,6 +4484,7 @@ mod tests {
     impl EnvironmentSource for Settings {
         type Error = &'static str;
         type Variable = Vec<u8>;
+        type Lock = usize;
 
         fn variable(&self, name: &str) -> Vec<u8> {
             self.events.borrow_mut().push(name.to_owned());
@@ -4496,32 +4504,30 @@ mod tests {
             String::from_utf8(v).ok()
         }
 
-        fn manifest(&self, name: &str) -> std::result::Result<Vec<Package>, Self::Error> {
+        fn manifest(&self, name: &str) -> std::result::Result<(Vec<Package>, usize), Self::Error> {
             self.events.borrow_mut().push(name.to_owned());
             if self.fail == "manifest" {
                 return Err("manifest");
             }
-            Ok(self
-                .rows
-                .iter()
-                .map(|&(name, rev)| Package {
-                    name: name.into(),
-                    rev: rev.map(String::from),
-                })
-                .collect())
+            Ok((
+                self.rows
+                    .iter()
+                    .map(|&(name, rev)| Package {
+                        name: name.into(),
+                        rev: rev.map(String::from),
+                    })
+                    .collect(),
+                self.rows.len(),
+            ))
         }
 
-        fn standalone(
-            &self,
-            compiler: bool,
-            count: Option<usize>,
-        ) -> std::result::Result<Option<&'static str>, Self::Error> {
-            assert_eq!((compiler, count), (true, Some(self.rows.len())));
+        fn standalone(&self, count: &usize) -> std::result::Result<Option<String>, Self::Error> {
+            assert_eq!(*count, self.rows.len());
             self.events.borrow_mut().push("standalone".into());
             if self.fail == "standalone" {
                 return Err("standalone");
             }
-            Ok(self.rows.is_empty().then_some("no-packages"))
+            Ok(self.rows.is_empty().then(|| "no-packages".to_owned()))
         }
 
         fn toolchain(&self, name: &str) -> std::result::Result<String, Self::Error> {

@@ -226,11 +226,27 @@ fn publication_pair<E, F: FnOnce() -> Result<(String, String), E>>(
     }
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+spec fn complete_lock(id:Option<&str>)->bool {
+    id matches Some(s) && s.spec_bytes().len()==64 &&
+        forall|i:int| 0<=i<64 ==> (48 <= (#[trigger] s.spec_bytes()[i]) <= 57 || 97 <= s.spec_bytes()[i] <= 102)
+}
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==complete_lock(id)))]
+fn complete_lock_id(id: Option<&str>) -> bool {
+    match id {
+        Some(s) => crate::publication_policy::lowercase_hex(s.as_bytes(), 64),
+        None => false,
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(out => ensures
-    out == if same && rev@ != "no-packages"@ { Some(input) } else { None },
+    out == if same && rev@ != "no-packages"@ && !complete_lock(Some(rev)) { Some(input) } else { None },
 ))]
 fn release_label(rev: &str, input: String, same: bool) -> Option<String> {
-    if same && rev != NO_PACKAGES {
+    if same && rev != NO_PACKAGES && !complete_lock_id(Some(rev)) {
         Some(input)
     } else {
         None
@@ -954,7 +970,10 @@ spec fn rendered<'a,V:PageIndex<'a>>(index:&'a V,style:Style,checkout:Option<&'a
             Err(e)=>Err(e),Ok(source)=>match index.entries(){
                 None=>Err(V::message("missing shards"@)),
                 Some(rows)=>match scan(rows,tag,0,(checkout,Seq::empty(),Map::empty())){
-                    Err(e)=>Err(e),Ok(s)=>layout(style,tag,source,rows.len() as usize,s,index.targets())
+                    Err(e)=>Err(e),Ok(s)=>{
+                        let label=if !style.report && complete_lock(index.field("mathlib"@)){None}else{s.0};
+                        layout(style,tag,source,rows.len() as usize,(label,s.1,s.2),index.targets())
+                    }
                 }
             }
         }
@@ -978,7 +997,13 @@ fn render_page<'a, V: PageIndex<'a>>(
     };
     let shards = classify::<V>(rows, total, tag, checkout)?;
     let legacy = style.legacy;
-    let title = heading(style.report, legacy, shards.label, short);
+    // An inherited shard may still have a v-prefixed physical filename.
+    let label = if !style.report && complete_lock_id(index.text("mathlib")) {
+        None
+    } else {
+        shards.label
+    };
+    let title = heading(style.report, legacy, label, short);
     let mut base = "https://github.com/".to_string();
     base.push_str(style.repo);
     let mut link = base.clone();
@@ -1147,13 +1172,14 @@ pub mod runtime {
         require: Vec<toml::Value>,
     }
 
-    // verus-boundary 097891dcb80e0624932a2522d5a6eef7e2f255d742132ed489fbed36fc51a39a Read the TOML requirement count and executable Lake configuration presence for standalone.
+    // verus-boundary 21b1dd459fbf10d0ef5bdbbdaf26b2bb7e226fa2e6e636f9bc0ed390d2005a31 Supply the same lock to the disjoint empty and nonempty partition readers and observe TOML count and Lake DSL presence for the empty case.
     pub(crate) fn standalone_partition(
         root: &Path,
         compiler: bool,
-        count: Option<usize>,
-    ) -> Result<Option<&'static str>> {
-        standalone(
+        manifest: &Value,
+    ) -> Result<Option<String>> {
+        let count = manifest["packages"].as_array().map(Vec::len);
+        let empty = standalone::<Box<dyn Error>, _>(
             compiler,
             count,
             || {
@@ -1165,7 +1191,9 @@ pub mod runtime {
                 ))
             },
             "empty manifest cannot resolve Lake dependencies".into(),
-        )
+        )?;
+        let git = crate::compiler_keys::runtime::git_root_partition(root, compiler, manifest)?;
+        Ok(empty.map(str::to_owned).or(git))
     }
 
     // verus-boundary 8b2d5222a03b978b009848c60ec001be9676cc00b0b7d03c7493107f708d2412 Forward the original report reader to the Mathlib-only form of publication_lock.
@@ -1173,16 +1201,18 @@ pub mod runtime {
         publication_lock(false)
     }
 
-    // verus-boundary d50c0445db1152b395f3bd72f91e975c1ced8ba7d31ca9b11ad91111ba7faeb3 Read the manifest and package count, forwarding the caller's compiler flag to both lock readers.
+    // verus-boundary 815a5aef1719fa05070cac7fdd103df5b5144dbc80cb1421568baedb029ba9c9 Read the manifest and package count, forwarding the caller's compiler flag to both lock readers.
     pub(crate) fn publication_lock(compiler: bool) -> Result<Option<(String, String)>> {
         let path = Path::new("lake-manifest.json");
         if !path.is_file() {
             return Ok(None);
         }
         let manifest: Value = serde_json::from_slice(&fs::read(path)?)?;
-        let count = manifest["packages"].as_array().map(Vec::len);
-        let standalone = standalone_partition(Path::new("."), compiler, count)?;
-        publication_pair(standalone, || locked_mathlib(&manifest, compiler)).map(Some)
+        let standalone = standalone_partition(Path::new("."), compiler, &manifest)?;
+        publication_pair(standalone.as_deref(), || {
+            locked_mathlib(&manifest, compiler)
+        })
+        .map(Some)
     }
 
     // verus-boundary a82e94409d703122f2862f98d1c711139408caf3f8bb3c0a85b969b4dd8f9ced Decode package names, Git fields and inputRev nullness with serde_json. lock_index and mathlib_label decide acceptance.
@@ -1664,6 +1694,20 @@ pub mod runtime {
             render(&index, true, None, false).unwrap().title,
             "Lean module report · mathlib v4.5.6 · 01234567"
         );
+        let mut compiler = page_index(false);
+        let owner = format!("lean-modules-{}", "b".repeat(40));
+        compiler["shards"]["old"] = page_row(&owner, "v4.5.6-old.tar.gz");
+        compiler["mathlib"] = json!("c".repeat(40));
+        assert_eq!(
+            render(&compiler, false, None, false).unwrap().title,
+            "Lean compilation cache · mathlib v4.5.6 · 01234567"
+        );
+        let digest = "c".repeat(64);
+        compiler["mathlib"] = json!(digest);
+        assert_eq!(release_label(&digest, digest.clone(), true), None);
+        let page = render(&compiler, false, Some("v1.2.3"), false).unwrap();
+        assert_eq!(page.title, "Lean compilation cache · 01234567");
+        assert!(page.content.contains(&owner));
     }
     #[cfg(test)]
     #[test]
@@ -1680,7 +1724,8 @@ pub mod runtime {
         assert!(p.content.contains(
             "**1,001** modules across **2** shards. This release publishes **2** and reuses **0**"
         ));
-        let repo = option_env!("LEAN_CACHE_REPOSITORY").unwrap_or("the-omega-institute/trureturing");
+        let repo =
+            option_env!("LEAN_CACHE_REPOSITORY").unwrap_or("the-omega-institute/trureturing");
         let base = format!("https://github.com/{repo}/releases/download/");
         assert!(p.content.contains(&format!("\n| [x /π+]({base}{part}/x%20/%CF%80%2B) | 2 | 1,335.14 MiB |\n| [simple]({base}{tag}/simple) | 2 | 1.00 MiB |")));
         assert!(!p.content.contains("Sources of reused shards"));
