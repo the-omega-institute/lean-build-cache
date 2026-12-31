@@ -528,8 +528,9 @@ fn request_mode(verb: Option<&str>, target_count: usize) -> Result<Mode, u8> {
 ))]
 fn config_prefix(first: Option<&str>, has_path: bool) -> Result<bool, u8> {
     match first {
-        Some("--file") if has_path => Ok(true),
-        Some("--file") => Err(2),
+        Some(name) if name == "--file" => {
+            if has_path { Ok(true) } else { Err(2) }
+        }
         _ => Ok(false),
     }
 }
