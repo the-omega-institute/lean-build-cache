@@ -1,21 +1,3 @@
-#[cfg(not(verus_keep_ghost))]
-pub fn output_until(
-    command: &mut std::process::Command,
-    until: std::time::Instant,
-) -> Result<std::process::Output, Box<dyn std::error::Error>> {
-    const TIMEOUT: &str = "Release operation deadline exhausted";
-    if std::time::Instant::now() >= until {
-        return Err(TIMEOUT.into());
-    }
-    let (output, stopped) = capture(command, |_, complete| {
-        !complete && std::time::Instant::now() >= until
-    })?;
-    if stopped {
-        return Err(TIMEOUT.into());
-    }
-    Ok(output)
-}
-
 // Trace model for one spawned command. The rank counts remaining external
 // reads on a finite trace, including blocked reads and interruptions. The OS
 // operations and callback must return. There is no runtime iteration limit
@@ -181,6 +163,21 @@ trait Process: Sized {
     fn wait(&mut self) -> Io<Self, Self::Status>;
 }
 
+use std::cmp::Ordering;
+const TIMEOUT: &str = "Release operation deadline exhausted";
+
+#[cfg(verus_keep_ghost)]
+verus! {
+trait Clock:Sized{
+    spec fn measured(self)->(Self,Ordering);
+    fn compare(&mut self)->(r:Ordering) ensures (*final(self),r)==old(self).measured();
+}
+}
+#[cfg(not(verus_keep_ghost))]
+trait Clock: Sized {
+    fn compare(&mut self) -> Ordering;
+}
+
 #[cfg_attr(verus_keep_ghost,verus_spec(r=>ensures
     (*final(io),final(bytes)@,r)==appended(*old(io),p,old(bytes)@),
     r is Ok ==> final(io).reads()<old(io).reads(),
@@ -288,6 +285,45 @@ fn supervise<P: Process>(io: &mut P) -> Capture<P> {
     let first = watch(io, &start, &mut out, &mut err);
     let (status, stopped) = reap(io, first)?;
     Ok((status, out, err, stopped))
+}
+
+#[cfg_attr(verus_keep_ghost,verus_spec(stop=>ensures
+    complete ==> !stop && *final(clock)==*old(clock),
+    !complete ==> *final(clock)==old(clock).measured().0
+        && stop==(old(clock).measured().1!=Ordering::Less),
+))]
+fn expired<C: Clock>(clock: &mut C, complete: bool) -> bool {
+    !complete && !matches!(clock.compare(), Ordering::Less)
+}
+
+// A completed command retains its data and status, including nonzero exits.
+// Only a refused launch or a forced stop maps to the deadline diagnostic.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>requires
+    run.requires((clock.measured().0,)),fail.requires((TIMEOUT,)),
+    ensures
+    if clock.measured().1!=Ordering::Less{
+        out is Err && fail.ensures((TIMEOUT,),out->Err_0)
+    }else{
+        match out{
+            Ok(value)=>run.ensures((clock.measured().0,),Ok((value,false))),
+            Err(e)=>run.ensures((clock.measured().0,),Err(e))
+                || (fail.ensures((TIMEOUT,),e) && exists|v:O| #[trigger] run.ensures((clock.measured().0,),Ok((v,true)))),
+        }
+    },
+))]
+fn limited<C: Clock, O, E, F: FnOnce(C) -> Result<(O, bool), E>, D: FnOnce(&'static str) -> E>(
+    mut clock: C,
+    run: F,
+    fail: D,
+) -> Result<O, E> {
+    if expired(&mut clock, false) {
+        return Err(fail(TIMEOUT));
+    }
+    let (output, stopped) = run(clock)?;
+    if stopped {
+        return Err(fail(TIMEOUT));
+    }
+    Ok(output)
 }
 
 #[cfg(not(verus_keep_ghost))]
@@ -421,6 +457,31 @@ pub fn capture(
         },
         stopped,
     ))
+}
+
+#[cfg(not(verus_keep_ghost))]
+impl Clock for Instant {
+    // verus-boundary 72b16dfba6d7159381eb7ce015b3b13bd25abbc070030b0ad054fd7a132baae3 Compare the native monotonic clock with the supplied absolute deadline.
+    fn compare(&mut self) -> Ordering {
+        Instant::now().cmp(self)
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
+// verus-boundary a8174aa9101b8f70af4fb34bd2a8e8114c51dd3ce671dc1abd9fe397e3f65656 Bind the supplied deadline to limited and capture with the verified stop decision and box the original errors.
+pub fn output_until(
+    command: &mut std::process::Command,
+    until: std::time::Instant,
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    limited(
+        until,
+        |mut deadline| {
+            Ok(capture(command, |_, complete| {
+                expired(&mut deadline, complete)
+            })?)
+        },
+        |message| message.into(),
+    )
 }
 
 #[cfg(test)]
@@ -693,6 +754,71 @@ mod tests {
             assert_eq!(Native::interrupted_wait(error), wait);
             assert_eq!(Native::would_block(error), block);
         }
+    }
+
+    struct Ticks(VecDeque<Ordering>);
+    impl Clock for Ticks {
+        fn compare(&mut self) -> Ordering {
+            self.0.pop_front().expect("unexpected clock read")
+        }
+    }
+    fn timeout(message: &'static str) -> Fault {
+        assert_eq!(message, "Release operation deadline exhausted");
+        message
+    }
+    #[test]
+    fn expired_or_equal_deadline_refuses_launch() {
+        for order in [Ordering::Equal, Ordering::Greater] {
+            let result: Result<(), _> =
+                limited(Ticks([order].into()), |_| panic!("launched"), timeout);
+            assert_eq!(result, Err("Release operation deadline exhausted"));
+        }
+    }
+    #[test]
+    fn completed_callback_never_checks_time_even_on_nonzero_exit() {
+        let value = (23, b"\x00bytes".to_vec(), b"\xff".to_vec());
+        let result = limited(
+            Ticks([Ordering::Less].into()),
+            |mut clock| Ok((value.clone(), expired(&mut clock, true))),
+            timeout,
+        );
+        assert_eq!(result, Ok(value));
+    }
+    #[test]
+    fn only_an_incomplete_command_at_or_after_deadline_is_stopped() {
+        for (order, stop) in [
+            (Ordering::Less, false),
+            (Ordering::Equal, true),
+            (Ordering::Greater, true),
+        ] {
+            let mut clock = Ticks([order].into());
+            assert_eq!(expired(&mut clock, false), stop);
+            assert!(clock.0.is_empty());
+        }
+    }
+    #[test]
+    fn stopped_capture_maps_to_deadline_despite_success_status() {
+        let result = limited(
+            Ticks([Ordering::Less, Ordering::Less, Ordering::Equal].into()),
+            |mut clock| {
+                assert!(!expired(&mut clock, false));
+                Ok((0, expired(&mut clock, false)))
+            },
+            timeout,
+        );
+        assert_eq!(result, Err("Release operation deadline exhausted"));
+    }
+    #[test]
+    fn capture_error_after_a_stop_is_not_replaced_by_timeout() {
+        let result: Result<(), Fault> = limited(
+            Ticks([Ordering::Less, Ordering::Greater].into()),
+            |mut clock| {
+                assert!(expired(&mut clock, false));
+                Err("wait")
+            },
+            |_| panic!("replaced wait error"),
+        );
+        assert_eq!(result, Err("wait"));
     }
 }
 
