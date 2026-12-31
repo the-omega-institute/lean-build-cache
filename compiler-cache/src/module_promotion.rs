@@ -17023,6 +17023,79 @@ fn select_publication<V: StageItem + ManifestValue, I: SelectionRequest<V>>(
     select_from_index(io, &index, &release, &roots, install, seed, judge)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+trait ReportRecovery<V:ManifestValue>:Sized {
+    type Driver;
+    spec fn pair(self,compiler:&V)->(Self,RestoreResult<V,Option<V>>);
+    spec fn installation(self,head:PathText,report:&V,checkout:&V,runtime:&Self::Driver,names:Set<PathText>)
+        ->(Self,Set<PathText>,RestoreResult<V,()>);
+    fn paired_index(&mut self,compiler:&V)->(r:RestoreResult<V,Option<V>>)
+        ensures (*final(self),r)==old(self).pair(compiler);
+    fn apply_reports(&mut self,head:&str,report:&V,checkout:&V,runtime:&Self::Driver,installed:&mut MemberNames)
+        ->(r:RestoreResult<V,()>)
+        ensures (*final(self),final(installed).deep_view(),r)==old(self).installation(
+            head@,report,checkout,runtime,old(installed).deep_view());
+}
+
+spec fn report_recovery<V:ManifestValue,I:ReportRecovery<V>>(
+    io:I,head:PathText,compiler:&V,checkout:&V,runtime:&I::Driver,
+)->(I,RestoreResult<V,Set<PathText>>){
+    let empty=Set::<PathText>::empty();
+    if !checkout.at("reports"@).object(){ (io,Ok(empty)) }
+    else{match io.pair(compiler){
+        (a,Err(e))=>(a,Err(e)),
+        (a,Ok(partner))=>{
+            let (b,after,outcome)=match partner{
+                Some(report)=>a.installation(head,&report,checkout,runtime,empty),
+                None=>(a,empty,Ok(())),
+            };
+            match outcome{
+                Err(e)=>(b,Err(e)),
+                Ok(())=>if compiler.item("kind"@).is_some(){ (b,Ok(after)) }
+                    else{
+                        let (c,names,r)=b.installation(head,compiler,checkout,runtime,after);
+                        (c,match r {Ok(())=>Ok(names),Err(e)=>Err(e)})
+                    }
+            }
+        }
+    }}
+}
+}
+
+#[cfg(not(verus_keep_ghost))]
+trait ReportRecovery<V: ManifestValue> {
+    type Driver;
+    fn paired_index(&mut self, compiler: &V) -> RestoreResult<V, Option<V>>;
+    fn apply_reports(
+        &mut self, head: &str, report: &V, checkout: &V, runtime: &Self::Driver, installed: &mut MemberNames,
+    ) -> RestoreResult<V, ()>;
+}
+
+// A mixed index fills gaps after the companion. Even a null kind suppresses
+// that second pass, while an empty report map still requests the companion.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    (*final(io),match out{Ok(names)=>Ok(names.deep_view()),Err(e)=>Err(e)})
+        ==report_recovery(*old(io),head@,compiler,checkout,runtime),
+))]
+fn recover_report_files<V: ManifestValue, I: ReportRecovery<V>>(
+    io: &mut I, head: &str, compiler: &V, checkout: &V, runtime: &I::Driver,
+) -> RestoreResult<V, MemberNames> {
+    let mut installed = MemberNames::new();
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(installed.deep_view()==Set::<PathText>::empty()); }
+    if !checkout.get_field("reports").is_map() {
+        return Ok(installed);
+    }
+    if let Some(report) = io.paired_index(compiler)? {
+        io.apply_reports(head, &report, checkout, runtime, &mut installed)?;
+    }
+    if !compiler.has_field("kind") {
+        io.apply_reports(head, compiler, checkout, runtime, &mut installed)?;
+    }
+    Ok(installed)
+}
+
 // Both kinds pass through this reader. It does not perform a compiler
 // checkout check or reinterpret the caller's source_only flag.
 struct PartialPlan<'a> {
@@ -20874,23 +20947,143 @@ pub mod runtime {
         }
     }
 
+    impl ReportRecovery<Value> for UnitReceipts {
+        type Driver = OsString;
+        // verus-boundary 14125d0265f94d70d9c9edd498485253dbb46b3102a6e5a8f4afd8f4a31a0c8f Forward the compiler index to the existing report_companion reader.
+        fn paired_index(&mut self, compiler: &Value) -> Result<Option<Value>> {
+            report_companion(compiler)
+        }
+        // verus-boundary 49fe36a8a7d5a42c3bbcecb059baee3110dc73a4201e84d8997e973d48ed5224 Forward the original checkout, driver and mutable installed set to install_reports.
+        fn apply_reports(
+            &mut self, head: &str, report: &Value, checkout: &Value, runtime: &OsString,
+            installed: &mut MemberNames,
+        ) -> Result<()> {
+            install_reports(head, report, checkout, runtime, installed)
+        }
+    }
+
+    // verus-boundary ef109d72ddc0f9166a21fa88a2912f297f38e73c097717595e7c1f62c457973d Bind the paired index reader and report installer to recover_report_files.
     fn restore_reports(
         head: &str,
         compiler: &Value,
         checkout: &Value,
         runtime: &OsString,
     ) -> Result<BTreeSet<String>> {
-        let mut installed = BTreeSet::new();
-        if !checkout["reports"].is_object() {
-            return Ok(installed);
+        recover_report_files(&mut UnitReceipts, head, compiler, checkout, runtime)
+    }
+
+    #[cfg(test)]
+    impl ReportRecovery<Value> for ArchiveProbe {
+        type Driver = OsString;
+        fn paired_index(&mut self, compiler: &Value) -> Result<Option<Value>> {
+            assert_eq!(compiler["id"], "original");
+            self.hit("lookup")?;
+            Ok(self.result.clone())
         }
-        if let Some(report) = report_companion(compiler)? {
-            install_reports(head, &report, checkout, runtime, &mut installed)?;
+        fn apply_reports(
+            &mut self,
+            head: &str,
+            report: &Value,
+            checkout: &Value,
+            runtime: &OsString,
+            installed: &mut MemberNames,
+        ) -> Result<()> {
+            assert_eq!(head, "head");
+            assert_eq!(runtime, "driver");
+            assert!(checkout["reports"].is_object());
+            if report["id"] == "original" {
+                assert_eq!(installed.contains("A"), self.result.is_some());
+                self.hit("mixed")?;
+                installed.insert("B".into());
+            } else {
+                assert_eq!(Some(report), self.result.as_ref());
+                assert!(installed.is_empty());
+                self.hit("paired")?;
+                installed.insert("A".into());
+            }
+            Ok(())
         }
-        if compiler.get("kind").is_none() {
-            install_reports(head, compiler, checkout, runtime, &mut installed)?;
+    }
+    #[test]
+    fn worker_archive_reports_non_object_and_empty() -> Result<()> {
+        let mut io = ArchiveProbe::default();
+        let row = json!({"id":"original","kind":"compiler"});
+        for checkout in [
+            json!({}),
+            json!({"reports":null}),
+            json!({"reports":[]}),
+            json!({"reports":false}),
+        ] {
+            assert!(
+                recover_report_files(&mut io, "head", &row, &checkout, &"driver".into())?
+                    .is_empty()
+            );
         }
-        Ok(installed)
+        assert!(io.calls.is_empty());
+        assert!(
+            recover_report_files(
+                &mut io,
+                "head",
+                &row,
+                &json!({"reports":{}}),
+                &"driver".into()
+            )?
+            .is_empty()
+        );
+        assert_eq!(io.calls, ["lookup"]);
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_reports_pair_then_missing_kind() -> Result<()> {
+        let checkout = json!({"reports":{"A":{},"B":{}}});
+        for partner in [None, Some(Value::Null), Some(json!({"id":"second"}))] {
+            let mut io = ArchiveProbe {
+                result: partner.clone(),
+                ..Default::default()
+            };
+            let mut row = json!({"id":"original"});
+            let mut calls = vec!["lookup"];
+            let mut names = MemberNames::new();
+            if partner.is_some() {
+                calls.push("paired");
+                names.insert("A".into());
+            }
+            let run = |io: &mut ArchiveProbe, row: &Value| {
+                recover_report_files(io, "head", row, &checkout, &"driver".into())
+            };
+            let mut mixed = names.clone();
+            mixed.insert("B".into());
+            assert_eq!(run(&mut io, &row)?, mixed);
+            assert_eq!(io.calls, [calls.as_slice(), &["mixed"]].concat());
+            for kind in [Value::Null, json!(false), json!("compiler")] {
+                io.calls.clear();
+                row["kind"] = kind;
+                assert_eq!(run(&mut io, &row)?, names);
+                assert_eq!(io.calls, calls);
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn worker_archive_reports_recovery_first_error() {
+        let steps = ["lookup", "paired", "mixed"];
+        for (i, &step) in steps.iter().enumerate() {
+            let mut io = ArchiveProbe {
+                fail: Some(step),
+                result: Some(json!({"id":"second"})),
+                ..Default::default()
+            };
+            let error = recover_report_files(
+                &mut io,
+                "head",
+                &json!({"id":"original"}),
+                &json!({"reports":{}}),
+                &"driver".into(),
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), step);
+            assert_eq!(io.calls, &steps[..=i]);
+        }
     }
 
     fn install_reports(
