@@ -113,7 +113,7 @@ enum Step<'a, E> {
     Header(Result<Header<'a>, E>),
     Checkout(Seq<char>, Result<(), E>),
     Encode(Result<Vec<u8>, E>),
-    Catalog(Result<Option<Vec<u8>>, E>),
+    Catalog(bool, Result<Option<Vec<u8>>, E>),
     Put(Seq<u8>, Result<(), E>),
     Store(Option<Seq<u8>>, Seq<u8>, Result<(), E>),
 }
@@ -131,8 +131,8 @@ trait Writer<'a> {
         ensures final(self).log() == old(self).log().push(Step::Checkout(source@, r));
     fn serialize(&mut self) -> (r: Result<Vec<u8>, Self::Error>)
         ensures final(self).log() == old(self).log().push(Step::Encode(r));
-    fn catalog(&mut self) -> (r: Result<Option<Vec<u8>>, Self::Error>)
-        ensures final(self).log() == old(self).log().push(Step::Catalog(r));
+    fn catalog(&mut self, full: bool) -> (r: Result<Option<Vec<u8>>, Self::Error>)
+        ensures final(self).log() == old(self).log().push(Step::Catalog(full, r));
     fn put(&mut self, data: &[u8]) -> (r: Result<(), Self::Error>)
         ensures final(self).log() == old(self).log().push(Step::Put(data@, r));
     fn store(&mut self, layout: Option<&[u8]>, plan: &[u8]) -> (r: Result<(), Self::Error>)
@@ -156,9 +156,9 @@ spec fn catalogued<E>(log: Seq<Step<E>>, i: int, source: &str, layout: Option<&[
     plan: Option<Vec<u8>>, out: Result<Option<Vec<u8>>, E>) -> bool {
     let n = log.len() - i;
     n > 0 && match log[i] {
-        Step::Catalog(Err(e)) => n == 1 && out == Err(e),
-        Step::Catalog(Ok(None)) => released(log, i+1, layout, plan, out),
-        Step::Catalog(Ok(Some(data))) =>
+        Step::Catalog(full, Err(e)) => full == plan.is_some() && n == 1 && out == Err(e),
+        Step::Catalog(full, Ok(None)) => full == plan.is_some() && released(log, i+1, layout, plan, out),
+        Step::Catalog(full, Ok(Some(data))) => full == plan.is_some() &&
             if !(0 < data.len() <= 134217728) { n == 1 && out is Err }
             else { n >= 2 && match log[i+1] {
                 Step::Put(p, r) => p == data@ && match r {
@@ -213,7 +213,7 @@ trait Writer<'a> {
     fn header(&mut self) -> Result<Header<'a>, Self::Error>;
     fn verify(&mut self, source: &str) -> Result<(), Self::Error>;
     fn serialize(&mut self) -> Result<Vec<u8>, Self::Error>;
-    fn catalog(&mut self) -> Result<Option<Vec<u8>>, Self::Error>;
+    fn catalog(&mut self, full: bool) -> Result<Option<Vec<u8>>, Self::Error>;
     fn put(&mut self, data: &[u8]) -> Result<(), Self::Error>;
     fn store(&mut self, layout: Option<&[u8]>, plan: &[u8]) -> Result<(), Self::Error>;
     fn error(&self, message: &'static str) -> Self::Error;
@@ -230,7 +230,7 @@ fn publish_catalog<'a, I: Writer<'a>>(
     layout: Option<&[u8]>,
     plan: Option<Vec<u8>>,
 ) -> Result<Option<Vec<u8>>, I::Error> {
-    if let Some(data) = io.catalog()? {
+    if let Some(data) = io.catalog(plan.is_some())? {
         if !metadata_size(data.len()) {
             return Err(io.error("invalid compiler catalog size"));
         }
@@ -301,6 +301,9 @@ type Table<V> = Map<Key,V>;
 
 trait Manifest:Catalog+ReleaseRow {
     spec fn names(seen:&Seen)->Set<Key>;
+    spec fn owner_error(name:Key)-><Self as Catalog>::Fault;
+    fn unowned(name:&str)->(e:<Self as Catalog>::Fault) ensures e==Self::owner_error(name@);
+    fn assigned(seen:&Seen,name:&str)->(ok:bool) ensures ok==Self::names(seen).contains(name@);
     spec fn encoded(inputs:Table<Self>,context:&Self,deps:&Self)->Self;
     spec fn document(mathlib:Key,rows:Table<Self>)->Self;
     spec fn accepted(rows:Table<Self>)->Built<Self,()>;
@@ -342,6 +345,8 @@ spec fn collected<V:Manifest>(members:Seq<V>,targets:&V,seen:Set<Key>,inputs:Tab
 
 #[cfg(not(verus_keep_ghost))]
 trait Manifest: Catalog + ReleaseRow {
+    fn unowned(name: &str) -> <Self as Catalog>::Fault;
+    fn assigned(seen: &Seen, name: &str) -> bool;
     fn member<'a>(&'a self, name: &str) -> Option<&'a Self>;
     fn start<'a>() -> Seen<'a>;
     fn record<'a>(seen: &mut Seen<'a>, member: &'a str) -> bool;
@@ -387,9 +392,173 @@ fn collect_inputs<'a, V: Manifest>(
 
 #[cfg(verus_keep_ghost)]
 verus! {
+spec fn seed_available<V:Manifest>(seeds:&V,name:Key)->bool {
+    match seeds.field("owners"@).field(name).text() {
+        None=>false,
+        Some(key)=>match seeds.field("rows"@).field(key@).field("sha256"@).text() {
+            None=>false,
+            Some(sha)=>{
+                let b=sha.spec_bytes();
+                b.len()==64 && forall|i:int| 0<=i<64 ==>
+                    (48 <= (#[trigger] b[i]) <= 57 || 97 <= b[i] <= 102)
+            },
+        },
+    }
+}
+
+spec fn inherited_matches<V:Manifest>(receipt:&V,shard:&V)->bool {
+    receipt.at("members"@).equal_json(shard.at("members"@)) &&
+    receipt.at("fingerprint"@).equal_json(shard.at("fingerprint"@)) &&
+    (shard.item("assembly"@).is_none() ||
+        receipt.at("assembly"@).equal_json(shard.at("assembly"@)))
+}
+
+spec fn inherited_groups<V:Manifest>(rows:Items<V>,shards:&V,groups:Set<Key>)->Set<Key>
+    decreases rows.len(),
+{
+    if rows.len()==0 { groups }
+    else {
+        let (group,receipt)=rows[0];
+        let next=match shards.item(group@) {
+            Some(shard) if inherited_matches(receipt,shard)=>groups.insert(group@),
+            _=>groups,
+        };
+        inherited_groups(rows.drop_first(),shards,next)
+    }
+}
+
+spec fn matched<'a,V:Manifest+CatalogIter<'a>>(inherited:&'a V,shards:&V)->Set<Key> {
+    match inherited.entries() {
+        None=>Set::empty(),
+        Some(rows)=>inherited_groups(rows,shards,Set::empty()),
+    }
+}
+
+spec fn supplied<V:Manifest>(item:(&String,&V),seen:Set<Key>,kept:Set<Key>,seeds:&V)->bool {
+    let (name,target)=item;
+    let inherited=match target.field("shard"@).text() {
+        None=>false,
+        Some(group)=>kept.contains(group@),
+    };
+    seen.contains(name@) || inherited || seed_available(seeds,name@)
+}
+
+spec fn uncovered<'a,V:Manifest+CatalogIter<'a>>(
+    items:Items<'a,V>,seen:Set<Key>,kept:Set<Key>,seeds:&V,
+)->Option<&'a String> decreases items.len() {
+    if items.len()==0 { None }
+    else if supplied(items[0],seen,kept,seeds) {
+        uncovered(items.drop_first(),seen,kept,seeds)
+    } else { Some(items[0].0) }
+}
+
+proof fn coverage_iff<'a,V:Manifest+CatalogIter<'a>>(
+    items:Items<'a,V>,seen:Set<Key>,kept:Set<Key>,seeds:&V,
+)
+    ensures uncovered(items,seen,kept,seeds).is_none() ==
+        (forall|i:int| 0<=i<items.len() ==> supplied(#[trigger] items[i],seen,kept,seeds)),
+    decreases items.len(),
+{
+    if items.len()>0 {
+        if supplied(items[0],seen,kept,seeds) {
+            let tail=items.drop_first();
+            coverage_iff(tail,seen,kept,seeds);
+            if uncovered(tail,seen,kept,seeds).is_none() {
+                assert forall|i:int| 0<=i<items.len() implies
+                    supplied(#[trigger] items[i],seen,kept,seeds) by {
+                    if i>0 { assert(tail[i-1]==items[i]); }
+                }
+            } else {
+                assert forall|i:int| 0<=i<tail.len() implies
+                    #[trigger] tail[i]==items[i+1] by {}
+            }
+        }
+    }
+}
+}
+// Check each inherited group once. The publication layout already establishes
+// that the members of each shard belong to that shard's targets.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    V::names(&out)==matched(inherited,shards),
+))]
+fn matching_inherited<'a,V: Manifest + CatalogIter<'a>>(
+    inherited: &'a V, shards: &V,
+) -> Seen<'a> {
+    let mut groups = V::start();
+    let Some(mut rows) = inherited.iter_rows() else { return groups; };
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant inherited_groups(V::remaining(&rows),shards,V::names(&groups))==
+            matched(inherited,shards),
+        decreases V::remaining(&rows).len(),
+    ))]
+    loop {
+        let Some((group, receipt)) = V::next(&mut rows) else { return groups; };
+        if let Some(shard) = shards.member(group.as_str()) {
+            if crate::staged_compiler::matches_plan(receipt, shard, false) {
+                V::record(&mut groups, group.as_str());
+            }
+        }
+    }
+}
+
+
+// This is the same owner -> row -> canonical digest projection as assembly_digest.
+// Selection and recovery are still responsible for the archive and its provenance.
+#[cfg_attr(verus_keep_ghost,verus_spec(ok=>ensures ok==seed_available(seeds,name@)))]
+fn usable_seed<V: Manifest>(seeds: &V, name: &str) -> bool {
+    let Some(key) = Catalog::get_field(Catalog::get_field(seeds, "owners"), name).string() else {
+        return false;
+    };
+    let row = Catalog::get_field(Catalog::get_field(seeds, "rows"), key);
+    let Some(sha) = Catalog::get_field(row, "sha256").string() else {
+        return false;
+    };
+    crate::publication_policy::lowercase_hex(sha.as_bytes(), 64)
+}
+
+// compose already checked the physical partition and shard owners. An inherited
+// group supplies its members together. A seed may coexist with a scheduled unit.
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
+    out==uncovered(V::remaining(&targets),V::names(seen),V::names(kept),seeds),
+    out.is_none() == (forall|i:int| 0<=i<V::remaining(&targets).len() ==>
+        supplied(#[trigger] V::remaining(&targets)[i],V::names(seen),V::names(kept),seeds)),
+))]
+fn first_unowned<'a, V: Manifest + CatalogIter<'a>>(
+    targets: V::Iter, seen: &Seen, kept: &Seen, seeds: &V,
+) -> Option<&'a String> {
+    #[cfg(verus_keep_ghost)]
+    proof! { coverage_iff(V::remaining(&targets),V::names(seen),V::names(kept),seeds); }
+    let mut left = targets;
+    #[cfg_attr(verus_keep_ghost,verus_spec(
+        invariant
+            uncovered(V::remaining(&targets),V::names(seen),V::names(kept),seeds).is_none() ==
+                (forall|i:int| 0<=i<V::remaining(&targets).len() ==>
+                    supplied(#[trigger] V::remaining(&targets)[i],V::names(seen),V::names(kept),seeds)),
+            uncovered(V::remaining(&left),V::names(seen),V::names(kept),seeds)==
+            uncovered(V::remaining(&targets),V::names(seen),V::names(kept),seeds),
+        decreases V::remaining(&left).len(),
+    ))]
+    loop {
+        let Some((name, target)) = V::next(&mut left) else { return None; };
+        if V::assigned(seen, name.as_str()) {
+            continue;
+        }
+        if let Some(group) = Catalog::get_field(target, "shard").string() {
+            if V::assigned(kept, group) {
+                continue;
+            }
+        }
+        if !usable_seed(seeds, name.as_str()) {
+            return Some(name);
+        }
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
 spec fn catalog_rows<V:Manifest>(items:Items<V>,targets:&V,seen:Set<Key>,rows:Table<V>)
-    ->Built<V,Table<V>> decreases items.len() {
-    if items.len()==0 {Ok(rows)}
+    ->Built<V,(Table<V>,Set<Key>)> decreases items.len() {
+    if items.len()==0 {Ok((rows,seen))}
     else {
         let (id,unit)=items[0];
         match unit.field("members"@).list(){
@@ -406,7 +575,7 @@ spec fn catalog_rows<V:Manifest>(items:Items<V>,targets:&V,seen:Set<Key>,rows:Ta
     }
 }
 
-spec fn document_for<'a,V:Manifest+CatalogIter<'a>>(plan:&'a V)->Built<V,Option<V>>{
+spec fn document_for<'a,V:Manifest+CatalogIter<'a>>(plan:&'a V,full:bool)->Built<V,(Option<V>,Option<&'a String>)>{
     let targets=plan.field("targets"@);
     match plan.field("mathlib"@).text() {
         None=>Err(V::message("missing compiler mathlib"@)),
@@ -415,22 +584,26 @@ spec fn document_for<'a,V:Manifest+CatalogIter<'a>>(plan:&'a V)->Built<V,Option<
                 None=>Err(V::message("missing compiler units"@)),
                 Some(items)=>match catalog_rows(items,targets,Set::empty(),Map::empty()) {
                     Err(e)=>Err(e),
-                    Ok(rows)=>Ok(if rows.dom().is_empty(){None}else{Some(V::document(tag@,rows))}),
+                    Ok((rows,seen))=>Ok((if rows.dom().is_empty(){None}else{Some(V::document(tag@,rows))},
+                        if full {uncovered(targets.entries().unwrap(),seen,
+                            matched(plan.field("inherited"@),plan.field("shards"@)),
+                            plan.field("compiler_dag"@).field("seeds"@))}else{None})),
                 },
             }},
     }
 }
 }
 
-#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==document_for(plan)))]
-fn build_catalog<'a, V: Manifest + CatalogIter<'a>>(plan: &'a V) -> Built<V, Option<V>> {
+#[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures out==document_for(plan,full)))]
+fn build_catalog<'a, V: Manifest + CatalogIter<'a>>(plan: &'a V, full: bool)
+    -> Built<V, (Option<V>, Option<&'a String>)> {
     let Some(tag) = Catalog::get_field(plan, "mathlib").string() else {
         return Err(V::error("missing compiler mathlib"));
     };
     let targets = Catalog::get_field(plan, "targets");
-    if targets.iter_rows().is_none() {
+    let Some(names) = targets.iter_rows() else {
         return Err(V::error("missing compiler targets"));
-    }
+    };
     let dag = Catalog::get_field(plan, "compiler_dag");
     let Some(mut it) = Catalog::get_field(dag, "units").iter_rows() else {
         return Err(V::error("missing compiler units"));
@@ -440,16 +613,24 @@ fn build_catalog<'a, V: Manifest + CatalogIter<'a>>(plan: &'a V) -> Built<V, Opt
     let mut any = false;
     #[cfg_attr(verus_keep_ghost,verus_spec(
         invariant
+            targets.entries()==Some(V::remaining(&names)), dag==plan.field("compiler_dag"@),
             any == !V::view_map(&rows).dom().is_empty(),
-            document_for(plan)==match catalog_rows(V::remaining(&it),targets,V::names(&seen),V::view_map(&rows)) {
+            document_for(plan,full)==match catalog_rows(V::remaining(&it),targets,V::names(&seen),V::view_map(&rows)) {
                 Err(e)=>Err(e),
-                Ok(table)=>Ok(if table.dom().is_empty(){None}else{Some(V::document(tag@,table))}),
+                Ok((table,all))=>Ok((if table.dom().is_empty(){None}else{Some(V::document(tag@,table))},
+                    if full {uncovered(V::remaining(&names),all,matched(plan.field("inherited"@),plan.field("shards"@)),dag.field("seeds"@))}else{None})),
             },
         decreases V::remaining(&it).len(),
     ))]
     loop {
         let Some((key, unit)) = V::next(&mut it) else {
-            return Ok(if any { Some(V::envelope(tag, rows)) } else { None });
+            let missing = if full {
+                let kept = matching_inherited(Catalog::get_field(plan, "inherited"), Catalog::get_field(plan, "shards"));
+                first_unowned(names, &seen, &kept, Catalog::get_field(dag, "seeds"))
+            } else {
+                None
+            };
+            return Ok((if any { Some(V::envelope(tag, rows)) } else { None }, missing));
         };
         let Some(names) = Catalog::get_field(unit, "members").array() else {
             return Err(V::error("missing compiler members"));
@@ -484,20 +665,43 @@ spec fn checked_bytes<'a,V:Manifest+CatalogIter<'a>>(catalog:&'a V)->Built<V,Vec
 
 // The reader recomputes content addresses. Check dependencies against an empty cache
 // before writing any bytes, even when another run has already populated the cache.
+// Report coverage after the original catalog checks, including the encoded
+// size, but before the caller can put a catalog or store an empty-unit plan.
 #[cfg_attr(verus_keep_ghost,verus_spec(out=>ensures
-    out==match document_for(plan){
+    out==match document_for(plan,full){
         Err(e)=>Err(e),
-        Ok(None)=>Ok(None),
-        Ok(Some(doc))=>match checked_bytes(&doc){Err(e)=>Err(e),Ok(bytes)=>Ok(Some(bytes))},
+        Ok((doc,missing))=>match (match doc {
+            None=>Ok(None),
+            Some(d)=>match checked_bytes(&d){Err(e)=>Err(e),Ok(b)=>Ok(Some(b))},
+        }) {
+            Err(e)=>Err(e),
+            Ok(bytes)=>match missing {
+                None=>Ok(bytes),
+                Some(name)=>if bytes matches Some(b) && !(0<b.len()<=134217728) {
+                    Err(V::message("invalid compiler catalog size"@))
+                } else { Err(V::owner_error(name@)) },
+            },
+        },
     },
 ))]
-fn catalog<V: Manifest + for<'a> CatalogIter<'a>>(plan: &V) -> Built<V, Option<Vec<u8>>> {
-    let Some(doc) = build_catalog(plan)? else {
-        return Ok(None);
+fn catalog<V: Manifest + for<'a> CatalogIter<'a>>(plan: &V, full: bool) -> Built<V, Option<Vec<u8>>> {
+    let (doc, missing) = build_catalog(plan, full)?;
+    let bytes = if let Some(doc) = doc {
+        let rows = units(&doc, true)?;
+        V::validate(rows)?;
+        Some(doc.wire_bytes()?)
+    } else {
+        None
     };
-    let rows = units(&doc, true)?;
-    V::validate(rows)?;
-    Ok(Some(doc.wire_bytes()?))
+    if let Some(name) = missing {
+        if let Some(data) = &bytes {
+            if !metadata_size(data.len()) {
+                return Err(V::error("invalid compiler catalog size"));
+            }
+        }
+        return Err(V::unowned(name.as_str()));
+    }
+    Ok(bytes)
 }
 
 type Work = Vec<(u64, String)>;
@@ -1017,6 +1221,16 @@ pub(crate) mod runtime {
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     impl Manifest for Value {
+        // verus-boundary f4fac45145eceb980b989af7707e79e18595e2d6497a32975cb674ca7ac415ec Format the first uncovered target name as a boxed CLI diagnostic.
+        fn unowned(name: &str) -> <Self as Catalog>::Fault {
+            format!("missing compiler owner for {name}").into()
+        }
+
+        // verus-boundary 24a07bcd7371420de7c8e053f6b32ac898189f0e9669c33803e6799377b7696c Query the same borrowed BTreeSet used for duplicate detection without inserting warm names.
+        fn assigned(seen: &Seen, name: &str) -> bool {
+            seen.contains(name)
+        }
+
         // verus-boundary 0fcd1a6fea2c740e339f2af70f5a9393221559f0eac29eb5e41cbd5c1674da02 Borrow the native serde_json member while preserving the distinction between a missing key and JSON null.
         fn member<'a>(&'a self, name: &str) -> Option<&'a Value> {
             self.get(name)
@@ -1152,9 +1366,9 @@ pub(crate) mod runtime {
             Ok(wire_json(self.0)?.into_bytes())
         }
 
-        // verus-boundary 713a2c75e347418498173e738da32d0d6756f5164c545d5f695b7985b354e900 Pass the same immutable serde value to the checked catalog builder. Graph traversal by the receipt selector remains a separate obligation.
-        fn catalog(&mut self) -> Result<Option<Vec<u8>>> {
-            catalog(self.0)
+        // verus-boundary adadb1ec48fe57f2cb56be58b58e9b0f345596b2277032d8ecc3f5c4a9524e8a Pass the operation mode and same immutable serde value to the checked catalog builder. Graph traversal by the receipt selector remains a separate obligation.
+        fn catalog(&mut self, full: bool) -> Result<Option<Vec<u8>>> {
+            catalog(self.0, full)
         }
 
         // verus-boundary ed06d605314c6f58932060568c215adda963ee33b81d2053340cd9a353610b95 Forward the catalog bytes to the checkpoint transport including its readback result.
@@ -1227,10 +1441,10 @@ pub(crate) mod runtime {
             (json!({"mathlib":"m","targets":[]}), "missing compiler targets"),
             (json!({"mathlib":"m","targets":{}}), "missing compiler units"),
         ] {
-            assert_eq!(catalog(&plan).unwrap_err().to_string(), msg);
+            assert_eq!(catalog(&plan, true).unwrap_err().to_string(), msg);
         }
         let plan = json!({"mathlib":"m","targets":{},"compiler_dag":{"units":{}}});
-        assert_eq!(catalog(&plan)?, None);
+        assert_eq!(catalog(&plan, true)?, None);
         Ok(())
     }
 
@@ -1247,7 +1461,7 @@ pub(crate) mod runtime {
         ] {
             let plan = json!({"mathlib":"m","targets":{"A":{"key":"a"},"B":{"key":0}},
                 "compiler_dag":{"units":rows}});
-            assert_eq!(catalog(&plan).unwrap_err().to_string(), msg);
+            assert_eq!(catalog(&plan, true).unwrap_err().to_string(), msg);
         }
     }
 
@@ -1269,7 +1483,7 @@ pub(crate) mod runtime {
 
     #[test]
     fn catalog_serializes_v3_context_sorted_inputs_and_dependencies_without_a_newline() -> Result<()> {
-        let bytes = catalog(&catalog_plan())?.unwrap();
+        let bytes = catalog(&catalog_plan(), true)?.unwrap();
         let ctx = "a".repeat(64);
         let expected = json!({"format":"compiler-checkpoints-v3","mathlib":"m","units":{
             (FIRST):{"context":ctx,"deps":[],"inputs":{"A":"a","Z":"z"}},
@@ -1288,11 +1502,11 @@ pub(crate) mod runtime {
         ] {
             let mut plan = catalog_plan();
             plan["compiler_dag"]["units"][SECOND]["deps"] = deps;
-            assert_eq!(catalog(&plan).unwrap_err().to_string(), msg);
+            assert_eq!(catalog(&plan, true).unwrap_err().to_string(), msg);
             plan["targets"]["Z"]["key"] = json!("other");
-            assert_eq!(catalog(&plan).unwrap_err().to_string(), "compiler unit inputs differ from catalog");
+            assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "compiler unit inputs differ from catalog");
             plan["compiler_dag"]["units"][FIRST]["context"] = json!(4);
-            assert_eq!(catalog(&plan).unwrap_err().to_string(), "missing checkpoint context");
+            assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "missing checkpoint context");
         }
     }
 
@@ -1553,5 +1767,89 @@ pub(crate) mod runtime {
                 assert_eq!(io.bytes.is_empty(), failure != "print");
             }
         }
+    }
+    #[test]
+    fn full_plan_rejects_a_missing_independent_target_before_publication() {
+        let mut plan = catalog_plan();
+        plan["targets"]["Side"] = json!({"key":"s","shard":"side"});
+        plan["compiler_dag"]["seeds"] = json!({"owners":{},"rows":{}});
+        assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "missing compiler owner for Side");
+    }
+
+    #[test]
+    fn full_plan_checks_unowned_targets_even_without_a_catalog() -> Result<()> {
+        let mut plan = json!({"mathlib":"m","targets":{"A":{"shard":"a"},"B":{"shard":"b"}},
+            "shards":{"a":{"members":["A"],"fingerprint":"fa"},"b":{"members":["B"],"fingerprint":"fb"}},
+            "inherited":{"a":{"members":["A"],"fingerprint":"fa","asset":"from-a"}},"compiler_dag":{"units":{}}});
+        assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "missing compiler owner for B");
+        plan["inherited"]["b"] = json!({"members":["B"],"fingerprint":"fb","asset":"from-b"});
+        assert_eq!(catalog(&plan, true)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn full_plan_uses_a_canonical_seed_only_for_an_unassigned_target() -> Result<()> {
+        let mut plan = catalog_plan();
+        let original = catalog(&plan, true)?;
+        plan["compiler_dag"]["seeds"] = json!({"owners":{"B":"fallback","Side":"seed"},
+            "rows":{"fallback":{"sha256":"b".repeat(64)},"seed":{"sha256":"c".repeat(64)}}});
+        plan["targets"]["Side"] = json!({"key":"s","shard":"side"});
+        assert_eq!(catalog(&plan, true)?, original);
+        plan["compiler_dag"]["seeds"]["rows"]["fallback"] = Value::Null;
+        assert_eq!(catalog(&plan, true)?, original);
+        for bad in [Value::Null, json!(42), json!("c".repeat(63)), json!("C".repeat(64))] {
+            plan["compiler_dag"]["seeds"]["rows"]["seed"]["sha256"] = bad;
+            assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "missing compiler owner for Side");
+        }
+        plan["compiler_dag"]["seeds"]["owners"]["Side"] = json!("absent");
+        assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "missing compiler owner for Side");
+        Ok(())
+    }
+
+    #[test]
+    fn full_plan_checks_existing_catalog_errors_before_missing_owners() {
+        let mut plan = catalog_plan();
+        plan["targets"]["Side"] = json!({"key":"s","shard":"side"});
+        plan["compiler_dag"]["units"][SECOND]["deps"] = json!([SECOND]);
+        assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "compiler dependency cycle");
+        plan["compiler_dag"]["units"][SECOND]["deps"] = json!(["absent"]);
+        assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "invalid compiler dependency");
+        plan["targets"]["A"]["key"] = json!("changed");
+        assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "compiler unit inputs differ from catalog");
+        plan["compiler_dag"]["units"][SECOND]["members"] = json!(["A"]);
+        assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "repeated compiler member");
+    }
+    #[test]
+    fn catalog_only_keeps_partial_graphs_and_existing_validation() -> Result<()> {
+        let mut plan = catalog_plan();
+        let expected = catalog(&plan, true)?;
+        plan["targets"]["Side"] = json!({"key":"s","shard":"side"});
+        assert_eq!(catalog(&plan, false)?, expected);
+        plan["compiler_dag"]["units"][SECOND]["deps"] = json!([SECOND]);
+        assert_eq!(catalog(&plan, false).unwrap_err().to_string(), "compiler dependency cycle");
+        plan["compiler_dag"]["units"] = json!({});
+        assert_eq!(catalog(&plan, false)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn full_plan_names_the_first_gap_and_looks_up_inheritance_by_group() -> Result<()> {
+        let mut plan = catalog_plan();
+        plan["targets"]["Side"] = json!({"key":"s","shard":"part"});
+        plan["targets"]["Tail"] = json!({"key":"t","shard":"tail"});
+        plan["shards"]["part"] = json!({"members":["Side"],"fingerprint":"p"});
+        plan["shards"]["tail"] = json!({"members":["Tail"],"fingerprint":"t"});
+        plan["inherited"] = json!({"Side":{"asset":"unrelated"},"part":null});
+        assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "missing compiler owner for Side");
+        plan["inherited"]["part"] = json!({"members":["Tail"],"fingerprint":"p"});
+        assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "missing compiler owner for Side");
+        plan["inherited"]["part"] = json!({"members":["Side"],"fingerprint":"old"});
+        assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "missing compiler owner for Side");
+        plan["inherited"]["part"] = json!({"asset":"s","version":"v","members":["Side"],"fingerprint":"p"});
+        assert_eq!(catalog(&plan, true).unwrap_err().to_string(), "missing compiler owner for Tail");
+        plan["compiler_dag"]["seeds"] = json!({"owners":{"Tail":"v/t"},
+            "rows":{"v/t":{"sha256":"d".repeat(64),"members":["Tail"]}}});
+        assert_eq!(catalog(&plan, true)?, catalog(&catalog_plan(), true)?);
+        Ok(())
     }
 }
